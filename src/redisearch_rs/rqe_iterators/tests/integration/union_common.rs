@@ -42,7 +42,7 @@ macro_rules! union_common_tests {
         #[test]
         #[cfg_attr(miri, ignore = "65536 children is too slow under miri")]
         fn child_count_is_not_capped_at_16_bits() {
-            let children: Vec<Box<dyn RQEIterator<'static>>> = (0..CHILD_COUNT_ABOVE_16_BIT)
+            let children: Vec<TypeErasedRQEIterator<'static>> = (0..CHILD_COUNT_ABOVE_16_BIT)
                 .map(|_| MockVec::new_boxed(vec![1]))
                 .collect();
 
@@ -239,7 +239,7 @@ macro_rules! union_common_tests {
 
         #[test]
         fn edge_case_no_children() {
-            let children: Vec<Box<dyn RQEIterator<'static>>> = vec![];
+            let children: Vec<TypeErasedRQEIterator<'static>> = vec![];
             let mut union_iter = ContractChecker::new(Union::new(children));
 
             assert!(matches!(union_iter.read(), Ok(None)));
@@ -395,8 +395,11 @@ macro_rules! union_common_tests {
             let child1: Mock<'static, 3> = Mock::new([10, 20, 30]);
             let child2: Mock<'static, 3> = Mock::new([15, 25, 35]);
 
-            let children: Vec<Box<dyn RQEIterator<'static>>> =
-                vec![Box::new(empty_child), Box::new(child1), Box::new(child2)];
+            let children: Vec<TypeErasedRQEIterator<'static>> = vec![
+                TypeErasedRQEIterator::boxed(empty_child),
+                TypeErasedRQEIterator::boxed(child1),
+                TypeErasedRQEIterator::boxed(child2),
+            ];
             let mut union_iter = ContractChecker::new(Union::new(children));
 
             let expected = vec![10, 15, 20, 25, 30, 35];
@@ -415,8 +418,11 @@ macro_rules! union_common_tests {
             let empty2: Mock<'static, 0> = Mock::new([]);
             let empty3: Mock<'static, 0> = Mock::new([]);
 
-            let children: Vec<Box<dyn RQEIterator<'static>>> =
-                vec![Box::new(empty1), Box::new(empty2), Box::new(empty3)];
+            let children: Vec<TypeErasedRQEIterator<'static>> = vec![
+                TypeErasedRQEIterator::boxed(empty1),
+                TypeErasedRQEIterator::boxed(empty2),
+                TypeErasedRQEIterator::boxed(empty3),
+            ];
             let mut union_iter = ContractChecker::new(Union::new(children));
             assert!(matches!(union_iter.read(), Ok(None)));
             assert!(union_iter.at_eof());
@@ -466,12 +472,12 @@ macro_rules! union_common_tests {
             let child2: Mock<'static, 2> = Mock::new([15, 25]);
             let empty3: Mock<'static, 0> = Mock::new([]);
 
-            let children: Vec<Box<dyn RQEIterator<'static>>> = vec![
-                Box::new(empty1),
-                Box::new(child1),
-                Box::new(empty2),
-                Box::new(child2),
-                Box::new(empty3),
+            let children: Vec<TypeErasedRQEIterator<'static>> = vec![
+                TypeErasedRQEIterator::boxed(empty1),
+                TypeErasedRQEIterator::boxed(child1),
+                TypeErasedRQEIterator::boxed(empty2),
+                TypeErasedRQEIterator::boxed(child2),
+                TypeErasedRQEIterator::boxed(empty3),
             ];
             let mut quick_iter = $UnionQuick::new(children);
 
@@ -493,8 +499,8 @@ macro_rules! union_common_tests {
             let mut data1 = mock1.data();
             data1.set_force_read_none(true);
 
-            let children: Vec<Box<dyn RQEIterator<'static> + 'static>> =
-                vec![Box::new(mock1), Box::new(mock2)];
+            let children: Vec<TypeErasedRQEIterator<'static>> =
+                vec![TypeErasedRQEIterator::boxed(mock1), TypeErasedRQEIterator::boxed(mock2)];
 
             let mut union_iter = ContractChecker::new(Union::new(children));
 
@@ -519,8 +525,8 @@ macro_rules! union_common_tests {
             let child0: Mock<'static, 5> = Mock::new([10, 20, 30, 40, 50]);
             let child1: Mock<'static, 5> = Mock::new([5, 25, 35, 45, 55]);
 
-            let children: Vec<Box<dyn RQEIterator<'static> + 'static>> =
-                vec![Box::new(child0), Box::new(child1)];
+            let children: Vec<TypeErasedRQEIterator<'static>> =
+                vec![TypeErasedRQEIterator::boxed(child0), TypeErasedRQEIterator::boxed(child1)];
 
             let mut union_iter = ContractChecker::new(Union::new(children));
 
@@ -608,8 +614,8 @@ macro_rules! union_common_tests {
             let child0: Mock<'static, 1> = Mock::new([10]);
             let child1: Mock<'static, 3> = Mock::new([10, 20, 30]);
 
-            let children: Vec<Box<dyn RQEIterator<'static>>> =
-                vec![Box::new(child0), Box::new(child1)];
+            let children: Vec<TypeErasedRQEIterator<'static>> =
+                vec![TypeErasedRQEIterator::boxed(child0), TypeErasedRQEIterator::boxed(child1)];
 
             let mut union = ContractChecker::new($UnionFull::new(children));
 
@@ -636,8 +642,8 @@ macro_rules! union_common_tests {
             let child0: Mock<'static, 1> = Mock::new([10]);
             let child1: Mock<'static, 3> = Mock::new([10, 20, 30]);
 
-            let children: Vec<Box<dyn RQEIterator<'static>>> =
-                vec![Box::new(child0), Box::new(child1)];
+            let children: Vec<TypeErasedRQEIterator<'static>> =
+                vec![TypeErasedRQEIterator::boxed(child0), TypeErasedRQEIterator::boxed(child1)];
 
             let mut union = ContractChecker::new($UnionQuick::new(children));
 
@@ -940,14 +946,14 @@ macro_rules! union_common_tests {
 
         #[test]
         fn type_full() {
-            let children: Vec<Box<dyn RQEIterator<'static>>> = vec![MockVec::new_boxed(vec![1, 2, 3])];
+            let children: Vec<TypeErasedRQEIterator<'static>> = vec![MockVec::new_boxed(vec![1, 2, 3])];
             let it = $UnionFull::new(children);
             assert_eq!(it.type_(), IteratorType::Union);
         }
 
         #[test]
         fn type_quick() {
-            let children: Vec<Box<dyn RQEIterator<'static>>> = vec![MockVec::new_boxed(vec![1, 2, 3])];
+            let children: Vec<TypeErasedRQEIterator<'static>> = vec![MockVec::new_boxed(vec![1, 2, 3])];
             let it = $UnionQuick::new(children);
             assert_eq!(it.type_(), IteratorType::Union);
         }
@@ -962,9 +968,9 @@ macro_rules! union_common_tests {
         /// be OR'd across reads, leaking bits from previous documents.
         #[test]
         fn full_mode_field_mask_resets_between_reads() {
-            let children: Vec<Box<dyn RQEIterator<'static>>> = vec![
-                Box::new(FieldMaskMock::new(vec![10, 20], 0x1)),
-                Box::new(FieldMaskMock::new(vec![10, 30], 0x2)),
+            let children: Vec<TypeErasedRQEIterator<'static>> = vec![
+                TypeErasedRQEIterator::boxed(FieldMaskMock::new(vec![10, 20], 0x1)),
+                TypeErasedRQEIterator::boxed(FieldMaskMock::new(vec![10, 30], 0x2)),
             ];
             let mut union = ContractChecker::new($UnionFull::new(children));
 
@@ -987,6 +993,48 @@ macro_rules! union_common_tests {
             assert_eq!(r.field_mask, 0x2, "doc 30: only child1 → mask must be 0x2");
         }
 
+        /// Each child's field mask still reaches the union's result after a
+        /// suspend/resume cycle.
+        #[test]
+        fn full_mode_field_mask_survives_resume() {
+            let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+            let guard = mock_ctx.spec_read();
+            let children: Vec<TypeErasedRQEIterator<'_>> = vec![
+                TypeErasedRQEIterator::boxed(FieldMaskMock::new(vec![10, 20], 0x1)),
+                TypeErasedRQEIterator::boxed(FieldMaskMock::new(vec![10, 30], 0x2)),
+            ];
+            let mut union = TypeErasedRQEIterator::boxed($UnionFull::new(children));
+            assert_eq!(union.read().unwrap().unwrap().field_mask, 0x3);
+
+            let mut union = rqe_iterators_test_utils::revalidate_via_resume(union, &guard)
+                .expect("resume should not fail")
+                .expect_ok();
+            let r = union.read().unwrap().unwrap();
+            assert_eq!((r.doc_id, r.field_mask), (20, 0x1));
+            let r = union.read().unwrap().unwrap();
+            assert_eq!((r.doc_id, r.field_mask), (30, 0x2));
+        }
+
+        /// A union whose field-mask children ran out stays at EOF across a
+        /// suspend/resume cycle.
+        #[test]
+        fn full_mode_field_mask_eof_survives_resume() {
+            let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+            let guard = mock_ctx.spec_read();
+            let children: Vec<TypeErasedRQEIterator<'_>> = vec![
+                TypeErasedRQEIterator::boxed(FieldMaskMock::new(vec![10], 0x1)),
+                TypeErasedRQEIterator::boxed(FieldMaskMock::new(vec![20], 0x2)),
+            ];
+            let mut union = TypeErasedRQEIterator::boxed($UnionFull::new(children));
+            assert_eq!(drain_doc_ids(&mut union), [10, 20]);
+
+            let mut union = rqe_iterators_test_utils::revalidate_via_resume(union, &guard)
+                .expect("resume should not fail")
+                .expect_ok();
+            assert!(union.at_eof());
+            assert!(matches!(union.read(), Ok(None)));
+        }
+
         // =====================================================================
         // Timeout / error propagation tests
         // =====================================================================
@@ -995,7 +1043,7 @@ macro_rules! union_common_tests {
         /// `timeout_idx` to return a timeout error at EOF.
         fn make_timeout_children(
             timeout_idx: usize,
-        ) -> Vec<Box<dyn RQEIterator<'static>>> {
+        ) -> Vec<TypeErasedRQEIterator<'static>> {
             let mocks = [
                 Mock::new([10, 20, 30, 40, 50]),
                 Mock::new([10, 20, 30, 40, 50]),
@@ -1004,7 +1052,10 @@ macro_rules! union_common_tests {
             mocks[timeout_idx]
                 .data()
                 .set_error_at_done(Some(MockIteratorError::TimeoutError(None)));
-            mocks.into_iter().map(|m| Box::new(m) as _).collect()
+            mocks
+                .into_iter()
+                .map(|m| TypeErasedRQEIterator::boxed(m))
+                .collect()
         }
 
         /// Read until we get a non-Ok result and assert it is a timeout.
@@ -1332,7 +1383,7 @@ macro_rules! union_common_tests {
         where
             I: rqe_iterators::RQEIteratorBoxed<'index> + rqe_iterators::profile_print::ProfilePrint + 'index,
         {
-            TypeErasedRQEIterator::new(Box::new(it))
+            TypeErasedRQEIterator::boxed(it)
         }
 
         /// A child error part-way through a skip can leave the union with an
