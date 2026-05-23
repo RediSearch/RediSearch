@@ -39,13 +39,15 @@ use rqe_iterators::{IteratorType, RQEIterator, WildcardIterator};
 /// reference counted cell.  Test code can obtain a handle to this
 /// state through [`Mock::data`] in order to:
 ///
-/// * Inspect how many times [`RQEIterator::revalidate`] was called.
+/// * Inspect how many times the suspended mock was resumed.
 /// * Inspect how many times [`RQEIterator::read`] was called.
-/// * Configure what [`RQEIterator::revalidate`] will return through
+/// * Configure what [`RQESuspendedIterator::resume`](rqe_iterators::RQESuspendedIterator::resume) will report through
 ///   [`MockData::set_revalidate_result`].
 /// * Configure an error that will be returned once the iterator
 ///   reaches the end of the document ids through
 ///   [`MockData::set_error_at_done`].
+/// * Make a resume break its contract through
+///   [`MockData::set_resume_fault`].
 ///
 /// Taken from the C++tests in
 /// `tests/cpptests/iterator_util.h`.
@@ -144,10 +146,10 @@ impl MockData {
             delays: Vec::new(),
             force_read_none: false,
             resume_reseeks_past_end: false,
-            revalidate_reseeks_to: None,
             revalidate_moves_in_place: false,
             profile_label: c"MOCK",
             resume_relocates: false,
+            resume_fault: None,
             drop_count: 0,
             suspended_drop_count: 0,
         })))
@@ -175,28 +177,15 @@ impl MockData {
         self
     }
 
-    /// Make `revalidate` reproduce an inverted-index re-seek after a GC cycle.
-    ///
-    /// A plain [`MockRevalidateResult::Move`] models a revalidation that steps to
-    /// the next document. The inverted-index iterators do something else: when the
-    /// cached block offset may have been invalidated, `revalidate` *rewinds* and
-    /// then seeks back to the position it held. `rewind` clears the past-the-end
-    /// state, so this resurrects an *exhausted* iterator — it comes back live on
-    /// whatever the seek lands on. That landing is at or after the child's own old
-    /// position, but says nothing about where the parent composite moved to
-    /// meanwhile, which is what makes the state impossible to express with `Move`.
-    ///
-    /// `doc_id` is the document the seek lands on and must be one the mock holds.
-    /// Landing back on the pre-revalidation position reports `Ok` (the seek found
-    /// it); any other landing reports `Moved`.
-    pub fn set_revalidate_reseeks_to(&mut self, doc_id: Option<DocId>) -> &mut Self {
-        self.0.borrow_mut().revalidate_reseeks_to = doc_id;
+    /// Make [`Mock`] break the resume contract in the way `fault` describes,
+    /// once it has been resumed.
+    pub fn set_resume_fault(&mut self, fault: ResumeFault) -> &mut Self {
+        self.0.borrow_mut().resume_fault = Some(fault);
         self
     }
 
-    /// Make `revalidate` and `resume` report a move onto the position the mock
-    /// already holds, as an iterator may to hand back a republished result
-    /// object.
+    /// Make `resume` report a move onto the position the mock already holds,
+    /// as an iterator may to hand back a republished result object.
     pub fn set_revalidate_moves_in_place(&mut self, in_place: bool) -> &mut Self {
         self.0.borrow_mut().revalidate_moves_in_place = in_place;
         self
@@ -215,9 +204,9 @@ impl MockData {
         self
     }
 
-    /// Configure the result that [`Mock::revalidate`] will report.
+    /// Configure the result that resuming the suspended mock will report.
     ///
-    /// This value is read on every call to `revalidate` of the owning
+    /// This value is read on every resume of the owning
     /// iterator.  Tests can update it at any time to change how the
     /// iterator reacts to validation requests.
     pub fn set_revalidate_result(&mut self, result: MockRevalidateResult) -> &mut Self {
@@ -279,10 +268,10 @@ impl MockData {
         self
     }
 
-    /// Number of times [`Mock::revalidate`] was called.
+    /// Number of times the suspended mock was resumed.
     ///
-    /// This counter is incremented whenever the owning iterator calls
-    /// `revalidate` on its child.  Tests use this to assert that a
+    /// This counter is incremented whenever the owning iterator resumes
+    /// its suspended child.  Tests use this to assert that a
     /// particular code path triggers the expected number of validation
     /// attempts.
     pub fn revalidate_count(&self) -> usize {
@@ -341,16 +330,15 @@ struct MockDataInternal {
     /// If true, `resume` rewinds and reports `Moved` past the end — see
     /// [`MockData::set_resume_reseeks_past_end`].
     resume_reseeks_past_end: bool,
-    /// Document `revalidate` rewinds and re-seeks onto — see
-    /// [`MockData::set_revalidate_reseeks_to`].
-    revalidate_reseeks_to: Option<DocId>,
-    /// If true, `revalidate` reports `Moved` without moving — see
+    /// If true, `resume` reports a move without moving — see
     /// [`MockData::set_revalidate_moves_in_place`].
     revalidate_moves_in_place: bool,
     /// See [`MockData::set_profile_label`].
     profile_label: &'static std::ffi::CStr,
     /// See [`MockData::set_resume_relocates`].
     resume_relocates: bool,
+    /// How a resume breaks its contract — see [`MockData::set_resume_fault`].
+    resume_fault: Option<ResumeFault>,
     /// See [`MockData::drop_count`].
     drop_count: usize,
     /// See [`MockData::suspended_drop_count`].
@@ -371,8 +359,8 @@ impl MockDataInternal {
     }
 }
 
-/// Result configured through [`MockData`] that controls what
-/// [`Mock::revalidate`] reports.
+/// Result configured through [`MockData`] that controls what resuming the
+/// suspended mock reports.
 ///
 /// The enum mirrors the conceptual outcomes of validation that are
 /// relevant for the higher level iterators under test.
@@ -386,6 +374,31 @@ pub enum MockRevalidateResult {
     TimedOut,
     /// Revalidation failed to read from the index.
     IoError,
+}
+
+/// A way a resumed [`Mock`] breaks the resume contract, configured through
+/// [`MockData::set_resume_fault`], so a test can prove the contract check
+/// catches it.
+///
+/// The fault applies on top of the configured [`MockRevalidateResult`], which
+/// still decides whether the resume reports `Ok` or `Moved`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeFault {
+    /// The resume lands on this document, which must be one the mock holds,
+    /// wherever the mock stood before, ending any exhaustion.
+    LandsOn(DocId),
+    /// The resume runs past the last document while keeping
+    /// [`last_doc_id`](RQEIterator::last_doc_id).
+    RunsOut,
+    /// [`current`](RQEIterator::current) answers `None` whatever the position.
+    ForgetsCurrent,
+    /// [`current`](RQEIterator::current) hands out a result even where the
+    /// mock has none: unread or past its last document.
+    InventsCurrent,
+    /// [`current`](RQEIterator::current) moves its result one document on
+    /// before handing it out, so it never agrees with the
+    /// [`last_doc_id`](RQEIterator::last_doc_id) read just before.
+    MisplacesCurrent,
 }
 
 impl MockRevalidateResult {
@@ -509,10 +522,20 @@ impl<const N: usize> Drop for Mock<'_, N> {
 
 impl<'index, const N: usize> RQEIterator<'index> for Mock<'index, N> {
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
-        if self.past_end() {
-            return None;
+        let fault = {
+            let data = self.data.0.borrow();
+            data.resume_fault.filter(|_| data.validation_count > 0)
+        };
+        match fault {
+            Some(ResumeFault::ForgetsCurrent) => None,
+            Some(ResumeFault::InventsCurrent) => Some(&mut self.result),
+            Some(ResumeFault::MisplacesCurrent) => {
+                self.result.doc_id += 1;
+                Some(&mut self.result)
+            }
+            _ if self.past_end() => None,
+            _ => Some(&mut self.result),
         }
-        Some(&mut self.result)
     }
 
     fn read(
@@ -565,7 +588,7 @@ impl<'index, const N: usize> RQEIterator<'index> for Mock<'index, N> {
         // violation, mirroring the real iterator's
         // `debug_assert!(self.last_doc_id() < doc_id)` (see
         // `rqe_iterators::inverted_index::core`). Resume-driven re-skips
-        // `rewind()` first — exactly like the real `revalidate` path — so they
+        // `rewind()` first — exactly like a real iterator's resume — so they
         // never target the current position.
         debug_assert!(
             self.last_doc_id() < doc_id,
@@ -603,77 +626,6 @@ impl<'index, const N: usize> RQEIterator<'index> for Mock<'index, N> {
                 rqe_iterators::SkipToOutcome::NotFound(result)
             }
         }))
-    }
-
-    fn revalidate(
-        &mut self,
-        _spec: &index_spec::IndexSpecReadGuard,
-    ) -> Result<rqe_iterators::RQEValidateStatus<'_, 'index>, rqe_iterators::RQEIteratorError> {
-        let (revalidate_result, reseeks_to, moves_in_place) = {
-            let mut data = self.data.0.borrow_mut();
-            data.validation_count += 1;
-            (
-                data.revalidate_result,
-                data.revalidate_reseeks_to,
-                data.revalidate_moves_in_place,
-            )
-        };
-
-        // A failing outcome ends the call before any of the repositioning below: it leaves the
-        // iterator indeterminate, which is exactly what the caller is told by the `Err`.
-        if let Some(err) = revalidate_result.as_error() {
-            return Err(err);
-        }
-
-        if moves_in_place && !self.past_end() {
-            return Ok(rqe_iterators::RQEValidateStatus::Moved {
-                current: Some(&mut self.result),
-            });
-        }
-
-        // Rewind-and-re-seek takes precedence: it describes the whole outcome,
-        // including where the mock ends up. See
-        // [`MockData::set_revalidate_reseeks_to`].
-        if let Some(target) = reseeks_to {
-            let index = self
-                .doc_ids
-                .iter()
-                .position(|&id| id == target)
-                .expect("the re-seek target must be one of the mock's documents");
-            let was_at = self.last_doc_id();
-            self.set_result(index);
-            self.next_index = index + 1;
-
-            return Ok(if target == was_at {
-                rqe_iterators::RQEValidateStatus::Ok
-            } else {
-                rqe_iterators::RQEValidateStatus::Moved {
-                    current: Some(&mut self.result),
-                }
-            });
-        }
-
-        Ok(match revalidate_result {
-            MockRevalidateResult::Ok => rqe_iterators::RQEValidateStatus::Ok,
-            MockRevalidateResult::Abort => rqe_iterators::RQEValidateStatus::Aborted,
-            MockRevalidateResult::Move => {
-                if self.next_index < N {
-                    // Simulate a move by incrementing nextIndex
-                    self.set_result(self.next_index);
-                    self.next_index += 1;
-                    rqe_iterators::RQEValidateStatus::Moved {
-                        current: Some(&mut self.result),
-                    }
-                } else {
-                    // The move ran off the end, leaving the iterator unpositioned.
-                    self.next_index = past_end_cursor(N);
-                    rqe_iterators::RQEValidateStatus::Moved { current: None }
-                }
-            }
-            MockRevalidateResult::TimedOut | MockRevalidateResult::IoError => {
-                unreachable!("failing outcomes returned above")
-            }
-        })
     }
 
     fn rewind(&mut self) {
@@ -793,10 +745,8 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
         'query: 'a,
     {
         // Honour the [`MockRevalidateResult`] configured on the mock's
-        // [`MockData`] — mirrors what `Mock::revalidate` does on the legacy
-        // path, so tests driving suspend/resume see the same per-mock
-        // outcomes as before.
-        let (revalidate_result, resume_error, reseeks_past_end, moves_in_place, relocates) = {
+        // [`MockData`].
+        let (revalidate_result, resume_error, reseeks_past_end, moves_in_place, relocates, fault) = {
             let mut data = self.data.0.borrow_mut();
             data.validation_count += 1;
             (
@@ -805,6 +755,7 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
                 data.resume_reseeks_past_end,
                 data.revalidate_moves_in_place,
                 data.resume_relocates,
+                data.resume_fault,
             )
         };
         // Injected resume failure (see `MockData::set_error_on_resume`): drop the
@@ -842,9 +793,8 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
             MockRevalidateResult::Move => {
                 if self.next_index < N {
                     // Rebuild the full result (doc_id + offsets for positioned
-                    // mocks), mirroring `Mock::set_result` on the legacy
-                    // `revalidate` path. Without this, positioned mocks would
-                    // carry stale offsets after a resume-driven move.
+                    // mocks). Without this, positioned mocks would carry stale
+                    // offsets after a resume-driven move.
                     let index = self.next_index;
                     let doc_id = self.doc_ids[index];
                     if let Some(positions) = self.positions {
@@ -878,6 +828,19 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
         let raw = Box::into_raw(self);
         // SAFETY: layout-identical (see [`Mock::suspend`]).
         let mut active = unsafe { Box::from_raw(raw as *mut Mock<'a, N>) };
+        match fault {
+            Some(ResumeFault::LandsOn(doc_id)) => {
+                let index = active
+                    .doc_ids
+                    .iter()
+                    .position(|&id| id == doc_id)
+                    .expect("the landing document must be one of the mock's documents");
+                active.set_result(index);
+                active.next_index = index + 1;
+            }
+            Some(ResumeFault::RunsOut) => active.next_index = past_end_cursor(N),
+            _ => {}
+        }
         if relocates {
             active = Box::new(*active);
         }
@@ -1063,45 +1026,6 @@ impl<'index> RQEIterator<'index> for MockVec<'index> {
         }))
     }
 
-    fn revalidate(
-        &mut self,
-        _spec: &index_spec::IndexSpecReadGuard,
-    ) -> Result<rqe_iterators::RQEValidateStatus<'_, 'index>, rqe_iterators::RQEIteratorError> {
-        let revalidate_result = {
-            let mut data = self.data.0.borrow_mut();
-            data.validation_count += 1;
-            data.revalidate_result
-        };
-
-        // See `Mock::revalidate`: a failing outcome ends the call, leaving the iterator
-        // indeterminate.
-        if let Some(err) = revalidate_result.as_error() {
-            return Err(err);
-        }
-
-        let n = self.doc_ids.len();
-        Ok(match revalidate_result {
-            MockRevalidateResult::Ok => rqe_iterators::RQEValidateStatus::Ok,
-            MockRevalidateResult::Abort => rqe_iterators::RQEValidateStatus::Aborted,
-            MockRevalidateResult::Move => {
-                if self.next_index < n {
-                    self.result.doc_id = self.doc_ids[self.next_index];
-                    self.next_index += 1;
-                    rqe_iterators::RQEValidateStatus::Moved {
-                        current: Some(&mut self.result),
-                    }
-                } else {
-                    // The move ran off the end, leaving the iterator unpositioned.
-                    self.next_index = past_end_cursor(n);
-                    rqe_iterators::RQEValidateStatus::Moved { current: None }
-                }
-            }
-            MockRevalidateResult::TimedOut | MockRevalidateResult::IoError => {
-                unreachable!("failing outcomes returned above")
-            }
-        })
-    }
-
     fn rewind(&mut self) {
         self.next_index = 0;
         self.result.doc_id = 0;
@@ -1190,9 +1114,7 @@ impl<'query> rqe_iterators::RQESuspendedIterator<'query> for MockVecSuspended {
         'query: 'a,
     {
         // Honour the [`MockRevalidateResult`] configured on the mock's
-        // [`MockData`] — mirrors what `MockVec::revalidate` does on the legacy
-        // path, so tests driving suspend/resume see the same per-mock
-        // outcomes as before.
+        // [`MockData`].
         let (revalidate_result, resume_error) = {
             let mut data = self.data.0.borrow_mut();
             data.validation_count += 1;
@@ -1213,8 +1135,7 @@ impl<'query> rqe_iterators::RQESuspendedIterator<'query> for MockVecSuspended {
             MockRevalidateResult::Ok => false,
             MockRevalidateResult::Move => {
                 if self.next_index < self.doc_ids.len() {
-                    // Mirror `MockVec::revalidate`'s Move path: advance to the
-                    // next doc id. `MockVec` results are always virtual (no
+                    // Advance to the next doc id. `MockVec` results are always virtual (no
                     // offsets), so setting `doc_id` alone is sufficient.
                     self.result.doc_id = self.doc_ids[self.next_index];
                     self.next_index += 1;

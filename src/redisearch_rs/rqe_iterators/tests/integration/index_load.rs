@@ -14,7 +14,7 @@ use query_types::QueryNodeType;
 use rlookup::{RLookupKey, RLookupKeyHandle};
 use rqe_iterators::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator,
+    ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator,
     c2rust::CRQEIterator,
     index_load,
     index_load::IndexLoad,
@@ -166,27 +166,6 @@ fn forwards_to_the_child() {
     it.rewind();
     assert_eq!(it.last_doc_id(), 0);
     assert_eq!(it.read().unwrap().unwrap().doc_id, 3);
-}
-
-#[test]
-fn revalidate_moved_reattaches() {
-    let mock_ctx = MockContext::new(0, 0);
-    let mut key = FakeKey::new();
-    let child = Mock::new_with_values([1, 2, 3], [1.0, 2.0, 3.0]);
-    let mut data = child.data();
-    let mut it = IndexLoad::new(child);
-    bind(&mut it, &mut key);
-
-    assert!(it.read().unwrap().is_some());
-    data.set_revalidate_result(MockRevalidateResult::Move);
-    let RQEValidateStatus::Moved {
-        current: Some(result),
-    } = it.revalidate(&mock_ctx.spec_read()).unwrap()
-    else {
-        panic!("the child moved onto doc 2");
-    };
-    assert_eq!(result.doc_id, 2);
-    assert_eq!(sole_metric(result), (fake_key_ptr(&key), 2.0));
 }
 
 #[test]
@@ -443,33 +422,6 @@ fn union_over_loading_child(
     let union = build_union(children, false, 20, QueryNodeType::Union, 1.0);
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
     unsafe { CRQEIterator::new(union) }
-}
-
-#[rstest]
-fn union_keeps_the_value_when_a_sibling_changes_on_revalidate(
-    #[values(MockRevalidateResult::Abort, MockRevalidateResult::Move)]
-    sibling_outcome: MockRevalidateResult,
-) {
-    let mock_ctx = MockContext::new(0, 0);
-    let mut key = FakeKey::new();
-    let mut it = union_over_loading_child(&mut key, sibling_outcome);
-
-    let result = it.read().unwrap().unwrap();
-    assert_eq!(result.doc_id, 1);
-    assert_eq!(sole_metric(result), (fake_key_ptr(&key), 10.0));
-
-    let status = it.revalidate(&mock_ctx.spec_read()).unwrap();
-    assert!(
-        matches!(status, RQEValidateStatus::Ok),
-        "the union stays on doc 1"
-    );
-    let result = it.current().unwrap();
-    assert_eq!(result.doc_id, 1);
-    assert_eq!(sole_metric(result), (fake_key_ptr(&key), 10.0));
-
-    let result = it.read().unwrap().unwrap();
-    assert_eq!(result.doc_id, 2);
-    assert_eq!(sole_metric(result), (fake_key_ptr(&key), 20.0));
 }
 
 #[rstest]
