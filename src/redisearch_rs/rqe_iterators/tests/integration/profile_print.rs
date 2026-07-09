@@ -380,7 +380,7 @@ fn union_prints_children_surviving_a_removed_sibling() {
     use crate::utils::{Mock, MockResumeResult};
     use query_types::QueryNodeType;
     use rqe_iterators::union_opaque::UnionOpaque;
-    use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome};
+    use rqe_iterators::{RQESuspendedIterator, ResumeOutcome};
 
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
     let first: Mock<'_, 2> = Mock::new([10, 20]);
@@ -454,7 +454,7 @@ fn union_prints_children_in_insertion_order_after_one_runs_out() {
 fn bare_union_variant_print() {
     fn profile<I>(it: I) -> ReplyValue
     where
-        I: rqe_iterators::RQEIteratorBoxed<'static> + ProfilePrint,
+        I: rqe_iterators::RQEIterator<'static>,
     {
         assert_suspended_prints_as_active(Box::new(it))
     }
@@ -951,8 +951,6 @@ fn numeric_variant_geo() {
 /// profile is the backend's, before and after a suspend.
 #[test]
 fn disk_wildcard_prints_its_backend() {
-    use rqe_iterators::RQEIteratorBoxed;
-
     let mut replier = init();
     let backend = rqe_iterators::id_list::IdListSorted::new(vec![1, 2, 3]);
     let expected = print(&mut replier, &backend, false);

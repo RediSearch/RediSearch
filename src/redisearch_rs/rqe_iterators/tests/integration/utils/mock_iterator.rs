@@ -517,6 +517,16 @@ impl<const N: usize> Drop for Mock<'_, N> {
 }
 
 impl<'index, const N: usize> RQEIterator<'index> for Mock<'index, N> {
+    type Suspended = MockSuspended<'index, N>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `Mock<'index, N>` and `MockSuspended<'index, N>` have identical
+        // layout (proven by the `const _: ()` block below [`MockSuspended`]) and
+        // the same lifetime. `Box::from_raw` reuses the same heap allocation.
+        unsafe { Box::from_raw(raw as *mut MockSuspended<'index, N>) }
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         let fault = {
             let data = self.data.0.borrow();
@@ -669,7 +679,7 @@ impl<const N: usize> rqe_iterators::profile_print::ProfilePrint for Mock<'_, N> 
 /// Suspended counterpart of [`Mock`].
 ///
 /// Tests that drive the suspend/resume cycle need the inner iterator type to
-/// implement [`rqe_iterators::RQEIteratorBoxed`]. The Mock holds no real index
+/// implement [`rqe_iterators::RQEIterator`]. The Mock holds no real index
 /// borrows (its `result` is a freshly-built [`RSIndexResult`] over owned data),
 /// so the suspended counterpart is byte-identical to the active form. It keeps
 /// the active form's lifetime as `'query`, so resuming only shortens it and
@@ -715,18 +725,6 @@ const _: () = {
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
-
-impl<'index, const N: usize> rqe_iterators::RQEIteratorBoxed<'index> for Mock<'index, N> {
-    type Suspended = MockSuspended<'index, N>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `Mock<'index, N>` and `MockSuspended<'index, N>` have identical
-        // layout (proven by the `const _: ()` block above) and the same lifetime.
-        // `Box::from_raw` reuses the same heap allocation.
-        unsafe { Box::from_raw(raw as *mut MockSuspended<'index, N>) }
-    }
-}
 
 impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query>
     for MockSuspended<'query, N>
@@ -938,6 +936,16 @@ impl<'index> MockVec<'index> {
 }
 
 impl<'index> RQEIterator<'index> for MockVec<'index> {
+    type Suspended = MockVecSuspended<'index>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `MockVec<'index>` and `MockVecSuspended<'index>` have identical
+        // layout (proven by the `const _: ()` block below [`MockVecSuspended`])
+        // and the same lifetime.
+        unsafe { Box::from_raw(raw as *mut MockVecSuspended<'index>) }
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.past_end() {
             return None;
@@ -1089,17 +1097,6 @@ const _: () = {
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
-
-impl<'index> rqe_iterators::RQEIteratorBoxed<'index> for MockVec<'index> {
-    type Suspended = MockVecSuspended<'index>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `MockVec<'index>` and `MockVecSuspended<'index>` have identical
-        // layout (proven by the `const _: ()` block above) and the same lifetime.
-        unsafe { Box::from_raw(raw as *mut MockVecSuspended<'index>) }
-    }
-}
 
 impl<'query> rqe_iterators::RQESuspendedIterator<'query> for MockVecSuspended<'query> {
     type Resumed<'a>

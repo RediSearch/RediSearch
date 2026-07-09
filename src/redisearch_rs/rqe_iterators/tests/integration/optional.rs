@@ -689,6 +689,18 @@ mod optional_iterator_non_sequential_reads {
         result: index_result::RSIndexResult<'index>,
     }
 
+    impl<'index, const N: usize> rqe_iterators::profile_print::ProfilePrint
+        for ReadStepIterator<'index, N>
+    {
+        fn print_profile(
+            &self,
+            map: &mut redis_reply::MapBuilder<'_>,
+            _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+        ) {
+            map.kv_simple_string(c"Type", c"READ STEP");
+        }
+    }
+
     impl<'index, const N: usize> ReadStepIterator<'index, N> {
         fn new(read_steps: [DocId; N]) -> Self {
             Self {
@@ -712,6 +724,12 @@ mod optional_iterator_non_sequential_reads {
     }
 
     impl<'index, const N: usize> RQEIterator<'index> for ReadStepIterator<'index, N> {
+        type Suspended = rqe_iterators::Empty;
+
+        fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+            unreachable!("this stub is never suspended")
+        }
+
         fn current(&mut self) -> Option<&mut index_result::RSIndexResult<'index>> {
             if self.past_end() {
                 return None;
@@ -943,9 +961,7 @@ mod optional_iterator_resume_tests {
     use super::*;
     use crate::utils::{Mock, MockIteratorError, MockResumeResult};
     use index_result::{RSIndexResult, RSResultKind};
-    use rqe_iterators::{
-        RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
-    };
+    use rqe_iterators::{RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator};
 
     /// Regression: `Optional` wrapping a *type-erased* child must dispatch the
     /// child's own `suspend`/`resume` rather than byte-casting the child slot

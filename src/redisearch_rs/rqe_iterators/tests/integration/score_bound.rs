@@ -12,7 +12,7 @@
 
 use rqe_core::DocId;
 use rqe_iterators::{
-    RQEIterator,
+    RQEIterator, TypeErasedRQEIterator,
     c2rust::CRQEIterator,
     id_list::IdListSorted,
     interop::RQEIteratorWrapper,
@@ -54,13 +54,11 @@ fn not_optional_and_wrappers_report_score_bounds() {
     let optional = Optional::new(5, 1.0, Blocked::single([1], 1.0));
     assert!(!optional.reports_score_bounds());
 
-    // Wrappers pass the answer through.
-    assert!(
-        Profile::new(MaybeEmpty::new(Box::new(Blocked::single([1], 1.0)))).reports_score_bounds()
-    );
-    assert!(
-        !Profile::new(MaybeEmpty::new(Box::new(IdListSorted::new(vec![1])))).reports_score_bounds()
-    );
+    // Wrappers, type erasure included, pass the answer through.
+    let erased = TypeErasedRQEIterator::boxed(Blocked::single([1], 1.0));
+    assert!(Profile::new(MaybeEmpty::new(erased)).reports_score_bounds());
+    let erased = TypeErasedRQEIterator::boxed(IdListSorted::new(vec![1]));
+    assert!(!Profile::new(MaybeEmpty::new(erased)).reports_score_bounds());
 }
 
 #[test]
@@ -98,7 +96,9 @@ fn wrappers_forward_every_hook() {
     let leaf = Blocked::new(vec![Block::loose(&[(1, 2.5), (2, 2.5)], 3.0)]);
     let log = leaf.log();
 
-    let mut it = Profile::new(MaybeEmpty::new(Box::new(leaf)));
+    // Type erasure sits between the leaf and the wrappers, as in a query tree.
+    let mut it = Profile::new(MaybeEmpty::new(TypeErasedRQEIterator::boxed(leaf)));
+    assert!(it.reports_score_bounds());
     let doc = it
         .read_with_threshold(min_score(1.25))
         .expect("read failed")
