@@ -201,7 +201,25 @@ impl Misbehaving<'_> {
     }
 }
 
+impl rqe_iterators::profile_print::ProfilePrint for Misbehaving<'_> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        map.kv_simple_string(c"Type", c"MISBEHAVING");
+    }
+}
+
 impl<'index> RQEIterator<'index> for Misbehaving<'index> {
+    // The checker is only driven through the read surface here, so the stub is
+    // never suspended; any `RQESuspendedIterator` satisfies the associated type.
+    type Suspended = rqe_iterators::Empty;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        unreachable!("this stub is never suspended")
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.past_end() {
             let stale = self.fault == Fault::StaleCurrentPastEnd;
@@ -628,9 +646,7 @@ fn catches_threshold_read_yielding_below_the_threshold() {
 /// suspend/resume cycle unchanged.
 mod field_mask_mock {
     use crate::utils::FieldMaskMock;
-    use rqe_iterators::{
-        RQEIterator, RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
-    };
+    use rqe_iterators::{RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator};
     use rqe_iterators_test_utils::{MockContext, ResumeOutcomeExt, revalidate_via_resume};
 
     #[test]
@@ -673,5 +689,81 @@ mod field_mask_mock {
             vec![10],
             0x1,
         )));
+    }
+}
+
+/// A [`ContractChecker`] suspends and resumes its wrapped iterator in place,
+/// and keeps checking it afterwards.
+mod suspend_resume {
+    use crate::utils::{Mock, MockResumeResult};
+    use rqe_iterators::{RQEIterator, RQESuspendedIterator, ResumeOutcome};
+    use rqe_iterators_test_utils::{ContractChecker, MockContext};
+
+    /// Read `reads` documents from a checked [`Mock`] over `[1, 2, 3]`, then
+    /// suspend it and resume it under `ctx`'s read lock reporting `outcome`.
+    fn cycle(
+        ctx: &MockContext,
+        reads: usize,
+        outcome: MockResumeResult,
+    ) -> ResumeOutcome<Box<ContractChecker<Mock<'_, 3>>>> {
+        let guard = ctx.spec_read();
+        let mock = Mock::new([1, 2, 3]);
+        mock.data().set_resume_result(outcome);
+        let mut it = Box::new(ContractChecker::new(mock));
+        for _ in 0..reads {
+            let _ = it.read().unwrap();
+        }
+        let address = std::ptr::from_ref(it.inner()).addr();
+
+        let outcome = it.suspend().resume(&guard).expect("resume failed");
+        if let ResumeOutcome::Ok(it) | ResumeOutcome::Moved(it) = &outcome {
+            assert_eq!(
+                std::ptr::from_ref(it.inner()).addr(),
+                address,
+                "the wrapped iterator must keep its address across the cycle",
+            );
+        }
+        outcome
+    }
+
+    #[test]
+    fn ok_resume_keeps_the_position() {
+        let ctx = MockContext::new(0, 0);
+        let ResumeOutcome::Ok(mut it) = cycle(&ctx, 1, MockResumeResult::Ok) else {
+            panic!("expected an Ok resume");
+        };
+        assert_eq!(it.current().unwrap().doc_id, 1);
+        assert_eq!(it.read().unwrap().unwrap().doc_id, 2);
+    }
+
+    #[test]
+    fn moved_resume_reanchors_on_the_new_position() {
+        let ctx = MockContext::new(0, 0);
+        let ResumeOutcome::Moved(mut it) = cycle(&ctx, 1, MockResumeResult::Move) else {
+            panic!("expected a Moved resume");
+        };
+        // Without re-anchoring, the checker would still expect doc 1.
+        assert_eq!(it.current().unwrap().doc_id, 2);
+        assert_eq!(it.read().unwrap().unwrap().doc_id, 3);
+    }
+
+    #[test]
+    fn moved_resume_past_the_end_reanchors_at_eof() {
+        let ctx = MockContext::new(0, 0);
+        let ResumeOutcome::Moved(mut it) = cycle(&ctx, 3, MockResumeResult::Move) else {
+            panic!("expected a Moved resume");
+        };
+        // Without re-anchoring, the checker would still expect doc 3.
+        assert!(it.current().is_none());
+        assert!(it.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn aborted_resume_yields_nothing() {
+        let ctx = MockContext::new(0, 0);
+        assert!(matches!(
+            cycle(&ctx, 1, MockResumeResult::Abort),
+            ResumeOutcome::Aborted
+        ));
     }
 }
