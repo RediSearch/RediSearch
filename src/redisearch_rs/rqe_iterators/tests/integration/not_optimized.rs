@@ -994,9 +994,7 @@ mod revalidate {
 mod resume_over_mocks {
     use super::*;
     use crate::utils::MockRevalidateResult;
-    use rqe_iterators::{
-        RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
-    };
+    use rqe_iterators::{RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator};
 
     /// The lock guard every test here resumes under.
     fn mock_context() -> rqe_iterators_test_utils::MockContext {
@@ -1278,8 +1276,8 @@ mod resume_over_mocks {
         it: Box<NotOptimized<'index, W, I, NoTimeoutChecker>>,
     ) -> Resumed
     where
-        W: RQEIteratorBoxed<'index>,
-        I: RQEIteratorBoxed<'index>,
+        W: RQEIterator<'index>,
+        I: RQEIterator<'index>,
     {
         let (outcome, active) = match it.suspend().resume(guard) {
             Ok(ResumeOutcome::Ok(active)) => (Outcome::Ok, active),
@@ -1287,7 +1285,7 @@ mod resume_over_mocks {
             Ok(ResumeOutcome::Aborted) => return Resumed::gone(Outcome::Aborted),
             Err(_) => return Resumed::gone(Outcome::Failed),
         };
-        let mut active = ContractChecker::new(active);
+        let mut active = ContractChecker::new(*active);
         let current = active.current().map(|r| r.doc_id);
         let mut tail = Vec::new();
         while let Some(doc) = active.read().expect("read failed") {

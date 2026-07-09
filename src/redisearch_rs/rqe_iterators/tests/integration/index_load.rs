@@ -13,8 +13,8 @@ use index_result::RSIndexResult;
 use query_types::QueryNodeType;
 use rlookup::{RLookupKey, RLookupKeyHandle};
 use rqe_iterators::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome, TypeErasedRQEIterator,
     c2rust::CRQEIterator,
     index_load,
     index_load::IndexLoad,

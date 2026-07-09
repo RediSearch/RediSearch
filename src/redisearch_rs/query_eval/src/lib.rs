@@ -25,8 +25,8 @@ use std::{marker::PhantomData, ptr::NonNull};
 
 use query_types::{QueryNodeOptions, scorers::slop_forces_offsets};
 use rqe_iterators::{
-    Empty, IteratorType, RQEIteratorBoxed, RQEIteratorPrintable, TypeErasedRQEIterator,
-    c2rust::CRQEIterator, interop::RQEIteratorWrapper, profile_print::ProfilePrint,
+    Empty, IteratorType, RQEIterator, TypeErasedRQEIterator, c2rust::CRQEIterator,
+    interop::RQEIteratorWrapper,
 };
 
 // The query wrapper types live in the `query` crate (`c_wrappers/query`), and
@@ -128,7 +128,7 @@ impl<'index> Evaluated<'index> {
     /// Type-erase a Rust iterator into an [`Evaluated::RustLeaf`].
     pub(crate) fn rust_leaf<I>(iter: I) -> Self
     where
-        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+        I: RQEIterator<'index>,
     {
         Self::RustLeaf(TypeErasedRQEIterator::boxed(iter))
     }
@@ -226,7 +226,7 @@ impl<'index> QueryIteratorTree<'index> {
 
     /// Consume the tree into its root iterator, which still borrows the
     /// context for `'index`.
-    pub fn into_root(self) -> impl RQEIteratorPrintable<'index> + 'index {
+    pub fn into_root(self) -> impl RQEIterator<'index> + 'index {
         self.root
     }
 
