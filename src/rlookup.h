@@ -14,6 +14,7 @@
 #include <spec.h>
 #include <search_ctx.h>
 #include "value.h"
+#include "reply.h"
 #include "sortable.h"
 #include "util/arr.h"
 
@@ -237,11 +238,9 @@ RLookupKey *RLookup_GetKey_Load(RLookup *lookup, const char *name, const char *f
 RLookupKey *RLookup_GetKey_LoadEx(RLookup *lookup, const char *name, size_t name_len,
                                   const char *field_name, uint32_t flags);
 
-/**
- * Get the amount of visible fields is the RLookup
- */
-size_t RLookup_GetLength(const RLookup *lookup, const RLookupRow *r, int *skipFieldIndex,
-                         int requiredFlags, int excludeFlags, SchemaRule *rule);
+void RedisModule_Reply_RLookupRow(RedisModule_Reply *reply, const RLookup *lookup,
+                                  const RLookupRow *r, int requiredFlags, int excludeFlags,
+                                  SchemaRule *rule, SendReplyFlags flags, unsigned int apiVersion);
 
 /**
  * Get a value from the lookup.
