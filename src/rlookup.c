@@ -251,14 +251,11 @@ RLookupKey *RLookup_GetKey(RLookup *lookup, const char *name, RLookupMode mode, 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-size_t RLookup_GetLength(const RLookup *lookup, const RLookupRow *r, int *skipFieldIndex,
-                         int requiredFlags, int excludeFlags, SchemaRule *rule) {
-  int i = 0;
-  size_t nfields = 0;
-  for (const RLookupKey *kk = lookup->head; kk; kk = kk->next, ++i) {
-    if (kk->name == NULL) {
-      // Overriden key. Skip without incrementing the index
-      --i;
+void RedisModule_Reply_RLookupRow(RedisModule_Reply *reply, const RLookup *lookup,
+                                  const RLookupRow *r, int requiredFlags, int excludeFlags,
+                                  SchemaRule *rule, SendReplyFlags flags, unsigned int apiVersion) {
+  for (const RLookupKey *kk = lookup->head; kk; kk = kk->next) {
+    if (!kk->name) {
       continue;
     }
     if (requiredFlags && !(kk->flags & requiredFlags)) {
@@ -279,11 +276,18 @@ size_t RLookup_GetLength(const RLookup *lookup, const RLookupRow *r, int *skipFi
       continue;
     }
 
-    skipFieldIndex[i] = 1;
-    ++nfields;
+    RedisModule_Reply_StringBuffer(reply, kk->name, kk->name_len);
+    if (v->t == RSValue_Duo) {
+      if (flags & SENDREPLY_FLAG_EXPAND) {
+        v = RS_DUOVAL_OTHER2VAL(*v);
+      } else if (apiVersion >= APIVERSION_RETURN_MULTI_CMP_FIRST) {
+        v = RS_DUOVAL_OTHERVAL(*v);
+      } else {
+        v = RS_DUOVAL_VAL(*v);
+      }
+    }
+    RSValue_SendReply(reply, v, flags);
   }
-  RS_LOG_ASSERT(i == lookup->rowlen, "'i' should be equal to lookup len");
-  return nfields;
 }
 
 void RLookup_Init(RLookup *lk, IndexSpecCache *spcache) {
