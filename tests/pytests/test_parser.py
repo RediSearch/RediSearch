@@ -649,3 +649,36 @@ INTERSECT {
     env.expect('FT.EXPLAIN', 'idx', '@text:foo bar @tag:{baz}', 'VERBATIM').equal(expected)
     env.expect('FT.EXPLAIN', 'idx', '(@text:foo bar) @tag:{baz}', 'VERBATIM').equal(expected)
     env.expect('FT.EXPLAIN', 'idx', '@tag:{baz} (@text:foo bar)', 'VERBATIM').equal(expected)
+
+@skip(cluster=True)
+def testTagExplainPhrase_MOD8666():
+    """A tag phrase such as {bar foo} is a single tag value made of two words, not an
+    intersection of two values; FT.EXPLAIN must match how the query is actually evaluated."""
+    env = Env(moduleArgs = 'DEFAULT_DIALECT 2')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc:1', 't', 'bar')
+    conn.execute_command('HSET', 'doc:2', 't', 'foo')
+    conn.execute_command('HSET', 'doc:3', 't', 'bar,foo')
+    conn.execute_command('HSET', 'doc:4', 't', 'bar foo')
+
+    expected = r'''
+TAG:@t {
+  bar foo
+}
+'''[1:]
+    env.expect('FT.EXPLAIN', 'idx', '@t:{bar foo}').equal(expected)
+    env.expect('FT.EXPLAIN', 'idx', '@t:{"bar foo"}').equal(expected)
+    env.expect('FT.SEARCH', 'idx', '@t:{bar foo}', 'NOCONTENT').equal([1, 'doc:4'])
+    env.expect('FT.EXPLAIN', 'idx', '@t:{$a $b}', 'PARAMS', 4, 'a', 'bar', 'b', 'foo').equal(expected)
+
+    env.expect('FT.EXPLAIN', 'idx', '@t:{bar foo} | @t:{foo}').equal(r'''
+UNION {
+  TAG:@t {
+    bar foo
+  }
+  TAG:@t {
+    foo
+  }
+}
+'''[1:])
