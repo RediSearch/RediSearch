@@ -44,6 +44,7 @@ language_ffi = { path = "../language_ffi" }
 yielded_values_ffi = { path = "../yielded_values_ffi" }
 phonetic_manager_ffi = { path = "../phonetic_manager_ffi" }
 numeric_filter_ffi = { path = "../numeric_filter_ffi" }
+quantile_ffi = { path = "../quantile_ffi" }
 query_error_ffi = { path = "../query_error_ffi" }
 query_term_ffi = { path = "../query_term_ffi" }
 reducers_ffi = { path = "../reducers_ffi" }
