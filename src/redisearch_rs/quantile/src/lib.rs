@@ -11,6 +11,8 @@
 
 use std::num::NonZeroUsize;
 
+const EPSILON: f64 = 0.01;
+
 #[derive(Clone, Copy)]
 struct Sample {
     value: f64,
@@ -20,16 +22,14 @@ struct Sample {
 
 /// An approximate quantile summary with a relative rank error envelope.
 ///
-/// Observations are sorted in batches, merged into the summary, then compressed
-/// from largest to smallest. Queries flush pending values without compression.
-/// NaN observations are ignored; signed zeros are normalized to positive zero.
+/// NaN observations are ignored.
 pub struct QuantStream {
     buffer: Vec<f64>,
     capacity: NonZeroUsize,
     samples: Vec<Sample>,
     scratch: Vec<Sample>,
     count: usize,
-    quantiles: Vec<f64>,
+    quantiles: Box<[f64]>,
 }
 
 impl QuantStream {
@@ -42,7 +42,7 @@ impl QuantStream {
             samples: Vec::new(),
             scratch: Vec::new(),
             count: 0,
-            quantiles: quantiles.to_vec(),
+            quantiles: quantiles.into(),
         }
     }
 
@@ -51,7 +51,7 @@ impl QuantStream {
         if value.is_nan() {
             return;
         }
-        self.buffer.push(if value == 0.0 { 0.0 } else { value });
+        self.buffer.push(value);
         if self.buffer.len() == self.capacity.get() {
             self.flush();
             self.compress();
@@ -65,15 +65,14 @@ impl QuantStream {
 
     /// Flushes pending values and returns the estimate at quantile `q`.
     ///
-    /// Empty streams return [`f64::NAN`]. The intended quantile range is
-    /// inclusive zero to one; other values follow the same rank arithmetic.
+    /// `q` is in `0.0..=1.0`. Empty streams return [`f64::NAN`].
     pub fn query(&mut self, q: f64) -> f64 {
         self.flush();
-        let mut target = (q * self.count as f64).ceil();
-        target += (self.max_rank_error(target) / 2.0).floor();
         let Some(mut previous) = self.samples.first() else {
             return f64::NAN;
         };
+        let mut target = (q * self.count as f64).ceil();
+        target += (self.max_rank_error(target) / 2.0).floor();
         let mut rank = 0.0;
         for current in &self.samples[1..] {
             if rank + f64::from(current.gap) + f64::from(current.delta) >= target {
@@ -87,16 +86,18 @@ impl QuantStream {
 
     fn max_rank_error(&self, rank: f64) -> f64 {
         if self.quantiles.is_empty() {
-            return 0.02 * rank;
+            return 2.0 * EPSILON * rank;
         }
-        self.quantiles.iter().fold(f64::MAX, |bound, &q| {
-            let error = if q * self.count as f64 <= rank {
-                0.02 * rank / q
-            } else {
-                0.02 * (self.count as f64 - rank) / (1.0 - q)
-            };
-            bound.min(error)
-        })
+        self.quantiles
+            .iter()
+            .map(|&q| {
+                if q * self.count as f64 <= rank {
+                    2.0 * EPSILON * rank / q
+                } else {
+                    2.0 * EPSILON * (self.count as f64 - rank) / (1.0 - q)
+                }
+            })
+            .fold(f64::MAX, f64::min)
     }
 
     fn flush(&mut self) {
@@ -104,12 +105,12 @@ impl QuantStream {
             return;
         }
         self.buffer.sort_unstable_by(f64::total_cmp);
-        let mut samples = self.samples.iter().peekable();
+        let mut samples = self.samples.iter().copied().peekable();
         let mut rank = 0.0;
         for &value in &self.buffer {
             while let Some(sample) = samples.next_if(|sample| sample.value <= value) {
                 rank += f64::from(sample.gap);
-                self.scratch.push(*sample);
+                self.scratch.push(sample);
             }
             let delta = if samples.peek().is_some() {
                 (self.max_rank_error(rank).floor() - 1.0) as f32
@@ -123,7 +124,7 @@ impl QuantStream {
             });
             self.count += 1;
         }
-        self.scratch.extend(samples.copied());
+        self.scratch.extend(samples);
         std::mem::swap(&mut self.samples, &mut self.scratch);
         self.scratch.clear();
         self.buffer.clear();

@@ -14,24 +14,25 @@ use std::{hint::black_box, num::NonZeroUsize};
 extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
+const COUNT: u32 = 10_000;
+
+fn shuffled(count: u32) -> Vec<f64> {
+    (0..count).map(|i| f64::from(i * 997 % count)).collect()
+}
+
 fn stream(c: &mut Criterion) {
-    for (name, count, capacity, targets) in [
-        ("small", 24, 500, &[][..]),
-        ("ascending", 10000, 500, &[][..]),
-        ("shuffled", 10000, 500, &[][..]),
-        ("descending", 10000, 500, &[][..]),
-        ("duplicates", 10000, 500, &[][..]),
-        ("targeted", 10000, 500, &[0.5, 0.9, 0.99][..]),
-        ("small_buffer", 10000, 7, &[][..]),
+    let ascending: Vec<f64> = (0..COUNT).map(f64::from).collect();
+    let descending = ascending.iter().rev().copied().collect();
+    let duplicates = (0..COUNT).map(|i| f64::from(i % 3)).collect();
+    for (name, capacity, targets, values) in [
+        ("small", 500, &[][..], shuffled(24)),
+        ("ascending", 500, &[][..], ascending),
+        ("shuffled", 500, &[][..], shuffled(COUNT)),
+        ("descending", 500, &[][..], descending),
+        ("duplicates", 500, &[][..], duplicates),
+        ("targeted", 500, &[0.5, 0.9, 0.99][..], shuffled(COUNT)),
+        ("small_buffer", 7, &[][..], shuffled(COUNT)),
     ] {
-        let values: Vec<f64> = (0..count)
-            .map(|i| match name {
-                "ascending" => i as f64,
-                "descending" => (count - i) as f64,
-                "duplicates" => (i % 3) as f64,
-                _ => ((i * 997) % count) as f64,
-            })
-            .collect();
         let mut group = c.benchmark_group(name);
         group.bench_function("c", |b| {
             b.iter(|| {

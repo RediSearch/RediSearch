@@ -1341,17 +1341,20 @@ def testLoadPosition(env):
 
 @skip(cluster=True)
 def testQuantileStream(env):
-    env.cmd('FT.CREATE', 'idx', 'SCHEMA', 'value', 'TEXT')
+    """QUANTILE skips non-numeric values and reads both scalar and array inputs."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'value', 'TEXT').ok()
     for i, value in enumerate(['1', '3', '7', '9', 'not-a-number']):
-        env.cmd('HSET', f'doc{i}', 'value', value)
-    prefix = ['FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@value']
-    for grouping in [[], ['GROUPBY', 0, 'REDUCE', 'TOLIST', 1, '@value', 'AS', 'value']]:
-        query = prefix + grouping + ['GROUPBY', 0, 'REDUCE', 'QUANTILE', 3, '@value']
+        conn.execute_command('HSET', f'doc{i}', 'value', value)
+    scalar = ['FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@value']
+    array = scalar + ['GROUPBY', 0, 'REDUCE', 'TOLIST', 1, '@value', 'AS', 'value']
+    for prefix in [scalar, array]:
+        quantile = prefix + ['GROUPBY', 0, 'REDUCE', 'QUANTILE', 3, '@value']
         for q, expected in [(0, '1'), (0.5, '3'), (1, '9')]:
-            env.expect(*query, q, 500, 'AS', 'q').equal([1, ['q', expected]])
-    for q in [-0.1, 1.1]:
-        env.expect(*query, q, 2).error().contains('Percentage must be between 0.0 and 1.0')
-    env.expect(*query, 0.5, 0).error().contains('Invalid resolution')
+            env.expect(*quantile, q, 500, 'AS', 'q').equal([1, ['q', expected]])
+        for q in [-0.1, 1.1]:
+            env.expect(*quantile, q, 2).error().contains('Percentage must be between 0.0 and 1.0')
+        env.expect(*quantile, 0.5, 0).error().contains('Invalid resolution')
 
 
 def testAggregateGroup0Field(env):

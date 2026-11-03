@@ -8,7 +8,5 @@
 */
 
 fn main() {
-    if std::env::var_os("CARGO_CFG_MIRI").is_none() {
-        build_utils::bind_foreign_c_symbols();
-    }
+    build_utils::bind_foreign_c_symbols();
 }
