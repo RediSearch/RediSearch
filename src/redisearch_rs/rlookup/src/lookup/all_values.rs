@@ -22,11 +22,11 @@ impl<'a> RLookup<'a> {
     /// an array, and whether this call created it, in which case the caller must
     /// have it loaded.
     ///
-    /// GROUPBY reads a multi-value field through this key rather than the field's
-    /// own, so the other steps of a query keep seeing the field as before. The key
-    /// is [`RLookupKeyFlag::AllValues`]. For a SORTABLE field it is read from the
-    /// sorting vector, which holds every value as stored, and otherwise loaded from
-    /// the document.
+    /// GROUPBY and the reducers read a multi-value field through this key rather
+    /// than the field's own, so the other steps of a query keep seeing the field as
+    /// before. The key is [`RLookupKeyFlag::AllValues`]. For a SORTABLE field it is
+    /// read from the sorting vector, which holds every value as stored, and
+    /// otherwise loaded from the document.
     ///
     /// `None` when `field_name` should resolve as usual instead:
     /// - it is not a multi-value field: one whose JSON path can match several
