@@ -999,13 +999,12 @@ fn factory_empty_child_or_zero_k_reduces_to_empty() {
 }
 
 #[test]
-fn factory_rejects_k_too_large_for_the_heap() {
+fn factory_builds_for_k_larger_than_the_heap_can_reserve() {
     let tree = tree_from(&[(1, 5.0), (2, 1.0), (3, 4.0)]);
     let child = Some(CRQEIterator::from_rust_leaf(IdList::<true>::new(vec![
         1u64, 3,
     ])));
     for child in [None, child] {
-        let had_child = child.is_some();
         let built = new_numeric_top_k(
             &tree,
             full_range(false),
@@ -1017,10 +1016,7 @@ fn factory_rejects_k_too_large_for_the_heap() {
             NoTimeoutChecker,
             child,
         );
-        let Err(err) = built else {
-            panic!("expected a heap reservation error");
-        };
-        assert_eq!(err.child.is_some(), had_child);
+        assert!(built.is_ok(), "the heap grows on demand, so K alone cannot fail the build");
     }
 }
 
