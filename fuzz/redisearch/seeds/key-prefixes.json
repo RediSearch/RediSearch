@@ -1,0 +1,24 @@
+{
+  "ops": [
+    { "op": { "op": "command", "argv": ["FT.CREATE", "i0", "ON", "HASH", "PREFIX", "2", "d0:", "d0:hot:", "SCHEMA", "f0", "TEXT"] } },
+    { "op": { "op": "command", "argv": ["HSET", "d0:hot:1", "f0", "hello"] } },
+    { "op": { "op": "command", "argv": ["HSET", "d0:cold:1", "f0", "world"] } },
+    { "op": { "op": "command", "argv": ["HSET", "d1:outside", "f0", "hell"] } },
+    { "op": { "op": "settle" } },
+    { "op": { "op": "command", "argv": ["FT.SEARCH", "i0", "hel*", "NOCONTENT"] } },
+    { "op": { "op": "command", "argv": ["FT.SEARCH", "i0", "world", "NOCONTENT"] } },
+    { "op": { "op": "command", "argv": ["FT.CREATE", "i1", "ON", "HASH", "PREFIX", "1", "d0:hot:", "SCHEMA", "f0", "TEXT"] } },
+    { "op": { "op": "settle" } },
+    { "op": { "op": "command", "argv": ["FT.SEARCH", "i1", "hel*", "NOCONTENT"] } },
+    { "op": { "op": "command", "argv": ["FT.CREATE", "i2", "ON", "JSON", "PREFIX", "2", "j0:", "j0:hot:", "SCHEMA", "$.f0", "AS", "f0", "TEXT"] } },
+    { "op": { "op": "command", "argv": ["JSON.SET", "j0:hot:1", "$", "{\"f0\":\"red\"}"] } },
+    { "op": { "op": "command", "argv": ["JSON.SET", "j0:cold:1", "$", "{\"f0\":\"green\"}"] } },
+    { "op": { "op": "command", "argv": ["JSON.SET", "j1:outside", "$", "{\"f0\":\"blue\"}"] } },
+    { "op": { "op": "settle" } },
+    { "op": { "op": "command", "argv": ["FT.SEARCH", "i2", "red", "NOCONTENT"] } },
+    { "op": { "op": "command", "argv": ["FT.SEARCH", "i2", "green", "NOCONTENT"] } },
+    { "op": { "op": "command", "argv": ["FT.CREATE", "i3", "ON", "JSON", "PREFIX", "1", "j0:hot:", "SCHEMA", "$.f0", "AS", "f0", "TEXT"] } },
+    { "op": { "op": "settle" } },
+    { "op": { "op": "command", "argv": ["FT.SEARCH", "i3", "red", "NOCONTENT"] } }
+  ]
+}
