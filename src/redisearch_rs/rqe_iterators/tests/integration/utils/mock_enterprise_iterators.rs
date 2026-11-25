@@ -82,6 +82,7 @@ impl SearchEnterpriseIterators for MockEnterpriseIterators {
         _token: &ffi::RSToken,
         _field_index: FieldIndex,
         _weight: f64,
+        _total_docs: usize,
         _num_docs: usize,
         _view: std::ptr::NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>> {

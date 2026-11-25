@@ -654,7 +654,7 @@ TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
   static std::vector<size_t> estimates;
   estimates.clear();
   api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *, t_fieldIndex, double,
-                                size_t numDocs, RedisSearchDiskQueryView *,
+                                size_t, size_t numDocs, RedisSearchDiskQueryView *,
                                 QueryError *) -> QueryIterator * {
     estimates.push_back(numDocs);
     return nullptr;
@@ -698,7 +698,7 @@ TEST_F(DiskSchemaOpenTest, TagWildcardOpensOnlyMatchingDiskReaders) {
   api.index.freeQueryView = [](RedisSearchDiskQueryView *) {};
   static std::vector<std::string> opened;
   api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *tok, t_fieldIndex,
-                                double, size_t numDocs, RedisSearchDiskQueryView *,
+                                double, size_t, size_t numDocs, RedisSearchDiskQueryView *,
                                 QueryError *) -> QueryIterator * {
     EXPECT_EQ(numDocs, 1u);
     opened.emplace_back(tok->str, tok->len);
