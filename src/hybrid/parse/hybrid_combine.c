@@ -8,6 +8,7 @@
 */
 #include <string.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <strings.h>
 
@@ -27,6 +28,17 @@
 #define HYBRID_MIN_RRF_CONSTANT 0.0
 #define HYBRID_MAX_RRF_CONSTANT 100000.0 // 100K
 
+static bool sliceHasWeights(const ArgsCursor *slice) {
+  ArgsCursor rest = *slice;
+  while (!AC_IsAtEnd(&rest)) {
+    if (AC_AdvanceIfMatch(&rest, "WEIGHTS")) {
+      return true;
+    }
+    AC_Advance(&rest);
+  }
+  return false;
+}
+
 static inline bool getVarArgsForClause(ArgsCursor* ac, ArgsCursor* target, const char *clause, QueryError* status) {
   unsigned int count = 0;
   int rc = AC_GetUnsigned(ac, &count, 0);
@@ -36,18 +48,48 @@ static inline bool getVarArgsForClause(ArgsCursor* ac, ArgsCursor* target, const
   } else if (rc != AC_OK) {
     QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Invalid %s argument count, error: %s", clause, AC_Strerror(rc));
     return false;
-  } else if (count % 2 != 0) {
-    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "%s expects pairs of key value arguments, argument count must be an even number", clause);
-    return false;
   }
 
   rc = AC_GetSlice(ac, target, count);
+  // Every argument is a key/value pair except `WEIGHTS <n> <w1> ... <wn>`, which takes n + 2.
+  if (count % 2 != 0 && (rc != AC_OK || !sliceHasWeights(target))) {
+    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "%s expects pairs of key value arguments, argument count must be an even number", clause);
+    return false;
+  }
   if (rc == AC_ERR_NOARG) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_SYNTAX, "Not enough arguments", " in %s, specified %u but provided only %u", clause, count, AC_NumRemaining(ac));
     return false;
   } else if (rc != AC_OK) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_SYNTAX, "Bad arguments", " in %s: %s", clause, AC_Strerror(rc));
     return false;
+  }
+  return true;
+}
+
+// Read `WEIGHTS <n> <w1> ... <wn>`, already sliced to its n values, into `out`: one finite weight
+// per subquery, in command order. Unstable surface, gated here so that every node, coordinator and
+// shard alike, rejects it at the same point.
+static bool parseWeights(ArgsCursor *weights, double *out, size_t numSubqueries,
+                         QueryError *status) {
+  if (!RSGlobalConfig.enableUnstableFeatures) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                        "`WEIGHTS` is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. "
+                        "Enable it with `CONFIG SET search-enable-unstable-features yes`");
+    return false;
+  }
+  const size_t given = AC_NumRemaining(weights);
+  if (given != numSubqueries) {
+    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                     "WEIGHTS expects one weight per subquery: %zu given, %zu "
+                                     "expected", given, numSubqueries);
+    return false;
+  }
+  for (size_t i = 0; i < numSubqueries; i++) {
+    if (AC_GetDouble(weights, &out[i], 0) != AC_OK || !isfinite(out[i])) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                          "Invalid WEIGHTS value: expected a finite number");
+      return false;
+    }
   }
   return true;
 }
@@ -77,6 +119,8 @@ static void parseLinearClause(ArgsCursor *ac, HybridLinearContext *linearCtx,
   // Define the required arguments
   ArgParser_AddDouble(parser, "ALPHA", "Alpha weight value", &alphaValue);
   ArgParser_AddDouble(parser, "BETA", "Beta weight value", &betaValue);
+  ArgsCursor weights = {0};
+  ArgParser_AddSubArgs(parser, "WEIGHTS", "One weight per subquery", &weights, 1, -1);
   // Legacy (counted) form of YIELD_SCORE_AS: accepted inside the method argument
   // count for backward compatibility. The positional form (after the method
   // block) is handled in handleCombine.
@@ -101,6 +145,17 @@ static void parseLinearClause(ArgsCursor *ac, HybridLinearContext *linearCtx,
 
   bool hasAlpha = ArgParser_WasParsed(parser, "ALPHA");
   bool hasBeta = ArgParser_WasParsed(parser, "BETA");
+  if (ArgParser_WasParsed(parser, "WEIGHTS")) {
+    // ALPHA and BETA are the two-subquery spelling of WEIGHTS, so only one of them may be given.
+    if (hasAlpha || hasBeta) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_SYNTAX,
+                          "WEIGHTS cannot be combined with ALPHA or BETA");
+    } else if (parseWeights(&weights, linearCtx->linearWeights, linearCtx->numWeights, status)) {
+      linearCtx->window = windowValue;
+    }
+    ArgParser_Free(parser);
+    return;
+  }
   if (hasAlpha ^ hasBeta) { // all or none of ALPHA and BETA must be present
     if (hasAlpha) {
       QueryError_SetError(status, QUERY_ERROR_CODE_SYNTAX, "Missing value for BETA");
@@ -120,8 +175,8 @@ static void parseLinearClause(ArgsCursor *ac, HybridLinearContext *linearCtx,
 }
 
 static bool parseRRFArgs(ArgsCursor *ac, double *constant, size_t *window,
-                         bool *hasExplicitWindow, RSSearchOptions *searchOpts,
-                         size_t maxWindow, QueryError *status) {
+                         bool *hasExplicitWindow, ArgsCursor *weights, bool *hasWeights,
+                         RSSearchOptions *searchOpts, size_t maxWindow, QueryError *status) {
   *hasExplicitWindow = false;
   ArgsCursor rrf = {0};
   if (!getVarArgsForClause(ac, &rrf, "RRF", status)) {
@@ -149,6 +204,7 @@ static bool parseRRFArgs(ArgsCursor *ac, double *constant, size_t *window,
                           ARG_OPT_DEFAULT_ULONG_LONG, windowValue,
                           ARG_OPT_RANGE_ULONG_LONG, 1ULL, (unsigned long long)maxWindow,
                           ARG_OPT_END);
+  ArgParser_AddSubArgs(parser, "WEIGHTS", "One weight per subquery", weights, 1, -1);
   // Legacy (counted) form of YIELD_SCORE_AS: accepted inside the method argument
   // count for backward compatibility. The positional form (after the method
   // block) is handled in handleCombine.
@@ -163,6 +219,7 @@ static bool parseRRFArgs(ArgsCursor *ac, double *constant, size_t *window,
   }
   *hasExplicitWindow = ArgParser_WasParsed(parser, "WINDOW");
   *window = (size_t)windowValue;
+  *hasWeights = ArgParser_WasParsed(parser, "WEIGHTS");
   ArgParser_Free(parser);
   return true;
 }
@@ -187,9 +244,8 @@ static void parseCombineYieldScoreClause(ArgsCursor *ac, HybridParseContext *ctx
   *ctx->reqFlags |= QEXEC_F_SEND_SCORES_AS_FIELD;
 }
 
-static void parseRRFClause(ArgsCursor *ac, HybridRRFContext *rrfCtx,
-                           RSSearchOptions *searchOpts, size_t maxWindow,
-                           QueryError *status) {
+static void parseRRFClause(ArgsCursor *ac, HybridRRFContext *rrfCtx, size_t numSubqueries,
+                           RSSearchOptions *searchOpts, size_t maxWindow, QueryError *status) {
   // RRF 4 CONSTANT 6 WINDOW 20 ...
   //     ^
   // RRF LIMIT
@@ -198,10 +254,20 @@ static void parseRRFClause(ArgsCursor *ac, HybridRRFContext *rrfCtx,
   double constantValue = HYBRID_DEFAULT_RRF_CONSTANT;
   size_t windowValue = HYBRID_DEFAULT_WINDOW;
   bool hasExplicitWindow = false;
+  ArgsCursor weights = {0};
+  bool hasWeights = false;
 
-  if (!parseRRFArgs(ac, &constantValue, &windowValue, &hasExplicitWindow,
+  if (!parseRRFArgs(ac, &constantValue, &windowValue, &hasExplicitWindow, &weights, &hasWeights,
                     searchOpts, maxWindow, status)) {
     return;
+  }
+  if (hasWeights) {
+    // Owned by the scoring context from here, so it is freed on an error too.
+    rrfCtx->weights = rm_calloc(numSubqueries, sizeof(double));
+    rrfCtx->numWeights = numSubqueries;
+    if (!parseWeights(&weights, rrfCtx->weights, numSubqueries, status)) {
+      return;
+    }
   }
 
   // Store the parsed values
@@ -243,7 +309,7 @@ void handleCombine(ArgParser *parser, const void *value, void *user_data) {
     combineCtx->linearCtx.numWeights = numWeights;
     parseLinearClause(ac, &combineCtx->linearCtx, ctx->searchopts, maxWindow, status);
   } else if (parsedScoringType == HYBRID_SCORING_RRF) {
-    parseRRFClause(ac, &combineCtx->rrfCtx, ctx->searchopts, maxWindow, status);
+    parseRRFClause(ac, &combineCtx->rrfCtx, numWeights, ctx->searchopts, maxWindow, status);
   }
   if (QueryError_HasError(status)) {
     return;
