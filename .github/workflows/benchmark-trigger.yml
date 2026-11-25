@@ -18,7 +18,7 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'action:run-benchmark')
       ) || (
         github.event.action == 'labeled' &&
-        github.event.label.name == 'bench:vs-master' &&
+        contains(fromJson('["bench:vs-master", "bench:reset"]'), github.event.label.name) &&
         contains(github.event.pull_request.labels.*.name, 'action:run-benchmark')
       )
     concurrency:
@@ -46,7 +46,7 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'action:run-msmarco-benchmark')
       ) || (
         github.event.action == 'labeled' &&
-        github.event.label.name == 'bench:vs-master' &&
+        contains(fromJson('["bench:vs-master", "bench:reset"]'), github.event.label.name) &&
         contains(github.event.pull_request.labels.*.name, 'action:run-msmarco-benchmark')
       )
     concurrency:
