@@ -546,6 +546,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. With `total_docs` (the documents in the index) it gives the tag's IDFs, as for an
     /// in-memory tag reader. Construction reads no postings from disk.
+    #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
