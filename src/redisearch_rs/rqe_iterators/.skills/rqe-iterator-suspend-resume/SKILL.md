@@ -271,7 +271,7 @@ reinterpretation:
   invalidated by concurrent index mutation while suspended. `Virtual` is the only
   kind that carries none.
 - Everything else is **not** `Rf`-parametrized, so the reinterpretation never
-  changes its validity contract: `metrics` (`RLookupKey`-backed) are
+  changes its validity contract: `yielded_values` (`RLookupKey`-backed) are
   `'query`-scoped and stay valid across the whole cycle (the `'query: 'a` bound);
   `dmd` (`*const RSDocumentMetadata`) is a plain raw pointer in *both* modes —
   `into_active` never narrows it — so it is the consumer's concern, orthogonal to
@@ -311,8 +311,8 @@ chose contributors by — a union takes every child on its document, an
 intersection publishes only once all of them agree — so evaluate that rule again
 over the survivors, in the composite's own module.
 
-**Recompute `freq` and `field_mask`; carry `metrics` and `doc_id` across.** The
-first two are copies of what each contributor holds. Metrics are *moved* out of
+**Recompute `freq` and `field_mask`; carry `yielded_values` and `doc_id` across.** The
+first two are copies of what each contributor holds. Yielded values are *moved* out of
 the children when the aggregate is first built, so there is nothing to
 re-accumulate and resetting them drops `__vector_score` for good — which is why
 `reset_aggregate` is the wrong clearing tool, since it takes all four. Reset the
@@ -416,7 +416,7 @@ teardown. Any bespoke in-place transition code must reproduce this.
       Aborted}` and real failures (`IoError`/`TimedOut`) → `Err`. No divergence
       between the two paths.
 - [ ] If the iterator owns an `RSIndexResult`, resume re-validates its
-      `Rf`-parametrized `data` payload before re-narrowing (`dmd`/`metrics` are
+      `Rf`-parametrized `data` payload before re-narrowing (`dmd`/`yielded_values` are
       not `Rf`-parametrized and need no handling); a virtual sentinel is
       **checked** (`kind() == Virtual`) on `&self` **before** `Box::into_raw`, and
       the resume **refuses to reinterpret** on violation — returning
@@ -425,7 +425,7 @@ teardown. Any bespoke in-place transition code must reproduce this.
 - [ ] If the iterator owns an **aggregate**, `resume` rebuilds its entries from
       the transitioned children — recomputing the contributor set rather than
       matching by address, recomputing `freq`/`field_mask` with it, carrying
-      `metrics`/`doc_id` across, narrowing the result to the children's lifetime
+      `yielded_values`/`doc_id` across, narrowing the result to the children's lifetime
       rather than widening theirs, and acting on the `#[must_use]` outcome.
 - [ ] Panic window is covered (the shared helpers already do; bespoke in-place
       code must arm its own abort guard).

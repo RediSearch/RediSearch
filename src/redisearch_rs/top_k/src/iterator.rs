@@ -117,7 +117,7 @@ pub struct TopKMetrics {
 enum ChildCapture {
     /// The child's full record, so relevance scoring sees its term records.
     Full,
-    /// Only the child's yielded metrics (see
+    /// Only the child's yielded values (see
     /// [`with_trim_deep_results`](TopKIterator::with_trim_deep_results)).
     YieldedValues,
     /// Nothing: the source builds every yielded result itself (see
@@ -170,7 +170,7 @@ enum Phase {
 ///    metric-only result), or by [`ScoreSource::build_result`], whose contract
 ///    obliges every source to return such a record. What survives is
 ///    the shared `RSQueryTerm`s and the query's `RLookupKey`-backed
-///    metrics — neither of which a mode transition weakens or
+///    yielded values — neither of which a mode transition weakens or
 ///    re-narrows. `carries_no_index_borrow` states the property in code;
 ///    because neither that trait contract nor the `&mut` handout from
 ///    [`current`](RQEIterator::current) can be enforced statically, it is
@@ -208,7 +208,7 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascend
     direct_batch: Option<S::Batch>,
     k: NonZeroUsize,
     /// When `true`, filtered modes skip deep-copying the child's rich result
-    /// subtree and yield its metrics with the source's score attached.
+    /// subtree and yield only its yielded values, with the source's score attached.
     /// Set when the downstream pipeline needs no rich results (no relevance
     /// scorer or highlighter that reads the child's term records).
     can_trim_deep_results: bool,
@@ -489,7 +489,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// Set whether filtered modes may yield metric-only results.
     ///
     /// When `true`, the collection phase captures only each matching child's
-    /// yielded metrics instead of deep-copying its whole record, and the yield
+    /// yielded values instead of deep-copying its whole record, and the yield
     /// phase hands those back with the source's score attached via
     /// [`ScoreSource::attach_yielded_score`].
     /// Leave `false` (the default) whenever a downstream scorer or highlighter
@@ -805,12 +805,12 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
 
             // Filtered mode carries the child's captured data. Without trimming,
             // the stored record is the child's full subtree, kept so BM25 inputs
-            // survive; when trimming it holds only the child's yielded metrics.
+            // survive; when trimming it holds only the child's yielded values.
             // A source that builds its own result (e.g. numeric `SORTBY`) opts out
             // and takes the source-built path below.
             if self.child.is_some() && self.source.yields_child_record() {
                 if self.can_trim_deep_results {
-                    // Carry the child's captured metrics and attach our score
+                    // Carry the child's captured yielded values and attach our score
                     // last, so a lookup key shared with the child (e.g. nested
                     // KNN reusing an `AS` alias) keeps the outer vector score.
                     let mut result = match record {
@@ -821,7 +821,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                         continue;
                     }
                     self.last_doc_id = doc_id;
-                    // A carried record holds only the child's metrics, with a zeroed
+                    // A carried record holds only the child's yielded values, with a zeroed
                     // payload. The score is this record's own value, so it has to reach
                     // the payload too — that is what `ScoreSource::build_result` puts
                     // there, and what consumers reading the record numerically expect.
@@ -1283,12 +1283,12 @@ fn capture_child_record<'index>(record: &RSIndexResult<'index>) -> RSIndexResult
     record.to_owned()
 }
 
-/// Capture only the child's yielded metrics (e.g. `AS`-yielded vector
+/// Capture only the child's yielded values (e.g. `AS`-yielded vector
 /// distances) into a fresh metric-only result.
 ///
 /// Used on the trim path, where the child's deep scoring subtree is skipped but
-/// its yielded metrics remain explicit output/sort fields that must still be
-/// carried. Cloning copies each metric entry by value; the `RLookupKey`s they
+/// its yielded values remain explicit output/sort fields that must still be
+/// carried. Cloning copies each yielded value; the `RLookupKey`s they
 /// reference are owned by the query and stay valid for `'index`, so the copy
 /// outlives subsequent child reads.
 fn capture_child_yielded_values<'index>(record: &RSIndexResult<'index>) -> RSIndexResult<'index> {

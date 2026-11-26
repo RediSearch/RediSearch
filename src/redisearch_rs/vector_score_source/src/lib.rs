@@ -109,7 +109,7 @@ pub fn new_vector_top_k_unfiltered<'index, E: ExpirationChecker + 'index>(
 /// Delegates mode selection to source.
 ///
 /// When `can_trim_deep_results` is `true`, the pipeline needs no rich results,
-/// so matches yield the child's metrics with the vector score attached instead
+/// so matches yield the child's yielded values with the vector score attached instead
 /// of its deep-copied scoring subtree.
 ///
 /// [`VectorScoreSource::requested_search_mode`]: source::VectorScoreSource::requested_search_mode

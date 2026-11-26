@@ -259,7 +259,7 @@ where
         &mut self,
         original_last_doc_id: DocId,
     ) -> Result<SettleOutcome, RQEIteratorError> {
-        // A move to another document publishes that document's metrics, drained
+        // A move to another document publishes that document's yielded values, drained
         // afresh by the rebuild; staying put has to restore these.
         let gathered = std::mem::take(&mut self.result.yielded_values);
 
@@ -837,9 +837,9 @@ where
 ///
 /// A quick union reports a single child, and when no child changed, the
 /// rebuild of its entries has to keep that backer: re-picking is not neutral
-/// even among children on the same document. The backer's metrics were moved
+/// even among children on the same document. The backer's yielded values were moved
 /// into the union when it was picked, so a different backer would publish one
-/// child's entry beside another's metrics.
+/// child's entry beside another's yielded values.
 ///
 /// The backer is recognised by address; only the address is compared, so the
 /// stale entry is never read. The precondition that makes that match exact is
@@ -867,7 +867,7 @@ where
             // distinct object, and at most one of them sits at `backer`. A
             // child breaking that would at worst be mistaken for the backer —
             // still a child on `doc_id`, so the entry stays sound and only the
-            // metrics are misattributed.
+            // yielded values are misattributed.
             current.doc_id == doc_id && std::ptr::addr_eq(backer, &raw const *current)
         })
     })

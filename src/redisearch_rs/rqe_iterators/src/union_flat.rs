@@ -289,7 +289,7 @@ where
         &mut self,
         original_last_doc_id: DocId,
     ) -> Result<SettleOutcome, RQEIteratorError> {
-        // A move to another document publishes that document's metrics, drained
+        // A move to another document publishes that document's yielded values, drained
         // afresh by the rebuild; staying put has to restore these.
         let gathered = std::mem::take(&mut self.result.yielded_values);
 

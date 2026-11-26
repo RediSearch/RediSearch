@@ -597,7 +597,7 @@ impl Drop for VectorFixture {
 fn assert_bound_yield_request(fixture: &VectorFixture, name: &[u8]) {
     let requests = fixture.yield_requests();
     assert_eq!(requests.len(), 1);
-    assert_bound_to_a_freed_iterator(&requests[0], name, "an iterator that yields a metric");
+    assert_bound_to_a_freed_iterator(&requests[0], name, "an iterator that yields a value");
 }
 
 /// Assert `request` names `name` and carries a lookup-key handle that the
@@ -629,7 +629,7 @@ fn assert_bound_to_a_freed_iterator(request: &rlookup::YieldRequest<'_>, name: &
 }
 
 /// The names of the yield requests `fixture` reserved, in reservation order.
-fn metric_names(fixture: &VectorFixture) -> Vec<Vec<u8>> {
+fn key_names(fixture: &VectorFixture) -> Vec<Vec<u8>> {
     fixture
         .yield_requests()
         .iter()
@@ -1118,7 +1118,7 @@ fn eval_vector_binds_each_node_to_the_request_it_reserved() {
     let requests = fixture.yield_requests();
     assert_eq!(requests.len(), 2, "each vector node reserves one request");
     assert_eq!(
-        metric_names(&fixture),
+        key_names(&fixture),
         [USER_SCORE_FIELD, CHILD_SCORE_FIELD],
         "reservation order is evaluation order, and a node reserves before it \
          descends into its child"
@@ -1167,10 +1167,7 @@ fn eval_vector_leaves_its_childs_binding_alone_when_its_own_search_declines() {
     fixture.eval_yielding_nothing();
 
     assert_eq!(fixture.ctx.status().code(), QueryErrorCode::Inval);
-    assert_eq!(
-        metric_names(&fixture),
-        [USER_SCORE_FIELD, CHILD_SCORE_FIELD]
-    );
+    assert_eq!(key_names(&fixture), [USER_SCORE_FIELD, CHILD_SCORE_FIELD]);
 
     let requests = fixture.yield_requests();
     assert!(
