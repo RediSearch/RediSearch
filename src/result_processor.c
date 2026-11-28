@@ -2271,7 +2271,7 @@ static int RPMaxScoreNormalizerNext_innerLoop(ResultProcessor *rp, SearchResult 
   self->maxValue = MAX(self->maxValue, SearchResult_GetScore(self->pooledResult));
   // The pooled result outlives the upstream iterator's `it->current` slot;
   // preserve or drop the borrowed RSIndexResult before storing in the pool.
-  bufferSorterCandidate(self, view);
+  SearchResult_BufferIndexResult(rp, self->pooledResult);
   array_ensure_append_1(self->pool, self->pooledResult);
 
   // we need to allocate a new result for the next iteration

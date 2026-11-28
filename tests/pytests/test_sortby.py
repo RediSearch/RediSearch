@@ -341,7 +341,7 @@ def test_sort_heap_keeps_metadata_across_cursor_reads(env):
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'term', 'TEXT',
                'rank', 'NUMERIC', 'SORTABLE').ok()
     conn = getConnectionByEnv(env)
-    for i in range(12):
+    for i in (4, 5, 6, 0, 9, 1, 10, 2, 11):
         conn.execute_command('HSET', f'd:{i}', 'term', 'alpha', 'rank', i)
 
     page, cursor = env.cmd('FT.AGGREGATE', 'idx', 'alpha', 'SORTBY', 2, '@rank', 'DESC',
@@ -360,11 +360,12 @@ def test_bm25_heap_preserves_scores_and_fields(env):
     """Heap admissions and evictions keep the same score and fields as explained scoring."""
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'term', 'TEXT', 'rank', 'NUMERIC', 'SORTABLE').ok()
     conn = getConnectionByEnv(env)
-    for i in range(12):
-        conn.execute_command('HSET', f'd:{i}', 'term', 'alpha ' * (i + 1), 'rank', i)
+    for i in (4, 5, 6, 0, 9, 1, 10, 2, 11):
+        conn.execute_command('HSET', f'd:{i}', 'term', 'alpha ' * (i + 1) + 'beta ' * (11 - i), 'rank', i)
     query = ['FT.SEARCH', 'idx', 'alpha', 'SCORER', 'BM25STD', 'WITHSCORES',
              'RETURN', 1, 'rank', 'LIMIT', 0, 3]
     explained = env.cmd(*query, 'EXPLAINSCORE')
+    env.assertEqual(explained[1::3], ['d:11', 'd:10', 'd:9'])
     expected = list(explained)
     expected[2::3] = [score for score, _ in explained[2::3]]
     env.assertEqual(env.cmd(*query), expected)
