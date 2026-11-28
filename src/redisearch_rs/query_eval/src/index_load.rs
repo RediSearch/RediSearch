@@ -7,18 +7,23 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Evaluation of index loading, the `$as` query attribute on a numeric clause.
+//! Evaluation of index loading, the `$as` query attribute on a numeric or tag
+//! clause.
 //!
-//! The parser admits it only on numeric nodes while unstable features are
-//! enabled, marking the node with [`QueryNodeFlags::LoadsValueAs`] and storing
-//! the alias on its [`dist_field`](query_types::QueryNodeOptions::dist_field).
-//! Evaluation reserves a yield request under the alias and wraps the clause's
-//! iterator in an [`IndexLoad`] decorator bound to it.
+//! The parser admits it only on numeric and tag nodes while unstable features
+//! are enabled, marking the node with [`QueryNodeFlags::LoadsValueAs`] and
+//! storing the alias on its
+//! [`dist_field`](query_types::QueryNodeOptions::dist_field). Evaluation
+//! reserves a yield request under the alias, binds it to a [`KeyBinding`], and
+//! wraps the clause's iterator in an [`IndexLoad`] decorator sharing it; a tag
+//! clause instead wraps each of its tag readers.
+
+use std::rc::Rc;
 
 use query::YieldRequestId;
 use query_error::QueryErrorCode;
 use query_types::QueryNodeFlags;
-use rqe_iterators::index_load::{self, IndexLoad};
+use rqe_iterators::index_load::{self, IndexLoad, KeyBinding};
 
 use crate::{Evaluated, QueryEvalContext, QueryNodeRef, into_child_iterator};
 
@@ -53,6 +58,22 @@ pub(crate) fn reserve_alias_request(
     Some(Some(unsafe { ctx.add_yield_request(alias, false) }))
 }
 
+/// A key binding for `request`, for the decorators of the clause that reserved
+/// it to share.
+pub(crate) fn bind(ctx: &mut QueryEvalContext, request: YieldRequestId) -> Rc<KeyBinding<'static>> {
+    let binding = KeyBinding::new();
+    // SAFETY: (1) `request` was reserved on `ctx` by `reserve_alias_request`.
+    // (2) The slot is the binding's, which keeps its address until the last
+    // decorator holding the binding drops it. (3) The handle is installed on
+    // the binding just below. (4) The AST, which owns the yield-request array,
+    // outlives the iterator tree.
+    let handle = unsafe { ctx.bind_yield_request_key(request, binding.key_slot()) };
+    // SAFETY: (1) `handle` lives as long as the AST, and only this binding,
+    // which clears its validity flag when dropped, writes it.
+    unsafe { binding.set_handle(Some(handle)) };
+    binding
+}
+
 /// Wrap `evaluated` in an index-loading decorator bound to `request`, or hand
 /// it back unchanged when the clause loads nothing.
 pub(crate) fn wrap_in_value_loader<'index>(
@@ -63,16 +84,8 @@ pub(crate) fn wrap_in_value_loader<'index>(
     let Some(request) = request else {
         return evaluated;
     };
-    let mut decorator = IndexLoad::new(into_child_iterator(Some(evaluated)));
-    // SAFETY: (1) `request` was reserved on `ctx` by `reserve_alias_request`.
-    // (2) The key slot is the decorator's own, which keeps its address until
-    // the decorator is freed. (3) The handle is installed on the decorator just
-    // below. (4) The AST, which owns the yield-request array, outlives the
-    // iterator tree.
-    let handle = unsafe { ctx.bind_yield_request_key(request, decorator.key_slot()) };
-    // SAFETY: (1) `handle` lives as long as the AST, and only this decorator,
-    // which clears its validity flag when freed, writes it.
-    unsafe { decorator.set_handle(Some(handle)) };
+    let binding = bind(ctx, request);
+    let decorator = IndexLoad::new(into_child_iterator(Some(evaluated)), binding);
     Evaluated::RustCompound(index_load::boxed_new(decorator))
 }
 

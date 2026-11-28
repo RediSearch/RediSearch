@@ -13,6 +13,7 @@ use std::{
     ffi::{CStr, c_void},
     ops::Bound,
     ptr::NonNull,
+    rc::Rc,
 };
 
 use fat_array::{FatArray, FatArrayRef};
@@ -23,6 +24,7 @@ use query_types::QueryNodeType;
 use rqe_core::FieldIndex;
 use rqe_iterators::{
     c2rust::CRQEIterator,
+    index_load::{IndexLoad, KeyBinding, boxed_new, shared_string},
     union_opaque::{build_union, build_union_with_q_str},
 };
 use string_utils::{tag::unescape, unicode::tolower_bytes};
@@ -33,7 +35,8 @@ use trie_rs::{
 
 use super::wildcard_query::below_min_term_prefix;
 use crate::{
-    Config, Evaluated, QueryEvalContext, QueryNodeMut, expansion::memory_stop, into_child_iterator,
+    Config, Evaluated, QueryEvalContext, QueryNodeMut, expansion::memory_stop, index_load,
+    into_child_iterator,
 };
 
 /// Run a TAG walk with a stop callback that cannot outlive the evaluation context.
@@ -76,6 +79,10 @@ fn suffix_reader_should_stop(ctx: &mut QueryEvalContext, remaining: &mut u32) ->
 
 /// `QN_TAG` — evaluate exact values and tag-specific expansions against a tag
 /// field's own index.
+///
+/// On a node with a `$as` alias, each tag reader is decorated to load its tag
+/// under the alias, all sharing one [`KeyBinding`]; see
+/// [`index_load::reserve_alias_request`] for when the alias is rejected instead.
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
     mut node: QueryNodeMut<'_>,
@@ -100,11 +107,16 @@ pub(crate) fn eval<'index>(
         field.types() & ffi::FieldType_INDEXFLD_T_TAG != 0,
         "a tag node must reference a tag field"
     );
+
+    let load = index_load::reserve_alias_request(ctx, &node)?;
+
     // SAFETY: the field is a tag field (asserted above), so `tagOpts` is the active union member.
     let index = NonNull::new(unsafe { field.__bindgen_anon_1.tagOpts.tagIndex })?;
-    // SAFETY: the tag index belongs to the field; the query's spec read lock keeps
-    // it alive and excludes writers, so it is not restructured during evaluation.
-    let index = unsafe { TagIndexRef::new(index) };
+    let binding = load.map(|request| index_load::bind(ctx, request));
+    // SAFETY: 1. the tag index belongs to the field; the query's spec read lock
+    // keeps it alive and excludes writers, so it is not restructured during
+    // evaluation.
+    let index = unsafe { TagIndexRef::new(index, binding.as_ref()) };
 
     let weight = node.opts().weight;
     let min_term_prefix = ctx.config().min_term_prefix as usize;
@@ -161,7 +173,7 @@ pub(crate) fn eval<'index>(
 #[expect(clippy::too_many_arguments)]
 fn eval_child<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     child: QueryNodeMut<'_>,
     weight: f64,
     field: &ffi::FieldSpec,
@@ -227,7 +239,7 @@ fn eval_child<'index>(
 /// Evaluate a `@tag:{value}` child: a single exact-value lookup.
 fn eval_token<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     mut child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -251,13 +263,12 @@ fn eval_token<'index>(
         effective_weight,
         field.index,
     )
-    .map(Evaluated::C)
 }
 
 /// Evaluate a `@tag:{multi word}` child as one exact value, its words joined by a space.
 fn eval_phrase<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     mut child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -296,14 +307,13 @@ fn eval_phrase<'index>(
         effective_weight,
         field.index,
     )
-    .map(Evaluated::C)
 }
 
 /// Evaluate a `@tag:{pat*}`, `{*pat}` or `{*pat*}` child as a union of every matching value.
 #[expect(clippy::too_many_arguments)]
 fn eval_prefix<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     mut child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -373,7 +383,7 @@ fn eval_prefix<'index>(
 #[expect(clippy::too_many_arguments)]
 fn eval_lex_range<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -469,7 +479,7 @@ fn range_boundary(bound: &Bound<Vec<u8>>) -> Option<RangeBoundary<'_>> {
 /// Open one reader per matching value, subject to the request limits and expansion cap.
 fn collect_range_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     filter: RangeFilter<'_>,
     field_index: ffi::t_fieldIndex,
     max_prefix_expansions: usize,
@@ -503,7 +513,7 @@ fn collect_range_readers(
 #[expect(clippy::too_many_arguments)]
 fn eval_wildcard<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     mut child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -609,7 +619,7 @@ fn eval_wildcard<'index>(
 /// Open a reader for each matching value, subject to the request limits and expansion cap.
 fn collect_filtered_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     values: PatternLendingIter<'_, '_, *mut c_void>,
     field_index: ffi::t_fieldIndex,
     max_prefix_expansions: usize,
@@ -645,7 +655,7 @@ fn collect_filtered_readers(
 /// via the suffix trie.
 fn collect_suffix_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     pattern: &[u8],
     contains: bool,
     field_index: ffi::t_fieldIndex,
@@ -697,7 +707,7 @@ fn collect_suffix_readers(
 /// Open a reader for each tag value the suffix trie matched against a wildcard pattern.
 fn collect_wildcard_suffix_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     matches: &[*mut std::ffi::c_char],
     field_index: ffi::t_fieldIndex,
     max_prefix_expansions: usize,
@@ -719,7 +729,7 @@ fn collect_wildcard_suffix_readers(
 /// Open readers from one suffix match bucket. Return false once expansion must stop.
 fn extend_suffix_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     matches: &[*mut std::ffi::c_char],
     field_index: ffi::t_fieldIndex,
     max_prefix_expansions: usize,
@@ -751,18 +761,22 @@ fn extend_suffix_readers(
 }
 
 /// Open a reader over one tag value, or `None` when the value has no index.
-fn open_reader(
+///
+/// On a clause that [loads values](TagIndexRef::binding), the reader is
+/// decorated to load `value` for each of its hits.
+fn open_reader<'index>(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     value: &[u8],
     trie_value: *mut c_void,
     weight: f64,
     field_index: ffi::t_fieldIndex,
-) -> Option<NonNull<ffi::QueryIterator>> {
-    // SAFETY: `index` is live by its type invariant, `ctx` supplies a live
-    // search context and status, and `value` is length-delimited and readable
-    // for the call. A non-null `trie_value` comes from the live entry for `value`.
-    NonNull::new(unsafe {
+) -> Option<Evaluated<'index>> {
+    // SAFETY: `index` is live (`TagIndexRef::new`, condition 1), `ctx`
+    // supplies a live search context and status, and `value` is
+    // length-delimited and readable for the call. A non-null `trie_value`
+    // comes from the live entry for `value`.
+    let reader = NonNull::new(unsafe {
         ffi::TagIndex_OpenReader(
             index.as_ptr(),
             ctx.sctx_ptr(),
@@ -773,7 +787,15 @@ fn open_reader(
             field_index,
             ctx.status_ptr(),
         )
-    })
+    })?;
+    let Some(binding) = index.binding() else {
+        return Some(Evaluated::C(reader));
+    };
+    // SAFETY: `TagIndex_OpenReader` returns an owning query iterator with all
+    // the callbacks `CRQEIterator::new` requires.
+    let reader = unsafe { CRQEIterator::new(reader) };
+    let decorator = IndexLoad::with_source(reader, binding.clone(), shared_string(value.to_vec()));
+    Some(Evaluated::RustCompound(boxed_new(decorator)))
 }
 
 /// Open an expansion's reader over one tag value as a union child.
@@ -781,45 +803,60 @@ fn open_reader(
 /// Expansion readers carry unit weight: the enclosing union applies the node's.
 fn open_reader_child(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     value: &[u8],
     trie_value: *mut c_void,
     field_index: ffi::t_fieldIndex,
 ) -> Option<CRQEIterator> {
     let reader = open_reader(ctx, index, value, trie_value, 1.0, field_index)?;
-    // SAFETY: `TagIndex_OpenReader` returns an owning query iterator with all
-    // the callbacks `CRQEIterator` requires.
-    Some(unsafe { CRQEIterator::new(reader) })
+    // SAFETY: `into_c_iterator` yields a valid, owning iterator handle with
+    // all the callbacks `CRQEIterator::new` requires.
+    Some(unsafe { CRQEIterator::new(reader.into_c_iterator()) })
 }
 
-/// A tag index that stays alive for the whole query evaluation.
+/// A tag index that stays alive for the whole query evaluation, as one clause
+/// reads it.
 #[derive(Clone, Copy)]
-struct TagIndexRef(NonNull<ffi::TagIndex>);
+struct TagIndexRef<'b> {
+    index: NonNull<ffi::TagIndex>,
+    binding: Option<&'b Rc<KeyBinding<'static>>>,
+}
 
-impl TagIndexRef {
-    /// Wrap a tag index pointer.
+impl<'b> TagIndexRef<'b> {
+    /// Wrap a tag index pointer, for a clause that loads the tag values it
+    /// matches (`$as`) under `binding`'s key, if any.
     ///
     /// # Safety
     ///
-    /// `index` must point to a tag index that stays alive and is not
-    /// restructured for as long as the query is being evaluated.
-    const unsafe fn new(index: NonNull<ffi::TagIndex>) -> Self {
-        Self(index)
+    /// 1. `index` must point to a tag index that stays alive and is not
+    ///    restructured for as long as the query is being evaluated.
+    const unsafe fn new(
+        index: NonNull<ffi::TagIndex>,
+        binding: Option<&'b Rc<KeyBinding<'static>>>,
+    ) -> Self {
+        Self { index, binding }
     }
 
     /// The raw pointer to the tag index.
     const fn as_ptr(self) -> *mut ffi::TagIndex {
-        self.0.as_ptr()
+        self.index.as_ptr()
+    }
+
+    /// The binding the clause loads the tag values it matches under, or
+    /// `None` when it loads nothing.
+    const fn binding(self) -> Option<&'b Rc<KeyBinding<'static>>> {
+        self.binding
     }
 
     /// The index's values trie, mapping each tag value to its postings.
     fn values(&self) -> &TrieMap<*mut c_void> {
-        // SAFETY: the index is live by the type invariant. Reading the field
+        // SAFETY: the index is live (`TagIndexRef::new`, condition 1). Reading the field
         // through the raw pointer creates no reference to the C struct.
         let values = unsafe { (*self.as_ptr()).values };
         debug_assert!(!values.is_null(), "a tag index always has a values trie");
-        // SAFETY: a tag index's values trie is a `TrieMapOpaque`, which the type
-        // invariant keeps alive and unrestructured while `self` is borrowed.
+        // SAFETY: a tag index's values trie is a `TrieMapOpaque`, which
+        // `TagIndexRef::new`'s condition 1 keeps alive and unrestructured while
+        // `self` is borrowed.
         // Evaluation only reads it, C included (`TagIndex_OpenReader` looks tags
         // up), so this shared borrow aliases no mutation.
         let TrieMapOpaque(values) = unsafe { &*values.cast::<TrieMapOpaque>() };
@@ -828,7 +865,7 @@ impl TagIndexRef {
 
     /// Whether the index keeps a suffix trie.
     fn has_suffix(self) -> bool {
-        // SAFETY: the index is live by the type invariant.
+        // SAFETY: the index is live (`TagIndexRef::new`, condition 1).
         unsafe { ffi::TagIndex_HasSuffix(self.as_ptr()) }
     }
 }
