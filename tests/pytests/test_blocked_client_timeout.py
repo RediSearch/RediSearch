@@ -876,8 +876,9 @@ class TestCoordinatorTimeout:
         before_info = info_modules_to_dict(env)
         base_warn_coord = int(before_info[COORD_WARN_ERR_SECTION][TIMEOUT_WARNING_COORD_METRIC])
         _, _, paused_pid, responsive_conns = split_shards_pick_one_paused(env)
-        expected_keys = sorted(key for conn in responsive_conns
-                               for key in conn.execute_command('KEYS', 'hybrid_doc*'))
+        batches = [conn.execute_command('KEYS', 'hybrid_doc*') for conn in responsive_conns]
+        expected_keys = sorted(key for batch in batches for key in batch)
+        expected_batches = sum(bool(batch) for batch in batches)
         shard_to_pause_p = psutil.Process(paused_pid)
 
         # No per-query TIMEOUT: under RETURN-STRICT the deadline is NULL, and the
@@ -893,6 +894,8 @@ class TestCoordinatorTimeout:
         ]
 
         reply = []
+        batch_point = 'AfterHybridSearchBatch'
+        env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', batch_point, 1).ok()
         shard_to_pause_p.suspend()
         try:
             wait_for_condition(
@@ -907,10 +910,10 @@ class TestCoordinatorTimeout:
 
             blocked_client_id = wait_for_blocked_query_client(
                 env, 'FT.HYBRID', 'Client for FT.HYBRID not found')
-            # The large window prevents an early subquery limit. Only the
-            # suspended shard's unarmed stream remains after responsive replies.
+            # Each nonempty responsive shard contributes a single SEARCH batch.
             wait_for_condition(
-                lambda: (env.cmd(debug_cmd(), 'BG_PENDING_REPLIES') == 1, {}),
+                lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', batch_point)
+                         == expected_batches, {}),
                 'Timeout waiting for responsive shards before timeout recovery'
             )
 
@@ -921,6 +924,7 @@ class TestCoordinatorTimeout:
             env.assertFalse(t_query.is_alive(), message="Query thread should have finished")
         finally:
             shard_to_pause_p.resume()
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', batch_point)
             env.cmd('CONFIG', 'SET', ON_TIMEOUT_CONFIG, prev_on_timeout_policy)
 
         env.assertEqual(len(reply), 1, message=f"Expected one reply, got {reply}")
@@ -4044,7 +4048,7 @@ class TestCoordinatorTimeout:
         skipIfNoEnableAssert(env)
         previous = env.cmd('CONFIG', 'GET', ON_TIMEOUT_CONFIG)[ON_TIMEOUT_CONFIG]
         env.expect('CONFIG', 'SET', ON_TIMEOUT_CONFIG, 'return-strict').ok()
-        points = ('AfterHybridPipelinePublished', 'RpnetWaitingForReply')
+        points = ('RpnetWaitingForReply',)
         query = ['FT.HYBRID', 'hybrid_idx', 'SEARCH', '@name:hello0',
                  'VSIM', '@embedding', '$BLOB',
                  'PARAMS', '2', 'BLOB', self.hybrid_query_vec]
@@ -4346,21 +4350,7 @@ class TestCoordinatorTimeout:
         env.cmd('CONFIG', 'SET', ON_TIMEOUT_CONFIG, prev_on_timeout_policy)
 
     def test_return_strict_timeout_tail_scheduled_late_hybrid(self):
-        """RETURN_STRICT timeout fired after the depleters are scheduled but
-        before the tail merger, so the tail is scheduled into an already-replied
-        request.
-
-        Arms the ``AfterScheduleDepleters`` sync point so the coordinator
-        dispatch thread (``RSExecDistHybrid``) parks after ``scheduleDepleters``
-        but before ``scheduleHybridTail``. With the tail not yet scheduled, the
-        main-thread timeout callback wins ``HybridRequest_TryClaimAggregateResults``
-        and replies via ``sendChunk_ReplyOnly_HybridEmptyResults`` with an empty
-        result set and a single TIMEOUT warning. Signalling the sync point then
-        lets the dispatcher schedule the tail into the already-replied,
-        timed-out request: the tail must lose the claim, drain its depleters,
-        and tear ``hreq`` down cleanly without crashing or sending a second
-        reply.
-        """
+        """Recover both published inputs while the last worker is parked before normal fusion."""
         env = self.env
         skipIfNoEnableAssert(env)
 
@@ -4370,13 +4360,13 @@ class TestCoordinatorTimeout:
         before_info = info_modules_to_dict(env)
         base_warn_coord = int(before_info[COORD_WARN_ERR_SECTION][TIMEOUT_WARNING_COORD_METRIC])
 
-        sync_point = 'AfterScheduleDepleters'
+        sync_point = 'BeforeHybridTailExecution'
         env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
         env.cmd(debug_cmd(), 'SYNC_POINT', 'ARM', sync_point)
 
         query_args = [
             'FT.HYBRID', 'hybrid_idx',
-            'SEARCH', '*',
+            'SEARCH', '@name:hello0',
             'VSIM', '@embedding', '$BLOB',
             'PARAMS', '2', 'BLOB', self.hybrid_query_vec,
         ]
@@ -4388,15 +4378,9 @@ class TestCoordinatorTimeout:
         )
         t_query.start()
 
-        # Fire the timeout. The main-thread callback wins TryClaim (no tail
-        # yet) and replies with an empty result set + one TIMEOUT warning.
         blocked_client_id = wait_for_blocked_query_client(env, 'FT.HYBRID')
 
         try:
-            # Wait for the coordinator dispatch thread to park between scheduling
-            # the depleters and scheduling the tail merger. At this point hreq
-            # exists and is set in the CoordRequestCtx, but no tail can contend
-            # for the aggregate-results claim yet.
             wait_for_condition(
                 lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', sync_point) == 1, {}),
                 f'Timeout waiting for dispatcher to park at {sync_point}'
@@ -4405,9 +4389,6 @@ class TestCoordinatorTimeout:
             env.cmd('CLIENT', 'UNBLOCK', blocked_client_id, 'TIMEOUT')
             wait_for_client_unblocked(env, blocked_client_id)
 
-            # Release the dispatcher so it schedules the tail into the
-            # already-replied request. The tail must lose the claim, drain the
-            # depleters, and free hreq without a second reply.
             env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', sync_point)
 
             t_query.join(timeout=10)
@@ -4416,23 +4397,19 @@ class TestCoordinatorTimeout:
             env.assertEqual(len(query_result), 1, message="Expected exactly 1 reply from query thread")
             result = query_result[0]
 
-            # Win-claim reply path: 0 rows + a single TIMEOUT warning.
-            env.assertEqual(result['total_results'], 0,
-                            message=f"Expected 0 results, got: {result}")
-            env.assertEqual(result.get('results', []), [],
-                            message=f"Expected no rows, got {result.get('results')}")
+            env.assertEqual(result['total_results'], 10, message=result)
+            env.assertEqual({row['__key'] for row in result['results']},
+                            {f'hybrid_doc{i}' for i in range(10)}, message=result)
             warnings = result.get('warnings', [])
             env.assertEqual(len(warnings), 1,
                             message=f"Expected a single TIMEOUT warning, got: {warnings}")
             env.assertContains('Timeout', warnings[0],
                                message=f"Expected TIMEOUT warning, got: {warnings}")
 
-            # sendChunk_ReplyOnly_HybridEmptyResults bumps the coord
-            # timeout-warning metric exactly once on the win-claim path.
             after_info = info_modules_to_dict(env)
             env.assertEqual(after_info[COORD_WARN_ERR_SECTION][TIMEOUT_WARNING_COORD_METRIC],
                             str(base_warn_coord + 1),
-                            message="Coordinator timeout warning should be +1 (win-claim empty reply)")
+                            message="Coordinator timeout warning should be +1 (recovered reply)")
             _verify_metrics_not_changed(env, env, before_info, [TIMEOUT_WARNING_COORD_METRIC])
         finally:
             try:
@@ -4508,13 +4485,13 @@ class TestCoordinatorTimeout:
             )
 
         blocked_client_id = wait_for_blocked_query_client(env, 'FT.HYBRID')
-        completed_jobs = getCoordThpoolStats(env)['totalJobsDone']
+        freed_before = _get_blocked_request_onfree_count(env)
         try:
             env.cmd('CLIENT', 'UNBLOCK', blocked_client_id, 'TIMEOUT')
             wait_for_client_unblocked(env, blocked_client_id)
             # Both producers and the tail must finish without requiring a shard reply.
             wait_for_condition(
-                lambda: (getCoordThpoolStats(env)['totalJobsDone'] >= completed_jobs + 3,
+                lambda: (_get_blocked_request_onfree_count(env) == freed_before + 1,
                          getCoordThpoolStats(env)),
                 'coordinator cleanup waited for paused shards', timeout=5)
 
@@ -4649,20 +4626,13 @@ class TestCoordinatorTimeout:
         *before* it publishes their ids (shard-side
         ``SET_PAUSE_AFTER_HYBRID_STORE_CURSORS``). The coordinator's arming
         fan-out therefore never arms that shard's cursor reads, while the
-        responsive shards' reads are armed as their mappings arrive and
-        stream to EOF; the merger absorbs their rows and then blocks
-        waiting on the paused shard's stream.
+        responsive shards' rows are consumed into their subquery pipelines.
 
         Protocol:
           1. Pause the chosen shard after hybrid cursor storage.
-          2. Issue FT.HYBRID. Responsive shards publish mappings, their
-             reads run to EOF, and the merger accumulates their rows.
-          3. Poll ``BG_PENDING_REPLIES`` until it equals 1 -- only the
-             paused shard's stream is outstanding (its read placeholder
-             counts as pending until its mapping arms it).
-          4. ``CLIENT UNBLOCK ... TIMEOUT``: the callback takes pipeline
-             ownership and drains accumulated merger entries through the
-             tail without waiting for the outstanding shard.
+          2. Issue FT.HYBRID. Each responsive shard returns one SEARCH batch.
+          3. Wait for RPNet to finish consuming every responsive SEARCH batch.
+          4. Fire the blocked-client timeout and recover the buffered rows.
           5. Resume the shard. Its mapping finally reaches the arming
              callback, which observes the timed-out read iterators and
              deletes the published cursors instead of reading them —
@@ -4674,8 +4644,7 @@ class TestCoordinatorTimeout:
         prefix. ``assert_reply(result, expected_rows)`` is invoked
         after the reply has been parsed; callers assert their
         tail-shape-specific reply expectations. ``expected_rows`` is
-        the number of subquery-0 rows the merger accumulated across
-        responsive shards, which the driver counts deterministically.
+        the total number of documents on the responsive shards.
 
         Shared assertions (single reply, two per-subquery TIMEOUT
         warnings, coord warning counter ``+1``, other metrics unchanged,
@@ -4699,12 +4668,7 @@ class TestCoordinatorTimeout:
             return info['search_global_total_user'] + info['search_global_total_internal']
         baseline_cursor_total = paused_shard_cursor_total()
 
-        # Each responsive shard contributes one subquery-0 (SEARCH *)
-        # reply to the merger's accumulation dict. SEARCH * matches every
-        # local doc and one cursor chunk per shard exhausts the cursor at
-        # this dataset size. The merger keys its dict by doc id (shards
-        # have disjoint key spaces), so accumulated subquery-0 rows =
-        # sum of `hybrid_doc*` keys on responsive shards.
+        # SEARCH * exhausts each responsive shard in one batch for this fixture.
         expected_rows = sum(len(c.execute_command('KEYS', 'hybrid_doc*'))
                             for c in responsive_conns)
 
@@ -4729,6 +4693,9 @@ class TestCoordinatorTimeout:
             'PARAMS', '2', 'BLOB', self.hybrid_query_vec,
         ] + list(agg_steps_suffix)
 
+        batch_point = 'AfterHybridSearchBatch'
+        # Let each batch proceed; HIT_COUNT remains observable after the reader resumes.
+        env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', batch_point, 1).ok()
         query_result = []
         t_query = threading.Thread(
             target=call_and_store,
@@ -4737,10 +4704,9 @@ class TestCoordinatorTimeout:
         )
         t_query.start()
 
-        blocked_client_id = wait_for_blocked_query_client(env, 'FT.HYBRID')
-
         shard_resumed = False
         try:
+            blocked_client_id = wait_for_blocked_query_client(env, 'FT.HYBRID')
             # The chosen shard's worker has created its cursors and is now
             # parked before publishing the mapping.
             wait_for_condition(
@@ -4750,12 +4716,10 @@ class TestCoordinatorTimeout:
                 'Timeout waiting for shard to pause after storing cursors'
             )
 
-            # Wait until only the paused shard's subquery-0 stream remains
-            # outstanding (every responsive shard's stream was armed, read to
-            # EOF, and drained into the merger dict).
             wait_for_condition(
-                lambda: (env.cmd(debug_cmd(), 'BG_PENDING_REPLIES') == 1, {}),
-                'Timeout waiting for responsive shards to admit subquery-0 replies'
+                lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', batch_point)
+                         == len(responsive_conns), {}),
+                'Timeout waiting for the coordinator to consume every responsive SEARCH batch'
             )
 
             # Recover ready merger entries without waiting for the shard's
@@ -4811,6 +4775,7 @@ class TestCoordinatorTimeout:
                 'timed-out hybrid query leaked the paused shard\'s published cursors')
 
         finally:
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', batch_point)
             # Best-effort: resume the shard if we paused it but didn't get to
             # the happy-path resume.
             if not shard_resumed:
@@ -4826,8 +4791,7 @@ class TestCoordinatorTimeout:
     def test_return_strict_timeout_sortby_one_shard_paused_hybrid(self):
         """RETURN_STRICT timeout on FT.HYBRID SORTBY with one shard suspended.
 
-        The empty tail sorter drains the merger's accumulated rows from
-        responsive shards. Recovery must preserve sorting and must not wait
+        Recovery must sort the responsive shards' buffered rows without waiting
         for the suspended shard's cursor mapping. The shared driver also
         checks timeout warnings and cleanup of the late cursor mapping.
         """
