@@ -1100,19 +1100,20 @@ class TestQueryDebugCommands(object):
         env = self.env
         # test we get count * num_shards results with internal only
         timeout_res_count = 4
-        limit = self.env.shardsCount * timeout_res_count + 1
+        limit = self.env.shardsCount * timeout_res_count + 2
 
         def runCmd(cmd, expected_results_count=None):
-            query = [debug_cmd(), 'FT.' + cmd, 'idx', '*', 'LIMIT', 0, limit + 1, "TIMEOUT_AFTER_N", timeout_res_count, "INTERNAL_ONLY", "DEBUG_PARAMS_COUNT", 3]
+            fields = ['LOAD', 1, '@n'] if cmd == 'AGGREGATE' else []
+            query = [debug_cmd(), 'FT.' + cmd, 'idx', '*', *fields, 'LIMIT', 0, limit, "TIMEOUT_AFTER_N", timeout_res_count, "INTERNAL_ONLY", "DEBUG_PARAMS_COUNT", 3]
             res = env.cmd(*query)
             if expected_results_count is not None:
                 self.verifyResultsResp3(res, expected_results_count, f"InternalOnly: FT.{cmd}:")
             else:
-                # RPNet drains any other already-arrived shard batches without waiting.
-                # Arrival order determines how many complete batches are available.
-                env.assertTrue(len(res['results']) in range(
-                    timeout_res_count, self.env.shardsCount * timeout_res_count + 1,
-                    timeout_res_count), message=res)
+                # A shard cursor resets TIMEOUT_AFTER_N on its next read. Already-arrived
+                # batches may therefore fill the coordinator LIMIT, including a partial last batch.
+                values = [row['extra_attributes']['n'] for row in res['results']]
+                env.assertTrue(timeout_res_count <= len(values) <= limit, message=res)
+                env.assertEqual(len(set(values)), len(values), message=res)
                 self.verifyWarning(res, f"InternalOnly: FT.{cmd}:")
 
         # we get timeout_res_count from each shard
