@@ -220,13 +220,13 @@ def _exercise_interrupted_serialization(protocol, coordinator, hybrid=False):
     free_counter = ('GET_COORD_SEARCH_ONFREE_COUNT' if coordinator
                     else 'GET_BLOCKED_REQUEST_ONFREE_COUNT')
 
-    def assert_rows(result, timed_out=False):
+    def assert_rows(result):
         if hybrid:
             rows = (result if protocol == 3 else to_dict(result))['results']
             fields = rows if protocol == 3 else [to_dict(row) for row in rows]
-            # HYBRID stops at the completed row; its tail cannot be drained by the callback.
+            # The sorted tail is already buffered when the first row is serialized.
             env.assertEqual([int(row['n']) for row in fields],
-                            [0] if timed_out else list(range(5)))
+                            list(range(5)))
         elif coordinator:
             ids = ([row['id'] for row in result['results']] if protocol == 3
                    else result[1::3])
@@ -275,7 +275,7 @@ def _exercise_interrupted_serialization(protocol, coordinator, hybrid=False):
                     env.assertIsInstance(outcome[0], redis.ResponseError)
                     env.assertContains('Timeout limit was reached', str(outcome[0]))
                 else:
-                    assert_rows(outcome[0], timed_out=True)
+                    assert_rows(outcome[0])
                 if action == 'timeout':
                     client.send_command('PING')
                     env.assertEqual(client.read_response(), 'PONG')
