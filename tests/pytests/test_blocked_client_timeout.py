@@ -876,8 +876,9 @@ class TestCoordinatorTimeout:
         before_info = info_modules_to_dict(env)
         base_warn_coord = int(before_info[COORD_WARN_ERR_SECTION][TIMEOUT_WARNING_COORD_METRIC])
         _, _, paused_pid, responsive_conns = split_shards_pick_one_paused(env)
-        expected_keys = sorted(key for conn in responsive_conns
-                               for key in conn.execute_command('KEYS', 'hybrid_doc*'))
+        batches = [conn.execute_command('KEYS', 'hybrid_doc*') for conn in responsive_conns]
+        expected_keys = sorted(key for batch in batches for key in batch)
+        expected_batches = sum(bool(batch) for batch in batches)
         shard_to_pause_p = psutil.Process(paused_pid)
 
         # No per-query TIMEOUT: under RETURN-STRICT the deadline is NULL, and the
@@ -893,6 +894,8 @@ class TestCoordinatorTimeout:
         ]
 
         reply = []
+        batch_point = 'AfterHybridSearchBatch'
+        env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', batch_point, 1).ok()
         shard_to_pause_p.suspend()
         try:
             wait_for_condition(
@@ -907,10 +910,10 @@ class TestCoordinatorTimeout:
 
             blocked_client_id = wait_for_blocked_query_client(
                 env, 'FT.HYBRID', 'Client for FT.HYBRID not found')
-            # The large window prevents an early subquery limit. Only the
-            # suspended shard's unarmed stream remains after responsive replies.
+            # Each nonempty responsive shard contributes a single SEARCH batch.
             wait_for_condition(
-                lambda: (env.cmd(debug_cmd(), 'BG_PENDING_REPLIES') == 1, {}),
+                lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', batch_point)
+                         == expected_batches, {}),
                 'Timeout waiting for responsive shards before timeout recovery'
             )
 
@@ -921,6 +924,7 @@ class TestCoordinatorTimeout:
             env.assertFalse(t_query.is_alive(), message="Query thread should have finished")
         finally:
             shard_to_pause_p.resume()
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', batch_point)
             env.cmd('CONFIG', 'SET', ON_TIMEOUT_CONFIG, prev_on_timeout_policy)
 
         env.assertEqual(len(reply), 1, message=f"Expected one reply, got {reply}")
