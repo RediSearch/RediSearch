@@ -73,7 +73,7 @@ void BM_HybridExecutor(benchmark::State &state) {
     return;
   }
   Batch batch{pool, children, workers, rounds, {}, {}};
-  for (auto _ : state) {
+  while (state.KeepRunning()) {
     {
       std::lock_guard<std::mutex> guard(batch.mutex);
       batch.remaining = clients;

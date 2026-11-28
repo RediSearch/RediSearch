@@ -25,9 +25,11 @@ typedef struct {
   void *ctx;
 } HybridTickets;
 
-static void releaseTicket(HybridTickets *group) {
+static void releaseTickets(HybridTickets *group, size_t count) {
   pthread_mutex_lock(&group->lock);
-  const bool last = --group->tickets == 0;
+  RS_ASSERT(group->tickets >= count);
+  group->tickets -= count;
+  const bool last = group->tickets == 0;
   pthread_mutex_unlock(&group->lock);
   if (last) {
     pthread_mutex_destroy(&group->lock);
@@ -66,7 +68,7 @@ static void runTicket(void *data) {
   } else {
     pthread_mutex_unlock(&group->lock);
   }
-  releaseTicket(group);
+  releaseTickets(group, 1);
 }
 
 void HybridExecutor_Run(size_t children, size_t runners, HybridSubmitTicket submit, void *pool,
@@ -90,9 +92,11 @@ void HybridExecutor_Run(size_t children, size_t runners, HybridSubmitTicket subm
                            .ctx = ctx};
   int rc = pthread_mutex_init(&group->lock, NULL);
   RS_ASSERT_ALWAYS(rc == 0);
+  // Rejected tickets stay with the caller until its reserved child has finished.
+  size_t callerTickets = 1;
   for (size_t i = 1; i < runners; ++i) {
-    if (submit(pool, runTicket, group) != 0) releaseTicket(group);
+    if (submit(pool, runTicket, group) != 0) ++callerTickets;
   }
   runClaimedChild(group, 0);
-  releaseTicket(group);
+  releaseTickets(group, callerTickets);
 }
