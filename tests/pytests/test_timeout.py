@@ -21,9 +21,8 @@ def _verify_return_timeout_prefix(protocol):
                              'LOAD', 1, '@n', 'LIMIT', 0, 6,
                              'TIMEOUT_AFTER_N', 3, 'DEBUG_PARAMS_COUNT', 2)
             if protocol == 2:
-                # Streaming RESP2 publishes its count before subsequent Next calls.
-                count = 1 if oom_policy == 'return' else 3
-                env.assertEqual(result, [count, ['n', '0'], ['n', '1'], ['n', '2']])
+                # RESP2 publishes the count after buffering the prefix.
+                env.assertEqual(result, [3, ['n', '0'], ['n', '1'], ['n', '2']])
             else:
                 env.assertEqual(result, {
                     'attributes': [],
@@ -39,13 +38,13 @@ def _verify_return_timeout_prefix(protocol):
 
 @skip(cluster=True)
 def test_return_timeout_prefix_resp2():
-    """RETURN preserves the prefix in both streaming and buffered RESP2 replies."""
+    """RETURN preserves the prefix in buffered RESP2 replies under both OOM policies."""
     _verify_return_timeout_prefix(2)
 
 
 @skip(cluster=True)
 def test_return_timeout_prefix_resp3():
-    """RETURN preserves the prefix and warning in both RESP3 execution modes."""
+    """RETURN preserves the prefix and warning under both OOM policies."""
     _verify_return_timeout_prefix(3)
 
 
