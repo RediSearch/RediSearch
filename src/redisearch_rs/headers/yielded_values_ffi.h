@@ -9,41 +9,9 @@
 #include <stdlib.h>
 #include "index_result_rs.h"
 
-typedef struct RLookupKey RLookupKey;
-
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
-
-/**
- * Appends a single yielded value to the result.
- *
- * # Safety
- *
- * 1. `r` must point to a valid `RSIndexResult` and cannot be null.
- * 2. `key` must be a valid `*const RLookupKey` that outlives the result
- *    (or null).
- */
-void IndexResult_AddYieldedValue(RSIndexResult *r, const RLookupKey *key, double val);
-
-/**
- * Resets aggregate-specific fields on an `RSIndexResult`: doc_id, freq,
- * field_mask, child records, and yielded values.
- *
- * # Safety
- *
- * 1. `r` must point to a valid `RSIndexResult` and cannot be null.
- */
-void IndexResult_ResetAggregate(RSIndexResult *r);
-
-/**
- * Clears all of the result's yielded values.
- *
- * # Safety
- *
- * 1. `r` must point to a valid `RSIndexResult` and cannot be null.
- */
-void IndexResult_ResetYieldedValues(RSIndexResult *r);
 
 /**
  * Returns a read-only slice view of `values` for zero-copy
@@ -58,16 +26,6 @@ void IndexResult_ResetYieldedValues(RSIndexResult *r);
 struct YieldedValuesSlice YieldedValues_AsSlice(const YieldedValues *values);
 
 /**
- * Moves all yielded values from `child` into `parent`, leaving `child` empty.
- *
- * # Safety
- *
- * 1. `parent` must point to a valid `YieldedValues` (e.g. `&result.yieldedValues`).
- * 2. `child` must point to a valid `YieldedValues`, or be null (no-op).
- */
-void YieldedValues_Concat(YieldedValues *parent, YieldedValues *child);
-
-/**
  * Creates an empty [`YieldedValues`]. Does not allocate.
  *
  * Use this to initialize the `yieldedValues` field when constructing an
@@ -78,17 +36,6 @@ void YieldedValues_Concat(YieldedValues *parent, YieldedValues *child);
  * `NULL`.
  */
 YieldedValues YieldedValues_New(void);
-
-/**
- * Finds the first yielded value whose key matches `key` (pointer equality) and
- * replaces its value.
- *
- * # Safety
- *
- * 1. `values` must point to a valid `YieldedValues` (e.g. `&result.yieldedValues`).
- * 2. `key` must point to a valid `RLookupKey`. Compared by pointer identity.
- */
-void YieldedValues_UpdateValue(YieldedValues *values, const RLookupKey *key, double new_value);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -10,7 +10,6 @@ test = false
 bench = false
 
 [dependencies]
-ffi.workspace = true
 index_result.workspace = true
 workspace_hack.workspace = true
 
