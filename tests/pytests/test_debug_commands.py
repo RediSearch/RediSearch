@@ -1112,7 +1112,10 @@ class TestQueryDebugCommands(object):
                 # A shard cursor resets TIMEOUT_AFTER_N on its next read. Already-arrived
                 # batches may therefore fill the coordinator LIMIT, including a partial last batch.
                 values = [row['extra_attributes']['n'] for row in res['results']]
-                env.assertTrue(timeout_res_count <= len(values) <= limit, message=res)
+                if env.isCluster():
+                    env.assertTrue(timeout_res_count <= len(values) <= limit, message=res)
+                else:
+                    env.assertEqual(len(values), timeout_res_count, message=res)
                 env.assertEqual(len(set(values)), len(values), message=res)
                 self.verifyWarning(res, f"InternalOnly: FT.{cmd}:")
 
