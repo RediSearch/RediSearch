@@ -655,6 +655,13 @@ static int rpnetRead(ResultProcessor *self, SearchResult *r, bool draining) {
       }
 
       root = rows = NULL;
+#ifdef ENABLE_ASSERT
+      // The consumer has requested another row after processing the last row of this SEARCH batch.
+      if (!draining && nc->hybridSubquery == RPNET_HYBRID_SEARCH &&
+          PipelineAccess_DebugPause(access, SYNC_POINT_AFTER_HYBRID_SEARCH_BATCH)) {
+        return RS_RESULT_TIMEDOUT;
+      }
+#endif
     }
   }
 
