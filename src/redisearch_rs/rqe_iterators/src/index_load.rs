@@ -17,13 +17,19 @@
 //! [`yielded_values`](RSIndexResult::yielded_values_mut), under the
 //! [`RLookupKey`] pipeline construction resolved for the alias.
 
-use std::{cell::Cell, mem::offset_of, ptr::NonNull, rc::Rc};
+use std::{
+    cell::Cell,
+    mem::{ManuallyDrop, offset_of},
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use ffi::QueryIterator;
-use index_result::RSIndexResult;
+use index_result::{RSIndexResult, SharedString, SharedStringVTable};
 use index_spec::IndexSpecReadGuard;
 use rlookup::{KeyHandleSlot, RLookupKey, RLookupKeyHandle};
 use rqe_core::DocId;
+use value::{SharedValue, Value};
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
@@ -365,4 +371,45 @@ pub fn boxed_new(decorator: IndexLoad<'_, CRQEIterator>) -> NonNull<QueryIterato
         decorator,
         Some(rust_profile_children::<IndexLoad<'_, CRQEIterator>>),
     )
+}
+
+/// [`SharedString`] operations over a string [`SharedValue`], whose raw
+/// pointer is the `RSValue *` C sees.
+///
+/// Only [`shared_string`] hands it out, so every `value` it receives is a
+/// pointer [`SharedValue::into_raw`] returned for a string value.
+static SHARED_VALUE_STRING: SharedStringVTable = SharedStringVTable {
+    retain: |value| {
+        // SAFETY: `value` came from `SharedValue::into_raw` (see above). The
+        // borrowed handle is never dropped, so it releases no reference.
+        let borrowed = ManuallyDrop::new(unsafe { SharedValue::from_raw(value.as_ptr().cast()) });
+        std::mem::forget(SharedValue::clone(&borrowed));
+    },
+    release: |value| {
+        // SAFETY: `value` came from `SharedValue::into_raw` (see above), and
+        // the caller hands over the reference this drops
+        // (`SharedStringVTable::release`).
+        drop(unsafe { SharedValue::from_raw(value.as_ptr().cast()) });
+    },
+    bytes: |value| {
+        // SAFETY: `value` came from `SharedValue::into_raw` (see above), so it
+        // points to a live `Value` while the caller holds a reference
+        // (`SharedStringVTable::bytes`).
+        let value = unsafe { value.cast::<Value>().as_ref() };
+        NonNull::from(
+            value
+                .as_str_bytes()
+                .expect("a `SharedString` holds a string value"),
+        )
+    },
+};
+
+/// A [`SharedString`] holding `bytes`, in a newly allocated [`SharedValue`].
+pub fn shared_string(bytes: Vec<u8>) -> SharedString {
+    let raw = SharedValue::new_string(bytes).into_raw();
+    let raw = NonNull::new(raw.cast_mut().cast()).expect("`SharedValue` pointers are non-null");
+    // SAFETY: 1. `raw` is a string value, and its one reference is handed
+    // over. 2. `SHARED_VALUE_STRING` is sound for a `SharedValue` string, whose
+    // reference count is atomic.
+    unsafe { SharedString::from_raw(raw, &SHARED_VALUE_STRING) }
 }

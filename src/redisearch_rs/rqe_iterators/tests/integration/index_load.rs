@@ -9,7 +9,7 @@
 
 use std::ptr::NonNull;
 
-use index_result::RSIndexResult;
+use index_result::{RSIndexResult, YieldedData, YieldedValues};
 use query_types::QueryNodeType;
 use rlookup::{RLookupKey, RLookupKeyHandle};
 use rqe_iterators::{
@@ -62,7 +62,10 @@ fn sole_yielded_value(result: &RSIndexResult<'_>) -> (*const ffi::RLookupKey, f6
     let key = entry
         .key()
         .expect("the yielded value must carry the bound key");
-    (key as *const _, entry.value())
+    let &YieldedData::Number(value) = entry.value() else {
+        panic!("expected a number, got {:?}", entry.value());
+    };
+    (key as *const _, value)
 }
 
 fn fake_key_ptr(key: &FakeKey) -> *const ffi::RLookupKey {
@@ -493,4 +496,47 @@ fn union_keeps_the_value_when_a_sibling_changes_on_resume(
     let result = it.current().unwrap();
     assert_eq!(result.doc_id, 1);
     assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), 10.0));
+}
+
+#[test]
+fn shared_string_holds_its_bytes() {
+    let string = index_load::shared_string(b"tag\xff".to_vec());
+    assert_eq!(string.as_bytes(), b"tag\xff");
+}
+
+#[test]
+fn shared_string_clone_shares_the_allocation() {
+    let string = index_load::shared_string(b"red".to_vec());
+    let clone = string.clone();
+    assert_eq!(string.as_bytes().as_ptr(), clone.as_bytes().as_ptr());
+    drop(string);
+    assert_eq!(clone.as_bytes(), b"red", "the clone keeps the value alive");
+}
+
+#[test]
+fn string_values_compare_by_content() {
+    let red = YieldedData::String(index_load::shared_string(b"red".to_vec()));
+    let other_red = YieldedData::String(index_load::shared_string(b"red".to_vec()));
+    let blue = YieldedData::String(index_load::shared_string(b"blue".to_vec()));
+
+    assert_eq!(
+        red, other_red,
+        "separate allocations of one value are equal"
+    );
+    assert_ne!(red, blue);
+    assert_ne!(red, YieldedData::Number(0.0));
+}
+
+#[test]
+fn yielded_values_clone_and_reset_share_and_release_strings() {
+    let mut values = YieldedValues::new();
+    values.push_without_key(YieldedData::String(index_load::shared_string(
+        b"red".to_vec(),
+    )));
+
+    let cloned = values.clone();
+    assert_eq!(values, cloned);
+    values.reset();
+    drop(cloned);
+    // Miri reports a leaked or doubly released string.
 }

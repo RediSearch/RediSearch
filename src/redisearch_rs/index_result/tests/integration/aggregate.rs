@@ -119,7 +119,7 @@ fn rebuilt_entries_survive_the_children_being_retagged() {
     );
     assert_eq!(
         parent.yielded_values.get(0).map(|m| m.value()),
-        Some(0.5),
+        Some(&0.5.into()),
         "the yielded values moved out of the children when the aggregate was first \
          built are still here — `reset_aggregate` would have lost them",
     );
