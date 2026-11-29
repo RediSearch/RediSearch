@@ -36,6 +36,7 @@
 #include "util/strconv.h"
 #include "rmutil/rm_assert.h"
 #include "query_internal.h"
+#include "index_loading.h"
 #include "aggregate/aggregate.h"
 #include "suffix.h"
 #include "search_disk.h"
@@ -1181,6 +1182,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       s = sdscatprintf(s, "NUMERIC {%f %s @", f->min, f->minInclusive ? "<=" : "<");
       s = appendFieldName(s, nfFs, qs->nn.subField);
       s = sdscatprintf(s, " %s %f}", f->maxInclusive ? "<=" : "<", f->max);
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
     } break;
     case QN_UNION:
       s = sdscat(s, "UNION {\n");
@@ -1497,6 +1501,10 @@ static int QueryNode_ApplyAttribute(QueryNode *qn, QueryAttribute *attr, QueryEr
     qn->opts.distField = (char *)attr->value;
     attr->value = NULL;
     res = 1;
+
+  } else if (STR_EQCASE(attr->name, attr->namelen, AS_ATTR)) {
+    // Reports its own error, more specific than an unknown attribute.
+    return IndexLoading_ApplyAlias(qn, attr, status);
 
   } else if (qn->type == QN_VECTOR) {
     res = QueryVectorNode_ApplyAttribute(qn->vn.vq, attr, status);
