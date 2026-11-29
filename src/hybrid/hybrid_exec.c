@@ -703,6 +703,12 @@ void sendChunk_hybrid(HybridRequest *hreq, RedisModule_Reply *reply, size_t limi
     }
 
     startPipelineHybrid(hreq, rp, &results, &r, &rc);
+    // A tail stop can skip the merger's wait; subquery errors are read next.
+    for (size_t i = 0; i < hreq->nrequests; i++) {
+      ResultProcessor *d = AREQ_QueryProcessingCtx(hreq->requests[i])->endProc;
+      if (d->type == RP_PROFILE) d = d->upstream;
+      if (d->type == RP_SAFE_DEPLETER) RPSafeDepleter_WaitForCompletion(d);
+    }
     rc = HybridRequest_ApplyOomStop(hreq, rc);
 
     // Refresh the background-scan-OOM capture now that the tail pipeline has
