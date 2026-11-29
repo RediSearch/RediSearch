@@ -80,6 +80,7 @@ typedef struct {
  * matches the whole inner expression. */
 typedef struct {
   t_fieldIndex fieldIndex;  // the NESTED field, as in QueryTagNode
+  bool hasTagTerminal;
   // The numeric filters evaluation builds for the group's terminals, an `arr`. They belong to the
   // node, and so live as long as the AST, which outlives the iterators reading them.
   struct NumericFilter **filters;
