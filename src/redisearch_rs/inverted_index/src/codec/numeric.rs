@@ -389,175 +389,80 @@ fn encode_value<W: Write + std::io::Seek>(
     // Trim trailing zeros from delta so that we store as little as possible
     let end = delta.iter().rposition(|&b| b != 0).map_or(0, |pos| pos + 1);
     let delta = &delta[..end];
-    let delta_bytes = delta.len() as _;
+    let delta_bytes = delta.len() as u8 & 0b111;
+    let header =
+        |type_bits: u8, upper_bits: u8| [(type_bits << 3) | (upper_bits << 5) | delta_bytes];
 
-    let bytes_written = match value {
-        Value::TinyInteger(i) => {
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::Tiny(i),
-            };
-
-            write_all_vectored(
-                &mut writer,
-                [IoSlice::new(&header.pack()), IoSlice::new(delta)],
-            )?
-        }
-        Value::IntegerPositive(i) => {
+    // One write per arm, straight from each representation's own bytes. Copying every value
+    // into a shared buffer for a single write made encoding up to 50% slower in the
+    // `numeric_blocks` and `Encode Numeric` benches.
+    match value {
+        Value::TinyInteger(i) => write_all_vectored(
+            &mut writer,
+            [
+                IoSlice::new(&header(Numeric::TINY_TYPE, i & 0b111)),
+                IoSlice::new(delta),
+            ],
+        ),
+        Value::Integer(sign, i) => {
             let bytes = i.to_le_bytes();
-
             // Trim trailing zeros from bytes to store as little as possible
             let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |pos| pos + 1);
-            let bytes = &bytes[..end];
-
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::IntegerPositive((end - 1) as _),
-            };
+            let typ = sign.pick(Numeric::INT_POS_TYPE, Numeric::INT_NEG_TYPE);
 
             write_all_vectored(
                 &mut writer,
                 [
-                    IoSlice::new(&header.pack()),
+                    IoSlice::new(&header(typ, (end - 1) as u8)),
                     IoSlice::new(delta),
-                    IoSlice::new(bytes),
+                    IoSlice::new(&bytes[..end]),
                 ],
-            )?
+            )
         }
-        Value::IntegerNegative(i) => {
-            let bytes = i.to_le_bytes();
-
-            // Trim trailing zeros from bytes to store as little as possible
-            let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |pos| pos + 1);
-            let bytes = &bytes[..end];
-
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::IntegerNegative((end - 1) as _),
-            };
-
-            write_all_vectored(
-                &mut writer,
-                [
-                    IoSlice::new(&header.pack()),
-                    IoSlice::new(delta),
-                    IoSlice::new(bytes),
-                ],
-            )?
-        }
-        Value::Float32Positive(value) => {
-            let bytes = value.to_le_bytes();
-
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::Float32Positive,
-            };
-
-            write_all_vectored(
-                &mut writer,
-                [
-                    IoSlice::new(&header.pack()),
-                    IoSlice::new(delta),
-                    IoSlice::new(&bytes),
-                ],
-            )?
-        }
-        Value::Float32Negative(value) => {
-            let bytes = value.to_le_bytes();
-
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::Float32Negative,
-            };
-
-            write_all_vectored(
-                &mut writer,
-                [
-                    IoSlice::new(&header.pack()),
-                    IoSlice::new(delta),
-                    IoSlice::new(&bytes),
-                ],
-            )?
-        }
-        Value::Float64Positive(value) => {
-            let bytes = value.to_le_bytes();
-
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::Float64Positive,
-            };
-
-            write_all_vectored(
-                &mut writer,
-                [
-                    IoSlice::new(&header.pack()),
-                    IoSlice::new(delta),
-                    IoSlice::new(&bytes),
-                ],
-            )?
-        }
-        Value::Float64Negative(value) => {
-            let bytes = value.to_le_bytes();
-
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::Float64Negative,
-            };
-
-            write_all_vectored(
-                &mut writer,
-                [
-                    IoSlice::new(&header.pack()),
-                    IoSlice::new(delta),
-                    IoSlice::new(&bytes),
-                ],
-            )?
-        }
-        Value::FloatInfinity => {
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::FloatInfinite,
-            };
-
-            write_all_vectored(
-                &mut writer,
-                [IoSlice::new(&header.pack()), IoSlice::new(delta)],
-            )?
-        }
-        Value::FloatNegInfinity => {
-            let header = Header {
-                delta_bytes,
-                typ: HeaderType::FloatNegInfinite,
-            };
-
-            write_all_vectored(
-                &mut writer,
-                [IoSlice::new(&header.pack()), IoSlice::new(delta)],
-            )?
-        }
-        Value::DecimalPositive(decimal) | Value::DecimalNegative(decimal) => {
-            let typ = if matches!(value, Value::DecimalPositive(_)) {
-                HeaderType::DecimalPositive
-            } else {
-                HeaderType::DecimalNegative
-            };
-            let header = Header { delta_bytes, typ };
-            let mut bytes = [0; 9];
-            bytes[0] = decimal.info();
-            bytes[1..].copy_from_slice(&decimal.mantissa.to_le_bytes());
-
-            write_all_vectored(
-                &mut writer,
-                [
-                    IoSlice::new(&header.pack()),
-                    IoSlice::new(delta),
-                    IoSlice::new(&bytes[..1 + decimal.mantissa_bytes()]),
-                ],
-            )?
-        }
-    };
-
-    Ok(bytes_written)
+        Value::Float32(sign, f) => write_all_vectored(
+            &mut writer,
+            [
+                IoSlice::new(&header(
+                    Numeric::FLOAT_TYPE,
+                    sign.pick(FLOAT32_POSITIVE, FLOAT32_NEGATIVE),
+                )),
+                IoSlice::new(delta),
+                IoSlice::new(&f.to_le_bytes()),
+            ],
+        ),
+        Value::Float64(sign, f) => write_all_vectored(
+            &mut writer,
+            [
+                IoSlice::new(&header(
+                    Numeric::FLOAT_TYPE,
+                    sign.pick(FLOAT64_POSITIVE, FLOAT64_NEGATIVE),
+                )),
+                IoSlice::new(delta),
+                IoSlice::new(&f.to_le_bytes()),
+            ],
+        ),
+        Value::Infinity(sign) => write_all_vectored(
+            &mut writer,
+            [
+                IoSlice::new(&header(
+                    Numeric::FLOAT_TYPE,
+                    sign.pick(FLOAT_INFINITE, FLOAT_NEGATIVE_INFINITE),
+                )),
+                IoSlice::new(delta),
+            ],
+        ),
+        Value::Decimal(sign, decimal) => write_all_vectored(
+            &mut writer,
+            [
+                IoSlice::new(&header(
+                    Numeric::FLOAT_TYPE,
+                    sign.pick(DECIMAL_POSITIVE, DECIMAL_NEGATIVE),
+                )),
+                IoSlice::new(delta),
+                IoSlice::new(decimal.value_bytes().as_slice()),
+            ],
+        ),
+    }
 }
 
 impl Decoder for Numeric {
@@ -829,16 +734,58 @@ impl FromSlice for f64 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Value {
     TinyInteger(u8),
-    IntegerPositive(u64),
-    IntegerNegative(u64),
-    Float32Positive(f32),
-    Float32Negative(f32),
-    Float64Positive(f64),
-    Float64Negative(f64),
-    FloatInfinity,
-    FloatNegInfinity,
-    DecimalPositive(Decimal),
-    DecimalNegative(Decimal),
+    Integer(Sign, u64),
+    Float32(Sign, f32),
+    Float64(Sign, f64),
+    Infinity(Sign),
+    Decimal(Sign, Decimal),
+}
+
+/// The sign of a [`Value`] whose magnitude is stored separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    Positive,
+    Negative,
+}
+
+impl Sign {
+    /// The sign bit of `v`, so `-0.0` is [`Sign::Negative`].
+    const fn of(v: f64) -> Self {
+        if v.is_sign_positive() {
+            Self::Positive
+        } else {
+            Self::Negative
+        }
+    }
+
+    /// `magnitude` with this sign.
+    const fn apply(self, magnitude: f64) -> f64 {
+        match self {
+            Self::Positive => magnitude,
+            Self::Negative => magnitude.copysign(-1.0),
+        }
+    }
+
+    /// The header code for this sign, out of a positive and negative pair.
+    const fn pick(self, positive: u8, negative: u8) -> u8 {
+        match self {
+            Self::Positive => positive,
+            Self::Negative => negative,
+        }
+    }
+}
+
+/// The bytes a [`Decimal`] writes after the delta.
+struct DecimalBytes {
+    /// Room for the info byte and a full mantissa.
+    bytes: [u8; 1 + size_of::<u64>()],
+    len: usize,
+}
+
+impl DecimalBytes {
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 /// The magnitude of a non-integer value, stored as `mantissa / 10^scale`. See the
@@ -914,17 +861,25 @@ impl Decimal {
         if bytes == 0 { 1 } else { bytes }
     }
 
-    /// The info byte, see the [decimal layout](self#decimal-value).
-    const fn info(self) -> u8 {
-        (self.scale << 3) | (self.mantissa_bytes() as u8 - 1)
+    /// The info byte followed by the trimmed mantissa, see the
+    /// [decimal layout](self#decimal-value).
+    fn value_bytes(self) -> DecimalBytes {
+        let mantissa_bytes = self.mantissa_bytes();
+        let mut bytes = [0; 1 + size_of::<u64>()];
+        bytes[0] = (self.scale << 3) | (mantissa_bytes as u8 - 1);
+        bytes[1..].copy_from_slice(&self.mantissa.to_le_bytes());
+        DecimalBytes {
+            bytes,
+            len: 1 + mantissa_bytes,
+        }
     }
 
-    /// The scale an [info byte](Decimal::info) holds.
+    /// The scale an info byte from [`Decimal::value_bytes`] holds.
     const fn scale_of(info: u8) -> u8 {
         (info >> 3) & 0b111
     }
 
-    /// The number of mantissa bytes that follow an [info byte](Decimal::info).
+    /// The number of mantissa bytes that follow an info byte from [`Decimal::value_bytes`].
     const fn mantissa_bytes_of(info: u8) -> usize {
         (info & 0b111) as usize + 1
     }
@@ -932,6 +887,7 @@ impl Decimal {
 
 impl Value {
     fn from(value: f64, compress_floats: bool) -> Self {
+        let sign = Sign::of(value);
         let abs_val = value.abs();
         let u64_val = abs_val as u64;
 
@@ -940,29 +896,19 @@ impl Value {
 
             if tiny_int as f64 == value {
                 Value::TinyInteger(u64_val as u8)
-            } else if value.is_sign_negative() {
-                Value::IntegerNegative(u64_val)
             } else {
-                Value::IntegerPositive(u64_val)
+                Value::Integer(sign, u64_val)
             }
+        } else if abs_val == f64::INFINITY {
+            Value::Infinity(sign)
         } else {
-            match value {
-                f64::INFINITY => Value::FloatInfinity,
-                f64::NEG_INFINITY => Value::FloatNegInfinity,
-                v => {
-                    let float = Float::new(abs_val, compress_floats);
+            let float = Float::new(abs_val, compress_floats);
 
-                    match Decimal::exact(abs_val) {
-                        Some(decimal) if 1 + decimal.mantissa_bytes() < float.value_bytes() => {
-                            if v.is_sign_positive() {
-                                Value::DecimalPositive(decimal)
-                            } else {
-                                Value::DecimalNegative(decimal)
-                            }
-                        }
-                        _ => float.with_sign_of(v),
-                    }
+            match Decimal::exact(abs_val) {
+                Some(decimal) if 1 + decimal.mantissa_bytes() < float.value_bytes() => {
+                    Value::Decimal(sign, decimal)
                 }
+                _ => float.with_sign(sign),
             }
         }
     }
@@ -975,16 +921,11 @@ impl Value {
     const fn to_f64(self) -> f64 {
         match self {
             Value::TinyInteger(i) => i as f64,
-            Value::IntegerPositive(i) => i as f64,
-            Value::IntegerNegative(i) => (i as f64).copysign(-1.0),
-            Value::Float32Positive(f) => f as f64,
-            Value::Float32Negative(f) => f.copysign(-1.0) as f64,
-            Value::Float64Positive(f) => f,
-            Value::Float64Negative(f) => f.copysign(-1.0),
-            Value::FloatInfinity => f64::INFINITY,
-            Value::FloatNegInfinity => f64::NEG_INFINITY,
-            Value::DecimalPositive(d) => d.to_f64(),
-            Value::DecimalNegative(d) => d.to_f64().copysign(-1.0),
+            Value::Integer(sign, i) => sign.apply(i as f64),
+            Value::Float32(sign, f) => sign.apply(f as f64),
+            Value::Float64(sign, f) => sign.apply(f),
+            Value::Infinity(sign) => sign.apply(f64::INFINITY),
+            Value::Decimal(sign, d) => sign.apply(d.to_f64()),
         }
     }
 }
@@ -1038,36 +979,14 @@ impl Float {
         }
     }
 
-    /// The [`Value`] holding this magnitude with the sign of `v`.
-    const fn with_sign_of(self, v: f64) -> Value {
+    /// The [`Value`] holding this magnitude with `sign`.
+    const fn with_sign(self, sign: Sign) -> Value {
         match self {
             Self::Zero => Value::TinyInteger(0),
-            Self::F32(f) if v.is_sign_positive() => Value::Float32Positive(f),
-            Self::F32(f) => Value::Float32Negative(f),
-            Self::F64(f) if v.is_sign_positive() => Value::Float64Positive(f),
-            Self::F64(f) => Value::Float64Negative(f),
+            Self::F32(f) => Value::Float32(sign, f),
+            Self::F64(f) => Value::Float64(sign, f),
         }
     }
-}
-
-enum HeaderType {
-    Tiny(u8),
-    Float32Positive,
-    Float32Negative,
-    Float64Positive,
-    Float64Negative,
-    FloatInfinite,
-    FloatNegInfinite,
-    IntegerPositive(u8),
-    IntegerNegative(u8),
-    DecimalPositive,
-    DecimalNegative,
-}
-
-/// Binary header for numeric encoding. See the [header layout](self#header-layout) for the bit layout used.
-struct Header {
-    delta_bytes: u8,
-    typ: HeaderType,
 }
 
 const FLOAT32_POSITIVE: u8 = 0b000;
@@ -1078,62 +997,6 @@ const FLOAT_INFINITE: u8 = 0b001;
 const FLOAT_NEGATIVE_INFINITE: u8 = 0b011;
 const DECIMAL_POSITIVE: u8 = 0b101;
 const DECIMAL_NEGATIVE: u8 = 0b111;
-
-impl ToBytes<1> for Header {
-    fn pack(self) -> [u8; 1] {
-        let mut packed = 0;
-        packed |= self.delta_bytes & 0b111; // 3 bits for delta bytes
-
-        match self.typ {
-            HeaderType::Tiny(t) => {
-                packed |= Numeric::TINY_TYPE << 3; // 2 bits for type
-                packed |= (t & 0b111) << 5; // 3 bits for value
-            }
-            HeaderType::IntegerPositive(b) => {
-                packed |= Numeric::INT_POS_TYPE << 3; // 2 bits for type
-                packed |= (b & 0b111) << 5; // 3 bits for value bytes
-            }
-            HeaderType::IntegerNegative(b) => {
-                packed |= Numeric::INT_NEG_TYPE << 3; // 2 bits for type
-                packed |= (b & 0b111) << 5; // 3 bits for value bytes
-            }
-            HeaderType::Float32Positive => {
-                packed |= Numeric::FLOAT_TYPE << 3; // 2 bits for type
-                packed |= FLOAT32_POSITIVE << 5; // 3 bits for small float
-            }
-            HeaderType::Float32Negative => {
-                packed |= Numeric::FLOAT_TYPE << 3; // 2 bits for type
-                packed |= FLOAT32_NEGATIVE << 5; // 3 bits for small negative float
-            }
-            HeaderType::Float64Positive => {
-                packed |= Numeric::FLOAT_TYPE << 3; // 2 bits for type
-                packed |= FLOAT64_POSITIVE << 5; // 3 bits for big float
-            }
-            HeaderType::Float64Negative => {
-                packed |= Numeric::FLOAT_TYPE << 3; // 2 bits for type
-                packed |= FLOAT64_NEGATIVE << 5; // 3 bits for big negative float
-            }
-            HeaderType::FloatInfinite => {
-                packed |= Numeric::FLOAT_TYPE << 3; // 2 bits for type
-                packed |= FLOAT_INFINITE << 5; // 3 bits for infinite
-            }
-            HeaderType::FloatNegInfinite => {
-                packed |= Numeric::FLOAT_TYPE << 3; // 2 bits for type
-                packed |= FLOAT_NEGATIVE_INFINITE << 5; // 3 bits for negative infinite
-            }
-            HeaderType::DecimalPositive => {
-                packed |= Numeric::FLOAT_TYPE << 3; // 2 bits for type
-                packed |= DECIMAL_POSITIVE << 5; // 3 bits for positive decimal
-            }
-            HeaderType::DecimalNegative => {
-                packed |= Numeric::FLOAT_TYPE << 3; // 2 bits for type
-                packed |= DECIMAL_NEGATIVE << 5; // 3 bits for negative decimal
-            }
-        }
-
-        [packed]
-    }
-}
 
 /// Writes all slices in `bufs` to the writer, advancing the slices as they are written.
 #[inline(always)]
