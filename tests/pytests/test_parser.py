@@ -848,6 +848,31 @@ def test_invalid_query_attributes(env):
         .contains('Invalid attribute')
 
 @skip(cluster=True)
+def test_query_local_slop_range(env):
+    """Check that phrase slop is validated before narrowing to a signed 32-bit value."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'exact', 'body', 'alpha beta')
+    conn.execute_command('HSET', 'one-gap', 'body', 'alpha middle beta')
+    conn.execute_command('HSET', 'two-gap', 'body', 'alpha middle one beta')
+
+    phrase = '@body:(alpha beta)=>{{$slop:{};$inorder:true}}'
+    max_slop = 2**31 - 1
+    expected = [3, 'exact', 'one-gap', 'two-gap']
+    for dialect in (1, 2):
+        result = env.cmd('FT.SEARCH', 'idx', phrase.format(max_slop), 'NOCONTENT', 'DIALECT', dialect)
+        env.assertEqual([result[0], *sorted(result[1:])], expected)
+        for slop in (max_slop + 1, 2**32 + 1):
+            env.expect('FT.SEARCH', 'idx', phrase.format(slop), 'DIALECT', dialect).error() \
+                .contains(f'SEARCH_SYNTAX Invalid value ({slop}) for `slop`')
+
+    result = env.cmd('FT.SEARCH', 'idx', phrase.format(-1), 'NOCONTENT', 'SLOP', 1, 'DIALECT', 2)
+    env.assertEqual([result[0], *sorted(result[1:])], [2, 'exact', 'one-gap'])
+
+    env.expect('FT.SEARCH', 'idx', phrase.format('$p'), 'PARAMS', 2, 'p', max_slop + 1,
+               'DIALECT', 2).error().contains(f'SEARCH_SYNTAX Invalid value ({max_slop + 1}) for `slop`')
+
+@skip(cluster=True)
 def test_explain_with_inkeys(env):
     """FT.EXPLAIN with INKEYS renders IDS node in the explain output."""
     conn = getConnectionByEnv(env)
