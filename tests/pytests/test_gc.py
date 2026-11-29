@@ -1803,6 +1803,86 @@ def testGCRecreatedIndexStartsWithoutOverrides():
     env.assertEqual(gcCycles(env, 'idx'), 0, message="the dropped index's threshold applied")
 
 
+def gcSettingsInfo(env, idx):
+    """FT.INFO's gc_settings as nested dicts. A RESP3 reply is returned as it comes, so a
+    comparison with dicts fails unless it holds maps; RESP2 has a flat key-value list at each
+    level."""
+    section = index_info(env, idx)['gc_settings']
+    if env.protocol == 3:
+        return section
+    return {name: to_dict(value) for name, value in to_dict(section).items()}
+
+
+def gcInfo(run_interval, clean_threshold):
+    """The gc_settings of FT.INFO for these (override, effective) pairs."""
+    return {name: {'override': override, 'effective': effective}
+            for name, (override, effective) in (('run_interval', run_interval),
+                                                ('clean_threshold', clean_threshold))}
+
+
+def infoReportsGCSettings(policy, protocol):
+    """FT.INFO reports each setting's override, null when inherited, and the value the index
+    uses: the override, or the active policy's global value as it is now."""
+    env = Env(moduleArgs=f'GC_POLICY {policy}', protocol=protocol)
+    saved = {p: [int(to_dict(env.cmd('CONFIG', 'GET', name))[name])
+                 for name in GC_GLOBAL_CONFIGS[p]] for p in GC_GLOBAL_CONFIGS}
+    try:
+        setGlobalGC(env, policy, run_interval=20, clean_threshold=30)
+        setGlobalGC(env, otherPolicy(policy), run_interval=40, clean_threshold=50)
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo((None, 20), (None, 30)))
+        setGlobalGC(env, policy, run_interval=21, clean_threshold=31)
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo((None, 21), (None, 31)),
+                        message='an inherited value did not follow CONFIG SET')
+
+        alterGC(env, 'idx', 'RUN_INTERVAL', 7, 'CLEAN_THRESHOLD', 0).ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo((7, 7), (0, 0)))
+        setGlobalGC(env, policy, run_interval=22, clean_threshold=32)
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo((7, 7), (0, 0)),
+                        message='an override followed CONFIG SET')
+
+        alterGC(env, 'idx', 'CLEAN_THRESHOLD', 'DEFAULT').ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo((7, 7), (None, 32)))
+
+        env.expect('FT.CREATE', 'tmp', 'TEMPORARY', 1000, 'SCHEMA', 't', 'TEXT').ok()
+        info = index_info(env, 'tmp')
+        env.assertFalse('gc_settings' in info, message=info)
+    finally:
+        for p, (interval, threshold) in saved.items():
+            setGlobalGC(env, p, run_interval=interval, clean_threshold=threshold)
+
+
+def testGCInfoReportsSettingsForkResp2():
+    infoReportsGCSettings('FORK', 2)
+
+
+@skip(redis_less_than='7.0.0')
+def testGCInfoReportsSettingsForkResp3():
+    infoReportsGCSettings('FORK', 3)
+
+
+def testGCInfoReportsSettingsThreadResp2():
+    infoReportsGCSettings('THREAD', 2)
+
+
+@skip(redis_less_than='7.0.0')
+def testGCInfoReportsSettingsThreadResp3():
+    infoReportsGCSettings('THREAD', 3)
+
+
+def testGCInfoReportsTheCappedInterval():
+    """A FORK global above GC_MAX_INTERVAL_SEC is reported as the interval the timer uses."""
+    env = gcPolicyEnv('FORK')
+    try:
+        setGlobalGC(env, 'FORK', run_interval=2**63 - 1)
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx')['run_interval'],
+                        {'override': None, 'effective': GC_MAX_INTERVAL_SEC})
+        env.assertEqual(gcTimer(env, 'idx')['interval_ms'], GC_MAX_INTERVAL_SEC * 1000)
+    finally:
+        setGlobalGC(env, 'FORK', run_interval=1000)
+
+
 @skip(cluster=True)
 def testGCAlterWithoutGC():
     """A node started with search-no-gc accepts and stores the override, for a node that
@@ -1814,6 +1894,9 @@ def testGCAlterWithoutGC():
     env.expect(debug_cmd(), 'GC_TIMER_INFO', 'idx').error().contains('GC is not available')
     env.expect('DEBUG', 'RELOAD').ok()
     env.expect('FT._LIST').equal(['idx'])
+    settings = gcSettingsInfo(env, 'idx')
+    env.assertEqual(settings['clean_threshold'], {'override': 0, 'effective': 0})
+    env.assertEqual(settings['run_interval']['override'], None, message=settings)
 
 
 def overridesKept(env, idx, interval, message):
