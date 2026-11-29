@@ -676,6 +676,33 @@ fn decimal_not_shorter_keeps_f64() {
     assert_eq!(buf.get_ref()[0], 0b100_01_000, "should stay an f64");
 }
 
+/// With float compression on, an exact decimal still wins when it is shorter than the lossy
+/// `f32`, and the `f32` wins when the decimal is not shorter.
+#[test]
+fn compression_picks_the_shorter_of_decimal_and_f32() {
+    let encode = |value: f64| {
+        let mut buf = Cursor::new(Vec::new());
+        let record = RSIndexResult::build_numeric(value).build();
+        NumericFloatCompression::encode(&mut buf, NumericDelta::from_u64(0).unwrap(), &record)
+            .expect("to encode numeric record");
+        buf.into_inner()
+    };
+
+    // One mantissa byte plus the info byte, against the four bytes of an f32.
+    let short = encode(0.3);
+    assert!(is_decimal_header(short[0]), "header: {:#010b}", short[0]);
+    assert_eq!(short.len(), 1 + 2);
+    assert_eq!(
+        round_trip::<NumericFloatCompression>(0.3).to_bits(),
+        0.3f64.to_bits()
+    );
+
+    // Four mantissa bytes plus the info byte, one more than the f32.
+    let long = encode(-73.993896);
+    assert_eq!(long[0], 0b010_01_000, "should be a negative f32");
+    assert_eq!(long.len(), 1 + 4);
+}
+
 /// Whether `header` marks a [decimal value](super#decimal-value), of either sign.
 const fn is_decimal_header(header: u8) -> bool {
     header & 0b101_11_000 == 0b101_01_000
