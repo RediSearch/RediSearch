@@ -62,14 +62,12 @@ class Shape:
     the complete result holds (None: not pinned, as for an approximate HNSW search); `group`
     names the test that runs the shape; `top_k` is the K of a KNN that does not reach every doc.
     `counted`: the reply's total_results is the match or group count (FT.SEARCH, WITHCOUNT,
-    GROUPBY). `prefix`: a stopped standalone reply is a prefix of the complete result or of the
-    index order (not so behind the numeric sort optimizer, which reads by numeric range)."""
+    GROUPBY)."""
     def __init__(self, kind, query, key, order=None, cursor=False, profile=False,
-                 docs=range(N_DOCS), group='core', top_k=None, counted=None, prefix=True):
+                 docs=range(N_DOCS), group='core', top_k=None, counted=None):
         self.kind, self.query, self.key, self.order, self.top_k = kind, query, key, order, top_k
         self.cursor, self.profile, self.group = cursor, profile, group
         self.counted = (kind in ('search', 'groupby')) if counted is None else counted
-        self.prefix = prefix
         self.docs = None if docs is None else set(docs)
         self.index = query[1]
 
@@ -190,7 +188,7 @@ SHAPES = {
                          docs=range(N_BIG), group='big'),
     'big_large_limit': Shape('search', _search('big', '*', 'SORTBY', 'n', 'DESC',
                                                limit=LARGE_LIMIT), 'id', 'desc',
-                             docs=range(N_BIG), group='big', prefix=False),
+                             docs=range(N_BIG), group='big'),
     'big_knn_flat': Shape('search', _knn('big', 'vf', BIG_K, '*'), 'id', 'asc',
                           docs=range(BIG_K), group='big', top_k=BIG_K),
     'big_knn_hnsw': Shape('search', _knn('big', 'vh', BIG_K, '*', 'EF_RUNTIME', BIG_EF_RUNTIME),
@@ -264,6 +262,7 @@ def _run_once(env, shape):
         return got
 
     rows, warnings, reads, embedded = [], [] if env.protocol == 3 else None, [], False
+    total = None
     read_rows = []
     try:
         res, cid = env.cmd(*shape.query)
@@ -271,7 +270,9 @@ def _run_once(env, shape):
         return Reply(error=str(e))
     for _ in range(MAX_CURSOR_READS):
         embedded |= _has_error(res)
-        chunk, chunk_warnings, _ = _parse(shape, res)
+        chunk, chunk_warnings, chunk_total = _parse(shape, res)
+        if total is None:
+            total = chunk_total
         rows += chunk
         read_rows.append(len(chunk))
         if warnings is not None:
@@ -282,12 +283,12 @@ def _run_once(env, shape):
         try:
             res, cid = env.cmd('FT.CURSOR', 'READ', shape.index, cid)
         except redis_exceptions.ResponseError as e:
-            got = Reply(rows, warnings, error=str(e), reads=reads)
+            got = Reply(rows, warnings, error=str(e), total=total, reads=reads)
             got.embedded_error = embedded
             return got
     else:
         env.assertTrue(False, message=('cursor did not end', shape.query))
-    got = Reply(rows, warnings, reads=reads)
+    got = Reply(rows, warnings, total=total, reads=reads)
     got.embedded_error = embedded
     got.read_rows = read_rows
     return got
@@ -365,11 +366,6 @@ def _canonical(value):
     if isinstance(value, (list, tuple)):
         return repr(sorted(_canonical(v) for v in value))
     return repr(value)
-
-
-def _is_subsequence(keys, of):
-    it = iter(of)
-    return all(k in it for k in keys)
 
 
 class Cell:
@@ -504,13 +500,8 @@ class Cell:
         sending keeps a prefix of the complete result: j = all. With one stopped process this
         holds per shard in a cluster too: a shard's stage, or the coordinator's, which holds a
         prefix of each shard's stream. Under pressure on every process the coordinator may stop
-        part-way through what a stopped shard sent, so any j in between.
-        Shapes read by numeric range (Shape.prefix) keep only the complete result's relative
-        order."""
+        part-way through what a stopped shard sent, so any j in between."""
         env = self.env
-        if not self.shape.prefix:
-            env.assertTrue(_is_subsequence(keys, complete_keys), message=('order not kept',) + msg)
-            return
         rank = {k: r for r, k in enumerate(complete_keys)}
         def sent(j):
             held = sorted(index_order[:j], key=lambda k: rank.get(k, len(rank) + _doc_number(k)))
@@ -634,9 +625,9 @@ def _matrix(env, where, group):
     `where`."""
     shapes = [name for name, shape in SHAPES.items() if shape.group == group]
     saved = {name: _get_config(env, name) for name in CONFIGS}
-    _create_indexes(env, big=group == 'big')
     targets = _targets(env, where)
     try:
+        _create_indexes(env, big=group == 'big')
         verify_command_OK_on_all_shards(env, config_cmd(), 'SET', 'TIMEOUT', TIMEOUT_MS)
         # The complete results, the oracle of every cell; each cell's unpressured run must equal
         # them under its own policies.
@@ -776,6 +767,9 @@ def _define_tests():
                     # process.
                     continue
                 def test(env, where=where, group=group):
+                    if group in BIG_DATA_GROUPS and env.isCluster() and env.shardsCount != 3:
+                        # N_BIG is sized so that each of 3 shards holds more than the read interval.
+                        env.skip()
                     _matrix(env, where, group)
                 test.__name__ = f'test_matrix_{name}_{group}_resp{protocol}'
                 test.__doc__ = (f'The {group} shapes with pressure on {where} '
