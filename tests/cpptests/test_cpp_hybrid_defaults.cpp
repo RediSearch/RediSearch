@@ -74,7 +74,8 @@ protected:
   HybridRequest *parseCommand(RMCK::ArgvList& args) {
     QueryError status = QueryError_Default();
 
-    result = MakeDefaultHybridRequest(sctx, args, args.size());
+    result = MakeDefaultHybridRequest(sctx, args, args.size(), 2);
+    parseCtx.hreq = result;
     parseCtx.search = result->requests[0];
     parseCtx.vector = result->requests[1];
     parseCtx.tailPlan = &result->tailPipeline->ap;
@@ -83,6 +84,7 @@ protected:
     EXPECT_TRUE(result->sctx != NULL) << "Failed to create search context";
 
     ParseHybridCommandCtx cmd = {0};
+    cmd.hreq = result;
     cmd.search = result->requests[0];
     cmd.vector = result->requests[1];
     cmd.tailPlan = &result->tailPipeline->ap;

@@ -19,6 +19,7 @@ extern "C" {
 #include "profile/options.h"
 #include "vector_index.h"
 #include "hybrid/hybrid_scoring.h"
+#include "hybrid/hybrid_arm.h"
 
 // Resolved COMBINE parameters captured on the coordinator, used to reconstruct
 // an old-shard-compatible COMBINE clause on the wire (see HybridRequest_buildMRCommand).
@@ -52,7 +53,19 @@ typedef struct {
   // appended.
   bool forwardTimeout;
   long long timeoutMS;
+  // The arms to copy from argv, in command order. With none, the first SEARCH and the first
+  // VSIM are copied, which is the whole of the stable two-arm syntax.
+  struct {
+    uint32_t offset;  // index in argv of the arm's SEARCH or VSIM keyword
+    uint32_t endOffset;
+    uint32_t kOffset;
+    bool isSearch;
+  } arms[HYBRID_MAX_SUBQUERIES];
+  size_t numArms;
 } HybridShardWireParams;
+
+struct HybridRequest;
+void HybridShardWireParams_SetArms(HybridShardWireParams *params, const struct HybridRequest *hreq);
 
 // Builds the per-shard MR command from the coordinator's parsed hybrid request.
 // The function transforms
@@ -61,7 +74,7 @@ typedef struct {
 //   _FT.HYBRID index SEARCH query VSIM field vector WITHCURSOR _NUM_SSTRING
 //   _INDEX_PREFIXES ...
 // and stores the index of the K value argument in the MRCommand (via
-// outKArgIndex) for later modification by the command modifier callback in the
+// outKIndices) for later modification by the command modifier callback in the
 // SHARD_K_RATIO optimization.
 //
 // argv/argc are the raw client command; `shardWireParams` (required, non-NULL) carries the
@@ -69,7 +82,7 @@ typedef struct {
 // parse time).
 void HybridRequest_buildMRCommand(RedisModuleString **argv, int argc,
                                   const HybridShardWireParams *shardWireParams, MRCommand *xcmd,
-                                  arrayof(char *) serialized, IndexSpec *sp, int *outKArgIndex);
+                                  arrayof(char *) serialized, IndexSpec *sp, int outKIndices[HYBRID_MAX_SUBQUERIES]);
 
 #ifdef __cplusplus
 }

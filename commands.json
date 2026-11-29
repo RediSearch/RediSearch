@@ -2246,12 +2246,17 @@
     "group": "search"
   },
   "FT.HYBRID": {
-    "summary": "Performs hybrid search combining text search and vector similarity search",
-    "complexity": "O(N+M) where N is the complexity of the text search and M is the complexity of the vector search",
+    "summary": "Combines SEARCH and VSIM, or a counted sequence of two to ten dense VSIM KNN queries",
+    "complexity": "Depends on the cost of executing each subquery and merging their result sets",
     "arguments": [
       {
         "name": "index",
         "type": "string"
+      },
+      {
+        "name": "subquery_count",
+        "type": "integer",
+        "optional": true
       },
       {
         "name": "search_clause",
@@ -2278,7 +2283,8 @@
             "token": "YIELD_SCORE_AS",
             "optional": true
           }
-        ]
+        ],
+        "optional": true
       },
       {
         "name": "vsim_clause",
@@ -2441,7 +2447,8 @@
               }
             ]
           }
-        ]
+        ],
+        "multiple": true
       },
       {
         "name": "combine",
@@ -2481,6 +2488,23 @@
                     "type": "integer",
                     "token": "WINDOW",
                     "optional": true
+                  },
+                  {
+                    "name": "positional_weights",
+                    "type": "block",
+                    "token": "WEIGHTS",
+                    "arguments": [
+                      {
+                        "name": "count",
+                        "type": "integer"
+                      },
+                      {
+                        "name": "weight",
+                        "type": "double",
+                        "multiple": true
+                      }
+                    ],
+                    "optional": true
                   }
                 ]
               },
@@ -2499,18 +2523,40 @@
                   },
                   {
                     "name": "weights",
-                    "type": "block",
+                    "type": "oneof",
                     "optional": true,
                     "arguments": [
                       {
-                        "name": "alpha",
-                        "type": "double",
-                        "token": "ALPHA"
+                        "name": "alpha_beta",
+                        "type": "block",
+                        "arguments": [
+                          {
+                            "name": "alpha",
+                            "type": "double",
+                            "token": "ALPHA"
+                          },
+                          {
+                            "name": "beta",
+                            "type": "double",
+                            "token": "BETA"
+                          }
+                        ]
                       },
                       {
-                        "name": "beta",
-                        "type": "double",
-                        "token": "BETA"
+                        "name": "positional_weights",
+                        "type": "block",
+                        "token": "WEIGHTS",
+                        "arguments": [
+                          {
+                            "name": "count",
+                            "type": "integer"
+                          },
+                          {
+                            "name": "weight",
+                            "type": "double",
+                            "multiple": true
+                          }
+                        ]
                       }
                     ]
                   },

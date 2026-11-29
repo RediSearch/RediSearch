@@ -103,8 +103,8 @@ arrayof(char*) HybridRequest_BuildDistributedPipeline(HybridRequest *hreq,
     QueryError *status) {
     // The score alias for text is not part of a step to be distributed at this present time
     // We need to open the alias in the distributed lookup
-    AREQ *searchReq = hreq->requests[SEARCH_INDEX];
-    if (searchReq->searchopts.scoreAlias) {
+    AREQ *searchReq = IsHybridSearchSubquery(hreq->requests[0]) ? hreq->requests[0] : nullptr;
+    if (searchReq && searchReq->searchopts.scoreAlias) {
       auto dstp = (PLN_DistributeStep *)AGPLN_FindStep(AREQ_AGGPlan(searchReq), NULL, NULL, PLN_T_DISTRIBUTE);
       RLookup_GetKey_Write(&dstp->lk, searchReq->searchopts.scoreAlias, RLOOKUP_F_NOFLAGS);
     }

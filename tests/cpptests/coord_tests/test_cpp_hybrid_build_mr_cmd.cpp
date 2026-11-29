@@ -347,14 +347,13 @@ protected:
         RedisSearchCtx *sctx = NewSearchCtxC(ctx, "test_idx", true);
         ASSERT_NE(sctx, nullptr) << "Failed to create search context";
 
-        HybridRequest *hreq = MakeDefaultHybridRequest(sctx, args, args.size());
+        HybridRequest *hreq = MakeDefaultHybridRequest(sctx, args, args.size(), 2);
         ASSERT_NE(hreq, nullptr) << "Failed to create hybrid request";
 
         // Stack-allocated variables (following hybrid_debug.c pattern)
         HybridPipelineParams hybridParams = {};
         ParseHybridCommandCtx cmd = {};
-        cmd.search = hreq->requests[0];
-        cmd.vector = hreq->requests[1];
+        cmd.hreq = hreq;
         cmd.tailPlan = &hreq->tailPipeline->ap;
         cmd.hybridParams = &hybridParams;
         cmd.reqConfig = &hreq->base.reqConfig;
@@ -386,15 +385,16 @@ protected:
             hybridParams.scoringCtx,
             hybridParams.aggregationParams.common.scoreAlias
         };
+        HybridShardWireParams_SetArms(&shardWireParams, hreq);
         shardWireParams.params = cmd.search->searchopts.params;
         shardWireParams.forwardTimeout = cmd.timeoutSpecified;
         shardWireParams.timeoutMS = cmd.clientTimeoutMS;
 
-        // Build MR command - now returns kArgIndex instead of calculating effectiveK
+        // Build MR command - now returns kIndices[1] instead of calculating effectiveK
         MRCommand xcmd;
-        int kArgIndex = -1;
+        int kIndices[HYBRID_MAX_SUBQUERIES];
         HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr,
-                                     testIndexSpec, &kArgIndex);
+                                     testIndexSpec, kIndices);
 
         // Verify the command was built correctly
         EXPECT_STREQ(xcmd.strs[0], "_FT.HYBRID");
@@ -405,8 +405,8 @@ protected:
         EXPECT_NE(kIndex, -1) << "K keyword should be present in output command";
         EXPECT_EQ(kValue, (long long)expectedK) << "Initial K value should be original K";
 
-        // Verify kArgIndex points to the correct position (kIndex + 1 is the value)
-        EXPECT_EQ(kArgIndex, kIndex + 1) << "kArgIndex should point to K value position";
+        // Verify kIndices[1] points to the correct position (kIndex + 1 is the value)
+        EXPECT_EQ(kIndices[1], kIndex + 1) << "kIndices[1] should point to K value position";
 
         // Simulate the IO thread applying the SHARD_K_RATIO optimization.
         // Call HybridKnnApplyShardKRatio directly to avoid duplicating the
@@ -416,7 +416,7 @@ protected:
             HybridKnnContext knnCtxValue = {};
             knnCtxValue.originalK = vq->knn.k;
             knnCtxValue.shardWindowRatio = vq->knn.shardWindowRatio;
-            knnCtxValue.kArgIndex = kArgIndex;
+            knnCtxValue.kArgIndex = kIndices[1];
 
             HybridKnnApplyShardKRatio(&xcmd, numShards, &knnCtxValue);
 
@@ -447,12 +447,11 @@ protected:
         RedisSearchCtx *sctx = NewSearchCtxC(ctx, "test_idx", true);
         EXPECT_NE(sctx, nullptr);
         if (!sctx) return out;
-        HybridRequest *hreq = MakeDefaultHybridRequest(sctx, args, args.size());
+        HybridRequest *hreq = MakeDefaultHybridRequest(sctx, args, args.size(), 2);
 
         HybridPipelineParams hybridParams = {};
         ParseHybridCommandCtx cmd = {};
-        cmd.search = hreq->requests[0];
-        cmd.vector = hreq->requests[1];
+        cmd.hreq = hreq;
         cmd.tailPlan = &hreq->tailPipeline->ap;
         cmd.hybridParams = &hybridParams;
         cmd.reqConfig = &hreq->base.reqConfig;
@@ -476,14 +475,15 @@ protected:
             hybridParams.scoringCtx,
             hybridParams.aggregationParams.common.scoreAlias
         };
+        HybridShardWireParams_SetArms(&shardWireParams, hreq);
         shardWireParams.params = cmd.search->searchopts.params;
         shardWireParams.forwardTimeout = cmd.timeoutSpecified;
         shardWireParams.timeoutMS = cmd.clientTimeoutMS;
 
         MRCommand xcmd;
-        int kArgIndex = -1;
+        int kIndices[HYBRID_MAX_SUBQUERIES];
         HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr,
-                                     testIndexSpec, &kArgIndex);
+                                     testIndexSpec, kIndices);
 
         // Assert the parse-driven path also preserves every non-COMBINE arg by
         // position (this is what verifies the PARAMS block - including any
@@ -564,9 +564,9 @@ protected:
       shardWireParams.timeoutMS = forwardTimeout ? timeoutMS : 0;
 
       MRCommand xcmd;
-      int kArgIndex = -1;
+      int kIndices[HYBRID_MAX_SUBQUERIES];
       HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr, nullptr,
-                                   &kArgIndex);
+                                   kIndices);
 
       // FT.HYBRID -> _FT.HYBRID, and the base args (no PARAMS/TIMEOUT) preserved
       // with the COMBINE clause reconstructed.
@@ -615,9 +615,9 @@ protected:
       shardWireParams.timeoutMS = forwardTimeout ? timeoutMS : 0;
 
       MRCommand xcmd;
-      int kArgIndex = -1;
+      int kIndices[HYBRID_MAX_SUBQUERIES];
       HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr, sp,
-                                   &kArgIndex);
+                                   kIndices);
 
       // FT.HYBRID -> _FT.HYBRID, base args preserved, COMBINE reconstructed.
       EXPECT_STREQ(xcmd.strs[0], "_FT.HYBRID");
@@ -801,9 +801,9 @@ TEST_F(HybridBuildMRCommandTest, testBinaryArgsForwardedAtFullLength) {
 
     HybridShardWireParams shardWireParams = {};  // no COMBINE, no PARAMS, no TIMEOUT
     MRCommand xcmd;
-    int kArgIndex = -1;
+    int kIndices[HYBRID_MAX_SUBQUERIES];
     HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr, nullptr,
-                                 &kArgIndex);
+                                 kIndices);
 
     // _FT.HYBRID <index> SEARCH <query> VSIM @vec <vector> ...
     ASSERT_GE(xcmd.num, 7);
@@ -815,6 +815,27 @@ TEST_F(HybridBuildMRCommandTest, testBinaryArgsForwardedAtFullLength) {
     EXPECT_EQ(memcmp(xcmd.strs[6], vector.data(), vector.size()), 0);
 
     MRCommand_Free(&xcmd);
+}
+
+TEST_F(HybridBuildMRCommandTest, CopiesDenseClausesAndTracksEachK) {
+  RMCK::ArgvList args(ctx, "FT.HYBRID", "test_idx", "3", "VSIM", "@a", "$x", "KNN", "4", "K", "7",
+                      "SHARD_K_RATIO", "0.5", "VSIM", "@b", "$y", "FILTER", "@tag:{red}",
+                      "YIELD_SCORE_AS", "second", "VSIM", "@c", "$z", "KNN", "2", "K", "11");
+  HybridShardWireParams params = {};
+  params.numArms = 3;
+  params.arms[0] = {.offset = 3, .endOffset = 12, .kOffset = 9};
+  params.arms[1] = {.offset = 12, .endOffset = 19};
+  params.arms[2] = {.offset = 19, .endOffset = 26, .kOffset = 25};
+  MRCommand cmd = {};
+  int indices[HYBRID_MAX_SUBQUERIES];
+  HybridRequest_buildMRCommand(args, args.size(), &params, &cmd, nullptr, nullptr, indices);
+  EXPECT_EQ(indices[0], 9);
+  EXPECT_EQ(indices[1], -1);
+  EXPECT_EQ(indices[2], 25);
+  for (size_t i = 2; i < args.size(); i++) {
+    EXPECT_STREQ(cmd.strs[i], RedisModule_StringPtrLen(args[i], nullptr));
+  }
+  MRCommand_Free(&cmd);
 }
 
 // EXPLAINSCORE forwarding to the shard is driven by the parsed top-level
@@ -829,9 +850,9 @@ TEST_F(HybridBuildMRCommandTest, testExplainScoreNotForwardedFromArgvText) {
 
         HybridShardWireParams shardWireParams = {};  // no COMBINE, no PARAMS, no TIMEOUT
         MRCommand xcmd;
-        int kArgIndex = -1;
+        int kIndices[HYBRID_MAX_SUBQUERIES];
         HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr, nullptr,
-                                     &kArgIndex);
+                                     kIndices);
 
         EXPECT_EQ(countTok(toTokens(&xcmd), "EXPLAINSCORE"), 1)
             << "EXPLAINSCORE in the search query must not be re-appended as a "
@@ -856,9 +877,9 @@ TEST_F(HybridBuildMRCommandTest, testExplainScoreNotForwardedFromArgvText) {
         shardWireParams.params = params.d;
 
         MRCommand xcmd;
-        int kArgIndex = -1;
+        int kIndices[HYBRID_MAX_SUBQUERIES];
         HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr, nullptr,
-                                     &kArgIndex);
+                                     kIndices);
 
         EXPECT_EQ(countTok(toTokens(&xcmd), "EXPLAINSCORE"), 1)
             << "EXPLAINSCORE as a PARAMS value must not be re-appended as a "
@@ -876,9 +897,9 @@ TEST_F(HybridBuildMRCommandTest, testExplainScoreNotForwardedFromArgvText) {
         shardWireParams.sendExplainScore = true;
 
         MRCommand xcmd;
-        int kArgIndex = -1;
+        int kIndices[HYBRID_MAX_SUBQUERIES];
         HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr, nullptr,
-                                     &kArgIndex);
+                                     kIndices);
 
         EXPECT_EQ(countTok(toTokens(&xcmd), "EXPLAINSCORE"), 1)
             << "EXPLAINSCORE should be appended exactly once when the parsed "

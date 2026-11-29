@@ -4810,6 +4810,12 @@ class TestCoordinatorTimeout:
             assert_reply=assert_reply)
 
     def test_timeout_before_hybrid_read_arming(self):
+        self._timeout_before_hybrid_read_arming(['SEARCH', '*', 'VSIM', '@embedding', '$BLOB'])
+
+    def test_multi_knn_timeout_before_read_arming(self):
+        self._timeout_before_hybrid_read_arming([3] + ['VSIM', '@embedding', '$BLOB'] * 3)
+
+    def _timeout_before_hybrid_read_arming(self, clauses):
         """A request may time out and be torn down before its reads are armed.
 
         Parks the coordinator IO thread at BeforeHybridArmReads — a shard's
@@ -4840,8 +4846,7 @@ class TestCoordinatorTimeout:
         query_result = []
         query_args = [
             'FT.HYBRID', 'hybrid_idx',
-            'SEARCH', '*',
-            'VSIM', '@embedding', '$BLOB',
+            *clauses,
             'KNN', '2', 'K', '10',
             'COMBINE', 'RRF', '2', 'WINDOW', '10',
             'PARAMS', '2', 'BLOB', self.hybrid_query_vec,

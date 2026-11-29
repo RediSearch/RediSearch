@@ -4145,7 +4145,15 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   RedisSearchCtx *sctx = NewSearchCtxCEx(ctx, idx, true, INDEXSPEC_LOAD_NOCOUNTERINC);
   RS_ASSERT(sctx != NULL);  // the index was validated above in the same GIL window
   // Construction holds the arguments on the main thread for BG parsing.
-  HybridRequest *hreq = MakeDefaultHybridRequest(sctx, argv, argc);
+  ArgsCursor args = {0};
+  ArgsCursor_InitRString(&args, argv, argc);
+  ProfileOptions profile = EXEC_NO_FLAGS;
+  if (ParseProfile(&args, &status, &profile) != REDISMODULE_OK) {
+    SearchCtx_Free(sctx);
+    return QueryError_ReplyAndClear(ctx, &status);
+  }
+  HybridRequest *hreq =
+      MakeDefaultHybridRequest(sctx, argv, argc, profile == EXEC_NO_FLAGS ? 2 : args.offset);
   // Arm RETURN before dispatch so time spent in the coordinator queue is part of the deadline.
   // initQueryTimeout already resolved the command override and foreground cap.
   hreq->base.timeout.config.queryTimeoutMS = (long long)queryTimeoutMS;
