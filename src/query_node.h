@@ -80,6 +80,7 @@ typedef struct {
  * matches the whole inner expression. */
 typedef struct {
   t_fieldIndex fieldIndex;  // the NESTED field, as in QueryTagNode
+  bool hasTagTerminal;
 } QueryNestedNode;
 
 typedef struct {

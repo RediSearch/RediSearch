@@ -407,6 +407,11 @@ bool QueryParseCtx_OpensNestedGroup(const QueryParseCtx *q, const char *name, si
 QueryNode *NewNestedNode(const FieldSpec *fs, QueryNode *inner) {
   QueryNode *ret = NewQueryNode(QN_NESTED);
   ret->nested.fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
+  if (fs) {
+    const NestedDef *def = fs->nestedOpts.def;
+    ret->nested.hasTagTerminal =
+        def->subFields[def->levels[def->numLevels - 1]].type == INDEXFLD_T_TAG;
+  }
   QueryNode_AddChild(ret, inner);
   return ret;
 }
@@ -1312,6 +1317,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       s = QueryNode_DumpChildren(s, spec, qs, depth + 1);
       s = doPad(s, depth);
       s = sdscat(s, "}");
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
     } break;
     case QN_SPARSE_VECTOR: {
       const FieldSpec *svFs = spec->fields + qs->svn.fieldIndex;
