@@ -10,7 +10,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::level_filters::LevelFilter;
 
 /// Parses a redis `loglevel` config value into a `tracing` level.
@@ -144,11 +144,57 @@ pub extern "C" fn RustPanicHook_Init() {
     }));
 }
 
-/// Formats `now` as `YYYY-MM-DD HH:MM:SS UTC`.
+/// Formats `now` as `YYYY-MM-DD HH:MM:SS UTC`, truncated to whole seconds.
+///
+/// Hand-rolled rather than taken from a date crate: this one timestamp is the
+/// crate's only date handling, and `chrono`, which did it before, is flagged
+/// as unmaintained (RUSTSEC-2026-0543).
 fn format_utc_timestamp(now: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(now)
-        .format("%Y-%m-%d %H:%M:%S UTC")
-        .to_string()
+    // Floor towards the past, so pre-epoch times land in the right second.
+    let secs = match now.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => {
+            let before = before.duration();
+            let whole = i64::try_from(before.as_secs()).unwrap_or(i64::MAX);
+            -whole - i64::from(before.subsec_nanos() > 0)
+        }
+    };
+    let (year, month, day) = civil_from_days(secs.div_euclid(SECS_PER_DAY));
+    let secs_of_day = secs.rem_euclid(SECS_PER_DAY);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        secs_of_day / 3600,
+        secs_of_day % 3600 / 60,
+        secs_of_day % 60
+    )
+}
+
+const SECS_PER_DAY: i64 = 86_400;
+
+/// Converts days since 1970-01-01 to a proleptic Gregorian `(year, month, day)`.
+///
+/// Howard Hinnant's `civil_from_days`
+/// (<https://howardhinnant.github.io/date_algorithms.html#civil_from_days>):
+/// it counts in 400-year eras that start on March 1st, so the leap day falls
+/// at the end of each year of the era.
+const fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    // Shift the epoch from 1970-01-01 to 0000-03-01.
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    // Months counted from March: 0 is March, 11 is February.
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
+    (year, month, day)
 }
 
 /// Converts `value` into the null-terminated C string expected by the
@@ -220,14 +266,55 @@ mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
 
-    // Pins the crash-report timestamp format; the conversion itself is
-    // chrono's.
+    fn after_epoch(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
     #[test]
     fn formats_timestamp_as_utc() {
         assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01 00:00:00 UTC");
         assert_eq!(
-            format_utc_timestamp(UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+            format_utc_timestamp(after_epoch(1_000_000_000)),
             "2001-09-09 01:46:40 UTC"
+        );
+        assert_eq!(
+            format_utc_timestamp(after_epoch(1_735_689_599)),
+            "2024-12-31 23:59:59 UTC"
+        );
+        // Sub-second precision is dropped, not rounded.
+        assert_eq!(
+            format_utc_timestamp(after_epoch(59) + Duration::from_millis(999)),
+            "1970-01-01 00:00:59 UTC"
+        );
+    }
+
+    #[test]
+    fn formats_leap_days() {
+        // 2000 is a leap year: divisible by 400.
+        assert_eq!(
+            format_utc_timestamp(after_epoch(951_782_400)),
+            "2000-02-29 00:00:00 UTC"
+        );
+        // 2100 is not: divisible by 100 but not by 400.
+        assert_eq!(
+            format_utc_timestamp(after_epoch(4_107_542_399)),
+            "2100-02-28 23:59:59 UTC"
+        );
+        assert_eq!(
+            format_utc_timestamp(after_epoch(4_107_542_400)),
+            "2100-03-01 00:00:00 UTC"
+        );
+    }
+
+    #[test]
+    fn formats_times_before_the_epoch() {
+        assert_eq!(
+            format_utc_timestamp(UNIX_EPOCH - Duration::from_millis(500)),
+            "1969-12-31 23:59:59 UTC"
+        );
+        assert_eq!(
+            format_utc_timestamp(UNIX_EPOCH - Duration::from_secs(2_208_988_800)),
+            "1900-01-01 00:00:00 UTC"
         );
     }
 
