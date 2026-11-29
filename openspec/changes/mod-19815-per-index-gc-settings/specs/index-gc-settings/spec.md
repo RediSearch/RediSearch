@@ -341,8 +341,10 @@ null when inherited) and `effective` (the value in use: the override, or the act
 policy's global), both integers, with `run_interval` in seconds. A null `override`
 SHALL be a RESP3 null and a RESP2 nil bulk string. The section SHALL be present for
 every index except TEMPORARY indexes, in RESP2 and RESP3, standalone and through the
-coordinator, which SHALL report the first shard's section. On a disk index,
-`gc_settings` SHALL NOT include `clean_ratio_ppm`, because disk GC ignores the ratio.
+coordinator, which SHALL report the section of whichever shard replies first. An
+`effective` value above the range the override accepts SHALL be reported as that
+range's maximum, the value GC runs with. On a disk index, `gc_settings` SHALL NOT
+include `clean_ratio_ppm`, because disk GC ignores the ratio.
 
 #### Scenario: Inherited setting
 - **WHEN** the node runs THREAD, `idx` has no run interval override, and
@@ -352,6 +354,12 @@ coordinator, which SHALL report the first shard's section. On a disk index,
 #### Scenario: Overridden setting
 - **WHEN** `idx` has `CLEAN_THRESHOLD 0`
 - **THEN** FT.INFO SHALL report `clean_threshold` with `override` 0 and `effective` 0
+
+#### Scenario: Global above the override range
+- **WHEN** the node runs FORK, `idx` has no run interval override, and
+  `search-fork-gc-run-interval` is above the longest interval `RUN_INTERVAL` accepts
+- **THEN** FT.INFO SHALL report `run_interval` with `override` null and `effective`
+  that longest interval, the one the index's GC timer is armed with
 
 #### Scenario: Disk index (T5)
 - **WHEN** the node runs Redis Flex

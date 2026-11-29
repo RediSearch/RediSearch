@@ -115,11 +115,11 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [ ] 3.8 Recovery flow tests: `DEBUG RELOAD`, full sync, failover, AOF,
       `BGREWRITEAOF`, slot migration of an index the target doesn't have
 
-## 4. FT.INFO and release notes ([MOD-20264](https://redislabs.atlassian.net/browse/MOD-20264))
+## 4. FT.INFO and release notes ([MOD-20264](https://redislabs.atlassian.net/browse/MOD-20264), [#12648](https://github.com/RediSearch/RediSearch/pull/12648) on [#12526](https://github.com/RediSearch/RediSearch/pull/12526))
 
 - [ ] 4.1 `gc_settings` in FT.INFO, RESP2 and RESP3, with `effective` from the active
       policy
-- [ ] 4.2 Add `gc_settings` to the coordinator's FT.INFO merge (first shard), tolerating
+- [ ] 4.2 Add `gc_settings` to the coordinator's FT.INFO merge (first shard to reply), tolerating
       shard replies without it
 - [ ] 4.3 Flow tests for both protocols and both policies, standalone and through the
       coordinator

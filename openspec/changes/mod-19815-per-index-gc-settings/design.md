@@ -390,6 +390,12 @@ override of it, under both policies, is simpler and keeps the two policies consi
   `override` is null when inherited: RESP3 null, RESP2 nil bulk string.
   `effective` is the override, or the active policy's global. A later setting, such as
   `policy`, is one more key, so clients that read the map by key are unaffected.
+- A global can exceed the range an override accepts (`search-fork-gc-run-interval`
+  takes any integer, and a load-time threshold can pass `LLONG_MAX`). `effective`
+  reports such a value as the range's maximum: GC arms the timer at that interval, and
+  no index reaches a threshold that high. Under THREAD, `clean_threshold.effective` is
+  the absolute threshold alone; the global ratio applies on top, and T5 reports it as
+  `clean_ratio_ppm`.
 - The setting keys are the `GC SET` keywords in lowercase. `override` rather than
   `configured`, which reads as the `CONFIG SET` global, the value an override replaces.
   The interval key has no `_sec` suffix, so it keeps matching the keyword; the docs
@@ -402,7 +408,8 @@ override of it, under both policies, is simpler and keeps the two policies consi
 - It can't go in `index_options` (a flat list of flags) or `gc_stats` (missing without a
   `GCContext`, and summed by the coordinator).
 - The coordinator drops top-level keys it doesn't know, so T4 adds `gc_settings` to its
-  merge. It copies the first shard's section, and tolerates shard replies without one
+  merge. It copies the section of whichever shard replies first, as it does for
+  `index_definition`, and tolerates shard replies without one
   (older shards during an upgrade). `override` is the same on every shard once a
   fan-out has succeeded everywhere. `effective` can differ if the global settings
   differ between shards, since `CONFIG SET` is per node. A shard that rejected the
