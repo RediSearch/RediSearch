@@ -14,7 +14,7 @@
 
 use std::ptr::NonNull;
 
-use ffi::{DocTable_IsVisible, QueryIterator, RedisSearchCtx};
+use ffi::{DocTable_IsLiveAt, QueryIterator, RedisSearchCtx};
 use field::FieldFilterContext;
 use inverted_index::NumericFilter;
 use numeric_range_tree::NumericRangeTree;
@@ -43,8 +43,9 @@ use crate::{TIMEOUT_CHECK_GRANULARITY, without_skip_to};
 /// sort direction; it is not retained after this call. `mode` is the
 /// [`NumericOptimizerMode`] the query plan chose.
 ///
-/// Documents the doc table no longer shows (deleted, or hidden by a pending slot
-/// deletion) are dropped before they can take a top-k slot.
+/// Documents that can no longer be surfaced (deleted, hidden by a pending slot
+/// deletion, or past their document-level TTL) are dropped before they can take
+/// a top-k slot.
 ///
 /// # Safety
 ///
@@ -92,8 +93,11 @@ pub unsafe extern "C" fn NewNumericTopKIterator(
     debug_assert!(!spec.is_null(), "sctx.spec must be non-null");
     // SAFETY: guaranteed by 4.
     let docs = unsafe { &raw const (*spec).docs };
-    // SAFETY: 4 keeps the inline doc table valid for the iterator's lifetime.
-    let validity = move |doc_id| unsafe { DocTable_IsVisible(docs, doc_id) };
+    // SAFETY: guaranteed by 4.
+    let now = unsafe { &raw const (*sctx_nn.as_ptr()).currentTime };
+    // SAFETY: 4 keeps the inline doc table and the context holding `now` valid for the
+    // iterator's lifetime. `now` is read at each call, so it tracks the request's snapshot.
+    let validity = move |doc_id| unsafe { DocTable_IsLiveAt(docs, doc_id, now) };
 
     let tree = NonNull::new(tree.cast_mut()).expect("tree must be non-null");
     // SAFETY: clause 1 supplies all of `from_raw`'s preconditions.

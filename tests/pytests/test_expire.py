@@ -1378,3 +1378,33 @@ def test_field_expiration_survives_fork_gc():
         check('after GC')
     finally:
         conn.execute_command('DEBUG', 'SET-ACTIVE-EXPIRE', '1')
+
+
+@skip(cluster=True, redis_less_than="7.2")
+def test_numeric_top_k_skips_expired_keys(env):
+    """An expired key that is not evicted yet must not take a slot in the numeric top-k heap,
+    or the optimized page comes back shorter than the plain one."""
+    conn = getConnectionByEnv(env)
+    conn.execute_command('DEBUG', 'SET-ACTIVE-EXPIRE', '0')
+    try:
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE').ok()
+        for i in range(1, 7):
+            conn.execute_command('HSET', f'doc{i}', 'n', i)
+        # Expire the lowest and the highest values, so each sort direction starts its walk
+        # on an expired key.
+        conn.execute_command('PEXPIRE', 'doc1', 1)
+        conn.execute_command('PEXPIRE', 'doc6', 1)
+        time.sleep(0.01)
+
+        for direction, expected in (('ASC', ['doc2', 'doc3']), ('DESC', ['doc5', 'doc4'])):
+            for count_flag in ('WITHCOUNT', 'WITHOUTCOUNT'):
+                res = conn.execute_command('FT.AGGREGATE', 'idx', '*', count_flag,
+                                           'LOAD', 1, '@__key', 'SORTBY', 2, '@n', direction,
+                                           'MAX', 2)
+                env.assertEqual([row[1] for row in res[1:]], expected,
+                                message=f'{direction} {count_flag}')
+                res = conn.execute_command('FT.SEARCH', 'idx', '*', count_flag, 'NOCONTENT',
+                                           'SORTBY', 'n', direction, 'LIMIT', 0, 2)
+                env.assertEqual(res[1:], expected, message=f'FT.SEARCH {direction} {count_flag}')
+    finally:
+        conn.execute_command('DEBUG', 'SET-ACTIVE-EXPIRE', '1')
