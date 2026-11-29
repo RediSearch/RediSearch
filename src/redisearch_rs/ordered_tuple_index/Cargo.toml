@@ -1,0 +1,9 @@
+[package]
+name = "ordered_tuple_index"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
