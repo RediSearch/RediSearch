@@ -24,8 +24,9 @@ use rqe_iterators::{
 };
 
 use crate::{
-    Config, Evaluated, OffsetRequirement, QueryEvalContext, QueryNode, QueryNodeMut, QueryNodeRef,
-    eval_child_iterator, into_child_iterator, nodes::tag,
+    Config, Evaluated, QueryEvalContext, QueryNode, QueryNodeMut, QueryNodeRef, index_load,
+    into_child_iterator,
+    nodes::{numeric, tag},
 };
 
 /// `QN_SAME_ELEMENT` — conditions on the members of the NESTED group at `group` that must all
@@ -51,6 +52,20 @@ pub(crate) fn eval<'index>(
         return None;
     };
 
+    // Reserve aliases before opening the document candidates, including an empty group.
+    // A document-level numeric iterator can match a different element, so only the
+    // element filter binds these requests.
+    let mut projections = Vec::new();
+    for (predicate, child) in node
+        .children()
+        .filter(|c| matches!(c.as_enum(), QueryNode::Numeric { .. }))
+        .enumerate()
+    {
+        if let Some(request) = index_load::reserve(ctx, &child)? {
+            projections.push((predicate, request));
+        }
+    }
+
     let iterators: Vec<CRQEIterator> = match children.candidates {
         Candidates::CommonPositions => children
             .tags
@@ -58,9 +73,11 @@ pub(crate) fn eval<'index>(
             .map(|&i| eval_tags(ctx, node.child_mut(i), config))
             .collect(),
         // No child reports elements, so the numeric indexes find the documents.
-        Candidates::AllElements => (0..node.num_children())
-            .map(|i| {
-                eval_child_iterator(ctx, node.child_mut(i), config, OffsetRequirement::Automatic)
+        Candidates::AllElements => children
+            .predicates
+            .iter()
+            .map(|predicate| {
+                into_child_iterator(numeric::open(ctx, &predicate.filter, config, None))
             })
             .collect(),
     };
@@ -91,7 +108,7 @@ pub(crate) fn eval<'index>(
     // SAFETY: as in `not::eval`: `sctx` and its timeout outlive the iterator tree that the
     // context goes into.
     let timeout_ctx = unsafe { ctx.build_timeout_context() };
-    let filter = QueryElementFilter::new(
+    let mut filter = QueryElementFilter::new(
         documents,
         weight,
         children.candidates,
@@ -99,6 +116,16 @@ pub(crate) fn eval<'index>(
         values,
         timeout_ctx,
     );
+    for (predicate, request) in projections {
+        let mut binding = rqe_iterators::index_load::KeyBinding::default();
+        // SAFETY: reserve created this request on ctx. The binding owns a stable key
+        // slot and is installed on the filter before the request can be read.
+        let handle = unsafe { ctx.bind_metric_request_key(request, binding.key_slot()) };
+        // SAFETY: the AST owns this handle and outlives the iterator; only this
+        // binding invalidates the handle when its filter is destroyed.
+        unsafe { binding.set_handle(handle) };
+        filter.project(predicate, binding);
+    }
     Some(Evaluated::RustCompound(
         RQEIteratorWrapper::boxed_new_compound(filter),
     ))

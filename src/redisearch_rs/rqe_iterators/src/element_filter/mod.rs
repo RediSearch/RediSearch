@@ -63,16 +63,17 @@ pub enum Candidates {
 
 /// The predicates of an [`ElementFilter`], the elements they are tested on, and the values
 /// of those elements.
-struct ElementCondition<V> {
+struct ElementCondition<'query, V> {
+    projections: Vec<(usize, crate::index_load::KeyBinding<'query>)>,
     candidates: Candidates,
     predicates: Vec<ElementPredicate>,
     values: V,
 }
 
-impl<V: ElementValues> ElementCondition<V> {
+impl<'query, V: ElementValues> ElementCondition<'query, V> {
     /// Whether a candidate element of the document of `result` passes. Without predicates,
     /// whether the result has a common position.
-    fn holds_for(&self, result: &RSIndexResult) -> bool {
+    fn holds_for(&self, result: &RSIndexResult, output: &mut RSIndexResult<'query>) -> bool {
         // The values are only read when a predicate needs them.
         let document = if self.predicates.is_empty() {
             None
@@ -82,13 +83,24 @@ impl<V: ElementValues> ElementCondition<V> {
             };
             Some(document)
         };
-        let satisfies_all = |element| {
-            self.predicates.iter().all(|predicate| {
+        let mut satisfies_all = |element| {
+            let matches = self.predicates.iter().all(|predicate| {
                 document
                     .as_ref()
                     .and_then(|document| document.value(predicate.slot, element))
                     .is_some_and(|value| predicate.filter.value_in_range(value))
-            })
+            });
+            if matches && !self.projections.is_empty() {
+                let document = document.as_ref().expect("only numeric predicates project");
+                output.metrics_mut().reset();
+                for (slot, binding) in &self.projections {
+                    let value = document
+                        .value(*slot, element)
+                        .expect("matched numeric predicate");
+                    binding.push(output, value);
+                }
+            }
+            matches
         };
         match self.candidates {
             Candidates::CommonPositions => result
@@ -139,7 +151,7 @@ impl<V: ElementValues> ElementCondition<V> {
 #[repr(C)]
 pub struct RawElementFilter<'query, Rf: Ref, I, V, TC> {
     child: I,
-    condition: ElementCondition<V>,
+    condition: ElementCondition<'query, V>,
     /// The yielded result, which holds the id of the last yielded document.
     result: RawIndexResult<'query, Rf>,
     timeout_ctx: TC,
@@ -198,6 +210,7 @@ impl<'index, I, V, TC> ElementFilter<'index, I, V, TC> {
         Self {
             child,
             condition: ElementCondition {
+                projections: Vec::new(),
                 candidates,
                 predicates,
                 values,
@@ -208,6 +221,13 @@ impl<'index, I, V, TC> ElementFilter<'index, I, V, TC> {
                 .build(),
             timeout_ctx,
         }
+    }
+
+    /// Project this numeric predicate from the element that passed the entire group.
+    pub fn project(&mut self, predicate: usize, binding: crate::index_load::KeyBinding<'index>) {
+        self.condition
+            .projections
+            .push((self.condition.predicates[predicate].slot, binding));
     }
 
     /// The iterator that names the candidate documents and elements.
@@ -232,7 +252,7 @@ where
             let Some(result) = candidate else {
                 return Ok(None);
             };
-            if self.condition.holds_for(result) {
+            if self.condition.holds_for(result, &mut self.result) {
                 self.result.doc_id = result.doc_id;
                 self.timeout_ctx.reset_counter();
                 return Ok(Some(&mut self.result));

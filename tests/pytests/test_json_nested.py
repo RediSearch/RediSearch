@@ -885,3 +885,47 @@ def testGroupOverArrayOfHundredsOfElements(env):
     # The elements that the shorter array no longer has do not match.
     env.assertEqual(search(env, f'@metrics:(@k:{{odd}} @v:[{longer - 1} {longer - 1}])'), [])
 
+
+
+@skip(cluster=True, no_json=True)
+def testNumericAliasesComeFromOneVerifiedElement(env):
+    previous = env.cmd('CONFIG', 'GET', 'search-enable-unstable-features')[1]
+    env.expect('CONFIG', 'SET', 'search-enable-unstable-features', 'yes').ok()
+    try:
+        env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA',
+                   '$.rows[*]', 'AS', 'rows', 'NESTED', 3, '$.group', 'AS', 'g', 'TAG',
+                   '$.x', 'AS', 'x', 'NUMERIC', '$.y', 'AS', 'y', 'NUMERIC').ok()
+        conn = getConnectionByEnv(env)
+        for key, elements in {
+            'a': [('target', 15, 7), ('target', 16, 8), ('other', 22, 98)],
+            'b': [('target', 5, 90), ('other', 23, 99), ('target', 19, 6)],
+            'c': [('target', 3, 7), ('other', 28, 6)],
+        }.items():
+            conn.execute_command('JSON.SET', key, '$', json.dumps(
+                {'rows': [dict(group=g, x=x, y=y) for g, x, y in elements]}))
+        def results(query, *args):
+            reply = env.cmd('FT.AGGREGATE', 'idx', query, 'LOAD', 1, '@__key', *args, 'DIALECT', 2)
+            return {row['__key']: row for row in map(to_dict, reply[1:])}
+
+        xy = '@x:[10 30]=>{$as:amount} @y:[0 10]=>{$as:secondary}'
+        grouped = '@rows:(@g:{target} ' + xy + ')'
+        rows = results(grouped, 'SORTBY', 2, '@amount', 'DESC')
+        env.assertEqual(set(rows), {'a', 'b'})
+        env.assertTrue((rows['a']['amount'], rows['a']['secondary']) in [('15', '7'), ('16', '8')])
+        env.assertEqual((rows['b']['amount'], rows['b']['secondary']), ('19', '6'))
+        # Numeric-only candidates can match separate elements at document level.
+        # Both aliases must still come from one element that passes both predicates.
+        rows = results('@rows:(' + xy + ')')
+        env.assertEqual((rows['c']['amount'], rows['c']['secondary']), ('28', '6'))
+        other = '@rows:(@g:{other} @x:[-inf +inf]=>{$as:otherAmount})'
+        rows = results(grouped + ' ' + other)
+        env.assertEqual([rows[k]['otherAmount'] for k in ['a', 'b']], ['22', '23'])
+        rows = results(grouped + ' | ' + other)
+        env.assertEqual(rows['c'].get('amount'), None)
+        env.assertEqual(rows['c']['otherAmount'], '28')
+        env.expect('FT.AGGREGATE', 'idx', '-(' + grouped + ')',
+                   'DIALECT', 2).error().contains('negation')
+        env.expect('FT.AGGREGATE', 'idx', '@rows:(@g:{target} @x:[10 20])=>{$as:which}',
+                   'DIALECT', 2).error().contains('only on NUMERIC clauses')
+    finally:
+        env.cmd('CONFIG', 'SET', 'search-enable-unstable-features', previous)
