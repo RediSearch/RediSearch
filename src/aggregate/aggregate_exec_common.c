@@ -73,8 +73,8 @@ int ApplyOomStop(const QueryRequestLimits *limits, RSOomPolicy oomPolicy, QueryE
 bool StoredResults_ShouldStop(QueryRequestLimits *limits, RSOomPolicy oomPolicy, QueryError *err) {
   // Under FAIL StoredResults_StopBeforeReply decided and the replay completes. A stop already
   // applied while buffering made the held rows the reply, so only a new one cuts.
-  if (oomPolicy == OomPolicy_Fail || QueryRequestLimits_IsMemoryStopped(limits) ||
-      !QueryMemory_Checkpoint(limits)) {
+  if (oomPolicy == OomPolicy_Fail || QueryRequestLimits_IsBlockedClientTimedOut(limits) ||
+      QueryRequestLimits_IsMemoryStopped(limits) || !QueryMemory_Checkpoint(limits)) {
     return false;
   }
   QueryError_SetQueryOOMWarning(err);
