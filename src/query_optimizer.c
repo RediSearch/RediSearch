@@ -161,7 +161,7 @@ static bool stepsBeforeCanReshapeRows(const AGGPlan *pln, const IndexSpec *spec,
  * directly: `NumericRangeTree_HasMultivaluedDocs` is set whenever any doc was indexed under more
  * than one value, keeping scalar JSON indexes optimized while avoiding multi-value mismatches. */
 static bool fieldMayHoldManyValues(const IndexSpec *spec, const FieldSpec *field) {
-  if (!isSpecJson(spec)) {
+  if (!isSpecJson(spec) || !field || field->types != INDEXFLD_T_NUMERIC) {
     return false;
   }
   const NumericRangeTree *tree =
@@ -185,8 +185,9 @@ void QOptimizer_Parse(AREQ *req) {
       const char *name = arng->sortKeys[0];
       const FieldSpec *field = IndexSpec_GetFieldWithLength(sctx->spec, name, strlen(name));
       bool isMultiKey = array_len(arng->sortKeys) > 1;
-      bool mayHoldMany = fieldMayHoldManyValues(sctx->spec, field);
-      if (field && field->types == INDEXFLD_T_NUMERIC &&
+      bool isNumericField = field && field->types == INDEXFLD_T_NUMERIC;
+      bool mayHoldMany = isNumericField && fieldMayHoldManyValues(sctx->spec, field);
+      if (isNumericField &&
           !(isMultiKey && mayHoldMany) &&
           !stepsBeforeCanReshapeRows(AREQ_AGGPlan(req), sctx->spec, arng) &&
           resolveTieBreakKeys(opt, sctx->spec, arng)) {

@@ -312,3 +312,14 @@ def testScalarJsonMultiKeySortUsesOptimizerUntilMultivalued(env):
             'LOAD', '1', '@__key', 'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '5',
         )
         env.assertEqual(opt[1:], plain[1:], message=f'after array {direction}')
+
+    # Computed (non-schema) and non-numeric SORTBY fields on JSON must fall back cleanly.
+    plain_apply = env.cmd(
+        'FT.AGGREGATE', 'rj_scalar', '*', 'WITHCOUNT', 'DIALECT', '3',
+        'APPLY', '1', 'AS', 'x', 'SORTBY', '2', '@x', 'ASC', 'MAX', '3',
+    )
+    opt_apply = env.cmd(
+        'FT.AGGREGATE', 'rj_scalar', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+        'APPLY', '1', 'AS', 'x', 'SORTBY', '2', '@x', 'ASC', 'MAX', '3',
+    )
+    env.assertEqual(opt_apply[1:], plain_apply[1:])
