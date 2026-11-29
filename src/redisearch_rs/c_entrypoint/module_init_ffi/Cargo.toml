@@ -16,6 +16,8 @@ tracing = { workspace = true }
 tracing_redismodule.workspace = true
 workspace_hack.workspace = true
 
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

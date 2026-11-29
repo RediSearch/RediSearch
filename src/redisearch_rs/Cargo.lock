@@ -1515,6 +1515,7 @@ dependencies = [
 name = "module_init_ffi"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "redis-module",
  "tracing",
  "tracing_redismodule",

@@ -318,6 +318,68 @@ mod tests {
         );
     }
 
+    const fn is_leap_year(year: i64) -> bool {
+        (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    }
+
+    const fn days_in_month(year: i64, month: i64) -> i64 {
+        match month {
+            2 if is_leap_year(year) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+    }
+
+    /// The date following `(year, month, day)`, from the calendar rules alone, so that it
+    /// shares no arithmetic with [`civil_from_days`].
+    const fn next_calendar_date((year, month, day): (i64, i64, i64)) -> (i64, i64, i64) {
+        if day < days_in_month(year, month) {
+            (year, month, day + 1)
+        } else if month < 12 {
+            (year, month + 1, 1)
+        } else {
+            (year + 1, 1, 1)
+        }
+    }
+
+    /// Days in one 400-year Gregorian era, the period of [`civil_from_days`]'s arithmetic.
+    const DAYS_PER_ERA: i64 = 146_097;
+
+    // `formats_timestamp_as_utc` pins day 0 to 1970-01-01. From that anchor, "each day is
+    // followed by the next calendar date" determines every date, so the two tests below check
+    // that successor rule rather than individual dates.
+
+    // Exhaustive over more than a full era on each side of the epoch. The century and 400-year
+    // corrections change the result on only a handful of days per era, which random sampling
+    // rarely hits.
+    #[test]
+    #[cfg_attr(miri, ignore = "hundreds of thousands of iterations")]
+    fn every_day_of_an_era_is_followed_by_the_next_calendar_date() {
+        for days in -(DAYS_PER_ERA + 1)..=DAYS_PER_ERA + 1 {
+            let date = civil_from_days(days);
+            assert_eq!(
+                civil_from_days(days + 1),
+                next_calendar_date(date),
+                "day {days}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        // Eras far from the epoch, where the era arithmetic itself is under test.
+        #[test]
+        fn distant_days_are_followed_by_the_next_calendar_date(
+            // About ±5.5 million years.
+            days in -2_000_000_000i64..2_000_000_000,
+        ) {
+            let (year, month, day) = civil_from_days(days);
+            proptest::prop_assert!((1..=12).contains(&month));
+            proptest::prop_assert!((1..=days_in_month(year, month)).contains(&day));
+            proptest::prop_assert_eq!(civil_from_days(days + 1), next_calendar_date((year, month, day)));
+        }
+    }
+
     #[test]
     fn info_cstring_replaces_interior_null_bytes() {
         assert_eq!(info_cstring("a\0b").to_bytes(), b"a?b");
