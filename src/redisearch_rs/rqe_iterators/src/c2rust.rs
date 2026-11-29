@@ -435,6 +435,16 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
             IteratorType::Optimus => 1.0,
             IteratorType::GeoShape => 1.0,
             IteratorType::Mock => 1.0,
+            IteratorType::IndexLoad => {
+                // SAFETY: the loading decorator has a dedicated discriminant on this
+                // engine version. Its C wrapper always contains IndexLoad<CRQEIterator>.
+                let wrapper = unsafe {
+                    RQEIteratorWrapper::<crate::index_load::IndexLoad<'_, CRQEIterator>>::ref_from_header_ptr(self.as_raw())
+                };
+                wrapper
+                    .inner
+                    .intersection_sort_weight(prioritize_union_children)
+            }
             IteratorType::ElementFilter => {
                 // SAFETY: as for `Intersect` above: `type_ == ElementFilter` guarantees that
                 // `self` wraps a `QueryElementFilter`, the only filter that query evaluation

@@ -79,7 +79,8 @@ enum IteratorType
    */
   IteratorType_Mock = 23,
   IteratorType_ElementFilter = 24,
-  IteratorType_Max = 25,
+  IteratorType_IndexLoad = 25,
+  IteratorType_Max = 26,
 };
 #ifndef __cplusplus
 typedef uint32_t IteratorType;

@@ -63,7 +63,8 @@ pub enum IteratorType {
     /// Used only in tests.
     Mock = 23,
     ElementFilter = 24,
-    Max = 25,
+    IndexLoad = 25,
+    Max = 26,
 }
 
 impl IteratorType {
@@ -98,7 +99,8 @@ impl IteratorType {
             | Self::Optional
             | Self::OptionalOptimized
             | Self::Optimus
-            | Self::ElementFilter => false,
+            | Self::ElementFilter
+            | Self::IndexLoad => false,
 
             Self::Max => unreachable!(),
         }
@@ -132,6 +134,7 @@ impl IteratorType {
             Self::GeoShape => "GEO_SHAPE",
             Self::Mock => "MOCK",
             Self::ElementFilter => "ELEMENT_FILTER",
+            Self::IndexLoad => "INDEX_LOAD",
             Self::Max => "MAX",
         }
     }
@@ -173,7 +176,8 @@ impl TryFrom<u32> for IteratorType {
             22 => Ok(Self::MetricLazySortedByScore),
             23 => Ok(Self::Mock),
             24 => Ok(Self::ElementFilter),
-            25 => Ok(Self::Max),
+            25 => Ok(Self::IndexLoad),
+            26 => Ok(Self::Max),
             other => Err(other),
         }
     }
