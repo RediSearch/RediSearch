@@ -49,6 +49,17 @@ const _: () = {
     assert!(align_of::<MaybeEmpty<AChild>>() == align_of::<MaybeEmpty<SChild>>());
 };
 
+impl<I> MaybeEmpty<I> {
+    /// Get a ref to child iterator, if any.
+    #[inline(always)]
+    pub const fn as_ref(&self) -> Option<&I> {
+        match &self.0 {
+            MaybeEmptyOption::None(_) => None,
+            MaybeEmptyOption::Some(it) => Some(it),
+        }
+    }
+}
+
 impl<'index, I> MaybeEmpty<I>
 where
     I: RQEIterator<'index>,
@@ -63,15 +74,6 @@ where
     #[inline(always)]
     pub const fn new_empty() -> Self {
         Self(MaybeEmptyOption::None(Empty))
-    }
-
-    /// Get a ref to child iterator, if any.
-    #[inline(always)]
-    pub const fn as_ref(&self) -> Option<&I> {
-        match &self.0 {
-            MaybeEmptyOption::None(_) => None,
-            MaybeEmptyOption::Some(it) => Some(it),
-        }
     }
 
     /// Transform the inner iterator (if present) into a new type.
@@ -208,6 +210,37 @@ where
                 empty.intersection_sort_weight(prioritize_union_children)
             }
             MaybeEmptyOption::Some(it) => it.intersection_sort_weight(prioritize_union_children),
+        }
+    }
+
+    fn reports_score_bounds(&self) -> bool {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.reports_score_bounds(),
+            MaybeEmptyOption::Some(it) => it.reports_score_bounds(),
+        }
+    }
+
+    fn current_max_score(&self) -> f64 {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.current_max_score(),
+            MaybeEmptyOption::Some(it) => it.current_max_score(),
+        }
+    }
+
+    fn current_block_bound(&self) -> Option<crate::score_bound::BlockBound> {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.current_block_bound(),
+            MaybeEmptyOption::Some(it) => it.current_block_bound(),
+        }
+    }
+
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        match &mut self.0 {
+            MaybeEmptyOption::None(empty) => empty.read_with_threshold(min_competitive_score),
+            MaybeEmptyOption::Some(it) => it.read_with_threshold(min_competitive_score),
         }
     }
 }
@@ -355,10 +388,23 @@ where
 
     fn num_estimated(&self) -> usize {
         match &self.0 {
-            // Empty is its own suspended counterpart; disambiguate against
-            // `RQEIterator::num_estimated`.
-            MaybeEmptyOption::None(empty) => RQESuspendedIterator::num_estimated(empty),
-            MaybeEmptyOption::Some(child) => S::num_estimated(child),
+            MaybeEmptyOption::None(empty) => <Empty as RQESuspendedIterator>::num_estimated(empty),
+            MaybeEmptyOption::Some(child) => <S as RQESuspendedIterator>::num_estimated(child),
+        }
+    }
+}
+
+// `MaybeEmpty` is a transparent child holder: it prints as whichever iterator it
+// holds, so composites enumerating their children report the real child type.
+impl<I: crate::profile_print::ProfilePrint> crate::profile_print::ProfilePrint for MaybeEmpty<I> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.print_profile(map, ctx),
+            MaybeEmptyOption::Some(child) => child.print_profile(map, ctx),
         }
     }
 }
