@@ -40,6 +40,23 @@ pub struct Config {
     /// Minimum number of children for a union iterator to use a heap-based
     /// implementation instead of a flat linear scan.
     pub min_union_iter_heap: usize,
+    /// The bounds one `@field:( … )` group on a NESTED field is evaluated under.
+    pub nested_limits: NestedLimits,
+}
+
+/// The bounds one `@field:( … )` group on a NESTED field is evaluated under. Past any of them the
+/// query fails rather than return partial results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NestedLimits {
+    /// The most alternatives the group's inner expression may expand to once its ORs are
+    /// distributed.
+    pub max_branches: usize,
+}
+
+impl Default for NestedLimits {
+    fn default() -> Self {
+        Self { max_branches: 16 }
+    }
 }
 
 impl Default for Config {
@@ -61,6 +78,7 @@ impl Default for Config {
             min_term_prefix,
             max_prefix_expansions,
             min_union_iter_heap,
+            nested_limits: NestedLimits::default(),
         }
     }
 }

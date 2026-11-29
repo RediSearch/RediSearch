@@ -266,6 +266,7 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/query_node.h",
         fns: &[],
         types: &[
+            "QueryNestedNode",
             "QueryFuzzyNode",
             "QueryGeofilterNode",
             "QueryGeometryNode",

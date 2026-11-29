@@ -41,10 +41,16 @@ typedef struct {
   int dummy;
 } QueryNullNode;
 
+/* The `subField` of a tag or numeric node outside a NESTED group. */
+#define NESTED_NO_SUB_FIELD UINT8_MAX
+
 typedef struct {
   t_fieldIndex fieldIndex;      // stable index of the tag field into IndexSpec.fields; re-derive
                                  // the FieldSpec* from this at evaluation time - a pointer captured
                                  // at parse time may already be freed by then
+  uint8_t subField;  // under a QN_NESTED node, where `fieldIndex` names the NESTED
+                     // field: the sub-field read, as a position in its definition;
+                     // NESTED_NO_SUB_FIELD elsewhere
 } QueryTagNode;
 
 /* A token node is a terminal, single term/token node. An expansion of synonyms is represented by a
@@ -66,7 +72,15 @@ typedef struct {
 /* A node with a numeric filter */
 typedef struct {
   struct NumericFilter *nf;
+  uint8_t subField;  // under a QN_NESTED node, as in QueryTagNode
 } QueryNumericNode;
+
+/* A `@field:( … )` group on a NESTED field: its only child is the inner expression, whose
+ * QN_TAG and QN_NUMERIC leaves read the field's sub-fields. A document matches when one element
+ * matches the whole inner expression. */
+typedef struct {
+  t_fieldIndex fieldIndex;  // the NESTED field, as in QueryTagNode
+} QueryNestedNode;
 
 typedef struct {
   struct GeoFilter *gf;
@@ -160,6 +174,7 @@ typedef struct RSQueryNode {
     QueryVerbatimNode verb;
     QueryMissingNode miss;
     QuerySparseVectorNode svn;
+    QueryNestedNode nested;
   };
 
   /* The node type, for resolving the union access */

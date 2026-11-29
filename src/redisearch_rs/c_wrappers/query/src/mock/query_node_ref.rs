@@ -142,6 +142,15 @@ impl MockQueryNode {
             let node = alloc_zeroed(Layout::new::<ffi::RSQueryNode>()).cast::<ffi::RSQueryNode>();
             assert!(!node.is_null());
             (*node).type_ = type_;
+            // Outside a NESTED group, as `NewTagNode` and `NewNumericNode` build them.
+            let union_ptr = &raw mut (*node).__bindgen_anon_1;
+            match type_ {
+                QueryNodeType::Tag => (*union_ptr.cast::<ffi::QueryTagNode>()).subField = u8::MAX,
+                QueryNodeType::Numeric => {
+                    (*union_ptr.cast::<ffi::QueryNumericNode>()).subField = u8::MAX;
+                }
+                _ => {}
+            }
 
             Self {
                 node,
@@ -428,6 +437,35 @@ impl MockQueryNode {
         unsafe {
             let union_ptr = &raw mut (*self.node).__bindgen_anon_1;
             (*union_ptr.cast::<ffi::QueryMissingNode>()).fieldIndex = field_index;
+        }
+    }
+
+    /// Set the nested-node union variant's `fieldIndex`, mirroring `NewNestedNode`
+    /// (`query.c`).
+    pub fn set_nested_field_index(&mut self, field_index: rqe_core::FieldIndex) {
+        self.debug_assert_type(QueryNodeType::Nested);
+        // SAFETY: `self.node` is valid and exclusively owned; the node type is
+        // Nested, per the assertion above, so the `nested` variant is active.
+        unsafe {
+            let union_ptr = &raw mut (*self.node).__bindgen_anon_1;
+            (*union_ptr.cast::<ffi::QueryNestedNode>()).fieldIndex = field_index;
+        }
+    }
+
+    /// Set the sub-field a tag or numeric node reads under a nested node, as the
+    /// parser does inside a `@field:( … )` group.
+    pub fn set_sub_field(&mut self, sub_field: u8) {
+        // SAFETY: `self.node` is valid and exclusively owned; the match picks the
+        // union variant active for the node's type.
+        unsafe {
+            let union_ptr = &raw mut (*self.node).__bindgen_anon_1;
+            match (*self.node).type_ {
+                QueryNodeType::Tag => (*union_ptr.cast::<ffi::QueryTagNode>()).subField = sub_field,
+                QueryNodeType::Numeric => {
+                    (*union_ptr.cast::<ffi::QueryNumericNode>()).subField = sub_field;
+                }
+                other => panic!("a {other} node reads no sub-field"),
+            }
         }
     }
 
