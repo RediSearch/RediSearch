@@ -232,3 +232,45 @@ def testHashNonNumericStringInNumericFieldMatchesPlain(env):
                     env.assertEqual(env.cmd(*base, 'WITHOUTCOUNT')[1:],
                                     env.cmd(*base, 'WITHCOUNT')[1:],
                                     message=f'{idx} {direction} {q} lim={lim}')
+
+
+@skip(no_json=True)
+def testMultivalueJsonMultiKeySortMatchesPlain(env):
+    """Multi-key SORTBY on JSON fields that may hold arrays (both SORTABLE and non-SORTABLE
+    `$.n[*]`, and `$.n` holding an array) matches plain WITHCOUNT in both ASC and DESC, including
+    docs whose first element is neither their minimum nor maximum."""
+    conn = getConnectionByEnv(env)
+    env.expect(
+        'FT.CREATE', 'rj_s', 'ON', 'JSON', 'PREFIX', '1', 'rj:',
+        'SCHEMA', '$.n[*]', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    env.expect(
+        'FT.CREATE', 'rj_ns', 'ON', 'JSON', 'PREFIX', '1', 'rj:',
+        'SCHEMA', '$.n[*]', 'AS', 'n', 'NUMERIC',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    env.expect(
+        'FT.CREATE', 'rj_single', 'ON', 'JSON', 'PREFIX', '1', 'rj:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+
+    conn.execute_command('JSON.SET', 'rj:best', '$', '{"n":[30,1],"m":0}')
+    conn.execute_command('JSON.SET', 'rj:first', '$', '{"n":[3,28],"m":0}')
+    conn.execute_command('JSON.SET', 'rj:mid', '$', '{"n":[2000,1,3999],"m":0}')
+
+    for idx in ('rj_s', 'rj_ns', 'rj_single'):
+        for direction in ('ASC', 'DESC'):
+            for lim in (1, 2, 3):
+                plain = env.cmd(
+                    'FT.AGGREGATE', idx, '*', 'WITHCOUNT', 'DIALECT', '3',
+                    'LOAD', '1', '@__key',
+                    'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', str(lim),
+                )
+                opt = env.cmd(
+                    'FT.AGGREGATE', idx, '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+                    'LOAD', '1', '@__key',
+                    'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', str(lim),
+                )
+                env.assertEqual(opt[1:], plain[1:], message=f'{idx} {direction} MAX {lim}')

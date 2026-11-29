@@ -75,26 +75,49 @@ static bool resolveTieBreakKeys(QOptimizer *opt, const IndexSpec *spec,
   return true;
 }
 
-/* Whether a LOAD step aliases a loaded field onto any key of the arrange step, overwriting the
- * value the optimizer would otherwise read from the schema's sorting vector. */
+static bool sortKeysContain(const PLN_ArrangeStep *arng, size_t startIdx, const char *name,
+                            size_t len) {
+  if (len > 0 && name[0] == '@') {
+    name++;
+    len--;
+  }
+  for (size_t i = startIdx; i < array_len(arng->sortKeys); i++) {
+    if (strlen(arng->sortKeys[i]) == len && memcmp(arng->sortKeys[i], name, len) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Whether a LOAD step can change how any sort key is ranked relative to the sorting vector:
+ * - `LOAD ... AS <sort key>` overwrites that key's value for any sort.
+ * - For multi-key sorts, `LOAD *` or loading a later sort key by its SORTBY name populates the
+ *   row with the raw value (case-sensitive TEXT/TAG, string-ordered NUMERIC under `LOAD *`),
+ *   which the plain sorter ranks differently from the sorting vector. Single-key behavior is
+ *   left unchanged to match master. */
 static bool loadStepOverwritesSortKey(const PLN_LoadStep *lstp, const PLN_ArrangeStep *arng) {
+  bool isMultiKey = array_len(arng->sortKeys) > 1;
+  if (isMultiKey && (lstp->base.flags & PLN_F_LOAD_ALL)) {
+    return true;
+  }
   ArgsCursor ac = lstp->args;
   while (!AC_IsAtEnd(&ac)) {
-    AC_Advance(&ac);  // field path
+    const char *field = NULL;
+    size_t fieldLen = 0;
+    if (AC_GetString(&ac, &field, &fieldLen, 0) != AC_OK) {
+      break;
+    }
     if (AC_AdvanceIfMatch(&ac, SPEC_AS_STR) && !AC_IsAtEnd(&ac)) {
       const char *alias = NULL;
-      size_t len = 0;
-      if (AC_GetString(&ac, &alias, &len, 0) == AC_OK) {
-        if (len > 0 && alias[0] == '@') {
-          alias++;
-          len--;
-        }
-        for (size_t i = 0; i < array_len(arng->sortKeys); i++) {
-          if (strlen(arng->sortKeys[i]) == len && memcmp(arng->sortKeys[i], alias, len) == 0) {
-            return true;
-          }
-        }
+      size_t aliasLen = 0;
+      if (AC_GetString(&ac, &alias, &aliasLen, 0) == AC_OK &&
+          sortKeysContain(arng, 0, alias, aliasLen)) {
+        return true;
       }
+      continue;
+    }
+    if (isMultiKey && sortKeysContain(arng, 1, field, fieldLen)) {
+      return true;
     }
   }
   return false;
@@ -145,14 +168,17 @@ void QOptimizer_Parse(AREQ *req) {
     if (array_len(arng->sortKeys)) {
       const char *name = arng->sortKeys[0];
       const FieldSpec *field = IndexSpec_GetFieldWithLength(sctx->spec, name, strlen(name));
+      bool isMultiKey = array_len(arng->sortKeys) > 1;
+      bool mayHoldMany = fieldMayHoldManyValues(sctx->spec);
       if (field && field->types == INDEXFLD_T_NUMERIC &&
+          !(isMultiKey && mayHoldMany) &&
           !stepsBeforeCanReshapeRows(AREQ_AGGPlan(req), arng) &&
           resolveTieBreakKeys(opt, sctx->spec, arng)) {
         opt->field = field;
         opt->fieldName = name;
         opt->asc = arng->sortAscMap & 0x01;
         opt->sortAscMap = arng->sortAscMap;
-        opt->sortFieldMayHoldManyValues = fieldMayHoldManyValues(sctx->spec);
+        opt->sortFieldMayHoldManyValues = mayHoldMany;
       } else {
         // sortby a non-numeric field first, or by a later key the heap cannot read, no optimization
         opt->type = Q_OPT_NONE;

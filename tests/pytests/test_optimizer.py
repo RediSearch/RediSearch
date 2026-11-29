@@ -1324,3 +1324,82 @@ def testAggregateWithoutCountUsesOptimizerUnderDialect2(env):
         'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '5', 'LOAD', '1', '@__key', 'DIALECT', '2',
     )
     env.assertEqual(opt[1:], plain[1:])
+
+
+def testLoadedTieBreakKeyMatchesPlain(env):
+    ''' LOAD @s and LOAD * before multi-key SORTBY must match WITHCOUNT on raw loaded values '''
+    conn = getConnectionByEnv(env)
+
+    # 1. Mixed-case TEXT SORTABLE tie-break key: LOAD 1 @s and LOAD *
+    env.cmd('FT.CREATE', 'idx_txt', 'PREFIX', '1', 'd:',
+            'SCHEMA', 'n', 'NUMERIC', 'SORTABLE', 's', 'TEXT', 'SORTABLE')
+    conn.execute_command('HSET', 'd:1', 'n', 1, 's', 'a')
+    conn.execute_command('HSET', 'd:2', 'n', 1, 's', 'B')
+    for load_args in (['LOAD', '1', '@s'], ['LOAD', '*']):
+        for direction in ('ASC', 'DESC'):
+            plain = env.cmd(
+                'FT.AGGREGATE', 'idx_txt', '*', 'WITHCOUNT', *load_args,
+                'SORTBY', '4', '@n', 'ASC', '@s', direction, 'MAX', '1',
+            )
+            opt = env.cmd(
+                'FT.AGGREGATE', 'idx_txt', '*', 'WITHOUTCOUNT', *load_args,
+                'SORTBY', '4', '@n', 'ASC', '@s', direction, 'MAX', '1',
+            )
+            env.assertEqual(opt[1:], plain[1:], message=f'txt {load_args} {direction}')
+
+    # 2. Same through a schema alias (ftitle AS s)
+    env.cmd('FT.CREATE', 'idx_alias', 'PREFIX', '1', 'a:',
+            'SCHEMA', 'n', 'NUMERIC', 'SORTABLE', 'ftitle', 'AS', 's', 'TEXT', 'SORTABLE')
+    conn.execute_command('HSET', 'a:1', 'n', 1, 'ftitle', 'a')
+    conn.execute_command('HSET', 'a:2', 'n', 1, 'ftitle', 'B')
+    for load_args in (['LOAD', '1', '@s'], ['LOAD', '*']):
+        for direction in ('ASC', 'DESC'):
+            plain = env.cmd(
+                'FT.AGGREGATE', 'idx_alias', '*', 'WITHCOUNT', *load_args,
+                'SORTBY', '4', '@n', 'ASC', '@s', direction, 'MAX', '1',
+            )
+            opt = env.cmd(
+                'FT.AGGREGATE', 'idx_alias', '*', 'WITHOUTCOUNT', *load_args,
+                'SORTBY', '4', '@n', 'ASC', '@s', direction, 'MAX', '1',
+            )
+            env.assertEqual(opt[1:], plain[1:], message=f'alias {load_args} {direction}')
+
+    # 3. NUMERIC SORTABLE tie-break key with LOAD * ("10" < "2" as strings)
+    env.cmd('FT.CREATE', 'idx_num', 'PREFIX', '1', 'm:',
+            'SCHEMA', 'n', 'NUMERIC', 'SORTABLE', 'm', 'NUMERIC', 'SORTABLE')
+    conn.execute_command('HSET', 'm:1', 'n', 1, 'm', 2)
+    conn.execute_command('HSET', 'm:2', 'n', 1, 'm', 10)
+    for direction in ('ASC', 'DESC'):
+        plain = env.cmd(
+            'FT.AGGREGATE', 'idx_num', '*', 'WITHCOUNT', 'LOAD', '*',
+            'SORTBY', '4', '@n', 'ASC', '@m', direction, 'MAX', '1',
+        )
+        opt = env.cmd(
+            'FT.AGGREGATE', 'idx_num', '*', 'WITHOUTCOUNT', 'LOAD', '*',
+            'SORTBY', '4', '@n', 'ASC', '@m', direction, 'MAX', '1',
+        )
+        env.assertEqual(opt[1:], plain[1:], message=f'num LOAD * {direction}')
+
+
+@skip(no_json=True)
+def testLoadedTieBreakKeyJsonGuard(env):
+    ''' JSON $.s / alias LOAD before multi-key SORTBY matches WITHCOUNT '''
+    conn = getConnectionByEnv(env)
+    env.expect(
+        'FT.CREATE', 'idx_jload', 'ON', 'JSON', 'PREFIX', '1', 'j:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.s', 'AS', 's', 'TEXT', 'SORTABLE',
+    ).ok()
+    conn.execute_command('JSON.SET', 'j:1', '$', '{"n":1,"s":"a"}')
+    conn.execute_command('JSON.SET', 'j:2', '$', '{"n":1,"s":"B"}')
+    for load_args in (['LOAD', '1', '@s'], ['LOAD', '1', '$.s'], ['LOAD', '*']):
+        for direction in ('ASC', 'DESC'):
+            plain = env.cmd(
+                'FT.AGGREGATE', 'idx_jload', '*', 'WITHCOUNT', 'DIALECT', '3', *load_args,
+                'SORTBY', '4', '@n', 'ASC', '@s', direction, 'MAX', '1',
+            )
+            opt = env.cmd(
+                'FT.AGGREGATE', 'idx_jload', '*', 'WITHOUTCOUNT', 'DIALECT', '3', *load_args,
+                'SORTBY', '4', '@n', 'ASC', '@s', direction, 'MAX', '1',
+            )
+            env.assertEqual(opt[1:], plain[1:], message=f'json {load_args} {direction}')
