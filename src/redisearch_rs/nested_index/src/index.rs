@@ -149,6 +149,9 @@ impl NestedIndex {
         self.check_document(elements)?;
         let mut delta = IndexDelta::default();
         let prior_paths = self.num_paths();
+        // The engine submits all elements for a new ID together. A caller appending
+        // another batch to an existing ID keeps the reverse stream's growth capacity.
+        let new_document = !self.tuples.contains_document(doc);
         let mut row = Vec::with_capacity(self.levels.len() + 1);
         for e in elements {
             row.clear();
@@ -174,6 +177,9 @@ impl NestedIndex {
                 delta.records += 1;
                 delta.size_delta += bytes as i64;
             }
+        }
+        if new_document {
+            self.tuples.finish_initial_document(doc);
         }
         delta.new_terminals = self.num_paths() - prior_paths;
         Ok(delta)

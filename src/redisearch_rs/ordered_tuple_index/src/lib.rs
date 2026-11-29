@@ -409,6 +409,23 @@ impl TupleIndex {
         self.prefixes.len()
     }
 
+    pub fn contains_document(&self, doc: u64) -> bool {
+        self.by_document.contains_key(&doc)
+    }
+
+    /// Release substantial spare reverse-reference capacity after a whole document is
+    /// loaded. Keep the growth headroom for incremental writes. Small reallocations are
+    /// unlikely to cross an allocator size class or repay the copy.
+    pub fn finish_initial_document(&mut self, doc: u64) {
+        if let Some(reverse) = self.by_document.get_mut(&doc) {
+            let capacity = reverse.capacity();
+            let spare = capacity - reverse.len();
+            if spare >= 128 && spare >= capacity / 8 {
+                reverse.shrink_to_fit();
+            }
+        }
+    }
+
     /// Remove exactly the indexed observations belonging to this document.
     pub fn remove_document(&mut self, doc: u64, mut removed: impl FnMut(KeyView<'_>)) {
         let Some(reverse) = self.by_document.remove(&doc) else {
@@ -675,6 +692,34 @@ mod tests {
             idx.matching_docs(&row, Unbounded, Unbounded).unwrap(),
             BTreeSet::from([4])
         );
+    }
+
+    #[test]
+    fn completing_a_bulk_load_releases_substantial_reverse_capacity() {
+        let mut idx = TupleIndex::new(vec![Kind::Numeric]).unwrap();
+        let doc = 8;
+        for n in 0..200 {
+            idx.insert(doc, &[N(f64::from(n))]).unwrap();
+        }
+        let reverse = idx.by_document.get_mut(&doc).unwrap();
+        reverse.reserve(1024);
+        let before = reverse.capacity();
+        idx.finish_initial_document(doc);
+        assert!(idx.by_document[&doc].capacity() < before);
+        assert_eq!(idx.len(), 200);
+        assert!(idx.contains_document(doc));
+
+        // A later append and eventual removal use exactly the same encoded references.
+        idx.insert(doc, &[N(500.)]).unwrap();
+        let mut removed = 0;
+        idx.remove_document(doc, |_| removed += 1);
+        assert_eq!(removed, 201);
+        assert!(!idx.contains_document(doc));
+
+        idx.insert(doc, &[N(1.)]).unwrap();
+        let tiny_capacity = idx.by_document[&doc].capacity();
+        idx.finish_initial_document(doc);
+        assert_eq!(idx.by_document[&doc].capacity(), tiny_capacity);
     }
 
     #[test]
