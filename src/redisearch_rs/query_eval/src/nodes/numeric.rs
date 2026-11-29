@@ -37,6 +37,18 @@ pub(crate) fn eval<'index>(
     nf: &NumericFilter,
     config: Config,
 ) -> Option<Evaluated<'index>> {
+    let load = index_load::reserve(ctx, node)?;
+    open(ctx, nf, config, load)
+}
+
+/// Open the numeric document candidates, optionally loading the top-level hit's value.
+/// A same-element group loads from its verified element instead.
+pub(super) fn open<'index>(
+    ctx: &'index mut QueryEvalContext,
+    nf: &NumericFilter,
+    config: Config,
+    load: Option<query::MetricRequestId>,
+) -> Option<Evaluated<'index>> {
     // The numeric node always carries a field index; the filter targets that
     // single field by index.
     assert_ne!(
@@ -44,8 +56,6 @@ pub(crate) fn eval<'index>(
         "numeric node must have a resolved field index"
     );
     let field_index = nf.field_index;
-
-    let load = index_load::reserve(ctx, node)?;
 
     // Disk-index path: when the spec is backed by an on-disk index, delegate to
     // the enterprise numeric iterator instead of opening the in-memory range

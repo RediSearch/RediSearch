@@ -38,7 +38,7 @@ use crate::{
 
 /// The key pipeline construction writes for the alias, and the handle it
 /// writes it through.
-struct KeyBinding<'query> {
+pub struct KeyBinding<'query> {
     /// Null until pipeline construction writes it through
     /// [`key_slot`](IndexLoad::key_slot), after binding; `FT.PROFILE` then
     /// re-boxes (moves) the decorator, so the cell needs an address that
@@ -47,6 +47,40 @@ struct KeyBinding<'query> {
     /// costs one load, with no refcount traffic.
     key: Rc<Cell<*mut RLookupKey<'query>>>,
     handle: KeyHandleSlot<'query>,
+}
+
+impl Default for KeyBinding<'_> {
+    fn default() -> Self {
+        Self {
+            key: Rc::new(Cell::new(std::ptr::null_mut())),
+            handle: KeyHandleSlot::new(),
+        }
+    }
+}
+
+impl<'query> KeyBinding<'query> {
+    /// The address the request writes after iterator construction.
+    pub fn key_slot(&self) -> *mut *mut RLookupKey<'query> {
+        self.key.as_ptr()
+    }
+
+    /// Install the handle that must be invalidated when this owner is dropped.
+    ///
+    /// # Safety
+    /// The conditions of [`KeyHandleSlot::set`] with this binding as owner.
+    pub unsafe fn set_handle(&mut self, handle: NonNull<RLookupKeyHandle<'query>>) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.handle.set(Some(handle)) };
+    }
+
+    /// Attach an indexed value once the pipeline has installed the result key.
+    pub(crate) fn push(&self, result: &mut RSIndexResult<'query>, value: f64) {
+        // SAFETY: the request writes a pipeline-owned key, valid for the iterator's
+        // lifetime. RLookupKey starts with the header expected by the metric vector.
+        if let Some(key) = unsafe { self.key.get().cast::<ffi::RLookupKey>().as_ref() } {
+            result.metrics_mut().push_with_key(key, value);
+        }
+    }
 }
 
 /// A decorator that attaches the numeric value of each hit of its child to the
@@ -93,10 +127,7 @@ impl<'index, I: RQEIterator<'index>> IndexLoad<'index, I> {
         );
         Self {
             child,
-            binding: KeyBinding {
-                key: Rc::new(Cell::new(std::ptr::null_mut())),
-                handle: KeyHandleSlot::new(),
-            },
+            binding: KeyBinding::default(),
         }
     }
 
@@ -227,8 +258,6 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for IndexLoad<'index, I
         self.child
             .intersection_sort_weight(prioritize_union_children)
     }
-
-
 }
 
 /// Transparent: the profile shows the child as it would without index loading.
