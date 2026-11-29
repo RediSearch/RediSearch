@@ -2462,16 +2462,22 @@ int SetFtCursorDelInfo(RedisModuleCommand *cmd) {
 int SetFtHybridInfo(RedisModuleCommand *cmd) {
   const RedisModuleCommandInfo info = {
     .version = REDISMODULE_COMMAND_INFO_VERSION,
-    .summary = "Performs hybrid search combining text search and vector similarity search",
-    .complexity = "O(N+M) where N is the complexity of the text search and M is the complexity of the vector search",
+    .summary = "Combines SEARCH and VSIM, or a counted sequence of two to ten dense VSIM KNN queries",
+    .complexity = "Depends on the cost of executing each subquery and merging their result sets",
     .args = (RedisModuleCommandArg[]){
       {
         .name = "index",
         .type = REDISMODULE_ARG_TYPE_STRING,
       },
       {
+        .name = "subquery_count",
+        .type = REDISMODULE_ARG_TYPE_INTEGER,
+        .flags = REDISMODULE_CMD_ARG_OPTIONAL,
+      },
+      {
         .name = "search_clause",
         .type = REDISMODULE_ARG_TYPE_BLOCK,
+        .flags = REDISMODULE_CMD_ARG_OPTIONAL,
         .subargs = (RedisModuleCommandArg[]){
           {
             .name = "search",
@@ -2500,6 +2506,7 @@ int SetFtHybridInfo(RedisModuleCommand *cmd) {
       {
         .name = "vsim_clause",
         .type = REDISMODULE_ARG_TYPE_BLOCK,
+        .flags = REDISMODULE_CMD_ARG_MULTIPLE,
         .subargs = (RedisModuleCommandArg[]){
           {
             .name = "vsim",
@@ -2705,6 +2712,24 @@ int SetFtHybridInfo(RedisModuleCommand *cmd) {
                     .type = REDISMODULE_ARG_TYPE_INTEGER,
                     .flags = REDISMODULE_CMD_ARG_OPTIONAL,
                   },
+                  {
+                    .name = "positional_weights",
+                    .token = "WEIGHTS",
+                    .type = REDISMODULE_ARG_TYPE_BLOCK,
+                    .flags = REDISMODULE_CMD_ARG_OPTIONAL,
+                    .subargs = (RedisModuleCommandArg[]){
+                      {
+                        .name = "count",
+                        .type = REDISMODULE_ARG_TYPE_INTEGER,
+                      },
+                      {
+                        .name = "weight",
+                        .type = REDISMODULE_ARG_TYPE_DOUBLE,
+                        .flags = REDISMODULE_CMD_ARG_MULTIPLE,
+                      },
+                      {0}
+                    },
+                  },
                   {0}
                 },
               },
@@ -2723,18 +2748,42 @@ int SetFtHybridInfo(RedisModuleCommand *cmd) {
                   },
                   {
                     .name = "weights",
-                    .type = REDISMODULE_ARG_TYPE_BLOCK,
+                    .type = REDISMODULE_ARG_TYPE_ONEOF,
                     .flags = REDISMODULE_CMD_ARG_OPTIONAL,
                     .subargs = (RedisModuleCommandArg[]){
                       {
-                        .name = "alpha",
-                        .token = "ALPHA",
-                        .type = REDISMODULE_ARG_TYPE_DOUBLE,
+                        .name = "alpha_beta",
+                        .type = REDISMODULE_ARG_TYPE_BLOCK,
+                        .subargs = (RedisModuleCommandArg[]){
+                          {
+                            .name = "alpha",
+                            .token = "ALPHA",
+                            .type = REDISMODULE_ARG_TYPE_DOUBLE,
+                          },
+                          {
+                            .name = "beta",
+                            .token = "BETA",
+                            .type = REDISMODULE_ARG_TYPE_DOUBLE,
+                          },
+                          {0}
+                        },
                       },
                       {
-                        .name = "beta",
-                        .token = "BETA",
-                        .type = REDISMODULE_ARG_TYPE_DOUBLE,
+                        .name = "positional_weights",
+                        .token = "WEIGHTS",
+                        .type = REDISMODULE_ARG_TYPE_BLOCK,
+                        .subargs = (RedisModuleCommandArg[]){
+                          {
+                            .name = "count",
+                            .type = REDISMODULE_ARG_TYPE_INTEGER,
+                          },
+                          {
+                            .name = "weight",
+                            .type = REDISMODULE_ARG_TYPE_DOUBLE,
+                            .flags = REDISMODULE_CMD_ARG_MULTIPLE,
+                          },
+                          {0}
+                        },
                       },
                       {0}
                     },
@@ -3548,7 +3597,7 @@ int SetFtHybridInfo(RedisModuleCommand *cmd) {
       },
       {0}
     },
-    .arity = -7,
+    .arity = -5,
     .since = "8.4.0",
     .history = (RedisModuleCommandHistoryEntry[]){
       {"8.4.3", "Added `count`, `POLICY` and `BATCH_SIZE` arguments to the `VSIM` `FILTER` clause"},

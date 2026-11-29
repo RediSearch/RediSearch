@@ -148,7 +148,7 @@ HybridRequest* ParseAndBuildHybridRequest(RedisModuleCtx *ctx, const char* index
   }
 
   // Create HybridRequest and allocate hybrid params
-  HybridRequest *hybridReq = MakeDefaultHybridRequest(test_sctx, args, args.size());
+  HybridRequest *hybridReq = MakeDefaultHybridRequest(test_sctx, args, args.size(), 2);
   if (!hybridReq) {
     return nullptr;
   }
@@ -158,15 +158,14 @@ HybridRequest* ParseAndBuildHybridRequest(RedisModuleCtx *ctx, const char* index
   TimeoutConfig timeoutConfig = {0};
   CursorConfig cursorConfig = {0};
 
-  ParseHybridCommandCtx cmd = {
-    .search = hybridReq->requests[SEARCH_REQUEST_INDEX],
-    .vector = hybridReq->requests[VECTOR_REQUEST_INDEX],
-    .tailPlan = &hybridReq->tailPipeline->ap,
-    .hybridParams = &hybridParams,
-    .reqConfig = &reqConfig,
-    .timeoutConfig = &timeoutConfig,
-    .cursorConfig = &cursorConfig
-  };
+  ParseHybridCommandCtx cmd = {.hreq = hybridReq,
+                               .search = hybridReq->requests[SEARCH_REQUEST_INDEX],
+                               .vector = hybridReq->requests[VECTOR_REQUEST_INDEX],
+                               .tailPlan = &hybridReq->tailPipeline->ap,
+                               .hybridParams = &hybridParams,
+                               .reqConfig = &reqConfig,
+                               .timeoutConfig = &timeoutConfig,
+                               .cursorConfig = &cursorConfig};
 
   ArgsCursor ac = {0};
   HybridRequest_InitArgsCursor(hybridReq, &ac, args.size());

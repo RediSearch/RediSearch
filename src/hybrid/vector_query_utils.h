@@ -24,6 +24,8 @@ extern "C" {
  */
 typedef struct {
   VectorQuery *query;
+  unsigned argOffset, endOffset, kOffset;
+  size_t knnK;
   const char *fieldName;       // Field name for later resolution (NOT owned - points to args)
   QueryAttribute *attributes;  // Non-vector-specific attributes like YIELD_SCORE_AS, SHARD_K_RATIO (OWNED)
   bool isParameter;            // true if vector data is a parameter

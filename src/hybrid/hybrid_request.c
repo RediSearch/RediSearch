@@ -349,7 +349,7 @@ void HybridRequest_Init(HybridRequest *hybridReq, RedisSearchCtx *sctx, AREQ **r
     hybridReq->nrequests = nrequests;
     hybridReq->sctx = sctx;
     hybridReq->sctx->timeout = &hybridReq->base.timeout;
-    hybridReq->kArgIndex = -1;
+
     rs_wall_clock now = {0};
     rs_wall_clock_init(&now);
 
@@ -441,7 +441,6 @@ void HybridRequest_Free(HybridRequest *req) {
       }
     }
     array_free(req->requests);
-
     rm_free(req->subqueriesReturnCodes);
     req->subqueriesReturnCodes = NULL;
 
@@ -507,20 +506,58 @@ void HybridRequest_ClearErrors(HybridRequest *req) {
   }
 }
 
-HybridRequest *MakeDefaultHybridRequest(RedisSearchCtx *sctx, RedisModuleString **argv, uint32_t argc) {
-  extern size_t NumShards;  // Declared in module.c
-  AREQ *search = AREQ_New(argv, argc);
-  AREQ *vector = AREQ_New(argv, argc);
+// Read the count at the same argument offset used by the parser, including FT.PROFILE.
+static size_t armsToAllocate(RedisModuleString **argv, uint32_t argc, uint32_t offset) {
+  ArgsCursor ac = {0};
+  ArgsCursor_InitRString(&ac, argv, argc);
+  AC_AdvanceBy(&ac, offset);
+  unsigned count;
+  return AC_GetUnsigned(&ac, &count, 0) == AC_OK && count >= 2 && count <= HYBRID_MAX_SUBQUERIES
+             ? count
+             : HYBRID_REQUEST_NUM_SUBQUERIES;
+}
+
+HybridRequest *MakeDefaultHybridRequest(RedisSearchCtx *sctx, RedisModuleString **argv,
+                                        uint32_t argc, uint32_t offset) {
   const char *indexName = HiddenString_GetUnsafe(sctx->spec->specName, NULL);
-  // The subs borrow the handler's ctx, like the tail: whoever runs a cycle
-  // lends each sub a ctx valid for that cycle and reclaims it at cycle end
-  // (a background cycle's depleting threads each need a private one).
-  search->sctx = NewSearchCtxCEx(sctx->redisCtx, indexName, true, INDEXSPEC_LOAD_NOCOUNTERINC);
-  vector->sctx = NewSearchCtxCEx(sctx->redisCtx, indexName, true, INDEXSPEC_LOAD_NOCOUNTERINC);
-  arrayof(AREQ*) requests = array_new(AREQ*, HYBRID_REQUEST_NUM_SUBQUERIES);
-  requests = array_ensure_append_1(requests, search);
-  requests = array_ensure_append_1(requests, vector);
+  const size_t numArms = armsToAllocate(argv, argc, offset);
+  arrayof(AREQ *) requests = array_new(AREQ *, numArms);
+  for (size_t i = 0; i < numArms; i++) {
+    AREQ *arm = AREQ_New(argv, argc);
+    // The subs borrow the handler's ctx, like the tail: whoever runs a cycle
+    // lends each sub a ctx valid for that cycle and reclaims it at cycle end
+    // (a background cycle's depleting threads each need a private one).
+    arm->sctx = NewSearchCtxCEx(sctx->redisCtx, indexName, true, INDEXSPEC_LOAD_NOCOUNTERINC);
+    requests = array_ensure_append_1(requests, arm);
+  }
   return HybridRequest_New(sctx, requests, array_len(requests), argv, argc);
+}
+
+typedef struct {
+  const char *label;
+  const char *suffix;
+} HybridArmLabel;
+
+#define ARM_LABEL(s) {s, "(" s ")"}
+static const HybridArmLabel *armLabel(const HybridRequest *req, size_t position) {
+  static const HybridArmLabel search = ARM_LABEL("SEARCH"), vsim = ARM_LABEL("VSIM");
+  static const HybridArmLabel numbered[] = {
+      ARM_LABEL("VSIM 1"), ARM_LABEL("VSIM 2"), ARM_LABEL("VSIM 3"), ARM_LABEL("VSIM 4"),
+      ARM_LABEL("VSIM 5"), ARM_LABEL("VSIM 6"), ARM_LABEL("VSIM 7"), ARM_LABEL("VSIM 8"),
+      ARM_LABEL("VSIM 9"), ARM_LABEL("VSIM 10")};
+  _Static_assert(sizeof(numbered) / sizeof(*numbered) == HYBRID_MAX_SUBQUERIES, "missing label");
+  RS_ASSERT(position < req->nrequests && position < HYBRID_MAX_SUBQUERIES);
+  if (IsHybridSearchSubquery(req->requests[0])) return position == 0 ? &search : &vsim;
+  return &numbered[position];
+}
+#undef ARM_LABEL
+
+const char *HybridRequest_ArmLabel(const HybridRequest *req, size_t position) {
+  return armLabel(req, position)->label;
+}
+
+const char *HybridRequest_ArmSuffix(const HybridRequest *req, size_t position) {
+  return armLabel(req, position)->suffix;
 }
 
 void AddValidationErrorContext(AREQ *req, QueryError *status) {

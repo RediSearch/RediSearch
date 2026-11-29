@@ -140,8 +140,9 @@ class ParseHybridTest : public ::testing::Test {
       HybridScoringContext_Free(hybridParams.scoringCtx);
     }
     hybridParams = {};
-    hybridRequest =
-        MakeDefaultHybridRequest(NewSearchCtxC(ctx, index_name.c_str(), true), args, args.size());
+    hybridRequest = MakeDefaultHybridRequest(NewSearchCtxC(ctx, index_name.c_str(), true), args,
+                                             args.size(), 2);
+    result.hreq = hybridRequest;
     result.search = hybridRequest->requests[0];
     result.vector = hybridRequest->requests[1];
     result.tailPlan = &hybridRequest->tailPipeline->ap;
@@ -1856,12 +1857,12 @@ TEST_F(ParseHybridTest, testHybridSubqueriesCountInvalid) {
 
 TEST_F(ParseHybridTest, testHybridSubqueriesCountInvalidThree) {
   RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "3" ,"SEARCH", "hello", "VSIM", "@vector", TEST_BLOB_DATA, "2");
-  testErrorCode(args, QUERY_ERROR_CODE_PARSE_ARGS, "FT.HYBRID currently supports only two subqueries");
+  testErrorCode(args, QUERY_ERROR_CODE_SYNTAX, "VSIM argument is required");
 }
 
 TEST_F(ParseHybridTest, testHybridSubqueriesCountInvalidOne) {
   RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "1" ,"SEARCH", "hello", "VSIM", "@vector", TEST_BLOB_DATA, "2");
-  testErrorCode(args, QUERY_ERROR_CODE_PARSE_ARGS, "FT.HYBRID currently supports only two subqueries");
+  testErrorCode(args, QUERY_ERROR_CODE_PARSE_ARGS, "FT.HYBRID supports 2 to 10 subqueries");
 }
 
 TEST_F(ParseHybridTest, testHybridSubqueriesCountInvalidRange) {
@@ -1871,7 +1872,7 @@ TEST_F(ParseHybridTest, testHybridSubqueriesCountInvalidRange) {
 
 TEST_F(ParseHybridTest, testHybridSubqueriesCountInvalidKeyword) {
   RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "2", "INVALID_KEYWORD", "hello", "VSIM", "@vector", TEST_BLOB_DATA, "2");
-  testErrorCode(args,  QUERY_ERROR_CODE_SYNTAX, "SEARCH keyword is required");
+  testErrorCode(args, QUERY_ERROR_CODE_SYNTAX, "VSIM argument is required");
 }
 
 // ============================================================================

@@ -155,9 +155,9 @@ static HybridWarningMask replyWarningsWithSuffixes(RedisModule_Reply *reply, Hyb
                                                    const bool *published) {
   HybridWarningMask warnings = HYBRID_WARNING_NONE;
 
-  // Handle warnings from each subquery, adding appropriate suffix
+  // Handle warnings from each subquery, suffixed with its label
   for (size_t i = 0; i < hreq->nrequests; ++i) {
-    const char* suffix = i == 0 ? SEARCH_SUFFIX : VSIM_SUFFIX;
+    const char *suffix = HybridRequest_ArmSuffix(hreq, i);
     const int subQueryReturnCode = hreq->subqueriesReturnCodes[i];
     if (published && !published[i]) {
       if (subQueryReturnCode == RS_RESULT_TIMEDOUT) {
@@ -842,15 +842,11 @@ static inline void replyWithCursors(RedisModuleCtx *replyCtx, HybridRequest *hre
     RedisModule_Reply _reply = RedisModule_NewReply(replyCtx), *reply = &_reply;
     // Send map of cursor IDs as response
     RedisModule_Reply_Map(reply);
+    // One label/cursor pair per arm, in command order. With SEARCH and one VSIM this is the
+    // stable reply, ["SEARCH", cid, "VSIM", cid, "warnings", [...]].
     for (size_t i = 0; i < hreq->nrequests; i++) {
-      AREQ *areq = hreq->requests[i];
-      if (IsHybridSearchSubquery(areq)) {
-        RedisModule_ReplyKV_LongLong(reply, "SEARCH", areq->base.cursorInfo.id);
-      } else if (IsHybridVectorSubquery(areq)) {
-        RedisModule_ReplyKV_LongLong(reply, "VSIM", areq->base.cursorInfo.id);
-      } else {
-        RS_ABORT_ALWAYS("Unknown subquery type");
-      }
+      RedisModule_ReplyKV_LongLong(reply, HybridRequest_ArmLabel(hreq, i),
+                                   hreq->requests[i]->base.cursorInfo.id);
     }
     RedisModule_ReplyKV_Array(reply, "warnings"); // >warnings
     if (timedOut) {
@@ -860,11 +856,12 @@ static inline void replyWithCursors(RedisModuleCtx *replyCtx, HybridRequest *hre
     for (size_t i = 0; i < hreq->nrequests; i++) {
       QueryError *err = &hreq->requests[i]->base.reply.err;
       if (QueryError_HasReachedMaxPrefixExpansionsWarning(err)) {
-        const char *suffix = (i == SEARCH_INDEX) ? SEARCH_SUFFIX : VSIM_SUFFIX;
-        char buf[128];
-        snprintf(buf, sizeof(buf), "%s %s", QUERY_WMAXPREFIXEXPANSIONS, suffix);
+        const char *suffix = HybridRequest_ArmSuffix(hreq, i);
+        char *warning = NULL;
+        rm_asprintf(&warning, "%s %s", QUERY_WMAXPREFIXEXPANSIONS, suffix);
         QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_REACHED_MAX_PREFIX_EXPANSIONS, 1, SHARD_ERR_WARN);
-        RedisModule_Reply_SimpleString(reply, buf);
+        RedisModule_Reply_SimpleString(reply, warning);
+        rm_free(warning);
       }
     }
     RedisModule_Reply_ArrayEnd(reply); // ~warnings
@@ -1425,8 +1422,8 @@ void printHybridProfileCoordinator(RedisModule_Reply *reply, void *ctx) {
   }
 }
 
-// output "SEARCH" and "VSIM" profiles grouped together for standalone mode
-// Format: {SEARCH: profile, VSIM: profile} - single shard with both profiles
+// Output every arm's profile grouped together for standalone mode
+// Format: {SEARCH: profile, VSIM: profile} - single shard with each arm's profile
 void printHybridProfileShards(RedisModule_Reply *reply, void *ctx) {
   const HybridProfileView *view = ctx;
   HybridRequest *hreq = view->request;
@@ -1435,12 +1432,7 @@ void printHybridProfileShards(RedisModule_Reply *reply, void *ctx) {
   RedisModule_Reply_Map(reply);  // Start shard map
   for (size_t i = 0; i < hreq->nrequests; i++) {
     AREQ *areq = hreq->requests[i];
-    const char *subqueryType = "N/A";
-    if (AREQ_RequestFlags(areq) & QEXEC_F_IS_HYBRID_SEARCH_SUBQUERY) {
-      subqueryType = "SEARCH";
-    } else if (AREQ_RequestFlags(areq) & QEXEC_F_IS_HYBRID_VECTOR_AGGREGATE_SUBQUERY) {
-      subqueryType = "VSIM";
-    }
+    const char *subqueryType = HybridRequest_ArmLabel(hreq, i);
     RedisModule_Reply_SimpleString(reply, subqueryType);
     if (view->published && !view->published[i]) {
       RedisModule_Reply_EmptyMap(reply);
@@ -1517,7 +1509,7 @@ int hybridCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
   StrongRef spec_ref = IndexSpec_GetStrongRefUnsafe(sctx->spec);
   CurrentThread_SetIndexSpec(spec_ref);
 
-  HybridRequest *hybridRequest = MakeDefaultHybridRequest(sctx, argv, argc);
+  HybridRequest *hybridRequest = MakeDefaultHybridRequest(sctx, argv, argc, 2);
   hybridRequest->profile = printHybridProfile;
   hybridRequest->tailPipeline->qctx.isProfile = profileOptions & EXEC_WITH_PROFILE;
   if (debugParams) {
@@ -1525,8 +1517,7 @@ int hybridCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     *hybridRequest->debugParams = *debugParams;
   }
   ParseHybridCommandCtx cmd = {0};
-  cmd.search = hybridRequest->requests[SEARCH_INDEX];
-  cmd.vector = hybridRequest->requests[VECTOR_INDEX];
+  cmd.hreq = hybridRequest;
   cmd.reqConfig = &hybridRequest->base.reqConfig;
   cmd.timeoutConfig = &hybridRequest->base.timeout.config;
   cmd.cursorConfig = &hybridRequest->base.cursorConfig;

@@ -26,39 +26,46 @@
    }
  }
 
-/**
- * Compute Reciprocal Rank Fusion (RRF) score for a document.
- *
- * RRF is used to combine multiple ranked lists into a single score.
- * Each system contributes to the score as 1 / (constant + rank), where lower
- * ranks (i.e., higher relevance) contribute more.
- *
- * Formula:
- *     RRF_score = Σ (1 / (constant + rank_i)) for all i where has_rank[i] is true
- *
- * - ranks[i] is assumed to be 1-based (i.e., 1 is the best rank).
- * - If a document is not ranked by system i, has_rank[i] should be false.
- * - A typical value for constant is 60, which dampens the effect of lower rankings.
- *
- * @param scoringCtx  Scoring context containing RRF parameters (constant, window)
- * @param ranks       Array of rank values (e.g., ranks[i] is the rank assigned by system i).
- * @param has_rank    Array of booleans indicating whether a rank was assigned by system i.
- * @param num_sources Number of rank sources (i.e., size of ranks[] and has_rank[]).
- *
- * @return RRF score as a double. Higher scores indicate higher relevance.
- */
-double HybridRRFScore(HybridScoringContext *scoringCtx, const double *ranks, const bool *has_rank, const size_t num_sources) {
+ /**
+  * Compute Reciprocal Rank Fusion (RRF) score for a document.
+  *
+  * RRF is used to combine multiple ranked lists into a single score.
+  * Each system contributes to the score as 1 / (constant + rank), where lower
+  * ranks (i.e., higher relevance) contribute more.
+  *
+  * Formula:
+  *     RRF_score = Σ (w_i / (constant + rank_i)) for all i where has_rank[i] is true
+  *
+  * - w_i is the subquery's WEIGHTS entry, 1 when WEIGHTS was not given.
+  *
+  * - ranks[i] is assumed to be 1-based (i.e., 1 is the best rank).
+  * - If a document is not ranked by system i, has_rank[i] should be false.
+  * - A typical value for constant is 60, which dampens the effect of lower rankings.
+  *
+  * @param scoringCtx  Scoring context containing RRF parameters (constant, window)
+  * @param ranks       Array of rank values (e.g., ranks[i] is the rank assigned by system i).
+  * @param has_rank    Array of booleans indicating whether a rank was assigned by system i.
+  * @param num_sources Number of rank sources (i.e., size of ranks[] and has_rank[]).
+  *
+  * @return RRF score as a double. Higher scores indicate higher relevance.
+  */
+ double HybridRRFScore(HybridScoringContext *scoringCtx, const double *ranks, const bool *has_rank,
+                       const size_t num_sources) {
 
-    RS_ASSERT(scoringCtx->scoringType == HYBRID_SCORING_RRF);
+   RS_ASSERT(scoringCtx->scoringType == HYBRID_SCORING_RRF);
 
-    double score = 0.0;
-    for (size_t i = 0; i < num_sources; ++i) {
-        if (has_rank[i]) {
-            score += 1.0 / (scoringCtx->rrfCtx.constant + ranks[i]);
-        }
-    }
-    return score;
-}
+   const double *weights = scoringCtx->rrfCtx.weights;
+   const size_t numWeights = scoringCtx->rrfCtx.numWeights;
+   RS_ASSERT(!weights || numWeights == num_sources);
+   double score = 0.0;
+   for (size_t i = 0; i < num_sources; ++i) {
+     if (has_rank[i]) {
+       const double weight = weights && i < numWeights ? weights[i] : 1.0;
+       score += weight / (scoringCtx->rrfCtx.constant + ranks[i]);
+     }
+   }
+   return score;
+ }
 
 /**
  * Compute linear hybrid score for a document.
@@ -150,23 +157,20 @@ HybridScoringContext* HybridScoringContext_NewDefault(void) {
     return HybridScoringContext_NewRRF(HYBRID_DEFAULT_RRF_CONSTANT, HYBRID_DEFAULT_WINDOW, false);
 }
 
-// Branch labels used by the formula formatter's "no match" placeholders.
-static const char *sourceLabelForIndex(size_t i) {
-  if (i == 0) return "text";
-  if (i == 1) return "vector";
-  return "source";
-}
-
 static sds appendRRFFinalScoreTerms(sds buf, const HybridScoringContext *scoringCtx,
                                     const double *ranks, const bool *has_rank,
-                                    size_t num_sources) {
+                                    const char *const *labels, size_t num_sources) {
   const double k = scoringCtx->rrfCtx.constant;
+  const double *weights = scoringCtx->rrfCtx.weights;
   for (size_t i = 0; i < num_sources; i++) {
     if (i > 0) buf = sdscat(buf, " + ");
     if (has_rank[i]) {
+      if (weights && i < scoringCtx->rrfCtx.numWeights) {
+        buf = sdscatprintf(buf, "%.4f * ", weights[i]);
+      }
       buf = sdscatprintf(buf, "1 / (constant %.2f + rank %.0f)", k, ranks[i]);
     } else {
-      buf = sdscatprintf(buf, "0 [%s: no match]", sourceLabelForIndex(i));
+      buf = sdscatprintf(buf, "0 [%s: no match]", labels[i]);
     }
   }
   return buf;
@@ -174,7 +178,7 @@ static sds appendRRFFinalScoreTerms(sds buf, const HybridScoringContext *scoring
 
 static sds appendLinearFinalScoreTerms(sds buf, const HybridScoringContext *scoringCtx,
                                        const double *scores, const bool *has_score,
-                                       size_t num_sources) {
+                                       const char *const *labels, size_t num_sources) {
   const double *w = scoringCtx->linearCtx.linearWeights;
   const size_t numWeights = scoringCtx->linearCtx.numWeights;
   for (size_t i = 0; i < num_sources; i++) {
@@ -183,7 +187,7 @@ static sds appendLinearFinalScoreTerms(sds buf, const HybridScoringContext *scor
       const double wi = i < numWeights ? w[i] : 0.0;
       buf = sdscatprintf(buf, "%.4f * %.4f", wi, scores[i]);
     } else {
-      buf = sdscatprintf(buf, "0 [%s: no match]", sourceLabelForIndex(i));
+      buf = sdscatprintf(buf, "0 [%s: no match]", labels[i]);
     }
   }
   return buf;
@@ -191,7 +195,8 @@ static sds appendLinearFinalScoreTerms(sds buf, const HybridScoringContext *scor
 
 char *HybridScoring_FormatFinalScoreLine(const HybridScoringContext *scoringCtx,
                                          const double *values, const bool *has_value,
-                                         size_t num_sources, double finalScore) {
+                                         const char *const *labels, size_t num_sources,
+                                         double finalScore) {
   RS_ASSERT(scoringCtx && values && has_value && num_sources > 0);
 
   // sds owns growth + formatting; we convert to rm_malloc at the end so the
@@ -199,10 +204,10 @@ char *HybridScoring_FormatFinalScoreLine(const HybridScoringContext *scoringCtx,
   sds buf = sdsnew("final score: ");
 
   if (scoringCtx->scoringType == HYBRID_SCORING_RRF) {
-    buf = appendRRFFinalScoreTerms(buf, scoringCtx, values, has_value, num_sources);
+    buf = appendRRFFinalScoreTerms(buf, scoringCtx, values, has_value, labels, num_sources);
   } else {
     RS_ASSERT(scoringCtx->scoringType == HYBRID_SCORING_LINEAR);
-    buf = appendLinearFinalScoreTerms(buf, scoringCtx, values, has_value, num_sources);
+    buf = appendLinearFinalScoreTerms(buf, scoringCtx, values, has_value, labels, num_sources);
   }
 
   buf = sdscatprintf(buf, " = %.17g", finalScore);
@@ -216,16 +221,35 @@ char *HybridScoring_FormatHybridScoreNode(const HybridScoringContext *scoringCtx
   RS_ASSERT(scoringCtx);
   char *buf = NULL;
   if (scoringCtx->scoringType == HYBRID_SCORING_RRF) {
-    rm_asprintf(&buf, "Hybrid score (RRF: window=%zu, constant=%.2f)",
-                scoringCtx->rrfCtx.window, scoringCtx->rrfCtx.constant);
+    const HybridRRFContext *rrf = &scoringCtx->rrfCtx;
+    sds s = sdscatprintf(sdsempty(), "Hybrid score (RRF: window=%zu, constant=%.2f", rrf->window,
+                         rrf->constant);
+    if (rrf->weights) {
+      s = sdscat(s, ", weights=[");
+      for (size_t i = 0; i < rrf->numWeights; i++) {
+        s = sdscatprintf(s, i ? ", %.4f" : "%.4f", rrf->weights[i]);
+      }
+      s = sdscat(s, "]");
+    }
+    s = sdscat(s, ")");
+    buf = rm_strdup(s);
+    sdsfree(s);
   } else {
     RS_ASSERT(scoringCtx->scoringType == HYBRID_SCORING_LINEAR);
     const double *w = scoringCtx->linearCtx.linearWeights;
     const size_t numWeights = scoringCtx->linearCtx.numWeights;
-    const double alpha = numWeights > 0 ? w[0] : 0.0;
-    const double beta = numWeights > 1 ? w[1] : 0.0;
-    rm_asprintf(&buf, "Hybrid score (LINEAR: alpha=%.4f, beta=%.4f, window=%zu)",
-                alpha, beta, scoringCtx->linearCtx.window);
+    if (numWeights == 2) {
+      rm_asprintf(&buf, "Hybrid score (LINEAR: alpha=%.4f, beta=%.4f, window=%zu)", w[0], w[1],
+                  scoringCtx->linearCtx.window);
+    } else {
+      sds s = sdsnew("Hybrid score (LINEAR: weights=[");
+      for (size_t i = 0; i < numWeights; i++) {
+        s = sdscatprintf(s, i ? ", %.4f" : "%.4f", w[i]);
+      }
+      s = sdscatprintf(s, "], window=%zu)", scoringCtx->linearCtx.window);
+      buf = rm_strdup(s);
+      sdsfree(s);
+    }
   }
   return buf;
 }
@@ -244,8 +268,8 @@ void HybridScoringContext_Free(HybridScoringContext *hybridCtx) {
             }
             break;
         case HYBRID_SCORING_RRF:
-            // RRF context doesn't have dynamically allocated members
-            break;
+          rm_free(hybridCtx->rrfCtx.weights);
+          break;
         default:
             RS_ASSERT(0); // Shouldn't get here
     }
