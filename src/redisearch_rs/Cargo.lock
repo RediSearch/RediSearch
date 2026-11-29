@@ -1532,6 +1532,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nested_index"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "nested_index",
+ "numeric_range_tree",
+ "ordered_tuple_index",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "rqe_core",
+ "tag_index",
+ "thiserror",
+ "timeout",
+ "workspace_hack",
+]
+
+[[package]]
+name = "nested_index_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "ffi",
+ "nested_index",
+ "redis_mock",
+ "redisearch_rs",
+ "tag_index",
+ "workspace_hack",
+]
+
+[[package]]
 name = "never-say-never"
 version = "6.6.666"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2287,6 +2318,7 @@ dependencies = [
  "language_ffi",
  "metrics_ffi",
  "module_init_ffi",
+ "nested_index_ffi",
  "numeric_range_tree_ffi",
  "over_aligned_alloc",
  "query_error_ffi",
@@ -2674,6 +2706,7 @@ dependencies = [
  "memchr",
  "metrics_ffi",
  "module_init_ffi",
+ "nested_index_ffi",
  "numeric_range_tree_ffi",
  "proptest",
  "query_error_ffi",

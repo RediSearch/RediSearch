@@ -9,8 +9,10 @@
 
 //! Experimental shared ordered index for typed JSON observations.
 //! Callers supply normalized tags and a schema shared by every observation.
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -33,7 +35,8 @@ pub enum Error {
 
 pub struct TupleIndex {
     schema: Vec<Kind>,
-    entries: BTreeSet<(Vec<u8>, u64)>,
+    entries: BTreeSet<(Arc<[u8]>, u64)>,
+    by_document: BTreeMap<u64, Vec<Arc<[u8]>>>,
 }
 
 // Encode one component so lexicographic byte order agrees with its typed order.
@@ -82,6 +85,7 @@ impl TupleIndex {
         Ok(Self {
             schema,
             entries: BTreeSet::new(),
+            by_document: BTreeMap::new(),
         })
     }
 
@@ -97,12 +101,35 @@ impl TupleIndex {
     }
 
     /// Index a complete observation. Identical tuples in one document collapse.
-    pub fn insert(&mut self, doc: u64, values: &[Value<'_>]) -> Result<(), Error> {
+    pub fn insert(&mut self, doc: u64, values: &[Value<'_>]) -> Result<Option<usize>, Error> {
         if values.len() != self.schema.len() {
             return Err(Error::InvalidArity);
         }
-        self.entries.insert((self.prefix(values)?, doc));
-        Ok(())
+        let key: Arc<[u8]> = self.prefix(values)?.into();
+        if !self.entries.insert((key.clone(), doc)) {
+            return Ok(None);
+        }
+        let bytes = key.len();
+        self.by_document.entry(doc).or_default().push(key);
+        Ok(Some(bytes))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Remove exactly the indexed observations belonging to this document.
+    pub fn remove_document(&mut self, doc: u64, mut removed: impl FnMut(&[u8])) {
+        if let Some(keys) = self.by_document.remove(&doc) {
+            for key in keys {
+                removed(&key);
+                let found = self.entries.remove(&(key, doc));
+                debug_assert!(found);
+            }
+        }
     }
 
     /// Match an exact leading prefix and optional bounds on its next component.
@@ -113,6 +140,20 @@ impl TupleIndex {
         lower: Bound<Value<'_>>,
         upper: Bound<Value<'_>>,
     ) -> Result<BTreeSet<u64>, Error> {
+        Ok(self
+            .records(prefix, lower, upper)?
+            .map(|(_, doc)| doc)
+            .collect())
+    }
+
+    /// Return observations in key order. Iteration is lazy, allowing cancellation
+    /// and residual checks without materializing an intermediate result.
+    pub fn records<'s>(
+        &'s self,
+        prefix: &[Value<'_>],
+        lower: Bound<Value<'_>>,
+        upper: Bound<Value<'_>>,
+    ) -> Result<impl Iterator<Item = (&'s [u8], u64)> + use<'s>, Error> {
         let key = self.prefix(prefix)?;
         let endpoint = |value| {
             let kind = self.schema.get(prefix.len()).ok_or(Error::InvalidArity)?;
@@ -130,18 +171,56 @@ impl TupleIndex {
             Included(v) => after_prefix(endpoint(v)?),
             Excluded(v) => Some(endpoint(v)?),
         };
-        let Some(start) = start else {
-            return Ok(BTreeSet::new());
+        let bounds = match start {
+            Some(start) if end.as_ref().is_none_or(|end| &start < end) => (
+                Included((Arc::from(start), 0)),
+                end.map_or(Unbounded, |e| Excluded((Arc::from(e), 0))),
+            ),
+            _ => (Included((Arc::from([]), 0)), Excluded((Arc::from([]), 0))),
         };
-        if end.as_ref().is_some_and(|end| *end <= start) {
-            return Ok(BTreeSet::new());
-        }
-        let bounds = (
-            Included((start, 0)),
-            end.map_or(Unbounded, |e| Excluded((e, 0))),
-        );
-        Ok(self.entries.range(bounds).map(|(_, doc)| *doc).collect())
+        Ok(self
+            .entries
+            .range(bounds)
+            .map(|(key, doc)| (key.as_ref(), *doc)))
     }
+}
+
+/// Decode a leading tag and return the unconsumed suffix. The common case
+/// (no embedded zero) borrows directly from the stored key.
+pub fn read_tag(bytes: &[u8]) -> Option<(Cow<'_, [u8]>, &[u8])> {
+    let i = bytes.iter().position(|&b| b == 0)?;
+    if *bytes.get(i + 1)? == 0 {
+        return Some((Cow::Borrowed(&bytes[..i]), &bytes[i + 2..]));
+    }
+    if bytes[i + 1] != 0xff {
+        return None;
+    }
+    let mut value = bytes[..=i].to_vec();
+    let mut rest = &bytes[i + 2..];
+    loop {
+        let n = rest.iter().position(|&b| b == 0)?;
+        value.extend_from_slice(&rest[..n]);
+        match *rest.get(n + 1)? {
+            0 => return Some((Cow::Owned(value), &rest[n + 2..])),
+            0xff => {
+                value.push(0);
+                rest = &rest[n + 2..];
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Decode an eight-byte NUMERIC component produced by the tuple encoder.
+pub fn read_numeric(bytes: &[u8]) -> Option<f64> {
+    let ordered = u64::from_be_bytes(bytes.try_into().ok()?);
+    let sign = 1 << 63;
+    let bits = if ordered & sign != 0 {
+        ordered ^ sign
+    } else {
+        !ordered
+    };
+    Some(f64::from_bits(bits))
 }
 
 #[cfg(test)]
