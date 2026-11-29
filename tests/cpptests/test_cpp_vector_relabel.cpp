@@ -784,6 +784,27 @@ TEST_F(VectorRelabelTest, diskFlatSkipsTheComparisonWithoutAChangeSet) {
 #endif
 }
 
+// The guard is for disk FLAT only. A disk-backed field on another algorithm, disk HNSW, can
+// relabel, so it keeps the existing behavior (tracked separately in MOD-21714): with the same
+// understated change set as `diskFlatReAddsEvenWhenChangeSetSaysUnchanged`, the new label
+// holds the moved (old) blob.
+TEST_F(VectorRelabelTest, diskBackedHnswStillRelabels) {
+  createIndex(nullptr, "HNSW");
+  markVectorFieldDiskBacked();
+  t_docId first = indexFresh("doc:1", "hello", kVecA);
+  ASSERT_NE(first, 0);
+
+  RMCK::hset(ctx, "doc:1", "title", "goodbye");
+  RMCK::hset(ctx, "doc:1", "vec", kVecB, false);
+  t_docId second = reindexWithChangeSet("doc:1", {"title"});
+
+  ASSERT_NE(second, 0);
+  ASSERT_NE(second, first);
+  EXPECT_TRUE(labelHolds(second, kVecA)) << "a disk-backed HNSW field must still relabel";
+  EXPECT_FALSE(labelHolds(second, kVecB));
+  EXPECT_TRUE(labelAbsent(first));
+}
+
 // The mirror of the above: on an aliased schema a text-only change must still
 // relabel, so the alias fix cannot have been made by simply never matching.
 TEST_F(VectorRelabelTest, aliasedTextChangeRelabels) {
