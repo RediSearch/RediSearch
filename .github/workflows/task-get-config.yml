@@ -166,27 +166,33 @@ jobs:
                   }
               },
               "rockylinux:8": {
+                  # LLVM 21 comes from EL8 AppStream (install_llvm.sh).
                   "x86_64": {
                       'container': 'rockylinux:8',
                       'setup_script': 'dnf update -y && dnf install -y git',
-                      'name': 'Rocky Linux 8 x86_64'
+                      'name': 'Rocky Linux 8 x86_64',
+                      'enable_lto': '1'
                   },
                   "aarch64": {
                       'container': 'rockylinux:8',
                       'setup_script': 'dnf update -y && dnf install -y git',
-                      'name': 'Rocky Linux 8 ARM64'
+                      'name': 'Rocky Linux 8 ARM64',
+                      'enable_lto': '1'
                   }
               },
               "rockylinux:9": {
+                  # LLVM 21 comes from EPEL (install_llvm.sh).
                   "x86_64": {
                       'container': 'rockylinux:9',
                       'setup_script': 'dnf update -y && dnf install -y git',
-                      'name': 'Rocky Linux 9 x86_64'
+                      'name': 'Rocky Linux 9 x86_64',
+                      'enable_lto': '1'
                   },
                   "aarch64": {
                       'container': 'rockylinux:9',
                       'setup_script': 'dnf update -y && dnf install -y git',
-                      'name': 'Rocky Linux 9 ARM64'
+                      'name': 'Rocky Linux 9 ARM64',
+                      'enable_lto': '1'
                   }
               },
               "amazonlinux:2": {
