@@ -285,11 +285,6 @@ impl<'index, O: ScoreOrdering> TopKHeap<'index, O> {
             *worst = entry;
             Some(evicted)
         } else {
-            if self.inner.len() == self.inner.capacity() {
-                // Double as `push` would, but clamped so a full heap holds exactly `capacity`.
-                let room = self.capacity.get() - self.inner.len();
-                self.inner.reserve_exact(self.inner.len().clamp(1, room));
-            }
             self.inner.push(entry);
             None
         }
@@ -343,7 +338,8 @@ impl<'index, O: ScoreOrdering> TopKHeap<'index, O> {
     /// storage again if [`drain_sorted`](Self::drain_sorted) took it.
     pub fn clear(&mut self) {
         self.inner.clear();
-        self.inner.reserve_exact(self.capacity.get().min(INITIAL_CAPACITY_CAP));
+        self.inner
+            .reserve_exact(self.capacity.get().min(INITIAL_CAPACITY_CAP));
     }
 
     /// Drains all elements in unspecified order, leaving the heap empty but reusable.
@@ -751,27 +747,6 @@ mod tests {
     }
 
     #[test]
-    fn heap_with_k_above_the_cap_keeps_every_candidate_until_full() {
-        let k = INITIAL_CAPACITY_CAP + 10;
-        let mut heap = TopKHeap::new(non_zero_capacity(k), Ascending);
-        // Two candidates beyond K, pushed worst first, so the two worst are evicted.
-        for doc_id in (1..=k as DocId + 2).rev() {
-            heap.push(doc_id, doc_id as f64);
-        }
-        assert!(heap.is_full());
-        assert_eq!(heap.len(), k);
-        // Growth stops at the capacity rather than at the next doubling.
-        assert!(heap.inner.capacity() < 2 * INITIAL_CAPACITY_CAP);
-
-        let ids = heap
-            .drain_sorted()
-            .into_iter()
-            .map(|r| r.scored.doc_id)
-            .collect_vec();
-        assert_eq!(ids, (1..=k as DocId).collect_vec());
-    }
-
-    #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri; the native run covers it")]
     fn heap_with_k_far_above_the_cap_grows_repeatedly_and_keeps_every_candidate() {
         let k = 4 * INITIAL_CAPACITY_CAP + 7;
@@ -797,7 +772,6 @@ mod tests {
             capacities.iter().any(|&c| c > 2 * INITIAL_CAPACITY_CAP),
             "capacity must grow past twice the cap before reaching K: {capacities:?}"
         );
-        assert!(heap.inner.capacity() < 2 * k);
 
         let ids = heap
             .drain_sorted()

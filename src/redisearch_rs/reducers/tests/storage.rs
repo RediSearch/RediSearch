@@ -17,7 +17,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use reducers::collect::storage::{
-    DEFAULT_LIMIT, INITIAL_CAPACITY_CAP, ProjectedRow, RankedStorage, Storage, UnrankedStorage,
+    DEFAULT_LIMIT, ProjectedRow, RankedStorage, Storage, UnrankedStorage,
 };
 use rlookup::{RLookupKey, RLookupKeyFlags, RLookupRow};
 use value::SharedValue;
@@ -509,27 +509,20 @@ fn capacity(storage: &Storage<()>) -> usize {
 const VARIANTS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
 
 #[test]
-fn huge_limit_does_not_presize_any_variant() {
-    // Independent of `INITIAL_CAPACITY_CAP` on purpose: storage is built per group, so a
-    // presize of thousands of rows multiplies into gigabytes over many groups.
-    const PER_GROUP_PRESIZE_BUDGET: usize = 64;
-    let limit = Some((u64::MAX, u64::MAX));
-    for (sortby, distinct) in VARIANTS {
-        let s = Storage::new(sortby, distinct, limit, SORT_ASC);
-        assert!(
-            capacity(&s) <= PER_GROUP_PRESIZE_BUDGET,
-            "sortby={sortby} distinct={distinct}: capacity {}",
-            capacity(&s)
-        );
-    }
-}
-
-#[test]
 fn storage_grows_past_initial_capacity() {
     let key = make_key();
-    let n = INITIAL_CAPACITY_CAP * 4;
+    // Above the initial capacity, which is small because storage is built once per group.
+    let n = 64;
     let expected: Vec<f64> = (0..n).map(|i| i as f64).collect();
     for (sortby, distinct) in VARIANTS {
+        // A huge limit must not presize: over many groups that multiplies into gigabytes.
+        let huge = Storage::<()>::new(sortby, distinct, Some((u64::MAX, u64::MAX)), SORT_ASC);
+        assert!(
+            capacity(&huge) < n,
+            "sortby={sortby} distinct={distinct}: capacity {}",
+            capacity(&huge)
+        );
+
         let mut s = Storage::new(sortby, distinct, Some((0, n as u64)), SORT_ASC);
         let drained: Vec<_> = if sortby {
             let h = as_ranked(&mut s);

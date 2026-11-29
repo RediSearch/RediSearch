@@ -39,7 +39,7 @@ pub const DEFAULT_LIMIT: u64 = 10;
 /// is built once per group, and the no-LIMIT unranked default (see
 /// [`Storage::new`]) can be huge, so presizing to it would allocate for rows most
 /// groups never receive. The containers grow on demand past this.
-pub const INITIAL_CAPACITY_CAP: usize = 16;
+const INITIAL_CAPACITY_CAP: usize = 16;
 
 /// The projected (collected) fields, in a type distinct from [`RankingKey`] so
 /// the ranking axis (order) and the value axis (content, and the DISTINCT

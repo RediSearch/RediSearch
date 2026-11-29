@@ -999,7 +999,7 @@ fn factory_empty_child_or_zero_k_reduces_to_empty() {
 }
 
 #[test]
-fn factory_builds_for_k_larger_than_the_heap_can_reserve() {
+fn factory_accepts_huge_k() {
     let tree = tree_from(&[(1, 5.0), (2, 1.0), (3, 4.0)]);
     let child = Some(CRQEIterator::from_rust_leaf(IdList::<true>::new(vec![
         1u64, 3,
@@ -1016,7 +1016,10 @@ fn factory_builds_for_k_larger_than_the_heap_can_reserve() {
             NoTimeoutChecker,
             child,
         );
-        assert!(built.is_ok(), "the heap grows on demand, so K alone cannot fail the build");
+        assert!(
+            built.is_ok(),
+            "the heap grows on demand, so K alone cannot fail the build"
+        );
     }
 }
 

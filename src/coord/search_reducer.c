@@ -556,8 +556,7 @@ static void debugCheckAndPauseBeforeReduce(searchReducerCtx *rCtx) {
 // results arrive.
 #define COORD_HEAP_INITIAL_CAPACITY 1024
 
-// The heap's capacity may be below requestedResultsCount and grows on insert, so the bound is read
-// from the request, not from the heap.
+// The heap grows on insert, so its capacity is not the bound; read it from the request.
 static inline bool reducerHeapHasRoom(const searchReducerCtx *rCtx) {
   return (long long)heap_count(rCtx->pq) < rCtx->searchCtx->requestedResultsCount;
 }

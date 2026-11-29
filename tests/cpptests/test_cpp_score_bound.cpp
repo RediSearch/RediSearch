@@ -188,7 +188,8 @@ static double scoreNaN(const ScoringFunctionArgs *, const RSIndexResult *,
 // for.
 class ScoreThresholdChainTest : public EmptyIndexTest {
  protected:
-  // Above the sorter's initial heap capacity, so a test can make the heap grow.
+  // Above the sorter's initial heap capacity (SORTER_HEAP_INITIAL_CAPACITY, 1024), so a test can
+  // make the heap grow.
   static constexpr size_t kDocs = 2200;
   RLookup lookup = RLookup_New();
 
@@ -267,7 +268,7 @@ TEST_F(ScoreThresholdChainTest, reachesTheRootThroughScorerProfileAndMetrics) {
   EXPECT_EQ(qctx.minCompetitiveScore, (double)(n - k + 1));
 }
 
-// The heap starts below K and grows to it: the threshold appears only once it holds K rows, not
+// The heap starts at 1024, below K = 2000, and grows to it: the threshold appears only once it holds K rows, not
 // when it fills its current capacity.
 TEST_F(ScoreThresholdChainTest, growingHeapPublishesOnlyOnceItHoldsK) {
   const size_t n = kDocs, k = 2000;

@@ -1204,7 +1204,7 @@ static int cmpByFields(const void *e1, const void *e2, const void *udata) {
 
 // Caps the up-front heap allocation: `maxresults` comes from the user's LIMIT or SORTBY MAX and
 // may be orders of magnitude larger than the number of matching documents.
-#define SORTER_INITIAL_HEAP_CAPACITY 1024
+#define SORTER_HEAP_INITIAL_CAPACITY 1024
 
 static void srDtor(void *p) {
   if (p) {
@@ -1223,7 +1223,7 @@ ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys
   ret->fieldcmp.nkeys = nkeys;
 
   ret->maxResults = maxresults;
-  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_INITIAL_HEAP_CAPACITY), ret->cmp, ret->cmpCtx,
+  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_HEAP_INITIAL_CAPACITY), ret->cmp, ret->cmpCtx,
                                srDtor);
   ret->pooledResult = rm_calloc(1, sizeof(*ret->pooledResult));
   *ret->pooledResult = SearchResult_New();
