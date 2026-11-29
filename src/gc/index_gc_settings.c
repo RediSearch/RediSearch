@@ -266,7 +266,8 @@ static void renderSetting(RedisModule_Reply *reply, const char *key, IndexGCSett
                           const IndexGCOverride *override, size_t effective) {
   // A global can exceed the range an override takes. The GC caps an interval there, and no index
   // reaches a threshold that high, so the capped value is the one that behaves as configured.
-  size_t min, max;
+  size_t min;
+  size_t max;
   settingRange(id, &min, &max);
   RedisModule_ReplyKV_Map(reply, key);
   if (override->isSet) {
