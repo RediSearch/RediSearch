@@ -512,9 +512,12 @@ QueryIterator *SearchDisk_NewMissingIterator(RedisSearchDiskIndexSpec *index,
   return disk->index.newMissingIterator(index, fieldIndex, sctx->diskQueryView, status);
 }
 
-bool SearchDisk_IndexNumeric(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, t_docId docId, double value, t_fieldIndex fieldIndex) {
-    RS_ASSERT(disk && index && batch);
-    return disk->index.indexNumeric(ctx, index, batch, docId, value, fieldIndex);
+bool SearchDisk_IndexNumeric(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                             SearchDiskWriteBatchHandle *batch, t_docId docId, double value,
+                             t_fieldIndex fieldIndex, FieldType fieldType) {
+  RS_ASSERT(disk && index && batch);
+  RS_ASSERT(fieldType == INDEXFLD_T_NUMERIC || fieldType == INDEXFLD_T_GEO);
+  return disk->index.indexNumeric(ctx, index, batch, docId, value, fieldIndex, fieldType);
 }
 
 QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, RSToken *tok, int tokenId, t_fieldMask fieldMask, double weight, size_t numDocs, double idf, double bm25_idf, bool needsOffsets, QueryError *status) {
@@ -803,12 +806,12 @@ uint64_t SearchDisk_GetInvertedIndexTotalBlocks(RedisSearchDiskIndexSpec* index)
   return disk->metrics.getInvertedIndexTotalBlocks(index);
 }
 
-void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx* ctx, uint64_t textRamMetadataBytes) {
-  RS_ASSERT(disk && disk_db && ctx);
-  disk->metrics.outputInfoMetrics(disk_db, ctx, textRamMetadataBytes);
+void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx *ctx, const IndexInfoTotals *totals) {
+  RS_ASSERT(disk && disk_db && ctx && totals);
+  disk->metrics.outputInfoMetrics(disk_db, ctx, totals);
 }
 
-PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskIndexSpec* index,
+PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskIndexSpec *index,
                                                        t_fieldId ftId) {
   RS_ASSERT(disk && index);
   return disk->metrics.getTextFieldMetrics(index, ftId);

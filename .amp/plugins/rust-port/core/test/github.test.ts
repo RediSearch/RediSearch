@@ -7,8 +7,11 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { readFeedback } from '../github.ts';
+import { github, readFeedback } from '../github.ts';
 
 const CI = { gate: 'pr-validation', advisory: /sonar|codecov/i };
 
@@ -35,7 +38,7 @@ function data(pr: Record<string, unknown>) {
       pullRequest: {
         state: 'OPEN',
         headRefOid: 'h',
-        reviewThreads: { nodes: [] },
+        reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
         reviews: { nodes: [] },
         comments: { nodes: [] },
         commits: { nodes: [] },
@@ -189,4 +192,194 @@ test('two threads with the same text stay two findings; an edited comment is a n
   const key = (body: string) =>
     read(data({ comments: { nodes: [issue(body)] } }), 'rust', 1)!.comments[0].key;
   assert.notEqual(key('rename this'), key('rename that'));
+});
+
+test('GitHub feedback uses local gh when primary credentials are missing or denied', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'github-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const scenario of [
+    { name: 'environment token works without gh', env: 'app-token', primary: 200 },
+    { name: 'git helper works without gh', git: 'app-token', primary: 200 },
+    { name: 'no git credentials', primary: 401, gh: true },
+    { name: 'bad environment token', env: 'app-token', primary: 401, gh: true },
+    { name: 'App lacks access', git: 'app-token', primary: 403, gh: true },
+    { name: 'repository hidden from App', env: 'app-token', primary: 404, gh: true },
+    {
+      name: 'network error is not an auth failure',
+      env: 'app-token',
+      primary: 0,
+      gh: true,
+      error: 'offline',
+    },
+    {
+      name: 'a denied write is not retried',
+      env: 'app-token',
+      primary: 200,
+      gh: true,
+      write: true,
+      error: 403,
+    },
+    {
+      name: 'server error is not an auth failure',
+      env: 'app-token',
+      primary: 500,
+      gh: true,
+      error: 500,
+    },
+    {
+      name: 'no gh login preserves access error',
+      env: 'app-token',
+      primary: 403,
+      gh: false,
+      error: 403,
+    },
+    { name: 'no gh executable preserves access error', env: 'app-token', primary: 404, error: 404 },
+    { name: 'no credentials anywhere', primary: 401, error: 'No GitHub credentials' },
+  ]) {
+    await t.test(scenario.name, async (t) => {
+      const env = { ...process.env };
+      t.after(() => {
+        process.env = env;
+      });
+      process.env.PATH = root;
+      delete process.env.GH_TOKEN;
+      delete process.env.GITHUB_TOKEN;
+      if (scenario.env) {
+        process.env.GH_TOKEN = scenario.env;
+        process.env.GITHUB_TOKEN = 'secondary-token';
+      }
+      await writeFile(
+        join(root, 'git'),
+        `#!${process.execPath}
+if (!${Boolean(scenario.git)}) process.exit(1);
+process.stdout.write(${JSON.stringify(`password=${scenario.git}\n`)});`,
+        { mode: 0o755 },
+      );
+      await rm(join(root, 'gh'), { force: true });
+      if (scenario.gh !== undefined)
+        await writeFile(
+          join(root, 'gh'),
+          `#!${process.execPath}
+if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || !${scenario.gh}) process.exit(1);
+process.stdout.write('cli-token\\n');`,
+          { mode: 0o755 },
+        );
+      t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+        const auth = new Headers(options.headers).get('authorization');
+        if (!scenario.primary) throw new Error('offline');
+        const status =
+          auth === 'token cli-token'
+            ? 200
+            : scenario.write && options.method === 'POST'
+              ? 403
+              : scenario.primary;
+        const body =
+          status === 200
+            ? options.method === 'POST'
+              ? { data: data({ commits: checks(run('pr-validation', 'SUCCESS')) }) }
+              : { id: 1 }
+            : { message: `GitHub status ${status}` };
+        return new Response(JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+      const forge = github({ root, repository: 'o/r', ci: CI });
+      const feedback = () =>
+        scenario.write
+          ? forge.replyToComment(1, 2, 'Fixed.')
+          : forge.fetchFeedback({ stage: 'rust', number: 1, posted: [], head: 'h' });
+      if (typeof scenario.error === 'number')
+        await assert.rejects(feedback, { status: scenario.error });
+      else if (scenario.error) await assert.rejects(feedback, new RegExp(scenario.error));
+      else assert.deepEqual(await feedback(), { findings: [], pending: false });
+    });
+  }
+});
+
+test('the stage PRs are registered as one GitHub stack when gh can link them', async (t) => {
+  for (const scenario of [
+    { name: 'links every PR bottom to top into the job base', link: true },
+    { name: 'uses the verified gh fallback token', link: true, fallback: true },
+    { name: 'leaves the PRs unstacked without gh', missing: true },
+    { name: 'leaves the PRs unstacked when gh has no stack support', unsupported: true },
+    { name: 'a lone PR needs no stack', single: true },
+    { name: 'a merged stage leaves the stack as registered', merged: true },
+    { name: 'a failed link is reported', fail: true },
+  ]) {
+    await t.test(scenario.name, async (t) => {
+      const root = await mkdtemp(join(tmpdir(), 'github-stack-'));
+      const env = { ...process.env };
+      t.after(async () => {
+        process.env = env;
+        await rm(root, { recursive: true, force: true });
+      });
+      process.env.PATH = root;
+      process.env.GH_TOKEN = scenario.fallback ? 'denied-token' : 'verified-token';
+      process.env.GITHUB_TOKEN = 'unverified-token';
+      process.env.GH_REPO = 'other/repo';
+      const linked = join(root, 'stack.json');
+      if (!scenario.missing)
+        await writeFile(
+          join(root, 'gh'),
+          `#!${process.execPath}
+const { writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'auth') {
+  if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) process.exit(2);
+  console.log('verified-token');
+} else {
+  if (args[0] !== 'stack' || args[1] !== 'link') process.exit(3);
+  if (args[2] === '--help') process.exit(${scenario.unsupported ? 1 : 0});
+  writeFileSync(${JSON.stringify(linked)}, JSON.stringify({
+    token: process.env.GH_TOKEN === process.env.GITHUB_TOKEN && process.env.GH_TOKEN,
+    repo: process.env.GH_REPO,
+    args: args.slice(2),
+  }));
+  if (${Boolean(scenario.fail)}) {
+    console.error('stack registration failed');
+    process.exit(1);
+  }
+}`,
+          { mode: 0o755 },
+        );
+      t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+        const request = new URL(url);
+        const auth = new Headers(options.headers).get('authorization');
+        let status = 200;
+        let body: unknown;
+        if (auth !== 'token verified-token') {
+          status = 403;
+          body = { message: 'access denied' };
+        } else if (request.pathname === '/repos/o/r') body = { id: 1 };
+        else {
+          const number = Number(request.pathname.split('/').pop());
+          const merged = scenario.merged && number === 11;
+          body = { number, state: merged ? 'closed' : 'open', merged };
+        }
+        return new Response(JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+      const pr = (number: number) => ({
+        number,
+        url: `https://github.com/o/r/pull/${number}`,
+        head: 'h',
+      });
+      const prs = scenario.single ? [pr(11)] : [11, 12, 13].map(pr);
+      const link = github({ root, repository: 'o/r', ci: CI }).linkStack({ base: 'release', prs });
+      if (scenario.fail) await assert.rejects(link, /stack registration failed/);
+      else await link;
+      if (!scenario.link && !scenario.fail) {
+        await assert.rejects(readFile(linked), { code: 'ENOENT' });
+        return;
+      }
+      assert.deepEqual(JSON.parse(await readFile(linked, 'utf8')), {
+        token: 'verified-token',
+        repo: 'o/r',
+        args: ['--base', 'release', ...prs.map((p) => p.url)],
+      });
+    });
+  }
 });

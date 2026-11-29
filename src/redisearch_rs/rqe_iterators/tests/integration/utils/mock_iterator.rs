@@ -65,6 +65,8 @@ pub struct Mock<'index, const N: usize> {
     /// single-byte LEB128 varint encoding, so the byte can be passed directly to
     /// [`RSOffsetSlice::from_slice`] without a separate encoding step.
     positions: Option<[u8; N]>,
+    /// One numeric value per document, or `None` for a virtual (non-numeric) result.
+    values: Option<[f64; N]>,
     /// Index of the next document to serve, [`past_end_cursor`] once a
     /// `read`/`skip_to` ran past the last one.
     next_index: usize,
@@ -102,7 +104,7 @@ impl MockIteratorError {
                 if let Some(delay) = opt_delay {
                     std::thread::sleep(delay);
                 }
-                rqe_iterators::RQEIteratorError::TimedOut
+                rqe_iterators::RQEIteratorError::Stopped
             }
         }
     }
@@ -145,6 +147,7 @@ impl MockData {
             revalidate_reseeks_to: None,
             revalidate_moves_in_place: false,
             drop_count: 0,
+            suspended_drop_count: 0,
         })))
     }
 
@@ -271,12 +274,15 @@ impl MockData {
         self.0.borrow().validation_count
     }
 
-    /// Number of [`Mock`] values that have been dropped, to check that an iterator is freed
-    /// exactly once.
-    ///
-    /// A mock dropped while suspended, as a [`MockSuspended`], is not counted.
+    /// Number of times the mock has been dropped, active or suspended, to check
+    /// that an iterator is freed exactly once.
     pub fn drop_count(&self) -> usize {
         self.0.borrow().drop_count
+    }
+
+    /// Number of those drops that happened while suspended, as a [`MockSuspended`].
+    pub fn suspended_drop_count(&self) -> usize {
+        self.0.borrow().suspended_drop_count
     }
 
     /// Force the next call to `read()` to return `None` even if not at EOF.
@@ -326,8 +332,10 @@ struct MockDataInternal {
     /// If true, `revalidate` reports `Moved` without moving — see
     /// [`MockData::set_revalidate_moves_in_place`].
     revalidate_moves_in_place: bool,
-    /// Number of [`Mock`] values dropped — see [`MockData::drop_count`].
+    /// See [`MockData::drop_count`].
     drop_count: usize,
+    /// See [`MockData::suspended_drop_count`].
+    suspended_drop_count: usize,
 }
 
 impl MockDataInternal {
@@ -368,7 +376,7 @@ impl MockRevalidateResult {
     /// iterator unusable — so both paths funnel their failing outcomes through here.
     fn as_error(self) -> Option<rqe_iterators::RQEIteratorError> {
         match self {
-            Self::TimedOut => Some(rqe_iterators::RQEIteratorError::TimedOut),
+            Self::TimedOut => Some(rqe_iterators::RQEIteratorError::Stopped),
             Self::IoError => Some(rqe_iterators::RQEIteratorError::IoError(
                 std::io::Error::other("mock revalidation failure"),
             )),
@@ -397,6 +405,7 @@ impl<'index, const N: usize> Mock<'index, N> {
                 .build(),
             doc_ids,
             positions: None,
+            values: None,
             next_index: 0,
             data: MockData::new(),
         }
@@ -413,6 +422,14 @@ impl<'index, const N: usize> Mock<'index, N> {
         // remaining fields out of the base value, which `Drop for Mock` forbids.
         let mut mock = Self::new(doc_ids);
         mock.positions = Some(positions);
+        mock
+    }
+
+    /// Like [`Mock::new`], but each document carries a numeric value. The result produced for
+    /// each document will be a numeric record instead of a virtual one.
+    pub fn new_with_values(doc_ids: [DocId; N], values: [f64; N]) -> Self {
+        let mut mock = Self::new(doc_ids);
+        mock.values = Some(values);
         mock
     }
 
@@ -441,6 +458,8 @@ impl<'index, const N: usize> Mock<'index, N> {
                 .field_mask(RS_FIELDMASK_ALL)
                 .owned_record(None, offsets)
                 .build();
+        } else if let Some(values) = self.values {
+            self.result = numeric_result(doc_id, values[index]);
         } else {
             self.result.doc_id = doc_id;
         }
@@ -694,8 +713,18 @@ pub struct MockSuspended<const N: usize> {
     result: RSIndexResult<'static>,
     doc_ids: [DocId; N],
     positions: Option<[u8; N]>,
+    values: Option<[f64; N]>,
     next_index: usize,
     data: MockData,
+}
+
+// A wrapper that is suspended when C frees it drops this form, not `Mock`, so it has to count too.
+impl<const N: usize> Drop for MockSuspended<N> {
+    fn drop(&mut self) {
+        let mut data = self.data.0.borrow_mut();
+        data.drop_count += 1;
+        data.suspended_drop_count += 1;
+    }
 }
 
 // Compile-time proof that the `Mock` and `MockSuspended` are layout-identical.
@@ -710,6 +739,7 @@ const _: () = {
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, doc_ids) == offset_of!(S, doc_ids));
     assert!(offset_of!(A, positions) == offset_of!(S, positions));
+    assert!(offset_of!(A, values) == offset_of!(S, values));
     assert!(offset_of!(A, next_index) == offset_of!(S, next_index));
     assert!(offset_of!(A, data) == offset_of!(S, data));
 
@@ -805,6 +835,8 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
                             .field_mask(RS_FIELDMASK_ALL)
                             .owned_record(None, offsets)
                             .build();
+                    } else if let Some(values) = self.values {
+                        self.result = numeric_result(doc_id, values[index]);
                     } else {
                         self.result.doc_id = doc_id;
                     }
@@ -842,6 +874,15 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
     fn num_estimated(&self) -> usize {
         self.doc_ids.len()
     }
+}
+
+/// The numeric record a [`Mock`] built by [`Mock::new_with_values`] yields.
+fn numeric_result<'index>(doc_id: DocId, value: f64) -> RSIndexResult<'index> {
+    RSIndexResult::build_numeric(value)
+        .doc_id(doc_id)
+        .weight(1.)
+        .field_mask(RS_FIELDMASK_ALL)
+        .build()
 }
 
 /// Dynamic-size variant of [`Mock`] that uses a [`Vec`] instead of a fixed array.
@@ -1192,4 +1233,24 @@ fn mock_vec_upholds_current_contract() {
     let mut it = MockVec::new(CONTRACT_DOCS.to_vec());
     assert_eq!(assert_current_contract(&mut it), CONTRACT_DOCS);
     assert_current_contract_via_skip_to(&mut it, 81);
+}
+
+impl<const N: usize> rqe_iterators::profile_print::ProfilePrint for MockSuspended<N> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        map.kv_simple_string(c"Type", c"MOCK");
+    }
+}
+
+impl rqe_iterators::profile_print::ProfilePrint for MockVecSuspended {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        map.kv_simple_string(c"Type", c"MOCK VEC");
+    }
 }

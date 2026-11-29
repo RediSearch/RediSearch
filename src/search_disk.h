@@ -295,10 +295,13 @@ QueryIterator *SearchDisk_NewMissingIterator(RedisSearchDiskIndexSpec *index,
  * @param batch Open write batch the numeric write is staged into
  * @param docId Document ID to index
  * @param value Numeric value to associate with the document
- * @param fieldIndex Field index for the numeric field
+ * @param fieldIndex Field index for the numeric or GEO field
+ * @param fieldType `INDEXFLD_T_NUMERIC` or `INDEXFLD_T_GEO`; see `IndexDiskAPI.indexNumeric`
  * @return true if successful, false otherwise
  */
-bool SearchDisk_IndexNumeric(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, t_docId docId, double value, t_fieldIndex fieldIndex);
+bool SearchDisk_IndexNumeric(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                             SearchDiskWriteBatchHandle *batch, t_docId docId, double value,
+                             t_fieldIndex fieldIndex, FieldType fieldType);
 
 /**
  * @brief Open a new write batch bound to the given disk index.
@@ -864,7 +867,7 @@ uint64_t SearchDisk_GetInvertedIndexTotalBlocks(RedisSearchDiskIndexSpec* index)
  *
  * @param ctx Redis module info context
  */
-void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx* ctx, uint64_t textRamMetadataBytes);
+void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx *ctx, const IndexInfoTotals *totals);
 
 /**
  * @brief Get per-field disk metrics for a TEXT field.

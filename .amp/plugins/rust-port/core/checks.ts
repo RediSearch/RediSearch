@@ -15,6 +15,7 @@ import { execa } from 'execa';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import type { Plan } from './plan.ts';
 import type { Judge, Vcs } from './ports.ts';
 
 export const ENV = { GIT_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1' };
@@ -32,6 +33,8 @@ export interface CheckResult extends Check {
   log: string;
   /** Why the check failed: its exit code, or what its log shows. */
   problem?: string;
+  /** Markdown saved with the candidate's evidence and included in its PR. */
+  report?: string;
 }
 
 /** Where checks and trials run: the checkout, a directory for their logs, and the claim's signal and environment. */
@@ -41,7 +44,9 @@ export interface CheckEnv {
   vcs: Vcs;
   signal: AbortSignal;
   vars: Record<string, string>;
-  judges: Record<string, Judge>;
+  /** The plan the checks run under, as the judges read it. */
+  plan: Plan<any>;
+  judges: Record<string, Judge<any>>;
   debug: (message: string) => void;
 }
 
@@ -59,16 +64,18 @@ export async function runChecks(run: CheckEnv, checks: Check[]): Promise<CheckRe
     const started = Date.now();
     const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
     const result: CheckResult = { ...check, exitCode, started, ms: Date.now() - started, log };
-    result.problem =
+    const verdict =
       exitCode === null
-        ? 'timed out'
+        ? { problem: 'timed out' }
         : exitCode !== 0
-          ? `exited ${exitCode}`
+          ? { problem: `exited ${exitCode}` }
           : await run.judges[check.kind]?.({
               check: result,
               log: await readLog(log),
               root: run.root,
+              plan: run.plan,
             });
+    Object.assign(result, verdict);
     run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
     results.push(result);
     if (result.problem) break;
