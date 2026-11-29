@@ -2183,10 +2183,13 @@ void expectSame(const IndexGCOverride &expected, const IndexGCOverride &actual) 
 
 TEST_F(RdbMockTest, testGCSettingsRoundTrip) {
   const IndexGCOverride unset = {false, 0};
-  const struct {
+  struct Case {
     const char *what;
-    IndexGCOverride interval, threshold, ratio;
-  } cases[] = {
+    IndexGCOverride interval;
+    IndexGCOverride threshold;
+    IndexGCOverride ratio;
+  };
+  const std::vector<Case> cases = {
       {"none", unset, unset, unset},
       {"interval", {true, 100}, unset, unset},
       {"threshold", unset, {true, 500}, unset},

@@ -1681,10 +1681,12 @@ TEST_P(IndexGCSettingsPolicyTest, testRatioOnAHugeIndex) {
   addAndDelete(2);
   settings().cleanThreshold = {true, 0};
   size_t &live = get_spec(ism)->stats.scoring.numDocuments;
-  const struct {
-    size_t live, ppm;
+  struct Case {
+    size_t live;
+    size_t ppm;
     bool collects;
-  } cases[] = {
+  };
+  const std::vector<Case> cases = {
       // 2^58 * 2^19 is 0 modulo 2^64: a product that wrapped would let 2 deletions pass.
       {size_t(1) << 58, size_t(1) << 19, false},
       {SIZE_MAX, GC_CLEAN_RATIO_PPM_SCALE, false},

@@ -31,7 +31,8 @@ void IndexGCSettings_Init(IndexGCSettings *settings) {
 typedef struct {
   IndexGCSettingId id;
   const char *name;  // the keyword GC SET takes
-  size_t min, max;
+  size_t min;
+  size_t max;
   size_t offset;  // of its IndexGCOverride in IndexGCSettings
 } SettingDesc;
 
@@ -221,7 +222,9 @@ static bool decodeNumericValue(const char *buf, size_t len, uint64_t *value) {
 void IndexGCSettings_RdbSave(RedisModuleIO *rdb, const IndexGCSettings *settings) {
   uint64_t count = 0;
   for (size_t i = 0; i < NUM_SETTINGS; ++i) {
-    count += constOverrideOf(settings, &settingDescs[i])->isSet;
+    if (constOverrideOf(settings, &settingDescs[i])->isSet) {
+      ++count;
+    }
   }
   RedisModule_SaveUnsigned(rdb, count);
   for (size_t i = 0; i < NUM_SETTINGS; ++i) {
