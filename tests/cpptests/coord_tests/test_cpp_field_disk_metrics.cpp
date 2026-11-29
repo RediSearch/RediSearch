@@ -44,6 +44,10 @@ class Resp {
     return *this;
   }
   Resp &integer(long long v) { s += ":" + std::to_string(v) + "\r\n"; return *this; }
+  Resp &nil() {
+    s += "$-1\r\n";
+    return *this;
+  }
 };
 
 // Append an "N/A" (no-error) Index Errors sub-object: 4 key/value pairs.
@@ -256,6 +260,89 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextColumnFamilyResources) {
   EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()), output.end());
 
   for (auto *reply : replies) MRReply_Free(reply);
+  MRCtx_DecrRef(mr);
+  RedisModule_ThreadSafeContextLock(ctx);
+  MR_FreeCluster();
+  RedisModule_ThreadSafeContextUnlock(ctx);
+  RedisModule_FreeThreadSafeContext(ctx);
+}
+
+// The coordinator passes the first shard's gc_settings through as is, null override included,
+// and leaves the section out when no shard sends one, as a shard older than it does.
+TEST_F(FieldDiskMetricsTest, InfoReducerPassesFirstShardGcSettings) {
+  auto olderShard = []() { return parseReply(Resp().arr(0).s); };
+  auto shardReply = [](long long runInterval) {
+    Resp r;
+    r.arr(2)
+        .str("gc_settings")
+        .arr(4)
+        .str("run_interval")
+        .arr(4)
+        .str("override")
+        .nil()
+        .str("effective")
+        .integer(runInterval)
+        .str("clean_threshold")
+        .arr(4)
+        .str("override")
+        .integer(0)
+        .str("effective")
+        .integer(0);
+    return parseReply(r.s);
+  };
+  MRReply *withSection[] = {olderShard(), shardReply(10), shardReply(20)};
+  MRReply *withoutSection[] = {olderShard(), olderShard()};
+  RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(nullptr);
+  MR_Init(1, 1);
+  MR_InitLocalNodeId();
+  MRCtx *mr = MR_CreateCtx(ctx, nullptr, nullptr, 3);
+
+  auto savedString = RedisModule_ReplyWithSimpleString;
+  auto savedBuffer = RedisModule_ReplyWithStringBuffer;
+  auto savedInteger = RedisModule_ReplyWithLongLong;
+  auto savedNull = RedisModule_ReplyWithNull;
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
+    RMCK_GetReplyLog(ctx).push_back("string:" + std::string(value));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithStringBuffer = [](RedisModuleCtx *ctx, const char *value, size_t len) {
+    RMCK_GetReplyLog(ctx).push_back("buffer:" + std::string(value, len));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *ctx, long long value) {
+    RMCK_GetReplyLog(ctx).push_back("integer:" + std::to_string(value));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithNull = [](RedisModuleCtx *ctx) {
+    RMCK_GetReplyLog(ctx).push_back("null");
+    return REDISMODULE_OK;
+  };
+  auto &output = RMCK_GetReplyLog(ctx);
+  output.clear();
+  EXPECT_EQ(InfoReplyReducer(mr, 3, withSection), REDISMODULE_OK);
+  const std::vector<std::string> expected = {"string:gc_settings",  "array:postponed",
+                                             "buffer:run_interval", "array:postponed",
+                                             "buffer:override",     "null",
+                                             "buffer:effective",    "integer:10",
+                                             "setarray:4",          "buffer:clean_threshold",
+                                             "array:postponed",     "buffer:override",
+                                             "integer:0",           "buffer:effective",
+                                             "integer:0",           "setarray:4",
+                                             "setarray:4"};
+  EXPECT_EQ(std::count(output.begin(), output.end(), "string:gc_settings"), 1);
+  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+            output.end());
+
+  output.clear();
+  EXPECT_EQ(InfoReplyReducer(mr, 2, withoutSection), REDISMODULE_OK);
+  EXPECT_EQ(std::count(output.begin(), output.end(), "string:gc_settings"), 0);
+
+  RedisModule_ReplyWithSimpleString = savedString;
+  RedisModule_ReplyWithStringBuffer = savedBuffer;
+  RedisModule_ReplyWithLongLong = savedInteger;
+  RedisModule_ReplyWithNull = savedNull;
+  for (auto *reply : withSection) MRReply_Free(reply);
+  for (auto *reply : withoutSection) MRReply_Free(reply);
   MRCtx_DecrRef(mr);
   RedisModule_ThreadSafeContextLock(ctx);
   MR_FreeCluster();

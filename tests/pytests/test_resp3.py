@@ -16,6 +16,13 @@ def _index_profile(count):
             'Deleted candidates discarded': 0, 'Candidates not discarded': count}
 
 
+# FT.INFO's gc_settings of an index without overrides; the global values depend on the env.
+INHERITED_GC_SETTINGS = {
+    'run_interval': {'override': None, 'effective': ANY},
+    'clean_threshold': {'override': None, 'effective': ANY},
+}
+
+
 def order_dict(d):
     ''' Sorts a dictionary recursively by keys '''
 
@@ -611,6 +618,7 @@ def test_info():
       'dialect_stats': {'dialect_1': 0, 'dialect_2': 0, 'dialect_3': 0, 'dialect_4': 0},
       'doc_table_size_mb': ANY,
       'gc_stats': ANY,
+      'gc_settings': INHERITED_GC_SETTINGS,
       'hash_indexing_failures': 0,
       'index_definition': {'default_score': 1.0, 'key_type': 'HASH', 'prefixes': ['doc'] },
       'index_name': 'idx1',
@@ -1505,6 +1513,7 @@ def test_ft_info():
           'total_cycles': 0.0,
           'total_ms_run': 0.0
         },
+        'gc_settings': INHERITED_GC_SETTINGS,
         'hash_indexing_failures': 0.0,
         'index_definition': {
           'default_score': 1.0,
@@ -1587,6 +1596,7 @@ def test_ft_info():
               'total_cycles': 0.0,
               'total_ms_run': 0.0
         },
+        'gc_settings': INHERITED_GC_SETTINGS,
         'hash_indexing_failures': 0,
         'index_definition': {
           'default_score': 1.0,

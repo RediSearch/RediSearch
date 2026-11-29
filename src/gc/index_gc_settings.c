@@ -17,6 +17,7 @@
 #include "module.h"
 #include "query_error_ffi.h"
 #include "rdb.h"
+#include "reply.h"
 #include "util/strconv.h"
 
 void IndexGCSettings_Init(IndexGCSettings *settings) {
@@ -259,4 +260,32 @@ void IndexGCSettings_ReportSkipped(void) {
                     (unsigned long long)skippedSinceReport_g);
     skippedSinceReport_g = 0;
   }
+}
+
+static void renderSetting(RedisModule_Reply *reply, const char *key, IndexGCSettingId id,
+                          const IndexGCOverride *override, size_t effective) {
+  // A global can exceed the range an override takes. The GC caps an interval there, and no index
+  // reaches a threshold that high, so the capped value is the one that behaves as configured.
+  size_t min, max;
+  settingRange(id, &min, &max);
+  RedisModule_ReplyKV_Map(reply, key);
+  if (override->isSet) {
+    RedisModule_ReplyKV_LongLong(reply, "override", (long long) override->value);
+  } else {
+    RedisModule_ReplyKV_Null(reply, "override");
+  }
+  RedisModule_ReplyKV_LongLong(reply, "effective", (long long)(effective < max ? effective : max));
+  RedisModule_Reply_MapEnd(reply);
+}
+
+void IndexGCSettings_RenderInfo(RedisModule_Reply *reply, const IndexGCSettings *settings,
+                                bool disk) {
+  const GCSettings *global = &RSGlobalConfig.gcConfigParams.gcSettings;
+  RedisModule_Reply_Map(reply);
+  renderSetting(reply, "run_interval", INDEX_GC_SETTING_RUN_INTERVAL, &settings->runIntervalSec,
+                disk ? global->forkGcRunIntervalSec : IndexGCSettings_RunIntervalSec(settings));
+  renderSetting(reply, "clean_threshold", INDEX_GC_SETTING_CLEAN_THRESHOLD,
+                &settings->cleanThreshold,
+                disk ? global->forkGcCleanThreshold : IndexGCSettings_CleanThreshold(settings));
+  RedisModule_Reply_MapEnd(reply);
 }

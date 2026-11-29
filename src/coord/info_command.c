@@ -130,6 +130,7 @@ typedef struct {
   MRReply *indexDef;
   MRReply *indexSchema;
   MRReply *indexOptions;
+  MRReply *gcSettings;
   InfoValue toplevelValues[NUM_FIELDS_SPEC];
   AggregatedFieldSpecInfo *fieldSpecInfo_arr;
   IndexError indexError;
@@ -301,6 +302,10 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
     if (!fields->indexOptions) {
       fields->indexOptions = value;
     }
+  } else if (!strcmp(name, "gc_settings")) {
+    if (!fields->gcSettings) {
+      fields->gcSettings = value;
+    }
   } else if (!strcmp(name, "stopwords_list")) {
     if (!fields->stopWordList) {
       fields->stopWordList = value;
@@ -436,6 +441,11 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
   RedisModule_ReplyKV_Map(reply, "gc_stats");
   replyKvArray(reply, fields, fields->gcValues, gcSpecs, NUM_GC_FIELDS_SPEC);
   RedisModule_Reply_MapEnd(reply);
+
+  // Absent when no shard sent one: a TEMPORARY index, or shards older than the section.
+  if (fields->gcSettings) {
+    RedisModule_ReplyKV_MRReply(reply, "gc_settings", fields->gcSettings);
+  }
 
   RedisModule_ReplyKV_Map(reply, "cursor_stats");
   replyKvArray(reply, fields, fields->cursorValues, cursorSpecs, NUM_CURSOR_FIELDS_SPEC);
