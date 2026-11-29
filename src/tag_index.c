@@ -353,19 +353,23 @@ static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchC
  * Returns NULL if there is no such tag in the index. On a disk-index creation failure, returns
  * NULL and populates `status` (when non-null) with the cause. */
 QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value, size_t len,
-                                   double weight, t_fieldIndex fieldIndex, QueryError *status) {
+                                   void *trieValue, double weight, t_fieldIndex fieldIndex, QueryError *status) {
   if (!idx) {
     return NULL;
   }
 
-  if (idx->diskSpec) {
-    // DISK MODE: Direct disk API call
-    RSToken tok = {.str = (char *)value, .len = len};
-    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, status);
+  void *entry = trieValue;
+  if (!entry) {
+    entry = idx->diskSpec && len > UINT16_MAX ? TRIEMAP_NOTFOUND : TrieMap_Find(idx->values, value, len);
   }
 
-  // MEMORY MODE: Look up in TrieMap
-  InvertedIndex *iv = TrieMap_Find(idx->values, (char *)value, len);
+  if (idx->diskSpec) {
+    size_t numDocs = entry == TRIEMAP_NOTFOUND ? 0 : (uintptr_t)entry;
+    RSToken tok = {.str = (char *)value, .len = len};
+    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, numDocs, status);
+  }
+
+  InvertedIndex *iv = entry;
   if (iv == TRIEMAP_NOTFOUND || !iv || InvertedIndex_NumDocs(iv) == 0) {
     return NULL;
   }
