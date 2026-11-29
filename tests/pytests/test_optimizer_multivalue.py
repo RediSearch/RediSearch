@@ -274,3 +274,41 @@ def testMultivalueJsonMultiKeySortMatchesPlain(env):
                     'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', str(lim),
                 )
                 env.assertEqual(opt[1:], plain[1:], message=f'{idx} {direction} MAX {lim}')
+
+
+@skip(no_json=True, cluster=True)
+def testScalarJsonMultiKeySortUsesOptimizerUntilMultivalued(env):
+    """A JSON index whose primary numeric field has only scalar values uses OPTIMIZER for
+    multi-key SORTBY, and falls back cleanly once a multi-value doc is indexed."""
+    conn = getConnectionByEnv(env)
+    env.expect(
+        'FT.CREATE', 'rj_scalar', 'ON', 'JSON', 'PREFIX', '1', 'sc:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    for i in range(20):
+        conn.execute_command('JSON.SET', f'sc:{i}', '$', f'{{"n":{i // 2},"m":{i % 2}}}')
+
+    prof_before = env.cmd(
+        'FT.PROFILE', 'rj_scalar', 'AGGREGATE', 'QUERY', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+        'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '5',
+    )
+    env.assertIn('OPTIMIZER', str(prof_before[1]), message=prof_before)
+
+    # Once any doc holds an array for `n`, multi-key SORTBY disables the optimizer and matches plain.
+    conn.execute_command('JSON.SET', 'sc:arr', '$', '{"n":[30,0],"m":0}')
+    prof_after = env.cmd(
+        'FT.PROFILE', 'rj_scalar', 'AGGREGATE', 'QUERY', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+        'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '5',
+    )
+    env.assertNotIn('OPTIMIZER', str(prof_after[1]), message=prof_after)
+    for direction in ('ASC', 'DESC'):
+        plain = env.cmd(
+            'FT.AGGREGATE', 'rj_scalar', '*', 'WITHCOUNT', 'DIALECT', '3',
+            'LOAD', '1', '@__key', 'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '5',
+        )
+        opt = env.cmd(
+            'FT.AGGREGATE', 'rj_scalar', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+            'LOAD', '1', '@__key', 'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '5',
+        )
+        env.assertEqual(opt[1:], plain[1:], message=f'after array {direction}')

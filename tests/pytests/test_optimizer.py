@@ -1364,11 +1364,15 @@ def testLoadedTieBreakKeyMatchesPlain(env):
             )
             env.assertEqual(opt[1:], plain[1:], message=f'alias {load_args} {direction}')
 
-    # 3. NUMERIC SORTABLE tie-break key with LOAD * ("10" < "2" as strings)
+    # 3. NUMERIC SORTABLE tie-break key:
+    #    - LOAD * must match WITHCOUNT ("10" < "2" as strings)
+    #    - Named LOAD 1 @m keeps the optimizer enabled and matches WITHCOUNT
     env.cmd('FT.CREATE', 'idx_num', 'PREFIX', '1', 'm:',
             'SCHEMA', 'n', 'NUMERIC', 'SORTABLE', 'm', 'NUMERIC', 'SORTABLE')
     conn.execute_command('HSET', 'm:1', 'n', 1, 'm', 2)
     conn.execute_command('HSET', 'm:2', 'n', 1, 'm', 10)
+    conn.execute_command('HSET', 'm:3', 'n', 1, 'm', '1e3')
+    conn.execute_command('HSET', 'm:4', 'n', 1, 'm', '+7')
     for direction in ('ASC', 'DESC'):
         plain = env.cmd(
             'FT.AGGREGATE', 'idx_num', '*', 'WITHCOUNT', 'LOAD', '*',
@@ -1379,6 +1383,23 @@ def testLoadedTieBreakKeyMatchesPlain(env):
             'SORTBY', '4', '@n', 'ASC', '@m', direction, 'MAX', '1',
         )
         env.assertEqual(opt[1:], plain[1:], message=f'num LOAD * {direction}')
+
+        for load_args in (['LOAD', '1', '@m'], ['LOAD', '2', '@__key', '@m']):
+            plain = env.cmd(
+                'FT.AGGREGATE', 'idx_num', '*', 'WITHCOUNT', *load_args,
+                'SORTBY', '4', '@n', 'ASC', '@m', direction, 'MAX', '3',
+            )
+            opt = env.cmd(
+                'FT.AGGREGATE', 'idx_num', '*', 'WITHOUTCOUNT', *load_args,
+                'SORTBY', '4', '@n', 'ASC', '@m', direction, 'MAX', '3',
+            )
+            env.assertEqual(opt[1:], plain[1:], message=f'num {load_args} {direction}')
+    if not env.isCluster():
+        prof = env.cmd(
+            'FT.PROFILE', 'idx_num', 'AGGREGATE', 'QUERY', '*', 'WITHOUTCOUNT',
+            'LOAD', '1', '@m', 'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '3',
+        )
+        env.assertIn('OPTIMIZER', str(prof[1]), message=prof)
 
 
 @skip(no_json=True)

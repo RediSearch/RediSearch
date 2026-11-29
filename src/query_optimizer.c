@@ -17,6 +17,7 @@
 #include "aggregate/aggregate_plan.h"
 #include "field.h"
 #include "field_spec.h"
+#include "numeric_range_tree_ffi.h"
 #include "numeric_score_source.h"
 #include "obfuscation/hidden.h"
 #include "query_error.h"
@@ -75,14 +76,20 @@ static bool resolveTieBreakKeys(QOptimizer *opt, const IndexSpec *spec,
   return true;
 }
 
-static bool sortKeysContain(const PLN_ArrangeStep *arng, size_t startIdx, const char *name,
-                            size_t len) {
+static bool sortKeysContain(const PLN_ArrangeStep *arng, const IndexSpec *spec, size_t startIdx,
+                            const char *name, size_t len, bool skipNumeric) {
   if (len > 0 && name[0] == '@') {
     name++;
     len--;
   }
   for (size_t i = startIdx; i < array_len(arng->sortKeys); i++) {
     if (strlen(arng->sortKeys[i]) == len && memcmp(arng->sortKeys[i], name, len) == 0) {
+      if (skipNumeric) {
+        const FieldSpec *fs = IndexSpec_GetFieldWithLength(spec, name, len);
+        if (fs && fs->types == INDEXFLD_T_NUMERIC) {
+          return false;
+        }
+      }
       return true;
     }
   }
@@ -91,11 +98,12 @@ static bool sortKeysContain(const PLN_ArrangeStep *arng, size_t startIdx, const 
 
 /* Whether a LOAD step can change how any sort key is ranked relative to the sorting vector:
  * - `LOAD ... AS <sort key>` overwrites that key's value for any sort.
- * - For multi-key sorts, `LOAD *` or loading a later sort key by its SORTBY name populates the
- *   row with the raw value (case-sensitive TEXT/TAG, string-ordered NUMERIC under `LOAD *`),
- *   which the plain sorter ranks differently from the sorting vector. Single-key behavior is
- *   left unchanged to match master. */
-static bool loadStepOverwritesSortKey(const PLN_LoadStep *lstp, const PLN_ArrangeStep *arng) {
+ * - For multi-key sorts, `LOAD *` loads raw strings into the row (breaking TEXT/TAG case and
+ *   NUMERIC ordering), and a named `LOAD` of a later non-NUMERIC sort key brings its raw
+ *   (un-lowercased) value. A named `LOAD` of a NUMERIC tie-break key matches plain, so it stays
+ *   optimized. Single-key behavior is left unchanged to match master. */
+static bool loadStepOverwritesSortKey(const PLN_LoadStep *lstp, const IndexSpec *spec,
+                                      const PLN_ArrangeStep *arng) {
   bool isMultiKey = array_len(arng->sortKeys) > 1;
   if (isMultiKey && (lstp->base.flags & PLN_F_LOAD_ALL)) {
     return true;
@@ -111,12 +119,12 @@ static bool loadStepOverwritesSortKey(const PLN_LoadStep *lstp, const PLN_Arrang
       const char *alias = NULL;
       size_t aliasLen = 0;
       if (AC_GetString(&ac, &alias, &aliasLen, 0) == AC_OK &&
-          sortKeysContain(arng, 0, alias, aliasLen)) {
+          sortKeysContain(arng, spec, 0, alias, aliasLen, false)) {
         return true;
       }
       continue;
     }
-    if (isMultiKey && sortKeysContain(arng, 1, field, fieldLen)) {
+    if (isMultiKey && sortKeysContain(arng, spec, 1, field, fieldLen, true)) {
       return true;
     }
   }
@@ -127,14 +135,15 @@ static bool loadStepOverwritesSortKey(const PLN_LoadStep *lstp, const PLN_Arrang
  * prunes documents while collecting them, before any later step runs, so such a step would act on
  * the rows the optimizer kept rather than on every match. Only LOAD without a sort-key alias
  * leaves rows and sort values as they are. */
-static bool stepsBeforeCanReshapeRows(const AGGPlan *pln, const PLN_ArrangeStep *arng) {
+static bool stepsBeforeCanReshapeRows(const AGGPlan *pln, const IndexSpec *spec,
+                                      const PLN_ArrangeStep *arng) {
   DLLIST_FOREACH(nn, &pln->steps) {
     const PLN_BaseStep *stp = DLLIST_ITEM(nn, PLN_BaseStep, llnodePln);
     if (stp == &arng->base) {
       return false;
     }
     if (stp->type == PLN_T_LOAD) {
-      if (loadStepOverwritesSortKey((const PLN_LoadStep *)stp, arng)) {
+      if (loadStepOverwritesSortKey((const PLN_LoadStep *)stp, spec, arng)) {
         return true;
       }
       continue;
@@ -146,11 +155,18 @@ static bool stepsBeforeCanReshapeRows(const AGGPlan *pln, const PLN_ArrangeStep 
   return false;
 }
 
-/* Whether a document can hold several numeric values for the field. On JSON indexes even a
- * single-result JSONPath (such as `$.n`) can select a JSON array `[0, 10]`, which is indexed as
- * multiple numeric values; on HASH indexes every numeric field holds at most one value. */
-static bool fieldMayHoldManyValues(const IndexSpec *spec) {
-  return isSpecJson(spec);
+/* Whether any indexed document holds multiple numeric values for `field`.
+ * On HASH indexes every numeric field holds at most one value. On JSON indexes any path
+ * (including `$.n`) can select an array for some doc, so we check the field's numeric range tree
+ * directly: `NumericRangeTree_HasMultivaluedDocs` is set whenever any doc was indexed under more
+ * than one value, keeping scalar JSON indexes optimized while avoiding multi-value mismatches. */
+static bool fieldMayHoldManyValues(const IndexSpec *spec, const FieldSpec *field) {
+  if (!isSpecJson(spec)) {
+    return false;
+  }
+  const NumericRangeTree *tree =
+      openNumericOrGeoIndex((IndexSpec *)spec, (FieldSpec *)field, DONT_CREATE_INDEX);
+  return tree != NULL && NumericRangeTree_HasMultivaluedDocs(tree);
 }
 
 void QOptimizer_Parse(AREQ *req) {
@@ -169,10 +185,10 @@ void QOptimizer_Parse(AREQ *req) {
       const char *name = arng->sortKeys[0];
       const FieldSpec *field = IndexSpec_GetFieldWithLength(sctx->spec, name, strlen(name));
       bool isMultiKey = array_len(arng->sortKeys) > 1;
-      bool mayHoldMany = fieldMayHoldManyValues(sctx->spec);
+      bool mayHoldMany = fieldMayHoldManyValues(sctx->spec, field);
       if (field && field->types == INDEXFLD_T_NUMERIC &&
           !(isMultiKey && mayHoldMany) &&
-          !stepsBeforeCanReshapeRows(AREQ_AGGPlan(req), arng) &&
+          !stepsBeforeCanReshapeRows(AREQ_AGGPlan(req), sctx->spec, arng) &&
           resolveTieBreakKeys(opt, sctx->spec, arng)) {
         opt->field = field;
         opt->fieldName = name;
