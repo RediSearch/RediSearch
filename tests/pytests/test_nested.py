@@ -1186,3 +1186,48 @@ def testForkGCKeepsACursorOnTheTerminalsLeft():
 def testThreadGCKeepsACursorOnTheTerminalsLeft():
     """Thread GC: see `a_cursor_survives_gc_dropping_terminals`."""
     a_cursor_survives_gc_dropping_terminals('THREAD')
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testNumericNestedResultAlias(env):
+    """The group yields one matching element's indexed value to aggregate and search."""
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    put(conn, 'doc:a', [{'color': 'red', 'size': 's', 'price': 12.5},
+                        {'color': 'blue', 'size': 's', 'price': 10},
+                        {'color': 'red', 'size': 'l', 'price': 14},
+                        {'color': 'red', 'size': 's', 'price': 200}])
+    put(conn, 'doc:b', [{'color': 'red', 'size': 's', 'price': 17},
+                        {'color': 'red', 'size': 's', 'price': 18}])
+    group = '@items:(@color:{red} @size:{s} @price:[10 20])'
+    alias = group + '=>{$as: amount}'
+
+    def rows(q):
+        reply = env.cmd('FT.AGGREGATE', 'idx', q, 'SORTBY', 2, '@amount', 'ASC',
+                        'APPLY', '@amount * 2', 'AS', 'twice', 'DIALECT', 2)
+        return [(float(to_dict(row)['amount']), float(to_dict(row)['twice'])) for row in reply[1:]]
+
+    result = rows(alias)
+    env.assertEqual(len(result), 2)
+    env.assertEqual(result[0], (12.5, 25))
+    env.assertTrue(result[1] in [(17, 34), (18, 36)])
+    env.expect('FT.SEARCH', 'idx', alias, 'RETURN', 1, 'amount', 'LIMIT', 0, 1,
+               'SORTBY', 'amount', 'ASC', 'DIALECT', 2).equal([2, 'doc:a', ['amount', '12.5']])
+    env.assertEqual(rows(alias.replace('{red}', '{green}')), [])
+    env.expect('FT.AGGREGATE', 'idx', '-' + alias, 'DIALECT', 2).error().contains('negation')
+    inner_alias = '@items:(@color:{red} @price:[10 20]=>{$as: amount})'
+    env.expect('FT.AGGREGATE', 'idx', inner_alias, 'DIALECT', 2).error().contains('whole NESTED')
+    put(conn, 'doc:a', [{'color': 'red', 'size': 's', 'price': 16}])
+    conn.execute_command('DEL', 'doc:b')
+    env.assertEqual(rows(alias), [(16, 32)])
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testRejectNestedResultAliasOnTagTerminal(env):
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
+           '$.color', 'AS', 'color', 'TAG', '$.size', 'AS', 'size', 'TAG',
+           'INDEX', 2, 'color', 'size').ok()
+    env.expect('FT.AGGREGATE', 'idx', '@items:(@color:{red})=>{$as: value}',
+               'DIALECT', 2).error().contains('NUMERIC terminal')

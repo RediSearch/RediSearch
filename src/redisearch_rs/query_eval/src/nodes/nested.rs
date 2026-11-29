@@ -30,7 +30,7 @@ use rqe_iterators::utils::{NoTimeoutChecker, TimeoutChecker, TimeoutContextReque
 use rqe_iterators::{NumericIteratorVariant, c2rust::CRQEIterator, union_opaque::build_union};
 use tag_index::{IterMode, Tag, TrieLookup};
 
-use crate::{Config, Evaluated, NestedLimits, QueryEvalContext, QueryNodeMut};
+use crate::{Config, Evaluated, NestedLimits, QueryEvalContext, QueryNodeMut, index_load};
 
 /// Why a group could not be evaluated.
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +107,8 @@ pub(crate) fn eval<'index>(
     // SAFETY: the definition is built with the field and freed with it, so it lives as long as
     // the spec the query holds.
     let def = unsafe { def.as_ref() };
+    // Reserve the output name even if this field has no matching documents.
+    let load = index_load::reserve(ctx, &node)?;
     // A field whose index could not be built matches nothing.
     let index = NonNull::new(opts.nestedIndex.cast::<NestedIndex>())?;
     // SAFETY: the index belongs to the field; the query's spec read lock keeps it
@@ -159,7 +161,13 @@ pub(crate) fn eval<'index>(
                 QueryNodeType::Nested,
                 weight,
             );
-            Some(Evaluated::RustCompound(iter))
+            // Every reader under a numeric group carries its matching indexed number.
+            // As for an ordinary NUMERIC clause, any one matching value may be yielded.
+            Some(index_load::decorate(
+                ctx,
+                load,
+                Evaluated::RustCompound(iter),
+            ))
         }
         Err(err) => {
             ctx.status().set_error(err.code(), &err.to_string());
