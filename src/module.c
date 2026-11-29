@@ -3196,21 +3196,18 @@ void sendRequiredFields(const searchRequestCtx *req, MRCommand *cmd) {
 // before the uv-thread has started fanout.
 static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
   QueryRequest *request = RedisModule_BlockClientGetPrivateData(bc);
+  searchRequestCtx *req = QueryRequest_GetSearch(request);
   // RETURN-STRICT may own reduction on main; only the result owner can publish an error.
   if (QueryRequest_TryClaimResults(request)) {
     QueryError_CloneFrom(status, &request->reply.err);
-    searchRequestCtx *req = QueryRequest_GetSearch(request);
     if (req->serializeInReplyCallback) {
       QueryRequest_SignalResultsComplete(request);
     } else {
-      RedisModuleCtx *replyCtx = CoordSearchReducer_CreateReplyContext(request, bc);
-      if (replyCtx) {
-        RedisModule_ReplyWithError(replyCtx, QueryError_GetUserError(&request->reply.err));
-        RedisModule_FreeThreadSafeContext(replyCtx);
+      RS_ASSERT(req->replyCtx);
+      RedisModule_ReplyWithError(req->replyCtx, QueryError_GetUserError(&request->reply.err));
 #ifdef ENABLE_ASSERT
-        SyncPoint_Wait("CoordSearchReplySerialized");
+      SyncPoint_Wait("CoordSearchReplySerialized");
 #endif
-      }
     }
   }
   // Clear the original status after cloning (or if timeout owns reply) to avoid double-free or
@@ -3218,6 +3215,10 @@ static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
   QueryError_ClearError(status);
   if (!QueryRequestLimits_IsBlockedClientTimedOut(&request->limits)) {
     RedisModule_BlockedClientMeasureTimeEnd(bc);
+  }
+  if (req->replyCtx) {
+    RedisModule_FreeThreadSafeContext(req->replyCtx);
+    req->replyCtx = NULL;
   }
   RedisModule_UnblockClient(bc, request);
 }
@@ -3424,6 +3425,7 @@ static RedisModuleBlockedClient *DistSearchBlockClientWithTimeout(RedisModuleCtx
       request->limits.timeout.config.timeoutPolicy != TimeoutPolicy_Fail;
   RedisModuleBlockedClient *bc = BlockQueryClientWithTimeout(
       ctx, request, CoordSearchReducer_Reply, timeoutCallback, queryTimeout);
+  req->replyCtx = req->serializeInReplyCallback ? NULL : RedisModule_GetThreadSafeContext(bc);
   if (!req->serializeInReplyCallback) {
     RedisModule_SetDisconnectCallback(bc, CoordSearchReducer_DisconnectFail);
   }

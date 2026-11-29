@@ -990,20 +990,15 @@ static void serializeSearchReply(RedisModule_Reply *reply, searchRequestCtx *req
   RedisModule_EndReply(reply);
 }
 
-// Redis reads the live client when creating the context. The FAIL callbacks mark
-// cancellation under the same lock before Redis detaches that client.
-RedisModuleCtx *CoordSearchReducer_CreateReplyContext(QueryRequest *request, RedisModuleBlockedClient *bc) {
-  pthread_mutex_lock(&request->async.aggregateResultsLock);
-  RedisModuleCtx *ctx = QueryRequestLimits_IsBlockedClientTimedOut(&request->limits)
-      ? NULL : RedisModule_GetThreadSafeContext(bc);
-  pthread_mutex_unlock(&request->async.aggregateResultsLock);
-  return ctx;
-}
-
 static void searchResultReducer_wrapper(void *mc_v) {
   struct MRCtx *mc = mc_v;
   searchRequestCtx *req = MRCtx_GetPrivData(mc);
   searchResultReducer(req, MRCtx_GetNumReplied(mc), MRCtx_GetReplies(mc), false);
+  // The worker created this context on the main thread before dispatch.
+  if (req->replyCtx) {
+    RedisModule_FreeThreadSafeContext(req->replyCtx);
+    req->replyCtx = NULL;
+  }
   // The worker owns blocked-client completion even when timeout owns the reply.
   RedisModule_UnblockClient(MRCtx_GetBlockedClient(mc), &req->base);
   MRCtx_DecrRef(mc);
@@ -1032,7 +1027,6 @@ static bool should_return_error(const searchRequestCtx *req, QueryErrorCode errC
 static int searchResultReducer(searchRequestCtx *req, int count, MRReply **replies,
                                bool fromTimeout) {
   RedisModuleBlockedClient *bc = NULL;
-  RedisModuleCtx *replyCtx = NULL;
   searchReducerCtx *rCtx = NULL;
   int profile = 0;
   size_t num = 0;
@@ -1069,9 +1063,6 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   }
 
   bc = MRCtx_GetBlockedClient(req->mrctx);
-  if (bc && !fromTimeout && !req->serializeInReplyCallback) {
-    replyCtx = CoordSearchReducer_CreateReplyContext(&req->base, bc);
-  }
 
   rCtx = rm_calloc(1, sizeof(searchReducerCtx));
 
@@ -1208,18 +1199,15 @@ cleanup:
     searchReqCtx_SetExecutionStage(req, QUERY_TIMEOUT_STAGE_REPLY);
   }
 
-  if (replyCtx) {
-    if (!QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
-      RedisModule_Reply reply = {
-        .ctx = replyCtx,
-        .resp3 = MRCtx_GetCommandProtocol(req->mrctx) == 3,
-      };
-      serializeSearchReply(&reply, req);
+  if (req->replyCtx && !QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    RedisModule_Reply reply = {
+      .ctx = req->replyCtx,
+      .resp3 = MRCtx_GetCommandProtocol(req->mrctx) == 3,
+    };
+    serializeSearchReply(&reply, req);
 #ifdef ENABLE_ASSERT
-      SyncPoint_Wait("CoordSearchReplySerialized");
+    SyncPoint_Wait("CoordSearchReplySerialized");
 #endif
-    }
-    RedisModule_FreeThreadSafeContext(replyCtx);
   }
 
   const bool measureOnMain =
@@ -1276,9 +1264,7 @@ int CoordSearchReducer_Reply(RedisModuleCtx *ctx, RedisModuleString **argv, int 
 }
 
 static void markSearchTimedOut(QueryRequest *request) {
-  pthread_mutex_lock(&request->async.aggregateResultsLock);
   QueryRequestLimits_MarkTimedOut(&request->limits);
-  pthread_mutex_unlock(&request->async.aggregateResultsLock);
 }
 
 void CoordSearchReducer_DisconnectFail(RedisModuleCtx *ctx, RedisModuleBlockedClient *bc) {

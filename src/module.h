@@ -139,6 +139,7 @@ typedef struct {
 
   struct searchReducerCtx *rctx;
   bool serializeInReplyCallback;
+  RedisModuleCtx *replyCtx;
 } searchRequestCtx;
 
 /* Borrows the query from QueryRequest's held arguments. */
