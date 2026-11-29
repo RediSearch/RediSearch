@@ -69,6 +69,9 @@ struct BenchGroup {
     value_size: usize,
 }
 
+/// Zero bytes after each encoded record, more than any decoder reads ahead.
+const PADDING: usize = 16;
+
 fn generate_test_values() -> Vec<BenchGroup> {
     let encoding_values = vec![
         BenchEncodingInputs {
@@ -145,15 +148,36 @@ fn generate_test_values() -> Vec<BenchGroup> {
             values: vec![-(0.1 + 0.2), -std::f64::consts::PI, -12.999999999999998],
             value_size_fn: |_| 8,
         },
+        // A decimal writes an info byte and its trimmed mantissa.
         BenchEncodingInputs {
             name: "Float | Decimal Positive",
-            values: vec![0.3, 17.05, 40.750111],
-            value_size_fn: decimal_value_size,
+            values: vec![0.3, 1.7, 2.5],
+            value_size_fn: |_| 2,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Positive",
+            values: vec![17.05, 99.99, 12.34],
+            value_size_fn: |_| 3,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Positive",
+            values: vec![40.750111, 73.993896, 99.999999],
+            value_size_fn: |_| 5,
         },
         BenchEncodingInputs {
             name: "Float | Decimal Negative",
-            values: vec![-0.3, -17.05, -73.993896],
-            value_size_fn: decimal_value_size,
+            values: vec![-0.3, -1.7, -2.5],
+            value_size_fn: |_| 2,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Negative",
+            values: vec![-17.05, -99.99, -12.34],
+            value_size_fn: |_| 3,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Negative",
+            values: vec![-40.750111, -73.993896, -99.999999],
+            value_size_fn: |_| 5,
         },
     ];
 
@@ -204,6 +228,11 @@ fn generate_test_values() -> Vec<BenchGroup> {
                             1 + delta_size + value_size,
                             "the wrong size calculation is used for group: {name}"
                         );
+                        // Inside a block most records have bytes after them, which decoders
+                        // may read ahead into; a lone record would time only the path for
+                        // the end of a block.
+                        let mut buffer = buffer;
+                        buffer.resize(buffer.len() + PADDING, 0);
                         (value, delta, buffer, value_size, delta_size)
                     })
                     .fold(
@@ -226,19 +255,6 @@ fn generate_test_values() -> Vec<BenchGroup> {
             },
         )
         .collect()
-}
-
-/// The info byte plus the trimmed mantissa of the shortest exact decimal form of `n`.
-fn decimal_value_size(n: f64) -> usize {
-    let magnitude = n.abs();
-    let mantissa = (1..=7)
-        .find_map(|scale| {
-            let power = 10f64.powi(scale);
-            let mantissa = (magnitude * power).round();
-            (mantissa / power == magnitude).then_some(mantissa as u64)
-        })
-        .expect("benchmark inputs have a short decimal form");
-    1 + ((u64::BITS - mantissa.leading_zeros()) as usize).div_ceil(8)
 }
 
 fn encode<M: Measurement>(group: &mut BenchmarkGroup<'_, M>, input: &BenchGroup) {

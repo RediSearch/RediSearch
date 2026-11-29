@@ -23,14 +23,14 @@ use inverted_index::{
     numeric::{Numeric, NumericDelta},
 };
 
-/// Matches the numeric encoder's recommended block size.
-const BLOCK_ENTRIES: usize = 100;
+const BLOCK_ENTRIES: usize = Numeric::RECOMMENDED_BLOCK_ENTRIES as usize;
 
-/// Deterministic PCG-style generator, so every revision benchmarks identical inputs.
+/// A plain linear congruential generator, hand-rolled rather than taken from `rand` so every
+/// revision benchmarks identical inputs.
 struct Lcg(u64);
 
 impl Lcg {
-    fn next(&mut self) -> u64 {
+    const fn next(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
