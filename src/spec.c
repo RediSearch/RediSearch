@@ -24,6 +24,7 @@
 #include "document.h"
 #include "inverted_index_ffi.h"
 #include "numeric_range_tree_ffi.h"
+#include "nested_index_ffi.h"
 #include "rlookup_load_document.h"
 
 #include <ctype.h>
@@ -1854,9 +1855,12 @@ static void IndexSpec_EnsureSuffixForField(IndexSpec *sp, const FieldSpec *fs) {
   }
 }
 
-// Records `fs` in IndexSpec.missing.fields. Call once per field, after its
+// Populate per-type field lists. Call once per field, after its
 // options are final and the field is guaranteed to stay in the schema.
-static void IndexSpec_TrackIndexMissingField(IndexSpec *sp, const FieldSpec *fs) {
+static void IndexSpec_TrackField(IndexSpec *sp, const FieldSpec *fs) {
+  if (FIELD_IS(fs, INDEXFLD_T_NESTED)) {
+    array_ensure_append_1(sp->nestedFields, fs->index);
+  }
   if (FieldSpec_IndexesMissing(fs)) {
     array_append(sp->missing.fields, fs->index);
   }
@@ -2012,7 +2016,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCu
 
   for (size_t ii = prevNumFields; ii < sp->numFields; ++ii) {
     FieldsGlobalStats_UpdateStats(sp->fields + ii, 1);
-    IndexSpec_TrackIndexMissingField(sp, sp->fields + ii);
+    IndexSpec_TrackField(sp, sp->fields + ii);
   }
 
   return 1;
@@ -2504,6 +2508,8 @@ static void IndexSpec_FreeUnlinkedData(IndexSpec *spec) {
 
   array_free(spec->fieldIdToIndex);
   spec->fieldIdToIndex = NULL;
+  array_free(spec->nestedFields);
+  spec->nestedFields = NULL;
   array_free(spec->missing.fields);
   spec->missing.fields = NULL;
 
@@ -3940,7 +3946,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     if (FieldSpec_IsSortable(fs)) {
       sp->numSortableFields++;
     }
-    IndexSpec_TrackIndexMissingField(sp, fs);
+    IndexSpec_TrackField(sp, fs);
     IndexSpec_EnsureSuffixForField(sp, fs);
   }
   // After loading all the fields, we can build the spec cache
@@ -4168,7 +4174,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
     if (FieldSpec_IsSortable(fs)) {
       sp->numSortableFields++;
     }
-    IndexSpec_TrackIndexMissingField(sp, fs);
+    IndexSpec_TrackField(sp, fs);
   }
   // After loading all the fields, we can build the spec cache
   sp->spcache = IndexSpec_BuildSpecCache(sp);
@@ -4621,7 +4627,18 @@ static void indexSpec_OnDocDeleted(IndexSpec *spec, t_docId docId, uint32_t docL
   IndexSpec_RemoveDocFromMemoryIndexes(spec, docId);
 }
 
+void IndexSpec_RemoveNestedDoc(IndexSpec *spec, t_docId docId) {
+  for (size_t i = 0; i < array_len(spec->nestedFields); ++i) {
+    FieldSpec *fs = &spec->fields[spec->nestedFields[i]];
+    NestedIndexOutcome delta = NestedIndex_RemoveDocument(fs->nestedOpts.nestedIndex, docId);
+    spec->stats.invertedSize += (size_t)delta.size_delta;
+    spec->stats.numRecords += (size_t)delta.records;
+    IndexStats_BlockCountAdd(&spec->stats, delta.block_delta);
+  }
+}
+
 void IndexSpec_RemoveDocFromMemoryIndexes(IndexSpec *spec, t_docId docId) {
+  IndexSpec_RemoveNestedDoc(spec, docId);
   // VecSim fields clear deleted data on the fly
   if (spec->flags & Index_HasVecSim) {
     for (int i = 0; i < spec->numFields; ++i) {

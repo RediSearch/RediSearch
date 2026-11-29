@@ -305,6 +305,7 @@ static RSDocumentMetadata *newDocumentId(RedisSearchCtx *sctx, RSAddDocumentCtx 
       RSDocumentMetadata *old = DocTable_DeleteById(table, oldDocId);
       if (old) {
         Indexer_RemoveOldDocStats(spec, old->docLen);
+        IndexSpec_RemoveNestedDoc(spec, old->id);
         Indexer_HandleReplacedDocVectorAndGeometry(spec, old->id, aCtx);
         *updated = true;
         DMD_Return(old);
