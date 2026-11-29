@@ -792,9 +792,10 @@ impl DecimalBytes {
 /// [decimal layout](self#decimal-value).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Decimal {
-    /// Number of decimal places, in `1..=`[`Decimal::MAX_SCALE`].
+    /// Number of decimal places. The encoder only builds scales in `1..=`[`Decimal::MAX_SCALE`].
     scale: u8,
-    /// At most [`Decimal::MANTISSA_LIMIT`], so the conversion to `f64` is exact.
+    /// The encoder only builds mantissas below [`Decimal::MANTISSA_LIMIT`], so the conversion
+    /// to `f64` is exact.
     mantissa: u64,
 }
 
@@ -849,7 +850,7 @@ impl Decimal {
         None
     }
 
-    /// Shared by [`Value::to_f64`] and [`decode`], so the value an index predicts it
+    /// Shared by [`Value::to_f64`] and [`read_u64_and_decimal`], so the value an index predicts it
     /// stores is the value a reader gets back.
     const fn to_f64(self) -> f64 {
         self.mantissa as f64 / Self::POWERS_OF_TEN[self.scale as usize]
