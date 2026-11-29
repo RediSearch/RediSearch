@@ -76,10 +76,10 @@ def worker_counts(env):
         set_workers(env, 0)
 
 
-def create_index(env):
+def create_index(env, num_docs=N_DOCS):
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE', 't', 'TEXT').ok()
     conn = getConnectionByEnv(env)
-    for i in range(N_DOCS):
+    for i in range(num_docs):
         conn.execute_command('HSET', f'doc{i}', 'n', i, 't', f'hello{i}')
 
 
@@ -642,6 +642,69 @@ def test_safe_loader_stop_yields_the_loaded_prefix(env):
                     res = run_at_call(env, BUILD_CHECKPOINTS + at_call, *LOADED_SEARCH)
                     env.assertEqual(loaded_values(res), hellos(range(N_DOCS)),
                                     message=(policy, at_call, res))
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_safe_loader_own_stop_in_second_batch_ends_the_cursor(env):
+    """A loader's second-batch stop keeps only its loaded prefix, even with rows held in a sorter."""
+    batch_size = 1024
+    num_docs = 2 * batch_size + 5
+    create_index(env, num_docs)
+    set_workers(env, 2)
+    query = ('FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@n', 'DESC', 'MAX', num_docs,
+             'LOAD', 1, '@t', 'WITHCURSOR', 'COUNT', num_docs)
+    # The sorter checkpoints each row before the loader starts. Each full loader batch then
+    # checkpoints once per buffered row and once per loaded row. Under RETURN the sorter can
+    # still fill the rest of a stopped buffer, which is loaded in full; a stop on the third load
+    # keeps only the first two rows of that batch.
+    sorter_calls = BUILD_CHECKPOINTS + num_docs
+    stops = ((sorter_calls + 2 * batch_size + 3, 2 * batch_size),
+             (sorter_calls + 3 * batch_size + 3, batch_size + 2))
+    try:
+        for policy in timeout_policies(env):
+            for at_call, kept in stops:
+                res, cursor = run_at_call(env, at_call, *query)
+                env.assertEqual([r['extra_attributes']['t'] for r in res['results']],
+                                [f'hello{i}' for i in range(num_docs - 1, num_docs - kept - 1, -1)],
+                                message=(policy, at_call, res))
+                env.assertEqual(res['total_results'], num_docs, message=(policy, at_call, res))
+                env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=(policy, at_call, res))
+                env.assertEqual(cursor, 0, message=(policy, at_call))
+                with oom_policy(env, 'fail'):
+                    expect_oom_error_at_call(env, at_call, *query)
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_safe_loader_drains_a_held_sorter_stop_across_batches(env):
+    """An upstream stop keeps its sorted rows available through loader refills and cursor reads."""
+    batch_size = 1024
+    num_docs = 2 * batch_size + 5
+    held_rows = 2 * batch_size + 2
+    create_index(env, num_docs)
+    set_workers(env, 2)
+    query = ('FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@n', 'DESC', 'MAX', num_docs,
+             'LOAD', 1, '@t', 'WITHCURSOR', 'COUNT', 1500)
+    try:
+        for policy in timeout_policies(env):
+            # Stop the sorter, before the loader buffers anything. The first cursor read spans
+            # two loader batches, while the second must still receive the rest of the held rows.
+            res, cursor = run_at_call(env, BUILD_CHECKPOINTS + held_rows, *query)
+            env.assertEqual(len(res['results']), 1500, message=(policy, res))
+            env.assertEqual(res['warning'], [], message=(policy, res))
+            env.assertNotEqual(cursor, 0, message=policy)
+            tail, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor, 'COUNT', 1500)
+            env.assertEqual([r['extra_attributes']['t'] for r in res['results'] + tail['results']],
+                            [f'hello{i}' for i in reversed(range(held_rows))], message=policy)
+            env.assertEqual(tail['warning'], [COORD_OOM_WARNING], message=(policy, tail))
+            env.assertEqual(cursor, 0, message=policy)
+            with oom_policy(env, 'fail'):
+                expect_oom_error_at_call(env, BUILD_CHECKPOINTS + held_rows, *query)
     finally:
         set_workers(env, 0)
 
