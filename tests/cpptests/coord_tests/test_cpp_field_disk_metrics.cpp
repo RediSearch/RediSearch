@@ -27,6 +27,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -290,8 +291,8 @@ TEST_F(FieldDiskMetricsTest, InfoReducerPassesFirstShardGcSettings) {
         .integer(0);
     return parseReply(r.s);
   };
-  MRReply *withSection[] = {olderShard(), shardReply(10), shardReply(20)};
-  MRReply *withoutSection[] = {olderShard(), olderShard()};
+  std::array<MRReply *, 3> withSection = {olderShard(), shardReply(10), shardReply(20)};
+  std::array<MRReply *, 2> withoutSection = {olderShard(), olderShard()};
   RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(nullptr);
   MR_Init(1, 1);
   MR_InitLocalNodeId();
@@ -302,24 +303,25 @@ TEST_F(FieldDiskMetricsTest, InfoReducerPassesFirstShardGcSettings) {
   auto savedInteger = RedisModule_ReplyWithLongLong;
   auto savedNull = RedisModule_ReplyWithNull;
   RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
-    RMCK_GetReplyLog(ctx).push_back("string:" + std::string(value));
+    RMCK_GetReplyLog(ctx).emplace_back("string:" + std::string(value));
     return REDISMODULE_OK;
   };
   RedisModule_ReplyWithStringBuffer = [](RedisModuleCtx *ctx, const char *value, size_t len) {
-    RMCK_GetReplyLog(ctx).push_back("buffer:" + std::string(value, len));
+    RMCK_GetReplyLog(ctx).emplace_back("buffer:" + std::string(value, len));
     return REDISMODULE_OK;
   };
   RedisModule_ReplyWithLongLong = [](RedisModuleCtx *ctx, long long value) {
-    RMCK_GetReplyLog(ctx).push_back("integer:" + std::to_string(value));
+    RMCK_GetReplyLog(ctx).emplace_back("integer:" + std::to_string(value));
     return REDISMODULE_OK;
   };
   RedisModule_ReplyWithNull = [](RedisModuleCtx *ctx) {
-    RMCK_GetReplyLog(ctx).push_back("null");
+    RMCK_GetReplyLog(ctx).emplace_back("null");
     return REDISMODULE_OK;
   };
   auto &output = RMCK_GetReplyLog(ctx);
   output.clear();
-  EXPECT_EQ(InfoReplyReducer(mr, 3, withSection), REDISMODULE_OK);
+  EXPECT_EQ(InfoReplyReducer(mr, static_cast<int>(withSection.size()), withSection.data()),
+            REDISMODULE_OK);
   const std::vector<std::string> expected = {"string:gc_settings",  "array:postponed",
                                              "buffer:run_interval", "array:postponed",
                                              "buffer:override",     "null",
@@ -334,7 +336,8 @@ TEST_F(FieldDiskMetricsTest, InfoReducerPassesFirstShardGcSettings) {
             output.end());
 
   output.clear();
-  EXPECT_EQ(InfoReplyReducer(mr, 2, withoutSection), REDISMODULE_OK);
+  EXPECT_EQ(InfoReplyReducer(mr, static_cast<int>(withoutSection.size()), withoutSection.data()),
+            REDISMODULE_OK);
   EXPECT_EQ(std::count(output.begin(), output.end(), "string:gc_settings"), 0);
 
   RedisModule_ReplyWithSimpleString = savedString;
