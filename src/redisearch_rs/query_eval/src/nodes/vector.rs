@@ -230,12 +230,12 @@ fn default_score_field(field: &ffi::FieldSpec) -> CString {
 /// A no-op for iterator types that yield no metric — the range branch can
 /// return a plain empty iterator, for instance — which drops `id` and leaves
 /// the request unbound.
-fn bind_metric_request(
+pub(super) fn bind_metric_request(
     ctx: &mut QueryEvalContext,
     id: MetricRequestId,
     it: NonNull<ffi::QueryIterator>,
 ) {
-    // SAFETY: `it` is a valid iterator freshly returned by `NewVectorIterator`.
+    // SAFETY: `it` is a valid, freshly built vector or metric iterator.
     let iterator_type = unsafe { it.as_ref() }.type_;
 
     // Neither accessor can infer the key's borrow — both reach it through a

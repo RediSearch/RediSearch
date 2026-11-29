@@ -10,10 +10,10 @@
 
 /**
  * The different types of metrics.
- * At the moment, only vector distance is supported.
  */
 typedef enum MetricType {
   VECTOR_DISTANCE,
+  NESTED_VALUE,
 } MetricType;
 
 /**

@@ -13,7 +13,7 @@
 //! every branch are merged before constructing an owned, sorted ID-list iterator. The iterator
 //! retains no references to tuple keys or nodes when a cursor releases the lock.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::ptr::NonNull;
 
@@ -26,6 +26,8 @@ use query_error::QueryErrorCode;
 use query_types::QueryNodeType;
 use rqe_core::{DocId, FieldIndex};
 use rqe_iterators::id_list::IdListSorted;
+use rqe_iterators::interop::RQEIteratorWrapper;
+use rqe_iterators::metric::MetricSortedById;
 use rqe_iterators::utils::{
     NoTimeoutChecker, TimeoutCheckResult, TimeoutChecker, TimeoutContextRequest,
 };
@@ -68,6 +70,7 @@ pub(crate) fn eval<'index>(
     field_index: FieldIndex,
     config: Config,
 ) -> Option<Evaluated<'index>> {
+    let request = crate::index_load::reserve(ctx, &node)?;
     let spec = ctx.spec();
     assert!(
         field_index < spec.numFields,
@@ -105,12 +108,30 @@ pub(crate) fn eval<'index>(
             // execution cycle, so no source change or deadline write overlaps a probe.
             let mut timeout =
                 unsafe { TimeoutContextRequest::new(limits, WALK_TIMEOUT_GRANULARITY) };
-            open(index, def, &mut node, config, &mut timeout)
+            open(
+                index,
+                def,
+                &mut node,
+                config,
+                request.is_some(),
+                &mut timeout,
+            )
         }
-        None => open(index, def, &mut node, config, &mut NoTimeoutChecker),
+        None => open(
+            index,
+            def,
+            &mut node,
+            config,
+            request.is_some(),
+            &mut NoTimeoutChecker,
+        ),
     };
     match opened {
-        Ok((ids, reached_max_prefix_expansions)) => {
+        Ok(Matches {
+            ids,
+            values,
+            truncated: reached_max_prefix_expansions,
+        }) => {
             if reached_max_prefix_expansions {
                 ctx.status()
                     .warnings_mut()
@@ -121,6 +142,12 @@ pub(crate) fn eval<'index>(
             }
             // JSON nested fields have no per-field TTL. The ordinary result processor checks
             // the parent metadata for deletion and expiration when it consumes each ID.
+            if let (Some(request), Some(values)) = (request, values) {
+                let metric = MetricSortedById::nested_values(ids, values, node.opts().weight);
+                let it = RQEIteratorWrapper::boxed_new(metric);
+                super::vector::bind_metric_request(ctx, request, it);
+                return Some(Evaluated::RustCompound(it));
+            }
             let result = RSIndexResult::build_virt()
                 .weight(node.opts().weight)
                 .build();
@@ -138,30 +165,70 @@ pub(crate) fn eval<'index>(
 /// Number of candidate tuple entries between reads of the request clock.
 const WALK_TIMEOUT_GRANULARITY: u32 = 100;
 
+struct Matches {
+    ids: Vec<DocId>,
+    values: Option<Vec<f64>>,
+    truncated: bool,
+}
+
 fn open(
     index: &NestedIndex,
     def: &ffi::NestedDef,
     node: &mut QueryNodeMut<'_>,
     config: Config,
+    load_values: bool,
     timeout: &mut impl TimeoutChecker,
-) -> Result<(Vec<DocId>, bool), GroupError> {
+) -> Result<Matches, GroupError> {
     debug_assert_eq!(node.num_children(), 1, "a group has one inner expression");
     let inner = translate(node.child_mut(0), def, config.min_term_prefix as usize)?;
     let branches = plan(index, &inner.borrowed(), config.nested_limits.max_branches)?;
-    let mut docs = BTreeSet::new();
     let mut truncated = false;
-    for branch in &branches {
-        truncated |=
-            index.collect_docs(branch, &mut docs, config.max_prefix_expansions, timeout)?;
-    }
-    let mut ids = Vec::with_capacity(docs.len());
-    for id in docs {
-        if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
-            return Err(GroupError::Scan(CollectError::TimedOut));
+    if load_values {
+        let mut matched = BTreeMap::new();
+        for branch in &branches {
+            truncated |= index.collect_values(
+                branch,
+                &mut matched,
+                config.max_prefix_expansions,
+                timeout,
+            )?;
         }
-        ids.push(id);
+        let mut ids = Vec::with_capacity(matched.len());
+        let mut values = Vec::with_capacity(matched.len());
+        for (id, value) in matched {
+            check_timeout(timeout)?;
+            ids.push(id);
+            values.push(value);
+        }
+        Ok(Matches {
+            ids,
+            values: Some(values),
+            truncated,
+        })
+    } else {
+        let mut docs = BTreeSet::new();
+        for branch in &branches {
+            truncated |=
+                index.collect_docs(branch, &mut docs, config.max_prefix_expansions, timeout)?;
+        }
+        let mut ids = Vec::with_capacity(docs.len());
+        for id in docs {
+            check_timeout(timeout)?;
+            ids.push(id);
+        }
+        Ok(Matches {
+            ids,
+            values: None,
+            truncated,
+        })
     }
-    Ok((ids, truncated))
+}
+
+fn check_timeout(timeout: &mut impl TimeoutChecker) -> Result<(), GroupError> {
+    if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
+        return Err(GroupError::Scan(CollectError::TimedOut));
+    }
+    Ok(())
 }
 
 /// A group's inner expression, with its tag values copied out of the query nodes.

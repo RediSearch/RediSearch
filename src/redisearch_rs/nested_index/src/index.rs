@@ -219,6 +219,37 @@ impl NestedIndex {
         max_prefix_expansions: usize,
         timeout: &mut impl TimeoutChecker,
     ) -> Result<bool, CollectError> {
+        self.visit_matches(branch, max_prefix_expansions, timeout, |doc, _key| {
+            docs.insert(doc);
+        })
+    }
+
+    /// Keep one numeric value from an observation that actually matched this branch.
+    /// A parent may match several observations or several disjuncts.
+    pub fn collect_values(
+        &self,
+        branch: &Branch<'_>,
+        values: &mut BTreeMap<DocId, f64>,
+        max_prefix_expansions: usize,
+        timeout: &mut impl TimeoutChecker,
+    ) -> Result<bool, CollectError> {
+        if !matches!(self.terminal_kind, TerminalKind::Numeric(_)) {
+            return Err(CollectError::InvalidBranch);
+        }
+        self.visit_matches(branch, max_prefix_expansions, timeout, |doc, key| {
+            values
+                .entry(doc)
+                .or_insert_with(|| read_numeric(key.suffix).expect("encoded numeric terminal"));
+        })
+    }
+
+    fn visit_matches(
+        &self,
+        branch: &Branch<'_>,
+        max_prefix_expansions: usize,
+        timeout: &mut impl TimeoutChecker,
+        mut matched: impl FnMut(DocId, KeyView<'_>),
+    ) -> Result<bool, CollectError> {
         let valid_terminal = match (&branch.terminal, self.terminal_kind) {
             (TerminalFilter::Tag(_), TerminalKind::Tag) => true,
             (TerminalFilter::Numeric { start, end }, TerminalKind::Numeric(_)) => ![start, end]
@@ -282,7 +313,7 @@ impl NestedIndex {
                 if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
                     return Err(CollectError::TimedOut);
                 }
-                docs.insert(doc);
+                matched(doc, key);
             }
         }
         Ok(false)

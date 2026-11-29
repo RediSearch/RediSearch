@@ -28,12 +28,12 @@ use rlookup::{KeyHandleSlot, RLookupKey, RLookupKeyHandle};
 use rqe_core::DocId;
 
 /// The different types of metrics.
-/// At the moment, only vector distance is supported.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cheadergen::config(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MetricType {
     VectorDistance,
+    NestedValue,
 }
 
 /// An iterator that yields document ids alongside a metric value (e.g. a score or a distance),
@@ -96,11 +96,14 @@ impl<'query, Rf: Ref, const SORTED_BY_ID: bool> RawMetric<'query, Rf, SORTED_BY_
 }
 
 #[inline(always)]
-fn set_result_metrics(result: &mut RSIndexResult, val: f64, key: *mut RLookupKey<'_>) {
-    if let Some(num) = result.as_numeric_mut() {
-        *num = val;
-    } else {
-        panic!("Result is not numeric");
+fn set_result_metrics(
+    result: &mut RSIndexResult,
+    val: f64,
+    kind: MetricType,
+    key: *mut RLookupKey<'_>,
+) {
+    if kind == MetricType::VectorDistance {
+        *result.as_numeric_mut().expect("vector distance result") = val;
     }
 
     let metrics = result.metrics_mut();
@@ -128,6 +131,19 @@ impl<'index, const SORTED_BY_ID: bool> Metric<'index, SORTED_BY_ID> {
             base: IdList::with_result(ids, RSIndexResult::build_metric(0.0).build()),
             metric_data,
             type_: MetricType::VectorDistance,
+            own_key: std::ptr::null_mut(),
+            key_handle: KeyHandleSlot::new(),
+        }
+    }
+
+    /// Return one matched terminal value per parent while preserving the virtual
+    /// result and weight of the underlying NESTED filter for scoring.
+    pub fn nested_values(ids: Vec<DocId>, values: Vec<f64>, weight: f64) -> Self {
+        assert_eq!(ids.len(), values.len());
+        Self {
+            base: IdList::with_result(ids, RSIndexResult::build_virt().weight(weight).build()),
+            metric_data: values.into(),
+            type_: MetricType::NestedValue,
             own_key: std::ptr::null_mut(),
             key_handle: KeyHandleSlot::new(),
         }
@@ -209,7 +225,7 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
         };
         let val = self.metric_data[offset - 1];
 
-        set_result_metrics(result, val, self.own_key);
+        set_result_metrics(result, val, self.type_, self.own_key);
         Ok(Some(result))
     }
 
@@ -225,7 +241,7 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
             .base
             .current()
             .expect("The underlying ID list skipped successfully, so it shouldn't be at EOF");
-        set_result_metrics(current, val, self.own_key);
+        set_result_metrics(current, val, self.type_, self.own_key);
         let outcome = if found {
             SkipToOutcome::Found(current)
         } else {
@@ -289,6 +305,7 @@ impl<'query, Rf: Ref, const SORTED_BY_ID: bool> ProfilePrint
             "METRIC SORTED BY SCORE"
         };
         let type_str = match metric_type {
+            MetricType::NestedValue => format!("{type_prefix} - NESTED VALUE"),
             MetricType::VectorDistance => {
                 format!("{type_prefix} - VECTOR DISTANCE")
             }

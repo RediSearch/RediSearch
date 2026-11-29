@@ -1049,3 +1049,72 @@ def testCrossPeriodCountAndRankedPageMatchWideFields(env):
                         'LIMIT', 3, 10, 'DIALECT', 2)
         env.assertEqual(reply[0], len(ranked))
         env.assertEqual([int(to_dict(row)['id']) for row in reply[1:]], page)
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testGroupAliasLoadsOneMatchingObservation(env):
+    create(env).ok()
+    conn = getConnectionByEnv(env)
+    def item(color, size, price):
+        return dict(color=color, size=size, price=price)
+    put(conn, 'doc:1', [item('red', 's', 0), item('red', 'l', 12), item('blue', 'l', 2)])
+    put(conn, 'doc:2', [item('red', 'l', 27), item('red', 'l', 27), item('red', 'l', 25)])
+    put(conn, 'doc:3', [item('red', 's', 15), item('blue', 'l', 16)])
+    put(conn, 'doc:4', [item('red', 'l', 7), item('blue', 'l', 99)])
+    group = '@items:(@color:{red} @size:{l} @price:[10 30]) => {$as: matched}'
+    rows = [to_dict(row) for row in env.cmd('FT.AGGREGATE', 'idx', group, 'LOAD', 1, '@__key',
+                                            'SORTBY', 2, '@matched', 'ASC', 'DIALECT', 2)[1:]]
+    env.assertEqual([r['__key'] for r in rows], ['doc:1', 'doc:2'])
+    env.assertEqual(float(rows[0]['matched']), 12)
+    env.assertContains(float(rows[1]['matched']), [25, 27])
+    # A second group in the intersection may match a different observation.
+    both = group + ' @items:(@color:{blue}) => {$as: independent}'
+    env.expect('FT.AGGREGATE', 'idx', both, 'DIALECT', 2).equal([1, ['matched', '12', 'independent', '2']])
+    optional = group + ' ~(@items:(@color:{blue}) => {$as: independent})'
+    rows = [to_dict(row) for row in env.cmd('FT.AGGREGATE', 'idx', optional,
+                                            'SORTBY', 2, '@matched', 'ASC', 'DIALECT', 2)[1:]]
+    env.assertEqual([row.get('independent') for row in rows], ['2', None])
+    union = '@items:((@color:{blue} @price:[2 2]) | (@color:{red} @price:[25 25])) => {$as: v}'
+    result = env.cmd('FT.AGGREGATE', 'idx', union, 'SORTBY', 2, '@v', 'ASC', 'DIALECT', 2)
+    env.assertEqual([to_dict(row)['v'] for row in result[1:]], ['2', '25'])
+    env.expect('FT.EXPLAIN', 'idx', group, 'DIALECT', 2).contains('=> {$as: matched}')
+    env.expect('FT.AGGREGATE', 'idx', '-(' + group + ')', 'DIALECT', 2).error().contains('negation')
+    env.expect('FT.AGGREGATE', 'idx', '@items:(@price:[0 10] => {$as: wrong})',
+               'DIALECT', 2).error().contains('whole NESTED group')
+    # No hits still reserves the alias for the downstream sorter.
+    env.expect('FT.AGGREGATE', 'idx', '@items:(@color:{missing}) => {$as: absent}',
+               'SORTBY', 2, '@absent', 'ASC', 'DIALECT', 2).equal([0])
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testTagTerminalGroupRejectsValueAlias(env):
+    create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2, '$.color', 'AS', 'color', 'TAG',
+           '$.size', 'AS', 'size', 'TAG', 'INDEX', 2, 'color', 'size').ok()
+    for command in ['FT.EXPLAIN', 'FT.AGGREGATE']:
+        env.expect(command, 'idx', '@items:(@color:{red}) => {$as: v}', 'DIALECT', 2) \
+            .error().contains('requires a NUMERIC terminal')
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testGroupAliasCursorKeepsValuesAligned(env):
+    create(env).ok()
+    conn = getConnectionByEnv(env)
+    for i in range(12):
+        put(conn, f'doc:{i}', [dict(color='red', size='s', price=i)])
+    query = '@items:(@color:{red}) => {$as: v}'
+    response, cursor = env.cmd('FT.AGGREGATE', 'idx', query, 'LOAD', 1, '@__key',
+                               'WITHCURSOR', 'COUNT', 2, 'DIALECT', 2)
+    rows = [to_dict(row) for row in response[1:]]
+    env.assertTrue(cursor != 0)
+    conn.execute_command('DEL', 'doc:11')
+    while cursor:
+        response, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)
+        rows.extend(to_dict(row) for row in response[1:])
+    env.assertEqual({row['__key']: int(row['v']) for row in rows},
+                    {f'doc:{i}': i for i in range(11)})
+    profile = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', query, 'SORTBY', 2,
+                      '@v', 'ASC', 'LIMIT', 0, 20, 'DIALECT', 2)
+    env.assertEqual([int(to_dict(row)['v']) for row in profile[0][1:]], list(range(11)))
