@@ -847,18 +847,20 @@ def test_invalid_query_attributes(env):
     env.expect('FT.SEARCH', 'idx', 'hello=>{$bogus: 42}').error() \
         .contains('Invalid attribute')
 
-@skip(cluster=True)
 def test_query_local_slop_range(env):
-    """Check that phrase slop is validated before narrowing to a signed 32-bit value."""
+    """Check the slop range both directly and through the cluster coordinator."""
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT').ok()
     conn = getConnectionByEnv(env)
-    conn.execute_command('HSET', 'exact', 'body', 'alpha beta')
-    conn.execute_command('HSET', 'one-gap', 'body', 'alpha middle beta')
-    conn.execute_command('HSET', 'two-gap', 'body', 'alpha middle one beta')
+    keys = ['exact', 'one-gap', 'two-gap']
+    if env.env == 'oss-cluster':
+        tags = list(distinct_shard_tags(conn))
+        keys = [f'{key}{{{tags[i % len(tags)]}}}' for i, key in enumerate(keys)]
+    for key, body in zip(keys, ('alpha beta', 'alpha middle beta', 'alpha middle one beta')):
+        conn.execute_command('HSET', key, 'body', body)
 
     phrase = '@body:(alpha beta)=>{{$slop:{};$inorder:true}}'
     max_slop = 2**31 - 1
-    expected = [3, 'exact', 'one-gap', 'two-gap']
+    expected = [3, *sorted(keys)]
     for dialect in (1, 2):
         result = env.cmd('FT.SEARCH', 'idx', phrase.format(max_slop), 'NOCONTENT', 'DIALECT', dialect)
         env.assertEqual([result[0], *sorted(result[1:])], expected)
@@ -867,7 +869,7 @@ def test_query_local_slop_range(env):
                 .contains(f'SEARCH_SYNTAX Invalid value ({slop}) for `slop`')
 
     result = env.cmd('FT.SEARCH', 'idx', phrase.format(-1), 'NOCONTENT', 'SLOP', 1, 'DIALECT', 2)
-    env.assertEqual([result[0], *sorted(result[1:])], [2, 'exact', 'one-gap'])
+    env.assertEqual([result[0], *sorted(result[1:])], [2, *sorted(keys[:2])])
 
     env.expect('FT.SEARCH', 'idx', phrase.format('$p'), 'PARAMS', 2, 'p', max_slop + 1,
                'DIALECT', 2).error().contains(f'SEARCH_SYNTAX Invalid value ({max_slop + 1}) for `slop`')
