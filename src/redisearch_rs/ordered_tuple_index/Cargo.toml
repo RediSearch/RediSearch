@@ -7,3 +7,7 @@ version.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+thin_vec.workspace = true
+varint.workspace = true

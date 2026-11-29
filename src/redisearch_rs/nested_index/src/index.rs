@@ -12,7 +12,7 @@ use std::ops::{Bound, RangeBounds};
 
 use crate::{CollectError, Constraint, MAX_LEVELS, SchemaError, TagLevel};
 use numeric_range_tree::NumericIndex;
-use ordered_tuple_index::{Kind, TupleIndex, Value, read_numeric, read_tag};
+use ordered_tuple_index::{KeyView, Kind, TupleIndex, Value, read_numeric, read_tag};
 use rqe_core::DocId;
 use timeout::{TimeoutCheckResult, TimeoutChecker};
 
@@ -48,8 +48,9 @@ pub struct NestedIndex {
     tuples: TupleIndex,
     levels: Vec<TagLevel>,
     terminal_kind: TerminalKind,
-    // Counts distinct live pairs per complete tag path for FT.INFO and MAXCARD.
-    paths: BTreeMap<Vec<Vec<u8>>, usize>,
+    // Only populated for schemas that explicitly bound a prefix's cardinality.
+    // Unbounded schemas read their distinct path count directly from the tuple interner.
+    paths: Option<BTreeMap<Vec<Vec<u8>>, usize>>,
 }
 
 impl NestedIndex {
@@ -70,9 +71,12 @@ impl NestedIndex {
         });
         Ok(Self {
             tuples: TupleIndex::new(schema).expect("nonempty schema"),
+            paths: levels
+                .iter()
+                .any(|l| l.max_cardinality().is_some())
+                .then(BTreeMap::new),
             levels,
             terminal_kind,
-            paths: BTreeMap::new(),
         })
     }
 
@@ -80,12 +84,12 @@ impl NestedIndex {
         self.levels.len()
     }
     pub fn num_paths(&self) -> usize {
-        self.paths.len()
+        self.tuples.num_prefixes()
     }
     pub const fn terminal_kind(&self) -> TerminalKind {
         self.terminal_kind
     }
-    pub fn num_records(&self) -> usize {
+    pub const fn num_records(&self) -> usize {
         self.tuples.len()
     }
 
@@ -112,7 +116,12 @@ impl NestedIndex {
                 additions.entry(parent).or_default().insert(e.path[level]);
             }
             for (parent, mut children) in additions {
-                for (path, _) in self.paths.range(parent.clone()..) {
+                for (path, _) in self
+                    .paths
+                    .as_ref()
+                    .expect("schema has cardinality limits")
+                    .range(parent.clone()..)
+                {
                     if !path.starts_with(&parent) {
                         break;
                     }
@@ -139,6 +148,7 @@ impl NestedIndex {
     ) -> Result<IndexDelta, IndexError> {
         self.check_document(elements)?;
         let mut delta = IndexDelta::default();
+        let prior_paths = self.num_paths();
         let mut row = Vec::with_capacity(self.levels.len() + 1);
         for e in elements {
             row.clear();
@@ -156,16 +166,16 @@ impl NestedIndex {
                 _ => unreachable!("document was validated"),
             });
             if let Some(bytes) = self.tuples.insert(doc, &row).expect("validated tuple") {
-                let count = self
-                    .paths
-                    .entry(e.path.iter().map(|tag| tag.to_vec()).collect())
-                    .or_default();
-                delta.new_terminals += usize::from(*count == 0);
-                *count += 1;
+                if let Some(paths) = &mut self.paths {
+                    *paths
+                        .entry(e.path.iter().map(|tag| tag.to_vec()).collect())
+                        .or_default() += 1;
+                }
                 delta.records += 1;
                 delta.size_delta += bytes as i64;
             }
         }
+        delta.new_terminals = self.num_paths() - prior_paths;
         Ok(delta)
     }
 
@@ -173,21 +183,23 @@ impl NestedIndex {
     pub fn remove_document(&mut self, doc: DocId) -> IndexDelta {
         let mut delta = IndexDelta::default();
         self.tuples.remove_document(doc, |key| {
-            let mut rest = key;
-            let path: Vec<_> = (0..self.levels.len())
-                .map(|_| {
-                    let (tag, tail) = read_tag(rest).expect("encoded path");
-                    rest = tail;
-                    tag.into_owned()
-                })
-                .collect();
-            let count = self.paths.get_mut(&path).expect("indexed path");
-            *count -= 1;
-            if *count == 0 {
-                self.paths.remove(&path);
+            if let Some(paths) = &mut self.paths {
+                let mut rest = key.prefix;
+                let path: Vec<_> = (0..self.levels.len())
+                    .map(|_| {
+                        let (tag, tail) = read_tag(rest).expect("encoded path");
+                        rest = tail;
+                        tag.into_owned()
+                    })
+                    .collect();
+                let count = paths.get_mut(&path).expect("indexed path");
+                *count -= 1;
+                if *count == 0 {
+                    paths.remove(&path);
+                }
             }
             delta.records -= 1;
-            delta.size_delta -= key.len() as i64;
+            delta.size_delta -= key.encoded_len() as i64;
         });
         delta
     }
@@ -239,13 +251,13 @@ impl NestedIndex {
             TerminalFilter::Tag(Constraint::TagPrefix(_))
         );
         let mut remaining = max_prefix_expansions;
-        let mut previous_key = None;
+
         let complete = prefix.len() > self.levels.len()
             || (prefix.len() == self.levels.len()
                 && matches!(branch.terminal, TerminalFilter::Numeric { .. }));
-        for (key, doc) in self
+        for (key, postings) in self
             .tuples
-            .records(&prefix, lower, upper)
+            .groups(&prefix, lower, upper)
             .map_err(|_| CollectError::InvalidBranch)?
         {
             if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
@@ -254,14 +266,18 @@ impl NestedIndex {
             if !complete && !matches_row(branch, key) {
                 continue;
             }
-            if terminal_prefix && previous_key != Some(key) {
+            if terminal_prefix {
                 if remaining == 0 {
                     return Ok(true);
                 }
-                previous_key = Some(key);
                 remaining -= 1;
             }
-            docs.insert(doc);
+            for doc in postings {
+                if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
+                    return Err(CollectError::TimedOut);
+                }
+                docs.insert(doc);
+            }
         }
         Ok(false)
     }
@@ -276,18 +292,21 @@ fn matches_tag(c: &Constraint<'_>, tag: &[u8]) -> bool {
     }
 }
 
-fn matches_row(branch: &Branch<'_>, mut key: &[u8]) -> bool {
+fn matches_row(branch: &Branch<'_>, key: KeyView<'_>) -> bool {
+    let mut rest = key.prefix;
     for c in &branch.routing {
-        let (tag, suffix) = read_tag(key).expect("encoded routing tag");
+        let (tag, suffix) = read_tag(rest).expect("encoded routing tag");
         if !matches_tag(c, &tag) {
             return false;
         }
-        key = suffix;
+        rest = suffix;
     }
     match &branch.terminal {
-        TerminalFilter::Tag(c) => matches_tag(c, &read_tag(key).expect("encoded final tag").0),
+        TerminalFilter::Tag(c) => {
+            matches_tag(c, &read_tag(key.suffix).expect("encoded final tag").0)
+        }
         TerminalFilter::Numeric { start, end } => {
-            (*start, *end).contains(&read_numeric(key).expect("encoded final number"))
+            (*start, *end).contains(&read_numeric(key.suffix).expect("encoded final number"))
         }
     }
 }
