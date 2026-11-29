@@ -1692,10 +1692,12 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
   RS_LOG_ASSERT(rp->parent->resultLimit > 0, "Result limit should be greater than 0");
   RPSafeLoader *self = (RPSafeLoader *)rp;
 
-  // Keep fetching results from the upstream result processor until EOF is reached
   RedisSearchCtx *sctx = self->sctx;
   int result_status;
   uint32_t bufferLimit = rp->parent->resultLimit;
+  // Blocking processors remove the output limit, but loading must remain bounded
+  // so each Redis-lock interval and the temporary result buffer stay small.
+  rp->parent->resultLimit = MIN(bufferLimit, DEFAULT_BUFFER_BLOCK_SIZE);
   SearchResult resToBuffer = SearchResult_New();
   SearchResult *currBlock = NULL;
   QueryRequestLimits *timeout = rp->parent->limits;
@@ -1739,8 +1741,7 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
   self->last_buffered_rc = result_status;
   RP_HoldStop(rp);
 
-  // Now we have the data of all documents that pass the query filters,
-  // let's lock Redis to provide safe access to Redis keyspace
+  // Lock Redis to load the buffered batch safely.
 
   // First, we verify that we unlocked the spec before we lock Redis.
   IndexSpec_Unlock(sctx->spec);

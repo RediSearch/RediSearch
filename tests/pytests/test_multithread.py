@@ -7,6 +7,7 @@
 
 from common import *
 from concurrent.futures import ThreadPoolExecutor
+import json
 import threading
 
 def initEnv(moduleArgs: str = 'WORKERS 1', **kwargs):
@@ -1148,6 +1149,154 @@ def test_ft_aggregate_with_coord_10_io_threads():
 @skip(cluster=False)
 def test_ft_aggregate_with_coord_20_io_threads():
     _test_ft_aggregate_with_io_threads(20)
+
+
+@skip(cluster=True)
+def test_groupby_bounds_safe_loader_buffer():
+    """A blocking GROUPBY must not buffer every document before its first load."""
+    env = initEnv(moduleArgs='WORKERS 1 TIMEOUT 0')
+    if not isEnableAssertEnabled(env):
+        env.skip()
+        return
+    env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE',
+               'name', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    num_docs = 4097
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(num_docs):
+            pipe.hset(f'doc:{i}', mapping={'n': i, 'name': f'name{i}'})
+        pipe.execute()
+
+    def refcount(key):
+        return to_dict(env.cmd(debug_cmd(), 'DOCINFO', 'idx', key, 'REVEAL'))['refcount']
+
+    first_before = refcount('doc:0')
+    last_before = refcount(f'doc:{num_docs - 1}')
+    sync_point = 'BeforeSafeLoaderGILLock'
+    env.cmd(debug_cmd(), 'SYNC_POINT', 'ARM', sync_point)
+    out = []
+
+    def query():
+        try:
+            out.append(env.getConnection().execute_command(
+                'FT.AGGREGATE', 'idx', '*', 'LOAD', '1', '@name', 'GROUPBY', '0',
+                'REDUCE', 'COUNT', '0', 'AS', 'count',
+                'REDUCE', 'FIRST_VALUE', '4', '@name', 'BY', '@n', 'DESC', 'AS', 'top'))
+        except Exception as error:
+            out.append(error)
+
+    reader = threading.Thread(target=query, daemon=True)
+    reader.start()
+    try:
+        wait_for_condition(
+            lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', sync_point) == 1, {}),
+            f'Timeout waiting for {sync_point}')
+        # Buffered metadata is retained; a document beyond the first batch is not.
+        first_during = refcount('doc:0')
+        last_during = refcount(f'doc:{num_docs - 1}')
+        env.assertGreater(first_during, first_before, message=first_during)
+        env.assertEqual(last_during, last_before, message=last_during)
+    finally:
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', sync_point)
+        reader.join(timeout=10)
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+
+    env.assertFalse(reader.is_alive(), message='GROUPBY did not finish after signal')
+    env.assertEqual(out, [[1, ['count', str(num_docs), 'top', f'name{num_docs - 1}']]])
+
+
+def _check_safe_loader_batch_pipelines(env, on_json=False):
+    """Exercise late winners, offsets, filters and cursor refills across several loader batches."""
+    num_docs = 4097
+    schema = (['ON', 'JSON', 'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC',
+               '$.label', 'AS', 'label', 'TEXT'] if on_json else
+              ['SCHEMA', 'n', 'NUMERIC', 'label', 'TEXT'])
+    env.expect('FT.CREATE', 'idx', *schema).ok()
+    conn = getConnectionByEnv(env)
+    with conn.pipeline(transaction=False) as pipe:
+        for i in range(num_docs):
+            key = f'{{batch}}:{i}'
+            if on_json:
+                pipe.execute_command('JSON.SET', key, '$', json.dumps({'n': i, 'label': f'name{i}'}))
+            else:
+                pipe.hset(key, mapping={'n': i, 'label': f'name{i}'})
+        pipe.execute()
+
+    def rows(reply):
+        values = ([row['extra_attributes'] for row in reply['results']] if env.protocol == 3 else
+                  [to_dict(row) for row in reply[1:]])
+        return [{key: value if key == 'label' else float(value) for key, value in row.items()}
+                for row in values]
+
+    base = ['FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n']
+    cases = [
+        (['LIMIT', 500, 2500], [{'n': i} for i in range(500, 3000)]),
+        (['SORTBY', 2, '@n', 'DESC', 'MAX', 3, 'LIMIT', 0, 3],
+         [{'n': i} for i in range(num_docs - 1, num_docs - 4, -1)]),
+        (['SORTBY', 2, '@n', 'ASC', 'MAX', num_docs, 'LIMIT', 2047, 3],
+         [{'n': i} for i in range(2047, 2050)]),
+        (['FILTER', '@n >= 3072', 'SORTBY', 2, '@n', 'ASC', 'LIMIT', 0, 3],
+         [{'n': i} for i in range(3072, 3075)]),
+        (['FILTER', '@n >= 2048', 'LOAD', 1, '@label', 'SORTBY', 2, '@n', 'DESC',
+          'LIMIT', 0, 3],
+         [{'n': i, 'label': f'name{i}'} for i in range(num_docs - 1, num_docs - 4, -1)]),
+        (['GROUPBY', 0, 'REDUCE', 'COUNT', 0, 'AS', 'count',
+          'REDUCE', 'SUM', 1, '@n', 'AS', 'sum'],
+         [{'count': num_docs, 'sum': sum(range(num_docs))}]),
+        (['SORTBY', 2, '@n', 'DESC', 'MAX', num_docs, 'GROUPBY', 0,
+          'REDUCE', 'FIRST_VALUE', 1, '@n', 'AS', 'first'], [{'first': num_docs - 1}]),
+        (['GROUPBY', 1, '@n', 'REDUCE', 'COUNT', 0, 'AS', 'count',
+          'SORTBY', 2, '@n', 'DESC', 'LIMIT', 0, 3],
+         [{'n': i, 'count': 1} for i in range(num_docs - 1, num_docs - 4, -1)]),
+    ]
+    try:
+        for workers in (0, 1):
+            set_workers(env, workers)
+            for suffix, expected in cases:
+                reply = env.cmd(*base, *suffix)
+                env.assertEqual(rows(reply), expected, message=(workers, suffix, reply))
+
+            reply = env.cmd(*base[:3], 'WITHCOUNT', *base[3:], 'LIMIT', 2047, 3)
+            total = reply['total_results'] if env.protocol == 3 else reply[0]
+            env.assertEqual(total, num_docs)
+            env.assertEqual(rows(reply), [{'n': i} for i in range(2047, 2050)])
+
+            reply, cursor = env.cmd(*base, 'WITHCURSOR', 'COUNT', 1500)
+            all_rows = rows(reply)
+            while cursor:
+                reply, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor, 'COUNT', 1500)
+                all_rows.extend(rows(reply))
+            env.assertEqual(all_rows, [{'n': i} for i in range(num_docs)])
+
+            reply = env.cmd('FT.SEARCH', 'idx', '*', 'SORTBY', 'n', 'DESC',
+                            'RETURN', 1, 'n', 'LIMIT', 0, 3, 'DIALECT', 2)
+            if env.protocol == 3:
+                env.assertEqual(reply['total_results'], num_docs)
+                actual = [row['id'] for row in reply['results']]
+            else:
+                env.assertEqual(reply[0], num_docs)
+                actual = reply[1::2]
+            env.assertEqual(actual, [f'{{batch}}:{i}' for i in range(num_docs - 1, num_docs - 4, -1)])
+    finally:
+        set_workers(env, 0)
+
+
+@env_spec(protocol=2, moduleArgs='WORKERS 1 TIMEOUT 0')
+def test_safe_loader_batch_pipelines_resp2(env):
+    _check_safe_loader_batch_pipelines(env)
+
+
+@env_spec(protocol=3, moduleArgs='WORKERS 1 TIMEOUT 0')
+def test_safe_loader_batch_pipelines_resp3(env):
+    _check_safe_loader_batch_pipelines(env)
+
+
+@skip(no_json=True)
+@env_spec(protocol=3, moduleArgs='WORKERS 1 TIMEOUT 0')
+def test_safe_loader_batch_pipelines_json(env):
+    _check_safe_loader_batch_pipelines(env, on_json=True)
 
 
 def _run_query_with_reindex_during_load(env, query_args):
