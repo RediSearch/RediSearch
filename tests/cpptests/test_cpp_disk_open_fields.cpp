@@ -656,8 +656,9 @@ TEST_F(DiskSchemaOpenTest, TagWildcardOpensOnlyMatchingDiskReaders) {
   api.index.freeQueryView = [](RedisSearchDiskQueryView *) {};
   static std::vector<std::string> opened;
   api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *tok, t_fieldIndex,
-                                double, RedisSearchDiskQueryView *,
+                                double, size_t numDocs, RedisSearchDiskQueryView *,
                                 QueryError *) -> QueryIterator * {
+    EXPECT_EQ(numDocs, 1u);
     opened.emplace_back(tok->str, tok->len);
     return nullptr;
   };

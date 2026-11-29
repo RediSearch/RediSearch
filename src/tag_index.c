@@ -359,13 +359,14 @@ QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, co
   }
 
   if (idx->diskSpec) {
-    // DISK MODE: Direct disk API call
+    void *entry = len <= UINT16_MAX ? TrieMap_Find(idx->values, value, len) : TRIEMAP_NOTFOUND;
+    size_t numDocs = entry == TRIEMAP_NOTFOUND ? 0 : (uintptr_t)entry;
     RSToken tok = {.str = (char *)value, .len = len};
-    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, status);
+    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, numDocs, status);
   }
 
   // MEMORY MODE: Look up in TrieMap
-  InvertedIndex *iv = TrieMap_Find(idx->values, (char *)value, len);
+  InvertedIndex *iv = TrieMap_Find(idx->values, value, len);
   if (iv == TRIEMAP_NOTFOUND || !iv || InvertedIndex_NumDocs(iv) == 0) {
     return NULL;
   }
