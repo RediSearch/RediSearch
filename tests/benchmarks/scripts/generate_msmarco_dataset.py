@@ -381,9 +381,9 @@ def iter_docs_from_tar(tar_path: Path) -> Iterator[dict]:
     uses, so both sources emit the same rows.
     """
     if str(tar_path) == "-":
-        tar = tarfile.open(fileobj=sys.stdin.buffer, mode='r|')
+        tar = tarfile.open(fileobj=sys.stdin.buffer, mode='r|*')
     else:
-        tar = tarfile.open(tar_path, mode='r|')
+        tar = tarfile.open(tar_path, mode='r|*')
     with tar:
         for member in tar:
             if member.name.endswith('.gz'):
@@ -732,8 +732,9 @@ BENCHMARK_QUERIES.update(
 # Combined pool (ad-hoc runs; CI uses the per-group workloads above).
 BENCHMARK_QUERIES["geo"] = [q for group in GEO_QUERY_GROUPS for q in BENCHMARK_QUERIES[group]]
 
-# Docs loaded by each msmarco benchmark: the first `requests` rows of
-# SETUP.csv in the benchmark YAMLs.
+# Docs loaded by the RediSearchEnterprise msmarco benchmarks: the first
+# `requests` rows of SETUP.csv in their load step. RediSearch's own msmarco
+# benchmarks load the whole file.
 BENCHMARK_LOAD_DOCS = 2_000_000
 
 
@@ -1007,13 +1008,6 @@ def print_missing_stats(missing_counts: dict, doc_count: int):
 
 
 def main():
-    # MS MARCO bodies contain NUL characters. Python 3.11's csv writer emits
-    # them raw, as in the published datasets; older versions raise
-    # "need to escape, but no escapechar set" on the first such row.
-    if sys.version_info < (3, 11):
-        sys.exit(f"Python 3.11+ is required (running {sys.version.split()[0]}): "
-                 "older csv modules cannot write the NUL characters in MS MARCO bodies")
-
     parser = argparse.ArgumentParser(
         description="Generate MS MARCO dataset for RediSearch benchmarks from tar shards"
     )
@@ -1098,6 +1092,13 @@ def main():
 
     args = parser.parse_args()
 
+    # MS MARCO bodies contain NUL characters. Python 3.11's csv writer emits
+    # them raw, as in the published datasets; older versions raise
+    # "need to escape, but no escapechar set" on the first such row.
+    if sys.version_info < (3, 11):
+        sys.exit(f"Python 3.11+ is required (running {sys.version.split()[0]}): "
+                 "older csv modules cannot write the NUL characters in MS MARCO bodies")
+
     # Auto-generate dataset name if not provided. The JSON and missing-fields
     # datasets get their own prefixes (…-msmarco-json-documents,
     # …-msmarco-missing-documents) so they live under separate S3 paths and do
@@ -1126,7 +1127,7 @@ def main():
 
     # Generate SETUP commands with tags
     setup_file = args.output_dir / f"{args.dataset_name}.redisearch.commands.SETUP.csv"
-    geo_docs = GeoDocs()
+    geo_docs = None if args.skip_queries else GeoDocs()
     doc_count, tag_counts, missing_counts = generate_setup_commands_from_shards(
         shards_dir=args.shards_dir,
         tar_path=args.tar_path,
