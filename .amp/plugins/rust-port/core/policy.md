@@ -102,6 +102,11 @@ all.
   build, lint or CI configuration problem is not, so leave it out. `no-change` needs the reason
   and cites what shows it does not apply. Verify each finding against the code first; several
   findings may describe one defect.
+- **A no-change of a confirmed reviewer finding is a proposal, not a closure.** The plugin sends
+  the finding, your reason and your evidence to the reviewer that raised it, and closes the
+  finding only if that reviewer accepts. If it rejects, or cannot be asked, the finding keeps
+  blocking until a human rules; there is no second round, so make the one case complete. You
+  may still fix it meanwhile. Suggestions and review comments close at once.
 - **Review threads get one short reply**, written by the plugin from your reason: one plain
   line of at most 280 characters, stating what changed or why nothing should, e.g. `Now
 rejects NaN radii; covered by radius_nan_rejected.` For a fix, it is posted as `Fixed in

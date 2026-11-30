@@ -54,6 +54,7 @@ export function toFinding(
       .filter(Boolean)
       .join('\n'),
     repro: o.repro,
+    reviewer: { label: r.label, thread: r.thread },
     links: o.link ? [o.link] : [],
   };
 }

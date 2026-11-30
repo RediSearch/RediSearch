@@ -14432,6 +14432,10 @@ const RETRO = {
     cuts: ['what', 'lines'],
     improvements: ['problem', 'proposal', 'target'],
 };
+/** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */
+const needsApproval = (f) => f.source === 'review' && f.blocking;
+/** Whether a finding waits for a human to rule on its dispute. */
+const awaitsRuling = (f) => !f.closed && !!f.dispute?.escalated && !f.dispute.upheld;
 /** A short digest of `parts`, independent of the order of keys in any object among them. */
 function hash(...parts) {
     const sorted = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
@@ -14562,8 +14566,44 @@ function replaceFindings(state, stage, source, failures) {
         insert(state, failure);
     }
 }
-/** Closes a finding the worker may close. On a review thread the reason becomes the reply. */
-function closeFinding(state, id, resolution, reason, evidence) {
+/**
+ * Closes a finding the worker may close. On a review thread the reason becomes the reply. A
+ * no-change of a confirmed reviewer finding closes only once `approvedBy` accepted it.
+ */
+function closeFinding(state, id, resolution, reason, evidence, approvedBy) {
+    const finding = closable(state, id, resolution, reason, evidence);
+    if (resolution === 'no-change' && needsApproval(finding) && !approvedBy)
+        throw new Error(`${id} is a confirmed reviewer finding: its no-change needs approval`);
+    finding.closed = { resolution, reason, evidence, ...(approvedBy && { approvedBy }) };
+    return finding;
+}
+/**
+ * Records the worker's no-change of a confirmed reviewer finding, which stays open until its
+ * reviewer or a human accepts it. Refused once a human must rule, or ruled that it stands.
+ */
+function proposeDismissal(state, id, reason, evidence) {
+    const finding = closable(state, id, 'no-change', reason, evidence);
+    const { upheld, escalated } = finding.dispute ?? {};
+    if (upheld)
+        throw new Error(`${id} stands: ${upheld} ruled it must be fixed`);
+    if (escalated)
+        throw new Error(`${id} awaits a human ruling (${escalated}); fix it or wait`);
+    finding.dispute = { reason: reason, evidence };
+    return finding;
+}
+/** A human's ruling on a disputed finding: `dismiss` closes it, `uphold` leaves it to be fixed. */
+function settleDispute(state, id, ruling, by) {
+    const finding = state.findings[id];
+    if (!finding || !awaitsRuling(finding))
+        throw new Error(`${id} awaits no ruling`);
+    const { reason, evidence } = finding.dispute;
+    if (ruling === 'uphold')
+        finding.dispute.upheld = by;
+    else
+        closeFinding(state, id, 'no-change', reason, evidence, by);
+    return finding;
+}
+function closable(state, id, resolution, reason, evidence) {
     const finding = state.findings[id];
     if (!finding || finding.closed)
         throw new Error(`${id} is not an outstanding finding`);
@@ -14576,7 +14616,6 @@ function closeFinding(state, id, resolution, reason, evidence) {
     if (finding.replies?.length &&
         !(reason?.trim() && reason.length <= 280 && !reason.includes('\n')))
         throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
-    finding.closed = { resolution, reason, evidence };
     return finding;
 }
 /** Outstanding findings the worker has not been shown yet; marks them shown. */
@@ -14590,9 +14629,12 @@ function formatFindings(findings, closeTool) {
     if (!findings.length)
         return '';
     const indent = (text) => text.replace(/^/gm, '   ');
+    const dispute = ({ dispute: d }) => d &&
+        `Your no-change: ${d.reason} ${d.upheld ? `${d.upheld} ruled it stands: fix it.` : d.escalated ? `A human rules on it: ${d.escalated}` : ''}`;
     const items = findings.map((f, i) => [
         `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
         indent(f.body),
+        indent(dispute(f) || ''),
         indent(f.links.join(' ')),
     ]
         .filter((line) => line.trim())
@@ -14601,6 +14643,8 @@ function formatFindings(findings, closeTool) {
     const how = [
         any((f) => f.source === 'review' || f.source === 'comment') &&
             `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
+        any(needsApproval) &&
+            'A no-change of a confirmed reviewer finding goes to its reviewer, which must accept it; if it rejects it, a human rules.',
         any((f) => f.repro) &&
             "Every later claim re-runs a reproduced finding's test; commit it only if it is a regression test that belongs in the suite.",
         any((f) => f.replies?.length) &&
@@ -15353,6 +15397,37 @@ Review the change, not the whole stage again:
 Reply in the same JSON format. An empty list is a good outcome.
 `;
 }
+/**
+ * What the reviewer that raised a confirmed finding is asked when the author proposes to leave
+ * it unchanged. It gets one exchange: a rejection goes to a human, not back to the author.
+ */
+function disputeBrief(f) {
+    const cited = f.dispute.evidence.map((r) => `\`${r.path}${r.line ? `:${r.line}` : ''}\`${r.test ? ` (${r.test})` : ''}`);
+    return `# Dispute: ${f.id}, ${f.title}
+
+You raised this finding, and the plugin confirmed it:
+
+${f.body}
+
+The author proposes to change nothing:
+
+> ${f.dispute.reason}
+
+They cite ${cited.join(', ')}. Read what they cite and check the claim yourself. Accept only if
+the finding does not apply as you raised it; a reason that only asserts a benefit, without
+evidence you can check, is not enough. If you reject it, a human decides; the author does not
+answer again.
+
+Reply with only a JSON object: {"accept": true or false, "reason": "one or two sentences"}
+`;
+}
+/** A reviewer's answer to {@link disputeBrief}; throws if it holds no readable verdict. */
+function parseVerdict(text) {
+    const json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+    if (typeof json.accept !== 'boolean')
+        throw new Error('the reply has no accept verdict');
+    return { accept: json.accept, reason: String(json.reason ?? '').trim() };
+}
 /** The proposals in a reviewer's reply; throws if it holds no readable verdict. */
 function parseProposals(text) {
     const json = text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
@@ -15443,6 +15518,7 @@ function toFinding(r, p, o) {
             .filter(Boolean)
             .join('\n'),
         repro: o.repro,
+        reviewer: { label: r.label, thread: r.thread },
         links: o.link ? [o.link] : [],
     };
 }
@@ -15775,6 +15851,8 @@ function stateFile(o) {
  */
 /** How long one assessment's checks and reviewers may take. */
 const ASSESSMENT_MINUTES = 90;
+/** How long a reviewer may take to decide a disputed finding. */
+const DISPUTE_MINUTES = 20;
 const REF_SCHEMA = {
     type: 'object',
     properties: { path: { type: 'string' }, line: { type: 'number' }, test: { type: 'string' } },
@@ -15879,7 +15957,7 @@ function engine(o) {
         },
         {
             name: 'close',
-            description: 'Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. Failed checks and CI close themselves.',
+            description: "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
             schema: {
                 type: 'object',
                 properties: {
@@ -15893,11 +15971,14 @@ function engine(o) {
                 },
                 required: ['id', 'resolution', 'evidence'],
             },
-            run: (input, thread) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
+            run: (input, thread, signal) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
                 const { id, resolution, reason, evidence } = input;
                 const problems = await checkRefs(root, evidence);
                 if (problems.length)
                     throw new Error(`The evidence does not hold:\n- ${problems.join('\n- ')}`);
+                const open = state.findings[id];
+                if (resolution === 'no-change' && open && !open.closed && needsApproval(open))
+                    return dispute(state, proposeDismissal(state, id, reason, evidence), signal);
                 const finding = closeFinding(state, id, resolution, reason, evidence);
                 // The admitted candidate does not contain the fix, so the stage must be claimed again.
                 if (resolution === 'fixed')
@@ -16011,8 +16092,15 @@ function engine(o) {
                     return void (await save(state));
             }
             const now = progressMark(state);
+            const disputed = outstanding(state)
+                .filter(awaitsRuling)
+                .map((f) => f.id);
             const reason = stopReason(job) ??
-                (job.continued === now ? 'the last continued turn made no progress' : '');
+                (disputed.length
+                    ? `${disputed.join(', ')} await a human ruling on a disputed no-change`
+                    : job.continued === now
+                        ? 'the last continued turn made no progress'
+                        : '');
             if (reason) {
                 debug(`stopped: ${reason}`);
                 return { stop: reason };
@@ -16301,6 +16389,39 @@ ${describePlan(job.plan, profile)}`;
             return '';
         }
     }
+    // ## Disputed findings
+    //
+    // The worker may not dismiss a confirmed reviewer finding on its own say-so: the reviewer that
+    // raised it gets one exchange, and a rejection or an unreachable reviewer goes to a human.
+    /** Asks the finding's reviewer to accept the worker's proposed no-change, recorded on `f`. */
+    async function dispute(state, f, signal) {
+        const escalate = (why) => {
+            f.dispute.escalated = why;
+            debug(`${f.id} escalated: ${why}`);
+            return `${f.id} stays open and blocking: ${why}. A human rules on it; meanwhile fix it, or work on what it does not block.`;
+        };
+        const thread = f.reviewer?.thread;
+        if (!thread)
+            return escalate('no reviewer thread is on record for it');
+        let verdict;
+        try {
+            const timeoutMs = DISPUTE_MINUTES * 60_000;
+            const cancel = AbortSignal.any([signal, o.disposed]);
+            const reply = await host.ask(thread, disputeBrief(f), { signal: cancel, timeoutMs });
+            cancel.throwIfAborted();
+            verdict = parseVerdict(reply);
+        }
+        catch (error) {
+            if (signal.aborted || o.disposed.aborted)
+                throw error;
+            return escalate(`its reviewer could not be asked (${error})`);
+        }
+        if (!verdict.accept)
+            return escalate(`its reviewer rejected it: ${verdict.reason}`);
+        const { reason, evidence } = f.dispute;
+        closeFinding(state, f.id, 'no-change', reason, evidence, host.threadUrl(thread));
+        return `Closed ${f.id}: its reviewer accepted the no-change (${verdict.reason}). ${outstanding(state).length} outstanding.`;
+    }
     // ## Forge feedback
     //
     // Comments and CI on the stage PRs become findings; closed comment findings are answered.
@@ -16380,6 +16501,31 @@ ${describePlan(job.plan, profile)}`;
             const state = await load();
             return state && summary(state);
         },
+        /** The findings waiting for a human's ruling, with what the worker and reviewer said. */
+        async disputes() {
+            const state = await loadQuietly();
+            return (state ? outstanding(state).filter(awaitsRuling) : []).map((f) => ({
+                ...{ id: f.id, title: `${f.id} · ${f.stage} · ${f.title}` },
+                details: `${f.body}\n\nThe worker's no-change: ${f.dispute.reason}\n\nWhy a human rules: ${f.dispute.escalated}`,
+            }));
+        },
+        /**
+         * A human's ruling on a disputed finding, which the worker hears: `dismiss` closes it as
+         * no-change, `uphold` leaves it open for the worker to fix.
+         */
+        settle: (id, ruling, by) => enqueue(`settle ${id} ${ruling}`, async () => {
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            settleDispute(state, id, ruling, by);
+            await save(state);
+            const message = ruling === 'dismiss'
+                ? `${by} dismissed ${id}: it is closed as no-change.`
+                : `${by} ruled that ${id} stands: fix it.`;
+            await host
+                .sendMessage(state.job.owner, `${prefix} ${message}`)
+                .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
+        }),
         /** Grants an operator's further assessments; false when there is no job. */
         grant: (amount, by) => enqueue(`grant ${amount}`, async () => {
             const state = await load();
@@ -17419,6 +17565,34 @@ function plugin (amp) {
         if (amount > 0)
             await port.grant(amount, amp.system.user?.email ?? 'unknown');
     });
+    amp.registerCommand('settle', {
+        title: 'Settle a disputed finding',
+        category: profile.name,
+        description: 'Operator-only ruling on a no-change a reviewer rejected or could not judge',
+    }, async (ctx) => {
+        const disputes = await port.disputes();
+        if (!disputes.length)
+            return ctx.ui.notify('No finding awaits a ruling');
+        const title = await ctx.ui.select({
+            title: 'Which disputed finding?',
+            options: disputes.map((d) => d.title),
+            requireHuman: true,
+        });
+        const chosen = disputes.find((d) => d.title === title);
+        if (!chosen)
+            return;
+        const DISMISS = 'Dismiss: close it as no-change';
+        const ruling = await ctx.ui.select({
+            title: `Rule on ${chosen.id}`,
+            message: chosen.details,
+            options: [DISMISS, 'Uphold: the worker must fix it'],
+            requireHuman: true,
+        });
+        if (!ruling)
+            return;
+        const by = amp.system.user?.email ?? 'an operator';
+        await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
+    });
     amp.on('agent.start', async (event) => {
         const content = await port.startTurn(event.thread.id);
         return content ? { message: { content, display: true } } : {};
@@ -17427,8 +17601,12 @@ function plugin (amp) {
         if (event.status !== 'done')
             return;
         const next = await port.endTurn(event.thread.id);
-        if (next && 'stop' in next)
-            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}`).catch(() => { });
+        if (next && 'stop' in next) {
+            const settle = (await port.disputes()).length
+                ? ` Rule with ${profile.name}: Settle a disputed finding.`
+                : '';
+            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${settle}`).catch(() => { });
+        }
         // The progress check is the bound; Amp's default cap of 5 would stop a healthy job.
         if (next)
             return { action: 'continue', userMessage: next.continue, maxContinuations: 1000 };

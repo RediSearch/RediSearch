@@ -67,7 +67,10 @@ The thread that calls `port_plan` owns the job; hooks ignore every other thread.
 
 Evidence is keyed by stage, candidate, base and plan hash, so passing evidence is reused and an
 amendment invalidates every admission. Everything left to do is a finding; the worker closes
-reviewer findings and comments, and failed checks and CI close themselves.
+reviewer findings and comments, and failed checks and CI close themselves. A no-change of a
+confirmed reviewer finding goes to the reviewer that raised it; if that reviewer rejects it or
+cannot be asked, the finding blocks until an operator runs **rust-port: Settle a disputed
+finding**, which dismisses it or upholds it for the worker to fix.
 
 A `coverage` stage's test check reports each module source's flow test coverage and the lines
 still uncovered on its PR, the same way.

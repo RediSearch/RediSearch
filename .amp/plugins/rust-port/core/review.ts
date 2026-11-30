@@ -12,7 +12,7 @@
  * with, which {@link confirmProposals} then tries.
  */
 import { sizeClass } from './diff.ts';
-import type { FileRef, Repro } from './job.ts';
+import type { FileRef, Finding, Repro } from './job.ts';
 import { describePlan, type Plan } from './plan.ts';
 import type { Host, Profile, Stage } from './ports.ts';
 
@@ -157,6 +157,40 @@ Review the change, not the whole stage again:
 
 Reply in the same JSON format. An empty list is a good outcome.
 `;
+}
+
+/**
+ * What the reviewer that raised a confirmed finding is asked when the author proposes to leave
+ * it unchanged. It gets one exchange: a rejection goes to a human, not back to the author.
+ */
+export function disputeBrief(f: Finding): string {
+  const cited = f.dispute!.evidence.map(
+    (r) => `\`${r.path}${r.line ? `:${r.line}` : ''}\`${r.test ? ` (${r.test})` : ''}`,
+  );
+  return `# Dispute: ${f.id}, ${f.title}
+
+You raised this finding, and the plugin confirmed it:
+
+${f.body}
+
+The author proposes to change nothing:
+
+> ${f.dispute!.reason}
+
+They cite ${cited.join(', ')}. Read what they cite and check the claim yourself. Accept only if
+the finding does not apply as you raised it; a reason that only asserts a benefit, without
+evidence you can check, is not enough. If you reject it, a human decides; the author does not
+answer again.
+
+Reply with only a JSON object: {"accept": true or false, "reason": "one or two sentences"}
+`;
+}
+
+/** A reviewer's answer to {@link disputeBrief}; throws if it holds no readable verdict. */
+export function parseVerdict(text: string): { accept: boolean; reason: string } {
+  const json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+  if (typeof json.accept !== 'boolean') throw new Error('the reply has no accept verdict');
+  return { accept: json.accept, reason: String(json.reason ?? '').trim() };
 }
 
 /** The proposals in a reviewer's reply; throws if it holds no readable verdict. */

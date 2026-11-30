@@ -30,6 +30,7 @@ import { diffStat, parseDiff, patchId, sizeClass, type Size } from './diff.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
+  awaitsRuling,
   blocksAdmission,
   budget,
   closeFinding,
@@ -37,10 +38,13 @@ import {
   formatFindings,
   hash,
   isAdmitted,
+  needsApproval,
   newState,
   outstanding,
   passed,
   previousStage,
+  proposeDismissal,
+  settleDispute,
   unchanged,
   progressMark,
   replaceFindings,
@@ -54,6 +58,7 @@ import {
   TARGETS,
   validateRetro,
   type Evidence,
+  type Finding,
   type NewFinding,
   type Retro,
   type State,
@@ -61,11 +66,13 @@ import {
 import { citedTests, describePlan, pullRequest, validatePlan, type Plan } from './plan.ts';
 import type { Forge, Host, Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
-import { reviewStage, type Review } from './review.ts';
+import { disputeBrief, parseVerdict, reviewStage, type Review } from './review.ts';
 import { stateFile } from './state-file.ts';
 
 /** How long one assessment's checks and reviewers may take. */
 const ASSESSMENT_MINUTES = 90;
+/** How long a reviewer may take to decide a disputed finding. */
+const DISPUTE_MINUTES = 20;
 
 const REF_SCHEMA = {
   type: 'object',
@@ -214,7 +221,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     {
       name: 'close',
       description:
-        'Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. Failed checks and CI close themselves.',
+        "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
       schema: {
         type: 'object',
         properties: {
@@ -229,12 +236,15 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         },
         required: ['id', 'resolution', 'evidence'],
       },
-      run: (input, thread) =>
+      run: (input, thread, signal) =>
         withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
           const { id, resolution, reason, evidence } = input as any;
           const problems = await checkRefs(root, evidence);
           if (problems.length)
             throw new Error(`The evidence does not hold:\n- ${problems.join('\n- ')}`);
+          const open = state.findings[id];
+          if (resolution === 'no-change' && open && !open.closed && needsApproval(open))
+            return dispute(state, proposeDismissal(state, id, reason, evidence), signal);
           const finding = closeFinding(state, id, resolution, reason, evidence);
           // The admitted candidate does not contain the fix, so the stage must be claimed again.
           if (resolution === 'fixed') delete state.job.admitted[finding.stage];
@@ -351,9 +361,16 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         if (pending && !actionable && quiet) return void (await save(state));
       }
       const now = progressMark(state);
+      const disputed = outstanding(state)
+        .filter(awaitsRuling)
+        .map((f) => f.id);
       const reason =
         stopReason(job) ??
-        (job.continued === now ? 'the last continued turn made no progress' : '');
+        (disputed.length
+          ? `${disputed.join(', ')} await a human ruling on a disputed no-change`
+          : job.continued === now
+            ? 'the last continued turn made no progress'
+            : '');
       if (reason) {
         debug(`stopped: ${reason}`);
         return { stop: reason };
@@ -672,6 +689,37 @@ ${describePlan(job.plan, profile)}`;
     }
   }
 
+  // ## Disputed findings
+  //
+  // The worker may not dismiss a confirmed reviewer finding on its own say-so: the reviewer that
+  // raised it gets one exchange, and a rejection or an unreachable reviewer goes to a human.
+
+  /** Asks the finding's reviewer to accept the worker's proposed no-change, recorded on `f`. */
+  async function dispute(state: State<X>, f: Finding, signal: AbortSignal): Promise<string> {
+    const escalate = (why: string) => {
+      f.dispute!.escalated = why;
+      debug(`${f.id} escalated: ${why}`);
+      return `${f.id} stays open and blocking: ${why}. A human rules on it; meanwhile fix it, or work on what it does not block.`;
+    };
+    const thread = f.reviewer?.thread;
+    if (!thread) return escalate('no reviewer thread is on record for it');
+    let verdict;
+    try {
+      const timeoutMs = DISPUTE_MINUTES * 60_000;
+      const cancel = AbortSignal.any([signal, o.disposed]);
+      const reply = await host.ask(thread, disputeBrief(f), { signal: cancel, timeoutMs });
+      cancel.throwIfAborted();
+      verdict = parseVerdict(reply);
+    } catch (error) {
+      if (signal.aborted || o.disposed.aborted) throw error;
+      return escalate(`its reviewer could not be asked (${error})`);
+    }
+    if (!verdict.accept) return escalate(`its reviewer rejected it: ${verdict.reason}`);
+    const { reason, evidence } = f.dispute!;
+    closeFinding(state, f.id, 'no-change', reason, evidence, host.threadUrl(thread));
+    return `Closed ${f.id}: its reviewer accepted the no-change (${verdict.reason}). ${outstanding(state).length} outstanding.`;
+  }
+
   // ## Forge feedback
   //
   // Comments and CI on the stage PRs become findings; closed comment findings are answered.
@@ -757,6 +805,34 @@ ${describePlan(job.plan, profile)}`;
       const state = await load();
       return state && summary(state);
     },
+
+    /** The findings waiting for a human's ruling, with what the worker and reviewer said. */
+    async disputes(): Promise<{ id: string; title: string; details: string }[]> {
+      const state = await loadQuietly();
+      return (state ? outstanding(state).filter(awaitsRuling) : []).map((f) => ({
+        ...{ id: f.id, title: `${f.id} · ${f.stage} · ${f.title}` },
+        details: `${f.body}\n\nThe worker's no-change: ${f.dispute!.reason}\n\nWhy a human rules: ${f.dispute!.escalated}`,
+      }));
+    },
+
+    /**
+     * A human's ruling on a disputed finding, which the worker hears: `dismiss` closes it as
+     * no-change, `uphold` leaves it open for the worker to fix.
+     */
+    settle: (id: string, ruling: 'dismiss' | 'uphold', by: string) =>
+      enqueue(`settle ${id} ${ruling}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        settleDispute(state, id, ruling, by);
+        await save(state);
+        const message =
+          ruling === 'dismiss'
+            ? `${by} dismissed ${id}: it is closed as no-change.`
+            : `${by} ruled that ${id} stands: fix it.`;
+        await host
+          .sendMessage(state.job.owner, `${prefix} ${message}`)
+          .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
+      }),
 
     /** Grants an operator's further assessments; false when there is no job. */
     grant: (amount: number, by: string) =>

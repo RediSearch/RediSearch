@@ -108,6 +108,10 @@ export interface Finding {
   readonly body: string;
   /** The failing test that reproduced it, which every later claim re-runs. */
   readonly repro?: Repro;
+  /** The reviewer that raised it, whose thread decides a no-change of a confirmed finding. */
+  readonly reviewer?: { label: string; thread?: string };
+  /** The worker's no-change for a confirmed reviewer finding, until it is closed. */
+  dispute?: Dispute;
   links: string[];
   /** The forge comments to answer and threads to resolve; each is dropped once done. */
   replies?: { pr: number; comment?: number; thread?: string }[];
@@ -118,9 +122,31 @@ export interface Finding {
     resolution: 'fixed' | 'no-change' | 'passed' | 'superseded';
     reason?: string;
     evidence?: FileRef[];
+    /** Who accepted the no-change of a confirmed reviewer finding: its reviewer or a human. */
+    approvedBy?: string;
   };
 }
 export type NewFinding = Omit<Finding, 'id'>;
+
+/**
+ * A no-change the worker proposed for a confirmed reviewer finding. Its reviewer gets one
+ * exchange; when it rejects or cannot answer, a human rules, and the finding blocks until then.
+ */
+export interface Dispute {
+  reason: string;
+  evidence: FileRef[];
+  /** Why a human must rule: the reviewer's rejection, or why it could not be asked. */
+  escalated?: string;
+  /** The human who ruled that the finding stands, so it must be fixed. */
+  upheld?: string;
+}
+
+/** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */
+export const needsApproval = (f: Finding) => f.source === 'review' && f.blocking;
+
+/** Whether a finding waits for a human to rule on its dispute. */
+export const awaitsRuling = (f: Finding) =>
+  !f.closed && !!f.dispute?.escalated && !f.dispute.upheld;
 
 /** A postmortem about the next iteration: what went wrong, what to cut, what to change. */
 export interface Retro {
@@ -293,8 +319,59 @@ export function replaceFindings(
   }
 }
 
-/** Closes a finding the worker may close. On a review thread the reason becomes the reply. */
+/**
+ * Closes a finding the worker may close. On a review thread the reason becomes the reply. A
+ * no-change of a confirmed reviewer finding closes only once `approvedBy` accepted it.
+ */
 export function closeFinding(
+  state: State,
+  id: string,
+  resolution: 'fixed' | 'no-change',
+  reason: string | undefined,
+  evidence: FileRef[],
+  approvedBy?: string,
+): Finding {
+  const finding = closable(state, id, resolution, reason, evidence);
+  if (resolution === 'no-change' && needsApproval(finding) && !approvedBy)
+    throw new Error(`${id} is a confirmed reviewer finding: its no-change needs approval`);
+  finding.closed = { resolution, reason, evidence, ...(approvedBy && { approvedBy }) };
+  return finding;
+}
+
+/**
+ * Records the worker's no-change of a confirmed reviewer finding, which stays open until its
+ * reviewer or a human accepts it. Refused once a human must rule, or ruled that it stands.
+ */
+export function proposeDismissal(
+  state: State,
+  id: string,
+  reason: string | undefined,
+  evidence: FileRef[],
+): Finding {
+  const finding = closable(state, id, 'no-change', reason, evidence);
+  const { upheld, escalated } = finding.dispute ?? {};
+  if (upheld) throw new Error(`${id} stands: ${upheld} ruled it must be fixed`);
+  if (escalated) throw new Error(`${id} awaits a human ruling (${escalated}); fix it or wait`);
+  finding.dispute = { reason: reason!, evidence };
+  return finding;
+}
+
+/** A human's ruling on a disputed finding: `dismiss` closes it, `uphold` leaves it to be fixed. */
+export function settleDispute(
+  state: State,
+  id: string,
+  ruling: 'dismiss' | 'uphold',
+  by: string,
+): Finding {
+  const finding = state.findings[id];
+  if (!finding || !awaitsRuling(finding)) throw new Error(`${id} awaits no ruling`);
+  const { reason, evidence } = finding.dispute!;
+  if (ruling === 'uphold') finding.dispute!.upheld = by;
+  else closeFinding(state, id, 'no-change', reason, evidence, by);
+  return finding;
+}
+
+function closable(
   state: State,
   id: string,
   resolution: 'fixed' | 'no-change',
@@ -313,7 +390,6 @@ export function closeFinding(
     !(reason?.trim() && reason.length <= 280 && !reason.includes('\n'))
   )
     throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
-  finding.closed = { resolution, reason, evidence };
   return finding;
 }
 
@@ -328,10 +404,14 @@ export function takeNewFindings(state: State): Finding[] {
 export function formatFindings(findings: Finding[], closeTool: string): string {
   if (!findings.length) return '';
   const indent = (text: string) => text.replace(/^/gm, '   ');
+  const dispute = ({ dispute: d }: Finding) =>
+    d &&
+    `Your no-change: ${d.reason} ${d.upheld ? `${d.upheld} ruled it stands: fix it.` : d.escalated ? `A human rules on it: ${d.escalated}` : ''}`;
   const items = findings.map((f, i) =>
     [
       `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
       indent(f.body),
+      indent(dispute(f) || ''),
       indent(f.links.join(' ')),
     ]
       .filter((line) => line.trim())
@@ -341,6 +421,8 @@ export function formatFindings(findings: Finding[], closeTool: string): string {
   const how = [
     any((f) => f.source === 'review' || f.source === 'comment') &&
       `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
+    any(needsApproval) &&
+      'A no-change of a confirmed reviewer finding goes to its reviewer, which must accept it; if it rejects it, a human rules.',
     any((f) => f.repro) &&
       "Every later claim re-runs a reproduced finding's test; commit it only if it is a regression test that belongs in the suite.",
     any((f) => f.replies?.length) &&

@@ -395,3 +395,106 @@ test('an unreachable forge leaves an unfinished job to the no-progress guard', a
     stop: 'the last continued turn made no progress',
   });
 });
+
+/** A job with a finding the stage `a` reviewer raised and the plugin confirmed, as a review leaves it. */
+async function withConfirmedFinding(host: Host, reviewer?: { label: string; thread?: string }) {
+  const ctx = await setup(host);
+  const file = join(ctx.dir, 'state.json');
+  const saved: State = JSON.parse(await readFile(file, 'utf8'));
+  saved.findings.F1 = {
+    ...{ id: 'F1', key: 'review:x', source: 'review', stage: 'a', revision: 'r', blocking: true },
+    ...{ title: 'a / Reviewer · a/t.txt:1', links: [], reviewer },
+    body: 'Problem: the case check is redundant\nFix: delete it\nEvidence: every test check passes without it',
+  };
+  saved.job.created = saved.job.delivered = 1;
+  await writeFile(file, JSON.stringify(saved));
+  return ctx;
+}
+
+const proposal = {
+  id: 'F1',
+  resolution: 'no-change',
+  reason: 'It lets the comparison vectorize.',
+  evidence: [{ path: 'README', line: 1 }],
+};
+const reviewer = { label: 'a / Reviewer', thread: 'T-rev' };
+
+/** A host whose reviewer `T-rev` answers a dispute with `verdict`, and reviews with no findings. */
+const disputing = (verdict: string) =>
+  fakeHost((_, message) => (message.startsWith('# Dispute') ? verdict : '{"findings": []}'));
+
+test('a confirmed finding closes as no-change only once its reviewer accepts', async () => {
+  const { host, sent } = disputing('{"accept": true, "reason": "The benchmark shows it."}');
+  const { run, state } = await withConfirmedFinding(host, reviewer);
+  assert.match(await run('close', proposal), /Closed F1: its reviewer accepted/);
+  const [asked] = sent.filter((s) => s.thread === 'T-rev');
+  assert.match(asked.message, /# Dispute: F1[\s\S]*the case check is redundant/);
+  assert.match(asked.message, /It lets the comparison vectorize\.[\s\S]*`README:1`/);
+  const { closed } = (await state()).findings.F1;
+  assert.deepEqual([closed?.resolution, closed?.approvedBy], ['no-change', 'https://host/T-rev']);
+});
+
+test('a rejected no-change keeps blocking, gets no second round, and waits for a human ruling', async () => {
+  const { host, sent } = disputing('{"accept": false, "reason": "Nothing was measured."}');
+  const { port, run, commit, state } = await withConfirmedFinding(host, reviewer);
+  assert.match(await run('close', proposal), /F1 stays open and blocking: .*Nothing was measured/);
+  await assert.rejects(run('close', proposal), /F1 awaits a human ruling/);
+  assert.equal(sent.filter((s) => s.thread === 'T-rev').length, 1);
+
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  assert.match(await run('claim', { stage: 'a', revision: a }), /was not admitted/);
+  assert.deepEqual(await port.endTurn(WORKER), {
+    stop: 'F1 await a human ruling on a disputed no-change',
+  });
+  assert.deepEqual(
+    (await port.disputes()).map((d) => d.id),
+    ['F1'],
+  );
+
+  await port.settle('F1', 'uphold', 'op@example.com');
+  assert.match(sent.at(-1)!.message, /op@example\.com ruled that F1 stands: fix it/);
+  assert.equal(sent.at(-1)!.thread, WORKER);
+  await assert.rejects(run('close', proposal), /F1 stands/);
+  assert.equal((await state()).findings.F1.closed, undefined);
+});
+
+test('a human may dismiss a disputed finding, which then closes', async () => {
+  const { host } = disputing('{"accept": false, "reason": "No."}');
+  const { port, run, state } = await withConfirmedFinding(host, reviewer);
+  await run('close', proposal);
+  await port.settle('F1', 'dismiss', 'op@example.com');
+  const { closed } = (await state()).findings.F1;
+  assert.deepEqual([closed?.resolution, closed?.approvedBy], ['no-change', 'op@example.com']);
+  await assert.rejects(port.settle('F1', 'dismiss', 'op@example.com'), /awaits no ruling/);
+});
+
+test('a reviewer that cannot be asked sends the dispute to a human, never closing it', async () => {
+  const { host } = fakeHost();
+  const unreachable: Host = {
+    ...host,
+    ask: (thread, message, o) =>
+      thread === 'T-rev' ? Promise.reject(new Error('thread gone')) : host.ask(thread, message, o),
+  };
+  for (const [who, why] of [
+    [reviewer, /could not be asked \(Error: thread gone\)/],
+    // A finding raised before the plugin recorded its reviewer.
+    [undefined, /no reviewer thread is on record/],
+  ] as const) {
+    const { run, state } = await withConfirmedFinding(unreachable, who);
+    assert.match(await run('close', proposal), why);
+    const f = (await state()).findings.F1;
+    assert.equal(f.closed, undefined);
+    assert.match(f.dispute!.escalated!, why);
+  }
+});
+
+test('suggestions and review comments still close at once, without asking anyone', async () => {
+  const { host, sent } = disputing('{"accept": false, "reason": "No."}');
+  const ctx = await withConfirmedFinding(host, reviewer);
+  const file = join(ctx.dir, 'state.json');
+  const saved: State = JSON.parse(await readFile(file, 'utf8'));
+  saved.findings.F1 = { ...saved.findings.F1, blocking: false };
+  await writeFile(file, JSON.stringify(saved));
+  assert.match(await ctx.run('close', proposal), /Closed F1\. 0 outstanding/);
+  assert.equal(sent.length, 0);
+});
