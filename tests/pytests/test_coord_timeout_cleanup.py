@@ -15,10 +15,10 @@ from common import *
 from test_blocked_client_timeout import _get_blocked_request_onfree_count, is_client_blocked
 
 
-def _exercise_cleanup(stage, debug_query=False, hold_worker=False):
+def _exercise_cleanup(stage, debug_query=False, hold_worker=False, protocol=3):
     # Force each cancellation at a particular coordinator ownership transition.
     # GC retains its own weak reference until its next timer, even after DROPINDEX.
-    env = Env(moduleArgs='WORKERS 1 TIMEOUT 0 NOGC', protocol=3)
+    env = Env(moduleArgs='WORKERS 1 TIMEOUT 0 NOGC', protocol=protocol)
     skipIfNoEnableAssert(env)
     verify_shard_init(env)
     points = {
@@ -28,13 +28,21 @@ def _exercise_cleanup(stage, debug_query=False, hold_worker=False):
         'empty_fanout': 'BeforeCoordFanout',
         'reducer_claim': 'BeforeCoordReducerClaim',
         'claimed': 'CoordSearchReducerClaimed',
+        'serializing': 'CoordSearchReplyStarted',
+        'serialized': 'CoordSearchReplySerialized',
     }
     point = points.get(stage)
     cleanup_point = 'CoordSearchRequestFree'
     worker_done_point = 'CoordSearchWorkerDone'
     policies = ('return',) if debug_query else ('return', 'fail', 'return-strict')
-    if stage == 'claimed':
+    if stage in ('claimed', 'serializing'):
         policies = ('fail',)
+    elif stage == 'serialized':
+        # RETURN_STRICT serializes in the reply callback, so it never reaches this point.
+        policies = ('return', 'fail')
+    # Stages where the cancelled client is answered while the worker is still parked.
+    worker_parked = stage in ('claimed', 'serializing', 'serialized')
+    worker_replied = stage in ('serializing', 'serialized')
     for policy in policies:
         cancellations = ('disconnect',) if policy == 'return' else ('timeout', 'disconnect')
         for cancellation in cancellations:
@@ -100,9 +108,11 @@ def _exercise_cleanup(stage, debug_query=False, hold_worker=False):
                     env.expect('CLIENT', 'KILL', 'ID', client_id).equal(1)
                 thread.join(timeout=5)
                 env.assertFalse(thread.is_alive())
-                if stage == 'claimed':
+                if worker_parked:
                     env.expect(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', point).equal(True)
                     env.expect(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', cleanup_point).equal(0)
+                if worker_replied and cancellation == 'timeout':
+                    env.assertTrue(client.ping())
                 if cancellation == 'disconnect':
                     env.assertEqual(results, [])
                     env.assertEqual(len(errors), 1)
@@ -143,6 +153,9 @@ def _exercise_cleanup(stage, debug_query=False, hold_worker=False):
                         lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', worker_done_point), {}),
                         'Worker did not retain its transport reference through request cleanup', timeout=5)
                 env.assertTrue(env.cmd('PING'))
+                if worker_replied and cancellation == 'timeout':
+                    # The reply the worker buffered must not reach the timed-out client.
+                    env.assertTrue(client.ping())
             finally:
                 if hold_worker:
                     env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', worker_done_point)
@@ -239,6 +252,189 @@ def test_request_cleanup_before_debug_worker_release():
 def test_fail_timeout_does_not_wait_for_reducer():
     """FAIL replies while the reducer is parked; request cleanup waits for worker unblocking."""
     _exercise_cleanup('claimed')
+
+
+@skip(cluster=False)
+def test_cancel_after_background_search_serialization():
+    """Timeout/disconnect discards a completed BG reply without freeing its active worker."""
+    _exercise_cleanup('serialized')
+
+
+@skip(cluster=False)
+def test_cancel_during_background_search_serialization_resp2():
+    """Cancellation must discard a partial RESP2 reply while BG finishes writing it."""
+    _exercise_cleanup('serializing', protocol=2)
+
+
+@skip(cluster=False)
+def test_cancel_during_background_search_serialization_resp3():
+    """Cancellation must discard a partial RESP3 reply while BG finishes writing it."""
+    _exercise_cleanup('serializing', protocol=3)
+
+
+def _exercise_background_search_reply(protocol):
+    # Both RESP versions must flush the BG buffer even with the timer disabled.
+    env = Env(moduleArgs='WORKERS 1 TIMEOUT 0', protocol=protocol)
+    skipIfNoEnableAssert(env)
+    verify_shard_init(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT').ok()
+    getConnectionByEnv(env).execute_command('HSET', '{doc}:1', 'name', 'hello')
+    point = 'CoordSearchReplySerialized'
+    for policy in ('fail', 'return'):
+        env.expect('CONFIG', 'SET', 'search-on-timeout', policy).ok()
+        for timeout in (0, 60000):
+            command = ['FT.SEARCH', 'idx', '*', 'NOCONTENT', 'TIMEOUT', timeout]
+            expected = env.cmd(*command)
+            original = env.getConnection().connection_pool
+            kwargs = dict(original.connection_kwargs, retry=Retry(NoBackoff(), 0))
+            pool = ConnectionPool(connection_class=original.connection_class, **kwargs)
+            client = Redis(connection_pool=pool, single_connection_client=True)
+            results, errors = [], []
+
+            def query():
+                try:
+                    results.append(client.execute_command(*command))
+                except Exception as error:
+                    errors.append(error)
+
+            env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', point).ok()
+            thread = threading.Thread(target=query, daemon=True)
+            try:
+                thread.start()
+                wait_for_condition(
+                    lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', point), {}),
+                    'Search did not serialize on BG', timeout=5)
+                env.assertTrue(thread.is_alive())
+                env.assertEqual(results, [])
+                env.expect(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point).ok()
+                thread.join(timeout=5)
+                env.assertFalse(thread.is_alive())
+                env.assertEqual(errors, [])
+                env.assertEqual(results, [expected])
+                env.assertTrue(client.ping())
+            finally:
+                env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point)
+                thread.join(timeout=5)
+                env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+                client.close()
+                pool.disconnect()
+
+
+@skip(cluster=False)
+def test_background_search_reply_resp2():
+    """FAIL and RETURN deliver their BG-encoded RESP2 result exactly once."""
+    _exercise_background_search_reply(2)
+
+
+@skip(cluster=False)
+def test_background_search_reply_resp3():
+    """FAIL and RETURN deliver their BG-encoded RESP3 result exactly once."""
+    _exercise_background_search_reply(3)
+
+
+def _exercise_background_search_error(protocol):
+    # The same worker error must stay on MT for strict and move to BG otherwise.
+    env = Env(moduleArgs='WORKERS 1 TIMEOUT 0 NOGC', protocol=protocol)
+    skipIfNoEnableAssert(env)
+    verify_shard_init(env)
+    serialized = 'CoordSearchReplySerialized'
+    cleanup = 'CoordSearchRequestFree'
+    cases = (
+        ('shard', None, '@name:(', 'Syntax error'),
+        ('prepare', 'BeforeCoordSearchPrepare', '*', 'index was dropped'),
+        ('empty_fanout', 'BeforeCoordFanout', '*', 'Could not send query to cluster'),
+    )
+    for stage, point, query, expected_error in cases:
+        for policy, cancel in (('fail', False), ('return', False),
+                               ('return-strict', False), ('fail', True)):
+            if stage == 'empty_fanout' and cancel:
+                continue  # Cancellation before zero-send fanout is covered by the cleanup test.
+            env.expect('CONFIG', 'SET', 'search-on-timeout', policy).ok()
+            env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT').ok()
+            original = env.getConnection().connection_pool
+            kwargs = dict(original.connection_kwargs, retry=Retry(NoBackoff(), 0))
+            pool = ConnectionPool(connection_class=original.connection_class, **kwargs)
+            client = Redis(connection_pool=pool, single_connection_client=True)
+            client_id = client.client_id()
+            results, errors = [], []
+
+            def execute():
+                try:
+                    results.append(client.execute_command('FT.SEARCH', 'idx', query))
+                except Exception as error:
+                    errors.append(error)
+
+            env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', serialized).ok()
+            env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', cleanup, 1).ok()
+            if point:
+                env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', point).ok()
+            thread = threading.Thread(target=execute, daemon=True)
+            dropped = False
+            try:
+                thread.start()
+                if point:
+                    wait_for_condition(
+                        lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', point), {}),
+                        f'Search did not reach {point}', timeout=5)
+                    if stage == 'prepare':
+                        env.expect('FT.DROPINDEX', 'idx').ok()
+                        dropped = True
+                    else:
+                        env.expect(debug_cmd(), 'SEND_ERROR', env.shardsCount).ok()
+                    env.expect(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point).ok()
+
+                if policy != 'return-strict' and stage != 'empty_fanout':
+                    wait_for_condition(
+                        lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', serialized), {}),
+                        'Error was not serialized on BG', timeout=5)
+                    env.assertTrue(thread.is_alive())
+                    env.assertEqual(errors, [])
+                    if cancel:
+                        env.expect('CLIENT', 'UNBLOCK', client_id, 'TIMEOUT').equal(1)
+                        thread.join(timeout=5)
+                        env.assertFalse(thread.is_alive())
+                        env.assertEqual(len(errors), 1, message=errors)
+                        env.assertContains('Timeout limit was reached', str(errors[0]))
+                        env.assertEqual(env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', cleanup), 0)
+                        env.assertTrue(client.ping())
+                    env.expect(debug_cmd(), 'SYNC_POINT', 'SIGNAL', serialized).ok()
+
+                thread.join(timeout=5)
+                env.assertFalse(thread.is_alive())
+                env.assertEqual(results, [])
+                env.assertEqual(len(errors), 1, message=errors)
+                env.assertTrue(isinstance(errors[0], redis_exceptions.ResponseError), message=errors)
+                if not cancel:
+                    env.assertContains(expected_error, str(errors[0]))
+                if policy == 'return-strict' or stage == 'empty_fanout':
+                    env.assertEqual(env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', serialized), 0)
+                wait_for_condition(
+                    lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', cleanup) == 1, {}),
+                    'Failed search did not complete cleanup', timeout=5)
+                env.assertTrue(client.ping())
+            finally:
+                if point:
+                    env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point)
+                env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', serialized)
+                thread.join(timeout=5)
+                env.cmd(debug_cmd(), 'SEND_ERROR', 0)
+                env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+                client.close()
+                pool.disconnect()
+                if not dropped:
+                    env.expect('FT.DROPINDEX', 'idx').ok()
+
+
+@skip(cluster=False)
+def test_background_search_errors_resp2():
+    """RESP2 errors encode on the policy's owner and lose to an MT FAIL timeout."""
+    _exercise_background_search_error(2)
+
+
+@skip(cluster=False)
+def test_background_search_errors_resp3():
+    """RESP3 errors encode on the policy's owner and lose to an MT FAIL timeout."""
+    _exercise_background_search_error(3)
 
 
 @skip(cluster=False)
