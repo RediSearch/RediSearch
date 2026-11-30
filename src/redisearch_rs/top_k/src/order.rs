@@ -7,67 +7,41 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Score orderings for [`TopKHeap`](crate::TopKHeap).
+//! Ranking policies for [`TopKHeap`](crate::TopKHeap).
 
 use std::cmp::Ordering;
 
-/// Which score the top-k treats as better, and so which end of the range it
-/// keeps.
-///
-/// Implementers are [`Copy`] and carry nothing but the direction, so
-/// [`compare`](Self::compare) inlines into the heap's sift loops.
-pub trait ScoreOrdering: Copy {
-    /// Orders `a` against `b`, returning [`Ordering::Less`] when `a` is the
-    /// better score.
-    fn compare(self, a: f64, b: f64) -> Ordering;
+use crate::ScoredResult;
+
+/// Total ordering of scored documents, including ties.
+pub trait RankOrder: Copy {
+    /// Compares two results with the best ranking first ([`Ordering::Less`]).
+    /// The heap uses the same comparison for admission, eviction and output.
+    fn compare(self, a: ScoredResult, b: ScoredResult) -> Ordering;
 }
 
-/// Lower score is better, as for a vector distance.
+/// Lower score first (e.g. vector distance), then lower document ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ascending;
 
-impl ScoreOrdering for Ascending {
+impl RankOrder for Ascending {
     #[inline]
-    fn compare(self, a: f64, b: f64) -> Ordering {
-        a.total_cmp(&b)
+    fn compare(self, a: ScoredResult, b: ScoredResult) -> Ordering {
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
     }
 }
 
-/// Higher score is better.
+/// Higher score first, then lower document ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Descending;
 
-impl ScoreOrdering for Descending {
+impl RankOrder for Descending {
     #[inline]
-    fn compare(self, a: f64, b: f64) -> Ordering {
-        b.total_cmp(&a)
-    }
-}
-
-/// A direction settled at run time, for queries whose sort order is not known
-/// until the request is parsed.
-///
-/// Costs one well-predicted branch per comparison — [`Ascending`] and
-/// [`Descending`] cost none — and still inlines.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuntimeOrder {
-    ascending: bool,
-}
-
-impl RuntimeOrder {
-    /// Orders ascending when `ascending` is set, descending otherwise.
-    pub const fn new(ascending: bool) -> Self {
-        Self { ascending }
-    }
-}
-
-impl ScoreOrdering for RuntimeOrder {
-    #[inline]
-    fn compare(self, a: f64, b: f64) -> Ordering {
-        if self.ascending {
-            a.total_cmp(&b)
-        } else {
-            b.total_cmp(&a)
-        }
+    fn compare(self, a: ScoredResult, b: ScoredResult) -> Ordering {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
     }
 }

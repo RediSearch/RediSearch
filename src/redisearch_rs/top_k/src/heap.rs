@@ -16,7 +16,7 @@ use std::num::NonZeroUsize;
 use index_result::RSIndexResult;
 use rqe_core::DocId;
 
-use crate::order::{Ascending, ScoreOrdering};
+use crate::order::{Ascending, RankOrder};
 
 /// A (doc_id, score) pair stored in the heap.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,7 +49,7 @@ pub struct HeapResult<'index> {
     pub record: Option<RSIndexResult<'index>>,
 }
 
-impl<'index, O: ScoreOrdering> From<HeapEntry<'index, O>> for HeapResult<'index> {
+impl<'index, O: RankOrder> From<HeapEntry<'index, O>> for HeapResult<'index> {
     fn from(value: HeapEntry<'index, O>) -> Self {
         HeapResult {
             scored: value.result,
@@ -60,47 +60,32 @@ impl<'index, O: ScoreOrdering> From<HeapEntry<'index, O>> for HeapResult<'index>
 
 /// Wraps a [`ScoredResult`] so that [`BinaryHeap`] (a max-heap) keeps the *worst*
 /// element at the top, making it cheap to evict.
-///
-/// "Worst" is defined by the [`TopKHeap`]'s comparator:
-///
-/// - `compare(a, b) == Less`  → `a` is **better** than `b`.
-/// - `compare(a, b) == Greater` → `a` is **worse** than `b` (= heap-max, evicted first).
-///
-/// Ties on score are broken by doc id: the lower doc id is **better**.
-struct HeapEntry<'index, O: ScoreOrdering> {
+struct HeapEntry<'index, O: RankOrder> {
     result: ScoredResult,
     /// The child's record captured at match time, carried alongside the score
     /// so it survives eviction and rides into the drained output.
     record: Option<RSIndexResult<'index>>,
-    /// Score ordering, carried so [`Ord`] can be implemented without extra state.
+    /// The ranking policy shared by every entry in the heap.
     order: O,
 }
 
-impl<O: ScoreOrdering> PartialEq for HeapEntry<'_, O> {
+impl<O: RankOrder> PartialEq for HeapEntry<'_, O> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl<O: ScoreOrdering> Eq for HeapEntry<'_, O> {}
+impl<O: RankOrder> Eq for HeapEntry<'_, O> {}
 
-impl<O: ScoreOrdering> PartialOrd for HeapEntry<'_, O> {
+impl<O: RankOrder> PartialOrd for HeapEntry<'_, O> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<O: ScoreOrdering> Ord for HeapEntry<'_, O> {
+impl<O: RankOrder> Ord for HeapEntry<'_, O> {
     fn cmp(&self, other: &Self) -> Ordering {
-        // We want the worst element at the top of the heap so eviction is O(log k).
-        // `compare(self, other) == Greater` means self is worse.
-        let score_ord = self.order.compare(self.result.score, other.result.score);
-        match score_ord {
-            Ordering::Less => Ordering::Less,
-            Ordering::Greater => Ordering::Greater,
-            // Tie on score: higher doc_id is worse (evicted first) → Greater
-            Ordering::Equal => self.result.doc_id.cmp(&other.result.doc_id),
-        }
+        self.order.compare(self.result, other.result)
     }
 }
 
@@ -109,27 +94,16 @@ impl<O: ScoreOrdering> Ord for HeapEntry<'_, O> {
 /// Internally a max-heap whose root is the *worst* of the retained elements,
 /// making insertion and eviction O(log k).
 ///
-/// # Comparator convention
-///
-/// `compare(a, b)` must return:
-/// - [`Ordering::Less`]    if score `a` is **better** than score `b`
-/// - [`Ordering::Greater`] if score `a` is **worse**  than score `b`
-/// - [`Ordering::Equal`]   if the scores are equally good
-///
-/// For ascending order (lower score = better, e.g. vector distance):
-/// `compare = |a, b| a.partial_cmp(&b).unwrap_or(Ordering::Equal)`
-///
-/// For descending order (higher score = better, e.g. numeric SORTBY):
-/// `compare = |a, b| b.partial_cmp(&a).unwrap_or(Ordering::Equal)`
-pub struct TopKHeap<'index, O: ScoreOrdering = Ascending> {
+/// The [`RankOrder`] determines which results the heap retains.
+pub struct TopKHeap<'index, O: RankOrder = Ascending> {
     inner: BinaryHeap<HeapEntry<'index, O>>,
     capacity: NonZeroUsize,
     order: O,
 }
 
-impl<'index, O: ScoreOrdering> TopKHeap<'index, O> {
+impl<'index, O: RankOrder> TopKHeap<'index, O> {
     /// Creates a new heap that holds at most `capacity` elements,
-    /// using `order` to determine which score is better.
+    /// using `order` to rank them.
     pub fn new(capacity: NonZeroUsize, order: O) -> Self {
         Self {
             inner: BinaryHeap::with_capacity(capacity.get()),
@@ -155,7 +129,7 @@ impl<'index, O: ScoreOrdering> TopKHeap<'index, O> {
         self.capacity
     }
 
-    /// Returns the ordering that ranks the heap's scores.
+    /// Returns the heap's ranking policy.
     pub const fn order(&self) -> O {
         self.order
     }
@@ -229,27 +203,13 @@ impl<'index, O: ScoreOrdering> TopKHeap<'index, O> {
             && self
                 .inner
                 .peek()
-                .is_some_and(|worst| !self.is_better(result, worst))
+                .is_some_and(|worst| self.order.compare(result, worst.result) != Ordering::Less)
         {
             return Offer::Rejected;
         }
         Offer::Inserted {
             evicted: self.insert_retained(result, make_record),
         }
-    }
-
-    /// Whether `candidate` outranks `worst` under [`HeapEntry`]'s ordering, and
-    /// so displaces it from a full heap.
-    ///
-    /// An exact match (same score and doc id) does not outrank it, so the heap
-    /// never holds a duplicate.
-    fn is_better(&self, candidate: ScoredResult, worst: &HeapEntry<'index, O>) -> bool {
-        let probe = HeapEntry {
-            result: candidate,
-            record: None,
-            order: self.order,
-        };
-        probe < *worst
     }
 
     /// Inserts `result`, which [`push_with_record_lazy`](Self::push_with_record_lazy)

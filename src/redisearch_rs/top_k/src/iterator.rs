@@ -29,7 +29,7 @@ use rqe_iterators::{
 
 use crate::{
     heap::{HeapResult, Offer, ScoredResult, TopKHeap},
-    order::{Ascending, ScoreOrdering},
+    order::{Ascending, RankOrder},
     traits::{BatchStrategy, ScoreBatch, ScoreSource},
 };
 
@@ -198,7 +198,7 @@ enum Phase {
 ///    its estimate: [`num_estimated`](RQESuspendedIterator::num_estimated) reads
 ///    `suspended_estimate`, cached while the lock was still held.
 #[repr(C)]
-pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascending> {
+pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: RankOrder = Ascending> {
     source: S,
     mode: TopKMode,
     /// Preserved so [`rewind`](RQEIterator::rewind) can restore the original mode.
@@ -418,7 +418,7 @@ const _: () = {
     assert!(align_of::<A>() == align_of::<S>());
 };
 
-impl<'index, S: ScoreSource + 'index, O: ScoreOrdering>
+impl<'index, S: ScoreSource + 'index, O: RankOrder>
     TopKIterator<'index, S, Box<dyn RQEIterator<'index> + 'index>, O>
 {
     /// Create a new unfiltered [`TopKIterator`] (no child filter).
@@ -430,7 +430,7 @@ impl<'index, S: ScoreSource + 'index, O: ScoreOrdering>
     }
 }
 
-impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreOrdering>
+impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: RankOrder>
     TopKIterator<'index, S, C, O>
 {
     /// Create a new [`TopKIterator`] with a filter child.
@@ -453,7 +453,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
 
     /// Create a new [`TopKIterator`] around a pre-allocated `heap`, whose
     /// [`capacity`](TopKHeap::capacity) and [`order`](TopKHeap::order) set `k`
-    /// and the score ordering.
+    /// and the ranking policy.
     ///
     /// Pair with [`TopKHeap::try_new`] to handle an oversized `k` before
     /// handing over the source and child.
@@ -862,7 +862,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     }
 }
 
-impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreOrdering>
+impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: RankOrder>
     RQEIterator<'index> for TopKIterator<'index, S, C, O>
 {
     #[inline(always)]
@@ -988,7 +988,7 @@ impl<
     'index,
     S: ScoreSource + TopKSourceProfile + 'index,
     I: RQEIteratorBoxed<'index>,
-    O: ScoreOrdering + 'index,
+    O: RankOrder + 'index,
 > RQEIteratorBoxed<'index> for TopKIterator<'index, S, I, O>
 {
     type Suspended = RawTopK<'index, Suspended, S, I::Suspended, O>;
@@ -1054,7 +1054,7 @@ impl<
     'query,
     S: ScoreSource + TopKSourceProfile + 'query,
     IS: RQESuspendedIterator<'query>,
-    O: ScoreOrdering + 'query,
+    O: RankOrder + 'query,
 > RQESuspendedIterator<'query> for RawTopK<'query, Suspended, S, IS, O>
 {
     type Resumed<'index>
@@ -1196,7 +1196,7 @@ impl<
     }
 }
 
-impl<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering> RawTopK<'query, Rf, S, I, O> {
+impl<'query, Rf: Ref, S: ScoreSource, I, O: RankOrder> RawTopK<'query, Rf, S, I, O> {
     /// Whether every record parked for yielding satisfies invariant 2.
     ///
     /// Gates [`resume`](RQESuspendedIterator::resume) in every build, and backs
@@ -1300,7 +1300,7 @@ fn capture_child_metrics<'index>(record: &RSIndexResult<'index>) -> RSIndexResul
 }
 
 #[inline(always)]
-fn offer_accepted<'index, O: ScoreOrdering, S: ScoreSource>(
+fn offer_accepted<'index, O: RankOrder, S: ScoreSource>(
     heap: &mut TopKHeap<'index, O>,
     source: &mut S,
     doc_id: DocId,
@@ -1318,7 +1318,7 @@ fn offer_accepted<'index, O: ScoreOrdering, S: ScoreSource>(
 /// Uses a merge-join (alternating `skip_to` calls) to find matching doc IDs.
 ///
 /// The child is **rewound** at the start of each call.
-fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: ScoreOrdering>(
+fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: RankOrder>(
     child: &mut C,
     batch: &mut impl ScoreBatch,
     source: &mut impl ScoreSource,
@@ -1433,7 +1433,7 @@ impl<'query, Rf: Ref, S, I, O> ProfilePrint for RawTopK<'query, Rf, S, I, O>
 where
     S: ScoreSource + TopKSourceProfile,
     I: ProfilePrint,
-    O: ScoreOrdering,
+    O: RankOrder,
 {
     fn print_profile(&self, map: &mut MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         let child = self.child.as_ref().map(|c| c as &dyn ProfilePrint);
@@ -1442,7 +1442,7 @@ where
     }
 }
 
-impl<'index, S: ScoreSource + TopKSourceProfile + 'index, O: ScoreOrdering + 'index>
+impl<'index, S: ScoreSource + TopKSourceProfile + 'index, O: RankOrder + 'index>
     rqe_iterators::interop::ProfileChildren<'index>
     for TopKIterator<'index, S, rqe_iterators::c2rust::CRQEIterator, O>
 {

@@ -260,6 +260,13 @@ fn unfiltered_caps_at_k_ascending() {
 }
 
 #[test]
+fn unfiltered_uses_sort_direction_to_break_ties_at_cutoff() {
+    let pairs = [(1, 5.0), (2, 5.0), (3, 5.0)];
+    assert_eq!(run_unfiltered(&pairs, 2, true), vec![(1, 5.0), (2, 5.0)]);
+    assert_eq!(run_unfiltered(&pairs, 2, false), vec![(3, 5.0), (2, 5.0)]);
+}
+
+#[test]
 fn unfiltered_includes_negative_values() {
     // A whole-field sort must score values below zero; the `0.0..f64::MAX`
     // default bounds would drop them before the heap.

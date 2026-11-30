@@ -37,5 +37,5 @@ pub use heap::{HeapResult, Offer, ScoredResult, TopKHeap};
 pub use iterator::{
     ChildReduction, TopKIterator, TopKMetrics, TopKMode, TopKSourceProfile, reduce_child,
 };
-pub use order::{Ascending, Descending, RuntimeOrder, ScoreOrdering};
+pub use order::{Ascending, Descending, RankOrder};
 pub use traits::{BatchStrategy, ScoreBatch, ScoreSource};

@@ -35,6 +35,7 @@ pub use reducer::{HeapReserveError, new_numeric_top_k};
 pub use score_batch::NumericScoreBatch;
 pub use source::{AllValid, DocValidity, NumericOptimizerMode, NumericScoreSource};
 
+use std::cmp::Ordering;
 use std::num::NonZeroUsize;
 
 use redis_reply::MapBuilder;
@@ -44,7 +45,37 @@ use rqe_iterators::{
     profile_print::{ProfilePrint, ProfilePrintCtx},
     utils::{NoTimeoutChecker, TimeoutContext},
 };
-use top_k::{RuntimeOrder, TopKHeap, TopKIterator, TopKMetrics, TopKMode, TopKSourceProfile};
+use top_k::{
+    Ascending, RankOrder, ScoredResult, TopKHeap, TopKIterator, TopKMetrics, TopKMode,
+    TopKSourceProfile,
+};
+
+/// Numeric `SORTBY` applies the same direction to the numeric value and to
+/// the internal document ID used to break ties.
+#[derive(Clone, Copy)]
+pub enum NumericSortOrder {
+    /// Rank lower values and IDs first.
+    Asc,
+    /// Rank higher values and IDs first.
+    Desc,
+}
+
+impl NumericSortOrder {
+    const fn from_ascending(ascending: bool) -> Self {
+        if ascending { Self::Asc } else { Self::Desc }
+    }
+}
+
+impl RankOrder for NumericSortOrder {
+    #[inline]
+    fn compare(self, a: ScoredResult, b: ScoredResult) -> Ordering {
+        let (first, second) = match self {
+            Self::Asc => (a, b),
+            Self::Desc => (b, a),
+        };
+        Ascending.compare(first, second)
+    }
+}
 
 /// A [`TopKIterator`] parameterised over [`NumericScoreSource`].
 ///
@@ -54,16 +85,13 @@ use top_k::{RuntimeOrder, TopKHeap, TopKIterator, TopKMetrics, TopKMode, TopKSou
 /// `I` is the filter child iterator type, defaulting to the production
 /// [`CRQEIterator`]; the iterator implements [`ProfilePrint`] whenever `I` does.
 /// An unfiltered iterator carries no child, so `I` is then an unused phantom.
-///
-/// The sort direction is a query parameter, so the heap's ordering is
-/// [`RuntimeOrder`].
 pub type NumericTopKIterator<
     'index,
     V = AllValid,
     E = NoOpChecker,
     T = NoTimeoutChecker,
     I = CRQEIterator,
-> = TopKIterator<'index, NumericScoreSource<'index, V, E, T>, I, RuntimeOrder>;
+> = TopKIterator<'index, NumericScoreSource<'index, V, E, T>, I, NumericSortOrder>;
 
 /// Construct an unfiltered [`NumericTopKIterator`] (no filter child).
 ///
@@ -80,7 +108,7 @@ pub fn new_numeric_top_k_unfiltered<
     source: NumericScoreSource<'index, V, E, T>,
     k: NonZeroUsize,
 ) -> NumericTopKIterator<'index, V, E, T> {
-    let heap = TopKHeap::new(k, RuntimeOrder::new(source.ascending()));
+    let heap = TopKHeap::new(k, NumericSortOrder::from_ascending(source.ascending()));
     assemble(source, None, heap)
 }
 
@@ -100,7 +128,7 @@ where
     T: TimeoutContext + 'index,
     C: RQEIterator<'index> + 'index,
 {
-    let heap = TopKHeap::new(k, RuntimeOrder::new(source.ascending()));
+    let heap = TopKHeap::new(k, NumericSortOrder::from_ascending(source.ascending()));
     assemble(source, Some(child), heap)
 }
 
@@ -112,7 +140,7 @@ where
 pub(crate) fn assemble<'index, V, E, T, C>(
     mut source: NumericScoreSource<'index, V, E, T>,
     child: Option<C>,
-    heap: TopKHeap<'index, RuntimeOrder>,
+    heap: TopKHeap<'index, NumericSortOrder>,
 ) -> NumericTopKIterator<'index, V, E, T, C>
 where
     V: DocValidity + 'index,
