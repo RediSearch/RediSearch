@@ -330,6 +330,33 @@ static EvalResult testEval(const char *e, RLookup *lk, RLookupRow *rr, QueryErro
   return EvalResult::ok(RSValue_Number_Get(RSValue_Dereference(ctx.result())));
 }
 
+TEST_F(ExprTest, testMathFunctions) {
+  struct MathCase {
+    const char *expression;
+    double expected;
+  };
+  const MathCase cases[] = {
+      {"log(1)", 0},         {"floor(-1.25)", -2},    {"abs(-2)", 2},
+      {"ceil(-1.25)", -1},   {"sqrt('9')", 3},        {"log2(8)", 3},
+      {"exp(0)", 1},         {"sqrt(-1)", NAN},       {"abs('not a number')", NAN},
+      {"floor('NaN')", NAN}, {"log(0)", -INFINITY},   {"abs('-inf')", INFINITY},
+      {"exp('-inf')", 0},    {"exp(1000)", INFINITY},
+  };
+
+  for (const auto &test : cases) {
+    SCOPED_TRACE(test.expression);
+    TEvalCtx ctx(test.expression);
+    ASSERT_EQ(EXPR_EVAL_OK, ctx.eval());
+    ASSERT_EQ(RSValueType_Number, RSValue_Type(ctx.result()));
+    const double actual = RSValue_Number_Get(ctx.result());
+    if (std::isnan(test.expected)) {
+      EXPECT_TRUE(std::isnan(actual));
+    } else {
+      EXPECT_EQ(test.expected, actual);
+    }
+  }
+}
+
 TEST_F(ExprTest, testPredicate) {
   RLookup lk = RLookup_New();
   auto *kfoo = RLookup_GetKey_Write(&lk, "foo", RLOOKUP_F_NOFLAGS);

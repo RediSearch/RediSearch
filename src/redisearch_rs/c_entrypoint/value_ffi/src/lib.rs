@@ -17,6 +17,7 @@ pub mod debug;
 pub mod getters;
 pub mod hash;
 pub mod map;
+mod math;
 pub mod setters;
 pub mod shared;
 pub mod util;

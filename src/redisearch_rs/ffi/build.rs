@@ -107,6 +107,19 @@ const HEADERS: &[HeaderAllowlist] = &[
         ],
         vars: &["QEXEC_S_HAS_LOAD"],
     },
+    // `value_ffi`: register math callbacks with the expression evaluator.
+    HeaderAllowlist {
+        path: "src/aggregate/expr/expression.h",
+        fns: &[],
+        types: &[],
+        vars: &["EXPR_EVAL_OK"],
+    },
+    HeaderAllowlist {
+        path: "src/aggregate/functions/function.h",
+        fns: &["RSFunctionRegistry_RegisterFunction"],
+        types: &[],
+        vars: &[],
+    },
     HeaderAllowlist {
         path: "src/aggregate/reducer.h",
         fns: &[],

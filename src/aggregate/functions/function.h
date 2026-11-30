@@ -75,7 +75,6 @@ RSFunctionInfo *RSFunctionRegistry_Get(const char *name, size_t len);
 
 int RSFunctionRegistry_RegisterFunction(const char *name, RSFunction f, RSValueType retType, uint8_t minArgs, uint16_t maxArgs);
 
-void RegisterMathFunctions();
 void RegisterStringFunctions();
 void RegisterDateFunctions();
 void RegisterGeoFunctions();

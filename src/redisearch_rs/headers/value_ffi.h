@@ -1026,6 +1026,16 @@ const struct RSValue *RSValue_Trio_GetRight(const struct RSValue *value);
  */
 enum RSValueType RSValue_Type(const struct RSValue *value);
 
+/**
+ * Register the unary math functions with the C expression evaluator.
+ *
+ * # Safety
+ *
+ * 1. The caller must have exclusive access to the global function registry while
+ *    registering callbacks.
+ */
+void RegisterMathFunctions(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
