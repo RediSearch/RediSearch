@@ -441,6 +441,32 @@ const fn make_key() -> RLookupKey {
     }
 }
 
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn unfiltered_reuses_metric_storage_without_carrying_over_metrics() {
+    let index = build_hnsw_index(3);
+    let own = make_key();
+    let foreign = make_key();
+    let expiration = MockExpirationChecker::new(HashSet::from([2]));
+    let mut source = make_source_with_expiration(&index, 3, 3, 0, expiration);
+    *source.own_key = (&raw const own).cast_mut().cast();
+    let mut it = new_vector_top_k_unfiltered(source, NonZeroUsize::new(3).unwrap());
+
+    let first = it.read().unwrap().unwrap();
+    assert_eq!(first.doc_id, 3);
+    first.metrics.push_with_key(&foreign, 99.0);
+    let storage = first.metrics.as_metrics_slice().data;
+
+    let second = it.read().unwrap().unwrap();
+    assert_eq!(second.doc_id, 1);
+    assert_eq!(second.metrics.as_metrics_slice().data, storage);
+    assert_eq!(second.metrics.len(), 1);
+    assert_eq!(
+        second.metrics.find_by_key_mut(&own).unwrap().value(),
+        4.0 * DIM as f64
+    );
+}
+
 /// The first yield on fresh storage: with no entry yet under the source's
 /// output key, the score is appended without disturbing metrics the child
 /// attached under other keys.

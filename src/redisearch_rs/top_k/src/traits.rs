@@ -81,7 +81,7 @@ pub enum BatchStrategy {
 /// 1. Produce score-ordered batches ([`next_batch`]).
 /// 2. Produce all results in a single shot ([`all_results_unfiltered_batch`]), used in Unfiltered mode.
 /// 3. Look up the score for an individual document ([`lookup_score`]), used in Adhoc-BF mode.
-/// 4. Build the final [`RSIndexResult`] for a `(doc_id, score)` pair ([`build_result`]).
+/// 4. Build an [`RSIndexResult`] for a `(doc_id, score)` pair ([`build_result`]).
 /// 5. Decide, after each batch, whether to continue or switch strategy ([`batch_strategy`]).
 ///
 /// # Result lifetime
@@ -151,7 +151,7 @@ pub trait ScoreSource {
     /// Whether `result` is no longer valid and must not be surfaced
     /// (e.g. its field has expired).
     ///
-    /// Queried on the result about to be yielded, so the answer must reflect
+    /// Queried before this source attaches its score metric, so the answer must reflect
     /// the document's current state rather than state captured during
     /// collection. The default never expires.
     fn is_expired(&self, _result: &RSIndexResult) -> bool {
@@ -229,23 +229,18 @@ pub trait ScoreSource {
     /// Rewind the source to its initial state so batch iteration can restart.
     fn rewind(&mut self);
 
-    /// Build the [`RSIndexResult`] that the [`TopKIterator`] will yield for a
-    /// given `(doc_id, score)` pair.
+    /// Build a fresh [`RSIndexResult`] with empty metrics for a `(doc_id, score)` pair.
+    ///
+    /// [`TopKIterator`] calls [`attach_score_metric`](Self::attach_score_metric)
+    /// after checking expiration, using storage it can recycle from the previous yield.
     ///
     /// `'r` is the caller-chosen lifetime of the returned result. The
     /// `where Self: 'r` bound forces `'r` to be no longer than the source
     /// itself, so any borrows the source might embed in the result stay
     /// valid. For `'static` sources, `'r` is unconstrained.
     ///
-    /// Used in [`Unfiltered`](crate::TopKMode::Unfiltered) mode where there is
-    /// no child iterator: the source must produce a complete result on its own.
-    ///
-    /// In filtered modes ([`Batches`](crate::TopKMode::Batches),
-    /// [`AdhocBF`](crate::TopKMode::AdhocBF)) the iterator yields the **child's**
-    /// `RSIndexResult` directly so its scoring inputs (frequency, field mask,
-    /// term records) are preserved, and calls
-    /// [`attach_score_metric`](Self::attach_score_metric) instead — unless the
-    /// source opts out via [`yields_child_record`](Self::yields_child_record).
+    /// Used when there is no captured child record to yield; see
+    /// [`yields_child_record`](Self::yields_child_record).
     ///
     /// # Obligation: no index-backed payload
     ///
@@ -272,17 +267,14 @@ pub trait ScoreSource {
     where
         Self: 'r;
 
-    /// Attach this source's score to the child's result as a metric entry.
+    /// Attach this source's score to the result as a metric entry.
     ///
-    /// Called by [`TopKIterator`] in the filtered yield path: the child's
-    /// `RSIndexResult` is what the relevance scorer will see (so BM25/TFIDF
-    /// can recurse into the term records), and the source's score (e.g. a
-    /// vector distance) is exposed via the metrics channel for output fields
-    /// like `__v_score`.
+    /// Called by [`TopKIterator`] on both source-built results and captured
+    /// child records. The score (e.g. a vector distance) is exposed via the
+    /// metrics channel for output fields like `__v_score`.
     ///
-    /// Implementations that maintain a stable score key should overwrite an
-    /// existing entry with the same key rather than appending, so repeated
-    /// yields of the same child storage don't leak metrics across docs.
+    /// If the child already attached a metric under the same key, replace it
+    /// with this source's score rather than appending a duplicate.
     ///
     /// [`TopKIterator`]: crate::TopKIterator
     fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
@@ -296,8 +288,8 @@ pub trait ScoreSource {
     /// `true` preserves the child's scoring inputs for relevance scoring — the
     /// hybrid/vector case. A source whose score *is* the ordering key and needs
     /// no child scoring inputs (e.g. a numeric `SORTBY`) returns `false`, so the
-    /// iterator yields [`build_result`](Self::build_result) even when a filter
-    /// child is present.
+    /// iterator builds its own result with [`build_result`](Self::build_result)
+    /// even when a filter child is present.
     fn yields_child_record(&self) -> bool;
 
     /// Called after each batch (Batches mode only) to decide how collection

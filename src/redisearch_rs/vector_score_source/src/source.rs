@@ -488,15 +488,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     where
         Self: 'r,
     {
-        let mut result = RSIndexResult::build_metric(score).doc_id(doc_id).build();
-        if !(*self.own_key).is_null() {
-            // SAFETY: when non-null, `own_key` points to a live `RLookupKey` that the query
-            // set up before reading any results and keeps alive for at least `'r`. The cast
-            // is valid because `RLookupKey<'idx>` starts with a `#[repr(C)]` `ffi::RLookupKey`.
-            let key: &'r ffi::RLookupKey = unsafe { &*(*self.own_key as *const ffi::RLookupKey) };
-            result.metrics.push_with_key(key, score);
-        }
-        result
+        RSIndexResult::build_metric(score).doc_id(doc_id).build()
     }
 
     fn attach_score_metric<'r>(&self, result: &mut RSIndexResult<'r>, score: f64)
@@ -511,10 +503,8 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         // at least `'index` (the query lifetime).
         let key: &'r ffi::RLookupKey = unsafe { &*(*self.own_key as *const ffi::RLookupKey) };
 
-        // The child reuses one storage slot across yields, so an entry from a
-        // previous yield may already exist for our key. Update in place when
-        // present; push otherwise. Any non-matching metrics from the child's
-        // own subtree are left untouched.
+        // A child may already use our key (e.g. nested KNN with the same alias).
+        // Replace its value and leave unrelated metrics untouched.
         if let Some(entry) = result.metrics.find_by_key_mut(key) {
             entry.set_value(score);
         } else {

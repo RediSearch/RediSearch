@@ -759,13 +759,9 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     if !self.source.accept_candidate(doc_id, score)? {
                         continue;
                     }
-                    let result = self.source.build_result(doc_id, score);
-                    if self.source.is_expired(&result) {
-                        continue;
+                    if self.set_current_if_unexpired(ScoredResult { doc_id, score }, None) {
+                        return Ok(self.current.as_mut());
                     }
-                    self.last_doc_id = doc_id;
-                    self.current = Some(result);
-                    return Ok(self.current.as_mut());
                 }
                 None => {
                     self.at_eof = true;
@@ -796,69 +792,56 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                 return Ok(None);
             }
             let entry = &mut self.results[self.yield_pos];
-            let ScoredResult { doc_id, score } = entry.scored;
+            let scored = entry.scored;
             let record = entry.record.take();
             self.yield_pos += 1;
 
             // Poll once per step, before yielding or skipping an entry.
             self.source.check_timeout()?;
 
-            // Filtered mode carries the child's captured data. Without trimming,
-            // the stored record is the child's full subtree, kept so BM25 inputs
-            // survive; when trimming it holds only the child's yielded metrics.
-            // A source that builds its own result (e.g. numeric `SORTBY`) opts out
-            // and takes the source-built path below.
-            if self.child.is_some() && self.source.yields_child_record() {
-                if self.can_trim_deep_results {
-                    // Carry the child's captured metrics and attach our score
-                    // last, so a lookup key shared with the child (e.g. nested
-                    // KNN reusing an `AS` alias) keeps the outer vector score.
-                    let mut result = match record {
-                        Some(record) => record,
-                        None => self.source.build_result(doc_id, score),
-                    };
-                    if self.source.is_expired(&result) {
-                        continue;
-                    }
-                    self.last_doc_id = doc_id;
-                    // A carried record holds only the child's metrics, with a zeroed
-                    // payload. The score is this record's own value, so it has to reach
-                    // the payload too — that is what `ScoreSource::build_result` puts
-                    // there, and what consumers reading the record numerically expect.
-                    if let Some(value) = result.as_numeric_mut() {
-                        *value = score;
-                    }
-                    self.source.attach_score_metric(&mut result, score);
-                    self.current = Some(result);
-                    return Ok(self.current.as_mut());
-                }
-                let Some(mut record) = record else {
-                    // A rich filtered-mode entry must always carry its captured
-                    // record; a missing one would indicate a collection-side bug.
-                    // Treat as EOF rather than panicking — and report it as EOF
-                    // fully, with no stale current left behind.
+            let captured = if self.child.is_some() && self.source.yields_child_record() {
+                if record.is_none() && !self.can_trim_deep_results {
+                    // Without a captured subtree we cannot supply the scoring inputs.
                     self.at_eof = true;
                     self.current = None;
                     return Ok(None);
-                };
-                if self.source.is_expired(&record) {
-                    continue;
                 }
-                self.last_doc_id = doc_id;
-                self.source.attach_score_metric(&mut record, score);
-                self.current = Some(record);
+                record
+            } else {
+                None
+            };
+            if self.set_current_if_unexpired(scored, captured) {
                 return Ok(self.current.as_mut());
             }
-
-            // No child record to yield: build a fresh result from the source.
-            let result = self.source.build_result(doc_id, score);
-            if self.source.is_expired(&result) {
-                continue;
-            }
-            self.last_doc_id = doc_id;
-            self.current = Some(result);
-            return Ok(self.current.as_mut());
         }
+    }
+
+    fn set_current_if_unexpired(
+        &mut self,
+        ScoredResult { doc_id, score }: ScoredResult,
+        captured: Option<RSIndexResult<'index>>,
+    ) -> bool {
+        let from_source = captured.is_none();
+        let mut result = captured.unwrap_or_else(|| self.source.build_result(doc_id, score));
+        if self.source.is_expired(&result) {
+            return false;
+        }
+        if from_source {
+            // Keep the allocation, not any metrics added by the previous result's consumers.
+            if let Some(current) = &mut self.current {
+                result.metrics = std::mem::take(&mut current.metrics);
+                result.metrics.reset();
+            }
+        } else if self.can_trim_deep_results
+            && let Some(value) = result.as_numeric_mut()
+        {
+            // Trimmed child records carry metrics but leave the numeric payload unset.
+            *value = score;
+        }
+        self.source.attach_score_metric(&mut result, score);
+        self.last_doc_id = doc_id;
+        self.current = Some(result);
+        true
     }
 }
 

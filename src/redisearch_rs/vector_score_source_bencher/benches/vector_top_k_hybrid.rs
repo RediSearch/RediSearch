@@ -10,10 +10,11 @@
 //! Hybrid benchmark for the Rust `VectorTopKIterator`.
 //!
 //! Drives the same HNSW index with a sorted-id child filter through both
-//! execution modes (batches / adhoc-BF).
+//! execution modes (unfiltered / batches / adhoc-BF).
 //!
 //! Groups:
 //!
+//! - `vector_top_k_unfiltered`              — pure KNN yielding a score metric.
 //! - `vector_top_k_hybrid/batches`           — hybrid, batches mode forced.
 //! - `vector_top_k_hybrid/adhoc`             — hybrid, adhoc-BF mode forced.
 //! - `vector_top_k_hybrid/adhoc_child_sweep` — adhoc-BF, child size swept at a fixed `k`.
@@ -33,9 +34,9 @@ use std::num::NonZeroUsize;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use ffi::{
     HNSWParams, QueryRequestLimits, QueryRequestTimeoutKind_QUERY_REQUEST_TIMEOUT_UNARMED,
-    VecSearchMode_HYBRID_ADHOC_BF, VecSearchMode_HYBRID_BATCHES, VecSimAlgo_VecSimAlgo_HNSWLIB,
-    VecSimIndex, VecSimIndex_AddVector, VecSimIndex_Free, VecSimIndex_New,
-    VecSimMetric_VecSimMetric_L2, VecSimParams, VecSimQuantType_VecSimQuant_NONE,
+    VecSearchMode_EMPTY_MODE, VecSearchMode_HYBRID_ADHOC_BF, VecSearchMode_HYBRID_BATCHES,
+    VecSimAlgo_VecSimAlgo_HNSWLIB, VecSimIndex, VecSimIndex_AddVector, VecSimIndex_Free,
+    VecSimIndex_New, VecSimMetric_VecSimMetric_L2, VecSimParams, VecSimQuantType_VecSimQuant_NONE,
     VecSimQueryParams, VecSimType_VecSimType_FLOAT32,
 };
 use rqe_iterators::{IdList, RQEIterator};
@@ -118,7 +119,7 @@ fn query_bytes(v: &[f32]) -> Vec<u8> {
     bytes
 }
 
-/// Run one Rust hybrid scan with the given explicit mode, returning result count.
+/// Run one vector top-k scan with the given explicit mode, returning result count.
 fn run_rust(
     index: *mut VecSimIndex,
     query: &[f32],
@@ -138,12 +139,14 @@ fn run_rust(
     // SAFETY: zeroed is a valid bit pattern; only `searchMode` is then set.
     let mut query_params: VecSimQueryParams = unsafe { std::mem::zeroed() };
     query_params.searchMode = match mode {
+        TopKMode::Unfiltered => VecSearchMode_EMPTY_MODE,
         TopKMode::AdhocBF => VecSearchMode_HYBRID_ADHOC_BF,
         _ => VecSearchMode_HYBRID_BATCHES,
     };
     // SAFETY: zero is a valid representation of the C timeout object. The benchmark keeps this
     // storage alive and UNARMED until `source` is dropped.
     let timeout = UnsafeCell::new(unsafe { std::mem::zeroed::<QueryRequestLimits>() });
+    // SAFETY: the timeout storage is initialized and not yet borrowed by the source.
     unsafe {
         (*timeout.get()).timeout.kind = QueryRequestTimeoutKind_QUERY_REQUEST_TIMEOUT_UNARMED;
     }
@@ -166,11 +169,12 @@ fn run_rust(
     let mut source = source;
     *source.own_key = (&raw mut own_key).cast();
 
-    let child: Box<dyn RQEIterator> = Box::new(IdList::<true>::new(ids.to_vec()));
+    let child = (mode != TopKMode::Unfiltered)
+        .then(|| Box::new(IdList::<true>::new(ids.to_vec())) as Box<dyn RQEIterator>);
     // Capture only the child's yielded metrics on a match, rather than
     // deep-copying its whole scoring subtree.
-    let mut it = TopKIterator::new_with_mode(source, Some(child), k, Ascending, mode)
-        .with_trim_deep_results(true);
+    let mut it =
+        TopKIterator::new_with_mode(source, child, k, Ascending, mode).with_trim_deep_results(true);
     let mut count = 0usize;
     while it.read().unwrap().is_some() {
         count += 1;
@@ -191,6 +195,24 @@ fn preflight(index: *mut VecSimIndex, query: &[f32], k: NonZeroUsize, ids: &[u64
          for k={k}, ids.len()={len}, mode={mode:?}",
         len = ids.len()
     );
+}
+
+fn bench_unfiltered(c: &mut Criterion) {
+    let mut group = c.benchmark_group("vector_top_k_unfiltered");
+    const N: usize = 10_000;
+    // SAFETY: make_index + VecSimIndex_Free are paired.
+    let index = unsafe { make_index(N) };
+    let query = random_query(99);
+    for k in [10, 100, 1000].map(|k| NonZeroUsize::new(k).unwrap()) {
+        let run = || run_rust(index, &query, k, &[], TopKMode::Unfiltered);
+        assert_eq!(run(), k.get());
+        group.bench_function(BenchmarkId::from_parameter(format!("n{N}_k{k}")), |b| {
+            b.iter(|| black_box(run()));
+        });
+    }
+    // SAFETY: `index` was created with make_index.
+    unsafe { VecSimIndex_Free(index) };
+    group.finish();
 }
 
 // ── Batches ────────────────────────────────────────────────────────────────
@@ -232,6 +254,7 @@ fn bench_adhoc(c: &mut Criterion) {
     let mut group = c.benchmark_group("vector_top_k_hybrid/adhoc");
 
     for n in [10_000usize, 100_000] {
+        // SAFETY: make_index + VecSimIndex_Free are paired.
         let index = unsafe { make_index(n) };
 
         for k in [10usize, 100].map(|k| NonZeroUsize::new(k).unwrap()) {
@@ -251,6 +274,7 @@ fn bench_adhoc(c: &mut Criterion) {
             });
         }
 
+        // SAFETY: `index` was created with make_index.
         unsafe { VecSimIndex_Free(index) };
     }
 
@@ -367,6 +391,7 @@ fn bench_mode_comparison(c: &mut Criterion) {
 
 criterion_group!(
     benches,
+    bench_unfiltered,
     bench_batches,
     bench_adhoc,
     bench_adhoc_child_sweep,
