@@ -221,12 +221,16 @@ export function outstanding(state: State): Finding[] {
 export const blocksAdmission = (f: Finding, stage: Stage) =>
   f.stage === stage && f.blocking && f.source !== 'ci';
 
+/** Whether a closed finding still owes a reply, which a fix gets only once it is published. */
+export const repliesOwed = (state: State): boolean =>
+  Object.values(state.findings).some((f) => f.closed && f.replies?.length);
+
 /** Every stage admitted, nothing outstanding and every reply posted: the retrospective is next. */
 export function done(state: State): boolean {
   return (
     stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
     !outstanding(state).length &&
-    !Object.values(state.findings).some((f) => f.closed && f.replies?.length)
+    !repliesOwed(state)
   );
 }
 

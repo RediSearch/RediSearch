@@ -126,15 +126,20 @@ export function readFeedback(
     ...{ blocking: true, links: [url] },
   });
   // A PR closed unmerged, or one whose head moved past what the job published, no longer carries
-  // the assessed candidate, so its CI says nothing about it. Its comments are still heard.
-  const failed = (title: string, body: string) => finding('ci', `ci:${stage}`, title, body, pr.url);
+  // the assessed candidate, so its CI says nothing about it. Its comments are still heard. The
+  // finding is raised against the published head: it is about that head, not an older one whose
+  // CI a newer publication has yet to replace.
+  const failed = (title: string, body: string): NewFinding => ({
+    ...finding('ci', `ci:${stage}`, title, body, pr.url),
+    revision: head ?? pr.headRefOid,
+  });
   const stale =
     pr.state === 'CLOSED'
       ? failed(`PR #${number} was closed without merging`, 'Reopen it or publish the stage again.')
       : head && pr.headRefOid !== head
         ? failed(
             `PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`,
-            'Something else pushed to its branch; claim the stage again.',
+            `Something else pushed ${pr.headRefOid.slice(0, 10)} to its branch; claim the stage again.`,
           )
         : undefined;
 
