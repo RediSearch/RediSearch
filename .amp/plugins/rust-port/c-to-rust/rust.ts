@@ -11,6 +11,7 @@
  * Reading Rust sources by pattern: their tests, their blocks, and the house rules any port's Rust
  * follows.
  */
+import type { FileChange } from '../core/diff.ts';
 import type { Rule } from '../core/gates.ts';
 
 const TEST_GATE = '#[cfg(test)]';
@@ -123,6 +124,48 @@ export function unnumberedSafetySections(text: string): number {
   }).length;
 }
 
+/** A line of code that switches code off, or changes it, under Miri: `cfg` or `cfg_attr` on `miri`. */
+export function excludesUnderMiri(line: string): boolean {
+  const code = line.replace(/\/\/.*$/, '');
+  return /\bcfg(_attr)?!?\s*\(/.test(code) && /\bmiri\b/.test(code);
+}
+
+/**
+ * Miri exclusions with no comment naming Miri beside them, or directly above them past the
+ * attributes in between: nothing says why Miri cannot check that code.
+ */
+export function unexplainedMiriExclusions(text: string): number {
+  const lines = text.split('\n');
+  return lines.filter((line, i) => {
+    if (!excludesUnderMiri(line)) return false;
+    if (/\/\/.*\bmiri\b/i.test(line)) return false;
+    let j = i - 1;
+    while (j >= 0 && /^\s*#!?\[/.test(lines[j])) j--;
+    for (; j >= 0 && /^\s*\/\//.test(lines[j]); j--) if (/\bmiri\b/i.test(lines[j])) return false;
+    return true;
+  }).length;
+}
+
+/**
+ * The Miri exclusions a change adds to `layout`'s Rust, for reviewers to judge: Miri checks
+ * none of the code they switch off.
+ */
+export function miriExclusionNote(layout: Pick<Layout, 'workspace'>, files: FileChange[]) {
+  const added = files
+    .filter((f) => f.path.startsWith(layout.workspace) && f.path.endsWith('.rs'))
+    .flatMap((f) =>
+      f.added.filter(excludesUnderMiri).map((l) => `- \`${f.path}\`: \`${l.trim()}\``),
+    );
+  if (!added.length) return;
+  return `## Miri exclusions this stage adds
+
+Miri checks none of the code each one switches off. Check that the comment beside it says why
+Miri cannot run that code and that the reason holds: one that only saves time, where smaller
+inputs under \`cfg(miri)\` would do, or that hides undefined behavior, is a finding.
+
+${added.join('\n')}`;
+}
+
 /** Where a workspace's Rust lives, and which of it is tests, bindings or a pure crate. */
 export interface Layout {
   /** The Cargo workspace. */
@@ -172,6 +215,13 @@ export function rustHouseRules(layout: Layout): Rule[] {
       applies: (path) => layout.isPure(path) && !layout.isTest(path),
       count: (text) => countMatches(text, /\bextern\s+"C"|#\[(unsafe\()?no_mangle\b/g),
       message: 'adds C ABI items to a pure crate; they belong in its FFI crate',
+    },
+    {
+      // Tests included: an excluded test is code Miri never checks.
+      applies: rust,
+      count: unexplainedMiriExclusions,
+      message:
+        'adds a Miri exclusion without a comment beside or above it saying why Miri cannot run that code',
     },
     {
       // Declarations only: tests may still define stubs for C symbols they do not exercise.

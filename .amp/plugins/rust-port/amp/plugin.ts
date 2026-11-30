@@ -130,6 +130,36 @@ export default function (amp: PluginAPI) {
     },
   );
 
+  amp.registerCommand(
+    'settle',
+    {
+      title: 'Settle a disputed finding',
+      category: profile.name,
+      description: 'Operator-only ruling on a no-change a reviewer rejected or could not judge',
+    },
+    async (ctx) => {
+      const disputes = await port.disputes();
+      if (!disputes.length) return ctx.ui.notify('No finding awaits a ruling');
+      const title = await ctx.ui.select({
+        title: 'Which disputed finding?',
+        options: disputes.map((d) => d.title),
+        requireHuman: true,
+      });
+      const chosen = disputes.find((d) => d.title === title);
+      if (!chosen) return;
+      const DISMISS = 'Dismiss: close it as no-change';
+      const ruling = await ctx.ui.select({
+        title: `Rule on ${chosen.id}`,
+        message: chosen.details,
+        options: [DISMISS, 'Uphold: the worker must fix it'],
+        requireHuman: true,
+      });
+      if (!ruling) return;
+      const by = amp.system.user?.email ?? 'an operator';
+      await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
+    },
+  );
+
   amp.on('agent.start', async (event) => {
     const content = await port.startTurn(event.thread.id);
     return content ? { message: { content, display: true } } : {};
@@ -138,8 +168,12 @@ export default function (amp: PluginAPI) {
   amp.on('agent.end', async (event) => {
     if (event.status !== 'done') return;
     const next = await port.endTurn(event.thread.id);
-    if (next && 'stop' in next)
-      return void amp.ui.notify(`${profile.name} stopped: ${next.stop}`).catch(() => {});
+    if (next && 'stop' in next) {
+      const settle = (await port.disputes()).length
+        ? ` Rule with ${profile.name}: Settle a disputed finding.`
+        : '';
+      return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${settle}`).catch(() => {});
+    }
     // The progress check is the bound; Amp's default cap of 5 would stop a healthy job.
     if (next) return { action: 'continue', userMessage: next.continue, maxContinuations: 1000 };
   });

@@ -62,8 +62,10 @@ test('each group is judged by the ratio of its Rust and C medians', async () => 
     (await judgeBenchmarks([dir], 0, 5)).problem,
     'is slower than C beyond 1.05x: geo/radius 1.20x',
   );
-  const { problem, report } = await judgeBenchmarks([dir], 0, 25);
+  const { problem, report, measurements } = await judgeBenchmarks([dir], 0, 25);
   assert.equal(problem, undefined);
+  // What a performance claim is measured by: the ratio the gate judges.
+  assert.deepEqual(measurements, { equal: 1, 'fast|scan': 0.75, 'geo/radius': 1.2, parse: 1.04 });
   assert.ok(report);
   for (const row of [
     '| equal | 2000.00 | 2000.00 | 0.00% |',

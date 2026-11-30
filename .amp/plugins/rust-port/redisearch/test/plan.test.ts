@@ -146,6 +146,11 @@ test('the flow tests reviewer reviews the coverage stage, the port reviewers the
   assert.deepEqual(names('coverage'), ['Flow tests']);
   assert.deepEqual(names('rust'), ['Correctness', 'Idiomatic Rust']);
   assert.deepEqual(names('swap'), ['Correctness', 'Idiomatic Rust']);
+  // The port reviewers challenge the plan too; no reviewer is added for it.
+  assert.deepEqual(
+    profile.reviewers.filter((r) => r.plan).map((r) => r.name),
+    ['Correctness', 'Idiomatic Rust'],
+  );
 });
 
 test('a plan names where it publishes', () => {
@@ -179,6 +184,7 @@ test('the brief renders the stage, its limits and the plan as prose, not JSON', 
     diff: '/runs/1/diff.patch',
     stat: 'src/lib.rs | +3 -0',
     lines: 120,
+    notes: '## Miri exclusions this stage adds',
   });
   for (const expected of [
     '# rust / Correctness review, stage 2 of 3',
@@ -192,6 +198,8 @@ test('the brief renders the stage, its limits and the plan as prose, not JSON', 
     'The C being ported, `src/geo_index.c`, `src/geo_index.h`, is in the working tree until `swap` deletes it.',
     '- `GeoFilter_Validate`: `geo::RadiusFilter::new`',
     plan.interfaces,
+    '## Miri exclusions this stage adds\n\nRepository rules are in',
+    'a defect it prescribes or defers\nis still a defect',
   ])
     assert.ok(text.includes(expected), expected);
   assert.ok(!text.includes('"stages"'));
