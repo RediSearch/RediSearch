@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Handles Amp orb resumes; RediSearch has no services or authentication to restore.
+# Restores authentication after activation and on Amp orb resumes.
 # See https://ampcode.com/manual/orbs for the orb lifecycle.
 set -euo pipefail
 
-exit 0
+if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+  # Amp's gh wrapper makes setup-git a no-op; the real CLI resets the host's Amp helpers.
+  /usr/local/bin/gh auth setup-git --hostname github.com
+fi
