@@ -67,6 +67,10 @@ bool ShardReply_ReportsOom(const MRCommand *cmd, MRReply *rep) {
     return QueryError_GetCodeFromMessage(MRReply_String(rep, NULL)) ==
            QUERY_ERROR_CODE_OUT_OF_MEMORY;
   }
+  if (MRReply_Type(rep) == MR_REPLY_STRING || MRReply_Type(rep) == MR_REPLY_STATUS) {
+    const char *str = MRReply_String(rep, NULL);
+    return str && !strcmp(str, QUERY_WOOM_SHARD);
+  }
   if (cmd->protocol != 3 || MRReply_Type(rep) != MR_REPLY_ARRAY) {
     return false;
   }

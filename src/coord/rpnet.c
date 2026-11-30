@@ -241,6 +241,10 @@ static int processHybridMappingWarning(RPNet *nc, const char *warning_str) {
     case QUERY_WARNING_CODE_TIMED_OUT:
       nc->areq->stateflags |= QEXEC_S_SHARD_TIMED_OUT_WARNING;
       if (nc->areq->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail) {
+        if (shardOomFails(nc)) {
+          QueryError_SetCode(err, QUERY_ERROR_CODE_OUT_OF_MEMORY);
+          return RS_RESULT_ERROR;
+        }
         return RS_RESULT_STOPPED;
       }
       break;
