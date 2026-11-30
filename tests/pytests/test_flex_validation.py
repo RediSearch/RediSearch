@@ -196,6 +196,13 @@ def test_disk_json_rejects_multi_value_jsonpath(env):
                'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
                'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE') \
         .error().contains('Disk index does not support multi-value vectors')
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vec[*]', 'AS', 'vec', 'VECTOR', 'HNSW', '14',
+               'TYPE', 'FLOAT64', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
+               'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE') \
+        .error().contains('Disk index does not support multi-value vectors')
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
 
 
 @skip(cluster=True)
@@ -575,8 +582,7 @@ def test_flex_disk_hnsw_rerank_value(env):
 @skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_disk_hnsw_float16(env):
-    # MOD-15148: disk HNSW vector indexes accept FLOAT16 in addition to FLOAT32,
-    # while every other element type is still rejected. Creation only.
+    # Disk HNSW accepts FLOAT16, FLOAT32 and FLOAT64. Creation only.
     env.expect(
         'FT.CREATE', 'idx_fp16', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
         'v', 'VECTOR', 'HNSW', '14',
@@ -602,8 +608,17 @@ def test_flex_disk_hnsw_float16(env):
         'RERANK', 'TRUE',
     ).ok()
 
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    env.expect(
+        'FT.CREATE', 'idx_fp64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+        'v', 'VECTOR', 'HNSW', '14',
+        'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2',
+        'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE',
+    ).ok()
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+
     # Unsupported element types are still rejected on disk.
-    for vec_type in ('FLOAT64', 'BFLOAT16', 'INT8', 'UINT8'):
+    for vec_type in ('BFLOAT16', 'INT8', 'UINT8'):
         env.expect(
             'FT.CREATE', f'idx_{vec_type.lower()}', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
             'v', 'VECTOR', 'HNSW', '14',
@@ -1254,3 +1269,32 @@ def test_flex_blocks_synonym_commands(env):
     # FT.SYNADD is deprecated and blocked (returns different error but should be blocked)
     env.expect('FT.SYNADD', 'idx', 'hello', 'hi') \
         .error().contains('FT.SYNADD is not supported in Redis Flex')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_float64_admission_is_independent(env):
+    params = ['TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2',
+              'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE']
+    env.expect('CONFIG', 'SET', 'search-disk-sq8-enabled', 'yes').ok()
+    env.expect('CONFIG', 'GET', 'search-disk-float64-enabled').equal(
+        ['search-disk-float64-enabled', 'no'])
+    env.expect('FT.CREATE', 'denied', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'safe', 'TEXT', 'v', 'VECTOR', 'HNSW', len(params), *params).error().contains(
+        'Disk FLOAT64 is disabled; enable search-disk-float64-enabled '
+        'only after all receivers support it')
+    env.expect('FT.INFO', 'denied').error().contains('Index not found')
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    env.expect('FT.CREATE', 'allowed', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'HNSW', len(params), *params).ok()
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    env.expect('FT.CREATE', 'denied_again', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'HNSW', len(params), *params).error().contains('Disk FLOAT64 is disabled')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(False)
+def test_ram_float64_ignores_disk_admission(env):
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    env.expect('FT.CREATE', 'ram_fp64', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
+               'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
