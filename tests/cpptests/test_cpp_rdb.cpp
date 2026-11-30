@@ -1692,7 +1692,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     bool disk = false;
     int expectedResult = REDISMODULE_ERR;
   };
-  const std::array<TestParams, 13> cases{{
+  const std::array<TestParams, 14> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
       {2, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
@@ -1706,6 +1706,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_SQ8, 4, VecSimType_FLOAT32, 0, 64, static_cast<VecSimMetric>(3)},
       {VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_SQ8, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_NONE, 0, VecSimType_FLOAT64, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
   }};
   for (const auto &test : cases) {
     SCOPED_TRACE(::testing::Message()
@@ -1732,8 +1733,11 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     RSGlobalConfig.simulateInFlex = test.disk;
     const bool previousSq8Gate = RSGlobalConfig.diskSq8Enabled;
     RSGlobalConfig.diskSq8Enabled = false;
+    const bool previousFloat64Gate = RSGlobalConfig.diskFloat64Enabled;
+    RSGlobalConfig.diskFloat64Enabled = false;
     const int result = VecSim_RdbLoad_v5(io, &loaded, specRef, "v");
     RSGlobalConfig.diskSq8Enabled = previousSq8Gate;
+    RSGlobalConfig.diskFloat64Enabled = previousFloat64Gate;
     RSGlobalConfig.simulateInFlex = previousFlex;
     EXPECT_EQ(test.expectedResult, result);
     if (result == REDISMODULE_OK) {
