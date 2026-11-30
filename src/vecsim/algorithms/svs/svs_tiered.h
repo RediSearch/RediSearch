@@ -1029,23 +1029,24 @@ public:
             }
             // backend index is initialized - we can add the vector directly
             auto storage_blob = this->frontendIndex->preprocessForStorage(blob);
-            // Match GC's lock order: updateJobMutex, then mainIndexGuard in the delete helper.
-            std::unique_lock<std::shared_mutex> lock(this->updateJobMutex);
-            if (!svs_index->ready()) {
-                // The init this add waited for failed; the backend would train on this vector.
-                lock.unlock();
-                return addVector(blob, label);
+            {
+                // Match GC's lock order: updateJobMutex, then mainIndexGuard in the delete helper.
+                std::lock_guard<std::shared_mutex> lock(this->updateJobMutex);
+                if (svs_index->ready()) {
+                    // Defensive: ensure single-threaded operation for write-in-place mode.
+                    // parallelism_ defaults to 1, so this is a no-op in the normal case.
+                    svs_index->setParallelism(1);
+                    int deleted = 0;
+                    if (!this->backendIndex->isMultiValue()) {
+                        deleted = deleteVectorFromBackend(label);
+                        if (deleted > 0)
+                            svs_index->consolidate({label});
+                    }
+                    return this->backendIndex->addVector(storage_blob.get(), label) - deleted;
+                }
             }
-            // Defensive: ensure single-threaded operation for write-in-place mode.
-            // parallelism_ defaults to 1, so this is a no-op in the normal case.
-            svs_index->setParallelism(1);
-            int deleted = 0;
-            if (!this->backendIndex->isMultiValue()) {
-                deleted = deleteVectorFromBackend(label);
-                if (deleted > 0)
-                    svs_index->consolidate({label});
-            }
-            return this->backendIndex->addVector(storage_blob.get(), label) - deleted;
+            // The init this add waited for failed; the backend would train on this vector.
+            return addVector(blob, label);
         }
         assert(this->getWriteMode() != VecSim_WriteInPlace && "InPlace mode returns early");
 
