@@ -1677,28 +1677,9 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat64) {
   Float64AdmissionGuard gate(true);
   const size_t dim = 4;
   QueryError err = QueryError_Default();
-  std::array args{"ON",
-                  "HASH",
-                  "SKIPINITIALSCAN",
-                  "SCHEMA",
-                  "v",
-                  "VECTOR",
-                  "HNSW",
-                  "14",
-                  "TYPE",
-                  "FLOAT64",
-                  "DIM",
-                  "4",
-                  "DISTANCE_METRIC",
-                  "L2",
-                  "M",
-                  "16",
-                  "EF_CONSTRUCTION",
-                  "200",
-                  "EF_RUNTIME",
-                  "10",
-                  "RERANK",
-                  "TRUE"};
+  std::array args{"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR", "HNSW", "14",
+                  "TYPE", "FLOAT64", "DIM", "4", "DISTANCE_METRIC", "L2", "M", "16",
+                  "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10", "RERANK", "TRUE"};
   const StrongRef ref = IndexSpec_ParseC(nullptr, "idx_fp64", args.data(), args.size(), &err);
   SpecCleanupGuard cleanup(ref);
   const auto *s = (const IndexSpec *)StrongRef_Get(ref);
