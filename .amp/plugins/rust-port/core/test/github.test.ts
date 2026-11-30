@@ -171,6 +171,8 @@ test('a PR that no longer carries the published head is a CI finding; its commen
   assert.equal(closed.comments.length, 1);
   const moved = read(data({}), 'rust', 1, [], 'other')!;
   assert.match(moved.failures[0].title, /head is h, not the published other/);
+  assert.equal(moved.failures[0].revision, 'other');
+  assert.equal(closed.failures[0].revision, 'h');
   assert.deepEqual(read(data({}), 'rust', 1, [], 'h')!.failures, []);
 });
 
