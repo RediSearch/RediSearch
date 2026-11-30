@@ -297,6 +297,22 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["BAD_POINTER_ADDR"],
     },
     HeaderAllowlist {
+        path: "src/extension.h",
+        fns: &[
+            "Extension_Load",
+            "Extensions_GetScoringFunction",
+            "Extensions_Init",
+        ],
+        types: &["ExtScoringFunctionCtx"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/ext/default.h",
+        fns: &["DefaultExtensionInit"],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/doc_id_meta.h",
         fns: &["DocIdMeta_Get"],
         types: &[],

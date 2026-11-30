@@ -581,6 +581,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over all the tags (tokens) in the index at the given field index. Each document in
     /// then iterator will have the given weight.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -602,6 +606,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over the entries of the numeric index at the given field index whose value
     /// matches `filter`.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_numeric_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -619,6 +627,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// stores them in `gf.numericFilters` (owned by `*gf`, freed by `GeoFilter_Free`).
     /// The disk path then runs each range through the numeric machinery and
     /// post-filters survivors by true great-circle distance.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_geo_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,

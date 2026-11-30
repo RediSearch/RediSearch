@@ -189,6 +189,105 @@ proptest! {
     }
 }
 
+/// The largest `maxTermFreq` and `docLen` an `RSDocumentMetadata` holds: both are 24-bit fields.
+const MAX_24_BIT: u32 = (1 << 24) - 1;
+
+/// The scorer `ext/default.c` registers for `scorer`.
+fn registered_scorer(
+    scorer: BuiltInScorer,
+) -> unsafe extern "C" fn(
+    *const ffi::ScoringFunctionArgs,
+    *const ffi::RSIndexResult,
+    *const ffi::RSDocumentMetadata,
+    f64,
+) -> f64 {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: registers the default scorers in the process-wide extension registry, once.
+        let status = unsafe {
+            ffi::Extensions_Init();
+            ffi::Extension_Load(c"DEFAULT".as_ptr(), Some(ffi::DefaultExtensionInit))
+        };
+        assert_eq!(status, 0, "the default scorers register");
+    });
+    let name = std::ffi::CString::new(scorer.name()).unwrap();
+    // SAFETY: all-zero is a valid `ScoringFunctionArgs`: null pointers and no callback.
+    let mut args: ffi::ScoringFunctionArgs = unsafe { std::mem::zeroed() };
+    // SAFETY: `args` is writable and `name` is NUL-terminated; the registry outlives the test.
+    let registered =
+        unsafe { ffi::Extensions_GetScoringFunction(&mut args, name.as_ptr()).as_ref() };
+    registered.and_then(|ctx| ctx.sf).expect("a default scorer")
+}
+
+/// The score the registered C scorer gives `doc` when `r` is the whole result.
+fn c_score(scorer: BuiltInScorer, r: LeafResult, doc: Doc, avg_doc_len: f64) -> f64 {
+    extern "C" fn no_slop(_: *const ffi::RSIndexResult) -> std::ffi::c_int {
+        1
+    }
+    let result = if r.is_virtual {
+        index_result::RSIndexResult::build_virt()
+    } else {
+        index_result::RSIndexResult::build_numeric(1.0)
+    }
+    .frequency(r.freq)
+    .weight(r.weight)
+    .build();
+    // SAFETY: all-zero is a valid `RSDocumentMetadata` the scorers only read the scoring fields
+    // of.
+    let mut dmd: ffi::RSDocumentMetadata = unsafe { std::mem::zeroed() };
+    dmd.score = doc.score;
+    dmd.set_maxTermFreq(doc.max_term_freq);
+    dmd.set_docLen(doc.doc_len);
+    // SAFETY: as above.
+    let mut args: ffi::ScoringFunctionArgs = unsafe { std::mem::zeroed() };
+    args.indexStats.avgDocLen = avg_doc_len;
+    args.GetSlop = Some(no_slop);
+    // SAFETY: the scorer reads `args`, `result` and `dmd`, all live for the call; a minimum score
+    // of -inf never cuts the score off.
+    unsafe {
+        registered_scorer(scorer)(
+            &args,
+            std::ptr::from_ref(&result).cast(),
+            &dmd,
+            f64::NEG_INFINITY,
+        )
+    }
+}
+
+/// A norm, mostly small: the bounds are reached at a norm of 1.
+fn norm() -> impl Strategy<Value = u32> {
+    prop_oneof![0u32..=4, 0..=MAX_24_BIT]
+}
+
+/// A document score and a maximum at least as large, often equal: the bounds are reached at the
+/// maximum.
+fn at_or_below_max() -> impl Strategy<Value = (f32, f32)> {
+    prop_oneof![
+        score_and_max(),
+        (0.0f32..1e6).prop_map(|score| (score, score)),
+    ]
+}
+
+proptest! {
+    /// The bound covers the scores of the registered `ext/default.c` scorers, not only of the
+    /// transcription in [`reference_score`].
+    #[test]
+    fn bound_covers_the_registered_c_scorers(
+        scorer in bounded_scorer(),
+        (leaf, r) in leaf_result(),
+        (score, max_doc_score) in at_or_below_max(),
+        max_term_freq in norm(),
+        doc_len in norm(),
+        avg_doc_len in prop_oneof![Just(0.0), 0.0f64..4.0, 0.0f64..1e9],
+    ) {
+        let bound = constant_leaf_bound(scorer, leaf, f64::from(max_doc_score), avg_doc_len)
+            .expect("a bounded scorer");
+        let doc = Doc { score, max_term_freq, doc_len };
+        let score = c_score(scorer, r, doc, avg_doc_len);
+        prop_assert!(score <= bound, "{scorer:?} {leaf:?} {r:?} {doc:?}: {score} > {bound}");
+    }
+}
+
 /// The bound is not looser than it needs to be: some document reaches it exactly.
 #[test]
 fn bound_is_reached() {
