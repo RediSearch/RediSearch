@@ -595,8 +595,9 @@ where
         &mut self,
         min_competitive_score: MinCompetitiveScore,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        let skip_multi = self.reader.has_duplicates();
         debug_assert!(
-            !self.reader.has_duplicates(),
+            !(skip_multi && self.reader.reports_score_bounds()),
             "a reader that reports score bounds must yield each document once"
         );
         if self.at_eos {
@@ -607,6 +608,9 @@ where
             .reader
             .next_record_with_threshold(&mut self.result, min_competitive_score)?
         {
+            if skip_multi && self.last_doc_id == self.result.doc_id {
+                continue;
+            }
             if check_expiration && self.is_current_doc_expired() {
                 continue;
             }

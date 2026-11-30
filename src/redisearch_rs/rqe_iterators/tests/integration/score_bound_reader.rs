@@ -331,6 +331,58 @@ fn thresholded_read_drops_records_through_the_default_reader_method() {
     assert_eq!(log.borrow().blocks_skipped, 0);
 }
 
+/// A multi-value index: several records per document, and no score bounds, so the trait's
+/// defaults for every bound hook run.
+struct MultiValueReader(BlockedReader);
+
+impl IndexReader<'static> for MultiValueReader {
+    fn next_record(&mut self, result: &mut RSIndexResult<'static>) -> std::io::Result<bool> {
+        self.0.next_record(result)
+    }
+
+    fn seek_record(
+        &mut self,
+        doc_id: DocId,
+        result: &mut RSIndexResult<'static>,
+    ) -> std::io::Result<bool> {
+        self.0.seek_record(doc_id, result)
+    }
+
+    fn skip_to(&mut self, doc_id: DocId) -> bool {
+        self.0.skip_to(doc_id)
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+
+    fn unique_docs(&self) -> u64 {
+        self.0.unique_docs()
+    }
+
+    fn has_duplicates(&self) -> bool {
+        true
+    }
+
+    fn flags(&self) -> IndexFlags {
+        self.0.flags()
+    }
+
+    fn needs_revalidation(&self) -> bool {
+        self.0.needs_revalidation()
+    }
+}
+
+#[test]
+fn thresholded_read_yields_a_multi_value_document_once() {
+    let reader = MultiValueReader(BlockedReader::new(vec![
+        Block::tight(&[(1, 0.6), (1, 0.9), (2, 0.7)]),
+        Block::tight(&[(2, 0.8), (3, 0.5)]),
+    ]));
+    let mut it = ContractChecker::new(iterator(reader));
+    assert_eq!(drain_above(&mut it, threshold(0.5)), [1, 2, 3]);
+}
+
 /// Reports the listed documents as expired.
 struct ExpiringDocs(Vec<DocId>);
 
