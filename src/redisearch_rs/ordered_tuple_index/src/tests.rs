@@ -45,6 +45,12 @@ fn stream(idx: &TupleIndex, prefix: &[Value<'_>], range: NumericRange) -> Stream
     builder.build()
 }
 
+/// Retire `docs`: scan for their pairs, which are all that `live` reports gone, and remove them.
+fn retire(idx: &mut TupleIndex, docs: impl IntoIterator<Item = u64>) -> Collected {
+    let dead: BTreeSet<u64> = docs.into_iter().collect();
+    idx.collect_garbage(&|doc| !dead.contains(&doc))
+}
+
 fn drain(mut stream: Stream) -> Vec<(u64, f64)> {
     std::iter::from_fn(|| stream.next().map(|doc| (doc, stream.value().unwrap()))).collect()
 }
@@ -161,49 +167,43 @@ fn grouped_postings_accept_out_of_order_and_wide_ids_and_release_prefixes() {
         [1, 2, 4, u64::from(u32::MAX) + 1, u64::MAX]
     );
     for id in doc_ids {
-        let mut removed = 0;
-        idx.remove_document(id, |key| {
-            assert_eq!(read_numeric(key.suffix), Some(-32.));
-            assert_eq!(read_tag(key.prefix).unwrap().0.as_ref(), b"shared");
-            removed += 1;
-        });
-        assert_eq!(removed, 1);
+        let collected = retire(&mut idx, [id]);
+        assert_eq!(
+            collected,
+            Collected {
+                pairs: 1,
+                bytes: idx.prefix(&[T(b"shared")]).unwrap().len() + 8,
+                stale: 0
+            }
+        );
     }
     assert!(idx.is_empty());
     assert_eq!(idx.num_prefixes(), 0);
-    assert!(idx.prefix_by_id.is_empty());
-    assert!(idx.by_document.is_empty());
     idx.insert(4, &row).unwrap();
     assert_eq!(idx.matching_docs(&row, Unbounded, Unbounded).unwrap(), [4]);
 }
 
 #[test]
-fn completing_a_bulk_load_releases_substantial_reverse_capacity() {
+fn collecting_a_document_removes_every_one_of_its_values() {
     let mut idx = TupleIndex::new(vec![Kind::Numeric]).unwrap();
     let doc = 8;
     for n in 0..200 {
         idx.insert(doc, &[N(f64::from(n))]).unwrap();
     }
-    let reverse = idx.by_document.get_mut(&doc).unwrap();
-    reverse.reserve(1024);
-    let before = reverse.capacity();
-    idx.finish_initial_document(doc);
-    assert!(idx.by_document[&doc].capacity() < before);
-    assert_eq!(idx.len(), 200);
-    assert!(idx.contains_document(doc));
+    idx.insert(9, &[N(1.)]).unwrap();
+    assert_eq!(idx.len(), 201);
 
-    // A later append and eventual removal use exactly the same encoded references.
-    idx.insert(doc, &[N(500.)]).unwrap();
-    let mut removed = 0;
-    idx.remove_document(doc, |_| removed += 1);
-    assert_eq!(removed, 201);
-    assert!(!idx.contains_document(doc));
-    assert_eq!(idx.num_prefixes(), 0);
+    let collected = retire(&mut idx, [doc]);
+    assert_eq!(collected.pairs, 200);
+    assert_eq!(collected.bytes, 200 * 8);
+    assert_eq!(idx.len(), 1);
+    assert_eq!(idx.matching_docs(&[], Unbounded, Unbounded).unwrap(), [9]);
 
-    idx.insert(doc, &[N(1.)]).unwrap();
-    let tiny_capacity = idx.by_document[&doc].capacity();
-    idx.finish_initial_document(doc);
-    assert_eq!(idx.by_document[&doc].capacity(), tiny_capacity);
+    assert_eq!(
+        retire(&mut idx, [doc]),
+        Collected::default(),
+        "a second pass finds nothing"
+    );
 }
 
 #[test]
@@ -252,9 +252,7 @@ fn distinct_tuples_with_shared_prefixes_keep_logical_key_order_and_interval_edge
         )
     };
     assert_eq!(selected(&idx), expected(false));
-    for id in (1..240).step_by(2) {
-        idx.remove_document(id, |_| {});
-    }
+    retire(&mut idx, (1..240).step_by(2));
     assert_eq!(selected(&idx), expected(true));
     assert_eq!(idx.len(), 480);
 }
@@ -465,9 +463,7 @@ fn a_stream_keeps_its_snapshot_while_the_index_changes() {
     assert_eq!(s.next(), Some(1));
     // As a writer would between two cursor reads: retire some read and some unread documents,
     // and add new ones, splitting and copying the leaves the stream holds.
-    for doc in (1..=n).step_by(2) {
-        idx.remove_document(doc, |_| {});
-    }
+    retire(&mut idx, (1..=n).step_by(2));
     for doc in n + 1..=2 * n {
         idx.insert(doc, &[T(b"m"), N((doc % 500) as f64)]).unwrap();
     }
@@ -531,18 +527,14 @@ fn retirement_removes_postings_from_any_chunk_and_leaf() {
         }
     };
     check(&idx, &model);
-    for &doc in docs.iter().step_by(3) {
-        let mut removed = 0;
-        idx.remove_document(doc, |key| {
-            assert_eq!(key.suffix.len(), 8);
-            removed += 1;
-        });
-        assert_eq!(removed, model.remove(&doc).map_or(0, |vs| vs.len()));
-    }
+    let retired: Vec<u64> = docs.iter().copied().step_by(3).collect();
+    let expected: usize = retired
+        .iter()
+        .map(|doc| model.remove(doc).map_or(0, |vs| vs.len()))
+        .sum();
+    assert_eq!(retire(&mut idx, retired).pairs, expected);
     check(&idx, &model);
-    for &doc in &docs {
-        idx.remove_document(doc, |_| {});
-    }
+    retire(&mut idx, docs.iter().copied());
     assert!(idx.is_empty());
     assert_eq!(idx.num_prefixes(), 0);
 }
@@ -580,9 +572,9 @@ fn tag_final_components_keep_one_doc_run_per_tag() {
             .len(),
         LEAF_MAX + 10
     );
-    for doc in 0..(LEAF_MAX as u64 + 10) {
-        idx.remove_document(doc, |key| assert!(!key.suffix.is_empty()));
-    }
+    let before = idx.len();
+    let collected = retire(&mut idx, 0..(LEAF_MAX as u64 + 10));
+    assert_eq!(collected.pairs, before);
     assert!(idx.is_empty());
     assert_eq!(idx.num_prefixes(), 0);
 }
@@ -610,11 +602,18 @@ fn a_model_of_random_writes_agrees_with_every_read() {
     let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
     let mut rng = Rng(7);
     let mut model = BTreeMap::<u64, BTreeSet<(u8, u64)>>::new();
+    // Document IDs are never reused, so a retired one is not written again.
+    let mut retired = BTreeSet::new();
     for round in 0..40 {
+        let mut dead = BTreeSet::new();
         for _ in 0..500 {
             let doc = rng.below(4000);
+            if retired.contains(&doc) {
+                continue;
+            }
             if model.contains_key(&doc) && rng.below(3) == 0 {
-                idx.remove_document(doc, |_| {});
+                dead.insert(doc);
+                retired.insert(doc);
                 model.remove(&doc);
                 continue;
             }
@@ -627,6 +626,7 @@ fn a_model_of_random_writes_agrees_with_every_read() {
                 .is_some();
             assert_eq!(fresh, model.entry(doc).or_default().insert((prefix, value)));
         }
+        retire(&mut idx, dead);
         let pairs: usize = model.values().map(BTreeSet::len).sum();
         assert_eq!(idx.len(), pairs);
         let lo = rng.below(5000) as f64;
@@ -656,9 +656,7 @@ fn a_shrunken_run_returns_inline() {
     }
     assert!(run(&idx, &[T(b"p")]).leaf_sizes().is_some());
     let removed = INLINE_MAX as u64 / 2 + 1;
-    for doc in 0..removed {
-        idx.remove_document(doc, |_| {});
-    }
+    retire(&mut idx, 0..removed);
     assert_eq!(
         run(&idx, &[T(b"p")]).leaf_sizes(),
         None,
@@ -680,9 +678,7 @@ fn small_leaves_merge_after_retirement() {
     assert_eq!(run(&idx, &[]).leaf_sizes().unwrap().len(), 2);
     // Removing most of both leaves merges what is left into one.
     let keep = LEAF_MERGE_BELOW as u64 / 2;
-    for doc in keep..n - keep {
-        idx.remove_document(doc, |_| {});
-    }
+    retire(&mut idx, keep..n - keep);
     assert_eq!(
         run(&idx, &[]).leaf_sizes().unwrap(),
         [2 * keep as usize + 1],
@@ -698,4 +694,322 @@ fn small_leaves_merge_after_retirement() {
         .map(|(_, v)| v)
         .collect();
     assert_eq!(values.len(), remaining.len());
+}
+
+/// The deltas of every posting list `live` finds a gone document in, in key order.
+fn scan_all(idx: &TupleIndex, live: &impl Liveness) -> Vec<RunDelta> {
+    let mut snapshots = Vec::new();
+    assert!(!idx.snapshot_after(&mut GcCursor::default(), live, || false, &mut snapshots));
+    snapshots.into_iter().filter_map(|s| s.scan(live)).collect()
+}
+
+fn dead_entries(delta: &RunDelta) -> Vec<Entry> {
+    match &delta.dead {
+        Dead::Inline(entries) => entries.clone(),
+        Dead::Leaves(leaves) => {
+            let mut all: Vec<Entry> = leaves.iter().flat_map(|l| l.entries.clone()).collect();
+            all.sort_unstable();
+            all
+        }
+    }
+}
+
+#[test]
+fn a_scan_finds_the_dead_entries_of_inline_runs_chunks_and_leaves() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
+    // `small` stays inline, `chunked` is one leaf of several chunks, `wide` has several leaves.
+    for doc in 0..5 {
+        idx.insert(doc, &[T(b"small"), N(doc as f64)]).unwrap();
+    }
+    for doc in 0..(3 * CHUNK as u64 + 7) {
+        idx.insert(doc, &[T(b"chunked"), N((doc % 11) as f64)])
+            .unwrap();
+    }
+    let wide = 2 * LEAF_MAX as u64 + 5;
+    for doc in 0..wide {
+        idx.insert(doc, &[T(b"wide"), N((wide - doc) as f64)])
+            .unwrap();
+    }
+    assert_eq!(run(&idx, &[T(b"small")]).leaf_sizes(), None);
+    assert_eq!(run(&idx, &[T(b"chunked")]).leaf_sizes().unwrap().len(), 1);
+    assert!(run(&idx, &[T(b"wide")]).leaf_sizes().unwrap().len() > 1);
+
+    let live = |doc: u64| doc % 7 != 3;
+    let deltas = scan_all(&idx, &live);
+    assert_eq!(deltas.len(), 3);
+    for (delta, name, count) in [
+        (&deltas[0], "chunked", 3 * CHUNK as u64 + 7),
+        (&deltas[1], "small", 5),
+        (&deltas[2], "wide", wide),
+    ] {
+        assert_eq!(delta.prefix, idx.prefix(&[T(name.as_bytes())]).unwrap());
+        assert!(delta.tag.is_empty());
+        let expected: Vec<u64> = (0..count).filter(|d| d % 7 == 3).collect();
+        let found: Vec<u64> = dead_entries(delta).iter().map(|e| e.0).collect();
+        assert_eq!(found, expected, "{name}");
+        assert_eq!(delta.num_dead(), expected.len());
+        assert_eq!(
+            delta.doc_span(),
+            Some((expected[0], *expected.last().unwrap()))
+        );
+    }
+    assert!(matches!(deltas[1].dead, Dead::Inline(_)));
+    let Dead::Leaves(leaves) = &deltas[2].dead else {
+        panic!("a leaf run");
+    };
+    assert!(leaves.len() > 1, "dead entries sit in every leaf");
+    assert!(leaves.windows(2).all(|w| w[0].index < w[1].index));
+
+    // What the scan found is exactly what applying removes.
+    let mut total = Collected::default();
+    for delta in &deltas {
+        total.add(idx.apply(delta));
+    }
+    assert_eq!(total.pairs, deltas.iter().map(RunDelta::num_dead).sum());
+    assert_eq!(total.stale, 0);
+    assert_eq!(idx.len(), 5 + 3 * CHUNK + 7 + wide as usize - total.pairs);
+    assert!(scan_all(&idx, &live).is_empty(), "nothing is left to find");
+}
+
+#[test]
+fn a_document_straddling_chunks_is_collected_from_all_of_them() {
+    let mut idx = TupleIndex::new(vec![Kind::Numeric]).unwrap();
+    for doc in 1..4 {
+        idx.insert(doc, &[N(doc as f64)]).unwrap();
+    }
+    // Enough values for document 5 to span several chunks of the one leaf.
+    for value in 0..3 * CHUNK as u64 {
+        idx.insert(5, &[N(100. + value as f64)]).unwrap();
+    }
+    for doc in 6..9 {
+        idx.insert(doc, &[N(doc as f64)]).unwrap();
+    }
+    for doc in [1, 5, 7] {
+        idx.insert(doc, &[N(1000. + doc as f64)]).unwrap();
+    }
+    assert_eq!(run(&idx, &[]).leaf_sizes().unwrap().len(), 1);
+
+    let collected = retire(&mut idx, [5]);
+    assert_eq!(collected.pairs, 3 * CHUNK + 1);
+    assert_eq!(
+        idx.matching_docs(&[], Unbounded, Unbounded).unwrap(),
+        [1, 2, 3, 6, 7, 8]
+    );
+    let entries = run(&idx, &[]).entries(true);
+    assert_eq!(entries.len(), idx.len());
+    assert!(entries.iter().all(|e| e.0 != 5));
+    assert!(entries.is_sorted_by_key(|e| e.0), "document order is kept");
+}
+
+#[test]
+fn a_delta_for_a_leaf_that_changed_since_its_scan_is_skipped() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
+    let n = LEAF_MAX as u64 + 500;
+    for doc in 0..n {
+        idx.insert(doc, &[T(b"m"), N((doc % 300) as f64)]).unwrap();
+    }
+    let before = idx.matching_docs(&[T(b"m")], Unbounded, Unbounded).unwrap();
+    let live = |doc: u64| !doc.is_multiple_of(5);
+    let deltas = scan_all(&idx, &live);
+    assert_eq!(deltas.len(), 1);
+
+    // Another cycle removes other documents first, which rewrites the leaves.
+    let other = retire(&mut idx, (0..n).filter(|d| d % 5 == 1));
+    assert!(other.pairs > 0);
+
+    let applied = idx.apply(&deltas[0]);
+    assert_eq!(
+        applied.pairs, 0,
+        "the leaves are not the ones that were scanned"
+    );
+    assert!(applied.stale > 0);
+    let after = idx.matching_docs(&[T(b"m")], Unbounded, Unbounded).unwrap();
+    assert!(after.iter().any(|d| d % 5 == 0), "nothing was removed");
+    assert_eq!(after.len(), before.len() - other.pairs);
+
+    // The next scan sees the new generations and collects.
+    let again = idx.collect_garbage(&live);
+    assert_eq!(again.pairs, (0..n).filter(|d| d % 5 == 0).count());
+    assert_eq!(again.stale, 0);
+}
+
+#[test]
+fn appending_does_not_invalidate_a_scanned_leaf() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
+    let n = LEAF_MAX as u64 / 2;
+    for doc in 0..n {
+        idx.insert(doc, &[T(b"m"), N((doc % 300) as f64)]).unwrap();
+    }
+    let live = |doc: u64| !doc.is_multiple_of(4);
+    let deltas = scan_all(&idx, &live);
+    for doc in n..n + 100 {
+        idx.insert(doc, &[T(b"m"), N(5.)]).unwrap();
+    }
+    let applied = idx.apply(&deltas[0]);
+    assert_eq!(applied.stale, 0);
+    assert_eq!(applied.pairs, (0..n).filter(|d| d % 4 == 0).count());
+    assert_eq!(idx.len(), (n as usize - applied.pairs) + 100);
+}
+
+#[test]
+fn a_stale_inline_delta_is_skipped_after_the_run_grew_into_leaves() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
+    for doc in 0..INLINE_MAX as u64 {
+        idx.insert(doc, &[T(b"p"), N(doc as f64)]).unwrap();
+    }
+    let live = |doc: u64| doc != 2;
+    let deltas = scan_all(&idx, &live);
+    assert!(matches!(deltas[0].dead, Dead::Inline(_)));
+    idx.insert(99, &[T(b"p"), N(99.)]).unwrap();
+    assert!(run(&idx, &[T(b"p")]).leaf_sizes().is_some());
+    let applied = idx.apply(&deltas[0]);
+    assert_eq!((applied.pairs, applied.stale), (0, 1));
+    assert_eq!(idx.collect_garbage(&live).pairs, 1);
+}
+
+#[test]
+fn a_scan_resumes_after_the_last_prefix_it_visited() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
+    for p in 0..20u8 {
+        for doc in 0..3 {
+            idx.insert(doc, &[T(&[b'a' + p]), N(1.)]).unwrap();
+        }
+    }
+    let live = |_: u64| false;
+    let mut cursor = GcCursor::default();
+    let mut seen = Vec::new();
+    let mut rounds = 0;
+    loop {
+        let mut found = Vec::new();
+        let mut visited = 0;
+        let more = idx.snapshot_after(
+            &mut cursor,
+            &live,
+            || {
+                visited += 1;
+                visited == 3
+            },
+            &mut found,
+        );
+        assert!(found.len() <= 3);
+        seen.extend(
+            found
+                .into_iter()
+                .filter_map(|s| s.scan(&live))
+                .map(|d| d.prefix),
+        );
+        rounds += 1;
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(rounds, 7);
+    let expected: Vec<Vec<u8>> = (0..20u8)
+        .map(|p| idx.prefix(&[T(&[b'a' + p])]).unwrap())
+        .collect();
+    assert_eq!(seen, expected, "every prefix once, in key order");
+}
+
+/// A [`Liveness`] that counts the documents it was asked about.
+struct Counting(std::cell::Cell<usize>);
+
+impl Liveness for Counting {
+    fn exists(&self, _: u64) -> bool {
+        self.0.set(self.0.get() + 1);
+        true
+    }
+
+    fn any_gone(&self, _: u64, _: u64) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_range_with_no_gone_document_is_not_decoded() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
+    for doc in 0..2 * LEAF_MAX as u64 {
+        idx.insert(doc, &[T(b"wide"), N((doc % 1000) as f64)])
+            .unwrap();
+    }
+    let live = Counting(std::cell::Cell::new(0));
+    assert!(scan_all(&idx, &live).is_empty());
+    assert_eq!(live.0.get(), 0, "no chunk was read");
+}
+
+#[test]
+fn emptied_tags_and_prefixes_are_dropped() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Tag]).unwrap();
+    // One tag run stays inline, the other becomes leaves.
+    for doc in 0..3 {
+        idx.insert(doc, &[T(b"red"), T(b"steel")]).unwrap();
+    }
+    for doc in 0..(LEAF_MAX as u64 + 10) {
+        idx.insert(doc, &[T(b"red"), T(b"wood")]).unwrap();
+    }
+    idx.insert(5000, &[T(b"blue"), T(b"steel")]).unwrap();
+    let groups = |idx: &TupleIndex, prefix: &[Value<'_>]| {
+        idx.groups(prefix, Unbounded, Unbounded).unwrap().count()
+    };
+    assert_eq!(groups(&idx, &[T(b"red")]), 2);
+
+    // Document 0..3 hold both tags; retiring the run of "steel" drops only that tag.
+    let collected = retire(&mut idx, 0..3);
+    assert_eq!(collected.pairs, 6);
+    assert_eq!(groups(&idx, &[T(b"red")]), 1);
+    assert_eq!(idx.num_prefixes(), 2);
+
+    // The rest empties the prefix of "red".
+    retire(&mut idx, 3..LEAF_MAX as u64 + 10);
+    assert_eq!(groups(&idx, &[T(b"red")]), 0);
+    assert_eq!(idx.num_prefixes(), 1);
+    assert_eq!(idx.len(), 1);
+
+    retire(&mut idx, [5000]);
+    assert!(idx.is_empty());
+    assert_eq!(idx.num_prefixes(), 0);
+}
+
+#[test]
+fn tag_runs_of_leaves_are_collected() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Tag]).unwrap();
+    let n = 2 * LEAF_MAX as u64;
+    for doc in 0..n {
+        idx.insert(doc, &[T(b"red"), T(b"steel")]).unwrap();
+    }
+    let collected = retire(&mut idx, (0..n).filter(|d| d % 3 != 0));
+    let kept: Vec<u64> = (0..n).filter(|d| d % 3 == 0).collect();
+    assert_eq!(collected.pairs, n as usize - kept.len());
+    assert_eq!(
+        collected.bytes,
+        collected.pairs * (idx.prefix(&[T(b"red")]).unwrap().len() + b"steel\0\0".len())
+    );
+    assert_eq!(
+        idx.matching_docs(&[T(b"red"), T(b"steel")], Unbounded, Unbounded)
+            .unwrap(),
+        kept
+    );
+}
+
+#[test]
+fn a_suspended_stream_reads_the_leaves_it_held_after_they_are_collected() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
+    let n = 3 * LEAF_MAX as u64;
+    for doc in 1..=n {
+        idx.insert(doc, &[T(b"m"), N((doc % 700) as f64)]).unwrap();
+    }
+    let mut s = stream(&idx, &[T(b"m")], NumericRange::ALL);
+    assert_eq!(s.next(), Some(1));
+    // Collect most of what the stream has yet to read, merging and demoting leaves it holds.
+    retire(&mut idx, (2..=n).filter(|d| d % 50 != 0));
+    for doc in (2..=n).filter(|d| d % 50 != 0).take(5) {
+        assert_eq!(s.next(), Some(doc), "the snapshot still has it");
+        assert_eq!(s.value(), Some((doc % 700) as f64));
+    }
+    let now: Vec<u64> = std::iter::once(1)
+        .chain((2..=n).filter(|d| d % 50 == 0))
+        .collect();
+    assert_eq!(
+        idx.matching_docs(&[T(b"m")], Unbounded, Unbounded).unwrap(),
+        now
+    );
 }

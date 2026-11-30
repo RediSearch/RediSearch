@@ -22,7 +22,9 @@ pub use constraint::{Constraint, TagSet};
 pub use error::IndexError;
 pub use index::{Element, IndexDelta, NestedIndex};
 pub use schema::{CollectError, MAX_LEVELS, SchemaError, TagLevel};
-// The value type of a tag terminal.
-pub use ordered_tuple_index::{Stream, StreamBuilder};
+// What a garbage collection cycle exchanges with the index, and what a query reads.
+pub use ordered_tuple_index::{
+    Collected, Dead, GcCursor, LeafDead, Liveness, RunDelta, Snapshot, Stream, StreamBuilder,
+};
 pub use tag_index::Tag;
 pub use terminal::{FloatCompression, TerminalKind, TerminalValue};

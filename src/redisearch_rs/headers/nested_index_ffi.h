@@ -135,15 +135,6 @@ struct NestedIndex *NestedIndex_New(const size_t *max_cardinality, size_t num_le
 size_t NestedIndex_NumTerminals(const struct NestedIndex *index);
 
 /**
- * Reclaim the tuples belonging to a retired document. Returns signed statistics deltas.
- *
- * # Safety
- *
- * 1. `index` is a valid pointer returned by [`NestedIndex_New`], held exclusively.
- */
-struct NestedIndexOutcome NestedIndex_RemoveDocument(struct NestedIndex *index, t_docId doc_id);
-
-/**
  * Drop the keys pushed since the last finished element, for an element the loader skips.
  *
  * # Safety

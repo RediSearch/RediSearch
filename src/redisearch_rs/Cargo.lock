@@ -1112,6 +1112,7 @@ dependencies = [
  "inverted_index",
  "lending-iterator",
  "libc",
+ "nested_index",
  "nix",
  "nul_terminated_bytes",
  "numeric_range_tree",
@@ -1749,8 +1750,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 name = "ordered_tuple_index"
 version = "0.0.1"
 dependencies = [
+ "serde",
+ "serde_bytes",
  "thin_vec",
- "varint",
 ]
 
 [[package]]

@@ -9,14 +9,14 @@
 
 use crate::util::{elements, item, materials, priced, tag, tag_value};
 use nested_index::query::{Branch, TerminalFilter};
-use nested_index::{Constraint, TagSet};
+use nested_index::{Collected, Constraint, TagSet};
 use nested_index::{Element, IndexError, NestedIndex, TerminalValue};
 use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use timeout::NoTimeoutChecker;
 
 #[test]
-fn document_removal_releases_paths_and_reverses_deltas() {
+fn garbage_collection_releases_paths_and_the_bytes_indexing_reported() {
     let mut index = priced(Some(1));
     let mut bytes = 0;
     for doc in [1, 2] {
@@ -31,19 +31,45 @@ fn document_removal_releases_paths_and_reverses_deltas() {
             )
             .unwrap();
         assert_eq!(delta.records, 2);
-        bytes += delta.size_delta;
+        bytes += delta.size_delta as usize;
     }
     assert_eq!(index.num_paths(), 1);
-    let d1 = index.remove_document(1);
+    // Retired documents only count as gone to a scan.
+    assert_eq!(index.num_records(), 4);
+
+    let first = index.collect_garbage(&|doc: u64| doc != 1);
+    assert_eq!((first.pairs, first.stale), (2, 0));
     assert_eq!(index.num_paths(), 1);
-    let d2 = index.remove_document(2);
-    assert_eq!(d1.size_delta + d2.size_delta, -bytes);
+    assert_eq!(index.num_records(), 2);
+    let second = index.collect_garbage(&|doc: u64| doc > 2);
+    assert_eq!(second.pairs, 2, "document 1 was already collected");
+    assert_eq!(first.bytes + second.bytes, bytes);
     assert_eq!(index.num_paths(), 0);
     assert_eq!(index.num_records(), 0);
-    assert_eq!(index.remove_document(2).records, 0);
+    assert_eq!(
+        index.collect_garbage(&|doc: u64| doc > 2),
+        Collected::default()
+    );
     index
         .index_document(3, &elements(&[item("red", "M", 25.)]))
         .unwrap();
+}
+
+#[test]
+fn a_retired_path_counts_against_a_cardinality_limit_until_it_is_collected() {
+    let mut index = priced(Some(1));
+    index
+        .index_document(1, &elements(&[item("red", "M", 20.0)]))
+        .unwrap();
+    let large = [item("red", "L", 30.0)];
+    let blocked = elements(&large);
+    // Document 1 is retired, but its path is still in the index.
+    assert_eq!(
+        index.index_document(2, &blocked).err(),
+        Some(IndexError::CardinalityExceeded { level: 1, max: 1 })
+    );
+    index.collect_garbage(&|doc: u64| doc != 1);
+    assert!(index.index_document(2, &blocked).is_ok());
 }
 
 #[test]

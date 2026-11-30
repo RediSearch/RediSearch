@@ -16,6 +16,7 @@
 //! run of documents per distinct tag. A query selects prefixes in key order and then reads the
 //! chosen runs lazily through a [`Stream`].
 
+mod gc;
 mod run;
 mod stream;
 
@@ -24,9 +25,10 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::Arc;
 
-use run::{Run, put_number, take_number};
-use varint::VarintEncode;
+use run::Run;
 
+pub use gc::{Collected, Dead, GcCursor, LeafDead, Liveness, RunDelta, Snapshot};
+pub use run::Entry;
 pub use stream::{Stream, StreamBuilder};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,8 +140,6 @@ enum Tails {
 }
 
 struct PrefixState {
-    /// The handle reverse records use to find this prefix again.
-    id: u64,
     tails: Tails,
 }
 
@@ -170,20 +170,7 @@ impl<'s> Group<'s> {
 pub struct TupleIndex {
     schema: Vec<Kind>,
     prefixes: BTreeMap<Arc<[u8]>, PrefixState>,
-    prefix_by_id: BTreeMap<u64, Arc<[u8]>>,
-    next_prefix_id: u64,
-    // Per-document stream of (varint prefix ID, losslessly encoded final value).
-    // Compact even when numeric values are all distinct.
-    by_document: BTreeMap<u64, Vec<u8>>,
     pairs: usize,
-}
-
-fn append_id(out: &mut Vec<u8>, value: u64) {
-    value.write_as_varint(out).expect("Vec accepts all bytes");
-}
-
-fn take_id(rest: &mut &[u8]) -> u64 {
-    varint::read(rest).expect("internally encoded tuple reference")
 }
 
 // Encode one component so lexicographic byte order agrees with its typed order.
@@ -324,10 +311,7 @@ impl TupleIndex {
         Ok(Self {
             schema,
             prefixes: BTreeMap::new(),
-            prefix_by_id: BTreeMap::new(),
-            next_prefix_id: 0,
             pairs: 0,
-            by_document: BTreeMap::new(),
         })
     }
 
@@ -354,54 +338,32 @@ impl TupleIndex {
         let head_bytes = self.prefix(&values[..values.len() - 1])?;
         let mut tail = Vec::new();
         append(&mut tail, self.final_kind(), values[values.len() - 1])?;
-        let (head, prefix_id) =
-            if let Some((head, state)) = self.prefixes.get_key_value(head_bytes.as_slice()) {
-                (head.clone(), state.id)
-            } else {
-                let head: Arc<[u8]> = head_bytes.into();
-                let id = self.next_prefix_id;
-                self.next_prefix_id = self
-                    .next_prefix_id
-                    .checked_add(1)
-                    .expect("exhausted 64-bit prefix IDs");
-                let tails = match self.final_kind() {
-                    Kind::Numeric => Tails::Numeric(Run::new()),
-                    Kind::Tag => Tails::Tags(Box::default()),
-                };
-                self.prefixes
-                    .insert(head.clone(), PrefixState { id, tails });
-                self.prefix_by_id.insert(id, head.clone());
-                (head, id)
+        let head = if let Some((head, _)) = self.prefixes.get_key_value(head_bytes.as_slice()) {
+            head.clone()
+        } else {
+            let head: Arc<[u8]> = head_bytes.into();
+            let tails = match self.final_kind() {
+                Kind::Numeric => Tails::Numeric(Run::new()),
+                Kind::Tag => Tails::Tags(Box::default()),
             };
+            self.prefixes.insert(head.clone(), PrefixState { tails });
+            head
+        };
         let state = self.prefixes.get_mut(&*head).expect("indexed prefix");
-        let reverse = self.by_document.entry(doc).or_default();
         let inserted = match &mut state.tails {
             Tails::Numeric(run) => {
                 let value = u64::from_be_bytes(tail.as_slice().try_into().expect("eight bytes"));
-                let inserted = run.insert((doc, value), true);
-                if inserted {
-                    append_id(reverse, prefix_id);
-                    put_number(reverse, value);
-                }
-                inserted
+                run.insert((doc, value), true)
             }
-            Tails::Tags(map) => {
-                let inserted = match map.get_mut(tail.as_slice()) {
-                    Some(run) => run.insert((doc, 0), false),
-                    None => {
-                        let mut run = Run::new();
-                        run.insert((doc, 0), false);
-                        map.insert(tail.clone().into_boxed_slice(), run);
-                        true
-                    }
-                };
-                if inserted {
-                    append_id(reverse, prefix_id);
-                    append_id(reverse, tail.len() as u64);
-                    reverse.extend_from_slice(&tail);
+            Tails::Tags(map) => match map.get_mut(tail.as_slice()) {
+                Some(run) => run.insert((doc, 0), false),
+                None => {
+                    let mut run = Run::new();
+                    run.insert((doc, 0), false);
+                    map.insert(tail.clone().into_boxed_slice(), run);
+                    true
                 }
-                inserted
-            }
+            },
         };
         if !inserted {
             return Ok(None);
@@ -418,73 +380,6 @@ impl TupleIndex {
     }
     pub fn num_prefixes(&self) -> usize {
         self.prefixes.len()
-    }
-
-    pub fn contains_document(&self, doc: u64) -> bool {
-        self.by_document.contains_key(&doc)
-    }
-
-    /// Release substantial spare reverse-reference capacity after a whole document is
-    /// loaded. Keep the growth headroom for incremental writes. Small reallocations are
-    /// unlikely to cross an allocator size class or repay the copy.
-    pub fn finish_initial_document(&mut self, doc: u64) {
-        if let Some(reverse) = self.by_document.get_mut(&doc) {
-            let capacity = reverse.capacity();
-            let spare = capacity - reverse.len();
-            if spare >= 128 && spare >= capacity / 8 {
-                reverse.shrink_to_fit();
-            }
-        }
-    }
-
-    /// Remove exactly the indexed observations belonging to this document.
-    ///
-    /// A [`Stream`] built before the removal keeps reading the postings it selected.
-    pub fn remove_document(&mut self, doc: u64, mut removed: impl FnMut(KeyView<'_>)) {
-        let Some(reverse) = self.by_document.remove(&doc) else {
-            return;
-        };
-        let mut rest = reverse.as_slice();
-        while !rest.is_empty() {
-            let id = take_id(&mut rest);
-            let head = self.prefix_by_id[&id].clone();
-            let state = self.prefixes.get_mut(&*head).expect("live prefix");
-            let now_empty = match &mut state.tails {
-                Tails::Numeric(run) => {
-                    let mut pos = 0;
-                    let value = take_number(rest, &mut pos);
-                    rest = &rest[pos..];
-                    removed(KeyView {
-                        prefix: &head,
-                        suffix: &value.to_be_bytes(),
-                    });
-                    let found = run.remove((doc, value), true);
-                    debug_assert!(found, "reverse entry refers to live posting");
-                    run.is_empty()
-                }
-                Tails::Tags(map) => {
-                    let len = take_id(&mut rest) as usize;
-                    let (tag, next) = rest.split_at(len);
-                    rest = next;
-                    removed(KeyView {
-                        prefix: &head,
-                        suffix: tag,
-                    });
-                    let run = map.get_mut(tag).expect("live reverse entry");
-                    let found = run.remove((doc, 0), false);
-                    debug_assert!(found, "reverse entry refers to live posting");
-                    if run.is_empty() {
-                        map.remove(tag);
-                    }
-                    map.is_empty()
-                }
-            };
-            if now_empty {
-                self.prefixes.remove(&*head);
-                self.prefix_by_id.remove(&id);
-            }
-            self.pairs -= 1;
-        }
     }
 
     /// Match an exact leading prefix and optional bounds on its next component.

@@ -157,12 +157,10 @@ fn a_resumed_iterator_keeps_its_snapshot_after_the_index_changes() {
         assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(doc));
     }
     let it = Box::new(it);
-    // As a cursor does between reads: suspend under the lock, release it, let writers retire
-    // and add documents, then resume under a new lock.
+    // As a cursor does between reads: suspend under the lock, release it, let collection drop
+    // retired documents and writers add documents, then resume under a new lock.
     let suspended = <NestedPostings<'_> as rqe_iterators::RQEIteratorBoxed<'_>>::suspend(it);
-    for doc in (1..=DOCS).step_by(2) {
-        idx.remove_document(doc, |_| {});
-    }
+    idx.collect_garbage(&|doc: u64| doc > DOCS || doc % 2 == 0);
     for doc in DOCS + 1..=2 * DOCS {
         idx.insert(doc, &[Value::Tag(b"m"), Value::Numeric(1.)])
             .unwrap();

@@ -9,5 +9,6 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_bytes.workspace = true
 thin_vec.workspace = true
-varint.workspace = true

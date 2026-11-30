@@ -245,15 +245,6 @@ fn a_tag_terminal_counts_its_records() {
     assert_eq!(outcome.new_terminals, 2);
     assert_eq!(outcome.records, 3);
     assert!(outcome.size_delta > 0);
-    // SAFETY: the test exclusively owns the live index.
-    let removed = unsafe { nested_index_ffi::NestedIndex_RemoveDocument(index, 1) };
-    assert_eq!(removed.records, -outcome.records);
-    assert_eq!(removed.size_delta, -outcome.size_delta);
-    // SAFETY: the index remains live after removal.
-    assert_eq!(unsafe { NestedIndex_NumTerminals(index) }, 0);
-    // SAFETY: the test still owns the live index.
-    let again = unsafe { nested_index_ffi::NestedIndex_RemoveDocument(index, 1) };
-    assert_eq!(again, NestedIndexOutcome::default());
     // SAFETY: both were created above and are freed once.
     unsafe {
         NestedRows_Free(rows);

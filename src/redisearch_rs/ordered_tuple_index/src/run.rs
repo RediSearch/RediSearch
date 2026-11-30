@@ -17,13 +17,16 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::gc::{Dead, Liveness};
 
 use thin_vec::ThinVec;
 
 /// A `(document ID, order-preserving encoding of the final value)` pair.
 ///
 /// The value is zero for a run whose final component is part of its key (a tag).
-pub(crate) type Entry = (u64, u64);
+pub type Entry = (u64, u64);
 
 /// The most entries an inline run holds before it becomes a [`Leaf`].
 pub(crate) const INLINE_MAX: usize = 16;
@@ -35,6 +38,13 @@ pub(crate) const CHUNK: usize = 64;
 pub(crate) const LEAF_MAX: usize = 2048;
 /// A leaf that shrinks below this merges with a neighbour, when the two fit in half a leaf.
 pub(crate) const LEAF_MERGE_BELOW: usize = LEAF_MAX / 8;
+
+/// The next [`Leaf::generation`]. Shared by every index in the process, so two leaves never carry
+/// the same one until the counter wraps, which takes about four billion leaf rewrites.
+fn next_generation() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -142,6 +152,10 @@ pub(crate) struct Leaf {
     /// The entry encoded last, which an append extends.
     pub(crate) last: Entry,
     pub(crate) len: u32,
+    /// Names this leaf's contents as a garbage collection scan saw them, among every leaf that
+    /// ever stood at its position in its run. Appends keep it, as they move no entry. Whatever
+    /// removes or moves entries gives the leaf a new one.
+    pub(crate) generation: u32,
     /// Never empty: an empty leaf is removed from its run.
     pub(crate) chunks: ThinVec<Chunk, u32>,
 }
@@ -159,6 +173,7 @@ impl Leaf {
             hi: entries.iter().map(|e| e.1).max().expect("nonempty"),
             last: *entries.last().expect("nonempty"),
             len: entries.len() as u32,
+            generation: next_generation(),
             chunks,
         }
     }
@@ -245,26 +260,67 @@ impl Leaf {
         self.replace_chunk(chunk, &entries, values);
     }
 
-    /// Remove `entry`, returning whether the leaf held it.
-    fn remove(&mut self, entry: Entry, values: bool) -> bool {
-        if entry.0 > self.last.0 {
-            return false;
-        }
-        for chunk in self.span(entry.0) {
-            let mut entries = self.decode(chunk, values);
-            let Some(i) = entries.iter().position(|e| *e == entry) else {
+    /// The first and last document of the leaf's entries, or `None` for an empty leaf.
+    pub(crate) fn doc_span(&self) -> Option<(u64, u64)> {
+        Some((self.chunks.first()?.first_doc, self.last.0))
+    }
+
+    /// The entries `live` reports gone, sorted. Skips every chunk that `live` rules clean without
+    /// decoding it.
+    pub(crate) fn dead_entries(&self, live: &impl Liveness, values: bool) -> Vec<Entry> {
+        let mut dead = Vec::new();
+        let mut scratch = Vec::new();
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            let upper = self.chunks.get(i + 1).map_or(self.last.0, |c| c.first_doc);
+            if !live.any_gone(chunk.first_doc, upper) {
                 continue;
-            };
-            entries.remove(i);
-            self.replace_chunk(chunk, &entries, values);
-            self.len -= 1;
-            if entry == self.last && self.len > 0 {
+            }
+            scratch.clear();
+            chunk.decode(values, &mut scratch);
+            dead.extend(scratch.iter().filter(|e| !live.exists(e.0)));
+        }
+        dead.sort_unstable();
+        dead
+    }
+
+    /// Remove every entry of `dead`, which is sorted, that the leaf holds, and return how many
+    /// it held. Re-encodes only the chunks that held one.
+    pub(crate) fn remove_dead(&mut self, dead: &[Entry], values: bool) -> usize {
+        let mut removed = 0;
+        let mut scratch = Vec::new();
+        let mut chunk = self.chunks.len();
+        while chunk > 0 {
+            chunk -= 1;
+            // A document with several values can straddle into the chunk before the one its
+            // first entry sits in, so the span is closed at the next chunk's first document.
+            let first = self.chunks[chunk].first_doc;
+            let upper = self
+                .chunks
+                .get(chunk + 1)
+                .map_or(self.last.0, |c| c.first_doc);
+            let at = dead.partition_point(|e| e.0 < first);
+            if dead.get(at).is_none_or(|e| e.0 > upper) {
+                continue;
+            }
+            scratch.clear();
+            self.chunks[chunk].decode(values, &mut scratch);
+            let before = scratch.len();
+            scratch.retain(|e| dead.binary_search(e).is_err());
+            if scratch.len() == before {
+                continue;
+            }
+            removed += before - scratch.len();
+            self.replace_chunk(chunk, &scratch, values);
+        }
+        if removed > 0 {
+            self.len -= removed as u32;
+            self.generation = next_generation();
+            if self.len > 0 {
                 let last = self.chunks.len() - 1;
                 self.last = *self.decode(last, values).last().expect("nonempty chunk");
             }
-            return true;
         }
-        false
+        removed
     }
 
     /// Two nonempty leaves, at the median value when the values differ and otherwise at the
@@ -335,7 +391,7 @@ impl Run {
         decode_chunk(bytes, values, out);
     }
 
-    fn inline(entries: &[Entry], values: bool) -> Self {
+    pub(crate) fn inline(entries: &[Entry], values: bool) -> Self {
         let mut bytes = Vec::new();
         encode_chunk(&mut bytes, entries, values);
         Self::Inline(ThinVec::from_slice(&bytes))
@@ -381,68 +437,111 @@ impl Run {
             }
         }
     }
+}
 
-    /// Remove `entry`, returning whether the run held it.
-    pub(crate) fn remove(&mut self, entry: Entry, values: bool) -> bool {
+/// Merge leaf `i` with the smaller neighbour that it fits with in half a leaf, if any. Returns
+/// the position of the merged leaf.
+fn merge_with_neighbour(
+    leaves: &mut ThinVec<Arc<Leaf>, u32>,
+    i: usize,
+    values: bool,
+) -> Option<usize> {
+    let fits = |j: usize| leaves[i].len + leaves[j].len <= (LEAF_MAX / 2) as u32;
+    let neighbour = [i.checked_sub(1), Some(i + 1)]
+        .into_iter()
+        .flatten()
+        .filter(|&j| j < leaves.len() && fits(j))
+        .min_by_key(|&j| leaves[j].len)?;
+    let (a, b) = (i.min(neighbour), i.max(neighbour));
+    leaves[a] = Arc::new(Leaf::merged(&leaves[a], &leaves[b], values));
+    leaves.remove(b);
+    Some(a)
+}
+
+impl Run {
+    /// A single leaf this small turns back into an inline run, and an empty run is the empty
+    /// inline run.
+    fn demote_if_small(&mut self, values: bool) {
         match self {
-            Self::Inline(bytes) => {
-                let mut entries = Vec::with_capacity(INLINE_MAX);
-                decode_chunk(bytes, values, &mut entries);
-                let Some(i) = entries.iter().position(|e| *e == entry) else {
-                    return false;
-                };
-                entries.remove(i);
-                *self = Self::inline(&entries, values);
-                true
-            }
-            Self::Leaves(leaves) => {
-                let value = entry.1;
-                let mut found = None;
-                for (i, slot) in leaves.iter_mut().enumerate() {
-                    if !(slot.lo <= value && value <= slot.hi) {
-                        continue;
-                    }
-                    let removed = if let Some(leaf) = Arc::get_mut(slot) {
-                        leaf.remove(entry, values)
-                    } else {
-                        // A reader holds the leaf: check before `make_mut` copies it.
-                        slot.contains(entry, values) && Arc::make_mut(slot).remove(entry, values)
-                    };
-                    if removed {
-                        found = Some(i);
-                        break;
-                    }
+            Self::Leaves(leaves) => match leaves.as_slice() {
+                [] => *self = Self::new(),
+                [only] if only.len as usize <= INLINE_DEMOTE => {
+                    *self = Self::inline(&only.entries(values), values);
                 }
-                let Some(i) = found else {
-                    return false;
-                };
-                let leaf = &leaves[i];
-                if leaf.len == 0 {
-                    leaves.remove(i);
-                } else if (leaf.len as usize) < LEAF_MERGE_BELOW {
-                    let fits = |j: usize| leaves[i].len + leaves[j].len <= (LEAF_MAX / 2) as u32;
-                    let neighbour = [i.checked_sub(1), Some(i + 1)]
-                        .into_iter()
-                        .flatten()
-                        .filter(|&j| j < leaves.len() && fits(j))
-                        .min_by_key(|&j| leaves[j].len);
-                    if let Some(j) = neighbour {
-                        let (a, b) = (i.min(j), i.max(j));
-                        leaves[a] = Arc::new(Leaf::merged(&leaves[a], &leaves[b], values));
-                        leaves.remove(b);
-                    }
-                }
-                match leaves.as_slice() {
-                    [] => *self = Self::new(),
-                    [only] if only.len as usize <= INLINE_DEMOTE => {
-                        *self = Self::inline(&only.entries(values), values);
-                    }
-                    _ => {}
-                }
-                true
-            }
+                _ => {}
+            },
+            Self::Inline(_) => {}
         }
     }
+
+    /// Drop emptied leaves, merge the ones that shrank below [`LEAF_MERGE_BELOW`], and demote a
+    /// run that is down to one small leaf, as [`remove`](Self::remove) does after each entry.
+    fn rebalance(&mut self, values: bool) {
+        let Self::Leaves(leaves) = self else {
+            return;
+        };
+        leaves.retain(|leaf| leaf.len > 0);
+        let mut i = 0;
+        while i < leaves.len() {
+            if (leaves[i].len as usize) < LEAF_MERGE_BELOW
+                && let Some(merged) = merge_with_neighbour(leaves, i, values)
+            {
+                // The merged leaf may still be small, and its new neighbour may fit.
+                i = merged;
+            } else {
+                i += 1;
+            }
+        }
+        self.demote_if_small(values);
+    }
+
+    /// Remove the entries a garbage collection scan found dead, and return how many were removed
+    /// and how many leaves were skipped because they changed since the scan.
+    pub(crate) fn remove_dead(&mut self, dead: &Dead, values: bool) -> Removed {
+        let mut out = Removed::default();
+        match (&mut *self, dead) {
+            (Self::Inline(bytes), Dead::Inline(dead)) => {
+                let mut entries = Vec::with_capacity(INLINE_MAX);
+                decode_chunk(bytes, values, &mut entries);
+                let before = entries.len();
+                let mut dead = dead.clone();
+                dead.sort_unstable();
+                entries.retain(|e| dead.binary_search(e).is_err());
+                out.entries = before - entries.len();
+                if out.entries > 0 {
+                    *self = Self::inline(&entries, values);
+                }
+            }
+            (Self::Leaves(leaves), Dead::Leaves(found)) => {
+                for target in found {
+                    let current = leaves
+                        .get_mut(target.index as usize)
+                        .filter(|leaf| leaf.generation == target.generation);
+                    let Some(leaf) = current else {
+                        out.stale += 1;
+                        continue;
+                    };
+                    let mut dead = target.entries.clone();
+                    dead.sort_unstable();
+                    out.entries += Arc::make_mut(leaf).remove_dead(&dead, values);
+                }
+                if out.entries > 0 {
+                    self.rebalance(values);
+                }
+            }
+            // The run was promoted or demoted since the scan, which moved its entries.
+            _ => out.stale += 1,
+        }
+        out
+    }
+}
+
+/// What [`Run::remove_dead`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Removed {
+    pub(crate) entries: usize,
+    /// Scanned leaves, or one inline run, that no longer matched what the scan saw.
+    pub(crate) stale: usize,
 }
 
 #[cfg(test)]

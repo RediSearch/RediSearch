@@ -13,7 +13,8 @@ use std::ops::Bound;
 use crate::{CollectError, Constraint, MAX_LEVELS, SchemaError, TagLevel};
 use numeric_range_tree::NumericIndex;
 use ordered_tuple_index::{
-    KeyView, Kind, NumericRange, Stream, StreamBuilder, TupleIndex, Value, read_tag,
+    Collected, GcCursor, KeyView, Kind, Liveness, NumericRange, RunDelta, Snapshot, Stream,
+    StreamBuilder, TupleIndex, Value, read_tag,
 };
 use rqe_core::DocId;
 use timeout::{TimeoutCheckResult, TimeoutChecker};
@@ -37,7 +38,7 @@ pub struct Element<'a> {
 pub struct IndexDelta {
     /// Terminals created, one per new path.
     pub new_terminals: usize,
-    /// New or retired distinct (tuple, document) pairs.
+    /// New distinct (tuple, document) pairs.
     pub records: i64,
     /// Encoded tuple payload bytes, excluding allocator and tree-node overhead.
     pub size_delta: i64,
@@ -151,9 +152,6 @@ impl NestedIndex {
         self.check_document(elements)?;
         let mut delta = IndexDelta::default();
         let prior_paths = self.num_paths();
-        // The engine submits all elements for a new ID together. A caller appending
-        // another batch to an existing ID keeps the reverse stream's growth capacity.
-        let new_document = !self.tuples.contains_document(doc);
         let mut row = Vec::with_capacity(self.levels.len() + 1);
         for e in elements {
             row.clear();
@@ -180,36 +178,44 @@ impl NestedIndex {
                 delta.size_delta += bytes as i64;
             }
         }
-        if new_document {
-            self.tuples.finish_initial_document(doc);
-        }
         delta.new_terminals = self.num_paths() - prior_paths;
         Ok(delta)
     }
 
-    /// Reclaim every pair for a retired document. IDs are not reused by RediSearch.
-    pub fn remove_document(&mut self, doc: DocId) -> IndexDelta {
-        let mut delta = IndexDelta::default();
-        self.tuples.remove_document(doc, |key| {
-            if let Some(paths) = &mut self.paths {
-                let mut rest = key.prefix;
-                let path: Vec<_> = (0..self.levels.len())
-                    .map(|_| {
-                        let (tag, tail) = read_tag(rest).expect("encoded path");
-                        rest = tail;
-                        tag.into_owned()
-                    })
-                    .collect();
-                let count = paths.get_mut(&path).expect("indexed path");
-                *count -= 1;
-                if *count == 0 {
-                    paths.remove(&path);
-                }
-            }
-            delta.records -= 1;
-            delta.size_delta -= key.encoded_len() as i64;
-        });
-        delta
+    /// Take a [`Snapshot`] of every posting list after `cursor` that may hold a document `live`
+    /// reports gone, as [`TupleIndex::snapshot_after`] does. This is the part of a garbage
+    /// collection cycle that runs under the read lock.
+    pub fn snapshot_after(
+        &self,
+        cursor: &mut GcCursor,
+        live: &impl Liveness,
+        should_stop: impl FnMut() -> bool,
+        found: &mut Vec<Snapshot>,
+    ) -> bool {
+        self.tuples.snapshot_after(cursor, live, should_stop, found)
+    }
+
+    /// Remove the pairs a scan found dead, unless their leaves changed since. Retiring a document
+    /// only marks it gone, so this is what returns its pairs, its distinct paths and its share of
+    /// the statistics.
+    pub fn apply_gc(&mut self, delta: &RunDelta) -> Collected {
+        let collected = self.tuples.apply(delta);
+        forget_paths(
+            &mut self.paths,
+            self.levels.len(),
+            &delta.prefix,
+            collected.pairs,
+        );
+        collected
+    }
+
+    /// Scan for the pairs of documents `live` reports gone and remove them, in one call.
+    pub fn collect_garbage(&mut self, live: &impl Liveness) -> Collected {
+        let levels = self.levels.len();
+        let paths = &mut self.paths;
+        self.tuples.collect_garbage_with(live, |delta, collected| {
+            forget_paths(paths, levels, &delta.prefix, collected.pairs);
+        })
     }
 
     /// Add the postings `branch` matches to `builder`, and return whether a prefix on the
@@ -331,6 +337,35 @@ impl NestedIndex {
                 .or_insert_with(|| stream.value().expect("a numeric terminal"));
         }
         Ok(truncated)
+    }
+}
+
+/// Drop `pairs` observations of the path in `prefix` from the bounded-cardinality count, and the
+/// path itself when none are left.
+fn forget_paths(
+    paths: &mut Option<BTreeMap<Vec<Vec<u8>>, usize>>,
+    levels: usize,
+    prefix: &[u8],
+    pairs: usize,
+) {
+    let Some(paths) = paths else {
+        return;
+    };
+    if pairs == 0 {
+        return;
+    }
+    let mut rest = prefix;
+    let path: Vec<_> = (0..levels)
+        .map(|_| {
+            let (tag, tail) = read_tag(rest).expect("encoded path");
+            rest = tail;
+            tag.into_owned()
+        })
+        .collect();
+    let count = paths.get_mut(&path).expect("indexed path");
+    *count -= pairs;
+    if *count == 0 {
+        paths.remove(&path);
     }
 }
 
