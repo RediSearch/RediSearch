@@ -21,7 +21,7 @@
 //!    accumulated, or the scanner has no keys left, take the write lock once
 //!    and apply them all.
 //!
-//! Terms and tag values are walked in key order from a cursor, so no hold has to
+//! Terms, tag values and the prefixes of a NESTED field are walked in key order from a cursor, so no hold has to
 //! visit them all; numeric nodes, missing-docs fields and the existing-docs index
 //! are few enough to list up front.
 //!
@@ -34,11 +34,12 @@
 //! by running at most one cycle per spec at a time, forced or scheduled.
 //!
 //! At the end, the IDs whose entries the cycle collected leave the doc table's
-//! set. An ID stays in three cases, so the next cycle looks for its entries
+//! set. An ID stays in four cases, so the next cycle looks for its entries
 //! again: a last block that grew after its copy was taken and could not be
-//! rescanned in place, a copy that would not decode, and a numeric leaf that
+//! rescanned in place, a copy that would not decode, a numeric leaf that
 //! split since the tree's nodes were listed, copying entries into leaves the
-//! cycle never scanned. Any other
+//! cycle never scanned, and a NESTED leaf that was merged, split or collected
+//! since its scan, which gave it a new generation. Any other
 //! apply failure means the scanned index is gone and its entries with it: an
 //! index is only removed by this GC, and a replacement cannot hold an ID that
 //! was deleted before the cycle began.
@@ -60,6 +61,7 @@ use crate::{
     scanners::missing_docs::{
         apply_missing_docs_with, missing_field_indexes, snapshot_missing_field,
     },
+    scanners::nested::{NestedCursor, NestedSnapshot, apply_nested_entry, scan_nested_after},
     scanners::numeric::{
         NumericNodeSnapshot, ScannedNumericNode, apply_numeric_node_with, compact_tree,
         numeric_tree_keys, ranges_of_nodes_added_since, snapshot_numeric_node,
@@ -495,6 +497,33 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
         Ok(())
     }
 
+    fn nested(&mut self) -> Result<(), GcError> {
+        let mut cursor = NestedCursor::default();
+        let live = self.deleted;
+        let snapshot_chunk =
+            |guard: &IndexSpecReadGuard<'_>, should_stop: StopCheck<'_>, snapshots: &mut Vec<_>| {
+                scan_nested_after(guard, &mut cursor, live, should_stop, snapshots)
+            };
+        // A delta that skipped a leaf changed since its scan reports it denied, which keeps the
+        // IDs of the documents it found dead in the set for the next cycle.
+        let scan_snapshot = |snapshot: NestedSnapshot| {
+            Ok(snapshot.scan(live).map(|entry| {
+                let span = entry.doc_span();
+                (entry, span)
+            }))
+        };
+        let apply_delta =
+            |entry, guard: &mut IndexSpecWriteGuard<'_>| apply_nested_entry(entry, guard);
+        self.run(
+            "nested",
+            &mut Buffers::new(),
+            snapshot_chunk,
+            scan_snapshot,
+            apply_delta,
+        )?;
+        Ok(())
+    }
+
     fn missing_docs(&mut self) -> Result<(), GcError> {
         // One entry per INDEXMISSING field, so the list is short.
         let keys: Vec<FieldIndex> = self.read(missing_field_indexes)?;
@@ -595,6 +624,7 @@ pub fn run_cycle(
         .map_err(|e| ("numeric", e))?;
     driver.tags().map_err(|e| ("tags", e))?;
     driver.sparse_vectors().map_err(|e| ("sparse vectors", e))?;
+    driver.nested().map_err(|e| ("nested", e))?;
     driver.missing_docs().map_err(|e| ("missing docs", e))?;
     driver.existing_docs().map_err(|e| ("existing docs", e))?;
 

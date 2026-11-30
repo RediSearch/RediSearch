@@ -34,6 +34,7 @@ index_result.workspace = true
 inverted_index.workspace = true
 lending-iterator.workspace = true
 libc.workspace = true
+nested_index.workspace = true
 nix.workspace = true
 numeric_range_tree.workspace = true
 redis-module.workspace = true
