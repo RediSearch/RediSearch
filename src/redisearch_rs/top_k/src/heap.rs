@@ -34,6 +34,55 @@ pub enum Offer {
     Inserted { evicted: Option<DocId> },
 }
 
+/// Top-k selection for unique candidates without child records. Retaining the
+/// best k after every k arrivals bounds storage without sifting each winner.
+pub(crate) struct BufferedTopK<O> {
+    entries: Vec<ScoredResult>,
+    k: usize,
+    order: O,
+}
+
+impl<O: RankOrder> BufferedTopK<O> {
+    pub(crate) fn try_new(k: usize, order: O) -> Option<Self> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(k.checked_mul(2)?).ok()?;
+        Some(Self { entries, k, order })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len().min(self.k)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, doc_id: DocId, score: f64) {
+        self.entries.push(ScoredResult { doc_id, score });
+        if self.entries.len() == 2 * self.k {
+            self.trim();
+        }
+    }
+
+    fn trim(&mut self) {
+        if self.entries.len() > self.k {
+            self.entries
+                .select_nth_unstable_by(self.k, |a, b| self.order.compare(*a, *b));
+            self.entries.truncate(self.k);
+        }
+    }
+
+    pub(crate) fn into_sorted<'index>(mut self) -> Vec<HeapResult<'index>> {
+        self.trim();
+        self.entries
+            .sort_unstable_by(|a, b| self.order.compare(*a, *b));
+        self.entries
+            .into_iter()
+            .map(|scored| HeapResult {
+                scored,
+                record: None,
+            })
+            .collect()
+    }
+}
+
 /// A drained heap element: the [`ScoredResult`] used for ordering plus the
 /// optional child record captured at match time.
 ///

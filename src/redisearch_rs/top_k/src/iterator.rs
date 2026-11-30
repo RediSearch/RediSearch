@@ -28,7 +28,7 @@ use rqe_iterators::{
 };
 
 use crate::{
-    heap::{HeapResult, Offer, ScoredResult, TopKHeap},
+    heap::{BufferedTopK, HeapResult, Offer, ScoredResult, TopKHeap},
     order::{Ascending, RankOrder},
     traits::{BatchStrategy, ScoreBatch, ScoreSource},
 };
@@ -213,8 +213,8 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: RankOrder = Ascending>
     /// scorer or highlighter that reads the child's term records).
     can_trim_deep_results: bool,
     phase: Phase,
-    /// Heap contents drained into score order for yielding. In filtered modes
-    /// each entry carries the child's record captured at match time.
+    /// Collected winners in rank order. Entries carry child records only when
+    /// the source needs them for yielding.
     results: Vec<HeapResult<'query>>,
     yield_pos: usize,
     current: Option<RSIndexResult<'query>>,
@@ -275,12 +275,6 @@ impl<I> TopKChild<I> {
             Self::Absent => None,
             Self::Present(i) => Some(i),
         }
-    }
-
-    /// Whether the slot holds no child.
-    #[inline(always)]
-    const fn is_none(&self) -> bool {
-        matches!(self, Self::Absent)
     }
 
     /// Whether the slot holds a child.
@@ -551,7 +545,9 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: RankOr
             // re-collecting on every subsequent read. Only `rewind` starts a new
             // scan. The source is rewound to release scan-scoped resources; the
             // yield path needs none of them.
-            self.finalize_collection();
+            if matches!(self.phase, Phase::Collecting) {
+                self.finalize_collection();
+            }
             self.source.rewind();
         }
         result
@@ -577,95 +573,37 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: RankOr
 
     /// Collect results by intersecting score-ordered batches with the child filter.
     fn collect_batches(&mut self) -> Result<(), RQEIteratorError> {
-        loop {
-            let Some(mut batch) = self.source.next_batch()? else {
-                break;
-            };
-            self.metrics.num_batches += 1;
-
-            // Borrow-checker split: we can't hold `&mut self.child` and call
-            // `self.heap.push` at the same time.  Pass fields explicitly.
-            let capture = self.child_capture();
-            if let Some(child) = self.child.as_mut() {
-                intersect_batch_with_child(
-                    child,
-                    &mut batch,
-                    &mut self.source,
-                    &mut self.heap,
-                    capture,
-                )?;
-            } else {
-                // No filter child: every source batch record is a candidate, so feed
-                // the whole batch through the heap, which retains the top k.
-                // Keep decoding and heap updates in separate hot loops: fusing them
-                // regresses some numeric top-k benchmarks.
-                let mut chunk = [(0, 0.0); 64];
-                loop {
-                    let mut len = 0;
-                    let mut read_result = Ok(());
-                    while len < chunk.len() {
-                        match batch.next() {
-                            Ok(Some(pair)) => {
-                                chunk[len] = pair;
-                                len += 1;
-                            }
-                            Ok(None) => break,
-                            Err(error) => {
-                                read_result = Err(error);
-                                break;
-                            }
-                        }
-                    }
-                    for &(doc_id, score) in &chunk[..len] {
-                        if self.source.accept_candidate(doc_id, score)? {
-                            offer_accepted(&mut self.heap, &mut self.source, doc_id, score, || {
-                                None
-                            });
-                        }
-                    }
-                    read_result?;
-                    if len < chunk.len() {
-                        break;
-                    }
-                }
+        let capture = self.child_capture();
+        let mut scan = BatchScan {
+            source: &mut self.source,
+            child: self.child.as_mut(),
+            capture,
+            mode: self.mode,
+            metrics: &mut self.metrics,
+        };
+        let k = self.k.get();
+        // A one-entry heap already replaces its root in constant time.
+        let end = if k > 1
+            && matches!(capture, ChildCapture::Nothing)
+            && scan.source.supports_buffered_selection()
+            && let Some(mut buffer) = BufferedTopK::try_new(k, self.heap.order())
+        {
+            let end = scan.collect(&mut buffer, k);
+            // Keep the best already-accepted candidates even on timeout.
+            if !matches!(end, Ok(BatchEnd::SwitchToAdhoc)) {
+                self.results = buffer.into_sorted();
+                self.begin_yielding();
+                return end.map(|_| ());
             }
-            // A batch need not poll as it is read; check once at the boundary.
-            self.source.check_timeout()?;
-            match self.source.batch_strategy(self.heap.len(), self.k.get()) {
-                BatchStrategy::Continue => continue,
-                BatchStrategy::Stop => break,
-                BatchStrategy::SwitchToAdhoc => {
-                    if self.mode == TopKMode::ForcedBatches {
-                        // Honour the forced-batches contract: never switch
-                        // mid-run.
-                        continue;
-                    }
-                    if self.child.is_none() {
-                        // Adhoc-BF requires a child filter iterator:
-                        // ignore the strategy switch.
-                        continue;
-                    }
-                    self.metrics.strategy_switches += 1;
-                    self.mode = TopKMode::AdhocBF;
-                    // Clear the heap: collect_adhoc rewinds the child and
-                    // rescans every match from scratch, so batch-phase entries
-                    // are redundant. Keeping them would re-admit the same doc id
-                    // (TopKHeap::push only de-dups against the worst element).
-                    self.heap.clear();
-                    self.collect_adhoc()?;
-                    return Ok(());
-                }
-                BatchStrategy::ExpandWindow => {
-                    self.metrics.strategy_switches += 1;
-                    // The source already re-resolved itself to the next disjoint
-                    // window, so the heap stays valid and keeps accumulating.
-                    // Only the child is rewound for re-intersection.
-                    if let Some(child) = self.child.as_mut() {
-                        child.rewind();
-                    }
-                    continue;
-                }
-            }
+            end
+        } else {
+            scan.collect(&mut self.heap, k)
+        };
+        if matches!(end?, BatchEnd::SwitchToAdhoc) {
+            self.mode = TopKMode::AdhocBF;
+            // Adhoc collection rewinds and ranks the child from scratch.
+            self.heap.clear();
+            return self.collect_adhoc();
         }
         self.finalize_collection();
         Ok(())
@@ -729,6 +667,10 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: RankOr
     /// the [`Yielding`](Phase::Yielding) phase.
     fn finalize_collection(&mut self) {
         self.results = self.heap.drain_sorted();
+        self.begin_yielding();
+    }
+
+    fn begin_yielding(&mut self) {
         self.source.finish_collection();
         self.yield_pos = 0;
         self.phase = Phase::Yielding;
@@ -1312,17 +1254,144 @@ fn offer_accepted<'index, O: RankOrder, S: ScoreSource>(
     }
 }
 
+trait BatchCandidates<'index> {
+    fn len(&self) -> usize;
+
+    fn offer(
+        &mut self,
+        source: &mut impl ScoreSource,
+        doc_id: DocId,
+        score: f64,
+        make_record: impl FnOnce() -> Option<RSIndexResult<'index>>,
+    );
+}
+
+impl<'index, O: RankOrder> BatchCandidates<'index> for TopKHeap<'index, O> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn offer(
+        &mut self,
+        source: &mut impl ScoreSource,
+        doc_id: DocId,
+        score: f64,
+        make_record: impl FnOnce() -> Option<RSIndexResult<'index>>,
+    ) {
+        offer_accepted(self, source, doc_id, score, make_record);
+    }
+}
+
+impl<'index, O: RankOrder> BatchCandidates<'index> for BufferedTopK<O> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn offer(
+        &mut self,
+        _source: &mut impl ScoreSource,
+        doc_id: DocId,
+        score: f64,
+        _make_record: impl FnOnce() -> Option<RSIndexResult<'index>>,
+    ) {
+        self.push(doc_id, score);
+    }
+}
+
+enum BatchEnd {
+    Done,
+    SwitchToAdhoc,
+}
+
+struct BatchScan<'a, S, C> {
+    source: &'a mut S,
+    child: Option<&'a mut C>,
+    capture: ChildCapture,
+    mode: TopKMode,
+    metrics: &'a mut TopKMetrics,
+}
+
+impl<'index, S: ScoreSource, C: RQEIterator<'index>> BatchScan<'_, S, C> {
+    fn collect(
+        &mut self,
+        candidates: &mut impl BatchCandidates<'index>,
+        k: usize,
+    ) -> Result<BatchEnd, RQEIteratorError> {
+        while let Some(mut batch) = self.source.next_batch()? {
+            self.metrics.num_batches += 1;
+            if let Some(child) = self.child.as_deref_mut() {
+                intersect_batch_with_child(
+                    child,
+                    &mut batch,
+                    self.source,
+                    candidates,
+                    self.capture,
+                )?;
+            } else {
+                // Keep decoding and selection in separate hot loops.
+                let mut chunk = [(0, 0.0); 64];
+                loop {
+                    let mut len = 0;
+                    let mut read_result = Ok(());
+                    while len < chunk.len() {
+                        match batch.next() {
+                            Ok(Some(pair)) => {
+                                chunk[len] = pair;
+                                len += 1;
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                read_result = Err(error);
+                                break;
+                            }
+                        }
+                    }
+                    for &(doc_id, score) in &chunk[..len] {
+                        if self.source.accept_candidate(doc_id, score)? {
+                            candidates.offer(self.source, doc_id, score, || None);
+                        }
+                    }
+                    read_result?;
+                    if len < chunk.len() {
+                        break;
+                    }
+                }
+            }
+            self.source.check_timeout()?;
+            match self.source.batch_strategy(candidates.len(), k) {
+                BatchStrategy::Continue => {}
+                BatchStrategy::Stop => break,
+                BatchStrategy::SwitchToAdhoc
+                    if self.mode == TopKMode::ForcedBatches || self.child.is_none() => {}
+                BatchStrategy::SwitchToAdhoc => {
+                    self.metrics.strategy_switches += 1;
+                    return Ok(BatchEnd::SwitchToAdhoc);
+                }
+                BatchStrategy::ExpandWindow => {
+                    self.metrics.strategy_switches += 1;
+                    if let Some(child) = self.child.as_deref_mut() {
+                        child.rewind();
+                    }
+                }
+            }
+        }
+        Ok(BatchEnd::Done)
+    }
+}
+
 /// Intersect one score-ordered batch with a child filter iterator,
-/// pushing matches into `heap`.
+/// offering matches to the candidate collector.
 ///
 /// Uses a merge-join (alternating `skip_to` calls) to find matching doc IDs.
 ///
 /// The child is **rewound** at the start of each call.
-fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: RankOrder>(
+fn intersect_batch_with_child<'index, C: RQEIterator<'index>>(
     child: &mut C,
     batch: &mut impl ScoreBatch,
     source: &mut impl ScoreSource,
-    heap: &mut TopKHeap<'index, O>,
+    candidates: &mut impl BatchCandidates<'index>,
     capture: ChildCapture,
 ) -> Result<(), RQEIteratorError> {
     child.rewind();
@@ -1343,7 +1412,7 @@ fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: RankOrder>(
                 // before advancing past it, so the yield phase can return it
                 // without re-reading the child. A discarded match skips the copy.
                 if source.accept_candidate(batch_doc, batch_score)? {
-                    offer_accepted(heap, source, batch_doc, batch_score, || {
+                    candidates.offer(source, batch_doc, batch_score, || {
                         child.current().and_then(|r| capture.apply(r))
                     });
                 }
