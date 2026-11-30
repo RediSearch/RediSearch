@@ -47,7 +47,7 @@ pub(crate) fn new_term_iterator<'index>(
 ) -> Option<Box<dyn RQEIteratorPrintable<'index> + 'index>> {
     let view = NonNull::new(ctx.sctx().diskQueryView)
         .expect("query.sctx.diskQueryView is null for a disk-backed query");
-    let scoring = scoring_context(&term, scorer, weight, &ctx.spec().stats.scoring);
+    let scoring = scoring_context(&term, scorer, weight, avg_doc_len(ctx.spec()));
     // SAFETY: `disk` wraps the spec's disk index, valid for `'index`
     // (`QueryEvalContext` invariants 1/2), and single-threaded query evaluation
     // gives us the only live reference to it; the enterprise iterators are
@@ -65,38 +65,38 @@ pub(crate) fn new_term_iterator<'index>(
     }
 }
 
-/// The scoring inputs of a term iterator: the IDF `scorer` reads (`BM25STD` and its
-/// normalized variants use the BM25 IDF, every other scorer the TF-IDF one), the
-/// node's weight and the index's average document length.
+/// The scoring inputs of a term iterator: the IDF `scorer` reads, the node's weight and the
+/// index's average document length.
 fn scoring_context(
     term: &RSQueryTerm,
     scorer: Option<BuiltInScorer>,
     weight: f64,
-    stats: &ffi::ScoringIndexStats,
+    avg_doc_len: f64,
 ) -> TermScoringContext {
-    let idf = match scorer {
-        Some(BuiltInScorer::Bm25Std | BuiltInScorer::Bm25StdTanh | BuiltInScorer::Bm25StdNorm) => {
-            term.bm25_idf()
-        }
-        _ => term.idf(),
+    let idf = if scorer.is_some_and(BuiltInScorer::uses_bm25_idf) {
+        term.bm25_idf()
+    } else {
+        term.idf()
     };
     TermScoringContext {
         scorer,
         idf,
         weight,
-        avg_doc_len: avg_doc_len(stats),
+        avg_doc_len,
     }
 }
 
-/// The average document length the C scorers read from
-/// `RSIndexStats::avgDocLen`, computed the same way as
-/// `RSIndexStats_FromScoringStats`.
-fn avg_doc_len(stats: &ffi::ScoringIndexStats) -> f64 {
-    if stats.numDocuments == 0 {
-        0.0
-    } else {
-        stats.totalDocsLen as f64 / stats.numDocuments as f64
-    }
+/// The average document length the C scorers read, from [`ffi::IndexSpec_GetStats`].
+fn avg_doc_len(spec: &ffi::IndexSpec) -> f64 {
+    let mut stats = ffi::RSIndexStats {
+        numDocs: 0,
+        numTerms: 0,
+        avgDocLen: 0.0,
+    };
+    // SAFETY: `spec` is a live spec, read-locked for the query, and `IndexSpec_GetStats` only
+    // reads it and writes `stats`.
+    unsafe { ffi::IndexSpec_GetStats(std::ptr::from_ref(spec).cast_mut(), &mut stats) };
+    stats.avgDocLen
 }
 
 #[cfg(test)]
@@ -110,14 +110,6 @@ mod tests {
         term
     }
 
-    fn stats(num_documents: usize, total_docs_len: usize) -> ffi::ScoringIndexStats {
-        // SAFETY: `ScoringIndexStats` is plain old data; all-zero is a valid value.
-        let mut stats: ffi::ScoringIndexStats = unsafe { std::mem::zeroed() };
-        stats.numDocuments = num_documents as _;
-        stats.totalDocsLen = total_docs_len as _;
-        stats
-    }
-
     #[test]
     fn bm25std_scorers_read_the_bm25_idf() {
         for scorer in [
@@ -125,7 +117,7 @@ mod tests {
             BuiltInScorer::Bm25StdTanh,
             BuiltInScorer::Bm25StdNorm,
         ] {
-            let context = scoring_context(&term(), Some(scorer), 1.0, &stats(1, 1));
+            let context = scoring_context(&term(), Some(scorer), 1.0, 1.0);
             assert_eq!(context.idf, 3.0, "{scorer:?}");
         }
     }
@@ -139,20 +131,16 @@ mod tests {
             Some(BuiltInScorer::Bm25),
             Some(BuiltInScorer::DocScore),
         ] {
-            let context = scoring_context(&term(), scorer, 1.0, &stats(1, 1));
+            let context = scoring_context(&term(), scorer, 1.0, 1.0);
             assert_eq!(context.idf, 2.0, "{scorer:?}");
         }
     }
 
     #[test]
     fn context_carries_the_scorer_weight_and_average_length() {
-        let context = scoring_context(&term(), Some(BuiltInScorer::TfIdf), 0.5, &stats(4, 10));
+        let context = scoring_context(&term(), Some(BuiltInScorer::TfIdf), 0.5, 2.5);
         assert_eq!(context.scorer, Some(BuiltInScorer::TfIdf));
         assert_eq!(context.weight, 0.5);
         assert_eq!(context.avg_doc_len, 2.5);
-        assert_eq!(
-            scoring_context(&term(), None, 1.0, &stats(0, 0)).avg_doc_len,
-            0.0
-        );
     }
 }

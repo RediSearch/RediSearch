@@ -495,14 +495,13 @@ pub struct TermScoringContext {
     /// The built-in scorer ranking the query's results, or [`None`] for a
     /// custom (extension) scorer, whose formula the disk index cannot know.
     pub scorer: Option<BuiltInScorer>,
-    /// The term's IDF as [`scorer`](Self::scorer) applies it:
-    /// [`RSQueryTerm::bm25_idf`] for the `BM25STD` family,
-    /// [`RSQueryTerm::idf`] otherwise.
+    /// The term's IDF as [`scorer`](Self::scorer) applies it: [`RSQueryTerm::bm25_idf`] when
+    /// [`BuiltInScorer::uses_bm25_idf`], [`RSQueryTerm::idf`] otherwise.
     pub idf: f64,
     /// The weight each document the iterator yields carries.
     pub weight: f64,
     /// The index's average document length when the iterator was created, as
-    /// the C scorers read it from `RSIndexStats::avgDocLen`.
+    /// the C scorers read it ([`ffi::RSIndexStats::avgDocLen`]).
     pub avg_doc_len: f64,
 }
 
