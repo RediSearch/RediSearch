@@ -27,7 +27,7 @@
 #define NumberOfContexts 3
 
 // Base test class for parameterized tests
-class RPSafeDepleterTest : public ::testing::Test, public ::testing::WithParamInterface<bool> {
+class RPSafeDepleterTest : public ::testing::Test {
 protected:
   // Reusable mock upstream processor
   struct MockUpstream : public ResultProcessor {
@@ -61,30 +61,28 @@ protected:
   };
 
   void SetUp() override {
-    // Initialize Redis contexts for all test variants (WithoutIndexLock and WithIndexLock)
+    // Initialize Redis contexts
     for (size_t i = 0; i < NumberOfContexts; ++i) {
       redisContexts[i] = RedisModule_GetThreadSafeContext(NULL);
     }
 
-    // Create a real index for testing index locking
-    if (GetParam()) {  // Only create spec when testing with index locking
-      // Generate a unique index name for each test to avoid conflicts
-      const ::testing::TestInfo* const test_info =
-        ::testing::UnitTest::GetInstance()->current_test_info();
-      std::string index_name = std::string("test_index_") + test_info->test_case_name() + "_" + test_info->name();
+    // Create a real index
+    // Generate a unique index name for each test to avoid conflicts
+    const ::testing::TestInfo* const test_info =
+      ::testing::UnitTest::GetInstance()->current_test_info();
+    std::string index_name = std::string("test_index_") + test_info->test_case_name() + "_" + test_info->name();
 
-      QueryError err = QueryError_Default();
-      RedisModuleCtx *ctx = redisContexts[0];
-      RMCK::ArgvList argv(ctx, "FT.CREATE", index_name.c_str(), "SKIPINITIALSCAN", "SCHEMA", "field1", "TEXT");
-      mockSpec = Indexes_CreateNewSpec(ctx, argv, argv.size(), &err);
-      if (!mockSpec) {
-        printf("Failed to create index spec. Error code: %d, Error message: %s\n",
-               QueryError_GetCode(&err), QueryError_GetUserError(&err));
-      }
-      ASSERT_NE(mockSpec, nullptr) << "Failed to create index spec. Error: " << QueryError_GetUserError(&err);
+    QueryError err = QueryError_Default();
+    RedisModuleCtx *ctx = redisContexts[0];
+    RMCK::ArgvList argv(ctx, "FT.CREATE", index_name.c_str(), "SKIPINITIALSCAN", "SCHEMA", "field1", "TEXT");
+    mockSpec = Indexes_CreateNewSpec(ctx, argv, argv.size(), &err);
+    if (!mockSpec) {
+      printf("Failed to create index spec. Error code: %d, Error message: %s\n",
+             QueryError_GetCode(&err), QueryError_GetUserError(&err));
     }
+    ASSERT_NE(mockSpec, nullptr) << "Failed to create index spec. Error: " << QueryError_GetUserError(&err);
 
-    // Initialize search contexts for all tests (with or without real spec)
+    // Initialize search contexts
     for (size_t i = 0; i < NumberOfContexts; ++i) {
       searchContexts[i] = SEARCH_CTX_STATIC(redisContexts[i], mockSpec);
     }
@@ -100,7 +98,7 @@ protected:
   }
 
   void TearDown() override {
-    // Free Redis contexts for all test variants (WithoutIndexLock and WithIndexLock)
+    // Free Redis contexts
     for (auto ctx : redisContexts) {
       RedisModule_FreeThreadSafeContext(ctx);
     }
@@ -111,11 +109,9 @@ protected:
   IndexSpec* mockSpec = nullptr;
 };
 
-TEST_P(RPSafeDepleterTest, RPSafeDepleter_Basic) {
+TEST_F(RPSafeDepleterTest, RPSafeDepleter_Basic) {
   // Tests basic RPSafeDepleter functionality: background thread depletes upstream results,
   // main thread waits on condition variable, then yields results in order.
-
-  bool take_index_lock = GetParam();
 
   // Mock upstream processor: yields 3 results, then EOF
   const size_t n_docs = 3;
@@ -124,7 +120,7 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_Basic) {
   MockUpstream mockUpstream(n_docs, RS_RESULT_EOF);
 
   // Create safe depleter processor with new sync reference
-  ResultProcessor *depleter = RPSafeDepleter_New(DepleterSync_New(1, take_index_lock), &searchContexts[0], &searchContexts[1], depleterPool);
+  ResultProcessor *depleter = RPSafeDepleter_New(DepleterSync_New(1), &searchContexts[0], &searchContexts[1], depleterPool);
 
   QITR_PushRP(&qitr, &mockUpstream);
   QITR_PushRP(&qitr, depleter);
@@ -156,11 +152,9 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_Basic) {
   depleter->Free(depleter);
 }
 
-TEST_P(RPSafeDepleterTest, RPSafeDepleter_Timeout) {
+TEST_F(RPSafeDepleterTest, RPSafeDepleter_Timeout) {
   // Tests RPSafeDepleter handling of upstream timeout: background thread gets timeout,
   // main thread waits on condition variable, then yields results and timeout.
-
-  bool take_index_lock = GetParam();
 
   // Mock upstream processor: yields 3 results, then timeout.
   const size_t n_docs = 3;
@@ -169,7 +163,7 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_Timeout) {
   MockUpstream mockUpstream(n_docs, RS_RESULT_TIMEDOUT);
 
   // Create safe depleter processor with new sync reference
-  ResultProcessor *depleter = RPSafeDepleter_New(DepleterSync_New(1, take_index_lock), &searchContexts[0], &searchContexts[1], depleterPool);
+  ResultProcessor *depleter = RPSafeDepleter_New(DepleterSync_New(1), &searchContexts[0], &searchContexts[1], depleterPool);
 
   QITR_PushRP(&qitr, &mockUpstream);
   QITR_PushRP(&qitr, depleter);
@@ -201,15 +195,13 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_Timeout) {
   depleter->Free(depleter);
 }
 
-TEST_P(RPSafeDepleterTest, RPSafeDepleter_CrossWakeup) {
+TEST_F(RPSafeDepleterTest, RPSafeDepleter_CrossWakeup) {
   // Tests cross-safe-depleter condition variable signaling: when one safe depleter finishes,
   // it signals the shared condition variable, waking up other safe depleters that return
   // `RS_RESULT_DEPLETING` (allowing downstream to try other safe depleters for results).
   // Test that one safe depleter can wake up another safe depleter waiting on the same condition variable.
   // This tests the core mechanism where safe depleters share sync objects and signal each other.
   // High sleep times are used in order to avoid flakiness.
-
-  bool take_index_lock = GetParam();
 
   const size_t n_docs = 2;
   QueryProcessingCtx qitr1 = {0}, qitr2 = {0};
@@ -221,7 +213,7 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_CrossWakeup) {
   MockUpstream slowUpstream(n_docs, RS_RESULT_EOF, 1000, 100);
 
   // Create shared sync reference and two safe depleters sharing it
-  StrongRef sync_ref = DepleterSync_New(2, take_index_lock);
+  StrongRef sync_ref = DepleterSync_New(2);
   ResultProcessor *fastDepleter = RPSafeDepleter_New(StrongRef_Clone(sync_ref), &searchContexts[0], &searchContexts[2], depleterPool);
   ResultProcessor *slowDepleter = RPSafeDepleter_New(StrongRef_Clone(sync_ref), &searchContexts[1], &searchContexts[2], depleterPool);
   StrongRef_Release(sync_ref);  // Release our reference
@@ -244,13 +236,6 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_CrossWakeup) {
   // that the fast depleter-thread has finished and woke it up.
   rc2 = slowDepleter->Next(slowDepleter, &res);
   ASSERT_EQ(rc2, RS_RESULT_DEPLETING);
-
-  if (take_index_lock) {
-    // Wait for the locks to be taken
-    while ((rc1 = fastDepleter->Next(fastDepleter, &res)) == RS_RESULT_DEPLETING) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-  }
 
   // Deplete the fast depleter - each result should be available immediately,
   // until we reach the end.
@@ -283,19 +268,17 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_CrossWakeup) {
   slowDepleter->Free(slowDepleter);
 }
 
-TEST_P(RPSafeDepleterTest, RPSafeDepleter_Error) {
+TEST_F(RPSafeDepleterTest, RPSafeDepleter_Error) {
   // Tests RPSafeDepleter handling of upstream error: background thread gets error,
   // main thread waits on condition variable, then propagates the error.
   // Mock upstream processor sends an error on the first call.
-
-  bool take_index_lock = GetParam();
 
   QueryProcessingCtx qitr = {0};
 
   MockUpstream mockUpstream(0, RS_RESULT_ERROR);
 
   // Create safe depleter processor with new sync reference
-  ResultProcessor *depleter = RPSafeDepleter_New(DepleterSync_New(1, take_index_lock), &searchContexts[0], &searchContexts[1], depleterPool);
+  ResultProcessor *depleter = RPSafeDepleter_New(DepleterSync_New(1), &searchContexts[0], &searchContexts[1], depleterPool);
 
   QITR_PushRP(&qitr, &mockUpstream);
   QITR_PushRP(&qitr, depleter);
@@ -349,8 +332,7 @@ static void AssertWaitForCompletionDoesNotBlock(ResultProcessor *depleter, int t
 // lazy-start branch of Next_Dispatch bails on a clock timeout, no BG job is
 // scheduled. A subsequent WaitForCompletion must observe that and return
 // immediately, not block on `done_depleting` which will never be signaled.
-TEST_P(RPSafeDepleterTest, RPSafeDepleter_LazyTimeoutThenWaitForCompletion) {
-  bool take_index_lock = GetParam();
+TEST_F(RPSafeDepleterTest, RPSafeDepleter_LazyTimeoutThenWaitForCompletion) {
   QueryProcessingCtx qitr = {nullptr};
 
   MockUpstream mockUpstream(3, RS_RESULT_EOF);
@@ -362,7 +344,7 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_LazyTimeoutThenWaitForCompletion) {
   searchContexts[1].time.timeout = past_timeout;
 
   ResultProcessor *depleter = RPSafeDepleter_New(
-      DepleterSync_New(1, take_index_lock),
+      DepleterSync_New(1),
       &searchContexts[0], &searchContexts[1], depleterPool);
 
   QITR_PushRP(&qitr, &mockUpstream);
@@ -384,8 +366,7 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_LazyTimeoutThenWaitForCompletion) {
 // leave the depleter in the "not scheduled" state so that:
 //   - WaitForCompletion is a no-op
 //   - a subsequent Next() runs the lazy branch and yields TIMEDOUT
-TEST_P(RPSafeDepleterTest, RPSafeDepleter_StartDepletionTimeoutBailout) {
-  bool take_index_lock = GetParam();
+TEST_F(RPSafeDepleterTest, RPSafeDepleter_StartDepletionTimeoutBailout) {
   QueryProcessingCtx qitr = {nullptr};
 
   MockUpstream mockUpstream(3, RS_RESULT_EOF);
@@ -396,7 +377,7 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_StartDepletionTimeoutBailout) {
   searchContexts[1].time.timeout = past_timeout;
 
   ResultProcessor *depleter = RPSafeDepleter_New(
-      DepleterSync_New(1, take_index_lock),
+      DepleterSync_New(1),
       &searchContexts[0], &searchContexts[1], depleterPool);
 
   QITR_PushRP(&qitr, &mockUpstream);
@@ -418,13 +399,3 @@ TEST_P(RPSafeDepleterTest, RPSafeDepleter_StartDepletionTimeoutBailout) {
   SearchResult_Destroy(&res);
   depleter->Free(depleter);
 }
-
-// Instantiate the parameterized test with both true and false values
-INSTANTIATE_TEST_SUITE_P(
-    LockingVariants,
-    RPSafeDepleterTest,
-    ::testing::Values(false, true),
-    [](const ::testing::TestParamInfo<bool>& info) {
-      return info.param ? "WithIndexLock" : "WithoutIndexLock";
-    }
-);
