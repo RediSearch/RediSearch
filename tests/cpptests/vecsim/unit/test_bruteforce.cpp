@@ -13,6 +13,7 @@
 #include "vecsim/algorithms/brute_force/brute_force.h"
 #include "vecsim/algorithms/brute_force/brute_force_single.h"
 #include "cpu_features_macros.h"
+#include <array>
 #include <cmath>
 
 template <typename index_type_t>
@@ -44,8 +45,8 @@ TYPED_TEST(BruteForceTest, append_stored_cosine_preserves_captured_bytes) {
     BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine, .blockSize = 1};
     auto *index = this->CreateNewIndex(params);
     auto *bf_index = this->CastToBF(index);
-    const TEST_DATA_T raw[] = {1, 1, 0};
-    VecSimIndex_AddVector(index, raw, 10);
+    const std::array<TEST_DATA_T, dim> raw = {1, 1, 0};
+    VecSimIndex_AddVector(index, raw.data(), 10);
     const size_t stored_size = bf_index->getStoredDataSize();
     std::vector<char> stored(stored_size);
     memcpy(stored.data(), bf_index->getDataByInternalId(0), stored_size);
@@ -67,14 +68,15 @@ TYPED_TEST(BruteForceTest, append_stored_duplicate_rejects_without_mutation) {
     BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine, .blockSize = 1};
     auto *index = this->CreateNewIndex(params);
     auto *bf_index = this->CastToBF(index);
-    const TEST_DATA_T stored[] = {0.25, 0.5, 0};
-    const TEST_DATA_T replacement[] = {2, 0, 0};
-    ASSERT_EQ(bf_index->getStoredDataSize(), sizeof(stored));
-    ASSERT_TRUE(bf_index->appendStoredVector(stored, 10));
-    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), stored, sizeof(stored)), 0);
+    constexpr size_t vector_bytes = dim * sizeof(TEST_DATA_T);
+    const std::array<TEST_DATA_T, dim> stored = {0.25, 0.5, 0};
+    const std::array<TEST_DATA_T, dim> replacement = {2, 0, 0};
+    ASSERT_EQ(bf_index->getStoredDataSize(), vector_bytes);
+    ASSERT_TRUE(bf_index->appendStoredVector(stored.data(), 10));
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), stored.data(), vector_bytes), 0);
     const size_t capacity = bf_index->indexCapacity();
 
-    ASSERT_FALSE(bf_index->appendStoredVector(replacement, 10));
+    ASSERT_FALSE(bf_index->appendStoredVector(replacement.data(), 10));
     ASSERT_EQ(bf_index->indexSize(), 1);
     ASSERT_EQ(bf_index->indexCapacity(), capacity);
     ASSERT_EQ(bf_index->indexLabelCount(), 1);
@@ -82,16 +84,16 @@ TYPED_TEST(BruteForceTest, append_stored_duplicate_rejects_without_mutation) {
     const auto ids = bf_index->getElementIds(10);
     ASSERT_EQ(ids.size(), 1);
     ASSERT_EQ(ids[0], 0);
-    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), stored, sizeof(stored)), 0);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), stored.data(), vector_bytes), 0);
 
-    VecSimIndex_AddVector(index, replacement, 10);
-    TEST_DATA_T normalized[] = {2, 0, 0};
-    VecSim_Normalize(normalized, dim, TypeParam::get_index_type());
+    VecSimIndex_AddVector(index, replacement.data(), 10);
+    std::array<TEST_DATA_T, dim> normalized = {2, 0, 0};
+    VecSim_Normalize(normalized.data(), dim, TypeParam::get_index_type());
     ASSERT_EQ(bf_index->indexSize(), 1);
-    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), normalized, sizeof(normalized)), 0);
-    VecSimIndex_AddVector(index, replacement, 20);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(0), normalized.data(), vector_bytes), 0);
+    VecSimIndex_AddVector(index, replacement.data(), 20);
     ASSERT_EQ(bf_index->indexSize(), 2);
-    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(1), normalized, sizeof(normalized)), 0);
+    ASSERT_EQ(memcmp(bf_index->getDataByInternalId(1), normalized.data(), vector_bytes), 0);
     VecSimIndex_Free(index);
 }
 
@@ -101,8 +103,8 @@ TYPED_TEST(BruteForceTest, append_stored_growth_and_delete_preserve_label_maps) 
     auto *index = this->CreateNewIndex(params);
     auto *bf_index = this->CastToBF(index);
     for (size_t i = 0; i < 5; ++i) {
-        const TEST_DATA_T stored[] = {TEST_DATA_T(i), TEST_DATA_T(i + 1)};
-        ASSERT_TRUE(bf_index->appendStoredVector(stored, i + 10));
+        const std::array<TEST_DATA_T, dim> stored = {TEST_DATA_T(i), TEST_DATA_T(i + 1)};
+        ASSERT_TRUE(bf_index->appendStoredVector(stored.data(), i + 10));
     }
 
     ASSERT_EQ(bf_index->indexSize(), 5);
@@ -137,8 +139,8 @@ TEST(BruteForceStoredVectorTest, append_stored_preserves_integer_cosine_metadata
     BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine, .blockSize = 1};
     auto *index = test_utils::CreateNewIndex(params, VecSimType_INT8);
     auto *bf_index = static_cast<BruteForceIndex<int8_t, float> *>(index);
-    const int8_t raw[] = {1, 2, 3};
-    VecSimIndex_AddVector(index, raw, 10);
+    const std::array<int8_t, dim> raw = {1, 2, 3};
+    VecSimIndex_AddVector(index, raw.data(), 10);
     const size_t stored_size = bf_index->getStoredDataSize();
     ASSERT_GT(stored_size, bf_index->getInputBlobSize());
     std::vector<char> stored(stored_size);

@@ -11,6 +11,7 @@
 #include "vecsim/vec_sim.h"
 #include "unit_test_utils.h"
 #include "vecsim/algorithms/brute_force/brute_force_multi.h"
+#include <array>
 #include <cmath>
 
 template <typename index_type_t>
@@ -39,8 +40,8 @@ TYPED_TEST(BruteForceMultiTest, append_stored_cosine_preserves_captured_bytes) {
     BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine, .blockSize = 1};
     auto *index = this->CreateNewIndex(params);
     BruteForceIndex<TEST_DATA_T, TEST_DIST_T> *bf_index = this->CastToBF_Multi(index);
-    const TEST_DATA_T raw[] = {1, 1, 0};
-    VecSimIndex_AddVector(index, raw, 10);
+    const std::array<TEST_DATA_T, dim> raw = {1, 1, 0};
+    VecSimIndex_AddVector(index, raw.data(), 10);
     const size_t stored_size = bf_index->getStoredDataSize();
     std::vector<char> stored(stored_size);
     memcpy(stored.data(), bf_index->getDataByInternalId(0), stored_size);
@@ -67,10 +68,11 @@ TYPED_TEST(BruteForceMultiTest, append_stored_growth_and_delete_preserve_label_m
     BFParams params = {.dim = dim, .metric = VecSimMetric_Cosine, .blockSize = 2};
     auto *index = this->CreateNewIndex(params);
     BruteForceIndex<TEST_DATA_T, TEST_DIST_T> *bf_index = this->CastToBF_Multi(index);
-    const TEST_DATA_T stored[] = {0.25, 0.5, 0};
-    ASSERT_EQ(bf_index->getStoredDataSize(), sizeof(stored));
+    constexpr size_t vector_bytes = dim * sizeof(TEST_DATA_T);
+    const std::array<TEST_DATA_T, dim> stored = {0.25, 0.5, 0};
+    ASSERT_EQ(bf_index->getStoredDataSize(), vector_bytes);
     for (size_t i = 0; i < 5; ++i) {
-        ASSERT_TRUE(bf_index->appendStoredVector(stored, i < 3 ? 10 : 20));
+        ASSERT_TRUE(bf_index->appendStoredVector(stored.data(), i < 3 ? 10 : 20));
     }
 
     ASSERT_EQ(bf_index->indexSize(), 5);
@@ -82,7 +84,7 @@ TYPED_TEST(BruteForceMultiTest, append_stored_growth_and_delete_preserve_label_m
         ASSERT_EQ(ids.size(), label == 10 ? 3 : 2);
         for (const auto &id : ids) {
             ASSERT_EQ(bf_index->getVectorLabel(id), label);
-            ASSERT_EQ(memcmp(bf_index->getDataByInternalId(id), stored, sizeof(stored)), 0);
+            ASSERT_EQ(memcmp(bf_index->getDataByInternalId(id), stored.data(), vector_bytes), 0);
         }
     }
 
@@ -94,7 +96,7 @@ TYPED_TEST(BruteForceMultiTest, append_stored_growth_and_delete_preserve_label_m
     for (const auto &id : remaining_ids) {
         ASSERT_LT(id, 2);
         ASSERT_EQ(bf_index->getVectorLabel(id), 20);
-        ASSERT_EQ(memcmp(bf_index->getDataByInternalId(id), stored, sizeof(stored)), 0);
+        ASSERT_EQ(memcmp(bf_index->getDataByInternalId(id), stored.data(), vector_bytes), 0);
     }
     ASSERT_EQ(bf_index->deleteVector(20), 2);
     ASSERT_EQ(bf_index->indexSize(), 0);

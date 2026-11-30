@@ -47,6 +47,7 @@ extern RedisSearchDiskAPI *disk;
 #include <time.h>
 #include <float.h>
 #include <algorithm>
+#include <array>
 #include <iterator>  // std::size
 #include <vector>
 #include <cstdint>
@@ -1513,17 +1514,13 @@ class Float64AdmissionGuard {
   Float64AdmissionGuard &operator=(const Float64AdmissionGuard &) = delete;
 
  private:
-  bool previousGate;
-  bool previousSq8;
-  decltype(RedisModule_GetContextFlags) previousFlags;
-  decltype(RedisModule_GetClientId) previousClientId;
+  bool previousGate = RSGlobalConfig.diskFloat64Enabled;
+  bool previousSq8 = RSGlobalConfig.diskSq8Enabled;
+  decltype(RedisModule_GetContextFlags) previousFlags = RedisModule_GetContextFlags;
+  decltype(RedisModule_GetClientId) previousClientId = RedisModule_GetClientId;
 };
 
-Float64AdmissionGuard::Float64AdmissionGuard(bool enabled)
-    : previousGate(RSGlobalConfig.diskFloat64Enabled),
-      previousSq8(RSGlobalConfig.diskSq8Enabled),
-      previousFlags(RedisModule_GetContextFlags),
-      previousClientId(RedisModule_GetClientId) {
+Float64AdmissionGuard::Float64AdmissionGuard(bool enabled) {
   RSGlobalConfig.diskFloat64Enabled = enabled;
 }
 
@@ -1571,13 +1568,14 @@ TEST_F(IndexTest, testDiskFloat64AdmissionContexts) {
   static int contextFlags;
   static unsigned long long clientId;
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return contextFlags; };
-  const struct {
+  struct AdmissionCase {
     bool context;
     int flags;
     unsigned long long id;
     bool clientApi;
     bool allowed;
-  } cases[] = {
+  };
+  const std::vector<AdmissionCase> cases = {
       {false, 0, 1, true, false},
       {true, 0, 1, false, false},
       {true, REDISMODULE_CTX_FLAGS_AOF, 1, true, false},
@@ -1608,36 +1606,36 @@ TEST_F(IndexTest, testDiskFloat64AdmissionContexts) {
 TEST_F(IndexTest, testDiskFloat64AdmissionRollsBackFields) {
   SimulateInFlexGuard flexGuard;
   Float64AdmissionGuard guard(false);
-  const char *base[] = {"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "original", "TEXT"};
+  std::array base{"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "original", "TEXT"};
   QueryError error = QueryError_Default();
   const StrongRef ref =
-      IndexSpec_ParseC(nullptr, "idx_fp64_rollback", base, std::size(base), &error);
+      IndexSpec_ParseC(nullptr, "idx_fp64_rollback", base.data(), base.size(), &error);
   SpecCleanupGuard cleanup(ref);
   auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
   ASSERT_NE(spec, nullptr);
   const auto previousFlags = spec->flags;
-  const char *fields[] = {"safe",
-                          "TEXT",
-                          "v",
-                          "VECTOR",
-                          "HNSW",
-                          "14",
-                          "TYPE",
-                          "FLOAT64",
-                          "DIM",
-                          "4",
-                          "DISTANCE_METRIC",
-                          "L2",
-                          "M",
-                          "16",
-                          "EF_CONSTRUCTION",
-                          "200",
-                          "EF_RUNTIME",
-                          "10",
-                          "RERANK",
-                          "TRUE"};
+  std::array fields{"safe",
+                    "TEXT",
+                    "v",
+                    "VECTOR",
+                    "HNSW",
+                    "14",
+                    "TYPE",
+                    "FLOAT64",
+                    "DIM",
+                    "4",
+                    "DISTANCE_METRIC",
+                    "L2",
+                    "M",
+                    "16",
+                    "EF_CONSTRUCTION",
+                    "200",
+                    "EF_RUNTIME",
+                    "10",
+                    "RERANK",
+                    "TRUE"};
   ArgsCursor cursor;
-  ArgsCursor_InitCString(&cursor, fields, std::size(fields));
+  ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
   EXPECT_EQ(IndexSpec_AddFields(ref, spec, RSDummyContext, &cursor, &error), 0);
   EXPECT_TRUE(QueryError_HasError(&error));
   EXPECT_EQ(spec->numFields, 1);
@@ -1646,7 +1644,7 @@ TEST_F(IndexTest, testDiskFloat64AdmissionRollsBackFields) {
   EXPECT_EQ(IndexSpec_GetFieldWithLength(spec, "v", 1), nullptr);
   QueryError_ClearError(&error);
   RSGlobalConfig.diskFloat64Enabled = true;
-  ArgsCursor_InitCString(&cursor, fields, std::size(fields));
+  ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
   ASSERT_EQ(IndexSpec_AddFields(ref, spec, RSDummyContext, &cursor, &error), 1);
   EXPECT_EQ(spec->numFields, 3);
 }
@@ -1679,10 +1677,29 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat64) {
   Float64AdmissionGuard gate(true);
   const size_t dim = 4;
   QueryError err = QueryError_Default();
-  const char *args[] = {"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR", "HNSW", "14",
-                        "TYPE", "FLOAT64", "DIM", "4", "DISTANCE_METRIC", "L2", "M", "16",
-                        "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10", "RERANK", "TRUE"};
-  const StrongRef ref = IndexSpec_ParseC(nullptr, "idx_fp64", args, std::size(args), &err);
+  std::array args{"ON",
+                  "HASH",
+                  "SKIPINITIALSCAN",
+                  "SCHEMA",
+                  "v",
+                  "VECTOR",
+                  "HNSW",
+                  "14",
+                  "TYPE",
+                  "FLOAT64",
+                  "DIM",
+                  "4",
+                  "DISTANCE_METRIC",
+                  "L2",
+                  "M",
+                  "16",
+                  "EF_CONSTRUCTION",
+                  "200",
+                  "EF_RUNTIME",
+                  "10",
+                  "RERANK",
+                  "TRUE"};
+  const StrongRef ref = IndexSpec_ParseC(nullptr, "idx_fp64", args.data(), args.size(), &err);
   SpecCleanupGuard cleanup(ref);
   const auto *s = (const IndexSpec *)StrongRef_Get(ref);
   ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
