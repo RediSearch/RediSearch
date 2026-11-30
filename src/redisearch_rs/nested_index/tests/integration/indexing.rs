@@ -12,7 +12,7 @@ use nested_index::query::{Branch, TerminalFilter};
 use nested_index::{Constraint, TagSet};
 use nested_index::{Element, IndexError, NestedIndex, TerminalValue};
 use std::collections::BTreeSet;
-use std::ops::Bound::{Included, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use timeout::NoTimeoutChecker;
 
 #[test]
@@ -202,4 +202,132 @@ fn a_cardinality_limit_counts_values_from_earlier_documents() {
         Some(IndexError::CardinalityExceeded { level: 1, max: 1 })
     );
     assert_eq!(index.num_paths(), 1);
+}
+
+/// Counts every deadline check, and times out after `limit` of them.
+struct CountingChecker {
+    checks: usize,
+    limit: usize,
+}
+
+impl timeout::TimeoutChecker for CountingChecker {
+    fn check_timeout(&mut self) -> timeout::TimeoutCheckResult {
+        self.checks += 1;
+        if self.checks > self.limit {
+            timeout::TimeoutCheckResult::TimedOut
+        } else {
+            timeout::TimeoutCheckResult::Ok
+        }
+    }
+
+    fn reset_counter(&mut self) {}
+}
+
+fn price_branch<'a>(color: Constraint<'a>, start: f64) -> Branch<'a> {
+    Branch {
+        routing: vec![color, Constraint::Any],
+        terminal: TerminalFilter::Numeric {
+            start: Included(start),
+            end: Unbounded,
+        },
+    }
+}
+
+#[test]
+fn the_deadline_is_checked_once_per_key_not_per_posting() {
+    let mut index = priced(None);
+    for doc in 1..=5000 {
+        let color = if doc % 2 == 0 { "red" } else { "blue" };
+        index
+            .index_document(doc, &elements(&[item(color, "S", doc as f64)]))
+            .unwrap();
+    }
+    let red = Constraint::TagIn(TagSet::new([b"red".as_slice()]));
+    let mut checker = CountingChecker {
+        checks: 0,
+        limit: usize::MAX,
+    };
+    let (mut stream, truncated) = index
+        .open(&[price_branch(red.clone(), 100.)], 10, &mut checker)
+        .unwrap();
+    assert!(!truncated);
+    assert_eq!(checker.checks, 1, "one key, however many postings it has");
+    let docs: Vec<_> = std::iter::from_fn(|| stream.next()).collect();
+    assert_eq!(
+        docs,
+        (100..=5000).filter(|d| d % 2 == 0).collect::<Vec<_>>()
+    );
+
+    // An open color level visits both keys, and a deadline already past stops the walk.
+    let mut checker = CountingChecker {
+        checks: 0,
+        limit: usize::MAX,
+    };
+    index
+        .open(&[price_branch(Constraint::Any, 0.)], 10, &mut checker)
+        .unwrap();
+    assert_eq!(checker.checks, 2);
+    let mut expired = CountingChecker {
+        checks: 0,
+        limit: 0,
+    };
+    assert_eq!(
+        index
+            .open(&[price_branch(Constraint::Any, 0.)], 10, &mut expired)
+            .err(),
+        Some(nested_index::CollectError::TimedOut)
+    );
+}
+
+#[test]
+fn several_branches_merge_into_one_stream_with_matching_values() {
+    let mut index = priced(None);
+    for doc in 1..=3000u64 {
+        index
+            .index_document(
+                doc,
+                &elements(&[
+                    item("red", "S", (doc % 50) as f64),
+                    item("blue", "M", 1000. + (doc % 7) as f64),
+                ]),
+            )
+            .unwrap();
+    }
+    let red = Branch {
+        routing: vec![
+            Constraint::TagIn(TagSet::new([b"red".as_slice()])),
+            Constraint::Any,
+        ],
+        terminal: TerminalFilter::Numeric {
+            start: Included(10.),
+            end: Excluded(20.),
+        },
+    };
+    let blue = Branch {
+        routing: vec![
+            Constraint::TagIn(TagSet::new([b"blue".as_slice()])),
+            Constraint::TagIn(TagSet::new([b"M".as_slice()])),
+        ],
+        terminal: TerminalFilter::Numeric {
+            start: Included(1006.),
+            end: Unbounded,
+        },
+    };
+    let (mut stream, _) = index.open(&[red, blue], 10, &mut NoTimeoutChecker).unwrap();
+    let mut seen = 0;
+    while let Some(doc) = stream.next() {
+        let red_hit = (10..20).contains(&(doc % 50));
+        let blue_hit = doc % 7 == 6;
+        assert!(red_hit || blue_hit, "{doc}");
+        let value = stream.value().unwrap();
+        assert!(
+            (red_hit && value == (doc % 50) as f64) || (blue_hit && value == 1006.),
+            "{doc} {value}"
+        );
+        seen += 1;
+    }
+    let expected = (1..=3000u64)
+        .filter(|d| (10..20).contains(&(d % 50)) || d % 7 == 6)
+        .count();
+    assert_eq!(seen, expected);
 }

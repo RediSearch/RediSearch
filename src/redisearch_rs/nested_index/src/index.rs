@@ -8,11 +8,13 @@
 */
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::{Bound, RangeBounds};
+use std::ops::Bound;
 
 use crate::{CollectError, Constraint, MAX_LEVELS, SchemaError, TagLevel};
 use numeric_range_tree::NumericIndex;
-use ordered_tuple_index::{KeyView, Kind, TupleIndex, Value, read_numeric, read_tag};
+use ordered_tuple_index::{
+    KeyView, Kind, NumericRange, Stream, StreamBuilder, TupleIndex, Value, read_tag,
+};
 use rqe_core::DocId;
 use timeout::{TimeoutCheckResult, TimeoutChecker};
 
@@ -210,8 +212,92 @@ impl NestedIndex {
         delta
     }
 
-    /// Seek past constrained leading components, checking the remaining predicates on
-    /// each tuple in that interval. Terminal prefix expansions count distinct tuples.
+    /// Add the postings `branch` matches to `builder`, and return whether a prefix on the
+    /// terminal reached `max_prefix_expansions` distinct values first.
+    ///
+    /// Seeks past the leading levels with a single tag value, then checks the remaining routing
+    /// predicates once per selected key. The numeric terminal range selects whole leaves, which
+    /// a [`Stream`] reads lazily. The deadline is checked once per key, not per posting.
+    pub fn select(
+        &self,
+        branch: &Branch<'_>,
+        builder: &mut StreamBuilder,
+        max_prefix_expansions: usize,
+        timeout: &mut impl TimeoutChecker,
+    ) -> Result<bool, CollectError> {
+        let range = match (&branch.terminal, self.terminal_kind) {
+            (TerminalFilter::Tag(_), TerminalKind::Tag) => NumericRange::ALL,
+            (TerminalFilter::Numeric { start, end }, TerminalKind::Numeric(_)) => {
+                NumericRange::new(*start, *end).map_err(|_| CollectError::InvalidBranch)?
+            }
+            _ => return Err(CollectError::InvalidBranch),
+        };
+        if branch.routing.len() != self.levels.len() {
+            return Err(CollectError::InvalidBranch);
+        }
+        let mut prefix = Vec::new();
+        for constraint in &branch.routing {
+            match constraint {
+                Constraint::TagIn(set) if set.values().len() == 1 => {
+                    prefix.push(Value::Tag(set.values()[0]))
+                }
+                _ => break,
+            }
+        }
+        if prefix.len() == self.levels.len()
+            && let TerminalFilter::Tag(Constraint::TagIn(set)) = &branch.terminal
+            && set.values().len() == 1
+        {
+            prefix.push(Value::Tag(set.values()[0]));
+        }
+        let terminal_prefix = matches!(
+            branch.terminal,
+            TerminalFilter::Tag(Constraint::TagPrefix(_))
+        );
+        let mut remaining = max_prefix_expansions;
+
+        let complete = prefix.len() > self.levels.len()
+            || (prefix.len() == self.levels.len()
+                && matches!(branch.terminal, TerminalFilter::Numeric { .. }));
+        for group in self
+            .tuples
+            .groups(&prefix, Bound::Unbounded, Bound::Unbounded)
+            .map_err(|_| CollectError::InvalidBranch)?
+        {
+            if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
+                return Err(CollectError::TimedOut);
+            }
+            if !complete && !matches_key(branch, group.key()) {
+                continue;
+            }
+            if terminal_prefix {
+                if remaining == 0 {
+                    return Ok(true);
+                }
+                remaining -= 1;
+            }
+            group.add_to(builder, range);
+        }
+        Ok(false)
+    }
+
+    /// Select every branch into one [`Stream`]: the union of their matches, in document order.
+    /// Also returns whether a terminal prefix reached `max_prefix_expansions`.
+    pub fn open(
+        &self,
+        branches: &[Branch<'_>],
+        max_prefix_expansions: usize,
+        timeout: &mut impl TimeoutChecker,
+    ) -> Result<(Stream, bool), CollectError> {
+        let mut builder = StreamBuilder::new();
+        let mut truncated = false;
+        for branch in branches {
+            truncated |= self.select(branch, &mut builder, max_prefix_expansions, timeout)?;
+        }
+        Ok((builder.build(), truncated))
+    }
+
+    /// The documents `branch` matches, as [`select`](Self::select) finds them.
     pub fn collect_docs(
         &self,
         branch: &Branch<'_>,
@@ -219,9 +305,10 @@ impl NestedIndex {
         max_prefix_expansions: usize,
         timeout: &mut impl TimeoutChecker,
     ) -> Result<bool, CollectError> {
-        self.visit_matches(branch, max_prefix_expansions, timeout, |doc, _key| {
-            docs.insert(doc);
-        })
+        let (mut stream, truncated) =
+            self.open(std::slice::from_ref(branch), max_prefix_expansions, timeout)?;
+        docs.extend(std::iter::from_fn(|| stream.next()));
+        Ok(truncated)
     }
 
     /// Keep one numeric value from an observation that actually matched this branch.
@@ -236,87 +323,14 @@ impl NestedIndex {
         if !matches!(self.terminal_kind, TerminalKind::Numeric(_)) {
             return Err(CollectError::InvalidBranch);
         }
-        self.visit_matches(branch, max_prefix_expansions, timeout, |doc, key| {
+        let (mut stream, truncated) =
+            self.open(std::slice::from_ref(branch), max_prefix_expansions, timeout)?;
+        while let Some(doc) = stream.next() {
             values
                 .entry(doc)
-                .or_insert_with(|| read_numeric(key.suffix).expect("encoded numeric terminal"));
-        })
-    }
-
-    fn visit_matches(
-        &self,
-        branch: &Branch<'_>,
-        max_prefix_expansions: usize,
-        timeout: &mut impl TimeoutChecker,
-        mut matched: impl FnMut(DocId, KeyView<'_>),
-    ) -> Result<bool, CollectError> {
-        let valid_terminal = match (&branch.terminal, self.terminal_kind) {
-            (TerminalFilter::Tag(_), TerminalKind::Tag) => true,
-            (TerminalFilter::Numeric { start, end }, TerminalKind::Numeric(_)) => ![start, end]
-                .into_iter()
-                .any(|b| matches!(b, Bound::Included(n) | Bound::Excluded(n) if n.is_nan())),
-            _ => false,
-        };
-        if branch.routing.len() != self.levels.len() || !valid_terminal {
-            return Err(CollectError::InvalidBranch);
+                .or_insert_with(|| stream.value().expect("a numeric terminal"));
         }
-        let mut prefix = Vec::new();
-        for constraint in &branch.routing {
-            match constraint {
-                Constraint::TagIn(set) if set.values().len() == 1 => {
-                    prefix.push(Value::Tag(set.values()[0]))
-                }
-                _ => break,
-            }
-        }
-        let mut lower = Bound::Unbounded;
-        let mut upper = Bound::Unbounded;
-        if prefix.len() == self.levels.len() {
-            match &branch.terminal {
-                TerminalFilter::Numeric { start, end } => {
-                    lower = start.map(Value::Numeric);
-                    upper = end.map(Value::Numeric);
-                }
-                TerminalFilter::Tag(Constraint::TagIn(set)) if set.values().len() == 1 => {
-                    prefix.push(Value::Tag(set.values()[0]));
-                }
-                _ => {}
-            }
-        }
-        let terminal_prefix = matches!(
-            branch.terminal,
-            TerminalFilter::Tag(Constraint::TagPrefix(_))
-        );
-        let mut remaining = max_prefix_expansions;
-
-        let complete = prefix.len() > self.levels.len()
-            || (prefix.len() == self.levels.len()
-                && matches!(branch.terminal, TerminalFilter::Numeric { .. }));
-        for (key, postings) in self
-            .tuples
-            .groups(&prefix, lower, upper)
-            .map_err(|_| CollectError::InvalidBranch)?
-        {
-            if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
-                return Err(CollectError::TimedOut);
-            }
-            if !complete && !matches_row(branch, key) {
-                continue;
-            }
-            if terminal_prefix {
-                if remaining == 0 {
-                    return Ok(true);
-                }
-                remaining -= 1;
-            }
-            for doc in postings {
-                if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
-                    return Err(CollectError::TimedOut);
-                }
-                matched(doc, key);
-            }
-        }
-        Ok(false)
+        Ok(truncated)
     }
 }
 
@@ -329,7 +343,9 @@ fn matches_tag(c: &Constraint<'_>, tag: &[u8]) -> bool {
     }
 }
 
-fn matches_row(branch: &Branch<'_>, key: KeyView<'_>) -> bool {
+/// Whether `key`, a prefix and for a tag terminal its final tag, satisfies the branch's routing
+/// and tag terminal predicates. A numeric terminal range is applied to the key's postings.
+fn matches_key(branch: &Branch<'_>, key: KeyView<'_>) -> bool {
     let mut rest = key.prefix;
     for c in &branch.routing {
         let (tag, suffix) = read_tag(rest).expect("encoded routing tag");
@@ -342,8 +358,6 @@ fn matches_row(branch: &Branch<'_>, key: KeyView<'_>) -> bool {
         TerminalFilter::Tag(c) => {
             matches_tag(c, &read_tag(key.suffix).expect("encoded final tag").0)
         }
-        TerminalFilter::Numeric { start, end } => {
-            (*start, *end).contains(&read_numeric(key.suffix).expect("encoded final number"))
-        }
+        TerminalFilter::Numeric { .. } => true,
     }
 }

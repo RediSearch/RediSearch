@@ -17,7 +17,7 @@ workspace = true
 build_utils.workspace = true
 
 [dependencies]
-ordered_tuple_index = { path = "../ordered_tuple_index" }
+ordered_tuple_index.workspace = true
 timeout.workspace = true
 numeric_range_tree.workspace = true
 rqe_core.workspace = true

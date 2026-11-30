@@ -57,7 +57,7 @@ pub enum SchemaError {
     },
 }
 
-/// A scan terminated before materializing all matching document IDs.
+/// Why selecting the postings of a branch failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CollectError {
     #[error("invalid predicate for this tuple schema")]

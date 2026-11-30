@@ -7,8 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! An ordered tuple index for the observations of one NESTED field. The complete
-//! tuple is the indexed key; matches are materialized in document-ID order.
+//! An ordered tuple index for the observations of one NESTED field. The routing tags form the
+//! indexed key; a query reads the matching postings lazily, in document-ID order, through a
+//! [`Stream`].
 
 mod error;
 mod index;
@@ -22,5 +23,6 @@ pub use error::IndexError;
 pub use index::{Element, IndexDelta, NestedIndex};
 pub use schema::{CollectError, MAX_LEVELS, SchemaError, TagLevel};
 // The value type of a tag terminal.
+pub use ordered_tuple_index::{Stream, StreamBuilder};
 pub use tag_index::Tag;
 pub use terminal::{FloatCompression, TerminalKind, TerminalValue};
