@@ -45,6 +45,7 @@ import {
   progressMark,
   replaceFindings,
   repliesDue,
+  repliesOwed,
   RETRO,
   reviewedEvidence,
   runReport,
@@ -332,9 +333,23 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         await save(state);
         return;
       }
-      // An unreachable forge counts as pending, so the worker sleeps rather than spins.
-      if (done(state) && (await collectFeedback(state).catch(() => true)))
-        return void (await save(state));
+      if (stages.every((s) => isAdmitted(job, s))) {
+        // An unreachable forge counts as pending only for a finished job, which then sleeps rather
+        // than spins. An unfinished one is left to the no-progress guard, so the operator hears.
+        const pending = await collectFeedback(state).catch((e) => {
+          debug(`forge feedback collection failed: ${e}`);
+          return done(state);
+        });
+        const actionable =
+          repliesOwed(state) ||
+          outstanding(state).some(
+            (f) => f.source !== 'ci' || f.revision === job.prs[f.stage]?.head,
+          );
+        // A blocked or spent job stops rather than wait, unless it is finished: the retrospective
+        // needs no assessment.
+        const quiet = done(state) || !stopReason(job);
+        if (pending && !actionable && quiet) return void (await save(state));
+      }
       const now = progressMark(state);
       const reason =
         stopReason(job) ??
