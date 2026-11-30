@@ -1025,11 +1025,17 @@ public:
                 if (auto buffered = tryBufferForTraining(blob, label, /*in_place=*/true)) {
                     return *buffered;
                 }
+                executeTracingCallback("AddVector::skipped_training_buffer");
             }
             // backend index is initialized - we can add the vector directly
             auto storage_blob = this->frontendIndex->preprocessForStorage(blob);
             // Match GC's lock order: updateJobMutex, then mainIndexGuard in the delete helper.
-            std::lock_guard<std::shared_mutex> lock(this->updateJobMutex);
+            std::unique_lock<std::shared_mutex> lock(this->updateJobMutex);
+            if (!svs_index->ready()) {
+                // The init this add waited for failed; the backend would train on this vector.
+                lock.unlock();
+                return addVector(blob, label);
+            }
             // Defensive: ensure single-threaded operation for write-in-place mode.
             // parallelism_ defaults to 1, so this is a no-op in the normal case.
             svs_index->setParallelism(1);
@@ -1048,6 +1054,7 @@ public:
             if (auto buffered = tryBufferForTraining(blob, label, /*in_place=*/false)) {
                 return *buffered;
             }
+            executeTracingCallback("AddVector::skipped_training_buffer");
         }
 
         this->flatIndexGuard.lock_shared();
@@ -1065,6 +1072,11 @@ public:
         } else {
             this->flatIndexGuard.unlock_shared();
             this->flatIndexGuard.lock();
+            if (!svs_index->ready() && !initInProgress) {
+                // The init seen by tryBufferForTraining failed; its rows have no insert jobs.
+                this->flatIndexGuard.unlock();
+                return addVector(blob, label);
+            }
             if (initInProgress && this->frontendIndex->indexSize() >=
                                       std::max(INIT_BACKPRESSURE_LIMIT, trainingTriggerThreshold)) {
                 // Init owns updateJobMutex exclusively and needs flat access to finish.
