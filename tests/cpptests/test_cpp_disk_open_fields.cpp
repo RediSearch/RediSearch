@@ -14,6 +14,7 @@
 #include "query_eval_ffi.h"
 
 extern "C" {
+#include "info/info_command.h"
 #include "rules.h"
 #include "search_disk.h"
 #include "tag_index.h"
@@ -24,6 +25,7 @@ extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -757,6 +759,60 @@ TEST_F(DiskSchemaOpenTest, TagValsEnumeratesDiskDictionary) {
   EXPECT_EQ(TagValsCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
   EXPECT_EQ(reply, (std::vector<std::string>{"set:postponed", "", "hello", "setset:2"}));
   reply.clear();
+}
+
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
+  api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+  api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalMemory =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+    return CachedIndexMetrics{};
+  };
+  api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+    return PerFieldCfDiskMetrics{};
+  };
+
+  QueryError err = QueryError_Default();
+  IndexSpec *withTags = create("info_with_tags", {"tag", "TAG"}, &err);
+  ASSERT_NE(withTags, nullptr) << QueryError_GetUserError(&err);
+  ASSERT_NE(withTags->diskSpec, nullptr);
+  IndexSpec *withoutTags = create("info_without_tags", {"price", "NUMERIC"}, &err);
+  ASSERT_NE(withoutTags, nullptr) << QueryError_GetUserError(&err);
+  ASSERT_NE(withoutTags->diskSpec, nullptr);
+
+  const char *values[] = {"blue", "green"};
+  TagIndex *tag = TagIndex_Open(&withTags->fields[0]);
+  ASSERT_NE(tag, nullptr);
+  TagIndex_Commit(tag, values, std::size(values), &withTags->stats);
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore doubleHook{RedisModule_ReplyWithDouble};
+  static bool isTagOverheadKey;
+  static std::optional<double> tagOverhead;
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *, const char *value) {
+    isTagOverheadKey = strcmp(value, "tag_overhead_sz_mb") == 0;
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithDouble = [](RedisModuleCtx *, double value) {
+    if (isTagOverheadKey) {
+      tagOverhead = value;
+    }
+    return REDISMODULE_OK;
+  };
+
+  const auto readTagOverhead = [](const char *index) {
+    isTagOverheadKey = false;
+    tagOverhead.reset();
+    RMCK::ArgvList args(RSDummyContext, "FT.INFO", index);
+    EXPECT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+    return tagOverhead;
+  };
+  EXPECT_GT(readTagOverhead("info_with_tags").value_or(-1.0), 0.0);
+  EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
 }
 
 class DiskTagPersistenceTest : public DiskSchemaOpenTest {
