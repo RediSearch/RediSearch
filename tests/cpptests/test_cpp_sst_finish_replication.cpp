@@ -58,7 +58,7 @@ class SSTFinishReplicationTestBase : public ::testing::Test {
     activations.clear();
     trimRestores.clear();
     RSGlobalConfig.gcConfigParams.enableGC = false;
-    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
+    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
     api.basic.openIndexSpecWithRdbState =
         [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *, const char *, size_t,
            DocumentType, RedisSearchDiskRdbState *, IndexFlags, const SearchDiskField *, size_t,

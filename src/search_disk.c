@@ -61,11 +61,6 @@ static void SearchDisk_KeepLeakedIndexReachable(RedisSearchDiskIndexSpec *index)
 // Whether the backend supports async I/O, copied from the backend by SearchDisk_CacheAsyncIOSupport.
 static _Atomic bool asyncIOSupported_g = false;
 
-static bool SearchDisk_ApplyResourceState(size_t registeredIndexCount) {
-  RS_ASSERT(disk && disk_db && disk->basic.updateMemoryLimit);
-  return disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes, registeredIndexCount);
-}
-
 static size_t SearchDisk_CountDiskIndexes(bool includeStaged) {
   if (!specDict_g) {
     return 0;
@@ -222,14 +217,9 @@ bool SearchDisk_Initialize(RedisModuleCtx *ctx) {
   RS_ASSERT(disk->basic.setThrottleCallbacks);
   disk->basic.setThrottleCallbacks(VecSim_EnableThrottle, VecSim_DisableThrottle);
 
-  const size_t maxMemoryPercentage = RSGlobalConfig.diskMaxMemoryPercentage;
   SearchDiskResourceConfig resource_config = {
     .memoryLimitBytes = diskMemoryLimitBytes,
-    .maxMemoryPercentage = maxMemoryPercentage,
-    .minMemoryBudgetPercentage = maxMemoryPercentage < DISK_MIN_MEMORY_BUDGET_PERCENTAGE
-                                     ? maxMemoryPercentage
-                                     : DISK_MIN_MEMORY_BUDGET_PERCENTAGE,
-    .wbmBudgetPerIndexMB = DISK_WBM_BUDGET_PER_INDEX_MB,
+    .maxMemoryPercentage = RSGlobalConfig.diskMaxMemoryPercentage,
     .sstReaderPoolSize = (size_t)RSGlobalConfig.diskSstReaderPoolSize,
   };
   disk_db = disk->basic.open(ctx, &resource_config, RSGlobalConfig.hideUserDataFromLog,
@@ -349,20 +339,11 @@ static SearchDiskCompactionCallbacks SearchDisk_CompactionCallbacks(void) {
 }
 
 // Basic API wrappers
-static bool SearchDisk_PrepareLogicalOpen(void) {
-  return SearchDisk_ApplyResourceState(SearchDisk_RegisteredIndexCount() + 1);
-}
-
 static void SearchDisk_CompleteLogicalOpen(RedisSearchDiskIndexSpec *result, IndexSpec *spec) {
   if (result) {
     // Open atomically registers with BigModule, so the spec needs a
     // matching SearchDisk_CloseIndexOnMainThread before SearchDisk_CloseIndex.
     spec->diskRegistered = true;
-    return;
-  }
-  if (!SearchDisk_ApplyResourceState(SearchDisk_RegisteredIndexCount())) {
-    RedisModule_Log(RSDummyContext, "warning",
-                    "Failed to restore disk resource state after an index open failure");
   }
 }
 static SearchDiskField *SearchDisk_DescribeFields(const IndexSpec *sp) {
@@ -394,10 +375,6 @@ RedisSearchDiskIndexSpec *SearchDisk_OpenIndex(RedisModuleCtx *ctx, const Hidden
                                                bool deleteBeforeOpen, IndexSpec *c_index_spec,
                                                QueryError *status) {
   RS_ASSERT(disk_db && c_index_spec);
-  if (!SearchDisk_PrepareLogicalOpen()) {
-    SearchDisk_CheckOpenResult(ctx, NULL);
-    return NULL;
-  }
   SearchDiskField *fields = SearchDisk_DescribeFields(c_index_spec);
   SearchDiskCompactionCallbacks callbacks = SearchDisk_CompactionCallbacks();
   RedisSearchDiskIndexSpec *result = disk->basic.openIndexSpec(
@@ -444,10 +421,6 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   }
   disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec);
   spec->diskRegistered = false;
-  if (!SearchDisk_ApplyResourceState(SearchDisk_RegisteredIndexCount())) {
-    RedisModule_Log(RSDummyContext, "warning",
-                    "Failed to update disk resource state after an index close");
-  }
 }
 
 bool SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index) {
@@ -479,11 +452,6 @@ RedisSearchDiskIndexSpec *SearchDisk_OpenIndexWithRdbState(
     RedisModuleCtx *ctx, const HiddenString *indexName, const char *obfuscatedName,
     DocumentType type, RedisSearchDiskRdbState *rdbState, IndexSpec *c_index_spec) {
   RS_ASSERT(disk && disk_db && indexName && rdbState && c_index_spec);
-  if (!SearchDisk_PrepareLogicalOpen()) {
-    disk->basic.freeRdbState(rdbState);
-    SearchDisk_CheckOpenResult(ctx, NULL);
-    return NULL;
-  }
   SearchDiskField *fields = SearchDisk_DescribeFields(c_index_spec);
   SearchDiskCompactionCallbacks callbacks = SearchDisk_CompactionCallbacks();
   RedisSearchDiskIndexSpec *result = disk->basic.openIndexSpecWithRdbState(
@@ -924,7 +892,7 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate) {
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes) {
   RS_ASSERT(disk && disk_db);
   diskMemoryLimitBytes = memoryLimitBytes;
-  if (!SearchDisk_ApplyResourceState(SearchDisk_RegisteredIndexCount())) {
+  if (!disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes)) {
     RedisModule_Log(RSDummyContext, "warning", "Failed to apply updated disk memory limit");
   }
 }

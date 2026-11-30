@@ -122,7 +122,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     initMissingResult = true;
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
 
-    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
+    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
     api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
     api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
     // The mock uses the C spec as an opaque disk handle.
@@ -354,18 +354,6 @@ TEST_F(DiskSchemaOpenTest, ReplicatedMissingStorageFailureAborts) {
       {
         QueryError err = QueryError_Default();
         create("replicated_missing_fail", {"tags", "TAG", "INDEXMISSING"}, &err);
-      },
-      "");
-}
-
-TEST_F(DiskSchemaOpenTest, ReplicatedResourcePreparationFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
-  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return false; };
-  EXPECT_DEATH(
-      {
-        QueryError err = QueryError_Default();
-        create("replicated_prepare_fail", {"title", "TEXT"}, &err);
       },
       "");
 }

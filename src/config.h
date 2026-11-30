@@ -471,11 +471,9 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 30
 #define DISK_MAX_MEMORY_PERCENTAGE_MIN 1
 #define DISK_MAX_MEMORY_PERCENTAGE_MAX 100
-// Minimum shared WBM capacity, as a percentage of the memory limit. A lower maximum-memory
-// percentage takes its place.
-#define DISK_MIN_MEMORY_BUDGET_PERCENTAGE 20
-// Per-index contribution to the shared WBM target for current live logical indexes.
-#define DISK_WBM_BUDGET_PER_INDEX_MB 3
+// Part of the shared WBM capacity that each disk index must have. An index that does not fit
+// is not created.
+#define DISK_WBM_BUDGET_PER_INDEX_MB 2
 #define DEFAULT_DISK_SST_READER_POOL_SIZE 50000
 #define DISK_SST_READER_POOL_SIZE_MIN 1
 #define DISK_SST_READER_POOL_SIZE_MAX INT_MAX

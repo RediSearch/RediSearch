@@ -191,8 +191,6 @@ typedef struct DiskGCRunStats {
 typedef struct SearchDiskResourceConfig {
   size_t memoryLimitBytes;
   size_t maxMemoryPercentage;
-  size_t minMemoryBudgetPercentage;
-  size_t wbmBudgetPerIndexMB;
   size_t sstReaderPoolSize;
 } SearchDiskResourceConfig;
 
@@ -211,9 +209,8 @@ typedef struct BasicDiskAPI {
   /**
    * @brief Open the disk storage context
    * @param ctx Redis module context
-   * @param resourceConfig Resource limits. The shared cache capacity uses the maximum-memory
-   *        percentage. The shared WBM target is the per-index budget multiplied by the current
-   *        live logical-index count, bounded by the minimum WBM budget and maximum-memory cap.
+   * @param resourceConfig Resource limits. The shared cache capacity and the shared WBM
+   *        capacity are the maximum-memory percentage of the memory limit.
    * @param logObfuscation true to enable obfuscation, false to disable
    * @param dropReadCache When true, hints the OS to evict pages after reading
    * @param useDirectReads When true, opens files with O_DIRECT to bypass the OS page cache
@@ -376,11 +373,9 @@ typedef struct BasicDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param memoryLimitBytes Current bigredis-max-ram value in bytes
-   * @param logicalIndexCount Current logical disk-index count
    * @return true if all derived capacities were applied
    */
-  bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes,
-                            size_t logicalIndexCount);
+  bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes);
 
   /**
    * @brief Charge one index against the open-files reservation, requesting more
