@@ -14504,11 +14504,13 @@ function outstanding(state) {
 }
 /** CI runs only after publication, so its findings cannot hold back the admission that publishes. */
 const blocksAdmission = (f, stage) => f.stage === stage && f.blocking && f.source !== 'ci';
+/** Whether a closed finding still owes a reply, which a fix gets only once it is published. */
+const repliesOwed = (state) => Object.values(state.findings).some((f) => f.closed && f.replies?.length);
 /** Every stage admitted, nothing outstanding and every reply posted: the retrospective is next. */
 function done(state) {
     return (stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
         !outstanding(state).length &&
-        !Object.values(state.findings).some((f) => f.closed && f.replies?.length));
+        !repliesOwed(state));
 }
 const seq = (f) => Number(f.id.slice(1));
 function insert(state, finding) {
@@ -14751,12 +14753,17 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
         ...{ blocking: true, links: [url] },
     });
     // A PR closed unmerged, or one whose head moved past what the job published, no longer carries
-    // the assessed candidate, so its CI says nothing about it. Its comments are still heard.
-    const failed = (title, body) => finding('ci', `ci:${stage}`, title, body, pr.url);
+    // the assessed candidate, so its CI says nothing about it. Its comments are still heard. The
+    // finding is raised against the published head: it is about that head, not an older one whose
+    // CI a newer publication has yet to replace.
+    const failed = (title, body) => ({
+        ...finding('ci', `ci:${stage}`, title, body, pr.url),
+        revision: head ?? pr.headRefOid,
+    });
     const stale = pr.state === 'CLOSED'
         ? failed(`PR #${number} was closed without merging`, 'Reopen it or publish the stage again.')
         : head && pr.headRefOid !== head
-            ? failed(`PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`, 'Something else pushed to its branch; claim the stage again.')
+            ? failed(`PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`, `Something else pushed ${pr.headRefOid.slice(0, 10)} to its branch; claim the stage again.`)
             : undefined;
     const findings = [];
     const keys = new Set();
@@ -15988,9 +15995,21 @@ function engine(o) {
                 await save(state);
                 return;
             }
-            // An unreachable forge counts as pending, so the worker sleeps rather than spins.
-            if (done(state) && (await collectFeedback(state).catch(() => true)))
-                return void (await save(state));
+            if (stages.every((s) => isAdmitted(job, s))) {
+                // An unreachable forge counts as pending only for a finished job, which then sleeps rather
+                // than spins. An unfinished one is left to the no-progress guard, so the operator hears.
+                const pending = await collectFeedback(state).catch((e) => {
+                    debug(`forge feedback collection failed: ${e}`);
+                    return done(state);
+                });
+                const actionable = repliesOwed(state) ||
+                    outstanding(state).some((f) => f.source !== 'ci' || f.revision === job.prs[f.stage]?.head);
+                // A blocked or spent job stops rather than wait, unless it is finished: the retrospective
+                // needs no assessment.
+                const quiet = done(state) || !stopReason(job);
+                if (pending && !actionable && quiet)
+                    return void (await save(state));
+            }
             const now = progressMark(state);
             const reason = stopReason(job) ??
                 (job.continued === now ? 'the last continued turn made no progress' : '');

@@ -28,9 +28,9 @@ use rqe_core::DocId;
 #[cheadergen::config(rename = "InvertedIndexNumeric")]
 #[derive(Debug)]
 pub enum NumericIndex {
-    /// Uncompressed: stores f64 values at full precision (8 bytes).
+    /// Uncompressed: stores every value exactly.
     Uncompressed(EntriesTrackingIndex<Numeric>),
-    /// Compressed: attempts to compress f64 → f32 (4 bytes) when precision loss is deemed acceptable.
+    /// Compressed: may store a value as the nearest f32 when the precision loss is acceptable.
     Compressed(EntriesTrackingIndex<NumericFloatCompression>),
 }
 
