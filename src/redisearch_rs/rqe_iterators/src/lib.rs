@@ -579,8 +579,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
 
-    /// Iterate over all the tags (tokens) in the index at the given field index. Each document in
-    /// then iterator will have the given weight.
+    /// Iterate over documents matching one tag value at the given field index.
+    ///
+    /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
+    /// estimate. Construction reads no postings from disk.
     ///
     /// A query can suspend the returned iterator without telling it, as it does the one
     /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
@@ -591,6 +593,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         token: &ffi::RSToken,
         field_index: FieldIndex,
         weight: f64,
+        num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
 
