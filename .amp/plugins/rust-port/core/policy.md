@@ -21,6 +21,13 @@ record: never write it to a file or commit it.
   rejects them, so anything the contract does not list may change only if it is listed there.
   An empty list means the new code is indistinguishable from the old.
 
+`plan` blocks while the reviewers challenge the design before any of it is built: who owns each
+resource, where each piece of code lives, and whether each deferral is justified and shown on the
+PRs. Each of their findings blocks the stage it names, as any confirmed reviewer finding does: fix
+it in the stage, or amend the plan, which the same reviewers read again; one they no longer raise
+closes. No stage can be claimed under a plan they have not reviewed. A stage built as the plan
+says is not right because of it: the plan is reviewed as a design, not followed as a spec.
+
 A test is `{ "path", "name", "stage" }`: the file that defines it, its name, and the stage that
 adds it (or the first stage, for an existing test). From that stage on, every claim must contain
 it, and the claim of that stage must run it. Put each test where it will stay.

@@ -48,7 +48,12 @@ Amp GitHub subscriptions are optional when the App cannot access the repository 
 
 ## How a job runs
 
-The thread that calls `port_plan` owns the job; hooks ignore every other thread. Each
+The thread that calls `port_plan` owns the job; hooks ignore every other thread. `port_plan` blocks
+while the reviewers that review plans challenge its design, before anything is built: ownership
+of foreign resources, where reusable code lives, and deferrals. Their findings block the stage
+they name; an amendment goes back to the same threads, and a finding they no longer raise closes.
+A claim under an unreviewed plan, such as one recorded by an older version, is refused until
+`port_plan` records it again. Each
 `port_claim` of a committed, checked-out revision:
 
 1. **Gates**, at no cost: the scope, blank-line-only files, the XL size class, the growth floor

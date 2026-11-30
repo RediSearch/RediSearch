@@ -54,6 +54,10 @@ export interface Job<X = {}> {
   posted: number[];
   /** A blocker the worker reported; its next claim clears it. */
   blocked?: string;
+  /** The {@link Job.planHash} the reviewers last reviewed; no stage is claimed before it is current. */
+  planReviewed?: string;
+  /** The threads that reviewed the plan, asked again about each amendment. */
+  planReviewers?: { reviewer: string; thread?: string }[];
   /** {@link progressMark} at the last automatic continuation. */
   continued?: string;
   retro?: Retro;
@@ -90,10 +94,11 @@ export interface Repro {
 }
 
 /**
- * Who closes a finding: the worker closes reviewer findings and review comments; failed checks and
- * CI close themselves once they pass.
+ * Who closes a finding: the worker closes reviewer findings, plan review findings and review
+ * comments; failed checks and CI close themselves once they pass. A plan finding also closes once
+ * the plan is amended and its reviewer no longer raises it.
  */
-export type FindingSource = 'review' | 'comment' | 'check' | 'ci';
+export type FindingSource = 'review' | 'plan' | 'comment' | 'check' | 'ci';
 
 export interface Finding {
   readonly id: string;
@@ -160,7 +165,8 @@ export interface Measurement {
 }
 
 /** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */
-export const needsApproval = (f: Finding) => f.source === 'review' && f.blocking;
+export const needsApproval = (f: Finding) =>
+  (f.source === 'review' || f.source === 'plan') && f.blocking;
 
 /** Whether a finding waits for a human to rule on its dispute. */
 export const awaitsRuling = (f: Finding) =>
@@ -437,8 +443,10 @@ export function formatFindings(findings: Finding[], closeTool: string): string {
   );
   const any = (test: (f: Finding) => unknown) => findings.some(test);
   const how = [
-    any((f) => f.source === 'review' || f.source === 'comment') &&
+    any((f) => f.source === 'review' || f.source === 'plan' || f.source === 'comment') &&
       `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
+    any((f) => f.source === 'plan') &&
+      'A plan finding challenges the design: fix it in the stage, or amend the plan so its reviewer no longer raises it.',
     any(needsApproval) &&
       'A no-change of a confirmed reviewer finding goes to its reviewer, which must accept it; if it rejects it, a human rules.',
     any((f) => f.repro) &&
@@ -470,7 +478,7 @@ export function runReport(state: State): string {
     '',
     `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants, ${(job.former?.length ?? 0) + 1} worker threads.`,
     `- ${assessed.join('; ')}.`,
-    `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'comment', 'check', 'ci'])}. ` +
+    `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
       `${confirmed} of ${reviewed} reviewer findings confirmed or citing a rule.`,
     `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
   ];

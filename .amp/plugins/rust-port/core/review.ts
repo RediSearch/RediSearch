@@ -32,12 +32,19 @@ You cannot run commands; the plugin runs your reproductions for you.`;
 export interface Reviewer {
   name: string;
   instructions: string;
+  /**
+   * What it challenges in the plan before any stage is implemented; reviewers without it do not
+   * review the plan.
+   */
+  plan?: string;
   /** The stages it reviews; every stage when absent. */
   stages?: Stage[];
 }
 
 /** A finding as a reviewer reported it, before the plugin checks its evidence. */
 export interface Proposal {
+  /** The stage a plan finding holds back. */
+  stage?: Stage;
   location: string;
   scenario: string;
   correction: string;
@@ -127,8 +134,99 @@ Repository rules are in ${o.profile.ruleFiles}.
 
 ## The plan
 
+The plan is the author's design, not a specification to accept: a defect it prescribes or defers
+is still a defect, so raise it.
+
 ${describePlan(o.plan, o.profile)}
 `;
+}
+
+const PLAN_ROLE = `You are an independent, read-only reviewer of a design, before any of it is
+built. The author's plan reads well and may still be wrong; anything you let through gets built,
+reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
+the code it will call, as far as a finding needs, with Grep before Read.`;
+
+const planReplyFormat = (stages: Stage[]) => `
+Reply with only a JSON object:
+{"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
+  "location": "the part of the plan, e.g. structure, interfaces or stages.<name>.body",
+  "scenario": "what goes wrong if the stages are built as planned",
+  "correction": "the smallest change to the plan that avoids it",
+  "refs": [{"path": "file relative to the workspace root", "line": 12}]}]}
+\`refs\` may be empty, but a ref that does not hold discards its finding. Each finding blocks its
+stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
+not wording; report each once; return {"findings": []} when the plan holds.`;
+
+/** What a plan reviewer reads first: the plan, with every stage's PR as it will be published. */
+export function planBrief<X extends object>(o: { plan: Plan<X>; profile: Profile<X> }): string {
+  const prs = o.profile.stages.map(({ name }) => {
+    const { deliverable, title, body } = o.plan.stages[name];
+    return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
+  });
+  return `# Plan review, before any stage is built
+
+Review the design, not whether code will follow it: no code exists yet. Read the code the plan
+ports from the working tree.
+
+## Stages and their PRs
+
+${prs.join('\n\n')}
+
+## The plan
+
+${describePlan(o.plan, o.profile)}
+`;
+}
+
+/**
+ * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
+ * asked about each amendment. A reviewer that fails twice throws, because then the plan is
+ * unreviewed.
+ */
+export async function reviewPlan<X extends object>(
+  host: Host,
+  o: {
+    plan: Plan<X>;
+    profile: Profile<X>;
+    owner: string;
+    prior?: { reviewer: string; thread?: string }[];
+    signal: AbortSignal;
+    timeoutMs: number;
+    debug: (message: string) => void;
+  },
+): Promise<{ reviewer: Reviewer; review: Review }[]> {
+  const stages = o.profile.stages.map((s) => s.name);
+  const brief = planBrief(o);
+  const amended = `# Plan amended
+
+The author amended the plan; all of it follows. Raise again, worded as before, each of your
+earlier findings it does not address, and drop those it does. Raise new findings only on what
+changed. Reply in the same JSON format.
+
+${brief}`;
+  const reviews = await Promise.all(
+    o.profile.reviewers
+      .filter((r) => r.plan)
+      .map(async (reviewer) => {
+        const thread = o.prior?.find((r) => r.reviewer === reviewerLabel('plan', reviewer))?.thread;
+        const review = await runReviewer(host, {
+          ...{ reviewer, stage: 'plan', owner: o.owner, signal: o.signal, timeoutMs: o.timeoutMs },
+          brief,
+          role: `${PLAN_ROLE}\n\n${reviewer.plan}\n${planReplyFormat(stages)}`,
+          resume: thread ? { thread, message: amended } : undefined,
+        });
+        o.debug(
+          `${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`,
+        );
+        return { reviewer, review };
+      }),
+  );
+  const failed = reviews.filter((r) => r.review.error);
+  if (failed.length && !o.signal.aborted)
+    throw new Error(
+      `${failed.map((r) => `${r.review.label} reviewer failed (${r.review.error})`).join('; ')}. The plan was not recorded; call it again.`,
+    );
+  return reviews;
 }
 
 /**

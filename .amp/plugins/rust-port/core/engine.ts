@@ -25,7 +25,13 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readLog, runChecks, testRan, type CheckEnv, type CheckResult } from './checks.ts';
-import { confirmProposals, performanceVerdict, runReproduction, withPatch } from './confirm.ts';
+import {
+  confirmProposals,
+  performanceVerdict,
+  planFindings,
+  runReproduction,
+  withPatch,
+} from './confirm.ts';
 import { diffStat, parseDiff, patchId, sizeClass, type Size } from './diff.ts';
 import { checkClaim } from './gates.ts';
 import {
@@ -68,7 +74,7 @@ import {
 import { citedTests, describePlan, pullRequest, validatePlan, type Plan } from './plan.ts';
 import type { Forge, Host, Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
-import { disputeBrief, parseVerdict, reviewStage, type Review } from './review.ts';
+import { disputeBrief, parseVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
 import { stateFile } from './state-file.ts';
 
 /** How long one assessment's checks and reviewers may take. */
@@ -164,18 +170,19 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const operations: Operation[] = [
     {
       name: 'plan',
-      description: `Record or amend the plan ${policy} describe. Amending invalidates every admission and keeps the budget.`,
+      description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
       schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
-      run: (input, thread) =>
+      run: (input, thread, signal) =>
         enqueue(tool('plan'), async () => {
           const plan = input.plan as Plan<X>;
           const errors = validatePlan(plan, profile);
+          let base = '';
           if (!errors.length) {
             inStageOrder(plan);
             const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
             const forge = o.forge(plan.repository);
             errors.push(...(await forge.checkRemote({ remote: plan.remote, branches })));
-            const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+            base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
             errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
           }
           if (errors.length) throw new Error(errors.join('\n'));
@@ -191,8 +198,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             );
           state.job.plan = plan;
           state.job.planHash = hash(plan);
+          // Recording the same plan again only reviews it if it never was, as for an older job.
+          if (state.job.planReviewed !== state.job.planHash)
+            await reviewDesign(state, base, signal);
           await save(state);
-          return `${follow}. ${summary(state)}`;
+          return newFindingsMessage(state, `${follow}. ${summary(state)}`);
         }),
     },
     {
@@ -422,6 +432,10 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   async function claim(state: State<X>, stage: Stage, revision: string, signal: AbortSignal) {
     const { job } = state;
     delete job.blocked;
+    if (job.planReviewed !== job.planHash)
+      throw new Error(
+        `The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`,
+      );
     const candidate = await vcs.resolveRevision(revision);
     if ((await vcs.currentRevision()) !== candidate)
       throw new Error(`Check out ${candidate} before claiming it`);
@@ -492,6 +506,34 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       stages.indexOf(stage) === (job.former?.length ?? 0)
       ? `${result}\n\nThe plugin will hand the job to a fresh worker when this turn ends. Report the admission without making further changes to the checkout.`
       : result;
+  }
+
+  /**
+   * Has the reviewers that review plans challenge its design before any stage is built, or, after
+   * an amendment, asks the same threads again. Their findings replace the open ones of the last
+   * plan review: one a reviewer no longer raises closes.
+   */
+  async function reviewDesign(state: State<X>, base: string, signal: AbortSignal) {
+    const { job } = state;
+    const timeoutMs = ASSESSMENT_MINUTES * 60_000;
+    const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
+    const reviews = await reviewPlan(host, {
+      ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+      ...{ signal: stop, timeoutMs, debug },
+    });
+    stop.throwIfAborted();
+    const findings = await planFindings(root, reviews, {
+      ...{ base, stages, link: host.threadUrl, debug },
+    });
+    for (const stage of stages)
+      replaceFindings(
+        state,
+        stage,
+        'plan',
+        findings.filter((f) => f.stage === stage),
+      );
+    job.planReviewers = reviews.map(({ review: r }) => ({ reviewer: r.label, thread: r.thread }));
+    job.planReviewed = job.planHash;
   }
 
   /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */

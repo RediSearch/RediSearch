@@ -14433,7 +14433,7 @@ const RETRO = {
     improvements: ['problem', 'proposal', 'target'],
 };
 /** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */
-const needsApproval = (f) => f.source === 'review' && f.blocking;
+const needsApproval = (f) => (f.source === 'review' || f.source === 'plan') && f.blocking;
 /** Whether a finding waits for a human to rule on its dispute. */
 const awaitsRuling = (f) => !f.closed && !!f.dispute?.escalated && !f.dispute.upheld;
 /** A short digest of `parts`, independent of the order of keys in any object among them. */
@@ -14641,8 +14641,10 @@ function formatFindings(findings, closeTool) {
         .join('\n'));
     const any = (test) => findings.some(test);
     const how = [
-        any((f) => f.source === 'review' || f.source === 'comment') &&
+        any((f) => f.source === 'review' || f.source === 'plan' || f.source === 'comment') &&
             `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
+        any((f) => f.source === 'plan') &&
+            'A plan finding challenges the design: fix it in the stage, or amend the plan so its reviewer no longer raises it.',
         any(needsApproval) &&
             'A no-change of a confirmed reviewer finding goes to its reviewer, which must accept it; if it rejects it, a human rules.',
         any((f) => f.repro) &&
@@ -14672,7 +14674,7 @@ function runReport(state) {
         '',
         `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants, ${(job.former?.length ?? 0) + 1} worker threads.`,
         `- ${assessed.join('; ')}.`,
-        `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'comment', 'check', 'ci'])}. ` +
+        `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
             `${confirmed} of ${reviewed} reviewer findings confirmed or citing a rule.`,
         `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
     ];
@@ -15372,8 +15374,78 @@ Repository rules are in ${o.profile.ruleFiles}.
 
 ## The plan
 
+The plan is the author's design, not a specification to accept: a defect it prescribes or defers
+is still a defect, so raise it.
+
 ${describePlan(o.plan, o.profile)}
 `;
+}
+const PLAN_ROLE = `You are an independent, read-only reviewer of a design, before any of it is
+built. The author's plan reads well and may still be wrong; anything you let through gets built,
+reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
+the code it will call, as far as a finding needs, with Grep before Read.`;
+const planReplyFormat = (stages) => `
+Reply with only a JSON object:
+{"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
+  "location": "the part of the plan, e.g. structure, interfaces or stages.<name>.body",
+  "scenario": "what goes wrong if the stages are built as planned",
+  "correction": "the smallest change to the plan that avoids it",
+  "refs": [{"path": "file relative to the workspace root", "line": 12}]}]}
+\`refs\` may be empty, but a ref that does not hold discards its finding. Each finding blocks its
+stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
+not wording; report each once; return {"findings": []} when the plan holds.`;
+/** What a plan reviewer reads first: the plan, with every stage's PR as it will be published. */
+function planBrief(o) {
+    const prs = o.profile.stages.map(({ name }) => {
+        const { deliverable, title, body } = o.plan.stages[name];
+        return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
+    });
+    return `# Plan review, before any stage is built
+
+Review the design, not whether code will follow it: no code exists yet. Read the code the plan
+ports from the working tree.
+
+## Stages and their PRs
+
+${prs.join('\n\n')}
+
+## The plan
+
+${describePlan(o.plan, o.profile)}
+`;
+}
+/**
+ * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
+ * asked about each amendment. A reviewer that fails twice throws, because then the plan is
+ * unreviewed.
+ */
+async function reviewPlan(host, o) {
+    const stages = o.profile.stages.map((s) => s.name);
+    const brief = planBrief(o);
+    const amended = `# Plan amended
+
+The author amended the plan; all of it follows. Raise again, worded as before, each of your
+earlier findings it does not address, and drop those it does. Raise new findings only on what
+changed. Reply in the same JSON format.
+
+${brief}`;
+    const reviews = await Promise.all(o.profile.reviewers
+        .filter((r) => r.plan)
+        .map(async (reviewer) => {
+        const thread = o.prior?.find((r) => r.reviewer === reviewerLabel('plan', reviewer))?.thread;
+        const review = await runReviewer(host, {
+            ...{ reviewer, stage: 'plan', owner: o.owner, signal: o.signal, timeoutMs: o.timeoutMs },
+            brief,
+            role: `${PLAN_ROLE}\n\n${reviewer.plan}\n${planReplyFormat(stages)}`,
+            resume: thread ? { thread, message: amended } : undefined,
+        });
+        o.debug(`${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`);
+        return { reviewer, review };
+    }));
+    const failed = reviews.filter((r) => r.review.error);
+    if (failed.length && !o.signal.aborted)
+        throw new Error(`${failed.map((r) => `${r.review.label} reviewer failed (${r.review.error})`).join('; ')}. The plan was not recorded; call it again.`);
+    return reviews;
 }
 /**
  * What a reviewer is asked once the author answered it: the change since, not the stage again, so
@@ -15700,6 +15772,41 @@ function performanceVerdict(kept, removed) {
         return 'slower';
     return 'inconclusive';
 }
+/**
+ * Turns plan review proposals into findings on the stage each names, or the reviewer's first
+ * stage. They cannot be tried, since nothing is built, so every one with a location and scenario
+ * whose references hold blocks: a stage built to a wrong plan is still wrong.
+ */
+async function planFindings(root, reviews, o) {
+    const findings = [];
+    for (const { reviewer, review: r } of reviews)
+        for (const p of r.proposals) {
+            const problems = !(typeof p.location === 'string' && p.location && p.scenario)
+                ? ['it has no location or scenario']
+                : await checkRefs(root, p.refs);
+            if (problems.length) {
+                o.debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+                continue;
+            }
+            const stage = o.stages.includes(p.stage) ? p.stage : (reviewer.stages?.[0] ?? o.stages[0]);
+            findings.push({
+                key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
+                source: 'plan',
+                stage,
+                revision: o.base,
+                blocking: true,
+                title: `${r.label} · ${p.location}`,
+                body: [
+                    `Problem: ${p.scenario}`,
+                    `Fix: ${p.correction}`,
+                    'Evidence: raised on the plan before implementation; an amendment is reviewed again',
+                ].join('\n'),
+                reviewer: { label: r.label, thread: r.thread },
+                links: r.thread ? [o.link(r.thread)] : [],
+            });
+        }
+    return findings;
+}
 
 /*
  * Copyright (c) 2006-Present, Redis Ltd.
@@ -15938,17 +16045,18 @@ function engine(o) {
     const operations = [
         {
             name: 'plan',
-            description: `Record or amend the plan ${policy} describe. Amending invalidates every admission and keeps the budget.`,
+            description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
-            run: (input, thread) => enqueue(tool('plan'), async () => {
+            run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
                 const errors = validatePlan(plan, profile);
+                let base = '';
                 if (!errors.length) {
                     inStageOrder(plan);
                     const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
                     const forge = o.forge(plan.repository);
                     errors.push(...(await forge.checkRemote({ remote: plan.remote, branches })));
-                    const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+                    base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
                     errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
                 }
                 if (errors.length)
@@ -15962,8 +16070,11 @@ function engine(o) {
                     throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
                 state.job.plan = plan;
                 state.job.planHash = hash(plan);
+                // Recording the same plan again only reviews it if it never was, as for an older job.
+                if (state.job.planReviewed !== state.job.planHash)
+                    await reviewDesign(state, base, signal);
                 await save(state);
-                return `${follow}. ${summary(state)}`;
+                return newFindingsMessage(state, `${follow}. ${summary(state)}`);
             }),
         },
         {
@@ -16176,6 +16287,8 @@ function engine(o) {
     async function claim(state, stage, revision, signal) {
         const { job } = state;
         delete job.blocked;
+        if (job.planReviewed !== job.planHash)
+            throw new Error(`The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
@@ -16235,6 +16348,28 @@ function engine(o) {
             stages.indexOf(stage) === (job.former?.length ?? 0)
             ? `${result}\n\nThe plugin will hand the job to a fresh worker when this turn ends. Report the admission without making further changes to the checkout.`
             : result;
+    }
+    /**
+     * Has the reviewers that review plans challenge its design before any stage is built, or, after
+     * an amendment, asks the same threads again. Their findings replace the open ones of the last
+     * plan review: one a reviewer no longer raises closes.
+     */
+    async function reviewDesign(state, base, signal) {
+        const { job } = state;
+        const timeoutMs = ASSESSMENT_MINUTES * 60_000;
+        const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
+        const reviews = await reviewPlan(host, {
+            ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+            ...{ signal: stop, timeoutMs, debug },
+        });
+        stop.throwIfAborted();
+        const findings = await planFindings(root, reviews, {
+            ...{ base, stages, link: host.threadUrl, debug },
+        });
+        for (const stage of stages)
+            replaceFindings(state, stage, 'plan', findings.filter((f) => f.stage === stage));
+        job.planReviewers = reviews.map(({ review: r }) => ({ reviewer: r.label, thread: r.thread }));
+        job.planReviewed = job.planHash;
     }
     /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
     async function stageBase(state, stage, candidate) {
@@ -17383,7 +17518,9 @@ async function orphanedExports(layout, files, tracked, read) {
 }
 /**
  * The reviewers of the `stages` that write Rust: correctness against the plan, and idiomatic Rust
- * checked against `guides` rule by rule, citing `ruleFiles`.
+ * checked against `guides` rule by rule, citing `ruleFiles`. Before any stage is built, each
+ * challenges the plan's ownership boundaries, which a stage review against the plan would
+ * otherwise take as given.
  */
 const portReviewers = (guides, ruleFiles, stages) => [
     {
@@ -17406,6 +17543,13 @@ At the FFI boundary, check every pointer for three things separately, because on
 another: initialization (writable memory may be uninitialized, so write through the raw pointer
 instead of making a reference to it), aliasing (no reference may overlap another live one or
 outlive what it points to), and ownership (who frees it, with which allocator, exactly once).`,
+        plan: `Challenge who owns what across the C boundary:
+- Every foreign resource the Rust holds, such as a C allocation or a handle a C library creates
+  and deletes: which Rust type owns it, so that its Drop releases it exactly once on every path,
+  a panic unwinding through the caller included. Creating and deleting it by hand at call sites,
+  or leaving its owner to a later stage while earlier code already holds it, is a finding.
+- Every API that takes or returns C strings or buffers: it exposes the logical length, terminator
+  excluded, so no caller subtracts one. A slice or length that includes the NUL is a finding.`,
     },
     {
         name: 'Idiomatic Rust',
@@ -17418,6 +17562,16 @@ line of the rule a finding breaks, in ${ruleFiles}. Matters of taste cite no rul
 A property test must state an invariant the implementation does not spell out, such as a round
 trip, an ordering, or agreement with a simpler model. One that restates the implementation's
 expression proves nothing: give it a deletion patch.`,
+        plan: `Challenge where the code will live:
+- Benchmarks, tests and production use one reusable, safe implementation. A benchmark or test
+  that sets up the C or a foreign resource by hand, with its own unsafe calls, duplicates what
+  production needs and leaves the production path untested: a finding.
+- Pure logic stays in the pure crate, free of C types; creating, calling and releasing C lives in
+  one safe wrapper at the C boundary. Moving ownership into the pure crate, or a trait with a
+  single implementation standing in for a backend, is a finding: use the concrete type.
+- Every deferral, something a stage leaves to a later one, says why it cannot be done earlier,
+  and the PR body of the stage that defers it names what is deferred and to which stage. An
+  unjustified deferral, or one a PR body hides, is a finding.`,
     },
 ];
 

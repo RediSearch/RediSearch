@@ -344,7 +344,7 @@ test('the run record counts assessments and findings, and ends in the retrospect
   assert.match(runReport(state), /`b` assessed 0 times, admitted at swap-1/);
   assert.match(
     runReport(state),
-    /3 findings: 2 review, 0 comment, 1 check, 0 ci\. 1 of 2 reviewer/,
+    /3 findings: 2 review, 0 plan, 0 comment, 1 check, 0 ci\. 1 of 2 reviewer/,
   );
   assert.match(runReport(state), /Closed: 1 fixed, 0 no-change/);
   assert.doesNotMatch(runReport(state), /Retrospective/);

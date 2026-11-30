@@ -24,6 +24,7 @@ async function setup(
   host: Host = fakeHost().host,
   judges: Profile['judges'] = {},
   planned: typeof plan = plan,
+  reviewers: Profile['reviewers'] = profile.reviewers,
 ) {
   const root = await mkdtemp(join(tmpdir(), 'engine-'));
   const dir = await mkdtemp(join(tmpdir(), 'engine-state-'));
@@ -43,7 +44,8 @@ async function setup(
   await sh(['checkout', '-q', '-b', 'work']);
   const { forge, published, linked, feedback } = fakeForge();
   const port = engine({
-    ...{ root, dir, profile: { ...profile, judges }, host, vcs: gitVcs(root), forge: () => forge },
+    ...{ root, dir, profile: { ...profile, judges, reviewers }, host, vcs: gitVcs(root) },
+    forge: () => forge,
     ...{ policy: ['core.md', 'host.md'], log: () => {}, disposed: new AbortController().signal },
   });
   const run = (name: string, input: Record<string, unknown>, thread = WORKER) =>
@@ -612,4 +614,92 @@ test('a benchmark the bench check does not measure fails the claim and records n
   );
   const { findings, job } = await state();
   assert.deepEqual([findings.F1.dispute, job.used], [undefined, 0]);
+});
+
+/** One reviewer of every stage that also challenges the plan, replying to plans with `onPlan`. */
+function designReview(onPlan: (message: string) => string) {
+  const fake = fakeHost((_, message) =>
+    /^# (Plan review|Plan amended)/.test(message)
+      ? onPlan(message)
+      : message.startsWith('# Dispute')
+        ? '{"accept": true, "reason": "The plan owns it after all."}'
+        : '{"findings": []}',
+  );
+  const reviewers = [
+    { name: 'Reviewer', instructions: 'Review it.', plan: 'Challenge ownership.' },
+  ];
+  return { ...fake, reviewers };
+}
+
+const designFinding = JSON.stringify({
+  findings: [
+    {
+      stage: 'b',
+      location: 'structure',
+      scenario: 'Only the benchmarks create and free the stemmer, by hand.',
+      correction: 'Own the stemmer in one type both use.',
+      refs: [],
+    },
+  ],
+});
+
+test('the plan is reviewed before any claim, and its findings block the stage they name', async () => {
+  let reply = designFinding;
+  const { host, started, sent, reviewers } = designReview(() => reply);
+  const { port, run, commit, state } = await setup(host, {}, plan, reviewers);
+  const planner = started[0];
+  assert.deepEqual([planner.id, planner.labels], ['T-1', ['plan', 'reviewer']]);
+  assert.match(planner.role!, /reviewer of a design[\s\S]*Challenge ownership\./);
+  assert.match(sent[0].message, /# Plan review[\s\S]*`b`: t b[\s\S]*PR body:\n\n> b b/);
+  const f = (await state()).findings.F1;
+  assert.deepEqual([f.source, f.stage, f.blocking], ['plan', 'b', true]);
+
+  // A finding on `b` holds `b`, not the stage before it.
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  await port.endTurn(WORKER);
+  const { owner } = (await state()).job;
+  const b = await commit({ 'b/x.txt': 'x\n' });
+  assert.match(await run('claim', { stage: 'b', revision: b }, owner), /was not admitted/);
+
+  // An amendment goes to the same thread, and a finding it no longer raises closes.
+  reply = '{"findings": []}';
+  const amended = { ...plan, structure: 'One Stemmer type owns the handle; benches use it.' };
+  await run('plan', { plan: amended }, owner);
+  const asked = sent.filter((s) => s.thread === 'T-1').map((s) => s.message.split('\n')[0]);
+  assert.deepEqual(asked, ['# Plan review, before any stage is built', '# Plan amended']);
+  assert.equal(started.filter((s) => s.labels[0] === 'plan').length, 1);
+  assert.equal((await state()).findings.F1.closed?.resolution, 'passed');
+});
+
+test('a no-change of a plan finding goes to the reviewer that raised it on the plan', async () => {
+  const { host, sent, reviewers } = designReview(() => designFinding);
+  const { run, state } = await setup(host, {}, plan, reviewers);
+  const reply = await run('close', { ...proposal, reason: 'The handle is owned in stage b.' });
+  assert.match(reply, /Closed F1: its reviewer accepted/);
+  assert.equal(sent.at(-1)!.thread, 'T-1');
+  assert.equal((await state()).findings.F1.closed?.approvedBy, 'https://host/T-1');
+});
+
+test('no stage is claimed under a plan its reviewers have not reviewed', async () => {
+  let fail = false;
+  const { host, reviewers } = designReview(() => (fail ? 'garbled' : '{"findings": []}'));
+  const { run, commit, state, dir } = await setup(host, {}, plan, reviewers);
+  // A plan that failed review is not recorded.
+  fail = true;
+  await assert.rejects(
+    run('plan', { plan: { ...plan, structure: 'other' } }),
+    /reviewer failed .*The plan was not recorded/,
+  );
+  assert.equal((await state()).job.plan.structure, plan.structure);
+  // A job recorded before plans were reviewed must have its plan reviewed first.
+  const file = join(dir, 'state.json');
+  const saved: State = JSON.parse(await readFile(file, 'utf8'));
+  delete saved.job.planReviewed;
+  await writeFile(file, JSON.stringify(saved));
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision: a }), /plan has not been reviewed/);
+  fail = false;
+  await run('plan', { plan });
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
 });
