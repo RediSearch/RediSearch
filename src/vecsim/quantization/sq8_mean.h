@@ -23,11 +23,11 @@ void applyQuantizationMean(PreprocessorsContainerAbstract &preprocessors,
     using Preprocessor = QuantPreprocessor<DataType, Metric, true, StorageType>;
     using Calculator = DistanceCalculatorWithNorm<DataType, float, Metric, StorageType>;
     auto &container = static_cast<MultiPreprocessorsContainer<DataType, 1> &>(preprocessors);
-    auto *preprocessor = dynamic_cast<Preprocessor *>(container.getPreprocessors()[0]);
-    auto *calculator = dynamic_cast<Calculator *>(&index_calculator);
-    assert(preprocessor && calculator);
-    preprocessor->setMean(mean);
-    calculator->setMeanSumSquares(mean);
+    auto *preprocessor = container.getPreprocessors()[0];
+    assert(dynamic_cast<Preprocessor *>(preprocessor) &&
+           dynamic_cast<Calculator *>(&index_calculator));
+    static_cast<Preprocessor &>(*preprocessor).setMean(mean);
+    static_cast<Calculator &>(index_calculator).setMeanSumSquares(mean);
 }
 
 template <QuantInput DataType, VecSimMetric Metric>
