@@ -28,6 +28,7 @@ import {
   artifactNamedTests,
   rustHouseRules,
   countMatches,
+  miriExclusionNote,
   withoutTests,
   type Layout,
 } from '../c-to-rust/rust.ts';
@@ -215,4 +216,5 @@ export const profile: Profile<PortPlan> = {
         )),
   ],
   describePlan: (plan) => describePortPlan(plan, 'swap'),
+  describeChange: (files) => miriExclusionNote(layout, files),
 };
