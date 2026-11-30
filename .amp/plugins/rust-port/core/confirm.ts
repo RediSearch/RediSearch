@@ -39,6 +39,7 @@ export function toFinding(
     verdict: string;
     proof?: string;
     repro?: Repro;
+    deletion?: string;
     link?: string;
   },
 ): NewFinding {
@@ -54,6 +55,7 @@ export function toFinding(
       .filter(Boolean)
       .join('\n'),
     repro: o.repro,
+    deletion: o.deletion,
     reviewer: { label: r.label, thread: r.thread },
     links: o.link ? [o.link] : [],
   };
@@ -67,7 +69,7 @@ interface Trial {
 }
 
 /** Applies a patch, runs `checks` with it, and takes it out again; a string if it does not apply. */
-async function withPatch(
+export async function withPatch(
   run: CheckEnv,
   patch: string,
   checks: Check[],
@@ -228,10 +230,24 @@ export async function confirmProposals(
         ...{ stage: o.stage, candidate: o.candidate, blocking, verdict },
         proof: result?.confirmed ? result.proof : undefined,
         repro: result?.confirmed ? p.repro : undefined,
+        deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
         link: r.thread && o.link(r.thread),
       });
       if (earlier === undefined) kept.set(id, findings.push(finding) - 1);
       else if (blocking) findings[earlier] = finding;
     }
   return findings;
+}
+
+/**
+ * Whether keeping code is faster than deleting it: every measurement with it below every one
+ * without, or the reverse. Overlapping measurements are inconclusive, however their means fall.
+ */
+export function performanceVerdict(
+  kept: number[],
+  removed: number[],
+): 'faster' | 'slower' | 'inconclusive' {
+  if (Math.max(...kept) < Math.min(...removed)) return 'faster';
+  if (Math.min(...kept) > Math.max(...removed)) return 'slower';
+  return 'inconclusive';
 }

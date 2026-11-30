@@ -70,7 +70,11 @@ amendment invalidates every admission. Everything left to do is a finding; the w
 reviewer findings and comments, and failed checks and CI close themselves. A no-change of a
 confirmed reviewer finding goes to the reviewer that raised it; if that reviewer rejects it or
 cannot be asked, the finding blocks until an operator runs **rust-port: Settle a disputed
-finding**, which dismisses it or upholds it for the worker to fix.
+finding**, which dismisses it or upholds it for the worker to fix. A no-change that keeps code
+for speed is measured first: the stage's bench check runs alternately with the code and with the
+finding's deletion, judged by the same Criterion ratio as the benchmark gate. Only a speedup in
+every run goes to the reviewer, who must also confirm the benchmark's input exercises the code;
+an inconclusive measurement goes straight to the operator.
 
 A `coverage` stage's test check reports each module source's flow test coverage and the lines
 still uncovered on its PR, the same way.

@@ -397,13 +397,17 @@ test('an unreachable forge leaves an unfinished job to the no-progress guard', a
 });
 
 /** A job with a finding the stage `a` reviewer raised and the plugin confirmed, as a review leaves it. */
-async function withConfirmedFinding(host: Host, reviewer?: { label: string; thread?: string }) {
-  const ctx = await setup(host);
+async function withConfirmedFinding(
+  host: Host,
+  reviewer?: { label: string; thread?: string },
+  o: { judges?: Profile['judges']; plan?: typeof plan; deletion?: string } = {},
+) {
+  const ctx = await setup(host, o.judges, o.plan);
   const file = join(ctx.dir, 'state.json');
   const saved: State = JSON.parse(await readFile(file, 'utf8'));
   saved.findings.F1 = {
     ...{ id: 'F1', key: 'review:x', source: 'review', stage: 'a', revision: 'r', blocking: true },
-    ...{ title: 'a / Reviewer · a/t.txt:1', links: [], reviewer },
+    ...{ title: 'a / Reviewer · a/t.txt:1', links: [], reviewer, deletion: o.deletion },
     body: 'Problem: the case check is redundant\nFix: delete it\nEvidence: every test check passes without it',
   };
   saved.job.created = saved.job.delivered = 1;
@@ -414,7 +418,7 @@ async function withConfirmedFinding(host: Host, reviewer?: { label: string; thre
 const proposal = {
   id: 'F1',
   resolution: 'no-change',
-  reason: 'It lets the comparison vectorize.',
+  reason: 'Callers never pass mixed case.',
   evidence: [{ path: 'README', line: 1 }],
 };
 const reviewer = { label: 'a / Reviewer', thread: 'T-rev' };
@@ -429,7 +433,7 @@ test('a confirmed finding closes as no-change only once its reviewer accepts', a
   assert.match(await run('close', proposal), /Closed F1: its reviewer accepted/);
   const [asked] = sent.filter((s) => s.thread === 'T-rev');
   assert.match(asked.message, /# Dispute: F1[\s\S]*the case check is redundant/);
-  assert.match(asked.message, /It lets the comparison vectorize\.[\s\S]*`README:1`/);
+  assert.match(asked.message, /Callers never pass mixed case\.[\s\S]*`README:1`/);
   const { closed } = (await state()).findings.F1;
   assert.deepEqual([closed?.resolution, closed?.approvedBy], ['no-change', 'https://host/T-rev']);
 });
@@ -497,4 +501,115 @@ test('suggestions and review comments still close at once, without asking anyone
   await writeFile(file, JSON.stringify(saved));
   assert.match(await ctx.run('close', proposal), /Closed F1\. 0 outstanding/);
   assert.equal(sent.length, 0);
+});
+
+/**
+ * Stage `a` with a bench check whose measurement is the time `cost` gives the code it runs, and
+ * with `another`, a second bench check after it that measures a different benchmark.
+ */
+async function measuring(
+  verdict: string,
+  cost: (code: string, run: number) => number,
+  another = false,
+) {
+  const benched = structuredClone(plan);
+  benched.stages.a.checks.push({ kind: 'bench', command: 'cat a/code.txt' });
+  if (another) benched.stages.a.checks.push({ kind: 'bench', command: 'cat a/t.txt' });
+  let runs = 0;
+  const judges: Profile['judges'] = {
+    bench: ({ log }) => ({
+      measurements: Object.fromEntries([
+        log.includes('pins') ? ['stem/short', 1] : ['stem/long', cost(log, runs++)],
+      ]),
+    }),
+  };
+  const { host, sent } = disputing(verdict);
+  const deletion = '--- a/a/code.txt\n+++ b/a/code.txt\n@@ -1,2 +1 @@\n keep\n-redundant\n';
+  const ctx = await withConfirmedFinding(host, reviewer, { judges, plan: benched, deletion });
+  await ctx.commit({ 'a/code.txt': 'keep\nredundant\n', 'a/t.txt': 'pins\n' });
+  return { ...ctx, sent, runs: () => runs };
+}
+
+const measured = {
+  ...proposal,
+  reason: 'Keeping the case check is faster: the comparison vectorizes.',
+  performance: { benchmark: 'stem/long', input: { path: 'a/t.txt', line: 1 } },
+};
+const kept = (code: string) => code.includes('redundant');
+const accepting = '{"accept": true, "exercised": true, "reason": "The input stays unchanged."}';
+
+test('a performance reason without a measurement is refused before anything runs', async () => {
+  const { run, state, sent, runs } = await measuring(accepting, () => 1);
+  await assert.rejects(
+    run('close', { ...measured, performance: undefined }),
+    /rests on performance: pass `performance`/,
+  );
+  assert.equal(runs(), 0);
+  assert.equal(sent.length, 0);
+  assert.equal((await state()).findings.F1.dispute, undefined);
+});
+
+test('a measured speedup goes to the reviewer, who must find the input exercises the code', async () => {
+  for (const [verdict, closes] of [
+    [accepting, true],
+    ['{"accept": true, "exercised": false, "reason": "It stems shorter first."}', false],
+  ] as const) {
+    const { run, state, sent, runs } = await measuring(verdict, (code) => (kept(code) ? 1.0 : 1.2));
+    const reply = await run('close', measured);
+    // Alternating runs, with and without the deletion applied, and the checkout put back.
+    assert.equal(runs(), 6);
+    const { findings, job } = await state();
+    const p = findings.F1.dispute?.performance;
+    assert.deepEqual([p?.kept, p?.removed, p?.verdict], [[1, 1, 1], [1.2, 1.2, 1.2], 'faster']);
+    assert.equal(job.used, 1);
+    const asked = sent.find((s) => s.thread === 'T-rev')!.message;
+    assert.match(asked, /`stem\/long` 3 times[\s\S]*`a\/t\.txt:1` exercises the code/);
+    assert.match(asked, /"exercised": true or false/);
+    if (closes) assert.match(reply, /Closed F1/);
+    else {
+      assert.match(reply, /did not find that the benchmark input exercises the code/);
+      assert.equal(findings.F1.closed, undefined);
+    }
+  }
+});
+
+test('an inconclusive or adverse measurement goes to a human, never to the reviewer as a speedup', async () => {
+  // The same code passing and failing the gate run to run, as on the stemmer port.
+  for (const [cost, verdict] of [
+    [(code: string, n: number) => (kept(code) ? [1.0, 1.06, 0.98][n >> 1] : 1.02), 'inconclusive'],
+    [(code: string) => (kept(code) ? 1.1 : 1.0), 'slower'],
+  ] as const) {
+    const { port, run, state, sent } = await measuring(accepting, cost);
+    assert.match(await run('close', measured), new RegExp(`is ${verdict}, not a speedup`));
+    assert.equal(sent.filter((s) => s.thread === 'T-rev').length, 0);
+    const f = (await state()).findings.F1;
+    assert.equal(f.closed, undefined);
+    assert.equal(f.dispute?.performance?.verdict, verdict);
+    assert.match((await port.disputes())[0].details, new RegExp(`; ${verdict}\\.`));
+  }
+});
+
+test('the benchmark may come from any bench check of the stage, not only the last', async () => {
+  const { run, state, runs } = await measuring(accepting, (code) => (kept(code) ? 1.0 : 1.2), true);
+  assert.match(await run('close', measured), /Closed F1/);
+  assert.equal(runs(), 6);
+  const p = (await state()).findings.F1.dispute?.performance;
+  assert.deepEqual(
+    [p?.kept, p?.removed],
+    [
+      [1, 1, 1],
+      [1.2, 1.2, 1.2],
+    ],
+  );
+  assert.ok(p?.logs.every((l) => l.endsWith('check-0-bench.log')));
+});
+
+test('a benchmark the bench check does not measure fails the claim and records nothing', async () => {
+  const { run, state } = await measuring(accepting, () => 1);
+  await assert.rejects(
+    run('close', { ...measured, performance: { ...measured.performance, benchmark: 'other' } }),
+    /measured no other; name a benchmark they measure/,
+  );
+  const { findings, job } = await state();
+  assert.deepEqual([findings.F1.dispute, job.used], [undefined, 0]);
 });

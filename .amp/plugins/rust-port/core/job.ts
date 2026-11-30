@@ -108,6 +108,8 @@ export interface Finding {
   readonly body: string;
   /** The failing test that reproduced it, which every later claim re-runs. */
   readonly repro?: Repro;
+  /** The deletion patch that confirmed it: every test check passed without the code. */
+  readonly deletion?: string;
   /** The reviewer that raised it, whose thread decides a no-change of a confirmed finding. */
   readonly reviewer?: { label: string; thread?: string };
   /** The worker's no-change for a confirmed reviewer finding, until it is closed. */
@@ -135,10 +137,26 @@ export type NewFinding = Omit<Finding, 'id'>;
 export interface Dispute {
   reason: string;
   evidence: FileRef[];
+  /** The plugin's measurement, when the reason is performance. */
+  performance?: Measurement;
   /** Why a human must rule: the reviewer's rejection, or why it could not be asked. */
   escalated?: string;
   /** The human who ruled that the finding stands, so it must be fixed. */
   upheld?: string;
+}
+
+/**
+ * A benchmark run alternately with the disputed code and with its confirmed deletion applied,
+ * each value the statistic the benchmark gate judges, lower meaning faster.
+ */
+export interface Measurement {
+  benchmark: string;
+  /** Where the benchmark's input is, which the author says reaches the disputed code. */
+  input: FileRef;
+  kept: number[];
+  removed: number[];
+  verdict: 'faster' | 'slower' | 'inconclusive';
+  logs: string[];
 }
 
 /** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */

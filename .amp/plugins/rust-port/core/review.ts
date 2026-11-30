@@ -12,7 +12,7 @@
  * with, which {@link confirmProposals} then tries.
  */
 import { sizeClass } from './diff.ts';
-import type { FileRef, Finding, Repro } from './job.ts';
+import type { FileRef, Finding, Measurement, Repro } from './job.ts';
 import { describePlan, type Plan } from './plan.ts';
 import type { Host, Profile, Stage } from './ports.ts';
 
@@ -23,7 +23,8 @@ and was often drunk or high while working. Their code has broken production befo
 trust any of it: assume every line is wrong until you have checked it yourself. Anything you
 miss ships.
 
-The plugin runs the checks and judges their results; do not review check logs or build output.
+The plugin runs the checks and judges their results; do not review check logs or build output,
+unless a dispute names logs for you to judge.
 Read the diff and the code it touches; follow callers and other modules only as far as a finding
 needs, with Grep before Read, so your context holds the change rather than the codebase.
 You cannot run commands; the plugin runs your reproductions for you.`;
@@ -167,6 +168,7 @@ export function disputeBrief(f: Finding): string {
   const cited = f.dispute!.evidence.map(
     (r) => `\`${r.path}${r.line ? `:${r.line}` : ''}\`${r.test ? ` (${r.test})` : ''}`,
   );
+  const p = f.dispute!.performance;
   return `# Dispute: ${f.id}, ${f.title}
 
 You raised this finding, and the plugin confirmed it:
@@ -181,16 +183,38 @@ They cite ${cited.join(', ')}. Read what they cite and check the claim yourself.
 the finding does not apply as you raised it; a reason that only asserts a benefit, without
 evidence you can check, is not enough. If you reject it, a human decides; the author does not
 answer again.
+${p ? measurementSection(p) : ''}
+Reply with only a JSON object: {"accept": true or false, ${p ? '"exercised": true or false, ' : ''}"reason": "one or two sentences"}
+`;
+}
 
-Reply with only a JSON object: {"accept": true or false, "reason": "one or two sentences"}
+function measurementSection(p: Measurement) {
+  const values = (v: number[]) => v.map((x) => x.toPrecision(4)).join(', ');
+  return `
+## Measurement
+
+The author keeps the code for speed. The plugin ran \`${p.benchmark}\` ${p.kept.length} times with
+the code and ${p.removed.length} times with your deletion applied, alternating, reading the statistic
+the benchmark gate judges (lower is faster): with the code ${values(p.kept)}; without it
+${values(p.removed)}. Every run with the code was faster than every run without it.
+
+The author says the input at \`${p.input.path}${p.input.line ? `:${p.input.line}` : ''}\` exercises the code. Trace it: set
+"exercised" to true only if that input reaches the code your deletion removes, on the path the
+author says it speeds up; an input that leaves that path early does not. For this dispute you may
+read the benchmark logs: ${p.logs.map((l) => `\`${l}\``).join(', ')}.
 `;
 }
 
 /** A reviewer's answer to {@link disputeBrief}; throws if it holds no readable verdict. */
-export function parseVerdict(text: string): { accept: boolean; reason: string } {
+export function parseVerdict(text: string): {
+  accept: boolean;
+  exercised?: boolean;
+  reason: string;
+} {
   const json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
   if (typeof json.accept !== 'boolean') throw new Error('the reply has no accept verdict');
-  return { accept: json.accept, reason: String(json.reason ?? '').trim() };
+  const exercised = typeof json.exercised === 'boolean' ? json.exercised : undefined;
+  return { accept: json.accept, exercised, reason: String(json.reason ?? '').trim() };
 }
 
 /** The proposals in a reviewer's reply; throws if it holds no readable verdict. */

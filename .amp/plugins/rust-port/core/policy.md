@@ -107,6 +107,14 @@ all.
   finding only if that reviewer accepts. If it rejects, or cannot be asked, the finding keeps
   blocking until a human rules; there is no second round, so make the one case complete. You
   may still fix it meanwhile. Suggestions and review comments close at once.
+- **Speed is not a reason without a measurement.** To keep code a confirmed deletion finding
+  calls unneeded because it is faster, pass `performance`: the benchmark of the stage's bench
+  check that measures it, and the line defining that benchmark's input, which must reach the
+  code on the path you say it speeds up. The plugin runs the bench check alternately with the
+  code and with the deletion, and reports a speedup only if every run with the code is faster;
+  anything else goes to a human as inconclusive. Read what the input does to the code before
+  claiming, and never call a timing you did not isolate a speedup. A reason that talks of speed
+  without `performance` is refused.
 - **Review threads get one short reply**, written by the plugin from your reason: one plain
   line of at most 280 characters, stating what changed or why nothing should, e.g. `Now
 rejects NaN radii; covered by radius_nan_rejected.` For a fix, it is posted as `Fixed in

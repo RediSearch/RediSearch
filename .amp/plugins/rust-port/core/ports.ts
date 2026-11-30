@@ -99,7 +99,9 @@ export type Judge<X = {}> = (o: {
   log: string;
   root: string;
   plan: Plan<X>;
-}) => Promise<Pick<CheckResult, 'problem' | 'report'>> | Pick<CheckResult, 'problem' | 'report'>;
+}) =>
+  | Promise<Pick<CheckResult, 'problem' | 'report' | 'measurements'>>
+  | Pick<CheckResult, 'problem' | 'report' | 'measurements'>;
 
 /** What a project brings: its stages, layout, rules, runners, judges, reviewers and hooks. */
 export interface Profile<X = {}> {

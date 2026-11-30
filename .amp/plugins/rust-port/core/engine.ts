@@ -25,7 +25,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readLog, runChecks, testRan, type CheckEnv, type CheckResult } from './checks.ts';
-import { confirmProposals, runReproduction } from './confirm.ts';
+import { confirmProposals, performanceVerdict, runReproduction, withPatch } from './confirm.ts';
 import { diffStat, parseDiff, patchId, sizeClass, type Size } from './diff.ts';
 import { checkClaim } from './gates.ts';
 import {
@@ -58,7 +58,9 @@ import {
   TARGETS,
   validateRetro,
   type Evidence,
+  type FileRef,
   type Finding,
+  type Measurement,
   type NewFinding,
   type Retro,
   type State,
@@ -73,6 +75,11 @@ import { stateFile } from './state-file.ts';
 const ASSESSMENT_MINUTES = 90;
 /** How long a reviewer may take to decide a disputed finding. */
 const DISPUTE_MINUTES = 20;
+/** Runs of a disputed benchmark with the code, and as many with its deletion. */
+const MEASUREMENT_ROUNDS = 3;
+/** A no-change reason that rests on speed, which then needs a measurement. */
+const PERFORMANCE_CLAIM =
+  /\b(perf(ormance)?|fast(er)?|speed(s|up)?|slow(er|down)?|vectori[sz]\w*|simd|hot ?path|benchmark\w*|latency|throughput|cache)\b/i;
 
 const REF_SCHEMA = {
   type: 'object',
@@ -233,6 +240,19 @@ export function engine<X extends object>(o: EngineOptions<X>) {
               'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
           },
           evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
+          performance: {
+            type: 'object',
+            description:
+              'Required when a no-change of a confirmed deletion rests on speed: the plugin benchmarks the code against its deletion. One assessment.',
+            properties: {
+              benchmark: {
+                type: 'string',
+                description: 'The benchmark of the stage bench check that measures the claim',
+              },
+              input: { ...REF_SCHEMA, description: "Where that benchmark's input is defined" },
+            },
+            required: ['benchmark', 'input'],
+          },
         },
         required: ['id', 'resolution', 'evidence'],
       },
@@ -243,8 +263,17 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           if (problems.length)
             throw new Error(`The evidence does not hold:\n- ${problems.join('\n- ')}`);
           const open = state.findings[id];
-          if (resolution === 'no-change' && open && !open.closed && needsApproval(open))
-            return dispute(state, proposeDismissal(state, id, reason, evidence), signal);
+          if (resolution === 'no-change' && open && !open.closed && needsApproval(open)) {
+            const { performance } = input as any;
+            if (!performance && PERFORMANCE_CLAIM.test(reason ?? ''))
+              throw new Error(
+                `The reason rests on performance: pass \`performance\` so the plugin measures it, or argue ${id} on other grounds`,
+              );
+            const finding = proposeDismissal(state, id, reason, evidence);
+            if (performance)
+              finding.dispute!.performance = await measure(state, finding, performance, signal);
+            return dispute(state, finding, signal);
+          }
           const finding = closeFinding(state, id, resolution, reason, evidence);
           // The admitted candidate does not contain the fix, so the stage must be claimed again.
           if (resolution === 'fixed') delete state.job.admitted[finding.stage];
@@ -701,6 +730,12 @@ ${describePlan(job.plan, profile)}`;
       debug(`${f.id} escalated: ${why}`);
       return `${f.id} stays open and blocking: ${why}. A human rules on it; meanwhile fix it, or work on what it does not block.`;
     };
+    const p = f.dispute!.performance;
+    // Only a speedup is put to the reviewer: an inconclusive measurement is not one.
+    if (p && p.verdict !== 'faster')
+      return escalate(
+        `the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`,
+      );
     const thread = f.reviewer?.thread;
     if (!thread) return escalate('no reviewer thread is on record for it');
     let verdict;
@@ -715,9 +750,86 @@ ${describePlan(job.plan, profile)}`;
       return escalate(`its reviewer could not be asked (${error})`);
     }
     if (!verdict.accept) return escalate(`its reviewer rejected it: ${verdict.reason}`);
+    if (p && verdict.exercised !== true)
+      return escalate(
+        `its reviewer did not find that the benchmark input exercises the code: ${verdict.reason}`,
+      );
     const { reason, evidence } = f.dispute!;
     closeFinding(state, f.id, 'no-change', reason, evidence, host.threadUrl(thread));
     return `Closed ${f.id}: its reviewer accepted the no-change (${verdict.reason}). ${outstanding(state).length} outstanding.`;
+  }
+
+  /**
+   * Measures a performance claim against the finding's confirmed deletion: the stage's bench
+   * check, run alternately with the code and without it, read through the judge the benchmark
+   * gate uses. Costs one assessment.
+   */
+  async function measure(
+    state: State<X>,
+    f: Finding,
+    claim: { benchmark?: unknown; input?: unknown },
+    signal: AbortSignal,
+  ): Promise<Measurement> {
+    const { job } = state;
+    const benchmark = typeof claim?.benchmark === 'string' ? claim.benchmark.trim() : '';
+    if (!benchmark) throw new Error('performance needs the benchmark that measures the claim');
+    const problems = await checkRefs(root, [claim?.input]);
+    if (problems.length)
+      throw new Error(
+        `performance needs the input that exercises the code: ${problems.join('; ')}`,
+      );
+    if (!f.deletion)
+      throw new Error(
+        `${f.id} records no deletion to measure, so its no-change cannot rest on speed`,
+      );
+    const bench = job.plan.stages[f.stage].checks.filter((c) => c.kind === 'bench');
+    if (!bench.length) throw new Error(`${f.stage} has no bench check to measure with`);
+    const stopped = stopReason(job);
+    if (stopped)
+      throw new Error(`Stopped: ${stopped}. Fix ${f.id} or report where the work stands.`);
+    const candidate = await vcs.currentRevision();
+    const stop = AbortSignal.any([
+      ...[signal, o.disposed],
+      AbortSignal.timeout(ASSESSMENT_MINUTES * 60_000),
+    ]);
+    const base = join(o.dir, 'runs', `${job.used + 1}-${f.id}-performance`);
+    const kept: number[] = [];
+    const removed: number[] = [];
+    const logs: string[] = [];
+    const run = async (side: string, i: number) => {
+      const dir = join(base, `${side}-${i}`);
+      await mkdir(dir, { recursive: true });
+      const env: CheckEnv = {
+        ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
+        vars: { CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
+      };
+      const results =
+        side === 'kept' ? await runChecks(env, bench) : await withPatch(env, f.deletion!, bench);
+      stop.throwIfAborted();
+      if (typeof results === 'string') throw new Error(`${f.id}'s deletion: ${results}`);
+      // A stage may have several bench checks; the claim names a benchmark of any of them.
+      const result = results.find((r) => r.measurements?.[benchmark] !== undefined);
+      if (!result) {
+        const problems = results.flatMap((r) =>
+          r.problem ? [`\`${r.command}\` ${r.problem}`] : [],
+        );
+        throw new Error(
+          `${bench.map((c) => `\`${c.command}\``).join(', ')} measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`,
+        );
+      }
+      logs.push(result.log);
+      return result.measurements![benchmark];
+    };
+    await (async () => {
+      for (let i = 0; i < MEASUREMENT_ROUNDS; i++) {
+        kept.push(await run('kept', i));
+        removed.push(await run('removed', i));
+      }
+    })().finally(discardCheckChanges);
+    job.used++;
+    const verdict = performanceVerdict(kept, removed);
+    debug(`${f.id} ${benchmark}: kept [${kept}], removed [${removed}]: ${verdict}`);
+    return { benchmark, input: claim.input as FileRef, kept, removed, verdict, logs };
   }
 
   // ## Forge feedback
@@ -811,7 +923,15 @@ ${describePlan(job.plan, profile)}`;
       const state = await loadQuietly();
       return (state ? outstanding(state).filter(awaitsRuling) : []).map((f) => ({
         ...{ id: f.id, title: `${f.id} · ${f.stage} · ${f.title}` },
-        details: `${f.body}\n\nThe worker's no-change: ${f.dispute!.reason}\n\nWhy a human rules: ${f.dispute!.escalated}`,
+        details: [
+          f.body,
+          `The worker's no-change: ${f.dispute!.reason}`,
+          f.dispute!.performance &&
+            `Measured ${f.dispute!.performance.benchmark} (lower is faster): with the code ${f.dispute!.performance.kept.join(', ')}; without ${f.dispute!.performance.removed.join(', ')}; ${f.dispute!.performance.verdict}.`,
+          `Why a human rules: ${f.dispute!.escalated}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
       }));
     },
 

@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { toFinding } from '../confirm.ts';
+import { performanceVerdict, toFinding } from '../confirm.ts';
 import { followUpBrief, parseProposals, runReviewer } from '../review.ts';
 import { fakeHost } from './fakes.ts';
 
@@ -93,4 +93,11 @@ test('reviewer evidence with non-string fields is dropped, not kept to fail late
   const [parsed] = parseProposals(JSON.stringify({ findings: [reply] }));
   assert.equal(parsed.repro, undefined);
   assert.equal(parsed.deletion, undefined);
+});
+
+test('keeping code is faster only when every run with it beats every run without it', () => {
+  assert.equal(performanceVerdict([1.0, 1.01, 0.99], [1.1, 1.12, 1.09]), 'faster');
+  assert.equal(performanceVerdict([1.2, 1.21], [1.0, 1.1]), 'slower');
+  // A lower mean with overlapping runs is not a speedup.
+  assert.equal(performanceVerdict([0.9, 0.95, 1.06], [1.0, 1.02, 1.04]), 'inconclusive');
 });
