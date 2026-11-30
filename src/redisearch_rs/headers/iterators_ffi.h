@@ -463,8 +463,10 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * # Safety
  *
  * 1. `index` is non-null and [valid], and outlives the returned iterator.
- * 2. `query_vector` is [valid] for `vector_byte_len` bytes, and
- *    `vector_byte_len` equals the index's expected query-vector size.
+ * 2. `query_vector` is a non-null pointer to the raw query blob for `index`, and
+ *    `vector_byte_len` is its validated length. The bytes must remain [valid]
+ *    for reads and unmodified at the same address until the returned iterator
+ *    is freed, including across cursor reads.
  * 3. `query_params` is non-null and [valid] for a [`VecSimQueryParams`].
  * 4. `child`, when non-null, is a [valid], owning `QueryIterator *` with every
  *    callback populated.
