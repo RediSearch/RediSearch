@@ -28,7 +28,7 @@ use rqe_iterators::{
 };
 
 use crate::{
-    heap::{HeapResult, Offer, ScoredResult, TopKHeap},
+    heap::{BufferedTopK, HeapResult, Offer, ScoredResult, TopKHeap},
     order::{Ascending, ScoreOrdering},
     traits::{BatchStrategy, ScoreBatch, ScoreSource},
 };
@@ -543,15 +543,13 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             TopKMode::Batches | TopKMode::ForcedBatches => self.collect_batches(),
             TopKMode::AdhocBF => self.collect_adhoc(),
         };
+        if matches!(self.phase, Phase::Collecting) {
+            let results = self.heap.drain_sorted();
+            self.begin_yielding(results);
+        }
         if result.is_err() {
-            // An aborted scan is not resumable: the collection paths append to the
-            // heap without de-duping against it, so a second pass would re-admit
-            // doc ids already held. Move to the yield phase instead, so what was
-            // collected is still served and the iterator reaches EOF rather than
-            // re-collecting on every subsequent read. Only `rewind` starts a new
-            // scan. The source is rewound to release scan-scoped resources; the
-            // yield path needs none of them.
-            self.finalize_collection();
+            // An aborted scan yields its partial results rather than collecting
+            // again. They no longer need the source's scan-scoped resources.
             self.source.rewind();
         }
         result
@@ -577,6 +575,25 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
 
     /// Collect results by intersecting score-ordered batches with the child filter.
     fn collect_batches(&mut self) -> Result<(), RQEIteratorError> {
+        let mut buffer = if self.k.get() > 1
+            && matches!(self.child_capture(), ChildCapture::Nothing)
+            && self.source.supports_buffered_selection()
+        {
+            BufferedTopK::try_new(self.k.get(), self.heap.order())
+        } else {
+            None
+        };
+        let result = self.scan_batches(&mut buffer);
+        if let Some(buffer) = buffer {
+            self.begin_yielding(buffer.into_sorted());
+        }
+        result
+    }
+
+    fn scan_batches(
+        &mut self,
+        buffer: &mut Option<BufferedTopK<O>>,
+    ) -> Result<(), RQEIteratorError> {
         loop {
             let Some(mut batch) = self.source.next_batch()? else {
                 break;
@@ -592,6 +609,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     &mut batch,
                     &mut self.source,
                     &mut self.heap,
+                    buffer,
                     capture,
                 )?;
             } else {
@@ -618,9 +636,14 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     }
                     for &(doc_id, score) in &chunk[..len] {
                         if self.source.accept_candidate(doc_id, score)? {
-                            offer_accepted(&mut self.heap, &mut self.source, doc_id, score, || {
-                                None
-                            });
+                            offer_accepted(
+                                &mut self.heap,
+                                buffer.as_mut(),
+                                &mut self.source,
+                                doc_id,
+                                score,
+                                || None,
+                            );
                         }
                     }
                     read_result?;
@@ -631,7 +654,10 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             }
             // A batch need not poll as it is read; check once at the boundary.
             self.source.check_timeout()?;
-            match self.source.batch_strategy(self.heap.len(), self.k.get()) {
+            let retained = buffer
+                .as_ref()
+                .map_or_else(|| self.heap.len(), BufferedTopK::len);
+            match self.source.batch_strategy(retained, self.k.get()) {
                 BatchStrategy::Continue => continue,
                 BatchStrategy::Stop => break,
                 BatchStrategy::SwitchToAdhoc => {
@@ -652,8 +678,8 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     // are redundant. Keeping them would re-admit the same doc id
                     // (TopKHeap::push only de-dups against the worst element).
                     self.heap.clear();
-                    self.collect_adhoc()?;
-                    return Ok(());
+                    *buffer = None;
+                    return self.collect_adhoc();
                 }
                 BatchStrategy::ExpandWindow => {
                     self.metrics.strategy_switches += 1;
@@ -667,7 +693,6 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                 }
             }
         }
-        self.finalize_collection();
         Ok(())
     }
 
@@ -706,7 +731,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                 // before the next `child.read()` reuses its storage, so the yield
                 // phase needn't re-walk the child. A discarded candidate skips the
                 // copy entirely.
-                offer_accepted(&mut self.heap, &mut *scope.0, doc_id, score, || {
+                offer_accepted(&mut self.heap, None, &mut *scope.0, doc_id, score, || {
                     capture.apply(result)
                 });
             }
@@ -720,15 +745,11 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             self.heap.rescore(|scored| scope.0.rerank(scored));
         }
 
-        drop(scope);
-        self.finalize_collection();
         Ok(())
     }
 
-    /// Drain the heap into `self.results` in best-first order and transition to
-    /// the [`Yielding`](Phase::Yielding) phase.
-    fn finalize_collection(&mut self) {
-        self.results = self.heap.drain_sorted();
+    fn begin_yielding(&mut self, results: Vec<HeapResult<'index>>) {
+        self.results = results;
         self.source.finish_collection();
         self.yield_pos = 0;
         self.phase = Phase::Yielding;
@@ -1302,12 +1323,17 @@ fn capture_child_metrics<'index>(record: &RSIndexResult<'index>) -> RSIndexResul
 #[inline(always)]
 fn offer_accepted<'index, O: ScoreOrdering, S: ScoreSource>(
     heap: &mut TopKHeap<'index, O>,
+    buffer: Option<&mut BufferedTopK<O>>,
     source: &mut S,
     doc_id: DocId,
     score: f64,
     make_record: impl FnOnce() -> Option<RSIndexResult<'index>>,
 ) {
-    if let Offer::Inserted { evicted } = heap.push_with_record_lazy(doc_id, score, make_record) {
+    if let Some(buffer) = buffer {
+        buffer.push(doc_id, score);
+    } else if let Offer::Inserted { evicted } =
+        heap.push_with_record_lazy(doc_id, score, make_record)
+    {
         source.admitted(doc_id, evicted);
     }
 }
@@ -1323,6 +1349,7 @@ fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: ScoreOrdering>(
     batch: &mut impl ScoreBatch,
     source: &mut impl ScoreSource,
     heap: &mut TopKHeap<'index, O>,
+    buffer: &mut Option<BufferedTopK<O>>,
     capture: ChildCapture,
 ) -> Result<(), RQEIteratorError> {
     child.rewind();
@@ -1343,9 +1370,14 @@ fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: ScoreOrdering>(
                 // before advancing past it, so the yield phase can return it
                 // without re-reading the child. A discarded match skips the copy.
                 if source.accept_candidate(batch_doc, batch_score)? {
-                    offer_accepted(heap, source, batch_doc, batch_score, || {
-                        child.current().and_then(|r| capture.apply(r))
-                    });
+                    offer_accepted(
+                        heap,
+                        buffer.as_mut(),
+                        source,
+                        batch_doc,
+                        batch_score,
+                        || child.current().and_then(|r| capture.apply(r)),
+                    );
                 }
                 // Advance the batch first; only read the child when another
                 // batch doc remains. Reading the child past an exhausted batch
