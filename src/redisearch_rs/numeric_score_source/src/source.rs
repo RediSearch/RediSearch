@@ -416,12 +416,6 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext> ScoreSourc
         self.scan.ranges.record_admission(doc_id, evicted);
     }
 
-    fn supports_buffered_selection(&self) -> bool {
-        // In DESC, later IDs win ties, so dense ties can replace the heap
-        // root for every match. Multivalue scans still need online dedup.
-        !self.ascending() && !self.scan.ranges.has_multivalued_docs()
-    }
-
     fn lookup_score(&mut self, _doc_id: DocId) -> Option<f64> {
         // The numeric path never returns `SwitchToAdhoc`, so Adhoc-BF is never
         // entered and this is unreachable.

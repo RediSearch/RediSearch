@@ -16,7 +16,7 @@ use std::num::NonZeroUsize;
 use index_result::RSIndexResult;
 use rqe_core::DocId;
 
-use crate::order::{Ascending, RankOrder};
+use crate::order::{Ascending, ScoreOrdering};
 
 /// A (doc_id, score) pair stored in the heap.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,55 +34,6 @@ pub enum Offer {
     Inserted { evicted: Option<DocId> },
 }
 
-/// Top-k selection for unique candidates without child records. Retaining the
-/// best k after every k arrivals bounds storage without sifting each winner.
-pub(crate) struct BufferedTopK<O> {
-    entries: Vec<ScoredResult>,
-    k: usize,
-    order: O,
-}
-
-impl<O: RankOrder> BufferedTopK<O> {
-    pub(crate) fn try_new(k: usize, order: O) -> Option<Self> {
-        let mut entries = Vec::new();
-        entries.try_reserve_exact(k.checked_mul(2)?).ok()?;
-        Some(Self { entries, k, order })
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len().min(self.k)
-    }
-
-    #[inline]
-    pub(crate) fn push(&mut self, doc_id: DocId, score: f64) {
-        self.entries.push(ScoredResult { doc_id, score });
-        if self.entries.len() == 2 * self.k {
-            self.trim();
-        }
-    }
-
-    fn trim(&mut self) {
-        if self.entries.len() > self.k {
-            self.entries
-                .select_nth_unstable_by(self.k, |a, b| self.order.compare(*a, *b));
-            self.entries.truncate(self.k);
-        }
-    }
-
-    pub(crate) fn into_sorted<'index>(mut self) -> Vec<HeapResult<'index>> {
-        self.trim();
-        self.entries
-            .sort_unstable_by(|a, b| self.order.compare(*a, *b));
-        self.entries
-            .into_iter()
-            .map(|scored| HeapResult {
-                scored,
-                record: None,
-            })
-            .collect()
-    }
-}
-
 /// A drained heap element: the [`ScoredResult`] used for ordering plus the
 /// optional child record captured at match time.
 ///
@@ -98,7 +49,7 @@ pub struct HeapResult<'index> {
     pub record: Option<RSIndexResult<'index>>,
 }
 
-impl<'index, O: RankOrder> From<HeapEntry<'index, O>> for HeapResult<'index> {
+impl<'index, O: ScoreOrdering> From<HeapEntry<'index, O>> for HeapResult<'index> {
     fn from(value: HeapEntry<'index, O>) -> Self {
         HeapResult {
             scored: value.result,
@@ -109,30 +60,35 @@ impl<'index, O: RankOrder> From<HeapEntry<'index, O>> for HeapResult<'index> {
 
 /// Wraps a [`ScoredResult`] so that [`BinaryHeap`] (a max-heap) keeps the *worst*
 /// element at the top, making it cheap to evict.
-struct HeapEntry<'index, O: RankOrder> {
+///
+/// "Worst" is defined by the [`TopKHeap`]'s comparator:
+///
+/// - `compare(a, b) == Less`  → `a` is **better** than `b`.
+/// - `compare(a, b) == Greater` → `a` is **worse** than `b` (= heap-max, evicted first).
+struct HeapEntry<'index, O: ScoreOrdering> {
     result: ScoredResult,
     /// The child's record captured at match time, carried alongside the score
     /// so it survives eviction and rides into the drained output.
     record: Option<RSIndexResult<'index>>,
-    /// The ranking policy shared by every entry in the heap.
+    /// Score ordering, carried so [`Ord`] can be implemented without extra state.
     order: O,
 }
 
-impl<O: RankOrder> PartialEq for HeapEntry<'_, O> {
+impl<O: ScoreOrdering> PartialEq for HeapEntry<'_, O> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl<O: RankOrder> Eq for HeapEntry<'_, O> {}
+impl<O: ScoreOrdering> Eq for HeapEntry<'_, O> {}
 
-impl<O: RankOrder> PartialOrd for HeapEntry<'_, O> {
+impl<O: ScoreOrdering> PartialOrd for HeapEntry<'_, O> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<O: RankOrder> Ord for HeapEntry<'_, O> {
+impl<O: ScoreOrdering> Ord for HeapEntry<'_, O> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.order.compare(self.result, other.result)
     }
@@ -143,16 +99,16 @@ impl<O: RankOrder> Ord for HeapEntry<'_, O> {
 /// Internally a max-heap whose root is the *worst* of the retained elements,
 /// making insertion and eviction O(log k).
 ///
-/// The [`RankOrder`] determines which results the heap retains.
-pub struct TopKHeap<'index, O: RankOrder = Ascending> {
+/// [`ScoreOrdering`] defines the order used for admission, eviction and output.
+pub struct TopKHeap<'index, O: ScoreOrdering = Ascending> {
     inner: BinaryHeap<HeapEntry<'index, O>>,
     capacity: NonZeroUsize,
     order: O,
 }
 
-impl<'index, O: RankOrder> TopKHeap<'index, O> {
+impl<'index, O: ScoreOrdering> TopKHeap<'index, O> {
     /// Creates a new heap that holds at most `capacity` elements,
-    /// using `order` to rank them.
+    /// using `order` to determine which score is better.
     pub fn new(capacity: NonZeroUsize, order: O) -> Self {
         Self {
             inner: BinaryHeap::with_capacity(capacity.get()),
@@ -178,7 +134,7 @@ impl<'index, O: RankOrder> TopKHeap<'index, O> {
         self.capacity
     }
 
-    /// Returns the heap's ranking policy.
+    /// Returns the ordering that ranks the heap's scores.
     pub const fn order(&self) -> O {
         self.order
     }
@@ -252,13 +208,27 @@ impl<'index, O: RankOrder> TopKHeap<'index, O> {
             && self
                 .inner
                 .peek()
-                .is_some_and(|worst| self.order.compare(result, worst.result) != Ordering::Less)
+                .is_some_and(|worst| !self.is_better(result, worst))
         {
             return Offer::Rejected;
         }
         Offer::Inserted {
             evicted: self.insert_retained(result, make_record),
         }
+    }
+
+    /// Whether `candidate` outranks `worst` under [`HeapEntry`]'s ordering, and
+    /// so displaces it from a full heap.
+    ///
+    /// An exact match (same score and doc id) does not outrank it, so the heap
+    /// never holds a duplicate.
+    fn is_better(&self, candidate: ScoredResult, worst: &HeapEntry<'index, O>) -> bool {
+        let probe = HeapEntry {
+            result: candidate,
+            record: None,
+            order: self.order,
+        };
+        probe < *worst
     }
 
     /// Inserts `result`, which [`push_with_record_lazy`](Self::push_with_record_lazy)

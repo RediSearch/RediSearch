@@ -260,14 +260,6 @@ fn unfiltered_caps_at_k_ascending() {
 }
 
 #[test]
-fn unfiltered_uses_sort_direction_to_break_ties_at_cutoff() {
-    // DESC crosses several compactions and leaves a nonempty tail.
-    let pairs: Vec<_> = (1..=9).map(|id| (id, 5.0)).collect();
-    assert_eq!(run_unfiltered(&pairs, 2, true), vec![(1, 5.0), (2, 5.0)]);
-    assert_eq!(run_unfiltered(&pairs, 2, false), vec![(9, 5.0), (8, 5.0)]);
-}
-
-#[test]
 fn unfiltered_includes_negative_values() {
     // A whole-field sort must score values below zero; the `0.0..f64::MAX`
     // default bounds would drop them before the heap.
@@ -816,18 +808,6 @@ fn timeout_mid_batch_serves_the_records_already_read() {
         got.push((result.doc_id, result.as_numeric().expect("numeric result")));
     }
     assert_eq!(got, pairs[..5]);
-}
-
-#[test]
-fn descending_timeout_preserves_best_buffered_candidates() {
-    let pairs: Vec<_> = (1..=10).map(|id| (id, 5.0)).collect();
-    let tree = tree_from(&pairs);
-    let source =
-        NumericScoreSource::unfiltered(&tree, full_range(false)).with_timeout(TimeoutOnce::new(7));
-    let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(3).unwrap());
-
-    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
-    assert_eq!(drain_top_k(&mut it), vec![(7, 5.0), (6, 5.0), (5, 5.0)]);
 }
 
 #[test]

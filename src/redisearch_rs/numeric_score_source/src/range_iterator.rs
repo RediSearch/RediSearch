@@ -180,10 +180,6 @@ impl<'index> NumericRangeIterator<'index> {
         self.filter.ascending
     }
 
-    pub(crate) fn has_multivalued_docs(&self) -> bool {
-        self.tree.get().has_multivalued_docs()
-    }
-
     /// Forget every tracked heap member.
     pub fn forget_retained(&mut self) {
         if let Some(retained) = &mut self.retained {

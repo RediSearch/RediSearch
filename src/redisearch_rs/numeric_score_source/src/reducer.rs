@@ -15,11 +15,11 @@ use std::{collections::TryReserveError, num::NonZeroUsize};
 use inverted_index::NumericFilter;
 use numeric_range_tree::RangeWindow;
 use rqe_iterators::{ExpirationChecker, RQEIterator, c2rust::CRQEIterator, utils::TimeoutContext};
-use top_k::{ChildReduction, TopKHeap, reduce_child};
+use top_k::{ChildReduction, RuntimeOrder, TopKHeap, reduce_child};
 
 use crate::{
-    DocValidity, NumericOptimizerMode, NumericScoreSource, NumericSortOrder, NumericTopKIterator,
-    assemble, range_iterator::NumericTreeRef, source::estimate_limit,
+    DocValidity, NumericOptimizerMode, NumericScoreSource, NumericTopKIterator, assemble,
+    range_iterator::NumericTreeRef, source::estimate_limit,
 };
 
 /// Error of [`new_numeric_top_k`]: the heap for `k` results could not be
@@ -75,7 +75,7 @@ where
     let Some(k) = NonZeroUsize::new(k) else {
         return Ok(None);
     };
-    let heap = match TopKHeap::try_new(k, NumericSortOrder::from_ascending(filter.ascending)) {
+    let heap = match TopKHeap::try_new(k, RuntimeOrder::new(filter.ascending)) {
         Ok(heap) => heap,
         Err(error) => return Err(HeapReserveError { error, child }),
     };

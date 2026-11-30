@@ -135,23 +135,18 @@ pub trait ScoreSource {
     /// Used in Adhoc-BF mode where the child iterator drives traversal.
     fn lookup_score(&mut self, doc_id: DocId) -> Option<f64>;
 
-    /// Whether a candidate is eligible for selection.
+    /// Whether a candidate may take a heap slot.
     ///
-    /// Called after the candidate matched the child, if there is one. Errors
-    /// propagate to the caller. The default accepts everything.
+    /// Called before every heap insertion, after the candidate matched the
+    /// child if there is one, so a rejected candidate never displaces a valid
+    /// one from the bounded heap. Errors propagate to the caller. The default
+    /// admits everything.
     fn accept_candidate(&mut self, _doc_id: DocId, _score: f64) -> Result<bool, RQEIteratorError> {
         Ok(true)
     }
 
     /// Called when an accepted candidate takes a heap slot, evicting `evicted`.
     fn admitted(&mut self, _doc_id: DocId, _evicted: Option<DocId>) {}
-
-    /// Whether batch collection may select winners in bulk. Only opt in when
-    /// candidates are unique across batches and the source does not track
-    /// individual admissions through [`admitted`](Self::admitted).
-    fn supports_buffered_selection(&self) -> bool {
-        false
-    }
 
     /// Whether `result` is no longer valid and must not be surfaced
     /// (e.g. its field has expired).
