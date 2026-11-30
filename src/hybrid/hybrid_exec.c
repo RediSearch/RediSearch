@@ -219,6 +219,12 @@ static void serializeResult_hybrid(HybridRequest *hreq, RedisModule_Reply *reply
 #endif
 }
 
+#ifdef ENABLE_ASSERT
+static bool hreq_timed_out(void *arg) {
+  return HybridRequest_TimedOut((HybridRequest *)arg);
+}
+#endif
+
 static void startPipelineHybrid(HybridRequest *hreq, ResultProcessor *rp, SearchResult ***results, SearchResult *r, int *rc) {
   CommonPipelineCtx ctx = {
     .timeoutPolicy = hreq->reqConfig.timeoutPolicy,
@@ -788,7 +794,8 @@ int HybridRequest_StartCursors(StrongRef hybrid_ref, RedisModuleCtx *replyCtx, Q
         if (!QueryError_HasError(status)) {
           if (rc == RS_RESULT_TIMEDOUT) {
             QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_TIMED_OUT, "Depleting timed out");
-          } else {
+          } else if (HybridRequest_GetError(req, status) == REDISMODULE_OK) {
+            // No subquery recorded why it failed.
             QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_GENERIC, "Failed to deplete set of results, rc=%d", rc);
           }
         }
@@ -853,11 +860,12 @@ static int buildPipelineAndExecute(StrongRef hybrid_ref, HybridPipelineParams *h
     rs_wall_clock_init(&pipelineClock);
   }
 
-  // Who holds the one read lock across depletion. Background hands it off to its workers
-  // (RPSafeDepleter); foreground in-memory lends it to the sub-requests, which share this
-  // writer-preferring, non-recursive rwlock and would deadlock against a queued writer
-  // (fork-GC) if they re-acquired it on this thread; a disk spec drops it instead, since
-  // its iterators read from the snapshot taken during the build.
+  // Who holds a read lock across depletion. Background depleters take their own after this
+  // thread unlocks, bounded to the documents that existed at build time; foreground in-memory
+  // lends this thread's lock to the sub-requests, which share this writer-preferring,
+  // non-recursive rwlock and would deadlock against a queued writer (fork-GC) if they
+  // re-acquired it on this thread; a disk spec drops it instead, since its iterators read
+  // from the snapshot taken during the build.
   const bool lendLockToRequests = !depleteInBackground && !sctx->spec->diskSpec;
 
   // QAST_Iterate reads the trie/stats, which GC can mutate concurrently, so the
@@ -886,14 +894,26 @@ static int buildPipelineAndExecute(StrongRef hybrid_ref, HybridPipelineParams *h
       goto done;
   }
 
-  // Carry that one read lock into depletion.
+  if (depleteInBackground && !sctx->spec->diskSpec) {
+    const t_docId maxDocId = DocTable_GetMaxDocId(&sctx->spec->docs);
+    for (size_t i = 0; i < hreq->nrequests; i++) {
+      AREQ_SearchCtx(hreq->requests[i])->maxVisibleDocId = maxDocId;
+    }
+  }
+
   if (lendLockToRequests) {
     borrowSpecReadLocks(hreq);
-  } else if (!depleteInBackground) {
+  } else {
     RedisSearchCtx_UnlockSpec(sctx);
   }
 
   if (!isCursor) {
+#ifdef ENABLE_ASSERT
+    if (depleteInBackground) {
+      // Pause after the build released the spec lock and before the depleters start.
+      SyncPoint_WaitUntil(SYNC_POINT_BEFORE_HYBRID_DEPLETION, hreq_timed_out, hreq);
+    }
+#endif
     HybridRequest_Execute(hreq, ctx, sctx);
   } else if (HybridRequest_StartCursors(hybrid_ref, ctx, status, depleteInBackground) != REDISMODULE_OK) {
     goto done;
@@ -904,8 +924,7 @@ done:
   if (lendLockToRequests) {
     returnSpecReadLocks(hreq);
   }
-  // Idempotent: a no-op if the lock was already released above or by the
-  // background handoff.
+  // Idempotent: a no-op if the lock was already released above.
   RedisSearchCtx_UnlockSpec(sctx);
   if (rc == REDISMODULE_OK) {
     freeHybridParams(hybridParams);
