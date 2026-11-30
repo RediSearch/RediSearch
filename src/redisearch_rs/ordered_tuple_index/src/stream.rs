@@ -277,7 +277,7 @@ struct LeafCursor {
     filter: Option<NumericRange>,
     values: bool,
     chunk: usize,
-    /// The byte offset of the next entry to decode.
+    /// The byte offset of the next entry to decode in the current chunk.
     pos: usize,
     /// The document of the previous entry in the chunk, zero at a chunk start.
     prev: u64,
@@ -304,14 +304,15 @@ impl LeafCursor {
         if self.chunk >= leaf.chunks.len() {
             return false;
         }
-        if self.pos >= leaf.chunk_range(self.chunk).end {
+        if self.pos >= leaf.chunks[self.chunk].data.len() {
             self.chunk += 1;
             if self.chunk >= leaf.chunks.len() {
                 return false;
             }
+            self.pos = 0;
             self.prev = 0;
         }
-        let data = leaf.data.as_slice();
+        let data = leaf.chunks[self.chunk].data.as_slice();
         let doc = self.prev + take_varint(data, &mut self.pos);
         self.prev = doc;
         let value = if self.values {
@@ -363,7 +364,6 @@ impl LeafCursor {
         if target > leaf.last.0 {
             // Leave the position past the end, so later calls also find nothing.
             self.chunk = leaf.chunks.len();
-            self.pos = leaf.data.len();
             return None;
         }
         // The last chunk starting before the target: an earlier document can straddle into the
@@ -374,7 +374,7 @@ impl LeafCursor {
             .saturating_sub(1);
         if chunk > self.chunk {
             self.chunk = chunk;
-            self.pos = leaf.chunks[chunk].offset as usize;
+            self.pos = 0;
             self.prev = 0;
             if !self.step() {
                 return None;

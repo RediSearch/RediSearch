@@ -106,14 +106,30 @@ fn decode_chunk(data: &[u8], values: bool, out: &mut Vec<Entry>) {
     }
 }
 
-/// Where one chunk of a [`Leaf`] starts.
-#[derive(Clone, Copy, Debug)]
+/// Up to about [`CHUNK`] entries of a [`Leaf`], in their own buffer so that changing one
+/// re-encodes and moves only its own bytes.
+#[derive(Clone, Debug)]
 pub(crate) struct Chunk {
     /// The document of the chunk's first entry.
     pub(crate) first_doc: u64,
-    /// The byte offset of the chunk in [`Leaf::data`].
-    pub(crate) offset: u32,
     pub(crate) len: u32,
+    pub(crate) data: ThinVec<u8, u32>,
+}
+
+impl Chunk {
+    fn encode(entries: &[Entry], values: bool) -> Self {
+        let mut data = Vec::new();
+        encode_chunk(&mut data, entries, values);
+        Self {
+            first_doc: entries[0].0,
+            len: entries.len() as u32,
+            data: ThinVec::from_slice(&data),
+        }
+    }
+
+    fn decode(&self, values: bool, out: &mut Vec<Entry>) {
+        decode_chunk(&self.data, values, out);
+    }
 }
 
 /// Entries in document order, then in no particular value order within one document.
@@ -126,7 +142,6 @@ pub(crate) struct Leaf {
     /// The entry encoded last, which an append extends.
     pub(crate) last: Entry,
     pub(crate) len: u32,
-    pub(crate) data: ThinVec<u8, u32>,
     /// Never empty: an empty leaf is removed from its run.
     pub(crate) chunks: ThinVec<Chunk, u32>,
 }
@@ -135,45 +150,29 @@ impl Leaf {
     /// `entries` must be nonempty and in document order.
     fn from_entries(entries: &[Entry], values: bool) -> Self {
         debug_assert!(!entries.is_empty() && entries.is_sorted_by_key(|e| e.0));
-        let mut data = Vec::new();
         let mut chunks = ThinVec::with_capacity(entries.len().div_ceil(CHUNK));
         for piece in entries.chunks(CHUNK) {
-            chunks.push(Chunk {
-                first_doc: piece[0].0,
-                offset: data.len() as u32,
-                len: piece.len() as u32,
-            });
-            encode_chunk(&mut data, piece, values);
+            chunks.push(Chunk::encode(piece, values));
         }
         Self {
             lo: entries.iter().map(|e| e.1).min().expect("nonempty"),
             hi: entries.iter().map(|e| e.1).max().expect("nonempty"),
             last: *entries.last().expect("nonempty"),
             len: entries.len() as u32,
-            data: ThinVec::from_slice(&data),
             chunks,
         }
     }
 
-    pub(crate) fn chunk_range(&self, chunk: usize) -> Range<usize> {
-        let start = self.chunks[chunk].offset as usize;
-        let end = self
-            .chunks
-            .get(chunk + 1)
-            .map_or(self.data.len(), |next| next.offset as usize);
-        start..end
-    }
-
     fn decode(&self, chunk: usize, values: bool) -> Vec<Entry> {
         let mut out = Vec::with_capacity(self.chunks[chunk].len as usize);
-        decode_chunk(&self.data[self.chunk_range(chunk)], values, &mut out);
+        self.chunks[chunk].decode(values, &mut out);
         out
     }
 
     pub(crate) fn entries(&self, values: bool) -> Vec<Entry> {
         let mut out = Vec::with_capacity(self.len as usize);
-        for chunk in 0..self.chunks.len() {
-            decode_chunk(&self.data[self.chunk_range(chunk)], values, &mut out);
+        for chunk in &self.chunks {
+            chunk.decode(values, &mut out);
         }
         out
     }
@@ -199,41 +198,18 @@ impl Leaf {
     /// Re-encode chunk `chunk` from `entries`, dropping it when they are empty and splitting it
     /// when they have grown past two chunks.
     fn replace_chunk(&mut self, chunk: usize, entries: &[Entry], values: bool) {
-        let range = self.chunk_range(chunk);
-        let piece_len = if entries.len() > 2 * CHUNK {
-            CHUNK
-        } else {
-            entries.len().max(1)
-        };
-        let mut encoded = Vec::new();
-        let mut pieces = Vec::new();
-        for piece in entries.chunks(piece_len) {
-            pieces.push(Chunk {
-                first_doc: piece[0].0,
-                offset: (range.start + encoded.len()) as u32,
-                len: piece.len() as u32,
-            });
-            encode_chunk(&mut encoded, piece, values);
+        match entries.len() {
+            0 => {
+                self.chunks.remove(chunk);
+            }
+            n if n <= 2 * CHUNK => self.chunks[chunk] = Chunk::encode(entries, values),
+            _ => {
+                self.chunks.remove(chunk);
+                for (i, piece) in entries.chunks(CHUNK).enumerate() {
+                    self.chunks.insert(chunk + i, Chunk::encode(piece, values));
+                }
+            }
         }
-        let mut data = ThinVec::with_capacity(self.data.len() - range.len() + encoded.len());
-        data.extend_from_slice(&self.data[..range.start]);
-        data.extend_from_slice(&encoded);
-        data.extend_from_slice(&self.data[range.end..]);
-        self.data = data;
-
-        let shift = |offset: u32| (offset as usize + encoded.len() - range.len()) as u32;
-        let mut chunks = ThinVec::with_capacity(self.chunks.len() + pieces.len() - 1);
-        chunks.extend_from_slice(&self.chunks[..chunk]);
-        for piece in pieces {
-            chunks.push(piece);
-        }
-        for next in &self.chunks[chunk + 1..] {
-            chunks.push(Chunk {
-                offset: shift(next.offset),
-                ..*next
-            });
-        }
-        self.chunks = chunks;
     }
 
     /// Add an entry the leaf does not hold.
@@ -244,24 +220,18 @@ impl Leaf {
         self.len += 1;
         if doc >= self.last.0 {
             // The common case: documents are indexed in increasing ID order.
-            let mut encoded = Vec::with_capacity(10);
             let last = self.chunks.last_mut().expect("nonempty leaf");
             if last.len as usize >= CHUNK {
-                encode_chunk(&mut encoded, &[entry], values);
-                let offset = self.data.len() as u32;
-                self.chunks.push(Chunk {
-                    first_doc: doc,
-                    offset,
-                    len: 1,
-                });
+                self.chunks.push(Chunk::encode(&[entry], values));
             } else {
+                let mut encoded = Vec::with_capacity(10);
                 put_varint(&mut encoded, doc - self.last.0);
                 if values {
                     put_number(&mut encoded, value);
                 }
+                last.data.extend_from_slice(&encoded);
                 last.len += 1;
             }
-            self.data.extend_from_slice(&encoded);
             self.last = entry;
             return;
         }
@@ -272,8 +242,6 @@ impl Leaf {
         let mut entries = self.decode(chunk, values);
         let at = entries.partition_point(|e| e.0 <= doc);
         entries.insert(at, entry);
-        self.chunks[chunk].first_doc = entries[0].0;
-        self.chunks[chunk].len = entries.len() as u32;
         self.replace_chunk(chunk, &entries, values);
     }
 
@@ -288,10 +256,6 @@ impl Leaf {
                 continue;
             };
             entries.remove(i);
-            if let Some(first) = entries.first() {
-                self.chunks[chunk].first_doc = first.0;
-            }
-            self.chunks[chunk].len = entries.len() as u32;
             self.replace_chunk(chunk, &entries, values);
             self.len -= 1;
             if entry == self.last && self.len > 0 {
@@ -433,16 +397,26 @@ impl Run {
             }
             Self::Leaves(leaves) => {
                 let value = entry.1;
-                // Check before `make_mut`, which would copy a leaf a reader holds.
-                let Some(i) = leaves
-                    .iter()
-                    .position(|l| l.lo <= value && value <= l.hi && l.contains(entry, values))
-                else {
+                let mut found = None;
+                for (i, slot) in leaves.iter_mut().enumerate() {
+                    if !(slot.lo <= value && value <= slot.hi) {
+                        continue;
+                    }
+                    let removed = if let Some(leaf) = Arc::get_mut(slot) {
+                        leaf.remove(entry, values)
+                    } else {
+                        // A reader holds the leaf: check before `make_mut` copies it.
+                        slot.contains(entry, values) && Arc::make_mut(slot).remove(entry, values)
+                    };
+                    if removed {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                let Some(i) = found else {
                     return false;
                 };
-                let leaf = Arc::make_mut(&mut leaves[i]);
-                let removed = leaf.remove(entry, values);
-                debug_assert!(removed);
+                let leaf = &leaves[i];
                 if leaf.len == 0 {
                     leaves.remove(i);
                 } else if (leaf.len as usize) < LEAF_MERGE_BELOW {
