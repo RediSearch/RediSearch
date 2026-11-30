@@ -979,7 +979,7 @@ static int buildPipelineAndExecute(StrongRef hybrid_ref, HybridPipelineParams *h
       goto done;
   }
 
-  if (depleteInBackground && !sctx->spec->diskSpec) {
+  if (depleteInBackground) {
     const t_docId maxDocId = DocTable_GetMaxDocId(&sctx->spec->docs);
     for (size_t i = 0; i < hreq->nrequests; i++) {
       AREQ_SearchCtx(hreq->requests[i])->maxVisibleDocId = maxDocId;
