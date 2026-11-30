@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cpu_features_macros.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -58,15 +59,20 @@ inline float packedDot(const unsigned char *codes, const unsigned char *query,
 // Both inputs remain packed.
 template <unsigned Bits>
 inline float packedPairDot(const unsigned char *a, const unsigned char *b, const float *centroids,
-                           size_t dim, float norm_a, float norm_b, const float *rotated_mean) {
+                           size_t dim, float scale_a, float scale_b, const float *rotated_mean) {
+    std::array<float, 1U << Bits> scaled_a, scaled_b;
+    for (size_t code = 0; code < scaled_a.size(); ++code) {
+        scaled_a[code] = scale_a * centroids[code];
+        scaled_b[code] = scale_b * centroids[code];
+    }
     float sum = 0;
     for (size_t i = 0; i < dim; i += 8) {
         const unsigned packed_a = loadPackedBlock<Bits>(a + i / 8 * Bits);
         const unsigned packed_b = loadPackedBlock<Bits>(b + i / 8 * Bits);
         for (unsigned lane = 0; lane < 8; ++lane) {
             const unsigned shift = lane * Bits;
-            const float za = norm_a * centroids[(packed_a >> shift) & ((1U << Bits) - 1)];
-            const float zb = norm_b * centroids[(packed_b >> shift) & ((1U << Bits) - 1)];
+            const float za = scaled_a[(packed_a >> shift) & ((1U << Bits) - 1)];
+            const float zb = scaled_b[(packed_b >> shift) & ((1U << Bits) - 1)];
             sum += za * zb;
             sum += (za + zb) * rotated_mean[i + lane];
         }
@@ -119,14 +125,23 @@ inline float packedDotNEON(const unsigned char *codes, const unsigned char *quer
 }
 
 template <unsigned Bits>
-inline float packedPairDotNEON(const unsigned char *a, const unsigned char *b,
-                               const float *centroids, size_t dim, float norm_a, float norm_b,
-                               const float *rotated_mean) {
+inline uint8x16x2_t scaledCentroidTable(const float *centroids, float scale) {
     uint8x16x2_t table;
-    table.val[0] = vreinterpretq_u8_f32(vld1q_f32(centroids));
-    table.val[1] = vdupq_n_u8(0);
-    if constexpr (Bits == 3)
-        table.val[1] = vreinterpretq_u8_f32(vld1q_f32(centroids + 4));
+    table.val[0] = vreinterpretq_u8_f32(vmulq_n_f32(vld1q_f32(centroids), scale));
+    if constexpr (Bits == 3) {
+        table.val[1] = vreinterpretq_u8_f32(vmulq_n_f32(vld1q_f32(centroids + 4), scale));
+    } else {
+        table.val[1] = vdupq_n_u8(0);
+    }
+    return table;
+}
+
+template <unsigned Bits>
+inline float packedPairDotNEON(const unsigned char *a, const unsigned char *b,
+                               const float *centroids, size_t dim, float scale_a, float scale_b,
+                               const float *rotated_mean) {
+    const auto table_a = scaledCentroidTable<Bits>(centroids, scale_a);
+    const auto table_b = scaledCentroidTable<Bits>(centroids, scale_b);
     const int32_t shifts0[] = {0, -int(Bits), -int(2 * Bits), -int(3 * Bits)};
     const int32_t shifts1[] = {-int(4 * Bits), -int(5 * Bits), -int(6 * Bits), -int(7 * Bits)};
     const auto shift0 = vld1q_s32(shifts0), shift1 = vld1q_s32(shifts1);
@@ -135,14 +150,14 @@ inline float packedPairDotNEON(const unsigned char *a, const unsigned char *b,
     for (size_t i = 0; i < dim; i += 8) {
         const auto packed_a = vdupq_n_u32(loadPackedBlock<Bits>(a + i / 8 * Bits));
         const auto packed_b = vdupq_n_u32(loadPackedBlock<Bits>(b + i / 8 * Bits));
-        const auto a0 = vmulq_n_f32(
-            lookupCentroids<Bits>(vandq_u32(vshlq_u32(packed_a, shift0), mask), table), norm_a);
-        const auto a1 = vmulq_n_f32(
-            lookupCentroids<Bits>(vandq_u32(vshlq_u32(packed_a, shift1), mask), table), norm_a);
-        const auto b0 = vmulq_n_f32(
-            lookupCentroids<Bits>(vandq_u32(vshlq_u32(packed_b, shift0), mask), table), norm_b);
-        const auto b1 = vmulq_n_f32(
-            lookupCentroids<Bits>(vandq_u32(vshlq_u32(packed_b, shift1), mask), table), norm_b);
+        const auto a0 =
+            lookupCentroids<Bits>(vandq_u32(vshlq_u32(packed_a, shift0), mask), table_a);
+        const auto a1 =
+            lookupCentroids<Bits>(vandq_u32(vshlq_u32(packed_a, shift1), mask), table_a);
+        const auto b0 =
+            lookupCentroids<Bits>(vandq_u32(vshlq_u32(packed_b, shift0), mask), table_b);
+        const auto b1 =
+            lookupCentroids<Bits>(vandq_u32(vshlq_u32(packed_b, shift1), mask), table_b);
         sum0 = vaddq_f32(sum0, vmulq_f32(a0, b0));
         sum1 = vaddq_f32(sum1, vmulq_f32(a1, b1));
         sum0 = vaddq_f32(sum0, vmulq_f32(vaddq_f32(a0, b0), vld1q_f32(rotated_mean + i)));
