@@ -696,6 +696,366 @@ def test_search_fanout_stop_then_timeout():
         reset_policies(env)
 
 
+AGGREGATE = ('FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n', 'TIMEOUT', 100000)
+
+
+def aggregate_rows(env, res):
+    return res['results'] if env.protocol == 3 else res[1:]
+
+
+def stopped_at_first_read(env, coord, query, read_interval=None):
+    """Runs `query` on the coordinator with memory forced over the limit after the entry guard,
+    before its pipeline fetches the first shard reply, so its memory read before that fetch stops
+    it. Shard 1 shares the forced ratio, so the outcome alone does not prove where the stop came
+    from; the FT.SEARCH tests above place the pressure precisely. A `read_interval` also sets the
+    checkpoints' read interval with the pressure, so only exact memory reads see it."""
+    sync_point(coord, 'CLEAR')
+    sync_point(coord, 'ARM', 'BeforeRPNetNext')
+    try:
+        thread, result = run_in_thread(coord, query)
+        wait_for_sync_point(coord, 'BeforeRPNetNext')
+        if read_interval is not None:
+            coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'READ_INTERVAL', read_interval)
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+        sync_point(coord, 'SIGNAL', 'BeforeRPNetNext')
+        thread.join(timeout=30)
+        env.assertFalse(thread.is_alive())
+    finally:
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+        sync_point(coord, 'CLEAR')
+    return result[0] if result else None
+
+
+def _test_aggregate_stream_stop(env):
+    skipIfNoEnableAssert(env)
+    create_index(env)
+    coord = env.getConnection(1)
+    try:
+        for query in (AGGREGATE, AGGREGATE + ('WITHCURSOR', 'COUNT', 5)):
+            for timeout_policy in TIMEOUT_POLICIES:
+                for oom_policy in OOM_POLICIES:
+                    set_policies(env, timeout_policy, oom_policy)
+                    case = ('WITHCURSOR' in query, timeout_policy, oom_policy)
+                    errors, warnings = coord_oom_counters(coord)
+                    res = stopped_at_first_read(env, coord, query)
+                    if 'WITHCURSOR' in query and not isinstance(res, ResponseError):
+                        # A stopped read ends the cursor.
+                        res, cursor = res
+                        if oom_policy == 'return':
+                            env.assertEqual(cursor, 0, message=case)
+                    if oom_policy == 'fail':
+                        env.assertTrue(isinstance(res, ResponseError), message=(case, res))
+                        env.assertContains(OOM_QUERY_ERROR, str(res), message=case)
+                        env.assertEqual(coord_oom_counters(coord), (errors + 1, warnings),
+                                        message=case)
+                    elif oom_policy == 'return':
+                        # Shard 1 shares the forced ratio, so the stop may also come from its
+                        # reply; only the rows taken before the stop are replied.
+                        env.assertLessEqual(len(aggregate_rows(env, res)), N_DOCS,
+                                            message=(case, res))
+                        env.assertEqual(coord_oom_counters(coord), (errors, warnings + 1),
+                                        message=case)
+                        if env.protocol == 3:
+                            env.assertContains(COORD_OOM_WARNING, res['warning'],
+                                               message=(case, res))
+                    else:
+                        env.assertEqual(len(aggregate_rows(env, res)),
+                                        5 if 'WITHCURSOR' in query else N_DOCS,
+                                        message=(case, res))
+                    expect_clean_end(env, coord)
+    finally:
+        reset_policies(env)
+
+
+@skip(cluster=False)
+def test_aggregate_stream_stop_resp3():
+    """The coordinator FT.AGGREGATE reads memory once per shard reply it takes from the channel (and
+    the IO thread once per reply before resending): a stop ends the stream, as a timeout does, and the reply is the
+    rows already taken with the coordinator OOM warning, or the OOM error under ON_OOM FAIL.
+    With and without WITHCURSOR, under every timeout policy. WITHCOUNT is not covered here: its
+    deferred pipeline never parked at the sync point used to place the pressure."""
+    _test_aggregate_stream_stop(Env(protocol=3))
+
+
+@skip(cluster=False)
+def test_aggregate_stream_stop_resp2():
+    """As the RESP3 case; RESP2 has no warning channel."""
+    _test_aggregate_stream_stop(Env(protocol=2))
+
+
+@skip(cluster=False)
+def test_aggregate_profile_stops_with_its_profile():
+    """FT.PROFILE AGGREGATE reads memory before each shard reply as FT.AGGREGATE does: under
+    pressure it stops, and still replies the rows taken, the coordinator OOM warning and the
+    profile, as its drain ends on the stop."""
+    env = Env(protocol=3)
+    skipIfNoEnableAssert(env)
+    create_index(env)
+    coord = env.getConnection(1)
+    res = stopped_at_first_read(env, coord, ('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', '*',
+                                             'LOAD', 1, '@n'))
+    env.assertFalse(isinstance(res, Exception), message=res)
+    env.assertLess(len(res['Results']['results']), N_DOCS, message=res)
+    env.assertContains(COORD_OOM_WARNING, res['Results']['warning'], message=res)
+    env.assertContains('Coordinator', res['Profile'], message=res)
+    env.assertEqual(cursor_count(env, 'idx'), 0)
+    expect_clean_end(env, coord)
+
+
+def cursor_count(env, index):
+    """Live cursors of `index` on every shard, the coordinator's included."""
+    return sum(to_dict(to_dict(env.getConnection(i).execute_command('FT.INFO', index))
+                       ['cursor_stats'])['index_total'] for i in range(1, env.shardsCount + 1))
+
+
+@skip(cluster=False)
+def test_aggregate_stream_io_thread_stops_resending():
+    """Without a cursor the IO thread resends every shard's cursor read as soon as a reply lands.
+    Pressure seen by the IO thread while the coordinator pipeline has not read yet stops the
+    resends: the shards' cursors are deleted before the pipeline reads, and the reply misses the
+    chunks never read, with the coordinator OOM warning."""
+    env = Env(protocol=3)
+    skipIfNoEnableAssert(env)
+    # More than one shard cursor chunk on every shard.
+    n_docs = 2000 * env.shardsCount
+    env.expect('FT.CREATE', 'big', 'PREFIX', 1, 'big:', 'SCHEMA', 'n', 'NUMERIC').ok()
+    conn = getConnectionByEnv(env)
+    pipe = conn.pipeline(transaction=False)
+    for i in range(n_docs):
+        pipe.execute_command('HSET', f'big:{i}', 'n', i)
+    pipe.execute()
+    coord = env.getConnection(1)
+    query = ('FT.AGGREGATE', 'big', '*', 'LOAD', 1, '@n', 'TIMEOUT', 100000)
+    errors, warnings = coord_oom_counters(coord)
+    sync_point(coord, 'CLEAR')
+    sync_point(coord, 'ARM', 'BeforeRPNetNext')
+    sync_point(coord, 'ARM', 'BeforeCursorResendCheckpoint')
+    try:
+        thread, result = run_in_thread(coord, query)
+        wait_for_sync_point(coord, 'BeforeRPNetNext')
+        wait_for_sync_point(coord, 'BeforeCursorResendCheckpoint')
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+        sync_point(coord, 'SIGNAL', 'BeforeCursorResendCheckpoint')
+        # Resending would instead read every chunk into the channel before the cursors end.
+        wait_for_condition(lambda: (cursor_count(env, 'big') == 0, {}),
+                           'Timeout waiting for the shard cursors to end')
+        sync_point(coord, 'SIGNAL', 'BeforeRPNetNext')
+        thread.join(timeout=30)
+        env.assertFalse(thread.is_alive())
+    finally:
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+        sync_point(coord, 'CLEAR')
+    res = result[0]
+    env.assertFalse(isinstance(res, Exception), message=res)
+    env.assertLess(len(res['results']), n_docs)
+    env.assertContains(COORD_OOM_WARNING, res['warning'], message=res['warning'])
+    env.assertEqual(coord_oom_counters(coord)[0], errors)
+    env.assertGreater(coord_oom_counters(coord)[1], warnings)
+    expect_clean_end(env, coord)
+
+
+def _test_aggregate_withcount_reader_stop(env):
+    skipIfNoEnableAssert(env)
+    create_index(env)
+    coord = env.getConnection(1)
+    query = ('FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'LOAD', 1, '@n', 'TIMEOUT', 100000)
+    try:
+        for oom_policy in ('return', 'fail'):
+            allShards_change_oom_policy(env, oom_policy)
+            errors, warnings = coord_oom_counters(coord)
+            # Every shard answers in one chunk, so the IO thread never reads: the stop is the
+            # pipeline's read before its first fetch.
+            res = stopped_at_first_read(env, coord, query)
+            if oom_policy == 'fail':
+                env.assertTrue(isinstance(res, ResponseError), message=res)
+                env.assertContains(OOM_QUERY_ERROR, str(res))
+                env.assertEqual(coord_oom_counters(coord), (errors + 1, warnings))
+            else:
+                # The stop before the first fetch ends the stream, as a timeout there would.
+                env.assertLessEqual(len(aggregate_rows(env, res)), N_DOCS, message=res)
+                if env.protocol == 3:
+                    env.assertContains(COORD_OOM_WARNING, res['warning'], message=res)
+                env.assertEqual(coord_oom_counters(coord), (errors, warnings + 1))
+            env.assertEqual(cursor_count(env, 'idx'), 0, message=oom_policy)
+            expect_clean_end(env, coord)
+    finally:
+        allShards_change_oom_policy(env, 'return')
+
+
+@skip(cluster=False)
+def test_aggregate_withcount_reader_stop_resp3():
+    """The WITHCOUNT pipeline reads memory before each fetch of a shard reply: a stop there replies
+    the coordinator OOM warning (ON_OOM RETURN) or the OOM error (ON_OOM FAIL), counts it, and
+    leaves no shard cursor."""
+    _test_aggregate_withcount_reader_stop(Env(protocol=3))
+
+
+def _test_aggregate_withcount_zero_row_pager_io_thread_stop(env, oom_policy):
+    skipIfNoEnableAssert(env)
+    # More than one shard cursor chunk on every shard, so first replies are resent.
+    n_docs = 2000 * env.shardsCount
+    env.expect('FT.CREATE', 'big', 'PREFIX', 1, 'big:', 'SCHEMA', 'n', 'NUMERIC').ok()
+    conn = getConnectionByEnv(env)
+    pipe = conn.pipeline(transaction=False)
+    for i in range(n_docs):
+        pipe.execute_command('HSET', f'big:{i}', 'n', i)
+    pipe.execute()
+    coord = env.getConnection(1)
+    # The pager reads no row, so only the worker's publication of the IO thread's stop can fail it.
+    query = ('FT.AGGREGATE', 'big', '*', 'WITHCOUNT', 'LIMIT', 0, 0, 'TIMEOUT', 100000)
+    allShards_change_oom_policy(env, oom_policy)
+    errors, warnings = coord_oom_counters(coord)
+    sync_point(coord, 'CLEAR')
+    sync_point(coord, 'ARM', 'BeforeCursorResendCheckpoint')
+    try:
+        thread, result = run_in_thread(coord, query)
+        wait_for_sync_point(coord, 'BeforeCursorResendCheckpoint')
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+        sync_point(coord, 'SIGNAL', 'BeforeCursorResendCheckpoint')
+        thread.join(timeout=30)
+        env.assertFalse(thread.is_alive())
+    finally:
+        coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+        sync_point(coord, 'CLEAR')
+        allShards_change_oom_policy(env, 'return')
+    res = result[0]
+    if oom_policy == 'fail':
+        env.assertTrue(isinstance(res, ResponseError), message=res)
+        env.assertContains(OOM_QUERY_ERROR, str(res))
+        env.assertEqual(coord_oom_counters(coord), (errors + 1, warnings))
+    else:
+        env.assertFalse(isinstance(res, Exception), message=res)
+        env.assertContains(COORD_OOM_WARNING, res['warning'], message=res)
+        env.assertEqual(coord_oom_counters(coord), (errors, warnings + 1))
+    wait_for_condition(lambda: (cursor_count(env, 'big') == 0, {}),
+                       'Timeout waiting for the shard cursors to end')
+    expect_clean_end(env, coord)
+
+
+@skip(cluster=False)
+def test_aggregate_withcount_zero_row_pager_io_thread_stop_fail():
+    """An IO-thread memory stop on `WITHCOUNT LIMIT 0 0`, whose pager never reads the iterator,
+    still fails the query with the OOM error under ON_OOM FAIL."""
+    _test_aggregate_withcount_zero_row_pager_io_thread_stop(
+        Env(protocol=3, moduleArgs='WORKERS 1'), 'fail')
+
+
+@skip(cluster=False)
+def test_aggregate_withcount_zero_row_pager_io_thread_stop_return():
+    """As the FAIL case; under ON_OOM RETURN the reply carries the coordinator OOM warning."""
+    _test_aggregate_withcount_zero_row_pager_io_thread_stop(
+        Env(protocol=3, moduleArgs='WORKERS 1'), 'return')
+
+
+def _test_aggregate_withcount_withcursor_stop(env, oom_policy):
+    # A user cursor reads shard chunks on FT.CURSOR READ and never resends, so the IO thread's
+    # per-reply checkpoint does not run for it: the stop comes from the coordinator's read.
+    skipIfNoEnableAssert(env)
+    if env.shardsCount < 3:
+        env.skip()
+    n_docs = 2000 * env.shardsCount
+    env.expect('FT.CREATE', 'big', 'PREFIX', 1, 'big:', 'SCHEMA', 'n', 'NUMERIC').ok()
+    conn = getConnectionByEnv(env)
+    pipe = conn.pipeline(transaction=False)
+    for i in range(n_docs):
+        pipe.execute_command('HSET', f'big:{i}', 'n', i)
+    pipe.execute()
+    coord = env.getConnection(1)
+    query = ('FT.AGGREGATE', 'big', '*', 'WITHCOUNT', 'LOAD', 1, '@n', 'TIMEOUT', 100000,
+             'WITHCURSOR', 'COUNT', 100)
+    allShards_change_oom_policy(env, oom_policy)
+    errors, warnings = coord_oom_counters(coord)
+    try:
+        res = stopped_at_first_read(env, coord, query)
+    finally:
+        allShards_change_oom_policy(env, 'return')
+    if oom_policy == 'fail':
+        # The first chunk of the stopped request is the error: no rows and no cursor id.
+        env.assertTrue(isinstance(res, ResponseError), message=res)
+        env.assertContains(OOM_QUERY_ERROR, str(res))
+        env.assertEqual(coord_oom_counters(coord), (errors + 1, warnings))
+    else:
+        # The stop ends the cursor in its first chunk: the warning and cursor id 0, which leaves
+        # no coordinator cursor to read.
+        env.assertFalse(isinstance(res, Exception), message=res)
+        reply, cursor = res
+        env.assertEqual(cursor, 0, message=res)
+        env.assertLess(len(reply['results']), n_docs)
+        env.assertContains(COORD_OOM_WARNING, reply['warning'], message=reply)
+        env.assertEqual(coord_oom_counters(coord), (errors, warnings + 1))
+    wait_for_condition(lambda: (cursor_count(env, 'big') == 0, {}),
+                       'Timeout waiting for the shard and coordinator cursors to end')
+    expect_clean_end(env, coord)
+
+
+@skip(cluster=False)
+def test_aggregate_withcount_withcursor_stop_fail():
+    """A coordinator memory stop on `WITHCOUNT ... WITHCURSOR`, found before the first shard
+    read, fails the query with the OOM error under ON_OOM FAIL and leaves no cursor."""
+    _test_aggregate_withcount_withcursor_stop(
+        Env(protocol=3, moduleArgs='WORKERS 1'), 'fail')
+
+
+@skip(cluster=False)
+def test_aggregate_withcount_withcursor_stop_return():
+    """As the FAIL case; under ON_OOM RETURN the first chunk carries the coordinator OOM warning
+    and cursor id 0."""
+    _test_aggregate_withcount_withcursor_stop(
+        Env(protocol=3, moduleArgs='WORKERS 1'), 'return')
+
+
+def _test_cursor_read_stop(env):
+    skipIfNoEnableAssert(env)
+    create_index(env)
+    coord = env.getConnection(1)
+    first_chunk = 5
+    try:
+        for timeout_policy in TIMEOUT_POLICIES:
+            for oom_policy in ('return', 'fail'):
+                set_policies(env, timeout_policy, oom_policy)
+                case = (timeout_policy, oom_policy)
+                # The first chunk runs without pressure and leaves a live coordinator cursor.
+                reply, cursor = coord.execute_command(*AGGREGATE, 'WITHCURSOR', 'COUNT', first_chunk)
+                env.assertNotEqual(cursor, 0, message=case)
+                env.assertEqual(len(aggregate_rows(env, reply)), first_chunk, message=case)
+                errors, warnings = coord_oom_counters(coord)
+                # Reading every remaining row needs a shard reply beyond the buffered one, so the
+                # memory read before that fetch stops the read.
+                res = stopped_at_first_read(
+                    env, coord, ('FT.CURSOR', 'READ', 'idx', cursor, 'COUNT', N_DOCS))
+                if oom_policy == 'fail':
+                    env.assertTrue(isinstance(res, ResponseError), message=(case, res))
+                    env.assertContains(OOM_QUERY_ERROR, str(res), message=case)
+                    env.assertEqual(coord_oom_counters(coord), (errors + 1, warnings),
+                                    message=case)
+                else:
+                    env.assertFalse(isinstance(res, Exception), message=(case, res))
+                    reply, cursor = res
+                    # A stopped read ends the cursor.
+                    env.assertEqual(cursor, 0, message=(case, res))
+                    env.assertLess(len(aggregate_rows(env, reply)), N_DOCS - first_chunk,
+                                   message=(case, res))
+                    if env.protocol == 3:
+                        env.assertContains(COORD_OOM_WARNING, reply['warning'],
+                                           message=(case, res))
+                    env.assertEqual(coord_oom_counters(coord), (errors, warnings + 1),
+                                    message=case)
+                wait_for_condition(lambda: (cursor_count(env, 'idx') == 0, {}),
+                                   'Timeout waiting for the shard and coordinator cursors to end')
+                expect_clean_end(env, coord)
+    finally:
+        reset_policies(env)
+
+
+@skip(cluster=False)
+def test_cursor_read_stop_resp3():
+    """A memory stop found by a later FT.CURSOR READ on an existing coordinator cursor, not by the
+    FT.AGGREGATE that created it, ends the cursor: the read replies the rows it already took with
+    the coordinator OOM warning and cursor id 0, or the OOM error under ON_OOM FAIL, counts the
+    outcome once, and leaves no shard or coordinator cursor."""
+    _test_cursor_read_stop(Env(protocol=3))
+
+
 @skip(cluster=False)
 def test_timeout_owned_reduction_after_shard_warning_and_oom_stop():
     """A shard warning is retained, the coordinator then stops for memory, and the RETURN-STRICT
@@ -843,3 +1203,301 @@ def test_search_mixed_shard_stops_follow_the_stop_precedence():
             expect_clean_end(env, coord)
     finally:
         reset_policies(env)
+
+
+def run_with_shard_replies_queued(coord, query, num_shards):
+    """Runs `query` on the coordinator, holding its pipeline until every shard's reply is queued,
+    so that the order of the shards' replies cannot matter. Returns the reply or the error."""
+    sync_point(coord, 'CLEAR')
+    sync_point(coord, 'ARM', 'BeforeRPNetNext')
+    # A 1 ms auto-release makes the point a counter of queued shard replies.
+    sync_point(coord, 'ARM', 'ShardReplyQueued', 1)
+    try:
+        thread, result = run_in_thread(coord, query)
+        wait_for_sync_point(coord, 'BeforeRPNetNext')
+        wait_for_condition(
+            lambda: (sync_point(coord, 'HIT_COUNT', 'ShardReplyQueued') >= num_shards, {}),
+            'Timeout waiting for every shard reply to be queued')
+        sync_point(coord, 'SIGNAL', 'BeforeRPNetNext')
+        thread.join(timeout=30)
+    finally:
+        sync_point(coord, 'CLEAR')
+    return result[0]
+
+
+@skip(cluster=False)
+def test_aggregate_mixed_shard_stops_follow_the_stop_precedence():
+    """One shard stops for memory (pressure on its process only) while another shard times out
+    (FORCE_TIMEOUT on its process only; the stopped shard never reaches its pipeline). An error
+    beats a warning, and between two errors the OOM one wins whichever shard replies first. The
+    timeout is forced per process because TIMEOUT_AFTER_N hits every shard and is refused for the
+    coordinator's cursor-based shard queries under ON_TIMEOUT FAIL. The coordinator has no timeout
+    of its own, so it never owns the reply."""
+    env = Env(protocol=3, moduleArgs='WORKERS 0')
+    skipIfNoEnableAssert(env)
+    if env.shardsCount < 3:
+        env.skip()
+    create_index(env)
+    coord = env.getConnection(1)
+    stopped_shard = env.getConnection(2)
+    timed_out_shard = env.getConnection(3)
+    query = ('FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n', 'TIMEOUT', 0)
+    try:
+        for timeout_policy, oom_policy in itertools.product(('RETURN', 'FAIL'), ('return', 'fail')):
+            case = (timeout_policy, oom_policy)
+            set_policies(env, timeout_policy, oom_policy)
+            stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 1)
+            timed_out_shard.execute_command(debug_cmd(), 'FORCE_TIMEOUT', 'AT_CALL', 1)
+            try:
+                res = run_with_shard_replies_queued(coord, query, env.shardsCount)
+            finally:
+                stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+                timed_out_shard.execute_command(debug_cmd(), 'FORCE_TIMEOUT', 'RESET')
+            if oom_policy == 'fail':
+                env.assertTrue(isinstance(res, ResponseError), message=(case, res))
+                env.assertContains(OOM_QUERY_ERROR, str(res), message=case)
+            elif timeout_policy == 'FAIL':
+                env.assertTrue(isinstance(res, ResponseError), message=(case, res))
+                env.assertContains(TIMEOUT_WARNING, str(res), message=case)
+            else:
+                env.assertFalse(isinstance(res, Exception), message=(case, res))
+                env.assertContains(TIMEOUT_WARNING, res['warning'], message=(case, res))
+                env.assertContains(COORD_OOM_WARNING, res['warning'], message=(case, res))
+            expect_clean_end(env, coord)
+    finally:
+        reset_policies(env)
+
+
+@skip(cluster=False)
+def test_aggregate_shard_oom_read_before_a_shard_timeout_still_counts():
+    """A shard timeout is judged against every shard reply received, also one the pipeline already
+    read: the stopped shard's OOM reply is read while the timed-out shard is still paused, and the
+    timeout read later still outranks under ON_OOM FAIL and keeps the OOM warning under RETURN.
+    The stopped shard runs under ON_OOM RETURN, so its reply is a warning the pipeline reads past
+    rather than an error that would end the request at once."""
+    # Workers run the shard queries, so the timed-out shard can be held without holding the
+    # coordinator.
+    env = Env(protocol=3, moduleArgs='WORKERS 1')
+    skipIfNoEnableAssert(env)
+    if env.shardsCount < 3:
+        env.skip()
+    create_index(env)
+    coord = env.getConnection(1)
+    stopped_shard = env.getConnection(2)
+    timed_out_shard = env.getConnection(3)
+    query = ('FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n', 'TIMEOUT', 0)
+    try:
+        for oom_policy in ('return', 'fail'):
+            set_policies(env, 'RETURN', oom_policy)
+            shard_change_oom_policy(env, 2, 'return')
+            stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 1)
+            timed_out_shard.execute_command(debug_cmd(), 'FORCE_TIMEOUT', 'AT_CALL', 1)
+            sync_point(coord, 'CLEAR')
+            sync_point(timed_out_shard, 'CLEAR')
+            # A 1 ms auto-release makes the point a counter of queued shard replies.
+            sync_point(coord, 'ARM', 'ShardReplyQueued', 1)
+            # Holds the timed-out shard's reply until the other two were queued and read.
+            sync_point(timed_out_shard, 'ARM', 'BeforeFirstRead')
+            try:
+                thread, result = run_in_thread(coord, query)
+                wait_for_condition(
+                    lambda: (sync_point(coord, 'HIT_COUNT', 'ShardReplyQueued') >= 2, {}),
+                    'Timeout waiting for the other shard replies to be queued')
+                env.assertEqual(sync_point(coord, 'HIT_COUNT', 'ShardReplyQueued'), 2)
+                sync_point(timed_out_shard, 'SIGNAL', 'BeforeFirstRead')
+                thread.join(timeout=30)
+                env.assertFalse(thread.is_alive())
+            finally:
+                sync_point(timed_out_shard, 'SIGNAL', 'BeforeFirstRead')
+                sync_point(timed_out_shard, 'CLEAR')
+                sync_point(coord, 'CLEAR')
+                stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+                timed_out_shard.execute_command(debug_cmd(), 'FORCE_TIMEOUT', 'RESET')
+            res = result[0]
+            if oom_policy == 'fail':
+                env.assertTrue(isinstance(res, ResponseError), message=(oom_policy, res))
+                env.assertContains(OOM_QUERY_ERROR, str(res), message=oom_policy)
+            else:
+                env.assertFalse(isinstance(res, Exception), message=(oom_policy, res))
+                env.assertContains(TIMEOUT_WARNING, res['warning'], message=(oom_policy, res))
+                env.assertContains(COORD_OOM_WARNING, res['warning'], message=(oom_policy, res))
+            expect_clean_end(env, coord)
+    finally:
+        reset_policies(env)
+
+
+@skip(cluster=False)
+def test_aggregate_cursor_shard_oom_warns_in_the_read_that_read_it():
+    """A shard's OOM warning is per chunk, as on a shard: under ON_OOM RETURN the cursor read that
+    reads the stopped shard's reply carries it, and a shard timeout in a later read keeps only
+    its timeout warning."""
+    # Workers run the shard queries, so shard 1 can be held without holding the coordinator.
+    env = Env(protocol=3, moduleArgs='WORKERS 1')
+    skipIfNoEnableAssert(env)
+    if env.shardsCount < 3:
+        env.skip()
+    create_index(env)
+    coord = env.getConnection(1)
+    stopped_shard = env.getConnection(2)
+    timed_out_shard = env.getConnection(3)
+    query = ('FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n', 'TIMEOUT', 0)
+    try:
+        set_policies(env, 'RETURN', 'return')
+        # The stopped shard's checkpoint calls for one query, so it can stop halfway with rows.
+        stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'READ_INTERVAL', 1)
+        stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 1 << 40)
+        try:
+            coord.execute_command(*query)
+            shard_calls = stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'STATUS')[5]
+        finally:
+            stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+
+        def stop_halfway():
+            stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'READ_INTERVAL', 1)
+            stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', shard_calls // 2)
+
+        stop_halfway()
+        try:
+            res = coord.execute_command(*query)
+        finally:
+            stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+        env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+        # The first read takes every row of shard 1 and of the stopped shard, and none of the held
+        # timed-out shard.
+        first_read = len(aggregate_rows(env, res)) - timed_out_shard.execute_command('DBSIZE')
+        env.assertGreater(first_read - coord.execute_command('DBSIZE'), 0, message=shard_calls)
+
+        stop_halfway()
+        timed_out_shard.execute_command(debug_cmd(), 'FORCE_TIMEOUT', 'AT_CALL', 1)
+        sync_point(coord, 'CLEAR')
+        sync_point(timed_out_shard, 'CLEAR')
+        # Shard 1 is held until the stopped shard's reply is queued, so the first read pops that
+        # reply first and moves past it to shard 1's rows: the reply a read pops last is released,
+        # with its warnings, only by the next read.
+        sync_point(coord, 'ARM', 'BeforeFirstRead')
+        sync_point(coord, 'ARM', 'ShardReplyQueued', 1)
+        # The timed-out shard is held until the first read has ended.
+        sync_point(timed_out_shard, 'ARM', 'BeforeFirstRead')
+        try:
+            thread, result = run_in_thread(
+                coord, query + ('WITHCURSOR', 'COUNT', first_read))
+            wait_for_sync_point(coord, 'BeforeFirstRead')
+            wait_for_sync_point(timed_out_shard, 'BeforeFirstRead')
+            wait_for_condition(
+                lambda: (sync_point(coord, 'HIT_COUNT', 'ShardReplyQueued') >= 1, {}),
+                'Timeout waiting for the stopped shard reply to be queued')
+            sync_point(coord, 'SIGNAL', 'BeforeFirstRead')
+            thread.join(timeout=30)
+            env.assertFalse(thread.is_alive())
+            env.assertEqual(sync_point(coord, 'HIT_COUNT', 'ShardReplyQueued'), 2)
+            reply, cursor = result[0]
+            env.assertEqual(len(aggregate_rows(env, reply)), first_read, message=reply)
+            env.assertEqual(reply['warning'], [COORD_OOM_WARNING], message=reply)
+            env.assertNotEqual(cursor, 0)
+            errors, warnings = coord_oom_counters(coord)
+            sync_point(timed_out_shard, 'SIGNAL', 'BeforeFirstRead')
+            reply, cursor = coord.execute_command('FT.CURSOR', 'READ', 'idx', cursor)
+        finally:
+            sync_point(timed_out_shard, 'SIGNAL', 'BeforeFirstRead')
+            sync_point(timed_out_shard, 'CLEAR')
+            sync_point(coord, 'CLEAR')
+            stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+            timed_out_shard.execute_command(debug_cmd(), 'FORCE_TIMEOUT', 'RESET')
+        env.assertEqual(reply['warning'], [TIMEOUT_WARNING], message=reply)
+        env.assertEqual(coord_oom_counters(coord), (errors, warnings))
+        if cursor:
+            coord.execute_command('FT.CURSOR', 'DEL', 'idx', cursor)
+        wait_for_condition(lambda: (cursor_count(env, 'idx') == 0, {}),
+                           'Timeout waiting for the shard and coordinator cursors to end')
+        expect_clean_end(env, coord)
+    finally:
+        reset_policies(env)
+
+
+@skip(cluster=False)
+def test_profile_aggregate_mixed_shard_stops_keep_both_warnings():
+    """A profiled shard reply nests its warnings in the `results` map, so a shard timeout read
+    before the queued reply of the shard that stopped for memory must still keep that shard's OOM
+    warning next to the timeout one."""
+    env = Env(protocol=3, moduleArgs='WORKERS 0')
+    skipIfNoEnableAssert(env)
+    if env.shardsCount < 3:
+        env.skip()
+    create_index(env)
+    coord = env.getConnection(1)
+    stopped_shard = env.getConnection(2)
+    timed_out_shard = env.getConnection(3)
+    query = ('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', '*', 'LOAD', 1, '@n', 'TIMEOUT', 0)
+    try:
+        set_policies(env, 'RETURN', 'return')
+        stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 1)
+        timed_out_shard.execute_command(debug_cmd(), 'FORCE_TIMEOUT', 'AT_CALL', 1)
+        try:
+            res = run_with_shard_replies_queued(coord, query, env.shardsCount)
+        finally:
+            stopped_shard.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+            timed_out_shard.execute_command(debug_cmd(), 'FORCE_TIMEOUT', 'RESET')
+        env.assertFalse(isinstance(res, Exception), message=res)
+        warnings = res['Results']['warning']
+        env.assertContains(TIMEOUT_WARNING, warnings, message=res)
+        env.assertContains(COORD_OOM_WARNING, warnings, message=res)
+        expect_clean_end(env, coord)
+    finally:
+        reset_policies(env)
+
+
+@skip(cluster=False)
+def test_high_cardinality_groupby_stops_for_memory():
+    """A high-cardinality coordinator GROUPBY, whose groups pile up on the coordinator, stops at
+    the memory limit once a shard reply's groups were merged: the OOM error under ON_OOM FAIL, the
+    OOM warning and no partial groups under RETURN, leaving no cursor behind."""
+    env = Env(protocol=3)
+    skipIfNoEnableAssert(env)
+    # More than one shard cursor chunk on every shard, a distinct group per document.
+    n_docs = 2000 * env.shardsCount
+    env.expect('FT.CREATE', 'big', 'PREFIX', 1, 'big:', 'SCHEMA', 'publisher', 'TAG', 'SORTABLE',
+               'filename', 'TAG', 'SORTABLE', 'content', 'TAG', 'SORTABLE').ok()
+    pipe = getConnectionByEnv(env).pipeline(transaction=False)
+    for i in range(n_docs):
+        pipe.execute_command('HSET', f'big:{i}', 'publisher', f'pub{i % 20}',
+                             'filename', f'file{i}', 'content', f'text{i}')
+    pipe.execute()
+    coord = env.getConnection(1)
+    groupby = ('FT.AGGREGATE', 'big', '*', 'GROUPBY', 3, '@publisher', '@filename', '@content',
+               'REDUCE', 'COUNT', 0, 'AS', 'c', 'TIMEOUT', 0)
+    point = 'RpnetReplyAdmitted'
+    try:
+        for query in (groupby, groupby + ('WITHCURSOR', 'COUNT', 5)):
+            for oom_policy in ('fail', 'return'):
+                allShards_change_oom_policy(env, oom_policy)
+                case = (query[-1], oom_policy)
+                sync_point(coord, 'CLEAR')
+                sync_point(coord, 'ARM', point)
+                try:
+                    thread, result = run_in_thread(coord, query)
+                    # The pipeline merges every group of this first reply before it fetches the
+                    # next one, where the memory read stops it.
+                    wait_for_sync_point(coord, point)
+                    # No per-row read reaches the interval: only the exact read before the next
+                    # fetch can stop the pipeline.
+                    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'READ_INTERVAL', 1 << 30)
+                    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RATIO', 1)
+                    sync_point(coord, 'SIGNAL', point)
+                    thread.join(timeout=30)
+                    env.assertFalse(thread.is_alive(), message=case)
+                finally:
+                    coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+                    sync_point(coord, 'CLEAR')
+                res = result[0]
+                if oom_policy == 'fail':
+                    env.assertTrue(isinstance(res, ResponseError), message=(case, res))
+                    env.assertContains(OOM_QUERY_ERROR, str(res), message=case)
+                else:
+                    reply = res[0] if 'WITHCURSOR' in query else res
+                    env.assertEqual(reply['results'], [], message=(case, res))
+                    env.assertContains(COORD_OOM_WARNING, reply['warning'], message=(case, res))
+                wait_for_condition(lambda: (cursor_count(env, 'big') == 0, {}),
+                                   'Timeout waiting for the cursors to end')
+                expect_clean_end(env, coord)
+    finally:
+        allShards_change_oom_policy(env, 'return')

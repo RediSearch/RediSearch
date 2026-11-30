@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "util/rs_atomic.h"
 
 #ifdef __cplusplus
@@ -204,6 +205,8 @@ typedef void (*MRCommandModifier)(MRCommand *cmd, size_t numShards, void *privat
  *                               other's state (see MRIterator_ArmShardCursorRead)
  *                               must share a runtime so those touches stay on one
  *                               IO thread.
+ * @param memoryCheckpoint       The per-reply callback reads memory before it resends a
+ *                               command (see MRIteratorCallback_HasMemoryCheckpoint).
  */
 typedef struct {
   MRIteratorCallback successCB;
@@ -212,6 +215,7 @@ typedef struct {
   void (*cbPrivateDataDestructor)(void *);
   MRCommandModifier commandModifier;
   IORuntimeCtx *ioRuntime;
+  bool memoryCheckpoint;
 } MRIteratorConfig;
 
 // Trigger all the commands in the iterator to be sent.
@@ -282,6 +286,25 @@ bool MRIteratorCallback_GetTimedOut(MRIteratorCtx *ctx);
 void MRIteratorCallback_SetTimedOut(MRIteratorCtx *ctx);
 
 void MRIteratorCallback_ResetTimedOut(MRIteratorCtx *ctx);
+
+/* Whether the iterator was created with MRIteratorConfig.memoryCheckpoint. */
+bool MRIteratorCallback_HasMemoryCheckpoint(MRIteratorCallbackCtx *ctx);
+
+/* Memory ran short while shard replies were landing: called on the IO thread, which has no
+ * request to stop. Also sets the timed-out flag (MRIteratorCallback_SetTimedOut), so no command
+ * is resent; a reader that sees that flag also sees the memory stop. The reader polls
+ * MRIterator_IsMemoryStopped and stops its request. Sticky. */
+void MRIteratorCallback_SetMemoryStopped(MRIteratorCallbackCtx *ctx);
+bool MRIterator_IsMemoryStopped(MRIterator *it);
+
+/* A shard replied an OOM error, or a reply that carries the shard OOM warning (see
+ * ShardReply_ReportsOom). The IO thread counts it before pushing that reply, so a reader that pops
+ * the reply, or any reply pushed after it, also sees the count. MRIterator_ShardOomReplies covers
+ * every such reply received, the ones the reader already consumed included; a reader that counts
+ * the ones it popped can tell those still queued. A count, not a flag: RETURN warns only for OOM
+ * replies a cursor read has not read yet, so queued and read OOM replies must be told apart. */
+void MRIterator_CountShardOomReply(MRIterator *it);
+uint32_t MRIterator_ShardOomReplies(MRIterator *it);
 
 void MRIteratorCallback_Done(MRIteratorCallbackCtx *ctx, int error);
 
