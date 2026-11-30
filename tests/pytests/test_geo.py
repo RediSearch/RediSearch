@@ -261,3 +261,33 @@ def testDialect1GeoQueryOnANonGeoFieldMatchesNothing(env):
         env.expect('FT.SEARCH', 'idx', f'@{field}:[1 1 10 km] @loc:[1 1 10 km]',
                    'DIALECT', 1).equal([0])
     env.expect('FT.SEARCH', 'idx', '@loc:[1 1 10 km]', 'NOCONTENT', 'DIALECT', 1).equal([1, 'doc:1'])
+
+
+@skip(cluster=True)
+def testGeoFeetRadiusFiltersDecodedPoints(env):
+    """Feet are converted to meters before the decoded-point distance check."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    conn.execute_command('HSET', 'near', 'g', '1.231,4.56')
+    conn.execute_command('HSET', 'diagonal', 'g', '1.2325,4.5625')
+
+    env.expect('FT.SEARCH', 'idx', '@g:[1.23 4.56 1000 ft]', 'NOCONTENT').equal([1, 'near'])
+    env.expect('FT.SEARCH', 'idx', '@g:[1.23 4.56 1000 m]', 'NOCONTENT').equal([2, 'near', 'diagonal'])
+
+
+@skip(cluster=True)
+def testGeoLongDistanceUnitsAreRejected(env):
+    """Invalid units on both sides of the C unit-buffer limit report a unit error."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    for length in [15, 16, 32]:
+        unit = 'x' * length
+        env.expect('FT.SEARCH', 'idx', f'@g:[1 2 3 {unit}]', 'DIALECT', 2).error().contains(
+            'Invalid GeoFilter unit')
+
+
+@skip(cluster=True)
+def testGeoExplainInvalidUnit(env):
+    """EXPLAIN rejects an invalid unit before formatting the filter."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    env.expect('FT.EXPLAIN', 'idx', '@g:[1 2 3 invalid]', 'DIALECT', 2).error().contains(
+        'Invalid GeoFilter unit')
