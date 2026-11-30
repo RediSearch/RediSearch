@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -335,15 +336,15 @@ TYPED_TEST_SUITE(QuantizationMeanTest, MeanStorageTypes);
 TYPED_TEST(QuantizationMeanTest, InstallsMeanInPreprocessorAndCalculator) {
     auto allocator = VecSimAllocator::newVecsimAllocator();
     constexpr size_t dim = 3;
-    const float zero_mean[dim] = {};
-    const float mean[dim] = {1, 2, -2};
+    constexpr std::array<float, dim> zero_mean{};
+    constexpr std::array<float, dim> mean{1, 2, -2};
     auto components = CreateQuantizedIndexComponents<float, VecSimMetric_IP, true, TypeParam>(
-        allocator, dim, zero_mean);
+        allocator, dim, zero_mean.data());
     std::unique_ptr<IndexCalculatorInterface<float>> calculator(components.indexCalculator);
     std::unique_ptr<PreprocessorsContainerAbstract> preprocessors(components.preprocessors);
 
     applyQuantizationMean<float, VecSimMetric_IP, TypeParam>(*preprocessors, *calculator, mean);
-    auto stored = preprocessors->preprocessForStorage(mean, sizeof(mean));
+    auto stored = preprocessors->preprocessForStorage(mean.data(), mean.size() * sizeof(float));
     // The mean itself encodes to zero residuals. Its IP distance to itself is 1 - 9.
     EXPECT_FLOAT_EQ(metadata(stored.get(), TypeParam::data_bytes_count(dim), TypeParam::MIN_VAL),
                     0.0f);
