@@ -39,6 +39,9 @@ public:
     BruteForceIndex(const BFParams *params, const AbstractIndexInitParams &abstractInitParams,
                     const IndexComponents<DataType, DistType> &components);
 
+    // Copy getStoredDataSize() bytes without preprocessing; reject an existing single-value label.
+    bool appendStoredVector(const void *stored_data, labelType label);
+
     size_t indexSize() const override;
     size_t indexCapacity() const override;
     std::unique_ptr<RawDataContainer::Iterator> getVectorsIterator() const;
@@ -119,6 +122,7 @@ public:
 protected:
     // Private internal function that implements generic single vector insertion.
     virtual void appendVector(const void *vector_data, labelType label);
+    void appendStoredData(const void *stored_data, labelType label);
 
     // Private internal function that implements generic single vector deletion.
     virtual void removeVector(idType id);
@@ -202,17 +206,34 @@ BruteForceIndex<DataType, DistType>::BruteForceIndex(
 
 template <typename DataType, typename DistType>
 void BruteForceIndex<DataType, DistType>::appendVector(const void *vector_data, labelType label) {
+    const auto processed_blob = this->preprocessForStorage(vector_data);
+    appendStoredData(processed_blob.get(), label);
+}
+
+template <typename DataType, typename DistType>
+bool BruteForceIndex<DataType, DistType>::appendStoredVector(const void *stored_data,
+                                                             labelType label) {
+    if (!this->isMultiValue() && this->isLabelExists(label)) {
+        return false;
+    }
+
+    appendStoredData(stored_data, label);
+    return true;
+}
+
+template <typename DataType, typename DistType>
+void BruteForceIndex<DataType, DistType>::appendStoredData(const void *stored_data,
+                                                           labelType label) {
     // Resize the index meta data structures if needed
     if (indexSize() >= indexCapacity()) {
         growByBlock();
     }
 
-    auto processed_blob = this->preprocessForStorage(vector_data);
     // Give the vector new id and increase count.
-    idType id = this->count++;
+    const idType id = this->count++;
 
     // add vector data to vector raw data container
-    this->vectors->addElement(processed_blob.get(), id);
+    this->vectors->addElement(stored_data, id);
 
     // add label to idToLabelMapping
     setVectorLabel(id, label);
