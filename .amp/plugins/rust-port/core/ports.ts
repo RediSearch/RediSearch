@@ -137,6 +137,8 @@ export interface Profile<X = {}> {
     candidate: string;
     files: FileChange[];
   }): Promise<string[]>;
+  /** What reviewers of a stage must look at in its diff that the core does not know. */
+  describeChange?(files: FileChange[]): string | undefined;
   /** Sections of the plan the core does not know, as reviewers and PRs read them. */
   describePlan?(plan: Plan<X>): string;
 }

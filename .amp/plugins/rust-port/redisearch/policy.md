@@ -156,7 +156,10 @@ Make the checks catch what CI would, as `port-c-module`'s _Verify as CI Does_ de
 
 ## House rules and the swap
 
-The house rules are `rust-review`'s, and a new crate needs `port-c-module`'s lint block. A swap
+The house rules are `rust-review`'s, and a new crate needs `port-c-module`'s lint block. A new Miri
+exclusion (`cfg` or `cfg_attr` on `miri`) needs a comment beside or above it saying why Miri cannot
+run that code; the reviewers see every exclusion a stage adds. Prefer smaller inputs under
+`cfg(miri)` to switching a test off. A swap
 claim is rejected until it meets the plan's `symbols` and `replacedTests`: every Rust
 replacement defined and exported under its C name in a generated header, every retired function
 absent from generated headers, every `module` file deleted, every replaced test and no other C

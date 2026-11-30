@@ -637,6 +637,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           prior,
         },
         ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+        notes: profile.describeChange?.(parseDiff(text)),
         ...{ signal: stop, timeoutMs, debug },
       });
     }

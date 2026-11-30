@@ -79,6 +79,9 @@ test('a re-review asks about the change since, or the whole diff after a rebase'
   assert.match(after, /changed since: `run\/delta\.patch`/);
   assert.match(after, /review of a{10} and claims b{10}/);
   assert.match(followUpBrief(o), /rebased, so compare its whole diff, `run\/diff\.patch`/);
+  // What the profile flags reaches a resumed reviewer too, not only a fresh one.
+  assert.match(followUpBrief({ ...o, notes: '## Miri exclusions this stage adds' }), /## Miri/);
+  assert.doesNotMatch(followUpBrief(o), /## /);
 });
 
 test('reviewer evidence with non-string fields is dropped, not kept to fail later', () => {

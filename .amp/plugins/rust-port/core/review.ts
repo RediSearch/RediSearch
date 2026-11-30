@@ -99,6 +99,8 @@ export function reviewBrief<X extends object>(
     diff: string;
     stat: string;
     lines: number;
+    /** What the profile asks reviewers to look at in this diff. */
+    notes?: string;
   },
 ): string {
   const { deliverable, paths, checks } = o.plan.stages[o.stage];
@@ -129,7 +131,7 @@ ${o.stat}
 \`\`\`
 
 These checks passed: ${checks.map((c) => `\`${c.command}\``).join(', ')}.
-
+${o.notes ? `\n${o.notes}\n` : ''}
 Repository rules are in ${o.profile.ruleFiles}.
 
 ## The plan
@@ -238,6 +240,8 @@ export function followUpBrief(o: {
   candidate: string;
   diff: string;
   delta?: string;
+  /** What the profile asks reviewers to look at in the whole stage diff. */
+  notes?: string;
 }) {
   const [previous, candidate] = [o.previous, o.candidate].map((c) => c.slice(0, 10));
   const change = o.delta
@@ -253,7 +257,7 @@ Review the change, not the whole stage again:
   breaks memory safety or loses data: raise those wherever they are.
 - If a fix draws a new problem in the same hunk, raise it once as a design decision, naming the
   trade-off, rather than a third variation of the same concern.
-
+${o.notes ? `\n${o.notes}\n` : ''}
 Reply in the same JSON format. An empty list is a good outcome.
 `;
 }
@@ -385,6 +389,7 @@ export async function reviewStage<X extends object>(
     delta?: string;
     stat: string;
     lines: number;
+    notes?: string;
     prior?: { candidate: string; reviewers: { reviewer: string; thread?: string }[] };
     signal: AbortSignal;
     timeoutMs: number;
