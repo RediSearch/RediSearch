@@ -60,7 +60,7 @@ int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *sta
   rm_free(qn->opts.distField);
   qn->opts.distField = (char *)attr->value;
   attr->value = NULL;
-  qn->opts.flags |= QueryNodeFlags_LoadsValue;
+  qn->opts.flags |= QueryNodeFlags_LoadsValueAs;
   return 1;
 }
 

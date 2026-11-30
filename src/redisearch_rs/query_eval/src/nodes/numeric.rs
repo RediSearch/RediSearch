@@ -30,7 +30,8 @@ use crate::{Config, Evaluated, QueryEvalContext, QueryNodeRef, index_load};
 /// [`status`](QueryEvalContext::status), when the disk iterator cannot be
 /// created or the node's `$as` alias is rejected.
 ///
-/// A node with a `$as` alias is otherwise wrapped by [`index_load::decorate`].
+/// A node with a `$as` alias is otherwise wrapped by
+/// [`index_load::wrap_in_value_loader`].
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
     node: &QueryNodeRef,
@@ -64,7 +65,7 @@ pub(crate) fn eval<'index>(
         );
     }
 
-    let load = index_load::reserve(ctx, node)?;
+    let load = index_load::reserve_alias_request(ctx, node)?;
 
     // Disk-index path: when the spec is backed by an on-disk index, delegate to
     // the enterprise numeric iterator instead of opening the in-memory range
@@ -83,7 +84,11 @@ pub(crate) fn eval<'index>(
         // a disk index is in use; `field_index` belongs to the numeric node's
         // field spec; `view` is the disk read view taken at query start.
         return match unsafe { disk.new_numeric_iterator(nf, field_index, view) } {
-            Ok(it) => Some(index_load::decorate(ctx, load, Evaluated::RustLeaf(it))),
+            Ok(it) => Some(index_load::wrap_in_value_loader(
+                ctx,
+                load,
+                Evaluated::RustLeaf(it),
+            )),
             Err(err) => {
                 // Surface the failure via `status` so the query aborts with an
                 // error rather than silently returning empty results.
@@ -109,5 +114,5 @@ pub(crate) fn eval<'index>(
     let iter =
         unsafe { build_numeric_filter_iterator(ctx.sctx(), nf, min_union_iter_heap, &field_ctx) };
 
-    iter.map(|it| index_load::decorate(ctx, load, Evaluated::RustCompound(it)))
+    iter.map(|it| index_load::wrap_in_value_loader(ctx, load, Evaluated::RustCompound(it)))
 }
