@@ -261,7 +261,8 @@ pub(super) fn bind_metric_request(
         IteratorType::MetricSortedById
         | IteratorType::MetricSortedByScore
         | IteratorType::MetricLazySortedById
-        | IteratorType::MetricLazySortedByScore => {
+        | IteratorType::MetricLazySortedByScore
+        | IteratorType::NestedPostings => {
             // SAFETY: the discriminant says this is one of the metric
             // iterators, built by a metric constructor, and we hold it
             // exclusively; the borrow it is typed with is discarded rather

@@ -17,6 +17,7 @@ use crate::{
     id_list::{IdList, RawIdList, SuspendedIdList},
     interop::RQEIteratorWrapper,
     metric_lazy::{MetricLazySortedById, MetricLazySortedByScore},
+    nested_postings::NestedPostings,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     utils::OwnedSlice,
 };
@@ -96,7 +97,7 @@ impl<'query, Rf: Ref, const SORTED_BY_ID: bool> RawMetric<'query, Rf, SORTED_BY_
 }
 
 #[inline(always)]
-fn set_result_metrics(
+pub(crate) fn set_result_metrics(
     result: &mut RSIndexResult,
     val: f64,
     kind: MetricType,
@@ -472,9 +473,9 @@ impl<'query, const SORTED_BY_ID: bool> RQESuspendedIterator<'query>
 }
 
 /// A metric iterator's own [`RLookupKey`] slot, whatever its sortedness and
-/// laziness.
+/// laziness, or that of a [`NestedPostings`] projecting its matched values.
 ///
-/// The four metric flavours are distinct Rust types behind one C-ABI header, so
+/// These are distinct Rust types behind one C-ABI header, so
 /// reaching the slot means dispatching on the header's
 /// [`type_`](QueryIterator::type_).
 ///
@@ -509,8 +510,9 @@ impl<'query, const SORTED_BY_ID: bool> RQESuspendedIterator<'query>
 /// # Panics
 ///
 /// Panics unless `header` wraps one of [`MetricSortedById`],
-/// [`MetricSortedByScore`], [`MetricLazySortedById`] or
-/// [`MetricLazySortedByScore`] — the four flavours that own a key slot.
+/// [`MetricSortedByScore`], [`MetricLazySortedById`],
+/// [`MetricLazySortedByScore`] or [`NestedPostings`] — the iterators that own a
+/// key slot.
 // TODO: this API should use proper Rust types instead of QueryIterator once top-k has been ported
 // to Rust (MOD-17755).
 pub unsafe fn own_key_ref<'index>(
@@ -545,6 +547,12 @@ pub unsafe fn own_key_ref<'index>(
             let wrapper = unsafe {
                 RQEIteratorWrapper::<MetricLazySortedByScore>::mut_ref_from_header_ptr(header)
             };
+            NonNull::from(wrapper.inner_mut().key_mut_ref())
+        }
+        IteratorType::NestedPostings => {
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
+            let wrapper =
+                unsafe { RQEIteratorWrapper::<NestedPostings>::mut_ref_from_header_ptr(header) };
             NonNull::from(wrapper.inner_mut().key_mut_ref())
         }
         _ => unreachable!(
@@ -611,6 +619,14 @@ pub unsafe fn set_key_handle(
             let wrapper = unsafe {
                 RQEIteratorWrapper::<MetricLazySortedByScore>::mut_ref_from_header_ptr(header)
             };
+            // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
+            unsafe { wrapper.inner_mut().set_handle(handle) };
+        }
+        IteratorType::NestedPostings => {
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
+            // borrow ends within this call, while 1 keeps the iterator alive.
+            let wrapper =
+                unsafe { RQEIteratorWrapper::<NestedPostings>::mut_ref_from_header_ptr(header) };
             // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
             unsafe { wrapper.inner_mut().set_handle(handle) };
         }

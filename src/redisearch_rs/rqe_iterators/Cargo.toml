@@ -27,6 +27,7 @@ ref_mode.workspace = true
 inverted_index.workspace = true
 libc.workspace = true
 numeric_range_tree.workspace = true
+ordered_tuple_index.workspace = true
 query_error.workspace = true
 query_term.workspace = true
 rlookup.workspace = true

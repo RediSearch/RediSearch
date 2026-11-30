@@ -49,6 +49,7 @@ pub mod inverted_index;
 pub mod maybe_empty;
 pub mod metric;
 pub mod metric_lazy;
+pub mod nested_postings;
 pub mod not;
 pub mod not_optimized;
 pub mod not_reducer;

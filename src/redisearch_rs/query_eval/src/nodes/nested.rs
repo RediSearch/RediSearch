@@ -9,28 +9,25 @@
 
 //! Evaluation of `QN_NESTED` query nodes: a `@field:( … )` group on a NESTED field.
 //!
-//! Each disjunct scans the shared tuple index under the spec read lock. Matching IDs from
-//! every branch are merged before constructing an owned, sorted ID-list iterator. The iterator
-//! retains no references to tuple keys or nodes when a cursor releases the lock.
+//! Each disjunct selects keys of the shared tuple index under the spec read lock, and the
+//! postings of every branch are merged lazily, in document order, by one [`NestedPostings`]
+//! iterator, so an intersection can skip into the group. The iterator holds only shared,
+//! immutable snapshots of the postings it reads, never references into the index, so it stays
+//! valid when a cursor releases the lock and writers change the index.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::ptr::NonNull;
 
 use ::query::{QueryNode, WildcardMode};
-use index_result::RSIndexResult;
 use inverted_index::NumericFilter;
 use nested_index::query::{Clause, Expr, PlanError, Predicate, plan};
-use nested_index::{CollectError, NestedIndex};
+use nested_index::{CollectError, NestedIndex, Stream, TerminalKind};
 use query_error::QueryErrorCode;
 use query_types::QueryNodeType;
-use rqe_core::{DocId, FieldIndex};
-use rqe_iterators::id_list::IdListSorted;
+use rqe_core::FieldIndex;
 use rqe_iterators::interop::RQEIteratorWrapper;
-use rqe_iterators::metric::MetricSortedById;
-use rqe_iterators::utils::{
-    NoTimeoutChecker, TimeoutCheckResult, TimeoutChecker, TimeoutContextRequest,
-};
+use rqe_iterators::nested_postings::{NestedPostings, Projection};
+use rqe_iterators::utils::{NoTimeoutChecker, TimeoutChecker, TimeoutContextRequest};
 
 use crate::{Config, Evaluated, QueryEvalContext, QueryNodeMut};
 
@@ -127,32 +124,28 @@ pub(crate) fn eval<'index>(
         ),
     };
     match opened {
-        Ok(Matches {
-            ids,
-            values,
-            truncated: reached_max_prefix_expansions,
-        }) => {
+        Ok((stream, reached_max_prefix_expansions)) => {
             if reached_max_prefix_expansions {
                 ctx.status()
                     .warnings_mut()
                     .set_reached_max_prefix_expansions();
             }
-            if ids.is_empty() {
+            if stream.is_empty() {
                 return None;
             }
             // JSON nested fields have no per-field TTL. The ordinary result processor checks
             // the parent metadata for deletion and expiration when it consumes each ID.
-            if let (Some(request), Some(values)) = (request, values) {
-                let metric = MetricSortedById::nested_values(ids, values, node.opts().weight);
-                let it = RQEIteratorWrapper::boxed_new(metric);
+            let weight = node.opts().weight;
+            if let Some(request) = request {
+                let it = NestedPostings::new(stream, weight, Projection::Value);
+                let it = RQEIteratorWrapper::boxed_new(it);
                 super::vector::bind_metric_request(ctx, request, it);
                 return Some(Evaluated::RustCompound(it));
             }
-            let result = RSIndexResult::build_virt()
-                .weight(node.opts().weight)
-                .build();
-            Some(Evaluated::RustLeaf(Box::new(IdListSorted::with_result(
-                ids, result,
+            Some(Evaluated::RustLeaf(Box::new(NestedPostings::new(
+                stream,
+                weight,
+                Projection::None,
             ))))
         }
         Err(err) => {
@@ -162,14 +155,8 @@ pub(crate) fn eval<'index>(
     }
 }
 
-/// Number of candidate tuple entries between reads of the request clock.
+/// Number of selected keys between reads of the request clock.
 const WALK_TIMEOUT_GRANULARITY: u32 = 100;
-
-struct Matches {
-    ids: Vec<DocId>,
-    values: Option<Vec<f64>>,
-    truncated: bool,
-}
 
 fn open(
     index: &NestedIndex,
@@ -178,57 +165,14 @@ fn open(
     config: Config,
     load_values: bool,
     timeout: &mut impl TimeoutChecker,
-) -> Result<Matches, GroupError> {
+) -> Result<(Stream, bool), GroupError> {
     debug_assert_eq!(node.num_children(), 1, "a group has one inner expression");
     let inner = translate(node.child_mut(0), def, config.min_term_prefix as usize)?;
     let branches = plan(index, &inner.borrowed(), config.nested_limits.max_branches)?;
-    let mut truncated = false;
-    if load_values {
-        let mut matched = BTreeMap::new();
-        for branch in &branches {
-            truncated |= index.collect_values(
-                branch,
-                &mut matched,
-                config.max_prefix_expansions,
-                timeout,
-            )?;
-        }
-        let mut ids = Vec::with_capacity(matched.len());
-        let mut values = Vec::with_capacity(matched.len());
-        for (id, value) in matched {
-            check_timeout(timeout)?;
-            ids.push(id);
-            values.push(value);
-        }
-        Ok(Matches {
-            ids,
-            values: Some(values),
-            truncated,
-        })
-    } else {
-        let mut docs = BTreeSet::new();
-        for branch in &branches {
-            truncated |=
-                index.collect_docs(branch, &mut docs, config.max_prefix_expansions, timeout)?;
-        }
-        let mut ids = Vec::with_capacity(docs.len());
-        for id in docs {
-            check_timeout(timeout)?;
-            ids.push(id);
-        }
-        Ok(Matches {
-            ids,
-            values: None,
-            truncated,
-        })
+    if load_values && !matches!(index.terminal_kind(), TerminalKind::Numeric(_)) {
+        return Err(GroupError::Scan(CollectError::InvalidBranch));
     }
-}
-
-fn check_timeout(timeout: &mut impl TimeoutChecker) -> Result<(), GroupError> {
-    if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
-        return Err(GroupError::Scan(CollectError::TimedOut));
-    }
-    Ok(())
+    Ok(index.open(&branches, config.max_prefix_expansions, timeout)?)
 }
 
 /// A group's inner expression, with its tag values copied out of the query nodes.

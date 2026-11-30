@@ -78,7 +78,11 @@ enum IteratorType
    */
   IteratorType_Mock = 23,
   IteratorType_SparseVector = 24,
-  IteratorType_Max = 25,
+  /**
+   * The lazily merged postings of a NESTED group.
+   */
+  IteratorType_NestedPostings = 25,
+  IteratorType_Max = 26,
 };
 #ifndef __cplusplus
 typedef uint32_t IteratorType;

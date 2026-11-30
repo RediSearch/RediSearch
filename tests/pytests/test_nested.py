@@ -648,7 +648,7 @@ def testExplainShowsTheGroup(env):
 @skip(no_json=True, cluster=True)
 @unstable_features
 def testProfileShowsTheGroup(env):
-    """FT.PROFILE shows the sorted document IDs materialized by the tuple scan."""
+    """FT.PROFILE shows the group as one iterator over its lazily merged postings."""
     conn = getConnectionByEnv(env)
     create(env).ok()
     for key, items in PAIRED.items():
@@ -658,7 +658,7 @@ def testProfileShowsTheGroup(env):
                   'DIALECT', 2)
     # [1] profile -> [1] shards -> [0] the only shard -> the iterators profile, key and value.
     profile = to_dict(res[1][1][0][3])
-    env.assertEqual(profile['Type'], 'ID-LIST-SORTED')
+    env.assertEqual(profile['Type'], 'NESTED-POSTINGS')
 
 
 @skip(no_json=True, cluster=True)

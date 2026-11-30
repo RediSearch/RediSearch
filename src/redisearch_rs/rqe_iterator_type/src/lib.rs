@@ -63,7 +63,9 @@ pub enum IteratorType {
     /// Used only in tests.
     Mock = 23,
     SparseVector = 24,
-    Max = 25,
+    /// The lazily merged postings of a NESTED group.
+    NestedPostings = 25,
+    Max = 26,
 }
 
 impl IteratorType {
@@ -88,6 +90,7 @@ impl IteratorType {
             | Self::MetricLazySortedByScore
             | Self::Profile
             | Self::GeoShape
+            | Self::NestedPostings
             | Self::Mock => true,
 
             // Wraps a union of posting-list iterators, so it has children.
@@ -134,6 +137,7 @@ impl IteratorType {
             Self::GeoShape => "GEO_SHAPE",
             Self::Mock => "MOCK",
             Self::SparseVector => "SPARSE_VECTOR",
+            Self::NestedPostings => "NESTED_POSTINGS",
             Self::Max => "MAX",
         }
     }
@@ -175,7 +179,8 @@ impl TryFrom<u32> for IteratorType {
             22 => Ok(Self::MetricLazySortedByScore),
             23 => Ok(Self::Mock),
             24 => Ok(Self::SparseVector),
-            25 => Ok(Self::Max),
+            25 => Ok(Self::NestedPostings),
+            26 => Ok(Self::Max),
             other => Err(other),
         }
     }

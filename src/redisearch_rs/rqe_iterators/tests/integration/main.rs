@@ -47,6 +47,7 @@ mod inverted_index;
 mod maybe_empty;
 mod metric;
 mod min_heap;
+mod nested_postings;
 mod not;
 mod not_optimized;
 mod not_reducer;
