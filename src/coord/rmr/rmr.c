@@ -98,6 +98,7 @@ typedef struct MRCtx {
   MRReduceFunc fn;
 
   const RS_Atomic(bool) * abortFlag;
+  MRReplyCheckpoint replyCheckpoint;
   MRCtxFreePrivDataCB freePrivDataCB;
 } MRCtx;
 
@@ -212,6 +213,10 @@ bool MRCtx_IsAborted(const struct MRCtx *ctx) {
   return ctx->abortFlag && RS_AtomicBoolLoadRelaxed(ctx->abortFlag);
 }
 
+void MRCtx_SetReplyCheckpoint(struct MRCtx *ctx, MRReplyCheckpoint checkpoint) {
+  ctx->replyCheckpoint = checkpoint;
+}
+
 void MRCtx_SetValidateConnections(struct MRCtx *ctx, bool validateConnections) {
   ctx->validateConnections = validateConnections;
 }
@@ -282,6 +287,13 @@ static void fanoutCallback(redisAsyncContext *c, void *r, void *privdata) {
 static void searchFanoutCallback(redisAsyncContext *c, void *r, void *privdata) {
   MRCtx *ctx = privdata;
   if (!MRCtx_IsAborted(ctx)) {
+    // Failed sends and error replies hold no rows; they reach the reducer as before.
+    if (r && MRReply_Type(r) != MR_REPLY_ERROR && ctx->replyCheckpoint &&
+        ctx->replyCheckpoint(ctx)) {
+      // The reducer still owns the reply: count this one as errored and complete as usual.
+      MRReply_Free(r);
+      r = NULL;
+    }
     fanoutCallback(c, r, privdata);
     return;
   }
