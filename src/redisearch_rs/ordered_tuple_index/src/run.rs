@@ -27,10 +27,14 @@ pub(crate) type Entry = (u64, u64);
 
 /// The most entries an inline run holds before it becomes a [`Leaf`].
 pub(crate) const INLINE_MAX: usize = 16;
+/// A single leaf this small turns back into an inline run.
+const INLINE_DEMOTE: usize = INLINE_MAX / 2;
 /// Entries per independently decodable chunk of a leaf, the unit a seek lands on.
 pub(crate) const CHUNK: usize = 64;
 /// A leaf with more entries splits in two at its median value.
 pub(crate) const LEAF_MAX: usize = 2048;
+/// A leaf that shrinks below this merges with a neighbour, when the two fit in half a leaf.
+pub(crate) const LEAF_MERGE_BELOW: usize = LEAF_MAX / 8;
 
 pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -331,6 +335,14 @@ impl Leaf {
             Self::from_entries(&right, values),
         )
     }
+
+    fn merged(a: &Self, b: &Self, values: bool) -> Self {
+        let mut entries = a.entries(values);
+        entries.extend(b.entries(values));
+        // Stable, so each document keeps its entries' relative order.
+        entries.sort_by_key(|e| e.0);
+        Self::from_entries(&entries, values)
+    }
 }
 
 /// The postings of one complete prefix.
@@ -433,9 +445,25 @@ impl Run {
                 debug_assert!(removed);
                 if leaf.len == 0 {
                     leaves.remove(i);
-                    if leaves.is_empty() {
-                        *self = Self::new();
+                } else if (leaf.len as usize) < LEAF_MERGE_BELOW {
+                    let fits = |j: usize| leaves[i].len + leaves[j].len <= (LEAF_MAX / 2) as u32;
+                    let neighbour = [i.checked_sub(1), Some(i + 1)]
+                        .into_iter()
+                        .flatten()
+                        .filter(|&j| j < leaves.len() && fits(j))
+                        .min_by_key(|&j| leaves[j].len);
+                    if let Some(j) = neighbour {
+                        let (a, b) = (i.min(j), i.max(j));
+                        leaves[a] = Arc::new(Leaf::merged(&leaves[a], &leaves[b], values));
+                        leaves.remove(b);
                     }
+                }
+                match leaves.as_slice() {
+                    [] => *self = Self::new(),
+                    [only] if only.len as usize <= INLINE_DEMOTE => {
+                        *self = Self::inline(&only.entries(values), values);
+                    }
+                    _ => {}
                 }
                 true
             }

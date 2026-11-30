@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::run::{CHUNK, INLINE_MAX, LEAF_MAX};
+use crate::run::{CHUNK, INLINE_MAX, LEAF_MAX, LEAF_MERGE_BELOW};
 use Value::{Numeric as N, Tag as T};
 
 /// A small deterministic generator, so failures reproduce without a seed.
@@ -646,4 +646,56 @@ fn a_model_of_random_writes_agrees_with_every_read() {
             assert_eq!(got, expected, "round {round} prefix {prefix}");
         }
     }
+}
+
+#[test]
+fn a_shrunken_run_returns_inline() {
+    let mut idx = TupleIndex::new(vec![Kind::Tag, Kind::Numeric]).unwrap();
+    for doc in 0..=INLINE_MAX as u64 {
+        idx.insert(doc, &[T(b"p"), N(doc as f64)]).unwrap();
+    }
+    assert!(run(&idx, &[T(b"p")]).leaf_sizes().is_some());
+    let removed = INLINE_MAX as u64 / 2 + 1;
+    for doc in 0..removed {
+        idx.remove_document(doc, |_| {});
+    }
+    assert_eq!(
+        run(&idx, &[T(b"p")]).leaf_sizes(),
+        None,
+        "a single small leaf turns back into an inline run"
+    );
+    assert_eq!(
+        idx.matching_docs(&[T(b"p")], Unbounded, Unbounded).unwrap(),
+        (removed..=INLINE_MAX as u64).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn small_leaves_merge_after_retirement() {
+    let mut idx = TupleIndex::new(vec![Kind::Numeric]).unwrap();
+    let n = LEAF_MAX as u64;
+    for doc in 0..=n {
+        idx.insert(doc, &[N((n - doc) as f64)]).unwrap();
+    }
+    assert_eq!(run(&idx, &[]).leaf_sizes().unwrap().len(), 2);
+    // Removing most of both leaves merges what is left into one.
+    let keep = LEAF_MERGE_BELOW as u64 / 2;
+    for doc in keep..n - keep {
+        idx.remove_document(doc, |_| {});
+    }
+    assert_eq!(
+        run(&idx, &[]).leaf_sizes().unwrap(),
+        [2 * keep as usize + 1],
+        "the two small leaves merge"
+    );
+    let remaining: Vec<u64> = (0..keep).chain(n - keep..=n).collect();
+    assert_eq!(
+        idx.matching_docs(&[], Unbounded, Unbounded).unwrap(),
+        remaining
+    );
+    let values: Vec<f64> = drain(stream(&idx, &[], NumericRange::ALL))
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(values.len(), remaining.len());
 }
