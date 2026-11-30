@@ -24,7 +24,10 @@ use rqe_iterators::{
 };
 use rqe_iterators_test_utils::ContractChecker;
 
-use crate::utils::blocked::Block;
+use crate::utils::{
+    blocked::{Block, drain_above},
+    drain_doc_ids,
+};
 
 /// What a [`BlockedReader`] did, shared with the test that built it.
 #[derive(Debug, Default)]
@@ -206,24 +209,57 @@ fn threshold(value: f64) -> MinCompetitiveScore {
     MinCompetitiveScore::new(value).expect("test thresholds are positive")
 }
 
-/// Every document the iterator yields when read with `min_competitive_score` until exhausted.
-fn read_all_with_threshold<'index>(
-    it: &mut impl RQEIterator<'index>,
-    min_competitive_score: MinCompetitiveScore,
-) -> Vec<DocId> {
-    let mut ids = Vec::new();
-    while let Some(result) = it.read_with_threshold(min_competitive_score).unwrap() {
-        ids.push(result.doc_id);
-    }
-    ids
-}
+/// [`BlockedReader`] without its own thresholded read, so the trait's default runs.
+struct DefaultThresholdRead(BlockedReader);
 
-fn read_all<'index>(it: &mut impl RQEIterator<'index>) -> Vec<DocId> {
-    let mut ids = Vec::new();
-    while let Some(result) = it.read().unwrap() {
-        ids.push(result.doc_id);
+impl IndexReader<'static> for DefaultThresholdRead {
+    fn next_record(&mut self, result: &mut RSIndexResult<'static>) -> std::io::Result<bool> {
+        self.0.next_record(result)
     }
-    ids
+
+    fn seek_record(
+        &mut self,
+        doc_id: DocId,
+        result: &mut RSIndexResult<'static>,
+    ) -> std::io::Result<bool> {
+        self.0.seek_record(doc_id, result)
+    }
+
+    fn skip_to(&mut self, doc_id: DocId) -> bool {
+        self.0.skip_to(doc_id)
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+
+    fn unique_docs(&self) -> u64 {
+        self.0.unique_docs()
+    }
+
+    fn has_duplicates(&self) -> bool {
+        self.0.has_duplicates()
+    }
+
+    fn flags(&self) -> IndexFlags {
+        self.0.flags()
+    }
+
+    fn needs_revalidation(&self) -> bool {
+        self.0.needs_revalidation()
+    }
+
+    fn reports_score_bounds(&self) -> bool {
+        self.0.reports_score_bounds()
+    }
+
+    fn current_record_max_score(&self) -> f64 {
+        self.0.current_record_max_score()
+    }
+
+    fn current_block_bound(&self) -> Option<BlockBound> {
+        self.0.current_block_bound()
+    }
 }
 
 /// One strong document between two weak blocks.
@@ -259,7 +295,7 @@ fn hooks_report_the_reader_bounds() {
 #[test]
 fn plain_read_yields_every_record() {
     let mut it = ContractChecker::new(iterator(BlockedReader::new(weak_strong_weak())));
-    assert_eq!(read_all(&mut it), [1, 2, 3, 4, 5]);
+    assert_eq!(drain_doc_ids(&mut it), [1, 2, 3, 4, 5]);
 }
 
 #[test]
@@ -268,20 +304,31 @@ fn thresholded_read_passes_over_blocks_below_the_threshold_without_decoding_them
     let log = reader.log();
     let mut it = ContractChecker::new(iterator(reader));
 
-    assert_eq!(read_all_with_threshold(&mut it, threshold(1.0)), [3]);
+    assert_eq!(drain_above(&mut it, threshold(1.0)), [3]);
     let log = log.borrow();
     assert_eq!(log.decoded, [3, 4]);
     assert_eq!(log.blocks_skipped, 2);
 }
 
 #[test]
-fn thresholded_read_drops_records_through_the_default_reader_method() {
+fn thresholded_read_drops_records_one_by_one_without_block_skipping() {
     let reader = BlockedReader::new(weak_strong_weak()).decoding_every_record();
     let log = reader.log();
     let mut it = ContractChecker::new(iterator(reader));
 
-    assert_eq!(read_all_with_threshold(&mut it, threshold(1.0)), [3]);
+    assert_eq!(drain_above(&mut it, threshold(1.0)), [3]);
     assert_eq!(log.borrow().decoded, [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn thresholded_read_drops_records_through_the_default_reader_method() {
+    let reader = BlockedReader::new(weak_strong_weak());
+    let log = reader.log();
+    let mut it = ContractChecker::new(iterator(DefaultThresholdRead(reader)));
+
+    assert_eq!(drain_above(&mut it, threshold(1.0)), [3]);
+    assert_eq!(log.borrow().decoded, [1, 2, 3, 4, 5]);
+    assert_eq!(log.borrow().blocks_skipped, 0);
 }
 
 /// Reports the listed documents as expired.
@@ -308,13 +355,13 @@ fn thresholded_read_drops_an_expired_competitive_record() {
         RSIndexResult::build_virt().build(),
         ExpiringDocs(vec![2]),
     );
-    assert_eq!(read_all_with_threshold(&mut it, threshold(1.0)), [3]);
+    assert_eq!(drain_above(&mut it, threshold(1.0)), [3]);
 }
 
 #[test]
 fn thresholded_read_keeps_a_record_whose_bound_equals_the_threshold() {
     let mut it = ContractChecker::new(iterator(BlockedReader::new(weak_strong_weak())));
-    assert_eq!(read_all_with_threshold(&mut it, threshold(0.5)), [3, 4]);
+    assert_eq!(drain_above(&mut it, threshold(0.5)), [3, 4]);
 }
 
 #[test]
@@ -328,7 +375,7 @@ fn field_mask_reader_forwards_the_bounds_and_still_filters() {
     let mut it = ContractChecker::new(iterator(FilterMaskReader::new(0b10, reader)));
 
     assert!(it.reports_score_bounds());
-    assert_eq!(read_all_with_threshold(&mut it, threshold(4.5)), [4]);
+    assert_eq!(drain_above(&mut it, threshold(4.5)), [4]);
     assert_eq!(log.borrow().blocks_skipped, 1);
     assert_eq!(
         it.current_block_bound(),
@@ -340,9 +387,9 @@ fn field_mask_reader_forwards_the_bounds_and_still_filters() {
 #[test]
 fn rewind_restarts_a_thresholded_read() {
     let mut it = ContractChecker::new(iterator(BlockedReader::new(weak_strong_weak())));
-    assert_eq!(read_all_with_threshold(&mut it, threshold(1.0)), [3]);
+    assert_eq!(drain_above(&mut it, threshold(1.0)), [3]);
     it.rewind();
-    assert_eq!(read_all(&mut it), [1, 2, 3, 4, 5]);
+    assert_eq!(drain_doc_ids(&mut it), [1, 2, 3, 4, 5]);
 }
 
 /// Blocks of strictly increasing ids, with random scores and maxima at least as large.
@@ -401,9 +448,9 @@ proptest! {
             reader = reader.decoding_every_record();
         }
         let got = if masked {
-            read_all_with_threshold(&mut ContractChecker::new(iterator(FilterMaskReader::new(0b10, reader))), min)
+            drain_above(&mut ContractChecker::new(iterator(FilterMaskReader::new(0b10, reader))), min)
         } else {
-            read_all_with_threshold(&mut ContractChecker::new(iterator(reader)), min)
+            drain_above(&mut ContractChecker::new(iterator(reader)), min)
         };
         prop_assert_eq!(got, expected);
     }
