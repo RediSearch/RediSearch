@@ -2808,7 +2808,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-memory-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
+      ctx, "search-disk-cache-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
       REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
       DISK_MAX_MEMORY_PERCENTAGE_MIN, DISK_MAX_MEMORY_PERCENTAGE_MAX, get_uint8_numeric_config,
       set_uint8_numeric_config, NULL,
@@ -2818,31 +2818,11 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-write-buffer-min-percentage",
-      DEFAULT_DISK_MIN_MEMORY_BUDGET_PERCENTAGE,
+      ctx, "search-disk-sst-reader-pool-size", DEFAULT_DISK_SST_READER_POOL_SIZE,
       REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
-      DISK_MIN_MEMORY_BUDGET_PERCENTAGE_MIN, DISK_MIN_MEMORY_BUDGET_PERCENTAGE_MAX,
-      get_uint8_numeric_config, set_uint8_numeric_config, NULL,
-      (void *)&(RSGlobalConfig.diskMinMemoryBudgetPercentage)
-    )
-  )
-
-  RM_TRY(
-    RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-write-buffer-per-index-mb", DEFAULT_DISK_WBM_BUDGET_PER_INDEX_MB,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
-      1, DISK_WBM_BUDGET_PER_INDEX_MAX_MB, get_size_t_numeric_config,
-      set_size_t_numeric_config, NULL,
-      (void *)&(RSGlobalConfig.diskWbmBudgetPerIndexMB)
-    )
-  )
-
-  RM_TRY(
-    RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-max-open-files", DEFAULT_DISK_MAX_OPEN_FILES,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
-      DISK_MAX_OPEN_FILES_MIN, INT_MAX, get_int_numeric_config, set_int_numeric_config, NULL,
-      (void *)&(RSGlobalConfig.diskMaxOpenFiles)
+      DISK_SST_READER_POOL_SIZE_MIN, DISK_SST_READER_POOL_SIZE_MAX, get_int_numeric_config,
+      set_int_numeric_config, NULL,
+      (void *)&(RSGlobalConfig.diskSstReaderPoolSize)
     )
   )
 

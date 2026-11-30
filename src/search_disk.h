@@ -72,8 +72,8 @@ void SearchDisk_UpdateLogObfuscation();
 // Basic API wrappers
 
 /**
- * @brief Return whether one more disk index fits the configured write-buffer budget and the
- * search-disk-max-open-files cap.
+ * @brief Return whether one more disk index fits the write-buffer budget and the open-files
+ * reservation.
  *
  * Applies only to new index creation. On success, charges the FD cap immediately; call
  * SearchDisk_ReleaseCreateFailure if the index does not end up opening.

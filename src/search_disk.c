@@ -101,7 +101,7 @@ static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, Quer
   const size_t maximumMemory =
       (diskMemoryLimitBytes / 100) * percentage + ((diskMemoryLimitBytes % 100) * percentage) / 100;
 
-  const size_t budgetPerIndex = RSGlobalConfig.diskWbmBudgetPerIndexMB * 1024 * 1024;
+  const size_t budgetPerIndex = (size_t)DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024;
   if (count > maximumMemory / budgetPerIndex) {
     QueryError_SetError(
         status, QUERY_ERROR_CODE_DISK_CREATION,
@@ -124,7 +124,7 @@ bool SearchDisk_CanRestoreIndex(QueryError *status) {
   if (!disk->basic.reserveRestoreOpenFiles(disk_db, unopened)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
                         "Cannot restore disk index: not enough file descriptors available; "
-                        "lower search-disk-max-open-files or reduce the number of indexes");
+                        "lower search-disk-sst-reader-pool-size or reduce the number of indexes");
     return false;
   }
   return true;
@@ -140,7 +140,7 @@ bool SearchDisk_CanCreateIndex(QueryError *status) {
   if (!disk->basic.reserveOpenFiles(disk_db)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
                         "Cannot create disk index: not enough file descriptors available; "
-                        "lower search-disk-max-open-files or reduce the number of indexes");
+                        "lower search-disk-sst-reader-pool-size or reduce the number of indexes");
     return false;
   }
   return true;
@@ -222,12 +222,15 @@ bool SearchDisk_Initialize(RedisModuleCtx *ctx) {
   RS_ASSERT(disk->basic.setThrottleCallbacks);
   disk->basic.setThrottleCallbacks(VecSim_EnableThrottle, VecSim_DisableThrottle);
 
+  const size_t maxMemoryPercentage = RSGlobalConfig.diskMaxMemoryPercentage;
   SearchDiskResourceConfig resource_config = {
     .memoryLimitBytes = diskMemoryLimitBytes,
-    .maxMemoryPercentage = RSGlobalConfig.diskMaxMemoryPercentage,
-    .minMemoryBudgetPercentage = RSGlobalConfig.diskMinMemoryBudgetPercentage,
-    .wbmBudgetPerIndexMB = RSGlobalConfig.diskWbmBudgetPerIndexMB,
-    .maxOpenFiles = RSGlobalConfig.diskMaxOpenFiles,
+    .maxMemoryPercentage = maxMemoryPercentage,
+    .minMemoryBudgetPercentage = maxMemoryPercentage < DISK_MIN_MEMORY_BUDGET_PERCENTAGE
+                                     ? maxMemoryPercentage
+                                     : DISK_MIN_MEMORY_BUDGET_PERCENTAGE,
+    .wbmBudgetPerIndexMB = DISK_WBM_BUDGET_PER_INDEX_MB,
+    .sstReaderPoolSize = (size_t)RSGlobalConfig.diskSstReaderPoolSize,
   };
   disk_db = disk->basic.open(ctx, &resource_config, RSGlobalConfig.hideUserDataFromLog,
                              RSGlobalConfig.diskDropReadCache, RSGlobalConfig.diskUseDirectReads,

@@ -193,7 +193,7 @@ typedef struct SearchDiskResourceConfig {
   size_t maxMemoryPercentage;
   size_t minMemoryBudgetPercentage;
   size_t wbmBudgetPerIndexMB;
-  int maxOpenFiles;
+  size_t sstReaderPoolSize;
 } SearchDiskResourceConfig;
 
 /** A schema field borrowed by the index-open APIs. */
@@ -383,7 +383,7 @@ typedef struct BasicDiskAPI {
                             size_t logicalIndexCount);
 
   /**
-   * @brief Charge one index against the search-disk-max-open-files cap, requesting more
+   * @brief Charge one index against the open-files reservation, requesting more
    * of the process's RLIMIT_NOFILE headroom from Redis if the current grant is insufficient.
    *
    * Real admission check: used only for new-index creation, from SearchDisk_CanCreateIndex.
