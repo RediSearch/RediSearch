@@ -65,8 +65,6 @@ impl<'index, O: ScoreOrdering> From<HeapEntry<'index, O>> for HeapResult<'index>
 ///
 /// - `compare(a, b) == Less`  → `a` is **better** than `b`.
 /// - `compare(a, b) == Greater` → `a` is **worse** than `b` (= heap-max, evicted first).
-///
-/// Ties on score are broken by doc id: the lower doc id is **better**.
 struct HeapEntry<'index, O: ScoreOrdering> {
     result: ScoredResult,
     /// The child's record captured at match time, carried alongside the score
@@ -92,15 +90,7 @@ impl<O: ScoreOrdering> PartialOrd for HeapEntry<'_, O> {
 
 impl<O: ScoreOrdering> Ord for HeapEntry<'_, O> {
     fn cmp(&self, other: &Self) -> Ordering {
-        // We want the worst element at the top of the heap so eviction is O(log k).
-        // `compare(self, other) == Greater` means self is worse.
-        let score_ord = self.order.compare(self.result.score, other.result.score);
-        match score_ord {
-            Ordering::Less => Ordering::Less,
-            Ordering::Greater => Ordering::Greater,
-            // Tie on score: higher doc_id is worse (evicted first) → Greater
-            Ordering::Equal => self.result.doc_id.cmp(&other.result.doc_id),
-        }
+        self.order.compare(self.result, other.result)
     }
 }
 
@@ -109,18 +99,7 @@ impl<O: ScoreOrdering> Ord for HeapEntry<'_, O> {
 /// Internally a max-heap whose root is the *worst* of the retained elements,
 /// making insertion and eviction O(log k).
 ///
-/// # Comparator convention
-///
-/// `compare(a, b)` must return:
-/// - [`Ordering::Less`]    if score `a` is **better** than score `b`
-/// - [`Ordering::Greater`] if score `a` is **worse**  than score `b`
-/// - [`Ordering::Equal`]   if the scores are equally good
-///
-/// For ascending order (lower score = better, e.g. vector distance):
-/// `compare = |a, b| a.partial_cmp(&b).unwrap_or(Ordering::Equal)`
-///
-/// For descending order (higher score = better, e.g. numeric SORTBY):
-/// `compare = |a, b| b.partial_cmp(&a).unwrap_or(Ordering::Equal)`
+/// [`ScoreOrdering`] defines the order used for admission, eviction and output.
 pub struct TopKHeap<'index, O: ScoreOrdering = Ascending> {
     inner: BinaryHeap<HeapEntry<'index, O>>,
     capacity: NonZeroUsize,

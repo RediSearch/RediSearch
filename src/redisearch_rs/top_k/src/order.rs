@@ -11,44 +11,45 @@
 
 use std::cmp::Ordering;
 
-/// Which score the top-k treats as better, and so which end of the range it
-/// keeps.
+use crate::ScoredResult;
+
+/// The rank of a scored result, including its tie-break.
 ///
 /// Implementers are [`Copy`] and carry nothing but the direction, so
 /// [`compare`](Self::compare) inlines into the heap's sift loops.
 pub trait ScoreOrdering: Copy {
-    /// Orders `a` against `b`, returning [`Ordering::Less`] when `a` is the
-    /// better score.
-    fn compare(self, a: f64, b: f64) -> Ordering;
+    /// Returns [`Ordering::Less`] when `a` ranks ahead of `b`.
+    fn compare(self, a: ScoredResult, b: ScoredResult) -> Ordering;
 }
 
-/// Lower score is better, as for a vector distance.
+/// Lower score first, then lower document ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ascending;
 
 impl ScoreOrdering for Ascending {
     #[inline]
-    fn compare(self, a: f64, b: f64) -> Ordering {
-        a.total_cmp(&b)
+    fn compare(self, a: ScoredResult, b: ScoredResult) -> Ordering {
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
     }
 }
 
-/// Higher score is better.
+/// Higher score first, then lower document ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Descending;
 
 impl ScoreOrdering for Descending {
     #[inline]
-    fn compare(self, a: f64, b: f64) -> Ordering {
-        b.total_cmp(&a)
+    fn compare(self, a: ScoredResult, b: ScoredResult) -> Ordering {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
     }
 }
 
-/// A direction settled at run time, for queries whose sort order is not known
-/// until the request is parsed.
-///
-/// Costs one well-predicted branch per comparison — [`Ascending`] and
-/// [`Descending`] cost none — and still inlines.
+/// Numeric `SORTBY` applies its runtime direction to both the value and the
+/// document-ID tie-break, matching the standard field sorter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeOrder {
     ascending: bool,
@@ -63,11 +64,11 @@ impl RuntimeOrder {
 
 impl ScoreOrdering for RuntimeOrder {
     #[inline]
-    fn compare(self, a: f64, b: f64) -> Ordering {
+    fn compare(self, a: ScoredResult, b: ScoredResult) -> Ordering {
         if self.ascending {
-            a.total_cmp(&b)
+            Ascending.compare(a, b)
         } else {
-            b.total_cmp(&a)
+            Ascending.compare(b, a)
         }
     }
 }
