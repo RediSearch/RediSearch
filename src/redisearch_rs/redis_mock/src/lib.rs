@@ -359,6 +359,7 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
             SSL_CTX_use_certificate_chain_file,
             SSL_CTX_use_PrivateKey_file,
             SSL_free,
+            SSL_get0_param,
             SSL_get_error,
             SSL_new,
             SSL_read,
@@ -366,6 +367,8 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
             SSL_set_fd,
             SSL_write,
             TLS_client_method,
+            X509_VERIFY_PARAM_add1_host,
+            X509_VERIFY_PARAM_set_hostflags,
             // DocIdMeta symbols used by RediSearch C code. Every non-static symbol of
             // `doc_id_meta.c` must be listed: leaving one out lets the linker pull the real
             // object out of `libredisearch_c_bundle.a`, which then collides with these stubs.
