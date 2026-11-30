@@ -167,6 +167,12 @@ static bool checkVectorChanged(const RSAddDocumentCtx *aCtx, const FieldSpec *fs
     return false;
   }
 
+  if (fs->vectorOpts.diskCtx.indexName && fs->vectorOpts.vecSimParams.algo == VecSimAlgo_BF) {
+    // Disk FLAT cannot relabel, and comparing stored vectors would read SpeedB on the main thread.
+    aCtx->fieldChanges[fs->index] = ChangedFieldInd_VerifiedYes;
+    return false;
+  }
+
   const FieldIndexerData *fdata = fieldValue(aCtx, fs->index);
   if (fdata &&
       (mark == ChangedFieldInd_VerifiedNo ||
