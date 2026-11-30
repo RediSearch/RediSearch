@@ -243,7 +243,15 @@ fn eval_token<'index>(
         .as_ref()
         .as_bytes()
         .expect("a tag token must carry a string");
-    open_reader(ctx, index, value, effective_weight, field.index).map(Evaluated::C)
+    open_reader(
+        ctx,
+        index,
+        value,
+        std::ptr::null_mut(),
+        effective_weight,
+        field.index,
+    )
+    .map(Evaluated::C)
 }
 
 /// Evaluate a `@tag:{multi word}` child as one exact value, its words joined by a space.
@@ -280,7 +288,15 @@ fn eval_phrase<'index>(
     // own token strings, for readers that forward it as a token.
     value.push(0);
     let value = &value[..value.len() - 1];
-    open_reader(ctx, index, value, effective_weight, field.index).map(Evaluated::C)
+    open_reader(
+        ctx,
+        index,
+        value,
+        std::ptr::null_mut(),
+        effective_weight,
+        field.index,
+    )
+    .map(Evaluated::C)
 }
 
 /// Evaluate a `@tag:{pat*}`, `{*pat}` or `{*pat*}` child as a union of every matching value.
@@ -464,14 +480,20 @@ fn collect_range_readers(
         values.set_stop_check(stop);
 
         let mut children = Vec::new();
-        while let Some((value, _)) = values.next() {
+        while let Some((value, &trie_value)) = values.next() {
             if children.len() == max_prefix_expansions {
                 ctx.status()
                     .warnings_mut()
                     .set_reached_max_prefix_expansions();
                 break;
             }
-            children.extend(open_reader_child(ctx, index, value, field_index));
+            children.extend(open_reader_child(
+                ctx,
+                index,
+                value,
+                trie_value,
+                field_index,
+            ));
         }
         children
     })
@@ -508,9 +530,15 @@ fn eval_wildcard<'index>(
     let children = if pattern.is_empty() {
         // Not `b""`: an empty slice's pointer dangles, while this one points at
         // a real NUL, for readers that forward the value as a C string.
-        open_reader_child(ctx, index, c"".to_bytes(), field.index)
-            .into_iter()
-            .collect()
+        open_reader_child(
+            ctx,
+            index,
+            c"".to_bytes(),
+            std::ptr::null_mut(),
+            field.index,
+        )
+        .into_iter()
+        .collect()
     } else if index.has_suffix() {
         // SAFETY: the index and any non-null request limits are live for evaluation.
         // The pattern is readable for the call. The callee also reads `pattern[len]` while
@@ -591,7 +619,7 @@ fn collect_filtered_readers(
         values.set_stop_check(stop);
 
         let mut children = Vec::new();
-        while let Some((value, _)) = values.next() {
+        while let Some((value, &trie_value)) = values.next() {
             if children.len() == max_prefix_expansions {
                 ctx.status()
                     .warnings_mut()
@@ -601,7 +629,13 @@ fn collect_filtered_readers(
             if memory_stop(ctx) {
                 break;
             }
-            children.extend(open_reader_child(ctx, index, value, field_index));
+            children.extend(open_reader_child(
+                ctx,
+                index,
+                value,
+                trie_value,
+                field_index,
+            ));
         }
         children
     })
@@ -705,7 +739,13 @@ fn extend_suffix_readers(
         debug_assert!(!value.is_null(), "a suffix match must carry a string");
         // SAFETY: the suffix trie stores NUL-terminated tag strings.
         let value = unsafe { CStr::from_ptr(value) }.to_bytes();
-        children.extend(open_reader_child(ctx, index, value, field_index));
+        children.extend(open_reader_child(
+            ctx,
+            index,
+            value,
+            std::ptr::null_mut(),
+            field_index,
+        ));
     }
     true
 }
@@ -715,18 +755,20 @@ fn open_reader(
     ctx: &mut QueryEvalContext,
     index: TagIndexRef,
     value: &[u8],
+    trie_value: *mut c_void,
     weight: f64,
     field_index: ffi::t_fieldIndex,
 ) -> Option<NonNull<ffi::QueryIterator>> {
     // SAFETY: `index` is live by its type invariant, `ctx` supplies a live
     // search context and status, and `value` is length-delimited and readable
-    // for the call.
+    // for the call. A non-null `trie_value` comes from the live entry for `value`.
     NonNull::new(unsafe {
         ffi::TagIndex_OpenReader(
             index.as_ptr(),
             ctx.sctx_ptr(),
             value.as_ptr().cast(),
             value.len(),
+            trie_value,
             weight,
             field_index,
             ctx.status_ptr(),
@@ -741,9 +783,10 @@ fn open_reader_child(
     ctx: &mut QueryEvalContext,
     index: TagIndexRef,
     value: &[u8],
+    trie_value: *mut c_void,
     field_index: ffi::t_fieldIndex,
 ) -> Option<CRQEIterator> {
-    let reader = open_reader(ctx, index, value, 1.0, field_index)?;
+    let reader = open_reader(ctx, index, value, trie_value, 1.0, field_index)?;
     // SAFETY: `TagIndex_OpenReader` returns an owning query iterator with all
     // the callbacks `CRQEIterator` requires.
     Some(unsafe { CRQEIterator::new(reader) })
