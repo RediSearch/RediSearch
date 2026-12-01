@@ -99,18 +99,13 @@ test('results from before the check, missing pairs and unreadable estimates fail
     'measured only one of `c` and `rust` for: scan, sort',
   );
   assert.match((await judgeBenchmarks([join(stale, 'nowhere')], 0, 5)).problem!, missing);
-  const broken = await criterion({ 'parse/c': median(1), 'parse/rust': '{"mean"' });
-  assert.equal(
-    (await judgeBenchmarks([broken], 0, 5)).problem,
-    'left unreadable Criterion estimates for: parse',
-  );
-  for (const estimate of ['"1"', '0', '-1', '1e999']) {
-    const invalid = await criterion({
-      'parse/c': median(1),
-      'parse/rust': `{"median":{"point_estimate":${estimate}}}`,
-    });
+  for (const rust of [
+    '{"mean"',
+    ...['"1"', '0', '-1', '1e999'].map((e) => `{"median":{"point_estimate":${e}}}`),
+  ]) {
+    const invalid = await criterion({ 'parse/c': median(1), 'parse/rust': rust });
     const result = await judgeBenchmarks([invalid], 0, 5);
-    assert.match(result.problem!, /unreadable Criterion estimates/);
+    assert.equal(result.problem, 'left unreadable Criterion estimates for: parse');
     assert.equal(result.report, undefined);
   }
 });

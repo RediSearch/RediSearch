@@ -22,15 +22,11 @@ const o = {
   signal,
   timeoutMs: 1000,
 };
+const raised = { location: 'lib.rs:1', scenario: 's', correction: 'c', refs: [{ path: 'lib.rs' }] };
 
 test('a reviewer thread starts under the worker, labelled, briefed, and its proposals parsed', async () => {
-  const reply = {
-    location: 'lib.rs:1',
-    scenario: 's',
-    correction: 'c',
-    refs: [{ path: 'lib.rs' }],
-  };
-  const { host, started, sent } = fakeHost(() => `Done.\n${JSON.stringify({ findings: [reply] })}`);
+  const reply = `Done.\n${JSON.stringify({ findings: [raised] })}`;
+  const { host, started, sent } = fakeHost(() => reply);
   const result = await runReviewer(host, o);
 
   assert.deepEqual(started, [
@@ -38,7 +34,7 @@ test('a reviewer thread starts under the worker, labelled, briefed, and its prop
   ]);
   assert.deepEqual(sent, [{ thread: 'T-1', message: 'the brief' }]);
   assert.equal(result.error, undefined);
-  assert.deepEqual(result.proposals, [{ ...reply, repro: undefined, deletion: undefined }]);
+  assert.deepEqual(result.proposals, [{ ...raised, repro: undefined, deletion: undefined }]);
   const confirmed = { stage: 'swap', candidate: 'c', blocking: true, verdict: 'reproduced' };
   const finding = toFinding(result, result.proposals[0], { ...confirmed, link: 'l' });
   assert.equal(finding.title, 'swap / Plan adherence · lib.rs:1');
@@ -64,11 +60,8 @@ test('a resumed reviewer that fails is replaced by a fresh one', async () => {
   assert.equal(result.error, undefined);
   assert.equal(result.thread, 'T-1');
   assert.deepEqual(
-    sent.map((s) => [s.thread, s.message]),
-    [
-      ['T-old', 'the delta'],
-      ['T-1', 'the brief'],
-    ],
+    sent.map((s) => `${s.thread}: ${s.message}`),
+    ['T-old: the delta', 'T-1: the brief'],
   );
   assert.equal(started.length, 1);
 });
@@ -85,14 +78,8 @@ test('a re-review asks about the change since, or the whole diff after a rebase'
 });
 
 test('reviewer evidence with non-string fields is dropped, not kept to fail later', () => {
-  const reply = {
-    location: 'lib.rs:1',
-    scenario: 's',
-    correction: 'c',
-    refs: [{ path: 'lib.rs' }],
-    repro: { path: 1, test: 1, patch: 1, command: 1 },
-    deletion: { patch: 2 },
-  };
+  const repro = { path: 1, test: 1, patch: 1, command: 1 };
+  const reply = { ...raised, repro, deletion: { patch: 2 } };
   const [parsed] = parseProposals(JSON.stringify({ findings: [reply] }));
   assert.equal(parsed.repro, undefined);
   assert.equal(parsed.deletion, undefined);
