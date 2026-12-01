@@ -791,6 +791,14 @@ fn main() {
     // `deps/rmalloc/rmalloc.h` uses.
     bindings = bindings.clang_arg("-D_GNU_SOURCE");
 
+    // Expose the benchmark's test hook without enabling assertions in other headers.
+    bindings = bindings
+        .header_contents(
+            "json_test_bindings.h",
+            "#define ENABLE_ASSERT 1\n#include \"json_test_api.h\"\n#undef ENABLE_ASSERT\n",
+        )
+        .allowlist_function("JSONTest_ConvertFromTypedBuffer");
+
     for ty in BLOCKLIST_TYPES {
         bindings = bindings.blocklist_type(ty);
     }

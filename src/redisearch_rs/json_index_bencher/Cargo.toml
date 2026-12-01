@@ -1,0 +1,25 @@
+[package]
+name = "json_index_bencher"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "typed_buffer"
+harness = false
+
+[build-dependencies]
+build_utils.workspace = true
+
+[dependencies]
+bytemuck = "1.25.2"
+criterion.workspace = true
+ffi.workspace = true
+json_index.workspace = true
+redis_mock.workspace = true
+redisearch_rs = { workspace = true, features = ["mock_allocator"] }
+workspace_hack.workspace = true

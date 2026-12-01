@@ -15,6 +15,8 @@ members = [
     "index_result",
     "inverted_index",
     "inverted_index_bencher",
+    "json_index",
+    "json_index_bencher",
     "language",
     "nul_terminated_bytes",
     "over_aligned_alloc",
@@ -146,6 +148,7 @@ index_spec = { path = "./c_wrappers/index_spec" }
 index_result = { path = "./index_result" }
 index_spec_cache = { path = "./c_wrappers/index_spec_cache" }
 inverted_index = { path = "./inverted_index" }
+json_index = { path = "./json_index" }
 language = { path = "./language" }
 nul_terminated_bytes = { path = "./nul_terminated_bytes" }
 over_aligned_alloc = { path = "./over_aligned_alloc" }

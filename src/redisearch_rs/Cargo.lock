@@ -1338,6 +1338,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "json_index"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "thiserror",
+ "workspace_hack",
+]
+
+[[package]]
+name = "json_index_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "bytemuck",
+ "criterion",
+ "ffi",
+ "json_index",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "language"
 version = "0.0.1"
 dependencies = [
