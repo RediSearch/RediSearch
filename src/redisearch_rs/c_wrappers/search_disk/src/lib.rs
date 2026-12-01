@@ -54,8 +54,8 @@ impl SearchDiskHandle {
         unsafe { ffi::SearchDisk_GetMaxDocId(self.0.as_ptr()) }
     }
 
-    /// At least the score of every document indexed so far, or [`f64::INFINITY`] when the index
-    /// cannot tell. It never decreases while the index is open.
+    /// The index's maximum document score, as `IndexDiskAPI.maxDocScore` in `search_disk_api.h`
+    /// defines it.
     pub fn max_doc_score(&self) -> f64 {
         // SAFETY: by the invariant established in `new`, the wrapped pointer is
         // a valid `RedisSearchDiskIndexSpec`, which is exactly what
