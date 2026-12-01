@@ -114,10 +114,7 @@ fn accepts_complete_nan_spellings() {
     }
     for (case, input) in [
         ("unterminated payload", b"nan(".as_slice()),
-        ("punctuation in payload", b"nan(a-)"),
         ("suffix after payload", b"nan(a)x"),
-        ("non-ASCII payload", b"nan(\xff)"),
-        ("space in payload", b"nan( )"),
         ("payload without NaN prefix", b"foo(a)"),
     ] {
         assert!(parse_bound(input, Upper, AsWritten).is_none(), "{case}");
@@ -171,6 +168,17 @@ mod properties {
                         prop_assert_eq!(parse_bound(input.as_bytes(), endpoint, polarity), None);
                     }
                 }
+            }
+        }
+
+        #[test]
+        fn nan_payload_bytes_match_the_c_alphabet(prefix in "[A-Za-z0-9_]{0,16}", suffix in "[A-Za-z0-9_]{0,16}") {
+            let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+            let mut input = format!("nan({prefix} {suffix})").into_bytes();
+            for byte in u8::MIN..=u8::MAX {
+                input[4 + prefix.len()] = byte;
+                let is_nan = parse_bound(&input, Upper, AsWritten).map(|(value, _)| value.is_nan());
+                prop_assert_eq!(is_nan, alphabet.contains(&byte).then_some(true), "payload byte: {}", byte);
             }
         }
     }
