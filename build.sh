@@ -311,6 +311,10 @@ setup_build_environment() {
     OS_NAME=$(echo "$OS_NAME" | tr '[:upper:]' '[:lower:]')
   fi
 
+  if [[ "$COV" == "1" && "$OS_NAME" == "linux" && -z "${CC:-}" ]]; then
+    export CC=gcc CXX=g++
+  fi
+
   # Get architecture and convert arm64 to aarch64
   ARCH=$(uname -m)
   if [[ "$ARCH" == "arm64" ]]; then
