@@ -2064,3 +2064,10 @@ TEST(SQ8TieredHNSWTest, MeanCenteredFP16L2BufferedAndMigratedValues) {
         verify_queries();
     }
 }
+
+TEST(HNSWSQ8NeighborScanTest, matchesBruteForce) {
+    runNeighborScanMatchesBruteForceTest<float, float>(
+        VecSimType_FLOAT32,
+        [](std::mt19937 &gen) { return std::uniform_real_distribution<float>(-1.0f, 1.0f)(gen); },
+        {624, 625, 1520, 1521, 8177}, VecSimQuant_SQ8);
+}

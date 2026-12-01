@@ -150,6 +150,26 @@ protected:
     idType entrypointNode;
     size_t maxLevel; // this is the top level of the entry point's element
 
+    // Zero selects the one-neighbor lookahead for layouts where batching costs more than it saves.
+    const size_t neighborPrefetchBytes;
+
+    static constexpr size_t selectNeighborPrefetchBytes(VecSimQuantType quant, size_t storedBytes) {
+        if (quant == VecSimQuant_SQ8 || quant == VecSimQuant_SQ4) {
+#if defined(__aarch64__) && !defined(__APPLE__)
+            // On Neoverse V2, whole-vector prefetch loses its advantage on wider packed vectors.
+            return storedBytes <= 1536 ? storedBytes : 0;
+#elif defined(__x86_64__)
+            // On Ice Lake, fetching more lines per candidate can slow the scan.
+            if (quant == VecSimQuant_SQ8 && storedBytes > 8192)
+                return 0;
+            return std::min(storedBytes, size_t{640});
+#else
+            return 0;
+#endif
+        }
+        return storedBytes <= 1024 ? storedBytes : 256;
+    }
+
     // Index data
     vecsim_stl::vector<DataBlock> graphDataBlocks;
     mutable vecsim_stl::vector<vecsim_stl::one_byte_mutex> elementLocks;
@@ -166,6 +186,8 @@ protected:
 #include "hnsw_serializer_declarations.h"
 
 public:
+    size_t getNeighborPrefetchBytes() const { return neighborPrefetchBytes; }
+
     // Serialization-only fields for V5 format (SQ8 support)
     VecSimQuantType quantType = VecSimQuant_NONE;
     std::vector<float> serializedMeanVector; // Mean vector for SQ8 indices (empty if not SQ8)
@@ -717,14 +739,8 @@ void HNSWIndex<DataType, DistType>::emplaceToHeap(
 // that is neither visited nor in process, marking each one visited first. The caller holds the
 // node's links lock.
 //
-// The search is bound by memory latency rather than by distance computation. Each batch of links
-// is first filtered against the visited tags, so no memory traffic is spent on the vectors of
-// neighbors that will be skipped, and then each surviving candidate's vector is prefetched
-// VECTOR_PREFETCH_AHEAD candidates before its distance is computed. A vector of up to
-// WHOLE_VECTOR_PREFETCH_MAX_BYTES (e.g. SQ8 at dim 768, 784 bytes) is prefetched whole; of a
-// larger one (e.g. FP32 at dim 768, 3072 bytes) only the first LARGE_VECTOR_PREFETCH_BYTES are,
-// since prefetching hundreds of lines ahead saturates the memory system and slowed such queries.
-// The limits are in bytes so they mean the same on every cache line size.
+// The batched scan filters visited neighbors before fetching their vectors. The single-neighbor
+// path overlaps scoring with the first cache miss for the next neighbor.
 template <typename DataType, typename DistType>
 template <typename Visitor>
 void HNSWIndex<DataType, DistType>::forEachUnvisitedNeighbor(const ElementLevelData &node_level,
@@ -740,12 +756,37 @@ void HNSWIndex<DataType, DistType>::forEachUnvisitedNeighbor(const ElementLevelD
 #endif
     constexpr size_t VECTOR_PREFETCH_AHEAD = 4;
     constexpr size_t BATCH_SIZE = 64;
-    constexpr size_t WHOLE_VECTOR_PREFETCH_MAX_BYTES = 1024;
-    constexpr size_t LARGE_VECTOR_PREFETCH_BYTES = 256;
-    constexpr size_t LARGE_VECTOR_PREFETCH_LINES = LARGE_VECTOR_PREFETCH_BYTES / CACHE_LINE_SIZE;
-
     const size_t num_links = node_level.getNumLinks();
     if (num_links == 0) {
+        return;
+    }
+
+    auto markIfUnvisited = [this, elements_tags, visited_tag](idType id) {
+        if (elements_tags[id] == visited_tag || isInProcess(id))
+            return false;
+        elements_tags[id] = visited_tag;
+        return true;
+    };
+
+    if (neighborPrefetchBytes == 0) {
+        auto prefetchNeighbor = [this, elements_tags](idType id) {
+            __builtin_prefetch(elements_tags + id);
+            const char *data = getDataByInternalId(id);
+            __builtin_prefetch(data);
+            return data;
+        };
+        idType id = node_level.getLinkAtPos(0);
+        const char *data = prefetchNeighbor(id);
+        for (size_t j = 1; j < num_links; ++j) {
+            const idType next = node_level.getLinkAtPos(j);
+            const char *nextData = prefetchNeighbor(next);
+            if (markIfUnvisited(id))
+                visit(id, data);
+            id = next;
+            data = nextData;
+        }
+        if (markIfUnvisited(id))
+            visit(id, data);
         return;
     }
 
@@ -754,12 +795,13 @@ void HNSWIndex<DataType, DistType>::forEachUnvisitedNeighbor(const ElementLevelD
     // byte to the line holding its last. The loop counts lines rather than comparing addresses;
     // GCC dropped an address-range form of it when the end was capped at run time.
     const size_t vector_size = this->getStoredDataSize();
-    const bool whole = vector_size <= WHOLE_VECTOR_PREFETCH_MAX_BYTES;
-    auto prefetchVector = [vector_size, whole](const char *data) {
+    const bool whole = vector_size == neighborPrefetchBytes;
+    const size_t prefixLines = neighborPrefetchBytes / CACHE_LINE_SIZE;
+    auto prefetchVector = [vector_size, whole, prefixLines](const char *data) {
         const uintptr_t address = std::bit_cast<uintptr_t>(data);
         const uintptr_t first = address / CACHE_LINE_SIZE;
         const uintptr_t last = (address + vector_size - 1) / CACHE_LINE_SIZE;
-        const size_t lines = whole ? last - first + 1 : LARGE_VECTOR_PREFETCH_LINES;
+        const size_t lines = whole ? last - first + 1 : prefixLines;
         for (size_t i = 0; i < lines; i++) {
             __builtin_prefetch(std::bit_cast<const char *>((first + i) * CACHE_LINE_SIZE));
         }
@@ -771,10 +813,8 @@ void HNSWIndex<DataType, DistType>::forEachUnvisitedNeighbor(const ElementLevelD
         size_t batch_size = 0;
         for (size_t j = start; j < end; j++) {
             const idType id = node_level.getLinkAtPos(j);
-            if (elements_tags[id] == visited_tag || isInProcess(id))
-                continue;
-            elements_tags[id] = visited_tag;
-            batch[batch_size++] = id;
+            if (markIfUnvisited(id))
+                batch[batch_size++] = id;
         }
 
         for (size_t i = 0; i < std::min(batch_size, VECTOR_PREFETCH_AHEAD); i++) {
@@ -1792,9 +1832,11 @@ HNSWIndex<DataType, DistType>::HNSWIndex(const HNSWParams *params,
                                          const IndexComponents<DataType, DistType> &components,
                                          size_t random_seed)
     : VecSimIndexAbstract<DataType, DistType>(abstractInitParams, components),
-      VecSimIndexTombstone(), maxElements(0), graphDataBlocks(this->allocator),
-      elementLocks(this->allocator), idToMetaData(this->allocator),
-      visitedNodesHandlerPool(0, this->allocator) {
+      VecSimIndexTombstone(), maxElements(0),
+      neighborPrefetchBytes(
+          selectNeighborPrefetchBytes(params->quantType, abstractInitParams.storedDataSize)),
+      graphDataBlocks(this->allocator), elementLocks(this->allocator),
+      idToMetaData(this->allocator), visitedNodesHandlerPool(0, this->allocator) {
 
     M = params->M ? params->M : HNSW_DEFAULT_M;
     M0 = M * 2;
