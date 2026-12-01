@@ -462,9 +462,11 @@ def testJsonInvalidValues(env):
     conn = getConnectionByEnv(env)
     create_index(env, on='JSON', path='$.sp')
     for n, (bad, error) in enumerate([
+        ({'indices': [1], 'values': 1.0}, 'sparse vector indices and values must be arrays'),
         ({'indices': [1, 2], 'values': [1.0]}, 'must have the same length'),
         ({'indices': [1.5], 'values': [1.0]}, 'Invalid sparse vector index at index 0'),
         ({'indices': [-1], 'values': [1.0]}, 'Invalid sparse vector index at index 0'),
+        ({'indices': [1, 2], 'values': [1.0, 'bad']}, 'Invalid sparse vector value at index 1'),
         ({'indices': [1]}, 'must have `indices` and `values` arrays'),
         ({'indices': [2, 1], 'values': [1.0, 1.0]}, 'strictly increasing'),
         ([1, 2], 'Unsupported field type'),

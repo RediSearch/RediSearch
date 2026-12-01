@@ -549,8 +549,8 @@ int JSON_StoreSingleVectorInDocField(FieldSpec *fs, RedisJSON arr, struct Docume
   }
 
   if (!(df->strval = rm_malloc(fs->vectorOpts.expBlobSize))) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Failed to allocate memory for vector");
-    return REDISMODULE_ERR;
+    QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Failed to allocate memory for vector"); // LCOV_EXCL_LINE
+    return REDISMODULE_ERR; // LCOV_EXCL_LINE
   }
   df->strlen = fs->vectorOpts.expBlobSize;
 
@@ -605,7 +605,7 @@ switch (params->algo) {
     goto fail;
   }
   if (!(df->blobArr = rm_malloc(alloc_size))) {
-    goto fail;
+    goto fail; // LCOV_EXCL_LINE
   }
   df->blobSize = fs->vectorOpts.expBlobSize;
 
@@ -798,10 +798,9 @@ RedisJSON JSONIterable_Next(JSONIterable *iterable) {
     case ITERABLE_ARRAY:
       japi->getAt(iterable->array.arr, iterable->array.index++, iterable->array.value_ptr);
       return *(iterable->array.value_ptr);
-
-    default:
-      return NULL;
   }
+  RS_ABORT("Invalid JSON iterable type");
+  return NULL;
 }
 
 void JSONIterable_Clean(JSONIterable *iterable) {
@@ -984,11 +983,8 @@ int JSON_StoreInDocField(RedisJSON json, JSONType jsonType, FieldSpec *fs, struc
         case INDEXFLD_T_NUMERIC:
           rv = JSON_StoreNumericInDocFieldFromArr(json, df, status);
           break;
-        case INDEXFLD_T_GEOMETRY:
-          rv = REDISMODULE_ERR; // TODO: GEOMETRY = JSON_StoreGeometryInDocFieldFromArr(json, df);
-          QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "GEOMETRY field does not support array type");
-          break;
         default:
+          RS_ASSERT(!(fs->types & INDEXFLD_T_GEOMETRY));
           rv = REDISMODULE_ERR;
           QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Unsupported field type");
           break;
@@ -1107,23 +1103,15 @@ static RSValue *jsonValToValueExpanded(RedisModuleCtx *ctx, RedisJSON json) {
 // Return an array of expanded values from an iterator.
 // The iterator is being reset and is not being freed.
 static RSValue* jsonIterToValueExpanded(RedisModuleCtx *ctx, JSONResultsIterator iter) {
-  RSValue *ret;
-  RSValue **arr;
   size_t len = japi->len(iter);
-  if (len) {
-    japi->resetIter(iter);
-    RedisJSON json;
-    RSValue **arr = RSValue_NewArrayBuilder(len);
-    for (size_t i = 0; (json = japi->next(iter)); ++i) {
-      arr[i] = jsonValToValueExpanded(ctx, json);
-    }
-    ret = RSValue_NewArrayFromBuilder(arr, len);
-  } else {
-    // Empty array
-    RSValue **arr = RSValue_NewArrayBuilder(0);
-    ret = RSValue_NewArrayFromBuilder(arr, 0);
+  RS_ASSERT(len > 0);
+  japi->resetIter(iter);
+  RedisJSON json;
+  RSValue **arr = RSValue_NewArrayBuilder(len);
+  for (size_t i = 0; (json = japi->next(iter)); ++i) {
+    arr[i] = jsonValToValueExpanded(ctx, json);
   }
-  return ret;
+  return RSValue_NewArrayFromBuilder(arr, len);
 }
 
 // Get the value from an iterator and free the iterator

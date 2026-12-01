@@ -9,13 +9,7 @@ from common import *
 
 @skip(no_json=True, cluster=True)
 def test_geometry_field_array_type_validation_error(env):
-    """Test GEOMETRY field array rejection at type validation level
-
-    Note: The specific error 'GEOMETRY field does not support array type'
-    from JSON_StoreInDocField (line 602) is currently unreachable because
-    FieldSpec_CheckJsonType (line 134) catches arrays for GEOMETRY fields first.
-    This test validates the type validation error that actually occurs.
-    """
+    """Reject a GEOSHAPE array before trying to store it."""
 
     # Create an index with a GEOSHAPE field
     env.expect('FT.CREATE', 'geo_idx', 'ON', 'JSON', 'SCHEMA',
@@ -47,6 +41,19 @@ def test_geometry_field_array_type_validation_error(env):
     # Check that the error key is recorded
     env.assertIn('last indexing error key', error_dict)
     env.assertEqual(error_dict['last indexing error key'], 'geo_error_doc')
+
+
+@skip(no_json=True, cluster=True)
+def testGeometryFieldRejectsGeoJsonObject(env):
+    """A GeoJSON object passes type validation but is not indexed as a point."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA',
+               '$.location', 'AS', 'location', 'GEOSHAPE').ok()
+    getConnectionByEnv(env).execute_command(
+        'JSON.SET', 'doc', '$', '{"location":{"type":"Point","coordinates":[1,2]}}')
+    errors = to_dict(index_info(env, 'idx')['Index Errors'])
+    env.assertEqual(errors['indexing failures'], 1)
+    env.assertContains('Object type is not supported', errors['last indexing error'])
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([0])
 
 
 @skip(no_json=True, cluster=True)

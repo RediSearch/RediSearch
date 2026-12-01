@@ -673,6 +673,29 @@ def testDemo(env):
     res =env.cmd('FT.AGGREGATE', 'airports', 'sfo', 'SORTBY', '1', '@iata', 'LOAD', '1', '$')
     env.assertEqual(toSortedFlatList(res), toSortedFlatList(expected_res))
 
+@skip(cluster=True, no_json=True)
+def testJsonIndexesBecomeAvailableAfterModuleLoad(env):
+    """Search discovers RedisJSON loaded at runtime after initially rejecting JSON indexes."""
+    runner = env.envRunner
+    env.stop()
+    # The flow runner loads Search first and RedisJSON second.
+    rejson_path = runner.modulePath.pop()
+    rejson_args = runner.moduleArgs.pop()
+    runner.masterCmdArgs = runner.createCmdArgs('master')
+    try:
+        env.start()
+        create = ('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$.title', 'AS', 'title', 'TEXT')
+        env.expect(*create).error().contains('Invalid rule type: JSON')
+        env.expect('MODULE', 'LOAD', rejson_path).ok()
+        env.expect(*create).ok()
+        getConnectionByEnv(env).execute_command('JSON.SET', 'doc', '$', '{"title":"bound"}')
+        env.expect('FT.SEARCH', 'idx', '@title:bound', 'NOCONTENT').equal([1, 'doc'])
+    finally:
+        runner.modulePath.append(rejson_path)
+        runner.moduleArgs.append(rejson_args)
+        runner.masterCmdArgs = runner.createCmdArgs('master')
+
+
 @skip(cluster=True, no_json=True, asan=True)
 def test_JSON_RDB_load_fail_without_JSON_module(env: Env):
     env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$.t', 'TEXT').ok()
@@ -1192,6 +1215,40 @@ def testVector_correct_eval(env):
                           message=data_type + " mixed int/float rejected")
         assertInfoField(env, 'idx', 'num_docs', 0)
         conn.execute_command('FT.DROPINDEX', 'idx', 'DD')
+
+
+@skip(no_json=True, cluster=True)
+def testInt8TypedVectorsKeepLowBits(env):
+    """Wider homogeneous integer arrays narrow to the low byte, not a clamped value."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$', 'AS', 'vec', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'INT8', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    cases = [
+        ('u16', [256, 511], [0, -1]),
+        ('i16', [-129, 300], [127, 44]),
+        ('u32', [65538, 65539], [2, 3]),
+        ('i32', [-32770, 32772], [-2, 4]),
+        ('u64', [2**63 + 8, 2**63 + 9], [8, 9]),
+        ('i64', [-(2**31) - 6, 2**31 + 7], [-6, 7]),
+    ]
+    for key, values, _ in cases:
+        env.assertOk(conn.execute_command('JSON.SET', key, '$', json.dumps(values)))
+    for key, _, expected in cases:
+        query = create_np_array_typed(expected, 'INT8').tobytes()
+        env.expect('FT.SEARCH', 'idx', '@vec:[VECTOR_RANGE 0 $v]', 'PARAMS', 2, 'v', query,
+                   'NOCONTENT', 'DIALECT', 2).equal([1, key])
+
+
+@skip(no_json=True, cluster=True)
+def testBfloat16VectorReportsInvalidElementIndex(env):
+    """A heterogeneous BFLOAT16 vector reports the bad element, not the valid prefix."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$', 'AS', 'vec', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'BFLOAT16', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    getConnectionByEnv(env).execute_command('JSON.SET', 'bad', '$', '[1.25,"invalid"]')
+    errors = to_dict(index_info(env, 'idx')['Index Errors'])
+    env.assertEqual(errors['indexing failures'], 1)
+    env.assertContains('Invalid vector element at index 1', errors['last indexing error'])
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([0])
 
 
 @skip(msan=True, no_json=True)
@@ -1751,6 +1808,37 @@ def testNegativeZero(env):
 
         res = env.cmd('FT.SEARCH', 'idx', '*')
         env.assertEqual(res, [2, 'doc1', ['$', '{"num":-0.0}'], 'doc2', ['$', '{"num":-0.0}']])
+
+
+@skip(no_json=True, cluster=True)
+def testNumericArraysWidenRedisJsonTypes(env):
+    """Numeric arrays preserve values when widened from RedisJSON's compact element types."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$', 'AS', 'n', 'NUMERIC').ok()
+    cases = [
+        ('fp16', [1.25, -2.5], ['FPHA', 'FP16']),
+        ('bf16', [6.5, -7.25], ['FPHA', 'BF16']),
+        ('fp32', [-12.5, 13.25], ['FPHA', 'FP32']),
+        ('u16', [777, 65535], []),
+        ('i32', [-40000, 30001], []),
+        ('u32', [100000, 2**32 - 1], []),
+        ('u64', [400000, 2**64 - 2048], []),
+    ]
+    for key, values, opts in cases:
+        env.assertOk(conn.execute_command('JSON.SET', key, '$', json.dumps(values), *opts))
+    for key, values, _ in cases:
+        for value in values:
+            env.expect('FT.SEARCH', 'idx', f'@n:[{value} {value}]', 'NOCONTENT').equal([1, key])
+
+
+@skip(no_json=True, cluster=True)
+def testSortableTypedJsonArraysCompareByFirstValue(env):
+    """Sorting by a typed array compares its first float, not its smallest float."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA', '$', 'AS', 'n', 'NUMERIC', 'SORTABLE').ok()
+    env.assertOk(conn.execute_command('JSON.SET', 'a', '$', '[8.25, -5.5]', 'FPHA', 'FP32'))
+    env.assertOk(conn.execute_command('JSON.SET', 'z', '$', '[1.25, 100.5]', 'FPHA', 'FP32'))
+    env.expect('FT.SEARCH', 'idx', '*', 'SORTBY', 'n', 'ASC', 'NOCONTENT').equal([2, 'z', 'a'])
 
 
 @skip(no_json=True)
