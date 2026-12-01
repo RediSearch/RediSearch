@@ -446,7 +446,8 @@ impl<'index, const N: usize> Mock<'index, N> {
     /// Replace `self.result` with the appropriate result for the document at `index`.
     ///
     /// If positions are configured, builds a term result with owned offsets for
-    /// that document. Otherwise builds a virtual result.
+    /// that document. With values configured, updates the numeric result in
+    /// place, as real readers do. Otherwise updates the virtual result's doc id.
     fn set_result(&mut self, index: usize) {
         let doc_id = self.doc_ids[index];
         if let Some(positions) = self.positions {
@@ -459,7 +460,7 @@ impl<'index, const N: usize> Mock<'index, N> {
                 .owned_record(None, offsets)
                 .build();
         } else if let Some(values) = self.values {
-            self.result = numeric_result(doc_id, values[index]);
+            set_numeric_result(&mut self.result, doc_id, values[index]);
         } else {
             self.result.doc_id = doc_id;
         }
@@ -836,7 +837,7 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
                             .owned_record(None, offsets)
                             .build();
                     } else if let Some(values) = self.values {
-                        self.result = numeric_result(doc_id, values[index]);
+                        set_numeric_result(&mut self.result, doc_id, values[index]);
                     } else {
                         self.result.doc_id = doc_id;
                     }
@@ -877,6 +878,16 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
 }
 
 /// The numeric record a [`Mock`] built by [`Mock::new_with_values`] yields.
+/// Point `result` at `(doc_id, value)`, reusing it when it is already numeric
+/// so that whatever a caller left on it, such as metrics, carries over.
+fn set_numeric_result(result: &mut RSIndexResult<'_>, doc_id: DocId, value: f64) {
+    match result.as_numeric_mut() {
+        Some(number) => *number = value,
+        None => *result = numeric_result(doc_id, value),
+    }
+    result.doc_id = doc_id;
+}
+
 fn numeric_result<'index>(doc_id: DocId, value: f64) -> RSIndexResult<'index> {
     RSIndexResult::build_numeric(value)
         .doc_id(doc_id)

@@ -267,7 +267,7 @@ impl<I: ProfilePrint> ProfilePrint for RawIndexLoad<'_, I> {
 impl<'index> ProfileChildren<'index> for IndexLoad<'index, CRQEIterator> {
     fn profile_children(self) -> Self {
         Self {
-            child: self.child.into_profiled(),
+            child: self.child.profile_children(),
             binding: self.binding,
         }
     }
