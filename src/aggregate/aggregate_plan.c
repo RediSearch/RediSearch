@@ -131,6 +131,7 @@ static void arrangeDtor(PLN_BaseStep *bstp) {
   if (astp->sortKeys) {
     array_free(astp->sortKeys);
   }
+  rm_free(astp->ownedSortKey);
   rm_free(astp->sortkeysLK);
   rm_free(bstp);
 }
@@ -176,26 +177,16 @@ PLN_ArrangeStep *AGPLN_GetArrangeStep(AGGPlan *pln) {
 }
 
 PLN_ArrangeStep *AGPLN_AddKNNArrangeStep(AGGPlan *pln, size_t k, const char *distFieldName) {
-  // The lookup borrows this name across cursor reads, after the temporary query AST is freed.
-  // Store the copy in the local arrange step's allocation so arrangeDtor frees both.
-  struct {
-    PLN_ArrangeStep arrange;
-    char scoreAlias[];
-  } *knnStep;
-  size_t aliasSize = strlen(distFieldName) + 1;
-  knnStep = rm_calloc(1, sizeof(*knnStep) + aliasSize);
-  memcpy(knnStep->scoreAlias, distFieldName, aliasSize);
-
-  PLN_ArrangeStep *newStp = &knnStep->arrange;
-  newStp->base.type = PLN_T_ARRANGE;
-  newStp->base.dtor = arrangeDtor;
+  PLN_ArrangeStep *newStp = NewArrangeStep();
   // Add the KNN step right after the dummy root step (and before any other step).
   AGPLN_AddAfter(pln, &pln->firstStep_s.base, &newStp->base);
 
   newStp->isLimited = true;
   newStp->limit = k;
+  // The cursor's lookup borrows the alias after the temporary query AST is freed.
+  newStp->ownedSortKey = rm_strdup(distFieldName);
   newStp->sortKeys = array_new(const char *, 1);
-  array_append(newStp->sortKeys, knnStep->scoreAlias);
+  array_append(newStp->sortKeys, newStp->ownedSortKey);
   newStp->sortAscMap = SORTASCMAP_INIT;  // all ascending which is the default
   newStp->runLocal = true;  // the distributed KNN step will run in shards via the hybrid iterator
 
