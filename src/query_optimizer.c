@@ -330,6 +330,15 @@ static int setDiskRangeRoot(AREQ *req, QOptimizer *opt, QueryIterator *root, Que
   return REDISMODULE_OK;
 }
 
+// A numeric-only query on disk: a range on the sort key becomes the top-k's own
+// range, while a range on another field is only its filter child.
+static int setDiskNumericQueryRoot(AREQ *req, QOptimizer *opt, QueryIterator *root, QueryError *status) {
+  if (req->ast.root->nn.nf->fieldIndex == opt->field->index) {
+    return setDiskRangeRoot(req, opt, root, status);
+  }
+  return setOptimizerRoot(req, opt, root, status);
+}
+
 int QOptimizer_Iterators(AREQ *req, QOptimizer *opt, QueryError *status) {
   IndexSpec *spec = AREQ_SearchCtx(req)->spec;
   QueryIterator *root = QueryIteratorTree_Root(req->iteratorTree);
@@ -352,12 +361,7 @@ int QOptimizer_Iterators(AREQ *req, QOptimizer *opt, QueryError *status) {
         }
       } else if (req->ast.root->type == QN_NUMERIC) {
         if (spec->diskSpec) {
-          // The range may filter another field than the sort key, then it is
-          // only a filter child.
-          if (req->ast.root->nn.nf->fieldIndex == opt->field->index) {
-            return setDiskRangeRoot(req, opt, root, status);
-          }
-          return setOptimizerRoot(req, opt, root, status);
+          return setDiskNumericQueryRoot(req, opt, root, status);
         }
         // trim the union numeric iterator to have the minimal number of ranges
         if (root->type == UNION_ITERATOR) {
