@@ -82,10 +82,15 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
             .map(|(id, bucket)| DiskNumericRange {
                 id: id as u64,
                 num_docs: bucket.len(),
-                coverage: if bucket.iter().all(|&(_, v)| Self::admits(filter, v)) {
-                    RangeCoverage::Whole
-                } else {
-                    RangeCoverage::Partial
+                coverage: match bucket
+                    .iter()
+                    .filter(|&&(_, v)| Self::admits(filter, v))
+                    .count()
+                {
+                    n if n == bucket.len() => RangeCoverage::Whole,
+                    n => RangeCoverage::Partial {
+                        matching_docs: Some(n),
+                    },
                 },
             })
             .collect();
@@ -394,7 +399,7 @@ fn window_ids(
 }
 
 #[test]
-fn a_partially_covered_first_range_does_not_fill_the_window() {
+fn a_partially_covered_first_range_counts_its_estimated_matches() {
     let mut index = ten_buckets();
     let window = RangeWindow {
         offset: 0,
@@ -407,6 +412,12 @@ fn a_partially_covered_first_range_does_not_fill_the_window() {
     // Bucket 0 holds only five matches, so the window also takes bucket 1.
     assert_eq!(window_ids(&mut index, &partial, window), [0, 1]);
     assert_eq!(window_ids(&mut index, &full_range(true), window), [0]);
+    // Its estimated five matches do cover a window of five.
+    let small = RangeWindow {
+        offset: 0,
+        limit: 5,
+    };
+    assert_eq!(window_ids(&mut index, &partial, small), [0]);
 }
 
 #[test]

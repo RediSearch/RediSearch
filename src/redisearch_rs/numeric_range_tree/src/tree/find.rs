@@ -174,8 +174,12 @@ impl NumericRangeTree {
                 }
             }
             NumericRangeNode::Leaf(leaf) => {
-                // Only overlapping, or the containment check above returned.
-                if cursor.admit(leaf.range.num_docs() as usize, RangeCoverage::Partial) {
+                // Only overlapping, or the containment check above returned. An
+                // extra leaf is cheap in memory, so no estimate is attempted.
+                let coverage = RangeCoverage::Partial {
+                    matching_docs: None,
+                };
+                if cursor.admit(leaf.range.num_docs() as usize, coverage) {
                     found.push(node_idx);
                 }
             }
