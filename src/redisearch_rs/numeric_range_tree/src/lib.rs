@@ -75,6 +75,7 @@ pub mod key;
 mod node;
 mod range;
 mod tree;
+pub mod tuple;
 mod unique_id;
 mod window;
 
@@ -91,6 +92,7 @@ pub use tree::{
     AddResult, CompactIfSparseResult, KeyNodeGcDelta, NodeGcDelta, NumericRangeTree, RangeTree,
     SingleNodeGcResult, TrimEmptyLeavesResult, scan_key_index_gc, scan_range_index_gc,
 };
+pub use tuple::{TupleIndex, TupleKey, TupleRangeTree};
 pub use unique_id::TreeUniqueId;
 pub use window::RangeWindow;
 
