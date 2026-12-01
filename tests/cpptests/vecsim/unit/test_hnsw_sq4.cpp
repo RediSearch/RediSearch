@@ -569,10 +569,9 @@ TEST(HNSWSQ4Factory, RejectsInvalidParams) {
 }
 
 TEST(HNSWSQ4NeighborScanTest, matchesBruteForce) {
-    runNeighborScanMatchesBruteForceTest<float, float>(
-        VecSimType_FLOAT32,
-        [](std::mt19937 &gen) { return std::uniform_real_distribution<float>(-1.0f, 1.0f)(gen); },
-        {1248, 1249, 3040, 3041}, VecSimQuant_SQ4);
+    runNeighborScanMatchesBruteForceTest<float, float>(VecSimType_FLOAT32,
+                                                       populateNeighborScanFloatData<float>,
+                                                       {1248, 1249, 3040, 3041}, VecSimQuant_SQ4);
 }
 
 TEST(HNSWNeighborScanTest, packedPrefetchBoundariesSurviveReload) {

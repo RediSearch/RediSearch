@@ -13,7 +13,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
-#include <random>
+#include <type_traits>
 #include <vector>
 #include <cmath>
 #include <cstring>
@@ -24,6 +24,7 @@
 #include "vecsim/algorithms/hnsw/hnsw_tiered.h"
 #include "vecsim/types/sq8.h"
 #include "mock_thread_pool.h"
+#include "tests_utils.h"
 #include "gtest/gtest.h"
 
 using sq8 = vecsim_types::sq8;
@@ -323,11 +324,22 @@ std::vector<std::string> getTieredHNSWFields();
                << #EXCEPTION_TYPE << "'!";                                                         \
     }
 
+template <typename data_t, auto convert = std::identity{}>
+static void populateNeighborScanFloatData(data_t *data, size_t count, int seed) {
+    if constexpr (std::is_same_v<data_t, float>) {
+        test_utils::populate_float_vec(data, count, seed);
+    } else {
+        std::vector<float> values(count);
+        test_utils::populate_float_vec(values.data(), values.size(), seed);
+        std::transform(values.begin(), values.end(), data, convert);
+    }
+}
+
 // M=48 allows layer-zero lists to cross a scan batch. With ef equal to the index size,
 // a brute-force pass supplies the exact score at each rank, including ties.
 template <typename data_t, typename dist_t>
 void runNeighborScanMatchesBruteForceTest(
-    VecSimType type, const std::function<data_t(std::mt19937 &)> &random_value,
+    VecSimType type, void (*populate_data)(data_t *, size_t, int),
     std::initializer_list<size_t> dimensions = {16, 1200 / sizeof(data_t)},
     VecSimQuantType quant_type = VecSimQuant_NONE) {
     constexpr size_t n = 1000, k = 10, n_range = 20, n_queries = 5;
@@ -340,11 +352,8 @@ void runNeighborScanMatchesBruteForceTest(
         std::unique_ptr<VecSimIndex, decltype(&VecSimIndex_Free)> index(
             test_utils::CreateNewIndex(params, type), VecSimIndex_Free);
         ASSERT_NE(index, nullptr);
-        std::mt19937 gen(42);
         std::vector<data_t> data((n + n_queries) * dim);
-        for (auto &x : data) {
-            x = random_value(gen);
-        }
+        populate_data(data.data(), data.size(), 42);
         for (size_t i = 0; i < n; i++) {
             VecSimIndex_AddVector(index.get(), data.data() + i * dim, i);
         }

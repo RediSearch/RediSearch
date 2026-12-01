@@ -1060,8 +1060,5 @@ TEST_F(BF16TieredTest, getElementNeighbors) {
 // The HNSW neighbor scan returns exactly the brute-force results; see the helper for coverage.
 TEST(BF16NeighborScanTest, matchesBruteForce) {
     runNeighborScanMatchesBruteForceTest<bfloat16, float>(
-        VecSimType_BFLOAT16, [](std::mt19937 &gen) {
-            return vecsim_types::float_to_bf16(
-                float(std::uniform_real_distribution<double>(-1.0, 1.0)(gen)));
-        });
+        VecSimType_BFLOAT16, populateNeighborScanFloatData<bfloat16, vecsim_types::float_to_bf16>);
 }
