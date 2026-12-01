@@ -212,6 +212,73 @@ process.stdout.write('cli-token\\n');`,
   }
 });
 
+test('publication can replace an approved external head but still rejects a moved lease', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'github-lease-'));
+  const env = { ...process.env };
+  t.after(async () => {
+    process.env = env;
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.GH_TOKEN = 'test-token';
+  const sh = (args: string[]) => git(root, args);
+  const remote = join(root, 'remote.git');
+  await sh(['init', '--bare', remote]);
+  await sh(['init', '-q', '-b', 'work']);
+  const commit = async (message: string) => {
+    await sh([
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      message,
+    ]);
+    return sh(['rev-parse', 'HEAD']);
+  };
+  const recorded = await commit('recorded');
+  const external = await commit('external');
+  const candidate = await commit('candidate');
+  const raced = await commit('raced');
+  const ref = 'refs/heads/port-rust';
+  const head = () => sh(['--git-dir', remote, 'rev-parse', ref]);
+  await sh(['push', remote, `${external}:${ref}`]);
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        JSON.stringify({
+          number: 1,
+          html_url: 'https://github.com/o/r/pull/1',
+          state: 'open',
+          head: { sha: await head() },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      ),
+  );
+  const forge = github({ root, repository: 'o/r', ci: CI });
+  const options = {
+    remote,
+    branch: 'port-rust',
+    base: 'main',
+    candidate,
+    title: 'port',
+    body: 'port',
+    existing: { number: 1, url: 'https://github.com/o/r/pull/1', head: recorded },
+  };
+  await assert.rejects(forge.publish(options), /stale info/);
+  assert.equal(await head(), external);
+  assert.equal((await forge.publish({ ...options, expectedHead: external })).head, candidate);
+  assert.equal(await head(), candidate);
+  // A completed push can be retried without overwriting a different revision.
+  assert.equal((await forge.publish(options)).head, candidate);
+  await sh(['push', remote, `${raced}:${ref}`]);
+  await assert.rejects(forge.publish({ ...options, expectedHead: external }), /stale info/);
+  assert.equal(await head(), raced);
+});
+
 test('the stage PRs are registered as one GitHub stack when gh can link them', async (t) => {
   for (const scenario of [
     { name: 'links every PR bottom to top into the job base', link: true },

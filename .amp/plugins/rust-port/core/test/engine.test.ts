@@ -219,6 +219,28 @@ test('only the plan that starts a job finds existing stage branches foreign', as
   assert.equal(remotes.length, 2);
 });
 
+test('an approved remote head is scoped to one claim and requires an existing PR', async () => {
+  const { run, commit, state, published } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  const expectedHead = 'a'.repeat(40);
+  await assert.rejects(
+    run('claim', { stage: 'a', revision: a, expectedHead }),
+    /existing stage PR/,
+  );
+  assert.equal((await state()).job.used, 0);
+  await run('claim', { stage: 'a', revision: a });
+  await assert.rejects(
+    run('claim', { stage: 'a', revision: a, expectedHead: 'abc' }),
+    /full 40-character SHA/,
+  );
+  await run('claim', { stage: 'a', revision: a, expectedHead });
+  assert.equal(published.at(-1)!.expectedHead, expectedHead);
+  assert.equal((await state()).job.prs.a!.head, a);
+  await run('claim', { stage: 'a', revision: a });
+  assert.equal(published.at(-1)!.expectedHead, undefined);
+  assert.equal((await state()).job.used, 1);
+});
+
 test('passing evidence is reused for free, and its reports lead the PR body', async () => {
   const report = '### Microbenchmark results\n\n| Scan | 40 ns | 30 ns | -25.00% |';
   const { run, commit, state, published } = await setup(fakeHost().host, {

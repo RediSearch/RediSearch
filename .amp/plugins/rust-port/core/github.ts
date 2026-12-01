@@ -128,7 +128,7 @@ export function readFeedback(
       : head && pr.headRefOid !== head
         ? failed(
             `PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`,
-            `Something else pushed ${pr.headRefOid.slice(0, 10)} to its branch; claim the stage again.`,
+            `Something else pushed to its branch. Review that change; with operator approval to replace it, claim again with expectedHead=${pr.headRefOid}.`,
           )
         : undefined;
 
@@ -247,14 +247,13 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
         fetched?.state === 'open' || (fetched?.merged && o.existing!.head === o.candidate)
           ? fetched
           : undefined;
-      // The lease refuses to overwrite anything but this job's last publication, or, with none, a
-      // branch that exists at all. A retry after a successful push, including one whose PR
-      // creation then failed, needs only the unfinished metadata update.
+      // Recovery leases the operator-approved head, never the head we just fetched. A retry
+      // after a successful push needs only the unfinished metadata update.
       const pushed = current
         ? current.head.sha
         : (await sh(['ls-remote', o.remote, `refs/heads/${o.branch}`])).split('\t')[0];
       if (pushed !== o.candidate) {
-        const expected = pushed ? o.existing?.head : '';
+        const expected = o.expectedHead ?? (pushed ? o.existing?.head : '');
         if (expected === undefined)
           throw new Error(
             `${o.branch} has commits this job did not push: choose another branchPrefix or delete it`,

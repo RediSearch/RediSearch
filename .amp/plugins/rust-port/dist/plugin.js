@@ -14783,7 +14783,7 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
     const stale = pr.state === 'CLOSED'
         ? failed(`PR #${number} was closed without merging`, 'Reopen it or publish the stage again.')
         : head && pr.headRefOid !== head
-            ? failed(`PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`, `Something else pushed ${pr.headRefOid.slice(0, 10)} to its branch; claim the stage again.`)
+            ? failed(`PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`, `Something else pushed to its branch. Review that change; with operator approval to replace it, claim again with expectedHead=${pr.headRefOid}.`)
             : undefined;
     const findings = [];
     const keys = new Set();
@@ -14881,14 +14881,13 @@ function github(o) {
             const current = fetched?.state === 'open' || (fetched?.merged && o.existing.head === o.candidate)
                 ? fetched
                 : undefined;
-            // The lease refuses to overwrite anything but this job's last publication, or, with none, a
-            // branch that exists at all. A retry after a successful push, including one whose PR
-            // creation then failed, needs only the unfinished metadata update.
+            // Recovery leases the operator-approved head, never the head we just fetched. A retry
+            // after a successful push needs only the unfinished metadata update.
             const pushed = current
                 ? current.head.sha
                 : (await sh(['ls-remote', o.remote, `refs/heads/${o.branch}`])).split('\t')[0];
             if (pushed !== o.candidate) {
-                const expected = pushed ? o.existing?.head : '';
+                const expected = o.expectedHead ?? (pushed ? o.existing?.head : '');
                 if (expected === undefined)
                     throw new Error(`${o.branch} has commits this job did not push: choose another branchPrefix or delete it`);
                 const lease = `--force-with-lease=${o.branch}:${expected}`;
@@ -16006,10 +16005,15 @@ function engine(o) {
                         type: 'string',
                         description: 'The checked-out commit; the tree must be clean',
                     },
+                    expectedHead: {
+                        type: 'string',
+                        pattern: '^[0-9a-f]{40}$',
+                        description: 'Only after operator approval to replace an externally moved PR head: its full SHA. Omit to lease the last published head. A further move still rejects the push.',
+                    },
                 },
                 required: ['stage', 'revision'],
             },
-            run: ({ stage, revision }, thread, signal) => withOwnedJob(`${tool('claim')} ${stage} ${revision}`, thread, (state) => claim(state, String(stage), String(revision), signal)),
+            run: ({ stage, revision, expectedHead }, thread, signal) => withOwnedJob(`${tool('claim')} ${stage} ${revision}`, thread, (state) => claim(state, String(stage), String(revision), signal, expectedHead)),
         },
         {
             name: 'blocked',
@@ -16178,9 +16182,12 @@ function engine(o) {
     //
     // A claim names a committed, checked-out revision. Gates reject it for free; otherwise it is
     // assessed, unless passing evidence for it exists, and admitted if nothing holds it back.
-    async function claim(state, stage, revision, signal) {
+    async function claim(state, stage, revision, signal, expectedHead) {
         const { job } = state;
         delete job.blocked;
+        if (expectedHead !== undefined &&
+            (typeof expectedHead !== 'string' || !/^[0-9a-f]{40}$/.test(expectedHead) || !job.prs[stage]))
+            throw new Error('expectedHead requires an existing stage PR and its full 40-character SHA');
         if (job.planReviewed !== job.planHash)
             throw new Error(`The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`);
         const candidate = await vcs.resolveRevision(revision);
@@ -16225,7 +16232,7 @@ function engine(o) {
             // Recorded first, so the PR's run record shows it; a failed publication throws, and a
             // failed call saves nothing.
             job.admitted[stage] = { candidate, base, plan: job.planHash };
-            await publish(state, stage, candidate);
+            await publish(state, stage, candidate, expectedHead);
         }
         const big = sizeClass(size.lines);
         return newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
@@ -16381,7 +16388,7 @@ function engine(o) {
      * Opens or updates the stage's PR, stacked on the closest stage before it that has one, and
      * answers what it fixed. A stage that changes nothing has no PR to open.
      */
-    async function publish(state, stage, candidate) {
+    async function publish(state, stage, candidate, expectedHead) {
         const { job } = state;
         const branch = (s) => `${job.plan.branchPrefix}-${s}`;
         if (unchanged(job, stage))
@@ -16395,6 +16402,7 @@ function engine(o) {
         job.prs[stage] = await forge.publish({
             ...pullRequest(job.plan, profile, stage, runReport(state), reports),
             ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
+            expectedHead,
             base: prev ? branch(prev) : job.plan.baseBranch,
         });
         // Every stage PR goes in, later ones included, since a stack update may not drop a member. The

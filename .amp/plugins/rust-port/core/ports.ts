@@ -58,6 +58,7 @@ export interface Forge {
     title: string;
     body: string;
     existing?: PR;
+    expectedHead?: string;
   }): Promise<PR>;
   /**
    * Registers `prs`, the job's stage PRs bottom to top, as one stack into `base`. A stack the

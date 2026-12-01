@@ -214,12 +214,18 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             type: 'string',
             description: 'The checked-out commit; the tree must be clean',
           },
+          expectedHead: {
+            type: 'string',
+            pattern: '^[0-9a-f]{40}$',
+            description:
+              'Only after operator approval to replace an externally moved PR head: its full SHA. Omit to lease the last published head. A further move still rejects the push.',
+          },
         },
         required: ['stage', 'revision'],
       },
-      run: ({ stage, revision }, thread, signal) =>
+      run: ({ stage, revision, expectedHead }, thread, signal) =>
         withOwnedJob(`${tool('claim')} ${stage} ${revision}`, thread, (state) =>
-          claim(state, String(stage), String(revision), signal),
+          claim(state, String(stage), String(revision), signal, expectedHead),
         ),
     },
     {
@@ -401,9 +407,20 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   // A claim names a committed, checked-out revision. Gates reject it for free; otherwise it is
   // assessed, unless passing evidence for it exists, and admitted if nothing holds it back.
 
-  async function claim(state: State<X>, stage: Stage, revision: string, signal: AbortSignal) {
+  async function claim(
+    state: State<X>,
+    stage: Stage,
+    revision: string,
+    signal: AbortSignal,
+    expectedHead?: unknown,
+  ) {
     const { job } = state;
     delete job.blocked;
+    if (
+      expectedHead !== undefined &&
+      (typeof expectedHead !== 'string' || !/^[0-9a-f]{40}$/.test(expectedHead) || !job.prs[stage])
+    )
+      throw new Error('expectedHead requires an existing stage PR and its full 40-character SHA');
     if (job.planReviewed !== job.planHash)
       throw new Error(
         `The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`,
@@ -451,7 +468,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       // Recorded first, so the PR's run record shows it; a failed publication throws, and a
       // failed call saves nothing.
       job.admitted[stage] = { candidate, base, plan: job.planHash };
-      await publish(state, stage, candidate);
+      await publish(state, stage, candidate, expectedHead);
     }
     const big = sizeClass(size.lines);
     return newFindingsMessage(
@@ -627,7 +644,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
    * Opens or updates the stage's PR, stacked on the closest stage before it that has one, and
    * answers what it fixed. A stage that changes nothing has no PR to open.
    */
-  async function publish(state: State<X>, stage: Stage, candidate: string) {
+  async function publish(state: State<X>, stage: Stage, candidate: string, expectedHead?: string) {
     const { job } = state;
     const branch = (s: Stage) => `${job.plan.branchPrefix}-${s}`;
     if (unchanged(job, stage)) return void debug(`${stage} changes nothing, so it has no PR`);
@@ -640,6 +657,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     job.prs[stage] = await forge.publish({
       ...pullRequest(job.plan, profile, stage, runReport(state), reports),
       ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
+      expectedHead,
       base: prev ? branch(prev) : job.plan.baseBranch,
     });
     // Every stage PR goes in, later ones included, since a stack update may not drop a member. The
