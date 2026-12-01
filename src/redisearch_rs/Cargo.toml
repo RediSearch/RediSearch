@@ -19,7 +19,6 @@ members = [
     "nested_index",
     "nul_terminated_bytes",
     "over_aligned_alloc",
-    "ordered_tuple_index",
     "numeric_range_tree",
     "sparse_vector_index",
     "thin_vec",

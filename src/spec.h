@@ -331,7 +331,6 @@ typedef struct IndexSpec {
   FieldSpec *fields;              // Fields in the index schema
   uint16_t numFields;             // Number of fields
   uint16_t numSortableFields;     // Number of sortable fields
-  arrayof(t_fieldIndex) nestedFields; // Runtime positions used for tuple removal on document retirement
 
   IndexFlags flags;               // Flags
   IndexStats stats;               // Statistics of memory used and quantities
@@ -699,8 +698,6 @@ void IndexSpec_FreeDiskSlotTrim(IndexSpecSlotTrimJob *job);
 void IndexSpec_ResumeDiskSlotTrims(IndexSpec *spec);
 // Caller holds the spec write lock.
 void IndexSpec_RemoveDocFromMemoryIndexes(IndexSpec *spec, t_docId docId);
-// Remove a retired document's tuples under the spec write lock.
-void IndexSpec_RemoveNestedDoc(IndexSpec *spec, t_docId docId);
 
 // Delete a document from the index by its docId directly, without needing
 // to look it up by key name. Removes the document from the DocTable but does

@@ -118,6 +118,27 @@ impl FieldSpec {
     }
 }
 
+impl FieldSpec {
+    /// The index a NESTED field owns, as the opaque pointer the field holds, or `None`
+    /// for another type of field or a NESTED field whose index could not be built.
+    ///
+    /// Typed by the `nested_index` crate, which depends on this one.
+    pub fn nested_index(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+        if !self.types().contains(FieldSpecType::Nested) {
+            return None;
+        }
+        // SAFETY: the field is NESTED, so `nestedOpts` is the active union member.
+        let index = unsafe { self.0.__bindgen_anon_1.nestedOpts.nestedIndex };
+        std::ptr::NonNull::new(index.cast())
+    }
+
+    /// [`Self::nested_index`] for a caller with exclusive access to the field, which
+    /// may write through it.
+    pub fn nested_index_mut(&mut self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+        self.nested_index()
+    }
+}
+
 impl fmt::Debug for FieldSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FieldSpec")

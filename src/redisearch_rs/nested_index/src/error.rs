@@ -26,6 +26,12 @@ pub enum IndexError {
         /// The position of the element in the document.
         element: usize,
     },
+    /// A level has interned as many values as an ordinal can number.
+    #[error("level {level} has used every ordinal for its values")]
+    TooManyValues {
+        /// The level.
+        level: usize,
+    },
     /// An element's numeric terminal value is NaN.
     #[error("element {element} has a NaN value")]
     NotANumber {

@@ -17,4 +17,5 @@ redis_mock::mock_or_stub_missing_redis_c_symbols!();
 mod indexing;
 mod properties;
 mod query;
+mod storage;
 mod util;

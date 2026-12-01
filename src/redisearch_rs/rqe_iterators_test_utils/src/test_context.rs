@@ -1208,7 +1208,9 @@ impl TestContext {
         // the iterators tests build from it; the pointer is the one the context
         // keeps, not one derived from a reference to the tree; and tests only
         // write to the tree while those iterators are parked.
-        unsafe { rqe_iterators::RangeSource::new(self.numeric_range_tree(), self.numeric_leaf()) }
+        unsafe {
+            rqe_iterators::RangeSource::numeric(self.numeric_range_tree(), self.numeric_leaf())
+        }
     }
 
     /// Initialize the TTL table if not already initialized.

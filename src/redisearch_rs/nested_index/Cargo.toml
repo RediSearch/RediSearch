@@ -17,15 +17,17 @@ workspace = true
 build_utils.workspace = true
 
 [dependencies]
-ordered_tuple_index = { path = "../ordered_tuple_index" }
-timeout.workspace = true
+inverted_index.workspace = true
 numeric_range_tree.workspace = true
+serde.workspace = true
+timeout.workspace = true
 rqe_core.workspace = true
 tag_index.workspace = true
 thiserror.workspace = true
 workspace_hack.workspace = true
 
 [dev-dependencies]
+index_result.workspace = true
 proptest = { workspace = true, features = ["std"] }
 nested_index = { path = ".", features = ["unittest"] }
 redis_mock.workspace = true

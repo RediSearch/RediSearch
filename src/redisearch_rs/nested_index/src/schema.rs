@@ -64,4 +64,19 @@ pub enum CollectError {
     InvalidBranch,
     #[error("the query timed out while scanning the tuple index")]
     TimedOut,
+    /// A branch constrains level `level` while leaving the earlier level `free` open. The key
+    /// orders the levels, so that would read every record of the field.
+    #[error("a condition on level {level} needs one on level {free}, which the index orders first")]
+    LaterLevelOnly {
+        /// The constrained level.
+        level: usize,
+        /// The first earlier level without a condition.
+        free: usize,
+    },
+    /// A branch's value lists expand into more key ranges than allowed.
+    #[error("the group expands to more than {max} key ranges")]
+    TooManyRanges {
+        /// The limit.
+        max: usize,
+    },
 }

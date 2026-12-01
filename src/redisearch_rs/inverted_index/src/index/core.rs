@@ -641,3 +641,19 @@ impl<E: NumericEncoder> InvertedIndex<E> {
         })
     }
 }
+
+impl InvertedIndex<crate::codec::tuple::Tuple> {
+    /// Add a [tuple record](crate::codec::tuple) for `doc_id` under `key`, its value
+    /// represented as [`NumericEncoder::prepare`] decided.
+    pub fn add_tuple_record(
+        &mut self,
+        doc_id: DocId,
+        key: crate::codec::tuple::TupleKey,
+        prepared: PreparedValue,
+        has_field_expiration: bool,
+    ) -> std::io::Result<AddRecordOutcome> {
+        self.add_entry(doc_id, has_field_expiration, |writer, delta| {
+            crate::codec::tuple::Tuple::encode_prepared(writer, delta, key, prepared)
+        })
+    }
+}

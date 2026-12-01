@@ -389,26 +389,6 @@ pub unsafe extern "C" fn NestedIndex_NumTerminals(index: *const NestedIndex) -> 
     unsafe { &*index }.num_paths()
 }
 
-/// Reclaim the tuples belonging to a retired document. Returns signed statistics deltas.
-///
-/// # Safety
-///
-/// 1. `index` is a valid pointer returned by [`NestedIndex_New`], held exclusively.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn NestedIndex_RemoveDocument(
-    index: *mut NestedIndex,
-    doc_id: t_docId,
-) -> NestedIndexOutcome {
-    // SAFETY: guaranteed by 1.
-    let delta = unsafe { &mut *index }.remove_document(doc_id);
-    NestedIndexOutcome {
-        new_terminals: delta.new_terminals,
-        records: delta.records,
-        size_delta: delta.size_delta,
-        block_delta: delta.block_delta,
-    }
-}
-
 /// The bytes at `ptr`, or an empty slice when `len` is zero.
 ///
 /// # Safety

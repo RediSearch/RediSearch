@@ -347,10 +347,28 @@ fn a_range_on_the_terminal_and_an_or_across_sub_fields() {
     let red = q.tag_values(field, 0, &["red"]);
     let cheap = q.range(field, 2, 0.0, 20.0);
     let red_and_cheap = q.combine(QueryNodeType::Phrase, &[red, cheap]);
+    let red_again = q.tag_values(field, 0, &["red"]);
+    let large = q.tag_values(field, 1, &["l"]);
+    let red_and_large = q.combine(QueryNodeType::Phrase, &[red_again, large]);
+    let or = q.combine(QueryNodeType::Union, &[red_and_cheap, red_and_large]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+
+    // An alternative on the size alone leaves the color, which INDEX orders first, open.
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let cheap = q.range(field, 2, 0.0, 20.0);
+    let red_and_cheap = q.combine(QueryNodeType::Phrase, &[red, cheap]);
     let large = q.tag_values(field, 1, &["l"]);
     let or = q.combine(QueryNodeType::Union, &[red_and_cheap, large]);
     q.group(field, or);
-    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+    let (code, message) = fixture.error(&mut q);
+    assert_eq!(code, QueryErrorCode::Syntax);
+    assert!(
+        message.contains("Put the constrained attribute first in INDEX")
+            && message.contains("combine the attributes into one TAG"),
+        "{message}"
+    );
 
     let mut q = Query::default();
     let blue = q.tag_values(field, 0, &["blue"]);
@@ -384,11 +402,13 @@ fn a_tag_terminal_reads_listed_excluded_and_prefixed_values() {
     q.group(field, and);
     assert_eq!(fixture.eval(&mut q), Some(vec![2]));
 
-    // A prefix on the terminal.
+    // A prefix on the terminal, under listed colors.
     let mut q = Query::default();
+    let colors = q.tag_values(field, 0, &["red", "blue"]);
     let st = q.affix("st", true, false);
     let materials = q.tag(field, 1, &[st]);
-    q.group(field, materials);
+    let and = q.combine(QueryNodeType::Phrase, &[colors, materials]);
+    q.group(field, and);
     assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
 }
 
@@ -402,9 +422,11 @@ fn a_prefix_on_the_terminal_follows_the_prefix_settings() {
     let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
     let field = fixture.field_index;
     let group = |q: &mut Query, prefix: &str| {
+        let colors = q.tag_values(field, 0, &["red", "blue"]);
         let affix = q.affix(prefix, true, false);
         let materials = q.tag(field, 1, &[affix]);
-        q.group(field, materials);
+        let and = q.combine(QueryNodeType::Phrase, &[colors, materials]);
+        q.group(field, and);
     };
     let config = |min_term_prefix, max_prefix_expansions| Config {
         min_term_prefix,
@@ -514,23 +536,24 @@ const EXPIRED_DEADLINE: ffi::timespec = ffi::timespec {
 };
 
 #[test]
-fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
-    // An open color level over more colors than the walk enters between two clock reads, and a
-    // size no element has: the walk enters every color and reaches no terminal, so only the
-    // timeout bounds it.
+fn planning_past_the_deadline_fails_the_query_with_a_timeout() {
+    // A color list longer than the planner reads the clock between: one key range per color,
+    // none adjacent to another so none merge, so only the timeout bounds the planning.
     let docs: Vec<_> = (0..500)
         .map(|doc| (doc + 1, vec![priced(&format!("c{doc}"), "m", 1.0)]))
         .collect();
     let mut fixture = NestedFixture::priced(&docs);
     let field = fixture.field_index;
+    let colors: Vec<String> = (0..500).step_by(2).map(|c| format!("c{c}")).collect();
+    let colors: Vec<&str> = colors.iter().map(String::as_str).collect();
     let group = |q: &mut Query| {
-        let xl = q.tag_values(field, 1, &["xl"]);
-        q.group(field, xl);
+        let all = q.tag_values(field, 0, &colors);
+        q.group(field, all);
     };
 
     let mut q = Query::default();
     group(&mut q);
-    assert_eq!(fixture.eval(&mut q), None, "no element has size XL");
+    assert_eq!(fixture.eval(&mut q).map(|ids| ids.len()), Some(250));
 
     fixture.expire_deadline();
     let mut q = Query::default();

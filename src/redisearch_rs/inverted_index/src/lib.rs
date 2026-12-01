@@ -33,7 +33,10 @@ pub use reader::{
 };
 
 // Re-export filter types.
-pub use reader::{FilterGeoReader, FilterMaskReader, FilterNumericReader, ReadFilter};
+pub use reader::{
+    BranchMatch, FilterGeoReader, FilterMaskReader, FilterNumericReader, FilterTupleReader,
+    ReadFilter, SlotMatch, TupleFilter, TupleIntervals,
+};
 
 // Re-export core types.
 pub use rqe_core::{DocId, FieldMask};

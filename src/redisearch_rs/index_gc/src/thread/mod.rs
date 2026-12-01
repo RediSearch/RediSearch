@@ -60,6 +60,10 @@ use crate::{
     scanners::missing_docs::{
         apply_missing_docs_with, missing_field_indexes, snapshot_missing_field,
     },
+    scanners::nested::{
+        apply_nested_node, compact_nested, nested_tree_keys, ranges_of_nested_nodes_added_since,
+        snapshot_nested_node,
+    },
     scanners::numeric::{
         NumericNodeSnapshot, ScannedNumericNode, apply_numeric_node_with, compact_tree,
         numeric_tree_keys, ranges_of_nodes_added_since, snapshot_numeric_node,
@@ -439,6 +443,61 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
         Ok(())
     }
 
+    /// The trees of NESTED fields, as [`Self::numeric`] does a NUMERIC field's.
+    fn nested(&mut self, clean_empty_nodes: bool) -> Result<(), GcError> {
+        let trees = self.read(nested_tree_keys)?;
+        let live = self.deleted;
+        let mut buffers = Buffers::new();
+        for tree in &trees {
+            let id = tree.id;
+            let snapshot_chunk = keyed(&tree.nodes, |guard, &node_idx: &NodeIndex| {
+                snapshot_nested_node(guard, &id, node_idx, &live)
+            });
+            let scan_snapshot = |snapshot: nested_index::NestedNodeSnapshot| {
+                let tail = snapshot.last_block_doc_id_range();
+                let span = snapshot.doc_id_range();
+                Ok(snapshot
+                    .scan(live)
+                    .map_err(|e| (e, span))?
+                    .map(|delta| (delta, tail)))
+            };
+            let apply_delta = |delta, guard: &mut IndexSpecWriteGuard<'_>| {
+                let index = id.index_mut(guard)?;
+                Ok(
+                    apply_nested_node(index, delta, Some(&live)).unwrap_or(GcApplyStats {
+                        numeric_nodes_missed: 1,
+                        ..GcApplyStats::default()
+                    }),
+                )
+            };
+            let had_work = self.run(
+                "nested",
+                &mut buffers,
+                snapshot_chunk,
+                scan_snapshot,
+                apply_delta,
+            )?;
+
+            for range in self.read(|guard| ranges_of_nested_nodes_added_since(guard, tree))? {
+                self.deleted.insert_gone_in(range, &mut self.retained);
+            }
+
+            if clean_empty_nodes && had_work {
+                self.write(|guard, stats| {
+                    match compact_nested(guard, id) {
+                        Ok(compacted) => stats.record(compacted),
+                        Err(GcError::TargetGone(reason)) => {
+                            tracing::debug!(reason, "thread GC skipped compacting a NESTED tree");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn tags(&mut self) -> Result<(), GcError> {
         let mut cursor = TagsCursor::default();
         let live = self.deleted;
@@ -593,6 +652,9 @@ pub fn run_cycle(
     driver
         .numeric(clean_numeric_empty_nodes)
         .map_err(|e| ("numeric", e))?;
+    driver
+        .nested(clean_numeric_empty_nodes)
+        .map_err(|e| ("nested", e))?;
     driver.tags().map_err(|e| ("tags", e))?;
     driver.sparse_vectors().map_err(|e| ("sparse vectors", e))?;
     driver.missing_docs().map_err(|e| ("missing docs", e))?;

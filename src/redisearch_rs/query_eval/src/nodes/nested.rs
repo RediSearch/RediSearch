@@ -13,24 +13,18 @@
 //! every branch are merged before constructing an owned, sorted ID-list iterator. The iterator
 //! retains no references to tuple keys or nodes when a cursor releases the lock.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::ptr::NonNull;
 
 use ::query::{QueryNode, WildcardMode};
-use index_result::RSIndexResult;
 use inverted_index::NumericFilter;
 use nested_index::query::{Clause, Expr, PlanError, Predicate, plan};
-use nested_index::{CollectError, NestedIndex};
+use nested_index::{CollectError, LeafPlan, NestedIndex};
 use query_error::QueryErrorCode;
 use query_types::QueryNodeType;
-use rqe_core::{DocId, FieldIndex};
-use rqe_iterators::id_list::IdListSorted;
-use rqe_iterators::interop::RQEIteratorWrapper;
-use rqe_iterators::metric::MetricSortedById;
-use rqe_iterators::utils::{
-    NoTimeoutChecker, TimeoutCheckResult, TimeoutChecker, TimeoutContextRequest,
-};
+use rqe_core::FieldIndex;
+use rqe_iterators::build_tuple_iterator;
+use rqe_iterators::utils::{NoTimeoutChecker, TimeoutChecker, TimeoutContextRequest};
 
 use crate::{Config, Evaluated, QueryEvalContext, QueryNodeMut};
 
@@ -50,6 +44,18 @@ enum GroupError {
     Plan(#[from] PlanError),
     #[error("NESTED group: {0}")]
     Scan(#[from] CollectError),
+    /// A condition on an attribute the index orders after one the group leaves open.
+    #[error(
+        "NESTED group: a condition on `{attribute}` needs a condition on `{first}`, which INDEX \
+         orders before it. Put the constrained attribute first in INDEX, or combine the \
+         attributes into one TAG"
+    )]
+    LaterLevelOnly {
+        /// The constrained attribute.
+        attribute: String,
+        /// The first earlier attribute without a condition.
+        first: String,
+    },
 }
 
 impl GroupError {
@@ -58,12 +64,20 @@ impl GroupError {
             Self::Plan(PlanError::TooManyBranches { .. }) => QueryErrorCode::Limit,
             Self::Unsupported | Self::InvalidNumericBound | Self::Plan(_) => QueryErrorCode::Syntax,
             Self::Scan(CollectError::TimedOut) => QueryErrorCode::TimedOut,
-            Self::Scan(CollectError::InvalidBranch) => QueryErrorCode::Syntax,
+            Self::Scan(CollectError::TooManyRanges { .. }) => QueryErrorCode::Limit,
+            Self::Scan(CollectError::InvalidBranch | CollectError::LaterLevelOnly { .. })
+            | Self::LaterLevelOnly { .. } => QueryErrorCode::Syntax,
         }
     }
 }
 
-/// Evaluate one NESTED group and return its candidate parent document IDs.
+/// Evaluate one NESTED group: the union of the field's tree leaves its conditions reach.
+///
+/// The group's conditions resolve to key intervals of the field's
+/// [tree](NestedIndex::tree), and each leaf they reach is read
+/// by the same leaf iterator as a NUMERIC range, through a filter for a leaf they cover only
+/// in part. A `$as` alias loads the value of the first matching record the iterator meets,
+/// through the same decorator as a NUMERIC clause's.
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
     mut node: QueryNodeMut<'_>,
@@ -96,139 +110,95 @@ pub(crate) fn eval<'index>(
     // the spec the query holds.
     let def = unsafe { def.as_ref() };
     // A field whose index could not be built matches nothing.
-    let index = NonNull::new(opts.nestedIndex.cast::<NestedIndex>())?;
+    let index_ptr = NonNull::new(opts.nestedIndex.cast::<NestedIndex>())?;
     // SAFETY: the index belongs to the field; the query's spec read lock keeps it
     // alive and excludes writers during evaluation.
-    let index = unsafe { index.as_ref() };
+    let index = unsafe { index_ptr.as_ref() };
 
-    let opened = match NonNull::new(ctx.sctx().limits) {
+    let planned = match NonNull::new(ctx.sctx().limits) {
         Some(limits) => {
             // SAFETY: the request owns its limits at a stable address and outlives evaluation.
-            // The checker is dropped when `open` returns, before the request can start another
-            // execution cycle, so no source change or deadline write overlaps a probe.
+            // The checker is dropped when `plan_group` returns, before the request can start
+            // another execution cycle, so no source change or deadline write overlaps a probe.
             let mut timeout =
                 unsafe { TimeoutContextRequest::new(limits, WALK_TIMEOUT_GRANULARITY) };
-            open(
-                index,
-                def,
-                &mut node,
-                config,
-                request.is_some(),
-                &mut timeout,
-            )
+            plan_group(index, def, &mut node, config, &mut timeout)
         }
-        None => open(
-            index,
-            def,
-            &mut node,
-            config,
-            request.is_some(),
-            &mut NoTimeoutChecker,
-        ),
+        None => plan_group(index, def, &mut node, config, &mut NoTimeoutChecker),
     };
-    match opened {
-        Ok(Matches {
-            ids,
-            values,
-            truncated: reached_max_prefix_expansions,
-        }) => {
-            if reached_max_prefix_expansions {
-                ctx.status()
-                    .warnings_mut()
-                    .set_reached_max_prefix_expansions();
-            }
-            if ids.is_empty() {
-                return None;
-            }
-            // JSON nested fields have no per-field TTL. The ordinary result processor checks
-            // the parent metadata for deletion and expiration when it consumes each ID.
-            if let (Some(request), Some(values)) = (request, values) {
-                let metric = MetricSortedById::nested_values(ids, values, node.opts().weight);
-                let it = RQEIteratorWrapper::boxed_new(metric);
-                super::vector::bind_metric_request(ctx, request, it);
-                return Some(Evaluated::RustCompound(it));
-            }
-            let result = RSIndexResult::build_virt()
-                .weight(node.opts().weight)
-                .build();
-            Some(Evaluated::RustLeaf(Box::new(IdListSorted::with_result(
-                ids, result,
-            ))))
-        }
+    let plan = match planned {
+        Ok(plan) => plan,
         Err(err) => {
             ctx.status().set_error(err.code(), &err.to_string());
-            None
+            return None;
         }
+    };
+    if plan.truncated {
+        ctx.status()
+            .warnings_mut()
+            .set_reached_max_prefix_expansions();
     }
+    // The tree as its owner holds it, never through a reference a writer's `&mut` would
+    // invalidate, as the leaf iterators' revalidation requires.
+    let tree = NestedIndex::tree_ptr(index_ptr);
+    // SAFETY: (1) the field owns the index, so the tree lives as long as the spec, and the
+    // revalidation protocol only lets the tree be written while the iterators are parked across
+    // a lock release; `tree` comes from the owner's pointer. (2) The plan's nodes were found in
+    // this tree under the same read lock.
+    let it = unsafe {
+        build_tuple_iterator(
+            tree,
+            plan.leaves,
+            config.min_union_iter_heap,
+            node.opts().weight,
+        )
+    }?;
+    // JSON nested fields have no per-field TTL. The ordinary result processor checks the
+    // parent metadata for deletion and expiration when it consumes each ID.
+    Some(crate::index_load::decorate(
+        ctx,
+        request,
+        Evaluated::RustCompound(it),
+    ))
 }
 
-/// Number of candidate tuple entries between reads of the request clock.
+/// Number of dictionary paths visited between reads of the request clock.
 const WALK_TIMEOUT_GRANULARITY: u32 = 100;
 
-struct Matches {
-    ids: Vec<DocId>,
-    values: Option<Vec<f64>>,
-    truncated: bool,
-}
-
-fn open(
+/// Translate the group under `node` and plan the leaves it reads.
+fn plan_group(
     index: &NestedIndex,
     def: &ffi::NestedDef,
     node: &mut QueryNodeMut<'_>,
     config: Config,
-    load_values: bool,
     timeout: &mut impl TimeoutChecker,
-) -> Result<Matches, GroupError> {
+) -> Result<LeafPlan, GroupError> {
     debug_assert_eq!(node.num_children(), 1, "a group has one inner expression");
     let inner = translate(node.child_mut(0), def, config.min_term_prefix as usize)?;
     let branches = plan(index, &inner.borrowed(), config.nested_limits.max_branches)?;
-    let mut truncated = false;
-    if load_values {
-        let mut matched = BTreeMap::new();
-        for branch in &branches {
-            truncated |= index.collect_values(
-                branch,
-                &mut matched,
-                config.max_prefix_expansions,
-                timeout,
-            )?;
-        }
-        let mut ids = Vec::with_capacity(matched.len());
-        let mut values = Vec::with_capacity(matched.len());
-        for (id, value) in matched {
-            check_timeout(timeout)?;
-            ids.push(id);
-            values.push(value);
-        }
-        Ok(Matches {
-            ids,
-            values: Some(values),
-            truncated,
+    index
+        .plan_leaves(&branches, config.max_prefix_expansions, timeout)
+        .map_err(|e| match e {
+            CollectError::LaterLevelOnly { level, free } => GroupError::LaterLevelOnly {
+                attribute: level_name(def, level),
+                first: level_name(def, free),
+            },
+            e => GroupError::Scan(e),
         })
-    } else {
-        let mut docs = BTreeSet::new();
-        for branch in &branches {
-            truncated |=
-                index.collect_docs(branch, &mut docs, config.max_prefix_expansions, timeout)?;
-        }
-        let mut ids = Vec::with_capacity(docs.len());
-        for id in docs {
-            check_timeout(timeout)?;
-            ids.push(id);
-        }
-        Ok(Matches {
-            ids,
-            values: None,
-            truncated,
-        })
-    }
 }
 
-fn check_timeout(timeout: &mut impl TimeoutChecker) -> Result<(), GroupError> {
-    if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
-        return Err(GroupError::Scan(CollectError::TimedOut));
+/// The name of the attribute on level `level` of `INDEX`.
+fn level_name(def: &ffi::NestedDef, level: usize) -> String {
+    let sub_field = def.levels[level];
+    let name = def.subFields[usize::from(sub_field)].name;
+    if name.is_null() {
+        return format!("#{}", level + 1);
     }
-    Ok(())
+    // SAFETY: a sub-field's name is a NUL-terminated string the definition owns, and the
+    // definition outlives the query.
+    unsafe { std::ffi::CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// A group's inner expression, with its tag values copied out of the query nodes.

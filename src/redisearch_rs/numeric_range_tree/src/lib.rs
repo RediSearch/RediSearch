@@ -71,9 +71,11 @@ mod arena;
 pub mod debug;
 mod index;
 mod iter;
+pub mod key;
 mod node;
 mod range;
 mod tree;
+pub mod tuple;
 mod unique_id;
 mod window;
 
@@ -83,12 +85,14 @@ pub use inverted_index::NumericFilter;
 pub use iter::{
     IndexedPostOrderDfsIterator, IndexedReversePreOrderDfsIterator, ReversePreOrderDfsIterator,
 };
-pub use node::{InternalNode, LeafNode, NumericRangeNode};
-pub use range::{Hll, NumericRange, ValueBounds};
+pub use key::{KeyIndex, RangeKey};
+pub use node::{InternalNode, KeyInternalNode, KeyLeafNode, LeafNode, NumericRangeNode, RangeNode};
+pub use range::{Hll, KeyBounds, KeyHll, KeyRange, NumericRange, ValueBounds};
 pub use tree::{
-    AddResult, CompactIfSparseResult, NodeGcDelta, NumericRangeTree, SingleNodeGcResult,
-    TrimEmptyLeavesResult, scan_range_index_gc,
+    AddResult, CompactIfSparseResult, KeyNodeGcDelta, NodeGcDelta, NumericRangeTree, RangeTree,
+    SingleNodeGcResult, TrimEmptyLeavesResult, scan_key_index_gc, scan_range_index_gc,
 };
+pub use tuple::{TupleIndex, TupleKey, TupleRangeTree};
 pub use unique_id::TreeUniqueId;
 pub use window::RangeWindow;
 
