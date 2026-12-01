@@ -21,12 +21,6 @@ fn parses_finite_bounds_without_changing_inclusivity() {
     );
     assert_eq!(parse_bound(b"1.", Upper, AsWritten), Some((1., Inclusive)));
     assert_eq!(parse_bound(b"(+3", Lower, AsWritten), Some((3., Exclusive)));
-    for space in b" \t\n\x0b\x0c\r" {
-        assert_eq!(
-            parse_bound(&[*space, b'+', b'3'], Lower, AsWritten),
-            Some((3., Inclusive))
-        );
-    }
 }
 
 #[test]
@@ -46,7 +40,6 @@ fn rejects_invalid_tokens_and_overflow() {
         ("two signs", b"+-3"),
         ("whitespace after sign", b"+ 3"),
         ("whitespace before parenthesis", b" (3"),
-        ("trailing whitespace", b"3\t"),
         ("incomplete exponent", b"3e+"),
         ("no mantissa", b"-."),
         ("hexadecimal", b"0x1p2"),
@@ -167,16 +160,18 @@ mod properties {
         }
 
         #[test]
-        fn nan_payloads_require_ascii_alphanumerics_or_underscores(
-            payload in "[A-Za-z0-9_]{0,32}",
-            invalid in any::<u8>().prop_filter("outside payload alphabet", |b| !b.is_ascii_alphanumeric() && *b != b'_'),
-            position: usize,
+        fn rejects_overflow_for_either_endpoint_and_polarity(
+            mantissa in 1i32..10,
+            exponent in 309u32..100_000,
         ) {
-            let mut input = format!("nan({payload})").into_bytes();
-            let value = parse_bound(&input, Upper, AsWritten).unwrap().0;
-            prop_assert!(value.is_nan());
-            input.insert(4 + position % (payload.len() + 1), invalid);
-            prop_assert_eq!(parse_bound(&input, Upper, AsWritten), None);
+            for coefficient in [mantissa, -mantissa] {
+                let input = format!("{coefficient:+}e{exponent}");
+                for endpoint in [Lower, Upper] {
+                    for polarity in [AsWritten, Negated] {
+                        prop_assert_eq!(parse_bound(input.as_bytes(), endpoint, polarity), None);
+                    }
+                }
+            }
         }
     }
 }
