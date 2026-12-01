@@ -81,7 +81,8 @@ pub struct NumericRangeIterator<'index, R: NumericRangeIndex<'index> = NumericTr
     /// next resolved from the index.
     ///
     /// Discarded by [`release_index_handles`](Self::release_index_handles), so a
-    /// range is never resolved after the lock it was found under is released.
+    /// range is never resolved after the lock it was found under is released,
+    /// as the [`NumericRangeIndex`] methods that take ranges require.
     ranges: Option<Vec<R::Range>>,
     window: RangeWindow,
     /// Index of the next range to hand out.
@@ -183,7 +184,9 @@ impl<'index, R: NumericRangeIndex<'index>> NumericRangeIterator<'index, R> {
         let ranges = self.ranges.as_deref().unwrap_or_default();
         ranges
             .iter()
-            .map(|&range| self.index.range_num_docs(range))
+            // SAFETY: the cache holds only ranges `find_windowed` returned, and
+            // a lock release discards it before any of them is read again.
+            .map(|&range| unsafe { self.index.range_num_docs(range) })
             .sum()
     }
 
@@ -201,9 +204,11 @@ impl<'index, R: NumericRangeIndex<'index>> NumericRangeIterator<'index, R> {
         }
         let end = (self.pos + n.max(1)).min(len);
         let ranges = &self.ranges.as_deref().unwrap_or_default()[self.pos..end];
-        let batch = self
-            .index
-            .open_batch(ranges, self.filter, self.retained.is_some())?;
+        // SAFETY: as in `total_docs_estimate`.
+        let batch = unsafe {
+            self.index
+                .open_batch(ranges, self.filter, self.retained.is_some())
+        }?;
         self.pos = end;
         Ok(Some(batch))
     }
