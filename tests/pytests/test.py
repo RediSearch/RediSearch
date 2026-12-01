@@ -4804,6 +4804,7 @@ def test_with_tls():
 
 @skip(cluster=False)
 def test_coordinator_tls_expected_peer_name():
+    """Check peer-name matching and rejection before AUTH, including reconnects."""
     def create_certificates(directory):
         def openssl(*args):
             subprocess.run(['openssl', *args], cwd=directory, check=True,
@@ -4885,6 +4886,7 @@ def test_coordinator_tls_expected_peer_name():
 
             for names, expected in [('', 'AUTH'), ('cluster.test', 'AUTH'),
                                     ('other.test  cluster.test', 'AUTH'),
+                                    ('  other.test  cluster.test  ', 'AUTH'),
                                     ('other.test', 'TLS rejected')]:
                 env.expect('CONFIG', 'SET', 'tls-expected-peer-name', names).ok()
                 with tls_peer(cert, key) as (port, outcomes, changed):
