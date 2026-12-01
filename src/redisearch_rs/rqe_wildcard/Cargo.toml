@@ -43,6 +43,7 @@ wildcard_cloudflare.workspace = true
 fnv_ffi = { path = "../c_entrypoint/fnv_ffi" }
 index_gc_ffi = { path = "../c_entrypoint/index_gc_ffi" }
 geo_ffi = { path = "../c_entrypoint/geo_ffi" }
+composite_index_ffi = { path = "../c_entrypoint/composite_index_ffi" }
 deleted_docs_ffi = { path = "../c_entrypoint/deleted_docs_ffi" }
 doc_key_map_ffi = { path = "../c_entrypoint/doc_key_map_ffi" }
 inverted_index_ffi = { path = "../c_entrypoint/inverted_index_ffi" }

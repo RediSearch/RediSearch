@@ -32,6 +32,7 @@ walkdir.workspace = true
 
 [dependencies]
 buffer = { workspace = true }
+composite_index_ffi = { path = "../composite_index_ffi" }
 deleted_docs_ffi = { path = "../deleted_docs_ffi" }
 fnv_ffi = { path = "../fnv_ffi" }
 index_gc_ffi = { path = "../index_gc_ffi" }
