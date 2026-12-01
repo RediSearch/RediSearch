@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+use crate::{score_bound::THRESHOLDED_READ_TIMEOUT_GRANULARITY, utils::AnyTimeoutContext};
 use std::{
     mem,
     ptr::NonNull,
@@ -404,6 +405,7 @@ where
 extern "C" fn read_with_threshold<'index, I: RQEIteratorBoxed<'index> + 'index>(
     base: *mut QueryIterator,
     min_competitive_score: f64,
+    limits: *mut ffi::QueryRequestLimits,
 ) -> IteratorStatus {
     debug_assert!(base.is_aligned());
     // SAFETY: 1. by invariant 1. of [`RQEIteratorWrapper`]. 2. C runs one callback at a time on
@@ -412,10 +414,16 @@ extern "C" fn read_with_threshold<'index, I: RQEIteratorBoxed<'index> + 'index>(
     // A threshold that does not apply could not drop anything, so a plain read is what it asks
     // for.
     let outcome = match MinCompetitiveScore::new(min_competitive_score) {
-        Some(min_competitive_score) => wrapper
-            .state
-            .active_mut()
-            .read_with_threshold(min_competitive_score),
+        Some(min_competitive_score) => {
+            // SAFETY: C passes the query's own limits, which outlive the read, or null.
+            let mut timeout = unsafe {
+                AnyTimeoutContext::from_limits(limits, THRESHOLDED_READ_TIMEOUT_GRANULARITY)
+            };
+            wrapper
+                .state
+                .active_mut()
+                .read_with_threshold(min_competitive_score, &mut timeout)
+        }
         None => wrapper.state.active_mut().read(),
     };
     publish_read(&mut wrapper.header, outcome)

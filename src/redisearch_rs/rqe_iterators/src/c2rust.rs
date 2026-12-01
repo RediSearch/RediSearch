@@ -9,6 +9,7 @@
 // TODO: remove once we have compound iterators written in Rust that leverage
 //   this shim.
 
+use crate::utils::TimeoutContext;
 use ffi::{
     IteratorStatus, IteratorStatus_ITERATOR_EOF, IteratorStatus_ITERATOR_NOTFOUND,
     IteratorStatus_ITERATOR_OK, IteratorStatus_ITERATOR_STOPPED, QueryIterator,
@@ -431,11 +432,20 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        _timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         // SAFETY: Safe thanks to invariant 3. of [`CRQEIterator::header`].
         let callback = unsafe { self.ReadWithThreshold.unwrap_unchecked() };
-        // SAFETY: As in `read`.
-        let status = unsafe { callback(self.header.as_ptr(), min_competitive_score.get()) };
+        // A C iterator under a Rust one reads plainly (`Default_ReadWithThreshold`), so it has no
+        // loop to stop and needs no deadline.
+        // SAFETY: As in `read`; a null deadline is valid.
+        let status = unsafe {
+            callback(
+                self.header.as_ptr(),
+                min_competitive_score.get(),
+                std::ptr::null_mut(),
+            )
+        };
         self.read_outcome(status)
     }
 }

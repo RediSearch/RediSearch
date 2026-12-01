@@ -41,7 +41,7 @@ TEST_F(ScoreBoundTest, noScoreBoundsDefaults) {
   MockIterator *mock = new MockIterator(t_docId{1}, t_docId{2}, t_docId{3});
   QueryIterator *it = &mock->base;
   EXPECT_FALSE(it->ReportsScoreBounds(it));
-  ASSERT_EQ(it->ReadWithThreshold(it, INFINITY), ITERATOR_OK);
+  ASSERT_EQ(it->ReadWithThreshold(it, INFINITY, nullptr), ITERATOR_OK);
   EXPECT_EQ(it->lastDocId, 1);
   EXPECT_EQ(it->CurrentMaxScore(it), INFINITY);
   t_docId lastDocId = 7;
@@ -49,7 +49,7 @@ TEST_F(ScoreBoundTest, noScoreBoundsDefaults) {
   EXPECT_FALSE(it->CurrentBlockBound(it, &lastDocId, &maxScore));
   EXPECT_EQ(lastDocId, 7);
   EXPECT_EQ(maxScore, 7);
-  ASSERT_EQ(it->ReadWithThreshold(it, INFINITY), ITERATOR_OK);
+  ASSERT_EQ(it->ReadWithThreshold(it, INFINITY, nullptr), ITERATOR_OK);
   EXPECT_EQ(it->lastDocId, 2);
   it->Free(it);
 }
@@ -58,10 +58,13 @@ TEST_F(ScoreBoundTest, noScoreBoundsDefaults) {
 
 static size_t thresholdReads = 0;
 static double lastThreshold = NAN;
+static QueryRequestLimits *lastLimits = nullptr;
 
-static IteratorStatus countingReadWithThreshold(QueryIterator *it, double minCompetitive) {
+static IteratorStatus countingReadWithThreshold(QueryIterator *it, double minCompetitive,
+                                                QueryRequestLimits *limits) {
   thresholdReads++;
   lastThreshold = minCompetitive;
+  lastLimits = limits;
   return it->Read(it);
 }
 
@@ -202,6 +205,7 @@ class ScoreThresholdChainTest : public EmptyIndexTest {
     }
     thresholdReads = 0;
     lastThreshold = NAN;
+    lastLimits = nullptr;
   }
 
   void TearDown() override {
@@ -264,6 +268,8 @@ TEST_F(ScoreThresholdChainTest, reachesTheRootThroughScorerProfileAndMetrics) {
   EXPECT_EQ(thresholdReads, n - k + 1);
   EXPECT_EQ(lastThreshold, (double)(n - k + 1));
   EXPECT_EQ(qctx.minCompetitiveScore, (double)(n - k + 1));
+  // The iterators poll the query's own deadline while they skip.
+  EXPECT_EQ(lastLimits, sctx->limits);
 }
 
 // A RAM root reports no bounds, so its index RP never reads the threshold: a full heap does not
@@ -494,7 +500,8 @@ class BlockedLeaf {
       const IteratorStatus rc = self(it)->land(target);
       return rc == ITERATOR_OK && it->lastDocId != target ? ITERATOR_NOTFOUND : rc;
     };
-    base.ReadWithThreshold = [](QueryIterator *it, double minCompetitiveScore) {
+    base.ReadWithThreshold = [](QueryIterator *it, double minCompetitiveScore,
+                                QueryRequestLimits *) {
       self(it)->thresholdedReads++;
       IteratorStatus rc;
       do {

@@ -225,8 +225,19 @@ impl AnyTimeoutContext {
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
     pub unsafe fn from_sctx(sctx: NonNull<RedisSearchCtx>, granularity: u32) -> Self {
         // SAFETY: the caller guarantees `sctx` is valid throughout this call.
-        let timeout = unsafe { (*sctx.as_ptr()).limits };
-        match NonNull::new(timeout) {
+        let limits = unsafe { (*sctx.as_ptr()).limits };
+        // SAFETY: the caller guarantees `sctx.limits` upholds `from_limits`'s contract.
+        unsafe { Self::from_limits(limits, granularity) }
+    }
+
+    /// Build a context from a query's request limits, or one without a timeout when `limits` is
+    /// null.
+    ///
+    /// # Safety
+    ///
+    /// A non-null `limits` must uphold the requirements of [`TimeoutContextRequest::new`].
+    pub unsafe fn from_limits(limits: *mut QueryRequestLimits, granularity: u32) -> Self {
+        match NonNull::new(limits) {
             Some(timeout) => {
                 // SAFETY: the caller guarantees the retained request satisfies `new`'s contract.
                 Self::Request(unsafe { TimeoutContextRequest::new(timeout, granularity) })

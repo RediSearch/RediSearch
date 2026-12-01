@@ -192,7 +192,7 @@ fn default_read_with_threshold_is_read() {
     loop {
         let expected = plain.read().expect("read failed").map(|r| r.doc_id);
         let actual = thresholded
-            .read_with_threshold(min_score(f64::MAX))
+            .read_with_threshold(min_score(f64::MAX), &mut NoTimeoutChecker)
             .expect("read failed")
             .map(|r| r.doc_id);
         assert_eq!(actual, expected);
@@ -209,7 +209,7 @@ fn composites_do_not_pass_the_threshold_on() {
     let log = leaf.log();
     let mut and = Intersection::new(vec![leaf], 1.0, false);
     let doc = and
-        .read_with_threshold(min_score(0.5))
+        .read_with_threshold(min_score(0.5), &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id);
     assert_eq!(doc, Some(1));
@@ -220,7 +220,7 @@ fn composites_do_not_pass_the_threshold_on() {
     let log = leaf.log();
     let mut or = UnionFullFlat::new(vec![leaf]);
     let doc = or
-        .read_with_threshold(min_score(0.5))
+        .read_with_threshold(min_score(0.5), &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id);
     assert_eq!(doc, Some(3));
@@ -236,7 +236,7 @@ fn wrappers_forward_every_hook() {
 
     let mut it = Profile::new(MaybeEmpty::new(Box::new(leaf)));
     let doc = it
-        .read_with_threshold(min_score(1.25))
+        .read_with_threshold(min_score(1.25), &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id);
     assert_eq!(doc, Some(1));
@@ -307,13 +307,13 @@ fn c_threshold_that_cannot_drop_is_a_plain_read() {
         .expect("set by boxed_new");
     for value in [0.0, -1.0, f64::NEG_INFINITY, f64::NAN] {
         // SAFETY: `raw` is a valid, uniquely-owned header.
-        let status = unsafe { read_with_threshold(raw.as_ptr(), value) };
+        let status = unsafe { read_with_threshold(raw.as_ptr(), value, std::ptr::null_mut()) };
         assert_eq!(status, ffi::IteratorStatus_ITERATOR_OK, "{value}");
         assert_eq!(log.borrow().thresholded_reads, 0, "{value}");
         assert_eq!(log.borrow().last_threshold, None, "{value}");
     }
     // SAFETY: As above.
-    let status = unsafe { read_with_threshold(raw.as_ptr(), 1.5) };
+    let status = unsafe { read_with_threshold(raw.as_ptr(), 1.5, std::ptr::null_mut()) };
     assert_eq!(status, ffi::IteratorStatus_ITERATOR_OK);
     assert_eq!(log.borrow().last_threshold, Some(min_score(1.5)));
     // SAFETY: `raw` is still a valid, uniquely-owned header; this takes ownership to free it.
