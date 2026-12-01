@@ -296,6 +296,7 @@ fn sorted_by_doc(mut v: Vec<(DocId, f64)>) -> Vec<(DocId, f64)> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Too slow to run under miri")]
 fn unfiltered_disk_top_k_returns_the_best_values_and_stops_early() {
     let entries = shuffled_entries(1000);
     for ascending in [true, false] {
@@ -322,6 +323,7 @@ fn unfiltered_disk_top_k_returns_the_best_values_and_stops_early() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Too slow to run under miri")]
 fn filtered_disk_top_k_widens_past_a_sparse_first_window() {
     let entries = shuffled_entries(1000);
     // Every 25th doc: a 4% child, sparse enough that the first window misses k.
@@ -354,6 +356,7 @@ fn filtered_disk_top_k_widens_past_a_sparse_first_window() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Too slow to run under miri")]
 fn multivalue_disk_doc_is_scored_once_on_its_best_value() {
     // Doc 1 holds the best and the worst value, landing in the first and last
     // bucket, so the retained set has to keep its later occurrence out.
