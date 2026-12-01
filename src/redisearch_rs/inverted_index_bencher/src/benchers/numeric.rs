@@ -69,6 +69,9 @@ struct BenchGroup {
     value_size: usize,
 }
 
+/// Zero bytes after each encoded record, more than any decoder reads ahead.
+const PADDING: usize = 16;
+
 fn generate_test_values() -> Vec<BenchGroup> {
     let encoding_values = vec![
         BenchEncodingInputs {
@@ -126,23 +129,55 @@ fn generate_test_values() -> Vec<BenchGroup> {
         },
         BenchEncodingInputs {
             name: "Float | Small Positive",
-            values: vec![7.125, 15.75, 42.5],
+            // Exact in an f32 but with no short decimal form.
+            values: vec![0.0009765625, (1.0f32 / 3.0) as f64, 0.1f32 as f64],
             value_size_fn: |_| 4,
         },
         BenchEncodingInputs {
             name: "Float | Small Negative",
-            values: vec![-7.125, -15.75, -42.5],
+            values: vec![-0.0009765625, -(1.0f32 / 3.0) as f64, -(0.1f32 as f64)],
             value_size_fn: |_| 4,
         },
         BenchEncodingInputs {
             name: "Float | Big Positive",
-            values: vec![1.1, 0.3, 12.999999999999998],
+            values: vec![0.1 + 0.2, std::f64::consts::PI, 12.999999999999998],
             value_size_fn: |_| 8,
         },
         BenchEncodingInputs {
             name: "Float | Big Negative",
-            values: vec![-1.1, -0.3, -12.999999999999998],
+            values: vec![-(0.1 + 0.2), -std::f64::consts::PI, -12.999999999999998],
             value_size_fn: |_| 8,
+        },
+        // A decimal writes an info byte and its trimmed mantissa.
+        BenchEncodingInputs {
+            name: "Float | Decimal Positive",
+            values: vec![0.3, 1.7, 2.5],
+            value_size_fn: |_| 2,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Positive",
+            values: vec![17.05, 99.99, 12.34],
+            value_size_fn: |_| 3,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Positive",
+            values: vec![40.750111, 73.993896, 99.999999],
+            value_size_fn: |_| 5,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Negative",
+            values: vec![-0.3, -1.7, -2.5],
+            value_size_fn: |_| 2,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Negative",
+            values: vec![-17.05, -99.99, -12.34],
+            value_size_fn: |_| 3,
+        },
+        BenchEncodingInputs {
+            name: "Float | Decimal Negative",
+            values: vec![-40.750111, -73.993896, -99.999999],
+            value_size_fn: |_| 5,
         },
     ];
 
@@ -193,6 +228,11 @@ fn generate_test_values() -> Vec<BenchGroup> {
                             1 + delta_size + value_size,
                             "the wrong size calculation is used for group: {name}"
                         );
+                        // Inside a block most records have bytes after them, which decoders
+                        // may read ahead into; a lone record would time only the path for
+                        // the end of a block.
+                        let mut buffer = buffer;
+                        buffer.resize(buffer.len() + PADDING, 0);
                         (value, delta, buffer, value_size, delta_size)
                     })
                     .fold(

@@ -115,3 +115,43 @@ test('a deletion that removes tests proves nothing, wherever the tests live', as
   for (const [name, diff, expected] of cases)
     assert.equal(await deletesTests(profile, diff, read), expected, name);
 });
+
+test('a new Miri exclusion needs a comment saying why; existing ones are not blamed', () => {
+  const TESTS = 'src/redisearch_rs/stemmer/tests/proptest.rs';
+  const bare = '#[cfg(not(miri))]\nproptest! { fn stems(s in ".*") {} }\n';
+  // The stemmer port's unexplained exclusion of its property tests.
+  assert.deepEqual(rules(TESTS, '', bare), ['adds a Miri']);
+  assert.deepEqual(rules(TESTS, bare, `${bare}fn other() {}\n`), []);
+  assert.deepEqual(rules(TESTS, bare, `${bare}#[cfg_attr(miri, ignore)]\nfn t() {}\n`), [
+    'adds a Miri',
+  ]);
+  for (const explained of [
+    '// Miri runs proptest cases too slowly for CI.\n#[cfg(not(miri))]\nfn t() {}\n',
+    '// Under Miri this would take hours.\n#[test]\n#[cfg_attr(miri, ignore)]\nfn t() {}\n',
+    'let n = if cfg!(miri) { 8 } else { 4096 }; // Miri: fewer iterations\n',
+  ])
+    assert.deepEqual(rules(TESTS, '', explained), [], explained);
+  // A comment that does not speak of Miri does not explain the exclusion.
+  assert.deepEqual(rules(PURE, '', '// Slow.\n#[cfg(not(miri))]\nfn t() {}\n'), ['adds a Miri']);
+  // Other cfgs, and Miri named only in a comment, are no exclusion.
+  assert.deepEqual(rules(PURE, '', '#[cfg(test)]\nmod t {}\n// cfg(not(miri)) elsewhere\n'), []);
+});
+
+test('reviewers see each Miri exclusion a stage adds, and only those', () => {
+  const note = profile.describeChange!([
+    {
+      path: 'src/redisearch_rs/stemmer/tests/proptest.rs',
+      added: ['    #[cfg(not(miri))]', 'fn t() {}'],
+      removed: ['#[cfg_attr(miri, ignore)]'],
+    },
+    { path: 'tests/pytests/test_x.py', added: ['# cfg(miri)'], removed: [] },
+  ])!;
+  assert.match(note, /## Miri exclusions this stage adds/);
+  assert.deepEqual(note.match(/^- .*$/gm), [
+    '- `src/redisearch_rs/stemmer/tests/proptest.rs`: `#[cfg(not(miri))]`',
+  ]);
+  assert.equal(
+    profile.describeChange!([{ path: PURE, added: ['fn f() {}'], removed: [] }]),
+    undefined,
+  );
+});

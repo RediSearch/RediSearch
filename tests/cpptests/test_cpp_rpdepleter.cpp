@@ -43,6 +43,11 @@ protected:
 
     MockUpstream(int max_docs = 3, int final_result = RS_RESULT_EOF, int sleep_ms = 0, int doc_id_offset = 0) {
       memset(this, 0, sizeof(*this));
+      // RP_INDEX has discriminant 0, so memset would mark this mock as an
+      // RP_INDEX. QITR_SuspendRootIterator (called before lock release) then
+      // tries to cast the mock to RPQueryIterator and read its `iterator`
+      // field, which crashes since this mock does not have that field.
+      this->type = RP_LOADER;
       this->Next = NextFn;
       this->max_docs = max_docs;
       this->final_result = final_result;
@@ -356,7 +361,9 @@ TEST_F(RPSafeDepleterTest, SharedContextOwnership) {
 
     GatedUpstream(std::shared_future<void> gate, IndexSpec *spec)
         : ResultProcessor{}, gate(gate), spec(spec) {
-      Next = [](ResultProcessor *base, SearchResult *result) -> int {
+      // Not an index source: see MockUpstream.
+      type = RP_LOADER;
+      Next =[](ResultProcessor *base, SearchResult *result) -> int {
         auto *self = static_cast<GatedUpstream *>(base);
         if (!IndexSpec_IsLocked(self->spec)) {
           IndexSpec_LockRead(self->spec);

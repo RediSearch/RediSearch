@@ -25,11 +25,18 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readLog, runChecks, testRan, type CheckEnv, type CheckResult } from './checks.ts';
-import { confirmProposals, runReproduction } from './confirm.ts';
+import {
+  confirmProposals,
+  performanceVerdict,
+  planFindings,
+  runReproduction,
+  withPatch,
+} from './confirm.ts';
 import { diffStat, parseDiff, patchId, sizeClass, type Size } from './diff.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
+  awaitsRuling,
   blocksAdmission,
   budget,
   closeFinding,
@@ -37,14 +44,18 @@ import {
   formatFindings,
   hash,
   isAdmitted,
+  needsApproval,
   newState,
   outstanding,
   passed,
   previousStage,
+  proposeDismissal,
+  settleDispute,
   unchanged,
   progressMark,
   replaceFindings,
   repliesDue,
+  repliesOwed,
   RETRO,
   reviewedEvidence,
   runReport,
@@ -53,6 +64,9 @@ import {
   TARGETS,
   validateRetro,
   type Evidence,
+  type FileRef,
+  type Finding,
+  type Measurement,
   type NewFinding,
   type Retro,
   type State,
@@ -60,11 +74,18 @@ import {
 import { citedTests, describePlan, pullRequest, validatePlan, type Plan } from './plan.ts';
 import type { Forge, Host, Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
-import { reviewStage, type Review } from './review.ts';
+import { disputeBrief, parseVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
 import { stateFile } from './state-file.ts';
 
 /** How long one assessment's checks and reviewers may take. */
 const ASSESSMENT_MINUTES = 90;
+/** How long a reviewer may take to decide a disputed finding. */
+const DISPUTE_MINUTES = 20;
+/** Runs of a disputed benchmark with the code, and as many with its deletion. */
+const MEASUREMENT_ROUNDS = 3;
+/** A no-change reason that rests on speed, which then needs a measurement. */
+const PERFORMANCE_CLAIM =
+  /\b(perf(ormance)?|fast(er)?|speed(s|up)?|slow(er|down)?|vectori[sz]\w*|simd|hot ?path|benchmark\w*|latency|throughput|cache)\b/i;
 
 const REF_SCHEMA = {
   type: 'object',
@@ -149,18 +170,19 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const operations: Operation[] = [
     {
       name: 'plan',
-      description: `Record or amend the plan ${policy} describe. Amending invalidates every admission and keeps the budget.`,
+      description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
       schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
-      run: (input, thread) =>
+      run: (input, thread, signal) =>
         enqueue(tool('plan'), async () => {
           const plan = input.plan as Plan<X>;
           const errors = validatePlan(plan, profile);
+          let base = '';
           if (!errors.length) {
             inStageOrder(plan);
             const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
             const forge = o.forge(plan.repository);
             errors.push(...(await forge.checkRemote({ remote: plan.remote, branches })));
-            const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+            base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
             errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
           }
           if (errors.length) throw new Error(errors.join('\n'));
@@ -176,8 +198,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             );
           state.job.plan = plan;
           state.job.planHash = hash(plan);
+          // Recording the same plan again only reviews it if it never was, as for an older job.
+          if (state.job.planReviewed !== state.job.planHash)
+            await reviewDesign(state, base, signal);
           await save(state);
-          return `${follow}. ${summary(state)}`;
+          return newFindingsMessage(state, `${follow}. ${summary(state)}`);
         }),
     },
     {
@@ -213,7 +238,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     {
       name: 'close',
       description:
-        'Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. Failed checks and CI close themselves.',
+        "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
       schema: {
         type: 'object',
         properties: {
@@ -225,15 +250,40 @@ export function engine<X extends object>(o: EngineOptions<X>) {
               'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
           },
           evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
+          performance: {
+            type: 'object',
+            description:
+              'Required when a no-change of a confirmed deletion rests on speed: the plugin benchmarks the code against its deletion. One assessment.',
+            properties: {
+              benchmark: {
+                type: 'string',
+                description: 'The benchmark of the stage bench check that measures the claim',
+              },
+              input: { ...REF_SCHEMA, description: "Where that benchmark's input is defined" },
+            },
+            required: ['benchmark', 'input'],
+          },
         },
         required: ['id', 'resolution', 'evidence'],
       },
-      run: (input, thread) =>
+      run: (input, thread, signal) =>
         withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
           const { id, resolution, reason, evidence } = input as any;
           const problems = await checkRefs(root, evidence);
           if (problems.length)
             throw new Error(`The evidence does not hold:\n- ${problems.join('\n- ')}`);
+          const open = state.findings[id];
+          if (resolution === 'no-change' && open && !open.closed && needsApproval(open)) {
+            const { performance } = input as any;
+            if (!performance && PERFORMANCE_CLAIM.test(reason ?? ''))
+              throw new Error(
+                `The reason rests on performance: pass \`performance\` so the plugin measures it, or argue ${id} on other grounds`,
+              );
+            const finding = proposeDismissal(state, id, reason, evidence);
+            if (performance)
+              finding.dispute!.performance = await measure(state, finding, performance, signal);
+            return dispute(state, finding, signal);
+          }
           const finding = closeFinding(state, id, resolution, reason, evidence);
           // The admitted candidate does not contain the fix, so the stage must be claimed again.
           if (resolution === 'fixed') delete state.job.admitted[finding.stage];
@@ -332,13 +382,34 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         await save(state);
         return;
       }
-      // An unreachable forge counts as pending, so the worker sleeps rather than spins.
-      if (done(state) && (await collectFeedback(state).catch(() => true)))
-        return void (await save(state));
+      if (stages.every((s) => isAdmitted(job, s))) {
+        // An unreachable forge counts as pending only for a finished job, which then sleeps rather
+        // than spins. An unfinished one is left to the no-progress guard, so the operator hears.
+        const pending = await collectFeedback(state).catch((e) => {
+          debug(`forge feedback collection failed: ${e}`);
+          return done(state);
+        });
+        const actionable =
+          repliesOwed(state) ||
+          outstanding(state).some(
+            (f) => f.source !== 'ci' || f.revision === job.prs[f.stage]?.head,
+          );
+        // A blocked or spent job stops rather than wait, unless it is finished: the retrospective
+        // needs no assessment.
+        const quiet = done(state) || !stopReason(job);
+        if (pending && !actionable && quiet) return void (await save(state));
+      }
       const now = progressMark(state);
+      const disputed = outstanding(state)
+        .filter(awaitsRuling)
+        .map((f) => f.id);
       const reason =
         stopReason(job) ??
-        (job.continued === now ? 'the last continued turn made no progress' : '');
+        (disputed.length
+          ? `${disputed.join(', ')} await a human ruling on a disputed no-change`
+          : job.continued === now
+            ? 'the last continued turn made no progress'
+            : '');
       if (reason) {
         debug(`stopped: ${reason}`);
         return { stop: reason };
@@ -361,6 +432,10 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   async function claim(state: State<X>, stage: Stage, revision: string, signal: AbortSignal) {
     const { job } = state;
     delete job.blocked;
+    if (job.planReviewed !== job.planHash)
+      throw new Error(
+        `The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`,
+      );
     const candidate = await vcs.resolveRevision(revision);
     if ((await vcs.currentRevision()) !== candidate)
       throw new Error(`Check out ${candidate} before claiming it`);
@@ -431,6 +506,34 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       stages.indexOf(stage) === (job.former?.length ?? 0)
       ? `${result}\n\nThe plugin will hand the job to a fresh worker when this turn ends. Report the admission without making further changes to the checkout.`
       : result;
+  }
+
+  /**
+   * Has the reviewers that review plans challenge its design before any stage is built, or, after
+   * an amendment, asks the same threads again. Their findings replace the open ones of the last
+   * plan review: one a reviewer no longer raises closes.
+   */
+  async function reviewDesign(state: State<X>, base: string, signal: AbortSignal) {
+    const { job } = state;
+    const timeoutMs = ASSESSMENT_MINUTES * 60_000;
+    const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
+    const reviews = await reviewPlan(host, {
+      ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+      ...{ signal: stop, timeoutMs, debug },
+    });
+    stop.throwIfAborted();
+    const findings = await planFindings(root, reviews, {
+      ...{ base, stages, link: host.threadUrl, debug },
+    });
+    for (const stage of stages)
+      replaceFindings(
+        state,
+        stage,
+        'plan',
+        findings.filter((f) => f.stage === stage),
+      );
+    job.planReviewers = reviews.map(({ review: r }) => ({ reviewer: r.label, thread: r.thread }));
+    job.planReviewed = job.planHash;
   }
 
   /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
@@ -534,6 +637,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           prior,
         },
         ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+        notes: profile.describeChange?.(parseDiff(text)),
         ...{ signal: stop, timeoutMs, debug },
       });
     }
@@ -657,6 +761,120 @@ ${describePlan(job.plan, profile)}`;
     }
   }
 
+  // ## Disputed findings
+  //
+  // The worker may not dismiss a confirmed reviewer finding on its own say-so: the reviewer that
+  // raised it gets one exchange, and a rejection or an unreachable reviewer goes to a human.
+
+  /** Asks the finding's reviewer to accept the worker's proposed no-change, recorded on `f`. */
+  async function dispute(state: State<X>, f: Finding, signal: AbortSignal): Promise<string> {
+    const escalate = (why: string) => {
+      f.dispute!.escalated = why;
+      debug(`${f.id} escalated: ${why}`);
+      return `${f.id} stays open and blocking: ${why}. A human rules on it; meanwhile fix it, or work on what it does not block.`;
+    };
+    const p = f.dispute!.performance;
+    // Only a speedup is put to the reviewer: an inconclusive measurement is not one.
+    if (p && p.verdict !== 'faster')
+      return escalate(
+        `the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`,
+      );
+    const thread = f.reviewer?.thread;
+    if (!thread) return escalate('no reviewer thread is on record for it');
+    let verdict;
+    try {
+      const timeoutMs = DISPUTE_MINUTES * 60_000;
+      const cancel = AbortSignal.any([signal, o.disposed]);
+      const reply = await host.ask(thread, disputeBrief(f), { signal: cancel, timeoutMs });
+      cancel.throwIfAborted();
+      verdict = parseVerdict(reply);
+    } catch (error) {
+      if (signal.aborted || o.disposed.aborted) throw error;
+      return escalate(`its reviewer could not be asked (${error})`);
+    }
+    if (!verdict.accept) return escalate(`its reviewer rejected it: ${verdict.reason}`);
+    if (p && verdict.exercised !== true)
+      return escalate(
+        `its reviewer did not find that the benchmark input exercises the code: ${verdict.reason}`,
+      );
+    const { reason, evidence } = f.dispute!;
+    closeFinding(state, f.id, 'no-change', reason, evidence, host.threadUrl(thread));
+    return `Closed ${f.id}: its reviewer accepted the no-change (${verdict.reason}). ${outstanding(state).length} outstanding.`;
+  }
+
+  /**
+   * Measures a performance claim against the finding's confirmed deletion: the stage's bench
+   * check, run alternately with the code and without it, read through the judge the benchmark
+   * gate uses. Costs one assessment.
+   */
+  async function measure(
+    state: State<X>,
+    f: Finding,
+    claim: { benchmark?: unknown; input?: unknown },
+    signal: AbortSignal,
+  ): Promise<Measurement> {
+    const { job } = state;
+    const benchmark = typeof claim?.benchmark === 'string' ? claim.benchmark.trim() : '';
+    if (!benchmark) throw new Error('performance needs the benchmark that measures the claim');
+    const problems = await checkRefs(root, [claim?.input]);
+    if (problems.length)
+      throw new Error(
+        `performance needs the input that exercises the code: ${problems.join('; ')}`,
+      );
+    if (!f.deletion)
+      throw new Error(
+        `${f.id} records no deletion to measure, so its no-change cannot rest on speed`,
+      );
+    const bench = job.plan.stages[f.stage].checks.filter((c) => c.kind === 'bench');
+    if (!bench.length) throw new Error(`${f.stage} has no bench check to measure with`);
+    const stopped = stopReason(job);
+    if (stopped)
+      throw new Error(`Stopped: ${stopped}. Fix ${f.id} or report where the work stands.`);
+    const candidate = await vcs.currentRevision();
+    const stop = AbortSignal.any([
+      ...[signal, o.disposed],
+      AbortSignal.timeout(ASSESSMENT_MINUTES * 60_000),
+    ]);
+    const base = join(o.dir, 'runs', `${job.used + 1}-${f.id}-performance`);
+    const kept: number[] = [];
+    const removed: number[] = [];
+    const logs: string[] = [];
+    const run = async (side: string, i: number) => {
+      const dir = join(base, `${side}-${i}`);
+      await mkdir(dir, { recursive: true });
+      const env: CheckEnv = {
+        ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
+        vars: { CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
+      };
+      const results =
+        side === 'kept' ? await runChecks(env, bench) : await withPatch(env, f.deletion!, bench);
+      stop.throwIfAborted();
+      if (typeof results === 'string') throw new Error(`${f.id}'s deletion: ${results}`);
+      // A stage may have several bench checks; the claim names a benchmark of any of them.
+      const result = results.find((r) => r.measurements?.[benchmark] !== undefined);
+      if (!result) {
+        const problems = results.flatMap((r) =>
+          r.problem ? [`\`${r.command}\` ${r.problem}`] : [],
+        );
+        throw new Error(
+          `${bench.map((c) => `\`${c.command}\``).join(', ')} measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`,
+        );
+      }
+      logs.push(result.log);
+      return result.measurements![benchmark];
+    };
+    await (async () => {
+      for (let i = 0; i < MEASUREMENT_ROUNDS; i++) {
+        kept.push(await run('kept', i));
+        removed.push(await run('removed', i));
+      }
+    })().finally(discardCheckChanges);
+    job.used++;
+    const verdict = performanceVerdict(kept, removed);
+    debug(`${f.id} ${benchmark}: kept [${kept}], removed [${removed}]: ${verdict}`);
+    return { benchmark, input: claim.input as FileRef, kept, removed, verdict, logs };
+  }
+
   // ## Forge feedback
   //
   // Comments and CI on the stage PRs become findings; closed comment findings are answered.
@@ -742,6 +960,42 @@ ${describePlan(job.plan, profile)}`;
       const state = await load();
       return state && summary(state);
     },
+
+    /** The findings waiting for a human's ruling, with what the worker and reviewer said. */
+    async disputes(): Promise<{ id: string; title: string; details: string }[]> {
+      const state = await loadQuietly();
+      return (state ? outstanding(state).filter(awaitsRuling) : []).map((f) => ({
+        ...{ id: f.id, title: `${f.id} · ${f.stage} · ${f.title}` },
+        details: [
+          f.body,
+          `The worker's no-change: ${f.dispute!.reason}`,
+          f.dispute!.performance &&
+            `Measured ${f.dispute!.performance.benchmark} (lower is faster): with the code ${f.dispute!.performance.kept.join(', ')}; without ${f.dispute!.performance.removed.join(', ')}; ${f.dispute!.performance.verdict}.`,
+          `Why a human rules: ${f.dispute!.escalated}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      }));
+    },
+
+    /**
+     * A human's ruling on a disputed finding, which the worker hears: `dismiss` closes it as
+     * no-change, `uphold` leaves it open for the worker to fix.
+     */
+    settle: (id: string, ruling: 'dismiss' | 'uphold', by: string) =>
+      enqueue(`settle ${id} ${ruling}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        settleDispute(state, id, ruling, by);
+        await save(state);
+        const message =
+          ruling === 'dismiss'
+            ? `${by} dismissed ${id}: it is closed as no-change.`
+            : `${by} ruled that ${id} stands: fix it.`;
+        await host
+          .sendMessage(state.job.owner, `${prefix} ${message}`)
+          .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
+      }),
 
     /** Grants an operator's further assessments; false when there is no job. */
     grant: (amount: number, by: string) =>
