@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { toFinding } from '../confirm.ts';
+import { performanceVerdict, toFinding } from '../confirm.ts';
 import { followUpBrief, parseProposals, runReviewer } from '../review.ts';
 import { fakeHost } from './fakes.ts';
 
@@ -79,6 +79,9 @@ test('a re-review asks about the change since, or the whole diff after a rebase'
   assert.match(after, /changed since: `run\/delta\.patch`/);
   assert.match(after, /review of a{10} and claims b{10}/);
   assert.match(followUpBrief(o), /rebased, so compare its whole diff, `run\/diff\.patch`/);
+  // What the profile flags reaches a resumed reviewer too, not only a fresh one.
+  assert.match(followUpBrief({ ...o, notes: '## Miri exclusions this stage adds' }), /## Miri/);
+  assert.doesNotMatch(followUpBrief(o), /## /);
 });
 
 test('reviewer evidence with non-string fields is dropped, not kept to fail later', () => {
@@ -93,4 +96,11 @@ test('reviewer evidence with non-string fields is dropped, not kept to fail late
   const [parsed] = parseProposals(JSON.stringify({ findings: [reply] }));
   assert.equal(parsed.repro, undefined);
   assert.equal(parsed.deletion, undefined);
+});
+
+test('keeping code is faster only when every run with it beats every run without it', () => {
+  assert.equal(performanceVerdict([1.0, 1.01, 0.99], [1.1, 1.12, 1.09]), 'faster');
+  assert.equal(performanceVerdict([1.2, 1.21], [1.0, 1.1]), 'slower');
+  // A lower mean with overlapping runs is not a speedup.
+  assert.equal(performanceVerdict([0.9, 0.95, 1.06], [1.0, 1.02, 1.04]), 'inconclusive');
 });

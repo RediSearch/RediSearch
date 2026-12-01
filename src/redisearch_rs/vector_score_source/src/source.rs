@@ -10,6 +10,7 @@
 //! [`VectorScoreSource`] — [`ScoreSource`] implementation backed by VecSim.
 
 use std::{
+    borrow::Cow,
     ffi::c_void,
     num::NonZeroUsize,
     ptr::{self, NonNull},
@@ -62,8 +63,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// caller keeps the index alive for at least `'index`, which outlives this
     /// struct.
     index: IndexRef<'index>,
-    /// Query vector, length-checked against [`index`](Self::index) at
-    /// construction. Owned by `self` and reused by every query path.
+    /// Query vector reused by every query path.
     query_vector: QueryVector<'index>,
     query_params: VecSimQueryParams,
     k: usize,
@@ -141,7 +141,8 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
 // SAFETY: VectorScoreSource is used from a single thread (the query execution
 // thread). The `index`, `timeout`, `own_key` and `key_handle` pointers are non-owning; the
 // constructor contract requires the first two to outlive the source, and the caller keeps the
-// key pointers valid for as long. Everything else is owned and managed by the struct itself.
+// key pointers valid for as long. The query vector is owned or immutably borrowed for the
+// source's lifetime.
 unsafe impl<E: ExpirationChecker + Send> Send for VectorScoreSource<'_, E> {}
 
 impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
@@ -155,9 +156,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     ///
     /// 1. `index` must remain valid for `'index`, which outlives the returned
     ///    `VectorScoreSource<'index>`.
-    /// 2. `query_vector` must satisfy the [`QueryVector`] length invariant for
-    ///    `index`, which VecSim reads in full on every query path (a shorter
-    ///    blob is read out of bounds).
+    /// 2. `query_vector` must satisfy the requirements of [`QueryVector::new`] for `index`.
     /// 3. `timeout` must remain valid for the returned source's lifetime. Its active source may
     ///    change only while no operation on the returned source is running. Operations on one
     ///    source must remain serialized because clock checks mutate the request-owned counter;
@@ -166,7 +165,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     #[expect(clippy::too_many_arguments)]
     pub unsafe fn new(
         index: NonNull<VecSimIndex>,
-        query_vector: Vec<u8>,
+        query_vector: impl Into<Cow<'index, [u8]>>,
         query_params: VecSimQueryParams,
         k: usize,
         timeout: NonNull<QueryRequestLimits>,
@@ -176,8 +175,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     ) -> Self {
         // SAFETY: caller-upheld: `index` is valid for the struct's lifetime.
         let index = unsafe { IndexRef::from_raw(index) };
-        // SAFETY: caller-upheld: `query_vector` satisfies the `QueryVector`
-        // length invariant for `index`, the layout VecSim reads on every query path.
+        // SAFETY: 2 guarantees the input length and layout.
         let query_vector = unsafe { QueryVector::new(index, query_vector) };
         let is_disk = index.is_disk();
         let should_rerank = index.disk_rerank(&query_params) == Some(true);
@@ -390,10 +388,9 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
                     "begin_adhoc called twice without end_adhoc"
                 );
                 // SAFETY: discharges `acquire_shared_locks`' conditions for the
-                // guard's lifetime, which `begin_adhoc`/`end_adhoc` bound:
-                // `query_vector` is owned by `self`, so its heap buffer stays
-                // allocated (1) at a stable address across moves (2), and it is
-                // never mutated while the guard is held (3).
+                // guard's lifetime, which `begin_adhoc`/`end_adhoc` bound. The
+                // blob is either immutably borrowed or owned in a heap allocation,
+                // and we neither replace nor mutate it while the guard is held.
                 *guard = Some(unsafe { self.index.acquire_shared_locks(&self.query_vector) });
             }
             AdhocPathState::Disk { ctx } => {

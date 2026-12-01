@@ -18,7 +18,7 @@ import { parseDiff } from './diff.ts';
 import { hash, type NewFinding, type Repro } from './job.ts';
 import type { Profile, Stage } from './ports.ts';
 import { resolveLocation, checkRefs } from './refs.ts';
-import { runnerList, type Proposal, type Review } from './review.ts';
+import { runnerList, type Proposal, type Review, type Reviewer } from './review.ts';
 
 /** Deletions tried per assessment; each runs the stage's test checks. */
 const MAX_DELETIONS = 3;
@@ -39,6 +39,7 @@ export function toFinding(
     verdict: string;
     proof?: string;
     repro?: Repro;
+    deletion?: string;
     link?: string;
   },
 ): NewFinding {
@@ -54,6 +55,8 @@ export function toFinding(
       .filter(Boolean)
       .join('\n'),
     repro: o.repro,
+    deletion: o.deletion,
+    reviewer: { label: r.label, thread: r.thread },
     links: o.link ? [o.link] : [],
   };
 }
@@ -66,7 +69,7 @@ interface Trial {
 }
 
 /** Applies a patch, runs `checks` with it, and takes it out again; a string if it does not apply. */
-async function withPatch(
+export async function withPatch(
   run: CheckEnv,
   patch: string,
   checks: Check[],
@@ -227,10 +230,69 @@ export async function confirmProposals(
         ...{ stage: o.stage, candidate: o.candidate, blocking, verdict },
         proof: result?.confirmed ? result.proof : undefined,
         repro: result?.confirmed ? p.repro : undefined,
+        deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
         link: r.thread && o.link(r.thread),
       });
       if (earlier === undefined) kept.set(id, findings.push(finding) - 1);
       else if (blocking) findings[earlier] = finding;
+    }
+  return findings;
+}
+
+/**
+ * Whether keeping code is faster than deleting it: every measurement with it below every one
+ * without, or the reverse. Overlapping measurements are inconclusive, however their means fall.
+ */
+export function performanceVerdict(
+  kept: number[],
+  removed: number[],
+): 'faster' | 'slower' | 'inconclusive' {
+  if (Math.max(...kept) < Math.min(...removed)) return 'faster';
+  if (Math.min(...kept) > Math.max(...removed)) return 'slower';
+  return 'inconclusive';
+}
+
+/**
+ * Turns plan review proposals into findings on the stage each names, or the reviewer's first
+ * stage. They cannot be tried, since nothing is built, so every one with a location and scenario
+ * whose references hold blocks: a stage built to a wrong plan is still wrong.
+ */
+export async function planFindings(
+  root: string,
+  reviews: { reviewer: Reviewer; review: Review }[],
+  o: {
+    base: string;
+    stages: Stage[];
+    link: (thread: string) => string;
+    debug: (m: string) => void;
+  },
+): Promise<NewFinding[]> {
+  const findings: NewFinding[] = [];
+  for (const { reviewer, review: r } of reviews)
+    for (const p of r.proposals) {
+      const problems = !(typeof p.location === 'string' && p.location && p.scenario)
+        ? ['it has no location or scenario']
+        : await checkRefs(root, p.refs);
+      if (problems.length) {
+        o.debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+        continue;
+      }
+      const stage = o.stages.includes(p.stage!) ? p.stage! : (reviewer.stages?.[0] ?? o.stages[0]);
+      findings.push({
+        key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
+        source: 'plan',
+        stage,
+        revision: o.base,
+        blocking: true,
+        title: `${r.label} · ${p.location}`,
+        body: [
+          `Problem: ${p.scenario}`,
+          `Fix: ${p.correction}`,
+          'Evidence: raised on the plan before implementation; an amendment is reviewed again',
+        ].join('\n'),
+        reviewer: { label: r.label, thread: r.thread },
+        links: r.thread ? [o.link(r.thread)] : [],
+      });
     }
   return findings;
 }

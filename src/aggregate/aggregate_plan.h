@@ -99,6 +99,7 @@ typedef struct PLN_ArrangeStep {
   PLN_BaseStep base;
   const RLookupKey **sortkeysLK;  // simple array
   const char **sortKeys;          // array_*
+  char *ownedSortKey;             // Score alias owned only by the coordinator-local KNN step
   uint64_t sortAscMap;            // Mapping of ascending/descending. Bitwise
   bool isLimited;                 // Flag if `LIMIT` keyword was used.
   bool runLocal;                  // Indicator that this step should run only local (not in shards)
@@ -263,8 +264,7 @@ PLN_ArrangeStep *NewArrangeStep();
  * as this is the first one to be executed before the rest of the local pipeline.
  * @param pln the local aggregate plan the was built.
  * @param k the number of results to return from this step onward.
- * @param distFieldName the field that stores the vector metric distance of some result from the
- * query vector to sort by it (note that this is owned  by the query node).
+ * @param distFieldName the distance field to sort by; the arrange step takes a copy.
  * @return the newly created step
  */
 PLN_ArrangeStep *AGPLN_AddKNNArrangeStep(AGGPlan *pln, size_t k, const char *distFieldName);

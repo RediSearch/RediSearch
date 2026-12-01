@@ -14432,6 +14432,10 @@ const RETRO = {
     cuts: ['what', 'lines'],
     improvements: ['problem', 'proposal', 'target'],
 };
+/** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */
+const needsApproval = (f) => (f.source === 'review' || f.source === 'plan') && f.blocking;
+/** Whether a finding waits for a human to rule on its dispute. */
+const awaitsRuling = (f) => !f.closed && !!f.dispute?.escalated && !f.dispute.upheld;
 /** A short digest of `parts`, independent of the order of keys in any object among them. */
 function hash(...parts) {
     const sorted = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
@@ -14562,8 +14566,44 @@ function replaceFindings(state, stage, source, failures) {
         insert(state, failure);
     }
 }
-/** Closes a finding the worker may close. On a review thread the reason becomes the reply. */
-function closeFinding(state, id, resolution, reason, evidence) {
+/**
+ * Closes a finding the worker may close. On a review thread the reason becomes the reply. A
+ * no-change of a confirmed reviewer finding closes only once `approvedBy` accepted it.
+ */
+function closeFinding(state, id, resolution, reason, evidence, approvedBy) {
+    const finding = closable(state, id, resolution, reason, evidence);
+    if (resolution === 'no-change' && needsApproval(finding) && !approvedBy)
+        throw new Error(`${id} is a confirmed reviewer finding: its no-change needs approval`);
+    finding.closed = { resolution, reason, evidence, ...(approvedBy && { approvedBy }) };
+    return finding;
+}
+/**
+ * Records the worker's no-change of a confirmed reviewer finding, which stays open until its
+ * reviewer or a human accepts it. Refused once a human must rule, or ruled that it stands.
+ */
+function proposeDismissal(state, id, reason, evidence) {
+    const finding = closable(state, id, 'no-change', reason, evidence);
+    const { upheld, escalated } = finding.dispute ?? {};
+    if (upheld)
+        throw new Error(`${id} stands: ${upheld} ruled it must be fixed`);
+    if (escalated)
+        throw new Error(`${id} awaits a human ruling (${escalated}); fix it or wait`);
+    finding.dispute = { reason: reason, evidence };
+    return finding;
+}
+/** A human's ruling on a disputed finding: `dismiss` closes it, `uphold` leaves it to be fixed. */
+function settleDispute(state, id, ruling, by) {
+    const finding = state.findings[id];
+    if (!finding || !awaitsRuling(finding))
+        throw new Error(`${id} awaits no ruling`);
+    const { reason, evidence } = finding.dispute;
+    if (ruling === 'uphold')
+        finding.dispute.upheld = by;
+    else
+        closeFinding(state, id, 'no-change', reason, evidence, by);
+    return finding;
+}
+function closable(state, id, resolution, reason, evidence) {
     const finding = state.findings[id];
     if (!finding || finding.closed)
         throw new Error(`${id} is not an outstanding finding`);
@@ -14576,7 +14616,6 @@ function closeFinding(state, id, resolution, reason, evidence) {
     if (finding.replies?.length &&
         !(reason?.trim() && reason.length <= 280 && !reason.includes('\n')))
         throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
-    finding.closed = { resolution, reason, evidence };
     return finding;
 }
 /** Outstanding findings the worker has not been shown yet; marks them shown. */
@@ -14590,17 +14629,24 @@ function formatFindings(findings, closeTool) {
     if (!findings.length)
         return '';
     const indent = (text) => text.replace(/^/gm, '   ');
+    const dispute = ({ dispute: d }) => d &&
+        `Your no-change: ${d.reason} ${d.upheld ? `${d.upheld} ruled it stands: fix it.` : d.escalated ? `A human rules on it: ${d.escalated}` : ''}`;
     const items = findings.map((f, i) => [
         `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
         indent(f.body),
+        indent(dispute(f) || ''),
         indent(f.links.join(' ')),
     ]
         .filter((line) => line.trim())
         .join('\n'));
     const any = (test) => findings.some(test);
     const how = [
-        any((f) => f.source === 'review' || f.source === 'comment') &&
+        any((f) => f.source === 'review' || f.source === 'plan' || f.source === 'comment') &&
             `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
+        any((f) => f.source === 'plan') &&
+            'A plan finding challenges the design: fix it in the stage, or amend the plan so its reviewer no longer raises it.',
+        any(needsApproval) &&
+            'A no-change of a confirmed reviewer finding goes to its reviewer, which must accept it; if it rejects it, a human rules.',
         any((f) => f.repro) &&
             "Every later claim re-runs a reproduced finding's test; commit it only if it is a regression test that belongs in the suite.",
         any((f) => f.replies?.length) &&
@@ -14628,7 +14674,7 @@ function runReport(state) {
         '',
         `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants, ${(job.former?.length ?? 0) + 1} worker threads.`,
         `- ${assessed.join('; ')}.`,
-        `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'comment', 'check', 'ci'])}. ` +
+        `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
             `${confirmed} of ${reviewed} reviewer findings confirmed or citing a rule.`,
         `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
     ];
@@ -15269,7 +15315,8 @@ and was often drunk or high while working. Their code has broken production befo
 trust any of it: assume every line is wrong until you have checked it yourself. Anything you
 miss ships.
 
-The plugin runs the checks and judges their results; do not review check logs or build output.
+The plugin runs the checks and judges their results; do not review check logs or build output,
+unless a dispute names logs for you to judge.
 Read the diff and the code it touches; follow callers and other modules only as far as a finding
 needs, with Grep before Read, so your context holds the change rather than the codebase.
 You cannot run commands; the plugin runs your reproductions for you.`;
@@ -15322,13 +15369,83 @@ ${o.stat}
 \`\`\`
 
 These checks passed: ${checks.map((c) => `\`${c.command}\``).join(', ')}.
-
+${o.notes ? `\n${o.notes}\n` : ''}
 Repository rules are in ${o.profile.ruleFiles}.
+
+## The plan
+
+The plan is the author's design, not a specification to accept: a defect it prescribes or defers
+is still a defect, so raise it.
+
+${describePlan(o.plan, o.profile)}
+`;
+}
+const PLAN_ROLE = `You are an independent, read-only reviewer of a design, before any of it is
+built. The author's plan reads well and may still be wrong; anything you let through gets built,
+reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
+the code it will call, as far as a finding needs, with Grep before Read.`;
+const planReplyFormat = (stages) => `
+Reply with only a JSON object:
+{"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
+  "location": "the part of the plan, e.g. structure, interfaces or stages.<name>.body",
+  "scenario": "what goes wrong if the stages are built as planned",
+  "correction": "the smallest change to the plan that avoids it",
+  "refs": [{"path": "file relative to the workspace root", "line": 12}]}]}
+\`refs\` may be empty, but a ref that does not hold discards its finding. Each finding blocks its
+stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
+not wording; report each once; return {"findings": []} when the plan holds.`;
+/** What a plan reviewer reads first: the plan, with every stage's PR as it will be published. */
+function planBrief(o) {
+    const prs = o.profile.stages.map(({ name }) => {
+        const { deliverable, title, body } = o.plan.stages[name];
+        return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
+    });
+    return `# Plan review, before any stage is built
+
+Review the design, not whether code will follow it: no code exists yet. Read the code the plan
+ports from the working tree.
+
+## Stages and their PRs
+
+${prs.join('\n\n')}
 
 ## The plan
 
 ${describePlan(o.plan, o.profile)}
 `;
+}
+/**
+ * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
+ * asked about each amendment. A reviewer that fails twice throws, because then the plan is
+ * unreviewed.
+ */
+async function reviewPlan(host, o) {
+    const stages = o.profile.stages.map((s) => s.name);
+    const brief = planBrief(o);
+    const amended = `# Plan amended
+
+The author amended the plan; all of it follows. Raise again, worded as before, each of your
+earlier findings it does not address, and drop those it does. Raise new findings only on what
+changed. Reply in the same JSON format.
+
+${brief}`;
+    const reviews = await Promise.all(o.profile.reviewers
+        .filter((r) => r.plan)
+        .map(async (reviewer) => {
+        const thread = o.prior?.find((r) => r.reviewer === reviewerLabel('plan', reviewer))?.thread;
+        const review = await runReviewer(host, {
+            ...{ reviewer, stage: 'plan', owner: o.owner, signal: o.signal, timeoutMs: o.timeoutMs },
+            brief,
+            role: `${PLAN_ROLE}\n\n${reviewer.plan}\n${planReplyFormat(stages)}`,
+            resume: thread ? { thread, message: amended } : undefined,
+        });
+        o.debug(`${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`);
+        return { reviewer, review };
+    }));
+    const failed = reviews.filter((r) => r.review.error);
+    if (failed.length && !o.signal.aborted)
+        throw new Error(`${failed.map((r) => `${r.review.label} reviewer failed (${r.review.error})`).join('; ')}. The plan was not recorded; call it again.`);
+    return reviews;
 }
 /**
  * What a reviewer is asked once the author answered it: the change since, not the stage again, so
@@ -15349,9 +15466,58 @@ Review the change, not the whole stage again:
   breaks memory safety or loses data: raise those wherever they are.
 - If a fix draws a new problem in the same hunk, raise it once as a design decision, naming the
   trade-off, rather than a third variation of the same concern.
-
+${o.notes ? `\n${o.notes}\n` : ''}
 Reply in the same JSON format. An empty list is a good outcome.
 `;
+}
+/**
+ * What the reviewer that raised a confirmed finding is asked when the author proposes to leave
+ * it unchanged. It gets one exchange: a rejection goes to a human, not back to the author.
+ */
+function disputeBrief(f) {
+    const cited = f.dispute.evidence.map((r) => `\`${r.path}${r.line ? `:${r.line}` : ''}\`${r.test ? ` (${r.test})` : ''}`);
+    const p = f.dispute.performance;
+    return `# Dispute: ${f.id}, ${f.title}
+
+You raised this finding, and the plugin confirmed it:
+
+${f.body}
+
+The author proposes to change nothing:
+
+> ${f.dispute.reason}
+
+They cite ${cited.join(', ')}. Read what they cite and check the claim yourself. Accept only if
+the finding does not apply as you raised it; a reason that only asserts a benefit, without
+evidence you can check, is not enough. If you reject it, a human decides; the author does not
+answer again.
+${p ? measurementSection(p) : ''}
+Reply with only a JSON object: {"accept": true or false, ${p ? '"exercised": true or false, ' : ''}"reason": "one or two sentences"}
+`;
+}
+function measurementSection(p) {
+    const values = (v) => v.map((x) => x.toPrecision(4)).join(', ');
+    return `
+## Measurement
+
+The author keeps the code for speed. The plugin ran \`${p.benchmark}\` ${p.kept.length} times with
+the code and ${p.removed.length} times with your deletion applied, alternating, reading the statistic
+the benchmark gate judges (lower is faster): with the code ${values(p.kept)}; without it
+${values(p.removed)}. Every run with the code was faster than every run without it.
+
+The author says the input at \`${p.input.path}${p.input.line ? `:${p.input.line}` : ''}\` exercises the code. Trace it: set
+"exercised" to true only if that input reaches the code your deletion removes, on the path the
+author says it speeds up; an input that leaves that path early does not. For this dispute you may
+read the benchmark logs: ${p.logs.map((l) => `\`${l}\``).join(', ')}.
+`;
+}
+/** A reviewer's answer to {@link disputeBrief}; throws if it holds no readable verdict. */
+function parseVerdict(text) {
+    const json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+    if (typeof json.accept !== 'boolean')
+        throw new Error('the reply has no accept verdict');
+    const exercised = typeof json.exercised === 'boolean' ? json.exercised : undefined;
+    return { accept: json.accept, exercised, reason: String(json.reason ?? '').trim() };
 }
 /** The proposals in a reviewer's reply; throws if it holds no readable verdict. */
 function parseProposals(text) {
@@ -15443,6 +15609,8 @@ function toFinding(r, p, o) {
             .filter(Boolean)
             .join('\n'),
         repro: o.repro,
+        deletion: o.deletion,
+        reviewer: { label: r.label, thread: r.thread },
         links: o.link ? [o.link] : [],
     };
 }
@@ -15583,12 +15751,59 @@ async function confirmProposals(run, rules, reviews, o) {
                 ...{ stage: o.stage, candidate: o.candidate, blocking, verdict },
                 proof: result?.confirmed ? result.proof : undefined,
                 repro: result?.confirmed ? p.repro : undefined,
+                deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
                 link: r.thread && o.link(r.thread),
             });
             if (earlier === undefined)
                 kept.set(id, findings.push(finding) - 1);
             else if (blocking)
                 findings[earlier] = finding;
+        }
+    return findings;
+}
+/**
+ * Whether keeping code is faster than deleting it: every measurement with it below every one
+ * without, or the reverse. Overlapping measurements are inconclusive, however their means fall.
+ */
+function performanceVerdict(kept, removed) {
+    if (Math.max(...kept) < Math.min(...removed))
+        return 'faster';
+    if (Math.min(...kept) > Math.max(...removed))
+        return 'slower';
+    return 'inconclusive';
+}
+/**
+ * Turns plan review proposals into findings on the stage each names, or the reviewer's first
+ * stage. They cannot be tried, since nothing is built, so every one with a location and scenario
+ * whose references hold blocks: a stage built to a wrong plan is still wrong.
+ */
+async function planFindings(root, reviews, o) {
+    const findings = [];
+    for (const { reviewer, review: r } of reviews)
+        for (const p of r.proposals) {
+            const problems = !(typeof p.location === 'string' && p.location && p.scenario)
+                ? ['it has no location or scenario']
+                : await checkRefs(root, p.refs);
+            if (problems.length) {
+                o.debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+                continue;
+            }
+            const stage = o.stages.includes(p.stage) ? p.stage : (reviewer.stages?.[0] ?? o.stages[0]);
+            findings.push({
+                key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
+                source: 'plan',
+                stage,
+                revision: o.base,
+                blocking: true,
+                title: `${r.label} · ${p.location}`,
+                body: [
+                    `Problem: ${p.scenario}`,
+                    `Fix: ${p.correction}`,
+                    'Evidence: raised on the plan before implementation; an amendment is reviewed again',
+                ].join('\n'),
+                reviewer: { label: r.label, thread: r.thread },
+                links: r.thread ? [o.link(r.thread)] : [],
+            });
         }
     return findings;
 }
@@ -15775,6 +15990,12 @@ function stateFile(o) {
  */
 /** How long one assessment's checks and reviewers may take. */
 const ASSESSMENT_MINUTES = 90;
+/** How long a reviewer may take to decide a disputed finding. */
+const DISPUTE_MINUTES = 20;
+/** Runs of a disputed benchmark with the code, and as many with its deletion. */
+const MEASUREMENT_ROUNDS = 3;
+/** A no-change reason that rests on speed, which then needs a measurement. */
+const PERFORMANCE_CLAIM = /\b(perf(ormance)?|fast(er)?|speed(s|up)?|slow(er|down)?|vectori[sz]\w*|simd|hot ?path|benchmark\w*|latency|throughput|cache)\b/i;
 const REF_SCHEMA = {
     type: 'object',
     properties: { path: { type: 'string' }, line: { type: 'number' }, test: { type: 'string' } },
@@ -15824,17 +16045,18 @@ function engine(o) {
     const operations = [
         {
             name: 'plan',
-            description: `Record or amend the plan ${policy} describe. Amending invalidates every admission and keeps the budget.`,
+            description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
-            run: (input, thread) => enqueue(tool('plan'), async () => {
+            run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
                 const errors = validatePlan(plan, profile);
+                let base = '';
                 if (!errors.length) {
                     inStageOrder(plan);
                     const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
                     const forge = o.forge(plan.repository);
                     errors.push(...(await forge.checkRemote({ remote: plan.remote, branches })));
-                    const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+                    base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
                     errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
                 }
                 if (errors.length)
@@ -15848,8 +16070,11 @@ function engine(o) {
                     throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
                 state.job.plan = plan;
                 state.job.planHash = hash(plan);
+                // Recording the same plan again only reviews it if it never was, as for an older job.
+                if (state.job.planReviewed !== state.job.planHash)
+                    await reviewDesign(state, base, signal);
                 await save(state);
-                return `${follow}. ${summary(state)}`;
+                return newFindingsMessage(state, `${follow}. ${summary(state)}`);
             }),
         },
         {
@@ -15879,7 +16104,7 @@ function engine(o) {
         },
         {
             name: 'close',
-            description: 'Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. Failed checks and CI close themselves.',
+            description: "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
             schema: {
                 type: 'object',
                 properties: {
@@ -15890,14 +16115,36 @@ function engine(o) {
                         description: 'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
                     },
                     evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
+                    performance: {
+                        type: 'object',
+                        description: 'Required when a no-change of a confirmed deletion rests on speed: the plugin benchmarks the code against its deletion. One assessment.',
+                        properties: {
+                            benchmark: {
+                                type: 'string',
+                                description: 'The benchmark of the stage bench check that measures the claim',
+                            },
+                            input: { ...REF_SCHEMA, description: "Where that benchmark's input is defined" },
+                        },
+                        required: ['benchmark', 'input'],
+                    },
                 },
                 required: ['id', 'resolution', 'evidence'],
             },
-            run: (input, thread) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
+            run: (input, thread, signal) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
                 const { id, resolution, reason, evidence } = input;
                 const problems = await checkRefs(root, evidence);
                 if (problems.length)
                     throw new Error(`The evidence does not hold:\n- ${problems.join('\n- ')}`);
+                const open = state.findings[id];
+                if (resolution === 'no-change' && open && !open.closed && needsApproval(open)) {
+                    const { performance } = input;
+                    if (!performance && PERFORMANCE_CLAIM.test(reason ?? ''))
+                        throw new Error(`The reason rests on performance: pass \`performance\` so the plugin measures it, or argue ${id} on other grounds`);
+                    const finding = proposeDismissal(state, id, reason, evidence);
+                    if (performance)
+                        finding.dispute.performance = await measure(state, finding, performance, signal);
+                    return dispute(state, finding, signal);
+                }
                 const finding = closeFinding(state, id, resolution, reason, evidence);
                 // The admitted candidate does not contain the fix, so the stage must be claimed again.
                 if (resolution === 'fixed')
@@ -16011,8 +16258,15 @@ function engine(o) {
                     return void (await save(state));
             }
             const now = progressMark(state);
+            const disputed = outstanding(state)
+                .filter(awaitsRuling)
+                .map((f) => f.id);
             const reason = stopReason(job) ??
-                (job.continued === now ? 'the last continued turn made no progress' : '');
+                (disputed.length
+                    ? `${disputed.join(', ')} await a human ruling on a disputed no-change`
+                    : job.continued === now
+                        ? 'the last continued turn made no progress'
+                        : '');
             if (reason) {
                 debug(`stopped: ${reason}`);
                 return { stop: reason };
@@ -16033,6 +16287,8 @@ function engine(o) {
     async function claim(state, stage, revision, signal) {
         const { job } = state;
         delete job.blocked;
+        if (job.planReviewed !== job.planHash)
+            throw new Error(`The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
@@ -16092,6 +16348,28 @@ function engine(o) {
             stages.indexOf(stage) === (job.former?.length ?? 0)
             ? `${result}\n\nThe plugin will hand the job to a fresh worker when this turn ends. Report the admission without making further changes to the checkout.`
             : result;
+    }
+    /**
+     * Has the reviewers that review plans challenge its design before any stage is built, or, after
+     * an amendment, asks the same threads again. Their findings replace the open ones of the last
+     * plan review: one a reviewer no longer raises closes.
+     */
+    async function reviewDesign(state, base, signal) {
+        const { job } = state;
+        const timeoutMs = ASSESSMENT_MINUTES * 60_000;
+        const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
+        const reviews = await reviewPlan(host, {
+            ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+            ...{ signal: stop, timeoutMs, debug },
+        });
+        stop.throwIfAborted();
+        const findings = await planFindings(root, reviews, {
+            ...{ base, stages, link: host.threadUrl, debug },
+        });
+        for (const stage of stages)
+            replaceFindings(state, stage, 'plan', findings.filter((f) => f.stage === stage));
+        job.planReviewers = reviews.map(({ review: r }) => ({ reviewer: r.label, thread: r.thread }));
+        job.planReviewed = job.planHash;
     }
     /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
     async function stageBase(state, stage, candidate) {
@@ -16185,6 +16463,7 @@ function engine(o) {
                     prior,
                 },
                 ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+                notes: profile.describeChange?.(parseDiff(text)),
                 ...{ signal: stop, timeoutMs, debug },
             });
         }
@@ -16301,6 +16580,106 @@ ${describePlan(job.plan, profile)}`;
             return '';
         }
     }
+    // ## Disputed findings
+    //
+    // The worker may not dismiss a confirmed reviewer finding on its own say-so: the reviewer that
+    // raised it gets one exchange, and a rejection or an unreachable reviewer goes to a human.
+    /** Asks the finding's reviewer to accept the worker's proposed no-change, recorded on `f`. */
+    async function dispute(state, f, signal) {
+        const escalate = (why) => {
+            f.dispute.escalated = why;
+            debug(`${f.id} escalated: ${why}`);
+            return `${f.id} stays open and blocking: ${why}. A human rules on it; meanwhile fix it, or work on what it does not block.`;
+        };
+        const p = f.dispute.performance;
+        // Only a speedup is put to the reviewer: an inconclusive measurement is not one.
+        if (p && p.verdict !== 'faster')
+            return escalate(`the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`);
+        const thread = f.reviewer?.thread;
+        if (!thread)
+            return escalate('no reviewer thread is on record for it');
+        let verdict;
+        try {
+            const timeoutMs = DISPUTE_MINUTES * 60_000;
+            const cancel = AbortSignal.any([signal, o.disposed]);
+            const reply = await host.ask(thread, disputeBrief(f), { signal: cancel, timeoutMs });
+            cancel.throwIfAborted();
+            verdict = parseVerdict(reply);
+        }
+        catch (error) {
+            if (signal.aborted || o.disposed.aborted)
+                throw error;
+            return escalate(`its reviewer could not be asked (${error})`);
+        }
+        if (!verdict.accept)
+            return escalate(`its reviewer rejected it: ${verdict.reason}`);
+        if (p && verdict.exercised !== true)
+            return escalate(`its reviewer did not find that the benchmark input exercises the code: ${verdict.reason}`);
+        const { reason, evidence } = f.dispute;
+        closeFinding(state, f.id, 'no-change', reason, evidence, host.threadUrl(thread));
+        return `Closed ${f.id}: its reviewer accepted the no-change (${verdict.reason}). ${outstanding(state).length} outstanding.`;
+    }
+    /**
+     * Measures a performance claim against the finding's confirmed deletion: the stage's bench
+     * check, run alternately with the code and without it, read through the judge the benchmark
+     * gate uses. Costs one assessment.
+     */
+    async function measure(state, f, claim, signal) {
+        const { job } = state;
+        const benchmark = typeof claim?.benchmark === 'string' ? claim.benchmark.trim() : '';
+        if (!benchmark)
+            throw new Error('performance needs the benchmark that measures the claim');
+        const problems = await checkRefs(root, [claim?.input]);
+        if (problems.length)
+            throw new Error(`performance needs the input that exercises the code: ${problems.join('; ')}`);
+        if (!f.deletion)
+            throw new Error(`${f.id} records no deletion to measure, so its no-change cannot rest on speed`);
+        const bench = job.plan.stages[f.stage].checks.filter((c) => c.kind === 'bench');
+        if (!bench.length)
+            throw new Error(`${f.stage} has no bench check to measure with`);
+        const stopped = stopReason(job);
+        if (stopped)
+            throw new Error(`Stopped: ${stopped}. Fix ${f.id} or report where the work stands.`);
+        const candidate = await vcs.currentRevision();
+        const stop = AbortSignal.any([
+            ...[signal, o.disposed],
+            AbortSignal.timeout(ASSESSMENT_MINUTES * 60_000),
+        ]);
+        const base = join(o.dir, 'runs', `${job.used + 1}-${f.id}-performance`);
+        const kept = [];
+        const removed = [];
+        const logs = [];
+        const run = async (side, i) => {
+            const dir = join(base, `${side}-${i}`);
+            await mkdir(dir, { recursive: true });
+            const env = {
+                ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
+                vars: { CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
+            };
+            const results = side === 'kept' ? await runChecks(env, bench) : await withPatch(env, f.deletion, bench);
+            stop.throwIfAborted();
+            if (typeof results === 'string')
+                throw new Error(`${f.id}'s deletion: ${results}`);
+            // A stage may have several bench checks; the claim names a benchmark of any of them.
+            const result = results.find((r) => r.measurements?.[benchmark] !== undefined);
+            if (!result) {
+                const problems = results.flatMap((r) => r.problem ? [`\`${r.command}\` ${r.problem}`] : []);
+                throw new Error(`${bench.map((c) => `\`${c.command}\``).join(', ')} measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`);
+            }
+            logs.push(result.log);
+            return result.measurements[benchmark];
+        };
+        await (async () => {
+            for (let i = 0; i < MEASUREMENT_ROUNDS; i++) {
+                kept.push(await run('kept', i));
+                removed.push(await run('removed', i));
+            }
+        })().finally(discardCheckChanges);
+        job.used++;
+        const verdict = performanceVerdict(kept, removed);
+        debug(`${f.id} ${benchmark}: kept [${kept}], removed [${removed}]: ${verdict}`);
+        return { benchmark, input: claim.input, kept, removed, verdict, logs };
+    }
     // ## Forge feedback
     //
     // Comments and CI on the stage PRs become findings; closed comment findings are answered.
@@ -16380,6 +16759,39 @@ ${describePlan(job.plan, profile)}`;
             const state = await load();
             return state && summary(state);
         },
+        /** The findings waiting for a human's ruling, with what the worker and reviewer said. */
+        async disputes() {
+            const state = await loadQuietly();
+            return (state ? outstanding(state).filter(awaitsRuling) : []).map((f) => ({
+                ...{ id: f.id, title: `${f.id} · ${f.stage} · ${f.title}` },
+                details: [
+                    f.body,
+                    `The worker's no-change: ${f.dispute.reason}`,
+                    f.dispute.performance &&
+                        `Measured ${f.dispute.performance.benchmark} (lower is faster): with the code ${f.dispute.performance.kept.join(', ')}; without ${f.dispute.performance.removed.join(', ')}; ${f.dispute.performance.verdict}.`,
+                    `Why a human rules: ${f.dispute.escalated}`,
+                ]
+                    .filter(Boolean)
+                    .join('\n\n'),
+            }));
+        },
+        /**
+         * A human's ruling on a disputed finding, which the worker hears: `dismiss` closes it as
+         * no-change, `uphold` leaves it open for the worker to fix.
+         */
+        settle: (id, ruling, by) => enqueue(`settle ${id} ${ruling}`, async () => {
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            settleDispute(state, id, ruling, by);
+            await save(state);
+            const message = ruling === 'dismiss'
+                ? `${by} dismissed ${id}: it is closed as no-change.`
+                : `${by} ruled that ${id} stands: fix it.`;
+            await host
+                .sendMessage(state.job.owner, `${prefix} ${message}`)
+                .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
+        }),
         /** Grants an operator's further assessments; false when there is no job. */
         grant: (amount, by) => enqueue(`grant ${amount}`, async () => {
             const state = await load();
@@ -16453,7 +16865,7 @@ async function median(file, since) {
  * Judges each Criterion group measured since `since` by the ratio of its `rust` and `c` medians,
  * which may exceed 1 by at most `slowdownPercent`. A group with neither side fresh is an earlier
  * run's, left in the shared target directory. Saves the medians and percentage time differences
- * before another run can overwrite them.
+ * before another run can overwrite them, and reports each group's ratio as its measurement.
  */
 async function judgeBenchmarks(dirs, since, slowdownPercent) {
     const measurements = [];
@@ -16490,6 +16902,7 @@ async function judgeBenchmarks(dirs, since, slowdownPercent) {
         return `| ${label} | ${c.toPrecision(6)} | ${rust.toPrecision(6)} | ${delta > 0 ? '+' : ''}${delta.toFixed(2)}% |`;
     });
     return {
+        measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
         problem: slow.length
             ? `is slower than C beyond ${limit.toFixed(2)}x: ${slow.join(', ')}`
             : undefined,
@@ -16777,6 +17190,49 @@ function unnumberedSafetySections(text) {
         return !body.some((l) => /^\s*\/\/\/\s*\d+\./.test(l));
     }).length;
 }
+/** A line of code that switches code off, or changes it, under Miri: `cfg` or `cfg_attr` on `miri`. */
+function excludesUnderMiri(line) {
+    const code = line.replace(/\/\/.*$/, '');
+    return /\bcfg(_attr)?!?\s*\(/.test(code) && /\bmiri\b/.test(code);
+}
+/**
+ * Miri exclusions with no comment naming Miri beside them, or directly above them past the
+ * attributes in between: nothing says why Miri cannot check that code.
+ */
+function unexplainedMiriExclusions(text) {
+    const lines = text.split('\n');
+    return lines.filter((line, i) => {
+        if (!excludesUnderMiri(line))
+            return false;
+        if (/\/\/.*\bmiri\b/i.test(line))
+            return false;
+        let j = i - 1;
+        while (j >= 0 && /^\s*#!?\[/.test(lines[j]))
+            j--;
+        for (; j >= 0 && /^\s*\/\//.test(lines[j]); j--)
+            if (/\bmiri\b/i.test(lines[j]))
+                return false;
+        return true;
+    }).length;
+}
+/**
+ * The Miri exclusions a change adds to `layout`'s Rust, for reviewers to judge: Miri checks
+ * none of the code they switch off.
+ */
+function miriExclusionNote(layout, files) {
+    const added = files
+        .filter((f) => f.path.startsWith(layout.workspace) && f.path.endsWith('.rs'))
+        .flatMap((f) => f.added.filter(excludesUnderMiri).map((l) => `- \`${f.path}\`: \`${l.trim()}\``));
+    if (!added.length)
+        return;
+    return `## Miri exclusions this stage adds
+
+Miri checks none of the code each one switches off. Check that the comment beside it says why
+Miri cannot run that code and that the reason holds: one that only saves time, where smaller
+inputs under \`cfg(miri)\` would do, or that hides undefined behavior, is a finding.
+
+${added.join('\n')}`;
+}
 /** The house rules of any Rust a port adds, as far as a pattern catches them. */
 function rustHouseRules(layout) {
     const rust = (path) => path.startsWith(layout.workspace) && path.endsWith('.rs');
@@ -16812,6 +17268,12 @@ function rustHouseRules(layout) {
             applies: (path) => layout.isPure(path) && !layout.isTest(path),
             count: (text) => countMatches(text, /\bextern\s+"C"|#\[(unsafe\()?no_mangle\b/g),
             message: 'adds C ABI items to a pure crate; they belong in its FFI crate',
+        },
+        {
+            // Tests included: an excluded test is code Miri never checks.
+            applies: rust,
+            count: unexplainedMiriExclusions,
+            message: 'adds a Miri exclusion without a comment beside or above it saying why Miri cannot run that code',
         },
         {
             // Declarations only: tests may still define stubs for C symbols they do not exercise.
@@ -17106,7 +17568,9 @@ async function orphanedExports(layout, files, tracked, read) {
 }
 /**
  * The reviewers of the `stages` that write Rust: correctness against the plan, and idiomatic Rust
- * checked against `guides` rule by rule, citing `ruleFiles`.
+ * checked against `guides` rule by rule, citing `ruleFiles`. Before any stage is built, each
+ * challenges the plan's ownership boundaries, which a stage review against the plan would
+ * otherwise take as given.
  */
 const portReviewers = (guides, ruleFiles, stages) => [
     {
@@ -17129,6 +17593,13 @@ At the FFI boundary, check every pointer for three things separately, because on
 another: initialization (writable memory may be uninitialized, so write through the raw pointer
 instead of making a reference to it), aliasing (no reference may overlap another live one or
 outlive what it points to), and ownership (who frees it, with which allocator, exactly once).`,
+        plan: `Challenge who owns what across the C boundary:
+- Every foreign resource the Rust holds, such as a C allocation or a handle a C library creates
+  and deletes: which Rust type owns it, so that its Drop releases it exactly once on every path,
+  a panic unwinding through the caller included. Creating and deleting it by hand at call sites,
+  or leaving its owner to a later stage while earlier code already holds it, is a finding.
+- Every API that takes or returns C strings or buffers: it exposes the logical length, terminator
+  excluded, so no caller subtracts one. A slice or length that includes the NUL is a finding.`,
     },
     {
         name: 'Idiomatic Rust',
@@ -17141,6 +17612,16 @@ line of the rule a finding breaks, in ${ruleFiles}. Matters of taste cite no rul
 A property test must state an invariant the implementation does not spell out, such as a round
 trip, an ordering, or agreement with a simpler model. One that restates the implementation's
 expression proves nothing: give it a deletion patch.`,
+        plan: `Challenge where the code will live:
+- Benchmarks, tests and production use one reusable, safe implementation. A benchmark or test
+  that sets up the C or a foreign resource by hand, with its own unsafe calls, duplicates what
+  production needs and leaves the production path untested: a finding.
+- Pure logic stays in the pure crate, free of C types; creating, calling and releasing C lives in
+  one safe wrapper at the C boundary. Moving ownership into the pure crate, or a trait with a
+  single implementation standing in for a backend, is a finding: use the concrete type.
+- Every deferral, something a stage leaves to a later one, says why it cannot be done earlier,
+  and the PR body of the stage that defers it names what is deferred and to which stage. An
+  unjustified deferral, or one a PR body hides, is a finding.`,
     },
 ];
 
@@ -17318,6 +17799,7 @@ const profile = {
             : deletedCTests(layout, o.files).map((t) => `${t.path}::${t.name} is deleted; only swap deletes C tests, as replacedTests`)),
     ],
     describePlan: (plan) => describePortPlan(plan, 'swap'),
+    describeChange: (files) => miriExclusionNote(layout, files),
 };
 
 /*
@@ -17419,6 +17901,34 @@ function plugin (amp) {
         if (amount > 0)
             await port.grant(amount, amp.system.user?.email ?? 'unknown');
     });
+    amp.registerCommand('settle', {
+        title: 'Settle a disputed finding',
+        category: profile.name,
+        description: 'Operator-only ruling on a no-change a reviewer rejected or could not judge',
+    }, async (ctx) => {
+        const disputes = await port.disputes();
+        if (!disputes.length)
+            return ctx.ui.notify('No finding awaits a ruling');
+        const title = await ctx.ui.select({
+            title: 'Which disputed finding?',
+            options: disputes.map((d) => d.title),
+            requireHuman: true,
+        });
+        const chosen = disputes.find((d) => d.title === title);
+        if (!chosen)
+            return;
+        const DISMISS = 'Dismiss: close it as no-change';
+        const ruling = await ctx.ui.select({
+            title: `Rule on ${chosen.id}`,
+            message: chosen.details,
+            options: [DISMISS, 'Uphold: the worker must fix it'],
+            requireHuman: true,
+        });
+        if (!ruling)
+            return;
+        const by = amp.system.user?.email ?? 'an operator';
+        await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
+    });
     amp.on('agent.start', async (event) => {
         const content = await port.startTurn(event.thread.id);
         return content ? { message: { content, display: true } } : {};
@@ -17427,8 +17937,12 @@ function plugin (amp) {
         if (event.status !== 'done')
             return;
         const next = await port.endTurn(event.thread.id);
-        if (next && 'stop' in next)
-            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}`).catch(() => { });
+        if (next && 'stop' in next) {
+            const settle = (await port.disputes()).length
+                ? ` Rule with ${profile.name}: Settle a disputed finding.`
+                : '';
+            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${settle}`).catch(() => { });
+        }
         // The progress check is the bound; Amp's default cap of 5 would stop a healthy job.
         if (next)
             return { action: 'continue', userMessage: next.continue, maxContinuations: 1000 };
