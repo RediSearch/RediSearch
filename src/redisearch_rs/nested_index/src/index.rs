@@ -175,6 +175,24 @@ impl NestedIndex {
                 return Err(IndexError::NotANumber { element: i });
             }
         }
+        // Every new value of a level takes the next ordinal: a document whose new values would
+        // not fit is rejected before anything is written.
+        for (level, dictionary) in self.dictionaries.iter().enumerate() {
+            let new: BTreeSet<&[u8]> = elements
+                .iter()
+                .map(|e| match (level < e.path.len(), e.value) {
+                    (true, _) => e.path[level],
+                    (false, TerminalValue::Tag(t)) => t.as_bytes(),
+                    (false, TerminalValue::Numeric(_)) => {
+                        unreachable!("only a TAG terminal is a key level")
+                    }
+                })
+                .filter(|value| dictionary.get(value).is_none())
+                .collect();
+            if !dictionary.has_room_for(new.len()) {
+                return Err(IndexError::TooManyValues { level });
+            }
+        }
         for (level, definition) in self.levels.iter().enumerate() {
             let Some(max) = definition.max_cardinality() else {
                 continue;
@@ -493,3 +511,49 @@ impl NestedIndex {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index_with_room(max: u32) -> NestedIndex {
+        let mut index = NestedIndex::new(
+            vec![TagLevel::new()],
+            TerminalKind::Numeric(FloatCompression::Off),
+        )
+        .unwrap();
+        index.dictionaries[0] = LevelDictionary::with_max_ordinal(max);
+        index
+    }
+
+    fn doc(index: &mut NestedIndex, doc: DocId, tags: &[&str]) -> Result<IndexDelta, IndexError> {
+        let paths: Vec<[&[u8]; 1]> = tags.iter().map(|t| [t.as_bytes()]).collect();
+        let elements: Vec<Element<'_>> = paths
+            .iter()
+            .map(|path| Element {
+                path,
+                value: TerminalValue::Numeric(1.0),
+            })
+            .collect();
+        index.index_document(doc, &elements)
+    }
+
+    #[test]
+    fn a_document_needing_more_ordinals_than_are_left_is_rejected_whole() {
+        let mut index = index_with_room(3);
+        doc(&mut index, 1, &["a", "b"]).unwrap();
+        // Two new values, one ordinal left: nothing of the document is indexed.
+        assert_eq!(
+            doc(&mut index, 2, &["a", "c", "d"]),
+            Err(IndexError::TooManyValues { level: 0 })
+        );
+        assert_eq!(index.num_records(), 2);
+        assert_eq!(index.num_values(0), 2);
+        // Known values still index, and so does one new value that fits.
+        doc(&mut index, 3, &["a", "b", "c"]).unwrap();
+        assert_eq!(index.num_records(), 5);
+        assert_eq!(
+            doc(&mut index, 4, &["e"]),
+            Err(IndexError::TooManyValues { level: 0 })
+        );
+    }
+}

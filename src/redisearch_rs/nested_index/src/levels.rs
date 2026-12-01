@@ -24,7 +24,7 @@ use numeric_range_tree::TupleKey;
 use crate::Constraint;
 
 /// The ordinals of one tag level.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct LevelDictionary {
     /// Value to ordinal, in byte order, so a prefix is one range.
     by_value: BTreeMap<Box<[u8]>, u32>,
@@ -32,6 +32,19 @@ pub(crate) struct LevelDictionary {
     values: Vec<Option<Box<[u8]>>>,
     /// Indexed by `ordinal - 1`: how many records use it.
     records: Vec<u32>,
+    /// The largest ordinal the dictionary hands out: [`u32::MAX`], lowered by tests.
+    max_ordinal: u32,
+}
+
+impl Default for LevelDictionary {
+    fn default() -> Self {
+        Self {
+            by_value: BTreeMap::new(),
+            values: Vec::new(),
+            records: Vec::new(),
+            max_ordinal: u32::MAX,
+        }
+    }
 }
 
 impl LevelDictionary {
@@ -45,11 +58,28 @@ impl LevelDictionary {
         self.by_value.get(value).copied()
     }
 
-    /// The ordinal of `value`, interning it if it is new. `None` once every `u32` has been
+    /// Whether `n` more values can be interned before the ordinals run out.
+    pub(crate) const fn has_room_for(&self, n: usize) -> bool {
+        self.values.len().saturating_add(n) <= self.max_ordinal as usize
+    }
+
+    /// A dictionary that hands out ordinals up to `max` only, to reach exhaustion in tests.
+    #[cfg(test)]
+    pub(crate) fn with_max_ordinal(max: u32) -> Self {
+        Self {
+            max_ordinal: max,
+            ..Self::default()
+        }
+    }
+
+    /// The ordinal of `value`, interning it if it is new. `None` once every ordinal has been
     /// handed out.
     pub(crate) fn intern(&mut self, value: &[u8]) -> Option<u32> {
         if let Some(&ordinal) = self.by_value.get(value) {
             return Some(ordinal);
+        }
+        if !self.has_room_for(1) {
+            return None;
         }
         let ordinal = u32::try_from(self.values.len() + 1).ok()?;
         let value: Box<[u8]> = value.into();
@@ -232,6 +262,18 @@ mod tests {
         assert_eq!(d.get(b"red"), None);
         assert_eq!(d.len(), 1);
         assert_eq!(d.intern(b"red"), Some(3));
+    }
+
+    #[test]
+    fn a_full_dictionary_hands_out_no_more_ordinals() {
+        let mut d = LevelDictionary::with_max_ordinal(2);
+        assert_eq!(d.intern(b"a"), Some(1));
+        assert!(d.has_room_for(1));
+        assert_eq!(d.intern(b"b"), Some(2));
+        assert!(!d.has_room_for(1));
+        assert_eq!(d.intern(b"c"), None);
+        // A known value still resolves.
+        assert_eq!(d.intern(b"a"), Some(1));
     }
 
     #[test]

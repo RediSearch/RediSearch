@@ -27,7 +27,7 @@ pub enum IndexError {
         element: usize,
     },
     /// A level has interned as many values as an ordinal can number.
-    #[error("level {level} has no ordinals left")]
+    #[error("level {level} has used every ordinal for its values")]
     TooManyValues {
         /// The level.
         level: usize,
