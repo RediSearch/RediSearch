@@ -25,15 +25,21 @@ extern crate redisearch_rs;
 #[cfg(test)]
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
+pub mod disk;
 pub mod query;
+pub mod range_index;
 pub mod range_iterator;
 pub mod reducer;
 pub mod score_batch;
 pub mod source;
 
-pub use query::new_numeric_top_k_query_iterator;
-pub use range_iterator::NumericRangeIterator;
-pub use reducer::{HeapReserveError, new_numeric_top_k};
+pub use disk::DiskRangeIndex;
+pub use query::{
+    DiskNumericTopKError, new_disk_numeric_top_k_query_iterator, new_numeric_top_k_query_iterator,
+};
+pub use range_index::NumericRangeIndex;
+pub use range_iterator::{NumericRangeIterator, NumericTreeRef};
+pub use reducer::{HeapReserveError, new_numeric_top_k, new_numeric_top_k_over};
 pub use score_batch::NumericScoreBatch;
 pub use source::{AllValid, DocValidity, NumericOptimizerMode, NumericScoreSource};
 
@@ -65,7 +71,8 @@ pub type NumericTopKIterator<
     E = NoOpChecker,
     T = NoTimeoutChecker,
     I = CRQEIterator,
-> = TopKIterator<'index, NumericScoreSource<'index, V, E, T>, I, RuntimeOrder>;
+    R = NumericTreeRef<'index>,
+> = TopKIterator<'index, NumericScoreSource<'index, V, E, T, R>, I, RuntimeOrder>;
 
 /// Construct an unfiltered [`NumericTopKIterator`] (no filter child).
 ///
@@ -78,10 +85,11 @@ pub fn new_numeric_top_k_unfiltered<
     V: DocValidity + 'index,
     E: ExpirationChecker + 'index,
     T: TimeoutContext + 'index,
+    R: NumericRangeIndex<'index> + 'index,
 >(
-    source: NumericScoreSource<'index, V, E, T>,
+    source: NumericScoreSource<'index, V, E, T, R>,
     k: NonZeroUsize,
-) -> NumericTopKIterator<'index, V, E, T> {
+) -> NumericTopKIterator<'index, V, E, T, CRQEIterator, R> {
     let heap = TopKHeap::new(k, RuntimeOrder::new(source.ascending()));
     assemble(source, None, heap)
 }
@@ -91,16 +99,17 @@ pub fn new_numeric_top_k_unfiltered<
 /// Uses [`TopKMode::Batches`]: the source's batch is intersected with the
 /// child filter, and the heap keeps the top `k` by numeric value. The sort
 /// direction is taken from the `source` (`SORTBY field ASC`/`DESC`).
-pub fn new_numeric_top_k_filtered<'index, V, E, T, C>(
-    source: NumericScoreSource<'index, V, E, T>,
+pub fn new_numeric_top_k_filtered<'index, V, E, T, C, R>(
+    source: NumericScoreSource<'index, V, E, T, R>,
     child: C,
     k: NonZeroUsize,
-) -> NumericTopKIterator<'index, V, E, T, C>
+) -> NumericTopKIterator<'index, V, E, T, C, R>
 where
     V: DocValidity + 'index,
     E: ExpirationChecker + 'index,
     T: TimeoutContext + 'index,
     C: RQEIterator<'index> + 'index,
+    R: NumericRangeIndex<'index> + 'index,
 {
     let heap = TopKHeap::new(k, RuntimeOrder::new(source.ascending()));
     assemble(source, Some(child), heap)
@@ -111,16 +120,17 @@ where
 /// Without a child every record read reaches the heap, so the source's window
 /// is narrowed to the best-scored ranges covering `k` documents
 /// ([`narrow_window_to_top_k`](NumericScoreSource::narrow_window_to_top_k)).
-pub(crate) fn assemble<'index, V, E, T, C>(
-    mut source: NumericScoreSource<'index, V, E, T>,
+pub(crate) fn assemble<'index, V, E, T, C, R>(
+    mut source: NumericScoreSource<'index, V, E, T, R>,
     child: Option<C>,
     heap: TopKHeap<'index, RuntimeOrder>,
-) -> NumericTopKIterator<'index, V, E, T, C>
+) -> NumericTopKIterator<'index, V, E, T, C, R>
 where
     V: DocValidity + 'index,
     E: ExpirationChecker + 'index,
     T: TimeoutContext + 'index,
     C: RQEIterator<'index> + 'index,
+    R: NumericRangeIndex<'index> + 'index,
 {
     if child.is_none() {
         source.narrow_window_to_top_k(heap.capacity().get());
@@ -128,8 +138,8 @@ where
     TopKIterator::from_heap(source, child, heap, TopKMode::Batches)
 }
 
-impl<V: DocValidity, E: ExpirationChecker, T: TimeoutContext> TopKSourceProfile
-    for NumericScoreSource<'_, V, E, T>
+impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: NumericRangeIndex<'index>>
+    TopKSourceProfile for NumericScoreSource<'index, V, E, T, R>
 {
     /// Render the numeric optimizer's profile entry: an `OPTIMIZER` header, the
     /// [`NumericOptimizerMode`] the query plan picked, and the child subtree.

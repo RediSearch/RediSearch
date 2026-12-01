@@ -202,9 +202,9 @@ fn batch_exhausts_after_the_maximum_doc_id() {
         if multivalued {
             tree.add(DocId::MAX, 3.0, false, true, 0);
         }
-        let mut ranges =
+        let mut ranges: NumericRangeIterator =
             NumericRangeIterator::new(&tree, &full_range(true), RangeWindow::UNBOUNDED);
-        let mut batch = ranges.next_n(8).expect("nonempty tree");
+        let mut batch = ranges.next_n(8).unwrap().expect("nonempty tree");
         let last = if seek {
             batch.skip_to(DocId::MAX).unwrap()
         } else {
@@ -228,9 +228,9 @@ fn single_valued_ranges_do_not_track_emitted_doc_ids() {
         if multivalued {
             tree.add(1, 2.0, false, true, 0);
         }
-        let mut ranges =
+        let mut ranges: NumericRangeIterator =
             NumericRangeIterator::new(&tree, &full_range(true), RangeWindow::UNBOUNDED);
-        let mut batch = ranges.next_n(8).expect("nonempty tree");
+        let mut batch = ranges.next_n(8).unwrap().expect("nonempty tree");
         let (doc_id, _) = batch.next().unwrap().expect("one document");
         assert!(!ranges.is_retained(doc_id), "{name}");
         ranges.record_admission(doc_id, None);
