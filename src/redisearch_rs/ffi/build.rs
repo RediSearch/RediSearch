@@ -306,6 +306,7 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/extension.h",
         fns: &[
             "Extension_Load",
+            "Extensions_Free",
             "Extensions_GetScoringFunction",
             "Extensions_Init",
         ],
