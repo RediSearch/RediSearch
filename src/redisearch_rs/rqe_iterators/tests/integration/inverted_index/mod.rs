@@ -11,5 +11,6 @@ mod missing;
 mod numeric;
 mod tag;
 mod term;
+mod tuple;
 mod utils;
 pub(crate) mod wildcard;

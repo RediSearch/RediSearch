@@ -85,6 +85,7 @@ pub use inverted_index::{
     build_numeric_filter_iterator, build_term_iterator, extract_geo_unit_factor,
     free_geo_numeric_filters, new_geo_range_iterator, open_numeric_or_geo_index,
 };
+pub use inverted_index::{RawTupleLeaf, TupleLeaf, TupleLeafPlan, build_tuple_iterator};
 pub use metric::Metric;
 pub use metric_lazy::MetricLazy;
 pub use resume_outcome::ResumeOutcome;
