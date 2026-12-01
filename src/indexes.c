@@ -22,9 +22,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#ifdef ENABLE_ASSERT
-#include "module.h" // IWYU pragma: keep
-#endif
+#include "module.h"
 
 #include "spec.h"
 #include "indexes.h"
@@ -1289,12 +1287,27 @@ static void replySpecName(IndexSpec *sp, void *ud) {
   REPLY_SIMPLE_SAFE(specName);
 }
 
-void Indexes_List(RedisModule_Reply* reply, bool obfuscate) {
+static void replyAuthorizedSpecName(IndexSpec *sp, void *ud) {
+  SpecNameReplyCtx *nameCtx = ud;
+  if (ACLUserMayAccessIndex(nameCtx->reply->ctx, sp)) {
+    replySpecName(sp, ud);
+  }
+}
+
+static void listIndexes(RedisModule_Reply *reply, bool obfuscate, IndexesSpecVisitor visit) {
   RedisModule_Reply_Set(reply);
   SpecNameReplyCtx nameCtx = {.reply = reply, .obfuscate = obfuscate};
-  Indexes_ForEachSpec(replySpecName, &nameCtx);
+  Indexes_ForEachSpec(visit, &nameCtx);
   RedisModule_Reply_SetEnd(reply);
   RedisModule_EndReply(reply);
+}
+
+void Indexes_List(RedisModule_Reply* reply, bool obfuscate) {
+  listIndexes(reply, obfuscate, replySpecName);
+}
+
+void Indexes_List_Authorized(RedisModule_Reply *reply, bool obfuscate) {
+  listIndexes(reply, obfuscate, replyAuthorizedSpecName);
 }
 
 static void replySpecNameAndFingerprint(IndexSpec *sp, RedisModule_Reply *reply) {
