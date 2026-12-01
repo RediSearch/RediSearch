@@ -87,7 +87,7 @@ export async function judgeBenchmarks(
   const halves: string[] = [];
   for (const dir of dirs) {
     const files = await readdir(dir, { recursive: true }).catch(() => [] as string[]);
-    const names = new Set(files.map((f) => f.match(ESTIMATES)?.[1]).filter((n) => n !== undefined));
+    const names = new Set(files.flatMap((f) => f.match(ESTIMATES)?.[1] ?? []));
     for (const name of names) {
       const [c, rust] = await Promise.all(
         ['c', 'rust'].map((impl) => median(join(dir, name, impl, 'new', 'estimates.json'), since)),
@@ -163,11 +163,7 @@ export async function missingCargoTools(root: string, workspace: string): Promis
  * passed to Criterion. Benchmarks a run skips leave stale results the judge ignores.
  */
 export function benchFilter(command: string): string | undefined {
-  const args =
-    command
-      .match(/cargo bench\b([^;&|]*)/)?.[1]
-      .trim()
-      .split(/\s+/) ?? [];
+  const args = (command.match(/cargo bench\b([^;&|]*)/)?.[1] ?? '').trim().split(/\s+/);
   const valued = ['-p', '--package', '--manifest-path', '--features', '-F', '--profile'];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--' || args[i] === '--bench' || args[i].startsWith('--bench=')) return args[i];
