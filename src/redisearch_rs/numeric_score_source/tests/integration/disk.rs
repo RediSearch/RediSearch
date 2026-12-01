@@ -87,22 +87,22 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
         if !filter.ascending {
             order.reverse();
         }
-        let (mut skipped, mut covered) = (0, 0);
+        // `NumericRangeTree::find_windowed` semantics: count ranges in order,
+        // keep those ending past `offset`, stop once `offset + limit` are counted.
+        let mut total = 0;
         let mut found = Vec::new();
         for id in order {
-            let num_docs = self.buckets[id].len();
-            if skipped + num_docs <= window.offset {
-                skipped += num_docs;
-                continue;
-            }
-            if window.limit != 0 && covered >= window.limit {
+            if window.limit != 0 && total >= window.offset.saturating_add(window.limit) {
                 break;
             }
-            covered += num_docs;
-            found.push(DiskNumericRange {
-                id: id as u64,
-                num_docs,
-            });
+            let num_docs = self.buckets[id].len();
+            total += num_docs;
+            if total > window.offset {
+                found.push(DiskNumericRange {
+                    id: id as u64,
+                    num_docs,
+                });
+            }
         }
         found
     }
