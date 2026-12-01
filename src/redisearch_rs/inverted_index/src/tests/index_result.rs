@@ -26,7 +26,13 @@ fn synced_discriminants() {
             RSResultKind::Term,
         ),
         (RSResultData::Virtual, RSResultKind::Virtual),
-        (RSResultData::Numeric(0f64), RSResultKind::Numeric),
+        (
+            RSResultData::Numeric {
+                tuple_shape: 0,
+                record: index_result::NumericRecord::new(0f64),
+            },
+            RSResultKind::Numeric,
+        ),
         (RSResultData::Metric(0f64), RSResultKind::Metric),
         (
             RSResultData::HybridMetric(RSAggregateResult::borrowed_with_capacity(0)),

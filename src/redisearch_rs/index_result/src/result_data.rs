@@ -13,6 +13,37 @@ use super::aggregate::RawAggregateResult;
 use super::kind::RSResultKind;
 use super::term_record::RawTermRecord;
 
+/// The payload of a numeric result: its value and, for a record of a tuple range tree, the
+/// record's packed key.
+///
+/// The value comes first, at the offset a [`Metric`](RawResultData::Metric)'s value has, so
+/// reading a numeric value does not depend on which numeric kind a result is. The key is
+/// opaque here: the tuple codec writes and reads it, with the shape that
+/// [`RawResultData::Numeric`] holds. Results of any other numeric index leave it zeroed;
+/// nothing outside the tuple tree reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct NumericRecord {
+    /// The number.
+    pub value: f64,
+    /// The packed key of a tuple record, with the bytes of its first NUMERIC slot left
+    /// zero because [`NumericRecord::value`] is that number; zero elsewhere.
+    pub tuple_key: [u8; NumericRecord::TUPLE_KEY_BYTES],
+}
+
+impl NumericRecord {
+    /// The bytes [`NumericRecord::tuple_key`] holds.
+    pub const TUPLE_KEY_BYTES: usize = 24;
+
+    /// A numeric record of `value`, with no tuple key.
+    pub const fn new(value: f64) -> Self {
+        Self {
+            value,
+            tuple_key: [0; Self::TUPLE_KEY_BYTES],
+        }
+    }
+}
+
 /// Holds the actual data of an ['IndexResult']
 ///
 /// These enum values should stay in sync with [`RSResultKind`], so that the C union generated matches
@@ -28,7 +59,16 @@ pub enum RawResultData<'query, R: Ref> {
     Intersection(RawAggregateResult<'query, R>) = 2,
     Term(RawTermRecord<R>) = 4,
     Virtual = 8,
-    Numeric(f64) = 16,
+    /// A number, and for a tuple record its packed key.
+    Numeric {
+        /// The code of the slot kinds [`NumericRecord::tuple_key`] holds; zero elsewhere.
+        /// Without it a decoded record could not be written back, since the key's bytes do
+        /// not say where one slot ends. It sits in the padding after the tag, so the result
+        /// is no larger than its widest other kind.
+        tuple_shape: u8,
+        /// The number and the packed key.
+        record: NumericRecord,
+    } = 16,
     Metric(f64) = 32,
     HybridMetric(RawAggregateResult<'query, R>) = 64,
     /// A sparse vector node's score: the document's dot product with the query.
@@ -56,6 +96,9 @@ const _: () = {
     type S = RawResultData<'static, Suspended>;
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
+    // A numeric record, key included, must not make every result larger: the term record is
+    // the widest payload of the other kinds.
+    assert!(size_of::<A>() == size_of::<u64>() + size_of::<RawTermRecord<Active<'static>>>());
 };
 
 impl<'a> PartialEq for RSResultData<'a> {
@@ -65,7 +108,16 @@ impl<'a> PartialEq for RSResultData<'a> {
             (Self::Intersection(a), Self::Intersection(b)) => a == b,
             (Self::Term(a), Self::Term(b)) => a == b,
             (Self::Virtual, Self::Virtual) => true,
-            (Self::Numeric(a), Self::Numeric(b)) => a == b,
+            (
+                Self::Numeric {
+                    tuple_shape: sa,
+                    record: a,
+                },
+                Self::Numeric {
+                    tuple_shape: sb,
+                    record: b,
+                },
+            ) => sa == sb && a == b,
             (Self::Metric(a), Self::Metric(b)) => a == b,
             (Self::SparseScore(a), Self::SparseScore(b)) => a == b,
             (Self::HybridMetric(a), Self::HybridMetric(b)) => a == b,
@@ -81,7 +133,7 @@ impl<'query, R: Ref> RawResultData<'query, R> {
             Self::Intersection(_) => RSResultKind::Intersection,
             Self::Term(_) => RSResultKind::Term,
             Self::Virtual => RSResultKind::Virtual,
-            Self::Numeric(_) => RSResultKind::Numeric,
+            Self::Numeric { .. } => RSResultKind::Numeric,
             Self::Metric(_) => RSResultKind::Metric,
             Self::SparseScore(_) => RSResultKind::SparseScore,
             Self::HybridMetric(_) => RSResultKind::HybridMetric,
@@ -100,7 +152,13 @@ impl<'a> RSResultData<'a> {
             Self::Intersection(agg) => Self::Intersection(agg.to_owned()),
             Self::Term(term) => Self::Term(term.to_owned()),
             Self::Virtual => Self::Virtual,
-            Self::Numeric(num) => Self::Numeric(*num),
+            Self::Numeric {
+                tuple_shape,
+                record,
+            } => Self::Numeric {
+                tuple_shape: *tuple_shape,
+                record: *record,
+            },
             Self::Metric(num) => Self::Metric(*num),
             Self::SparseScore(num) => Self::SparseScore(*num),
             Self::HybridMetric(agg) => Self::HybridMetric(agg.to_owned()),
