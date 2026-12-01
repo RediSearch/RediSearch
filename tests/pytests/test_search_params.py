@@ -307,6 +307,16 @@ def test_tags(env):
     env.assertEqual(res2, res1)
 
 
+@skip(cluster=True)
+def testNumericRangeRejectsPositiveOverflow(env):
+    """A positive decimal overflow is not an explicit infinity bound."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
+
+    for lower, upper, side in [('1e1000', '2', 'lower'), ('1', '1e1000', 'upper')]:
+        env.expect('FT.SEARCH', 'idx', '@n:[$lo $hi]', 'DIALECT', 2,
+                   'PARAMS', 4, 'lo', lower, 'hi', upper).error().contains(f'Bad {side} range: 1e1000')
+
+
 def test_numeric_range(env):
 
     env = Env(moduleArgs = 'DEFAULT_DIALECT 2')
