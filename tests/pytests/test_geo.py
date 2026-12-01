@@ -42,6 +42,22 @@ def testGeoLong(env):
   env.expect('FT.SEARCH', 'idx', '@g:[1.23 4.56 2 km]').equal([1, 'geo', ['g', '1.2345678901234567890,4.5678901234567890']])
 
 @skip(cluster=True)
+def testGeoFeetRadius(env):
+  """A 200-foot radius includes a point 56 metres away, but not one 111 metres away."""
+  conn = getConnectionByEnv(env)
+  env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+  conn.execute_command('HSET', 'near', 'g', '12.3,35.4005')
+  conn.execute_command('HSET', 'far', 'g', '12.3,35.401')
+  env.expect('FT.SEARCH', 'idx', '@g:[12.3 35.4 200 FT]', 'NOCONTENT', 'DIALECT', 2).equal([1, 'near'])
+
+@skip(cluster=True)
+def testGeoLongUnitErrorTakesPrecedence(env):
+  """A 16-byte unit is rejected before out-of-range coordinates and a zero radius."""
+  env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+  env.expect('FT.SEARCH', 'idx', '@g:[181 91 0 invaliddistanceu]', 'DIALECT', 2).error().equal(
+      'SEARCH_SYNTAX Invalid GeoFilter unit')
+
+@skip(cluster=True)
 def testGeoDistanceSimple(env):
   env.expect('ft.create', 'idx', 'schema', 'name', 'text', 'location', 'geo', 'hq', 'geo').ok()
   env.expect('HSET', 'geo1', 'location', '1.22,4.56', 'hq', '1.25,4.5').equal(2)

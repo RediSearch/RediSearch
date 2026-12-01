@@ -52,14 +52,10 @@ int GeoFilter_LegacyParse(LegacyGeoFilter *gf, ArgsCursor *ac, bool *hasEmptyFil
     return REDISMODULE_ERR;
   }
 
-  int rv;
-  // Store the field name at the field spec pointer, to validate later
-  const char *fieldName = NULL;
-  if ((rv = AC_GetString(ac, &fieldName, NULL, 0)) != AC_OK) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Bad arguments", " for <geo property>: %s", AC_Strerror(rv));
-    return REDISMODULE_ERR;
-  }
-  rv = AC_GetDouble(ac, &gf->base.lon, AC_F_NOADVANCE);
+  const char *fieldName = AC_GetStringNC(ac, NULL);
+  RS_ASSERT(fieldName != NULL);
+
+  int rv = AC_GetDouble(ac, &gf->base.lon, AC_F_NOADVANCE);
   if (rv != AC_OK && !CoalesceEmptyFilterValue(ac, &gf->base.lon, hasEmptyFilterValue)) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Bad arguments", " for <lon>: %s", AC_Strerror(rv));
     return REDISMODULE_ERR;
