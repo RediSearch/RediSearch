@@ -27,7 +27,7 @@ use inverted_index::{
     ResumableReader, SuspendableReader,
 };
 use numeric_range_tree::{
-    NodeIndex, NumericIndex, NumericIndexReader, NumericRangeTree, RangeWindow,
+    NodeIndex, NumericIndexReader, NumericRangeTree, RangeKey, RangeTree, RangeWindow,
     RawNumericIndexReader,
 };
 use query_types::QueryNodeType;
@@ -48,10 +48,10 @@ use super::core::{InvIndIterator, RawInvIndIterator, ResumeStatus};
 /// * `R` - The type of the numeric reader.
 /// * `E` - The expiration checker type used to check for expired documents.
 #[repr(C)]
-pub struct RawNumeric<'query, Rf: Ref, R, E = NoOpChecker, RA = R> {
+pub struct RawNumeric<'query, Rf: Ref, R, E = NoOpChecker, RA = R, K: RangeKey = f64> {
     it: RawInvIndIterator<'query, Rf, R, E, RA>,
-    /// The numeric range tree and its revision ID, used to detect changes during revalidation.
-    range_tree_info: Option<RangeTreeInfo>,
+    /// The range tree and its revision ID, used to detect changes during revalidation.
+    range_tree_info: Option<RangeTreeInfo<K>>,
     /// Minimum numeric range, only used in debug print.
     range_min: f64,
     /// Maximum numeric range, only used in debug print.
@@ -64,17 +64,41 @@ pub type Numeric<'index, R, E = NoOpChecker> = RawNumeric<'index, Active<'index>
 
 /// The range a [`Numeric`] iterator reads, located as a node of the tree that
 /// owns it, so revalidation can resolve it again.
-#[derive(Clone, Copy)]
-pub struct RangeSource {
+///
+/// `K` is the tree's key: [`f64`](prim@f64) for a NUMERIC or GEO field, or the tuple key of a
+/// NESTED field, whose leaves revalidate exactly as numeric ones do.
+pub struct RangeSource<K: RangeKey = f64> {
     /// The tree owning the range. A raw pointer rather than a reference, so
     /// that it stays usable across the writes [`RangeSource::new`] allows.
-    tree: NonNull<NumericRangeTree>,
+    tree: NonNull<RangeTree<K>>,
     /// The node holding the range. It resolves to the same range only while the
     /// tree's [revision](NumericRangeTree::revision_id) is unchanged.
     node: NodeIndex,
 }
 
+impl<K: RangeKey> Clone for RangeSource<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K: RangeKey> Copy for RangeSource<K> {}
+
 impl RangeSource {
+    /// [`RangeSource::new`] for a NUMERIC or GEO field's tree, as its owner holds it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`RangeSource::new`].
+    pub const unsafe fn numeric(tree: NonNull<NumericRangeTree>, node: NodeIndex) -> Self {
+        // SAFETY: `NumericRangeTree` is a `repr(C)` wrapper whose only field is the generic
+        // tree, at offset zero, so the cast pointer is the same tree, carrying the caller's
+        // guarantees.
+        unsafe { Self::new(tree.cast(), node) }
+    }
+}
+
+impl<K: RangeKey> RangeSource<K> {
     /// Locate a range as `node` of `tree`.
     ///
     /// # Safety
@@ -91,33 +115,33 @@ impl RangeSource {
     /// with, so [`Numeric::new`] carries that requirement.
     ///
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
-    pub const unsafe fn new(tree: NonNull<NumericRangeTree>, node: NodeIndex) -> Self {
+    pub const unsafe fn new(tree: NonNull<RangeTree<K>>, node: NodeIndex) -> Self {
         Self { tree, node }
     }
 }
 
 /// Information about the numeric range tree backing a [`Numeric`] iterator.
-struct RangeTreeInfo {
+struct RangeTreeInfo<K: RangeKey> {
     /// Where the reader's range lives.
-    source: RangeSource,
+    source: RangeSource<K>,
     /// The revision ID at the time the iterator was created.
     /// Used to detect if the tree has been modified.
     revision_id: u32,
 }
 
 /// What revalidation finds when it looks the reader's range up again.
-enum RangeLookup {
+enum RangeLookup<K: RangeKey> {
     /// The tree changed shape, so the range may be gone: the iterator must
     /// [abort](RQEValidateStatus::Aborted).
     Gone,
     /// The range's entries, freshly resolved through the tree, to
     /// [reseat](inverted_index::ReseatIndex) the reader on.
-    Live(NonNull<NumericIndex>),
+    Live(NonNull<K::Index>),
     /// The iterator was built without a tree, so there is nothing to look up.
     Untracked,
 }
 
-impl<'query, Rf: Ref, R, E, RA> RawNumeric<'query, Rf, R, E, RA> {
+impl<'query, Rf: Ref, R, E, RA, K: RangeKey> RawNumeric<'query, Rf, R, E, RA, K> {
     /// Cached minimum numeric range (only used in debug print / FT.PROFILE).
     pub const fn range_min(&self) -> f64 {
         self.range_min
@@ -144,7 +168,7 @@ impl<'query, Rf: Ref, R, E, RA> RawNumeric<'query, Rf, R, E, RA> {
     /// Reads only through the tree pointer its owner holds (stable under the read
     /// lock); it materializes no `&'a` reader/buffer borrow, so it is sound to
     /// call on the suspended form during [`RQESuspendedIterator::resume`].
-    fn resolve_live_index(&self) -> RangeLookup {
+    fn resolve_live_index(&self) -> RangeLookup<K> {
         let Some(ref info) = self.range_tree_info else {
             return RangeLookup::Untracked;
         };
@@ -165,7 +189,7 @@ impl<'query, Rf: Ref, R, E, RA> RawNumeric<'query, Rf, R, E, RA> {
     }
 }
 
-impl<'index, R, E> Numeric<'index, R, E>
+impl<'index, R, E, K: RangeKey> RawNumeric<'index, Active<'index>, R, E, R, K>
 where
     R: NumericReader<'index>,
     E: ExpirationChecker,
@@ -198,7 +222,7 @@ where
     pub unsafe fn new(
         reader: R,
         expiration_checker: E,
-        range_source: Option<RangeSource>,
+        range_source: Option<RangeSource<K>>,
         range_min: Option<f64>,
         range_max: Option<f64>,
     ) -> Self {
@@ -233,17 +257,18 @@ where
     }
 }
 
-impl<'index, R, E> RQEIteratorBoxed<'index> for Numeric<'index, R, E>
+impl<'index, R, E, K: RangeKey> RQEIteratorBoxed<'index>
+    for RawNumeric<'index, Active<'index>, R, E, R, K>
 where
-    R: NumericReader<'index> + ReseatIndex<NumericIndex> + SuspendableReader + 'index,
-    R::Suspended: ResumableReader + ReseatIndex<NumericIndex>,
+    R: NumericReader<'index> + ReseatIndex<K::Index> + SuspendableReader + 'index,
+    R::Suspended: ResumableReader + ReseatIndex<K::Index>,
     for<'a> <R::Suspended as ResumableReader>::Resumed<'a>:
-        NumericReader<'a> + ReseatIndex<NumericIndex>,
+        NumericReader<'a> + ReseatIndex<K::Index>,
     E: ExpirationChecker + 'static,
 {
     // Reader weakens `R -> R::Suspended`; the frozen `RA = R` slot keeps the
     // inner iterator's dispatch pointers unchanged across the cast.
-    type Suspended = RawNumeric<'index, Suspended, R::Suspended, E, R>;
+    type Suspended = RawNumeric<'index, Suspended, R::Suspended, E, R, K>;
 
     fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
         let raw = Box::into_raw(self);
@@ -254,18 +279,19 @@ where
         // remaining fields (`range_tree_info`, `range_min`, `range_max`) carry no
         // `Rf`, so they survive the cast unchanged. `Box::from_raw` reuses the
         // same heap allocation.
-        unsafe { Box::from_raw(raw as *mut RawNumeric<'index, Suspended, R::Suspended, E, R>) }
+        unsafe { Box::from_raw(raw as *mut RawNumeric<'index, Suspended, R::Suspended, E, R, K>) }
     }
 }
 
-impl<'query, RS, E, RA> RQESuspendedIterator<'query> for RawNumeric<'query, Suspended, RS, E, RA>
+impl<'query, RS, E, RA, K: RangeKey> RQESuspendedIterator<'query>
+    for RawNumeric<'query, Suspended, RS, E, RA, K>
 where
-    RS: ResumableReader + ReseatIndex<NumericIndex>,
-    for<'a> RS::Resumed<'a>: NumericReader<'a> + ReseatIndex<NumericIndex>,
+    RS: ResumableReader + ReseatIndex<K::Index>,
+    for<'a> RS::Resumed<'a>: NumericReader<'a> + ReseatIndex<K::Index>,
     E: ExpirationChecker + 'static,
 {
     type Resumed<'a>
-        = Numeric<'a, RS::Resumed<'a>, E>
+        = RawNumeric<'a, Active<'a>, RS::Resumed<'a>, E, RS::Resumed<'a>, K>
     where
         'query: 'a;
 
@@ -306,7 +332,7 @@ where
         // plus the `Rf`-free `range_tree_info`/`range_min`/`range_max` fields.
         // `resume_in_place` left the inner iterator as a valid active iterator, so
         // the whole `RawNumeric` is now a valid `Numeric<'a, RS::Resumed<'a>, E>`.
-        let active = unsafe { Box::from_raw(raw as *mut Numeric<'a, RS::Resumed<'a>, E>) };
+        let active = unsafe { Box::from_raw(raw as *mut Self::Resumed<'a>) };
 
         Ok(match status {
             ResumeStatus::Unchanged => ResumeOutcome::Ok(active),
@@ -322,9 +348,10 @@ where
         self.it.num_estimated()
     }
 }
-impl<'index, R, E> RQEIterator<'index> for Numeric<'index, R, E>
+impl<'index, R, E, K: RangeKey> RQEIterator<'index>
+    for RawNumeric<'index, Active<'index>, R, E, R, K>
 where
-    R: NumericReader<'index> + ReseatIndex<NumericIndex>,
+    R: NumericReader<'index> + ReseatIndex<K::Index>,
     E: ExpirationChecker,
 {
     #[inline(always)]
@@ -395,7 +422,7 @@ where
     }
 }
 
-impl<'query, Rf: Ref, R, E, RA> ProfilePrint for RawNumeric<'query, Rf, R, E, RA> {
+impl<'query, Rf: Ref, R, E, RA, K: RangeKey> ProfilePrint for RawNumeric<'query, Rf, R, E, RA, K> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         map.kv_simple_string(c"Type", c"NUMERIC");
         let term_str = format!(
@@ -637,7 +664,7 @@ impl<'index> NumericIteratorVariant<'index> {
                 };
 
                 // SAFETY: by 3.
-                let source = unsafe { RangeSource::new(tree, node) };
+                let source = unsafe { RangeSource::numeric(tree, node) };
                 // SAFETY: 1. `reader` reads the range `node` holds.
                 unsafe {
                     Self::new(

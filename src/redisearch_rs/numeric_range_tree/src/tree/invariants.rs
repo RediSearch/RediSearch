@@ -15,13 +15,16 @@
 
 use inverted_index::NumericFilter;
 
-use super::{AddResult, CheckedCount, NumericRangeTree, TreeStats, TrimEmptyLeavesResult};
+use super::{
+    AddResult, CheckedCount, MAXIMUM_DEPTH_IMBALANCE, RangeTree, TreeStats, TrimEmptyLeavesResult,
+};
 use crate::NumericRange;
-use crate::NumericRangeNode;
 use crate::arena::NodeIndex;
+use crate::key::RangeKey;
+use crate::node::RangeNode;
 use crate::window::RangeWindow;
 
-impl NumericRangeTree {
+impl<K: RangeKey> RangeTree<K> {
     /// Sum `num_entries()` across every node that has a range.
     ///
     /// This walks the slab (not the tree) so it covers all nodes regardless
@@ -220,7 +223,9 @@ impl NumericRangeTree {
             self.stats.empty_leaves, computed.empty_leaves,
         );
     }
+}
 
+impl RangeTree<f64> {
     /// Verify invariants of the ranges returned by `find`.
     ///
     /// Checks three properties:
@@ -319,7 +324,9 @@ impl NumericRangeTree {
             all.len() - end,
         );
     }
+}
 
+impl<K: RangeKey> RangeTree<K> {
     /// Verify all structural invariants of the tree.
     ///
     /// Panics with a descriptive message if any invariant is violated.
@@ -336,12 +343,12 @@ impl NumericRangeTree {
     ///
     /// For leaf nodes this is simply `(range.min_val(), range.max_val())`.
     /// For internal nodes it is the union of both children's bounds.
-    fn check_node_invariants(&self, node_idx: NodeIndex) -> (f64, f64) {
+    fn check_node_invariants(&self, node_idx: NodeIndex) -> (K, K) {
         let node = self.node(node_idx);
 
         match node {
-            NumericRangeNode::Leaf(leaf) => (leaf.range.min_val(), leaf.range.max_val()),
-            NumericRangeNode::Internal(internal) => {
+            RangeNode::Leaf(leaf) => (leaf.range.min_val(), leaf.range.max_val()),
+            RangeNode::Internal(internal) => {
                 // Recurse into children.
                 let (left_min, left_max) = self.check_node_invariants(internal.left_index());
                 let (right_min, right_max) = self.check_node_invariants(internal.right_index());
@@ -360,31 +367,31 @@ impl NumericRangeTree {
                 // --- Invariant 2: depth imbalance ---
                 let imbalance = left_depth.abs_diff(right_depth);
                 assert!(
-                    imbalance <= Self::MAXIMUM_DEPTH_IMBALANCE,
+                    imbalance <= MAXIMUM_DEPTH_IMBALANCE,
                     "depth imbalance ({imbalance}) exceeds MAXIMUM_DEPTH_IMBALANCE ({}) \
                      at node {node_idx:?} (left={left_depth}, right={right_depth})",
-                    Self::MAXIMUM_DEPTH_IMBALANCE,
+                    MAXIMUM_DEPTH_IMBALANCE,
                 );
 
                 let split = internal.value;
 
                 // A child is considered "empty" when its bounds are the
                 // initial inverted values (min = +INF, max = -INF).
-                let left_empty = left_min == f64::INFINITY && left_max == f64::NEG_INFINITY;
-                let right_empty = right_min == f64::INFINITY && right_max == f64::NEG_INFINITY;
+                let left_empty = left_min == K::MAX && left_max == K::MIN;
+                let right_empty = right_min == K::MAX && right_max == K::MIN;
 
                 // --- Invariant 3: split value ordering ---
                 if !left_empty {
                     assert!(
                         left_max < split,
-                        "left subtree max ({left_max}) must be < split ({split}) \
+                        "left subtree max ({left_max:?}) must be < split ({split:?}) \
                          at node {node_idx:?}",
                     );
                 }
                 if !right_empty {
                     assert!(
                         right_min >= split,
-                        "right subtree min ({right_min}) must be >= split ({split}) \
+                        "right subtree min ({right_min:?}) must be >= split ({split:?}) \
                          at node {node_idx:?}",
                     );
                 }
@@ -401,14 +408,14 @@ impl NumericRangeTree {
                 {
                     assert!(
                         range.min_val() <= effective_min,
-                        "internal range min ({}) must be <= effective subtree min \
-                             ({effective_min}) at node {node_idx:?}",
+                        "internal range min ({:?}) must be <= effective subtree min \
+                             ({effective_min:?}) at node {node_idx:?}",
                         range.min_val(),
                     );
                     assert!(
                         range.max_val() >= effective_max,
-                        "internal range max ({}) must be >= effective subtree max \
-                             ({effective_max}) at node {node_idx:?}",
+                        "internal range max ({:?}) must be >= effective subtree max \
+                             ({effective_max:?}) at node {node_idx:?}",
                         range.max_val(),
                     );
                 }

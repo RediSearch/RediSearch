@@ -16,23 +16,30 @@
 //! When stored in a [`NumericRangeTree`](crate::NumericRangeTree), nodes live
 //! in a [`NodeArena`] and children are referenced by [`NodeIndex`].
 
-use crate::NumericRange;
 use crate::arena::{NodeArena, NodeIndex};
+use crate::key::RangeKey;
+use crate::range::KeyRange;
 
 /// A leaf node containing a range of document-value entries.
 #[derive(Debug)]
-pub struct LeafNode {
+pub struct KeyLeafNode<K: RangeKey> {
     /// The numeric range containing document-value entries.
     /// Always present on leaf nodes.
-    pub(crate) range: NumericRange,
+    pub(crate) range: KeyRange<K>,
 }
+
+/// A leaf of a NUMERIC field's tree.
+pub type LeafNode = KeyLeafNode<f64>;
+
+/// The ranges a rotation drops, of the promoted node and of the demoted one, either absent.
+pub(crate) type DroppedRanges<K> = (Option<KeyRange<K>>, Option<KeyRange<K>>);
 
 /// An internal node that partitions the value space.
 #[derive(Debug)]
-pub struct InternalNode {
+pub struct KeyInternalNode<K: RangeKey> {
     /// The split value for routing values to children.
     /// Values < `value` go to `left`, values >= `value` go to `right`.
-    pub(crate) value: f64,
+    pub(crate) value: K,
 
     /// Maximum depth of the subtree rooted at this node.
     ///
@@ -53,10 +60,13 @@ pub struct InternalNode {
     /// When present, the range contains all entries from the
     /// entire subtree, enabling queries that span the full range to use this
     /// single range instead of unioning all descendant ranges.
-    pub(crate) range: Option<NumericRange>,
+    pub(crate) range: Option<KeyRange<K>>,
 }
 
-impl InternalNode {
+/// An internal node of a NUMERIC field's tree.
+pub type InternalNode = KeyInternalNode<f64>;
+
+impl<K: RangeKey> KeyInternalNode<K> {
     /// Get the left child index.
     pub const fn left_index(&self) -> NodeIndex {
         self.left
@@ -90,21 +100,21 @@ impl InternalNode {
     /// If the right child is a [`Leaf`](NumericRangeNode::Leaf), rotation is
     /// impossible and the node is left unchanged.
     pub(crate) fn rotate_left(
-        nodes: &mut NodeArena,
+        nodes: &mut NodeArena<K>,
         node_idx: NodeIndex,
-    ) -> Option<(Option<NumericRange>, Option<NumericRange>)> {
-        let NumericRangeNode::Internal(node) = &nodes[node_idx] else {
+    ) -> Option<DroppedRanges<K>> {
+        let RangeNode::Internal(node) = &nodes[node_idx] else {
             return None;
         };
         let right_idx = node.right;
 
-        let NumericRangeNode::Internal(_) = &nodes[right_idx] else {
+        let RangeNode::Internal(_) = &nodes[right_idx] else {
             // Right child is a leaf — nothing to rotate.
             return None;
         };
 
         // Extract data from the right child (B).
-        let NumericRangeNode::Internal(right_node) = std::mem::take(&mut nodes[right_idx]) else {
+        let RangeNode::Internal(right_node) = std::mem::take(&mut nodes[right_idx]) else {
             unreachable!()
         };
         let promoted_value = right_node.value;
@@ -113,7 +123,7 @@ impl InternalNode {
         let promoted_right_right = right_node.right; // z
 
         // Extract data from the current node (A).
-        let NumericRangeNode::Internal(current_node) = std::mem::take(&mut nodes[node_idx]) else {
+        let RangeNode::Internal(current_node) = std::mem::take(&mut nodes[node_idx]) else {
             unreachable!()
         };
         let demoted_value = current_node.value;
@@ -125,7 +135,7 @@ impl InternalNode {
             .max_depth()
             .max(nodes[promoted_right_left].max_depth())
             + 1;
-        nodes[right_idx] = NumericRangeNode::Internal(InternalNode {
+        nodes[right_idx] = RangeNode::Internal(KeyInternalNode {
             value: demoted_value,
             max_depth: demoted_depth,
             left: demoted_left,
@@ -151,7 +161,7 @@ impl InternalNode {
         // A's range [10,80] was for {B,y,z}. After rotation, it governs {x,y},
         // which is a smaller range than before.
         let promoted_depth = demoted_depth.max(nodes[promoted_right_right].max_depth()) + 1;
-        nodes[node_idx] = NumericRangeNode::Internal(InternalNode {
+        nodes[node_idx] = RangeNode::Internal(KeyInternalNode {
             value: promoted_value,
             max_depth: promoted_depth,
             left: right_idx, // demoted node is now left child
@@ -182,21 +192,21 @@ impl InternalNode {
     /// If the left child is a [`Leaf`](NumericRangeNode::Leaf), rotation is
     /// impossible and the node is left unchanged.
     pub(crate) fn rotate_right(
-        nodes: &mut NodeArena,
+        nodes: &mut NodeArena<K>,
         node_idx: NodeIndex,
-    ) -> Option<(Option<NumericRange>, Option<NumericRange>)> {
-        let NumericRangeNode::Internal(node) = &nodes[node_idx] else {
+    ) -> Option<DroppedRanges<K>> {
+        let RangeNode::Internal(node) = &nodes[node_idx] else {
             return None;
         };
         let left_idx = node.left;
 
-        let NumericRangeNode::Internal(_) = &nodes[left_idx] else {
+        let RangeNode::Internal(_) = &nodes[left_idx] else {
             // Left child is a leaf — nothing to rotate.
             return None;
         };
 
         // Extract data from the left child (B).
-        let NumericRangeNode::Internal(left_node) = std::mem::take(&mut nodes[left_idx]) else {
+        let RangeNode::Internal(left_node) = std::mem::take(&mut nodes[left_idx]) else {
             unreachable!()
         };
         let promoted_value = left_node.value;
@@ -205,7 +215,7 @@ impl InternalNode {
         let promoted_left_right = left_node.right; // y
 
         // Extract data from the current node (A).
-        let NumericRangeNode::Internal(current_node) = std::mem::take(&mut nodes[node_idx]) else {
+        let RangeNode::Internal(current_node) = std::mem::take(&mut nodes[node_idx]) else {
             unreachable!()
         };
         let demoted_value = current_node.value;
@@ -217,7 +227,7 @@ impl InternalNode {
             .max_depth()
             .max(nodes[demoted_right].max_depth())
             + 1;
-        nodes[left_idx] = NumericRangeNode::Internal(InternalNode {
+        nodes[left_idx] = RangeNode::Internal(KeyInternalNode {
             value: demoted_value,
             max_depth: demoted_depth,
             left: promoted_left_right,
@@ -242,7 +252,7 @@ impl InternalNode {
         // A's range [10,80] was for {x,y,z}. After rotation it governs {y,z},
         // a smaller range.
         let promoted_depth = nodes[promoted_left_left].max_depth().max(demoted_depth) + 1;
-        nodes[node_idx] = NumericRangeNode::Internal(InternalNode {
+        nodes[node_idx] = RangeNode::Internal(KeyInternalNode {
             value: promoted_value,
             max_depth: promoted_depth,
             left: promoted_left_left,
@@ -264,20 +274,30 @@ impl InternalNode {
 /// When part of a [`NumericRangeTree`](crate::NumericRangeTree), nodes are
 /// stored in a [`generational_slab::Slab`] arena and referenced by [`NodeIndex`].
 #[derive(Debug)]
-pub enum NumericRangeNode {
+pub enum RangeNode<K: RangeKey> {
     /// A leaf node containing a range of document-value entries.
-    Leaf(LeafNode),
+    Leaf(KeyLeafNode<K>),
     /// An internal node that partitions the value space.
-    Internal(InternalNode),
+    Internal(KeyInternalNode<K>),
 }
 
-impl NumericRangeNode {
+/// A node of a NUMERIC field's tree.
+pub type NumericRangeNode = RangeNode<f64>;
+
+impl RangeNode<f64> {
     /// Create a new leaf node with an empty range.
     ///
     /// If `compress_floats` is true, the range will use float compression.
     pub fn leaf(compress_floats: bool) -> Self {
-        Self::Leaf(LeafNode {
-            range: NumericRange::new(compress_floats),
+        Self::new_leaf(compress_floats)
+    }
+}
+
+impl<K: RangeKey> RangeNode<K> {
+    /// Create a new leaf node with an empty range keyed by `K`.
+    pub fn new_leaf(compress_floats: bool) -> Self {
+        Self::Leaf(KeyLeafNode {
+            range: KeyRange::empty(compress_floats),
         })
     }
 
@@ -285,14 +305,14 @@ impl NumericRangeNode {
     ///
     /// Computes `max_depth` automatically from the children's depths looked up in the arena.
     pub(crate) fn internal_indexed(
-        value: f64,
+        value: K,
         left: NodeIndex,
         right: NodeIndex,
-        range: Option<NumericRange>,
-        nodes: &NodeArena,
+        range: Option<KeyRange<K>>,
+        nodes: &NodeArena<K>,
     ) -> Self {
         let max_depth = nodes[left].max_depth().max(nodes[right].max_depth()) + 1;
-        Self::Internal(InternalNode {
+        Self::Internal(KeyInternalNode {
             value,
             max_depth,
             left,
@@ -309,7 +329,7 @@ impl NumericRangeNode {
     /// Get the split value.
     ///
     /// Returns `None` for leaf nodes.
-    pub const fn split_value(&self) -> Option<f64> {
+    pub const fn split_value(&self) -> Option<K> {
         match self {
             Self::Leaf(_) => None,
             Self::Internal(internal) => Some(internal.value),
@@ -329,7 +349,7 @@ impl NumericRangeNode {
     /// Get a reference to the range, if present.
     ///
     /// Always `Some` for leaf nodes, optional for internal nodes.
-    pub const fn range(&self) -> Option<&NumericRange> {
+    pub const fn range(&self) -> Option<&KeyRange<K>> {
         match self {
             Self::Leaf(leaf) => Some(&leaf.range),
             Self::Internal(internal) => internal.range.as_ref(),
@@ -340,7 +360,7 @@ impl NumericRangeNode {
     ///
     /// Always `Some` for leaf nodes, optional for internal nodes.
     #[cfg(not(feature = "test-utils"))]
-    pub(crate) const fn range_mut(&mut self) -> Option<&mut NumericRange> {
+    pub(crate) const fn range_mut(&mut self) -> Option<&mut KeyRange<K>> {
         match self {
             Self::Leaf(leaf) => Some(&mut leaf.range),
             Self::Internal(internal) => internal.range.as_mut(),
@@ -353,7 +373,7 @@ impl NumericRangeNode {
     // TODO: Used by `rqe_iterators_test_utils/src/test_context.rs` for testing purposes.
     //   Make it private again after we don't need it anymore as a workaround.
     #[cfg(feature = "test-utils")]
-    pub const fn range_mut(&mut self) -> Option<&mut NumericRange> {
+    pub const fn range_mut(&mut self) -> Option<&mut KeyRange<K>> {
         match self {
             Self::Leaf(leaf) => Some(&mut leaf.range),
             Self::Internal(internal) => internal.range.as_mut(),
@@ -365,7 +385,7 @@ impl NumericRangeNode {
     /// For leaf nodes, this takes the range and replaces the node with a leaf
     /// containing a default (empty, uncompressed) range — callers that take a
     /// leaf's range typically replace the entire node immediately after.
-    pub(crate) fn take_range(&mut self) -> Option<NumericRange> {
+    pub(crate) fn take_range(&mut self) -> Option<KeyRange<K>> {
         match self {
             Self::Leaf(leaf) => {
                 // Replace with a default range; callers are expected to replace the whole node.
@@ -396,8 +416,8 @@ impl NumericRangeNode {
     }
 }
 
-impl Default for NumericRangeNode {
+impl<K: RangeKey> Default for RangeNode<K> {
     fn default() -> Self {
-        Self::leaf(false)
+        Self::new_leaf(false)
     }
 }

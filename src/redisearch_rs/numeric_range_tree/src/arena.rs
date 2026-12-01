@@ -17,7 +17,8 @@ use std::ops::{Index, IndexMut};
 
 use generational_slab::{Key, Slab};
 
-use crate::NumericRangeNode;
+use crate::key::RangeKey;
+use crate::node::RangeNode;
 
 /// Index into the node arena.
 ///
@@ -62,16 +63,16 @@ impl From<Key> for NodeIndex {
     }
 }
 
-/// Arena storage for [`NumericRangeNode`]s.
+/// Arena storage for [`RangeNode<K>`]s.
 ///
-/// This is a newtype wrapper around [`Slab<NumericRangeNode>`] that provides
+/// This is a newtype wrapper around [`Slab<RangeNode<K>>`] that provides
 /// type-safe indexing via [`NodeIndex`] instead of raw [`Key`].
 #[derive(Debug)]
-pub(crate) struct NodeArena {
-    nodes: Slab<NumericRangeNode>,
+pub(crate) struct NodeArena<K: RangeKey> {
+    nodes: Slab<RangeNode<K>>,
 }
 
-impl NodeArena {
+impl<K: RangeKey> NodeArena<K> {
     /// Create a new empty arena.
     pub const fn new() -> Self {
         Self { nodes: Slab::new() }
@@ -99,12 +100,12 @@ impl NodeArena {
     }
 
     /// Get a shared reference to a node in the arena, if it exists.
-    pub fn get(&self, idx: NodeIndex) -> Option<&NumericRangeNode> {
+    pub fn get(&self, idx: NodeIndex) -> Option<&RangeNode<K>> {
         self.nodes.get(idx.key())
     }
 
     /// Get a mutable reference to a node in the arena, if it exists.
-    pub fn get_mut(&mut self, idx: NodeIndex) -> Option<&mut NumericRangeNode> {
+    pub fn get_mut(&mut self, idx: NodeIndex) -> Option<&mut RangeNode<K>> {
         self.nodes.get_mut(idx.key())
     }
 
@@ -113,7 +114,7 @@ impl NodeArena {
     /// # Panics
     ///
     /// Panics if the slab exceeds its maximum capacity (`u32::MAX` entries).
-    pub fn insert(&mut self, node: NumericRangeNode) -> NodeIndex {
+    pub fn insert(&mut self, node: RangeNode<K>) -> NodeIndex {
         let key = self.nodes.insert(node);
         NodeIndex(key)
     }
@@ -123,25 +124,25 @@ impl NodeArena {
     /// # Panics
     ///
     /// Panics if the index is invalid.
-    pub fn remove(&mut self, idx: NodeIndex) -> NumericRangeNode {
+    pub fn remove(&mut self, idx: NodeIndex) -> RangeNode<K> {
         self.nodes.remove(idx.key())
     }
 
     /// Iterate over all nodes in the arena.
     ///
-    /// Yields `(NodeIndex, &NumericRangeNode)` pairs.
+    /// Yields `(NodeIndex, &RangeNode<K>)` pairs.
     #[cfg_attr(
         not(all(feature = "unittest", debug_assertions, not(miri))),
         expect(dead_code, reason = "used by invariant checks in unittest feature")
     )]
-    pub fn iter(&self) -> impl Iterator<Item = (NodeIndex, &NumericRangeNode)> {
+    pub fn iter(&self) -> impl Iterator<Item = (NodeIndex, &RangeNode<K>)> {
         self.nodes.iter().map(|(key, node)| (NodeIndex(key), node))
     }
 
     /// Iterate over all nodes in the arena mutably.
     ///
-    /// Yields `(NodeIndex, &mut NumericRangeNode)` pairs.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (NodeIndex, &mut NumericRangeNode)> {
+    /// Yields `(NodeIndex, &mut RangeNode<K>)` pairs.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (NodeIndex, &mut RangeNode<K>)> {
         self.nodes
             .iter_mut()
             .map(|(key, node)| (NodeIndex(key), node))
@@ -158,28 +159,28 @@ impl NodeArena {
     /// Return `true` from the callback to proceed with the move.
     pub fn compact(
         &mut self,
-        mut callback: impl FnMut(&mut NumericRangeNode, NodeIndex, NodeIndex) -> bool,
+        mut callback: impl FnMut(&mut RangeNode<K>, NodeIndex, NodeIndex) -> bool,
     ) {
         self.nodes
             .compact(|node, from, to| callback(node, from.into(), to.into()))
     }
 }
 
-impl Default for NodeArena {
+impl<K: RangeKey> Default for NodeArena<K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Index<NodeIndex> for NodeArena {
-    type Output = NumericRangeNode;
+impl<K: RangeKey> Index<NodeIndex> for NodeArena<K> {
+    type Output = RangeNode<K>;
 
     fn index(&self, idx: NodeIndex) -> &Self::Output {
         &self.nodes[idx.key()]
     }
 }
 
-impl IndexMut<NodeIndex> for NodeArena {
+impl<K: RangeKey> IndexMut<NodeIndex> for NodeArena<K> {
     fn index_mut(&mut self, idx: NodeIndex) -> &mut Self::Output {
         &mut self.nodes[idx.key()]
     }
