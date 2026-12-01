@@ -145,6 +145,7 @@ impl MockData {
             revalidate_reseeks_to: None,
             revalidate_moves_in_place: false,
             profile_label: c"MOCK",
+            resume_relocates: false,
             drop_count: 0,
             suspended_drop_count: 0,
         })))
@@ -202,6 +203,13 @@ impl MockData {
     /// Set the `Type` the mock prints in a profile, so a test can tell mocks apart.
     pub fn set_profile_label(&mut self, label: &'static std::ffi::CStr) -> &mut Self {
         self.0.borrow_mut().profile_label = label;
+        self
+    }
+
+    /// Make `resume` hand back the resumed mock in a new allocation, breaking
+    /// the in-place contract, to check that the contract is enforced.
+    pub fn set_resume_relocates(&mut self, relocates: bool) -> &mut Self {
+        self.0.borrow_mut().resume_relocates = relocates;
         self
     }
 
@@ -339,6 +347,8 @@ struct MockDataInternal {
     revalidate_moves_in_place: bool,
     /// See [`MockData::set_profile_label`].
     profile_label: &'static std::ffi::CStr,
+    /// See [`MockData::set_resume_relocates`].
+    resume_relocates: bool,
     /// See [`MockData::drop_count`].
     drop_count: usize,
     /// See [`MockData::suspended_drop_count`].
@@ -770,7 +780,7 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
         // [`MockData`] — mirrors what `Mock::revalidate` does on the legacy
         // path, so tests driving suspend/resume see the same per-mock
         // outcomes as before.
-        let (revalidate_result, resume_error, reseeks_past_end, moves_in_place) = {
+        let (revalidate_result, resume_error, reseeks_past_end, moves_in_place, relocates) = {
             let mut data = self.data.0.borrow_mut();
             data.validation_count += 1;
             (
@@ -778,6 +788,7 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
                 data.resume_error,
                 data.resume_reseeks_past_end,
                 data.revalidate_moves_in_place,
+                data.resume_relocates,
             )
         };
         // Injected resume failure (see `MockData::set_error_on_resume`): drop the
@@ -848,7 +859,10 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
         };
         let raw = Box::into_raw(self);
         // SAFETY: layout-identical (see [`Mock::suspend`]).
-        let active = unsafe { Box::from_raw(raw as *mut Mock<'a, N>) };
+        let mut active = unsafe { Box::from_raw(raw as *mut Mock<'a, N>) };
+        if relocates {
+            active = Box::new(*active);
+        }
         Ok(if moved {
             rqe_iterators::ResumeOutcome::Moved(active)
         } else {

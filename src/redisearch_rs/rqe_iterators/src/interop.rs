@@ -579,20 +579,11 @@ where
         Err(RQEIteratorError::Stopped) => return ValidateStatus_VALIDATE_TIMEOUT,
         Err(RQEIteratorError::IoError(_)) => return ValidateStatus_VALIDATE_ABORTED,
     };
-    debug_assert_resumed_in_place(suspended_at, &*resumed);
+    // Invariant 2. of [`RQEIteratorWrapper`]: `resumed` lives where the iterator was suspended.
+    crate::boxed::debug_assert_resumed_in_place(suspended_at, &*resumed, "the iterator");
     wrapper.state = WrapperState::Active(resumed);
     wrapper.sync_header_from_active();
     status
-}
-
-/// Assert invariant 2. of [`RQEIteratorWrapper`]: `resumed` lives where the iterator was
-/// suspended.
-#[track_caller]
-fn debug_assert_resumed_in_place<S, I>(suspended_at: *const S, resumed: &I) {
-    debug_assert!(
-        std::ptr::addr_eq(suspended_at, resumed),
-        "the iterator resumed into a new allocation, leaving C's pointers into it dangling"
-    );
 }
 
 extern "C" fn rewind<'index, I>(base: *mut QueryIterator)
