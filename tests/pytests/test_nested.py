@@ -648,7 +648,7 @@ def testExplainShowsTheGroup(env):
 @skip(no_json=True, cluster=True)
 @unstable_features
 def testProfileShowsTheGroup(env):
-    """FT.PROFILE shows the sorted document IDs materialized by the tuple scan."""
+    """FT.PROFILE shows the numeric leaf iterator over the tuple tree the group reads."""
     conn = getConnectionByEnv(env)
     create(env).ok()
     for key, items in PAIRED.items():
@@ -658,7 +658,8 @@ def testProfileShowsTheGroup(env):
                   'DIALECT', 2)
     # [1] profile -> [1] shards -> [0] the only shard -> the iterators profile, key and value.
     profile = to_dict(res[1][1][0][3])
-    env.assertEqual(profile['Type'], 'ID-LIST-SORTED')
+    # Few enough records for one leaf, which the union hands back alone.
+    env.assertEqual(profile['Type'], 'NUMERIC')
 
 
 @skip(no_json=True, cluster=True)
@@ -943,10 +944,10 @@ def testAKnnQueryKeepsTextGroups(env):
 
 
 @skip(no_json=True, cluster=True)
-def testAWalkPastTheDeadlineAnswersLikeATimeoutBeforeTheFirstRead():
-    """Under ON_TIMEOUT RETURN, a group whose routing walk passes the deadline answers no results
-    with the timeout warning: the walk runs before any document is read. A negated group answers
-    nothing either, rather than every document the unfinished walk did not reach."""
+def testAGroupPastTheDeadlineAnswersLikeANumericRange():
+    """Under ON_TIMEOUT RETURN, a group whose deadline passes before the first read stops where a
+    NUMERIC range clause over the same documents stops, with the same warning: the group only plans
+    key ranges before reading, and reads them through the same leaf iterators and union."""
     env = Env(moduleArgs='WORKERS 1', protocol=3)
     skipIfNoEnableAssert(env)
     # RESP3, for the warning: `set_unstable_features` reads the RESP2 reply of CONFIG GET.
@@ -957,19 +958,22 @@ def testAWalkPastTheDeadlineAnswersLikeATimeoutBeforeTheFirstRead():
         env.expect('CONFIG', 'SET', 'search-enable-unstable-features', 'yes').ok()
         env.expect('CONFIG', 'SET', 'search-on-timeout', 'return').ok()
         conn = getConnectionByEnv(env)
-        create(env).ok()
-        # More colors than the walk enters between two reads of the clock, all of size M.
+        env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'PREFIX', 1, 'doc:', 'SCHEMA',
+                   '$.n', 'AS', 'n', 'NUMERIC', *ITEMS).ok()
         for n in range(150):
-            put(conn, f'doc:{n}', [{'color': f'c{n}', 'size': 'M', 'price': n}])
+            conn.execute_command('JSON.SET', f'doc:{n}', '$', json.dumps(
+                {'n': 1, 'items': [{'color': f'c{n}', 'size': 'M', 'price': n}]}))
 
-        group = '@items:( @size:{M} )'
-        search = ['FT.SEARCH', 'idx', group, 'NOCONTENT', 'LIMIT', 0, 1000,
-                  'DIALECT', 2, 'TIMEOUT', 50]
-        negated = ['FT.SEARCH', 'idx', f'-{group}', 'NOCONTENT', 'LIMIT', 0, 1000,
-                   'DIALECT', 2, 'TIMEOUT', 50]
-        aggregate = ['FT.AGGREGATE', 'idx', group, 'DIALECT', 2, 'TIMEOUT', 50]
-        env.assertEqual(env.cmd(*search)['total_results'], 150)
-        env.assertEqual(env.cmd(*negated)['total_results'], 0)
+        def queries(clause):
+            return (['FT.SEARCH', 'idx', clause, 'NOCONTENT', 'LIMIT', 0, 1000,
+                     'DIALECT', 2, 'TIMEOUT', 50],
+                    ['FT.SEARCH', 'idx', f'-{clause}', 'NOCONTENT', 'LIMIT', 0, 1000,
+                     'DIALECT', 2, 'TIMEOUT', 50],
+                    ['FT.AGGREGATE', 'idx', clause, 'DIALECT', 2, 'TIMEOUT', 50])
+        group = queries('@items:( @size:{M} )')
+        numeric = queries('@n:[1 1]')
+        env.assertEqual(env.cmd(*group[0])['total_results'], 150)
+        env.assertEqual(env.cmd(*group[1])['total_results'], 0)
 
         def past_the_deadline(query):
             """Runs `query` with the worker parked before it builds the iterators until the
@@ -989,10 +993,12 @@ def testAWalkPastTheDeadlineAnswersLikeATimeoutBeforeTheFirstRead():
             env.assertFalse(thread.is_alive())
             return out[0]
 
-        for query in (search, negated, aggregate):
-            res = past_the_deadline(query)
-            env.assertEqual(res['results'], [], message=query[0] + ' ' + query[2])
-            env.assertEqual(res['warning'], [TIMEOUT_WARNING], message=query[0] + ' ' + query[2])
+        for in_group, in_numeric in zip(group, numeric):
+            got, expected = past_the_deadline(in_group), past_the_deadline(in_numeric)
+            message = in_group[0] + ' ' + in_group[2]
+            env.assertEqual(len(got['results']), len(expected['results']), message=message)
+            env.assertLess(len(got['results']), 150, message=message)
+            env.assertEqual(got.get('warning', []), expected.get('warning', []), message=message)
     finally:
         env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
         env.cmd('CONFIG', 'SET', *policy.popitem())

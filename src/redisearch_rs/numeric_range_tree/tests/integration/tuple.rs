@@ -1,0 +1,198 @@
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+*/
+
+//! The tree keyed by composite [`TupleKey`]s: the same splitting, querying and collection
+//! as a NUMERIC field's tree, on keys compared level by level, then by value.
+
+use index_result::RSIndexResult;
+use inverted_index::IndexReader as _;
+use numeric_range_tree::{RangeWindow, TupleKey, TupleRangeTree, scan_key_index_gc};
+use rqe_core::DocId;
+
+const fn key(a: u32, b: u32, value: f64) -> TupleKey {
+    TupleKey {
+        levels: [a, b, 0, 0],
+        value,
+    }
+}
+
+/// Every key the leaves hold, in leaf order, with each leaf's bounds checked to hold them.
+fn keys_by_leaf(tree: &TupleRangeTree) -> Vec<Vec<TupleKey>> {
+    let mut out = Vec::new();
+    for node in tree.iter() {
+        if !node.is_leaf() {
+            continue;
+        }
+        let range = node.range().unwrap();
+        let mut reader = range.key_reader();
+        let mut result = RSIndexResult::build_numeric(0.0).build();
+        let mut keys = Vec::new();
+        while reader.next_record(&mut result).unwrap() {
+            let k = TupleKey {
+                levels: inverted_index::codec::tuple::Tuple::levels_of(&result),
+                value: result.as_numeric().unwrap(),
+            };
+            assert!(range.min_val() <= k && k <= range.max_val());
+            keys.push(k);
+        }
+        out.push(keys);
+    }
+    out
+}
+
+#[test]
+fn keys_split_level_by_level_and_leaves_are_disjoint_in_key_order() {
+    let mut tree = TupleRangeTree::with_compression(false);
+    let mut doc: DocId = 0;
+    for a in 1..=20 {
+        for b in 1..=5 {
+            for v in 0..20 {
+                doc += 1;
+                tree.add(doc, key(a, b, f64::from(v)), false, false, 0);
+            }
+        }
+    }
+    assert!(tree.num_leaves() > 4);
+    assert_eq!(tree.num_entries(), 2000);
+    // Pre-order from the right: reverse it to compare leaves left to right.
+    let mut leaves = keys_by_leaf(&tree);
+    leaves.reverse();
+    let bounds: Vec<_> = leaves
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let min = *l.iter().min_by(|x, y| x.cmp_total(y)).unwrap();
+            let max = *l.iter().max_by(|x, y| x.cmp_total(y)).unwrap();
+            (min, max)
+        })
+        .collect();
+    for w in bounds.windows(2) {
+        assert!(w[0].1 < w[1].0, "leaves overlap: {w:?}");
+    }
+}
+
+#[test]
+fn a_median_equal_to_the_minimum_moves_up_one_ulp() {
+    let mut tree = TupleRangeTree::with_compression(false);
+    // Two keys, so cardinality never splits; size overflow does, at a median equal to the
+    // smaller key.
+    for d in 1..=11_000 {
+        let k = if d <= 10_000 {
+            key(1, 1, 5.0)
+        } else {
+            key(1, 2, 5.0)
+        };
+        tree.add(d, k, false, false, 0);
+    }
+    assert_eq!(tree.num_leaves(), 2);
+    assert_eq!(tree.root().split_value(), Some(key(1, 1, 5.0f64.next_up())));
+    let leaves = keys_by_leaf(&tree);
+    assert!(
+        leaves
+            .iter()
+            .any(|l| l.len() == 10_000 && l.iter().all(|k| *k == key(1, 1, 5.0)))
+    );
+}
+
+#[test]
+fn a_median_at_infinity_carries_into_the_last_level() {
+    let mut tree = TupleRangeTree::with_compression(false);
+    for d in 1..=11_000 {
+        let k = if d <= 10_000 {
+            key(1, 1, f64::INFINITY)
+        } else {
+            key(2, 1, f64::NEG_INFINITY)
+        };
+        tree.add(d, k, false, false, 0);
+    }
+    assert_eq!(tree.num_leaves(), 2);
+    // `+inf` has no next value: the last level moves up and the value restarts at `-inf`.
+    assert_eq!(
+        tree.root().split_value(),
+        Some(key(1, 2, f64::NEG_INFINITY))
+    );
+    for leaf in keys_by_leaf(&tree) {
+        assert!(!leaf.is_empty(), "both sides of the split hold a key");
+    }
+}
+
+#[test]
+fn many_documents_on_one_key_stay_in_one_leaf() {
+    let mut tree = TupleRangeTree::with_compression(false);
+    for d in 1..=30_000 {
+        tree.add(d, key(3, 3, 1.0), false, false, 0);
+    }
+    assert_eq!(tree.num_leaves(), 1);
+    assert_eq!(tree.root().range().unwrap().cardinality(), 1);
+}
+
+#[test]
+fn cardinality_counts_keys_that_differ_only_by_level() {
+    let mut tree = TupleRangeTree::with_compression(false);
+    for d in 1..=10 {
+        tree.add(d, key(1, d as u32, 0.0), false, false, 0);
+    }
+    let card = tree.root().range().unwrap().cardinality();
+    assert!((9..=11).contains(&card), "{card}");
+}
+
+#[test]
+fn different_prefixes_share_a_leaf_and_find_it_once_each() {
+    let mut tree = TupleRangeTree::with_compression(false);
+    for d in 1..=8 {
+        tree.add(d, key(d as u32, 1, 0.0), false, false, 0);
+    }
+    assert_eq!(tree.num_leaves(), 1);
+    let root = tree.root_index();
+    for a in [2, 5] {
+        let nodes = tree.find_key_nodes(
+            key(a, 0, f64::NEG_INFINITY),
+            key(a, u32::MAX, f64::INFINITY),
+            true,
+            RangeWindow::UNBOUNDED,
+        );
+        assert_eq!(nodes, vec![root]);
+    }
+    // A prefix past every key finds nothing.
+    assert!(
+        tree.find_key_nodes(
+            key(9, 0, f64::NEG_INFINITY),
+            key(9, u32::MAX, f64::INFINITY),
+            true,
+            RangeWindow::UNBOUNDED,
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn gc_reclaims_the_records_of_gone_documents() {
+    let mut tree = TupleRangeTree::with_compression(false);
+    for d in 1..=500 {
+        tree.add(d, key((d % 7 + 1) as u32, 1, d as f64), false, false, 0);
+    }
+    let before = tree.num_entries();
+    let live = |d: DocId| d % 4 != 0;
+    let nodes: Vec<_> = tree.indexed_post_order_iter().map(|(n, _)| n).collect();
+    let deltas: Vec<_> = nodes
+        .iter()
+        .filter_map(|&n| {
+            let range = tree.node(n).range()?;
+            scan_key_index_gc::<TupleKey>(range.entries(), live, tree.node(n).is_leaf(), |_, _| {})
+                .unwrap()
+                .map(|d| (n, d))
+        })
+        .collect();
+    for (n, d) in deltas {
+        tree.apply_gc_to_node(n, d).unwrap();
+    }
+    assert_eq!(tree.num_entries(), before - 125);
+    let left: usize = keys_by_leaf(&tree).iter().map(Vec::len).sum();
+    assert_eq!(left, 375);
+}
