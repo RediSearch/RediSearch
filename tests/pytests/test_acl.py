@@ -343,3 +343,77 @@ def test_clusterset_requires_internal_connection(env):
         env.cmd(debug_cmd(), 'RESUME_TOPOLOGY_UPDATER')
         env.cmd(config_cmd(), 'SET', 'TOPOLOGY_VALIDATION_TIMEOUT', validation_timeout)
         env.cmd('ACL', 'DELUSER', 'searcher')
+
+
+@skip(redis_less_than="8.0")
+def test_debug_checks_index_permissions(env):
+    """Debug commands respect index prefixes, including before query fan-out."""
+    command = debug_cmd()
+    env.expect('FT.CREATE', 'public_idx', 'ON', 'HASH', 'PREFIX', 1, 'public:',
+               'SCHEMA', 't', 'TEXT').ok()
+    public_indexes = env.cmd(command, 'INDEXES')
+    env.expect('FT.CREATE', 'private_idx', 'ON', 'HASH', 'PREFIX', 1, 'private:',
+               'SCHEMA', 't', 'TEXT', 'NOSTEM', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'private:1', 't', 'acquisition zephyr', 'v', bytes(8))
+    env.expect('FT.ALIASADD', 'private_alias', 'private_idx').ok()
+    env.expect('ACL', 'SETUSER', 'debug_user', 'reset', 'on', '>pass',
+               '~public:*', '+@search').ok()
+    env.expect('AUTH', 'debug_user', 'pass').true()
+    try:
+        env.assertContains('DUMP_TERMS', env.cmd(command, 'HELP'))
+        env.cmd(command, 'WORKERS', 'STATS')
+        env.expect('FT.SEARCH', 'private_idx', '*').error().contains('permissions')
+        commands = [
+            ['DUMP_TERMS', 'private_idx'],
+            ['DUMP_TERMS', 'private_alias'],
+            ['DUMP_SCHEMA', 'private_idx'],
+            ['GC_CLEAN_NUMERIC', 'private_idx', 'n'],
+            ['GC_STOP_SCHEDULE', 'private_idx'],
+            ['GC_FORCEINVOKE', 'private_idx'],
+            ['GC_FORCEBGINVOKE', 'private_idx'],
+            ['DISK_FLUSH', 'private_idx'],
+            ['DISK_FLUSH_NOWAIT', 'private_idx'],
+            ['DISK_PAUSE_BG_WORK', 'private_idx'],
+            ['DISK_RESUME_BG_WORK', 'private_idx'],
+            ['TTL', 'private_idx'],
+            ['TTL_PAUSE', 'private_idx'],
+            ['TTL_EXPIRE', 'private_idx'],
+            ['SET_MONITOR_EXPIRATION', 'private_idx', 'documents'],
+            ['BG_SCAN_CONTROLLER', 'GET_DEBUG_SCANNER_STATUS', 'private_idx'],
+            ['BG_SCAN_CONTROLLER', 'DEBUG_SCANNER_UPDATE_CONFIG', 'private_idx'],
+            ['FT.SEARCH', 'private_idx', '*', 'TIMEOUT_AFTER_N', 1, 'DEBUG_PARAMS_COUNT', 2],
+            ['_FT.SEARCH', 'private_idx', '*', 'TIMEOUT_AFTER_N', 1, 'DEBUG_PARAMS_COUNT', 2],
+            ['FT.AGGREGATE', 'private_idx', '*', 'TIMEOUT_AFTER_N', 1, 'DEBUG_PARAMS_COUNT', 2],
+            ['_FT.AGGREGATE', 'private_idx', '*', 'TIMEOUT_AFTER_N', 1, 'DEBUG_PARAMS_COUNT', 2],
+            ['FT.PROFILE', 'private_idx', 'SEARCH', 'QUERY', '*',
+             'TIMEOUT_AFTER_N', 1, 'DEBUG_PARAMS_COUNT', 2],
+            ['_FT.PROFILE', 'private_idx', 'SEARCH', 'QUERY', '*',
+             'TIMEOUT_AFTER_N', 1, 'DEBUG_PARAMS_COUNT', 2],
+            ['FT.HYBRID', 'private_idx', 'SEARCH', '*', 'VSIM', '@v', '$BLOB',
+             'PARAMS', 2, 'BLOB', bytes(8),
+             'TIMEOUT_AFTER_N_SEARCH', 1, 'DEBUG_PARAMS_COUNT', 2],
+            ['_FT.HYBRID', 'private_idx', 'SEARCH', '*', 'VSIM', '@v', '$BLOB',
+             'PARAMS', 2, 'BLOB', bytes(8),
+             'TIMEOUT_AFTER_N_SEARCH', 1, 'DEBUG_PARAMS_COUNT', 2],
+        ]
+        for args in commands:
+            env.expect(command, *args).error().contains('permissions')
+        env.assertEqual(env.cmd(command, 'INDEXES'), public_indexes)
+        info = env.cmd(command, 'INFO', 'ALL')
+        env.assertEqual(len(info), 1)
+        env.assertEqual(to_dict(info[0])['index_name'], public_indexes[0])
+    finally:
+        env.cmd('AUTH', 'default', '')
+
+    try:
+        env.expect('ACL', 'SETUSER', 'debug_user', '~private:*').ok()
+        env.expect('AUTH', 'debug_user', 'pass').true()
+        env.expect(command, 'DUMP_TERMS', 'private_alias').equal(['acquisition', 'zephyr'])
+        env.expect('FT.SEARCH', 'private_idx', '*', 'NOCONTENT').equal([1, 'private:1'])
+        env.expect(command, 'GC_STOP_SCHEDULE', 'private_idx').ok()
+        env.expect(command, 'GC_CONTINUE_SCHEDULE', 'private_idx').ok()
+    finally:
+        env.cmd('AUTH', 'default', '')
+        env.cmd('ACL', 'DELUSER', 'debug_user')
