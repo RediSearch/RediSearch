@@ -111,3 +111,5 @@ Grant assessments** from the command palette; agents cannot.
 To measure a run, use `amp threads usage <id> --details` and `amp threads export <id>` for each
 worker thread (the owner and `job.former`) and each reviewer thread; reviewer thread IDs and
 check times are in the evidence.
+
+<!-- CI test: amp-only change, do not merge -->
