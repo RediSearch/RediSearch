@@ -69,6 +69,10 @@ inline VecSimIndex *NewIndex(const TieredIndexParams *params) {
     }
 
     const auto &hnsw_params = params->primaryIndexParams->algoParams.hnswParams;
+    if (isTurboQuant(hnsw_params.quantType) &&
+        !vecsim::quantization::TurboQuant::dimSupported(hnsw_params.dim)) {
+        return nullptr;
+    }
     auto management_layer_allocator = VecSimAllocator::newVecsimAllocator();
     VecSimParams backend_params = *params->primaryIndexParams;
     vecsim_stl::vector<float> initial_mean(management_layer_allocator);

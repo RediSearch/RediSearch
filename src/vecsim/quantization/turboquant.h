@@ -23,13 +23,9 @@
 
 namespace vecsim::quantization {
 
-// MSE TurboQuant estimator for 1 - inner product, with a projection-match scale and a
-// mean-error correction. The rotation R is block Hadamard (see TurboQuantRotation), so dim must
-// be a multiple of 64. Stored vectors encode r = x - mean as
-// [ceil(d*b/8) packed codes][scale][delta], where n = ||r||, u = R*r/n, c = the centroid decode,
-// scale = n/(u.c) and delta = scale*(c.R*mean) - r.mean. Queries hold [R*q: d floats][q.mean].
-// Only construction validates and throws. Encoding and query preparation allocate
-// scratch, so they can throw std::bad_alloc; scoring never throws.
+// MSE TurboQuant for 1 - inner product. Stored vectors encode the centered residual r = x - mean
+// as [packed codes][scale][x.mean]. For decoded centroids c and rotation R, the scale is
+// ||r|| / ((R*r/||r||).c). Queries split q into its component along the mean and the residual.
 class TurboQuant {
     std::shared_ptr<VecSimAllocator> allocator_;
     size_t dim_;
@@ -40,8 +36,7 @@ class TurboQuant {
     TurboQuantRotation rotation_;
     vecsim_stl::vector<float> centroids_;
     vecsim_stl::vector<float> bias_mean_;
-    vecsim_stl::vector<float> bias_rotated_mean_;
-    float bias_mean_norm_squared_ = 0;
+    double bias_mean_norm_squared_ = 0;
 
     static size_t validatedDim(const std::shared_ptr<VecSimAllocator> &allocator, size_t dim,
                                unsigned bits, std::span<const float> mean) {
@@ -121,17 +116,6 @@ class TurboQuant {
         }
     }
 
-    // Derived mean terms: ||mean||^2 in double, and R*mean. `scratch` holds dim floats and
-    // does not alias `rotated`.
-    void computeMeanTerms(std::span<const float> mean, float *rotated, float &norm_squared,
-                          float *scratch) const noexcept {
-        double norm = 0;
-        for (float value : mean)
-            norm += double(value) * value;
-        norm_squared = static_cast<float>(norm);
-        rotation_.apply(mean.data(), rotated, scratch);
-    }
-
     void selectKernels() {
         packed_dot_ =
             bits_ == 2 ? turboquant_detail::packedDot<2> : turboquant_detail::packedDot<3>;
@@ -147,12 +131,12 @@ class TurboQuant {
 #endif
     }
 
-    static float readFloat(const unsigned char *bytes) {
-        float value;
+    static double readDouble(const unsigned char *bytes) {
+        double value;
         std::memcpy(&value, bytes, sizeof(value));
         return value;
     }
-    static void writeFloat(unsigned char *bytes, float value) {
+    static void writeDouble(unsigned char *bytes, double value) {
         std::memcpy(bytes, &value, sizeof(value));
     }
     void writeCode(unsigned char *bytes, size_t coordinate, unsigned code) const {
@@ -161,8 +145,9 @@ class TurboQuant {
             bytes[(start + bit) / 8] |= ((code >> bit) & 1U) << ((start + bit) % 8);
         }
     }
-    float biasOffset(const void *stored) const {
-        return readFloat(static_cast<const unsigned char *>(stored) + code_bytes_ + sizeof(float));
+    static float distanceFromInnerProduct(double inner) {
+        constexpr double limit = std::numeric_limits<float>::max();
+        return static_cast<float>(std::clamp(1.0 - inner, -limit, limit));
     }
 
 public:
@@ -176,8 +161,7 @@ public:
                std::span<const float> mean)
         : allocator_(std::move(allocator)), dim_(validatedDim(allocator_, dim, bits, mean)),
           bits_(bits), code_bytes_((dim_ * bits_ + 7) / 8), rotation_(allocator_),
-          centroids_(size_t{1} << bits_, allocator_), bias_mean_(dim_, allocator_),
-          bias_rotated_mean_(dim_, allocator_) {
+          centroids_(size_t{1} << bits_, allocator_), bias_mean_(dim_, allocator_) {
         initializeRotation(seed);
         initializeCentroids();
         setMean(mean);
@@ -188,9 +172,10 @@ public:
     // Updates the buffers in place, so the codec address and cached dispatches remain valid.
     void setMean(std::span<const float> mean) noexcept {
         assert(mean.size() == dim_ && mean.data() != bias_mean_.data());
-        // bias_mean_ serves as the rotation scratch before it receives the new mean.
-        computeMeanTerms(mean, bias_rotated_mean_.data(), bias_mean_norm_squared_,
-                         bias_mean_.data());
+        bias_mean_norm_squared_ = 0;
+        for (float value : mean) {
+            bias_mean_norm_squared_ += double(value) * value;
+        }
         std::copy(mean.begin(), mean.end(), bias_mean_.begin());
     }
 
@@ -199,44 +184,45 @@ public:
     const TurboQuantRotation &rotation() const { return rotation_; }
     std::span<const float> centroids() const { return {centroids_.data(), centroids_.size()}; }
     std::span<const float> biasMean() const { return {bias_mean_.data(), bias_mean_.size()}; }
-    std::span<const float> biasRotatedMean() const {
-        return {bias_rotated_mean_.data(), bias_rotated_mean_.size()};
-    }
-    // Packed codes, then the FP32 scale and the FP32 mean-error delta.
+    // Packed codes followed by an FP64 scale and the FP64 input-to-mean inner product.
     static size_t storageBytes(size_t dim, unsigned bits) {
-        return (dim * bits + 7) / 8 + 2 * sizeof(float);
+        return (dim * bits + 7) / 8 + 2 * sizeof(double);
     }
     size_t storageBytes() const { return storageBytes(dim_, bits_); }
-    size_t queryBytes() const { return (dim_ + 1) * sizeof(float); }
-    // Rotation, centroids, mean and rotated mean, each in its own allocation(s).
+    size_t queryBytes() const { return dim_ * sizeof(float) + 2 * sizeof(double); }
+    // Rotation, centroids and mean, each in its own allocation(s).
     static size_t sharedDataBytes(size_t dim, unsigned bits) {
         return TurboQuantRotation::sharedBytesFor(dim) +
-               ((size_t(1) << bits) + 2 * dim) * sizeof(float);
+               ((size_t(1) << bits) + dim) * sizeof(float);
     }
 
     // Encodes x - mean. Reads all of `input` before writing `stored`, so they may alias.
     void encode(const float *input, void *stored) const {
-        vecsim_stl::vector<float> unit(dim_, allocator_);
-        float norm = 0;
-        double residual_mean_dot = 0;
+        // Even the sum of squared differences of finite FP32 values fits in FP64.
+        double squared_norm = 0, input_mean_dot = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            unit[i] = input[i] - bias_mean_[i];
-            norm = std::hypot(norm, unit[i]);
-            residual_mean_dot += double(unit[i]) * bias_mean_[i];
+            const double residual = double(input[i]) - bias_mean_[i];
+            squared_norm += residual * residual;
+            input_mean_dot += double(input[i]) * bias_mean_[i];
         }
         auto *bytes = static_cast<unsigned char *>(stored);
-        std::memset(bytes, 0, storageBytes());
-        if (norm == 0) {
+        if (squared_norm == 0) {
+            std::memset(bytes, 0, storageBytes());
+            writeDouble(bytes + code_bytes_ + sizeof(double), input_mean_dot);
             return;
         }
+        const double norm = std::sqrt(squared_norm);
+        const double inv_norm = 1.0 / norm;
+        vecsim_stl::vector<float> unit(dim_, allocator_);
         for (size_t i = 0; i < dim_; ++i) {
-            unit[i] /= norm;
+            unit[i] = static_cast<float>((double(input[i]) - bias_mean_[i]) * inv_norm);
         }
+        std::memset(bytes, 0, storageBytes());
         {
             vecsim_stl::vector<float> scratch(dim_, allocator_);
             rotation_.apply(unit.data(), unit.data(), scratch.data()); // unit now holds R*unit
         }
-        double unit_code_dot = 0, code_mean_dot = 0;
+        double unit_code_dot = 0;
         for (size_t row = 0; row < dim_; ++row) {
             const float rotated = unit[row];
             unsigned code = 0;
@@ -245,52 +231,71 @@ public:
                 ++code;
             }
             writeCode(bytes, row, code);
-            code_mean_dot += double(centroids_[code]) * bias_rotated_mean_[row];
             unit_code_dot += double(rotated) * centroids_[code];
         }
-        const float scale = static_cast<float>(double(norm) / unit_code_dot);
-        writeFloat(bytes + code_bytes_, scale);
-        writeFloat(bytes + code_bytes_ + sizeof(float),
-                   static_cast<float>(double(scale) * code_mean_dot - residual_mean_dot));
+        writeDouble(bytes + code_bytes_, norm / unit_code_dot);
+        writeDouble(bytes + code_bytes_ + sizeof(double), input_mean_dot);
     }
 
-    // Writes [R*q][q.mean] into an FP32-aligned buffer that does not alias `input`.
+    // The buffer is FP32-aligned and the FP64 trailer is accessed via memcpy.
     void prepareQuery(const float *input, void *query) const {
         auto *output = static_cast<float *>(query);
-        {
-            vecsim_stl::vector<float> scratch(dim_, allocator_);
-            rotation_.apply(input, output, scratch.data());
+        double mean_ip = 0;
+        for (size_t i = 0; i < dim_; ++i) {
+            mean_ip += double(bias_mean_[i]) * input[i];
         }
-        float mean_ip = 0;
-        for (size_t i = 0; i < dim_; ++i)
-            mean_ip += bias_mean_[i] * input[i];
-        output[dim_] = mean_ip;
+        const double projection =
+            bias_mean_norm_squared_ == 0 ? 0 : mean_ip / bias_mean_norm_squared_;
+        // Score the mean direction from exact projections. Rotate only the part perpendicular
+        // to the mean, scaled to keep the FP32 transform and packed dot bounded.
+        double query_scale = 0;
+        for (size_t i = 0; i < dim_; ++i) {
+            query_scale = std::max(query_scale, std::abs(input[i] - projection * bias_mean_[i]));
+        }
+        const double inv_scale = query_scale == 0 ? 0 : 1.0 / query_scale;
+        for (size_t i = 0; i < dim_; ++i) {
+            output[i] = static_cast<float>((input[i] - projection * bias_mean_[i]) * inv_scale);
+        }
+        vecsim_stl::vector<float> scratch(dim_, allocator_);
+        rotation_.apply(output, output, scratch.data());
+        auto *trailer = reinterpret_cast<unsigned char *>(output + dim_);
+        writeDouble(trailer, query_scale);
+        writeDouble(trailer + sizeof(double), projection);
     }
 
-    // Stored-to-query estimate of 1 - x.q. Stored buffers may be unaligned.
+    // Residual reconstruction and the exact mean term are both linear in the query.
     float queryDistance(const void *stored, const void *query) const {
         const auto *bytes = static_cast<const unsigned char *>(stored);
         const auto *query_bytes = static_cast<const unsigned char *>(query);
-        const float mean_ip = readFloat(query_bytes + dim_ * sizeof(float));
-        const float norm = readFloat(bytes + code_bytes_);
-        if (norm == 0) {
-            return 1.0f - mean_ip;
-        }
-        const float score = 1.0f - norm * packed_dot_(bytes, query_bytes, centroids_.data(), dim_);
-        return (score + biasOffset(stored)) - mean_ip;
+        const auto *trailer = query_bytes + dim_ * sizeof(float);
+        const double query_scale = readDouble(trailer);
+        const double scale = readDouble(bytes + code_bytes_);
+        const double residual_ip =
+            scale * query_scale * packed_dot_(bytes, query_bytes, centroids_.data(), dim_);
+        const double projection = readDouble(trailer + sizeof(double));
+        const double input_mean_ip = readDouble(bytes + code_bytes_ + sizeof(double));
+        return distanceFromInnerProduct(residual_ip + projection * input_mean_ip);
     }
 
-    // Symmetric graph estimate of 1 - x.y. Codes represent x - mean, so both cross terms and
-    // the original-coordinate mean norm belong in the inner product.
+    // Use exact residual-to-mean cross terms. Only the packed residual dot is approximate.
     float storedDistance(const void *a, const void *b) const {
         const auto *bytes_a = static_cast<const unsigned char *>(a);
         const auto *bytes_b = static_cast<const unsigned char *>(b);
-        const float norm_a = readFloat(bytes_a + code_bytes_);
-        const float norm_b = readFloat(bytes_b + code_bytes_);
-        const float dot = stored_pair_dot_(bytes_a, bytes_b, centroids_.data(), dim_, norm_a,
-                                           norm_b, bias_rotated_mean_.data());
-        const float score = 1.0f - (dot + bias_mean_norm_squared_);
-        return score + (biasOffset(a) + biasOffset(b));
+        const double scale_a = readDouble(bytes_a + code_bytes_);
+        const double scale_b = readDouble(bytes_b + code_bytes_);
+        const double input_mean_a = readDouble(bytes_a + code_bytes_ + sizeof(double));
+        const double input_mean_b = readDouble(bytes_b + code_bytes_ + sizeof(double));
+        if (scale_a == 0 || scale_b == 0) {
+            return distanceFromInnerProduct(scale_a == 0 ? input_mean_b : input_mean_a);
+        }
+        const double dot = stored_pair_dot_(bytes_a, bytes_b, centroids_.data(), dim_);
+        // Add the larger projection to the larger-magnitude negative term first to avoid
+        // rounding away the third term before cancellation.
+        const auto [smaller, larger] = std::minmax(input_mean_a, input_mean_b);
+        const double mean_terms = smaller >= -bias_mean_norm_squared_
+                                      ? (larger - bias_mean_norm_squared_) + smaller
+                                      : (input_mean_a + input_mean_b) - bias_mean_norm_squared_;
+        return distanceFromInnerProduct(scale_a * scale_b * dot + mean_terms);
     }
 };
 

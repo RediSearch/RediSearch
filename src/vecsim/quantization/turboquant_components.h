@@ -27,7 +27,7 @@ inline unsigned turboQuantBits(VecSimQuantType type) {
     return type == VecSimQuant_TQ2 ? 2 : 3;
 }
 
-// FP32 input only. Storage holds the encoded x - mean; queries hold [R*q][q.mean].
+// FP32 input only. The codec owns the stored-vector and prepared-query layouts.
 class TurboQuantPreprocessor : public PreprocessorInterface {
     std::shared_ptr<TurboQuant> codec_;
 
@@ -113,6 +113,9 @@ inline constexpr uint64_t kTurboQuantSeed = 42;
 inline IndexComponents<float, float>
 CreateTurboQuantIndexComponents(const std::shared_ptr<VecSimAllocator> &allocator, size_t dim,
                                 unsigned bits, const float *mean) {
+    if (!TurboQuant::dimSupported(dim)) {
+        throw std::invalid_argument("Unsupported TurboQuant dimension");
+    }
     vecsim_stl::vector<float> initial_mean(dim, 0.0f, allocator);
     if (mean) {
         std::copy(mean, mean + dim, initial_mean.begin());
@@ -121,8 +124,9 @@ CreateTurboQuantIndexComponents(const std::shared_ptr<VecSimAllocator> &allocato
         VecsimSTLAllocator<TurboQuant>(allocator), allocator, dim, bits, kTurboQuantSeed,
         std::span<const float>(initial_mean.data(), initial_mean.size()));
     auto *calculator = new (allocator) TurboQuantCalculator(allocator, codec);
-    auto *container = new (allocator)
-        MultiPreprocessorsContainer<float, 1>(allocator, alignof(float), /*storage*/ 0);
+    // Natural allocation alignment suffices for float queries and preserves the header alignment.
+    auto *container =
+        new (allocator) MultiPreprocessorsContainer<float, 1>(allocator, /*alignment=*/0);
     [[maybe_unused]] const int ret =
         container->addPreprocessor(new (allocator) TurboQuantPreprocessor(allocator, codec));
     assert(ret != -1 && "TurboQuant preprocessor was not added correctly");
@@ -135,10 +139,10 @@ inline size_t EstimateTurboQuantComponentsMemory(size_t dim, unsigned bits) {
     }
     const size_t overhead = VecSimAllocator::getAllocationOverheadSize();
     // Calculator, container and preprocessor objects; the shared codec block (object plus
-    // control block); its three float buffers; and the rotation's two buffers.
+    // control block); its two float buffers; and the rotation's two buffers.
     return sizeof(TurboQuantCalculator) + sizeof(MultiPreprocessorsContainer<float, 1>) +
            sizeof(TurboQuantPreprocessor) + sizeof(TurboQuant) +
-           sizeof(VecsimSTLAllocator<TurboQuant>) + 4 * sizeof(void *) + 9 * overhead +
+           sizeof(VecsimSTLAllocator<TurboQuant>) + 4 * sizeof(void *) + 8 * overhead +
            TurboQuant::sharedDataBytes(dim, bits);
 }
 

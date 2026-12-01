@@ -20,7 +20,7 @@
 
 namespace vecsim::quantization {
 
-// The orthogonal transform R applied to stored residuals, queries and the fitted mean: three
+// The orthogonal transform R applied to stored residuals and prepared queries: three
 // rounds of
 //   [round > 0: permute coordinates] -> multiply by random signs -> normalized FWHT on each
 //   power-of-two block,

@@ -19,11 +19,14 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <random>
 #include <string>
 #include <utility>
@@ -60,8 +63,8 @@ HNSWParams parameters(unsigned bits, size_t dim, const float *mean = nullptr) {
             .quantType = bits == 2 ? VecSimQuant_TQ2 : VecSimQuant_TQ3,
             .quantParams = mean};
 }
-float unalignedFloat(const void *data, size_t offset) {
-    float value;
+double unalignedDouble(const void *data, size_t offset) {
+    double value;
     std::memcpy(&value, static_cast<const char *>(data) + offset, sizeof(value));
     return value;
 }
@@ -78,11 +81,11 @@ std::vector<float> applyRotation(const TurboQuantRotation &rotation, const std::
     rotation.apply(x.data(), out.data(), scratch.data());
     return out;
 }
-// An independent bit reader and decoded-score references, including the full mean error.
+// An independent bit reader and decoded-score references, including the mean terms.
 std::vector<double> decoded(const TurboQuant &quantizer, const void *blob) {
     const auto *bytes = static_cast<const unsigned char *>(blob);
     std::vector<double> values(quantizer.dim());
-    const float scale = unalignedFloat(blob, (quantizer.dim() * quantizer.bits() + 7) / 8);
+    const double scale = unalignedDouble(blob, (quantizer.dim() * quantizer.bits() + 7) / 8);
     for (size_t i = 0; i < values.size(); ++i) {
         unsigned code = 0;
         for (unsigned b = 0; b < quantizer.bits(); ++b) {
@@ -96,22 +99,32 @@ std::vector<double> decoded(const TurboQuant &quantizer, const void *blob) {
 double queryReference(const TurboQuant &quantizer, const void *blob,
                       const std::vector<float> &query) {
     const auto values = decoded(quantizer, blob);
+    const auto mean = quantizer.biasMean();
     const auto rotated = applyRotation(quantizer.rotation(), query);
-    double score = 1 + unalignedFloat(blob, quantizer.storageBytes() - sizeof(float));
-    for (size_t i = 0; i < quantizer.dim(); ++i)
-        score -= values[i] * rotated[i] + double(quantizer.biasMean()[i]) * query[i];
+    const std::vector<float> mean_vector(mean.begin(), mean.end());
+    const auto rotated_mean = applyRotation(quantizer.rotation(), mean_vector);
+    double query_mean = 0, mean_squared = 0, decoded_query = 0, decoded_mean = 0;
+    for (size_t i = 0; i < quantizer.dim(); ++i) {
+        query_mean += double(mean[i]) * query[i];
+        mean_squared += double(mean[i]) * mean[i];
+        decoded_query += values[i] * rotated[i];
+        decoded_mean += values[i] * rotated_mean[i];
+    }
+    const double input_mean = unalignedDouble(blob, quantizer.storageBytes() - sizeof(double));
+    const double projection = mean_squared == 0 ? 0 : query_mean / mean_squared;
+    const double score = 1 - decoded_query + projection * (decoded_mean - input_mean);
     return score;
 }
 double graphReference(const TurboQuant &quantizer, const void *a, const void *b) {
     const auto x = decoded(quantizer, a), y = decoded(quantizer, b);
     double inner = 0, mean_squared = 0;
     for (size_t i = 0; i < quantizer.dim(); ++i) {
-        inner += x[i] * y[i] + (x[i] + y[i]) * quantizer.biasRotatedMean()[i];
+        inner += x[i] * y[i];
         mean_squared += double(quantizer.biasMean()[i]) * quantizer.biasMean()[i];
     }
-    return 1 - (inner + mean_squared) +
-           unalignedFloat(a, quantizer.storageBytes() - sizeof(float)) +
-           unalignedFloat(b, quantizer.storageBytes() - sizeof(float));
+    return 1 -
+           (inner - mean_squared + unalignedDouble(a, quantizer.storageBytes() - sizeof(double)) +
+            unalignedDouble(b, quantizer.storageBytes() - sizeof(double)));
 }
 // Independent double-precision reference of the documented transform: explicit Sylvester
 // Hadamard entries (-1)^popcount(i & j) / sqrt(block), no butterflies.
@@ -183,43 +196,41 @@ TEST_P(TurboQuantTest, EncodingAndScoresMatchIndependentReferences) {
         std::unique_ptr<IndexCalculatorInterface<float>> calculator(parts.indexCalculator);
         const TurboQuant &native = *GetTurboQuantCodec(calculator.get());
         const size_t code_bytes = (dim * bits + 7) / 8;
-        EXPECT_EQ(native.storageBytes(), code_bytes + 8);
-        EXPECT_EQ(native.queryBytes(), 4 * dim + 4);
-        // The rotated mean is exactly R * mean.
-        EXPECT_TRUE(
-            std::ranges::equal(native.biasRotatedMean(), applyRotation(native.rotation(), mean)));
+        EXPECT_EQ(native.storageBytes(), code_bytes + 2 * sizeof(double));
+        EXPECT_EQ(native.queryBytes(), dim * sizeof(float) + 2 * sizeof(double));
         const auto x = gaussianVector(dim, 100, 0.04f), y = gaussianVector(dim, 101, 0.04f);
         const auto query = gaussianVector(dim, 200, 0.04f);
         auto a = pp->preprocessForStorage(x.data(), dim * sizeof(float));
         auto b = pp->preprocessForStorage(y.data(), dim * sizeof(float));
         auto q = pp->preprocessQuery(query.data(), dim * sizeof(float));
-        // Query preparation writes exactly [R * q][q.mean].
-        const auto rotated_query = applyRotation(native.rotation(), query);
-        for (size_t i = 0; i < dim; ++i)
-            ASSERT_EQ(unalignedFloat(q.get(), i * sizeof(float)), rotated_query[i]) << i;
-        // Independently recover the codes, scale and mean-error delta of
-        // R * (x - mean) / ||x - mean||.
+        double mean_ip = 0, mean_squared = 0;
+        for (size_t i = 0; i < dim; ++i) {
+            mean_ip += double(mean[i]) * query[i];
+            mean_squared += double(mean[i]) * mean[i];
+        }
+        const double query_projection = mean_ip / mean_squared;
+        const auto trailer = dim * sizeof(float);
+        EXPECT_NEAR(unalignedDouble(q.get(), trailer + sizeof(double)), query_projection, 1e-12);
+
         std::vector<float> unit(dim);
-        float norm = 0;
+        double norm = 0;
         for (size_t i = 0; i < dim; ++i)
-            norm = std::hypot(norm, x[i] - mean[i]);
+            norm = std::hypot(norm, double(x[i]) - mean[i]);
         for (size_t i = 0; i < dim; ++i)
-            unit[i] = (x[i] - mean[i]) / norm;
+            unit[i] = static_cast<float>((double(x[i]) - mean[i]) / norm);
         const auto rotated_unit = applyRotation(native.rotation(), unit);
-        double projection = 0, code_mean = 0, residual_mean = 0;
+        double projection = 0, input_mean = 0;
         std::vector<unsigned> codes(dim);
         for (size_t i = 0; i < dim; ++i) {
             for (size_t c = 1; c < native.centroids().size(); ++c)
                 if (rotated_unit[i] > (native.centroids()[c - 1] + native.centroids()[c]) * 0.5f)
                     codes[i] = c;
             projection += double(rotated_unit[i]) * native.centroids()[codes[i]];
-            code_mean += double(native.centroids()[codes[i]]) * native.biasRotatedMean()[i];
-            residual_mean += double(x[i] - mean[i]) * mean[i];
+            input_mean += double(x[i]) * mean[i];
         }
-        const float scale = float(double(norm) / projection);
-        EXPECT_FLOAT_EQ(unalignedFloat(a.get(), code_bytes), scale);
-        EXPECT_FLOAT_EQ(unalignedFloat(a.get(), code_bytes + 4),
-                        float(double(scale) * code_mean - residual_mean));
+        const double scale = unalignedDouble(a.get(), code_bytes);
+        EXPECT_NEAR(scale, norm / projection, scale * 1e-12);
+        EXPECT_DOUBLE_EQ(unalignedDouble(a.get(), code_bytes + sizeof(double)), input_mean);
         const auto values = decoded(native, a.get());
         for (size_t i = 0; i < dim; ++i)
             ASSERT_DOUBLE_EQ(values[i], double(scale) * native.centroids()[codes[i]]) << i;
@@ -239,10 +250,104 @@ TEST_P(TurboQuantTest, EncodingAndScoresMatchIndependentReferences) {
         pp->preprocessStorageInPlace(in_place.data(), dim * sizeof(float));
         EXPECT_EQ(std::memcmp(in_place.data(), a.get(), native.storageBytes()), 0);
         auto zero_residual = pp->preprocessForStorage(mean.data(), dim * sizeof(float));
-        EXPECT_EQ(unalignedFloat(zero_residual.get(), code_bytes), 0);
+        EXPECT_EQ(unalignedDouble(zero_residual.get(), code_bytes), 0);
         EXPECT_NEAR(calculator->calcDistanceForQuery(zero_residual.get(), q.get(), dim),
                     queryReference(native, zero_residual.get(), query), 3e-6);
     }
+}
+
+TEST_P(TurboQuantTest, InnerProductScoresScaleWithTheQuery) {
+    constexpr size_t dim = 64;
+    const auto mean = gaussianVector(dim, 11, 0.2f);
+    auto params = CreateParams(parameters(GetParam(), dim, mean.data()));
+    IndexOwner index(VecSimIndex_New(&params), VecSimIndex_Free);
+    ASSERT_NE(index, nullptr);
+    const auto a = gaussianVector(dim, 100, 0.4f), b = gaussianVector(dim, 101, 0.4f);
+    ASSERT_EQ(VecSimIndex_AddVector(index.get(), a.data(), 0), 1);
+    ASSERT_EQ(VecSimIndex_AddVector(index.get(), b.data(), 1), 1);
+
+    const std::array<float, dim> zero{};
+    const auto query = gaussianVector(dim, 200, 0.4f);
+    auto scaled_query = query;
+    constexpr float factor = 0.125f;
+    for (float &value : scaled_query) {
+        value *= factor;
+    }
+    for (size_t label : {0, 1}) {
+        auto distance = [&](const float *q) {
+            return VecSimIndex_GetDistanceFrom_Unsafe(index.get(), label, q);
+        };
+        EXPECT_EQ(distance(zero.data()), 1.0);
+        const auto &stored = label == 0 ? a : b;
+        double exact_mean_ip = 0;
+        for (size_t i = 0; i < dim; ++i) {
+            exact_mean_ip += double(stored[i]) * mean[i];
+        }
+        EXPECT_NEAR(distance(mean.data()), 1.0 - exact_mean_ip, 1e-6);
+        EXPECT_NEAR(1.0 - distance(scaled_query.data()), factor * (1.0 - distance(query.data())),
+                    1e-6);
+    }
+}
+
+TEST_P(TurboQuantTest, ExtremeFiniteVectorsHaveFiniteInnerProductScores) {
+    constexpr size_t dim = 64;
+    const std::vector<float> large(dim, 1e38f);
+    for (float value : {2e-38f, std::numeric_limits<float>::denorm_min()}) {
+        SCOPED_TRACE(value);
+        const std::vector<float> small(dim, value);
+        auto params = CreateParams(parameters(GetParam(), dim));
+        IndexOwner index(VecSimIndex_New(&params), VecSimIndex_Free);
+        ASSERT_NE(index, nullptr);
+        ASSERT_EQ(VecSimIndex_AddVector(index.get(), large.data(), 0), 1);
+        ASSERT_EQ(VecSimIndex_AddVector(index.get(), small.data(), 1), 1);
+        const double expected = 1.0 - dim * double(large[0]) * value;
+        for (const auto &[label, query] :
+             {std::pair{0U, small.data()}, std::pair{1U, large.data()}}) {
+            const double score = VecSimIndex_GetDistanceFrom_Unsafe(index.get(), label, query);
+            EXPECT_TRUE(std::isfinite(score));
+            EXPECT_NEAR(score, expected, 1e-6 * std::max(1.0, std::abs(expected)));
+        }
+    }
+}
+
+TEST_P(TurboQuantTest, MeanProjectionAvoidsCancellationForSmallInputs) {
+    constexpr size_t dim = 64;
+    std::array<float, dim> mean{}, small{};
+    mean[0] = 0x1p40f;
+
+    auto allocator = VecSimAllocator::newVecsimAllocator();
+    auto parts = CreateTurboQuantIndexComponents(allocator, dim, GetParam(), mean.data());
+    std::unique_ptr<PreprocessorsContainerAbstract> pp(parts.preprocessors);
+    std::unique_ptr<IndexCalculatorInterface<float>> calculator(parts.indexCalculator);
+    auto stored_mean = pp->preprocessForStorage(mean.data(), sizeof(mean));
+    auto query = pp->preprocessQuery(mean.data(), sizeof(mean));
+    auto almost_mean = mean;
+    almost_mean[1] = 0x1p-60f;
+    auto stored_almost_mean = pp->preprocessForStorage(almost_mean.data(), sizeof(almost_mean));
+    for (const float value : {0x1p-20f, -0x1p-20f}) {
+        small[0] = value;
+        auto stored = pp->preprocessForStorage(small.data(), sizeof(small));
+        const float expected = 1.0f - mean[0] * value;
+        EXPECT_EQ(calculator->calcDistanceForQuery(stored.get(), query.get(), dim), expected);
+        EXPECT_EQ(calculator->calcDistance(stored.get(), stored_mean.get(), dim), expected);
+        EXPECT_EQ(calculator->calcDistance(stored_mean.get(), stored.get(), dim), expected);
+        EXPECT_EQ(calculator->calcDistance(stored.get(), stored_almost_mean.get(), dim), expected);
+        EXPECT_EQ(calculator->calcDistance(stored_almost_mean.get(), stored.get(), dim), expected);
+    }
+}
+
+TEST_P(TurboQuantTest, PreparedQueryPreservesAllocationHeaderAlignment) {
+    constexpr size_t dim = 64;
+    auto allocator = VecSimAllocator::newVecsimAllocator();
+    auto parts = CreateTurboQuantIndexComponents(allocator, dim, GetParam(), nullptr);
+    std::unique_ptr<PreprocessorsContainerAbstract> preprocessors(parts.preprocessors);
+    std::unique_ptr<IndexCalculatorInterface<float>> calculator(parts.indexCalculator);
+    const std::array<float, dim> input{};
+    auto query = preprocessors->preprocessQuery(input.data(), sizeof(input));
+    const auto payload = reinterpret_cast<std::uintptr_t>(query.get());
+    const auto header = payload - VecSimAllocator::getAllocationOverheadSize();
+    EXPECT_EQ(payload % alignof(float), 0);
+    EXPECT_EQ(header % alignof(size_t), 0);
 }
 
 TEST_P(TurboQuantTest, PublicFactoryMetadataQueriesAndMutation) {
@@ -256,7 +361,7 @@ TEST_P(TurboQuantTest, PublicFactoryMetadataQueriesAndMutation) {
     ASSERT_NE(hnsw, nullptr);
     const TurboQuant &codec = codecOf(hnsw);
     EXPECT_TRUE(std::ranges::equal(codec.biasMean(), mean));
-    EXPECT_EQ(hnsw->getStoredDataSize(), (dim * bits + 7) / 8 + 8);
+    EXPECT_EQ(hnsw->getStoredDataSize(), (dim * bits + 7) / 8 + 2 * sizeof(double));
     EXPECT_EQ(index->debugInfo().commonInfo.memory, hnsw->getAllocator()->getAllocationSize());
     EXPECT_GE(VecSimIndex_EstimateInitialSize(&params), index->getAllocationSize());
     EXPECT_GE(VecSimIndex_EstimateElementSize(&params), hnsw->getStoredDataSize());
@@ -345,6 +450,44 @@ TEST_P(TurboQuantTest, UnsupportedConfigurationsAreRejected) {
     for (size_t dim : {1, 32, 96, 100}) {
         hp.dim = dim;
         expectRejected(hp);
+    }
+}
+
+TEST_P(TurboQuantTest, OversizedDimensionIsRejectedBeforeAllocation) {
+    constexpr uint64_t oversized_dim = uint64_t{1} << 32;
+    if (oversized_dim > SIZE_MAX) {
+        GTEST_SKIP() << "Requires a size_t that can represent dimensions above UINT32_MAX";
+    }
+
+    static bool attempted_large_allocation;
+    struct RestoreMemoryFunctions {
+        ~RestoreMemoryFunctions() {
+            VecSim_SetMemoryFunctions({std::malloc, std::calloc, std::realloc, std::free});
+        }
+    } restore;
+    VecSim_SetMemoryFunctions({[](size_t size) -> void * {
+                                   // Record an attempt without actually allocating the mean.
+                                   if (size >= 1024 * 1024) {
+                                       attempted_large_allocation = true;
+                                       throw std::bad_alloc{};
+                                   }
+                                   return std::malloc(size);
+                               },
+                               std::calloc, std::realloc, std::free});
+
+    auto hnsw = CreateParams(parameters(GetParam(), static_cast<size_t>(oversized_dim)));
+    VecSimParams tiered{};
+    tiered.algo = VecSimAlgo_TIERED;
+    tiered.algoParams.tieredParams.primaryIndexParams = &hnsw;
+    tiered.algoParams.tieredParams.specificParams.tieredHnswParams.QuantNormalizationSetSize = 64;
+    for (auto *params : {&hnsw, &tiered}) {
+        SCOPED_TRACE(params->algo);
+        attempted_large_allocation = false;
+        IndexOwner index(VecSimIndex_New(params), VecSimIndex_Free);
+        EXPECT_EQ(index, nullptr);
+        EXPECT_FALSE(attempted_large_allocation);
+        EXPECT_EQ(VecSimIndex_EstimateInitialSize(params), SIZE_MAX);
+        EXPECT_EQ(VecSimIndex_EstimateElementSize(params), SIZE_MAX);
     }
 }
 
