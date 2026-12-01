@@ -160,9 +160,8 @@ protected:
             return storedBytes <= 1536 ? storedBytes : 0;
 #elif defined(__x86_64__)
             // On Ice Lake, fetching more lines per candidate can slow the scan.
-            if (quant == VecSimQuant_SQ8 && storedBytes > 8192)
-                return 0;
-            return std::min(storedBytes, size_t{640});
+            const size_t maxBatchedBytes = quant == VecSimQuant_SQ4 ? 5376 : 8192;
+            return storedBytes <= maxBatchedBytes ? std::min(storedBytes, size_t{640}) : 0;
 #else
             return 0;
 #endif

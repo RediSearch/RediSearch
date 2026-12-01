@@ -578,7 +578,7 @@ TEST(HNSWSQ4NeighborScanTest, matchesBruteForce) {
 TEST(HNSWNeighborScanTest, packedPrefetchBoundariesSurviveReload) {
     const auto path = temp_index_path("packed_prefetch_");
     for (const auto quant : {VecSimQuant_SQ4, VecSimQuant_SQ8}) {
-        for (size_t bytes : {639, 640, 641, 1536, 1537, 8192, 8193}) {
+        for (size_t bytes : {639, 640, 641, 1536, 1537, 5376, 5377, 8192, 8193}) {
             const size_t codes = bytes - 4 * sizeof(float); // L2 reconstruction metadata.
             const size_t dim = quant == VecSimQuant_SQ4 ? 2 * codes : codes;
             HNSWParams params{.dim = dim, .metric = VecSimMetric_L2, .quantType = quant};
@@ -590,8 +590,8 @@ TEST(HNSWNeighborScanTest, packedPrefetchBoundariesSurviveReload) {
 #if defined(__aarch64__) && !defined(__APPLE__)
             const size_t expected = bytes <= 1536 ? bytes : 0;
 #elif defined(__x86_64__)
-            const size_t expected =
-                (quant == VecSimQuant_SQ8 && bytes > 8192) ? 0 : std::min(bytes, size_t{640});
+            const size_t limit = quant == VecSimQuant_SQ4 ? 5376 : 8192;
+            const size_t expected = bytes <= limit ? std::min(bytes, size_t{640}) : 0;
 #else
             const size_t expected = 0;
 #endif

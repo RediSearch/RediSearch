@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <random>
 #include <vector>
 #include <cmath>
@@ -336,18 +337,20 @@ void runNeighborScanMatchesBruteForceTest(
                              .M = 48,
                              .efConstruction = 200,
                              .quantType = quant_type};
-        VecSimIndex *index = test_utils::CreateNewIndex(params, type);
+        std::unique_ptr<VecSimIndex, decltype(&VecSimIndex_Free)> index(
+            test_utils::CreateNewIndex(params, type), VecSimIndex_Free);
+        ASSERT_NE(index, nullptr);
         std::mt19937 gen(42);
         std::vector<data_t> data((n + n_queries) * dim);
         for (auto &x : data) {
             x = random_value(gen);
         }
         for (size_t i = 0; i < n; i++) {
-            VecSimIndex_AddVector(index, data.data() + i * dim, i);
+            VecSimIndex_AddVector(index.get(), data.data() + i * dim, i);
         }
-        ASSERT_EQ(VecSimIndex_IndexSize(index), n);
+        ASSERT_EQ(VecSimIndex_IndexSize(index.get()), n);
 
-        auto *hnsw = dynamic_cast<HNSWIndex<data_t, dist_t> *>(index);
+        auto *hnsw = dynamic_cast<HNSWIndex<data_t, dist_t> *>(index.get());
         ASSERT_NE(hnsw, nullptr);
         size_t max_links = 0;
         for (idType id = 0; id < n; id++) {
@@ -362,7 +365,7 @@ void runNeighborScanMatchesBruteForceTest(
             const data_t *query = data.data() + (n + q) * dim;
             std::vector<dist_t> scores_by_label(n);
             for (size_t i = 0; i < n; i++) {
-                scores_by_label[i] = VecSimIndex_GetDistanceFrom_Unsafe(index, i, query);
+                scores_by_label[i] = VecSimIndex_GetDistanceFrom_Unsafe(index.get(), i, query);
             }
             auto sorted_scores = scores_by_label;
             std::sort(sorted_scores.begin(), sorted_scores.end());
@@ -372,9 +375,9 @@ void runNeighborScanMatchesBruteForceTest(
                 ASSERT_TYPE_EQ(dist_t(score), scores_by_label[label]);
                 ASSERT_TYPE_EQ(dist_t(score), sorted_scores.at(rank));
             };
-            runTopKSearchTest(index, query, k, check_rank, &exact_params);
+            runTopKSearchTest(index.get(), query, k, check_rank, &exact_params);
             runTopKSearchTest(
-                index, query, k,
+                index.get(), query, k,
                 [&](size_t label, double score, size_t) {
                     ASSERT_LT(label, n);
                     ASSERT_TYPE_EQ(dist_t(score), scores_by_label[label]);
@@ -386,8 +389,8 @@ void runNeighborScanMatchesBruteForceTest(
             const size_t count =
                 std::upper_bound(sorted_scores.begin(), sorted_scores.end(), radius) -
                 sorted_scores.begin();
-            runRangeQueryTest(index, query, radius, check_rank, count, BY_SCORE, &range_params);
+            runRangeQueryTest(index.get(), query, radius, check_rank, count, BY_SCORE,
+                              &range_params);
         }
-        VecSimIndex_Free(index);
     }
 }
