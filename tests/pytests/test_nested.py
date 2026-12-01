@@ -1149,3 +1149,71 @@ def testGroupAliasCursorKeepsValuesAligned(env):
     profile = env.cmd('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', query, 'SORTBY', 2,
                       '@v', 'ASC', 'LIMIT', 0, 20, 'DIALECT', 2)
     env.assertEqual([int(to_dict(row)['v']) for row in profile[0][1:]], list(range(11)))
+
+
+def iterator_types(node):
+    """The `Type` of every iterator in a profile subtree, whatever its depth."""
+    types = []
+    if isinstance(node, list):
+        for i, item in enumerate(node):
+            if item == 'Type' and i + 1 < len(node):
+                types.append(node[i + 1])
+            elif isinstance(item, list):
+                types.extend(iterator_types(item))
+    return types
+
+
+def profiled_iterators(env, command, query, *args):
+    """The iterators profile of `query`, once the server has survived printing it."""
+    res = env.cmd('FT.PROFILE', 'idx', command, 'QUERY', query, *args, 'DIALECT', 2)
+    env.assertTrue(env.isUp())
+    # [1] profile -> [1] shards -> [0] the only shard -> the iterators profile, key and value.
+    return res[1][1][0][3]
+
+
+def profile_every_command(env, query, *args):
+    for command, extra in [('SEARCH', ('NOCONTENT',)), ('AGGREGATE', ('GROUPBY', 0, 'REDUCE',
+                                                                      'COUNT', 0, 'AS', 'n'))]:
+        yield command, profiled_iterators(env, command, query, *extra, *args)
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testProfilePrintsGroupsOfEveryShape(env):
+    """FT.PROFILE prints the iterators of a group, from one leaf to a union of many, rather
+    than aborting the server."""
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    # Enough distinct values under one path for the range tree to split into several leaves.
+    for i in range(600):
+        put(conn, f'doc:{i}', [dict(color='red', size='M', price=i),
+                               dict(color='blue', size='L', price=i)])
+    env.cmd(config_cmd(), 'SET', '_PRINT_PROFILE_CLOCK', 'false')
+
+    # (a) A narrow range is read from a single leaf, which the union hands back alone.
+    for _, profile in profile_every_command(env, '@items:( @color:{red} @size:{M} @price:[3 4] )'):
+        env.assertEqual(iterator_types(profile), ['NUMERIC'])
+
+    # (b) A wide range spans several leaves, unioned under the group.
+    for command, profile in profile_every_command(env, '@items:( @color:{red} @price:[-inf +inf] )'):
+        types = iterator_types(profile)
+        env.assertEqual(types[0], 'UNION', message=command)
+        env.assertEqual(to_dict(profile)['Query type'], 'NESTED', message=command)
+        env.assertGreater(len(types), 2, message=command)
+        env.assertEqual(set(types[1:]), {'NUMERIC'}, message=command)
+
+    # (c) A list of values and a prefix each resolve to several key ranges.
+    for query in ['@items:( @color:{red|blue} @price:[0 5] )', '@items:( @color:{re*|bl*} @price:[0 5] )']:
+        for command, profile in profile_every_command(env, query):
+            types = iterator_types(profile)
+            env.assertEqual(types[0], 'UNION', message=query + command)
+            env.assertEqual(set(types[1:]), {'NUMERIC'}, message=query + command)
+            env.assertGreaterEqual(len(types), 3, message=query + command)
+
+    # (d) The alias on the group does not change what is printed.
+    for _, profile in profile_every_command(env, '@items:( @color:{red} @price:[-inf +inf] ) => {$as: x}'):
+        env.assertEqual(iterator_types(profile)[0], 'UNION')
+
+    # A group nested in a query that profiles the other iterators too.
+    for _, profile in profile_every_command(env, '@items:( @color:{red} @price:[-inf +inf] ) -@items:( @color:{blue} @price:[0 1] )'):
+        env.assertContains('NOT', iterator_types(profile))

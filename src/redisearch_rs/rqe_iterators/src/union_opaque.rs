@@ -313,6 +313,7 @@ where
             QueryNodeType::Fuzzy => "FUZZY",
             QueryNodeType::Prefix => "PREFIX",
             QueryNodeType::Numeric => "NUMERIC",
+            QueryNodeType::Nested => "NESTED",
             QueryNodeType::LexRange => "LEXRANGE",
             QueryNodeType::WildcardQuery => "WILDCARD",
             _ => unreachable!("Invalid type for union"),

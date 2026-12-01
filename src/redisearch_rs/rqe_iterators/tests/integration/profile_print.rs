@@ -398,6 +398,35 @@ fn union_limited_non_union_type() {
     insta::assert_debug_snapshot!(reply);
 }
 
+/// A NESTED group's leaves are unioned under [`QueryNodeType::Nested`], which the printer must
+/// name rather than abort on.
+#[test]
+fn union_nested_prints_type() {
+    use query_types::QueryNodeType;
+    use rqe_iterators::union_opaque::UnionOpaque;
+
+    let mut replier = init();
+    let children = vec![rqe_iterators::Empty, rqe_iterators::Empty];
+    let flat = UnionFullFlat::new(children);
+    let iter = UnionOpaque {
+        variant: UnionVariant::FlatFull(flat),
+        query_node_type: QueryNodeType::Nested,
+        query_string: None,
+    };
+    let reply = capture_single_reply(|| {
+        let mut ctx = ProfilePrintCtx::new(false, false);
+        let mut map = replier.map();
+        iter.print_profile(&mut map, &mut ctx);
+    });
+    insta::assert_debug_snapshot!(reply, @r#"
+    {
+      "Type": "UNION",
+      "Query type": "NESTED",
+      "Child iterators": [{"Type": "EMPTY"}, {"Type": "EMPTY"}]
+    }
+    "#);
+}
+
 #[test]
 fn union_limited_geo_prints_full() {
     use query_types::QueryNodeType;
