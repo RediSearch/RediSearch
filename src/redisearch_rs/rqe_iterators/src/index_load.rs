@@ -13,7 +13,7 @@
 //!
 //! This is the iterator half of the `$as` query attribute, an unstable
 //! feature. The value reaches the row the way a vector range query's distance
-//! does: through the hit's [`metrics`](RSIndexResult::metrics_mut), under the
+//! does: through the hit's [`metrics`](RSIndexResult::yielded_values_mut), under the
 //! [`RLookupKey`] pipeline construction resolved for the alias.
 
 use std::{cell::Cell, mem::offset_of, ptr::NonNull, rc::Rc};
@@ -149,7 +149,7 @@ fn attach<'index>(result: &mut RSIndexResult<'index>, key: *mut RLookupKey<'inde
     let Some(value) = hit_value(result) else {
         return;
     };
-    let metrics = result.metrics_mut();
+    let metrics = result.yielded_values_mut();
     metrics.reset();
     metrics.push_with_key(key, value);
 }
