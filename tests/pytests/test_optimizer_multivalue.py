@@ -204,3 +204,122 @@ def testFilteredRetryReachesMatchPastMultivalueInflatedRanges(env):
                   'SORTBY', 'v', 'DESC', 'LIMIT', '0', '1',
                   'NOCONTENT', 'DIALECT', '4')
     env.assertEqual(res, [1, 'doc:match'])
+
+
+@skip(cluster=True)
+def testHashNonNumericStringInNumericFieldMatchesPlain(env):
+    """A hash document holding a non-numeric string in a NUMERIC field produces the same rows and
+    order under WITHOUTCOUNT as under plain WITHCOUNT in both ASC and DESC, for both SORTABLE and
+    non-SORTABLE schemas."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'h_ns', 'ON', 'HASH', 'SCHEMA',
+               'n', 'NUMERIC', 't', 'TAG').ok()
+    env.expect('FT.CREATE', 'h_s', 'ON', 'HASH', 'SCHEMA',
+               'n', 'NUMERIC', 'SORTABLE', 't', 'TAG').ok()
+
+    conn.execute_command('HSET', 'h1', 'n', '10', 't', 'a')
+    conn.execute_command('HSET', 'h2', 'n', 'not_a_number', 't', 'a')
+    conn.execute_command('HSET', 'h3', 'n', '20', 't', 'a')
+    conn.execute_command('HSET', 'h4', 't', 'a')
+    conn.execute_command('HSET', 'h5', 'n', '5', 't', 'a')
+
+    for idx in ('h_ns', 'h_s'):
+        for direction in ('ASC', 'DESC'):
+            for q in ('*', '@t:{a}'):
+                for lim in (2, 10):
+                    base = ['ft.search', idx, q, 'SORTBY', 'n', direction,
+                            'LIMIT', 0, lim, 'NOCONTENT']
+                    env.assertEqual(env.cmd(*base, 'WITHOUTCOUNT')[1:],
+                                    env.cmd(*base, 'WITHCOUNT')[1:],
+                                    message=f'{idx} {direction} {q} lim={lim}')
+
+
+@skip(no_json=True)
+def testMultivalueJsonMultiKeySortMatchesPlain(env):
+    """Multi-key SORTBY on JSON fields that may hold arrays (both SORTABLE and non-SORTABLE
+    `$.n[*]`, and `$.n` holding an array) matches plain WITHCOUNT in both ASC and DESC, including
+    docs whose first element is neither their minimum nor maximum."""
+    conn = getConnectionByEnv(env)
+    env.expect(
+        'FT.CREATE', 'rj_s', 'ON', 'JSON', 'PREFIX', '1', 'rj:',
+        'SCHEMA', '$.n[*]', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    env.expect(
+        'FT.CREATE', 'rj_ns', 'ON', 'JSON', 'PREFIX', '1', 'rj:',
+        'SCHEMA', '$.n[*]', 'AS', 'n', 'NUMERIC',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    env.expect(
+        'FT.CREATE', 'rj_single', 'ON', 'JSON', 'PREFIX', '1', 'rj:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+
+    conn.execute_command('JSON.SET', 'rj:best', '$', '{"n":[30,1],"m":0}')
+    conn.execute_command('JSON.SET', 'rj:first', '$', '{"n":[3,28],"m":0}')
+    conn.execute_command('JSON.SET', 'rj:mid', '$', '{"n":[2000,1,3999],"m":0}')
+
+    for idx in ('rj_s', 'rj_ns', 'rj_single'):
+        for direction in ('ASC', 'DESC'):
+            for lim in (1, 2, 3):
+                plain = env.cmd(
+                    'FT.AGGREGATE', idx, '*', 'WITHCOUNT', 'DIALECT', '3',
+                    'LOAD', '1', '@__key',
+                    'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', str(lim),
+                )
+                opt = env.cmd(
+                    'FT.AGGREGATE', idx, '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+                    'LOAD', '1', '@__key',
+                    'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', str(lim),
+                )
+                env.assertEqual(opt[1:], plain[1:], message=f'{idx} {direction} MAX {lim}')
+
+
+@skip(no_json=True, cluster=True)
+def testScalarJsonMultiKeySortUsesOptimizerUntilMultivalued(env):
+    """A JSON index whose primary numeric field has only scalar values uses OPTIMIZER for
+    multi-key SORTBY, and falls back cleanly once a multi-value doc is indexed."""
+    conn = getConnectionByEnv(env)
+    env.expect(
+        'FT.CREATE', 'rj_scalar', 'ON', 'JSON', 'PREFIX', '1', 'sc:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    for i in range(20):
+        conn.execute_command('JSON.SET', f'sc:{i}', '$', f'{{"n":{i // 2},"m":{i % 2}}}')
+
+    prof_before = env.cmd(
+        'FT.PROFILE', 'rj_scalar', 'AGGREGATE', 'QUERY', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+        'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '5',
+    )
+    env.assertIn('OPTIMIZER', str(prof_before[1]), message=prof_before)
+
+    # Once any doc holds an array for `n`, multi-key SORTBY disables the optimizer and matches plain.
+    conn.execute_command('JSON.SET', 'sc:arr', '$', '{"n":[30,0],"m":0}')
+    prof_after = env.cmd(
+        'FT.PROFILE', 'rj_scalar', 'AGGREGATE', 'QUERY', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+        'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '5',
+    )
+    env.assertNotIn('OPTIMIZER', str(prof_after[1]), message=prof_after)
+    for direction in ('ASC', 'DESC'):
+        plain = env.cmd(
+            'FT.AGGREGATE', 'rj_scalar', '*', 'WITHCOUNT', 'DIALECT', '3',
+            'LOAD', '1', '@__key', 'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '5',
+        )
+        opt = env.cmd(
+            'FT.AGGREGATE', 'rj_scalar', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+            'LOAD', '1', '@__key', 'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '5',
+        )
+        env.assertEqual(opt[1:], plain[1:], message=f'after array {direction}')
+
+    # Computed (non-schema) and non-numeric SORTBY fields on JSON must fall back cleanly.
+    plain_apply = env.cmd(
+        'FT.AGGREGATE', 'rj_scalar', '*', 'WITHCOUNT', 'DIALECT', '3',
+        'APPLY', '1', 'AS', 'x', 'SORTBY', '2', '@x', 'ASC', 'MAX', '3',
+    )
+    opt_apply = env.cmd(
+        'FT.AGGREGATE', 'rj_scalar', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+        'APPLY', '1', 'AS', 'x', 'SORTBY', '2', '@x', 'ASC', 'MAX', '3',
+    )
+    env.assertEqual(opt_apply[1:], plain_apply[1:])
