@@ -619,7 +619,8 @@ TEST_F(ScoreBoundCompositeTest, unionSkipsWindowsThroughTheIndexRP) {
 TEST_F(ScoreBoundCompositeTest, plainNextSkipsNothing) {
   auto *a = new BlockedLeaf({{1, 10, 1.0}, {11, 20, 3.0}});
   auto *b = new BlockedLeaf({{1, 20, 1.0}});
-  QueryIterator *root = NewIntersectionIterator(childArray({a, b}), 2, -1, false, 1.0);
+  // `next` hands the root to the index RP, which `TearDown` frees.
+  auto *root = NewIntersectionIterator(childArray({a, b}), 2, -1, false, 1.0);  // NOSONAR(S3584)
 
   next(root);
 

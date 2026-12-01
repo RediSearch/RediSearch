@@ -10,6 +10,8 @@
 //! [`constant_leaf_bound`] is at least what `ext/default.c` gives a document for the results of
 //! a disk tag or numeric leaf.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use proptest::prelude::*;
 use query_eval::{
     constant_leaf_bound::{ConstantLeaf, constant_leaf_bound},
@@ -192,31 +194,49 @@ proptest! {
 /// The largest `maxTermFreq` and `docLen` an `RSDocumentMetadata` holds: both are 24-bit fields.
 const MAX_24_BIT: u32 = (1 << 24) - 1;
 
-/// The scorer `ext/default.c` registers for `scorer`.
-fn registered_scorer(
-    scorer: BuiltInScorer,
-) -> unsafe extern "C" fn(
+/// A C scorer from `ext/default.c`.
+type ScoringFunction = unsafe extern "C" fn(
     *const ffi::ScoringFunctionArgs,
     *const ffi::RSIndexResult,
     *const ffi::RSDocumentMetadata,
     f64,
-) -> f64 {
-    static REGISTER: std::sync::Once = std::sync::Once::new();
-    REGISTER.call_once(|| {
-        // SAFETY: registers the default scorers in the process-wide extension registry, once.
+) -> f64;
+
+/// The default scorers, registered in the process-wide extension registry for as long as this
+/// lives, and freed with it so no registration outlives the test.
+struct DefaultScorers(#[expect(dead_code, reason = "held for its lock")] MutexGuard<'static, ()>);
+
+impl DefaultScorers {
+    fn register() -> Self {
+        // The registry is a C global: one registration at a time across the test threads.
+        static REGISTRY: Mutex<()> = Mutex::new(());
+        let guard = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: the lock above serializes every use of the registry.
         let status = unsafe {
             ffi::Extensions_Init();
             ffi::Extension_Load(c"DEFAULT".as_ptr(), Some(ffi::DefaultExtensionInit))
         };
         assert_eq!(status, 0, "the default scorers register");
-    });
-    let name = std::ffi::CString::new(scorer.name()).unwrap();
-    // SAFETY: all-zero is a valid `ScoringFunctionArgs`: null pointers and no callback.
-    let mut args: ffi::ScoringFunctionArgs = unsafe { std::mem::zeroed() };
-    // SAFETY: `args` is writable and `name` is NUL-terminated; the registry outlives the test.
-    let registered =
-        unsafe { ffi::Extensions_GetScoringFunction(&mut args, name.as_ptr()).as_ref() };
-    registered.and_then(|ctx| ctx.sf).expect("a default scorer")
+        Self(guard)
+    }
+
+    /// The scorer `ext/default.c` registers for `scorer`, valid while `self` lives.
+    fn get(&self, scorer: BuiltInScorer) -> ScoringFunction {
+        let name = std::ffi::CString::new(scorer.name()).unwrap();
+        // SAFETY: all-zero is a valid `ScoringFunctionArgs`: null pointers and no callback.
+        let mut args: ffi::ScoringFunctionArgs = unsafe { std::mem::zeroed() };
+        // SAFETY: `args` is writable, `name` is NUL-terminated, and `self` holds the registry.
+        let registered =
+            unsafe { ffi::Extensions_GetScoringFunction(&mut args, name.as_ptr()).as_ref() };
+        registered.and_then(|ctx| ctx.sf).expect("a default scorer")
+    }
+}
+
+impl Drop for DefaultScorers {
+    fn drop(&mut self) {
+        // SAFETY: the registry was initialized in `register`, and the lock is still held.
+        unsafe { ffi::Extensions_Free() };
+    }
 }
 
 /// The score the registered C scorer gives `doc` when `r` is the whole result.
@@ -242,10 +262,11 @@ fn c_score(scorer: BuiltInScorer, r: LeafResult, doc: Doc, avg_doc_len: f64) -> 
     let mut args: ffi::ScoringFunctionArgs = unsafe { std::mem::zeroed() };
     args.indexStats.avgDocLen = avg_doc_len;
     args.GetSlop = Some(no_slop);
-    // SAFETY: the scorer reads `args`, `result` and `dmd`, all live for the call; a minimum score
-    // of -inf never cuts the score off.
+    let scorers = DefaultScorers::register();
+    // SAFETY: the scorer reads `args`, `result` and `dmd`, all live for the call, and `scorers`
+    // keeps it registered; a minimum score of -inf never cuts the score off.
     unsafe {
-        registered_scorer(scorer)(
+        scorers.get(scorer)(
             &args,
             std::ptr::from_ref(&result).cast(),
             &dmd,
@@ -272,6 +293,7 @@ proptest! {
     /// The bound covers the scores of the registered `ext/default.c` scorers, not only of the
     /// transcription in [`reference_score`].
     #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (the default scorers)")]
     fn bound_covers_the_registered_c_scorers(
         scorer in bounded_scorer(),
         (leaf, r) in leaf_result(),
