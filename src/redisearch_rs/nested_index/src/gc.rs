@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
+use inverted_index::codec::tuple::KeyShape;
 use inverted_index::{DocLiveness, IndexReader as _};
 use numeric_range_tree::{
     CompactIfSparseResult, KeyIndex, KeyNodeGcDelta, NodeIndex, RangeKey as _, SingleNodeGcResult,
@@ -33,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::NestedIndex;
 
 /// Records per key, its level ordinals only.
-type PathCounts = BTreeMap<[u32; TupleKey::LEVELS], u32>;
+type PathCounts = BTreeMap<[u32; KeyShape::MAX_TAGS], u32>;
 
 /// The GC delta of one node of a NESTED field's tree.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -45,9 +46,9 @@ pub struct NestedNodeDelta {
     /// The tree's delta for the node.
     pub delta: KeyNodeGcDelta<TupleKey>,
     /// Records the scan found dead per key's level ordinals, outside the last block.
-    removed_before_last_block: Vec<([u32; TupleKey::LEVELS], u32)>,
+    removed_before_last_block: Vec<([u32; KeyShape::MAX_TAGS], u32)>,
     /// Records the scan found dead per key's level ordinals, in the last block.
-    removed_in_last_block: Vec<([u32; TupleKey::LEVELS], u32)>,
+    removed_in_last_block: Vec<([u32; KeyShape::MAX_TAGS], u32)>,
 }
 
 impl NestedNodeDelta {
@@ -95,7 +96,7 @@ fn scan_index(
     let Some(delta) = scan_key_index_gc::<TupleKey>(index, live, leaf, |key, in_last_block| {
         if leaf {
             *survivors[usize::from(in_last_block)]
-                .entry(key.levels)
+                .entry(key.tags())
                 .or_default() += 1;
         }
     })?
@@ -109,8 +110,7 @@ fn scan_index(
         let blocks = KeyIndex::num_blocks(index);
         for block in 0..blocks {
             let slot = &mut all[usize::from(block + 1 == blocks)];
-            index
-                .for_each_levels_in_block(block, |levels| *slot.entry(levels).or_default() += 1)?;
+            index.for_each_key_in_block(block, |key| *slot.entry(key.tags()).or_default() += 1)?;
         }
         before_last = removed(&all[0], &survivors[0]);
         in_last = removed(&all[1], &survivors[1]);
@@ -125,7 +125,7 @@ fn scan_index(
 }
 
 /// The counts of `all` that `survivors` does not account for.
-fn removed(all: &PathCounts, survivors: &PathCounts) -> Vec<([u32; TupleKey::LEVELS], u32)> {
+fn removed(all: &PathCounts, survivors: &PathCounts) -> Vec<([u32; KeyShape::MAX_TAGS], u32)> {
     all.iter()
         .filter_map(|(&path, &n)| {
             let gone = n - survivors.get(&path).copied().unwrap_or(0);
@@ -145,7 +145,7 @@ fn count_from(index: &TupleIndex, from: DocId) -> PathCounts {
             if result.doc_id >= from {
                 // SAFETY: decoded by a reader of a `TupleIndex`.
                 let key = unsafe { TupleKey::from_result(&result) };
-                *counts.entry(key.levels).or_default() += 1;
+                *counts.entry(key.tags()).or_default() += 1;
             }
         }
     }
@@ -263,7 +263,7 @@ impl NestedIndex {
     }
 
     /// Take `n` records with the level ordinals `levels` off the dictionaries and paths.
-    fn forget_records(&mut self, levels: [u32; TupleKey::LEVELS], n: u32) {
+    fn forget_records(&mut self, levels: [u32; KeyShape::MAX_TAGS], n: u32) {
         for (i, d) in self.dictionaries.iter_mut().enumerate() {
             d.remove_records(levels[i], n);
         }

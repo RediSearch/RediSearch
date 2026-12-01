@@ -10,10 +10,10 @@
 //! The leaf iterator of a NESTED field's tuple range tree: the numeric leaf iterator over
 //! tuple records, read through a per-level filter.
 
-use std::ops::Bound;
 use std::ptr::NonNull;
 
-use inverted_index::{BranchMatch, FilterTupleReader, LevelMatch, TupleFilter};
+use inverted_index::codec::tuple::KeyShape;
+use inverted_index::{BranchMatch, FilterTupleReader, SlotMatch, TupleFilter};
 use numeric_range_tree::{TupleKey, TupleRangeTree, scan_key_index_gc};
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
 use rqe_iterators::{
@@ -23,11 +23,8 @@ use rqe_iterators::{
 use rqe_iterators_test_utils::{MockContext, ResumeOutcomeExt, revalidate_via_resume};
 
 /// A two-level key: `(color, size, value)`.
-const fn key(color: u32, size: u32, value: f64) -> TupleKey {
-    TupleKey {
-        levels: [color, size, 0, 0],
-        value,
-    }
+fn key(color: u32, size: u32, value: f64) -> TupleKey {
+    TupleKey::new(KeyShape::new(2, true), &[color, size], value)
 }
 
 /// A tree owning documents `1..=n`, document `d` holding `(d % 3 + 1, d % 2 + 1, d)`, with
@@ -68,14 +65,12 @@ impl Fixture {
     fn leaf(&self, color: Option<u32>) -> TupleLeaf<'_> {
         let filter = color.map(|c| {
             TupleFilter::new([BranchMatch {
-                levels: [
-                    LevelMatch::set([c], false),
-                    LevelMatch::Any,
-                    LevelMatch::Any,
-                    LevelMatch::Any,
-                ],
-                start: Bound::Unbounded,
-                end: Bound::Unbounded,
+                slots: vec![
+                    SlotMatch::points([u64::from(c)]),
+                    SlotMatch::ANY,
+                    SlotMatch::ANY,
+                ]
+                .into_boxed_slice(),
             }])
         });
         let node = self.tree().root_index();

@@ -74,7 +74,7 @@ impl GroupError {
 /// Evaluate one NESTED group: the union of the field's tree leaves its conditions reach.
 ///
 /// The group's conditions resolve to key intervals of the field's
-/// [`TupleRangeTree`](numeric_range_tree::TupleRangeTree), and each leaf they reach is read
+/// [tree](NestedIndex::tree), and each leaf they reach is read
 /// by the same leaf iterator as a NUMERIC range, through a filter for a leaf they cover only
 /// in part. A `$as` alias loads the value of the first matching record the iterator meets,
 /// through the same decorator as a NUMERIC clause's.

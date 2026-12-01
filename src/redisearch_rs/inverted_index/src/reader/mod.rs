@@ -21,7 +21,7 @@ pub use self::core::{IndexReaderCore, RawIndexReaderCore};
 pub use field_mask::FilterMaskReader;
 pub use geo::FilterGeoReader;
 pub use numeric::{FilterNumericReader, NumericFilter};
-pub use tuple::{BranchMatch, FilterTupleReader, LevelMatch, TupleFilter, TupleIntervals};
+pub use tuple::{BranchMatch, FilterTupleReader, SlotMatch, TupleFilter, TupleIntervals};
 
 /// Outcome of [`ResumableReader::refresh_pointers`].
 ///

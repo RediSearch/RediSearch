@@ -15,7 +15,7 @@ use super::aggregate::RawAggregateResult;
 use super::kind::RSResultKind;
 use super::metrics::MetricsVec;
 use super::offsets::{RSOffsetVector, RawOffsetSlice};
-use super::result_data::RawResultData;
+use super::result_data::{NumericRecord, RawResultData};
 use super::term_record::RawTermRecord;
 use ffi::RSDocumentMetadata;
 use query_term::RSQueryTerm;
@@ -103,7 +103,7 @@ impl<'query, R: Ref> RawIndexResultBuilder<'query, R> {
             doc_id: 0,
             field_mask: RS_FIELDMASK_ALL,
             freq: 1,
-            data: RawResultData::Numeric(num),
+            data: RawResultData::Numeric(NumericRecord::new(num)),
             weight: 1.0,
             has_field_expiration: false,
         }
@@ -639,7 +639,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
         );
 
         match &self.data {
-            RawResultData::Numeric(numeric)
+            RawResultData::Numeric(NumericRecord { value: numeric, .. })
             | RawResultData::Metric(numeric)
             | RawResultData::SparseScore(numeric) => *numeric,
             RawResultData::Union(_)
@@ -669,7 +669,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
         );
 
         match &mut self.data {
-            RawResultData::Numeric(numeric)
+            RawResultData::Numeric(NumericRecord { value: numeric, .. })
             | RawResultData::Metric(numeric)
             | RawResultData::SparseScore(numeric) => numeric,
             RawResultData::Union(_)
@@ -687,7 +687,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     /// `None`.
     pub const fn as_numeric(&self) -> Option<f64> {
         match &self.data {
-            RawResultData::Numeric(numeric)
+            RawResultData::Numeric(NumericRecord { value: numeric, .. })
             | RawResultData::Metric(numeric)
             | RawResultData::SparseScore(numeric) => Some(*numeric),
             RawResultData::HybridMetric(_)
@@ -702,7 +702,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     /// returns `None`.
     pub const fn as_numeric_mut(&mut self) -> Option<&mut f64> {
         match &mut self.data {
-            RawResultData::Numeric(numeric)
+            RawResultData::Numeric(NumericRecord { value: numeric, .. })
             | RawResultData::Metric(numeric)
             | RawResultData::SparseScore(numeric) => Some(numeric),
             RawResultData::HybridMetric(_)
@@ -710,6 +710,32 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::Intersection(_)
             | RawResultData::Term(_)
             | RawResultData::Virtual => None,
+        }
+    }
+
+    /// The packed tuple key of a numeric result, or `None` for any other kind.
+    pub const fn tuple_key(&self) -> Option<&[u8; NumericRecord::TUPLE_KEY_BYTES]> {
+        match &self.data {
+            RawResultData::Numeric(record) => Some(&record.tuple_key),
+            _ => None,
+        }
+    }
+
+    /// The packed tuple key of a numeric result, to write, without checking its kind.
+    ///
+    /// # Safety
+    ///
+    /// 1. `self` holds a [`RawResultData::Numeric`] result.
+    pub unsafe fn tuple_key_unchecked_mut(&mut self) -> &mut [u8; NumericRecord::TUPLE_KEY_BYTES] {
+        debug_assert!(
+            matches!(self.data, RawResultData::Numeric(_)),
+            "`tuple_key_unchecked_mut` was invoked on a {} result",
+            self.kind()
+        );
+        match &mut self.data {
+            RawResultData::Numeric(record) => &mut record.tuple_key,
+            // SAFETY: unreachable because of safety condition 1
+            _ => unsafe { std::hint::unreachable_unchecked() },
         }
     }
 

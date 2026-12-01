@@ -12,14 +12,12 @@
 
 use index_result::RSIndexResult;
 use inverted_index::IndexReader as _;
+use inverted_index::codec::tuple::KeyShape;
 use numeric_range_tree::{RangeWindow, TupleKey, TupleRangeTree, scan_key_index_gc};
 use rqe_core::DocId;
 
-const fn key(a: u32, b: u32, value: f64) -> TupleKey {
-    TupleKey {
-        levels: [a, b, 0, 0],
-        value,
-    }
+fn key(a: u32, b: u32, value: f64) -> TupleKey {
+    TupleKey::new(KeyShape::new(2, true), &[a, b], value)
 }
 
 /// Every key the leaves hold, in leaf order, with each leaf's bounds checked to hold them.
@@ -34,10 +32,8 @@ fn keys_by_leaf(tree: &TupleRangeTree) -> Vec<Vec<TupleKey>> {
         let mut result = RSIndexResult::build_numeric(0.0).build();
         let mut keys = Vec::new();
         while reader.next_record(&mut result).unwrap() {
-            let k = TupleKey {
-                levels: inverted_index::codec::tuple::Tuple::levels_of(&result),
-                value: result.as_numeric().unwrap(),
-            };
+            let k = inverted_index::codec::tuple::Tuple::key_of(&result);
+            assert_eq!(k.value(), result.as_numeric());
             assert!(range.min_val() <= k && k <= range.max_val());
             keys.push(k);
         }
@@ -101,7 +97,7 @@ fn a_median_equal_to_the_minimum_moves_up_one_ulp() {
 }
 
 #[test]
-fn a_median_at_infinity_carries_into_the_last_level() {
+fn a_median_at_infinity_splits_below_the_next_key() {
     let mut tree = TupleRangeTree::with_compression(false);
     for d in 1..=11_000 {
         let k = if d <= 10_000 {
@@ -112,11 +108,10 @@ fn a_median_at_infinity_carries_into_the_last_level() {
         tree.add(d, k, false, false, 0);
     }
     assert_eq!(tree.num_leaves(), 2);
-    // `+inf` has no next value: the last level moves up and the value restarts at `-inf`.
-    assert_eq!(
-        tree.root().split_value(),
-        Some(key(1, 2, f64::NEG_INFINITY))
-    );
+    // The packed key plus one: past `+inf`, below every key of the next size.
+    let split = tree.root().split_value().unwrap();
+    assert_eq!(split, key(1, 1, f64::INFINITY).next_up());
+    assert!(key(1, 1, f64::INFINITY) < split && split < key(1, 2, f64::NEG_INFINITY));
     for leaf in keys_by_leaf(&tree) {
         assert!(!leaf.is_empty(), "both sides of the split hold a key");
     }
@@ -139,7 +134,8 @@ fn cardinality_counts_keys_that_differ_only_by_level() {
         tree.add(d, key(1, d as u32, 0.0), false, false, 0);
     }
     let card = tree.root().range().unwrap().cardinality();
-    assert!((9..=11).contains(&card), "{card}");
+    // A 64-register estimate: about 13% off either way.
+    assert!((7..=13).contains(&card), "{card}");
 }
 
 #[test]

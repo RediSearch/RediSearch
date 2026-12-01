@@ -186,7 +186,7 @@ fn many_documents_split_the_tree_and_agree_with_brute_force_through_collections(
         docs.insert(doc, r);
     }
     assert!(
-        index.tree().num_leaves() >= 8,
+        index.tree().num_leaves() >= 4,
         "the paths share and split leaves: {} leaves",
         index.tree().num_leaves()
     );

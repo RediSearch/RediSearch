@@ -8,8 +8,11 @@
 */
 
 //! Reading [tuple records](crate::codec::tuple) for a query.
+//!
+//! Both structures here work on packed keys only: [`TupleIntervals`] compares whole keys,
+//! and [`TupleFilter`] compares the integer each slot of a key holds. Neither knows what a
+//! slot means; the planner that builds them does.
 
-use std::ops::Bound;
 use std::sync::Arc;
 
 use super::{
@@ -20,30 +23,24 @@ use ffi::IndexFlags;
 use index_result::RSIndexResult;
 use rqe_core::DocId;
 
-/// A set of [`TupleKey`] intervals, each end inclusive, exclusive or unbounded.
+/// A set of closed [`TupleKey`] intervals `[start, end]`.
 ///
-/// Kept sorted by start and with no two intervals overlapping or touching, so a key
-/// is checked with one binary search. [`TupleIntervals::new`] establishes that.
+/// Kept sorted and with no two intervals overlapping or adjacent, so a key is checked with one
+/// binary search. [`TupleIntervals::new`] establishes that.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TupleIntervals(Box<[(Bound<TupleKey>, Bound<TupleKey>)]>);
+pub struct TupleIntervals(Box<[(TupleKey, TupleKey)]>);
 
 impl TupleIntervals {
     /// The union of `intervals`, in any order. Empty intervals are dropped.
-    pub fn new(intervals: impl IntoIterator<Item = (Bound<TupleKey>, Bound<TupleKey>)>) -> Self {
-        let mut intervals: Vec<_> = intervals
-            .into_iter()
-            .filter(|&(start, end)| !is_empty(start, end))
-            .collect();
-        intervals.sort_by(|a, b| cmp_start(a.0, b.0));
-        let mut merged: Vec<(Bound<TupleKey>, Bound<TupleKey>)> =
-            Vec::with_capacity(intervals.len());
+    pub fn new(intervals: impl IntoIterator<Item = (TupleKey, TupleKey)>) -> Self {
+        let mut intervals: Vec<_> = intervals.into_iter().filter(|(s, e)| s <= e).collect();
+        intervals.sort_unstable();
+        let mut merged: Vec<(TupleKey, TupleKey)> = Vec::with_capacity(intervals.len());
         for (start, end) in intervals {
             if let Some(last) = merged.last_mut()
-                && !starts_after(start, last.1)
+                && (start <= last.1 || start == last.1.next_up())
             {
-                if cmp_end(end, last.1).is_gt() {
-                    last.1 = end;
-                }
+                last.1 = last.1.max(end);
                 continue;
             }
             merged.push((start, end));
@@ -51,187 +48,89 @@ impl TupleIntervals {
         Self(merged.into_boxed_slice())
     }
 
-    /// The intervals, sorted, disjoint and not touching.
-    pub fn intervals(&self) -> &[(Bound<TupleKey>, Bound<TupleKey>)] {
+    /// The intervals, sorted, disjoint and not adjacent.
+    pub fn intervals(&self) -> &[(TupleKey, TupleKey)] {
         &self.0
     }
 
     /// Whether `key` lies in one of the intervals.
-    #[inline]
     pub fn contains(&self, key: TupleKey) -> bool {
-        // The last interval starting at or before `key` is the only one that can hold it.
-        let after = self.0.partition_point(|&(start, _)| !after_key(start, key));
-        after > 0 && !before_key(self.0[after - 1].1, key)
+        self.covers(key, key)
     }
 
-    /// The intervals that hold a key in `min..=max`: what a reader of a leaf whose
-    /// keys lie there needs to check.
-    pub fn restrict(&self, min: TupleKey, max: TupleKey) -> Self {
-        Self(
-            self.0
-                .iter()
-                .filter(|&&(start, end)| !after_key(start, max) && !before_key(end, min))
-                .copied()
-                .collect(),
-        )
-    }
-
-    /// Whether every key in `min..=max` lies in one interval, so no record between
-    /// them needs checking.
+    /// Whether every key in `min..=max` lies in one interval.
     pub fn covers(&self, min: TupleKey, max: TupleKey) -> bool {
-        let after = self.0.partition_point(|&(start, _)| !after_key(start, min));
-        after > 0 && !before_key(self.0[after - 1].1, max)
+        let after = self.0.partition_point(|&(start, _)| start <= min);
+        after > 0 && max <= self.0[after - 1].1
     }
 }
 
-/// Whether `start` excludes `key`, lying above it.
-fn after_key(start: Bound<TupleKey>, key: TupleKey) -> bool {
-    match start {
-        Bound::Unbounded => false,
-        Bound::Included(s) => s > key,
-        Bound::Excluded(s) => s >= key,
-    }
-}
-
-/// Whether `end` excludes `key`, lying below it.
-fn before_key(end: Bound<TupleKey>, key: TupleKey) -> bool {
-    match end {
-        Bound::Unbounded => false,
-        Bound::Included(e) => e < key,
-        Bound::Excluded(e) => e <= key,
-    }
-}
-
-/// Whether no key lies between `start` and `end`.
-///
-/// Conservative for an interval between two adjacent keys with both ends excluded:
-/// nothing lies there, but it is kept, and matches nothing.
-fn is_empty(start: Bound<TupleKey>, end: Bound<TupleKey>) -> bool {
-    match (start, end) {
-        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
-        (Bound::Included(s), Bound::Included(e)) => s > e,
-        (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) => {
-            s >= e
-        }
-    }
-}
-
-/// Orders two starts by the smallest key each admits.
-fn cmp_start(a: Bound<TupleKey>, b: Bound<TupleKey>) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a, b) {
-        (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
-        (Bound::Unbounded, _) => Ordering::Less,
-        (_, Bound::Unbounded) => Ordering::Greater,
-        (Bound::Included(x), Bound::Included(y)) | (Bound::Excluded(x), Bound::Excluded(y)) => {
-            x.cmp_total(&y)
-        }
-        (Bound::Included(x), Bound::Excluded(y)) => x.cmp_total(&y).then(Ordering::Less),
-        (Bound::Excluded(x), Bound::Included(y)) => x.cmp_total(&y).then(Ordering::Greater),
-    }
-}
-
-/// Orders two ends by the largest key each admits.
-fn cmp_end(a: Bound<TupleKey>, b: Bound<TupleKey>) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a, b) {
-        (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
-        (Bound::Unbounded, _) => Ordering::Greater,
-        (_, Bound::Unbounded) => Ordering::Less,
-        (Bound::Included(x), Bound::Included(y)) | (Bound::Excluded(x), Bound::Excluded(y)) => {
-            x.cmp_total(&y)
-        }
-        (Bound::Included(x), Bound::Excluded(y)) => x.cmp_total(&y).then(Ordering::Greater),
-        (Bound::Excluded(x), Bound::Included(y)) => x.cmp_total(&y).then(Ordering::Less),
-    }
-}
-
-/// Whether an interval starting at `start` begins strictly after one ending at `end`
-/// with a gap between them, so the two cannot be merged into one.
-fn starts_after(start: Bound<TupleKey>, end: Bound<TupleKey>) -> bool {
-    match (start, end) {
-        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
-        // An interval ending at `+inf` and one starting at the key right after it, such as
-        // two consecutive ordinals' whole ranges: no key lies between them.
-        (Bound::Included(s), Bound::Included(e))
-            if e.value == f64::INFINITY && e.next_up().cmp_total(&s).is_eq() =>
-        {
-            false
-        }
-        // `..=e` and `s..` touch at `s == e`; `..e` and `e..` touch too.
-        (Bound::Included(s), Bound::Included(e)) | (Bound::Excluded(s), Bound::Included(e)) => {
-            s > e
-        }
-        (Bound::Included(s), Bound::Excluded(e)) => s > e,
-        // `..e` and `(e..`: `e` itself is in neither.
-        (Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
-    }
-}
-
-/// What one level of a key must hold for a [`TupleFilter`] branch.
+/// The integers one slot of a key may hold for a [`TupleFilter`] branch: `None` for any,
+/// otherwise closed ranges, sorted and disjoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum LevelMatch {
-    /// Any ordinal.
-    #[default]
-    Any,
-    /// One of the ordinals, sorted and without repeats.
-    In(Box<[u32]>),
-    /// None of the ordinals, sorted and without repeats.
-    NotIn(Box<[u32]>),
-}
+pub struct SlotMatch(Option<Box<[(u64, u64)]>>);
 
-impl LevelMatch {
-    /// The set of `ordinals`, in any order, or its complement when `negated`.
-    pub fn set(ordinals: impl IntoIterator<Item = u32>, negated: bool) -> Self {
-        let mut ordinals: Vec<u32> = ordinals.into_iter().collect();
-        ordinals.sort_unstable();
-        ordinals.dedup();
-        if negated {
-            Self::NotIn(ordinals.into_boxed_slice())
-        } else {
-            Self::In(ordinals.into_boxed_slice())
+impl SlotMatch {
+    /// Any integer.
+    pub const ANY: Self = Self(None);
+
+    /// The integers in `ranges`, closed, in any order. Empty ranges are dropped.
+    pub fn ranges(ranges: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        let mut ranges: Vec<_> = ranges.into_iter().filter(|(lo, hi)| lo <= hi).collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+            merged.push((lo, hi));
         }
+        Self(Some(merged.into_boxed_slice()))
+    }
+
+    /// The integers of `points`.
+    pub fn points(points: impl IntoIterator<Item = u64>) -> Self {
+        Self::ranges(points.into_iter().map(|p| (p, p)))
+    }
+
+    /// Whether any integer is allowed.
+    pub const fn is_any(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Whether no integer is allowed.
+    pub fn is_empty(&self) -> bool {
+        self.0.as_ref().is_some_and(|r| r.is_empty())
     }
 
     #[inline]
-    fn holds(&self, ordinal: u32) -> bool {
-        match self {
-            Self::Any => true,
-            Self::In(set) => set.binary_search(&ordinal).is_ok(),
-            Self::NotIn(set) => set.binary_search(&ordinal).is_err(),
-        }
+    fn holds(&self, slot: u64) -> bool {
+        let Some(ranges) = &self.0 else {
+            return true;
+        };
+        let after = ranges.partition_point(|&(lo, _)| lo <= slot);
+        after > 0 && slot <= ranges[after - 1].1
     }
 }
 
-/// One alternative of a [`TupleFilter`]: a condition per level and a range on the value.
+/// One alternative of a [`TupleFilter`]: what each slot of a key may hold, in key order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BranchMatch {
-    /// The condition on each level, first level first.
-    pub levels: [LevelMatch; TupleKey::LEVELS],
-    /// The lower end of the value.
-    pub start: Bound<f64>,
-    /// The upper end of the value.
-    pub end: Bound<f64>,
+    /// One condition per slot: the TAG slots first, then the NUMERIC one, if any.
+    pub slots: Box<[SlotMatch]>,
 }
 
 impl BranchMatch {
     #[inline]
     fn holds(&self, key: TupleKey) -> bool {
-        let value_ok = (match self.start {
-            Bound::Unbounded => true,
-            Bound::Included(s) => key.value >= s,
-            Bound::Excluded(s) => key.value > s,
-        }) && (match self.end {
-            Bound::Unbounded => true,
-            Bound::Included(e) => key.value <= e,
-            Bound::Excluded(e) => key.value < e,
-        });
-        value_ok
-            && self
-                .levels
-                .iter()
-                .zip(key.levels)
-                .all(|(level, ordinal)| level.holds(ordinal))
+        let shape = key.shape();
+        (0..shape.tags()).all(|i| self.slots[i].holds(u64::from(key.tag(i))))
+            && key
+                .numeric_raw()
+                .is_none_or(|raw| self.slots[shape.tags()].holds(raw))
     }
 }
 
@@ -263,9 +162,8 @@ impl TupleFilter {
 /// records whose key the [`TupleFilter`] holds, or every record without one, and
 /// returns them as plain numeric results.
 ///
-/// Every tuple reader that hands results to a query goes through this one: it is
-/// what restores the [`field_mask`](RSIndexResult::field_mask) the decoder borrows for
-/// the level ordinals.
+/// The results carry their packed key in the numeric payload, where nothing a query does
+/// with a numeric result reads it.
 ///
 /// # Invariants
 ///
@@ -306,16 +204,11 @@ impl<IR> FilterTupleReader<IR> {
 
     /// Whether the record just decoded into `result` is one to return.
     #[inline(always)]
-    fn accept(&self, result: &mut RSIndexResult<'_>) -> bool {
-        let levels = Tuple::levels_of(result);
-        // Back to what a numeric result carries, before anyone else sees it.
-        Tuple::restore_mask(result);
+    fn accept(&self, result: &RSIndexResult<'_>) -> bool {
         let Some(filter) = &self.filter else {
             return true;
         };
-        // SAFETY: tuple records decode into numeric results.
-        let value = unsafe { result.as_numeric_unchecked() };
-        filter.contains(TupleKey { levels, value })
+        filter.contains(Tuple::key_of(result))
     }
 }
 
@@ -409,157 +302,86 @@ impl<'index, IR: NumericReader<'index>> NumericReader<'index> for FilterTupleRea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::tuple::{KeyShape, encode_f64};
 
-    const fn key(path: u32, value: f64) -> TupleKey {
-        TupleKey {
-            levels: [path, 0, 0, 0],
-            value,
-        }
+    const SHAPE: KeyShape = KeyShape::new(2, true);
+
+    fn key(a: u32, b: u32, value: f64) -> TupleKey {
+        TupleKey::new(SHAPE, &[a, b], value)
     }
 
     #[test]
-    fn every_bound_combination_is_honoured() {
-        use Bound::*;
+    fn intervals_merge_when_they_overlap_or_touch() {
+        let whole = |a: u32| {
+            (
+                TupleKey::from_raw(SHAPE, &[a, 0], Some(0)),
+                TupleKey::from_raw(SHAPE, &[a, u32::MAX], Some(u64::MAX)),
+            )
+        };
+        let set = TupleIntervals::new([whole(6), whole(4), whole(5), whole(9)]);
+        assert_eq!(set.intervals(), &[(whole(4).0, whole(6).1), whole(9)][..]);
+        assert!(set.covers(key(4, 1, -3.0), key(6, 7, 3.0)));
+        assert!(!set.covers(key(6, 7, 3.0), key(9, 1, 0.0)));
+        assert!(set.contains(key(9, 1, 0.0)));
+        assert!(!set.contains(key(7, 1, 0.0)));
+    }
+
+    #[test]
+    fn every_bound_combination_of_a_value_range_is_honoured() {
+        // Exclusive ends are closed ranges one encoding inside.
+        let lo = encode_f64(2.0);
+        let hi = encode_f64(4.0);
         let cases = [
-            (
-                (Included(key(1, 2.0)), Included(key(1, 4.0))),
-                [false, true, true, true, false],
-            ),
-            (
-                (Excluded(key(1, 2.0)), Included(key(1, 4.0))),
-                [false, false, true, true, false],
-            ),
-            (
-                (Included(key(1, 2.0)), Excluded(key(1, 4.0))),
-                [false, true, true, false, false],
-            ),
-            (
-                (Excluded(key(1, 2.0)), Excluded(key(1, 4.0))),
-                [false, false, true, false, false],
-            ),
-            (
-                (Unbounded, Included(key(1, 4.0))),
-                [true, true, true, true, false],
-            ),
-            (
-                (Excluded(key(1, 2.0)), Unbounded),
-                [false, false, true, true, true],
-            ),
+            ((lo, hi), [false, true, true, true, false]),
+            ((lo + 1, hi), [false, false, true, true, false]),
+            ((lo, hi - 1), [false, true, true, false, false]),
+            ((lo + 1, hi - 1), [false, false, true, false, false]),
+            ((0, hi), [true, true, true, true, false]),
+            ((lo + 1, u64::MAX), [false, false, true, true, true]),
         ];
-        let probes = [
-            key(1, 1.0),
-            key(1, 2.0),
-            key(1, 3.0),
-            key(1, 4.0),
-            key(1, 5.0),
-        ];
-        for (interval, expected) in cases {
-            let filter = TupleIntervals::new([interval]);
-            for (probe, expected) in probes.iter().zip(expected) {
-                assert_eq!(
-                    filter.contains(*probe),
-                    expected,
-                    "{interval:?} on {probe:?}"
-                );
+        for ((a, b), expected) in cases {
+            let filter = TupleFilter::new([BranchMatch {
+                slots: vec![
+                    SlotMatch::points([1]),
+                    SlotMatch::ANY,
+                    SlotMatch::ranges([(a, b)]),
+                ]
+                .into_boxed_slice(),
+            }]);
+            for (v, expected) in [1.0, 2.0, 3.0, 4.0, 5.0].into_iter().zip(expected) {
+                assert_eq!(filter.contains(key(1, 7, v)), expected, "{v} in [{a}, {b}]");
+                assert!(!filter.contains(key(2, 7, v)));
             }
         }
     }
 
     #[test]
-    fn intervals_on_other_paths_do_not_leak() {
-        use Bound::*;
-        let filter = TupleIntervals::new([
-            (
-                Included(key(3, f64::NEG_INFINITY)),
-                Included(key(3, f64::INFINITY)),
-            ),
-            (Included(key(7, 0.0)), Excluded(key(7, 10.0))),
-        ]);
-        assert!(filter.contains(key(3, -1e300)));
-        assert!(!filter.contains(key(2, 5.0)));
-        assert!(!filter.contains(key(4, 5.0)));
-        assert!(filter.contains(key(7, 9.0)));
-        assert!(!filter.contains(key(7, 10.0)));
-        assert!(filter.covers(key(3, 1.0), key(3, 2.0)));
-        assert!(!filter.covers(key(3, 1.0), key(7, 2.0)));
-    }
-
-    #[test]
-    fn overlapping_and_touching_intervals_merge() {
-        use Bound::*;
-        let filter = TupleIntervals::new([
-            (Included(key(1, 5.0)), Included(key(1, 9.0))),
-            (Included(key(1, 0.0)), Excluded(key(1, 5.0))),
-            (Excluded(key(1, 9.0)), Included(key(1, 12.0))),
-            (Excluded(key(1, 20.0)), Excluded(key(1, 20.0))),
-        ]);
-        assert_eq!(
-            filter.intervals(),
-            &[(Included(key(1, 0.0)), Included(key(1, 12.0)))][..]
-        );
-        // `(e..` after `..e)` leaves `e` out, so the two stay apart.
-        let apart = TupleIntervals::new([
-            (Unbounded, Excluded(key(1, 5.0))),
-            (Excluded(key(1, 5.0)), Unbounded),
-        ]);
-        assert_eq!(apart.intervals().len(), 2);
-        // Whole ranges of consecutive ordinals form one interval.
-        let paths = TupleIntervals::new((4..7).map(|p| {
-            (
-                Included(key(p, f64::NEG_INFINITY)),
-                Included(key(p, f64::INFINITY)),
-            )
-        }));
-        assert_eq!(
-            paths.intervals(),
-            &[(
-                Included(key(4, f64::NEG_INFINITY)),
-                Included(key(6, f64::INFINITY))
-            )][..]
-        );
-        assert!(paths.covers(key(4, 1.0), key(6, 2.0)));
-        assert_eq!(
-            filter.restrict(key(1, 13.0), key(2, 0.0)).intervals(),
-            &[][..] as &[(Bound<TupleKey>, Bound<TupleKey>)]
-        );
-        assert!(!apart.contains(key(1, 5.0)));
-        assert!(apart.contains(key(1, 4.0)) && apart.contains(key(1, 6.0)));
-    }
-
-    #[test]
-    fn a_filter_checks_every_level_and_the_value() {
-        use Bound::*;
+    fn a_filter_checks_every_slot() {
         let filter = TupleFilter::new([
             BranchMatch {
-                levels: [
-                    LevelMatch::Any,
-                    LevelMatch::set([2, 3], false),
-                    LevelMatch::Any,
-                    LevelMatch::Any,
-                ],
-                start: Included(1.0),
-                end: Excluded(5.0),
+                slots: vec![
+                    SlotMatch::ANY,
+                    SlotMatch::points([2, 3]),
+                    SlotMatch::ranges([(encode_f64(1.0), encode_f64(5.0) - 1)]),
+                ]
+                .into_boxed_slice(),
             },
             BranchMatch {
-                levels: [
-                    LevelMatch::set([7], false),
-                    LevelMatch::set([2], true),
-                    LevelMatch::Any,
-                    LevelMatch::Any,
-                ],
-                start: Unbounded,
-                end: Unbounded,
+                slots: vec![SlotMatch::points([7]), SlotMatch::ANY, SlotMatch::ANY]
+                    .into_boxed_slice(),
             },
         ]);
-        let k = |a, b, v| TupleKey {
-            levels: [a, b, 0, 0],
-            value: v,
-        };
-        assert!(filter.contains(k(1, 2, 1.0)));
-        assert!(!filter.contains(k(1, 2, 5.0)));
-        assert!(!filter.contains(k(1, 4, 2.0)));
-        assert!(filter.contains(k(7, 4, -100.0)));
-        assert!(!filter.contains(k(7, 2, -100.0)));
-        assert!(filter.contains(k(7, 3, 2.0)));
+        assert!(filter.contains(key(1, 2, 1.0)));
+        assert!(!filter.contains(key(1, 2, 5.0)));
+        assert!(!filter.contains(key(1, 4, 2.0)));
+        assert!(filter.contains(key(7, 4, -100.0)));
+    }
+
+    #[test]
+    fn slot_ranges_merge() {
+        let m = SlotMatch::points([3, 1, 2, 9]);
+        assert_eq!(m, SlotMatch(Some(vec![(1, 3), (9, 9)].into_boxed_slice())));
+        assert!(m.holds(2) && !m.holds(4) && m.holds(9));
+        assert!(SlotMatch::points([]).is_empty());
     }
 }

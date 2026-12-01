@@ -35,7 +35,7 @@ pub use reader::{
 // Re-export filter types.
 pub use reader::{
     BranchMatch, FilterGeoReader, FilterMaskReader, FilterNumericReader, FilterTupleReader,
-    LevelMatch, ReadFilter, TupleFilter, TupleIntervals,
+    ReadFilter, SlotMatch, TupleFilter, TupleIntervals,
 };
 
 // Re-export core types.

@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 use std::ptr::NonNull;
 
-use inverted_index::{BranchMatch, LevelMatch, TupleFilter, TupleIntervals};
+use inverted_index::codec::tuple::{KeyShape, encode_f64};
+use inverted_index::{BranchMatch, SlotMatch, TupleFilter, TupleIntervals};
 use numeric_range_tree::{NodeIndex, RangeWindow, TupleKey, TupleRangeTree};
 use rqe_core::DocId;
 use timeout::{TimeoutCheckResult, TimeoutChecker};
@@ -77,6 +78,8 @@ pub struct NestedIndex {
     pub(crate) dictionaries: Vec<LevelDictionary>,
     /// The routing paths records are indexed under.
     pub(crate) paths: PathTable,
+    /// The slots of the field's packed keys.
+    shape: KeyShape,
     levels: Vec<TagLevel>,
     terminal_kind: TerminalKind,
 }
@@ -94,13 +97,17 @@ impl NestedIndex {
         }
         let compress = matches!(terminal_kind, TerminalKind::Numeric(FloatCompression::On));
         let key_levels = levels.len() + usize::from(matches!(terminal_kind, TerminalKind::Tag));
-        debug_assert!(key_levels <= TupleKey::LEVELS);
+        let shape = KeyShape::new(
+            key_levels,
+            matches!(terminal_kind, TerminalKind::Numeric(_)),
+        );
         Ok(Self {
             tree: TupleRangeTree::with_compression(compress),
             dictionaries: (0..key_levels)
                 .map(|_| LevelDictionary::default())
                 .collect(),
             paths: PathTable::default(),
+            shape,
             levels,
             terminal_kind,
         })
@@ -156,7 +163,7 @@ impl NestedIndex {
     }
 
     /// The routing part of `levels`, the terminal level zeroed.
-    pub(crate) fn routing_path(&self, levels: [u32; TupleKey::LEVELS]) -> RoutingPath {
+    pub(crate) fn routing_path(&self, levels: [u32; KeyShape::MAX_TAGS]) -> RoutingPath {
         let mut path = levels;
         path[self.levels.len()..].iter_mut().for_each(|o| *o = 0);
         path
@@ -245,7 +252,7 @@ impl NestedIndex {
         let prior_paths = self.num_paths();
         let mut keys = Vec::with_capacity(elements.len());
         for e in elements {
-            let mut levels = [0; TupleKey::LEVELS];
+            let mut tags = [0; KeyShape::MAX_TAGS];
             let terminal = match e.value {
                 TerminalValue::Tag(t) => Some(t.as_bytes()),
                 TerminalValue::Numeric(_) => None,
@@ -257,17 +264,18 @@ impl NestedIndex {
                         .for_each(LevelDictionary::drop_unused);
                     return Err(IndexError::TooManyValues { level: i });
                 };
-                levels[i] = ordinal;
+                tags[i] = ordinal;
             }
             let value = match e.value {
-                TerminalValue::Numeric(n) => n,
+                // `+ 0.0` stores `-0.0` as the `0.0` the numeric encoding makes of it.
+                TerminalValue::Numeric(n) => n + 0.0,
                 TerminalValue::Tag(_) => 0.0,
             };
-            keys.push(TupleKey { levels, value });
+            keys.push(TupleKey::new(self.shape, &tags[..self.shape.tags()], value));
         }
         // One record per distinct key: an element repeated in a document adds nothing.
-        keys.sort_unstable_by(TupleKey::cmp_total);
-        keys.dedup_by(|a, b| a.cmp_total(b).is_eq());
+        keys.sort_unstable();
+        keys.dedup();
 
         let mut delta = IndexDelta::default();
         for key in keys {
@@ -277,10 +285,11 @@ impl NestedIndex {
                 // An out-of-order document ID, which the tree skips.
                 continue;
             }
+            let tags = key.tags();
             for (i, d) in self.dictionaries.iter_mut().enumerate() {
-                d.add_records(key.levels[i], 1);
+                d.add_records(tags[i], 1);
             }
-            self.paths.add_records(self.routing_path(key.levels), 1);
+            self.paths.add_records(self.routing_path(tags), 1);
             delta.records += i64::from(rv.num_records_delta);
             delta.size_delta += rv.size_delta;
             delta.block_delta += i64::from(rv.block_count_delta);
@@ -297,11 +306,13 @@ impl NestedIndex {
 
     /// The leaves the `branches` of a group read, each once, with the keys to keep from it.
     ///
-    /// Each branch resolves its condition on every level to a set of ordinals through that
-    /// level's dictionary. Its leading levels with a set expand into key ranges, one per
-    /// combination of their ordinals; a branch whose remaining levels and value are unconstrained
-    /// selects those ranges exactly, and any other is also checked record by record. The ranges
-    /// of every branch are merged, so a leaf several reach is read once, and a leaf an exact range
+    /// Each branch resolves its condition on every TAG slot to a set of ordinals through that
+    /// level's dictionary, and a NUMERIC condition to a range of the slot's encoding. Its
+    /// constrained TAG slots lead (a later one under an open earlier one is rejected), and
+    /// expand into packed key ranges, one per combination of their ordinals. A branch whose
+    /// remaining slots are unconstrained selects its ranges exactly; one that also bounds the
+    /// number behind an open TAG slot is checked record by record within them. The ranges of
+    /// every branch are merged, so a leaf several reach is read once, and a leaf an exact range
     /// covers whole is read without a check.
     pub fn plan_leaves(
         &self,
@@ -330,18 +341,10 @@ impl NestedIndex {
         let filter = TupleFilter::new(matches);
         let mut seen = HashSet::new();
         let mut leaves = Vec::new();
-        for &(start, end) in ranges.intervals() {
+        for &(min, max) in ranges.intervals() {
             if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
                 return Err(CollectError::TimedOut);
             }
-            let min = match start {
-                Bound::Included(k) | Bound::Excluded(k) => k,
-                Bound::Unbounded => TupleKey::MIN,
-            };
-            let max = match end {
-                Bound::Included(k) | Bound::Excluded(k) => k,
-                Bound::Unbounded => TupleKey::MAX,
-            };
             for node in self
                 .tree
                 .find_key_nodes(min, max, true, RangeWindow::UNBOUNDED)
@@ -369,14 +372,12 @@ impl NestedIndex {
         &self,
         branch: &Branch<'_>,
         max_prefix_expansions: usize,
-        ranges: &mut Vec<(Bound<TupleKey>, Bound<TupleKey>)>,
-        exact: &mut Vec<(Bound<TupleKey>, Bound<TupleKey>)>,
+        ranges: &mut Vec<(TupleKey, TupleKey)>,
+        exact: &mut Vec<(TupleKey, TupleKey)>,
         matches: &mut Vec<BranchMatch>,
     ) -> Result<bool, CollectError> {
-        let (start, end, terminal) = match (&branch.terminal, self.terminal_kind) {
-            (TerminalFilter::Tag(c), TerminalKind::Tag) => {
-                (Bound::Unbounded, Bound::Unbounded, Some(c))
-            }
+        let (number, terminal) = match (&branch.terminal, self.terminal_kind) {
+            (TerminalFilter::Tag(c), TerminalKind::Tag) => (None, Some(c)),
             (TerminalFilter::Numeric { start, end }, TerminalKind::Numeric(_)) => {
                 if [start, end]
                     .into_iter()
@@ -384,7 +385,7 @@ impl NestedIndex {
                 {
                     return Err(CollectError::InvalidBranch);
                 }
-                (*start, *end, None)
+                (Some(encoded_range(*start, *end)), None)
             }
             _ => return Err(CollectError::InvalidBranch),
         };
@@ -408,107 +409,112 @@ impl NestedIndex {
             });
         }
         let mut truncated = false;
-        let mut levels: [LevelMatch; TupleKey::LEVELS] = Default::default();
+        // The ordinals of each constrained TAG slot; they all lead.
+        let mut sets: Vec<Vec<u32>> = Vec::with_capacity(used);
         for (i, constraint) in constraints.iter().enumerate() {
+            if matches!(constraint, Constraint::Any) {
+                break;
+            }
             // Only a terminal prefix counts toward the expansion limit, as on a TAG field.
             let limit = if i + 1 == used && terminal.is_some() {
                 max_prefix_expansions
             } else {
                 usize::MAX
             };
-            let (resolved, cut) = self.dictionaries[i].resolve(constraint, limit);
+            let (ordinals, cut) = self.dictionaries[i].resolve(constraint, limit);
             truncated |= cut;
-            if matches!(&resolved, LevelMatch::In(set) if set.is_empty()) {
+            let ordinals = ordinals.expect("a constrained level resolves to a set");
+            if ordinals.is_empty() {
                 // A value the field never indexed: the branch matches nothing.
                 return Ok(truncated);
             }
-            levels[i] = resolved;
+            sets.push(ordinals);
         }
+        let number = match number {
+            Some(None) => return Ok(truncated), // an empty value range
+            Some(Some(range)) => Some(range),
+            None => None,
+        };
+        let leading = sets.len();
+        sets.iter()
+            .try_fold(1usize, |n, set| {
+                n.checked_mul(set.len())
+                    .filter(|&n| n <= MAX_RANGES_PER_BRANCH)
+            })
+            .ok_or(CollectError::TooManyRanges {
+                max: MAX_RANGES_PER_BRANCH,
+            })?;
+        let tags = self.shape.tags();
+        let number_bounded = number.is_some_and(|r| r != (0, u64::MAX));
+        // Every TAG slot fixed, or nothing bounded past the fixed ones: the ranges are exact.
+        let is_exact = leading == tags || !number_bounded;
 
-        // Every constrained level leads and resolved to a set: one key range per combination.
-        let mut leading = 0;
-        let mut combinations = 1usize;
-        while leading < used {
-            let LevelMatch::In(set) = &levels[leading] else {
-                break;
-            };
-            combinations = combinations
-                .checked_mul(set.len())
-                .filter(|&n| n <= MAX_RANGES_PER_BRANCH)
-                .ok_or(CollectError::TooManyRanges {
-                    max: MAX_RANGES_PER_BRANCH,
-                })?;
-            leading += 1;
-        }
-        debug_assert!(
-            levels[leading..used]
-                .iter()
-                .all(|l| matches!(l, LevelMatch::Any)),
-            "the levels after the constrained ones are open"
-        );
-        // A value range is the only condition left to check per record, within the ranges.
-        let is_exact =
-            leading == used || matches!((start, end), (Bound::Unbounded, Bound::Unbounded));
-
-        let mut prefixes: Vec<[u32; TupleKey::LEVELS]> = vec![[0; TupleKey::LEVELS]];
-        for (i, level) in levels.iter().enumerate().take(leading) {
-            let LevelMatch::In(set) = level else {
-                unreachable!("leading levels hold sets")
-            };
+        let mut prefixes: Vec<Vec<u32>> = vec![Vec::new()];
+        for set in &sets {
             prefixes = prefixes
                 .into_iter()
                 .flat_map(|p| {
                     set.iter().map(move |&o| {
-                        let mut q = p;
-                        q[i] = o;
+                        let mut q = p.clone();
+                        q.push(o);
                         q
                     })
                 })
                 .collect();
         }
+        let (number_lo, number_hi) = number.unwrap_or((0, u64::MAX));
         for prefix in prefixes {
-            let range = if leading == 0 {
-                (Bound::Unbounded, Bound::Unbounded)
-            } else if leading == used {
-                // Every level fixed: the value range of one key prefix.
-                let key = |value| TupleKey {
-                    levels: prefix,
-                    value,
-                };
-                let lower = match start {
-                    Bound::Included(v) => Bound::Included(key(v)),
-                    Bound::Excluded(v) => Bound::Excluded(key(v)),
-                    Bound::Unbounded => Bound::Included(key(f64::NEG_INFINITY)),
-                };
-                let upper = match end {
-                    Bound::Included(v) => Bound::Included(key(v)),
-                    Bound::Excluded(v) => Bound::Excluded(key(v)),
-                    Bound::Unbounded => Bound::Included(key(f64::INFINITY)),
-                };
-                (lower, upper)
+            let mut low = prefix.clone();
+            low.resize(tags, 0);
+            let mut high = prefix;
+            high.resize(tags, u32::MAX);
+            let (lo, hi) = if leading == tags {
+                (number_lo, number_hi)
             } else {
-                // Every key starting with the leading levels.
-                let mut upper = prefix;
-                upper[leading..].iter_mut().for_each(|o| *o = u32::MAX);
-                (
-                    Bound::Included(TupleKey {
-                        levels: prefix,
-                        value: f64::NEG_INFINITY,
-                    }),
-                    Bound::Included(TupleKey {
-                        levels: upper,
-                        value: f64::INFINITY,
-                    }),
-                )
+                (0, u64::MAX)
             };
+            let range = (
+                TupleKey::from_raw(self.shape, &low, Some(lo)),
+                TupleKey::from_raw(self.shape, &high, Some(hi)),
+            );
             ranges.push(range);
             if is_exact {
                 exact.push(range);
             }
         }
-        matches.push(BranchMatch { levels, start, end });
+        let mut slots: Vec<SlotMatch> = sets
+            .iter()
+            .map(|set| SlotMatch::points(set.iter().map(|&o| u64::from(o))))
+            .collect();
+        slots.resize(tags, SlotMatch::ANY);
+        if self.shape.numeric() {
+            slots.push(match number {
+                Some((lo, hi)) if (lo, hi) != (0, u64::MAX) => SlotMatch::ranges([(lo, hi)]),
+                _ => SlotMatch::ANY,
+            });
+        }
+        matches.push(BranchMatch {
+            slots: slots.into_boxed_slice(),
+        });
         Ok(truncated)
     }
+}
+
+/// The closed range of [`encode_f64`] encodings a value range covers, or `None` when it is
+/// empty. An excluded end is the next encoding inwards; an open end is the slot's extreme.
+fn encoded_range(start: Bound<f64>, end: Bound<f64>) -> Option<(u64, u64)> {
+    let lo = match start {
+        // `+ 0.0` turns `-0.0` into the `0.0` keys store.
+        Bound::Included(v) => encode_f64(v + 0.0),
+        Bound::Excluded(v) => encode_f64(v + 0.0).checked_add(1)?,
+        Bound::Unbounded => 0,
+    };
+    let hi = match end {
+        Bound::Included(v) => encode_f64(v + 0.0),
+        Bound::Excluded(v) => encode_f64(v + 0.0).checked_sub(1)?,
+        Bound::Unbounded => u64::MAX,
+    };
+    (lo <= hi).then_some((lo, hi))
 }
 
 #[cfg(test)]

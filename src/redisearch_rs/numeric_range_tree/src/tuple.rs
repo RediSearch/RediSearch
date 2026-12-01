@@ -7,14 +7,13 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! The range tree of a NESTED field: [`RangeTree`] keyed by [`TupleKey`].
+//! The range tree of a NESTED field: [`RangeTree`] keyed by a packed [`TupleKey`].
 //!
-//! A NESTED field interns the values of each tag level to ordinals, one dictionary per
-//! level, and indexes every element as the composite key `(o1, [o2, [o3,]] number)`,
-//! compared level by level and then by number, like a multi-column index. Fixing the
-//! leading levels selects one contiguous key range; the leaves are ordinary inverted
-//! indexes in document order, holding [tuple records](inverted_index::codec::tuple),
-//! and different label combinations share leaves.
+//! A NESTED field packs each element into one fixed-width, order-preserving key, one slot
+//! per level in `INDEX` order (see [`inverted_index::codec::tuple`]). The tree compares,
+//! hashes and splits those keys as opaque integers; only the NUMERIC slot's value is read,
+//! to store it with the tree's float compression. The leaves are ordinary inverted indexes
+//! in document order, and different label combinations share leaves.
 
 use std::cmp::Ordering;
 use std::ptr::NonNull;
@@ -41,25 +40,19 @@ pub type TupleRangeTree = RangeTree<TupleKey>;
 /// A [`TupleKey`] on its way into a leaf, its number's representation decided.
 #[derive(Debug, Clone, Copy)]
 pub struct PreparedTuple {
-    /// The level ordinals.
-    pub levels: [u32; TupleKey::LEVELS],
-    /// How the number will be stored.
+    /// The key, its NUMERIC slot holding the number as it will be stored.
+    pub key: TupleKey,
+    /// How the number will be stored (that of `0` for a key without a NUMERIC slot).
     pub value: PreparedValue,
 }
 
-/// What the cardinality estimator hashes for a [`TupleKey`]: every level ordinal and the
-/// raw bits of the stored number, so no float comparison is involved.
+/// What the cardinality estimator hashes for a [`TupleKey`]: its packed bytes.
 #[derive(Debug, Clone, Copy)]
-pub struct TupleHllItem([u32; TupleKey::LEVELS], u64);
+pub struct TupleHllItem([u8; index_result::NumericRecord::TUPLE_KEY_BYTES]);
 
 impl std::hash::Hash for TupleHllItem {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let mut bytes = [0u8; 4 * TupleKey::LEVELS + 8];
-        for (i, ordinal) in self.0.iter().enumerate() {
-            bytes[4 * i..4 * i + 4].copy_from_slice(&ordinal.to_ne_bytes());
-        }
-        bytes[4 * TupleKey::LEVELS..].copy_from_slice(&self.1.to_ne_bytes());
-        bytes.hash(state);
+        self.0.hash(state);
     }
 }
 
@@ -70,53 +63,46 @@ impl RangeKey for TupleKey {
 
     const MIN: Self = TupleKey::MIN;
     const MAX: Self = TupleKey::MAX;
-    const ORIGIN: Self = TupleKey {
-        levels: [0; TupleKey::LEVELS],
-        value: 0.0,
-    };
+    const ORIGIN: Self = TupleKey::MIN;
 
     #[inline(always)]
     fn prepare(compress_floats: bool, key: Self) -> Self::Prepared {
+        let number = key.value().unwrap_or(0.0);
+        let value = if compress_floats {
+            NumericFloatCompression::prepare(number)
+        } else {
+            Numeric::prepare(number)
+        };
         PreparedTuple {
-            levels: key.levels,
-            value: if compress_floats {
-                NumericFloatCompression::prepare(key.value)
-            } else {
-                Numeric::prepare(key.value)
-            },
+            key: key.with_value(value.stored_value().get()),
+            value,
         }
     }
 
     #[inline(always)]
     fn stored(prepared: Self::Prepared) -> Self {
-        TupleKey {
-            levels: prepared.levels,
-            value: prepared.value.stored_value().get(),
-        }
+        prepared.key
     }
 
-    /// One ULP up, carrying into the levels only from `+inf`: see [`TupleKey::next_up`].
+    /// The packed key plus one: one ULP up on the NUMERIC slot, carrying into the slot
+    /// before past its largest encoding. See [`TupleKey::next_up`].
     fn next_up(self) -> Self {
         TupleKey::next_up(self)
     }
 
     #[inline(always)]
     fn total_cmp(&self, other: &Self) -> Ordering {
-        self.cmp_total(other)
+        self.cmp(other)
     }
 
     #[inline(always)]
     fn hll_item(self) -> Self::HllItem {
-        TupleHllItem(self.levels, self.value.to_bits())
+        TupleHllItem(self.to_result_bytes())
     }
 
     #[inline(always)]
     unsafe fn from_result(result: &RSIndexResult<'_>) -> Self {
-        TupleKey {
-            levels: Tuple::levels_of(result),
-            // SAFETY: tuple readers decode into numeric results (1.).
-            value: unsafe { result.as_numeric_unchecked() },
-        }
+        Tuple::key_of(result)
     }
 }
 
@@ -140,11 +126,11 @@ impl TupleIndex {
         &self.0
     }
 
-    /// Visit the level ordinals of every entry in block `block_idx`.
-    pub fn for_each_levels_in_block(
+    /// Visit the key of every entry in block `block_idx`.
+    pub fn for_each_key_in_block(
         &self,
         block_idx: usize,
-        visit: impl FnMut([u32; TupleKey::LEVELS]),
+        visit: impl FnMut(TupleKey),
     ) -> std::io::Result<()> {
         if let Some(block) = self.0.block_ref(block_idx) {
             Tuple::for_each_in_block(block, visit)?;
@@ -168,12 +154,7 @@ impl KeyIndex<TupleKey> for TupleIndex {
         has_field_expiration: bool,
     ) -> AddRecordOutcome {
         self.0
-            .add_tuple_record(
-                doc_id,
-                prepared.levels,
-                prepared.value,
-                has_field_expiration,
-            )
+            .add_tuple_record(doc_id, prepared.key, prepared.value, has_field_expiration)
             .expect("in-memory inverted index write cannot fail")
     }
 

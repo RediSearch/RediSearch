@@ -222,13 +222,13 @@ impl EntriesTrackingIndex<crate::codec::tuple::Tuple> {
     pub fn add_tuple_record(
         &mut self,
         doc_id: DocId,
-        levels: [u32; crate::codec::tuple::TupleKey::LEVELS],
+        key: crate::codec::tuple::TupleKey,
         prepared: PreparedValue,
         has_field_expiration: bool,
     ) -> std::io::Result<AddRecordOutcome> {
         let result = self
             .index
-            .add_tuple_record(doc_id, levels, prepared, has_field_expiration)?;
+            .add_tuple_record(doc_id, key, prepared, has_field_expiration)?;
 
         self.number_of_entries += 1;
 

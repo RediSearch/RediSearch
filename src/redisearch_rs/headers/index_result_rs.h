@@ -189,6 +189,27 @@ typedef struct MetricsSlice {
 } MetricsSlice;
 
 /**
+ * The payload of a numeric result: its value and, for a record of a NESTED field's tuple
+ * range tree, the record's packed key.
+ *
+ * The value comes first, at the offset a [`Metric`](RawResultData::Metric)'s value has, so
+ * reading a numeric value does not depend on which numeric kind a result is. The key is
+ * opaque here: the tuple codec writes and reads it, and the field's schema says what each
+ * slot of it is. Results of any other numeric index leave it zeroed; nothing outside the
+ * tuple tree reads it.
+ */
+typedef struct NumericRecord {
+  /**
+   * The number.
+   */
+  double value;
+  /**
+   * The packed key of a tuple record; zero elsewhere.
+   */
+  uint8_t tuple_key[24];
+} NumericRecord;
+
+/**
  * The [`Active`] instantiation of [`RawOffsetSlice`]: a borrowed view whose data
  * pointer is a live `&'a [u8]`.
  */
@@ -547,7 +568,7 @@ typedef union RawResultData_Active {
   };
   struct {
     RawResultData_Active_Tag numeric_tag;
-    double numeric;
+    struct NumericRecord numeric;
   };
   struct {
     RawResultData_Active_Tag metric_tag;

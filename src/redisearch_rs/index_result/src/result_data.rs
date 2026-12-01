@@ -13,6 +13,36 @@ use super::aggregate::RawAggregateResult;
 use super::kind::RSResultKind;
 use super::term_record::RawTermRecord;
 
+/// The payload of a numeric result: its value and, for a record of a NESTED field's tuple
+/// range tree, the record's packed key.
+///
+/// The value comes first, at the offset a [`Metric`](RawResultData::Metric)'s value has, so
+/// reading a numeric value does not depend on which numeric kind a result is. The key is
+/// opaque here: the tuple codec writes and reads it, and the field's schema says what each
+/// slot of it is. Results of any other numeric index leave it zeroed; nothing outside the
+/// tuple tree reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct NumericRecord {
+    /// The number.
+    pub value: f64,
+    /// The packed key of a tuple record; zero elsewhere.
+    pub tuple_key: [u8; NumericRecord::TUPLE_KEY_BYTES],
+}
+
+impl NumericRecord {
+    /// The bytes [`NumericRecord::tuple_key`] holds.
+    pub const TUPLE_KEY_BYTES: usize = 24;
+
+    /// A numeric record of `value`, with no tuple key.
+    pub const fn new(value: f64) -> Self {
+        Self {
+            value,
+            tuple_key: [0; Self::TUPLE_KEY_BYTES],
+        }
+    }
+}
+
 /// Holds the actual data of an ['IndexResult']
 ///
 /// These enum values should stay in sync with [`RSResultKind`], so that the C union generated matches
@@ -28,7 +58,7 @@ pub enum RawResultData<'query, R: Ref> {
     Intersection(RawAggregateResult<'query, R>) = 2,
     Term(RawTermRecord<R>) = 4,
     Virtual = 8,
-    Numeric(f64) = 16,
+    Numeric(NumericRecord) = 16,
     Metric(f64) = 32,
     HybridMetric(RawAggregateResult<'query, R>) = 64,
     /// A sparse vector node's score: the document's dot product with the query.

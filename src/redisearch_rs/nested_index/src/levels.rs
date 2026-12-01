@@ -10,16 +10,14 @@
 //! The dictionaries of a NESTED field: one per tag level, interning each value of the
 //! level to an ordinal, and the table of routing paths the field holds records under.
 //!
-//! Ordinals start at `1`, as [`TupleKey`](numeric_range_tree::TupleKey) requires of a used
-//! level, are handed out in increasing order and are never reused. A suspended reader
+//! Ordinals start at `1`, are handed out in increasing order and are never reused. A suspended reader
 //! filters records by the ordinals its query resolved; reusing the ordinal of a value that
 //! emptied for a new value would make that reader return the new value's records.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use inverted_index::LevelMatch;
-use numeric_range_tree::TupleKey;
+use inverted_index::codec::tuple::KeyShape;
 
 use crate::Constraint;
 
@@ -126,18 +124,23 @@ impl LevelDictionary {
         }
     }
 
-    /// What `constraint` allows on this level, as ordinals, and whether a prefix had to be
-    /// cut at `max_expansions` values.
+    /// What `constraint` allows on this level, as sorted ordinals (`None` for any), and
+    /// whether a prefix had to be cut at `max_expansions` values.
     pub(crate) fn resolve(
         &self,
         constraint: &Constraint<'_>,
         max_expansions: usize,
-    ) -> (LevelMatch, bool) {
+    ) -> (Option<Vec<u32>>, bool) {
+        let sorted = |mut v: Vec<u32>| {
+            v.sort_unstable();
+            v.dedup();
+            Some(v)
+        };
         let set =
             |values: &[&[u8]]| -> Vec<u32> { values.iter().filter_map(|v| self.get(v)).collect() };
         match constraint {
-            Constraint::Any => (LevelMatch::Any, false),
-            Constraint::TagIn(values) => (LevelMatch::set(set(values.values()), false), false),
+            Constraint::Any => (None, false),
+            Constraint::TagIn(values) => (sorted(set(values.values())), false),
             Constraint::TagNotIn(values) => {
                 // Every value but those: a set of ordinals, so that it expands into key ranges.
                 let excluded = set(values.values());
@@ -145,8 +148,9 @@ impl LevelDictionary {
                     .by_value
                     .values()
                     .copied()
-                    .filter(|o| !excluded.contains(o));
-                (LevelMatch::set(kept, false), false)
+                    .filter(|o| !excluded.contains(o))
+                    .collect();
+                (sorted(kept), false)
             }
             Constraint::TagPrefix(prefix) => {
                 let mut matched = self
@@ -156,7 +160,7 @@ impl LevelDictionary {
                     .map(|(_, &ordinal)| ordinal);
                 let kept: Vec<u32> = matched.by_ref().take(max_expansions).collect();
                 let cut = matched.next().is_some();
-                (LevelMatch::set(kept, false), cut)
+                (sorted(kept), cut)
             }
         }
     }
@@ -173,7 +177,7 @@ impl LevelDictionary {
 }
 
 /// The routing ordinals of a key, the terminal level zeroed: the key of [`PathTable`].
-pub(crate) type RoutingPath = [u32; TupleKey::LEVELS];
+pub(crate) type RoutingPath = [u32; KeyShape::MAX_TAGS];
 
 /// The routing paths a NESTED field holds records under, with their record counts, in key
 /// order, so the children of a parent path are one range.
@@ -211,7 +215,7 @@ impl PathTable {
     /// `parent`, at most `limit` of them, found by seeking from one to the next.
     pub(crate) fn children(&self, parent: &[u32], limit: usize) -> Vec<u32> {
         let level = parent.len();
-        let mut lower = [0; TupleKey::LEVELS];
+        let mut lower = [0; KeyShape::MAX_TAGS];
         lower[..level].copy_from_slice(parent);
         let mut out = Vec::new();
         while out.len() < limit {
@@ -280,28 +284,28 @@ mod tests {
     fn constraints_resolve_to_ordinal_sets() {
         let d = dict(&["red", "rose", "ruby", "blue", "re"]);
         let set = |v: &[&'static str]| TagSet::new(v.iter().map(|s| s.as_bytes()));
-        assert_eq!(d.resolve(&Constraint::Any, 9).0, LevelMatch::Any);
+        assert_eq!(d.resolve(&Constraint::Any, 9).0, None);
         assert_eq!(
             d.resolve(&Constraint::TagIn(set(&["ruby", "nope", "red"])), 9)
                 .0,
-            LevelMatch::set([1, 3], false)
+            Some(vec![1, 3])
         );
         assert_eq!(
             d.resolve(&Constraint::TagNotIn(set(&["blue"])), 9).0,
-            LevelMatch::set([1, 2, 3, 5], false)
+            Some(vec![1, 2, 3, 5])
         );
         assert_eq!(
             d.resolve(&Constraint::TagPrefix(b"r"), 9),
-            (LevelMatch::set([1, 2, 3, 5], false), false)
+            (Some(vec![1, 2, 3, 5]), false)
         );
         // `re` and `red`, the first two in byte order; the cut is reported.
         assert_eq!(
             d.resolve(&Constraint::TagPrefix(b"re"), 2),
-            (LevelMatch::set([5, 1], false), false)
+            (Some(vec![1, 5]), false)
         );
         assert_eq!(
             d.resolve(&Constraint::TagPrefix(b"r"), 2),
-            (LevelMatch::set([5, 1], false), true)
+            (Some(vec![1, 5]), true)
         );
     }
 
