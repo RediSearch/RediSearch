@@ -352,11 +352,25 @@ def test_debug_checks_index_permissions(env):
     env.expect('FT.CREATE', 'public_idx', 'ON', 'HASH', 'PREFIX', 1, 'public:',
                'SCHEMA', 't', 'TEXT').ok()
     public_indexes = env.cmd(command, 'INDEXES')
-    env.expect('FT.CREATE', 'private_idx', 'ON', 'HASH', 'PREFIX', 1, 'private:',
-               'SCHEMA', 't', 'TEXT', 'NOSTEM', 'v', 'VECTOR', 'FLAT', 6,
-               'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    shard_connections = env.getOSSMasterNodesConnectionList()
+    unstable_settings = [conn.execute_command('CONFIG', 'GET', 'search-enable-unstable-features')[1]
+                         for conn in shard_connections]
+    try:
+        enable_unstable_features(env)
+        env.expect('FT.CREATE', 'private_idx', 'ON', 'HASH', 'PREFIX', 1, 'private:',
+                   'SCHEMA', 't', 'TEXT', 'NOSTEM', 'WITHSUFFIXTRIE',
+                   'n', 'NUMERIC', 'tag', 'TAG', 'shape', 'GEOSHAPE', 'FLAT',
+                   'sp', 'SPARSEVECTOR', 4, 'DIM', 2, 'DISTANCE_METRIC', 'IP',
+                   'v', 'VECTOR', 'HNSW', 6,
+                   'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    finally:
+        for conn, setting in zip(shard_connections, unstable_settings):
+            conn.execute_command('CONFIG', 'SET', 'search-enable-unstable-features', setting)
+    env.expect('FT.CREATE', 'private_temp', 'ON', 'HASH', 'PREFIX', 1, 'private:temp:',
+               'TEMPORARY', 3600, 'SCHEMA', 't', 'TEXT').ok()
     conn = getConnectionByEnv(env)
-    conn.execute_command('HSET', 'private:1', 't', 'acquisition zephyr', 'v', bytes(8))
+    conn.execute_command('HSET', 'private:1', 't', 'acquisition zephyr',
+                         'n', 1, 'tag', 'category', 'v', bytes(8))
     env.expect('FT.ALIASADD', 'private_alias', 'private_idx').ok()
     env.expect('ACL', 'SETUSER', 'debug_user', 'reset', 'on', '>pass',
                '~public:*', '+@search').ok()
@@ -368,18 +382,41 @@ def test_debug_checks_index_permissions(env):
         commands = [
             ['DUMP_TERMS', 'private_idx'],
             ['DUMP_TERMS', 'private_alias'],
+            ['DUMP_INVIDX', 'private_idx', 'zephyr'],
+            ['INVIDX_SUMMARY', 'private_idx', 'zephyr'],
+            ['DUMP_NUMIDX', 'private_idx', 'n'],
+            ['DUMP_NUMIDXTREE', 'private_idx', 'n'],
+            ['NUMIDX_SUMMARY', 'private_idx', 'n'],
+            ['SPEC_INVIDXES_INFO', 'private_idx'],
+            ['DUMP_TAGIDX', 'private_idx', 'tag'],
+            ['INFO_TAGIDX', 'private_idx', 'tag'],
+            ['DUMP_GEOMIDX', 'private_idx', 'shape'],
+            ['INFO_SPARSEIDX', 'private_idx', 'sp'],
+            ['DUMP_SPARSEIDX', 'private_idx', 'sp', 0],
+            ['DUMP_SUFFIX_TRIE', 'private_idx'],
+            ['IDTODOCID', 'private_idx', 1],
+            ['DOCIDTOID', 'private_idx', 'private:1'],
+            ['DOCINFO', 'private_idx', 'private:1', 'REVEAL'],
+            ['VECSIM_INFO', 'private_idx', 'v'],
+            ['VECSIM_RELABEL_SUPPORTED', 'private_idx', 'v'],
+            ['DUMP_HNSW', 'private_idx', 'v'],
+            ['GET_MAX_DOC_ID', 'private_idx'],
+            ['DUMP_DELETED_IDS', 'private_idx'],
+            ['NUMERIC_BUCKET_MAP', 'private_idx', 'n'],
+            ['DISK_STATS', 'private_idx'],
             ['DUMP_SCHEMA', 'private_idx'],
             ['GC_CLEAN_NUMERIC', 'private_idx', 'n'],
             ['GC_STOP_SCHEDULE', 'private_idx'],
+            ['GC_CONTINUE_SCHEDULE', 'private_idx'],
             ['GC_FORCEINVOKE', 'private_idx'],
             ['GC_FORCEBGINVOKE', 'private_idx'],
             ['DISK_FLUSH', 'private_idx'],
             ['DISK_FLUSH_NOWAIT', 'private_idx'],
             ['DISK_PAUSE_BG_WORK', 'private_idx'],
             ['DISK_RESUME_BG_WORK', 'private_idx'],
-            ['TTL', 'private_idx'],
-            ['TTL_PAUSE', 'private_idx'],
-            ['TTL_EXPIRE', 'private_idx'],
+            ['TTL', 'private_temp'],
+            ['TTL_PAUSE', 'private_temp'],
+            ['TTL_EXPIRE', 'private_temp'],
             ['SET_MONITOR_EXPIRATION', 'private_idx', 'documents'],
             ['BG_SCAN_CONTROLLER', 'GET_DEBUG_SCANNER_STATUS', 'private_idx'],
             ['BG_SCAN_CONTROLLER', 'DEBUG_SCANNER_UPDATE_CONFIG', 'private_idx'],
@@ -391,6 +428,8 @@ def test_debug_checks_index_permissions(env):
              'TIMEOUT_AFTER_N', 1, 'DEBUG_PARAMS_COUNT', 2],
             ['_FT.PROFILE', 'private_idx', 'SEARCH', 'QUERY', '*',
              'TIMEOUT_AFTER_N', 1, 'DEBUG_PARAMS_COUNT', 2],
+            ['_FT.PROFILE', 'private_idx', 'HYBRID', 'QUERY',
+             'SEARCH', '*', 'VSIM', '@v', '$BLOB', 'PARAMS', 2, 'BLOB', bytes(8)],
             ['FT.HYBRID', 'private_idx', 'SEARCH', '*', 'VSIM', '@v', '$BLOB',
              'PARAMS', 2, 'BLOB', bytes(8),
              'TIMEOUT_AFTER_N_SEARCH', 1, 'DEBUG_PARAMS_COUNT', 2],
