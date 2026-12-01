@@ -43,3 +43,58 @@ impl RangeWindow {
         self.offset > 0 || self.limit > 0
     }
 }
+
+/// How much of a range a filter admits, as [`WindowCursor::admit`] counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeCoverage {
+    /// Every value of the range is inside the filter.
+    Whole,
+    /// Only some values are, so an unknown share of the range's documents
+    /// match.
+    Partial,
+}
+
+/// Position of a traversal within its [`RangeWindow`].
+///
+/// Counts the documents passed so far and decides from that which ranges to
+/// keep. An unbounded window keeps every range and counts nothing. Every
+/// source of windowed ranges goes through it, so all of them agree on which
+/// ranges a window covers.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowCursor {
+    window: RangeWindow,
+    /// Documents passed so far.
+    total: usize,
+}
+
+impl WindowCursor {
+    /// A cursor at the start of `window`.
+    pub const fn new(window: RangeWindow) -> Self {
+        Self { window, total: 0 }
+    }
+
+    /// Whether the end of the window is reached and the traversal can stop.
+    pub const fn is_covered(&self) -> bool {
+        self.window.limit > 0 && self.total >= self.window.offset.saturating_add(self.window.limit)
+    }
+
+    /// Count a range of `num_docs` documents, in sort order, returning whether
+    /// it sits past `offset` and must be kept.
+    pub const fn admit(&mut self, num_docs: usize, coverage: RangeCoverage) -> bool {
+        if !self.window.is_bounded() {
+            return true;
+        }
+        // A partially covered range holds an unknown number of documents
+        // outside the filter. Counting them all could cover `limit` on the very
+        // first range, ending the traversal before a single match is collected.
+        // `1` — the smallest count that still admits the range — errs the other
+        // way, returning too many ranges rather than too few.
+        let at_window_start = self.total == 0 && self.window.offset == 0;
+        let counted = match coverage {
+            RangeCoverage::Partial if at_window_start => 1,
+            _ => num_docs,
+        };
+        self.total += counted;
+        self.total > self.window.offset
+    }
+}
