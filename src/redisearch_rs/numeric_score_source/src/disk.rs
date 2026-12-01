@@ -41,7 +41,7 @@ impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
         self.0.find_windowed(filter, window)
     }
 
-    fn range_num_docs(&self, range: Self::Range) -> usize {
+    unsafe fn range_num_docs(&self, range: Self::Range) -> usize {
         range.num_docs
     }
 
@@ -49,7 +49,7 @@ impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
         self.0.has_multivalued_docs()
     }
 
-    fn open_batch(
+    unsafe fn open_batch(
         &mut self,
         ranges: &[Self::Range],
         filter: NumericFilter,
