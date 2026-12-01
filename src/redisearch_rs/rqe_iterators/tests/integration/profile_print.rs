@@ -373,6 +373,81 @@ fn union_variant_print(
     }
 }
 
+/// After a resume removes a union's first child, `FT.PROFILE` still lists every
+/// survivor, in insertion order.
+#[test]
+fn union_prints_children_surviving_a_removed_sibling() {
+    use crate::utils::{Mock, MockRevalidateResult};
+    use query_types::QueryNodeType;
+    use rqe_iterators::union_opaque::UnionOpaque;
+    use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome};
+
+    let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+    let first: Mock<'_, 2> = Mock::new([10, 20]);
+    first
+        .data()
+        .set_profile_label(c"FIRST")
+        .set_revalidate_result(MockRevalidateResult::Abort);
+    let second: Mock<'_, 2> = Mock::new([15, 25]);
+    second.data().set_profile_label(c"SECOND");
+    let third: Mock<'_, 2> = Mock::new([17, 27]);
+    third.data().set_profile_label(c"THIRD");
+    let mut union = Box::new(UnionOpaque {
+        variant: UnionVariant::FlatFull(UnionFullFlat::new(vec![first, second, third])),
+        query_node_type: QueryNodeType::Union,
+        query_string: None,
+    });
+    assert_eq!(union.read().unwrap().unwrap().doc_id, 10);
+
+    let guard = mock_ctx.spec_read();
+    let ResumeOutcome::Moved(union) = union.suspend().resume(&guard).unwrap() else {
+        panic!("two children survive, so the union moves to the lowest of them");
+    };
+
+    let mut replier = init();
+    let reply = print(&mut replier, &*union, false);
+    insta::assert_debug_snapshot!(reply, @r#"
+    {
+      "Type": "UNION",
+      "Query type": "UNION",
+      "Child iterators": [{"Type": "SECOND"}, {"Type": "THIRD"}]
+    }
+    "#);
+}
+
+/// A flat union moves a child that runs out to the back of its storage; its
+/// profile still lists the children in insertion order.
+#[test]
+fn union_prints_children_in_insertion_order_after_one_runs_out() {
+    use crate::utils::Mock;
+    use query_types::QueryNodeType;
+    use rqe_iterators::union_opaque::UnionOpaque;
+
+    let first: Mock<'_, 1> = Mock::new([10]);
+    first.data().set_profile_label(c"FIRST");
+    let second: Mock<'_, 1> = Mock::new([20]);
+    second.data().set_profile_label(c"SECOND");
+    let third: Mock<'_, 1> = Mock::new([30]);
+    third.data().set_profile_label(c"THIRD");
+    let mut union = UnionOpaque {
+        variant: UnionVariant::FlatFull(UnionFullFlat::new(vec![first, second, third])),
+        query_node_type: QueryNodeType::Union,
+        query_string: None,
+    };
+    assert_eq!(union.read().unwrap().unwrap().doc_id, 10);
+    assert_eq!(union.read().unwrap().unwrap().doc_id, 20);
+
+    let mut replier = init();
+    let reply = print(&mut replier, &union, false);
+    insta::assert_debug_snapshot!(reply, @r#"
+    {
+      "Type": "UNION",
+      "Query type": "UNION",
+      "Child iterators": [{"Type": "FIRST"}, {"Type": "SECOND"}, {"Type": "THIRD"}]
+    }
+    "#);
+}
+
 #[test]
 fn union_limited_non_union_type() {
     use query_types::QueryNodeType;
