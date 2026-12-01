@@ -186,7 +186,7 @@ typedef struct AREQ {
   // Finalized by AREQ_Compile and retained across cursor reads.
   bool internalRespSchema;
 
-  // Selected per dispatch for shard/standalone FAIL workers. The worker encodes the reply
+  // Selected per dispatch for FAIL workers. The worker encodes the reply
   // with no reply callback, the blocked-client timer owns the deadline, and the cycle end
   // finalizes the pending cursor.
   bool encodeReplyInBackground;
