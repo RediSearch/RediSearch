@@ -542,14 +542,17 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
 
-    /// Iterate over all the tags (tokens) in the index at the given field index. Each document in
-    /// then iterator will have the given weight.
+    /// Iterate over documents matching one tag value at the given field index.
+    ///
+    /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
+    /// estimate. Construction reads no postings from disk.
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         token: &ffi::RSToken,
         field_index: FieldIndex,
         weight: f64,
+        num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
 

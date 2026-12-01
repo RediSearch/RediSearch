@@ -2298,10 +2298,12 @@ dependencies = [
  "sorting_vector_ffi",
  "sparse_vector_index_ffi",
  "spellcheck_dictionary_ffi",
+ "stopwords_ffi",
  "string_utils_ffi",
  "syn 2.0.118",
  "term_dictionary_ffi",
  "term_suffix_index_ffi",
+ "toksep_ffi",
  "toml",
  "trie_rdb_ffi",
  "triemap_ffi",
@@ -2646,6 +2648,7 @@ dependencies = [
  "rlookup",
  "rqe_core",
  "rqe_iterators",
+ "stopwords_ffi",
  "ttl_table",
  "varint_ffi",
  "workspace_hack",
@@ -2683,6 +2686,8 @@ dependencies = [
  "slots_tracker_ffi",
  "sorting_vector_ffi",
  "sparse_vector_index_ffi",
+ "stopwords_ffi",
+ "toksep_ffi",
  "triemap_ffi",
  "ttl_table_ffi",
  "types_ffi",
@@ -3137,6 +3142,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "stopwords"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rdb_io",
+ "string_utils",
+ "thiserror",
+ "trie_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "stopwords_bencher"
+version = "0.0.1"
+dependencies = [
+ "criterion",
+ "stopwords",
+ "workspace_hack",
+]
+
+[[package]]
+name = "stopwords_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "ffi",
+ "redis-module",
+ "redis_mock",
+ "redis_reply",
+ "redisearch_rs",
+ "stopwords",
+ "stopwords_ffi",
+ "workspace_hack",
+]
+
+[[package]]
 name = "streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3428,9 +3469,16 @@ dependencies = [
 name = "toksep_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "criterion",
- "ffi",
+ "toksep",
+ "workspace_hack",
+]
+
+[[package]]
+name = "toksep_ffi"
+version = "0.0.1"
+dependencies = [
+ "proptest",
  "toksep",
  "workspace_hack",
 ]
