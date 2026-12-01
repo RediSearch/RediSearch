@@ -13,13 +13,15 @@
 //! optionally filtered by a pattern and bounded by a timeout. It is generic over
 //! the trie's payload rather than over the index's storage mode, because that is
 //! all the walk depends on: [`MemTagIndexIterator`] yields each tag together with
-//! its [`InvertedIndex<DocIdsOnly>`], while [`DiskTagIndexIterator`] yields the tag
-//! alone, its postings living on disk.
+//! its [`InvertedIndex<DocIdsOnly>`], while [`DiskTagIndexIterator`] yields the
+//! tag and its count.
 //!
 //! [`SuffixEntryIterator`] walks the suffix trie instead, which both modes share
 //! and which holds no postings either way.
 //!
 //! [`TagValueReader`] reads the postings (document ids) of a single tag value.
+
+use std::num::NonZeroUsize;
 
 use ffi::timespec;
 use index_result::RSIndexResult;
@@ -27,19 +29,17 @@ use inverted_index::{IndexReader, IndexReaderCore, InvertedIndex, doc_ids_only::
 use lending_iterator::LendingIterator as _;
 use trie_rs::iter::{LendingIter, PatternLendingIter, filter::VisitAll};
 
-use crate::{InMemoryMode, SuffixData, Tag, TagIndex, TagIndexMode};
+use crate::{SuffixData, Tag, TagIndex, TagIndexMode};
 
 /// Value type stored in the memory-mode values trie. Boxed so the heap
 /// [`InvertedIndex`] address stays stable across trie restructuring — callers hold
 /// it across mutations.
 type BoxedInvertedIndex = Box<InvertedIndex<DocIdsOnly>>;
 
-/// Which subset of tag values a [filtered iterator](TagIndex::value_iter_filtered)
-/// walks.
+/// Which subset of tag values a filtered [`TagIndexIterator`] walks.
 pub use trie_rs::iter::PatternMode as IterMode;
 
-/// An iterator over the values (tags) stored in a [`TagIndex`], returned by
-/// [`TagIndex::value_iter`] and [`TagIndex::value_iter_filtered`].
+/// An iterator over the values (tags) stored in a [`TagIndex`].
 ///
 /// `Value` is the payload the index's values trie stores per tag, so the storage mode
 /// picks the instantiation: [`MemTagIndexIterator`] or [`DiskTagIndexIterator`].
@@ -56,9 +56,8 @@ pub struct TagIndexIterator<'ti, Value> {
 /// alongside it.
 pub type MemTagIndexIterator<'ti> = TagIndexIterator<'ti, BoxedInvertedIndex>;
 
-/// A [`TagIndexIterator`] over a disk-mode index, whose values trie records only
-/// that a tag is present.
-pub type DiskTagIndexIterator<'ti> = TagIndexIterator<'ti, ()>;
+/// A [`TagIndexIterator`] over a disk-mode index, with a document count per tag.
+pub type DiskTagIndexIterator<'ti> = TagIndexIterator<'ti, NonZeroUsize>;
 
 impl<'ti, Value> TagIndexIterator<'ti, Value> {
     /// The tag and trie payload of the next entry, which each mode's `advance`
@@ -67,9 +66,8 @@ impl<'ti, Value> TagIndexIterator<'ti, Value> {
     /// The tag borrows from this call, not from the trie itself. It is invalidated by the next call.
     fn next_entry(&mut self) -> Option<(Tag<'_>, &Value)> {
         let (k, v) = self.iter.next()?;
-        // SAFETY: this walks a `TagIndex` values trie, which is only ever
-        // populated through `Tag`-typed keys (see `TagIndex::index`), so every
-        // key it yields satisfies `Tag`'s NUL-free invariant.
+        // SAFETY: indexing uses `Tag` keys and disk RDB loading validates them,
+        // so both dictionaries contain only NUL-free keys.
         Some((unsafe { Tag::new_unchecked(k) }, v))
     }
 
@@ -90,38 +88,29 @@ impl MemTagIndexIterator<'_> {
 }
 
 impl DiskTagIndexIterator<'_> {
-    /// Advance to the next entry and return the tag, per [`TagIndexIterator`]'s
-    /// iteration semantics.
-    ///
-    /// There is no value to yield: the trie records only that the tag exists, and
-    /// its postings are read from disk by [`open_reader`](TagIndex::open_reader),
-    /// keyed by this tag.
-    pub fn advance(&mut self) -> Option<Tag<'_>> {
-        self.next_entry().map(|(k, ())| k)
+    /// Return the next tag and its positive count, per [`TagIndexIterator`].
+    pub fn advance(&mut self) -> Option<(Tag<'_>, NonZeroUsize)> {
+        self.next_entry().map(|(key, count)| (key, *count))
     }
 }
 
-impl TagIndex<InMemoryMode> {
-    /// Iterate over all `(tag, inverted index)` entries, in lexicographical order
-    /// of the tag.
-    pub fn value_iter(&self) -> MemTagIndexIterator<'_> {
+impl<M: TagIndexMode> TagIndex<M> {
+    /// Iterate over all dictionary entries in lexicographical order.
+    pub fn value_iter(&self) -> TagIndexIterator<'_, M::Value> {
         TagIndexIterator {
-            iter: self.mode.values.lending_iter().into(),
+            iter: self.mode.values().lending_iter().into(),
         }
     }
 
-    /// Iterate over the `(tag, inverted index)` entries whose tag matches
-    /// `pattern` under `iter_mode`, in lexicographical order of the tag.
-    ///
-    /// `pattern` is borrowed for the iterator's lifetime.
+    /// Iterate over matching dictionary entries in lexicographical order.
     pub fn value_iter_filtered<'a>(
         &'a self,
         pattern: Tag<'a>,
         iter_mode: IterMode,
-    ) -> MemTagIndexIterator<'a> {
+    ) -> TagIndexIterator<'a, M::Value> {
         let iter = self
             .mode
-            .values
+            .values()
             .pattern_lending_iter(pattern.as_bytes(), iter_mode);
 
         TagIndexIterator { iter }

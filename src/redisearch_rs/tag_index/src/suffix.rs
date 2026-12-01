@@ -133,20 +133,6 @@ impl Drop for OwnedTerm {
 pub(crate) struct TermPtr(NonNull<u8>);
 
 impl TermPtr {
-    /// Full allocation size in bytes (term bytes + the trailing NUL).
-    ///
-    /// # Safety
-    /// The [`OwnedTerm`] this pointer was taken from must still be alive.
-    pub const unsafe fn alloc_size(&self) -> usize {
-        // This cast doesn't change size, we care about only the NULL
-        let ptr = self.0.as_ptr().cast::<std::ffi::c_char>().cast_const();
-        // SAFETY: the pointee is a live allocation from [`OwnedTerm::new`], which
-        // NUL-terminates it.
-        unsafe { std::ffi::CStr::from_ptr(ptr) }
-            .to_bytes_with_nul()
-            .len()
-    }
-
     pub const fn as_ptr(&self) -> *const u8 {
         self.0.as_ptr()
     }
@@ -269,6 +255,33 @@ impl TagSuffixIndex {
         }
     }
 
+    /// Remove the term from every suffix bucket without disturbing other members.
+    pub fn remove(&mut self, tag: Tag<'_>) {
+        let bytes = tag.as_bytes();
+        let Some(term) = self
+            .entries
+            .find_mut(bytes)
+            .and_then(|data| data.full_term.take())
+        else {
+            return;
+        };
+        self.nested_mem_usage -= term.alloc_size();
+        // Keep the allocation alive until its last borrowed pointer is gone.
+        let ptr = term.borrowed();
+        for start in 0..bytes.len() {
+            let key = &bytes[start..];
+            let data = self
+                .entries
+                .find_mut(key)
+                .expect("a registered term has all its suffixes");
+            data.members.retain(|member| *member != ptr);
+            if data.members.is_empty() {
+                self.nested_mem_usage -= data.nested_mem_usage();
+                self.entries.remove(key);
+            }
+        }
+    }
+
     /// Iterate over all `(suffix, data)` entries, in lexicographical order of
     /// the suffix.
     pub fn lending_iter(&self) -> LendingIter<'_, SuffixData, VisitAll> {
@@ -331,12 +344,10 @@ mod tests {
     fn read_members(data: &SuffixData) -> Vec<Vec<u8>> {
         data.members()
             .map(|ptr| {
-                // SAFETY: `data` is borrowed from a live index, so the `OwnedTerm`
-                // each of its members points at is alive too.
-                let len = unsafe { ptr.alloc_size() };
-                // SAFETY: as above — the allocation holds `len` initialized bytes.
-                let with_nul = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) };
-                with_nul[..len - 1].to_vec()
+                // SAFETY: each member points into a live NUL-terminated OwnedTerm.
+                unsafe { std::ffi::CStr::from_ptr(ptr.as_ptr().cast()) }
+                    .to_bytes()
+                    .to_vec()
             })
             .collect()
     }

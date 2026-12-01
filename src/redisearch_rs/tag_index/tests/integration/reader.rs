@@ -218,7 +218,7 @@ fn resume_after_the_tag_was_collected_aborts() {
 
     // SAFETY: the reader is suspended, so it holds no reference into the index,
     // and `tag_index` is the owning pointer the lookup was minted from.
-    unsafe { &mut *tag_index }.gc_remove_value(b"hello");
+    assert!(unsafe { &mut *tag_index }.remove_value(as_tag(b"hello")));
 
     let guard = mock.spec_read();
     let outcome = suspended.resume(&guard).expect("resume must not error");

@@ -33,9 +33,7 @@ fn each_index_gets_its_own_id() {
 #[test]
 fn ids_are_unique_across_storage_modes() {
     let in_memory = TagIndex::<InMemoryMode>::new(false);
-    // SAFETY: this test only drives paths that never dereference the spec, so a
-    // dangling pointer satisfies `new_on_disk` here (see the `disk` module docs).
-    let on_disk = unsafe { TagIndex::<OnDiskMode>::new(NonNull::dangling(), 0, false) };
+    let on_disk = TagIndex::<OnDiskMode>::new(NonNull::dangling(), 0, false);
 
     assert_ne!(in_memory.id(), on_disk.id());
 }
@@ -100,9 +98,5 @@ fn mem_usage_accounts_for_the_suffix_trie() {
 
 #[test]
 fn new_on_disk_means_disk_mode() {
-    // Type checked
-    // SAFETY: this test only drives paths that never dereference the spec, so a
-    // dangling pointer satisfies `new_on_disk` here (see the `disk` module docs).
-    let _: TagIndex<OnDiskMode> =
-        unsafe { TagIndex::<OnDiskMode>::new(NonNull::dangling(), 0, false) };
+    let _: TagIndex<OnDiskMode> = TagIndex::<OnDiskMode>::new(NonNull::dangling(), 0, false);
 }

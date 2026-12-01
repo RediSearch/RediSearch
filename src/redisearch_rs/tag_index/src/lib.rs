@@ -19,7 +19,7 @@
 //! - **Memory mode** keeps the per-tag posting lists (document ids) inline in
 //!   the values trie.
 //! - **Disk mode** keeps the postings on disk behind the
-//!   `RSE` API; the values trie holds only tag *presence* sentinels.
+//!   `RSE` API; the values trie holds positive per-tag document counts.
 //!
 //! ## Tag bytes
 //!
@@ -38,10 +38,8 @@
 //!
 //! 2. We do not perform stemming on tags
 //!
-//! 3. The tokenization is simpler: The user can determine a separator (default to comma `,`),
-//!    and we do whitespace trimming at the end of tags. Thus, tags can contain spaces (in the middle),
-//!    punctuation marks, accents, etc. The only two transformations we perform are
-//!    lower-casing (not unicode sensitive as of now), and whitespace trimming.
+//! 3. [`preprocess()`] normalizes tag values without stemming. A separator defaults to comma
+//!    for hash fields; default JSON fields keep each value whole.
 //!
 //! 4. Tags cannot be found from a general full-text search. i.e. if a document has a field called "tags"
 //!    with the values "foo" and "bar", searching for "foo" or "bar" without a special
@@ -127,16 +125,16 @@
 //! ```
 //!
 
-// Temporary
-#![expect(dead_code, reason = "read by methods added in a follow-up change")]
-
+mod disk;
 mod iter;
+mod preprocess;
 mod suffix;
 mod unique_id;
 
 pub use iter::{
     DiskTagIndexIterator, IterMode, MemTagIndexIterator, SuffixEntryIterator, TagValueReader,
 };
+pub use preprocess::{Case, Repeats, Split, preprocess};
 
 // Force-link the umbrella `redisearch_rs` crate so its `#[used]` symbol table keeps the
 // Rust FFI functions that the linked C code (`libredisearch_c_bundle`) calls back into, and
@@ -211,13 +209,17 @@ impl<'a> Tag<'a> {
 }
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        type Value;
+        fn values(&self) -> &super::TrieMap<Self::Value>;
+    }
 }
 
 /// The way a [`TagIndex`] stores its postings, as a type.
 ///
 /// This trait is sealed — only [`InMemoryMode`] and [`OnDiskMode`] implement it.
 pub trait TagIndexMode: sealed::Sealed {}
+impl<M: sealed::Sealed> TagIndexMode for M {}
 
 /// Postings (doc_ids) kept in memory.
 pub struct InMemoryMode {
@@ -229,22 +231,25 @@ pub struct InMemoryMode {
     values: TrieMap<Box<InvertedIndex<DocIdsOnly>>>,
 }
 
-impl sealed::Sealed for InMemoryMode {}
-impl TagIndexMode for InMemoryMode {}
-
+impl sealed::Sealed for InMemoryMode {
+    type Value = Box<InvertedIndex<DocIdsOnly>>;
+    fn values(&self) -> &TrieMap<Self::Value> {
+        &self.values
+    }
+}
 /// Postings (doc_ids) kept on disk behind the RSE API.
 pub struct OnDiskMode {
-    /// tag value -> (). It is used only to know whether a tag is there
-    values: TrieMap<()>,
-    /// Field id
-    field_id: t_fieldIndex,
-    /// Disk Index spec, valid for as long as this index lives.
-    disk_index_spec: NonNull<RedisSearchDiskIndexSpec>,
+    values: TrieMap<std::num::NonZeroUsize>,
+    /// RDB loading can restore the dictionaries before storage is available.
+    binding: Option<(NonNull<RedisSearchDiskIndexSpec>, t_fieldIndex)>,
 }
 
-impl sealed::Sealed for OnDiskMode {}
-impl TagIndexMode for OnDiskMode {}
-
+impl sealed::Sealed for OnDiskMode {
+    type Value = std::num::NonZeroUsize;
+    fn values(&self) -> &TrieMap<Self::Value> {
+        &self.values
+    }
+}
 /// See the [crate documentation](self) for an overview.
 pub struct TagIndex<M: TagIndexMode> {
     /// Unique id generated at creation time.
@@ -292,13 +297,14 @@ impl<M: TagIndexMode> TagIndex<M> {
         self.suffix.is_some()
     }
 
-    /// Bytes the [suffix index](TagSuffixIndex) occupies, or `0` when the index was
-    /// created without `WITHSUFFIXTRIE`.
-    const fn suffix_mem_usage(&self) -> usize {
-        match &self.suffix {
-            Some(suffix) => suffix.mem_usage(),
-            None => 0,
-        }
+    /// How many distinct tags the index holds.
+    pub fn n_tags(&self) -> usize {
+        self.mode.values().n_unique_keys()
+    }
+
+    /// Bytes occupied by the dictionary and optional suffix trie, excluding postings.
+    pub fn mem_usage(&self) -> usize {
+        self.mode.values().mem_usage() + self.suffix.as_ref().map_or(0, TagSuffixIndex::mem_usage)
     }
 
     /// Register `tags` in the [suffix index](TagSuffixIndex), when enabled.
@@ -394,16 +400,6 @@ impl TagIndex<InMemoryMode> {
         )
     }
 
-    /// How many distinct tags the index holds.
-    pub const fn n_tags(&self) -> usize {
-        self.mode.values.n_unique_keys()
-    }
-
-    /// Bytes the index's tries occupy, the `FT.INFO` overhead figure.
-    pub const fn mem_usage(&self) -> usize {
-        self.mode.values.mem_usage() + self.suffix_mem_usage()
-    }
-
     /// Index `doc_id` under each tag in `tags`, writing the postings inline into
     /// the per-tag inverted index. The caller must follow up with
     /// [`commit`](Self::commit) on the same `tags` to complete the document
@@ -478,6 +474,20 @@ impl TagIndex<InMemoryMode> {
         0
     }
 
+    /// Get the inverted index for this tag, if present.
+    pub fn find_value(&self, tag: &[u8]) -> Option<&InvertedIndex<DocIdsOnly>> {
+        self.mode.values.find(tag).map(Box::as_ref)
+    }
+
+    /// Remove a tag's posting list and suffix membership after garbage collection.
+    pub fn remove_value(&mut self, tag: Tag<'_>) -> bool {
+        let removed = self.mode.values.remove(tag.as_bytes()).is_some();
+        if let (true, Some(suffix)) = (removed, &mut self.suffix) {
+            suffix.remove(tag);
+        }
+        removed
+    }
+
     /// Create an iterator over the documents matching `tag`, resolved in the values
     /// trie, or `None` when the tag is absent or holds no documents.
     ///
@@ -499,7 +509,7 @@ impl TagIndex<InMemoryMode> {
         field_index: t_fieldIndex,
         lookup: TrieLookup,
     ) -> Option<TagIterator<'_, DocIdsOnly, TrieLookup, FieldExpirationChecker>> {
-        let ii = self.mode.values.find(tag.as_bytes())?;
+        let ii = self.find_value(tag.as_bytes())?;
         if ii.unique_docs() == 0 {
             return None;
         }
@@ -534,12 +544,6 @@ impl TagIndex<InMemoryMode> {
 // More methods to access internals for test purposes.
 #[cfg(feature = "test-utils")]
 impl TagIndex<InMemoryMode> {
-    /// Get the inverted index holding the postings for `tag`, if the tag is
-    /// currently indexed.
-    pub fn find_value(&self, tag: &[u8]) -> Option<&InvertedIndex<DocIdsOnly>> {
-        self.mode.values.find(tag).map(Box::as_ref)
-    }
-
     /// Simulate GC removing every posting under `tag`, leaving an empty (but
     /// still registered) inverted index behind — the state GC leaves once
     /// every document under a tag has been removed.
@@ -554,20 +558,6 @@ impl TagIndex<InMemoryMode> {
             .expect("scan_gc must not fail")
             .expect("every document was removed, so a delta is produced");
         ii.apply_gc(delta);
-    }
-
-    /// Simulate GC dropping `tag` altogether: both the trie entry and the
-    /// inverted index it owned are gone, which is what
-    /// [`TrieLookup::find`](TagLookup::find) must report to abort a reader still
-    /// holding the freed posting list.
-    ///
-    /// Same reason as [`gc_empty_value`](Self::gc_empty_value): no production
-    /// path in this crate removes a tag yet.
-    pub fn gc_remove_value(&mut self, tag: &[u8]) {
-        self.mode
-            .values
-            .remove(tag)
-            .expect("tag was indexed, so it has an entry to remove");
     }
 
     /// Whether `key` is registered in the [suffix index](TagSuffixIndex) — as a
@@ -586,12 +576,8 @@ impl TagIndex<OnDiskMode> {
     /// `disk_spec` is paired with `field_id`, the field index the disk API
     /// calls need. `with_suffix` is as in [`TagIndex<InMemoryMode>::new`].
     ///
-    /// # Safety
-    ///
-    /// `disk_spec` must point to a *valid* [`RedisSearchDiskIndexSpec`] that
-    /// remains valid for the lifetime of the returned [`TagIndex`]: the disk
-    /// paths hand it to the `RSE` API, which dereferences it.
-    pub unsafe fn new(
+    /// The opaque `disk_spec` is not dereferenced here; see [`Self::disk_binding`].
+    pub fn new(
         disk_spec: NonNull<RedisSearchDiskIndexSpec>,
         field_id: t_fieldIndex,
         with_suffix: bool,
@@ -600,8 +586,7 @@ impl TagIndex<OnDiskMode> {
             with_suffix,
             OnDiskMode {
                 values: TrieMap::new(),
-                field_id,
-                disk_index_spec: disk_spec,
+                binding: Some((disk_spec, field_id)),
             },
         )
     }
@@ -651,7 +636,7 @@ impl TagLookup<DocIdsOnly> for TrieLookup {
         // concurrent GC mutation.
         let tag_index = unsafe { self.0.as_ref() };
 
-        tag_index.mode.values.find(tag).map(Box::as_ref)
+        tag_index.find_value(tag)
     }
 }
 

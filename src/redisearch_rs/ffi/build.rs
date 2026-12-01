@@ -432,6 +432,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/tag_index.h",
         fns: &[
+            "NewTagIndex",
             "TagIndex_Commit",
             "TagIndex_DeleteTagSuffix",
             "TagIndex_DeleteTagValue",
@@ -443,6 +444,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "TagIndex_Index",
             "TagIndex_OpenIndex",
             "TagIndex_OpenReader",
+            "TagIndex_Preprocess",
         ],
         types: &[],
         vars: &[],

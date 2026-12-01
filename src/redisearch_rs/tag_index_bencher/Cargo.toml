@@ -1,0 +1,25 @@
+[package]
+name = "tag_index_bencher"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "tag_index"
+harness = false
+
+[dev-dependencies]
+criterion.workspace = true
+ffi.workspace = true
+redis_mock.workspace = true
+rqe_iterators.workspace = true
+rqe_iterators_test_utils.workspace = true
+tag_index = { workspace = true, features = ["unittest"] }
+workspace_hack.workspace = true
+
+# Keep the Rust FFI symbols called by the production C bundle alive.
+redisearch_rs = { path = "../c_entrypoint/redisearch_rs", features = ["mock_allocator"] }
