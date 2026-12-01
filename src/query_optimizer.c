@@ -260,21 +260,15 @@ static NumericOptimizerMode numericOptimizerMode(const QOptimizer *qOpt) {
                                     : NUMERIC_OPTIMIZER_MODE_PARTIAL_RANGE;
 }
 
-// Build a Rust numeric top-k iterator for the sort field. Opens the field's
-// numeric range tree and hands the residual query (`root`) to the Rust reducer as
-// the filter child. Returns NULL when the heap for OFFSET/LIMIT cannot be
-// reserved, leaving `root` with the caller.
-static QueryIterator *newNumericTopKFromOptimizer(QOptimizer *qOpt, QueryIterator *root) {
+// Build a Rust numeric top-k iterator for the sort field, handing the residual
+// query (`root`, or NULL for a plain range scan) to the Rust reducer as the filter
+// child. Reads the field's numeric range tree, or the disk backend's ranges for a
+// disk spec. Returns NULL when the heap for OFFSET/LIMIT cannot be reserved, or
+// with `status` set when the disk backend fails, leaving `root` with the caller.
+static QueryIterator *newNumericTopKFromOptimizer(QOptimizer *qOpt, QueryIterator *root, QueryError *status) {
   IndexSpec *spec = qOpt->sctx->spec;
   const FieldSpec *field =
       IndexSpec_GetFieldWithLength(spec, qOpt->fieldName, strlen(qOpt->fieldName));
-  const NumericRangeTree *tree = openNumericOrGeoIndex(spec, (FieldSpec *)field, DONT_CREATE_INDEX);
-  if (!tree) {
-    // No numeric index for the field: nothing to scan. `NewNumericTopKIterator`
-    // has not adopted `root` yet, so free it here.
-    root->Free(root);
-    return NewEmptyIterator();
-  }
 
   // With no explicit numeric range, scan the whole field.
   NumericFilter wholeField = {.fieldIndex = field->index,
@@ -287,30 +281,58 @@ static QueryIterator *newNumericTopKFromOptimizer(QOptimizer *qOpt, QueryIterato
   FieldFilterContext filterCtx = {
       .field = {.index_tag = FieldMaskOrIndex_Index, .index = field->index},
       .predicate = FIELD_EXPIRATION_PREDICATE_DEFAULT};
+
+  // A disk spec keeps no in-memory doc table, so the scoring stats carry its size.
+  if (spec->diskSpec) {
+    return NewDiskNumericTopKIterator(nf, qOpt->limit, spec->stats.scoring.numDocuments, numericOptimizerMode(qOpt),
+                                      root, qOpt->sctx, &filterCtx, status);
+  }
+
+  const NumericRangeTree *tree = openNumericOrGeoIndex(spec, (FieldSpec *)field, DONT_CREATE_INDEX);
+  if (!tree) {
+    // No numeric index for the field: nothing to scan. `NewNumericTopKIterator`
+    // has not adopted `root` yet, so free it here.
+    if (root) root->Free(root);
+    return NewEmptyIterator();
+  }
   return NewNumericTopKIterator(tree, nf, qOpt->limit, spec->docs.size, numericOptimizerMode(qOpt),
                                 root, qOpt->sctx, &filterCtx);
 }
 
-// wraps root with a numeric top-k iterator, leaving root in place if that fails
-static int setOptimizerRoot(AREQ *req, QOptimizer *opt, QueryIterator *root, QueryError *status) {
-  QueryIterator *optimized = newNumericTopKFromOptimizer(opt, root);
+// Make `optimized` the root, or report why newNumericTopKFromOptimizer built none.
+static int installOptimizedRoot(AREQ *req, QueryIterator *optimized, QueryError *status) {
   if (!optimized) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_LIMIT, "OFFSET/LIMIT too large for optimizer allocation");
+    if (!QueryError_HasError(status)) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_LIMIT, "OFFSET/LIMIT too large for optimizer allocation");
+    }
     return REDISMODULE_ERR;
   }
   QueryIteratorTree_SetRoot(req->iteratorTree, optimized);
   return REDISMODULE_OK;
 }
 
+// wraps root with a numeric top-k iterator, leaving root in place if that fails
+static int setOptimizerRoot(AREQ *req, QOptimizer *opt, QueryIterator *root, QueryError *status) {
+  return installOptimizedRoot(req, newNumericTopKFromOptimizer(opt, root, status), status);
+}
+
+// A disk numeric query on the sort field is one leaf reader with no ranges to
+// trim, so replace it with an unfiltered top-k over the query's own range,
+// leaving root in place if that fails.
+static int setDiskRangeRoot(AREQ *req, QOptimizer *opt, QueryIterator *root, QueryError *status) {
+  NumericFilter *nf = req->ast.root->nn.nf;
+  nf->ascending = opt->asc;
+  opt->nf = nf;
+  if (installOptimizedRoot(req, newNumericTopKFromOptimizer(opt, NULL, status), status) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
+  root->Free(root);
+  return REDISMODULE_OK;
+}
+
 int QOptimizer_Iterators(AREQ *req, QOptimizer *opt, QueryError *status) {
   IndexSpec *spec = AREQ_SearchCtx(req)->spec;
   QueryIterator *root = QueryIteratorTree_Root(req->iteratorTree);
-
-  // The numeric top-k iterator and the Q_OPT_UNDECIDED numeric fallback both rely on
-  // the RAM DocTable / NumericRangeTree. AREQ_Compile rejects the queries that
-  // would set QEXEC_OPTIMIZE on disk specs (DIALECT 4 and WITHOUTCOUNT), so this
-  // function should never be entered for them.
-  RS_ASSERT(!spec->diskSpec);
 
   switch (opt->type) {
     case Q_OPT_HYBRID:
@@ -329,6 +351,14 @@ int QOptimizer_Iterators(AREQ *req, QOptimizer *opt, QueryError *status) {
           return REDISMODULE_ERR;
         }
       } else if (req->ast.root->type == QN_NUMERIC) {
+        if (spec->diskSpec) {
+          // The range may filter another field than the sort key, then it is
+          // only a filter child.
+          if (req->ast.root->nn.nf->fieldIndex == opt->field->index) {
+            return setDiskRangeRoot(req, opt, root, status);
+          }
+          return setOptimizerRoot(req, opt, root, status);
+        }
         // trim the union numeric iterator to have the minimal number of ranges
         if (root->type == UNION_ITERATOR) {
           TrimUnionIterator(root, opt->limit, opt->asc);
@@ -342,6 +372,8 @@ int QOptimizer_Iterators(AREQ *req, QOptimizer *opt, QueryError *status) {
     }
     case Q_OPT_UNDECIDED: {
       if (!opt->field) {
+        // NewNumericFilterIterator reads only the in-memory range tree.
+        RS_ASSERT(!spec->diskSpec);
         // TODO: For now set to NONE. Maybe add use of FILTER
         opt->type = Q_OPT_NONE;
         // Read `fieldIndex` rather than deriving it from a FieldSpec* captured earlier,

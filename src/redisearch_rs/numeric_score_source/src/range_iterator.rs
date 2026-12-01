@@ -7,22 +7,23 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Value-ordered iteration over a numeric range tree.
+//! Value-ordered iteration over a numeric index.
 //!
-//! [`NumericRangeIterator`] turns a [`NumericRangeTree`] into a stream of
-//! score brackets: it asks the tree for the ranges matching a filter window —
+//! [`NumericRangeIterator`] turns a [`NumericRangeIndex`] into a stream of
+//! score brackets: it asks the index for the ranges matching a filter window —
 //! already ordered best-score-first per the filter's `ascending` flag — and
 //! hands them out in fixed-size chunks via [`next_n`](NumericRangeIterator::next_n).
-//! Each chunk is opened as a doc-id-ordered [`NumericScoreBatch`], so a
-//! batch is *value-bucketed across* the stream yet *doc-id-sorted within*.
+//! Each chunk is opened as one doc-id-ordered batch, so a batch is
+//! *value-bucketed across* the stream yet *doc-id-sorted within*.
 
 use std::{collections::HashSet, marker::PhantomData, ptr::NonNull};
 
 use inverted_index::NumericFilter;
-use numeric_range_tree::{NumericRange, NumericRangeTree, RangeWindow};
+use numeric_range_tree::{NumericRangeTree, RangeWindow};
 use rqe_core::DocId;
+use rqe_iterators::RQEIteratorError;
 
-use crate::score_batch::NumericScoreBatch;
+use crate::range_index::NumericRangeIndex;
 
 /// A tree borrowed for a query, including while its spec lock is released.
 ///
@@ -56,7 +57,7 @@ impl<'index> NumericTreeRef<'index> {
         }
     }
 
-    fn get(&self) -> &'index NumericRangeTree {
+    pub(crate) fn get(&self) -> &'index NumericRangeTree {
         // SAFETY: the shared borrow or `from_raw` (1, 2) keeps this pointer valid;
         // (3) excludes mutation during iterator operations.
         unsafe { self.ptr.as_ref() }
@@ -72,24 +73,23 @@ impl<'index> From<&'index NumericRangeTree> for NumericTreeRef<'index> {
     }
 }
 
-/// Streams a numeric tree's ranges in value order, restricted to a
+/// Streams a [`NumericRangeIndex`]'s ranges in value order, restricted to a
 /// [`RangeWindow`] and chunked by [`next_n`](Self::next_n).
-pub struct NumericRangeIterator<'index> {
-    tree: NumericTreeRef<'index>,
+pub struct NumericRangeIterator<'index, R: NumericRangeIndex<'index> = NumericTreeRef<'index>> {
+    index: R,
     /// Ranges matching `window`, best-score-first, or `None` until they are
-    /// next resolved from the tree.
+    /// next resolved from the index.
     ///
-    /// Held as pointers, like the tree itself, because the cache can outlive a
-    /// spec lock release until revalidation discards it; see
-    /// [`resolve`](Self::resolve).
-    ranges: Option<Vec<NonNull<NumericRange>>>,
+    /// Discarded by [`release_index_handles`](Self::release_index_handles), so a
+    /// range is never resolved after the lock it was found under is released.
+    ranges: Option<Vec<R::Range>>,
     window: RangeWindow,
     /// Index of the next range to hand out.
     pos: usize,
     /// Value predicate applied to each record as a batch is read.
     filter: NumericFilter,
     /// Doc ids currently holding a top-k heap slot, or `None` when no document
-    /// in the tree carries more than one value.
+    /// in the index carries more than one value.
     ///
     /// A multivalue field indexes one entry per value, so a doc's values can
     /// fall in different range chunks and be split across `next_n` batches — or
@@ -100,52 +100,37 @@ pub struct NumericRangeIterator<'index> {
     /// and needs no such tracking, so it skips the per-record set lookup
     /// entirely.
     retained: Option<HashSet<DocId>>,
-    /// Construction-time snapshot of [`NumericRangeTree::revision_id`], never
-    /// refreshed: a changed tree revision invalidates this cursor.
-    revision_id: u32,
+    /// Construction-time snapshot of [`NumericRangeIndex::revision`], never
+    /// refreshed: a changed revision invalidates this cursor.
+    revision: u64,
+    _lifetime: PhantomData<&'index ()>,
 }
 
-impl<'index> NumericRangeIterator<'index> {
-    /// Resolve `filter` against `tree` over `window` and prepare to stream the
+impl<'index, R: NumericRangeIndex<'index>> NumericRangeIterator<'index, R> {
+    /// Resolve `filter` against `index` over `window` and prepare to stream the
     /// matching ranges best-score-first.
-    pub fn new(
-        tree: impl Into<NumericTreeRef<'index>>,
-        filter: &NumericFilter,
-        window: RangeWindow,
-    ) -> Self {
-        let tree = tree.into();
-        let revision_id = tree.get().revision_id();
+    pub fn new(index: impl Into<R>, filter: &NumericFilter, window: RangeWindow) -> Self {
+        let index = index.into();
+        let revision = index.revision();
         Self {
-            tree,
+            index,
             ranges: None,
             window,
             pos: 0,
             filter: *filter,
             retained: None,
-            revision_id,
+            revision,
+            _lifetime: PhantomData,
         }
     }
 
-    fn ranges(&mut self) -> &[NonNull<NumericRange>] {
+    fn ranges(&mut self) -> &[R::Range] {
         self.ranges.get_or_insert_with(|| {
-            let tree = self.tree.get();
-            if self.retained.is_none() && tree.has_multivalued_docs() {
+            if self.retained.is_none() && self.index.has_multivalued_docs() {
                 self.retained = Some(HashSet::new());
             }
-            tree.find_windowed(&self.filter, self.window)
-                .into_iter()
-                .map(NonNull::from)
-                .collect()
+            self.index.find_windowed(&self.filter, self.window)
         })
-    }
-
-    /// Borrow a cached range.
-    fn resolve(range: NonNull<NumericRange>) -> &'index NumericRange {
-        // SAFETY: `range` was resolved from the tree, which
-        // `NumericTreeRef::from_raw` (3) keeps unchanged while the iterator is in
-        // use. A cache that outlived a lock release is discarded by
-        // `release_index_handles` before the iterator is used again.
-        unsafe { range.as_ref() }
     }
 
     /// Discard cached ranges without accessing their contents.
@@ -156,10 +141,10 @@ impl<'index> NumericRangeIterator<'index> {
         self.ranges = None;
     }
 
-    /// Whether the tree still has the structure this cursor was built against.
+    /// Whether the index still has the structure this cursor was built against.
     /// Call only with the spec lock held.
     pub fn can_collect_after_lock_release(&self) -> bool {
-        self.tree.get().revision_id() == self.revision_id
+        self.index.revision() == self.revision
     }
 
     /// Re-resolve onto `window`, usually the next one, and restart from its
@@ -187,15 +172,18 @@ impl<'index> NumericRangeIterator<'index> {
         }
     }
 
-    /// Sum of `num_docs` across every range in the current window.
+    /// Sum of each range's [`NumericRangeIndex::range_num_docs`] across the
+    /// current window.
     ///
     /// Used as the per-window document estimate, both for the source's
     /// `num_estimated` and to advance the window's `offset` past a consumed
     /// window on retry.
     pub fn total_docs_estimate(&mut self) -> usize {
-        self.ranges()
+        self.ranges();
+        let ranges = self.ranges.as_deref().unwrap_or_default();
+        ranges
             .iter()
-            .map(|&range| Self::resolve(range).num_docs() as usize)
+            .map(|&range| self.index.range_num_docs(range))
             .sum()
     }
 
@@ -206,18 +194,18 @@ impl<'index> NumericRangeIterator<'index> {
 
     /// Open the next `n` (at least `1`) value-ordered ranges as one batch, or
     /// `None` once the window is exhausted.
-    pub fn next_n(&mut self, n: usize) -> Option<NumericScoreBatch<'index>> {
+    pub fn next_n(&mut self, n: usize) -> Result<Option<R::Batch>, RQEIteratorError> {
         let len = self.ranges().len();
         if self.pos >= len {
-            return None;
+            return Ok(None);
         }
         let end = (self.pos + n.max(1)).min(len);
-        let ranges = self.ranges.as_deref().unwrap_or_default()[self.pos..end]
-            .iter()
-            .map(|&range| Self::resolve(range));
-        let batch = NumericScoreBatch::new(ranges, self.filter, self.retained.is_some());
+        let ranges = &self.ranges.as_deref().unwrap_or_default()[self.pos..end];
+        let batch = self
+            .index
+            .open_batch(ranges, self.filter, self.retained.is_some())?;
         self.pos = end;
-        Some(batch)
+        Ok(Some(batch))
     }
 
     /// Whether `doc_id` already holds a heap slot.
@@ -255,9 +243,10 @@ mod tests {
         filter: &NumericFilter,
         per_batch: usize,
     ) -> Vec<(DocId, f64)> {
-        let mut it = NumericRangeIterator::new(tree, filter, RangeWindow::UNBOUNDED);
+        let mut it: NumericRangeIterator =
+            NumericRangeIterator::new(tree, filter, RangeWindow::UNBOUNDED);
         let mut pairs = Vec::new();
-        while let Some(mut batch) = it.next_n(per_batch) {
+        while let Some(mut batch) = it.next_n(per_batch).unwrap() {
             while let Some((doc_id, score)) = batch.next().unwrap() {
                 if !it.is_retained(doc_id) {
                     it.record_admission(doc_id, None);
@@ -405,8 +394,9 @@ mod tests {
         assert!(ranges >= 2, "expected a split");
 
         let single_batch = || {
-            let mut it = NumericRangeIterator::new(&tree, &filter, RangeWindow::UNBOUNDED);
-            let batch = it.next_n(ranges).unwrap();
+            let mut it: NumericRangeIterator =
+                NumericRangeIterator::new(&tree, &filter, RangeWindow::UNBOUNDED);
+            let batch = it.next_n(ranges).unwrap().unwrap();
             assert!(it.is_exhausted(), "every range must land in the one batch");
             batch
         };
