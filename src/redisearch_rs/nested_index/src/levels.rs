@@ -108,7 +108,16 @@ impl LevelDictionary {
         match constraint {
             Constraint::Any => (LevelMatch::Any, false),
             Constraint::TagIn(values) => (LevelMatch::set(set(values.values()), false), false),
-            Constraint::TagNotIn(values) => (LevelMatch::set(set(values.values()), true), false),
+            Constraint::TagNotIn(values) => {
+                // Every value but those: a set of ordinals, so that it expands into key ranges.
+                let excluded = set(values.values());
+                let kept = self
+                    .by_value
+                    .values()
+                    .copied()
+                    .filter(|o| !excluded.contains(o));
+                (LevelMatch::set(kept, false), false)
+            }
             Constraint::TagPrefix(prefix) => {
                 let mut matched = self
                     .by_value
@@ -237,7 +246,7 @@ mod tests {
         );
         assert_eq!(
             d.resolve(&Constraint::TagNotIn(set(&["blue"])), 9).0,
-            LevelMatch::set([4], true)
+            LevelMatch::set([1, 2, 3, 5], false)
         );
         assert_eq!(
             d.resolve(&Constraint::TagPrefix(b"r"), 9),

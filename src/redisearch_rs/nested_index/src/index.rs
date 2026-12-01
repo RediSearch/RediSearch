@@ -55,9 +55,9 @@ pub struct LeafPlan {
     pub truncated: bool,
 }
 
-/// The most key ranges one branch expands its leading levels into. Past it, fewer leading
-/// levels are expanded and the rest are checked record by record.
-const MAX_RANGES_PER_BRANCH: usize = 4096;
+/// The most key ranges one branch expands its constrained levels into. A branch past it is
+/// rejected rather than read record by record.
+pub const MAX_RANGES_PER_BRANCH: usize = 4096;
 
 /// The index of a NESTED field: one [`TupleRangeTree`] for the whole field, and one
 /// dictionary per tag level.
@@ -375,6 +375,20 @@ impl NestedIndex {
         }
         let constraints: Vec<&Constraint<'_>> = branch.routing.iter().chain(terminal).collect();
         let used = constraints.len();
+        // The key orders the levels: a condition on a level after an open one would read the
+        // whole field, so it is rejected before anything is resolved, whatever the data holds.
+        if let Some(free) = constraints
+            .iter()
+            .position(|c| matches!(c, Constraint::Any))
+            && let Some(level) = constraints[free..]
+                .iter()
+                .position(|c| !matches!(c, Constraint::Any))
+        {
+            return Err(CollectError::LaterLevelOnly {
+                level: free + level,
+                free,
+            });
+        }
         let mut truncated = false;
         let mut levels: [LevelMatch; TupleKey::LEVELS] = Default::default();
         for (i, constraint) in constraints.iter().enumerate() {
@@ -393,24 +407,30 @@ impl NestedIndex {
             levels[i] = resolved;
         }
 
-        // The leading levels with a set of ordinals, as many as fit the range budget.
+        // Every constrained level leads and resolved to a set: one key range per combination.
         let mut leading = 0;
         let mut combinations = 1usize;
         while leading < used {
             let LevelMatch::In(set) = &levels[leading] else {
                 break;
             };
-            match combinations.checked_mul(set.len()) {
-                Some(n) if n <= MAX_RANGES_PER_BRANCH => combinations = n,
-                _ => break,
-            }
+            combinations = combinations
+                .checked_mul(set.len())
+                .filter(|&n| n <= MAX_RANGES_PER_BRANCH)
+                .ok_or(CollectError::TooManyRanges {
+                    max: MAX_RANGES_PER_BRANCH,
+                })?;
             leading += 1;
         }
-        let value_unbounded = matches!((start, end), (Bound::Unbounded, Bound::Unbounded));
-        let rest_free = levels[leading..used]
-            .iter()
-            .all(|l| matches!(l, LevelMatch::Any));
-        let is_exact = leading == used || (rest_free && value_unbounded);
+        debug_assert!(
+            levels[leading..used]
+                .iter()
+                .all(|l| matches!(l, LevelMatch::Any)),
+            "the levels after the constrained ones are open"
+        );
+        // A value range is the only condition left to check per record, within the ranges.
+        let is_exact =
+            leading == used || matches!((start, end), (Bound::Unbounded, Bound::Unbounded));
 
         let mut prefixes: Vec<[u32; TupleKey::LEVELS]> = vec![[0; TupleKey::LEVELS]];
         for (i, level) in levels.iter().enumerate().take(leading) {
@@ -472,3 +492,4 @@ impl NestedIndex {
         Ok(truncated)
     }
 }
+

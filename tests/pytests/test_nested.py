@@ -519,8 +519,8 @@ def testEveryShapeOfAGroup(env):
     cases = [
         # A level skipped: every size under red.
         ('@items:( @color:{red} @price:[40 60] )', ['doc:2']),
-        # The first level skipped: every color.
-        ('@items:( @size:{M} @price:[0 10] )', ['doc:1', 'doc:2']),
+        # Every color listed, then a size: one key range per color.
+        ('@items:( @color:{red|blue|green} @size:{M} @price:[0 10] )', ['doc:1', 'doc:2']),
         # Only the terminal: every path.
         ('@items:( @price:[0 6] )', ['doc:3']),
         ('@items:( @price:[-inf +inf] )', ['doc:1', 'doc:2', 'doc:3']),
@@ -531,8 +531,8 @@ def testEveryShapeOfAGroup(env):
         # A negation inside the group is on the element: an element that is not red.
         ('@items:( -@color:{red} @size:{M} )', ['doc:2']),
         ('@items:( -@price:[0 20] @color:{red} )', ['doc:2']),
-        # An OR across sub-fields: one element red, or one element S.
-        ('@items:( @color:{red} @size:{M} | @size:{S} )', ['doc:1', 'doc:3']),
+        # An OR across alternatives: one element a red M, or one element green.
+        ('@items:( @color:{red} @size:{M} | @color:{green} )', ['doc:1', 'doc:3']),
         # A negation outside the group is on the document: no element is a red M.
         ('-@items:( @color:{red} @size:{M} )', ['doc:2', 'doc:3']),
         # Clauses on one level intersect.
@@ -547,6 +547,26 @@ def testEveryShapeOfAGroup(env):
 
 @skip(no_json=True, cluster=True)
 @unstable_features
+def testAConditionOnALaterLevelAloneIsRejected(env):
+    """The key orders the levels as INDEX does, so a group that constrains a level while leaving
+    an earlier one open would read every element of the field: it is rejected, saying how to
+    express it. Lists, prefixes and negations on the leading level are key ranges and stay."""
+    conn = getConnectionByEnv(env)
+    create(env).ok()
+    for key, items in PAIRED.items():
+        put(conn, key, items)
+    for query in ['@items:( @size:{M} )', '@items:( @size:{M} @price:[0 10] )',
+                  '@items:( @color:{red} @size:{M} | @size:{L} )', '@items:( -@size:{M} )']:
+        env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error() \
+            .contains('a condition on `size` needs a condition on `color`') \
+            .contains('Put the constrained attribute first in INDEX, or combine the attributes '
+                      'into one TAG')
+    env.assertEqual(ids(env, '@items:( -@color:{red} @size:{M} )'), ['doc:2'])
+    env.assertEqual(ids(env, '@items:( @color:{re*|bl*} @size:{L} )'), ['doc:1', 'doc:2'])
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
 def testAGroupComposesWithTopLevelFields(env):
     """A group intersects and unions with clauses on other fields, and takes PARAMS."""
     conn = getConnectionByEnv(env)
@@ -556,8 +576,8 @@ def testAGroupComposesWithTopLevelFields(env):
         conn.execute_command('JSON.SET', key, '$', json.dumps({'t': f'word{n}', 'items': items}))
     env.assertEqual(ids(env, '@t:word0 @items:( @color:{red} )'), ['doc:1'])
     env.assertEqual(ids(env, '@t:word1 | @items:( @color:{red} @size:{M} )'), ['doc:1', 'doc:2'])
-    env.assertEqual(ids(env, '@items:( @size:{$s} @price:[$lo $hi] )', 'PARAMS', 6,
-                        's', 'L', 'lo', 40, 'hi', 60), ['doc:1', 'doc:2'])
+    env.assertEqual(ids(env, '@items:( @color:{red|blue} @size:{$s} @price:[$lo $hi] )',
+                        'PARAMS', 6, 's', 'L', 'lo', 40, 'hi', 60), ['doc:1', 'doc:2'])
 
 
 @skip(no_json=True, cluster=True)
@@ -570,7 +590,7 @@ def testTagValuesInAGroupAreCaseFoldedLikeTheSubField(env):
            '$.price', 'AS', 'price', 'NUMERIC', 'INDEX', 3, 'color', 'size', 'price').ok()
     put(conn, 'doc:1', [{'color': 'Red', 'size': 'Xl', 'price': 1}])
     env.assertEqual(ids(env, '@items:( @color:{RED} @size:{Xl} )'), ['doc:1'])
-    env.assertEqual(ids(env, '@items:( @size:{XL} )'), [])
+    env.assertEqual(ids(env, '@items:( @color:{red} @size:{XL} )'), [])
 
 
 @skip(no_json=True, cluster=True)
@@ -585,7 +605,7 @@ def testATagTerminal(env):
     put(conn, 'doc:2', [{'color': 'red', 'material': 'wood'}, {'color': 'red', 'material': 'stone'}])
     cases = [
         ('@items:( @color:{red} @material:{wood} )', ['doc:2']),
-        ('@items:( @material:{steel|stone} )', ['doc:1', 'doc:2']),
+        ('@items:( @color:{red|blue} @material:{steel|stone} )', ['doc:1', 'doc:2']),
         ('@items:( @color:{blue} )', ['doc:1']),
         ('@items:( @color:{red} -@material:{steel} )', ['doc:2']),
         ('@items:( @color:{red} @material:{st*} )', ['doc:1', 'doc:2']),
@@ -654,7 +674,7 @@ def testProfileShowsTheGroup(env):
     for key, items in PAIRED.items():
         put(conn, key, items)
     env.cmd(config_cmd(), 'SET', '_PRINT_PROFILE_CLOCK', 'false')
-    res = env.cmd('FT.PROFILE', 'idx', 'SEARCH', 'QUERY', '@items:( @size:{M} )', 'NOCONTENT',
+    res = env.cmd('FT.PROFILE', 'idx', 'SEARCH', 'QUERY', '@items:( @color:{red} )', 'NOCONTENT',
                   'DIALECT', 2)
     # [1] profile -> [1] shards -> [0] the only shard -> the iterators profile, key and value.
     profile = to_dict(res[1][1][0][3])
@@ -673,7 +693,7 @@ def testAnUpdatedDocumentMatchesOnlyItsNewElements(env):
     env.assertEqual(ids(env, '@items:( @color:{red} )'), [])
     env.assertEqual(ids(env, '@items:( @color:{blue} )'), ['doc:1'])
     conn.execute_command('DEL', 'doc:1')
-    env.assertEqual(ids(env, '@items:( @size:{M} )'), [])
+    env.assertEqual(ids(env, '@items:( @color:{blue} )'), [])
 
 
 # The group against a brute-force evaluation of the same query, on random documents.
@@ -743,9 +763,11 @@ def testGroupsAgreeWithBruteForce(env):
         try:
             res = env.cmd('FT.SEARCH', 'idx', query, 'NOCONTENT', 'LIMIT', 0, 1000, 'DIALECT', 2)
         except Exception as err:
-            # Distributing the ORs may go past the limit, or put a prefix and a negation on one
-            # level, which no walk expresses; nothing to compare then.
-            if 'alternatives' in str(err) or 'prefix cannot be negated' in str(err):
+            # Distributing the ORs may go past the limit, put a prefix and a negation on one
+            # level, which no walk expresses, or leave the color open under a size condition,
+            # which the index orders after it; nothing to compare then.
+            if 'alternatives' in str(err) or 'prefix cannot be negated' in str(err) \
+                    or 'Put the constrained attribute first' in str(err):
                 continue
             raise
         expected = sorted(k for k, items in docs.items() if any(pred(e) for e in items))
@@ -807,8 +829,11 @@ def testACursorSurvivesWritesBetweenReads(env):
                'INDEX', 2, 'size', 'color').ok()
     for n in range(50):
         put(conn, 'doc:%d' % n, [{'color': 'c%d' % (n % 5), 'size': 'M', 'price': n}])
+    # Every element: any of the colors under idx, which orders color first, size M under tags.
+    every = {'idx': '@items:( @color:{%s} )' % '|'.join('c%d' % c for c in range(7)),
+             'tags': '@items:( @size:{M} )'}
     for index in ['idx', 'tags']:
-        res, cursor = env.cmd('FT.AGGREGATE', index, '@items:( @size:{M} )', 'LOAD', 1, '@__key',
+        res, cursor = env.cmd('FT.AGGREGATE', index, every[index], 'LOAD', 1, '@__key',
                               'WITHCURSOR', 'COUNT', 5, 'DIALECT', 2)
         keys = [row[1] for row in res[1:]]
         reads = 0
@@ -896,7 +921,7 @@ def testAPrefixInAGroupFollowsThePrefixSettings(env):
            'INDEX', 2, 'color', 'material').ok()
     for n, material in enumerate(['steel', 'stone', 'straw']):
         put(conn, 'doc:%d' % n, [{'color': 'red', 'material': material}])
-    query = '@items:( @material:{st*} )'
+    query = '@items:( @color:{red} @material:{st*} )'
     env.assertEqual(ids(env, query), ['doc:0', 'doc:1', 'doc:2'])
     min_prefix = env.cmd(config_cmd(), 'GET', 'MINPREFIX')[0][1]
     max_expansions = env.cmd(config_cmd(), 'GET', 'MAXPREFIXEXPANSIONS')[0][1]
@@ -962,7 +987,7 @@ def testAGroupPastTheDeadlineAnswersLikeANumericRange():
                    '$.n', 'AS', 'n', 'NUMERIC', *ITEMS).ok()
         for n in range(150):
             conn.execute_command('JSON.SET', f'doc:{n}', '$', json.dumps(
-                {'n': 1, 'items': [{'color': f'c{n}', 'size': 'M', 'price': n}]}))
+                {'n': 1, 'items': [{'color': 'red', 'size': 'M', 'price': n}]}))
 
         def queries(clause):
             return (['FT.SEARCH', 'idx', clause, 'NOCONTENT', 'LIMIT', 0, 1000,
@@ -970,7 +995,7 @@ def testAGroupPastTheDeadlineAnswersLikeANumericRange():
                     ['FT.SEARCH', 'idx', f'-{clause}', 'NOCONTENT', 'LIMIT', 0, 1000,
                      'DIALECT', 2, 'TIMEOUT', 50],
                     ['FT.AGGREGATE', 'idx', clause, 'DIALECT', 2, 'TIMEOUT', 50])
-        group = queries('@items:( @size:{M} )')
+        group = queries('@items:( @color:{red} )')
         numeric = queries('@n:[1 1]')
         env.assertEqual(env.cmd(*group[0])['total_results'], 150)
         env.assertEqual(env.cmd(*group[1])['total_results'], 0)

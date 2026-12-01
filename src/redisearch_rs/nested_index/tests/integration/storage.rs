@@ -107,6 +107,13 @@ fn branches() -> Vec<Vec<Branch<'static>>> {
     };
     vec![
         vec![b(Constraint::Any, Constraint::Any, Unbounded, Unbounded)],
+        // A value range alone: no level fixed, every record checked.
+        vec![b(
+            Constraint::Any,
+            Constraint::Any,
+            Included(250.),
+            Included(250.),
+        )],
         vec![b(
             Constraint::TagIn(set(&["red"])),
             Constraint::Any,
@@ -126,7 +133,7 @@ fn branches() -> Vec<Vec<Branch<'static>>> {
             Included(10.),
         )],
         vec![b(
-            Constraint::Any,
+            Constraint::TagIn(set(&["teal", "gold"])),
             Constraint::TagNotIn(set(&["S"])),
             Included(250.),
             Included(250.),
@@ -140,7 +147,7 @@ fn branches() -> Vec<Vec<Branch<'static>>> {
                 Excluded(200.),
             ),
             b(
-                Constraint::Any,
+                Constraint::TagIn(set(&["ruby", "red"])),
                 Constraint::TagIn(set(&["L"])),
                 Included(150.),
                 Unbounded,
@@ -264,9 +271,20 @@ fn a_tag_terminal_interns_its_value_and_resolves_prefixes() {
         }]
     };
     let ids = |g: &[Branch<'_>]| read(&index, g).into_keys().collect::<Vec<_>>();
+    let both = || Constraint::TagIn(set(&["red", "blue"]));
     assert_eq!(
-        ids(&group(Constraint::Any, Constraint::TagPrefix(b"st"))),
+        ids(&group(both(), Constraint::TagPrefix(b"st"))),
         vec![1, 2, 4]
+    );
+    // A terminal condition under an open routing level is rejected.
+    assert!(
+        index
+            .plan_leaves(
+                &group(Constraint::Any, Constraint::TagPrefix(b"st")),
+                usize::MAX,
+                &mut timeout::NoTimeoutChecker,
+            )
+            .is_err()
     );
     assert_eq!(
         ids(&group(
@@ -278,7 +296,7 @@ fn a_tag_terminal_interns_its_value_and_resolves_prefixes() {
     // A prefix is cut at the expansion limit.
     let plan = index
         .plan_leaves(
-            &group(Constraint::Any, Constraint::TagPrefix(b"st")),
+            &group(both(), Constraint::TagPrefix(b"st")),
             2,
             &mut timeout::NoTimeoutChecker,
         )
@@ -321,16 +339,36 @@ fn fixing_the_leading_level_reads_one_key_range_without_checks() {
         plan.leaves.len()
     );
 
-    // Any color, one size: a later level only, checked record by record.
-    let plan = index
-        .plan_leaves(
-            &group(Constraint::Any, Constraint::TagIn(set(&["M"]))),
+    // Any color, one size: a later level only, rejected rather than read in full.
+    assert!(
+        index
+            .plan_leaves(
+                &group(Constraint::Any, Constraint::TagIn(set(&["M"]))),
+                usize::MAX,
+                &mut timeout::NoTimeoutChecker,
+            )
+            .is_err()
+    );
+
+    // More combinations than the range budget is an error too, not a scan.
+    let many: Vec<String> = (0..70).map(|i| format!("v{i}")).collect();
+    let many_refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    let mut wide = priced(None);
+    for (i, v) in many_refs.iter().enumerate() {
+        index_rows(&mut wide, i as DocId + 1, &[(v, v, 1.0)]);
+    }
+    let all = || Constraint::TagIn(TagSet::new(many_refs.iter().map(|v| v.as_bytes())));
+    assert_eq!(
+        wide.plan_leaves(
+            &group(all(), all()),
             usize::MAX,
-            &mut timeout::NoTimeoutChecker,
+            &mut timeout::NoTimeoutChecker
         )
-        .unwrap();
-    assert_eq!(plan.leaves.len(), leaves);
-    assert!(plan.leaves.iter().all(|(_, f)| f.is_some()));
+        .unwrap_err(),
+        nested_index::CollectError::TooManyRanges {
+            max: nested_index::MAX_RANGES_PER_BRANCH
+        }
+    );
 }
 
 proptest! {

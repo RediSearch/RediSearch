@@ -9,8 +9,8 @@
 
 use crate::util::{collect, elements, item, materials, priced, read, tag, tag_value};
 use nested_index::query::{Branch, TerminalFilter};
+use nested_index::{CollectError, Element, IndexError, NestedIndex, TerminalValue};
 use nested_index::{Constraint, TagSet};
-use nested_index::{Element, IndexError, NestedIndex, TerminalValue};
 use std::collections::BTreeSet;
 use std::ops::Bound::{Included, Unbounded};
 
@@ -47,7 +47,7 @@ fn collection_releases_paths_and_records_of_retired_documents() {
 }
 
 #[test]
-fn skipped_level_still_correlates_range_with_matching_tag() {
+fn a_condition_on_a_later_level_alone_is_rejected() {
     let mut index = priced(None);
     index
         .index_document(
@@ -55,21 +55,48 @@ fn skipped_level_still_correlates_range_with_matching_tag() {
             &elements(&[item("red", "S", 50.), item("blue", "M", 1.)]),
         )
         .unwrap();
-    index
-        .index_document(2, &elements(&[item("red", "M", 50.)]))
-        .unwrap();
-    let branch = Branch {
-        routing: vec![
-            Constraint::Any,
-            Constraint::TagIn(TagSet::new([b"M".as_slice()])),
-        ],
+    let branch = |color, size| Branch {
+        routing: vec![color, size],
         terminal: TerminalFilter::Numeric {
             start: Included(40.),
             end: Unbounded,
         },
     };
-    let docs: BTreeSet<_> = read(&index, &[branch]).into_keys().collect();
-    assert_eq!(docs, BTreeSet::from([2]));
+    // Any color, size M: the key orders color first, so this would read the whole field.
+    let err = index
+        .plan_leaves(
+            &[branch(
+                Constraint::Any,
+                Constraint::TagIn(TagSet::new([b"M".as_slice()])),
+            )],
+            5,
+            &mut timeout::NoTimeoutChecker,
+        )
+        .unwrap_err();
+    assert_eq!(err, CollectError::LaterLevelOnly { level: 1, free: 0 });
+    // Whatever the data holds: a size nothing was indexed under is rejected too.
+    let err = index
+        .plan_leaves(
+            &[branch(
+                Constraint::Any,
+                Constraint::TagIn(TagSet::new([b"XXL".as_slice()])),
+            )],
+            5,
+            &mut timeout::NoTimeoutChecker,
+        )
+        .unwrap_err();
+    assert_eq!(err, CollectError::LaterLevelOnly { level: 1, free: 0 });
+    // A leading condition makes the later one a key range.
+    let docs: BTreeSet<_> = read(
+        &index,
+        &[branch(
+            Constraint::TagIn(TagSet::new([b"red".as_slice()])),
+            Constraint::TagIn(TagSet::new([b"S".as_slice()])),
+        )],
+    )
+    .into_keys()
+    .collect();
+    assert_eq!(docs, BTreeSet::from([1]));
 }
 
 #[test]

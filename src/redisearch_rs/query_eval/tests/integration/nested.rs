@@ -347,10 +347,28 @@ fn a_range_on_the_terminal_and_an_or_across_sub_fields() {
     let red = q.tag_values(field, 0, &["red"]);
     let cheap = q.range(field, 2, 0.0, 20.0);
     let red_and_cheap = q.combine(QueryNodeType::Phrase, &[red, cheap]);
+    let red_again = q.tag_values(field, 0, &["red"]);
+    let large = q.tag_values(field, 1, &["l"]);
+    let red_and_large = q.combine(QueryNodeType::Phrase, &[red_again, large]);
+    let or = q.combine(QueryNodeType::Union, &[red_and_cheap, red_and_large]);
+    q.group(field, or);
+    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+
+    // An alternative on the size alone leaves the color, which INDEX orders first, open.
+    let mut q = Query::default();
+    let red = q.tag_values(field, 0, &["red"]);
+    let cheap = q.range(field, 2, 0.0, 20.0);
+    let red_and_cheap = q.combine(QueryNodeType::Phrase, &[red, cheap]);
     let large = q.tag_values(field, 1, &["l"]);
     let or = q.combine(QueryNodeType::Union, &[red_and_cheap, large]);
     q.group(field, or);
-    assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
+    let (code, message) = fixture.error(&mut q);
+    assert_eq!(code, QueryErrorCode::Syntax);
+    assert!(
+        message.contains("Put the constrained attribute first in INDEX")
+            && message.contains("combine the attributes into one TAG"),
+        "{message}"
+    );
 
     let mut q = Query::default();
     let blue = q.tag_values(field, 0, &["blue"]);
@@ -384,11 +402,13 @@ fn a_tag_terminal_reads_listed_excluded_and_prefixed_values() {
     q.group(field, and);
     assert_eq!(fixture.eval(&mut q), Some(vec![2]));
 
-    // A prefix on the terminal.
+    // A prefix on the terminal, under listed colors.
     let mut q = Query::default();
+    let colors = q.tag_values(field, 0, &["red", "blue"]);
     let st = q.affix("st", true, false);
     let materials = q.tag(field, 1, &[st]);
-    q.group(field, materials);
+    let and = q.combine(QueryNodeType::Phrase, &[colors, materials]);
+    q.group(field, and);
     assert_eq!(fixture.eval(&mut q), Some(vec![1, 2]));
 }
 
@@ -402,9 +422,11 @@ fn a_prefix_on_the_terminal_follows_the_prefix_settings() {
     let mut fixture = NestedFixture::new(&[COLOR, MATERIAL], &docs);
     let field = fixture.field_index;
     let group = |q: &mut Query, prefix: &str| {
+        let colors = q.tag_values(field, 0, &["red", "blue"]);
         let affix = q.affix(prefix, true, false);
         let materials = q.tag(field, 1, &[affix]);
-        q.group(field, materials);
+        let and = q.combine(QueryNodeType::Phrase, &[colors, materials]);
+        q.group(field, and);
     };
     let config = |min_term_prefix, max_prefix_expansions| Config {
         min_term_prefix,

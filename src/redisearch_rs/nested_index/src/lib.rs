@@ -25,7 +25,7 @@ mod schema;
 pub use constraint::{Constraint, TagSet};
 pub use error::IndexError;
 pub use gc::{NestedNodeDelta, NestedNodeSnapshot};
-pub use index::{Element, IndexDelta, LeafPlan, NestedIndex};
+pub use index::{Element, IndexDelta, LeafPlan, MAX_RANGES_PER_BRANCH, NestedIndex};
 pub use schema::{CollectError, MAX_LEVELS, SchemaError, TagLevel};
 // The value type of a tag terminal.
 pub use tag_index::Tag;

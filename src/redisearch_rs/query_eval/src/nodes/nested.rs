@@ -44,6 +44,18 @@ enum GroupError {
     Plan(#[from] PlanError),
     #[error("NESTED group: {0}")]
     Scan(#[from] CollectError),
+    /// A condition on an attribute the index orders after one the group leaves open.
+    #[error(
+        "NESTED group: a condition on `{attribute}` needs a condition on `{first}`, which INDEX \
+         orders before it. Put the constrained attribute first in INDEX, or combine the \
+         attributes into one TAG"
+    )]
+    LaterLevelOnly {
+        /// The constrained attribute.
+        attribute: String,
+        /// The first earlier attribute without a condition.
+        first: String,
+    },
 }
 
 impl GroupError {
@@ -52,7 +64,9 @@ impl GroupError {
             Self::Plan(PlanError::TooManyBranches { .. }) => QueryErrorCode::Limit,
             Self::Unsupported | Self::InvalidNumericBound | Self::Plan(_) => QueryErrorCode::Syntax,
             Self::Scan(CollectError::TimedOut) => QueryErrorCode::TimedOut,
-            Self::Scan(CollectError::InvalidBranch) => QueryErrorCode::Syntax,
+            Self::Scan(CollectError::TooManyRanges { .. }) => QueryErrorCode::Limit,
+            Self::Scan(CollectError::InvalidBranch | CollectError::LaterLevelOnly { .. })
+            | Self::LaterLevelOnly { .. } => QueryErrorCode::Syntax,
         }
     }
 }
@@ -162,7 +176,29 @@ fn plan_group(
     debug_assert_eq!(node.num_children(), 1, "a group has one inner expression");
     let inner = translate(node.child_mut(0), def, config.min_term_prefix as usize)?;
     let branches = plan(index, &inner.borrowed(), config.nested_limits.max_branches)?;
-    Ok(index.plan_leaves(&branches, config.max_prefix_expansions, timeout)?)
+    index
+        .plan_leaves(&branches, config.max_prefix_expansions, timeout)
+        .map_err(|e| match e {
+            CollectError::LaterLevelOnly { level, free } => GroupError::LaterLevelOnly {
+                attribute: level_name(def, level),
+                first: level_name(def, free),
+            },
+            e => GroupError::Scan(e),
+        })
+}
+
+/// The name of the attribute on level `level` of `INDEX`.
+fn level_name(def: &ffi::NestedDef, level: usize) -> String {
+    let sub_field = def.levels[level];
+    let name = def.subFields[usize::from(sub_field)].name;
+    if name.is_null() {
+        return format!("#{}", level + 1);
+    }
+    // SAFETY: a sub-field's name is a NUL-terminated string the definition owns, and the
+    // definition outlives the query.
+    unsafe { std::ffi::CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// A group's inner expression, with its tag values copied out of the query nodes.
