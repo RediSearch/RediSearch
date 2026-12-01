@@ -1644,6 +1644,29 @@ def testWithKNN(env):
                             'PARAMS', '2', 'blob', create_np_array_typed([0] * dim).tobytes(), 'DIALECT', 2)
     env.assertEqual(res[1:], expected_res)
 
+
+@skip(cluster=False)
+def testKnnCursorPreservesScoreAlias(env):
+    """The coordinator uses the same KNN score alias on every cursor page."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    for i, tag in enumerate((1, 3, 1), start=1):
+        conn.execute_command('HSET', f'doc{i}{{{tag}}}', 'v', create_np_array_typed([i, 0]).tobytes())
+
+    page, cursor = env.cmd(
+        'FT.AGGREGATE', 'idx', '*=>[KNN 3 @v $blob AS $score]',
+        'PARAMS', 4, 'blob', create_np_array_typed([0, 0]).tobytes(), 'score', 'dist',
+        'WITHCURSOR', 'COUNT', 1, 'DIALECT', 2)
+    env.assertEqual(page[1:], [['dist', '1']])
+    for distance in ('4', '9'):
+        env.assertNotEqual(cursor, 0, message=page)
+        page, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)
+        env.assertEqual(page[1:], [['dist', distance]])
+    if cursor:
+        env.assertEqual(env.cmd('FT.CURSOR', 'READ', 'idx', cursor), [[0], 0])
+
+
 def setup_missing_values_index(index_missing):
     env = Env(moduleArgs="DEFAULT_DIALECT 2 ON_TIMEOUT FAIL")
     conn = getConnectionByEnv(env)

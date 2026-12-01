@@ -250,8 +250,8 @@ impl<'index> QueryIteratorTree<'index> {
     ///
     /// For as long as the returned tree is alive:
     ///
-    /// 1. The index data reached through the context it was built from must
-    ///    stay valid, as required by the invariants of [`QueryEvalContext::new`].
+    /// 1. The index and request data used by the tree must satisfy the lifetime
+    ///    requirements of [`QueryEvalContext::new`].
     /// 2. No other iterator tree may be built from that context.
     pub unsafe fn erase_lifetime(self) -> QueryIteratorTree<'static> {
         QueryIteratorTree::from_root(self.root, self.coverage)

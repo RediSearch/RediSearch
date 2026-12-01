@@ -76,13 +76,13 @@ async function median(file: string, since: number): Promise<number | undefined> 
  * Judges each Criterion group measured since `since` by the ratio of its `rust` and `c` medians,
  * which may exceed 1 by at most `slowdownPercent`. A group with neither side fresh is an earlier
  * run's, left in the shared target directory. Saves the medians and percentage time differences
- * before another run can overwrite them.
+ * before another run can overwrite them, and reports each group's ratio as its measurement.
  */
 export async function judgeBenchmarks(
   dirs: string[],
   since: number,
   slowdownPercent: number,
-): Promise<Pick<CheckResult, 'problem' | 'report'>> {
+): Promise<Pick<CheckResult, 'problem' | 'report' | 'measurements'>> {
   const measurements: { name: string; c: number; rust: number; ratio: number }[] = [];
   const halves: string[] = [];
   for (const dir of dirs) {
@@ -118,6 +118,7 @@ export async function judgeBenchmarks(
       return `| ${label} | ${c.toPrecision(6)} | ${rust.toPrecision(6)} | ${delta > 0 ? '+' : ''}${delta.toFixed(2)}% |`;
     });
   return {
+    measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
     problem: slow.length
       ? `is slower than C beyond ${limit.toFixed(2)}x: ${slow.join(', ')}`
       : undefined,

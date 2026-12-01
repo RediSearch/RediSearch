@@ -9,8 +9,11 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
+  awaitsRuling,
   BUDGET,
   closeFinding,
+  proposeDismissal,
+  settleDispute,
   done,
   repliesDue,
   hash,
@@ -153,6 +156,32 @@ describe('findings', () => {
     addFindings(state, [finding(thread)]);
     closeFinding(state, 'F1', 'fixed', 'Now rejects NaN radii.', cited);
     assert.equal(state.findings.F1.closed?.reason, 'Now rejects NaN radii.');
+  });
+
+  test('a confirmed reviewer finding closes as no-change only with approval', () => {
+    const state = fresh();
+    addFindings(state, [finding({ key: 'confirmed' }), finding({ key: 's', blocking: false })]);
+    assert.throws(() => closeFinding(state, 'F1', 'no-change', 'Fast.', cited), /needs approval/);
+    // Suggestions and fixes need nobody's approval.
+    closeFinding(state, 'F2', 'no-change', 'Declined.', cited);
+    proposeDismissal(state, 'F1', 'Fast.', cited);
+    assert.equal(state.findings.F1.closed, undefined);
+    state.findings.F1.dispute!.escalated = 'its reviewer rejected it';
+    assert.deepEqual(
+      outstanding(state)
+        .filter(awaitsRuling)
+        .map((f) => f.id),
+      ['F1'],
+    );
+    assert.throws(() => proposeDismissal(state, 'F1', 'Faster.', cited), /awaits a human ruling/);
+    settleDispute(state, 'F1', 'uphold', 'op@x');
+    assert.equal(awaitsRuling(state.findings.F1), false);
+    assert.throws(
+      () => proposeDismissal(state, 'F1', 'Fast.', cited),
+      /op@x ruled it must be fixed/,
+    );
+    closeFinding(state, 'F1', 'fixed', undefined, cited);
+    assert.deepEqual(outstanding(state), []);
   });
 
   test('a no-change reply is due at once; a fix once its PR moved past the finding', () => {
@@ -315,7 +344,7 @@ test('the run record counts assessments and findings, and ends in the retrospect
   assert.match(runReport(state), /`b` assessed 0 times, admitted at swap-1/);
   assert.match(
     runReport(state),
-    /3 findings: 2 review, 0 comment, 1 check, 0 ci\. 1 of 2 reviewer/,
+    /3 findings: 2 review, 0 plan, 0 comment, 1 check, 0 ci\. 1 of 2 reviewer/,
   );
   assert.match(runReport(state), /Closed: 1 fixed, 0 no-change/);
   assert.doesNotMatch(runReport(state), /Retrospective/);

@@ -35,6 +35,11 @@ export interface CheckResult extends Check {
   problem?: string;
   /** Markdown saved with the candidate's evidence and included in its PR. */
   report?: string;
+  /**
+   * The statistic a benchmark judge gates on, per benchmark, lower meaning faster; what a
+   * performance claim is measured by.
+   */
+  measurements?: Record<string, number>;
 }
 
 /** Where checks and trials run: the checkout, a directory for their logs, and the claim's signal and environment. */
