@@ -7,10 +7,16 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
+use index_result::RSIndexResult;
+use inverted_index::{FilterTupleReader, IndexReader as _};
+use nested_index::query::Branch;
 use nested_index::{Element, FloatCompression, NestedIndex, TagLevel, TerminalKind, TerminalValue};
+use rqe_core::DocId;
 use tag_index::Tag;
+use timeout::NoTimeoutChecker;
 
 pub const fn tag(value: &str) -> &[u8] {
     value.as_bytes()
@@ -59,4 +65,46 @@ pub fn elements(items: &[Item]) -> Vec<Element<'_>> {
             value: TerminalValue::Numeric(item.price),
         })
         .collect()
+}
+
+/// The documents `branches` match, each with the value of the first matching record read, by
+/// planning the leaves and reading them as a query does, without the union.
+pub fn read(index: &NestedIndex, branches: &[Branch<'_>]) -> BTreeMap<DocId, f64> {
+    let plan = index
+        .plan_leaves(branches, usize::MAX, &mut NoTimeoutChecker)
+        .unwrap();
+    let mut out = BTreeMap::new();
+    for (node, filter) in plan.leaves {
+        let range = index.tree().node(node).range().unwrap();
+        let mut reader = FilterTupleReader::new(filter, range.key_reader());
+        let mut result = RSIndexResult::build_numeric(0.0).build();
+        while reader.next_record(&mut result).unwrap() {
+            assert_eq!(
+                result.field_mask,
+                rqe_core::RS_FIELDMASK_ALL,
+                "a query sees plain numeric results"
+            );
+            out.entry(result.doc_id)
+                .or_insert_with(|| result.as_numeric().unwrap());
+        }
+    }
+    out
+}
+
+/// One fork-style GC cycle: scan every node of the live tree for the documents `live`
+/// rejects, then apply each delta and trim empty leaves.
+pub fn collect(index: &mut NestedIndex, live: impl Fn(DocId) -> bool + Copy) {
+    let nodes: Vec<_> = index
+        .tree()
+        .indexed_post_order_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let deltas: Vec<_> = nodes
+        .into_iter()
+        .filter_map(|n| index.scan_node(n, live))
+        .collect();
+    for delta in deltas {
+        index.apply_node(delta, None).unwrap();
+    }
+    index.compact_if_sparse();
 }

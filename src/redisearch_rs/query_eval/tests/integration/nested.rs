@@ -514,23 +514,24 @@ const EXPIRED_DEADLINE: ffi::timespec = ffi::timespec {
 };
 
 #[test]
-fn a_walk_past_the_deadline_fails_the_query_with_a_timeout() {
-    // An open color level over more colors than the walk enters between two clock reads, and a
-    // size no element has: the walk enters every color and reaches no terminal, so only the
-    // timeout bounds it.
+fn planning_past_the_deadline_fails_the_query_with_a_timeout() {
+    // A color list longer than the planner reads the clock between: one key range per color,
+    // none adjacent to another so none merge, so only the timeout bounds the planning.
     let docs: Vec<_> = (0..500)
         .map(|doc| (doc + 1, vec![priced(&format!("c{doc}"), "m", 1.0)]))
         .collect();
     let mut fixture = NestedFixture::priced(&docs);
     let field = fixture.field_index;
+    let colors: Vec<String> = (0..500).step_by(2).map(|c| format!("c{c}")).collect();
+    let colors: Vec<&str> = colors.iter().map(String::as_str).collect();
     let group = |q: &mut Query| {
-        let xl = q.tag_values(field, 1, &["xl"]);
-        q.group(field, xl);
+        let all = q.tag_values(field, 0, &colors);
+        q.group(field, all);
     };
 
     let mut q = Query::default();
     group(&mut q);
-    assert_eq!(fixture.eval(&mut q), None, "no element has size XL");
+    assert_eq!(fixture.eval(&mut q).map(|ids| ids.len()), Some(250));
 
     fixture.expire_deadline();
     let mut q = Query::default();

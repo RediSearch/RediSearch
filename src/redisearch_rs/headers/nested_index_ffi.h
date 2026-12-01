@@ -24,7 +24,17 @@ typedef enum NestedTerminalKind {
 } NestedTerminalKind;
 
 /**
- * A NESTED field owns one ordered index, independent of the number of tag paths.
+ * The index of a NESTED field: one [`TupleRangeTree`] for the whole field, and one
+ * dictionary per tag level.
+ *
+ * Each element is indexed under the composite key `(o1, [o2, [o3,]] number)`: the ordinal of
+ * its value on every routing level, then its NUMERIC terminal's number. A TAG terminal is one
+ * more level, and every key of such an index holds the number `0`. Keys compare level by
+ * level, so the elements whose leading levels are fixed form one key range.
+ *
+ * Retiring a document leaves its records in the tree, as for every other index: queries skip
+ * it through the document table, and garbage collection removes the records and forgets the
+ * values and paths no record uses any more (see [`crate::gc`]).
  */
 typedef struct NestedIndex NestedIndex;
 
@@ -133,15 +143,6 @@ struct NestedIndex *NestedIndex_New(const size_t *max_cardinality, size_t num_le
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
 size_t NestedIndex_NumTerminals(const struct NestedIndex *index);
-
-/**
- * Reclaim the tuples belonging to a retired document. Returns signed statistics deltas.
- *
- * # Safety
- *
- * 1. `index` is a valid pointer returned by [`NestedIndex_New`], held exclusively.
- */
-struct NestedIndexOutcome NestedIndex_RemoveDocument(struct NestedIndex *index, t_docId doc_id);
 
 /**
  * Drop the keys pushed since the last finished element, for an element the loader skips.

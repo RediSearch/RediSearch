@@ -7,16 +7,18 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::{Bound, RangeBounds};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Bound;
+use std::ptr::NonNull;
 
-use crate::{CollectError, Constraint, MAX_LEVELS, SchemaError, TagLevel};
-use numeric_range_tree::NumericIndex;
-use ordered_tuple_index::{KeyView, Kind, TupleIndex, Value, read_numeric, read_tag};
+use inverted_index::{BranchMatch, LevelMatch, TupleFilter, TupleIntervals};
+use numeric_range_tree::{NodeIndex, RangeWindow, TupleKey, TupleRangeTree};
 use rqe_core::DocId;
 use timeout::{TimeoutCheckResult, TimeoutChecker};
 
+use crate::levels::{LevelDictionary, PathTable, RoutingPath};
 use crate::query::{Branch, TerminalFilter};
+use crate::{CollectError, Constraint, MAX_LEVELS, SchemaError, TagLevel};
 use crate::{FloatCompression, IndexError, TerminalKind, TerminalValue};
 
 /// One element of a document, as the index stores it.
@@ -33,24 +35,50 @@ pub struct Element<'a> {
 /// statistics, so the caller folds it in the same way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexDelta {
-    /// Terminals created, one per new path.
+    /// Routing paths that gained their first record.
     pub new_terminals: usize,
-    /// New or retired distinct (tuple, document) pairs.
+    /// The change in the number of records, as a NUMERIC field's tree reports it.
     pub records: i64,
-    /// Encoded tuple payload bytes, excluding allocator and tree-node overhead.
+    /// The change in bytes of the tree's inverted indexes.
     pub size_delta: i64,
-    /// This backend does not allocate RediSearch posting-list blocks.
+    /// The change in the number of inverted-index blocks.
     pub block_delta: i64,
 }
 
-/// A NESTED field owns one ordered index, independent of the number of tag paths.
+/// The leaves a query reads: each leaf node once, with the keys to keep from it.
+#[derive(Debug, Default)]
+pub struct LeafPlan {
+    /// The leaves, each with `None` when every key in it is selected.
+    pub leaves: Vec<(NodeIndex, Option<TupleFilter>)>,
+    /// Whether a terminal prefix matched more values than the expansion limit, so
+    /// some were left out.
+    pub truncated: bool,
+}
+
+/// The most key ranges one branch expands its leading levels into. Past it, fewer leading
+/// levels are expanded and the rest are checked record by record.
+const MAX_RANGES_PER_BRANCH: usize = 4096;
+
+/// The index of a NESTED field: one [`TupleRangeTree`] for the whole field, and one
+/// dictionary per tag level.
+///
+/// Each element is indexed under the composite key `(o1, [o2, [o3,]] number)`: the ordinal of
+/// its value on every routing level, then its NUMERIC terminal's number. A TAG terminal is one
+/// more level, and every key of such an index holds the number `0`. Keys compare level by
+/// level, so the elements whose leading levels are fixed form one key range.
+///
+/// Retiring a document leaves its records in the tree, as for every other index: queries skip
+/// it through the document table, and garbage collection removes the records and forgets the
+/// values and paths no record uses any more (see [`crate::gc`]).
+#[derive(Debug)]
 pub struct NestedIndex {
-    tuples: TupleIndex,
+    pub(crate) tree: TupleRangeTree,
+    /// One per key level: the routing levels, then a TAG terminal.
+    pub(crate) dictionaries: Vec<LevelDictionary>,
+    /// The routing paths records are indexed under.
+    pub(crate) paths: PathTable,
     levels: Vec<TagLevel>,
     terminal_kind: TerminalKind,
-    // Only populated for schemas that explicitly bound a prefix's cardinality.
-    // Unbounded schemas read their distinct path count directly from the tuple interner.
-    paths: Option<BTreeMap<Vec<Vec<u8>>, usize>>,
 }
 
 impl NestedIndex {
@@ -64,17 +92,15 @@ impl NestedIndex {
                 max: MAX_LEVELS,
             });
         }
-        let mut schema = vec![Kind::Tag; levels.len()];
-        schema.push(match terminal_kind {
-            TerminalKind::Numeric(_) => Kind::Numeric,
-            TerminalKind::Tag => Kind::Tag,
-        });
+        let compress = matches!(terminal_kind, TerminalKind::Numeric(FloatCompression::On));
+        let key_levels = levels.len() + usize::from(matches!(terminal_kind, TerminalKind::Tag));
+        debug_assert!(key_levels <= TupleKey::LEVELS);
         Ok(Self {
-            tuples: TupleIndex::new(schema).expect("nonempty schema"),
-            paths: levels
-                .iter()
-                .any(|l| l.max_cardinality().is_some())
-                .then(BTreeMap::new),
+            tree: TupleRangeTree::with_compression(compress),
+            dictionaries: (0..key_levels)
+                .map(|_| LevelDictionary::default())
+                .collect(),
+            paths: PathTable::default(),
             levels,
             terminal_kind,
         })
@@ -83,14 +109,57 @@ impl NestedIndex {
     pub const fn num_routing_levels(&self) -> usize {
         self.levels.len()
     }
+
+    /// The number of routing paths that hold records.
     pub fn num_paths(&self) -> usize {
-        self.tuples.num_prefixes()
+        self.paths.len()
     }
+
     pub const fn terminal_kind(&self) -> TerminalKind {
         self.terminal_kind
     }
+
+    /// The number of records the tree holds, retired documents' included until collected.
     pub const fn num_records(&self) -> usize {
-        self.tuples.len()
+        self.tree.num_entries()
+    }
+
+    /// The number of distinct values level `level` holds records under.
+    pub fn num_values(&self, level: usize) -> usize {
+        self.dictionaries[level].len()
+    }
+
+    /// The field's tree.
+    pub const fn tree(&self) -> &TupleRangeTree {
+        &self.tree
+    }
+
+    /// The field's tree, as a pointer derived from `index` without a reference, for an
+    /// iterator that keeps it across lock releases.
+    pub const fn tree_ptr(index: NonNull<Self>) -> NonNull<TupleRangeTree> {
+        // SAFETY: a place projection from a non-null pointer to a field of the pointee: no
+        // reference is created.
+        let tree = unsafe { &raw mut (*index.as_ptr()).tree };
+        // SAFETY: a field of a non-null pointee is at a non-null address.
+        unsafe { NonNull::new_unchecked(tree) }
+    }
+
+    /// Bytes the field uses: the tree, the dictionaries and the path table.
+    pub fn memory_usage(&self) -> usize {
+        self.tree.mem_usage()
+            + self
+                .dictionaries
+                .iter()
+                .map(LevelDictionary::memory_usage)
+                .sum::<usize>()
+            + self.paths.memory_usage()
+    }
+
+    /// The routing part of `levels`, the terminal level zeroed.
+    pub(crate) fn routing_path(&self, levels: [u32; TupleKey::LEVELS]) -> RoutingPath {
+        let mut path = levels;
+        path[self.levels.len()..].iter_mut().for_each(|o| *o = 0);
+        path
     }
 
     /// Validate all rows before committing any insertion.
@@ -110,27 +179,35 @@ impl NestedIndex {
             let Some(max) = definition.max_cardinality() else {
                 continue;
             };
-            let mut additions = BTreeMap::<Vec<Vec<u8>>, BTreeSet<&[u8]>>::new();
+            let mut additions = BTreeMap::<&[&[u8]], BTreeSet<&[u8]>>::new();
             for e in elements {
-                let parent = e.path[..level].iter().map(|v| v.to_vec()).collect();
-                additions.entry(parent).or_default().insert(e.path[level]);
+                additions
+                    .entry(&e.path[..level])
+                    .or_default()
+                    .insert(e.path[level]);
             }
-            for (parent, mut children) in additions {
-                for (path, _) in self
-                    .paths
-                    .as_ref()
-                    .expect("schema has cardinality limits")
-                    .range(parent.clone()..)
-                {
-                    if !path.starts_with(&parent) {
-                        break;
-                    }
-                    children.insert(&path[level]);
-                    if children.len() > max.get() {
-                        break;
+            for (parent, children) in additions {
+                // Children already indexed under the parent, if every parent value is known.
+                let parent_ordinals: Option<Vec<u32>> = parent
+                    .iter()
+                    .zip(&self.dictionaries)
+                    .map(|(value, d)| d.get(value))
+                    .collect();
+                let mut existing: BTreeSet<u32> = parent_ordinals
+                    .map(|p| self.paths.children(&p, max.get() + 1))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let mut new = 0;
+                for child in children {
+                    match self.dictionaries[level].get(child) {
+                        Some(ordinal) => {
+                            existing.insert(ordinal);
+                        }
+                        None => new += 1,
                     }
                 }
-                if children.len() > max.get() {
+                if existing.len() + new > max.get() {
                     return Err(IndexError::CardinalityExceeded {
                         level,
                         max: max.get(),
@@ -147,203 +224,251 @@ impl NestedIndex {
         elements: &[Element<'_>],
     ) -> Result<IndexDelta, IndexError> {
         self.check_document(elements)?;
-        let mut delta = IndexDelta::default();
         let prior_paths = self.num_paths();
-        // The engine submits all elements for a new ID together. A caller appending
-        // another batch to an existing ID keeps the reverse stream's growth capacity.
-        let new_document = !self.tuples.contains_document(doc);
-        let mut row = Vec::with_capacity(self.levels.len() + 1);
+        let mut keys = Vec::with_capacity(elements.len());
         for e in elements {
-            row.clear();
-            row.extend(e.path.iter().map(|tag| Value::Tag(tag)));
-            row.push(match (self.terminal_kind, e.value) {
-                (TerminalKind::Numeric(mode), TerminalValue::Numeric(n)) => {
-                    // Compare the same rounded value a regular numeric index would store.
-                    Value::Numeric(
-                        NumericIndex::prepare_for(mode == FloatCompression::On, n)
-                            .stored_value()
-                            .get(),
-                    )
-                }
-                (_, TerminalValue::Tag(t)) => Value::Tag(t.as_bytes()),
-                _ => unreachable!("document was validated"),
-            });
-            if let Some(bytes) = self.tuples.insert(doc, &row).expect("validated tuple") {
-                if let Some(paths) = &mut self.paths {
-                    *paths
-                        .entry(e.path.iter().map(|tag| tag.to_vec()).collect())
-                        .or_default() += 1;
-                }
-                delta.records += 1;
-                delta.size_delta += bytes as i64;
+            let mut levels = [0; TupleKey::LEVELS];
+            let terminal = match e.value {
+                TerminalValue::Tag(t) => Some(t.as_bytes()),
+                TerminalValue::Numeric(_) => None,
+            };
+            for (i, value) in e.path.iter().copied().chain(terminal).enumerate() {
+                let Some(ordinal) = self.dictionaries[i].intern(value) else {
+                    self.dictionaries
+                        .iter_mut()
+                        .for_each(LevelDictionary::drop_unused);
+                    return Err(IndexError::TooManyValues { level: i });
+                };
+                levels[i] = ordinal;
             }
+            let value = match e.value {
+                TerminalValue::Numeric(n) => n,
+                TerminalValue::Tag(_) => 0.0,
+            };
+            keys.push(TupleKey { levels, value });
         }
-        if new_document {
-            self.tuples.finish_initial_document(doc);
+        // One record per distinct key: an element repeated in a document adds nothing.
+        keys.sort_unstable_by(TupleKey::cmp_total);
+        keys.dedup_by(|a, b| a.cmp_total(b).is_eq());
+
+        let mut delta = IndexDelta::default();
+        for key in keys {
+            // Never retained on internal nodes: they would copy every record once more per level.
+            let rv = self.tree.add(doc, key, false, true, 0);
+            if rv.num_records_delta == 0 {
+                // An out-of-order document ID, which the tree skips.
+                continue;
+            }
+            for (i, d) in self.dictionaries.iter_mut().enumerate() {
+                d.add_records(key.levels[i], 1);
+            }
+            self.paths.add_records(self.routing_path(key.levels), 1);
+            delta.records += i64::from(rv.num_records_delta);
+            delta.size_delta += rv.size_delta;
+            delta.block_delta += i64::from(rv.block_count_delta);
         }
-        delta.new_terminals = self.num_paths() - prior_paths;
+        // Values interned for elements the tree skipped hold no record.
+        if delta.records == 0 && !elements.is_empty() {
+            self.dictionaries
+                .iter_mut()
+                .for_each(LevelDictionary::drop_unused);
+        }
+        delta.new_terminals = self.num_paths().saturating_sub(prior_paths);
         Ok(delta)
     }
 
-    /// Reclaim every pair for a retired document. IDs are not reused by RediSearch.
-    pub fn remove_document(&mut self, doc: DocId) -> IndexDelta {
-        let mut delta = IndexDelta::default();
-        self.tuples.remove_document(doc, |key| {
-            if let Some(paths) = &mut self.paths {
-                let mut rest = key.prefix;
-                let path: Vec<_> = (0..self.levels.len())
-                    .map(|_| {
-                        let (tag, tail) = read_tag(rest).expect("encoded path");
-                        rest = tail;
-                        tag.into_owned()
-                    })
-                    .collect();
-                let count = paths.get_mut(&path).expect("indexed path");
-                *count -= 1;
-                if *count == 0 {
-                    paths.remove(&path);
-                }
-            }
-            delta.records -= 1;
-            delta.size_delta -= key.encoded_len() as i64;
-        });
-        delta
-    }
-
-    /// Seek past constrained leading components, checking the remaining predicates on
-    /// each tuple in that interval. Terminal prefix expansions count distinct tuples.
-    pub fn collect_docs(
+    /// The leaves the `branches` of a group read, each once, with the keys to keep from it.
+    ///
+    /// Each branch resolves its condition on every level to a set of ordinals through that
+    /// level's dictionary. Its leading levels with a set expand into key ranges, one per
+    /// combination of their ordinals; a branch whose remaining levels and value are unconstrained
+    /// selects those ranges exactly, and any other is also checked record by record. The ranges
+    /// of every branch are merged, so a leaf several reach is read once, and a leaf an exact range
+    /// covers whole is read without a check.
+    pub fn plan_leaves(
         &self,
-        branch: &Branch<'_>,
-        docs: &mut BTreeSet<DocId>,
+        branches: &[Branch<'_>],
         max_prefix_expansions: usize,
         timeout: &mut impl TimeoutChecker,
-    ) -> Result<bool, CollectError> {
-        self.visit_matches(branch, max_prefix_expansions, timeout, |doc, _key| {
-            docs.insert(doc);
-        })
-    }
-
-    /// Keep one numeric value from an observation that actually matched this branch.
-    /// A parent may match several observations or several disjuncts.
-    pub fn collect_values(
-        &self,
-        branch: &Branch<'_>,
-        values: &mut BTreeMap<DocId, f64>,
-        max_prefix_expansions: usize,
-        timeout: &mut impl TimeoutChecker,
-    ) -> Result<bool, CollectError> {
-        if !matches!(self.terminal_kind, TerminalKind::Numeric(_)) {
-            return Err(CollectError::InvalidBranch);
-        }
-        self.visit_matches(branch, max_prefix_expansions, timeout, |doc, key| {
-            values
-                .entry(doc)
-                .or_insert_with(|| read_numeric(key.suffix).expect("encoded numeric terminal"));
-        })
-    }
-
-    fn visit_matches(
-        &self,
-        branch: &Branch<'_>,
-        max_prefix_expansions: usize,
-        timeout: &mut impl TimeoutChecker,
-        mut matched: impl FnMut(DocId, KeyView<'_>),
-    ) -> Result<bool, CollectError> {
-        let valid_terminal = match (&branch.terminal, self.terminal_kind) {
-            (TerminalFilter::Tag(_), TerminalKind::Tag) => true,
-            (TerminalFilter::Numeric { start, end }, TerminalKind::Numeric(_)) => ![start, end]
-                .into_iter()
-                .any(|b| matches!(b, Bound::Included(n) | Bound::Excluded(n) if n.is_nan())),
-            _ => false,
-        };
-        if branch.routing.len() != self.levels.len() || !valid_terminal {
-            return Err(CollectError::InvalidBranch);
-        }
-        let mut prefix = Vec::new();
-        for constraint in &branch.routing {
-            match constraint {
-                Constraint::TagIn(set) if set.values().len() == 1 => {
-                    prefix.push(Value::Tag(set.values()[0]))
-                }
-                _ => break,
-            }
-        }
-        let mut lower = Bound::Unbounded;
-        let mut upper = Bound::Unbounded;
-        if prefix.len() == self.levels.len() {
-            match &branch.terminal {
-                TerminalFilter::Numeric { start, end } => {
-                    lower = start.map(Value::Numeric);
-                    upper = end.map(Value::Numeric);
-                }
-                TerminalFilter::Tag(Constraint::TagIn(set)) if set.values().len() == 1 => {
-                    prefix.push(Value::Tag(set.values()[0]));
-                }
-                _ => {}
-            }
-        }
-        let terminal_prefix = matches!(
-            branch.terminal,
-            TerminalFilter::Tag(Constraint::TagPrefix(_))
-        );
-        let mut remaining = max_prefix_expansions;
-
-        let complete = prefix.len() > self.levels.len()
-            || (prefix.len() == self.levels.len()
-                && matches!(branch.terminal, TerminalFilter::Numeric { .. }));
-        for (key, postings) in self
-            .tuples
-            .groups(&prefix, lower, upper)
-            .map_err(|_| CollectError::InvalidBranch)?
-        {
+    ) -> Result<LeafPlan, CollectError> {
+        let mut ranges = Vec::new();
+        let mut exact = Vec::new();
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        for branch in branches {
             if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
                 return Err(CollectError::TimedOut);
             }
-            if !complete && !matches_row(branch, key) {
-                continue;
+            truncated |= self.plan_branch(
+                branch,
+                max_prefix_expansions,
+                &mut ranges,
+                &mut exact,
+                &mut matches,
+            )?;
+        }
+        let ranges = TupleIntervals::new(ranges);
+        let exact = TupleIntervals::new(exact);
+        let filter = TupleFilter::new(matches);
+        let mut seen = HashSet::new();
+        let mut leaves = Vec::new();
+        for &(start, end) in ranges.intervals() {
+            if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
+                return Err(CollectError::TimedOut);
             }
-            if terminal_prefix {
-                if remaining == 0 {
-                    return Ok(true);
+            let min = match start {
+                Bound::Included(k) | Bound::Excluded(k) => k,
+                Bound::Unbounded => TupleKey::MIN,
+            };
+            let max = match end {
+                Bound::Included(k) | Bound::Excluded(k) => k,
+                Bound::Unbounded => TupleKey::MAX,
+            };
+            for node in self
+                .tree
+                .find_key_nodes(min, max, true, RangeWindow::UNBOUNDED)
+            {
+                if !seen.insert(node) {
+                    continue;
                 }
-                remaining -= 1;
+                let range = self
+                    .tree
+                    .node(node)
+                    .range()
+                    .expect("found nodes hold a range");
+                let keep =
+                    (!exact.covers(range.min_val(), range.max_val())).then(|| filter.clone());
+                leaves.push((node, keep));
             }
-            for doc in postings {
-                if matches!(timeout.check_timeout(), TimeoutCheckResult::TimedOut) {
-                    return Err(CollectError::TimedOut);
+        }
+        Ok(LeafPlan { leaves, truncated })
+    }
+
+    /// Add `branch`'s key ranges to `ranges`, those it selects exactly to `exact` too, and its
+    /// record check to `matches`. Returns whether a terminal prefix was cut at
+    /// `max_prefix_expansions`.
+    fn plan_branch(
+        &self,
+        branch: &Branch<'_>,
+        max_prefix_expansions: usize,
+        ranges: &mut Vec<(Bound<TupleKey>, Bound<TupleKey>)>,
+        exact: &mut Vec<(Bound<TupleKey>, Bound<TupleKey>)>,
+        matches: &mut Vec<BranchMatch>,
+    ) -> Result<bool, CollectError> {
+        let (start, end, terminal) = match (&branch.terminal, self.terminal_kind) {
+            (TerminalFilter::Tag(c), TerminalKind::Tag) => {
+                (Bound::Unbounded, Bound::Unbounded, Some(c))
+            }
+            (TerminalFilter::Numeric { start, end }, TerminalKind::Numeric(_)) => {
+                if [start, end]
+                    .into_iter()
+                    .any(|b| matches!(b, Bound::Included(n) | Bound::Excluded(n) if n.is_nan()))
+                {
+                    return Err(CollectError::InvalidBranch);
                 }
-                matched(doc, key);
+                (*start, *end, None)
+            }
+            _ => return Err(CollectError::InvalidBranch),
+        };
+        if branch.routing.len() != self.levels.len() {
+            return Err(CollectError::InvalidBranch);
+        }
+        let constraints: Vec<&Constraint<'_>> = branch.routing.iter().chain(terminal).collect();
+        let used = constraints.len();
+        let mut truncated = false;
+        let mut levels: [LevelMatch; TupleKey::LEVELS] = Default::default();
+        for (i, constraint) in constraints.iter().enumerate() {
+            // Only a terminal prefix counts toward the expansion limit, as on a TAG field.
+            let limit = if i + 1 == used && terminal.is_some() {
+                max_prefix_expansions
+            } else {
+                usize::MAX
+            };
+            let (resolved, cut) = self.dictionaries[i].resolve(constraint, limit);
+            truncated |= cut;
+            if matches!(&resolved, LevelMatch::In(set) if set.is_empty()) {
+                // A value the field never indexed: the branch matches nothing.
+                return Ok(truncated);
+            }
+            levels[i] = resolved;
+        }
+
+        // The leading levels with a set of ordinals, as many as fit the range budget.
+        let mut leading = 0;
+        let mut combinations = 1usize;
+        while leading < used {
+            let LevelMatch::In(set) = &levels[leading] else {
+                break;
+            };
+            match combinations.checked_mul(set.len()) {
+                Some(n) if n <= MAX_RANGES_PER_BRANCH => combinations = n,
+                _ => break,
+            }
+            leading += 1;
+        }
+        let value_unbounded = matches!((start, end), (Bound::Unbounded, Bound::Unbounded));
+        let rest_free = levels[leading..used]
+            .iter()
+            .all(|l| matches!(l, LevelMatch::Any));
+        let is_exact = leading == used || (rest_free && value_unbounded);
+
+        let mut prefixes: Vec<[u32; TupleKey::LEVELS]> = vec![[0; TupleKey::LEVELS]];
+        for (i, level) in levels.iter().enumerate().take(leading) {
+            let LevelMatch::In(set) = level else {
+                unreachable!("leading levels hold sets")
+            };
+            prefixes = prefixes
+                .into_iter()
+                .flat_map(|p| {
+                    set.iter().map(move |&o| {
+                        let mut q = p;
+                        q[i] = o;
+                        q
+                    })
+                })
+                .collect();
+        }
+        for prefix in prefixes {
+            let range = if leading == 0 {
+                (Bound::Unbounded, Bound::Unbounded)
+            } else if leading == used {
+                // Every level fixed: the value range of one key prefix.
+                let key = |value| TupleKey {
+                    levels: prefix,
+                    value,
+                };
+                let lower = match start {
+                    Bound::Included(v) => Bound::Included(key(v)),
+                    Bound::Excluded(v) => Bound::Excluded(key(v)),
+                    Bound::Unbounded => Bound::Included(key(f64::NEG_INFINITY)),
+                };
+                let upper = match end {
+                    Bound::Included(v) => Bound::Included(key(v)),
+                    Bound::Excluded(v) => Bound::Excluded(key(v)),
+                    Bound::Unbounded => Bound::Included(key(f64::INFINITY)),
+                };
+                (lower, upper)
+            } else {
+                // Every key starting with the leading levels.
+                let mut upper = prefix;
+                upper[leading..].iter_mut().for_each(|o| *o = u32::MAX);
+                (
+                    Bound::Included(TupleKey {
+                        levels: prefix,
+                        value: f64::NEG_INFINITY,
+                    }),
+                    Bound::Included(TupleKey {
+                        levels: upper,
+                        value: f64::INFINITY,
+                    }),
+                )
+            };
+            ranges.push(range);
+            if is_exact {
+                exact.push(range);
             }
         }
-        Ok(false)
-    }
-}
-
-fn matches_tag(c: &Constraint<'_>, tag: &[u8]) -> bool {
-    match c {
-        Constraint::Any => true,
-        Constraint::TagIn(set) => set.contains(tag),
-        Constraint::TagNotIn(set) => !set.contains(tag),
-        Constraint::TagPrefix(prefix) => tag.starts_with(prefix),
-    }
-}
-
-fn matches_row(branch: &Branch<'_>, key: KeyView<'_>) -> bool {
-    let mut rest = key.prefix;
-    for c in &branch.routing {
-        let (tag, suffix) = read_tag(rest).expect("encoded routing tag");
-        if !matches_tag(c, &tag) {
-            return false;
-        }
-        rest = suffix;
-    }
-    match &branch.terminal {
-        TerminalFilter::Tag(c) => {
-            matches_tag(c, &read_tag(key.suffix).expect("encoded final tag").0)
-        }
-        TerminalFilter::Numeric { start, end } => {
-            (*start, *end).contains(&read_numeric(key.suffix).expect("encoded final number"))
-        }
+        matches.push(BranchMatch { levels, start, end });
+        Ok(truncated)
     }
 }

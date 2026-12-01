@@ -7,18 +7,16 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use crate::util::{elements, item, materials, priced, tag, tag_value};
+use crate::util::{collect, elements, item, materials, priced, read, tag, tag_value};
 use nested_index::query::{Branch, TerminalFilter};
 use nested_index::{Constraint, TagSet};
 use nested_index::{Element, IndexError, NestedIndex, TerminalValue};
 use std::collections::BTreeSet;
 use std::ops::Bound::{Included, Unbounded};
-use timeout::NoTimeoutChecker;
 
 #[test]
-fn document_removal_releases_paths_and_reverses_deltas() {
+fn collection_releases_paths_and_records_of_retired_documents() {
     let mut index = priced(Some(1));
-    let mut bytes = 0;
     for doc in [1, 2] {
         let delta = index
             .index_document(
@@ -30,20 +28,22 @@ fn document_removal_releases_paths_and_reverses_deltas() {
                 ]),
             )
             .unwrap();
+        // The repeated element is one record.
         assert_eq!(delta.records, 2);
-        bytes += delta.size_delta;
+        assert!(delta.size_delta > 0);
     }
     assert_eq!(index.num_paths(), 1);
-    let d1 = index.remove_document(1);
+    // Retiring a document changes nothing until a collection.
+    collect(&mut index, |doc| doc != 1);
     assert_eq!(index.num_paths(), 1);
-    let d2 = index.remove_document(2);
-    assert_eq!(d1.size_delta + d2.size_delta, -bytes);
+    assert_eq!(index.num_records(), 2);
+    collect(&mut index, |_| false);
     assert_eq!(index.num_paths(), 0);
     assert_eq!(index.num_records(), 0);
-    assert_eq!(index.remove_document(2).records, 0);
     index
         .index_document(3, &elements(&[item("red", "M", 25.)]))
         .unwrap();
+    assert_eq!(index.num_paths(), 1);
 }
 
 #[test]
@@ -68,12 +68,7 @@ fn skipped_level_still_correlates_range_with_matching_tag() {
             end: Unbounded,
         },
     };
-    let mut docs = BTreeSet::new();
-    assert!(
-        !index
-            .collect_docs(&branch, &mut docs, 5, &mut NoTimeoutChecker)
-            .unwrap()
-    );
+    let docs: BTreeSet<_> = read(&index, &[branch]).into_keys().collect();
     assert_eq!(docs, BTreeSet::from([2]));
 }
 
