@@ -856,10 +856,11 @@ typedef struct IndexDiskAPI {
                                        RedisSearchDiskQueryView *view, QueryError *status);
 
   /**
-   * @brief At least the score of every document indexed so far, NaN never: +inf when the
-   * index cannot tell. Score skipping bounds the leaves whose contribution is a fixed
-   * fraction of the document's score with it. Never decreases while the index is open, so a
-   * value read when a query starts stays valid for the whole query. No I/O.
+   * @brief At least the score of every document visible to a `RedisSearchDiskQueryView`
+   * opened before the call, NaN never: +inf when the index cannot tell. Score skipping bounds
+   * the leaves whose contribution is a fixed fraction of the document's score with it, so a
+   * query reads it after opening its view. Never decreases while the index is open, so the
+   * value stays valid for the whole query. No I/O.
    */
   double (*maxDocScore)(RedisSearchDiskIndexSpec *index);
 } IndexDiskAPI;
