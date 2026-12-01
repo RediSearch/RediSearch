@@ -99,7 +99,9 @@ export type Judge<X = {}> = (o: {
   log: string;
   root: string;
   plan: Plan<X>;
-}) => Promise<Pick<CheckResult, 'problem' | 'report'>> | Pick<CheckResult, 'problem' | 'report'>;
+}) =>
+  | Promise<Pick<CheckResult, 'problem' | 'report' | 'measurements'>>
+  | Pick<CheckResult, 'problem' | 'report' | 'measurements'>;
 
 /** What a project brings: its stages, layout, rules, runners, judges, reviewers and hooks. */
 export interface Profile<X = {}> {
@@ -135,6 +137,8 @@ export interface Profile<X = {}> {
     candidate: string;
     files: FileChange[];
   }): Promise<string[]>;
+  /** What reviewers of a stage must look at in its diff that the core does not know. */
+  describeChange?(files: FileChange[]): string | undefined;
   /** Sections of the plan the core does not know, as reviewers and PRs read them. */
   describePlan?(plan: Plan<X>): string;
 }
