@@ -18,7 +18,7 @@ use inverted_index::{FilterMaskReader, IndexReader};
 use proptest::prelude::*;
 use rqe_core::{DocId, FieldMask, RS_FIELDMASK_ALL};
 use rqe_iterators::{
-    ExpirationChecker, NoOpChecker, RQEIterator,
+    ExpirationChecker, NoOpChecker, RQEIterator, RQEValidateStatus,
     inverted_index::InvIndIterator,
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -50,6 +50,9 @@ struct BlockedReader {
     /// `(block, index)` of the record the next read decodes.
     next: (usize, usize),
     log: Rc<RefCell<ReaderLog>>,
+    /// The blocks a GC pass rewrote, taken on the next [`reset`](IndexReader::reset); until
+    /// then the reader [needs revalidation](IndexReader::needs_revalidation).
+    collected: Rc<RefCell<Option<Vec<Block>>>>,
 }
 
 impl BlockedReader {
@@ -61,6 +64,7 @@ impl BlockedReader {
             last: None,
             next: (0, 0),
             log: Rc::default(),
+            collected: Rc::default(),
         }
     }
 
@@ -76,6 +80,10 @@ impl BlockedReader {
 
     fn log(&self) -> Rc<RefCell<ReaderLog>> {
         Rc::clone(&self.log)
+    }
+
+    fn collected(&self) -> Rc<RefCell<Option<Vec<Block>>>> {
+        Rc::clone(&self.collected)
     }
 
     fn block_last_doc_id(&self, block: usize) -> DocId {
@@ -133,6 +141,9 @@ impl IndexReader<'static> for BlockedReader {
     }
 
     fn reset(&mut self) {
+        if let Some(blocks) = self.collected.borrow_mut().take() {
+            self.blocks = blocks;
+        }
         self.last = None;
         self.next = (0, 0);
     }
@@ -153,7 +164,7 @@ impl IndexReader<'static> for BlockedReader {
     }
 
     fn needs_revalidation(&self) -> bool {
-        false
+        self.collected.borrow().is_some()
     }
 
     fn reports_score_bounds(&self) -> bool {
@@ -290,6 +301,50 @@ fn hooks_report_the_reader_bounds() {
 
     while it.read().unwrap().is_some() {}
     assert_eq!(it.current_block_bound(), None, "exhausted");
+}
+
+/// Composites read the hooks after every move they make on a leaf, not only after a read.
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (MockContext)")]
+fn hooks_follow_skip_to_and_a_revalidation_that_moves() {
+    let mut it = iterator(BlockedReader::new(weak_strong_weak()));
+    assert!(it.skip_to(4).unwrap().is_some());
+    assert_eq!(it.current_max_score(), 0.5);
+    assert_eq!(
+        it.current_block_bound(),
+        Some(BlockBound {
+            last_doc_id: 4,
+            max_score: 5.0
+        }),
+    );
+    assert!(it.skip_to(6).unwrap().is_none());
+    assert_eq!(it.current_block_bound(), None, "past the end");
+
+    // GC removes the document the iterator stands on, so revalidating lands on the next one.
+    let reader = BlockedReader::new(weak_strong_weak());
+    let collected = reader.collected();
+    let mut it = iterator(reader);
+    assert!(it.skip_to(3).unwrap().is_some());
+    *collected.borrow_mut() = Some(vec![
+        Block::tight(&[(1, 0.1), (2, 0.2)]),
+        Block::tight(&[(4, 0.5)]),
+        Block::tight(&[(5, 0.3)]),
+    ]);
+    let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+    let status = it.revalidate(&mock_ctx.spec_read()).unwrap();
+    assert!(matches!(
+        status,
+        RQEValidateStatus::Moved { current: Some(_) }
+    ));
+    assert_eq!(it.last_doc_id(), 4);
+    assert_eq!(it.current_max_score(), 0.5);
+    assert_eq!(
+        it.current_block_bound(),
+        Some(BlockBound {
+            last_doc_id: 4,
+            max_score: 0.5
+        }),
+    );
 }
 
 #[test]
