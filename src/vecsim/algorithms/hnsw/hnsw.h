@@ -197,6 +197,8 @@ protected:
     HNSWIndex() = delete;                  // default constructor is disabled.
     HNSWIndex(const HNSWIndex &) = delete; // default (shallow) copy constructor is disabled.
     size_t getRandomLevel(double reverse_size);
+    bool markNeighborIfUnvisited(idType id, tag_t *tags, tag_t visited_tag) const noexcept;
+    const char *prefetchNeighbor(idType id, const tag_t *tags) const noexcept;
     template <typename Visitor>
     void forEachUnvisitedNeighbor(const ElementLevelData &node_level, tag_t *elements_tags,
                                   tag_t visited_tag, Visitor &&visit) const;
@@ -326,7 +328,7 @@ public:
     VecSimIndexBasicInfo basicInfo() const override;
     VecSimDebugInfoIterator *debugInfoIterator() const override;
     bool preferAdHocSearch(size_t subsetSize, size_t k, bool initial_check) const override;
-    const char *getDataByInternalId(idType internal_id) const;
+    const char *getDataByInternalId(idType internal_id) const noexcept;
     ElementGraphData *getGraphDataByInternalId(idType internal_id) const;
     ElementLevelData &getElementLevelData(idType internal_id, size_t level) const;
     ElementLevelData &getElementLevelData(ElementGraphData *element, size_t level) const;
@@ -527,7 +529,7 @@ labelType HNSWIndex<DataType, DistType>::getEntryPointLabel() const {
 }
 
 template <typename DataType, typename DistType>
-const char *HNSWIndex<DataType, DistType>::getDataByInternalId(idType internal_id) const {
+const char *HNSWIndex<DataType, DistType>::getDataByInternalId(idType internal_id) const noexcept {
     // `vectors` is always a DataBlocksContainer; skip the RawDataContainer vtable on the hot path.
     return static_cast<const DataBlocksContainer *>(this->vectors)
         ->DataBlocksContainer::getElement(internal_id);
@@ -734,6 +736,47 @@ void HNSWIndex<DataType, DistType>::emplaceToHeap(
     heap.emplace(dist, getExternalLabel(id));
 }
 
+template <typename DataType, typename DistType>
+bool HNSWIndex<DataType, DistType>::markNeighborIfUnvisited(idType id, tag_t *tags,
+                                                            tag_t visited_tag) const noexcept {
+    if (tags[id] == visited_tag || isInProcess(id))
+        return false;
+    tags[id] = visited_tag;
+    return true;
+}
+
+template <typename DataType, typename DistType>
+const char *HNSWIndex<DataType, DistType>::prefetchNeighbor(idType id,
+                                                            const tag_t *tags) const noexcept {
+    __builtin_prefetch(tags + id);
+    const char *data = getDataByInternalId(id);
+    __builtin_prefetch(data);
+    return data;
+}
+
+namespace hnsw {
+// A smaller step than the real line repeats prefetches. A larger step skips lines.
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t CACHE_LINE_SIZE = 128; // Apple M-series
+#else
+inline constexpr size_t CACHE_LINE_SIZE = 64; // x86, Arm Neoverse (Graviton, Grace, Ampere)
+#endif
+
+// Packed vectors may start partway through a cache line. A whole-vector prefetch covers
+// every line from the one holding the first byte through the one holding the last.
+inline void prefetchVector(const char *data, size_t vector_size, bool whole,
+                           size_t prefix_lines) noexcept {
+    const uintptr_t address = std::bit_cast<uintptr_t>(data);
+    const uintptr_t first = address / CACHE_LINE_SIZE;
+    const uintptr_t last = (address + vector_size - 1) / CACHE_LINE_SIZE;
+    const size_t lines = whole ? last - first + 1 : prefix_lines;
+    // Counting lines keeps GCC from dropping the loop when the end is capped at run time.
+    for (size_t i = 0; i < lines; i++) {
+        __builtin_prefetch(std::bit_cast<const char *>((first + i) * CACHE_LINE_SIZE));
+    }
+}
+} // namespace hnsw
+
 // Calls `visit(candidate_id, candidate_data)`, in link order, for every neighbor in `node_level`
 // that is neither visited nor in process, marking each one visited first. The caller holds the
 // node's links lock.
@@ -746,13 +789,6 @@ void HNSWIndex<DataType, DistType>::forEachUnvisitedNeighbor(const ElementLevelD
                                                              tag_t *elements_tags,
                                                              tag_t visited_tag,
                                                              Visitor &&visit) const {
-    // The prefetch step. A wrong value only costs speed: a smaller step than the real line
-    // repeats prefetches of the same line, a larger one skips lines.
-#if defined(__APPLE__) && defined(__aarch64__)
-    constexpr size_t CACHE_LINE_SIZE = 128; // Apple M-series
-#else
-    constexpr size_t CACHE_LINE_SIZE = 64; // x86, Arm Neoverse (Graviton, Grace, Ampere)
-#endif
     constexpr size_t VECTOR_PREFETCH_AHEAD = 4;
     constexpr size_t BATCH_SIZE = 64;
     const size_t num_links = node_level.getNumLinks();
@@ -760,51 +796,25 @@ void HNSWIndex<DataType, DistType>::forEachUnvisitedNeighbor(const ElementLevelD
         return;
     }
 
-    auto markIfUnvisited = [this, elements_tags, visited_tag](idType id) {
-        if (elements_tags[id] == visited_tag || isInProcess(id))
-            return false;
-        elements_tags[id] = visited_tag;
-        return true;
-    };
-
     if (neighborPrefetchBytes == 0) {
-        auto prefetchNeighbor = [this, elements_tags](idType id) {
-            __builtin_prefetch(elements_tags + id);
-            const char *data = getDataByInternalId(id);
-            __builtin_prefetch(data);
-            return data;
-        };
         idType id = node_level.getLinkAtPos(0);
-        const char *data = prefetchNeighbor(id);
+        const char *data = prefetchNeighbor(id, elements_tags);
         for (size_t j = 1; j < num_links; ++j) {
             const idType next = node_level.getLinkAtPos(j);
-            const char *nextData = prefetchNeighbor(next);
-            if (markIfUnvisited(id))
+            const char *nextData = prefetchNeighbor(next, elements_tags);
+            if (markNeighborIfUnvisited(id, elements_tags, visited_tag))
                 visit(id, data);
             id = next;
             data = nextData;
         }
-        if (markIfUnvisited(id))
+        if (markNeighborIfUnvisited(id, elements_tags, visited_tag))
             visit(id, data);
         return;
     }
 
-    // Vectors are packed back to back in their block, so a vector need not start on a cache line:
-    // a whole-vector prefetch covers every line its bytes touch, from the line holding its first
-    // byte to the line holding its last. The loop counts lines rather than comparing addresses;
-    // GCC dropped an address-range form of it when the end was capped at run time.
     const size_t vector_size = this->getStoredDataSize();
     const bool whole = vector_size == neighborPrefetchBytes;
-    const size_t prefixLines = neighborPrefetchBytes / CACHE_LINE_SIZE;
-    auto prefetchVector = [vector_size, whole, prefixLines](const char *data) {
-        const uintptr_t address = std::bit_cast<uintptr_t>(data);
-        const uintptr_t first = address / CACHE_LINE_SIZE;
-        const uintptr_t last = (address + vector_size - 1) / CACHE_LINE_SIZE;
-        const size_t lines = whole ? last - first + 1 : prefixLines;
-        for (size_t i = 0; i < lines; i++) {
-            __builtin_prefetch(std::bit_cast<const char *>((first + i) * CACHE_LINE_SIZE));
-        }
-    };
+    const size_t prefix_lines = neighborPrefetchBytes / hnsw::CACHE_LINE_SIZE;
 
     std::array<idType, BATCH_SIZE> batch;
     for (size_t start = 0; start < num_links; start += BATCH_SIZE) {
@@ -812,16 +822,17 @@ void HNSWIndex<DataType, DistType>::forEachUnvisitedNeighbor(const ElementLevelD
         size_t batch_size = 0;
         for (size_t j = start; j < end; j++) {
             const idType id = node_level.getLinkAtPos(j);
-            if (markIfUnvisited(id))
+            if (markNeighborIfUnvisited(id, elements_tags, visited_tag))
                 batch[batch_size++] = id;
         }
 
         for (size_t i = 0; i < std::min(batch_size, VECTOR_PREFETCH_AHEAD); i++) {
-            prefetchVector(getDataByInternalId(batch[i]));
+            hnsw::prefetchVector(getDataByInternalId(batch[i]), vector_size, whole, prefix_lines);
         }
         for (size_t i = 0; i < batch_size; i++) {
             if (i + VECTOR_PREFETCH_AHEAD < batch_size) {
-                prefetchVector(getDataByInternalId(batch[i + VECTOR_PREFETCH_AHEAD]));
+                hnsw::prefetchVector(getDataByInternalId(batch[i + VECTOR_PREFETCH_AHEAD]),
+                                     vector_size, whole, prefix_lines);
             }
             visit(batch[i], getDataByInternalId(batch[i]));
         }

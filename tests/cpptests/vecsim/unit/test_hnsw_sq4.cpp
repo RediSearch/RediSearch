@@ -614,3 +614,53 @@ TEST(HNSWNeighborScanTest, packedPrefetchBoundariesSurviveReload) {
     }
 }
 } // namespace
+
+TEST(HNSWSQ4NeighborScanTest, skipsUnavailableNeighbors) {
+    // The small vector uses batched prefetch on x86 and Linux Arm. The wide vector uses
+    // one-neighbor lookahead on all platforms.
+    for (size_t dim : {32, 16384}) {
+        SCOPED_TRACE(dim);
+        HNSWParams params = sq4_params(VecSimMetric_L2, false, dim, {});
+        IndexPtr index(test_utils::CreateNewIndex(params, VecSimType_FLOAT32), VecSimIndex_Free);
+        auto *hnsw = dynamic_cast<HNSWIndex<float, float> *>(index.get());
+        ASSERT_NE(hnsw, nullptr);
+        std::vector<float> query(dim, 0.0f);
+        std::vector<float> row(dim);
+        auto check_neighbors = [&](const std::vector<size_t> &labels) {
+            Results expected;
+            for (size_t label : labels) {
+                expected.emplace_back(label, (label + 1) * (label + 1) * dim);
+            }
+            EXPECT_EQ(top_k(index.get(), query.data(), 3), expected);
+            runRangeQueryTest(
+                index.get(), query.data(), 16 * dim,
+                [&](size_t label, double score, size_t rank) {
+                    EXPECT_EQ(std::make_pair(label, score), expected.at(rank));
+                },
+                labels.size(), BY_SCORE);
+        };
+
+        std::vector<size_t> labels;
+        for (size_t label = 0; label < 3; label++) {
+            std::fill(row.begin(), row.end(), float(label + 1));
+            ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), label), 1);
+            ASSERT_EQ(hnsw->getElementLevelData(hnsw->getEntryPointLabel(), 0).getNumLinks(),
+                      label);
+            labels.push_back(label);
+            check_neighbors(labels);
+        }
+
+        const auto entry = hnsw->getEntryPointLabel();
+        const auto &links = hnsw->getElementLevelData(entry, 0);
+        const auto deleted = links.getLinkAtPos(0);
+        const auto in_process = links.getLinkAtPos(1);
+        // Model an insertion that has linked this node into the graph and still owns its
+        // IN_PROCESS flag. Keep the edge to the deleted node available for traversal.
+        hnsw->markAs<IN_PROCESS>(in_process);
+        ASSERT_EQ(hnsw->markDelete(deleted).size(), 1);
+        check_neighbors({entry});
+
+        hnsw->unmarkInProcess(in_process);
+        check_neighbors({std::min<size_t>(entry, in_process), std::max<size_t>(entry, in_process)});
+    }
+}
