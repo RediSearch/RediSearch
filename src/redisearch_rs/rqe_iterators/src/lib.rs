@@ -483,26 +483,23 @@ pub static SEARCH_ENTERPRISE_ITERATORS: OnceLock<Box<dyn SearchEnterpriseIterato
 /// `createQueryView` for the same `index`, which must remain valid for the lifetime of the
 /// returned iterator. It is what makes every iterator created for one query agree on which
 /// documents the query can see; there is no fallback for reading without one.
+///
+/// Every returned iterator's suspended form must uphold the [`RQEIteratorBoxed::Suspended`]
+/// invariant: the query pipeline suspends disk iterators across spec read-lock releases, and
+/// soundness rests on that backend's implementation.
 pub trait SearchEnterpriseIterators: Send + Sync {
     /// Iterate over all the documents in the index. Each document in the iterator will have the
     /// given weight.
     ///
     /// On failure, the implementation populates `status` (when present) with the cause before
     /// returning `Err`.
-    ///
-    /// The returned iterator must answer [`RQEIterator::last_doc_id`],
-    /// [`RQEIterator::num_estimated`] and
-    /// [`ProfilePrint::print_profile`](profile_print::ProfilePrint::print_profile) from cached
-    /// state, and drop, without touching `index`:
-    /// while it is suspended (see [`DiskWildcardSuspended`](wildcard::DiskWildcardSuspended)),
-    /// these run with the index spec lock released.
     fn new_wildcard_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         weight: f64,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
         status: Option<&mut QueryError>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// Iterate over all the terms in the index, loading offset data for each document.
     ///
@@ -521,7 +518,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         weight: f64,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// Iterate over all the terms in the index, skipping offset data for efficiency.
     ///
@@ -540,7 +537,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         weight: f64,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// Iterate over documents matching one tag value at the given field index.
     ///
@@ -554,7 +551,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         weight: f64,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// Iterate over documents missing the given schema field.
     ///
@@ -564,7 +561,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         field_index: FieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// Iterate over the entries of the numeric index at the given field index whose value
     /// matches `filter`.
@@ -574,7 +571,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         filter: &NumericFilter,
         field_index: FieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// Iterate over the entries of the geo (numeric-encoded geohash) index at
     /// the given field index whose `(lon, lat)` falls within the radius
@@ -591,5 +588,5 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         gf: &'index mut ffi::GeoFilter,
         field_index: ffi::t_fieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
-    ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
+    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 }

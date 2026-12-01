@@ -71,8 +71,8 @@ pub(crate) fn eval<'index>(
         )
     };
     match outcome {
-        NewNotIterator::ReducedWildcard(wc) => Evaluated::RustLeaf(Box::new(wc)),
-        NewNotIterator::ReducedEmpty(empty) => Evaluated::RustLeaf(Box::new(empty)),
+        NewNotIterator::ReducedWildcard(wc) => Evaluated::rust_leaf(wc),
+        NewNotIterator::ReducedEmpty(empty) => Evaluated::rust_leaf(empty),
         NewNotIterator::Not(it) => {
             Evaluated::RustCompound(RQEIteratorWrapper::boxed_new_compound(it))
         }
