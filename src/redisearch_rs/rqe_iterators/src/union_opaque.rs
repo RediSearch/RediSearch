@@ -211,6 +211,11 @@ impl<'query, Rf: Ref, I> RawUnionOpaque<'query, Rf, I> {
     pub fn child_at(&self, idx: usize) -> Option<&I> {
         delegate_variant_ref!(self, child_at, idx)
     }
+
+    /// Returns every child still held, skipping removed ones.
+    pub fn children(&self) -> Vec<&I> {
+        delegate_variant_ref!(self, children)
+    }
 }
 
 impl<'index, I: RQEIterator<'index>> UnionOpaque<'index, I> {
@@ -339,12 +344,10 @@ where
 
         if print_full {
             let mut arr = map.kv_array(c"Child iterators");
-            for i in 0..num_children {
-                if let Some(child) = self.child_at(i) {
-                    let mut child_map = arr.map();
-                    let mut child_ctx = ctx.child_ctx();
-                    child.print_profile(&mut child_map, &mut child_ctx);
-                }
+            for child in self.children() {
+                let mut child_map = arr.map();
+                let mut child_ctx = ctx.child_ctx();
+                child.print_profile(&mut child_map, &mut child_ctx);
             }
         } else {
             let msg = format!("The number of iterators in the union is {num_children}");
