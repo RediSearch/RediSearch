@@ -73,7 +73,7 @@ inline VecSimIndex *NewIndex(const TieredIndexParams *params) {
     VecSimParams backend_params = *params->primaryIndexParams;
     vecsim_stl::vector<float> initial_mean(management_layer_allocator);
     if (RequiresQuantizationTraining(params)) {
-        // Allocate the final SQ8 WithMean layout now. The factory copies this temporary mean;
+        // Allocate the final mean-centered layout now. The factory copies this temporary mean;
         // tiered keeps the graph empty until it installs the mean accumulated from FLAT.
         initial_mean.resize(hnsw_params.dim, 0.0f);
         backend_params.algoParams.hnswParams.quantParams = initial_mean.data();

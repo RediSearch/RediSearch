@@ -103,7 +103,7 @@ private:
 public:
     // Writer-only operation: install the mean once, before any stored vector, under the
     // exclusive tiered main lock and before submitting insertion jobs. The backend must have
-    // its final SQ8 WithNorm components; the caller owns and enforces the one-time transition.
+    // its final mean-centered components. The caller enforces the one-time transition.
     // A quantizer that learns storedDataSize from data needs deferred backend creation.
     void setQuantizationMean(std::span<const float> mean) noexcept {
         assert(this->isQuantized && curElementCount == 0 && mean.size() == this->dim);
