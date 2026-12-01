@@ -17,9 +17,10 @@ use std::rc::Rc;
 
 use index_result::RSIndexResult;
 use inverted_index::NumericFilter;
-use numeric_range_tree::RangeWindow;
+use numeric_range_tree::{RangeCoverage, RangeWindow};
 use numeric_score_source::{
-    DiskRangeIndex, NumericScoreSource, new_numeric_top_k_filtered, new_numeric_top_k_unfiltered,
+    DiskRangeIndex, NumericRangeIndex, NumericScoreSource, new_numeric_top_k_filtered,
+    new_numeric_top_k_unfiltered,
 };
 use redis_reply::MapBuilder;
 use rqe_core::DocId;
@@ -72,37 +73,24 @@ impl MockDiskRanges {
 }
 
 impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
-    fn find_windowed(
-        &mut self,
-        filter: &NumericFilter,
-        window: RangeWindow,
-    ) -> Vec<DiskNumericRange> {
-        let mut order: Vec<usize> = (0..self.buckets.len())
-            .filter(|&i| {
-                self.buckets[i]
-                    .iter()
-                    .any(|&(_, v)| Self::admits(filter, v))
+    fn find(&mut self, filter: &NumericFilter) -> Vec<DiskNumericRange> {
+        let mut found: Vec<DiskNumericRange> = self
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|(_, bucket)| bucket.iter().any(|&(_, v)| Self::admits(filter, v)))
+            .map(|(id, bucket)| DiskNumericRange {
+                id: id as u64,
+                num_docs: bucket.len(),
+                coverage: if bucket.iter().all(|&(_, v)| Self::admits(filter, v)) {
+                    RangeCoverage::Whole
+                } else {
+                    RangeCoverage::Partial
+                },
             })
             .collect();
         if !filter.ascending {
-            order.reverse();
-        }
-        // `NumericRangeTree::find_windowed` semantics: count ranges in order,
-        // keep those ending past `offset`, stop once `offset + limit` are counted.
-        let mut total = 0;
-        let mut found = Vec::new();
-        for id in order {
-            if window.limit != 0 && total >= window.offset.saturating_add(window.limit) {
-                break;
-            }
-            let num_docs = self.buckets[id].len();
-            total += num_docs;
-            if total > window.offset {
-                found.push(DiskNumericRange {
-                    id: id as u64,
-                    num_docs,
-                });
-            }
+            found.reverse();
         }
         found
     }
@@ -384,5 +372,56 @@ fn multivalue_disk_doc_is_scored_once_on_its_best_value() {
             sorted_by_doc(brute_force(&entries, None, k, ascending)),
             "ascending: {ascending}"
         );
+    }
+}
+
+/// Docs `0..100` with `doc = value`, in buckets of ten consecutive values.
+fn ten_buckets() -> DiskRangeIndex<'static> {
+    let entries: Vec<(DocId, f64)> = (0..100).map(|id| (id, id as f64)).collect();
+    DiskRangeIndex::new(Box::new(MockDiskRanges::new(&entries, 10).0))
+}
+
+fn window_ids(
+    index: &mut DiskRangeIndex<'_>,
+    filter: &NumericFilter,
+    window: RangeWindow,
+) -> Vec<u64> {
+    index
+        .find_windowed(filter, window)
+        .into_iter()
+        .map(|range| range.id)
+        .collect()
+}
+
+#[test]
+fn a_partially_covered_first_range_does_not_fill_the_window() {
+    let mut index = ten_buckets();
+    let window = RangeWindow {
+        offset: 0,
+        limit: 10,
+    };
+    let partial = NumericFilter {
+        min: 5.0,
+        ..full_range(true)
+    };
+    // Bucket 0 holds only five matches, so the window also takes bucket 1.
+    assert_eq!(window_ids(&mut index, &partial, window), [0, 1]);
+    assert_eq!(window_ids(&mut index, &full_range(true), window), [0]);
+}
+
+#[test]
+fn successive_windows_tile_the_ranges() {
+    let mut index = ten_buckets();
+    for ascending in [true, false] {
+        let filter = full_range(ascending);
+        let mut tiled = Vec::new();
+        for offset in (0..100).step_by(30) {
+            let window = RangeWindow { offset, limit: 30 };
+            tiled.extend(window_ids(&mut index, &filter, window));
+        }
+        let mut all = window_ids(&mut index, &filter, RangeWindow::UNBOUNDED);
+        assert_eq!(tiled, all, "ascending: {ascending}");
+        all.sort_unstable();
+        assert_eq!(all, (0..10).collect::<Vec<_>>());
     }
 }

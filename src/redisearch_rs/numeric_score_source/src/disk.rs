@@ -11,7 +11,7 @@
 
 use index_result::RSIndexResult;
 use inverted_index::NumericFilter;
-use numeric_range_tree::RangeWindow;
+use numeric_range_tree::{RangeWindow, WindowCursor};
 use rqe_core::DocId;
 use rqe_iterators::{
     RQEIterator, RQEIteratorError, SkipToOutcome, TypeErasedRQEIterator,
@@ -38,7 +38,16 @@ impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
     type Batch = DiskScoreBatch<'index>;
 
     fn find_windowed(&mut self, filter: &NumericFilter, window: RangeWindow) -> Vec<Self::Range> {
-        self.0.find_windowed(filter, window)
+        let mut ranges = self.0.find(filter);
+        let mut cursor = WindowCursor::new(window);
+        // `retain` visits in order, so this walks the ranges as the tree's
+        // traversal does, skipping empty ones like it.
+        ranges.retain(|range| {
+            !cursor.is_covered()
+                && range.num_docs > 0
+                && cursor.admit(range.num_docs, range.coverage)
+        });
+        ranges
     }
 
     unsafe fn range_num_docs(&self, range: Self::Range) -> usize {

@@ -17,7 +17,7 @@ use inverted_index::NumericFilter;
 
 use super::NumericRangeTree;
 use crate::arena::{NodeArena, NodeIndex};
-use crate::window::RangeWindow;
+use crate::window::{RangeCoverage, RangeWindow, WindowCursor};
 use crate::{NumericRange, NumericRangeNode};
 
 impl NumericRangeTree {
@@ -117,7 +117,7 @@ impl NumericRangeTree {
 
             // If the range is completely contained in the search bounds, add it
             if contained {
-                if cursor.admit(num_docs as usize) {
+                if cursor.admit(num_docs as usize, RangeCoverage::Whole) {
                     found.push(node_idx);
                 }
                 return;
@@ -174,56 +174,11 @@ impl NumericRangeTree {
                 }
             }
             NumericRangeNode::Leaf(leaf) => {
-                // This range only overlaps the filter, so an unknown number of its
-                // documents sit outside it. Counting them all could cover `limit` on
-                // the very first range, ending the traversal before a single match is
-                // collected. `1` — the smallest count that still admits the range —
-                // errs the other way, returning too many ranges rather than too few.
-                let num_docs = if cursor.at_window_start() {
-                    1
-                } else {
-                    leaf.range.num_docs() as usize
-                };
-                if cursor.admit(num_docs) {
+                // Only overlapping, or the containment check above returned.
+                if cursor.admit(leaf.range.num_docs() as usize, RangeCoverage::Partial) {
                     found.push(node_idx);
                 }
             }
         }
-    }
-}
-
-/// Position of a traversal within its [`RangeWindow`].
-///
-/// Counts the documents passed so far and decides from that which ranges to
-/// keep. An unbounded window keeps every range and counts nothing.
-struct WindowCursor {
-    window: RangeWindow,
-    /// Documents passed so far.
-    total: usize,
-}
-
-impl WindowCursor {
-    const fn new(window: RangeWindow) -> Self {
-        Self { window, total: 0 }
-    }
-
-    /// Whether the end of the window is reached and the traversal can stop.
-    const fn is_covered(&self) -> bool {
-        self.window.limit > 0 && self.total >= self.window.offset.saturating_add(self.window.limit)
-    }
-
-    /// Whether the next range counted will be the first one kept.
-    const fn at_window_start(&self) -> bool {
-        self.total == 0 && self.window.offset == 0
-    }
-
-    /// Count a range's documents, returning whether the range sits past `offset`
-    /// and must be kept.
-    const fn admit(&mut self, num_docs: usize) -> bool {
-        if !self.window.is_bounded() {
-            return true;
-        }
-        self.total += num_docs;
-        self.total > self.window.offset
     }
 }
