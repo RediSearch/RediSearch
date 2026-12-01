@@ -455,7 +455,14 @@ def decide(floor: dict, claude: dict | None, labels: Iterable[str]) -> dict:
     body = "\n".join(lines)
     if len(body) > MAX_COMMENT:
         body = body[:MAX_COMMENT] + "\n\n*Truncated.*"
-    return {"tier": final.name, "labels": final_labels, "add": add, "remove": remove, "body": body}
+    return {
+        "tier": final.name,
+        "labels": final_labels,
+        "add": add,
+        "remove": remove,
+        "marker": MARKER,
+        "body": body,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
