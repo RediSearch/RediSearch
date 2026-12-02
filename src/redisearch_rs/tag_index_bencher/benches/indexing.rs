@@ -15,6 +15,15 @@ use tag_index::{DocIdEncoding, InMemoryMode, Tag, TagIndex};
 extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
+struct CTagIndex(*mut ffi::TagIndex);
+
+impl Drop for CTagIndex {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns the allocation returned by NewTagIndex.
+        unsafe { ffi::TagIndex_Free(self.0) };
+    }
+}
+
 fn indexing(c: &mut Criterion) {
     let documents = [
         [c"red", c"infrared", c"blue", c"red"],
@@ -33,7 +42,8 @@ fn indexing(c: &mut Criterion) {
         group.bench_function("c", |b| {
             b.iter(|| {
                 // SAFETY: a null disk handle selects memory mode, which does not use the field ID.
-                let index = unsafe { ffi::NewTagIndex(null_mut(), 0, with_suffix) };
+                let owner = CTagIndex(unsafe { ffi::NewTagIndex(null_mut(), 0, with_suffix) });
+                let index = owner.0;
                 // SAFETY: counters, bitfields and nullable pointers can be zeroed.
                 let mut stats: ffi::IndexStats = unsafe { std::mem::zeroed() };
                 for id in 1..=N {
@@ -51,8 +61,6 @@ fn indexing(c: &mut Criterion) {
                     // SAFETY: the index, strings and statistics are still live for commit.
                     unsafe { ffi::TagIndex_Commit(index, ctx.values, ctx.n, ctx.stats) };
                 }
-                // SAFETY: this is the only owner and all writes are complete.
-                unsafe { ffi::TagIndex_Free(index) };
                 black_box((stats.numRecords, stats.invertedSize))
             })
         });
