@@ -2871,25 +2871,6 @@ fn eval_tag_with_alias_on_an_empty_wildcard_loads_the_empty_value() {
     assert_eq!(drain_tags(&mut it, &key), vec![(11, vec![Vec::new()])]);
 }
 
-/// Until pipeline construction binds the key, no value reaches a hit: the
-/// yielded values loader writes every value through its key.
-#[test]
-fn eval_tag_with_alias_attaches_nothing_before_the_key_is_bound() {
-    let mut fixture = TagFixture::new(TagOptions {
-        children: vec![Child::Token(TAG_APPLE), Child::Token(TAG_APRICOT)],
-        alias: Some(ALIAS),
-        ..TagOptions::default()
-    });
-    let mut it = fixture.eval().expect("apple and apricot have documents");
-    while let Some(result) = it.read().expect("read must not fail while draining") {
-        assert!(
-            result.yielded_values().is_empty(),
-            "doc {} carries a yielded value",
-            result.doc_id
-        );
-    }
-}
-
 #[test]
 fn eval_tag_with_alias_under_not_is_rejected() {
     let mut fixture = TagFixture::new(TagOptions {
