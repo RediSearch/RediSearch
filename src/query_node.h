@@ -68,6 +68,22 @@ typedef struct {
   struct NumericFilter *nf;
 } QueryNumericNode;
 
+/* One bracket of a `@field[tag]...:[min max]` condition: a TAG value, as typed (still escaped) or as
+ * a parameter resolved to. NUL-terminated, owned by the node. */
+typedef struct {
+  char *str;
+  size_t len;
+} QueryCompositeTag;
+
+/* A `@field[tag][tag]:[min max]` node: the records of a COMPOSITE field whose TAG attributes equal
+ * `tags`, in schema order, and whose number is in the filter's range. The tags are kept small and on
+ * the heap so that the node union does not grow. */
+typedef struct {
+  struct NumericFilter *nf;  // the range; `nf->fieldIndex` is the COMPOSITE field
+  QueryCompositeTag *tags;
+  uint8_t numTags;
+} QueryCompositeNode;
+
 typedef struct {
   struct GeoFilter *gf;
 } QueryGeofilterNode;
@@ -148,6 +164,7 @@ typedef struct RSQueryNode {
     QueryTokenNode tn;
     QueryUnionNode un;
     QueryNumericNode nn;
+    QueryCompositeNode cn;
     QueryGeofilterNode gn;
     QueryGeometryNode gmn;
     QueryIdFilterNode fn;

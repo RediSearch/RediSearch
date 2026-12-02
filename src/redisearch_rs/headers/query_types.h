@@ -28,6 +28,7 @@
 #define QN_NULL            QueryNodeType_Null
 #define QN_MISSING         QueryNodeType_Missing
 #define QN_SPARSE_VECTOR   QueryNodeType_SparseVector
+#define QN_COMPOSITE       QueryNodeType_Composite
 #define QN_MAX             QueryNodeType_Max
 
 /* Backward-compatible aliases for C code that uses the old enum constant names. */
@@ -198,7 +199,11 @@ enum QueryNodeType
   QueryNodeType_Null = 17,
   QueryNodeType_Missing = 18,
   QueryNodeType_SparseVector = 19,
-  QueryNodeType_Max = 20,
+  /**
+   * A `@field[tag]…:[min max]` condition on a COMPOSITE field.
+   */
+  QueryNodeType_Composite = 20,
+  QueryNodeType_Max = 21,
 };
 #ifndef __cplusplus
 typedef uint32_t QueryNodeType;

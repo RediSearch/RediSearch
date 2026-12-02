@@ -78,6 +78,10 @@ QueryNode *NewPhraseNode(int exact);
 QueryNode *NewPrefixNode_WithParams(QueryParseCtx *q, QueryToken *qt, bool prefix, bool suffix);
 QueryNode *NewFuzzyNode_WithParams(QueryParseCtx *q, QueryToken *qt, int maxDist);
 QueryNode *NewNumericNode(QueryParam *p, const FieldSpec *fs);
+/* A `@field[key]…:[min max]` condition on a COMPOSITE field: `numKeys` bracket tokens and the
+ * range `p`, which this takes over. `fs` is NULL when parsing without a spec. */
+QueryNode *NewCompositeNode_WithParams(QueryParseCtx *q, QueryToken *keys, size_t numKeys,
+                                       QueryParam *p, const FieldSpec *fs);
 QueryNode *NewGeometryNode_FromWkt_WithParams(struct QueryParseCtx *q, const char *predicate, size_t len, QueryToken *wkt);
 QueryNode *NewGeofilterNode(QueryParam *p);
 QueryNode *NewVectorNode_WithParams(struct QueryParseCtx *q, VectorQueryType type, QueryToken *value, QueryToken *vec);
