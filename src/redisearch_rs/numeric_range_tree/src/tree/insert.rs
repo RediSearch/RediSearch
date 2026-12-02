@@ -289,12 +289,12 @@ impl<K: RangeKey> RangeTree<K> {
         }
     }
 
-    /// Split a leaf node into two children at the median value.
+    /// Split a leaf node into two children at its [split point](RangeKey::split_point).
     ///
     /// # Algorithm
     ///
-    /// 1. Compute the median value from the range's entries.
-    /// 2. If the median equals the minimum value, adjust it to the next
+    /// 1. Compute the split point from the range's entries.
+    /// 2. If the split point equals the minimum value, adjust it to the next
     ///    representable f64 (`nextafter(median, INFINITY)` equivalent) to
     ///    ensure at least one entry goes to the left child.
     /// 3. Create two new leaf children and insert them into the arena.
@@ -326,7 +326,7 @@ impl<K: RangeKey> RangeTree<K> {
             .take_range()
             .expect("node to split must have a range");
         let split = {
-            let split = Self::compute_median(&parent_range);
+            let split = Self::compute_split_point(&parent_range);
             if split == parent_range.min_val() {
                 // Make sure the split is not the same as the min value
                 // Use the next key greater than split
@@ -405,8 +405,8 @@ impl<K: RangeKey> RangeTree<K> {
         rv.num_leaves_delta += 1; // Split one leaf into two = +1 leaf
     }
 
-    /// Compute the median value from a range's entries.
-    fn compute_median(range: &KeyRange<K>) -> K {
+    /// The split point [`RangeKey::split_point`] picks for a range's entries.
+    fn compute_split_point(range: &KeyRange<K>) -> K {
         let num_entries = range.num_entries();
         if num_entries == 0 {
             return K::ORIGIN;
@@ -422,9 +422,7 @@ impl<K: RangeKey> RangeTree<K> {
             values.push(unsafe { K::from_result(&result) });
         }
 
-        let mid = values.len() / 2;
-        values.select_nth_unstable_by(mid, K::total_cmp);
-        values[mid]
+        K::split_point(&mut values)
     }
 
     /// Remove the range from a node (for GC or depth trimming).

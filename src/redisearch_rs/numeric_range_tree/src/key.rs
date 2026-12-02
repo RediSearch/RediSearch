@@ -73,6 +73,23 @@ pub trait RangeKey:
     /// The value the cardinality estimator hashes for `self`.
     fn hll_item(self) -> Self::HllItem;
 
+    /// Where a leaf holding `keys` splits: keys below the returned threshold go left. `keys`
+    /// may be reordered.
+    ///
+    /// The median, by default. A key type may move the threshold to a key it would rather
+    /// keep apart from its neighbours, as long as some of `keys` sorts below it; the split
+    /// bumps a threshold equal to the smallest key by [`RangeKey::next_up`].
+    ///
+    /// # Panics
+    ///
+    /// When `keys` is empty.
+    #[inline]
+    fn split_point(keys: &mut [Self]) -> Self {
+        let mid = keys.len() / 2;
+        keys.select_nth_unstable_by(mid, Self::total_cmp);
+        keys[mid]
+    }
+
     /// The key of a record a reader of [`RangeKey::Index`] decoded into `result`.
     ///
     /// # Safety
