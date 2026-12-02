@@ -12,11 +12,35 @@ use std::ptr::NonNull;
 use ffi::{GeoDistance, GeoFilter, QueryIterator, RedisSearchCtx};
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use geo::hash::InvalidWGS84Coordinates;
+use geo::{DistanceUnit, RadiusFilter};
 use inverted_index::NumericFilter;
 use numeric_range_tree::NumericRangeTree;
+use query_error::{QueryError, QueryErrorCode};
 use query_types::QueryNodeType;
 
 use crate::{NumericIteratorVariant, c2rust::CRQEIterator, union_opaque::build_union};
+
+/// Construct the exact radius predicate, recording any syntax error in `status`.
+pub fn validate_geo_radius(filter: &GeoFilter, status: &mut QueryError) -> Option<RadiusFilter> {
+    RadiusFilter::new(
+        filter.lon,
+        filter.lat,
+        filter.radius,
+        geo_distance_unit(filter.unitType),
+    )
+    .inspect_err(|error| status.set_error(QueryErrorCode::Syntax, &error.to_string()))
+    .ok()
+}
+
+const fn geo_distance_unit(unit: GeoDistance) -> Option<DistanceUnit> {
+    match unit {
+        ffi::GeoDistance_GEO_DISTANCE_KM => Some(DistanceUnit::Kilometres),
+        ffi::GeoDistance_GEO_DISTANCE_M => Some(DistanceUnit::Metres),
+        ffi::GeoDistance_GEO_DISTANCE_FT => Some(DistanceUnit::Feet),
+        ffi::GeoDistance_GEO_DISTANCE_MI => Some(DistanceUnit::Miles),
+        _ => None,
+    }
+}
 
 /// Error returned by [`build_geo_numeric_filters`] when the caller supplies
 /// invalid geo parameters.
@@ -71,11 +95,6 @@ pub unsafe fn build_geo_numeric_filters<'index>(
     let center = geo::hash::WGS84Coordinates::from_f64(gf.lon, gf.lat)?;
     let ranges = geo::calc_ranges(center, radius_meters);
 
-    // Allocate the `numericFilters` array in Rust and hand ownership to `*gf`.
-    // `GeoFilter_Free` releases it by calling back into Rust
-    // ([`free_geo_numeric_filters`], via the `iterators_ffi` wrapper), so the
-    // container is always reclaimed with the same Rust allocator that produced
-    // it.
     let numeric_filters = Box::into_raw(Box::new(
         [std::ptr::null_mut::<NumericFilter>(); geo::GEO_RANGE_COUNT],
     ));
@@ -116,9 +135,7 @@ pub unsafe fn build_geo_numeric_filters<'index>(
 /// must stay in lockstep with it. Each piece is reclaimed with the allocator
 /// that produced it: the array container with the Rust allocator (`Box::from_raw`
 /// undoing the `Box::into_raw`) and each entry with `NumericFilter_Free` (the C
-/// allocator `NewNumericFilter` used). C's `GeoFilter_Free` calls this — through
-/// the `iterators_ffi` `GeoFilter_FreeNumericFilters` wrapper — instead of
-/// `rm_free`, so the container is freed with the right allocator in every binary.
+/// allocator `NewNumericFilter` used).
 ///
 /// Does nothing when `filters` is [`None`].
 ///
@@ -181,6 +198,7 @@ pub unsafe fn new_geo_range_iterator<'index>(
     sctx: NonNull<ffi::RedisSearchCtx>,
     gf: &'index mut GeoFilter,
     field_ctx: &FieldFilterContext,
+    radius: RadiusFilter,
 ) -> Result<GeoFilterAndRangeIterator<'index>, GeoRangeError> {
     // SAFETY: 1. guarantees sctx is valid and non-null.
     let sctx_ref = unsafe { sctx.as_ref() };
@@ -211,7 +229,9 @@ pub unsafe fn new_geo_range_iterator<'index>(
     let mut groups: Vec<(NonNull<NumericFilter>, Vec<NumericIteratorVariant<'index>>)> = Vec::new();
     for filter in filters {
         // SAFETY: 1. and 4.
-        let variants = unsafe { NumericIteratorVariant::from_tree(tree, sctx, filter, field_ctx) };
+        let variants = unsafe {
+            NumericIteratorVariant::from_tree(tree, sctx, filter, field_ctx, Some(radius))
+        };
         if !variants.is_empty() {
             // SAFETY: filter is a shared reference stored inside gf, valid for 'index.
             groups.push((NonNull::from(filter), variants));
@@ -226,13 +246,9 @@ pub unsafe fn new_geo_range_iterator<'index>(
 
 /// Convert a [`GeoDistance`] unit to metres.
 pub fn extract_geo_unit_factor(unit: GeoDistance) -> f64 {
-    match unit {
-        ffi::GeoDistance_GEO_DISTANCE_M => 1.0,
-        ffi::GeoDistance_GEO_DISTANCE_KM => 1000.0,
-        ffi::GeoDistance_GEO_DISTANCE_FT => 0.3048,
-        ffi::GeoDistance_GEO_DISTANCE_MI => 1609.34,
-        _ => unreachable!("invalid GeoDistance unit"),
-    }
+    geo_distance_unit(unit)
+        .expect("invalid GeoDistance unit")
+        .to_metres(1.0)
 }
 
 /// Build a geo-radius iterator over all geohash sub-ranges matching `gf`.
@@ -257,6 +273,7 @@ pub fn extract_geo_unit_factor(unit: GeoDistance) -> f64 {
 pub unsafe fn build_geo_range_iterator(
     sctx: NonNull<RedisSearchCtx>,
     gf: &mut GeoFilter,
+    radius: RadiusFilter,
     min_union_iter_heap: usize,
 ) -> Option<NonNull<QueryIterator>> {
     let field_index = gf.fieldIndex;
@@ -267,7 +284,7 @@ pub unsafe fn build_geo_range_iterator(
 
     // SAFETY: preconditions (1)–(3) map directly to those of
     // `new_geo_range_iterator`.
-    let groups = unsafe { new_geo_range_iterator(sctx, gf, &field_ctx) }.ok()?;
+    let groups = unsafe { new_geo_range_iterator(sctx, gf, &field_ctx, radius) }.ok()?;
 
     let children: Vec<CRQEIterator> = groups
         .into_iter()

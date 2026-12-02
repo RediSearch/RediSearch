@@ -43,7 +43,7 @@
 #include "aggregate/aggregate_plan.h"
 #include "aggregate/expr/expression.h"
 #include "field_spec.h"
-#include "geo_index.h"
+#include "geo_ffi.h"
 #include "hiredis/sds.h"
 #include "hybrid/hybrid_cursor_mappings.h"
 #include "language.h"
@@ -594,11 +594,11 @@ static int parseQueryLegacyArgs(ArgsCursor *ac, RSSearchOptions *options, bool *
       return ARG_ERROR;
     }
   } else if (AC_AdvanceIfMatch(ac, "GEOFILTER")) {
-    LegacyGeoFilter *cur_gf = rm_new(*cur_gf);
-    array_ensure_append_1(options->legacy.geo_filters, cur_gf);
-    if (GeoFilter_LegacyParse(cur_gf, ac, hasEmptyFilterValue, status) != REDISMODULE_OK) {
+    LegacyGeoFilter cur_gf;
+    if (GeoFilter_LegacyParse(&cur_gf, ac, hasEmptyFilterValue, status) != REDISMODULE_OK) {
       return ARG_ERROR;
     }
+    array_ensure_append_1(options->legacy.geo_filters, cur_gf);
   } else {
     return ARG_UNKNOWN;
   }
@@ -1441,14 +1441,14 @@ static int applyGlobalFilters(RSSearchOptions *opts, QueryAST *ast, const RedisS
   }
   if (opts->legacy.geo_filters) {
     for (size_t ii = 0; ii < array_len(opts->legacy.geo_filters); ++ii) {
-      LegacyGeoFilter *gf = opts->legacy.geo_filters[ii];
+      LegacyGeoFilter *gf = &opts->legacy.geo_filters[ii];
 
-      const FieldSpec *fs = IndexSpec_GetField(sctx->spec, gf->field);
-      GeoFilter_SetField(&gf->base, fs);
+      const FieldSpec *fs = IndexSpec_GetFieldWithLength(sctx->spec, gf->field, strlen(gf->field));
+      GeoFilter_SetField(gf->base, fs);
       if (!fs || !FIELD_IS(fs, INDEXFLD_T_GEO)) {
         if (dialect != 1) {
           const char *generalError = fs ? "Field is not a geo field" : "Unknown Field";
-          QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_INVAL, generalError, ", field: %s", HiddenString_GetUnsafe(gf->field, NULL));
+          QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_INVAL, generalError, ", field: %s", gf->field);
           return REDISMODULE_ERR;
         } else {
           // On DIALECT 1, we keep the legacy behavior of having an empty iterator when the field is invalid
@@ -1456,15 +1456,9 @@ static int applyGlobalFilters(RSSearchOptions *opts, QueryAST *ast, const RedisS
           QAST_SetGlobalFilters(ast, &legacyOpts);
         }
       } else {
-        RS_ASSERT(gf->field);
-        // Need to free the hidden string since we pass the base pointer to the query AST
-        // And we are about to zero out the filter in the legacy filters
-        HiddenString_Free(gf->field, false);
-        gf->field = NULL;
-        QAST_GlobalFilterOptions legacyOpts = {.geo = &gf->base};
+        QAST_GlobalFilterOptions legacyOpts = {.geo = gf->base};
         QAST_SetGlobalFilters(ast, &legacyOpts);
-        opts->legacy.geo_filters[ii] = NULL;  // so AREQ_Free() doesn't free the filter itself, which is now owned
-                                              // by the query object
+        gf->base = NULL;  // The query AST now owns the filter.
       }
     }
   }
@@ -1901,7 +1895,7 @@ void AREQ_Free(AREQ *req) {
     array_free(req->searchopts.legacy.filters);
   }
   if (req->searchopts.legacy.geo_filters) {
-    array_foreach(req->searchopts.legacy.geo_filters, gf, if (gf) LegacyGeoFilter_Free(gf));
+    array_foreach(req->searchopts.legacy.geo_filters, gf, if (gf.base) GeoFilter_Free(gf.base));
     array_free(req->searchopts.legacy.geo_filters);
   }
   if (req->searchopts.params) {

@@ -155,7 +155,7 @@ fn eval_geo_no_match_yields_none() {
 
 #[test]
 fn eval_geo_invalid_radius_reports_error() {
-    // A non-positive radius fails `GeoFilter_Validate`, which reports a syntax
+    // A non-positive radius fails validation, which reports a syntax
     // error into the query status and yields no iterator.
     let mut fixture = GeoFixture::new(&[(1, PALERMO.0, PALERMO.1)], PALERMO.0, PALERMO.1, 0.0);
     assert!(

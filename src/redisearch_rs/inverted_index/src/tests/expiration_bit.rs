@@ -459,19 +459,19 @@ fn numeric(doc_id: DocId, has_exp: bool) -> RSIndexResult<'static> {
 #[test]
 fn numeric_seek_reports_expiration_bit_across_blocks() {
     let mut ii = InvertedIndex::<Numeric>::new(IndexFlags_Index_StoreNumeric);
-    // Six blocks' worth of docs, small enough for miri. Every third doc in the upper half has a
-    // TTL, so the lower three blocks have no bitset and the upper three do.
+    // Miri uses fewer full blocks; only the upper half needs expiration bitsets.
+    let blocks = if cfg!(miri) { 4 } else { 6 };
     let per_block = DocId::from(<Numeric as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
-    let last = 6 * per_block;
+    let last = blocks as DocId * per_block;
     let has_exp = |doc_id: DocId| doc_id > last / 2 && doc_id.is_multiple_of(3);
     for doc_id in 1..=last {
         ii.add_record(&numeric(doc_id, has_exp(doc_id))).unwrap();
     }
-    assert_eq!(ii.number_of_blocks(), 6);
+    assert_eq!(ii.number_of_blocks(), blocks);
     for i in 0..ii.number_of_blocks() {
         assert_eq!(
             ii.expiration[i].mem_usage() > 0,
-            i >= 3,
+            i >= blocks / 2,
             "bitset presence of block {i}"
         );
     }
@@ -480,7 +480,9 @@ fn numeric_seek_reports_expiration_bit_across_blocks() {
     // included so the end of the index is checked too.
     let mut reader = ii.reader();
     let mut result = numeric(0, false);
-    for target in (1..=last).step_by(7).chain([last]) {
+    // Miri's smaller fixture would otherwise consume the final doc before the final seek.
+    let end = if cfg!(miri) { last - 2 } else { last };
+    for target in (1..=end).step_by(7).chain([last]) {
         assert!(reader.seek_record(target, &mut result).unwrap());
         assert_eq!(
             (result.doc_id, result.has_field_expiration),
@@ -501,7 +503,7 @@ fn numeric_seek_reports_expiration_bit_across_blocks() {
 
     // Seeks that skip several blocks at once, through the binary search over block bounds.
     let mut reader = ii.reader();
-    for target in [1, 4 * per_block + per_block / 2, last - 1] {
+    for target in [1, last / 2 + per_block + per_block / 2, last - 1] {
         assert!(reader.seek_record(target, &mut result).unwrap());
         assert_eq!(
             (result.doc_id, result.has_field_expiration),
@@ -623,24 +625,28 @@ fn gc_keeps_bitset_of_last_block_written_after_scan() {
 #[test]
 fn gc_keeps_bitsets_of_blocks_appended_after_scan() {
     let mut ii = InvertedIndex::<Numeric>::new(IndexFlags_Index_StoreNumeric);
-    let per_block = DocId::from(<Numeric as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
+    let n = DocId::from(<Numeric as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
+    // Miri opens sparse blocks via numeric delta overflow instead of filling them.
+    let (per_block, stride) = if cfg!(miri) {
+        (4, (1 << 56) + 4)
+    } else {
+        (n, n)
+    };
+    let docs = |block: DocId| (1..=per_block).map(move |id| block * stride + id);
     let has_exp = |doc_id: DocId| doc_id.is_multiple_of(3);
-    for doc_id in 1..=2 * per_block {
+    for doc_id in (0..2).flat_map(docs) {
         ii.add_record(&numeric(doc_id, has_exp(doc_id))).unwrap();
     }
     assert_eq!(ii.number_of_blocks(), 2);
 
-    // Delete the first block, and fill two more blocks after the scan.
-    let after_scan: Vec<_> = (2 * per_block + 1..=4 * per_block)
-        .map(|d| (d, has_exp(d)))
-        .collect();
+    let after_scan: Vec<_> = (2..4).flat_map(docs).map(|d| (d, has_exp(d))).collect();
     let info = gc_with_writes_after_scan(&mut ii, |doc_id| doc_id > per_block, &after_scan);
     assert!(!info.ignored_last_block);
     assert_eq!(ii.number_of_blocks(), 3);
 
     let mut reader = ii.reader();
     let mut result = numeric(0, false);
-    for doc_id in per_block + 1..=4 * per_block {
+    for doc_id in (1..4).flat_map(docs) {
         assert!(reader.next_record(&mut result).unwrap());
         assert_eq!(
             (result.doc_id, result.has_field_expiration),
