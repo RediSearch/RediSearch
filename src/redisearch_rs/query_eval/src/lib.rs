@@ -345,7 +345,7 @@ fn eval_node_with_offsets<'index>(
         QueryNode::Fuzzy { tok, max_dist } => {
             fuzzy::eval(ctx, &node, tok, max_dist, config, offsets)
         }
-        QueryNode::Composite { nf, tags } => composite::eval(ctx, nf, tags, config),
+        QueryNode::Composite { nf, tags } => composite::eval(ctx, &node, nf, tags, config),
         QueryNode::Tag { field_index } => tag::eval(ctx, node, field_index, config),
         QueryNode::SparseVector { field_index, blob } => {
             // The blob borrows the request's PARAMS, not the node, so it is

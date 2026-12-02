@@ -22,16 +22,22 @@ use rqe_core::RS_INVALID_FIELD_INDEX;
 use rqe_iterators::build_tuple_iterator;
 use string_utils::{tag::unescape, unicode::tolower_bytes};
 
-use crate::{Config, Evaluated, QueryEvalContext};
+use crate::{Config, Evaluated, QueryEvalContext, QueryNodeRef, index_load};
 
 /// `QN_COMPOSITE`: the records of a COMPOSITE field whose TAG attributes equal `tags` and
 /// whose number is in `nf`'s range.
 ///
 /// Returns `None` when the field has no index yet, a value is not one the field has indexed,
-/// or no record is in range. A number of `tags` other than the field's TAG attributes is a
-/// query error, which the parser already reports when it has the schema.
+/// or no record is in range; and, with the failure reported via
+/// [`status`](QueryEvalContext::status), when the node's `$as` alias is rejected or the number
+/// of `tags` is not the field's number of TAG attributes, which the parser already reports
+/// when it has the schema.
+///
+/// A node with a `$as` alias is otherwise wrapped by [`index_load::wrap_in_value_loader`], which
+/// loads the NUMERIC attribute of the record each hit matched.
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
+    node: &QueryNodeRef,
     nf: &NumericFilter,
     tags: &[ffi::QueryCompositeTag],
     config: Config,
@@ -88,6 +94,8 @@ pub(crate) fn eval<'index>(
         .collect();
     let values: Vec<&[u8]> = values.iter().map(AsRef::as_ref).collect();
 
+    let load = index_load::reserve_alias_request(ctx, node)?;
+
     // A field no document has written to yet may have no index, and matches nothing.
     let index = NonNull::new(opts.compositeIndex.cast::<CompositeIndex>())?;
     let range = NumberRange {
@@ -119,5 +127,5 @@ pub(crate) fn eval<'index>(
     // the revalidation protocol covers. 3. Each leaf is a node `plan_range` found in this
     // tree, under the same read lock.
     unsafe { build_tuple_iterator(tree, leaves, config.min_union_iter_heap, 1.0) }
-        .map(Evaluated::RustCompound)
+        .map(|it| index_load::wrap_in_value_loader(ctx, load, Evaluated::RustCompound(it)))
 }
