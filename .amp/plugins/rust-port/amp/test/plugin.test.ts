@@ -134,10 +134,10 @@ test('the worker mode exposes only port work, loads phase skills, and guards its
     'apply_patch',
     'Task',
     'skill',
-    ...tools,
+    ...tools.filter((name) => name.startsWith('port_')),
   ]);
   assert.deepEqual(mode.agent.tools.exclude, ['tool_search', 'code_exec']);
-  assert.ok(!tools.includes('submit_review'));
+  assert.ok(!mode.agent.tools.include.includes('submit_review'));
   assert.deepEqual(skills, [
     { path: 'skills/planning', listed: false },
     { path: 'skills/claiming', listed: false },
