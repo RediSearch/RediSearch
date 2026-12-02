@@ -405,23 +405,22 @@ async function runReviewers(
         o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
         thread = undefined;
       }
-      const handoff =
-        !thread && !reviewer.freshRead
-          ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(
-              o.findings
-                .filter((f) => f.reviewer?.label.endsWith(` / ${reviewer.name}`))
-                .map(({ id, stage, title, body, closed, dispute }) => ({
-                  id,
-                  stage,
-                  title,
-                  body,
-                  closed,
-                  dispute,
-                })),
-              null,
-              2,
-            )}`
-          : '';
+      const handoff = !reviewer.freshRead
+        ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(
+            o.findings
+              .filter((f) => f.reviewer?.label.endsWith(` / ${reviewer.name}`))
+              .map(({ id, stage, title, body, closed, dispute }) => ({
+                id,
+                stage,
+                title,
+                body,
+                closed,
+                dispute,
+              })),
+            null,
+            2,
+          )}`
+        : '';
       const review = await runReviewer(host, {
         ...{ reviewer, stage, owner, signal, timeoutMs },
         ...{ brief: o.brief(reviewer) + handoff, role: o.role(reviewer) },

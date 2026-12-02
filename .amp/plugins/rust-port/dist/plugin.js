@@ -15511,7 +15511,7 @@ async function runReviewers(host, o) {
             o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
             thread = undefined;
         }
-        const handoff = !thread && !reviewer.freshRead
+        const handoff = !reviewer.freshRead
             ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(o.findings
                 .filter((f) => f.reviewer?.label.endsWith(` / ${reviewer.name}`))
                 .map(({ id, stage, title, body, closed, dispute }) => ({
