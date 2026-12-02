@@ -43,6 +43,8 @@ typedef struct {
 
 /**
  * State retained while results wait for the main-thread reply callback.
+ * Callback-based paths store results here for main-thread serialization.
+ * Paths that encode the reply on the worker (RETURN, background FAIL) use only the error slot.
  */
 typedef struct {
   SearchResult **results;  // Aggregated results array (NULL if not stored)
@@ -76,7 +78,10 @@ typedef struct {
    * no cursor. The path that replies a live cursor id records PAUSE;
    * EndCycle executes the disposition, keeping the cursor unreachable to
    * other clients until the cycle has fully ended. Inline execution disposes
-   * the cursor directly instead. */
+   * the cursor directly instead.
+   * Background FAIL has no reply callback: its worker records the disposition, and
+   * QueryRequest_OnFree frees the cursor instead when the timeout or a disconnect won,
+   * since that reply never reached the client. */
   struct Cursor *cursor;
   CursorDisposition disposition;
 } CursorInfo;
