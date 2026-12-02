@@ -2767,48 +2767,47 @@ mod via_resume {
     /// `revalidate` and `resume` must agree on every child outcome at every
     /// position; the position matters because the error teardown splits the
     /// children at the failing index.
-    #[test]
-    fn revalidate_and_resume_agree_on_every_child_outcome() {
-        let outcomes = [
+    #[rstest::rstest]
+    fn revalidate_and_resume_agree_on_every_child_outcome(
+        #[values(0, 1, 2)] position: usize,
+        #[values(
             MockRevalidateResult::Ok,
             MockRevalidateResult::Move,
             MockRevalidateResult::Abort,
-            MockRevalidateResult::TimedOut,
-        ];
-        for position in 0..3 {
-            for outcome in outcomes {
-                let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-                let guard = mock_ctx.spec_read();
-                let build = || {
-                    let child0: Mock<'_, 4> = Mock::new([10, 20, 30, 40]);
-                    let child1: Mock<'_, 4> = Mock::new([10, 20, 35, 40]);
-                    let child2: Mock<'_, 4> = Mock::new([10, 20, 38, 40]);
-                    for (i, data) in [child0.data(), child1.data(), child2.data()]
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        data.set_revalidate_result(if i == position {
-                            outcome
-                        } else {
-                            MockRevalidateResult::Ok
-                        });
-                    }
-                    let mut it = Box::new(Intersection::new(
-                        boxed_children(child0, child1, child2),
-                        1.0,
-                        false,
-                    ));
-                    let doc = it.read().expect("read failed").expect("expected doc");
-                    assert_eq!(doc.doc_id, 10);
-                    it
-                };
-                assert_paths_agree(
-                    &format!("child {position} reports {outcome:?}"),
-                    &guard,
-                    build,
-                );
+            MockRevalidateResult::TimedOut
+        )]
+        outcome: MockRevalidateResult,
+    ) {
+        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+        let guard = mock_ctx.spec_read();
+        let build = || {
+            let child0: Mock<'_, 4> = Mock::new([10, 20, 30, 40]);
+            let child1: Mock<'_, 4> = Mock::new([10, 20, 35, 40]);
+            let child2: Mock<'_, 4> = Mock::new([10, 20, 38, 40]);
+            for (i, data) in [child0.data(), child1.data(), child2.data()]
+                .iter_mut()
+                .enumerate()
+            {
+                data.set_revalidate_result(if i == position {
+                    outcome
+                } else {
+                    MockRevalidateResult::Ok
+                });
             }
-        }
+            let mut it = Box::new(Intersection::new(
+                boxed_children(child0, child1, child2),
+                1.0,
+                false,
+            ));
+            let doc = it.read().expect("read failed").expect("expected doc");
+            assert_eq!(doc.doc_id, 10);
+            it
+        };
+        assert_paths_agree(
+            &format!("child {position} reports {outcome:?}"),
+            &guard,
+            build,
+        );
     }
 
     /// The post-move consensus, which the two paths reach differently: from the

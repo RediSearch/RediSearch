@@ -53,13 +53,18 @@ impl<E: Encoder> BaseTest<E> {
             .map(|i| (2 * i + 1) as DocId)
             .collect::<Vec<_>>();
 
+        #[cfg(not(miri))]
         let mut ii = InvertedIndex::<E>::new(ii_flags);
+        #[cfg(miri)]
+        let mut ii = InvertedIndex::<inverted_index::test_utils::SmallBlocks<E, 8>>::new(ii_flags);
 
         for doc_id in doc_ids.iter() {
             let record = create_record(*doc_id);
             ii.add_record(&record).expect("failed to add record");
         }
 
+        #[cfg(miri)]
+        let ii = inverted_index::test_utils::SmallBlocks::into_inner(ii);
         let mock_ctx = MockContext::new(0, 0);
 
         Self {

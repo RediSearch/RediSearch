@@ -1,0 +1,17 @@
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+*/
+
+include!("integration/preamble.rs");
+
+#[path = "integration/not.rs"]
+mod not;
+#[path = "integration/not_optimized.rs"]
+mod not_optimized;
+#[path = "integration/not_reducer.rs"]
+mod not_reducer;

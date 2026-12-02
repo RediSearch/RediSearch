@@ -1439,49 +1439,48 @@ mod via_resume {
     /// matters because the abort/error teardown splits the child list at the
     /// failing index, and the mode matters because `QUICK_EXIT` takes settle
     /// branches the full union cannot reach.
-    #[test]
-    fn revalidate_and_resume_agree_on_every_child_outcome() {
-        let outcomes = [
+    #[rstest::rstest]
+    fn revalidate_and_resume_agree_on_every_child_outcome(
+        #[values(0, 1, 2)] position: usize,
+        #[values(
             MockRevalidateResult::Ok,
             MockRevalidateResult::Move,
             MockRevalidateResult::Abort,
-            MockRevalidateResult::TimedOut,
-        ];
-        for position in 0..3 {
-            for outcome in outcomes {
-                let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-                let guard = mock_ctx.spec_read();
-                let build = || {
-                    let child0: Mock<'_, 4> = Mock::new([10, 20, 40, 70]);
-                    let child1: Mock<'_, 4> = Mock::new([10, 30, 50, 80]);
-                    let child2: Mock<'_, 4> = Mock::new([10, 35, 60, 90]);
-                    for (i, data) in [child0.data(), child1.data(), child2.data()]
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        data.set_revalidate_result(if i == position {
-                            outcome
-                        } else {
-                            MockRevalidateResult::Ok
-                        });
-                    }
-                    (child0, child1, child2)
-                };
-                let what = format!("child {position} reports {outcome:?}");
-                assert_paths_agree(&format!("full: {what}"), &guard, || {
-                    let (c0, c1, c2) = build();
-                    let mut it = Box::new(UnionFullFlat::new(boxed_children(c0, c1, c2)));
-                    assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
-                    it
-                });
-                assert_paths_agree(&format!("quick: {what}"), &guard, || {
-                    let (c0, c1, c2) = build();
-                    let mut it = Box::new(UnionQuickFlat::new(boxed_children(c0, c1, c2)));
-                    assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
-                    it
+            MockRevalidateResult::TimedOut
+        )]
+        outcome: MockRevalidateResult,
+    ) {
+        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+        let guard = mock_ctx.spec_read();
+        let build = || {
+            let child0: Mock<'_, 4> = Mock::new([10, 20, 40, 70]);
+            let child1: Mock<'_, 4> = Mock::new([10, 30, 50, 80]);
+            let child2: Mock<'_, 4> = Mock::new([10, 35, 60, 90]);
+            for (i, data) in [child0.data(), child1.data(), child2.data()]
+                .iter_mut()
+                .enumerate()
+            {
+                data.set_revalidate_result(if i == position {
+                    outcome
+                } else {
+                    MockRevalidateResult::Ok
                 });
             }
-        }
+            (child0, child1, child2)
+        };
+        let what = format!("child {position} reports {outcome:?}");
+        assert_paths_agree(&format!("full: {what}"), &guard, || {
+            let (c0, c1, c2) = build();
+            let mut it = Box::new(UnionFullFlat::new(boxed_children(c0, c1, c2)));
+            assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
+            it
+        });
+        assert_paths_agree(&format!("quick: {what}"), &guard, || {
+            let (c0, c1, c2) = build();
+            let mut it = Box::new(UnionQuickFlat::new(boxed_children(c0, c1, c2)));
+            assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
+            it
+        });
     }
 
     /// The two exits `revalidate` reaches *before* it looks at any child, and

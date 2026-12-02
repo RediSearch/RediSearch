@@ -18,7 +18,10 @@ struct PartialIo<T>(T);
 
 impl<T: Write> Write for PartialIo<T> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(&bytes[..bytes.len().min(137)])
+        // Still split full chunks at uneven offsets, without thousands of
+        // interpreted I/O calls for a single boundary-crossing message.
+        let limit = if cfg!(miri) { 4093 } else { 137 };
+        self.0.write(&bytes[..bytes.len().min(limit)])
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -28,7 +31,8 @@ impl<T: Write> Write for PartialIo<T> {
 
 impl<T: Read> Read for PartialIo<T> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let count = bytes.len().min(113);
+        let limit = if cfg!(miri) { 4091 } else { 113 };
+        let count = bytes.len().min(limit);
         self.0.read(&mut bytes[..count])
     }
 }

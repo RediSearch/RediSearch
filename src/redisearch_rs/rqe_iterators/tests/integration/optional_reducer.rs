@@ -107,13 +107,13 @@ mod optional_reducer_tests {
         use inverted_index::{InvertedIndex, doc_ids_only::DocIdsOnly};
         use rqe_iterators::{IteratorType, inverted_index::Wildcard as InvIdxWildcard};
 
-        const MAX_DOC_ID: DocId = 1000;
+        const MAX_DOC_ID: DocId = if cfg!(miri) { 8 } else { 1000 };
         const INITIAL_WEIGHT: f64 = 1.0;
         const NEW_WEIGHT: f64 = 2.0;
 
         // Build an InvertedIndex with docs 1..999 (matches the C++ test).
         let mut ii = InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly);
-        for doc_id in 1u64..1000 {
+        for doc_id in 1..MAX_DOC_ID {
             let record = RSIndexResult::build_virt().doc_id(doc_id).build();
             ii.add_record(&record).expect("failed to add record");
         }

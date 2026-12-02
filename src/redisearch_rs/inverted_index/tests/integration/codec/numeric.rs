@@ -745,7 +745,16 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
             let (record, delta, value) = handmade_decimal(delta_bytes, mantissa_bytes);
             // Every length from the record alone to enough for the widest load. The trailing
             // bytes are all ones, so any of them leaking into a field changes the result.
-            for trailing in 0..=16 {
+            // Under Miri keep every field width, but only the empty/full tail and both
+            // sides of the 16-byte load boundary (the header is read separately).
+            let first_full_window = 17 - record.len();
+            for trailing in (0..=16).filter(|&n| {
+                !cfg!(miri)
+                    || n == 0
+                    || n == 16
+                    || n == first_full_window
+                    || n + 1 == first_full_window
+            }) {
                 let mut buf = record.clone();
                 buf.resize(record.len() + trailing, 0xff);
                 let mut cursor = Cursor::new(buf.as_slice());
@@ -753,17 +762,16 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
                 let decoded =
                     Numeric::decode_new(&mut cursor, base).expect("to decode numeric record");
 
-                let case = format!(
+                assert_eq!(
+                    (
+                        decoded.doc_id,
+                        decoded.as_numeric().unwrap().to_bits(),
+                        cursor.position(),
+                    ),
+                    (base + delta, value.to_bits(), record.len() as u64),
                     "delta bytes: {delta_bytes}, mantissa bytes: {mantissa_bytes}, \
                      trailing bytes: {trailing}"
                 );
-                assert_eq!(decoded.doc_id, base + delta, "{case}");
-                assert_eq!(
-                    decoded.as_numeric().unwrap().to_bits(),
-                    value.to_bits(),
-                    "{case}"
-                );
-                assert_eq!(cursor.position(), record.len() as u64, "{case}");
             }
         }
     }
@@ -772,35 +780,42 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
 /// A decimal record of either sign cut short anywhere after its header, inside the delta,
 /// before the info byte or inside the mantissa, is an error rather than a value read from
 /// missing bytes.
-#[test]
-fn truncated_decimal_is_unexpected_eof() {
+fn assert_truncated_decimal_is_unexpected_eof(negative: bool) {
     const NEGATIVE_BIT: u8 = 0b010_00_000;
-    for negative in [false, true] {
-        for delta_bytes in 0..=7 {
-            for mantissa_bytes in 1..=8 {
-                let (mut record, _, _) = handmade_decimal(delta_bytes, mantissa_bytes);
-                if negative {
-                    record[0] |= NEGATIVE_BIT;
-                }
-                assert!(is_decimal_header(record[0]));
+    for delta_bytes in 0..=7 {
+        for mantissa_bytes in 1..=8 {
+            let (mut record, _, _) = handmade_decimal(delta_bytes, mantissa_bytes);
+            if negative {
+                record[0] |= NEGATIVE_BIT;
+            }
+            assert!(is_decimal_header(record[0]));
 
-                for len in 1..record.len() {
-                    let mut cursor = Cursor::new(&record[..len]);
+            for len in 1..record.len() {
+                let mut cursor = Cursor::new(&record[..len]);
 
-                    let kind = Numeric::decode_new(&mut cursor, 1)
-                        .expect_err("a truncated record must not decode")
-                        .kind();
+                let kind = Numeric::decode_new(&mut cursor, 1)
+                    .expect_err("a truncated record must not decode")
+                    .kind();
 
-                    assert_eq!(
-                        kind,
-                        std::io::ErrorKind::UnexpectedEof,
-                        "negative: {negative}, delta bytes: {delta_bytes}, \
-                         mantissa bytes: {mantissa_bytes}, length: {len}"
-                    );
-                }
+                assert_eq!(
+                    kind,
+                    std::io::ErrorKind::UnexpectedEof,
+                    "negative: {negative}, delta bytes: {delta_bytes}, \
+                     mantissa bytes: {mantissa_bytes}, length: {len}"
+                );
             }
         }
     }
+}
+
+#[test]
+fn truncated_positive_decimal_is_unexpected_eof() {
+    assert_truncated_decimal_is_unexpected_eof(false);
+}
+
+#[test]
+fn truncated_negative_decimal_is_unexpected_eof() {
+    assert_truncated_decimal_is_unexpected_eof(true);
 }
 
 /// A fraction too large to scale by any power of ten without leaving the exact integer range

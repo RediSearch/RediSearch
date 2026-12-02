@@ -183,6 +183,16 @@ fn over_aligned_layouts() -> impl Iterator<Item = Layout> {
         .flat_map(|align| [1, 31, 32, 33, 100, 5000].map(move |size| layout(size, align)))
 }
 
+const BYTE_PATTERN: [u8; 251] = {
+    let mut bytes = [0; 251];
+    let mut i = 0;
+    while i < bytes.len() {
+        bytes[i] = i as u8;
+        i += 1;
+    }
+    bytes
+};
+
 /// Fill a block with a pattern derived from its size, to catch overlapping or
 /// truncated blocks when it is read back.
 ///
@@ -192,8 +202,8 @@ fn over_aligned_layouts() -> impl Iterator<Item = Layout> {
 unsafe fn fill(block: *mut u8, size: usize) {
     // SAFETY: per the caller's contract.
     let bytes = unsafe { std::slice::from_raw_parts_mut(block, size) };
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = (i % 251) as u8;
+    for chunk in bytes.chunks_mut(BYTE_PATTERN.len()) {
+        chunk.copy_from_slice(&BYTE_PATTERN[..chunk.len()]);
     }
 }
 
@@ -203,8 +213,8 @@ unsafe fn fill(block: *mut u8, size: usize) {
 unsafe fn assert_filled(block: *const u8, size: usize) {
     // SAFETY: per the caller's contract.
     let bytes = unsafe { std::slice::from_raw_parts(block, size) };
-    for (i, &byte) in bytes.iter().enumerate() {
-        assert_eq!(byte, (i % 251) as u8, "byte {i}");
+    for chunk in bytes.chunks(BYTE_PATTERN.len()) {
+        assert_eq!(chunk, &BYTE_PATTERN[..chunk.len()]);
     }
 }
 
