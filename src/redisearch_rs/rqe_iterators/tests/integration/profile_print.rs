@@ -752,13 +752,14 @@ fn make_numeric_variant<'a>(
         )
     };
     let reader = idx.reader();
-    // SAFETY: nothing writes to the index while the iterator lives.
-    unsafe {
-        if let Some(radius) = radius {
+    if let Some(radius) = radius {
+        // SAFETY: nothing writes to the index while the iterator lives.
+        unsafe {
             NumericIteratorVariant::new_geo(reader, radius, checker, None, range_min, range_max)
-        } else {
-            NumericIteratorVariant::new(reader, None, checker, None, range_min, range_max)
         }
+    } else {
+        // SAFETY: nothing writes to the index while the iterator lives.
+        unsafe { NumericIteratorVariant::new(reader, None, checker, None, range_min, range_max) }
     }
 }
 

@@ -68,7 +68,7 @@ const _: () = {
 
 impl<'index, IR: NumericReader<'index>> FilterGeoReader<IR> {
     /// Match records from `inner` using a validated [`RadiusFilter`].
-    pub fn new(radius_filter: RadiusFilter, inner: IR) -> Self {
+    pub const fn new(radius_filter: RadiusFilter, inner: IR) -> Self {
         Self {
             radius_filter,
             inner,

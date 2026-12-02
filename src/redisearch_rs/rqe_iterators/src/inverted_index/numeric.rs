@@ -629,9 +629,9 @@ impl<'index> NumericIteratorVariant<'index> {
 
                 // SAFETY: by 3.
                 let source = unsafe { RangeSource::new(tree, node) };
-                // SAFETY: 1. `reader` reads the range `node` holds.
-                unsafe {
-                    if let Some(radius) = radius {
+                if let Some(radius) = radius {
+                    // SAFETY: `reader` reads the range `node` holds.
+                    return unsafe {
                         Self::new_geo(
                             reader,
                             radius,
@@ -640,20 +640,22 @@ impl<'index> NumericIteratorVariant<'index> {
                             min_val,
                             max_val,
                         )
-                    } else {
-                        // A wholly contained numeric range needs no per-record checks.
-                        let reader_filter = (!(filter.value_in_range(min_val)
-                            && filter.value_in_range(max_val)))
-                        .then_some(filter);
-                        Self::new(
-                            reader,
-                            reader_filter,
-                            expiration_checker,
-                            Some(source),
-                            min_val,
-                            max_val,
-                        )
-                    }
+                    };
+                }
+                // A wholly contained numeric range needs no per-record checks.
+                let reader_filter = (!(filter.value_in_range(min_val)
+                    && filter.value_in_range(max_val)))
+                .then_some(filter);
+                // SAFETY: 1. `reader` reads the range `node` holds.
+                unsafe {
+                    Self::new(
+                        reader,
+                        reader_filter,
+                        expiration_checker,
+                        Some(source),
+                        min_val,
+                        max_val,
+                    )
                 }
             })
             .collect()
