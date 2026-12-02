@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #pragma once
+#include <cmath>
 #include <cstddef>
 #include <span>
 
@@ -124,6 +125,17 @@ public:
     }
 };
 
+// An index built with its mean and one that receives the same mean later must score
+// identically, so every path computes this term here. std::fma rounds each step exactly once,
+// which leaves the compiler no choice of fusing or splitting the multiply-add per call site.
+[[nodiscard]] inline float MeanSumSquares(std::span<const float> mean) noexcept {
+    float sum = 0.0f;
+    for (float value : mean) {
+        sum = std::fma(value, value, sum);
+    }
+    return sum;
+}
+
 /**
  * Distance calculator for mean-normalized quantized indices.
  *
@@ -217,11 +229,7 @@ public:
     // also updates the preprocessor's mean; cached distance dispatches keep this context address.
     void setMeanSumSquares(std::span<const float> mean) noexcept {
         if constexpr (Metric == VecSimMetric_IP) {
-            float mean_sum_squares = 0.0f;
-            for (float value : mean) {
-                mean_sum_squares += value * value;
-            }
-            context_.mean_sum_squares = mean_sum_squares;
+            context_.mean_sum_squares = MeanSumSquares(mean);
         }
     }
 
