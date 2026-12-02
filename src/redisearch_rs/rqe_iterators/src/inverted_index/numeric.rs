@@ -842,14 +842,12 @@ impl<Rf: Ref> ProfilePrint for RawNumericIteratorVariant<'_, Rf> {
     }
 }
 
-/// Build a numeric (or geo) filter iterator over all matching sub-ranges of the
+/// Build a numeric filter iterator over all matching sub-ranges of the
 /// field's [`NumericRangeTree`].
 ///
 /// Opens the field's range tree, collects one iterator per matching sub-range
 /// (a [`NumericIteratorVariant`] each), and combines them with
-/// [`build_union`](crate::union_opaque::build_union). The node type recorded on
-/// the union is [`Numeric`](QueryNodeType::Numeric) or [`Geo`](QueryNodeType::Geo)
-/// depending on the filter.
+/// [`build_union`](crate::union_opaque::build_union).
 ///
 /// Returns [`None`] — an empty (matchless) result, not an error — when the index
 /// does not exist for the field (nothing indexed yet) or when no sub-range
@@ -860,7 +858,7 @@ impl<Rf: Ref> ProfilePrint for RawNumericIteratorVariant<'_, Rf> {
 /// 1. `sctx.spec` must be a valid non-null [`IndexSpec`](ffi::IndexSpec); `sctx`
 ///    and its spec must remain valid for the lifetime of the returned iterator.
 /// 2. `flt.field_index` must be within `sctx.spec`'s current field count, and the
-///    field at that index must be of numeric or geo type.
+///    field at that index must be numeric.
 /// 3. `field_ctx.field` must be a field index (not a field mask).
 pub unsafe fn build_numeric_filter_iterator(
     sctx: &RedisSearchCtx,
@@ -868,12 +866,6 @@ pub unsafe fn build_numeric_filter_iterator(
     min_union_iter_heap: usize,
     field_ctx: &field::FieldFilterContext,
 ) -> Option<NonNull<QueryIterator>> {
-    let node_type = if flt.is_numeric_filter() {
-        QueryNodeType::Numeric
-    } else {
-        QueryNodeType::Geo
-    };
-
     // SAFETY: precondition (1) — `sctx.spec` is valid and non-null.
     let spec = unsafe { &mut *sctx.spec };
     debug_assert!(
@@ -888,7 +880,7 @@ pub unsafe fn build_numeric_filter_iterator(
     // then and now (existing indices stay valid), and `spec` is the current field
     // array, read under the lock evaluation holds.
     let fs = unsafe { &*fs_ptr };
-    // The field is numeric/geo, so its tree is a `NumericRangeTree`. Copy the
+    // The field is numeric, so its tree is a `NumericRangeTree`. Copy the
     // owner's pointer rather than open the tree through a `&mut`, as
     // `RangeSource::new` requires.
     let tree = NonNull::new(fs.tree.cast::<NumericRangeTree>())?;
@@ -907,9 +899,13 @@ pub unsafe fn build_numeric_filter_iterator(
         .map(CRQEIterator::from_rust_leaf)
         .collect();
 
-    let iter =
-        crate::union_opaque::build_union(children, true, min_union_iter_heap, node_type, 1.0);
-    Some(iter)
+    Some(crate::union_opaque::build_union(
+        children,
+        true,
+        min_union_iter_heap,
+        QueryNodeType::Numeric,
+        1.0,
+    ))
 }
 
 // Compile-time proof of invariant 1 on `RawNumericIteratorVariant`: a

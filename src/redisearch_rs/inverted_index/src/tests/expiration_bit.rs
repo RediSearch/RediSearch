@@ -480,7 +480,9 @@ fn numeric_seek_reports_expiration_bit_across_blocks() {
     // included so the end of the index is checked too.
     let mut reader = ii.reader();
     let mut result = numeric(0, false);
-    for target in (1..last - 1).step_by(7).chain([last]) {
+    // Miri's smaller fixture would otherwise consume the final doc before the final seek.
+    let end = if cfg!(miri) { last - 2 } else { last };
+    for target in (1..=end).step_by(7).chain([last]) {
         assert!(reader.seek_record(target, &mut result).unwrap());
         assert_eq!(
             (result.doc_id, result.has_field_expiration),

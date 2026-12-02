@@ -11,7 +11,6 @@
 
 use std::ptr::NonNull;
 
-use inverted_index::geo_distance_unit;
 use query_error::QueryErrorCode;
 use rqe_iterators::{build_geo_range_iterator, validate_geo_radius};
 use search_disk::SearchDiskHandle;
@@ -34,13 +33,7 @@ pub(crate) fn eval<'index>(
 ) -> Option<Evaluated<'index>> {
     // SAFETY: A well-formed node carries a live filter that evaluation accesses exclusively.
     let filter = unsafe { gf.as_mut() }.expect("a GEO node carries a filter");
-    let radius = validate_geo_radius(
-        filter.lon,
-        filter.lat,
-        filter.radius,
-        geo_distance_unit(filter.unitType),
-        ctx.status(),
-    )?;
+    let radius = validate_geo_radius(filter, ctx.status())?;
 
     let field_index = filter.fieldIndex;
     // `fieldIndex` is `RS_INVALID_FIELD_INDEX` when this node was parsed with no

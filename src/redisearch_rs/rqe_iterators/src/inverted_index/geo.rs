@@ -13,7 +13,7 @@ use ffi::{GeoDistance, GeoFilter, QueryIterator, RedisSearchCtx};
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use geo::hash::InvalidWGS84Coordinates;
 use geo::{DistanceUnit, RadiusFilter};
-use inverted_index::{NumericFilter, geo_distance_unit};
+use inverted_index::NumericFilter;
 use numeric_range_tree::NumericRangeTree;
 use query_error::{QueryError, QueryErrorCode};
 use query_types::QueryNodeType;
@@ -21,16 +21,25 @@ use query_types::QueryNodeType;
 use crate::{NumericIteratorVariant, c2rust::CRQEIterator, union_opaque::build_union};
 
 /// Construct the exact radius predicate, recording any syntax error in `status`.
-pub fn validate_geo_radius(
-    lon: f64,
-    lat: f64,
-    radius: f64,
-    unit: Option<DistanceUnit>,
-    status: &mut QueryError,
-) -> Option<RadiusFilter> {
-    RadiusFilter::new(lon, lat, radius, unit)
-        .inspect_err(|error| status.set_error(QueryErrorCode::Syntax, &error.to_string()))
-        .ok()
+pub fn validate_geo_radius(filter: &GeoFilter, status: &mut QueryError) -> Option<RadiusFilter> {
+    RadiusFilter::new(
+        filter.lon,
+        filter.lat,
+        filter.radius,
+        geo_distance_unit(filter.unitType),
+    )
+    .inspect_err(|error| status.set_error(QueryErrorCode::Syntax, &error.to_string()))
+    .ok()
+}
+
+const fn geo_distance_unit(unit: GeoDistance) -> Option<DistanceUnit> {
+    match unit {
+        ffi::GeoDistance_GEO_DISTANCE_KM => Some(DistanceUnit::Kilometres),
+        ffi::GeoDistance_GEO_DISTANCE_M => Some(DistanceUnit::Metres),
+        ffi::GeoDistance_GEO_DISTANCE_FT => Some(DistanceUnit::Feet),
+        ffi::GeoDistance_GEO_DISTANCE_MI => Some(DistanceUnit::Miles),
+        _ => None,
+    }
 }
 
 /// Error returned by [`build_geo_numeric_filters`] when the caller supplies

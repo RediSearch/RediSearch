@@ -170,20 +170,13 @@ pub unsafe extern "C" fn GeoFilter_Validate(
     filter: *const GeoFilter,
     status: *mut OpaqueQueryError,
 ) -> c_int {
-    // SAFETY: 1 provides an initialized filter for the duration of the read.
-    let filter = unsafe { filter.as_ref() }.expect("validation requires a GEO filter");
-    let unit = match filter.unit_type {
-        GeoDistance::GeoDistanceKm => Some(DistanceUnit::Kilometres),
-        GeoDistance::GeoDistanceM => Some(DistanceUnit::Metres),
-        GeoDistance::GeoDistanceFt => Some(DistanceUnit::Feet),
-        GeoDistance::GeoDistanceMi => Some(DistanceUnit::Miles),
-        GeoDistance::GeoDistanceInvalid => None,
-    };
+    // SAFETY: 1 provides a shared filter with the layout used to generate `ffi::GeoFilter`.
+    let filter = unsafe { filter.cast::<ffi::GeoFilter>().as_ref() }
+        .expect("validation requires a GEO filter");
     // SAFETY: 2 provides exclusive access to the initialized query error.
     let status = unsafe { QueryError::from_opaque_mut_ptr(status) }
         .expect("validation requires query status");
-    rqe_iterators::validate_geo_radius(filter.lon, filter.lat, filter.radius, unit, status)
-        .is_some() as c_int
+    rqe_iterators::validate_geo_radius(filter, status).is_some() as c_int
 }
 
 /// Drop a filter and any attached ranges.

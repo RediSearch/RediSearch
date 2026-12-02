@@ -427,13 +427,14 @@ fn numeric_no_range_tree_resume() {
 }
 
 fn geo_radius(metres: f64) -> geo::RadiusFilter {
-    use {geo::DistanceUnit::Metres, rqe_iterators::validate_geo_radius};
-    validate_geo_radius(0.0, 0.0, metres, Some(Metres), &mut Default::default()).unwrap()
+    let filter = GeoFilter {
+        radius: metres,
+        ..geo_filter_stub()
+    };
+    rqe_iterators::validate_geo_radius(&filter, &mut Default::default()).unwrap()
 }
 
-/// A [`GeoFilter`] with a non-null address so `is_numeric_filter()` returns `false`.
-/// `numericFilters` is null — tests using this stub must not reach code paths
-/// that dereference it.
+/// A valid [`GeoFilter`] with no attached numeric ranges.
 pub fn geo_filter_stub() -> GeoFilter {
     GeoFilter {
         fieldIndex: RS_INVALID_FIELD_INDEX,
@@ -700,8 +701,8 @@ mod from_tree {
 /// These tests verify that [`NumericIteratorVariant::new`] selects the correct
 /// concrete reader variant based on the provided filter:
 /// - `None` → [`NumericIteratorVariant::Unfiltered`]
-/// - `Some(f)` where `f.is_numeric_filter()` → [`NumericIteratorVariant::Filtered`]
-/// - `Some(f)` where `!f.is_numeric_filter()` → [`NumericIteratorVariant::Geo`]
+/// - `Some(_)` → [`NumericIteratorVariant::Filtered`]
+/// - [`NumericIteratorVariant::new_geo`] → [`NumericIteratorVariant::Geo`]
 mod variant {
     use ffi::IndexFlags_Index_StoreNumeric;
     use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};

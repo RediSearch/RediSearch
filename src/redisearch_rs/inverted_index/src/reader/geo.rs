@@ -13,20 +13,9 @@ use super::{
 };
 use crate::{DecodedBy, Decoder, InvertedIndex};
 use ffi::IndexFlags;
-use geo::{DistanceUnit, RadiusFilter};
+use geo::RadiusFilter;
 use index_result::RSIndexResult;
 use rqe_core::DocId;
-
-/// Interpret the query filter's C unit discriminant as a supported [`DistanceUnit`].
-pub const fn geo_distance_unit(unit: ffi::GeoDistance) -> Option<DistanceUnit> {
-    match unit {
-        ffi::GeoDistance_GEO_DISTANCE_KM => Some(DistanceUnit::Kilometres),
-        ffi::GeoDistance_GEO_DISTANCE_M => Some(DistanceUnit::Metres),
-        ffi::GeoDistance_GEO_DISTANCE_FT => Some(DistanceUnit::Feet),
-        ffi::GeoDistance_GEO_DISTANCE_MI => Some(DistanceUnit::Miles),
-        _ => None,
-    }
-}
 
 /// A reader that filters out records that do not match a given geo filter. It is used to
 /// filter records in an index based on their geo location, allowing only those that match the

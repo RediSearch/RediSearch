@@ -16,9 +16,9 @@ use redisearch_rs as _;
 
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
-// The legacy cursor calls compiled C through the Redis module API, which Miri cannot execute.
+// Miri cannot run the compiled C used by the cursor or by numeric filter allocation and cleanup.
 #[cfg(not(miri))]
-mod legacy {
+mod linked_c {
     use std::{
         cell::Cell,
         ffi::{CStr, c_void},
