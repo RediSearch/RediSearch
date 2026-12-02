@@ -65,6 +65,7 @@ typedef struct {
   uint32_t timeoutLimiter;                      // counter to limit number of calls to TimedOut_WithCounter()
   uint32_t keySpaceVersion;                     // version of the Keyspace slot ranges used for filtering
   const RedisModuleSlotRangeArray *querySlots;  // Query slots info, may be used for filtering
+  bool failOnRevalidateAbort;
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
@@ -104,7 +105,8 @@ static bool getDocumentMetadata(IndexSpec* spec, DocTable* docs, RedisSearchCtx 
     } else {
       *dmd = DocTable_Borrow(docs, it->lastDocId);
     }
-    if (!*dmd || (*dmd)->flags & Document_Deleted || DocTable_IsDocExpired(docs, *dmd, &sctx->time.current)) {
+    if (!*dmd || (*dmd)->flags & Document_Deleted || DocTable_IsDocExpired(docs, *dmd, &sctx->time.current) ||
+        !SearchCtx_IsDocVisible(sctx, (*dmd)->id)) {
       DMD_Return(*dmd);
       return false;
     }
@@ -227,9 +229,14 @@ static inline void SearchResult_BufferIndexResult(ResultProcessor *rp, SearchRes
   }
 }
 
+typedef enum {
+  REVALIDATE_CONTINUE,         // Proceed with a normal read
+  REVALIDATE_VALIDATE_CURRENT, // The iterator moved: use its current result before reading again
+  REVALIDATE_ABORTED,          // The index changed under the iterator: it now reads as exhausted
+} RevalidateOutcome;
+
 /**
  * Handle initial spec lock and iterator revalidation.
- * Returns true if we should goto validate_current (VALIDATE_MOVED case).
  *
  * * For disk indexes, we skip the lock acquisition because:
  * 1. All in-memory structure accesses (terms Trie, suffix Trie, stats) happen
@@ -238,13 +245,13 @@ static inline void SearchResult_BufferIndexResult(ResultProcessor *rp, SearchRes
  *    consistency for disk reads without needing to hold the lock.
  * 3. This avoids blocking the main thread during disk IO operations.
  */
-static bool handleSpecLockAndRevalidate(RPQueryIterator *self) {
+static RevalidateOutcome handleSpecLockAndRevalidate(RPQueryIterator *self) {
   RedisSearchCtx *sctx = self->sctx;
 
   // For disk indexes, return immediately, since we don't need to acquire the
   // lock, nor to revalidate the iterators.
   if (sctx->spec->diskSpec) {
-    return false;
+    return REVALIDATE_CONTINUE;
   }
 
   QueryIterator *it = self->iterator;
@@ -252,7 +259,7 @@ static bool handleSpecLockAndRevalidate(RPQueryIterator *self) {
   // Already locked by us, or borrowed from an outer scope that has held the lock
   // since the iterators were built - nothing to lock or revalidate either way.
   if (sctx->lock_state != SPEC_LOCK_UNSET) {
-    return false;
+    return REVALIDATE_CONTINUE;
   }
 
   RedisSearchCtx_LockSpecRead(sctx);
@@ -262,11 +269,12 @@ static bool handleSpecLockAndRevalidate(RPQueryIterator *self) {
   if (rc == VALIDATE_ABORTED) {
     self->iterator->Free(self->iterator);
     self->iterator = NewEmptyIterator();
+    return REVALIDATE_ABORTED;
   } else if (rc == VALIDATE_MOVED && !it->atEOF) {
-    return true;  // Caller should validate current
+    return REVALIDATE_VALIDATE_CURRENT;
   }
 
-  return false;
+  return REVALIDATE_CONTINUE;
 }
 
 /* Next implementation for sync disk and regular (in-memory) flow */
@@ -277,7 +285,13 @@ static int rpQueryItNext(ResultProcessor *base, SearchResult *res) {
   IndexSpec* spec = sctx->spec;
   const RSDocumentMetadata *dmd;
   // Handle spec lock and revalidation
-  bool needToValidateCurrent = handleSpecLockAndRevalidate(self);
+  const RevalidateOutcome revalidateOutcome = handleSpecLockAndRevalidate(self);
+  if (revalidateOutcome == REVALIDATE_ABORTED && self->failOnRevalidateAbort) {
+    QueryError_SetWithoutUserDataFmt(base->parent->err, QUERY_ERROR_CODE_SAFE_DEPLETER_FAILURE,
+                                     "Index changed before the query started; retry");
+    return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_ERROR);
+  }
+  bool needToValidateCurrent = (revalidateOutcome == REVALIDATE_VALIDATE_CURRENT);
 
   // Always update it after revalidation as iterator may have been replaced
   it = self->iterator;
@@ -413,12 +427,14 @@ static void rpQueryItFree(ResultProcessor *iter) {
   rm_free(iter);
 }
 
-ResultProcessor *RPQueryIterator_New(QueryIterator *root, const RedisModuleSlotRangeArray *querySlots, uint32_t keySpaceVersion, RedisSearchCtx *sctx) {
+ResultProcessor *RPQueryIterator_New(QueryIterator *root, const RedisModuleSlotRangeArray *querySlots, uint32_t keySpaceVersion, RedisSearchCtx *sctx,
+                                     bool failOnRevalidateAbort) {
   RS_ASSERT(root != NULL);
   RPQueryIterator *ret = rm_calloc(1, sizeof(*ret));
   ret->iterator = root;
   ret->querySlots = querySlots;
   ret->keySpaceVersion = keySpaceVersion;
+  ret->failOnRevalidateAbort = failOnRevalidateAbort;
   ret->base.Free = rpQueryItFree;
   ret->sctx = sctx;
   ret->base.type = RP_INDEX;
@@ -1772,10 +1788,6 @@ ResultProcessor *RPVectorNormalizer_New(VectorNormFunction normFunc, const RLook
  *  induce performance issues, until a more robust mechanism is implemented.
  *******************************************************************************************************************/
 
-#define SAFE_DEPLETER_LOCK_FAILURE_MSG                                                            \
-  "Failed to acquire index lock for background depletion. A write operation may be in progress. " \
-  "Please retry."
-
 typedef struct {
   ResultProcessor base;                // Base result processor struct
   // We require separate contexts because we have different threads.
@@ -1802,25 +1814,13 @@ typedef struct {
 } RPSafeDepleter;
 
 /*
- * Shared synchronization object for all RPSafeDepleter instances of a pipeline.
- * We have two main synchronization fronts:
- * 1. The pipeline thread should wake up once ANY depleter finishes depleting.
- *    For this, we have the shared condition variable `cond` and mutex `mutex`.
- * 2. The pipeline thread should release the index lock only after ALL depleters
- *    have locked the index for read.
- *    It is critical that it releases it at the point and not sooner or later,
- *    since sooner may cause an inconsistent view of the index among the subqueries,
- *    and later may cause performance issues (and deadlock if not released at all)
- *    as the GIL may not be released due to the main-thread waiting on the index-lock.
+ * Shared synchronization object for all RPSafeDepleter instances of a pipeline:
+ * the pipeline thread should wake up once ANY depleter finishes depleting.
  */
 typedef struct {
   pthread_cond_t cond;
   pthread_mutex_t mutex;
   uint32_t num_depleters;  // Number of depleters to sync
-  atomic_int num_locked;   // Number of depleters that have locked the index
-  atomic_int num_skipped_lock;  // Number of depleters that skipped locking (timeout before start or lock failure)
-  bool index_released;     // Whether or not the index-spec has been released by the pipeline thread yet
-  bool take_index_lock;    // Whether or not the depleter should take the index lock
 } DepleterSync;
 
 // Free function for DepleterSync
@@ -1832,14 +1832,11 @@ static void DepleterSync_Free(void *obj) {
 }
 
 // Create a new shared sync object for a pipeline
-StrongRef DepleterSync_New(uint32_t num_depleters, bool take_index_lock) {
+StrongRef DepleterSync_New(uint32_t num_depleters) {
   DepleterSync *sync = rm_calloc(1, sizeof(DepleterSync));
   pthread_cond_init(&sync->cond, NULL);
   pthread_mutex_init(&sync->mutex, NULL);
   sync->num_depleters = num_depleters;
-  sync->take_index_lock = take_index_lock;
-  atomic_store(&sync->num_locked, 0);
-  atomic_store(&sync->num_skipped_lock, 0);
   return StrongRef_New(sync, DepleterSync_Free);
 }
 
@@ -1883,31 +1880,12 @@ rs_wall_clock_ns_t RPSafeDepleter_GetDepletionTime(const ResultProcessor *base) 
   return self->depletionTime;
 }
 
-// Helper function for RPSafeDepleter_Deplete that does the actual work of locking, depleting, and unlocking
-static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self, DepleterSync *sync) {
+// Helper function for RPSafeDepleter_Deplete that does the actual work of depleting
+static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self) {
   RPStatus rc;
-  bool lock_acquired = false;
 
-  if (sync->take_index_lock) {
-    // Try to lock the index for read (non-blocking)
-    // If a writer is waiting, this will fail immediately to prevent deadlock
-    int lock_rc = RedisSearchCtx_TryLockSpecRead(self->depletingThreadCtx);
-    if (lock_rc != REDISMODULE_OK) {
-      // Failed to acquire lock - likely a writer is waiting
-      // Set error status and return without depleting
-      self->last_rc = RS_RESULT_ERROR;
-      QueryError_SetError(self->base.parent->err, QUERY_ERROR_CODE_SAFE_DEPLETER_FAILURE,
-                          SAFE_DEPLETER_LOCK_FAILURE_MSG);
-      // Signal that we're skipping the lock phase (for WaitForDepletionToStart)
-      atomic_fetch_add(&sync->num_skipped_lock, 1);
-      return;
-    }
-    lock_acquired = true;
-    // Increment the counter to signal we have the lock
-    atomic_fetch_add(&sync->num_locked, 1);
-  }
-
-  // Deplete the pipeline into the `self->results` array.
+  // Deplete the pipeline into the `self->results` array. The sub-pipeline's
+  // query iterator takes the spec read lock on this thread, like any query.
   SearchResult *r = rm_calloc(1, sizeof(*r));
   *r = SearchResult_New();
   while ((rc = self->base.upstream->Next(self->base.upstream, r)) == RS_RESULT_OK) {
@@ -1935,11 +1913,9 @@ static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self, DepleterSyn
     RPSafeDepleter_ClearResults(self);
   }
 
-  // Unlock the index if we locked it
-  if (lock_acquired) {
-    RedisSearchCtx_UnlockSpec(self->depletingThreadCtx);
-  }
-
+  // A sub-pipeline that stops before its query iterator reaches EOF leaves the
+  // iterator's read lock held on this pool thread.
+  RedisSearchCtx_UnlockSpec(self->depletingThreadCtx);
 }
 
 /**
@@ -1965,14 +1941,10 @@ static void RPSafeDepleter_Deplete(void *arg) {
                    (!self->depletingThreadCtx->time.skipTimeoutChecks &&
                     TimedOut(&self->depletingThreadCtx->time.timeout) == TIMED_OUT);
   if (!timed_out) {
-    RPSafeDepleter_DepleteFromUpstream(self, sync);
+    RPSafeDepleter_DepleteFromUpstream(self);
   } else {
-    // Timeout before starting - no need to acquire lock or do any work
+    // Timeout before starting - no need to do any work
     self->last_rc = RS_RESULT_TIMEDOUT;
-    if (sync->take_index_lock) {
-      // Signal that we're skipping the lock phase (for WaitForDepletionToStart)
-      atomic_fetch_add(&sync->num_skipped_lock, 1);
-    }
   }
 
   // Record the depletion time
@@ -2012,41 +1984,6 @@ static inline void RPSafeDepleter_StartDepletionThread(RPSafeDepleter *self) {
   self->depletion_scheduled = true;
   int rc = redisearch_thpool_add_work(self->pool, RPSafeDepleter_Deplete, self, THPOOL_PRIORITY_HIGH);
   RS_ASSERT_ALWAYS(rc == 0);
-}
-
-// Can only succeed once, if called after RE_RESULT_OK was returned an error
-// will be returned
-// Waits for all the depletion threads to complete the lock acquisition phase.
-// Each depleter will either: acquire a lock (num_locked++), or skip
-// (num_skipped_lock++).
-// Once all depleters have completed this phase, the main thread releases its
-// lock. This ensures all the safe depleters that acquired locks see a
-// consistent index state.
-static inline int RPSafeDepleter_WaitForDepletionToStart(DepleterSync *sync, RedisSearchCtx *nextThreadCtx) {
-  if (sync->take_index_lock && !sync->index_released) {
-    // Load the atomic counters
-    int num_locked = atomic_load(&sync->num_locked);
-    int num_skipped_lock = atomic_load(&sync->num_skipped_lock);
-    int total_handled = num_locked + num_skipped_lock;
-    RS_ASSERT(total_handled <= sync->num_depleters);
-
-    if (total_handled == sync->num_depleters) {
-      // All depleters have completed the lock acquisition phase
-      // Release the main thread's lock - depleters that acquired locks have
-      // their own
-      // This prevents deadlock: SafeLoader needs GIL, Writer holds GIL waiting for write lock
-      RedisSearchCtx_UnlockSpec(nextThreadCtx);
-      // Mark the index as released
-      sync->index_released = true;
-      return RS_RESULT_OK;
-    } else {
-      // Not all safe depleter threads have completed the lock phase yet.
-      // Wait for them
-      return RS_RESULT_DEPLETING;
-    }
-  }
-  // Depleting already started
-  return RS_RESULT_ERROR;
 }
 
 // Must be called after sync->mutex was locked by the thread
@@ -2105,10 +2042,6 @@ static int RPSafeDepleter_Next_Dispatch(ResultProcessor *base, SearchResult *r) 
   }
 
   DepleterSync *sync = (DepleterSync *)StrongRef_Get(self->sync_ref);
-  if (RPSafeDepleter_WaitForDepletionToStart(sync, self->nextThreadCtx) == RS_RESULT_DEPLETING) {
-    return RS_RESULT_DEPLETING;
-  }
-
   pthread_mutex_lock(&sync->mutex);
   const int rc = RPSafeDepleter_WaitForDepletionToComplete(self, sync);
   pthread_mutex_unlock(&sync->mutex);
@@ -2208,10 +2141,9 @@ static inline bool verifyInvariants(arrayof(ResultProcessor*) safeDepleters, Dep
 * This function will trigger the depeletion process for the safe depleters group
 * 0. Some sanity checks, will return an error if it detected an invalid state
 * 1. It will start a thread for every safe depleter
-* 2. Wait for all the threads to take their own read lock and then unlock the lock it held - we assume the lock was taken in the query thread
-* 3. Wait for the depletion to complete in all the safe depleters, there is no timeout handling here - we rely on each safe depleter to handle timeout and stop depleting.
-* 4. The function must return only after all the depletion threads finished running
-* 5. If any depleter fails to acquire the lock (RS_RESULT_ERROR), return RS_RESULT_ERROR to propagate the failure
+* 2. Wait for the depletion to complete in all the safe depleters, there is no timeout handling here - we rely on each safe depleter to handle timeout and stop depleting.
+* 3. The function must return only after all the depletion threads finished running
+* 4. If any depleter fails (RS_RESULT_ERROR), return RS_RESULT_ERROR to propagate the failure
 */
 int RPSafeDepleter_DepleteAll(arrayof(ResultProcessor*) safeDepleters, QueryError *status) {
   DepleterSync *sync = NULL;
@@ -2221,6 +2153,10 @@ int RPSafeDepleter_DepleteAll(arrayof(ResultProcessor*) safeDepleters, QueryErro
     QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_SAFE_DEPLETER_FAILURE, "Failed to start background depletion");
     return RS_RESULT_ERROR;
   }
+  // The caller waits for the depleters, which may wait for a pool thread, a
+  // spec lock and the GIL. Holding the spec lock across that wait lets a writer
+  // that holds the GIL close a cycle.
+  RedisSearchCtx_AssertLockNotHeld(searchCtx);
 
   // TODO: Check timeout before attempting to start threads
   // This would lead to returning an error from one of the shards, maybe failing the entire command
@@ -2232,11 +2168,6 @@ int RPSafeDepleter_DepleteAll(arrayof(ResultProcessor*) safeDepleters, QueryErro
   for (size_t i = 0; i < count; i++) {
     RPSafeDepleter* safeDepleter = (RPSafeDepleter*)safeDepleters[i];
     RPSafeDepleter_StartDepletionThread(safeDepleter);
-  }
-
-  // Wait for depleting to start with configurable interval and timeout
-  while (RPSafeDepleter_WaitForDepletionToStart(sync, searchCtx) == RS_RESULT_DEPLETING) {
-    usleep(1000);
   }
 
   for (size_t numDone = 0; numDone < count; ) {
@@ -2260,18 +2191,12 @@ int RPSafeDepleter_DepleteAll(arrayof(ResultProcessor*) safeDepleters, QueryErro
     }
   }
 
-  // Note: The main thread's lock was already released in WaitForDepletionToStart
-  // after all depleters acquired their locks (or when any failed).
-  // This early release prevents deadlock with SafeLoader GIL acquisition.
-
   // Check each depleter's final status for errors or timeouts.
-  // Errors (lock failures) take priority over timeouts.
+  // Errors take priority over timeouts.
   bool anyTimedOut = false;
   for (size_t i = 0; i < count; i++) {
     const RPSafeDepleter *safeDepleter = (RPSafeDepleter *)safeDepleters[i];
     if (safeDepleter->last_rc == RS_RESULT_ERROR) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_SAFE_DEPLETER_FAILURE,
-                          SAFE_DEPLETER_LOCK_FAILURE_MSG);
       return RS_RESULT_ERROR;
     } else if (safeDepleter->last_rc == RS_RESULT_TIMEDOUT) {
       anyTimedOut = true;
