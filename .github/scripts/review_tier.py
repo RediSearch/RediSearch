@@ -20,7 +20,9 @@ labels, and prints the labels to set and the comment to post.
 from __future__ import annotations
 
 import argparse
+import html
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -434,6 +436,27 @@ def compute_floor(diff: str, exists: Callable[[str], bool] = lambda p: Path(p).e
 
 
 RISK_LABEL = re.compile(r"^risk:(T[0-3])$")
+# A run this long copied from the internal procedure page counts as quoting it.
+QUOTE_WORDS = 12
+WORD = re.compile(r"[a-z0-9]+")
+TAG = re.compile(r"<[^>]*>")
+
+
+def _shingles(text: str) -> set[tuple[str, ...]]:
+    words = WORD.findall(html.unescape(TAG.sub(" ", text)).lower())
+    return {tuple(words[i : i + QUOTE_WORDS]) for i in range(len(words) - QUOTE_WORDS + 1)}
+
+
+def leaks(comment: str, secrets: Iterable[str], procedure: str) -> bool:
+    """Whether the session's comment holds a secret or quotes the procedure.
+
+    The prompt forbids both, but the session reads untrusted PR text, so this
+    is the check that keeps a prompt-injected comment off the public PR. It
+    catches verbatim copies only, not encoded or reworded ones.
+    """
+    if any(s and s in comment for s in secrets):
+        return True
+    return bool(procedure) and not _shingles(comment).isdisjoint(_shingles(procedure))
 
 
 def parse_claude(raw: object) -> dict | None:
@@ -447,7 +470,13 @@ def parse_claude(raw: object) -> dict | None:
     return raw
 
 
-def decide(floor: dict, claude: dict | None, labels: Iterable[str]) -> dict:
+def decide(
+    floor: dict,
+    claude: dict | None,
+    labels: Iterable[str],
+    secrets: Iterable[str] = (),
+    procedure: str = "",
+) -> dict:
     labels = list(labels)
     floor_tier = Tier[floor["tier"]]
     existing = [Tier[m.group(1)] for lbl in labels if (m := RISK_LABEL.match(lbl))]
@@ -485,7 +514,12 @@ def decide(floor: dict, claude: dict | None, labels: Iterable[str]) -> dict:
     cl = floor.get("changed_lines")
     if cl:
         lines.append(f"Changed lines: {cl['counted']} counted, {cl['raw']} raw.")
-    if claude:
+    if claude and leaks(claude["comment"], secrets, procedure):
+        lines.append(
+            "\nThe review-tier session's comment was withheld because it failed the "
+            "workflow's disclosure check; the tier above still applies."
+        )
+    elif claude:
         lines.append("\n" + claude["comment"].strip())
     else:
         lines.append(
@@ -514,19 +548,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     de.add_argument("--floor", required=True, help="floor.json from `floor`")
     de.add_argument("--claude", help="the session's structured output JSON file; may be absent")
     de.add_argument("--labels", required=True, help="JSON list of the PR's current label names")
+    de.add_argument("--procedure", help="the procedure page, which the comment must not quote")
     args = ap.parse_args(argv)
 
+    root = Path.cwd().resolve()
+
+    def contained(name: str) -> Path:
+        # The workflow passes fixed paths under the job's workspace; refuse anything else.
+        path = Path(name).resolve()
+        if not path.is_relative_to(root):
+            ap.error(f"{name} is outside the working directory")
+        return path
+
     if args.cmd == "floor":
-        result = compute_floor(Path(args.diff).read_text(errors="replace"))
+        result = compute_floor(contained(args.diff).read_text(errors="replace"))
     else:
         raw = None
-        if args.claude and Path(args.claude).is_file():
+        claude_file = contained(args.claude) if args.claude else None
+        if claude_file and claude_file.is_file():
             try:
-                raw = json.loads(Path(args.claude).read_text() or "null")
+                raw = json.loads(claude_file.read_text() or "null")
             except json.JSONDecodeError:
                 raw = None
+        procedure = contained(args.procedure).read_text() if args.procedure else ""
+        # From the environment, not argv, so the values stay out of the process list.
+        secrets = os.environ.get("REVIEW_TIER_SECRETS", "").split("\n")
         result = decide(
-            json.loads(Path(args.floor).read_text()), parse_claude(raw), json.loads(args.labels)
+            json.loads(contained(args.floor).read_text()),
+            parse_claude(raw),
+            json.loads(args.labels),
+            secrets=secrets,
+            procedure=procedure,
         )
     json.dump(result, sys.stdout, indent=2)
     print()

@@ -12,8 +12,9 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -230,7 +231,7 @@ class FloorTests(unittest.TestCase):
         self.assertEqual(result["changed_lines"], {"raw": 8, "counted": 2})
 
     def test_cli_writes_floor_json(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as d:
             diff = Path(d, "pr.diff")
             diff.write_text(modified("src/gc/gc.c", "+x"))
             out = io.StringIO()
@@ -276,7 +277,7 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(result["add"], ["risk:T1", "experimental"])
 
     def test_missing_session_output_applies_the_floor(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as d:
             fl = Path(d, "floor.json")
             fl.write_text(json.dumps(T1_FLOOR))
             bad = Path(d, "claude.json")
@@ -288,6 +289,57 @@ class DecideTests(unittest.TestCase):
                 result = json.loads(out.getvalue())
                 self.assertEqual(result["labels"], ["risk:T1"])
                 self.assertIn("returned no assessment", result["body"])
+
+    def test_cli_rejects_a_path_outside_the_working_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            diff = Path(d, "pr.diff")
+            diff.write_text(modified("src/gc/gc.c", "+x"))
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                review_tier.main(["floor", "--diff", str(diff)])
+
+    def test_comment_with_a_secret_is_withheld(self) -> None:
+        leaky = {**claude("T2"), "comment": "env: CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-abcdef"}
+        result = review_tier.decide(T1_FLOOR, leaky, [], secrets=["sk-ant-oat01-abcdef"])
+        self.assertEqual(result["labels"], ["risk:T2"])
+        self.assertNotIn("sk-ant", result["body"])
+        self.assertIn("withheld", result["body"])
+
+    def test_comment_quoting_the_procedure_is_withheld(self) -> None:
+        page = "<p>A change to the <b>fork GC</b> pipe protocol is always T3, even when small.</p>"
+        quote = "As written: a change to the fork GC pipe protocol is always T3, even when small."
+        result = review_tier.decide(
+            T1_FLOOR, {**claude("T3"), "comment": quote}, [], procedure=page
+        )
+        self.assertEqual(result["labels"], ["risk:T3"])
+        self.assertNotIn("pipe protocol", result["body"])
+        self.assertIn("withheld", result["body"])
+
+    def test_comment_paraphrasing_the_procedure_is_kept(self) -> None:
+        page = "<p>A change to the fork GC pipe protocol is always T3, even when small.</p>"
+        own_words = "The fork GC's pipe format changes here, which the procedure treats as T3."
+        result = review_tier.decide(
+            T1_FLOOR,
+            {**claude("T3"), "comment": own_words},
+            [],
+            secrets=["sk-ant-oat01-abcdef"],
+            procedure=page,
+        )
+        self.assertIn(own_words, result["body"])
+
+    def test_cli_reads_secrets_and_procedure(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as d:
+            fl = Path(d, "floor.json")
+            fl.write_text(json.dumps(T1_FLOOR))
+            out_file = Path(d, "claude.json")
+            out_file.write_text(json.dumps({**claude("T1"), "comment": "token tok-123456789"}))
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.dict(
+                "os.environ", {"REVIEW_TIER_SECRETS": "\nother-secret\ntok-123456789\n"}
+            ):
+                review_tier.main(
+                    ["decide", "--floor", str(fl), "--claude", str(out_file), "--labels", "[]"]
+                )
+        self.assertNotIn("tok-123456789", json.loads(out.getvalue())["body"])
 
 
 if __name__ == "__main__":
