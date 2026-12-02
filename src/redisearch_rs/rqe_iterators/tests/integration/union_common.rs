@@ -131,7 +131,7 @@ macro_rules! union_common_tests {
             let mut union_iter = ContractChecker::new(Union::new(children));
 
             // Sample targets under Miri without reducing the child count or posting lists.
-            let step = if cfg!(miri) { 4 } else { 1 };
+            let step = if cfg!(miri) { 10 } else { 1 };
             for &id in expected.iter().step_by(step) {
                 union_iter.rewind();
                 let outcome = union_iter.skip_to(id).expect("skip_to failed");
