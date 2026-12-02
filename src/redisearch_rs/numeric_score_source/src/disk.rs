@@ -97,11 +97,7 @@ impl ScoreBatch for DiskScoreBatch<'_> {
     }
 
     fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
-        // `RQEIterator::skip_to` requires a target past the current position,
-        // while a batch answers any target with the next doc at or after it.
-        if target <= self.0.last_doc_id() {
-            return self.next();
-        }
+        debug_assert!(target > self.0.last_doc_id(), "skip_to must move forward");
         Ok(self.0.skip_to(target)?.map(|outcome| match outcome {
             SkipToOutcome::Found(result) | SkipToOutcome::NotFound(result) => Self::scored(result),
         }))

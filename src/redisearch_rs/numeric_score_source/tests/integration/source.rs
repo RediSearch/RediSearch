@@ -213,7 +213,6 @@ fn batch_exhausts_after_the_maximum_doc_id() {
         };
         assert_eq!(last, Some((DocId::MAX, 2.0)), "{name}");
         assert_eq!(batch.next().unwrap(), None, "{name}");
-        assert_eq!(batch.skip_to(DocId::MAX).unwrap(), None, "{name}");
         assert_eq!(batch.next().unwrap(), None, "{name}");
     }
 }
