@@ -364,20 +364,23 @@ void HybridRequest_ClearErrors(HybridRequest *req) {
 
 /**
  * Create a search context with a thread-safe redis module context.
+ * Takes the spec directly instead of looking it up by name: callers may run on a thread that does
+ * not hold the GIL, where reading the global index dictionary races with the main thread.
  */
-static RedisSearchCtx* createThreadSafeSearchContext(RedisModuleCtx *ctx, const char *indexname) {
+static RedisSearchCtx* createThreadSafeSearchContext(RedisModuleCtx *ctx, IndexSpec *spec) {
   RedisModuleCtx *detachedCtx = RedisModule_GetDetachedThreadSafeContext(ctx);
   RedisModule_SelectDb(detachedCtx, RedisModule_GetSelectedDb(ctx));
-  return NewSearchCtxC(detachedCtx, indexname, true);
+  RedisSearchCtx *sctx = rm_new(RedisSearchCtx);
+  *sctx = SEARCH_CTX_STATIC(detachedCtx, spec);
+  return sctx;
 }
 
 HybridRequest *MakeDefaultHybridRequest(RedisSearchCtx *sctx) {
   extern size_t NumShards;  // Declared in module.c
   AREQ *search = AREQ_New();
   AREQ *vector = AREQ_New();
-  const char *indexName = HiddenString_GetUnsafe(sctx->spec->specName, NULL);
-  search->sctx = createThreadSafeSearchContext(sctx->redisCtx, indexName);
-  vector->sctx = createThreadSafeSearchContext(sctx->redisCtx, indexName);
+  search->sctx = createThreadSafeSearchContext(sctx->redisCtx, sctx->spec);
+  vector->sctx = createThreadSafeSearchContext(sctx->redisCtx, sctx->spec);
   arrayof(AREQ*) requests = array_new(AREQ*, HYBRID_REQUEST_NUM_SUBQUERIES);
   requests = array_ensure_append_1(requests, search);
   requests = array_ensure_append_1(requests, vector);
