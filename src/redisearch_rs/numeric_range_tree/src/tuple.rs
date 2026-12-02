@@ -84,7 +84,56 @@ impl RangeKey for TupleKey {
     unsafe fn from_result(result: &RSIndexResult<'_>) -> Self {
         Tuple::key_of(result)
     }
+
+    /// The [series floor](TupleKey::series_floor) nearest the median that leaves at least
+    /// one [`SERIES_SPLIT_MIN_SHARE`]th of `keys` on each side, or the median when there is
+    /// none.
+    ///
+    /// A query on one series then reads leaves that hold that series alone, whole, instead
+    /// of filtering the neighbours out of a leaf the median cut through. The bound keeps
+    /// splits from carving off slivers, so a leaf still splits into children of comparable
+    /// size; a series that holds most of a leaf still has to split by number, at the
+    /// median.
+    fn split_point(keys: &mut [Self]) -> Self {
+        let n = keys.len();
+        let mid = n / 2;
+        keys.select_nth_unstable_by(mid, Self::total_cmp);
+        let median = keys[mid];
+        let Some(floor) = median.series_floor() else {
+            return median;
+        };
+
+        // The two series boundaries nearest the median are where the median's series starts
+        // and ends; count the keys below each.
+        let mut below = 0;
+        let mut above = 0;
+        let mut next_series: Option<TupleKey> = None;
+        for &key in keys.iter() {
+            if key < floor {
+                below += 1;
+            } else if key.series_floor() != Some(floor) {
+                above += 1;
+                next_series = Some(next_series.map_or(key, |k| k.min(key)));
+            }
+        }
+        let candidates = [
+            (below, Some(floor)),
+            (n - above, next_series.and_then(TupleKey::series_floor)),
+        ];
+        let min_side = n / SERIES_SPLIT_MIN_SHARE;
+        candidates
+            .into_iter()
+            .filter_map(|(left, threshold)| Some((left, threshold?)))
+            .filter(|&(left, _)| left > 0 && left >= min_side && n - left >= min_side)
+            .min_by_key(|&(left, _)| left.abs_diff(mid))
+            .map_or(median, |(_, threshold)| threshold)
+    }
 }
+
+/// The smallest share of a splitting leaf's keys, as `1 / SERIES_SPLIT_MIN_SHARE`, that a
+/// [`TupleKey`] split at a series boundary leaves on either side. See
+/// [`RangeKey::split_point`].
+pub const SERIES_SPLIT_MIN_SHARE: usize = 4;
 
 /// The leaf index of a [`TupleRangeTree`]: tuple records in document order.
 ///

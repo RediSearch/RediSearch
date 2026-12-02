@@ -13,7 +13,7 @@
 use index_result::RSIndexResult;
 use inverted_index::IndexReader as _;
 use inverted_index::codec::tuple::{Slot, SlotKind, Tuple};
-use numeric_range_tree::{RangeWindow, TupleKey, TupleRangeTree, scan_key_index_gc};
+use numeric_range_tree::{RangeKey, RangeWindow, TupleKey, TupleRangeTree, scan_key_index_gc};
 use rqe_core::DocId;
 
 /// A key of two TAG slots and a NUMERIC one.
@@ -334,4 +334,107 @@ fn the_keys_of_a_block_are_visited_in_order() {
         .for_each_key_in_block(0, |k| seen.push(k))
         .unwrap();
     assert_eq!(seen, keys);
+}
+
+/// `count` keys of series `(a, 1)`, numbers `0..count`.
+fn series(a: u32, count: u32) -> Vec<TupleKey> {
+    (0..count).map(|v| key(a, 1, f64::from(v))).collect()
+}
+
+/// The lowest key of series `(a, 1)`.
+fn floor(a: u32) -> TupleKey {
+    key(a, 1, 0.0).series_floor().unwrap()
+}
+
+#[test]
+fn a_series_floor_sorts_below_its_series_and_above_the_ones_before() {
+    let f = floor(2);
+    assert!(key(1, 9, f64::INFINITY) < f);
+    assert!(f < key(2, 1, f64::NEG_INFINITY));
+    assert_eq!(key(2, 1, 7.0).series_floor(), Some(f));
+    assert_eq!(f.series_floor(), Some(f));
+}
+
+#[test]
+fn only_leading_tag_slots_make_a_series() {
+    let numeric_first = TupleKey::new(&[Slot::Numeric(1.0), Slot::Tag(1)]).unwrap();
+    let tags_only = TupleKey::new(&[Slot::Tag(1), Slot::Tag(2)]).unwrap();
+    assert_eq!(numeric_first.series_floor(), None);
+    assert_eq!(tags_only.series_floor(), None);
+}
+
+#[test]
+fn a_split_moves_from_the_median_to_the_series_boundary() {
+    // The median falls inside series 2, which starts at 30 of 100 keys.
+    let mut keys = [series(1, 30), series(2, 70)].concat();
+    keys.reverse();
+    assert_eq!(TupleKey::split_point(&mut keys), floor(2));
+}
+
+#[test]
+fn a_split_takes_the_series_boundary_nearest_the_median() {
+    // The median's series spans 30..60 of 100 keys: its end is nearer than its start.
+    let mut keys = [series(1, 30), series(2, 30), series(3, 40)].concat();
+    assert_eq!(TupleKey::split_point(&mut keys), floor(3));
+    // And its start, when that is nearer.
+    let mut keys = [series(1, 45), series(2, 30), series(3, 25)].concat();
+    assert_eq!(TupleKey::split_point(&mut keys), floor(2));
+}
+
+#[test]
+fn a_series_filling_the_leaf_splits_at_the_median() {
+    let mut keys = series(1, 100);
+    assert_eq!(TupleKey::split_point(&mut keys), key(1, 1, 50.0));
+}
+
+#[test]
+fn a_series_boundary_too_far_from_the_median_is_ignored() {
+    let n = 100;
+    let sliver = (n / numeric_range_tree::tuple::SERIES_SPLIT_MIN_SHARE - 1) as u32;
+    let mut keys = [series(1, sliver), series(2, n as u32 - sliver)].concat();
+    assert_eq!(
+        TupleKey::split_point(&mut keys),
+        key(2, 1, f64::from(50 - sliver))
+    );
+    // At the bound, the boundary is taken.
+    let share = sliver + 1;
+    let mut keys = [series(1, share), series(2, n as u32 - share)].concat();
+    assert_eq!(TupleKey::split_point(&mut keys), floor(2));
+}
+
+#[test]
+fn a_shape_without_a_series_splits_at_the_median() {
+    let mut keys: Vec<_> = (0..100u32)
+        .map(|v| TupleKey::new(&[Slot::Numeric(f64::from(v)), Slot::Tag(v % 3)]).unwrap())
+        .collect();
+    let median = keys[50];
+    assert_eq!(TupleKey::split_point(&mut keys), median);
+}
+
+#[test]
+fn a_numeric_split_stays_at_the_median() {
+    let mut values: Vec<f64> = (0..101).rev().map(f64::from).collect();
+    assert_eq!(<f64 as RangeKey>::split_point(&mut values), 50.0);
+}
+
+#[test]
+fn a_leaf_splits_between_series_and_each_child_holds_whole_series() {
+    let mut tree = TupleRangeTree::with_compression(false);
+    // Few distinct keys, so the size overflow splits the leaf once, at the last add. The
+    // median falls inside series 2, whose start is nearer than its end.
+    let records = [(1, 3500), (2, 4000), (3, 2501)];
+    let mut doc: DocId = 0;
+    for (a, count) in records {
+        for i in 0..count {
+            doc += 1;
+            tree.add(doc, key(a, 1, f64::from(i % 2)), false, false, 0);
+        }
+    }
+    assert_eq!(tree.num_leaves(), 2);
+    assert_eq!(tree.root().split_value(), Some(floor(2)));
+    let mut leaves = keys_by_leaf(&tree);
+    leaves.reverse();
+    assert_eq!(leaves[0].len(), 3500);
+    assert!(leaves[0].iter().all(|k| k.slot(0) == Slot::Tag(1)));
+    assert!(leaves[1].iter().all(|k| k.slot(0) != Slot::Tag(1)));
 }

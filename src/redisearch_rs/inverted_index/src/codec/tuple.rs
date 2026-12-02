@@ -428,6 +428,19 @@ impl TupleKey {
         }
         self
     }
+
+    /// The lowest key of the series `self` belongs to: the TAG slots before the first NUMERIC
+    /// slot as they are, every byte from that slot on zero. No key of the series sorts below
+    /// it, and every key of an earlier series does.
+    ///
+    /// `None` when no TAG slot precedes a NUMERIC slot: the keys of such a shape form no
+    /// series that is contiguous in key order and still ordered by a number.
+    pub fn series_floor(self) -> Option<Self> {
+        let first = self.shape.first_numeric().filter(|&i| i > 0)?;
+        let mut floor = self;
+        floor.bytes[self.shape.offset(first)..].fill(0);
+        Some(floor)
+    }
 }
 
 /// A [`TupleKey`] on its way into a record, with the representation of its first NUMERIC
