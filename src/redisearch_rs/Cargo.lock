@@ -3532,6 +3532,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokenize"
+version = "0.0.1"
+dependencies = [
+ "language",
+ "phonetic_manager",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "stemmer",
+ "stopwords",
+ "string_utils",
+ "toksep",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "redis_mock",
+ "redisearch_rs",
+ "stopwords",
+ "stopwords_ffi",
+ "tokenize",
+ "workspace_hack",
+]
+
+[[package]]
 name = "toksep"
 version = "0.0.1"
 dependencies = [
