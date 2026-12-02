@@ -997,8 +997,8 @@ where
         if self.is_eof {
             return f64::INFINITY;
         }
-        // A superset of the children in the aggregate result: a quick-exit union keeps only the
-        // first one, and the bound only loosens.
+        // Every child on the document matches it, so each bounds its score, whichever of them a
+        // quick-exit union keeps in its aggregate result.
         let doc_id = self.last_doc_id();
         crate::composite::combined_max_score(
             self.children

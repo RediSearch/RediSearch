@@ -34,41 +34,66 @@ pub(crate) enum Matching {
     Some,
 }
 
+/// How a [`BoundFold`] combines two bounds, chosen once so the operation and its starting value
+/// cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    Sum,
+    Min,
+    Max,
+}
+
+impl Fold {
+    /// The fold of no child: the operation's identity, given that bounds are never negative.
+    const fn identity(self) -> f64 {
+        match self {
+            Self::Sum | Self::Max => 0.0,
+            Self::Min => f64::INFINITY,
+        }
+    }
+
+    const fn apply(self, folded: f64, bound: f64) -> f64 {
+        match self {
+            Self::Sum => folded + bound,
+            Self::Min => folded.min(bound),
+            Self::Max => folded.max(bound),
+        }
+    }
+}
+
 /// A composite's bound, folded from its children's bounds as its [`BoundComposition`] combines
 /// them. Every composite bound goes through here, so an enclosing composite's window and a
 /// union's own pivot agree.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BoundFold {
     composition: BoundComposition,
-    matching: Matching,
+    fold: Fold,
     folded: f64,
 }
 
 impl BoundFold {
     /// A fold of no child yet.
     pub(crate) const fn new(composition: BoundComposition, matching: Matching) -> Self {
-        let folded = match (composition, matching) {
-            (BoundComposition::DocumentScore, Matching::Every) => f64::INFINITY,
-            _ => 0.0,
+        let fold = match (composition, matching) {
+            // Each matching child bounds the same document score.
+            (BoundComposition::DocumentScore, Matching::Every) => Fold::Min,
+            // The one child that matches may be the loosest.
+            (BoundComposition::DocumentScore, Matching::Some) => Fold::Max,
+            (BoundComposition::WeightedSum, Matching::Every | Matching::Some)
+            | (BoundComposition::Conservative, Matching::Every | Matching::Some) => Fold::Sum,
         };
         Self {
             composition,
-            matching,
-            folded,
+            fold,
+            folded: fold.identity(),
         }
     }
 
-    /// Adds a child bounded by `bound`; `+∞` for one with no bound.
+    /// Adds a child bounded by `bound`; `+∞` for one with no bound. A NaN bound counts as
+    /// none, so that `max` and `min` cannot discard it.
     pub(crate) const fn add(&mut self, bound: f64) {
-        self.folded = match (self.composition, self.matching) {
-            // Each matching child bounds the same document score.
-            (BoundComposition::DocumentScore, Matching::Every) => self.folded.min(bound),
-            // The one child that matches may be the loosest.
-            (BoundComposition::DocumentScore, Matching::Some) => self.folded.max(bound),
-            (BoundComposition::WeightedSum | BoundComposition::Conservative, _) => {
-                self.folded + bound
-            }
-        };
+        let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+        self.folded = self.fold.apply(self.folded, bound);
     }
 
     /// The bound on a composite of weight `weight` over the children added.

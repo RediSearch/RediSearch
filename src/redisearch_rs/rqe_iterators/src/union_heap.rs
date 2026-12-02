@@ -854,8 +854,8 @@ where
             });
             return fold.bound(self.result.weight);
         }
-        // A superset of the children in the aggregate result: a quick-exit union keeps only the
-        // first one, and the bound only loosens.
+        // Every child on the document matches it, so each bounds its score, whichever of them a
+        // quick-exit union keeps in its aggregate result.
         crate::composite::combined_max_score(
             self.children
                 .iter()

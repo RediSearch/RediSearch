@@ -451,6 +451,8 @@ pub(crate) enum Tree {
         /// A quick-exit union, which scores a document by one of the children that match it.
         quick_exit: bool,
     },
+    /// An intersection or union whose score is scaled by a weight other than 1.
+    Weighted(f64, Box<Tree>),
 }
 
 /// The score a scorer that ignores the query tree (`DOCSCORE`) gives `doc`, the same under every
@@ -475,7 +477,18 @@ impl Tree {
         logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
         composition: BoundComposition,
     ) -> Box<dyn RQEIterator<'static>> {
+        self.build_weighted(logs, composition, 1.0)
+    }
+
+    /// [`Self::build_with`], the root's score scaled by `weight`.
+    fn build_weighted(
+        &self,
+        logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
+        composition: BoundComposition,
+        weight: f64,
+    ) -> Box<dyn RQEIterator<'static>> {
         match self {
+            Self::Weighted(weight, inner) => inner.build_weighted(logs, composition, *weight),
             Self::Leaf(spec) => {
                 let leaf = Blocked::new(spec.blocks.clone());
                 logs.push(leaf.log());
@@ -491,7 +504,7 @@ impl Tree {
                         .iter()
                         .map(|child| child.build_with(logs, composition))
                         .collect(),
-                    1.0,
+                    weight,
                     false,
                 )
                 .with_bound_composition(composition),
@@ -523,7 +536,7 @@ impl Tree {
                 union
                     .current()
                     .expect("an unread union over children holds a result")
-                    .weight = 1.0;
+                    .weight = weight;
                 union
             }
         }
@@ -551,6 +564,9 @@ impl Tree {
             }),
             Self::And(children) => {
                 Self::And(children.iter().map(Self::with_document_scores).collect())
+            }
+            Self::Weighted(weight, inner) => {
+                Self::Weighted(*weight, Box::new(inner.with_document_scores()))
             }
             Self::Or {
                 children,
@@ -615,6 +631,54 @@ impl Tree {
                     }
                 }
                 scores
+            }
+            Self::Weighted(weight, inner) => inner
+                .scores()
+                .into_iter()
+                .map(|(doc, score)| (doc, score * weight))
+                .collect(),
+        }
+    }
+
+    /// The same tree with each intersection and union weighted, by weights `seed` picks, as a
+    /// summing scorer scales a node's score.
+    pub(crate) fn with_weights(&self, seed: u64) -> Self {
+        const WEIGHTS: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
+        let weighted = |tree: Self, seed: u64| {
+            Self::Weighted(
+                WEIGHTS[(seed % WEIGHTS.len() as u64) as usize],
+                Box::new(tree),
+            )
+        };
+        let child_seed = |i: usize| seed.rotate_left(7).wrapping_add(i as u64 * 0x9e37_79b9);
+        match self {
+            Self::Leaf(_) => self.clone(),
+            Self::And(children) => weighted(
+                Self::And(
+                    (0..)
+                        .zip(children)
+                        .map(|(i, child)| child.with_weights(child_seed(i)))
+                        .collect(),
+                ),
+                seed,
+            ),
+            Self::Or {
+                children,
+                heap,
+                quick_exit,
+            } => weighted(
+                Self::Or {
+                    children: (0..)
+                        .zip(children)
+                        .map(|(i, child)| child.with_weights(child_seed(i)))
+                        .collect(),
+                    heap: *heap,
+                    quick_exit: *quick_exit,
+                },
+                seed,
+            ),
+            Self::Weighted(weight, inner) => {
+                Self::Weighted(*weight, Box::new(inner.with_weights(seed)))
             }
         }
     }

@@ -219,13 +219,16 @@ proptest! {
         )?;
     }
 
-    /// The summing composition, at weight 1, keeps every competitive document too.
+    /// Intersections and unions weighted below and above 1, their scores scaled by their weight
+    /// as a summing scorer scales them: the summing composition keeps every competitive document.
     #[test]
     #[cfg_attr(miri, ignore = "Hundreds of random trees: too slow under Miri")]
     fn weighted_sum_composites_keep_every_competitive_document(
         tree in tree(40, 30, true),
+        seed in any::<u64>(),
         thresholds in thresholds(),
     ) {
+        let tree = tree.with_weights(seed);
         check_thresholded_reads_with(
             &tree,
             &tree.scores(),
