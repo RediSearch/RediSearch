@@ -1008,6 +1008,7 @@ typedef enum {
   DISK_WINDOW_OWNER_SST_REPL = 1 << 0,     // SST_REPL_PRE_CHECKPOINT..POST_FORK or ABORT
   DISK_WINDOW_OWNER_SST_BACKUP = 1 << 1,   // SST_PERSISTENCE_PRE_CHECKPOINT..SNAPSHOT_TAKEN or ABORT
   DISK_WINDOW_OWNER_HOT_RESTART = 1 << 2,  // hot-restart SYNC_RDB_START..PERSISTENCE_ENDED or FAILED
+  DISK_WINDOW_OWNER_LAST = DISK_WINDOW_OWNER_HOT_RESTART,
 } DiskWindowOwner;
 
 // Each owner holds the quiesce. Window parts other than the VecSim lock go back when this
@@ -1136,6 +1137,29 @@ static void DiskConsistencyWindow_End(DiskWindowEnd how) {
   }
 }
 
+static const char *DiskWindowOwnerName(DiskWindowOwner owner) {
+  switch (owner) {
+    case DISK_WINDOW_OWNER_SST_REPL: return "SST_REPL";
+    case DISK_WINDOW_OWNER_SST_BACKUP: return "SST_BACKUP";
+    case DISK_WINDOW_OWNER_HOT_RESTART: return "HOT_RESTART";
+  }
+  return "UNKNOWN";
+}
+
+// Logs every hold change with the owners left, so a nested hold shows in the log.
+static void DiskWindow_LogChange(DiskWindowOwner owner, const char *what) {
+  char owners[64] = "none";
+  size_t len = 0;
+  for (unsigned bit = DISK_WINDOW_OWNER_SST_REPL; bit <= DISK_WINDOW_OWNER_LAST; bit <<= 1) {
+    if (disk_window_owners & bit) {
+      len += snprintf(owners + len, sizeof(owners) - len, "%s%s", len ? "|" : "",
+                      DiskWindowOwnerName((DiskWindowOwner)bit));
+    }
+  }
+  RedisModule_Log(RSDummyContext, "notice", "Disk consistency window: %s %s, owners=%s",
+                  DiskWindowOwnerName(owner), what, owners);
+}
+
 // Forget the window state a fork child inherits through COW: none of it is held by this
 // process, and the child must not run the finalize hooks against DB files the parent owns.
 static void DiskWindow_ForgetInherited(void) {
@@ -1171,6 +1195,7 @@ static void DiskWindow_Acquire(DiskWindowOwner owner) {
   DiskConsistencyWindow_Quiesce();
   disk_window_owners |= owner;
   DiskWindow_SealFor(owner);
+  DiskWindow_LogChange(owner, "acquired");
 }
 
 // Release an owner's hold. A no-op for an owner that holds nothing, since some failures
@@ -1182,6 +1207,7 @@ static bool DiskWindow_Release(DiskWindowOwner owner, DiskWindowEnd how) {
   }
   disk_window_owners &= ~(unsigned)owner;
   DiskWindow_UnsealFor(owner);
+  DiskWindow_LogChange(owner, "released");
   if (how == DISK_WINDOW_END_HOT_RESTART) {
     disk_window_frozen = true;
   }
