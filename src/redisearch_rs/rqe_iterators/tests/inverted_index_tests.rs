@@ -7,10 +7,16 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#![cfg_attr(
+    miri,
+    expect(
+        dead_code,
+        unused_imports,
+        reason = "helpers for tests unavailable under Miri"
+    )
+)]
+
 include!("integration/preamble.rs");
 
-#[macro_use]
-#[path = "integration/union_common.rs"]
-mod union_common;
-#[path = "integration/union_heap.rs"]
-mod union_heap;
+#[path = "integration/inverted_index/mod.rs"]
+mod inverted_index;

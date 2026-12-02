@@ -9,5 +9,7 @@
 
 include!("integration/preamble.rs");
 
-#[path = "integration/inverted_index/mod.rs"]
-mod inverted_index;
+#[path = "integration/intersection.rs"]
+mod intersection;
+#[path = "integration/resume_cases.rs"]
+mod resume_cases;

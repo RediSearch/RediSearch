@@ -9,5 +9,10 @@
 
 include!("integration/preamble.rs");
 
-#[path = "integration/intersection.rs"]
-mod intersection;
+#[path = "integration/resume_cases.rs"]
+mod resume_cases;
+#[macro_use]
+#[path = "integration/union_common.rs"]
+mod union_common;
+#[path = "integration/union_heap.rs"]
+mod union_heap;

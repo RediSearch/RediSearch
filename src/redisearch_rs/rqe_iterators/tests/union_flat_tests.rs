@@ -9,6 +9,8 @@
 
 include!("integration/preamble.rs");
 
+#[path = "integration/resume_cases.rs"]
+mod resume_cases;
 #[macro_use]
 #[path = "integration/union_common.rs"]
 mod union_common;
