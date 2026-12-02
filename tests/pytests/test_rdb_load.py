@@ -151,13 +151,17 @@ def test_binary_prefix_survives_rdb_reload(env):
     conn = getConnectionByEnv(env)
     env.expect('FT.CREATE', 'idx', 'PREFIX', 1, 'tenant:\x00:a', 'SCHEMA', 't', 'TEXT').ok()
     conn.execute_command('HSET', 'tenant:\x00:a1', 't', 'hello')
+    # Shares only the bytes before the NUL.
     conn.execute_command('HSET', 'tenant:x', 't', 'hello')
-    env.expect('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0).equal([1])
+    # Shares the bytes up to and including the NUL.
+    conn.execute_command('HSET', 'tenant:\x00:b', 't', 'hello')
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'tenant:\x00:a1'])
 
     env.dumpAndReload()
     waitForIndex(env, 'idx')
 
-    env.expect('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0).equal([1])
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'tenant:\x00:a1'])
     # The restored prefix also governs keys written after the reload.
     conn.execute_command('HSET', 'tenant:y', 't', 'hello')
-    env.expect('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0).equal([1])
+    conn.execute_command('HSET', 'tenant:\x00:c', 't', 'hello')
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'tenant:\x00:a1'])
