@@ -163,6 +163,15 @@ pub enum QueryNode<'a> {
         /// The query vector in its binary encoding.
         blob: &'a [u8],
     },
+    /// A `@field[tag]…:[min max]` condition on a COMPOSITE field.
+    Composite {
+        /// The numeric range; its `field_index` is the COMPOSITE field's stable index
+        /// into `IndexSpec.fields`.
+        nf: &'a NumericFilter,
+        /// The bracket values, in schema order: typed (still escaped) or resolved from
+        /// a parameter.
+        tags: &'a [ffi::QueryCompositeTag],
+    },
 }
 
 /// Safe read-only wrapper around a [`ffi::RSQueryNode`] pointer.
@@ -397,6 +406,23 @@ impl QueryNodeRef {
                 let miss = unsafe { &*union_ptr.cast::<ffi::QueryMissingNode>() };
                 QueryNode::Missing {
                     field_index: miss.fieldIndex,
+                }
+            }
+            QueryNodeType::Composite => {
+                // SAFETY: `type_` is `Composite`, so the union holds a `QueryCompositeNode`.
+                let cn = unsafe { &*union_ptr.cast::<ffi::QueryCompositeNode>() };
+                QueryNode::Composite {
+                    // SAFETY: `cn.nf` is always non-null for a composite node (set by
+                    // `NewCompositeNode_WithParams`), and `NumericFilter` has the layout of
+                    // the C one, as for the numeric node.
+                    nf: unsafe { &*cn.nf.cast::<NumericFilter>() },
+                    tags: if cn.tags.is_null() {
+                        &[]
+                    } else {
+                        // SAFETY: a non-null `tags` holds `numTags` entries owned by the
+                        // node, unmutated for the `&self` borrow.
+                        unsafe { std::slice::from_raw_parts(cn.tags, cn.numTags.into()) }
+                    },
                 }
             }
             QueryNodeType::SparseVector => {

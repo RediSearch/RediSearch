@@ -97,6 +97,16 @@ static size_t unescapen(char *s, size_t sz) {
   return (size_t)(dst - s);
 }
 
+// How many TAG values a `@field[…]…:[…]` condition on the COMPOSITE field `fs` gives.
+static size_t compositeNumTags(const FieldSpec *fs) {
+  const CompositeDef *def = fs->compositeOpts.def;
+  size_t n = 0;
+  for (size_t i = 0; i < def->numAttributes; i++) {
+    n += def->attributes[i].type == INDEXFLD_T_TAG;
+  }
+  return n;
+}
+
 // Unescape a field name into a parse-owned copy: the query text belongs to the caller.
 static void unescapeFieldName(QueryParseCtx *ctx, QueryToken *tok) {
   if (memchr(tok->s, '\\', tok->len)) {
@@ -347,6 +357,10 @@ static inline const char *toksep2(const char **s, const char *end, size_t *tokLe
 %destructor modifierlist {
   array_free($$);
 }
+
+// The bracket values of `@field[a][b]:[min max]`, in order.
+%type composite_keys { QueryToken * }
+%destructor composite_keys { array_free($$); }
 
 %type num { RangeNumber }
 
@@ -861,6 +875,41 @@ numeric_range(A) ::= LSQB exclusive_param_num(B) exclusive_param_num(C) RSQB. [N
 
 numeric_range(A) ::= LSQB param_num(B) RSQB. [NUMBER]{
   A = NewNumericFilterQueryParam_WithParams(ctx, &B, &B, 1, 1);
+}
+
+/////////////////////////////////////////////////////////////////
+// COMPOSITE fields: `@field[tag]…:[min max]`
+/////////////////////////////////////////////////////////////////
+
+composite_keys(A) ::= COMPOSITE_KEY(B). {
+  A = array_new(QueryToken, COMPOSITE_MAX_TAGS);
+  array_append(A, B);
+}
+
+composite_keys(A) ::= composite_keys(B) COMPOSITE_KEY(C). {
+  A = B;
+  array_append(A, C);
+}
+
+expr(A) ::= modifier(B) composite_keys(C) COLON numeric_range(D). {
+  A = NULL;
+  const size_t numKeys = array_len(C);
+  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_COMPOSITE)) {
+    REPORT_WRONG_FIELD_TYPE(B, SPEC_COMPOSITE_STR);
+    QueryParam_Free(D);
+  } else if (numKeys > COMPOSITE_MAX_TAGS ||
+             (ctx->sctx->spec && numKeys != compositeNumTags(B.fs))) {
+    // Every TAG attribute is given, in order: none can be left out or left open.
+    QueryError_SetWithUserDataFmt(ctx->status, QUERY_ERROR_CODE_SYNTAX,
+      "Wrong number of COMPOSITE key values", " for `%.*s`: got %zu",
+      B.tok.len, B.tok.s, numKeys);
+    QueryParam_Free(D);
+  } else if (D) {
+    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
+    // otherwise it is uninitialised parser-stack garbage, not NULL.
+    A = NewCompositeNode_WithParams(ctx, C, numKeys, D, ctx->sctx->spec ? B.fs : NULL);
+  }
+  array_free(C);
 }
 
 expr(A) ::= modifier(B) NOT_EQUAL param_num(C) . {

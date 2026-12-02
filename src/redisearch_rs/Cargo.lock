@@ -1993,6 +1993,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "composite_index",
  "dict",
  "doc_key_map_ffi",
  "fat_array",
