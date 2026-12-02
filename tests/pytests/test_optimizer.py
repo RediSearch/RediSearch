@@ -328,9 +328,10 @@ def testOptimizer(env):
     env.expect('ft.search', 'idx_sortable', '*', 'SORTBY', 'n', 'ASC', 'limit', 0 , 2, *params).equal([2, '0', '1'])
     env.expect('ft.search', 'idx_sortable', '*', 'SORTBY', 'n', 'DESC', 'limit', 0 , 2, *params).equal([2, '99', '98'])
 
+    # A wildcard filter cannot exclude anything, so it is elided rather than
+    # intersected and the entry has no child subtree.
     profiler =  {'Iterators profile':
-                    ['Type', 'OPTIMIZER', 'Number of reading operations', 10, 'Optimizer mode', 'Query partial range', 'Child iterator',
-                        ['Type', 'WILDCARD', 'Number of reading operations', 3400]],
+                    ['Type', 'OPTIMIZER', 'Number of reading operations', 10, 'Optimizer mode', 'Query partial range'],
                  'Result processors profile': [
                     ['Type', 'Index', 'Results processed', 10,
                      'Deleted candidates discarded', 0, 'Candidates not discarded', 10],
@@ -678,19 +679,15 @@ def testRewindWidensWindow(env):
 
 
 @skip(cluster=True)
-def testRetryGuardUnderfillsSparseChild(env):
-    """Characterization test: a sparse child whose matches all sit past the first
-    numeric window comes back short of LIMIT.
+def testSparseChildFillsLimit(env):
+    """A sparse child whose matches all sit past the first numeric window still
+    fills LIMIT (MOD-18941).
 
-    The optimizer only widens its window while the first window's document
-    estimate is below the child's estimate. The first window is sized to hold
-    `limit` matches at the child's selectivity, so for a child sparser than
-    about sqrt(limit / num_docs) it already exceeds the child's estimate, and
-    the retry never runs: the heap is drained as the first window left it.
-
-    This pins that under-fill, not the correct answer (the unoptimized query's).
-    A top-k implementation that keeps widening returns the full LIMIT, so this
-    test is expected to flip to the complete answer when one replaces it.
+    The first window is sized to hold `limit` matches at the child's
+    selectivity, so for a child sparser than about sqrt(limit / num_docs) its
+    document estimate already exceeds the child's. Widening must not be gated
+    on that comparison, or the heap is drained as the first window left it and
+    the query comes back short of LIMIT.
     """
     conn = getConnectionByEnv(env)
     env.cmd('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 't', 'TEXT')
@@ -704,8 +701,7 @@ def testRetryGuardUnderfillsSparseChild(env):
     query = ['ft.search', 'idx', 'foo', 'SORTBY', 'n', 'ASC', 'limit', 0, limit, 'NOCONTENT']
     top_matches = [str(i) for i in range(first_match, first_match + limit)]
     env.assertEqual(env.cmd(*query, 'WITHCOUNT'), [num_matches] + top_matches)
-    # Characterization: under-filled; flips to [limit] + top_matches once fixed.
-    env.assertEqual(env.cmd(*query, 'WITHOUTCOUNT'), [0])
+    env.assertEqual(env.cmd(*query, 'WITHOUTCOUNT'), [limit] + top_matches)
 
 
 @skip(cluster=True)
@@ -733,6 +729,36 @@ def testDeletedDocsDuringCollection(env):
                'NOCONTENT', 'WITHOUTCOUNT').equal([limit] + expected)
 
     env.cmd(debug_cmd(), 'GC_CONTINUE_SCHEDULE', 'idx')
+
+
+@skip(cluster=True)
+def testProfileAfterWindowRunsOut(env):
+    """Profiling a query whose numeric window widens past the last range.
+
+    The documents above the range also match the text term, so the child's
+    estimate exceeds every window while the range holds too few matches to fill
+    LIMIT: the optimizer widens until no range is left and drops its numeric
+    iterator. Profiling wraps the optimizer in an iterator that reads its
+    estimate when the tree is suspended at the end of the results, which must
+    then come from the child alone.
+    """
+    conn = getConnectionByEnv(env)
+    env.cmd('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 't', 'TEXT')
+
+    in_range = 1000
+    num_matches = 5
+    first_match = in_range - num_matches
+    load_sparse_matches(conn, 3 * in_range, lambda i: i >= first_match)
+
+    limit = 4 * num_matches
+    for order, matches in [('ASC', range(first_match, in_range)),
+                           ('DESC', range(in_range - 1, first_match - 1, -1))]:
+        query = ['ft.search', 'idx', f'@n:[0 {in_range - 1}] foo', 'SORTBY', 'n', order]
+        params = ['limit', 0, limit, 'NOCONTENT']
+        env.assertContains('OPTIMIZER', profile_iterator_types(env, query, params + ['WITHOUTCOUNT']),
+                           message=order)
+        env.assertEqual(env.cmd(*query, *params, 'WITHOUTCOUNT')[1:],
+                        [str(i) for i in matches], message=order)
 
 
 @skip(cluster=True)

@@ -7,10 +7,13 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { PortPlan } from '../../c-to-rust/port.ts';
 import { validatePlan, pullRequest, type Plan } from '../../core/plan.ts';
-import { reviewBrief } from '../../core/review.ts';
+import { reviewBrief, reviewersOf } from '../../core/review.ts';
 import type { Vcs } from '../../core/ports.ts';
 import { profile } from '../profile.ts';
 
@@ -23,18 +26,15 @@ const LINT =
 const NOTES = '- [ ] This PR requires release notes\n- [x] This PR does not require release notes';
 const unitsTest = { path: 'tests/pytests/test_geo.py', name: 'testUnits', stage: 'rust' };
 const checks = {
-  rust: [
-    'test',
-    'cargo miri nextest run -p geo',
-    'cargo mutants -p geo',
-    LINT,
-    'cargo bench -p geo_bencher',
-  ],
-  swap: ['test', 'cargo miri nextest run -p geo_ffi', LINT],
-};
-const kinds = {
-  rust: ['test', 'miri', 'mutants', 'lint', 'bench'],
-  swap: ['test', 'miri', 'lint'],
+  coverage: { test: './build.sh RUN_PYTEST COV=1' },
+  rust: {
+    test: 'test',
+    miri: 'cargo miri nextest run -p geo',
+    mutants: 'cargo mutants -p geo',
+    lint: LINT,
+    bench: 'cargo bench -p geo_bencher',
+  },
+  swap: { test: 'test', miri: 'cargo miri nextest run -p geo_ffi', lint: LINT },
 };
 
 const plan: Plan<PortPlan> = {
@@ -56,33 +56,40 @@ const plan: Plan<PortPlan> = {
     },
   ],
   symbols: [{ c: 'GeoFilter_Validate', rust: 'geo::RadiusFilter::new' }],
+  replacedTests: [],
   structure: 'A geo crate shared by all stages.',
   interfaces: 'GeoFilter_Validate(const GeoFilter *, QueryError *) -> int',
   stages: Object.fromEntries(
-    (['rust', 'swap'] as const).map((s) => [
+    Object.entries(checks).map(([s, commands]) => [
       s,
       {
         deliverable: `${s} deliverable`,
         paths: [`src/redisearch_rs/geo/`],
         title: 't',
         body: `b\n\n${NOTES}`,
-        checks: checks[s].map((command, i) => ({ kind: kinds[s][i], command })),
+        checks: Object.entries(commands).map(([kind, command]) => ({ kind, command })),
       },
     ]),
   ),
 };
 
-test('a plan needs tested contract items and divergences, and the stage checks', async () => {
+test('a plan needs where it publishes, tested contract items and divergences, and the stage checks', async () => {
   assert.deepEqual(validatePlan(plan, profile), []);
   const broken = structuredClone(plan);
+  broken.repository = 'nope';
+  broken.remote = ' ';
   broken.contract = [{ behavior: 'b', tests: [] }];
   broken.divergences[0].test = { ...unitsTest, stage: 'later' };
+  broken.stages.coverage.checks[0].command = './build.sh RUN_PYTEST';
   broken.stages.rust.checks = broken.stages.rust.checks.filter((c) => c.kind !== 'bench');
   broken.stages.swap.checks[2].command = 'make lint';
   broken.stages.swap.checks[1].command += ' || true';
   assert.deepEqual(validatePlan(broken, profile), [
+    'remote is required',
+    'repository must be owner/name',
     'contract[0] needs the tests that pin it',
-    'divergences[0] needs a test: { path, name, stage }, stage one of rust, swap',
+    'divergences[0] needs a test: { path, name, stage }, stage one of coverage, rust, swap',
+    'coverage needs a test check running `RUN_PYTEST` and running `COV=1`',
     'rust needs a bench check running `cargo bench`',
     'swap miri check chains commands with something other than `&&`',
     'swap needs a lint check running `make lint` and running `make fmt CHECK=1` and running ' +
@@ -98,20 +105,58 @@ test('a port plan needs its module, symbols, PR template and behavior-named test
   broken.stages.swap.body = NOTES.replace('[ ]', '[x]');
   broken.contract[0].tests[0].name = 'testGeoContract';
   broken.stages.rust.checks[4].command += ' -- small';
+  broken.stages.coverage.checks[0].command += ' test=test_geo';
+  broken.divergences[0].test.stage = 'coverage';
   assert.deepEqual(await inspect(broken), [
     'swap body needs both release-notes boxes of the PR template, exactly one of them ticked',
+    'coverage test check selects flow tests with TEST= or QUICK=1; run them all',
+    'divergences[0] test must be cited at rust or later',
     'module needs the C files being ported: sources and headers',
-    'symbols[0] needs c and rust',
+    'symbols[0] needs c and exactly one of rust or a retired reason',
     'tests/pytests/test_geo.py::testGeoContract is named for its artifact; name it for the behavior it asserts',
     'rust bench check filters the benchmarks (--); run them all',
   ]);
 });
 
-test('a plan names where it publishes', () => {
-  assert.deepEqual(validatePlan({ ...plan, repository: 'nope', remote: ' ' }, profile), [
-    'remote is required',
-    'repository must be owner/name',
+test('each stage runs only the tests it needs, on the pinned toolchain', async () => {
+  const broken = structuredClone(plan);
+  broken.stages.rust.checks[0].command = './build.sh RUN_PYTEST COV=1';
+  broken.stages.rust.checks[1].command = 'cargo +nightly miri nextest run -p geo';
+  broken.stages.swap.checks[0].command = './build.sh RUN_PYTEST';
+  broken.stages.swap.checks[1].command =
+    'cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p geo_ffi';
+  broken.module = ['src/geo_index.h'];
+  assert.deepEqual(await inspect(broken), [
+    'rust test check measures coverage with COV=1, which only coverage needs',
+    'rust test check runs every flow test; select the ones the plan cites with TEST=',
+    'rust miri check runs +nightly; run the toolchain .rust-nightly pins',
+    'module needs the C files being ported: sources and headers',
   ]);
+});
+
+test('coverage is judged only while the module sources are in the checkout', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'profile-'));
+  const check = { kind: 'test', command: './build.sh RUN_PYTEST COV=1', exitCode: 0 };
+  const judge = (command: string) =>
+    profile.judges.test({
+      check: { ...check, command, started: 0, ms: 0, log: '' },
+      ...{ log: '', root, plan },
+    });
+  // Deleted by the swap: nothing to measure.
+  assert.deepEqual(await judge(check.command), {});
+  await mkdir(join(root, 'src'));
+  await writeFile(join(root, 'src/geo_index.c'), '');
+  assert.match((await judge(check.command)).problem!, /no fresh coverage/);
+  assert.deepEqual(await judge('./build.sh RUN_PYTEST'), {});
+});
+
+test('the flow tests reviewer reviews the coverage stage, the port reviewers the Rust', () => {
+  const names = (stage: string) => reviewersOf(profile, stage).map((r) => r.name);
+  const port = ['Correctness', 'Idiomatic Rust'];
+  assert.deepEqual([names('coverage'), names('rust'), names('swap')], [['Flow tests'], port, port]);
+  // The port reviewers challenge the plan too; no reviewer is added for it.
+  const planners = profile.reviewers.flatMap((r) => (r.plan ? [r.name] : []));
+  assert.deepEqual(planners, port);
 });
 
 test('every PR lists the divergences, then folds away the plan and the run record', () => {
@@ -129,18 +174,12 @@ test('every PR lists the divergences, then folds away the plan and the run recor
 });
 
 test('the brief renders the stage, its limits and the plan as prose, not JSON', () => {
-  const text = reviewBrief(profile.reviewers[0], {
-    plan,
-    profile,
-    stage: 'rust',
-    candidate: 'c1',
-    base: 'b1',
-    diff: '/runs/1/diff.patch',
-    stat: 'src/lib.rs | +3 -0',
-    lines: 120,
+  const text = reviewBrief(reviewersOf(profile, 'rust')[0], {
+    ...{ plan, profile, stage: 'rust', candidate: 'c1', base: 'b1', diff: '/runs/1/diff.patch' },
+    ...{ stat: 'src/lib.rs | +3 -0', lines: 120, notes: '## Miri exclusions this stage adds' },
   });
   for (const expected of [
-    '# rust / Correctness review, stage 1 of 2',
+    '# rust / Correctness review, stage 2 of 3',
     'rust deliverable',
     'It may change only `src/redisearch_rs/geo/`, and adds 120 lines.',
     'Later stages: `swap`: swap deliverable',
@@ -151,6 +190,8 @@ test('the brief renders the stage, its limits and the plan as prose, not JSON', 
     'The C being ported, `src/geo_index.c`, `src/geo_index.h`, is in the working tree until `swap` deletes it.',
     '- `GeoFilter_Validate`: `geo::RadiusFilter::new`',
     plan.interfaces,
+    '## Miri exclusions this stage adds\n\nRepository rules are in',
+    'a defect it prescribes or defers\nis still a defect',
   ])
     assert.ok(text.includes(expected), expected);
   assert.ok(!text.includes('"stages"'));

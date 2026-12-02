@@ -136,6 +136,11 @@ typedef struct {
   void *reducer;
   bool queryOOM;
   bool timedOut;
+  /* Where the reply is encoded, fixed with the request's captured timeout policy.
+   * True (RETURN_STRICT): in the Redis reply callback, which shares the reduced results with
+   * the timeout callback. False (FAIL, RETURN): on the worker, into the blocked client's
+   * reply buffer; the reply callback then only accounts for the query. */
+  bool serializeInReplyCallback;
 
   struct searchReducerCtx *rctx;
 } searchRequestCtx;
