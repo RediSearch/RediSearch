@@ -1494,6 +1494,7 @@ fn revalidate_at_eof_ignores_a_substituted_result() {
 
 mod via_resume {
     use super::*;
+    use crate::resume_cases::{Outcome, assert_paths_agree, children, drain};
     use rqe_iterators::{ResumeOutcome, TypeErasedRQEIterator};
     use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
 
@@ -2592,47 +2593,6 @@ mod via_resume {
         );
     }
 
-    /// The outcome shape the legacy and resume paths share, for the differential
-    /// tests below.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Outcome {
-        Ok,
-        Moved,
-        Aborted,
-        Failed,
-    }
-
-    /// Read `it` to completion, collecting the doc ids it yields.
-    fn drain<'index>(it: &mut impl RQEIterator<'index>) -> Vec<DocId> {
-        let mut seen = Vec::new();
-        while let Some(doc) = it.read().expect("read failed") {
-            seen.push(doc.doc_id);
-        }
-        seen
-    }
-
-    /// What an intersection publishes as its `current()` right after the
-    /// transition — the result a parent emits on `Moved` or keeps on `Ok`
-    /// without reading.
-    #[derive(Debug, PartialEq, Eq)]
-    struct Published {
-        doc_id: DocId,
-        freq: u32,
-        field_mask: rqe_core::FieldMask,
-        entries: usize,
-        metrics: usize,
-    }
-
-    fn published<'index>(it: &mut impl RQEIterator<'index>) -> Option<Published> {
-        it.current().map(|r| Published {
-            doc_id: r.doc_id,
-            freq: r.freq,
-            field_mask: r.field_mask,
-            entries: r.as_aggregate().map_or(0, |aggregate| aggregate.len()),
-            metrics: r.metrics.len(),
-        })
-    }
-
     /// The states a child error or an in-place move leaves behind, where
     /// `revalidate` refreshes or re-seeks: `resume` must take the same
     /// decision and publish the same result.
@@ -2712,58 +2672,6 @@ mod via_resume {
         );
     }
 
-    /// Drive `build()` through the legacy `revalidate` and through
-    /// `suspend`/`resume`, and require both to agree on the outcome, on the
-    /// result published at the new position, *and* on everything read
-    /// afterwards. `what` names the scenario in the failure.
-    #[track_caller]
-    fn assert_paths_agree<'index>(
-        what: &str,
-        guard: &index_spec::IndexSpecReadGuard<'index>,
-        build: impl Fn() -> Box<Intersection<'index, TypeErasedRQEIterator<'index>>>,
-    ) {
-        use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator};
-
-        let mut legacy = build();
-        let legacy_outcome = match legacy.revalidate(guard) {
-            Ok(RQEValidateStatus::Ok) => Outcome::Ok,
-            Ok(RQEValidateStatus::Moved { .. }) => Outcome::Moved,
-            Ok(RQEValidateStatus::Aborted) => Outcome::Aborted,
-            Err(_) => Outcome::Failed,
-        };
-        // An aborted or failed iterator is dropped rather than used, so there is
-        // nothing left to read on either path.
-        let (legacy_published, legacy_tail) = match legacy_outcome {
-            Outcome::Ok | Outcome::Moved => (published(&mut *legacy), drain(&mut *legacy)),
-            Outcome::Aborted | Outcome::Failed => (None, Vec::new()),
-        };
-
-        let (resumed_outcome, resumed_published, resumed_tail) = match build()
-            .suspend()
-            .resume(guard)
-        {
-            Ok(ResumeOutcome::Ok(mut it)) => (Outcome::Ok, published(&mut *it), drain(&mut *it)),
-            Ok(ResumeOutcome::Moved(mut it)) => {
-                (Outcome::Moved, published(&mut *it), drain(&mut *it))
-            }
-            Ok(ResumeOutcome::Aborted) => (Outcome::Aborted, None, Vec::new()),
-            Err(_) => (Outcome::Failed, None, Vec::new()),
-        };
-
-        assert_eq!(
-            legacy_outcome, resumed_outcome,
-            "{what}: the two paths disagree on the outcome",
-        );
-        assert_eq!(
-            legacy_published, resumed_published,
-            "{what}: the two paths disagree on the published result",
-        );
-        assert_eq!(
-            legacy_tail, resumed_tail,
-            "{what}: the two paths disagree on what is read afterwards",
-        );
-    }
-
     /// `revalidate` and `resume` must agree on every child outcome at every
     /// position; the position matters because the error teardown splits the
     /// children at the failing index.
@@ -2775,24 +2683,12 @@ mod via_resume {
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
         let build = || {
-            let child0: Mock<'_, 4> = Mock::new([10, 20, 30, 40]);
-            let child1: Mock<'_, 4> = Mock::new([10, 20, 35, 40]);
-            let child2: Mock<'_, 4> = Mock::new([10, 20, 38, 40]);
-            for (i, data) in [child0.data(), child1.data(), child2.data()]
-                .iter_mut()
-                .enumerate()
-            {
-                data.set_revalidate_result(if i == position {
-                    outcome
-                } else {
-                    MockRevalidateResult::Ok
-                });
-            }
-            let mut it = Box::new(Intersection::new(
-                boxed_children(child0, child1, child2),
-                1.0,
-                false,
-            ));
+            let children = children(
+                [[10, 20, 30, 40], [10, 20, 35, 40], [10, 20, 38, 40]],
+                position,
+                outcome,
+            );
+            let mut it = Box::new(Intersection::new(children, 1.0, false));
             let doc = it.read().expect("read failed").expect("expected doc");
             assert_eq!(doc.doc_id, 10);
             it

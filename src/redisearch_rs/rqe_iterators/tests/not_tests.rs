@@ -7,6 +7,11 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#![cfg_attr(
+    miri,
+    expect(unused_imports, reason = "imports for tests unavailable under Miri")
+)]
+
 include!("integration/preamble.rs");
 
 #[path = "integration/not.rs"]
