@@ -46,7 +46,8 @@ pub trait ScoreBatch {
 
     /// Skip forward to the first pair whose `doc_id >= target`.
     ///
-    /// Returns `Ok(None)` if no such pair exists in this batch.
+    /// `target` must be past the last yielded doc id, as with every iterator's
+    /// `skip_to`. Returns `Ok(None)` if no such pair exists in this batch.
     fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError>;
 }
 
