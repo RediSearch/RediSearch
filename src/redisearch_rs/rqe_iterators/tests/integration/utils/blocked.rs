@@ -684,23 +684,74 @@ impl Tree {
     }
 }
 
+/// How a [`leaf_spec`] leaf spreads its scores.
+#[derive(Debug, Clone, Copy)]
+enum ScoreShape {
+    /// Every score from 0 to 4 alike.
+    Uniform,
+    /// Mostly low scores and a rare high one, as a term's BM25 scores tend to be.
+    Skewed,
+    /// One score for every document, so every competitive document ties the threshold.
+    Constant,
+}
+
+impl ScoreShape {
+    /// The score, in halves, of a document drawn `raw` and `pick` in `0..=8`, for a leaf whose
+    /// constant score is `constant`.
+    const fn halves(self, raw: u8, pick: u8, constant: u8) -> u8 {
+        match self {
+            Self::Uniform => raw,
+            Self::Skewed if pick == 0 => 6 + raw % 3,
+            Self::Skewed => raw % 3,
+            Self::Constant => constant,
+        }
+    }
+}
+
 /// A random leaf of up to `max_docs` documents among `1..=max_doc_id`, cut into blocks at random.
 /// Scores are multiples of a power of two, so sums are exact in `f64` and no tie is broken
 /// differently by rounding in two runs over the same tree. Every third block reports a maximum
 /// looser than its scores, as a quantized one does.
+///
+/// Two leaves in three instead hold each of the lowest quarter of the ids at odds of 4 in 5, and
+/// nothing above it, so they overlap densely and an intersection over them matches enough
+/// documents to fill a top-K heap.
 pub(crate) fn leaf_spec(max_doc_id: DocId, max_docs: usize) -> impl Strategy<Value = Tree> {
-    let docs = proptest::collection::btree_map(1..=max_doc_id, 0u8..=8, 1..=max_docs);
-    (docs, any::<u64>(), proptest::bool::weighted(0.85)).prop_map(
-        |(docs, splits, reports_blocks)| {
+    let hot_ids = max_doc_id / 4;
+    let all = proptest::collection::btree_map(1..=max_doc_id, (0u8..=8, 0u8..=8), 1..=max_docs);
+    let hot = proptest::collection::vec(
+        (proptest::bool::weighted(0.8), 0u8..=8, 0u8..=8),
+        usize::try_from(hot_ids.max(1)).expect("ids fit in usize"),
+    )
+    .prop_map(|ids| {
+        let mut docs: BTreeMap<_, _> = (1..)
+            .zip(ids)
+            .filter_map(|(doc, (kept, raw, pick))| kept.then_some((doc, (raw, pick))))
+            .collect();
+        docs.entry(1).or_insert((0, 0));
+        docs
+    });
+    let docs = prop_oneof![1 => all, 2 => hot];
+    let shape = prop_oneof![
+        Just(ScoreShape::Uniform),
+        Just(ScoreShape::Skewed),
+        Just(ScoreShape::Constant),
+    ];
+    (
+        docs,
+        shape,
+        0u8..=8,
+        any::<u64>(),
+        proptest::bool::weighted(0.85),
+    )
+        .prop_map(|(docs, shape, constant, splits, reports_blocks)| {
             let mut blocks: Vec<Vec<(DocId, f64)>> = vec![Vec::new()];
-            for (i, (doc, score)) in docs.into_iter().enumerate() {
+            for (i, (doc, (raw, pick))) in docs.into_iter().enumerate() {
                 if splits & (1 << (i % 64)) != 0 && !blocks.last().expect("non-empty").is_empty() {
                     blocks.push(Vec::new());
                 }
-                blocks
-                    .last_mut()
-                    .expect("non-empty")
-                    .push((doc, f64::from(score) * 0.5));
+                let score = f64::from(shape.halves(raw, pick, constant)) * 0.5;
+                blocks.last_mut().expect("non-empty").push((doc, score));
             }
             let blocks = blocks
                 .iter()
@@ -715,8 +766,7 @@ pub(crate) fn leaf_spec(max_doc_id: DocId, max_docs: usize) -> impl Strategy<Val
                 blocks,
                 reports_blocks,
             })
-        },
-    )
+        })
 }
 
 /// A random tree of intersections and unions, up to two composite levels deep, over leaves drawn
@@ -727,7 +777,17 @@ pub(crate) fn tree(
     max_docs: usize,
     quick_exit_unions: bool,
 ) -> impl Strategy<Value = Tree> {
-    leaf_spec(max_doc_id, max_docs).prop_recursive(2, 8, 3, move |inner| {
+    tree_of_depth(max_doc_id, max_docs, quick_exit_unions, 2)
+}
+
+/// [`tree`], up to `depth` composite levels deep.
+pub(crate) fn tree_of_depth(
+    max_doc_id: DocId,
+    max_docs: usize,
+    quick_exit_unions: bool,
+    depth: u32,
+) -> impl Strategy<Value = Tree> {
+    leaf_spec(max_doc_id, max_docs).prop_recursive(depth, 4 * depth, 3, move |inner| {
         let quick_exit = if quick_exit_unions {
             any::<bool>().boxed()
         } else {
