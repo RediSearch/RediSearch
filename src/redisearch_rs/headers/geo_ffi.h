@@ -95,7 +95,7 @@ extern "C" {
  * Parse a C-string unit name into a query parser unit slot.
  *
  * # Safety
- * `unit` must point to a readable NUL-terminated string.
+ * 1. `unit` must point to a readable NUL-terminated string.
  */
 enum GeoDistance GeoDistance_Parse(const char *unit);
 

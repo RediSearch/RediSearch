@@ -710,7 +710,7 @@ impl<'index> NumericIteratorVariant<'index> {
     /// Create a GEO iterator that measures and filters candidates using `radius`.
     ///
     /// # Safety
-    /// The requirements of [`Numeric::new`] on `range_source` and `reader`.
+    /// 1. `range_source` and `reader` must meet the requirements of [`Numeric::new`].
     pub unsafe fn new_geo(
         reader: NumericIndexReader<'index>,
         radius: RadiusFilter,

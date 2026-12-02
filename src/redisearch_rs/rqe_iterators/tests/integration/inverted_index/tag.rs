@@ -626,12 +626,12 @@ fn two_block_tag_fixture() -> (
 ) {
     use inverted_index::Encoder;
 
+    // Miri opens another block with a doc ID gap instead of filling the first block.
     if !cfg!(miri) {
         let n = DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES) + 1;
         return (new_tag_index(n), n, n as usize, (3..=n + 1).collect());
     }
 
-    // Open another block without filling the first under Miri.
     let n = DocId::from(u32::MAX) + 4;
     let mut ii = inverted_index::InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly);
     for doc_id in [1, 2, 3, n] {

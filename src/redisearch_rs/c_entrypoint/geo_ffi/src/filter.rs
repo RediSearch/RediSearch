@@ -85,7 +85,7 @@ pub struct LegacyGeoFilter {
 /// Parse a C-string unit name into a query parser unit slot.
 ///
 /// # Safety
-/// `unit` must point to a readable NUL-terminated string.
+/// 1. `unit` must point to a readable NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GeoDistance_Parse(unit: *const c_char) -> GeoDistance {
     // SAFETY: the caller supplies the readable NUL-terminated argument.

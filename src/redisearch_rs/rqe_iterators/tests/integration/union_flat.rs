@@ -1439,6 +1439,7 @@ mod via_resume {
     /// matters because the abort/error teardown splits the child list at the
     /// failing index, and the mode matters because `QUICK_EXIT` takes settle
     /// branches the full union cannot reach.
+    // Partition positions under Miri to stay below the per-test time limit.
     #[rstest::rstest]
     #[case::first_or_all(0..if cfg!(miri) { 1 } else { 3 })]
     #[cfg_attr(miri, case::middle(1..2))]
