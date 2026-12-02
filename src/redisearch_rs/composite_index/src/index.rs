@@ -116,6 +116,23 @@ impl CompositeIndex {
         &self.tree
     }
 
+    /// The field's tree, as a pointer an iterator can read it through: derived from the
+    /// pointer that owns the index, never from a reference to the tree, which a writer's
+    /// `&mut` would invalidate.
+    ///
+    /// # Safety
+    ///
+    /// `index` must be valid for reads of a [`CompositeIndex`].
+    pub const unsafe fn tree_ptr(
+        index: std::ptr::NonNull<Self>,
+    ) -> std::ptr::NonNull<TupleRangeTree> {
+        // SAFETY: the caller guarantees `index` is valid, and the projection of a field
+        // creates no reference.
+        let tree = unsafe { &raw mut (*index.as_ptr()).tree };
+        // SAFETY: a field of a valid object is not null.
+        unsafe { std::ptr::NonNull::new_unchecked(tree) }
+    }
+
     /// The dictionary of attribute `attribute`, or `None` if it is NUMERIC or past the
     /// last attribute.
     pub fn dictionary(&self, attribute: usize) -> Option<&Dictionary> {
