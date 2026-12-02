@@ -173,7 +173,7 @@ pub unsafe fn new_disk_numeric_top_k_query_iterator(
     let validity = move |doc_id| !deletions.doc_id_deleted(doc_id);
 
     let reduced = new_numeric_top_k_over(
-        ranges, filter, k, num_docs, mode, validity, expiration, timeout, child,
+        ranges, k, num_docs, mode, validity, expiration, timeout, child,
     )
     .map_err(DiskNumericTopKError::HeapReserve)?;
     Ok(box_reduced(reduced))

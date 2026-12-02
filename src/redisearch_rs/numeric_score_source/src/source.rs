@@ -27,7 +27,7 @@ use rqe_iterators::{
 };
 use top_k::{BatchStrategy, ScoreSource};
 
-use crate::range_index::NumericRangeIndex;
+use crate::range_index::{FilteredTree, NumericRangeIndex};
 use crate::range_iterator::{NumericRangeIterator, NumericTreeRef};
 
 /// Reports whether a doc id still resolves to a live result document — one that
@@ -155,7 +155,7 @@ pub struct NumericScoreSource<
     V: DocValidity = AllValid,
     E: ExpirationChecker = NoOpChecker,
     T: TimeoutContext = NoTimeoutChecker,
-    R: NumericRangeIndex<'index> = NumericTreeRef<'index>,
+    R: NumericRangeIndex<'index> = FilteredTree<'index>,
 > {
     scan: NumericScan<'index, R>,
     /// Drops deleted documents before they can occupy a top-k slot.
@@ -199,7 +199,7 @@ impl<'index> NumericScoreSource<'index> {
     /// retries; [`narrow_window_to_top_k`](Self::narrow_window_to_top_k) bounds it
     /// to `k` and arms the retry.
     pub fn unfiltered(tree: impl Into<NumericTreeRef<'index>>, filter: NumericFilter) -> Self {
-        Self::unfiltered_over(tree.into(), filter)
+        Self::unfiltered_over(FilteredTree::new(tree, filter))
     }
 
     /// Build a filtered source with the expand-and-retry path enabled.
@@ -213,7 +213,7 @@ impl<'index> NumericScoreSource<'index> {
         window: RangeWindow,
         num_docs: usize,
     ) -> Self {
-        Self::filtered_over(tree.into(), filter, window, num_docs)
+        Self::filtered_over(FilteredTree::new(tree, filter), window, num_docs)
     }
 }
 
@@ -222,19 +222,14 @@ impl<'index, R: NumericRangeIndex<'index>>
 {
     /// [`unfiltered`](NumericScoreSource::unfiltered) over any
     /// [`NumericRangeIndex`].
-    pub fn unfiltered_over(index: R, filter: NumericFilter) -> Self {
-        Self::filtered_over(index, filter, RangeWindow::UNBOUNDED, 0)
+    pub fn unfiltered_over(index: R) -> Self {
+        Self::filtered_over(index, RangeWindow::UNBOUNDED, 0)
     }
 
     /// [`filtered`](NumericScoreSource::filtered) over any
     /// [`NumericRangeIndex`].
-    pub fn filtered_over(
-        index: R,
-        filter: NumericFilter,
-        window: RangeWindow,
-        num_docs: usize,
-    ) -> Self {
-        let mut ranges = NumericRangeIterator::new(index, &filter, window);
+    pub fn filtered_over(index: R, window: RangeWindow, num_docs: usize) -> Self {
+        let mut ranges = NumericRangeIterator::new(index, window);
         let num_estimated = ranges.total_docs_estimate();
         Self {
             scan: NumericScan {

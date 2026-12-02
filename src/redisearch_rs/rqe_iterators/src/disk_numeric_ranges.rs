@@ -11,6 +11,7 @@
 //! optimizer reads, provided by SearchEnterprise through
 //! [`SearchEnterpriseIterators::numeric_ranges_on_disk`](crate::SearchEnterpriseIterators::numeric_ranges_on_disk).
 
+use inverted_index::NumericFilter;
 use numeric_range_tree::RangeCoverage;
 
 #[cfg(doc)]
@@ -48,6 +49,10 @@ pub struct DiskNumericRange {
 /// numeric query do: a split or compaction that runs mid-query must not hide
 /// an entry.
 pub trait DiskNumericRanges<'index> {
+    /// The filter this provider was opened with, from
+    /// [`numeric_ranges_on_disk`](crate::SearchEnterpriseIterators::numeric_ranges_on_disk).
+    fn filter(&self) -> &NumericFilter;
+
     /// Every range holding values the filter admits, in the filter's
     /// `ascending` order — the contract of [`NumericRangeTree::find`].
     ///

@@ -80,6 +80,10 @@ impl MockDiskRanges {
 }
 
 impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
+    fn filter(&self) -> &NumericFilter {
+        &self.filter
+    }
+
     fn find(&mut self) -> Vec<DiskNumericRange> {
         let filter = &self.filter;
         let mut found: Vec<DiskNumericRange> = self
@@ -302,10 +306,7 @@ fn unfiltered_disk_top_k_returns_the_best_values_and_stops_early() {
     let entries = shuffled_entries(1000);
     for ascending in [true, false] {
         let (ranges, opened) = MockDiskRanges::new(&entries, 10, full_range(ascending));
-        let source = NumericScoreSource::unfiltered_over(
-            DiskRangeIndex::new(Box::new(ranges)),
-            full_range(ascending),
-        );
+        let source = NumericScoreSource::unfiltered_over(DiskRangeIndex::new(Box::new(ranges)));
         let k = 20;
         let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(k).unwrap());
 
@@ -335,12 +336,8 @@ fn filtered_disk_top_k_widens_past_a_sparse_first_window() {
             offset: 0,
             limit: 100,
         };
-        let source = NumericScoreSource::filtered_over(
-            DiskRangeIndex::new(Box::new(ranges)),
-            full_range(ascending),
-            window,
-            1000,
-        );
+        let source =
+            NumericScoreSource::filtered_over(DiskRangeIndex::new(Box::new(ranges)), window, 1000);
         let k = 15;
         let mut it = new_numeric_top_k_filtered(
             source,
@@ -366,11 +363,8 @@ fn multivalue_disk_doc_is_scored_once_on_its_best_value() {
     entries.push((1, 1000.0));
     for ascending in [true, false] {
         let (ranges, _) = MockDiskRanges::new(&entries, 5, full_range(ascending));
-        let source = NumericScoreSource::unfiltered_over(
-            DiskRangeIndex::new(Box::new(ranges)),
-            full_range(ascending),
-        )
-        .with_range_batch_size(1);
+        let source = NumericScoreSource::unfiltered_over(DiskRangeIndex::new(Box::new(ranges)))
+            .with_range_batch_size(1);
         let k = 10;
         let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(k).unwrap());
 
@@ -395,13 +389,9 @@ fn ten_buckets(filter: NumericFilter) -> DiskRangeIndex<'static> {
     DiskRangeIndex::new(Box::new(MockDiskRanges::new(&entries, 10, filter).0))
 }
 
-fn window_ids(
-    index: &mut DiskRangeIndex<'_>,
-    filter: &NumericFilter,
-    window: RangeWindow,
-) -> Vec<u64> {
+fn window_ids(index: &mut DiskRangeIndex<'_>, window: RangeWindow) -> Vec<u64> {
     index
-        .find_windowed(filter, window)
+        .find_windowed(window)
         .into_iter()
         .map(|range| range.id)
         .collect()
@@ -418,18 +408,15 @@ fn a_partially_covered_first_range_counts_its_estimated_matches() {
         ..full_range(true)
     };
     // Bucket 0 holds only five matches, so the window also takes bucket 1.
-    assert_eq!(
-        window_ids(&mut ten_buckets(partial), &partial, window),
-        [0, 1]
-    );
+    assert_eq!(window_ids(&mut ten_buckets(partial), window), [0, 1]);
     let full = full_range(true);
-    assert_eq!(window_ids(&mut ten_buckets(full), &full, window), [0]);
+    assert_eq!(window_ids(&mut ten_buckets(full), window), [0]);
     // Its estimated five matches do cover a window of five.
     let small = RangeWindow {
         offset: 0,
         limit: 5,
     };
-    assert_eq!(window_ids(&mut ten_buckets(partial), &partial, small), [0]);
+    assert_eq!(window_ids(&mut ten_buckets(partial), small), [0]);
 }
 
 #[test]
@@ -440,9 +427,9 @@ fn successive_windows_tile_the_ranges() {
         let mut tiled = Vec::new();
         for offset in (0..100).step_by(30) {
             let window = RangeWindow { offset, limit: 30 };
-            tiled.extend(window_ids(&mut index, &filter, window));
+            tiled.extend(window_ids(&mut index, window));
         }
-        let mut all = window_ids(&mut index, &filter, RangeWindow::UNBOUNDED);
+        let mut all = window_ids(&mut index, RangeWindow::UNBOUNDED);
         assert_eq!(tiled, all, "ascending: {ascending}");
         all.sort_unstable();
         assert_eq!(all, (0..10).collect::<Vec<_>>());

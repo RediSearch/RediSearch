@@ -19,7 +19,7 @@ use top_k::{ChildReduction, RuntimeOrder, TopKHeap, reduce_child};
 
 use crate::{
     DocValidity, NumericOptimizerMode, NumericRangeIndex, NumericScoreSource, NumericTopKIterator,
-    assemble, range_iterator::NumericTreeRef, source::estimate_limit,
+    assemble, range_index::FilteredTree, range_iterator::NumericTreeRef, source::estimate_limit,
 };
 
 /// Error of [`new_numeric_top_k`]: the heap's initial, capped reservation
@@ -73,8 +73,7 @@ where
     T: TimeoutContext + 'index,
 {
     new_numeric_top_k_over(
-        tree.into(),
-        filter,
+        FilteredTree::new(tree, filter),
         k,
         num_docs,
         mode,
@@ -99,7 +98,6 @@ pub type NumericTopKBuild<'index, V, E, T, R> =
 #[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
 pub fn new_numeric_top_k_over<'index, V, E, T, R>(
     index: R,
-    filter: NumericFilter,
     k: usize,
     num_docs: usize,
     mode: NumericOptimizerMode,
@@ -117,14 +115,14 @@ where
     let Some(k) = NonZeroUsize::new(k) else {
         return Ok(None);
     };
-    let heap = match TopKHeap::try_new(k, RuntimeOrder::new(filter.ascending)) {
+    let heap = match TopKHeap::try_new(k, RuntimeOrder::new(index.filter().ascending)) {
         Ok(heap) => heap,
         Err(error) => return Err(HeapReserveError { error, child }),
     };
 
     let (source, child) = match reduce_child(child) {
         ChildReduction::Empty => return Ok(None),
-        ChildReduction::Unfiltered => (NumericScoreSource::unfiltered_over(index, filter), None),
+        ChildReduction::Unfiltered => (NumericScoreSource::unfiltered_over(index), None),
         ChildReduction::Filtered(child) => {
             let child_estimate = child.num_estimated();
             // Size the initial window from the child's selectivity, so the range
@@ -134,7 +132,7 @@ where
                 offset: 0,
                 limit: estimate_limit(num_docs, child_estimate, k.get()),
             };
-            let source = NumericScoreSource::filtered_over(index, filter, window, num_docs);
+            let source = NumericScoreSource::filtered_over(index, window, num_docs);
             (source, Some(child))
         }
     };

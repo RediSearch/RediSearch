@@ -23,11 +23,11 @@ use numeric_range_tree::NumericRangeTree;
 use crate::range_iterator::NumericTreeRef;
 use crate::score_batch::NumericScoreBatch;
 
-/// A numeric field's entries, grouped into disjoint value ranges the numeric
-/// top-k reads best-score-first.
+/// A numeric field's entries matching one filter, grouped into disjoint value
+/// ranges the numeric top-k reads best-score-first.
 ///
 /// Implemented by the in-memory [`NumericRangeTree`] (through
-/// [`NumericTreeRef`]) and by the on-disk index (through
+/// [`FilteredTree`]) and by the on-disk index (through
 /// [`DiskRangeIndex`](crate::disk::DiskRangeIndex)).
 pub trait NumericRangeIndex<'index> {
     /// A handle to one range, as [`find_windowed`](Self::find_windowed) returns
@@ -36,9 +36,14 @@ pub trait NumericRangeIndex<'index> {
     /// The doc-id-ordered reader over a run of ranges.
     type Batch: ScoreBatch;
 
-    /// The ranges matching `filter`, in `filter.ascending` order, restricted to
-    /// `window` — the contract of [`NumericRangeTree::find_windowed`].
-    fn find_windowed(&mut self, filter: &NumericFilter, window: RangeWindow) -> Vec<Self::Range>;
+    /// The filter this index was opened for. Its bounds select the entries, and
+    /// its `ascending` flag the sort order.
+    fn filter(&self) -> &NumericFilter;
+
+    /// The ranges matching [`filter`](Self::filter), in its sort order,
+    /// restricted to `window` — the contract of
+    /// [`NumericRangeTree::find_windowed`].
+    fn find_windowed(&mut self, window: RangeWindow) -> Vec<Self::Range>;
 
     /// Number of entries in `range`, an estimate is acceptable.
     ///
@@ -51,8 +56,8 @@ pub trait NumericRangeIndex<'index> {
     /// Whether any document carries more than one value.
     fn has_multivalued_docs(&self) -> bool;
 
-    /// Open the records of `ranges` that `filter` admits, merged in doc-id
-    /// order. With `multivalued`, a doc yielded more than once within the batch
+    /// Open the records of `ranges` that [`filter`](Self::filter) admits,
+    /// merged in doc-id order. With `multivalued`, a doc yielded more than once within the batch
     /// must be folded onto its best score.
     ///
     /// # Safety
@@ -62,7 +67,6 @@ pub trait NumericRangeIndex<'index> {
     unsafe fn open_batch(
         &mut self,
         ranges: &[Self::Range],
-        filter: NumericFilter,
         multivalued: bool,
     ) -> Result<Self::Batch, RQEIteratorError>;
 
@@ -71,15 +75,37 @@ pub trait NumericRangeIndex<'index> {
     fn revision(&self) -> u64;
 }
 
-impl<'index> NumericRangeIndex<'index> for NumericTreeRef<'index> {
+/// An in-memory [`NumericRangeTree`] paired with the filter a query reads it
+/// with.
+pub struct FilteredTree<'index> {
+    tree: NumericTreeRef<'index>,
+    filter: NumericFilter,
+}
+
+impl<'index> FilteredTree<'index> {
+    /// Read `tree` through `filter`.
+    pub fn new(tree: impl Into<NumericTreeRef<'index>>, filter: NumericFilter) -> Self {
+        Self {
+            tree: tree.into(),
+            filter,
+        }
+    }
+}
+
+impl<'index> NumericRangeIndex<'index> for FilteredTree<'index> {
     // Held as pointers, like the tree itself, because a cached range can
     // outlive a spec lock release until revalidation discards it.
     type Range = NonNull<NumericRange>;
     type Batch = NumericScoreBatch<'index>;
 
-    fn find_windowed(&mut self, filter: &NumericFilter, window: RangeWindow) -> Vec<Self::Range> {
-        self.get()
-            .find_windowed(filter, window)
+    fn filter(&self) -> &NumericFilter {
+        &self.filter
+    }
+
+    fn find_windowed(&mut self, window: RangeWindow) -> Vec<Self::Range> {
+        self.tree
+            .get()
+            .find_windowed(&self.filter, window)
             .into_iter()
             .map(NonNull::from)
             .collect()
@@ -87,29 +113,30 @@ impl<'index> NumericRangeIndex<'index> for NumericTreeRef<'index> {
 
     unsafe fn range_num_docs(&self, range: Self::Range) -> usize {
         // SAFETY: guaranteed by the caller.
-        unsafe { self.resolve(range) }.num_docs() as usize
+        unsafe { self.tree.resolve(range) }.num_docs() as usize
     }
 
     fn has_multivalued_docs(&self) -> bool {
-        self.get().has_multivalued_docs()
+        self.tree.get().has_multivalued_docs()
     }
 
     unsafe fn open_batch(
         &mut self,
         ranges: &[Self::Range],
-        filter: NumericFilter,
         multivalued: bool,
     ) -> Result<Self::Batch, RQEIteratorError> {
         Ok(NumericScoreBatch::new(
             // SAFETY: guaranteed by the caller.
-            ranges.iter().map(|&range| unsafe { self.resolve(range) }),
-            filter,
+            ranges
+                .iter()
+                .map(|&range| unsafe { self.tree.resolve(range) }),
+            self.filter,
             multivalued,
         ))
     }
 
     fn revision(&self) -> u64 {
-        self.get().revision_id().into()
+        self.tree.get().revision_id().into()
     }
 }
 

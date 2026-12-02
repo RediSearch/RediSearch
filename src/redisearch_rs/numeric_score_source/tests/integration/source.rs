@@ -21,8 +21,9 @@ use inverted_index::NumericFilter;
 use numeric_range_tree::test_utils::build_tree;
 use numeric_range_tree::{NumericRangeTree, RangeWindow};
 use numeric_score_source::{
-    AllValid, DocValidity, NumericOptimizerMode, NumericScoreSource, NumericTopKIterator,
-    new_numeric_top_k, new_numeric_top_k_filtered, new_numeric_top_k_unfiltered,
+    AllValid, DocValidity, FilteredTree, NumericOptimizerMode, NumericScoreSource,
+    NumericTopKIterator, new_numeric_top_k, new_numeric_top_k_filtered,
+    new_numeric_top_k_unfiltered,
     range_iterator::{NumericRangeIterator, NumericTreeRef},
 };
 use redis_mock::reply::{ReplyValue, capture_replies};
@@ -202,8 +203,10 @@ fn batch_exhausts_after_the_maximum_doc_id() {
         if multivalued {
             tree.add(DocId::MAX, 3.0, false, true, 0);
         }
-        let mut ranges: NumericRangeIterator =
-            NumericRangeIterator::new(&tree, &full_range(true), RangeWindow::UNBOUNDED);
+        let mut ranges: NumericRangeIterator = NumericRangeIterator::new(
+            FilteredTree::new(&tree, full_range(true)),
+            RangeWindow::UNBOUNDED,
+        );
         let mut batch = ranges.next_n(8).unwrap().expect("nonempty tree");
         let last = if seek {
             batch.skip_to(DocId::MAX).unwrap()
@@ -227,8 +230,10 @@ fn single_valued_ranges_do_not_track_emitted_doc_ids() {
         if multivalued {
             tree.add(1, 2.0, false, true, 0);
         }
-        let mut ranges: NumericRangeIterator =
-            NumericRangeIterator::new(&tree, &full_range(true), RangeWindow::UNBOUNDED);
+        let mut ranges: NumericRangeIterator = NumericRangeIterator::new(
+            FilteredTree::new(&tree, full_range(true)),
+            RangeWindow::UNBOUNDED,
+        );
         let mut batch = ranges.next_n(8).unwrap().expect("nonempty tree");
         let (doc_id, _) = batch.next().unwrap().expect("one document");
         assert!(!ranges.is_retained(doc_id), "{name}");

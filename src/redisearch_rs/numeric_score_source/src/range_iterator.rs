@@ -18,12 +18,11 @@
 
 use std::{collections::HashSet, marker::PhantomData, ptr::NonNull};
 
-use inverted_index::NumericFilter;
 use numeric_range_tree::{NumericRangeTree, RangeWindow};
 use rqe_core::DocId;
 use rqe_iterators::RQEIteratorError;
 
-use crate::range_index::NumericRangeIndex;
+use crate::range_index::{FilteredTree, NumericRangeIndex};
 
 /// A tree borrowed for a query, including while its spec lock is released.
 ///
@@ -75,7 +74,7 @@ impl<'index> From<&'index NumericRangeTree> for NumericTreeRef<'index> {
 
 /// Streams a [`NumericRangeIndex`]'s ranges in value order, restricted to a
 /// [`RangeWindow`] and chunked by [`next_n`](Self::next_n).
-pub struct NumericRangeIterator<'index, R: NumericRangeIndex<'index> = NumericTreeRef<'index>> {
+pub struct NumericRangeIterator<'index, R: NumericRangeIndex<'index> = FilteredTree<'index>> {
     index: R,
     /// Ranges matching `window`, best-score-first, or `None` until they are
     /// next resolved from the index.
@@ -87,8 +86,6 @@ pub struct NumericRangeIterator<'index, R: NumericRangeIndex<'index> = NumericTr
     window: RangeWindow,
     /// Index of the next range to hand out.
     pos: usize,
-    /// Value predicate applied to each record as a batch is read.
-    filter: NumericFilter,
     /// Doc ids currently holding a top-k heap slot, or `None` when no document
     /// in the index carries more than one value.
     ///
@@ -108,17 +105,14 @@ pub struct NumericRangeIterator<'index, R: NumericRangeIndex<'index> = NumericTr
 }
 
 impl<'index, R: NumericRangeIndex<'index>> NumericRangeIterator<'index, R> {
-    /// Resolve `filter` against `index` over `window` and prepare to stream the
-    /// matching ranges best-score-first.
-    pub fn new(index: impl Into<R>, filter: &NumericFilter, window: RangeWindow) -> Self {
-        let index = index.into();
+    /// Prepare to stream `index`'s ranges over `window`, best-score-first.
+    pub fn new(index: R, window: RangeWindow) -> Self {
         let revision = index.revision();
         Self {
             index,
             ranges: None,
             window,
             pos: 0,
-            filter: *filter,
             retained: None,
             revision,
             _lifetime: PhantomData,
@@ -130,7 +124,7 @@ impl<'index, R: NumericRangeIndex<'index>> NumericRangeIterator<'index, R> {
             if self.retained.is_none() && self.index.has_multivalued_docs() {
                 self.retained = Some(HashSet::new());
             }
-            self.index.find_windowed(&self.filter, self.window)
+            self.index.find_windowed(self.window)
         })
     }
 
@@ -163,7 +157,7 @@ impl<'index, R: NumericRangeIndex<'index>> NumericRangeIterator<'index, R> {
     }
 
     pub(crate) fn ascending(&self) -> bool {
-        self.filter.ascending
+        self.index.filter().ascending
     }
 
     /// Forget every tracked heap member.
@@ -205,10 +199,7 @@ impl<'index, R: NumericRangeIndex<'index>> NumericRangeIterator<'index, R> {
         let end = (self.pos + n.max(1)).min(len);
         let ranges = &self.ranges.as_deref().unwrap_or_default()[self.pos..end];
         // SAFETY: as in `total_docs_estimate`.
-        let batch = unsafe {
-            self.index
-                .open_batch(ranges, self.filter, self.retained.is_some())
-        }?;
+        let batch = unsafe { self.index.open_batch(ranges, self.retained.is_some()) }?;
         self.pos = end;
         Ok(Some(batch))
     }
@@ -240,6 +231,7 @@ mod tests {
     use top_k::ScoreBatch;
 
     use super::NumericRangeIterator;
+    use crate::range_index::FilteredTree;
 
     /// Drain every range into the first-emitted `(doc_id, score)` pairs, taking
     /// `per_batch` ranges at a time so tests can force multi-batch behavior.
@@ -249,7 +241,7 @@ mod tests {
         per_batch: usize,
     ) -> Vec<(DocId, f64)> {
         let mut it: NumericRangeIterator =
-            NumericRangeIterator::new(tree, filter, RangeWindow::UNBOUNDED);
+            NumericRangeIterator::new(FilteredTree::new(tree, *filter), RangeWindow::UNBOUNDED);
         let mut pairs = Vec::new();
         while let Some(mut batch) = it.next_n(per_batch).unwrap() {
             while let Some((doc_id, score)) = batch.next().unwrap() {
@@ -400,7 +392,7 @@ mod tests {
 
         let single_batch = || {
             let mut it: NumericRangeIterator =
-                NumericRangeIterator::new(&tree, &filter, RangeWindow::UNBOUNDED);
+                NumericRangeIterator::new(FilteredTree::new(&tree, filter), RangeWindow::UNBOUNDED);
             let batch = it.next_n(ranges).unwrap().unwrap();
             assert!(it.is_exhausted(), "every range must land in the one batch");
             batch

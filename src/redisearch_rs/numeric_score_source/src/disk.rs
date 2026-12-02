@@ -37,9 +37,11 @@ impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
     type Range = DiskNumericRange;
     type Batch = DiskScoreBatch<'index>;
 
-    /// The provider was opened for the source's filter, so `_filter` is that
-    /// filter.
-    fn find_windowed(&mut self, _filter: &NumericFilter, window: RangeWindow) -> Vec<Self::Range> {
+    fn filter(&self) -> &NumericFilter {
+        self.0.filter()
+    }
+
+    fn find_windowed(&mut self, window: RangeWindow) -> Vec<Self::Range> {
         let mut ranges = self.0.find();
         let mut cursor = WindowCursor::new(window);
         // `retain` visits in order, so this walks the ranges as the tree's
@@ -63,7 +65,6 @@ impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
     unsafe fn open_batch(
         &mut self,
         ranges: &[Self::Range],
-        _filter: NumericFilter,
         // The provider already folds a multivalue doc onto its best value
         // within one reader (`DiskNumericRanges::open`).
         _multivalued: bool,
