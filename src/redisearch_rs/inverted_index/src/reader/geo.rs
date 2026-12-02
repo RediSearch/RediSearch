@@ -8,11 +8,11 @@
 */
 
 use super::{
-    IndexReader, IndexReaderCore, NumericFilter, NumericReader, RefreshOutcome, ReseatIndex,
-    ResumableReader, SuspendableReader,
+    IndexReader, IndexReaderCore, NumericReader, RefreshOutcome, ReseatIndex, ResumableReader,
+    SuspendableReader,
 };
 use crate::{DecodedBy, Decoder, InvertedIndex};
-use ffi::{GeoFilter, IndexFlags};
+use ffi::IndexFlags;
 use geo::{DistanceUnit, RadiusFilter};
 use index_result::RSIndexResult;
 use rqe_core::DocId;
@@ -40,22 +40,10 @@ pub const fn geo_distance_unit(unit: ffi::GeoDistance) -> Option<DistanceUnit> {
 ///    layout-compatible with its suspended form (invariant 1 on
 ///    [`RawIndexReaderCore`](crate::RawIndexReaderCore)), so is
 ///    `FilterGeoReader<IR>`: it is `#[repr(C)]` and `IR` is its only
-///    mode-dependent field (`filter`/`geo_filter` carry no `Rf`). This is the
-///    layout compatibility the [`SuspendableReader`]/[`ResumableReader`] contract
-///    requires. Enforced by the `const _` proof below.
+///    mode-dependent field. The proof below checks the layout required by
+///    [`SuspendableReader`] and [`ResumableReader`].
 #[repr(C)]
 pub struct FilterGeoReader<IR> {
-    /// Numeric filter with a geo filter set to which a record needs to match to be valid.
-    /// `filter.geo_filter` is rebound at construction to point at our owned
-    /// [`geo_filter`](Self::geo_filter), so consumers of [`filter`](Self::filter)
-    /// never observe the caller's (potentially short-lived) `GeoFilter`.
-    filter: NumericFilter,
-
-    /// Owned heap-allocated copy of the geo filter. Boxed so its address is
-    /// stable across moves of `Self`, which lets `filter.geo_filter` safely
-    /// alias it for the reader's lifetime.
-    geo_filter: Box<GeoFilter>,
-
     radius_filter: RadiusFilter,
 
     /// The inner reader that will be used to read the records from the index.
@@ -72,8 +60,6 @@ const _: () = {
     use std::mem::{align_of, offset_of, size_of};
     type A = FilterGeoReader<RawIndexReaderCore<Active<'static>, Numeric>>;
     type S = FilterGeoReader<RawIndexReaderCore<Suspended, Numeric>>;
-    assert!(offset_of!(A, filter) == offset_of!(S, filter));
-    assert!(offset_of!(A, geo_filter) == offset_of!(S, geo_filter));
     assert!(offset_of!(A, radius_filter) == offset_of!(S, radius_filter));
     assert!(offset_of!(A, inner) == offset_of!(S, inner));
     assert!(size_of::<A>() == size_of::<S>());
@@ -81,42 +67,9 @@ const _: () = {
 };
 
 impl<'index, IR: NumericReader<'index>> FilterGeoReader<IR> {
-    /// Create a new filter geo reader with the given numeric filter and inner iterator
-    ///
-    /// # Safety
-    /// The caller should ensure the `geo_filter` pointer in the numeric filter is set and a valid
-    /// pointer to a `GeoFilter` struct at the time of construction; the
-    /// reader copies the geo filter onto the heap, so the original need only
-    /// outlive this call.
-    pub fn new(mut filter: NumericFilter, inner: IR) -> Self {
-        debug_assert!(
-            !filter.geo_filter.is_null(),
-            "FilterGeoReader needs the geo filter to be set on the numeric filter"
-        );
-
-        // SAFETY: the caller supplies a live GeoFilter for construction.
-        let source = unsafe { filter.geo_filter.cast::<GeoFilter>().as_ref() }
-            .expect("a GEO reader requires a GEO filter");
-        let radius_filter = RadiusFilter::new(
-            source.lon,
-            source.lat,
-            source.radius,
-            geo_distance_unit(source.unitType),
-        )
-        .expect("GEO readers are built from validated radius filters");
-        // Numeric ranges belong to the query, never this stable reader view.
-        let geo_filter = Box::new(GeoFilter {
-            numericFilters: std::ptr::null_mut(),
-            ..*source
-        });
-
-        // Rebind `filter.geo_filter` to our owned heap copy. The box's address is stable across
-        // moves of `Self`, so this pointer stays valid for as long as the reader is alive.
-        filter.geo_filter = std::ptr::from_ref::<GeoFilter>(&geo_filter).cast();
-
+    /// Match records from `inner` using a validated [`RadiusFilter`].
+    pub fn new(radius_filter: RadiusFilter, inner: IR) -> Self {
         Self {
-            filter,
-            geo_filter,
             radius_filter,
             inner,
         }
@@ -166,13 +119,6 @@ where
         // SAFETY: our caller upholds `ResumableReader::refresh_pointers`'s
         // read-lock obligation, which we forward unchanged to the inner reader.
         unsafe { self.inner.refresh_pointers() }
-    }
-}
-
-impl<'index, E> FilterGeoReader<IndexReaderCore<'index, E>> {
-    /// Get the numeric filter used by this reader.
-    pub const fn filter(&self) -> &NumericFilter {
-        &self.filter
     }
 }
 

@@ -20,6 +20,7 @@ use ffi::{
     FieldType_INDEXFLD_T_GEO, FieldType_INDEXFLD_T_NUMERIC, IndexFlags, QueryIterator,
     RedisSearchCtx,
 };
+use geo::RadiusFilter;
 use index_result::RSIndexResult;
 use index_spec::IndexSpecReadGuard;
 use inverted_index::{
@@ -569,6 +570,7 @@ impl<'query, Rf: Ref> RawNumericIteratorVariant<'query, Rf> {
 
 impl<'index> NumericIteratorVariant<'index> {
     /// Creates a [`NumericIteratorVariant`] for each range in `tree` matching `filter`.
+    /// GEO queries pass a validated `radius` to check the candidates from each range.
     ///
     /// # Returns
     ///
@@ -585,6 +587,7 @@ impl<'index> NumericIteratorVariant<'index> {
         sctx: NonNull<ffi::RedisSearchCtx>,
         filter: &'index NumericFilter,
         field_ctx: &field::FieldFilterContext,
+        radius: Option<RadiusFilter>,
     ) -> Vec<Self> {
         let field_index = match field_ctx.field {
             field::FieldMaskOrIndex::Index(index) => index,
@@ -610,18 +613,6 @@ impl<'index> NumericIteratorVariant<'index> {
                 let min_val = range.min_val();
                 let max_val = range.max_val();
 
-                // Determine if we can skip the filter: if the filter is numeric (not geo)
-                // and both the range min and max are within the filter bounds, the reader
-                // doesn't need to check the filter for each record.
-                let reader_filter = if filter.is_numeric_filter()
-                    && filter.value_in_range(min_val)
-                    && filter.value_in_range(max_val)
-                {
-                    None
-                } else {
-                    Some(filter)
-                };
-
                 let reader = range.entries().reader();
 
                 // SAFETY: 1. guarantees `sctx` and `sctx.spec` are valid for the iterators' lifetime.
@@ -640,14 +631,29 @@ impl<'index> NumericIteratorVariant<'index> {
                 let source = unsafe { RangeSource::new(tree, node) };
                 // SAFETY: 1. `reader` reads the range `node` holds.
                 unsafe {
-                    Self::new(
-                        reader,
-                        reader_filter,
-                        expiration_checker,
-                        Some(source),
-                        min_val,
-                        max_val,
-                    )
+                    if let Some(radius) = radius {
+                        Self::new_geo(
+                            reader,
+                            radius,
+                            expiration_checker,
+                            Some(source),
+                            min_val,
+                            max_val,
+                        )
+                    } else {
+                        // A wholly contained numeric range needs no per-record checks.
+                        let reader_filter = (!(filter.value_in_range(min_val)
+                            && filter.value_in_range(max_val)))
+                        .then_some(filter);
+                        Self::new(
+                            reader,
+                            reader_filter,
+                            expiration_checker,
+                            Some(source),
+                            min_val,
+                            max_val,
+                        )
+                    }
                 }
             })
             .collect()
@@ -657,8 +663,7 @@ impl<'index> NumericIteratorVariant<'index> {
     ///
     /// The variant is selected as follows:
     /// - `filter` is `None` → [`NumericIteratorVariant::Unfiltered`]
-    /// - `filter` is `Some(f)` where `f.is_numeric_filter()` → [`NumericIteratorVariant::Filtered`]
-    /// - `filter` is `Some(f)` where `!f.is_numeric_filter()` → [`NumericIteratorVariant::Geo`]
+    /// - `filter` is `Some(_)` → [`NumericIteratorVariant::Filtered`]
     ///
     /// # Safety
     ///
@@ -685,7 +690,7 @@ impl<'index> NumericIteratorVariant<'index> {
                 };
                 Self::Unfiltered(iter)
             }
-            Some(f) if f.is_numeric_filter() => {
+            Some(f) => {
                 // SAFETY: forwarded from this function's contract; the filtering
                 // readers read the same range as `reader`.
                 let iter = unsafe {
@@ -699,21 +704,31 @@ impl<'index> NumericIteratorVariant<'index> {
                 };
                 Self::Filtered(iter)
             }
-            Some(f) => {
-                // SAFETY: forwarded from this function's contract; the filtering
-                // readers read the same range as `reader`.
-                let iter = unsafe {
-                    Numeric::new(
-                        FilterGeoReader::new(*f, reader),
-                        expiration_checker,
-                        range_source,
-                        Some(range_min),
-                        Some(range_max),
-                    )
-                };
-                Self::Geo(iter)
-            }
         }
+    }
+
+    /// Create a GEO iterator that measures and filters candidates using `radius`.
+    ///
+    /// # Safety
+    /// The requirements of [`Numeric::new`] on `range_source` and `reader`.
+    pub unsafe fn new_geo(
+        reader: NumericIndexReader<'index>,
+        radius: RadiusFilter,
+        expiration_checker: FieldExpirationChecker,
+        range_source: Option<RangeSource>,
+        range_min: f64,
+        range_max: f64,
+    ) -> Self {
+        // SAFETY: the filtering reader reads the same range as `reader`.
+        Self::Geo(unsafe {
+            Numeric::new(
+                FilterGeoReader::new(radius, reader),
+                expiration_checker,
+                range_source,
+                Some(range_min),
+                Some(range_max),
+            )
+        })
     }
 }
 
@@ -894,8 +909,9 @@ pub unsafe fn build_numeric_filter_iterator(
 
     // SAFETY: `sctx`/`sctx.spec` remain valid (1); `field_ctx.field` is a field
     // index (3).
-    let variants =
-        unsafe { NumericIteratorVariant::from_tree(tree, NonNull::from(sctx), flt, field_ctx) };
+    let variants = unsafe {
+        NumericIteratorVariant::from_tree(tree, NonNull::from(sctx), flt, field_ctx, None)
+    };
     if variants.is_empty() {
         return None;
     }

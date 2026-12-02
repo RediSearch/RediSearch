@@ -1439,27 +1439,21 @@ mod via_resume {
     /// matters because the abort/error teardown splits the child list at the
     /// failing index, and the mode matters because `QUICK_EXIT` takes settle
     /// branches the full union cannot reach.
-    #[cfg_attr(miri, rstest::rstest)]
-    #[cfg_attr(not(miri), test)]
-    fn revalidate_and_resume_agree_on_every_child_outcome(
-        #[cfg(miri)]
-        #[values(0, 1, 2)]
-        position: usize,
-    ) {
+    #[rstest::rstest]
+    #[case::first_or_all(0..if cfg!(miri) { 1 } else { 3 })]
+    #[cfg_attr(miri, case::middle(1..2))]
+    #[cfg_attr(miri, case::last(2..3))]
+    fn revalidate_and_resume_agree_on_every_child_outcome(#[case] range: std::ops::Range<usize>) {
+        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+        let guard = mock_ctx.spec_read();
         let outcomes = [
             MockRevalidateResult::Ok,
             MockRevalidateResult::Move,
             MockRevalidateResult::Abort,
             MockRevalidateResult::TimedOut,
         ];
-        #[cfg(not(miri))]
-        let positions = 0..3;
-        #[cfg(miri)]
-        let positions = [position];
-        for position in positions {
+        for position in range {
             for outcome in outcomes {
-                let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-                let guard = mock_ctx.spec_read();
                 let build = || {
                     let child0: Mock<'_, 4> = Mock::new([10, 20, 40, 70]);
                     let child1: Mock<'_, 4> = Mock::new([10, 30, 50, 80]);

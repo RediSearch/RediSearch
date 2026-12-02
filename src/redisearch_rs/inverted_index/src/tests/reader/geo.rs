@@ -7,17 +7,12 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::ptr;
-
-use crate::{FilterGeoReader, IndexReader, InvertedIndex, NumericFilter, numeric::Numeric};
-use ffi::{
-    GeoDistance_GEO_DISTANCE_FT, GeoDistance_GEO_DISTANCE_KM, GeoDistance_GEO_DISTANCE_M,
-    GeoDistance_GEO_DISTANCE_MI, GeoFilter, IndexFlags_Index_StoreNumeric,
-};
+use crate::{FilterGeoReader, IndexReader, InvertedIndex, numeric::Numeric};
+use ffi::IndexFlags_Index_StoreNumeric;
 use geo::hash::{GEO_STEP_MAX, WGS84Coordinates, align_52bits, encode_wgs84};
+use geo::{DistanceUnit, RadiusFilter};
 use index_result::RSIndexResult;
 use pretty_assertions::assert_eq;
-use rqe_core::RS_INVALID_FIELD_INDEX;
 
 #[test]
 fn reading_filter_based_on_geo_filter() {
@@ -31,40 +26,32 @@ fn reading_filter_based_on_geo_filter() {
             .unwrap();
     }
 
-    for (unit_type, radius) in [
-        (GeoDistance_GEO_DISTANCE_KM, 0.02),
-        (GeoDistance_GEO_DISTANCE_M, 20.0),
-        (GeoDistance_GEO_DISTANCE_FT, 66.0),
-        (GeoDistance_GEO_DISTANCE_MI, 0.012),
+    for (case, unit, radius) in [
+        ("km", DistanceUnit::Kilometres, 0.02),
+        ("m", DistanceUnit::Metres, 20.0),
+        ("ft", DistanceUnit::Feet, 66.0),
+        ("mi", DistanceUnit::Miles, 0.012),
     ] {
-        let geo_filter = GeoFilter {
-            fieldIndex: RS_INVALID_FIELD_INDEX,
-            lat: 0.0,
-            lon: 0.0,
-            radius,
-            unitType: unit_type,
-            numericFilters: ptr::null_mut(),
-        };
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
+        let filter = RadiusFilter::new(0.0, 0.0, radius, Some(unit)).expect(case);
         let mut reader = FilterGeoReader::new(filter, index.reader());
         let mut result = RSIndexResult::build_numeric(0.0).build();
 
         for (id, metres) in [(10, 5.6), (12, 14.5)] {
-            assert!(reader.next_record(&mut result).unwrap());
-            assert_eq!(result.doc_id, id);
-            let distance = result.as_numeric().unwrap();
+            assert!(reader.next_record(&mut result).expect(case), "{case}");
+            assert_eq!(result.doc_id, id, "{case}");
+            let distance = result.as_numeric().expect(case);
             assert!(
                 (distance - metres).abs() < 0.5,
-                "expected {metres} m, got {distance} m"
+                "{case}: expected {metres} m, got {distance} m"
             );
         }
-        assert!(!reader.next_record(&mut result).unwrap());
+        assert!(!reader.next_record(&mut result).expect(case), "{case}");
         reader.reset();
-        assert!(reader.seek_record(11, &mut result).unwrap());
-        assert_eq!(result.doc_id, 12, "seek must skip the out-of-radius hit");
-        assert!(!reader.seek_record(13, &mut result).unwrap());
+        assert!(reader.seek_record(11, &mut result).expect(case), "{case}");
+        assert_eq!(
+            result.doc_id, 12,
+            "{case}: seek must skip the out-of-radius hit"
+        );
+        assert!(!reader.seek_record(13, &mut result).expect(case), "{case}");
     }
 }

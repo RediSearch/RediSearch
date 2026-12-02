@@ -865,7 +865,6 @@ dependencies = [
  "ffi",
  "geo",
  "geo_ffi",
- "inverted_index",
  "query_error",
  "redis-module",
  "redis_mock",

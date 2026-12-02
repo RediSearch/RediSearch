@@ -16,25 +16,10 @@ typedef struct FieldSpec FieldSpec;
  * The query parser's unit slot, including its invalid sentinel.
  */
 typedef enum GeoDistance {
-  /**
-   * Unrecognized unit.
-   */
   GEO_DISTANCE_INVALID = -1,
-  /**
-   * Kilometres.
-   */
   GEO_DISTANCE_KM = 0,
-  /**
-   * Metres.
-   */
   GEO_DISTANCE_M = 1,
-  /**
-   * Feet.
-   */
   GEO_DISTANCE_FT = 2,
-  /**
-   * Miles.
-   */
   GEO_DISTANCE_MI = 3,
 } GeoDistance;
 
@@ -52,46 +37,23 @@ typedef struct NumericFilter NumericFilter;
 typedef struct QueryError QueryError;
 
 /**
- * A stationary GEO filter; the query parser binds parameters into its fields.
+ * Owns the stationary parser bindings, spec-relative field index and attached numeric ranges.
  */
 typedef struct GeoFilter {
-  /**
-   * Resolve through the current spec instead of storing a stale field pointer.
-   */
   t_fieldIndex fieldIndex;
-  /**
-   * Center latitude in degrees.
-   */
   double lat;
-  /**
-   * Center longitude in degrees.
-   */
   double lon;
-  /**
-   * Radius in the requested unit.
-   */
   double radius;
-  /**
-   * Radius unit.
-   */
   enum GeoDistance unitType;
-  /**
-   * Range filters attached by the evaluator; null until built.
-   */
   NumericFilter * *numericFilters;
 } GeoFilter;
 
 /**
- * A legacy filter that has not been resolved against an index spec.
+ * A legacy filter pending field resolution. `base` transfers to the AST;
+ * `field` is a NUL-terminated name borrowed from the request arguments.
  */
 typedef struct LegacyGeoFilter {
-  /**
-   * Owned filter, transferred to the AST after field resolution.
-   */
   struct GeoFilter *base;
-  /**
-   * NUL-terminated field name borrowed from the request arguments.
-   */
   const char *field;
 } LegacyGeoFilter;
 
@@ -133,7 +95,7 @@ extern "C" {
  * Parse a C-string unit name into a query parser unit slot.
  *
  * # Safety
- * 1. `unit` must point to a readable NUL-terminated string.
+ * `unit` must point to a readable NUL-terminated string.
  */
 enum GeoDistance GeoDistance_Parse(const char *unit);
 
@@ -168,12 +130,10 @@ void GeoFilter_Free(struct GeoFilter *filter);
  *
  * # Safety
  * 1. `out` must be [valid] for a write and not already own a filter.
- * 2. `cursor` must point to an initialized, exclusively borrowed [`ffi::ArgsCursor`] with
- *    a valid offset and readable, NUL-terminated arguments. Argument storage
- *    must outlive the returned descriptor's use of the field name.
- * 3. `has_empty` and `status` must be initialized, [valid] for exclusive access,
- *    and disjoint from each other, `cursor`, its arguments, and `out`.
- * 4. `out` must not alias `cursor` or its arguments.
+ * 2. `cursor` must exclusively reference an initialized [`ffi::ArgsCursor`] with a valid
+ *    offset and NUL-terminated arguments that outlive use of the returned field name.
+ * 3. `has_empty` and `status` must be initialized and [valid] for exclusive access.
+ * 4. The pointer arguments and the cursor's argument storage must not overlap.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */

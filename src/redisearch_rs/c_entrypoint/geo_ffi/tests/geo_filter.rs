@@ -48,7 +48,7 @@ mod legacy {
         });
     }
 
-    fn with_cursor(args: &[&[u8]], test: impl FnOnce(&mut ffi::ArgsCursor)) {
+    fn with_cursor<T>(args: &[&[u8]], test: impl FnOnce(&mut ffi::ArgsCursor) -> T) -> T {
         init();
         let strings: Vec<_> = args
             .iter()
@@ -60,7 +60,20 @@ mod legacy {
             type_: ffi::ACType_AC_TYPE_RSTRING as _,
             argc: argv.len(),
             offset: 0,
-        });
+        })
+    }
+
+    fn parse_success(cursor: &mut ffi::ArgsCursor, empty: &mut bool) -> LegacyGeoFilter {
+        let mut out = std::mem::MaybeUninit::<LegacyGeoFilter>::uninit();
+        let mut status = QueryError::default();
+        // SAFETY: the caller keeps the arguments alive and the output slot is writable.
+        let code = unsafe {
+            GeoFilter_LegacyParse(out.as_mut_ptr(), cursor, empty, status.as_opaque_mut_ptr())
+        };
+        assert_eq!(code, redis_module::REDISMODULE_OK as i32);
+        assert!(status.is_ok());
+        // SAFETY: success initialized the output descriptor.
+        unsafe { out.assume_init() }
     }
 
     #[test]
@@ -132,21 +145,8 @@ mod legacy {
             ],
             |cursor| {
                 let mut empty = false;
-                let mut status = QueryError::default();
                 for expected in [(0.0, -2.5, 0.0), (1.0, 2.0, 3.0)] {
-                    let mut out = std::mem::MaybeUninit::<LegacyGeoFilter>::uninit();
-                    // SAFETY: cursor and initialized outputs live through the call and out is writable.
-                    let code = unsafe {
-                        GeoFilter_LegacyParse(
-                            out.as_mut_ptr(),
-                            cursor,
-                            &mut empty,
-                            status.as_opaque_mut_ptr(),
-                        )
-                    };
-                    assert_eq!(code, redis_module::REDISMODULE_OK as i32);
-                    // SAFETY: a successful parse initializes out and transfers a live filter to it.
-                    let out = unsafe { out.assume_init() };
+                    let out = parse_success(cursor, &mut empty);
                     // SAFETY: the descriptor owns this filter until it is freed below.
                     let filter = unsafe { out.base.as_ref() }.unwrap();
                     assert_eq!((filter.lon, filter.lat, filter.radius), expected);
@@ -155,40 +155,21 @@ mod legacy {
                     unsafe { GeoFilter_Free(out.base) };
                 }
                 assert_eq!(cursor.offset, 10);
-                assert!(status.is_ok());
             },
         );
     }
 
     #[test]
     fn legacy_parse_transfers_the_filter_allocation() {
-        let base = {
-            let mut base = ptr::null_mut();
-            with_cursor(
-                &[b"point\0suffix", b"12", b"-34", b"0.5", b"Mi\0suffix"],
-                |cursor| {
-                    let mut empty = false;
-                    let mut status = QueryError::default();
-                    let mut out = std::mem::MaybeUninit::<LegacyGeoFilter>::uninit();
-                    // SAFETY: cursor and output pointers satisfy the contract for this call.
-                    let code = unsafe {
-                        GeoFilter_LegacyParse(
-                            out.as_mut_ptr(),
-                            cursor,
-                            &mut empty,
-                            status.as_opaque_mut_ptr(),
-                        )
-                    };
-                    assert_eq!(code, redis_module::REDISMODULE_OK as i32);
-                    // SAFETY: success initialized the descriptor; its borrowed field is still live.
-                    let out = unsafe { out.assume_init() };
-                    // SAFETY: the cursor's Redis string backing this NUL-terminated name is live.
-                    assert_eq!(unsafe { CStr::from_ptr(out.field) }, c"point");
-                    base = out.base;
-                },
-            );
-            base
-        };
+        let base = with_cursor(
+            &[b"point\0suffix", b"12", b"-34", b"0.5", b"Mi\0suffix"],
+            |cursor| {
+                let out = parse_success(cursor, &mut false);
+                // SAFETY: the cursor's Redis string backing this NUL-terminated name is live.
+                assert_eq!(unsafe { CStr::from_ptr(out.field) }, c"point");
+                out.base
+            },
+        );
         // SAFETY: the allocation lives independently of the descriptor and its borrowed strings.
         let filter = unsafe { base.as_ref() }.unwrap();
         assert_eq!((filter.lon, filter.lat, filter.radius), (12.0, -34.0, 0.5));

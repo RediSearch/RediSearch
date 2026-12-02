@@ -12,7 +12,7 @@ use std::{
     ptr::{self, NonNull},
 };
 
-use geo::{DistanceUnit, RadiusFilter};
+use geo::DistanceUnit;
 use query_error::{QueryError, QueryErrorCode, opaque::OpaqueQueryError};
 use rqe_core::{FieldIndex, RS_INVALID_FIELD_INDEX};
 
@@ -21,15 +21,10 @@ use rqe_core::{FieldIndex, RS_INVALID_FIELD_INDEX};
 #[cheadergen::config(export, rename_all = "SCREAMING_SNAKE_CASE")]
 #[derive(Clone, Copy)]
 pub enum GeoDistance {
-    /// Unrecognized unit.
     GeoDistanceInvalid = -1,
-    /// Kilometres.
     GeoDistanceKm = 0,
-    /// Metres.
     GeoDistanceM = 1,
-    /// Feet.
     GeoDistanceFt = 2,
-    /// Miles.
     GeoDistanceMi = 3,
 }
 
@@ -44,21 +39,15 @@ impl From<DistanceUnit> for GeoDistance {
     }
 }
 
-/// A stationary GEO filter; the query parser binds parameters into its fields.
+/// Owns the stationary parser bindings, spec-relative field index and attached numeric ranges.
 #[repr(C)]
 #[cheadergen::config(export, rename_all = "camelCase")]
 pub struct GeoFilter {
-    /// Resolve through the current spec instead of storing a stale field pointer.
     pub field_index: FieldIndex,
-    /// Center latitude in degrees.
     pub lat: f64,
-    /// Center longitude in degrees.
     pub lon: f64,
-    /// Radius in the requested unit.
     pub radius: f64,
-    /// Radius unit.
     pub unit_type: GeoDistance,
-    /// Range filters attached by the evaluator; null until built.
     numeric_filters: *mut *mut ffi::NumericFilter,
 }
 
@@ -84,30 +73,23 @@ impl Drop for GeoFilter {
     }
 }
 
-/// A legacy filter that has not been resolved against an index spec.
+/// A legacy filter pending field resolution. `base` transfers to the AST;
+/// `field` is a NUL-terminated name borrowed from the request arguments.
 #[repr(C)]
 #[cheadergen::config(export)]
 pub struct LegacyGeoFilter {
-    /// Owned filter, transferred to the AST after field resolution.
     pub base: *mut GeoFilter,
-    /// NUL-terminated field name borrowed from the request arguments.
     pub field: *const c_char,
-}
-
-#[track_caller]
-const fn non_null<T>(pointer: *mut T) -> NonNull<T> {
-    NonNull::new(pointer).expect("required GEO argument is null")
 }
 
 /// Parse a C-string unit name into a query parser unit slot.
 ///
 /// # Safety
-/// 1. `unit` must point to a readable NUL-terminated string.
+/// `unit` must point to a readable NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GeoDistance_Parse(unit: *const c_char) -> GeoDistance {
-    let unit = non_null(unit.cast_mut());
-    // SAFETY: 1 supplies the readable NUL-terminated argument.
-    let unit = unsafe { CStr::from_ptr(unit.as_ptr()) };
+    // SAFETY: the caller supplies the readable NUL-terminated argument.
+    let unit = unsafe { CStr::from_ptr(unit) };
     DistanceUnit::parse(unit.to_bytes()).map_or(GeoDistance::GeoDistanceInvalid, Into::into)
 }
 
@@ -119,9 +101,8 @@ pub unsafe extern "C" fn GeoDistance_Parse(unit: *const c_char) -> GeoDistance {
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GeoDistance_Parse_Buffer(unit: *const c_char, len: usize) -> GeoDistance {
-    let unit = non_null(unit.cast_mut());
     // SAFETY: 1 provides the complete token, without requiring a NUL terminator.
-    let unit = unsafe { std::slice::from_raw_parts(unit.cast().as_ptr(), len) };
+    let unit = unsafe { std::slice::from_raw_parts(unit.cast(), len) };
     DistanceUnit::parse_literal(unit).map_or(GeoDistance::GeoDistanceInvalid, Into::into)
 }
 
@@ -170,9 +151,8 @@ pub unsafe extern "C" fn NewGeoFilter(
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GeoFilter_SetField(filter: *mut GeoFilter, field: *const ffi::FieldSpec) {
-    let mut filter = non_null(filter);
     // SAFETY: 1 provides the exclusive initialized filter.
-    let filter = unsafe { filter.as_mut() };
+    let filter = unsafe { filter.as_mut() }.expect("field assignment requires a GEO filter");
     // SAFETY: 2 allows a shared FieldSpec reference only for a non-null pointer.
     filter.field_index =
         unsafe { field.as_ref() }.map_or(RS_INVALID_FIELD_INDEX, |field| field.index);
@@ -190,20 +170,20 @@ pub unsafe extern "C" fn GeoFilter_Validate(
     filter: *const GeoFilter,
     status: *mut OpaqueQueryError,
 ) -> c_int {
-    let filter = non_null(filter.cast_mut());
     // SAFETY: 1 provides an initialized filter for the duration of the read.
-    let filter = unsafe { filter.as_ref() };
-    let unit = inverted_index::geo_distance_unit(filter.unit_type as c_int);
-    match RadiusFilter::new(filter.lon, filter.lat, filter.radius, unit) {
-        Ok(_) => 1,
-        Err(error) => {
-            // SAFETY: 2 provides exclusive access to the initialized query error.
-            let status = unsafe { QueryError::from_opaque_mut_ptr(status) }
-                .expect("validation requires query status");
-            status.set_error(QueryErrorCode::Syntax, &error.to_string());
-            0
-        }
-    }
+    let filter = unsafe { filter.as_ref() }.expect("validation requires a GEO filter");
+    let unit = match filter.unit_type {
+        GeoDistance::GeoDistanceKm => Some(DistanceUnit::Kilometres),
+        GeoDistance::GeoDistanceM => Some(DistanceUnit::Metres),
+        GeoDistance::GeoDistanceFt => Some(DistanceUnit::Feet),
+        GeoDistance::GeoDistanceMi => Some(DistanceUnit::Miles),
+        GeoDistance::GeoDistanceInvalid => None,
+    };
+    // SAFETY: 2 provides exclusive access to the initialized query error.
+    let status = unsafe { QueryError::from_opaque_mut_ptr(status) }
+        .expect("validation requires query status");
+    rqe_iterators::validate_geo_radius(filter.lon, filter.lat, filter.radius, unit, status)
+        .is_some() as c_int
 }
 
 /// Drop a filter and any attached ranges.
@@ -215,21 +195,18 @@ pub unsafe extern "C" fn GeoFilter_Validate(
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GeoFilter_Free(filter: *mut GeoFilter) {
-    let filter = non_null(filter);
     // SAFETY: 1 transfers the only owner of this exact Box allocation.
-    drop(unsafe { Box::from_raw(filter.as_ptr()) });
+    drop(unsafe { Box::from_raw(filter) });
 }
 
 /// Parse the five arguments after `GEOFILTER`, writing `out` only on success.
 ///
 /// # Safety
 /// 1. `out` must be [valid] for a write and not already own a filter.
-/// 2. `cursor` must point to an initialized, exclusively borrowed [`ffi::ArgsCursor`] with
-///    a valid offset and readable, NUL-terminated arguments. Argument storage
-///    must outlive the returned descriptor's use of the field name.
-/// 3. `has_empty` and `status` must be initialized, [valid] for exclusive access,
-///    and disjoint from each other, `cursor`, its arguments, and `out`.
-/// 4. `out` must not alias `cursor` or its arguments.
+/// 2. `cursor` must exclusively reference an initialized [`ffi::ArgsCursor`] with a valid
+///    offset and NUL-terminated arguments that outlive use of the returned field name.
+/// 3. `has_empty` and `status` must be initialized and [valid] for exclusive access.
+/// 4. The pointer arguments and the cursor's argument storage must not overlap.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
@@ -239,9 +216,8 @@ pub unsafe extern "C" fn GeoFilter_LegacyParse(
     has_empty: *mut bool,
     status: *mut OpaqueQueryError,
 ) -> c_int {
-    let mut cursor = non_null(cursor);
     // SAFETY: 2 and 4 uphold the exclusive initialized cursor borrow.
-    let cursor = unsafe { cursor.as_mut() };
+    let cursor = unsafe { cursor.as_mut() }.expect("legacy parsing requires an argument cursor");
     // SAFETY: 3 guarantees the initialized query error is exclusively accessible.
     let status = unsafe { QueryError::from_opaque_mut_ptr(status) }
         .expect("legacy parsing requires query status");
@@ -275,33 +251,28 @@ pub unsafe extern "C" fn GeoFilter_LegacyParse(
             );
             return err;
         }
-        let has_empty = non_null(has_empty);
         // SAFETY: 3 guarantees the flag is initialized, writable and disjoint from other arguments.
-        unsafe { has_empty.as_ptr().write(true) };
+        unsafe { has_empty.write(true) };
         // SAFETY: 2 and the arity check guarantee an empty token to consume.
         unsafe { ffi::AC_Advance(cursor) };
     }
     // SAFETY: 2 and the arity check guarantee a readable unit argument.
     let unit = unsafe { ffi::AC_GetStringNC(cursor, ptr::null_mut()) };
-    // SAFETY: 2 provides the NUL-terminated string required by GeoDistance_Parse (1).
+    // SAFETY: 2 guarantees a readable NUL-terminated string.
     let unit_type = unsafe { GeoDistance_Parse(unit) };
     if matches!(unit_type, GeoDistance::GeoDistanceInvalid) {
-        // SAFETY: 2 guarantees the argument's NUL terminator and its lifetime.
+        // SAFETY: the same token is still live.
         let unit = unsafe { CStr::from_ptr(unit) };
         let public = c"Unknown distance unit";
-        let detail = [
-            code.prefix_c_str().to_bytes(),
-            public.to_bytes(),
-            b" ",
-            unit.to_bytes(),
-        ]
-        .concat();
+        let mut detail = code.prefix_c_str().to_bytes().to_vec();
+        detail.extend_from_slice(public.to_bytes());
+        detail.push(b' ');
+        detail.extend_from_slice(unit.to_bytes());
         status.set_code_and_messages(code, Some(public.to_owned()), CString::new(detail).ok());
         return err;
     }
     let base = GeoFilter::new_raw(lon, lat, radius, unit_type);
-    let out = non_null(out);
     // SAFETY: 1 and 4 permit writing the descriptor without reading or dropping the old slot.
-    unsafe { out.as_ptr().write(LegacyGeoFilter { base, field }) };
+    unsafe { out.write(LegacyGeoFilter { base, field }) };
     redis_module::REDISMODULE_OK as c_int
 }
