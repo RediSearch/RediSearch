@@ -65,6 +65,8 @@ pub struct Mock<'index, const N: usize> {
     /// single-byte LEB128 varint encoding, so the byte can be passed directly to
     /// [`RSOffsetSlice::from_slice`] without a separate encoding step.
     positions: Option<[u8; N]>,
+    /// One numeric value per document, or `None` for a virtual (non-numeric) result.
+    values: Option<[f64; N]>,
     /// Index of the next document to serve, [`past_end_cursor`] once a
     /// `read`/`skip_to` ran past the last one.
     next_index: usize,
@@ -412,6 +414,7 @@ impl<'index, const N: usize> Mock<'index, N> {
                 .build(),
             doc_ids,
             positions: None,
+            values: None,
             next_index: 0,
             data: MockData::new(),
         }
@@ -431,6 +434,14 @@ impl<'index, const N: usize> Mock<'index, N> {
         mock
     }
 
+    /// Like [`Mock::new`], but each document carries a numeric value. The result produced for
+    /// each document will be a numeric record instead of a virtual one.
+    pub fn new_with_values(doc_ids: [DocId; N], values: [f64; N]) -> Self {
+        let mut mock = Self::new(doc_ids);
+        mock.values = Some(values);
+        mock
+    }
+
     /// Return a handle to the shared [`MockData`] of this iterator.
     ///
     /// The returned value clones the underlying `Rc` so it is cheap to
@@ -444,7 +455,8 @@ impl<'index, const N: usize> Mock<'index, N> {
     /// Replace `self.result` with the appropriate result for the document at `index`.
     ///
     /// If positions are configured, builds a term result with owned offsets for
-    /// that document. Otherwise builds a virtual result.
+    /// that document. With values configured, updates the numeric result in
+    /// place, as real readers do. Otherwise updates the virtual result's doc id.
     fn set_result(&mut self, index: usize) {
         let doc_id = self.doc_ids[index];
         if let Some(positions) = self.positions {
@@ -456,6 +468,8 @@ impl<'index, const N: usize> Mock<'index, N> {
                 .field_mask(RS_FIELDMASK_ALL)
                 .owned_record(None, offsets)
                 .build();
+        } else if let Some(values) = self.values {
+            set_numeric_result(&mut self.result, doc_id, values[index]);
         } else {
             self.result.doc_id = doc_id;
         }
@@ -709,6 +723,7 @@ pub struct MockSuspended<const N: usize> {
     result: RSIndexResult<'static>,
     doc_ids: [DocId; N],
     positions: Option<[u8; N]>,
+    values: Option<[f64; N]>,
     next_index: usize,
     data: MockData,
 }
@@ -734,6 +749,7 @@ const _: () = {
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, doc_ids) == offset_of!(S, doc_ids));
     assert!(offset_of!(A, positions) == offset_of!(S, positions));
+    assert!(offset_of!(A, values) == offset_of!(S, values));
     assert!(offset_of!(A, next_index) == offset_of!(S, next_index));
     assert!(offset_of!(A, data) == offset_of!(S, data));
 
@@ -829,6 +845,8 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
                             .field_mask(RS_FIELDMASK_ALL)
                             .owned_record(None, offsets)
                             .build();
+                    } else if let Some(values) = self.values {
+                        set_numeric_result(&mut self.result, doc_id, values[index]);
                     } else {
                         self.result.doc_id = doc_id;
                     }
@@ -866,6 +884,25 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
     fn num_estimated(&self) -> usize {
         self.doc_ids.len()
     }
+}
+
+/// The numeric record a [`Mock`] built by [`Mock::new_with_values`] yields.
+/// Point `result` at `(doc_id, value)`, reusing it when it is already numeric
+/// so that whatever a caller left on it, such as metrics, carries over.
+fn set_numeric_result(result: &mut RSIndexResult<'_>, doc_id: DocId, value: f64) {
+    match result.as_numeric_mut() {
+        Some(number) => *number = value,
+        None => *result = numeric_result(doc_id, value),
+    }
+    result.doc_id = doc_id;
+}
+
+fn numeric_result<'index>(doc_id: DocId, value: f64) -> RSIndexResult<'index> {
+    RSIndexResult::build_numeric(value)
+        .doc_id(doc_id)
+        .weight(1.)
+        .field_mask(RS_FIELDMASK_ALL)
+        .build()
 }
 
 /// Dynamic-size variant of [`Mock`] that uses a [`Vec`] instead of a fixed array.
