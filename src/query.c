@@ -904,6 +904,16 @@ static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions
         }
       }
       break;
+    case QN_COMPOSITE: {
+        // As for a NUMERIC range, which is also only checked when validation runs.
+        if (n->cn.nf->min > n->cn.nf->max) {
+          const FieldSpec *compFs = spec->fields + n->cn.nf->fieldIndex;
+          QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_SYNTAX, "Invalid numeric range (min > max)", ": @%s[...]:[%f %f]",
+                                 HiddenString_GetUnsafe(compFs->fieldName, NULL), n->cn.nf->min, n->cn.nf->max);
+          res = REDISMODULE_ERR;
+        }
+      }
+      break;
     case QN_VECTOR:
       if (effectiveFlags & QAST_NO_VECTOR) {
         QueryError_SetError(status, QUERY_ERROR_CODE_VECTOR_NOT_ALLOWED, NULL);
@@ -916,7 +926,6 @@ static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions
     case QN_LEXRANGE:
     case QN_NOT:
     case QN_OPTIONAL:
-    case QN_COMPOSITE:
     case QN_GEO:
     case QN_IDS:
     case QN_WILDCARD:
