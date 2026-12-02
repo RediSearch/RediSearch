@@ -1457,8 +1457,8 @@ static bool g_sstLoadStaged = false;
 static bool g_loadFromReplication = false;
 
 // Set once the staged specs have been opened before LOADING_ENDED, so it does not open
-// them again. An AOF load does that at the end of its SST-backed base (LOADING_RDB_ENDED),
-// because its incremental tail replays before LOADING_ENDED and needs the indexes open.
+// them again. A local SST restore does that at LOADING_RDB_ENDED: for an AOF load the
+// incremental tail replays before LOADING_ENDED and needs the indexes open.
 static bool g_sstLoadFinished = false;
 
 // This function is called in case the server is started or
@@ -1512,10 +1512,10 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     break;
   case REDISMODULE_SUBEVENT_LOADING_RDB_ENDED:
     RedisModule_Log(RSDummyContext, "notice", "LOAD rdb-stream end");
-    // Outside replication this is the end of an SST-backed AOF base: both the RDB state
-    // and the restored SST files are in place, and the incremental tail replays next.
-    // Replication can end its RDB phase before its SST phase, so it keeps finishing at
-    // LOADING_ENDED.
+    // Outside replication the server fires this once both the restored SST backup and the
+    // RDB body are in place (dump.rdb, AOF base, restart.rdb naming a backup), and for an
+    // AOF load before its incremental tail replays. Replication can end its RDB phase
+    // before its SST phase, so it keeps finishing at LOADING_ENDED.
     if (SearchDisk_IsEnabled() && !g_loadFromReplication && g_sstLoadStaged && !g_sstLoadFinished) {
       Indexes_FinishSSTReplication(ctx);
       g_sstLoadFinished = true;
