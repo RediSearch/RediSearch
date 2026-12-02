@@ -23,23 +23,15 @@ test('a test name counts as an artifact name only by whole words', () => {
   );
 });
 
-test('braces inside strings, chars and comments do not end a test item', () => {
-  const text = `#[cfg(test)]
-mod tests {
-    // a stray } in a comment
-    fn t<'a>(s: &'a str) { assert_eq!("{", s); let _ = '{'; }
-}
-pub fn new() -> u8 { y.unwrap() }`;
-  assert.equal(withoutTests(text).trim(), 'pub fn new() -> u8 { y.unwrap() }');
-});
-
-test('a raw string in a test item does not hide the production code after it', () => {
-  const text = `#[cfg(test)]
-mod tests {
-    const FIXTURE: &str = r#"{ "a": "}" "#;
-}
-pub fn new() -> u8 { y.unwrap() }`;
-  assert.equal(withoutTests(text).trim(), 'pub fn new() -> u8 { y.unwrap() }');
+test('braces inside strings, raw strings, chars and comments do not end a test item', () => {
+  for (const body of [
+    `    // a stray } in a comment
+    fn t<'a>(s: &'a str) { assert_eq!("{", s); let _ = '{'; }`,
+    `    const FIXTURE: &str = r#"{ "a": "}" "#;`,
+  ]) {
+    const text = `#[cfg(test)]\nmod tests {\n${body}\n}\npub fn new() -> u8 { y.unwrap() }`;
+    assert.equal(withoutTests(text).trim(), 'pub fn new() -> u8 { y.unwrap() }');
+  }
 });
 
 test('a test gate in a comment or string does not hide the production code after it', () => {

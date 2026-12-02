@@ -383,6 +383,7 @@ Maintainers raise these on every port, so check each one explicitly:
 | Allocate with `Box` (the global allocator is already Redis-backed, see `c_entrypoint/redisearch_rs/src/lib.rs`) | Calling `RedisModule_Alloc` directly |
 | The Rust wrapper for a C type, from `src/redisearch_rs/c_wrappers/` (e.g. `hidden_string`) | Raw `ffi::` calls on that type |
 | An error enum deriving `thiserror::Error` | `Result<_, &'static str>` or other stringly errors |
+| One `Err` variant per distinct failure, kept apart from a legitimate empty result: `Result<Option<T>, E>` | Folding failures into `None` (e.g. `try_into().ok()?`, a null check returning `None`) when `None` also means "nothing to return" |
 | Parse, don't validate: build the validated type once, when the value is constructed | Re-validating on every use, e.g. `validate().expect(…)` in a read loop |
 | C ABI types and `extern "C"` items only in the `c_entrypoint/*_ffi` crate | ABI types or `extern` declarations in the pure crate |
 | An exported C ABI symbol has a production C caller | Exports kept only for C/C++ tests |

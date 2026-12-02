@@ -60,11 +60,10 @@ export function citedTests(plan: Plan, stage: Stage): Test[] {
   );
 }
 
-function testErrors(t: Test | undefined, what: string, stages: readonly Stage[]): string[] {
-  return blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
+const testErrors = (t: Test | undefined, what: string, stages: readonly Stage[]): string[] =>
+  blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
     ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
     : [];
-}
 
 /** What is malformed in the parts of a plan every project has. */
 export function validatePlan(plan: Plan, profile: Pick<Profile, 'stages' | 'languages'>): string[] {
@@ -113,12 +112,9 @@ export function describeDivergences(plan: Plan, languages: Languages): string {
   const { from, to } = languages;
   if (!plan.divergences.length) return `None: the ${to} behaves like the ${from} everywhere.`;
   const [f, t] = sides(languages);
-  return plan.divergences
-    .map(
-      (d) =>
-        `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`,
-    )
-    .join('\n');
+  const item = (d: Divergence) =>
+    `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
+  return plan.divergences.map(item).join('\n');
 }
 
 /**
@@ -131,6 +127,7 @@ export function pullRequest<X extends object>(
   profile: Profile<X>,
   stage: Stage,
   record: string,
+  reports = '',
 ) {
   const { title, body } = plan.stages[stage];
   return {
@@ -140,7 +137,7 @@ export function pullRequest<X extends object>(
 #### Behavior changes from ${profile.languages.from}
 
 ${describeDivergences(plan, profile.languages)}
-
+${reports ? `\n${reports}\n` : ''}
 <details><summary>How this port ran</summary>
 
 ${describePlan(plan, profile, false)}
