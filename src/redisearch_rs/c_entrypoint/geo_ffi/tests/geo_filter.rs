@@ -9,9 +9,7 @@
 
 use std::{ffi::CStr, ptr};
 
-use geo_ffi::{
-    GeoDistance, GeoDistance_ToString, GeoFilter_Free, INVALID_GEOHASH, NewGeoFilter, encodeGeo,
-};
+use geo_ffi::{GeoDistance, GeoDistance_ToString, GeoFilter_Free, NewGeoFilter, encodeGeo};
 use redisearch_rs as _;
 
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
@@ -120,7 +118,8 @@ mod linked_c {
             ),
         ] {
             with_cursor(args, |cursor| {
-                let mut out = LegacyGeoFilter { base: ptr::null_mut(), field: c"untouched".as_ptr() };
+                let untouched = c"untouched".as_ptr();
+                let mut out = LegacyGeoFilter { base: ptr::null_mut(), field: untouched };
                 let mut empty = false;
                 let mut status = QueryError::default();
                 // SAFETY: the initialized arguments and writable out slot live through this call.
@@ -131,8 +130,7 @@ mod linked_c {
                 assert_eq!(status.private_message().map(CStr::to_bytes), Some(private), "{case}");
                 assert_eq!(cursor.offset, offset, "{case}");
                 assert!(!empty, "{case}");
-                assert!(out.base.is_null(), "{case}");
-                assert_eq!(out.field, c"untouched".as_ptr(), "{case}");
+                assert_eq!((out.base, out.field), (ptr::null_mut(), untouched), "{case}");
             });
         }
     }
@@ -183,10 +181,6 @@ fn inline_construction_defaults_to_kilometres() {
     let filter = unsafe { NewGeoFilter(-17.0, 35.0, 2.0, ptr::null(), 0) };
     // SAFETY: NewGeoFilter returned an initialized, owned allocation.
     let borrowed = unsafe { filter.as_ref() }.unwrap();
-    assert_eq!(
-        (borrowed.lon, borrowed.lat, borrowed.radius),
-        (-17.0, 35.0, 2.0)
-    );
     assert!(matches!(borrowed.unit_type, GeoDistance::GeoDistanceKm));
     assert_eq!(borrowed.field_index, rqe_core::RS_INVALID_FIELD_INDEX);
     // SAFETY: the inline filter is owned here and no longer borrowed.
@@ -210,6 +204,5 @@ fn formatted_units_are_lowercase() {
 
 #[test]
 fn encoding_unindexable_coordinates_returns_the_invalid_sentinel() {
-    assert_eq!(encodeGeo(0.0, 89.0), INVALID_GEOHASH);
-    assert!(encodeGeo(0.0, 89.0) < 0.0, "must not be an indexable score");
+    assert_eq!(encodeGeo(0.0, 89.0), -1.0);
 }

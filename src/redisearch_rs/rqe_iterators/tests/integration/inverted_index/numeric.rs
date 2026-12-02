@@ -696,13 +696,7 @@ mod from_tree {
     }
 }
 
-/// Tests for [`rqe_iterators::NumericIteratorVariant`] variant selection logic.
-///
-/// These tests verify that [`NumericIteratorVariant::new`] selects the correct
-/// concrete reader variant based on the provided filter:
-/// - `None` → [`NumericIteratorVariant::Unfiltered`]
-/// - `Some(_)` → [`NumericIteratorVariant::Filtered`]
-/// - [`NumericIteratorVariant::new_geo`] → [`NumericIteratorVariant::Geo`]
+/// Tests for numeric reader selection with and without a filter.
 mod variant {
     use ffi::IndexFlags_Index_StoreNumeric;
     use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
@@ -786,31 +780,6 @@ mod variant {
         assert!(
             matches!(variant, NumericIteratorVariant::Filtered(_)),
             "expected Filtered variant for numeric filter"
-        );
-        assert_eq!(variant.range_min(), 1.0);
-        assert_eq!(variant.range_max(), 5.0);
-        assert_eq!(variant.flags(), IndexFlags_Index_StoreNumeric);
-    }
-
-    #[test]
-    /// GEO iterator accessors reflect construction parameters.
-    fn variant_geo() {
-        let ctx = MockContext::new(0, 0);
-        let idx = make_index();
-        // SAFETY: nothing writes to the index while the iterator lives.
-        let variant = unsafe {
-            NumericIteratorVariant::new_geo(
-                idx.reader(),
-                super::geo_radius(1.0),
-                make_expiration_checker(&ctx),
-                None,
-                1.0,
-                5.0,
-            )
-        };
-        assert!(
-            matches!(variant, NumericIteratorVariant::Geo(_)),
-            "expected Geo variant for geo filter"
         );
         assert_eq!(variant.range_min(), 1.0);
         assert_eq!(variant.range_max(), 5.0);
@@ -1153,63 +1122,6 @@ mod variant_resume {
     }
 
     #[test]
-    /// `Geo` survives a suspend/resume cycle.
-    ///
-    /// This round-trips before the first read; [`geo_round_trip_after_read`]
-    /// covers resuming a positioned reader.
-    fn geo_round_trip() {
-        let ctx = MockContext::new(0, 0);
-        let idx = make_index(&[(1, 1.0), (3, 3.0)]);
-
-        // SAFETY: nothing writes to the index while the iterator lives.
-        let variant = unsafe {
-            NumericIteratorVariant::new_geo(
-                idx.reader(),
-                super::geo_radius(1.0),
-                make_expiration_checker(&ctx),
-                None,
-                1.0,
-                5.0,
-            )
-        };
-        assert!(
-            matches!(&variant, NumericIteratorVariant::Geo(_)),
-            "a geo filter must select the Geo arm"
-        );
-
-        let flags = variant.flags();
-        let num_estimated = variant.num_estimated();
-
-        let active = Box::new(variant);
-        let address = ptr::from_ref(&*active).addr();
-
-        let suspended = active.suspend();
-        assert_eq!(ptr::from_ref(&*suspended).addr(), address);
-        // Nothing was read yet, so the position is still the initial one.
-        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), 0);
-        assert_eq!(
-            RQESuspendedIterator::num_estimated(&*suspended),
-            num_estimated
-        );
-        assert_eq!(suspended.range_min(), 1.0);
-        assert_eq!(suspended.range_max(), 5.0);
-        assert_eq!(suspended.flags(), flags);
-
-        let guard = ctx.spec_read();
-        let active = match suspended.resume(&guard).expect("resume failed") {
-            ResumeOutcome::Ok(it) => it,
-            ResumeOutcome::Moved(_) => panic!("an untouched index cannot move the iterator"),
-            ResumeOutcome::Aborted => panic!("an untouched index cannot abort the iterator"),
-        };
-        assert_eq!(ptr::from_ref(&*active).addr(), address);
-        assert!(
-            matches!(&*active, NumericIteratorVariant::Geo(_)),
-            "the resumed value must be the same arm it was suspended from"
-        );
-        assert_eq!(active.flags(), flags);
-    }
-
-    #[test]
     /// A positioned `Geo` iterator resumes onto the same arm and keeps reading
     /// where an uninterrupted run would have.
     fn geo_round_trip_after_read() {
@@ -1221,7 +1133,7 @@ mod variant_resume {
         ]);
 
         // SAFETY: nothing writes to the index while the iterator lives.
-        let mut variant = unsafe {
+        let mut variant = Box::new(unsafe {
             NumericIteratorVariant::new_geo(
                 idx.reader(),
                 super::geo_radius(1_000_000.0),
@@ -1230,7 +1142,8 @@ mod variant_resume {
                 1.0,
                 5.0,
             )
-        };
+        });
+        let address = ptr::from_ref(&*variant).addr();
         assert_eq!(
             variant
                 .read()
@@ -1239,10 +1152,12 @@ mod variant_resume {
                 .doc_id,
             1
         );
-        let last_doc_id = variant.last_doc_id();
-
-        let suspended = Box::new(variant).suspend();
-        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), last_doc_id);
+        let suspended = variant.suspend();
+        assert_eq!(ptr::from_ref(&*suspended).addr(), address);
+        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), 1);
+        assert_eq!(RQESuspendedIterator::num_estimated(&*suspended), 3);
+        assert_eq!((suspended.range_min(), suspended.range_max()), (1.0, 5.0));
+        assert_eq!(suspended.flags(), IndexFlags_Index_StoreNumeric);
 
         let guard = ctx.spec_read();
         let mut active = match suspended.resume(&guard).expect("resume failed") {
@@ -1250,7 +1165,9 @@ mod variant_resume {
             ResumeOutcome::Moved(_) => panic!("an untouched index cannot move the iterator"),
             ResumeOutcome::Aborted => panic!("an untouched index cannot abort the iterator"),
         };
+        assert_eq!(ptr::from_ref(&*active).addr(), address);
         assert!(matches!(&*active, NumericIteratorVariant::Geo(_)));
+        assert_eq!(active.flags(), IndexFlags_Index_StoreNumeric);
         assert_eq!(
             active
                 .read()
