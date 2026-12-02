@@ -224,9 +224,12 @@ def testThreadGCZeroRatioWaitsForTheCleanThresholdOnly():
 
 @skip(cluster=True)
 def testForkGCIgnoresTheCleanRatio():
-    """search-gc-clean-ratio-ppm applies to THREAD only; a scheduled FORK cycle waits for
+    """search-gc-clean-ratio-ppm is THREAD's ratio. FORK reads its own,
+    search-fork-gc-clean-ratio-ppm, which defaults to 0, so a scheduled FORK cycle waits for
     FORK_GC_CLEAN_THRESHOLD alone."""
     env, conn, total_cycles = threshold_env('FORK', 100_000)
+    env.expect('CONFIG', 'GET', 'search-fork-gc-clean-ratio-ppm').equal(
+        ['search-fork-gc-clean-ratio-ppm', '0'])
     conn.execute_command('DEL', 'doc:0')
     wait_for_scheduled_cycle(total_cycles)
 
