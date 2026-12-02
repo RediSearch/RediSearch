@@ -7,11 +7,11 @@ description: Prepares and claims a committed port stage. Load when the plugin di
 
 Work on the earliest pending stage. Run the narrowest tests that demonstrate the change while developing; `port_claim` runs the complete planned checks, so do not pre-run them all. Commit the stage, check out that commit with a clean tree, then call `port_claim` with `stage` and `revision`. Do not edit while it runs.
 
-The plugin rejects scope violations, cosmetic blank-line-only files, size or reviewed-code growth violations, missing cited tests, house-rule violations, lost fixes and project gate failures before assessment. Simplify the design instead of trimming to a gate. Restore files whose only remaining change is blank lines. Review every house rule yourself; pattern checks catch only what they can match.
+The plugin rejects scope violations, cosmetic blank-line-only files, missing cited tests, house-rule violations, lost fixes and project gate failures before assessment. Simplify the design instead of trimming to a gate. Restore files whose only remaining change is blank lines. Review every house rule yourself; pattern checks catch only what they can match.
 
 Checks must pass before review. Later review assesses changes since the prior review, and a patch-preserving rebase keeps its reviews. Admission opens or updates the stage's PR, stacked on the preceding non-skipped stage. Claim a stage with nothing to change at its base revision: it is skipped without checks, review or a PR. Reused passing evidence costs no assessment.
 
-Fixes to reviewed code pay for additions by deleting as much code; tests may grow. A failed check does not establish a reviewed-code floor. Preserve the reproducing test for a fixed finding when it belongs in the permanent behavioral suite. Every later candidate must retain the cited fix.
+A failed check does not establish a reviewed-code floor. Preserve the reproducing test for a fixed finding when it belongs in the permanent behavioral suite. Every later candidate must retain the cited fix.
 
 ## Version control
 
