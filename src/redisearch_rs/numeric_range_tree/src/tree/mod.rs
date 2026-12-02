@@ -334,7 +334,12 @@ impl NumericRangeTree {
     }
 
     /// See [`RangeTree::compact_if_sparse`].
-    #[inline(always)]
+    ///
+    /// Deliberately not `#[inline]`: a plain NUMERIC tree compacts through this one
+    /// instantiation of the generic, compiled here with the crate's own optimization
+    /// settings, the way the pre-generic code was, instead of being re-instantiated
+    /// (and laid out differently) in every caller.
+    #[inline(never)]
     pub fn compact_if_sparse(&mut self) -> CompactIfSparseResult {
         self.0.compact_if_sparse()
     }
