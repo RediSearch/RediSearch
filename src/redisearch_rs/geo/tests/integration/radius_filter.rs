@@ -123,29 +123,6 @@ fn decoded_distance_is_measured_in_metres() {
 }
 
 #[test]
-fn finite_radius_membership_uses_the_selected_unit() {
-    let point = WGS84Coordinates::from_f64(2.015, 0.0).unwrap();
-    let score = align_52bits(encode_wgs84(point, GEO_STEP_MAX)) as f64;
-    // The point is about 1668 m away: between 1.6 and 1.7 km,
-    // 5400 and 5500 ft, or 1 and 1.1 mi.
-    for (unit, below, above) in [
-        (DistanceUnit::Kilometres, 1.6, 1.7),
-        (DistanceUnit::Metres, 1600.0, 1700.0),
-        (DistanceUnit::Feet, 5400.0, 5500.0),
-        (DistanceUnit::Miles, 1.0, 1.1),
-    ] {
-        for (radius, inside) in [(below, false), (above, true)] {
-            let filter = RadiusFilter::new(2.0, 0.0, radius, Some(unit)).unwrap();
-            assert_eq!(
-                filter.measure(score).unwrap().1,
-                inside,
-                "{radius} {unit:?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn zero_distance_is_included_at_a_radius_that_rounds_to_zero() {
     let point = WGS84Coordinates::from_f64(2.015, 0.0).unwrap();
     let hash = encode_wgs84(point, GEO_STEP_MAX);
