@@ -20,6 +20,7 @@
 #include "containers/data_blocks_container.h"
 #include "containers/raw_data_container_interface.h"
 
+#include <atomic>
 #include <cassert>
 #include <functional>
 
@@ -80,12 +81,13 @@ protected:
     VecSimMetric metric; // Distance metric to use in the index.
     size_t blockSize;    // Index's vector block size (determines by how many vectors to resize when
                          // resizing)
-    mutable VecSearchMode lastMode; // The last search mode in RediSearch (used for debug/testing).
-    bool isMulti;                   // Determines if the index should multi-index or not.
-    bool isDisk;                    // Whether the index stores vectors on disk.
-    bool isQuantized;               // Whether stored vectors are quantized.
-    void *logCallbackCtx;           // Context for the log callback.
-    RawDataContainer *vectors;      // The raw vectors data container.
+    mutable std::atomic<VecSearchMode>
+        lastMode;              // The last search mode in RediSearch (used for debug/testing).
+    bool isMulti;              // Determines if the index should multi-index or not.
+    bool isDisk;               // Whether the index stores vectors on disk.
+    bool isQuantized;          // Whether stored vectors are quantized.
+    void *logCallbackCtx;      // Context for the log callback.
+    RawDataContainer *vectors; // The raw vectors data container.
 private:
     IndexCalculatorInterface<DistType> *indexCalculator; // Distance calculator.
     DistanceDispatch<DistType> storedDistanceDispatch;
@@ -108,7 +110,7 @@ protected:
     CommonInfo getCommonInfo() const {
         CommonInfo info;
         info.basicInfo = this->getBasicInfo();
-        info.lastMode = this->lastMode;
+        info.lastMode = this->lastMode.load(std::memory_order_relaxed);
         info.memory = this->getAllocationSize();
         info.indexSize = this->indexSize();
         info.indexLabelCount = this->indexLabelCount();
@@ -225,7 +227,9 @@ public:
     void preprocessStorageInPlace(void *blob) const;
 
     inline size_t getDim() const { return dim; }
-    inline void setLastSearchMode(VecSearchMode mode) override { this->lastMode = mode; }
+    inline void setLastSearchMode(VecSearchMode mode) override {
+        this->lastMode.store(mode, std::memory_order_relaxed);
+    }
     inline bool isMultiValue() const { return isMulti; }
     inline bool usesQuantizedStorage() const { return isQuantized; }
     inline VecSimType getType() const { return vecType; }
