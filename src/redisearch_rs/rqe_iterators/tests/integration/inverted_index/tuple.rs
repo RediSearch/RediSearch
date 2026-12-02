@@ -55,10 +55,12 @@ impl Fixture {
         unsafe { self.tree.as_ref() }
     }
 
-    fn tree_mut(&self) -> &mut TupleRangeTree {
+    /// Run `write` on the tree. The borrow ends with the call, so no `&mut` to the tree can
+    /// outlive the write and alias a later [`Self::tree`] borrow.
+    fn write<R>(&self, write: impl FnOnce(&mut TupleRangeTree) -> R) -> R {
         // SAFETY: the fixture owns the tree; tests only write it while iterators are
         // suspended, as the revalidation protocol requires.
-        unsafe { &mut *self.tree.as_ptr() }
+        write(unsafe { &mut *self.tree.as_ptr() })
     }
 
     /// The tree of the given records: each document under each of its keys.
@@ -178,7 +180,7 @@ fn a_suspended_read_resumes_after_a_gc_and_aborts_after_a_split() {
         .unwrap()
         .unwrap();
     let revision = f.tree().revision_id();
-    f.tree_mut().apply_gc_to_node(root, delta).unwrap();
+    f.write(|tree| tree.apply_gc_to_node(root, delta)).unwrap();
     assert_eq!(f.tree().revision_id(), revision, "GC alone keeps the shape");
 
     let guard = ctx.spec_read();
@@ -193,9 +195,11 @@ fn a_suspended_read_resumes_after_a_gc_and_aborts_after_a_split() {
     it.rewind();
     let mut it = revalidate_via_resume(it, &guard).unwrap().expect_ok();
     assert!(it.read().unwrap().is_some());
-    for d in 31..=400 {
-        f.tree_mut().add(d, key(1, 1, d as f64), false, true, 0);
-    }
+    f.write(|tree| {
+        for d in 31..=400 {
+            tree.add(d, key(1, 1, d as f64), false, true, 0);
+        }
+    });
     assert!(f.tree().num_leaves() > 1);
     assert!(matches!(
         revalidate_via_resume(it, &guard).unwrap(),
