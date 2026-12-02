@@ -1,0 +1,103 @@
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+*/
+
+//! Numeric range arguments shared by legacy filters and bound parameters.
+
+#![warn(
+    clippy::unwrap_used,
+    clippy::dbg_macro,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::print_stdout,
+    clippy::panic,
+    clippy::unnecessary_safety_comment,
+    clippy::ptr_as_ptr,
+    clippy::borrow_as_ptr,
+    clippy::ref_as_ptr,
+    clippy::indexing_slicing
+)]
+
+/// Which endpoint the argument sets.
+#[derive(Clone, Copy)]
+pub enum Side {
+    /// The lower endpoint.
+    Lower,
+    /// The upper endpoint.
+    Upper,
+}
+
+/// A sign applied by the query grammar, not part of the argument text.
+#[derive(Clone, Copy)]
+pub enum Sign {
+    /// Use the value as written.
+    Keep,
+    /// Negate the written value.
+    Negate,
+}
+
+/// A parsed endpoint, before applying any inclusivity from the query grammar.
+#[derive(Debug, PartialEq)]
+pub struct Bound {
+    /// The signed endpoint value.
+    pub value: f64,
+    /// Whether the argument explicitly excluded this value with an opening parenthesis.
+    pub exclusive: bool,
+}
+
+/// Parses a range argument, returning the invalid text without the optional `(` on failure.
+/// Infinity must be spelled explicitly and point out of the interval after applying `sign`.
+#[inline]
+pub fn parse_bound(input: &[u8], side: Side, sign: Sign) -> Result<Bound, &[u8]> {
+    let (text, exclusive) = match input.strip_prefix(b"(") {
+        Some(text) => (text, true),
+        None => (input, false),
+    };
+    let negative = matches!(
+        (side, sign),
+        (Side::Lower, Sign::Keep) | (Side::Upper, Sign::Negate)
+    );
+    let value = match text {
+        [b'-', b'i' | b'I', b'n' | b'N', b'f' | b'F'] if negative => f64::NEG_INFINITY,
+        [b'+', b'i' | b'I', b'n' | b'N', b'f' | b'F'] | [b'i' | b'I', b'n' | b'N', b'f' | b'F']
+            if !negative =>
+        {
+            f64::INFINITY
+        }
+        _ => parse_number(text).ok_or(text)?,
+    };
+    let value = match sign {
+        Sign::Keep => value,
+        Sign::Negate => -value,
+    };
+    Ok(Bound { value, exclusive })
+}
+
+fn parse_number(text: &[u8]) -> Option<f64> {
+    let text = str::from_utf8(text).ok()?;
+    let text = text.trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'));
+    if text.is_empty() {
+        return Some(0.0);
+    }
+    if let Ok(value) = text.parse::<f64>() {
+        // Decimal overflow is not an explicit unbounded endpoint.
+        return (!value.is_infinite()).then_some(value);
+    }
+
+    let (head, payload) = text.split_once('(')?;
+    let unsigned = head.strip_prefix(['+', '-']).unwrap_or(head);
+    if !unsigned.eq_ignore_ascii_case("nan")
+        || !payload
+            .strip_suffix(')')?
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    head.parse().ok()
+}
