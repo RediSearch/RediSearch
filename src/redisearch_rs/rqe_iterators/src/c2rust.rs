@@ -432,18 +432,18 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
-        _timeout: &mut dyn TimeoutContext,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         // SAFETY: Safe thanks to invariant 3. of [`CRQEIterator::header`].
         let callback = unsafe { self.ReadWithThreshold.unwrap_unchecked() };
-        // A C iterator under a Rust one reads plainly (`Default_ReadWithThreshold`), so it has no
-        // loop to stop and needs no deadline.
-        // SAFETY: As in `read`; a null deadline is valid.
+        // The header can front a Rust iterator, as a profiled root's does, which loops and must
+        // see the same deadline.
+        // SAFETY: As in `read`; the limits outlive the read, or are null.
         let status = unsafe {
             callback(
                 self.header.as_ptr(),
                 min_competitive_score.get(),
-                std::ptr::null_mut(),
+                timeout.request_limits(),
             )
         };
         self.read_outcome(status)

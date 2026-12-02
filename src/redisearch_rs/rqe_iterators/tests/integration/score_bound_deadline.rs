@@ -12,15 +12,22 @@
 //! it stood.
 
 use proptest::prelude::*;
+use query_types::QueryNodeType;
 use rqe_core::DocId;
 use rqe_iterators::{
-    Intersection, RQEIterator, RQEIteratorError, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
-    UnionQuickHeap,
+    Intersection, RQEIterator, RQEIteratorError, SkipToOutcome, UnionFullFlat, UnionFullHeap,
+    UnionQuickFlat, UnionQuickHeap,
+    c2rust::CRQEIterator,
     score_bound::MinCompetitiveScore,
+    union_opaque::build_union,
     utils::{NoTimeoutChecker, TimeoutContext},
 };
+use rqe_iterators_test_utils::{ContractChecker, MockContext};
 
-use crate::utils::blocked::{Block, Blocked, drain_above, tree};
+use crate::{
+    timeout_context::set_deadline,
+    utils::blocked::{Block, Blocked, drain_above, tree},
+};
 
 /// A deadline that passes at its `after`-th check.
 pub(crate) struct ExpiresAfter {
@@ -91,6 +98,44 @@ const UNIONS: [(&str, UnionBuilder); 4] = [
     ("quick heap", |c| Box::new(UnionQuickHeap::new(c))),
 ];
 
+/// The deadline as the index result processor hands it on: through `ReadWithThreshold` with the
+/// query's request limits, on a root that is profiled or not. The weak blocks outnumber the
+/// steps between two clock reads, so the expired deadline is seen.
+#[test]
+#[cfg_attr(miri, ignore = "miri has no clock_gettime(CLOCK_MONOTONIC_RAW)")]
+fn an_expired_request_deadline_stops_a_thresholded_read_through_the_c_api() {
+    let ctx = MockContext::new(100, 10);
+    set_deadline(&ctx, -1);
+    // SAFETY: the mock owns a valid search context for as long as it lives.
+    let limits = unsafe { (*ctx.sctx().as_ptr()).limits };
+    for profiled in [false, true] {
+        let weak = Blocked::new((1..=300).map(|doc| Block::uniform([doc], 1.0)).collect());
+        let far = Blocked::new(vec![Block::uniform([1000], 0.0)]);
+        let children = vec![far, weak]
+            .into_iter()
+            .map(CRQEIterator::from_rust_leaf)
+            .collect();
+        let raw = build_union(children, false, 0, QueryNodeType::Union, 1.0);
+        // SAFETY: `build_union` returns a uniquely-owned header with every callback set.
+        let root = unsafe { CRQEIterator::new(raw) };
+        let root = if profiled { root.into_profiled() } else { root };
+        let header = root.as_raw();
+        // SAFETY: the header is valid while `root` lives, and every callback is set.
+        let read = unsafe { header.as_ref() }
+            .ReadWithThreshold
+            .expect("set by build_union");
+        // SAFETY: `header` is valid and owned by `root`; `limits` outlives the call.
+        let status = unsafe { read(header.as_ptr(), 3.0, limits) };
+        assert_eq!(
+            status,
+            ffi::IteratorStatus_ITERATOR_STOPPED,
+            "profiled: {profiled}"
+        );
+        // SAFETY: as above.
+        assert!(!unsafe { header.as_ref() }.atEOF, "profiled: {profiled}");
+    }
+}
+
 #[test]
 fn a_union_stops_at_the_deadline_and_resumes_where_it_stood() {
     for (name, build) in UNIONS {
@@ -125,6 +170,23 @@ fn an_intersection_resumes_on_the_target_it_stopped_at() {
         .expect("read failed")
         .map(|r| r.doc_id);
     assert_eq!(doc, Some(1));
+}
+
+/// After a stop, a `skip_to` to a document before the pending target must not seek the child that
+/// already stands on it backwards.
+#[test]
+fn a_skip_to_after_a_stop_aligns_from_the_pending_target() {
+    let children = (0..2)
+        .map(|_| ContractChecker::new(Blocked::new(vec![Block::uniform(10..=12, 5.0)])))
+        .collect();
+    let mut it = Intersection::new(children, 1.0, false);
+    let stopped = it.read_with_threshold(min_competitive(3.0), &mut ExpiresAfter::new(1));
+    assert!(matches!(stopped, Err(RQEIteratorError::Stopped)));
+
+    match it.skip_to(5).expect("skip_to failed") {
+        Some(SkipToOutcome::NotFound(r)) => assert_eq!(r.doc_id, 10),
+        other => panic!("expected to land on 10, not found: {other:?}"),
+    }
 }
 
 #[test]

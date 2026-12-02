@@ -48,6 +48,12 @@ pub trait TimeoutContext {
     /// for variants that do not maintain any internal counter (such as
     /// [`NoTimeoutChecker`]).
     fn reset_counter(&mut self);
+
+    /// The query's request limits this context reads, for a callee that only takes the raw
+    /// limits, such as a C iterator's `ReadWithThreshold`. Null when it reads none.
+    fn request_limits(&self) -> *mut QueryRequestLimits {
+        std::ptr::null_mut()
+    }
 }
 
 impl<TC: TimeoutChecker> TimeoutContext for TC {
@@ -261,6 +267,13 @@ impl TimeoutContext for AnyTimeoutContext {
         match self {
             Self::Request(request) => TimeoutContext::reset_counter(request),
             Self::NoTimeout(no_timeout) => TimeoutContext::reset_counter(no_timeout),
+        }
+    }
+
+    fn request_limits(&self) -> *mut QueryRequestLimits {
+        match self {
+            Self::Request(request) => request.timeout.as_ptr(),
+            Self::NoTimeout(_) => std::ptr::null_mut(),
         }
     }
 }

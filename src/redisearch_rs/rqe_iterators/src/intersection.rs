@@ -752,15 +752,19 @@ where
         &mut self,
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
-        // The seek aligns the children from where they stand, which covers a pending target.
-        self.resume_target = None;
+        // A stopped thresholded read left a child on its pending target, which no child may seek
+        // back from, so the seek aligns from there at least.
+        let start = self
+            .resume_target
+            .take()
+            .map_or(doc_id, |pending| pending.max(doc_id));
         if self.is_eof {
             return Ok(None);
         }
         // FIXME: consider using function pointers to remove runtime checks for each reads.
         if self.needs_relevancy_check() {
             // Try to agree on the requested doc_id first.
-            match self.find_consensus(doc_id)? {
+            match self.find_consensus(start)? {
                 Some(found_id) => {
                     self.build_aggregate_result(found_id);
                     let self_current_is_relevant = self.current_is_relevant();
@@ -789,7 +793,7 @@ where
                 None => Ok(None),
             }
         } else {
-            match self.find_consensus(doc_id)? {
+            match self.find_consensus(start)? {
                 Some(found_id) => {
                     self.build_aggregate_result(found_id);
                     self.last_doc_id = found_id;
