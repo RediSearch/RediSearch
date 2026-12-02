@@ -1453,12 +1453,9 @@ void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
 // with LOADING_SST_START / LOADING_SST_ENDED before the RDB body, which latch it too.
 static bool g_sstLoadStaged = false;
 
-// Whether the current load is a replication full sync (LOADING_REPL_START).
-static bool g_loadFromReplication = false;
-
-// Set once the staged specs have been opened before LOADING_ENDED, so it does not open
-// them again. A local SST restore does that at LOADING_RDB_ENDED: for an AOF load the
-// incremental tail replays before LOADING_ENDED and needs the indexes open.
+// Set once the staged specs have been opened at LOADING_SST_RDB_READY, so LOADING_ENDED
+// does not open them again. Servers without that subevent leave it false, and the specs
+// are opened at LOADING_ENDED as before.
 static bool g_sstLoadFinished = false;
 
 // This function is called in case the server is started or
@@ -1473,7 +1470,6 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     if (useSst) {
       g_sstLoadStaged = true;
     }
-    g_loadFromReplication = subevent == REDISMODULE_SUBEVENT_LOADING_REPL_START;
     g_sstLoadFinished = false;
     // Two orthogonal dimensions here, logged separately:
     //  - source: where the data arrives from (chosen by rdbflags in the
@@ -1512,11 +1508,13 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     break;
   case REDISMODULE_SUBEVENT_LOADING_RDB_ENDED:
     RedisModule_Log(RSDummyContext, "notice", "LOAD rdb-stream end");
-    // Outside replication the server fires this once both the restored SST backup and the
-    // RDB body are in place (dump.rdb, AOF base, restart.rdb naming a backup), and for an
-    // AOF load before its incremental tail replays. Replication can end its RDB phase
-    // before its SST phase, so it keeps finishing at LOADING_ENDED.
-    if (SearchDisk_IsEnabled() && !g_loadFromReplication && g_sstLoadStaged && !g_sstLoadFinished) {
+    break;
+  case REDISMODULE_SUBEVENT_LOADING_SST_RDB_READY:
+    // The SST files and the RDB are both in place and nothing has run on top of them yet:
+    // for an AOF load its incremental tail replays next, for replication its buffered
+    // stream. Fired once by every SST load, local or replication.
+    RedisModule_Log(RSDummyContext, "notice", "LOAD sst-rdb ready");
+    if (SearchDisk_IsEnabled() && (useSst || g_sstLoadStaged) && !g_sstLoadFinished) {
       Indexes_FinishSSTReplication(ctx);
       g_sstLoadFinished = true;
     }
