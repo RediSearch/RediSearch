@@ -7,7 +7,9 @@
 
 """Flow tests for the garbage collection of a COMPOSITE field, under both GC policies.
 
-The policy is load-time, so each test runs once per policy, on a server loaded with it.
+The policy is load-time, so each test runs once per policy, on a server loaded with it. On a
+cluster, each shard indexes and collects its own documents, so the field's counts are checked shard
+by shard: the coordinator's FT.INFO shows one shard's attributes.
 """
 
 import contextlib
@@ -35,11 +37,11 @@ def policy_env(policy):
 def unstable_features(env):
     """The flag on for the block, and put back after it: the server may be shared."""
     before = env.cmd('CONFIG', 'GET', 'search-enable-unstable-features')[1]
-    env.cmd('CONFIG', 'SET', 'search-enable-unstable-features', 'yes')
+    run_command_on_all_shards(env, 'CONFIG', 'SET', 'search-enable-unstable-features', 'yes')
     try:
         yield
     finally:
-        env.cmd('CONFIG', 'SET', 'search-enable-unstable-features', before)
+        run_command_on_all_shards(env, 'CONFIG', 'SET', 'search-enable-unstable-features', before)
 
 
 def records_of(doc):
@@ -76,17 +78,33 @@ def load(env, docs, idx='idx', extra=()):
     return model
 
 
-def composite_field(env, idx='idx'):
-    return next(to_dict(a) for a in index_info(env, idx)['attributes']
-                if to_dict(a)['type'] == 'COMPOSITE')
-
-
-def counts(env, idx='idx'):
-    """`(records, distinct_prefixes, memory, distinct metrics, distinct periods)` of the field."""
-    field = composite_field(env, idx)
+def shard_counts(env, conn, idx='idx'):
+    """`(records, distinct_prefixes, memory, distinct metrics, distinct periods)` of the field on
+    the shard `conn` is to."""
+    if env.isCluster():
+        # FT.INFO on a shard is the coordinator's; the shard's own is internal.
+        conn.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+        info = to_dict(conn.execute_command('_FT.INFO', idx))
+    else:
+        info = to_dict(conn.execute_command('FT.INFO', idx))
+    field = next(to_dict(a) for a in info['attributes'] if to_dict(a)['type'] == 'COMPOSITE')
     attributes = [to_dict(a) for a in field['composite_attributes']]
     return (int(field['records']), int(field['distinct_prefixes']), int(field['memory']),
             int(attributes[0]['distinct_values']), int(attributes[1]['distinct_values']))
+
+
+def counts(env, idx='idx'):
+    """The field's counts on each shard."""
+    return [shard_counts(env, conn, idx) for conn in env.getOSSMasterNodesConnectionList()]
+
+
+def total(counts):
+    """`(records, memory)` over every shard: the counts that add up across shards."""
+    return sum(c[0] for c in counts), sum(c[2] for c in counts)
+
+
+def without_memory(counts):
+    return [c[:2] + c[3:] for c in counts]
 
 
 def search(env, query, idx='idx'):
@@ -119,9 +137,15 @@ def model_counts(model):
 
 
 def check_counts(env, model, idx='idx'):
-    records, prefixes, metrics, periods = model_counts(model)
-    got = counts(env, idx)
-    env.assertEqual((got[0], got[1], got[3], got[4]), (records, prefixes, metrics, periods))
+    """Each shard counts what the documents of `model` it holds have."""
+    held = set()
+    for conn in env.getOSSMasterNodesConnectionList():
+        docs = {int(key.split(':')[1]) for key in conn.execute_command('KEYS', 'doc:*')}
+        held |= docs
+        got = shard_counts(env, conn, idx)
+        env.assertEqual((got[0], got[1], got[3], got[4]),
+                        model_counts({doc: model[doc] for doc in docs}))
+    env.assertEqual(held, set(model))
 
 
 def churn(env, model, docs):
@@ -145,28 +169,27 @@ def collectsDeletedAndUpdatedDocuments(env):
     churn(env, model, docs)
 
     # Until collected, the records stay, tombstones the document table hides.
-    full = counts(env)
+    full = total(counts(env))
     env.assertEqual(full[0], sum(len(r) for r in before_gc_model.values()) + len(
         [d for d in before_gc_model if d % 7 == 0 and d % 3 != 0 and d % 10 != 1]))
     check_queries(env, model)
 
-    forceInvokeGC(env, 'idx')
+    forceInvokeGCOnAllShards(env, 'idx')
 
     check_counts(env, model)
     after = counts(env)
-    env.assertLess(after[0], full[0])
-    env.assertLess(after[2], full[2], message='the field reports less memory')
-    env.assertEqual(int(index_info(env)['num_records']), after[0])
+    env.assertLess(total(after)[0], full[0])
+    env.assertLess(total(after)[1], full[1], message='the field reports less memory')
+    env.assertEqual(int(index_info(env)['num_records']), total(after)[0])
     check_queries(env, model)
 
     # What is left is what a new index over the same documents holds.
     create(env, 'fresh')
     waitForIndex(env, 'fresh')
-    env.assertEqual(counts(env, 'fresh')[:2], after[:2])
-    env.assertEqual(counts(env, 'fresh')[3:], after[3:])
+    env.assertEqual(without_memory(counts(env, 'fresh')), without_memory(after))
 
     # A second collection finds nothing.
-    forceInvokeGC(env, 'idx')
+    forceInvokeGCOnAllShards(env, 'idx')
     env.assertEqual(counts(env), after)
 
 
@@ -191,21 +214,20 @@ def aValueThatLostItsRecordsComesBack(env):
     conn.execute_command('JSON.DEL', 'doc:1')
     conn.execute_command('JSON.DEL', 'doc:2')
 
-    forceInvokeGC(env, 'idx')
+    forceInvokeGCOnAllShards(env, 'idx')
 
     # Everything is collected, and no series or value is counted any more.
-    env.assertEqual(counts(env)[:2], (0, 0))
-    env.assertEqual(counts(env)[3:], (0, 0))
+    check_counts(env, {})
     env.assertEqual(search(env, '@obs[a][x]:[0 10]'), [])
     env.assertEqual(int(index_info(env)['num_records']), 0)
 
     # The values come back, and every query finds them.
-    put(conn, 3, [('a', 'x', 5), ('c', 'y', 6)])
+    records = [('a', 'x', 5), ('c', 'y', 6)]
+    put(conn, 3, records)
     env.assertEqual(search(env, '@obs[a][x]:[0 10]'), ['doc:3'])
     env.assertEqual(search(env, '@obs[c][y]:[0 10]'), ['doc:3'])
     env.assertEqual(search(env, '@obs[b][x]:[0 10]'), [])
-    env.assertEqual(counts(env)[:2], (2, 2))
-    env.assertEqual(counts(env)[3:], (2, 2))
+    check_counts(env, {3: records})
 
 
 def testAValueThatLostItsRecordsComesBackFork():
@@ -242,11 +264,11 @@ def aCursorOpenedBeforeACollectionFinishesAfterIt(env, structural):
         gone |= {f'doc:{d}' for d in range(docs) if d % 3 != 2}
     for key in gone:
         conn.execute_command('JSON.DEL', key)
-    before = counts(env)
+    before = total(counts(env))
 
-    forceInvokeGC(env, 'idx')
+    forceInvokeGCOnAllShards(env, 'idx')
 
-    env.assertLess(counts(env)[0], before[0])
+    env.assertLess(total(counts(env))[0], before[0])
     rest = []
     while cursor:
         res, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor, 'COUNT', 5)
@@ -261,26 +283,34 @@ def aCursorOpenedBeforeACollectionFinishesAfterIt(env, structural):
     env.assertEqual(search(env, query), sorted(live - gone))
 
 
+def cursor_env(policy):
+    """Not on a cluster: there, each shard sends the coordinator its first chunk of rows when the
+    cursor opens, which holds all of this query's rows, so no reader is parked on a shard across
+    the collection, and the deleted documents already sent are returned."""
+    skipTest(cluster=True)
+    return policy_env(policy)
+
+
 def testACursorOpenedBeforeACollectionFinishesAfterItFork():
-    env = policy_env('FORK')
+    env = cursor_env('FORK')
     with unstable_features(env):
         aCursorOpenedBeforeACollectionFinishesAfterIt(env, False)
 
 
 def testACursorOpenedBeforeACollectionFinishesAfterItThread():
-    env = policy_env('THREAD')
+    env = cursor_env('THREAD')
     with unstable_features(env):
         aCursorOpenedBeforeACollectionFinishesAfterIt(env, False)
 
 
 def testACursorSurvivesACollectionThatReshapesTheTreeFork():
-    env = policy_env('FORK')
+    env = cursor_env('FORK')
     with unstable_features(env):
         aCursorOpenedBeforeACollectionFinishesAfterIt(env, True)
 
 
 def testACursorSurvivesACollectionThatReshapesTheTreeThread():
-    env = policy_env('THREAD')
+    env = cursor_env('THREAD')
     with unstable_features(env):
         aCursorOpenedBeforeACollectionFinishesAfterIt(env, True)
 
@@ -295,7 +325,7 @@ def aNumericFieldIsCollectedAsBefore(env):
         del model[doc]
     live = sorted(f'doc:{d}' for d in model)
 
-    forceInvokeGC(env, 'idx')
+    forceInvokeGCOnAllShards(env, 'idx')
 
     # The NUMERIC field and the COMPOSITE one are collected in the same cycle, and each ends
     # with what a new index over the same documents holds.
@@ -303,7 +333,7 @@ def aNumericFieldIsCollectedAsBefore(env):
                *extra, *OBS).ok()
     waitForIndex(env, 'fresh')
     env.assertEqual(index_info(env)['num_records'], index_info(env, 'fresh')['num_records'])
-    env.assertEqual(counts(env)[:2], counts(env, 'fresh')[:2])
+    env.assertEqual(without_memory(counts(env)), without_memory(counts(env, 'fresh')))
     env.assertEqual(search(env, '@n:[0 100000]'), live)
     check_counts(env, model)
     check_queries(env, model)
@@ -330,7 +360,7 @@ def consecutiveCollectionsFollowTheDeletions(env):
             if doc in model:
                 conn.execute_command('JSON.DEL', f'doc:{doc}')
                 del model[doc]
-        forceInvokeGC(env, 'idx')
+        forceInvokeGCOnAllShards(env, 'idx')
         check_counts(env, model)
         check_queries(env, model)
 

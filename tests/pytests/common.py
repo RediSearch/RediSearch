@@ -806,12 +806,12 @@ def get_vecsim_debug_dict(env, index_name, vector_field):
 
 GC_RUN_IN_PROGRESS = 'another GC run of this index is in progress'
 
-def _retryWhileGCBusy(env, *args):
+def _retryWhileGCBusy(run, *args):
     # A forced run fails instead of waiting when the index's scheduled run is in flight.
     deadline = time.time() + 30
     while True:
         try:
-            return env.cmd(*args)
+            return run(*args)
         except Exception as e:
             if GC_RUN_IN_PROGRESS not in str(e) or time.time() > deadline:
                 raise
@@ -821,13 +821,20 @@ def forceInvokeGC(env, idx='idx', timeout=None):
     waitForRdbSaveToFinish(env)
     if timeout is not None:
         # Note: timeout==0 means infinite (no timeout)
-        _retryWhileGCBusy(env, debug_cmd(), 'GC_FORCEINVOKE', idx, timeout)
+        _retryWhileGCBusy(env.cmd, debug_cmd(), 'GC_FORCEINVOKE', idx, timeout)
     else:
-        _retryWhileGCBusy(env, debug_cmd(), 'GC_FORCEINVOKE', idx)
+        _retryWhileGCBusy(env.cmd, debug_cmd(), 'GC_FORCEINVOKE', idx)
+
+def forceInvokeGCOnAllShards(env, idx='idx'):
+    """`forceInvokeGC` on every shard: on a cluster, it only reaches the first one, and each shard
+    collects the records of its own documents."""
+    waitForRdbSaveToFinish(env)
+    for conn in env.getOSSMasterNodesConnectionList():
+        _retryWhileGCBusy(conn.execute_command, debug_cmd(), 'GC_FORCEINVOKE', idx)
 
 def forceBGInvokeGC(env, idx='idx'):
     waitForRdbSaveToFinish(env)
-    _retryWhileGCBusy(env, debug_cmd(), 'GC_FORCEBGINVOKE', idx)
+    _retryWhileGCBusy(env.cmd, debug_cmd(), 'GC_FORCEBGINVOKE', idx)
 
 def no_msan(f):
     @wraps(f)
