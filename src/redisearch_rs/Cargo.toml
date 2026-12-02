@@ -21,6 +21,8 @@ members = [
     "language",
     "nul_terminated_bytes",
     "over_aligned_alloc",
+    "numeric_filter",
+    "numeric_filter_bencher",
     "numeric_range_tree",
     "phonetic_manager",
     "phonetic_manager_bencher",
@@ -163,6 +165,7 @@ inverted_index = { path = "./inverted_index" }
 language = { path = "./language" }
 nul_terminated_bytes = { path = "./nul_terminated_bytes" }
 over_aligned_alloc = { path = "./over_aligned_alloc" }
+numeric_filter = { path = "./numeric_filter" }
 numeric_range_tree = { path = "./numeric_range_tree" }
 numeric_score_source = { path = "./numeric_score_source" }
 phonetic_manager = { path = "./phonetic_manager" }
