@@ -317,3 +317,16 @@ def testGeoFilterInfiniteRadiusMatchesAll(env):
     conn.execute_command('HSET', 'far', 'g', '120,-60')
     env.expect('FT.SEARCH', 'idx', '@g:[1 2 $radius km]', 'PARAMS', 2,
                'radius', 'inf', 'NOCONTENT', 'DIALECT', 2).equal([2, 'near', 'far'])
+
+
+@skip(cluster=True)
+def testGeoFilterValidationPrecedenceAndCoordinateLimits(env):
+    """GEO syntax checks the unit before the center, and the center before the radius."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    for center in ['12 91', '12 -91', '-181 24']:
+        env.expect('FT.SEARCH', 'idx', f'@g:[{center} 1 km]', 'DIALECT', 2).error().contains(
+            'Invalid GeoFilter lat/lon')
+    env.expect('FT.SEARCH', 'idx', '@g:[12 91 -1 bogus]', 'DIALECT', 2).error().contains(
+        'Invalid GeoFilter unit')
+    env.expect('FT.SEARCH', 'idx', '@g:[12 91 -1 km]', 'DIALECT', 2).error().contains(
+        'Invalid GeoFilter lat/lon')
