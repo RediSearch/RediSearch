@@ -8,8 +8,8 @@
  */
 #pragma once
 
-#include "vecsim/quantization/turboquant_kernels.h"
 #include "vecsim/quantization/turboquant_rotation.h"
+#include "vecsim/spaces/IP_space.h"
 #include "vecsim/utils/vecsim_stl.h"
 #include <algorithm>
 #include <cassert>
@@ -20,6 +20,9 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#ifdef BUILD_TESTS
+class TurboQuantTest;
+#endif
 
 namespace vecsim::quantization {
 
@@ -27,11 +30,13 @@ namespace vecsim::quantization {
 // as [packed codes][scale][x.mean]. For decoded centroids c and rotation R, the scale is
 // ||r|| / ((R*r/||r||).c). Queries split q into its component along the mean and the residual.
 class TurboQuant {
+#ifdef BUILD_TESTS
+    friend class ::TurboQuantTest;
+#endif
     std::shared_ptr<VecSimAllocator> allocator_;
     size_t dim_;
     unsigned bits_;
-    turboquant_detail::PackedDot packed_dot_ = nullptr;
-    turboquant_detail::PackedPairDot stored_pair_dot_ = nullptr;
+    const spaces::TurboQuantKernels kernels_;
     size_t code_bytes_;
     TurboQuantRotation rotation_;
     vecsim_stl::vector<float> centroids_;
@@ -116,21 +121,6 @@ class TurboQuant {
         }
     }
 
-    void selectKernels() {
-        packed_dot_ =
-            bits_ == 2 ? turboquant_detail::packedDot<2> : turboquant_detail::packedDot<3>;
-        stored_pair_dot_ =
-            bits_ == 2 ? turboquant_detail::packedPairDot<2> : turboquant_detail::packedPairDot<3>;
-#if defined(CPU_FEATURES_ARCH_AARCH64) && defined(__ARM_NEON)
-        if (cpu_features::GetAarch64Info().features.asimd) {
-            packed_dot_ = bits_ == 2 ? turboquant_detail::packedDotNEON<2>
-                                     : turboquant_detail::packedDotNEON<3>;
-            stored_pair_dot_ = bits_ == 2 ? turboquant_detail::packedPairDotNEON<2>
-                                          : turboquant_detail::packedPairDotNEON<3>;
-        }
-#endif
-    }
-
     static double readDouble(const unsigned char *bytes) {
         double value;
         std::memcpy(&value, bytes, sizeof(value));
@@ -160,12 +150,12 @@ public:
     TurboQuant(std::shared_ptr<VecSimAllocator> allocator, size_t dim, unsigned bits, uint64_t seed,
                std::span<const float> mean)
         : allocator_(std::move(allocator)), dim_(validatedDim(allocator_, dim, bits, mean)),
-          bits_(bits), code_bytes_((dim_ * bits_ + 7) / 8), rotation_(allocator_),
+          bits_(bits), kernels_(spaces::GetTurboQuantKernels(bits)),
+          code_bytes_((dim_ * bits_ + 7) / 8), rotation_(allocator_),
           centroids_(size_t{1} << bits_, allocator_), bias_mean_(dim_, allocator_) {
         initializeRotation(seed);
         initializeCentroids();
         setMean(mean);
-        selectKernels();
     }
 
     // Writer-only: install a fitted mean before any vector is stored, with readers excluded.
@@ -271,7 +261,7 @@ public:
         const double query_scale = readDouble(trailer);
         const double scale = readDouble(bytes + code_bytes_);
         const double residual_ip =
-            scale * query_scale * packed_dot_(bytes, query_bytes, centroids_.data(), dim_);
+            scale * query_scale * kernels_.query(bytes, query_bytes, centroids_.data(), dim_);
         const double projection = readDouble(trailer + sizeof(double));
         const double input_mean_ip = readDouble(bytes + code_bytes_ + sizeof(double));
         return distanceFromInnerProduct(residual_ip + projection * input_mean_ip);
@@ -288,7 +278,7 @@ public:
         if (scale_a == 0 || scale_b == 0) {
             return distanceFromInnerProduct(scale_a == 0 ? input_mean_b : input_mean_a);
         }
-        const double dot = stored_pair_dot_(bytes_a, bytes_b, centroids_.data(), dim_);
+        const double dot = kernels_.pair(bytes_a, bytes_b, centroids_.data(), dim_);
         // Add the larger projection to the larger-magnitude negative term first to avoid
         // rounding away the third term before cancellation.
         const auto [smaller, larger] = std::minmax(input_mean_a, input_mean_b);
