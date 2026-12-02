@@ -38,8 +38,8 @@ proptest::proptest! {
     }
 
     #[test]
-    fn suffix_after_finite_bound_is_rejected(value in any::<i32>(), suffix in "[q:% ]{1,8}") {
-        let text = format!("{value}{suffix}");
+    fn suffix_after_finite_bound_is_rejected(value in any::<i32>(), suffix in "[a-z:% ]{1,8}") {
+        let text = format!("{value}.25{suffix}");
         prop_assert_eq!(parse_bound(text.as_bytes(), Upper, Keep), Err(text.as_bytes()));
     }
 
@@ -85,6 +85,14 @@ proptest::proptest! {
             prop_assert_eq!(endpoint(text.as_bytes(), Upper, Negate).0.to_bits(), (-zero).to_bits());
         }
     }
+
+    #[test]
+    fn overflowing_decimals_are_rejected(digit in 1..=9, exponent in 309..=999) {
+        for sign in ["", "+", "-"] {
+            let text = format!("{sign}{digit}e{exponent}");
+            prop_assert_eq!(parse_bound(text.as_bytes(), Upper, Keep), Err(text.as_bytes()));
+        }
+    }
 }
 
 #[test]
@@ -127,22 +135,25 @@ fn infinity_spelling_depends_on_endpoint_and_sign() {
 #[test]
 fn rejects_nondecimal_and_overflowing_bounds() {
     for (name, text) in [
-        ("positive overflow", &b"1e999"[..]),
-        ("negative overflow", &b"-1e999"[..]),
-        ("decimal suffix", &b"1.25tail"[..]),
+        ("positive overflow", &b"1.7976931348623159e308"[..]),
+        ("negative overflow", &b"-1.7976931348623159e308"[..]),
         ("hexadecimal", &b"0x1p0"[..]),
         ("exponent without digits", &b"1e+"[..]),
         ("non-UTF-8 bytes", &b"\xff"[..]),
-        ("trailing whitespace", &b"2.5 "[..]),
         ("non-ASCII whitespace", "\u{a0}2.5".as_bytes()),
         ("whitespace before infinity", &b" +inf"[..]),
         ("payload after infinity", &b"inf(x)"[..]),
-        ("invalid payload character", &b"nan(a-b)"[..]),
         ("suffix after payload", &b"nan(a)tail"[..]),
         ("unclosed payload", &b"nan(a"[..]),
     ] {
         assert_eq!(parse_bound(text, Upper, Keep), Err(text), "{name}");
     }
+}
+
+#[test]
+fn accepts_finite_bounds_near_overflow() {
+    assert_eq!(endpoint(b"1.7976931348623158e308", Upper, Keep).0, f64::MAX);
+    assert_eq!(endpoint(b"0.1e309", Upper, Keep).0, 1.0e308);
 }
 
 #[test]

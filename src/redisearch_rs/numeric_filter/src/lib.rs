@@ -59,8 +59,8 @@ pub struct Bound {
     pub inclusivity: Inclusivity,
 }
 
-/// Parses a range argument, returning the invalid text without the optional `(` on failure.
-/// Infinity must be spelled explicitly and point out of the interval after applying `sign`.
+/// Blank bounds mean zero for legacy compatibility. Errors omit any leading `(`.
+/// Infinity must be explicit and point out of the interval after applying `sign`.
 #[inline]
 pub fn parse_bound(input: &[u8], side: Side, sign: Sign) -> Result<Bound, &[u8]> {
     let (text, inclusivity) = match input.strip_prefix(b"(") {
