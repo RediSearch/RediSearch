@@ -19,6 +19,8 @@ members = [
     "nul_terminated_bytes",
     "over_aligned_alloc",
     "numeric_range_tree",
+    "phonetic_manager",
+    "phonetic_manager_bencher",
     "sparse_vector_index",
     "thin_vec",
     "qint",
@@ -153,6 +155,7 @@ nul_terminated_bytes = { path = "./nul_terminated_bytes" }
 over_aligned_alloc = { path = "./over_aligned_alloc" }
 numeric_range_tree = { path = "./numeric_range_tree" }
 numeric_score_source = { path = "./numeric_score_source" }
+phonetic_manager = { path = "./phonetic_manager" }
 sparse_vector_index = { path = "./sparse_vector_index" }
 redis_reply = { path = "./redis_reply" }
 qint = { path = "./qint" }
