@@ -123,7 +123,7 @@ fn decoded_distance_is_measured_in_metres() {
 }
 
 #[test]
-fn distance_units_scale_radii_in_metres() {
+fn finite_radius_membership_uses_the_selected_unit() {
     let point = WGS84Coordinates::from_f64(2.015, 0.0).unwrap();
     let score = align_52bits(encode_wgs84(point, GEO_STEP_MAX)) as f64;
     // The point is about 1668 m away: between 1.6 and 1.7 km,
@@ -146,7 +146,7 @@ fn distance_units_scale_radii_in_metres() {
 }
 
 #[test]
-fn decoded_distance_is_included_at_the_radius() {
+fn zero_distance_is_included_at_a_radius_that_rounds_to_zero() {
     let point = WGS84Coordinates::from_f64(2.015, 0.0).unwrap();
     let hash = encode_wgs84(point, GEO_STEP_MAX);
     let score = align_52bits(hash) as f64;
@@ -212,11 +212,33 @@ mod generated {
             let filter = RadiusFilter::new(lon, lat, 1.0, METRES).unwrap();
             let (distance, _) = filter.measure(score as f64).unwrap();
             prop_assert!(distance.is_finite() && distance >= 0.0);
-            if distance > 0.0 {
-                let at_radius = RadiusFilter::new(lon, lat, distance, METRES).unwrap();
-                let below_radius = RadiusFilter::new(lon, lat, distance.next_down(), METRES).unwrap();
-                prop_assert_eq!(at_radius.measure(score as f64), Some((distance, true)));
-                prop_assert_eq!(below_radius.measure(score as f64), Some((distance, false)));
+        }
+
+        #[test]
+        fn decoded_distance_is_included_at_the_radius(lon in -180.0..=180.0, lat in -90.0..=90.0,
+                score in 0u64..(1u64 << 52)) {
+            let score = score as f64;
+            let distance = RadiusFilter::new(lon, lat, 1.0, METRES).unwrap().measure(score).unwrap().0;
+            prop_assume!(distance > f64::from_bits(1));
+            for (radius, inside) in [(distance, true), (distance.next_down(), false)] {
+                let actual = RadiusFilter::new(lon, lat, radius, METRES).unwrap().measure(score);
+                prop_assert_eq!(actual, Some((distance, inside)));
+            }
+        }
+
+        #[test]
+        fn distance_units_scale_radii_in_metres(score in 0u64..(1u64 << 52)) {
+            let score = score as f64;
+            let distance = RadiusFilter::new(2.0, 3.0, 1.0, METRES).unwrap().measure(score).unwrap().0;
+            prop_assume!(distance > 0.0);
+            // Locate the membership boundary using the legacy conversion factors, not `to_metres`.
+            for (unit, boundary) in [(DistanceUnit::Kilometres, distance / 1_000.0),
+                (DistanceUnit::Feet, distance * (10_000.0 / 3048.0)),
+                (DistanceUnit::Miles, distance * (100.0 / 160934.0))] {
+                for (radius, inside) in [(boundary * (1.0 - 1e-12), false), (boundary * (1.0 + 1e-12), true)] {
+                    let found = RadiusFilter::new(2.0, 3.0, radius, Some(unit)).unwrap().measure(score).unwrap().1;
+                    prop_assert_eq!(found, inside, "{:?}: radius {}", unit, radius);
+                }
             }
         }
     }
