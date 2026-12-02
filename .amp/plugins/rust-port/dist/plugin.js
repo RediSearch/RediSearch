@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFile, writeFile, mkdir, rename, appendFile, readdir, stat, realpath } from 'node:fs/promises';
 import path, { join, normalize, isAbsolute, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import fs, { openSync, readSync, closeSync, statSync, readFileSync, appendFileSync, writeFileSync, createWriteStream, createReadStream, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { ChildProcess, execFile, spawnSync, spawn } from 'node:child_process';
 import process$2, { platform, hrtime, execPath, execArgv } from 'node:process';
 import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted } from 'node:util';
@@ -9909,6 +9909,7 @@ const readLog = async (path) => stripVTControlCharacters(await readFile(path, 'u
  */
 async function runChecks(run, checks) {
     const results = [];
+    const { root, plan } = run;
     for (const [index, check] of checks.entries()) {
         const log = join(run.dir, `check-${index}-${check.kind}.log`);
         const started = Date.now();
@@ -9918,12 +9919,7 @@ async function runChecks(run, checks) {
             ? { problem: 'timed out' }
             : exitCode !== 0
                 ? { problem: `exited ${exitCode}` }
-                : await run.judges[check.kind]?.({
-                    check: result,
-                    log: await readLog(log),
-                    root: run.root,
-                    plan: run.plan,
-                });
+                : await run.judges[check.kind]?.({ check: result, log: await readLog(log), root, plan });
         Object.assign(result, verdict);
         run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
         results.push(result);
@@ -10004,10 +10000,7 @@ function gitVcs(root) {
             return sh(['rev-parse', 'HEAD']);
         },
         resolveRevision: (revision) => sh(['rev-parse', '--verify', `${revision}^{commit}`]),
-        async fetchBranch(remote, branch) {
-            await sh(['fetch', remote, branch]);
-            return sh(['rev-parse', 'FETCH_HEAD']);
-        },
+        fetchBranch: (remote, branch) => sh(['fetch', remote, branch]).then(() => sh(['rev-parse', 'FETCH_HEAD'])),
         mergeBase: (a, b) => sh(['merge-base', a, b]),
         diff: (from, to, o) => sh([
             ...['diff', '--no-ext-diff', o?.renames ? '--find-renames' : '--no-renames', from, to],
@@ -14468,10 +14461,7 @@ function progressMark(state) {
 const stageOrder = (job) => Object.keys(job.plan.stages);
 const previousStage = (job, stage) => stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
 /** Whether the stage was admitted with nothing to change, as its base. */
-function unchanged(job, stage) {
-    const admission = job.admitted[stage];
-    return !!admission && admission.candidate === admission.base;
-}
+const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 /** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
 function isAdmitted(job, stage) {
     const admission = job.admitted[stage];
@@ -14480,6 +14470,8 @@ function isAdmitted(job, stage) {
         return false;
     return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev].candidate);
 }
+/** The key of an assessment's evidence in {@link State.evidence}. */
+const evidenceKey = (stage, o) => `${stage}:${o.candidate}:${o.base}:${o.plan}`;
 const passed = (evidence) => evidence.checks.every((c) => !c.problem);
 /** The stage's reviewed evidence under the current plan, oldest first. */
 const reviewedEvidence = (state, stage) => Object.values(state.evidence).filter((e) => e.stage === stage && e.plan === state.job.planHash && e.reviewers.length);
@@ -14511,11 +14503,9 @@ const blocksAdmission = (f, stage) => f.stage === stage && f.blocking && f.sourc
 /** Whether a closed finding still owes a reply, which a fix gets only once it is published. */
 const repliesOwed = (state) => Object.values(state.findings).some((f) => f.closed && f.replies?.length);
 /** Every stage admitted, nothing outstanding and every reply posted: the retrospective is next. */
-function done(state) {
-    return (stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
-        !outstanding(state).length &&
-        !repliesOwed(state));
-}
+const done = (state) => stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
+    !outstanding(state).length &&
+    !repliesOwed(state);
 const seq = (f) => Number(f.id.slice(1));
 function insert(state, finding) {
     const id = `F${++state.job.created}`;
@@ -14526,25 +14516,25 @@ function insert(state, finding) {
  * its links, and either gains its replies, so a comment on two stacked PRs is answered on both.
  */
 function addFindings(state, findings) {
+    const byKey = (key) => Object.values(state.findings).find((f) => f.key === key);
     for (const finding of findings) {
-        const existing = Object.values(state.findings).find((f) => f.key === finding.key);
-        if (!existing) {
-            insert(state, finding);
-            continue;
-        }
+        const existing = byKey(finding.key);
         // The same comment again on a PR it was answered on is new feedback, such as a regression.
-        const again = finding.replies?.find((r) => existing.closed && existing.answered?.includes(r.pr));
-        if (again) {
+        const again = existing?.closed && finding.replies?.find((r) => existing.answered?.includes(r.pr));
+        if (!existing)
+            insert(state, finding);
+        else if (again) {
             const key = `${finding.key}:${again.thread ?? again.comment}`;
-            if (!Object.values(state.findings).some((f) => f.key === key))
+            if (!byKey(key))
                 insert(state, { ...finding, key });
-            continue;
         }
-        if (!existing.closed)
-            existing.links = [...new Set([...existing.links, ...finding.links])];
-        for (const reply of finding.replies ?? [])
-            if (!existing.replies?.some((r) => r.comment === reply.comment))
-                existing.replies = [...(existing.replies ?? []), reply];
+        else {
+            if (!existing.closed)
+                existing.links = [...new Set([...existing.links, ...finding.links])];
+            for (const reply of finding.replies ?? [])
+                if (!existing.replies?.some((r) => r.comment === reply.comment))
+                    existing.replies = [...(existing.replies ?? []), reply];
+        }
     }
 }
 /**
@@ -14553,7 +14543,7 @@ function addFindings(state, findings) {
  * so the worker hears of it.
  */
 function replaceFindings(state, stage, source, failures) {
-    const open = Object.values(state.findings).filter((f) => !f.closed && f.stage === stage && f.source === source);
+    const open = outstanding(state).filter((f) => f.stage === stage && f.source === source);
     for (const finding of open)
         if (!failures.some((f) => f.key === finding.key))
             finding.closed = { resolution: 'passed' };
@@ -14603,7 +14593,7 @@ function settleDispute(state, id, ruling, by) {
         closeFinding(state, id, 'no-change', reason, evidence, by);
     return finding;
 }
-function closable(state, id, resolution, reason, evidence) {
+function closable(...[state, id, resolution, reason, evidence]) {
     const finding = state.findings[id];
     if (!finding || finding.closed)
         throw new Error(`${id} is not an outstanding finding`);
@@ -14613,8 +14603,8 @@ function closable(state, id, resolution, reason, evidence) {
         throw new Error('Cite evidence: the files, lines or tests that show it');
     if (resolution === 'no-change' && !reason?.trim())
         throw new Error('A no-change resolution needs the reason it does not apply');
-    if (finding.replies?.length &&
-        !(reason?.trim() && reason.length <= 280 && !reason.includes('\n')))
+    const oneLine = reason?.trim() && reason.length <= 280 && !reason.includes('\n');
+    if (finding.replies?.length && !oneLine)
         throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
     return finding;
 }
@@ -14633,9 +14623,7 @@ function formatFindings(findings, closeTool) {
         `Your no-change: ${d.reason} ${d.upheld ? `${d.upheld} ruled it stands: fix it.` : d.escalated ? `A human rules on it: ${d.escalated}` : ''}`;
     const items = findings.map((f, i) => [
         `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
-        indent(f.body),
-        indent(dispute(f) || ''),
-        indent(f.links.join(' ')),
+        ...[f.body, dispute(f) || '', f.links.join(' ')].map(indent),
     ]
         .filter((line) => line.trim())
         .join('\n'));
@@ -14667,20 +14655,17 @@ function runReport(state) {
         const at = isAdmitted(job, s) ? job.admitted[s].candidate.slice(0, 10) : undefined;
         return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
     });
-    const confirmed = findings.filter((f) => f.source === 'review' && f.blocking).length;
-    const reviewed = findings.filter((f) => f.source === 'review').length;
+    const reviewed = findings.filter((f) => f.source === 'review');
     const lines = [
-        '### Run',
-        '',
-        `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants, ${(job.former?.length ?? 0) + 1} worker threads.`,
+        '### Run\n',
+        `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants.`,
         `- ${assessed.join('; ')}.`,
         `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
-            `${confirmed} of ${reviewed} reviewer findings confirmed or citing a rule.`,
+            `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
         `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
     ];
-    const { retro } = job;
-    if (retro)
-        lines.push('', '### Retrospective', '', ...retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
+    if (job.retro)
+        lines.push('\n### Retrospective\n', ...job.retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...job.retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
     return lines.join('\n');
 }
 /** Every list has an item, every item its fields and evidence, every improvement a target. */
@@ -14714,15 +14699,7 @@ function validateRetro(retro) {
  */
 /** The {@link Forge} on GitHub: stage PRs pushed from the checkout, their review threads and CI. */
 // STALE is a check GitHub gave up on: it never passed.
-const FAILED = [
-    'FAILURE',
-    'ERROR',
-    'TIMED_OUT',
-    'CANCELLED',
-    'ACTION_REQUIRED',
-    'STARTUP_FAILURE',
-    'STALE',
-];
+const FAILED = 'FAILURE ERROR TIMED_OUT CANCELLED ACTION_REQUIRED STARTUP_FAILURE STALE'.split(' ');
 /** The start of a GitHub remote URL, before the repository: HTTPS, SSH or scp-style. */
 const REMOTE = /^(https:\/\/([^@/]+@)?github\.com\/|ssh:\/\/([^@/]+@)?github\.com\/|[^@/:]+@github\.com:)/i;
 const FEEDBACK = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
@@ -14754,24 +14731,26 @@ function trimComment(body, max = 1500) {
 }
 /** Selects credentials with repository access before any write can be attempted. */
 async function githubClient(cwd, owner, repo) {
+    const verified = async (auth) => {
+        const client = new Octokit({ auth });
+        await client.rest.repos.get({ owner, repo });
+        return client;
+    };
     const env = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
     const fill = env
         ? ''
         : await git(cwd, ['credential', 'fill'], 'protocol=https\nhost=github.com\n\n').catch(() => '');
     const token = env || fill.match(/^password=(.*)$/m)?.[1];
     let denied;
-    if (token) {
-        const client = new Octokit({ auth: token });
+    if (token)
         try {
-            await client.rest.repos.get({ owner, repo });
-            return client;
+            return await verified(token);
         }
         catch (error) {
             if (![401, 403, 404].includes(error.status ?? 0))
                 throw error;
             denied = error;
         }
-    }
     const auth = await execa('gh', ['auth', 'token', '--hostname', 'github.com'], {
         cwd,
         // Environment tokens override gh's stored login, which may have broader repository access.
@@ -14782,9 +14761,7 @@ async function githubClient(cwd, owner, repo) {
     if (!auth)
         throw (denied ??
             new Error('No GitHub credentials available; run gh auth login or connect the GitHub App.'));
-    const client = new Octokit({ auth });
-    await client.rest.repos.get({ owner, repo });
-    return client;
+    return verified(auth);
 }
 /**
  * The review comments and the CI verdict of a stage PR, from the {@link FEEDBACK} query; nothing
@@ -14794,16 +14771,13 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
     const pr = data.repository.pullRequest;
     // The plugin posts with the operator's token, so only the IDs it recorded tell its replies apart.
     const ours = (comment) => posted.includes(comment.databaseId);
-    const finding = (source, key, title, body, url) => ({
-        ...{ source, key, title, body, stage, revision: pr.headRefOid },
-        ...{ blocking: true, links: [url] },
-    });
+    const finding = (source, key, title, body, url) => ({ source, key, title, body, stage, revision: pr.headRefOid, blocking: true, links: [url] });
     // A PR closed unmerged, or one whose head moved past what the job published, no longer carries
     // the assessed candidate, so its CI says nothing about it. Its comments are still heard. The
     // finding is raised against the published head: it is about that head, not an older one whose
     // CI a newer publication has yet to replace.
-    const failed = (title, body) => ({
-        ...finding('ci', `ci:${stage}`, title, body, pr.url),
+    const failed = (title, body, url = pr.url) => ({
+        ...finding('ci', `ci:${stage}`, title, body, url),
         revision: head ?? pr.headRefOid,
     });
     const stale = pr.state === 'CLOSED'
@@ -14821,31 +14795,32 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
         const body = thread.map((c) => `${c.author?.login}: ${trimComment(c.body)}`).join('\n');
         // Keyed by content, not ID: a stacked PR repeats its ancestors' comments, on other lines. Two
         // threads on one PR with the same text are still two.
-        let key = `comment:${hash(t.path, thread.filter((c) => !ours(c)).map((c) => c.body))}`;
+        const theirs = thread.filter((c) => !ours(c)).map((c) => c.body);
+        let key = `comment:${hash(t.path, theirs)}`;
         if (keys.has(key))
             key = `${key}:${t.id}`;
         keys.add(key);
-        findings.push({
-            ...finding('comment', key, `review comment on PR #${number} · ${t.path}:${t.line}`, body, last.url),
-            // GitHub takes replies only to a thread's first comment.
-            replies: [{ pr: number, comment: t.root.nodes[0].databaseId, thread: t.id }],
-        });
+        const title = `review comment on PR #${number} · ${t.path}:${t.line}`;
+        // GitHub takes replies only to a thread's first comment.
+        const replies = [{ pr: number, comment: t.root.nodes[0].databaseId, thread: t.id }];
+        findings.push({ ...finding('comment', key, title, body, last.url), replies });
     }
     // People are always heard. Bots are heard in review threads only: their review bodies summarize
     // those threads, and their conversation comments are reports CI already covers. The body is part
     // of the key, so an edited comment is a new finding.
     const human = (c) => c.body.trim() && !ours(c) && c.author?.__typename !== 'Bot';
-    for (const [kind, nodes] of [
-        ['review', pr.reviews.nodes],
-        ['comment', pr.comments.nodes],
-    ])
-        for (const c of nodes.filter(human))
-            findings.push(finding('comment', `${kind}:${c.databaseId}:${hash(c.body)}`, `${kind} by ${c.author?.login} on PR #${number}`, trimComment(c.body), c.url));
+    for (const kind of ['review', 'comment'])
+        for (const c of pr[`${kind}s`].nodes.filter(human)) {
+            const key = `${kind}:${c.databaseId}:${hash(c.body)}`;
+            const title = `${kind} by ${c.author?.login} on PR #${number}`;
+            findings.push(finding('comment', key, title, trimComment(c.body), c.url));
+        }
     if (stale)
         return { findings: [...findings, stale], pending: false };
     // The gate reports after the slowest check, so until then a failed check is reported at once
     // under the gate; once it reports, only an explicit success passes.
-    const runs = (pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map((c) => ({
+    const contexts = pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [];
+    const runs = contexts.map((c) => ({
         name: c.name ?? c.context,
         result: c.conclusion ?? c.state,
         url: c.detailsUrl ?? c.targetUrl,
@@ -14853,10 +14828,9 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
     const gate = runs.find((r) => r.name === ci.gate);
     const pending = !gate || gate.result == null || ['PENDING', 'EXPECTED'].includes(gate.result);
     const failures = runs.filter((r) => r !== gate && FAILED.includes(r.result) && !ci.advisory.test(r.name));
-    const failing = pending ? failures.length > 0 : gate.result !== 'SUCCESS';
     const list = failures.map((r) => `- ${r.name}: ${r.url}`).join('\n') || 'No failed check is listed.';
-    if (failing)
-        findings.push(finding('ci', `ci:${stage}`, `CI ${ci.gate} failed on PR #${number}`, `${list}\nRead the run log to find which stage the fix belongs in.`, gate?.url ?? failures[0]?.url ?? pr.url));
+    if (pending ? failures.length > 0 : gate.result !== 'SUCCESS')
+        findings.push(failed(`CI ${ci.gate} failed on PR #${number}`, `${list}\nRead the run log to find which stage the fix belongs in.`, gate?.url ?? failures[0]?.url ?? pr.url));
     return { findings, pending };
 }
 /** The stage PRs of `repository` on GitHub, pushed from the checkout at `root`. */
@@ -14868,7 +14842,7 @@ function github(o) {
     const api = () => (client ??= githubClient(root, owner, repo));
     const sh = (args) => git(root, args);
     return {
-        async checkRemote({ remote, branches }) {
+        async checkRemote({ remote, branches, fresh }) {
             const problems = [];
             const url = await sh(['remote', 'get-url', remote]).catch(() => '');
             const path = url.replace(REMOTE, '');
@@ -14877,6 +14851,11 @@ function github(o) {
                 problems.push(`remote ${remote} is not github.com/${repository}, where the PRs open`);
             for (const branch of branches)
                 await sh(['check-ref-format', '--branch', branch]).catch(() => problems.push(`${branch} is not a valid branch name`));
+            if (!fresh || problems.length)
+                return problems;
+            const listed = await sh(['ls-remote', remote, ...branches.map((b) => `refs/heads/${b}`)]);
+            for (const ref of listed.split('\n').filter(Boolean))
+                problems.push(`${ref.split('\t')[1].slice('refs/heads/'.length)} already exists on ${remote}: choose another branchPrefix or delete it`);
             return problems;
         },
         async fetchFeedback({ stage, number, posted, head }) {
@@ -14918,14 +14897,9 @@ function github(o) {
             // Outside the push, so a retry after a failed tracking still tracks.
             await trackInJj(root, o.remote, o.branch);
             const fields = { owner, repo, title: o.title, body: o.body };
+            const head = `${owner}:${o.branch}`;
             // A PR created before the plugin could record it, say by a run that died, is adopted.
-            const open = current ??
-                (await octokit.rest.pulls.list({
-                    owner,
-                    repo,
-                    state: 'open',
-                    head: `${owner}:${o.branch}`,
-                })).data[0];
+            const open = current ?? (await octokit.rest.pulls.list({ owner, repo, state: 'open', head })).data[0];
             const { data: pr } = open
                 ? await octokit.rest.pulls.update({ ...fields, pull_number: open.number })
                 : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
@@ -14935,8 +14909,7 @@ function github(o) {
         async linkStack({ base, prs }) {
             if (prs.length < 2)
                 return;
-            const supported = await execa('gh', ['stack', 'link', '--help'], { cwd: root }).then(() => true, () => false);
-            if (!supported)
+            if ((await execa('gh', ['stack', 'link', '--help'], { cwd: root, reject: false })).failed)
                 return;
             const octokit = await api();
             // A merged or closed PR cannot join a stack, so once a stage merges, the stack stays as it
@@ -14950,21 +14923,13 @@ function github(o) {
             // gh picks its repository from GH_REPO or the checkout, which need not be `repository`.
             await execa('gh', ['stack', 'link', '--base', base, ...prs.map((pr) => pr.url)], {
                 cwd: root,
-                env: {
-                    GH_TOKEN: token,
-                    GITHUB_TOKEN: token,
-                    GH_REPO: repository,
-                    GH_PROMPT_DISABLED: '1',
-                },
+                env: { GH_TOKEN: token, GITHUB_TOKEN: token, GH_REPO: repository, GH_PROMPT_DISABLED: '1' },
             });
         },
-        replyToComment: async (pr, comment, body) => (await (await api()).rest.pulls.createReplyForReviewComment({
-            owner,
-            repo,
-            pull_number: pr,
-            comment_id: comment,
-            body,
-        })).data.id,
+        async replyToComment(pull_number, comment_id, body) {
+            const reply = { owner, repo, pull_number, comment_id, body };
+            return (await (await api()).rest.pulls.createReplyForReviewComment(reply)).data.id;
+        },
         resolveThread: async (thread) => void (await (await api()).graphql(RESOLVE, { id: thread })),
     };
 }
@@ -14982,6 +14947,11 @@ function github(o) {
  * gates take of them.
  */
 const GIT_FILE = 'diff --git ';
+const SIZE_NOTES = {
+    M: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
+    L: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
+    XL: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
+};
 /**
  * The files a unified diff changes, with the lines it adds and removes in each. A file starts at
  * its `---`/`+++` pair; hunk line counts are ignored, because a model's are often wrong. Where the
@@ -14994,14 +14964,12 @@ function parseDiff(diff) {
     const lines = diff.split('\n');
     const fromGit = lines.some((line) => line.startsWith(GIT_FILE));
     const clean = (path) => path.replace(/^[ab]\//, '');
-    let file;
+    const start = (path) => files.push({ path: clean(path), added: [], removed: [] });
     let inHeader = false;
-    const start = (path) => {
-        file = { path: clean(path), added: [], removed: [] };
-        files.push(file);
-    };
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
+        const file = files.at(-1);
+        const mayBeHeader = !fromGit || inHeader;
         if (fromGit && line.startsWith(GIT_FILE)) {
             // Both sides name the same path, `a/<path> b/<path>`, unless the file was renamed, when a
             // `rename to` or `+++` line below names it.
@@ -15009,12 +14977,10 @@ function parseDiff(diff) {
             start(sides.slice(0, (sides.length - 1) / 2));
             inHeader = true;
         }
-        else if (fromGit && inHeader && line.startsWith('rename to ')) {
+        else if (inHeader && line.startsWith('rename to ')) {
             file.path = line.slice('rename to '.length);
         }
-        else if ((!fromGit || inHeader) &&
-            line.startsWith('--- ') &&
-            lines[i + 1]?.startsWith('+++ ')) {
+        else if (mayBeHeader && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
             const [from, to] = [line, lines[++i]].map((l) => l.slice(4).split('\t')[0].trim());
             const path = to === '/dev/null' ? from : to;
             if (fromGit)
@@ -15043,12 +15009,11 @@ function measureSize(files, profile) {
             continue;
         size.lines += added.length;
         size.files++;
-        const kind = profile.classify(path);
-        if (kind === 'test' || kind === 'generated')
+        if (['test', 'generated'].includes(profile.classify(path)))
             continue;
         const [before, after] = (texts ?? []).map((t) => profile.stripTests?.(path, t ?? ''));
         size.code +=
-            texts && before !== undefined && after !== undefined
+            before !== undefined && after !== undefined
                 ? lines(after) - lines(before)
                 : added.length - removed.length;
     }
@@ -15061,29 +15026,13 @@ function measureSize(files, profile) {
 function sizeClass(lines) {
     if (lines <= 250)
         return;
-    if (lines <= 500)
-        return {
-            label: 'M',
-            note: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
-        };
-    if (lines <= 1000)
-        return {
-            label: 'L',
-            note: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
-        };
-    return {
-        label: 'XL',
-        note: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
-    };
+    const label = lines <= 500 ? 'M' : lines <= 1000 ? 'L' : 'XL';
+    return { label, note: SIZE_NOTES[label] };
 }
 /** Files changed only in blank lines; other whitespace may matter, in a string or in Python. */
 function blankOnlyFiles(files) {
-    return files
-        .filter((f) => {
-        const lines = [...f.added, ...f.removed];
-        return lines.length && lines.every((line) => !line.trim());
-    })
-        .map((f) => f.path);
+    const blank = (lines) => lines.length && lines.every((line) => !line.trim());
+    return files.filter((f) => blank([...f.added, ...f.removed])).map((f) => f.path);
 }
 /** The files that lie outside every one of `paths`, each a file or a directory. */
 function filesOutside(files, paths) {
@@ -15108,38 +15057,29 @@ async function checkRefs(root, refs, findings = {}) {
     if (!Array.isArray(refs))
         return ['evidence must be a list of references'];
     const problems = [];
-    for (const ref of refs) {
-        if (typeof ref !== 'object' || ref === null) {
-            problems.push(`${JSON.stringify(ref)} is not a reference`);
-            continue;
-        }
-        if ('finding' in ref) {
-            if (!findings[ref.finding])
-                problems.push(`there is no finding ${ref.finding}`);
-            continue;
-        }
-        const path = typeof ref?.path === 'string' ? normalize(ref.path) : '';
-        if (!path || isAbsolute(path) || path.startsWith('..')) {
-            problems.push(`${JSON.stringify(ref)} needs a path inside the workspace`);
-            continue;
-        }
-        if (ref.line !== undefined && typeof ref.line !== 'number') {
-            problems.push(`${path}: line must be a number`);
-            continue;
-        }
-        if (ref.test !== undefined && typeof ref.test !== 'string') {
-            problems.push(`${path}: test must be a name`);
-            continue;
-        }
-        const text = await readFile(join(root, path), 'utf8').catch(() => undefined);
-        if (text === undefined)
-            problems.push(`${path} does not exist`);
-        else if (ref.line && !(ref.line >= 1 && ref.line <= text.split('\n').length))
-            problems.push(`${path} has no line ${ref.line}`);
-        else if (ref.test && !definesTest(text, ref.test))
-            problems.push(`${path} defines no ${ref.test}`);
-    }
-    return problems;
+    for (const ref of refs)
+        problems.push(await refProblem(root, ref, findings));
+    return problems.filter((p) => p !== undefined);
+}
+async function refProblem(root, ref, findings) {
+    if (typeof ref !== 'object' || ref === null)
+        return `${JSON.stringify(ref)} is not a reference`;
+    if ('finding' in ref)
+        return findings[ref.finding] ? undefined : `there is no finding ${ref.finding}`;
+    const path = typeof ref?.path === 'string' ? normalize(ref.path) : '';
+    if (!path || isAbsolute(path) || path.startsWith('..'))
+        return `${JSON.stringify(ref)} needs a path inside the workspace`;
+    if (ref.line !== undefined && typeof ref.line !== 'number')
+        return `${path}: line must be a number`;
+    if (ref.test !== undefined && typeof ref.test !== 'string')
+        return `${path}: test must be a name`;
+    const text = await readFile(join(root, path), 'utf8').catch(() => undefined);
+    if (text === undefined)
+        return `${path} does not exist`;
+    if (ref.line && !(ref.line >= 1 && ref.line <= text.split('\n').length))
+        return `${path} has no line ${ref.line}`;
+    if (ref.test && !definesTest(text, ref.test))
+        return `${path} defines no ${ref.test}`;
 }
 /** Whether `text` defines the test `name`: its last path segment, as a whole word. */
 function definesTest(text, name) {
@@ -15165,10 +15105,8 @@ async function resolveLocation(root, location) {
     const kinds = 'fn|struct|enum|union|trait|type|const|static|def|class';
     const definition = new RegExp(`\\b(${kinds})\\s+${name}\\b`);
     const c = new RegExp(`^\\S.*\\b${name}\\s*\\(`);
-    let found = name ? lines.findIndex((l) => definition.test(l)) : -1;
-    if (found < 0 && name)
-        found = lines.findIndex((l) => c.test(l));
-    return found < 0 ? location : `${path}:${found + 1}`;
+    const found = [definition, c].map((re) => lines.findIndex((l) => re.test(l))).find((i) => i >= 0);
+    return name && found !== undefined ? `${path}:${found + 1}` : location;
 }
 
 /*
@@ -15186,11 +15124,9 @@ function citedTests(plan, stage) {
     const stages = Object.keys(plan.stages);
     return [...plan.contract.flatMap((c) => c.tests), ...plan.divergences.map((d) => d.test)].filter((t) => stages.indexOf(t.stage) <= stages.indexOf(stage));
 }
-function testErrors(t, what, stages) {
-    return blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
-        ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
-        : [];
-}
+const testErrors = (t, what, stages) => blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
+    ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
+    : [];
 /** What is malformed in the parts of a plan every project has. */
 function validatePlan(plan, profile) {
     const stages = profile.stages.map((s) => s.name);
@@ -15243,9 +15179,8 @@ function describeDivergences(plan, languages) {
     if (!plan.divergences.length)
         return `None: the ${to} behaves like the ${from} everywhere.`;
     const [f, t] = sides(languages);
-    return plan.divergences
-        .map((d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`)
-        .join('\n');
+    const item = (d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
+    return plan.divergences.map(item).join('\n');
 }
 /**
  * The stage's PR. Every PR lists the divergences, so whoever reviews it can reject one, then, folded
@@ -15320,6 +15255,7 @@ unless a dispute names logs for you to judge.
 Read the diff and the code it touches; follow callers and other modules only as far as a finding
 needs, with Grep before Read, so your context holds the change rather than the codebase.
 You cannot run commands; the plugin runs your reproductions for you.`;
+const at = (r) => `${r.path}${r.line ? `:${r.line}` : ''}`;
 /** The runners a reproduction may use, as the reviewers and the worker read them. */
 const runnerList = (profile) => profile.testRunners.map((r) => `\`${r}\``).join(', ');
 const replyFormat = (profile) => `
@@ -15347,6 +15283,7 @@ function reviewBrief(reviewer, o) {
     const stages = o.profile.stages.map((s) => s.name);
     const number = stages.indexOf(o.stage) + 1;
     const big = sizeClass(o.lines);
+    const later = stages.slice(number).map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`);
     return `# ${reviewerLabel(o.stage, reviewer)} review, stage ${number} of ${stages.length}
 
 ## This stage must deliver
@@ -15354,10 +15291,7 @@ function reviewBrief(reviewer, o) {
 ${deliverable}
 
 It may change only ${paths.map((p) => `\`${p}\``).join(', ')}, and adds ${o.lines} lines.${big ? ` ${big.note}` : ''}
-Later stages: ${stages
-        .slice(number)
-        .map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`)
-        .join(' ') || 'none'}
+Later stages: ${later.join(' ') || 'none'}
 
 ## Candidate
 
@@ -15394,13 +15328,19 @@ Reply with only a JSON object:
 \`refs\` may be empty, but a ref that does not hold discards its finding. Each finding blocks its
 stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
 not wording; report each once; return {"findings": []} when the plan holds.`;
-/** What a plan reviewer reads first: the plan, with every stage's PR as it will be published. */
-function planBrief(o) {
+/**
+ * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
+ * asked about each amendment. A reviewer that fails twice throws, because then the plan is
+ * unreviewed.
+ */
+async function reviewPlan(host, o) {
+    const stages = o.profile.stages.map((s) => s.name);
     const prs = o.profile.stages.map(({ name }) => {
         const { deliverable, title, body } = o.plan.stages[name];
         return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
     });
-    return `# Plan review, before any stage is built
+    // What a plan reviewer reads first: the plan, with every stage's PR as it will be published.
+    const brief = `# Plan review, before any stage is built
 
 Review the design, not whether code will follow it: no code exists yet. Read the code the plan
 ports from the working tree.
@@ -15413,39 +15353,21 @@ ${prs.join('\n\n')}
 
 ${describePlan(o.plan, o.profile)}
 `;
-}
-/**
- * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
- * asked about each amendment. A reviewer that fails twice throws, because then the plan is
- * unreviewed.
- */
-async function reviewPlan(host, o) {
-    const stages = o.profile.stages.map((s) => s.name);
-    const brief = planBrief(o);
-    const amended = `# Plan amended
+    return runReviewers(host, {
+        ...o,
+        stage: 'plan',
+        reviewers: o.profile.reviewers.filter((r) => r.plan),
+        brief: () => brief,
+        role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
+        followUp: `# Plan amended
 
 The author amended the plan; all of it follows. Raise again, worded as before, each of your
 earlier findings it does not address, and drop those it does. Raise new findings only on what
 changed. Reply in the same JSON format.
 
-${brief}`;
-    const reviews = await Promise.all(o.profile.reviewers
-        .filter((r) => r.plan)
-        .map(async (reviewer) => {
-        const thread = o.prior?.find((r) => r.reviewer === reviewerLabel('plan', reviewer))?.thread;
-        const review = await runReviewer(host, {
-            ...{ reviewer, stage: 'plan', owner: o.owner, signal: o.signal, timeoutMs: o.timeoutMs },
-            brief,
-            role: `${PLAN_ROLE}\n\n${reviewer.plan}\n${planReplyFormat(stages)}`,
-            resume: thread ? { thread, message: amended } : undefined,
-        });
-        o.debug(`${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`);
-        return { reviewer, review };
-    }));
-    const failed = reviews.filter((r) => r.review.error);
-    if (failed.length && !o.signal.aborted)
-        throw new Error(`${failed.map((r) => `${r.review.label} reviewer failed (${r.review.error})`).join('; ')}. The plan was not recorded; call it again.`);
-    return reviews;
+${brief}`,
+        unrecorded: 'The plan was not recorded; call it again.',
+    });
 }
 /**
  * What a reviewer is asked once the author answered it: the change since, not the stage again, so
@@ -15475,8 +15397,8 @@ Reply in the same JSON format. An empty list is a good outcome.
  * it unchanged. It gets one exchange: a rejection goes to a human, not back to the author.
  */
 function disputeBrief(f) {
-    const cited = f.dispute.evidence.map((r) => `\`${r.path}${r.line ? `:${r.line}` : ''}\`${r.test ? ` (${r.test})` : ''}`);
-    const p = f.dispute.performance;
+    const { evidence, reason, performance: p } = f.dispute;
+    const cited = evidence.map((r) => `\`${at(r)}\`${r.test ? ` (${r.test})` : ''}`);
     return `# Dispute: ${f.id}, ${f.title}
 
 You raised this finding, and the plugin confirmed it:
@@ -15485,7 +15407,7 @@ ${f.body}
 
 The author proposes to change nothing:
 
-> ${f.dispute.reason}
+> ${reason}
 
 They cite ${cited.join(', ')}. Read what they cite and check the claim yourself. Accept only if
 the finding does not apply as you raised it; a reason that only asserts a benefit, without
@@ -15505,7 +15427,7 @@ the code and ${p.removed.length} times with your deletion applied, alternating, 
 the benchmark gate judges (lower is faster): with the code ${values(p.kept)}; without it
 ${values(p.removed)}. Every run with the code was faster than every run without it.
 
-The author says the input at \`${p.input.path}${p.input.line ? `:${p.input.line}` : ''}\` exercises the code. Trace it: set
+The author says the input at \`${at(p.input)}\` exercises the code. Trace it: set
 "exercised" to true only if that input reaches the code your deletion removes, on the path the
 author says it speeds up; an input that leaves that path early does not. For this dispute you may
 read the benchmark logs: ${p.logs.map((l) => `\`${l}\``).join(', ')}.
@@ -15536,11 +15458,9 @@ function parseProposals(text) {
  * failed thread is retried once with a fresh one, unless the review was cancelled.
  */
 async function runReviewer(host, o) {
-    if (o.resume) {
-        const resumed = await tryReviewer(host, o, o.resume);
-        if (!resumed.error || o.signal.aborted)
-            return resumed;
-    }
+    const resumed = o.resume && (await tryReviewer(host, o, o.resume));
+    if (resumed && (!resumed.error || o.signal.aborted))
+        return resumed;
     const first = await tryReviewer(host, o);
     return first.error && !o.signal.aborted ? tryReviewer(host, o) : first;
 }
@@ -15549,12 +15469,12 @@ async function tryReviewer(host, o, resume) {
     let thread = resume?.thread;
     try {
         const slug = o.reviewer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-        thread ??= await host.startThread({ parent: o.owner, labels: [o.stage, slug], role: o.role });
+        thread ??= await host.startReviewer({ parent: o.owner, labels: [o.stage, slug], role: o.role });
         const text = await host.ask(thread, resume?.message ?? o.brief, o);
-        return { label: name, thread, proposals: parseProposals(text) };
+        return { reviewer: o.reviewer, label: name, thread, proposals: parseProposals(text) };
     }
     catch (error) {
-        return { label: name, thread, error: String(error), proposals: [] };
+        return { reviewer: o.reviewer, label: name, thread, error: String(error), proposals: [] };
     }
 }
 /**
@@ -15563,21 +15483,36 @@ async function tryReviewer(host, o, resume) {
  * nothing about the candidate.
  */
 async function reviewStage(host, o) {
-    const { prior, stage, signal, timeoutMs, profile } = o;
-    const message = prior && followUpBrief({ ...o, previous: prior.candidate });
-    const reviews = await Promise.all(reviewersOf(profile, stage).map(async (reviewer) => {
-        const thread = prior?.reviewers.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
-        const r = await runReviewer(host, {
-            ...{ reviewer, stage, owner: o.owner, signal, timeoutMs, brief: reviewBrief(reviewer, o) },
-            role: `${ROLE}\n\n${reviewer.instructions}\n${replyFormat(profile)}`,
-            resume: thread && message ? { thread, message } : undefined,
+    return runReviewers(host, {
+        ...o,
+        reviewers: reviewersOf(o.profile, o.stage),
+        prior: o.prior?.reviewers,
+        brief: (r) => reviewBrief(r, o),
+        role: (r) => `${ROLE}\n\n${r.instructions}\n${replyFormat(o.profile)}`,
+        followUp: o.prior && followUpBrief({ ...o, previous: o.prior.candidate }),
+        unrecorded: 'Nothing was charged; claim again.',
+    });
+}
+/**
+ * Runs `reviewers` side by side, each on a fresh thread, or on its thread in `prior` asked
+ * `followUp` when there is one. A reviewer that fails twice throws, with `unrecorded` saying what
+ * the caller left undone, because a missing review says nothing about what it was to review.
+ */
+async function runReviewers(host, o) {
+    const { stage, owner, signal, timeoutMs, followUp } = o;
+    const reviews = await Promise.all(o.reviewers.map(async (reviewer) => {
+        const thread = o.prior?.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
+        const review = await runReviewer(host, {
+            ...{ reviewer, stage, owner, signal, timeoutMs },
+            ...{ brief: o.brief(reviewer), role: o.role(reviewer) },
+            resume: thread && followUp ? { thread, message: followUp } : undefined,
         });
-        o.debug(`${r.label} reviewer ${r.thread ?? ''} ${r.error ? `failed: ${r.error}` : `${r.proposals.length} proposals`}`);
-        return r;
+        o.debug(`${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`);
+        return review;
     }));
     const failed = reviews.filter((r) => r.error);
     if (failed.length && !signal.aborted)
-        throw new Error(`${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. Nothing was charged; claim again.`);
+        throw new Error(`${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. ${o.unrecorded}`);
     return reviews;
 }
 
@@ -15614,6 +15549,7 @@ function toFinding(r, p, o) {
         links: o.link ? [o.link] : [],
     };
 }
+const no = (outcome) => ({ confirmed: false, outcome });
 /** Applies a patch, runs `checks` with it, and takes it out again; a string if it does not apply. */
 async function withPatch(run, patch, checks) {
     const text = patch.endsWith('\n') ? patch : `${patch}\n`;
@@ -15646,27 +15582,21 @@ async function runReproduction(run, repro, kind) {
 async function confirmReproduction(run, rules, repro, n) {
     const files = parseDiff(repro.patch).map((f) => f.path);
     if (!files.includes(repro.path) || files.some((f) => rules.classify(f) !== 'test'))
-        return {
-            confirmed: false,
-            outcome: `its patch must add ${repro.path} and touch only test sources`,
-        };
+        return no(`its patch must add ${repro.path} and touch only test sources`);
     if (!rules.isTestCommand(repro.command))
-        return { confirmed: false, outcome: `its command must be one of ${runnerList(rules)}` };
+        return no(`its command must be one of ${runnerList(rules)}`);
     const [before] = await runChecks(run, [{ kind: `repro-${n}-before`, command: repro.command }]);
     if (before.exitCode !== 0)
-        return { confirmed: false, outcome: `its command fails without the test (${before.log})` };
+        return no(`its command fails without the test (${before.log})`);
     const after = await runReproduction(run, repro, `repro-${n}`);
     if (typeof after === 'string')
-        return { confirmed: false, outcome: after };
+        return no(after);
     if (after.exitCode === null)
-        return { confirmed: false, outcome: 'its command timed out' };
+        return no('its command timed out');
     if (after.exitCode === 0)
-        return { confirmed: false, outcome: 'its test passes' };
+        return no('its test passes');
     if (!(await readLog(after.log)).includes(repro.test))
-        return {
-            confirmed: false,
-            outcome: `its command fails, but its log never names ${repro.test}`,
-        };
+        return no(`its command fails, but its log never names ${repro.test}`);
     return {
         confirmed: true,
         outcome: `reproduced: \`${repro.command}\` exits ${after.exitCode} (${after.log})`,
@@ -15680,13 +15610,10 @@ async function confirmReproduction(run, rules, repro, n) {
  */
 async function deletesTests(rules, patch, read) {
     for (const f of parseDiff(patch)) {
-        if (rules.classify(f.path) === 'test' ||
-            f.added.some((line) => rules.disabledTestPattern.test(line)))
+        if (rules.classify(f.path) === 'test' || f.added.some((l) => rules.disabledTestPattern.test(l)))
             return true;
         const text = await read(f.path).catch(() => '');
-        const production = rules.stripTests?.(f.path, text);
-        if (production === undefined)
-            continue;
+        const production = rules.stripTests?.(f.path, text) ?? text;
         if (f.removed.some((line) => line.trim() && text.includes(line) && !production.includes(line)))
             return true;
     }
@@ -15697,18 +15624,38 @@ async function confirmDeletion(run, rules, patch, tests, n) {
     const net = parseDiff(patch).reduce((sum, f) => sum + f.removed.length - f.added.length, 0);
     const read = (path) => readFile(join(run.root, path), 'utf8');
     if (net <= 0 || (await deletesTests(rules, patch, read)))
-        return { confirmed: false, outcome: 'its patch must remove more than it adds, outside tests' };
-    const results = await withPatch(run, patch, tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` })));
+        return no('its patch must remove more than it adds, outside tests');
+    const checks = tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` }));
+    const results = await withPatch(run, patch, checks);
     if (typeof results === 'string')
-        return { confirmed: false, outcome: results };
+        return no(results);
     const failed = results.find((r) => r.problem);
     if (failed)
-        return { confirmed: false, outcome: `\`${failed.command}\` fails without it` };
+        return no(`\`${failed.command}\` fails without it`);
     return {
         confirmed: true,
         outcome: `every test check passes without it (−${net} lines)`,
         proof: `Deletion:\n${patch}`,
     };
+}
+/**
+ * The proposals of `r` with a location and a scenario whose references hold, and that cite
+ * something unless they may be `uncited`; the rest are dropped.
+ */
+async function heldProposals(root, r, debug, refs) {
+    const held = [];
+    for (const p of r.proposals) {
+        const problems = !(typeof p.location === 'string' && p.location && p.scenario)
+            ? ['it has no location or scenario']
+            : refs === 'cited' && !p.refs.length
+                ? ['it cites nothing']
+                : await checkRefs(root, p.refs);
+        if (problems.length)
+            debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+        else
+            held.push(p);
+    }
+    return held;
 }
 /**
  * Turns proposals into findings. Those whose references do not hold are dropped; the rest block
@@ -15721,16 +15668,7 @@ async function confirmProposals(run, rules, reviews, o) {
     let n = 0;
     let deletions = 0;
     for (const r of reviews)
-        for (const p of r.proposals) {
-            const problems = !(typeof p.location === 'string' && p.location && p.scenario)
-                ? ['it has no location or scenario']
-                : p.refs.length
-                    ? await checkRefs(run.root, p.refs)
-                    : ['it cites nothing'];
-            if (problems.length) {
-                run.debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
-                continue;
-            }
+        for (const p of await heldProposals(run.root, r, run.debug, 'cited')) {
             const id = await resolveLocation(run.root, p.location);
             const earlier = kept.get(id);
             if (earlier !== undefined && findings[earlier].blocking)
@@ -15779,29 +15717,16 @@ function performanceVerdict(kept, removed) {
  */
 async function planFindings(root, reviews, o) {
     const findings = [];
-    for (const { reviewer, review: r } of reviews)
-        for (const p of r.proposals) {
-            const problems = !(typeof p.location === 'string' && p.location && p.scenario)
-                ? ['it has no location or scenario']
-                : await checkRefs(root, p.refs);
-            if (problems.length) {
-                o.debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
-                continue;
-            }
-            const stage = o.stages.includes(p.stage) ? p.stage : (reviewer.stages?.[0] ?? o.stages[0]);
+    for (const r of reviews)
+        for (const p of await heldProposals(root, r, o.debug, 'uncited')) {
+            const stage = o.stages.includes(p.stage)
+                ? p.stage
+                : (r.reviewer.stages?.[0] ?? o.stages[0]);
+            const verdict = 'raised on the plan before implementation; an amendment is reviewed again';
             findings.push({
+                ...toFinding(r, p, { stage, candidate: o.base, blocking: true, verdict }),
                 key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
                 source: 'plan',
-                stage,
-                revision: o.base,
-                blocking: true,
-                title: `${r.label} · ${p.location}`,
-                body: [
-                    `Problem: ${p.scenario}`,
-                    `Fix: ${p.correction}`,
-                    'Evidence: raised on the plan before implementation; an amendment is reviewed again',
-                ].join('\n'),
-                reviewer: { label: r.label, thread: r.thread },
                 links: r.thread ? [o.link(r.thread)] : [],
             });
         }
@@ -15830,11 +15755,11 @@ function ruleViolations(rules, path, before, after) {
 async function checkClaim(o) {
     const { root, vcs, profile, state, stage, base, candidate } = o;
     const { plan } = state.job;
-    const generated = (path) => profile.classify(path) === 'generated';
     const files = parseDiff(await vcs.diff(base, candidate));
+    const own = files.filter((f) => profile.classify(f.path) !== 'generated');
     const { paths } = plan.stages[stage];
     // Without rename detection a moved file names both its paths, so neither escapes the scope.
-    const stray = filesOutside(files.map((f) => f.path).filter((f) => !generated(f)), paths);
+    const stray = filesOutside(own.map((f) => f.path), paths);
     if (stray.length)
         return {
             problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
@@ -15843,7 +15768,7 @@ async function checkClaim(o) {
     for (const f of files)
         f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
     const size = measureSize(files, profile);
-    const problems = blankOnlyFiles(files.filter((f) => !generated(f.path))).map((path) => `${path} changes only blank lines; restore it`);
+    const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
     const tooBig = sizeClass(size.lines);
     if (tooBig?.label === 'XL')
         problems.push(`it adds ${size.lines} lines: ${tooBig.note}`);
@@ -15858,8 +15783,7 @@ async function checkClaim(o) {
             problems.push(...ruleViolations(profile.rules, path, before, after));
     }
     const tests = citedTests(plan, stage).map((t) => ({ path: t.path, test: t.name }));
-    problems.push(...(await checkRefs(root, tests)), ...(await missingFixes(vcs, state, stage, candidate)));
-    problems.push(...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []));
+    problems.push(...(await checkRefs(root, tests)), ...(await missingFixes(vcs, state, stage, candidate)), ...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []));
     return { problems, size };
 }
 /**
@@ -15903,9 +15827,8 @@ function stateFile(o) {
     }
     async function load() {
         const text = await readFile(file, 'utf8').catch((error) => {
-            if (error.code === 'ENOENT')
-                return undefined;
-            throw error;
+            if (error.code !== 'ENOENT')
+                throw error;
         });
         if (text === undefined)
             return;
@@ -15947,10 +15870,7 @@ function stateFile(o) {
         save,
         enqueue,
         /** Hooks must not fail the turn, so an unreadable state means no job. */
-        loadQuietly: () => load().catch((error) => {
-            debug(`ignoring the state: ${error}`);
-            return undefined;
-        }),
+        loadQuietly: () => load().catch((error) => void debug(`ignoring the state: ${error}`)),
         /** Runs `fn` in the queue on the job `thread` owns, and saves it after. */
         withOwnedJob(name, thread, fn) {
             return enqueue(name, async () => {
@@ -15979,14 +15899,14 @@ function stateFile(o) {
  * The worker drives it through the operations: it records a plan, then claims each stage with a
  * committed revision. A claim passes the gates, which cost nothing, then pays for an assessment
  * (checks, then reviewers) unless passing evidence for the same revision exists. A stage nothing
- * holds back is admitted: its PR is published, and the worker that started on it hands the job to
- * a fresh worker for the next stage. Everything left to do is a finding; forge feedback becomes
- * findings at the start of every turn. After each turn the engine decides whether the worker
- * continues on its own. Once every stage is admitted and nothing is outstanding, a retrospective
- * finishes the job.
+ * holds back is admitted and its PR published. One worker thread owns the job from the plan to the
+ * retrospective, so what it learned in one stage stays with it in the next. Everything left to do
+ * is a finding; forge feedback becomes findings at the start of every turn. After each turn the
+ * engine decides whether the worker continues on its own. Once every stage is admitted and nothing
+ * is outstanding, a retrospective finishes the job.
  *
- * The sections below follow that story: operations, turns, claiming, publishing and handing on,
- * feedback, and the messages the worker reads.
+ * The sections below follow that story: operations, turns, claiming, publishing, feedback, and the
+ * messages the worker reads.
  */
 /** How long one assessment's checks and reviewers may take. */
 const ASSESSMENT_MINUTES = 90;
@@ -16011,10 +15931,7 @@ const RETRO_SCHEMA = Object.fromEntries(Object.entries(RETRO).map(([list, fields
         items: {
             type: 'object',
             properties: {
-                ...Object.fromEntries(fields.map((f) => [
-                    f,
-                    f === 'target' ? { type: 'string', enum: TARGETS } : { type: 'string' },
-                ])),
+                ...Object.fromEntries(fields.map((f) => [f, { type: 'string', ...(f === 'target' && { enum: TARGETS }) }])),
                 evidence: EVIDENCE_SCHEMA,
             },
             required: [...fields, 'evidence'],
@@ -16049,24 +15966,25 @@ function engine(o) {
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
             run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
+                const recorded = await load();
+                if (recorded && recorded.job.owner !== thread)
+                    throw new Error('Another thread owns the job');
                 const errors = validatePlan(plan, profile);
                 let base = '';
                 if (!errors.length) {
                     inStageOrder(plan);
                     const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
-                    const forge = o.forge(plan.repository);
-                    errors.push(...(await forge.checkRemote({ remote: plan.remote, branches })));
+                    const remote = { remote: plan.remote, branches, fresh: !recorded };
+                    errors.push(...(await o.forge(plan.repository).checkRemote(remote)));
                     base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
                     errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
                 }
                 if (errors.length)
                     throw new Error(errors.join('\n'));
-                const state = (await load()) ?? newState(thread, plan);
-                if (state.job.owner !== thread)
-                    throw new Error('Another thread owns the job');
+                const state = recorded ?? newState(thread, plan);
                 const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
-                if (Object.keys(state.job.prs).length &&
-                    hash(where(state.job.plan)) !== hash(where(plan)))
+                const moved = hash(where(state.job.plan)) !== hash(where(plan));
+                if (Object.keys(state.job.prs).length && moved)
                     throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
                 state.job.plan = plan;
                 state.job.planHash = hash(plan);
@@ -16131,13 +16049,12 @@ function engine(o) {
                 required: ['id', 'resolution', 'evidence'],
             },
             run: (input, thread, signal) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
-                const { id, resolution, reason, evidence } = input;
+                const { id, resolution, reason, evidence, performance } = input;
                 const problems = await checkRefs(root, evidence);
                 if (problems.length)
                     throw new Error(`The evidence does not hold:\n- ${problems.join('\n- ')}`);
                 const open = state.findings[id];
                 if (resolution === 'no-change' && open && !open.closed && needsApproval(open)) {
-                    const { performance } = input;
                     if (!performance && PERFORMANCE_CLAIM.test(reason ?? ''))
                         throw new Error(`The reason rests on performance: pass \`performance\` so the plugin measures it, or argue ${id} on other grounds`);
                     const finding = proposeDismissal(state, id, reason, evidence);
@@ -16186,7 +16103,6 @@ function engine(o) {
             name: 'findings',
             description: 'List every outstanding finding.',
             schema: { type: 'object', properties: {} },
-            // Queued, so a new worker asking while its predecessor's claim saves sees itself the owner.
             run: (_, thread) => withOwnedJob(tool('findings'), thread, async (state) => {
                 const listed = formatFindings(outstanding(state), tool('close'));
                 return `${summary(state)}\n\n${listed || 'No outstanding findings.'}`;
@@ -16197,14 +16113,9 @@ function engine(o) {
     //
     // A turn of the owner starts with what arrived since the last one. A finished turn continues on
     // its own only while the worker can act without a human.
-    /** What a turn of `thread` starts with: the new findings for the worker, a warning for a former one. */
+    /** What a turn of the worker starts with: the job's state and its new findings. */
     async function startTurn(thread) {
-        const peeked = await loadQuietly();
-        // A former worker still wakes for its subscriptions and its user, but must not touch the
-        // checkout its successor works in.
-        if (peeked?.job.former?.includes(thread))
-            return `${prefix} This thread handed the job to ${host.threadUrl(peeked.job.owner)}, which works in this checkout now. Change no files, make no commits and call no ${tool('*')} tools: answer what you were asked, then end your turn.`;
-        if (peeked?.job.owner !== thread)
+        if ((await loadQuietly())?.job.owner !== thread)
             return;
         return enqueue('start', async () => {
             const state = (await load());
@@ -16227,21 +16138,6 @@ function engine(o) {
             const { job } = state;
             if (job.retro)
                 return;
-            // Amp excludes the executing tool from children it creates. Hand off outside claim so
-            // the next worker retains the claim tool. Admissions and publication persist the intent.
-            const index = job.former?.length ?? 0;
-            const stage = stages[index];
-            const next = stages[index + 1];
-            const candidate = job.admitted[stage]?.candidate;
-            if (next &&
-                candidate &&
-                isAdmitted(job, stage) &&
-                (job.prs[stage]?.head === candidate || unchanged(job, stage)) &&
-                (await vcs.currentRevision()) === candidate &&
-                (await handOff(state, stage, next, candidate))) {
-                await save(state);
-                return;
-            }
             if (stages.every((s) => isAdmitted(job, s))) {
                 // An unreachable forge counts as pending only for a finished job, which then sleeps rather
                 // than spins. An unfinished one is left to the no-progress guard, so the operator hears.
@@ -16258,12 +16154,10 @@ function engine(o) {
                     return void (await save(state));
             }
             const now = progressMark(state);
-            const disputed = outstanding(state)
-                .filter(awaitsRuling)
-                .map((f) => f.id);
+            const disputed = outstanding(state).filter(awaitsRuling);
             const reason = stopReason(job) ??
                 (disputed.length
-                    ? `${disputed.join(', ')} await a human ruling on a disputed no-change`
+                    ? `${disputed.map((f) => f.id).join(', ')} await a human ruling on a disputed no-change`
                     : job.continued === now
                         ? 'the last continued turn made no progress'
                         : '');
@@ -16293,19 +16187,12 @@ function engine(o) {
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
         const base = await stageBase(state, stage, candidate);
-        const { problems, size } = await checkClaim({
-            root,
-            vcs,
-            profile,
-            state,
-            stage,
-            base,
-            candidate,
-        });
+        const claimed = { root, vcs, profile, state, stage, base, candidate };
+        const { problems, size } = await checkClaim(claimed);
         if (problems.length)
             throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}`);
         // Evidence is bound to stage, candidate, base and plan; changing any misses.
-        const key = `${stage}:${candidate}:${base}:${job.planHash}`;
+        const key = evidenceKey(stage, { candidate, base, plan: job.planHash });
         // A stage that changes nothing has nothing to check or review, and opens no PR.
         const empty = candidate === base;
         if (empty)
@@ -16316,7 +16203,8 @@ function engine(o) {
             const reason = stopReason(job);
             if (reason)
                 throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-            const { evidence, findings } = await assess(state, stage, candidate, base, size, signal).finally(discardCheckChanges);
+            const assessment = assess(state, stage, candidate, base, size, signal);
+            const { evidence, findings } = await assessment.finally(discardCheckChanges);
             if ((await vcs.currentRevision().catch(() => '')) !== candidate)
                 throw new Error('The checkout changed during assessment; its evidence was discarded');
             job.used++;
@@ -16340,14 +16228,9 @@ function engine(o) {
             await publish(state, stage, candidate);
         }
         const big = sizeClass(size.lines);
-        const result = newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
+        return newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
             `It adds ${size.lines} lines in ${size.files} files, ${size.code} net lines of code.` +
             (big ? ` ${big.label}: ${big.note}` : ''));
-        return admitted &&
-            stages[stages.indexOf(stage) + 1] &&
-            stages.indexOf(stage) === (job.former?.length ?? 0)
-            ? `${result}\n\nThe plugin will hand the job to a fresh worker when this turn ends. Report the admission without making further changes to the checkout.`
-            : result;
     }
     /**
      * Has the reviewers that review plans challenge its design before any stage is built, or, after
@@ -16366,9 +16249,11 @@ function engine(o) {
         const findings = await planFindings(root, reviews, {
             ...{ base, stages, link: host.threadUrl, debug },
         });
-        for (const stage of stages)
-            replaceFindings(state, stage, 'plan', findings.filter((f) => f.stage === stage));
-        job.planReviewers = reviews.map(({ review: r }) => ({ reviewer: r.label, thread: r.thread }));
+        for (const stage of stages) {
+            const raised = findings.filter((f) => f.stage === stage);
+            replaceFindings(state, stage, 'plan', raised);
+        }
+        job.planReviewers = reviews.map((r) => ({ reviewer: r.label, thread: r.thread }));
         job.planReviewed = job.planHash;
     }
     /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
@@ -16411,13 +16296,8 @@ function engine(o) {
         const checks = await runChecks(env, planned);
         cancel.throwIfAborted();
         const fail = (command, problem, exitCode = 0) => checks.push({
-            kind: 'tests',
-            command,
-            exitCode,
-            started: Date.now(),
-            ms: 0,
-            log: '',
-            problem,
+            ...{ kind: 'tests', command, exitCode, started: Date.now() },
+            ...{ ms: 0, log: '', problem },
         });
         // A failed check already rejects the candidate, and the checks after it ran none of their
         // tests, so neither the cited tests nor the fixes' reproductions are looked at.
@@ -16451,17 +16331,8 @@ function engine(o) {
             if (delta)
                 await writeFile(delta, await vcs.diff(prior.candidate, candidate, { renames: true }));
             reviews = await reviewStage(host, {
-                ...{
-                    plan: job.plan,
-                    profile,
-                    stage,
-                    owner: job.owner,
-                    candidate,
-                    base,
-                    diff,
-                    delta,
-                    prior,
-                },
+                ...{ plan: job.plan, profile, stage, owner: job.owner },
+                ...{ candidate, base, diff, delta, prior },
                 ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
                 notes: profile.describeChange?.(parseDiff(text)),
                 ...{ signal: stop, timeoutMs, debug },
@@ -16505,7 +16376,7 @@ function engine(o) {
         debug('restored the files the assessment changed or created');
         throw new Error('The checks changed files, now restored; the evidence was discarded');
     }
-    // ## Publishing and handing on
+    // ## Publishing
     /**
      * Opens or updates the stage's PR, stacked on the closest stage before it that has one, and
      * answers what it fixed. A stage that changes nothing has no PR to open.
@@ -16517,14 +16388,9 @@ function engine(o) {
             return void debug(`${stage} changes nothing, so it has no PR`);
         const prev = stages
             .slice(0, stages.indexOf(stage))
-            .reverse()
-            .find((s) => job.prs[s] && !unchanged(job, s));
-        const admission = job.admitted[stage];
-        const evidence = state.evidence[`${stage}:${candidate}:${admission.base}:${admission.plan}`];
-        const reports = evidence?.checks
-            .map((c) => c.report)
-            .filter(Boolean)
-            .join('\n\n') ?? '';
+            .findLast((s) => job.prs[s] && !unchanged(job, s));
+        const evidence = state.evidence[evidenceKey(stage, job.admitted[stage])];
+        const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
         const forge = o.forge(job.plan.repository);
         job.prs[stage] = await forge.publish({
             ...pullRequest(job.plan, profile, stage, runReport(state), reports),
@@ -16537,48 +16403,6 @@ function engine(o) {
             .linkStack({ base: job.plan.baseBranch, prs: stages.flatMap((s) => job.prs[s] ?? []) })
             .catch((e) => debug(`registering the stage PRs as a stack failed: ${e}`));
         await postReplies(state);
-    }
-    /**
-     * Hands the job to a fresh worker thread for `next`. Every request re-reads a thread's whole
-     * history, and the plugin holds all a stage needs, so the next stage starts without the earlier
-     * one's.
-     */
-    async function handOff(state, stage, next, candidate) {
-        const { job } = state;
-        const from = job.owner;
-        const { deliverable, paths, checks } = job.plan.stages[next];
-        const prs = stages.flatMap((s) => job.prs[s]?.url ?? []);
-        const briefing = `${prefix} You take over a ${profile.name} job at stage \`${next}\` from ${host.threadUrl(from)}, which got \`${stage}\` admitted at ${candidate}; the checkout is at that revision. ${follow} and read the skills they name. The plugin holds the plan, the evidence and every finding, so you need nothing from earlier threads.
-
-First try subscribing to the CI and comments of ${prs.join(' and ')}. If subscriptions are unavailable, follow the host policy's fallback.
-
-## Stage \`${next}\`
-
-${deliverable}
-
-It may change ${paths.map((p) => `\`${p}\``).join(', ')}, and must pass ${checks.map((c) => `\`${c.command}\``).join(', ')}.
-
-## Outstanding findings
-
-${formatFindings(outstanding(state), tool('close')) || 'None.'}
-
-## The plan
-
-${describePlan(job.plan, profile)}`;
-        // Ownership moves only once the new thread has its briefing. Its first tool calls queue behind
-        // this turn-end transition, by when it owns the job; if anything fails, the worker carries on.
-        try {
-            const child = await host.startThread({ parent: from, labels: [next] });
-            await host.sendMessage(child, briefing);
-            job.former = [...(job.former ?? []), from];
-            job.owner = child;
-            debug(`handed the job to ${child} for ${next}`);
-            return host.threadUrl(child);
-        }
-        catch (error) {
-            debug(`handing the job on failed, so ${from} keeps it: ${error}`);
-            return '';
-        }
     }
     // ## Disputed findings
     //
@@ -16641,10 +16465,8 @@ ${describePlan(job.plan, profile)}`;
         if (stopped)
             throw new Error(`Stopped: ${stopped}. Fix ${f.id} or report where the work stands.`);
         const candidate = await vcs.currentRevision();
-        const stop = AbortSignal.any([
-            ...[signal, o.disposed],
-            AbortSignal.timeout(ASSESSMENT_MINUTES * 60_000),
-        ]);
+        const timeout = AbortSignal.timeout(ASSESSMENT_MINUTES * 60_000);
+        const stop = AbortSignal.any([signal, o.disposed, timeout]);
         const base = join(o.dir, 'runs', `${job.used + 1}-${f.id}-performance`);
         const kept = [];
         const removed = [];
@@ -16689,15 +16511,13 @@ ${describePlan(job.plan, profile)}`;
         const forge = o.forge(job.plan.repository);
         let pending = false;
         for (const stage of stages) {
-            const pr = job.prs[stage];
-            if (!pr)
+            if (!job.prs[stage])
                 continue;
-            const feedback = await forge.fetchFeedback({
-                ...{ stage, number: pr.number, posted: job.posted, head: pr.head },
-            });
+            const { number, head } = job.prs[stage];
+            const feedback = await forge.fetchFeedback({ stage, number, posted: job.posted, head });
             const ci = feedback.findings.filter((f) => f.source === 'ci');
             const comments = feedback.findings.filter((f) => f.source !== 'ci');
-            debug(`PR #${pr.number}: ${comments.length} comments, CI ${feedback.pending ? 'pending' : 'reported'}`);
+            debug(`PR #${number}: ${comments.length} comments, CI ${feedback.pending ? 'pending' : 'reported'}`);
             pending ||= feedback.pending;
             addFindings(state, comments);
             // CI still running on a new head has not passed yet, so its finding stays open.
@@ -16872,7 +16692,7 @@ async function judgeBenchmarks(dirs, since, slowdownPercent) {
     const halves = [];
     for (const dir of dirs) {
         const files = await readdir(dir, { recursive: true }).catch(() => []);
-        const names = new Set(files.map((f) => f.match(ESTIMATES)?.[1]).filter((n) => n !== undefined));
+        const names = new Set(files.flatMap((f) => f.match(ESTIMATES)?.[1] ?? []));
         for (const name of names) {
             const [c, rust] = await Promise.all(['c', 'rust'].map((impl) => median(join(dir, name, impl, 'new', 'estimates.json'), since)));
             if (c !== undefined && rust !== undefined)
@@ -16939,10 +16759,7 @@ async function missingCargoTools(root, workspace) {
  * passed to Criterion. Benchmarks a run skips leave stale results the judge ignores.
  */
 function benchFilter(command) {
-    const args = command
-        .match(/cargo bench\b([^;&|]*)/)?.[1]
-        .trim()
-        .split(/\s+/) ?? [];
+    const args = (command.match(/cargo bench\b([^;&|]*)/)?.[1] ?? '').trim().split(/\s+/);
     const valued = ['-p', '--package', '--manifest-path', '--features', '-F', '--profile'];
     for (let i = 0; i < args.length; i++) {
         if (args[i] === '--' || args[i] === '--bench' || args[i].startsWith('--bench='))
@@ -17057,13 +16874,12 @@ async function judgeCoverage(info, sources, since, root) {
         return { problem: `has no coverage of ${missing.join(', ')}: is it compiled into the module?` };
     const rows = sources.map((s) => {
         const lines = [...files.get(s)].sort(([a], [b]) => a - b);
-        const total = lines.length;
         const uncovered = lines.filter(([, n]) => n === 0).map(([line]) => line);
-        const covered = total - uncovered.length;
+        const covered = lines.length - uncovered.length;
         const ranges = lineRanges(uncovered);
         const listed = ranges.slice(0, MAX_RANGES).join(', ');
         const more = ranges.length > MAX_RANGES ? ` and ${ranges.length - MAX_RANGES} more` : '';
-        return `| \`${s}\` | ${covered}/${total} | ${((100 * covered) / total).toFixed(1)}% | ${listed || 'none'}${more} |`;
+        return `| \`${s}\` | ${covered}/${lines.length} | ${((100 * covered) / lines.length).toFixed(1)}% | ${listed || 'none'}${more} |`;
     });
     return {
         report: `### Flow test coverage
@@ -17087,6 +16903,15 @@ ${rows.join('\n')}`,
 const TEST_GATE = '#[cfg(test)]';
 // Strings, char literals and comments are skipped whole, so a gate or brace in them does not count.
 const LITERAL = /b?r(#*)"[\s\S]*?"\1|"(\\.|[^"\\])*"|'(\\.|[^'\\])'|\/\/[^\n]*|\/\*[\s\S]*?\*\//y;
+function* code(text, start = 0) {
+    for (let i = start; i < text.length; i++) {
+        LITERAL.lastIndex = i;
+        if (LITERAL.test(text))
+            i = LITERAL.lastIndex - 1;
+        else
+            yield i;
+    }
+}
 /**
  * The code outside `#[cfg(test)]` items. Each gated item ends at its first top-level `;` or at the
  * `}` closing its first `{`; production code may follow it.
@@ -17094,55 +16919,39 @@ const LITERAL = /b?r(#*)"[\s\S]*?"\1|"(\\.|[^"\\])*"|'(\\.|[^'\\])'|\/\/[^\n]*|\
 function withoutTests(text) {
     let kept = '';
     let from = 0;
-    let gate = -1;
+    let gated = false;
     let depth = 0;
-    for (let i = 0; i < text.length; i++) {
-        LITERAL.lastIndex = i;
-        if (LITERAL.test(text)) {
-            i = LITERAL.lastIndex - 1;
-            continue;
-        }
-        if (gate < 0) {
+    for (const i of code(text)) {
+        if (!gated) {
             if (!text.startsWith(TEST_GATE, i))
                 continue;
             kept += text.slice(from, i);
-            gate = i;
-            depth = 0;
-            i += TEST_GATE.length - 1;
+            gated = true;
         }
         else if (text[i] === '{')
             depth++;
         else if ((text[i] === '}' && --depth === 0) || (text[i] === ';' && depth === 0)) {
-            gate = -1;
+            gated = false;
             from = i + 1;
         }
     }
-    return gate < 0 ? kept + text.slice(from) : kept;
+    return gated ? kept : kept + text.slice(from);
 }
 /**
  * The text inside the block each match of `header`, a global pattern ending at its `{`, opens.
  * Literals and comments are skipped, so their braces do not count.
  */
 function blockBodies(text, header) {
-    const found = [];
-    for (const m of text.matchAll(header)) {
+    return [...text.matchAll(header)].flatMap((m) => {
         const start = m.index + m[0].length;
         let depth = 1;
-        for (let i = start; i < text.length; i++) {
-            LITERAL.lastIndex = i;
-            if (LITERAL.test(text)) {
-                i = LITERAL.lastIndex - 1;
-                continue;
-            }
+        for (const i of code(text, start))
             if (text[i] === '{')
                 depth++;
-            else if (text[i] === '}' && --depth === 0) {
-                found.push(text.slice(start, i));
-                break;
-            }
-        }
-    }
-    return found;
+            else if (text[i] === '}' && --depth === 0)
+                return [text.slice(start, i)];
+        return [];
+    });
 }
 const countMatches = (text, pattern) => text.match(pattern)?.length ?? 0;
 /**
@@ -17150,44 +16959,40 @@ const countMatches = (text, pattern) => text.match(pattern)?.length ?? 0;
  * judged by whole words, so `testGeoFilterABI` counts and `capabilities` does not.
  */
 function namedForArtifact(name) {
-    const words = name
+    return name
         .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
         .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
         .toLowerCase()
-        .split('_');
-    return words.some((w) => ['contract', 'boundary', 'abi', 'compat'].includes(w));
+        .split('_')
+        .some((w) => ['contract', 'boundary', 'abi', 'compat'].includes(w));
 }
 /** Tests named for an artifact: Rust test functions, Python flow tests and C++ tests. */
 function artifactNamedTests(text) {
-    const names = [
-        ...text.matchAll(/#\[(\w+::)*(test|rstest)\b[^\]]*\]\s*(#\[[^\]]*\]\s*)*(async\s+)?fn\s+(\w+)/g),
-    ].map((m) => m[5]);
-    for (const m of text.matchAll(/\bdef\s+(test\w*)\s*\(/g))
-        names.push(m[1]);
-    for (const m of text.matchAll(/\bTEST(_F)?\s*\(\s*\w+\s*,\s*(\w+)\s*\)/g))
-        names.push(m[2]);
-    return names.filter(namedForArtifact).length;
+    return [
+        /#\[(\w+::)*(test|rstest)\b[^\]]*\]\s*(#\[[^\]]*\]\s*)*(async\s+)?fn\s+(\w+)/g,
+        /\bdef\s+(test\w*)\s*\(/g,
+        /\bTEST(_F)?\s*\(\s*\w+\s*,\s*(\w+)\s*\)/g,
+    ]
+        .flatMap((pattern) => [...text.matchAll(pattern)].map((m) => m.at(-1)))
+        .filter(namedForArtifact).length;
 }
 /** `debug_assert!`s outside the named assertion helpers that are meant to wrap them. */
 function bareAsserts(text) {
     let helper = false;
-    let count = 0;
-    for (const line of text.split('\n')) {
+    return text.split('\n').filter((line) => {
         const fn = line.match(/\bfn\s+(\w+)/)?.[1];
         if (fn)
             helper = /^(debug_)?assert_/.test(fn);
-        if (/\bdebug_assert(_eq|_ne)?!\s*\(/.test(line) && !helper)
-            count++;
-    }
-    return count;
+        return /\bdebug_assert(_eq|_ne)?!\s*\(/.test(line) && !helper;
+    }).length;
 }
 /** `# Safety` sections whose pre-conditions are not a numbered list. */
 function unnumberedSafetySections(text) {
     const sections = text.split(/^\s*\/\/\/\s*# Safety\s*$/m).slice(1);
     return sections.filter((rest) => {
         const docs = rest.split('\n').filter(Boolean);
-        const body = docs.slice(0, docs.findIndex((l) => !l.trim().startsWith('///')));
-        return !body.some((l) => /^\s*\/\/\/\s*\d+\./.test(l));
+        const end = docs.findIndex((l) => !l.trim().startsWith('///'));
+        return !docs.slice(0, end).some((l) => /^\s*\/\/\/\s*\d+\./.test(l));
     }).length;
 }
 /** A line of code that switches code off, or changes it, under Miri: `cfg` or `cfg_attr` on `miri`. */
@@ -17202,9 +17007,7 @@ function excludesUnderMiri(line) {
 function unexplainedMiriExclusions(text) {
     const lines = text.split('\n');
     return lines.filter((line, i) => {
-        if (!excludesUnderMiri(line))
-            return false;
-        if (/\/\/.*\bmiri\b/i.test(line))
+        if (!excludesUnderMiri(line) || /\/\/.*\bmiri\b/i.test(line))
             return false;
         let j = i - 1;
         while (j >= 0 && /^\s*#!?\[/.test(lines[j]))
@@ -17337,12 +17140,11 @@ async function checkPortPlan(plan, stages, o) {
         errors.push('module needs the C files being ported: sources and headers');
     if (!plan.symbols?.length)
         errors.push('symbols needs every function the headers declare');
-    for (const [i, s] of (plan.symbols ?? []).entries()) {
+    for (const [i, s] of (plan.symbols ?? []).entries())
         if (!nonblank(s?.c) ||
             !nonblank(s?.rust ?? s?.retired) ||
             (s?.rust !== undefined && s?.retired !== undefined))
             errors.push(`symbols[${i}] needs c and exactly one of rust or a retired reason`);
-    }
     const swap = stages.at(-1).name;
     const cited = citedTests(plan, swap);
     if (!Array.isArray(plan.replacedTests))
@@ -17355,9 +17157,8 @@ async function checkPortPlan(plan, stages, o) {
         else if (filesOutside([r.path], plan.stages[swap]?.paths ?? []).length)
             errors.push(`replacedTests[${i}]: ${swap} may not change ${r.path}; add it to its paths`);
     }
-    for (const t of cited)
-        if (namedForArtifact(t.name))
-            errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
+    for (const t of cited.filter((t) => namedForArtifact(t.name)))
+        errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
     for (const { name } of stages) {
         const filter = benchFilter(plan.stages[name].checks.find((c) => c.kind === 'bench')?.command ?? '');
         if (filter)
@@ -17432,7 +17233,7 @@ async function checkSwap(layout, o) {
         if (!(await definesRust(layout, tracked, read, s.rust)))
             problems.push(`${s.rust}, which replaces ${s.c}, is not defined`);
         // A replacement may be kept as a static inline shim or a macro, which declare no function.
-        if (!(await anyFileMatches(headers, read, wholeWord(s.c))))
+        if (!(await filesMatching(headers, read, wholeWord(s.c))).length)
             problems.push(`no generated header exports ${s.c}`);
     }
     for (const path of o.plan.module)
@@ -17468,18 +17269,20 @@ function deletedCTests(layout, files) {
 /** Reads files of the checkout at `root` once each. */
 function fileReader(root) {
     const texts = new Map();
+    const load = (path) => readFile(join(root, path), 'utf8').catch(() => '');
     return (path) => {
         if (!texts.has(path))
-            texts.set(path, readFile(join(root, path), 'utf8').catch(() => ''));
+            texts.set(path, load(path));
         return texts.get(path);
     };
 }
 const wholeWord = (pattern) => new RegExp(`(?<!\\w)(?:${pattern})(?!\\w)`);
-async function anyFileMatches(paths, read, pattern) {
+async function filesMatching(paths, read, pattern) {
+    const hits = [];
     for (const path of paths)
         if (pattern.test(await read(path)))
-            return true;
-    return false;
+            hits.push(path);
+    return hits;
 }
 /**
  * Whether the crate a Rust path starts with defines each item after it, so `geo::RadiusFilter::new`
@@ -17487,24 +17290,13 @@ async function anyFileMatches(paths, read, pattern) {
  */
 async function definesRust(layout, tracked, read, path) {
     const [crate, ...items] = path.split('::');
-    const named = new RegExp(`^name = "${crate}"`, 'm');
-    let manifest;
-    for (const f of tracked)
-        if (f.startsWith(layout.workspace) && f.endsWith('Cargo.toml') && named.test(await read(f))) {
-            manifest = f;
-            break;
-        }
+    const manifests = tracked.filter((f) => f.startsWith(layout.workspace) && f.endsWith('Cargo.toml'));
+    const [manifest] = await filesMatching(manifests, read, new RegExp(`^name = "${crate}"`, 'm'));
     if (!manifest || !items.length)
         return false;
     const dir = manifest.replace(/Cargo\.toml$/, '');
     const inCrate = tracked.filter((f) => f.startsWith(dir));
-    const files = async (pattern) => {
-        const hits = [];
-        for (const f of inCrate)
-            if (wholeWord(pattern).test(await read(f)))
-                hits.push(f);
-        return hits;
-    };
+    const files = (pattern) => filesMatching(inCrate, read, wholeWord(pattern));
     for (const item of items.slice(0, -1))
         if (!(await files(`(struct|enum|trait|type|mod) ${item}`)).length)
             return false;
@@ -17536,14 +17328,14 @@ async function orphanedExports(layout, files, tracked, read) {
     const exported = new Set();
     for (const path of tracked.filter((f) => f.endsWith('.rs'))) {
         const lines = (await read(path)).split('\n');
-        for (const [i, line] of lines.entries())
-            if (line.includes('#[unsafe(no_mangle)]'))
-                for (const m of lines
-                    .slice(i, i + 5)
-                    .join('\n')
-                    .matchAll(/\bfn\s+(\w+)/g))
-                    if (touched.has(m[1]))
-                        exported.add(m[1]);
+        for (const [i, line] of lines.entries()) {
+            if (!line.includes('#[unsafe(no_mangle)]'))
+                continue;
+            const window = lines.slice(i, i + 5).join('\n');
+            for (const [, fn] of window.matchAll(/\bfn\s+(\w+)/g))
+                if (touched.has(fn))
+                    exported.add(fn);
+        }
     }
     const callers = tracked.filter((f) => SOURCES.test(f) && !f.startsWith(layout.headers) && !layout.isTest(f));
     const result = [];
@@ -17551,15 +17343,10 @@ async function orphanedExports(layout, files, tracked, read) {
         const named = wholeWord(name);
         const call = (line) => named.test(line) && !/^(\/\/|\/?\*)/.test(line.trim()) && !/\bfn\s/.test(line);
         let used = false;
-        for (const path of callers) {
+        for (const path of await filesMatching(callers, read, named)) {
             const text = await read(path);
-            if (!named.test(text))
-                continue;
             // A Rust file's own `#[cfg(test)]` items are tests too.
-            if ((path.endsWith('.rs') ? withoutTests(text) : text).split('\n').some(call)) {
-                used = true;
-                break;
-            }
+            used ||= (path.endsWith('.rs') ? withoutTests(text) : text).split('\n').some(call);
         }
         if (!used)
             result.push(name);
@@ -17648,6 +17435,10 @@ const FLOW_COVERAGE = 'bin/flow_standalone.info';
 const COVERAGE_RUN = /(^|\s)COV=1(\s|$)/i;
 /** What makes a flow test run cover part of the suite; build.sh reads arguments in any case. */
 const SUBSET_RUN = /(^|\s)(TEST=|QUICK=1(\s|$))/i;
+const FLOW_RUN = /\bRUN_PYTEST\b/i;
+const SELECTED_RUN = /(^|\s)TEST=/i;
+/** Whichever nightly rustup has, which may lack Miri, instead of the one `.rust-nightly` pins. */
+const UNPINNED_NIGHTLY = /\+nightly(?![-\w])/;
 const RELEASE_NOTES = /^- \[([ x])\] This PR (requires|does not require) release notes/gim;
 // Miri runs in every stage that writes Rust, because nothing tells reliably whether a change reaches `unsafe` code.
 // cargo mutants skips `unsafe extern` functions, so only a swap that adds other Rust needs it.
@@ -17788,6 +17579,17 @@ const profile = {
         ...plan.stages.coverage.checks
             .filter((c) => c.kind === 'test' && SUBSET_RUN.test(c.command))
             .map(() => 'coverage test check selects flow tests with TEST= or QUICK=1; run them all'),
+        ...Object.entries(plan.stages).flatMap(([s, { checks }]) => checks.flatMap((c) => [
+            ...(UNPINNED_NIGHTLY.test(c.command)
+                ? [`${s} ${c.kind} check runs +nightly; run the toolchain .rust-nightly pins`]
+                : []),
+            ...(s !== 'coverage' && COVERAGE_RUN.test(c.command)
+                ? [`${s} ${c.kind} check measures coverage with COV=1, which only coverage needs`]
+                : []),
+            ...(s === 'rust' && FLOW_RUN.test(c.command) && !SELECTED_RUN.test(c.command)
+                ? [`rust ${c.kind} check runs every flow test; select the ones the plan cites with TEST=`]
+                : []),
+        ])),
         // At `coverage` a test runs against the C, so it cannot show the Rust's divergent behavior.
         ...plan.divergences.flatMap((d, i) => d.test.stage === 'coverage' ? [`divergences[${i}] test must be cited at rust or later`] : []),
         ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE })),
@@ -17824,14 +17626,12 @@ function ampHost(amp, name) {
     return {
         threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
         toolName: (operation) => `port_${operation}`,
-        async startThread({ parent, labels, role }) {
-            const agent = role
-                ? amp.createAgent({
-                    model: 'anthropic/claude-opus-5-5',
-                    instructions: role,
-                    tools: { include: ['Read', 'Grep', 'glob'], exclude: ['tool_search', 'code_exec'] },
-                })
-                : await amp.threads.get(threadID(parent)).agent();
+        async startReviewer({ parent, labels, role }) {
+            const agent = amp.createAgent({
+                model: 'anthropic/claude-opus-5-5',
+                instructions: role,
+                tools: { include: ['Read', 'Grep', 'glob'], exclude: ['tool_search', 'code_exec'] },
+            });
             const child = await agent.createThread({ parentThreadID: threadID(parent) });
             // Amp generates thread titles itself; labels are what a plugin can set to name the reviewer.
             await child.addLabels([name, ...labels]).catch(() => { });
@@ -17849,12 +17649,39 @@ function ampHost(amp, name) {
             // An abort while the thread was being created or looked up fired before the listener.
             if (signal.aborted)
                 cancel();
-            const response = child.waitForResponse({ timeoutMs });
-            response.catch(() => { }); // Observed below; this keeps an early failure from going unhandled.
-            await child.appendUserMessage({ type: 'user-message', content: message });
-            const reply = await response.finally(() => signal.removeEventListener('abort', cancel));
-            return reply.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+            try {
+                const response = child.waitForResponse({ timeoutMs });
+                response.catch(() => { }); // Observed below; this keeps an early failure from going unhandled.
+                await child.appendUserMessage({ type: 'user-message', content: message });
+                const reply = await response;
+                return reply.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+            }
+            catch (error) {
+                cancel();
+                throw error;
+            }
+            finally {
+                signal.removeEventListener('abort', cancel);
+            }
         },
+    };
+}
+const digest = async (file) => createHash('sha1')
+    .update(await readFile(file))
+    .digest('hex')
+    .slice(0, 10);
+/**
+ * Why the operations must wait, once the checkout's build of the plugin is no longer the one
+ * running, as after the worker checks out a revision with another plugin: the policies the worker
+ * reads would then describe gates the running code does not have.
+ */
+function pluginDrift(bundle, debug) {
+    const loaded = digest(bundle).then((hash) => (debug(`plugin loaded: ${hash}`), hash), () => undefined);
+    return async () => {
+        const running = await loaded;
+        const current = await digest(bundle).catch(() => 'none');
+        if (running && current !== running)
+            return `The plugin build in the checkout (${current}) is not the one running (${running}). Have the plugin reloaded from the checkout, then call again.`;
     };
 }
 function plugin (amp) {
@@ -17874,22 +17701,21 @@ function plugin (amp) {
         saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
         disposed: disposed.signal,
     });
-    // Names the running build, so a fix can be confirmed loaded before a retry.
-    readFile(fileURLToPath(import.meta.url))
-        .then((code) => port.debug(`plugin loaded: ${createHash('sha1').update(code).digest('hex').slice(0, 10)}`))
-        .catch(() => { });
+    const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
     for (const operation of port.operations)
         amp.registerTool({
             name: threads.toolName(operation.name),
             description: operation.description,
             inputSchema: operation.schema,
-            execute: (input, ctx) => operation.run(input, ctx.thread.id, ctx.signal),
+            execute: async (input, ctx) => {
+                const problem = await drift();
+                if (problem)
+                    throw new Error(problem);
+                return operation.run(input, ctx.thread.id, ctx.signal);
+            },
         });
-    amp.registerCommand('grant', {
-        title: 'Grant assessments',
-        category: profile.name,
-        description: 'Operator-only budget grant',
-    }, async (ctx) => {
+    const command = (id, title, description, run) => amp.registerCommand(id, { title, category: profile.name, description }, run);
+    command('grant', 'Grant assessments', 'Operator-only budget grant', async (ctx) => {
         const summary = await port.summary();
         if (!summary)
             return ctx.ui.notify(`No ${profile.name} job in this checkout`);
@@ -17901,11 +17727,7 @@ function plugin (amp) {
         if (amount > 0)
             await port.grant(amount, amp.system.user?.email ?? 'unknown');
     });
-    amp.registerCommand('settle', {
-        title: 'Settle a disputed finding',
-        category: profile.name,
-        description: 'Operator-only ruling on a no-change a reviewer rejected or could not judge',
-    }, async (ctx) => {
+    command('settle', 'Settle a disputed finding', 'Operator-only ruling on a no-change a reviewer rejected or could not judge', async (ctx) => {
         const disputes = await port.disputes();
         if (!disputes.length)
             return ctx.ui.notify('No finding awaits a ruling');
@@ -17949,4 +17771,4 @@ function plugin (amp) {
     });
 }
 
-export { ampHost, plugin as default };
+export { ampHost, plugin as default, pluginDrift };

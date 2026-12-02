@@ -110,7 +110,7 @@ ticked.
         { "kind": "test", "command": "..." },
         {
           "kind": "miri",
-          "command": "cd src/redisearch_rs && cargo +nightly miri nextest run -p geo",
+          "command": "cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p geo",
         },
         { "kind": "mutants", "command": "see Checks" },
         {
@@ -142,9 +142,12 @@ Make the checks catch what CI would, as `port-c-module`'s _Verify as CI Does_ de
   names. In `coverage`, every flow test with coverage, `./build.sh RUN_PYTEST COV=1` without
   `TEST=` or `QUICK=1`, since a subset reports gaps the suite does not have; add
   `./build.sh RUN_UNIT_TESTS DEBUG=1` when an assertion guards code the C unit tests reach, since
-  only a debug build compiles assertions in. `coverage` has no other check.
-- **`miri`** (`rust` and `swap`): the tests of every crate the stage adds or changes. A test nextest
-  reports as `SLOW` fails the check.
+  only a debug build compiles assertions in. `coverage` has no other check. In `rust`, C still
+  serves every command, so select the flow tests the plan cites with `TEST=`. Only `coverage`
+  measures coverage (`COV=1`).
+- **`miri`** (`rust` and `swap`): the tests of every crate the stage adds or changes, on the
+  nightly toolchain `.rust-nightly` pins, as CI does. A test nextest reports as `SLOW` fails the
+  check.
 - **`mutants`** (`rust`, and `swap` if it adds Rust that is not an `unsafe extern` export). A
   run that finds no mutants fails, because it covers nothing.
 - **`lint`:** `make lint`, `make fmt CHECK=1` and both `cargo hakari` commands.

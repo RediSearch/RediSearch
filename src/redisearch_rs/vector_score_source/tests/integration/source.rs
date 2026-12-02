@@ -16,7 +16,7 @@
 //! neighbours are simply the highest ids — making every expected ordering
 //! trivially predictable.
 
-use std::{collections::HashSet, num::NonZeroUsize, ptr};
+use std::{collections::HashSet, num::NonZeroUsize, ptr, ptr::NonNull};
 
 use ffi::{RLookupKey, t_docId};
 use index_result::{RSIndexResult, RSResultKind, YieldedData};
@@ -26,12 +26,30 @@ use rqe_iterators::{
 };
 use rqe_iterators_test_utils::{MockContext, MockExpirationChecker};
 use top_k::{ScoreSource, TopKIterator, TopKMode};
+use vecsim::{IndexRef, QueryVector};
 use vector_score_source::test_utils::{TestIndex, asc, collect_ids, make_child, uniform_blob};
 use vector_score_source::{
     VectorScoreSource, new_vector_top_k_filtered, new_vector_top_k_unfiltered,
 };
 
 const DIM: usize = 4;
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn raw_query_blob_is_borrowed_only_if_the_index_can_preprocess_it() {
+    let blob = uniform_blob(1.0, DIM);
+    for (index, borrows) in [
+        (TestIndex::flat_cosine(1, DIM), true),
+        (TestIndex::flat(1, DIM), false),
+    ] {
+        // SAFETY: The fixture owns the live index until `query` is dropped.
+        let index_ref = unsafe { IndexRef::from_raw(NonNull::new(index.as_ptr()).unwrap()) };
+        // SAFETY: The blob matches this FLOAT32 index and is not passed to another index.
+        let query = unsafe { QueryVector::new(index_ref, blob.as_slice()) };
+        assert_eq!(query.as_bytes(), blob);
+        assert_eq!(ptr::eq(query.as_bytes().as_ptr(), blob.as_ptr()), borrows);
+    }
+}
 
 /// HNSW index of `n` vectors `[i; DIM]` at this suite's fixed dimensionality.
 fn build_hnsw_index(n: usize) -> TestIndex {

@@ -41,8 +41,8 @@
 //! # Ownership
 //!
 //! All children — including those outside the active window — are kept
-//! alive in the `Vec`. Profile display queries children dynamically
-//! via [`UnionTrimmed::child_at`], so trimmed-away children must remain
+//! alive in the `Vec`. Profile display lists them through
+//! [`UnionTrimmed::children`], so trimmed-away children must remain
 //! accessible even though they are inactive.
 
 use index_result::{RSIndexResult, RawIndexResult};
@@ -157,6 +157,11 @@ impl<'query, Rf: Ref, I> RawUnionTrimmed<'query, Rf, I> {
     /// Returns `None` if the index is out of range.
     pub fn child_at(&self, idx: usize) -> Option<&I> {
         self.children.get(idx)
+    }
+
+    /// Returns every child still held, in storage order.
+    pub fn children(&self) -> Vec<&I> {
+        self.children.iter().collect()
     }
 }
 
@@ -439,17 +444,16 @@ where
     }
 }
 
-// Union variants are always wrapped by `UnionOpaque`, which prints the real
-// `UNION` profile (including children); this impl exists only to satisfy the
-// `ProfilePrint` supertrait of `RQESuspendedIterator`, and is not reached in
-// practice. It is limited to the suspended form so the active one cannot print a
-// placeholder by mistake.
-impl<I> crate::profile_print::ProfilePrint for RawUnionTrimmed<'_, Suspended, I> {
+// `UnionOpaque` adds the query type when it wraps a variant. A bare variant,
+// such as the sparse vector union holds, prints its children itself.
+impl<Rf: Ref, I: crate::profile_print::ProfilePrint> crate::profile_print::ProfilePrint
+    for RawUnionTrimmed<'_, Rf, I>
+{
     fn print_profile(
         &self,
         map: &mut redis_reply::MapBuilder<'_>,
         ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
     ) {
-        ctx.print_leaf(c"UNION", map);
+        crate::union_opaque::print_union_variant(map, ctx, self.children());
     }
 }

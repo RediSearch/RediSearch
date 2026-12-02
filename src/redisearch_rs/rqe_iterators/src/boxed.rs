@@ -61,6 +61,7 @@ use ref_mode::{Active, Suspended};
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    profile_print::{ProfilePrint, ProfilePrintCtx},
 };
 
 /// Concrete-typed active iterator trait — the new shape of
@@ -108,17 +109,17 @@ pub trait RQEIteratorBoxed<'index>: RQEIterator<'index> + 'index {
 /// suspended iterator holds no live *index* references, but may still borrow
 /// query-pipeline data for `'query`.
 ///
-/// It is also [`ProfilePrint`](crate::profile_print::ProfilePrint): `FT.PROFILE`
+/// It is also [`ProfilePrint`]: `FT.PROFILE`
 /// prints the iterator tree after the query has suspended it, and must not
 /// resume it to do so.
-pub trait RQESuspendedIterator<'query>: crate::profile_print::ProfilePrint {
+pub trait RQESuspendedIterator<'query>: ProfilePrint {
     /// The active counterpart this iterator resumes into, parameterised by
     /// the lifetime of the freshly re-acquired read guard.
     ///
     /// `'query: 'index` is required because the retained query-pipeline
     /// borrows must outlive the (shorter) guard window the iterator is
     /// resumed into.
-    type Resumed<'index>: RQEIteratorBoxed<'index>
+    type Resumed<'index>: RQEIteratorBoxed<'index> + ProfilePrint
     where
         'query: 'index;
 
@@ -177,10 +178,9 @@ pub trait RQESuspendedIterator<'query>: crate::profile_print::ProfilePrint {
 
 /// Dyn-safe sibling of [`RQEIteratorBoxed`].
 ///
-/// You shouldn't implement this trait by hand; the blanket
-/// `impl<T: RQEIteratorBoxed<'index> + 'index> RQEDynIterator<'index> for T` below
-/// produces it for every concrete iterator.
-pub trait RQEDynIterator<'index>: RQEIterator<'index> + 'index {
+/// You shouldn't implement this trait by hand; the blanket impl below produces
+/// it for every concrete [`RQEIteratorBoxed`] that is also [`ProfilePrint`].
+pub trait RQEDynIterator<'index>: RQEIterator<'index> + ProfilePrint + 'index {
     /// Type-erased counterpart of [`RQEIteratorBoxed::suspend`].
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index>;
 }
@@ -190,7 +190,7 @@ pub trait RQEDynIterator<'index>: RQEIterator<'index> + 'index {
 /// As with [`RQEDynIterator`], implementers don't write this directly — the
 /// blanket bridge below produces it from any
 /// `T: RQESuspendedIterator`.
-pub trait RQEDynSuspendedIterator<'query>: crate::profile_print::ProfilePrint {
+pub trait RQEDynSuspendedIterator<'query>: ProfilePrint {
     /// Type-erased counterpart of [`RQESuspendedIterator::resume`].
     fn resume<'index>(
         self: Box<Self>,
@@ -225,8 +225,19 @@ pub struct TypeErasedRQESuspendedIterator<'query>(
 
 impl<'index> TypeErasedRQEIterator<'index> {
     /// Wrap a concrete iterator into the type-erased wrapper.
-    pub fn new<I: RQEIteratorBoxed<'index> + 'index>(iter: Box<I>) -> Self {
+    pub fn new<I>(iter: Box<I>) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
         Self(iter as Box<dyn RQEDynIterator<'index> + 'index>)
+    }
+
+    /// Box `iter` and wrap it, as [`TypeErasedRQEIterator::new`].
+    pub fn boxed<I>(iter: I) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
+        Self::new(Box::new(iter))
     }
 }
 
@@ -629,7 +640,10 @@ impl<S> Drop for UninitBox<S> {
 /// Only `suspend` is bridged here — the read/skip surface is inherited from
 /// the legacy [`RQEIterator`] supertrait, which the
 /// concrete iterator already implements.
-impl<'index, T: RQEIteratorBoxed<'index> + 'index> RQEDynIterator<'index> for T {
+impl<'index, T> RQEDynIterator<'index> for T
+where
+    T: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+{
     #[inline(always)]
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index> {
         let suspended = <T as RQEIteratorBoxed<'index>>::suspend(self);
@@ -757,6 +771,20 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     }
 }
 
+/// Forwarding [`ProfilePrint`] impl, so a
+/// [`TypeErasedRQEIterator`] meets the same
+/// [`ProfilePrint`] bound as the concrete
+/// iterators it erases, and can be erased again, nested as a composite's child,
+/// or lowered to C.
+///
+/// Delegates to the erased iterator, so `FT.PROFILE` prints the same tree
+/// whether or not a node was type-erased on its way into it.
+impl ProfilePrint for TypeErasedRQEIterator<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        self.0.print_profile(map, ctx);
+    }
+}
+
 /// Forwarding [`RQEIteratorBoxed`] impl so [`TypeErasedRQEIterator`] also
 /// participates in the new suspend/resume surface (its `Suspended`
 /// counterpart is [`TypeErasedRQESuspendedIterator`]).
@@ -811,12 +839,8 @@ impl<'query> RQESuspendedIterator<'query> for TypeErasedRQESuspendedIterator<'qu
 }
 
 /// Prints as the erased iterator, so type erasure does not hide it from `FT.PROFILE`.
-impl crate::profile_print::ProfilePrint for TypeErasedRQESuspendedIterator<'_> {
-    fn print_profile(
-        &self,
-        map: &mut redis_reply::MapBuilder<'_>,
-        ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
-    ) {
+impl ProfilePrint for TypeErasedRQESuspendedIterator<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         self.0.print_profile(map, ctx);
     }
 }

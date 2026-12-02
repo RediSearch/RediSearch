@@ -78,6 +78,8 @@ fn eval_config(iterators: &IteratorsConfig) -> Config {
 ///    evaluation, as required by [`QueryEvalContext::new`]. Until the document
 ///    key map is ready, the caller must also hold the GIL for metadata lookup.
 /// 4. `status` must be a non-null pointer to a valid [`QueryError`].
+/// 5. The raw blobs of KNN nodes must meet the lifetime requirement of
+///    [`QueryEvalContext::new`].
 ///
 /// Together these are exactly the invariants documented on
 /// [`QueryEvalContext::new`] for the assembled context, which remains valid for
@@ -127,9 +129,8 @@ pub unsafe extern "C" fn QAST_Iterate(
 
     let config = eval_config(ctx.config());
     let tree = QueryIteratorTree::new(&mut ctx, node, config);
-    // SAFETY: the index data and request timeout outlive the tree
-    // (precondition 3), and no other tree can be built from `ctx`, which is
-    // dropped on return.
+    // SAFETY: the index data, request timeout, and KNN blobs outlive the tree
+    // (preconditions 3 and 5). No other tree can be built from `ctx`, which is dropped on return.
     let tree = unsafe { tree.erase_lifetime() };
     // SAFETY: `Box::into_raw` never returns NULL.
     unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(tree))) }
