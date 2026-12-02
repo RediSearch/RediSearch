@@ -108,6 +108,7 @@ std::vector<std::string> reduceInfoReplies(std::vector<MRReply *> replies) {
 
   auto savedString = RedisModule_ReplyWithSimpleString;
   auto savedInteger = RedisModule_ReplyWithLongLong;
+  auto savedDouble = RedisModule_ReplyWithDouble;
   RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
     RMCK_GetReplyLog(ctx).push_back("string:" + std::string(value));
     return REDISMODULE_OK;
@@ -116,9 +117,14 @@ std::vector<std::string> reduceInfoReplies(std::vector<MRReply *> replies) {
     RMCK_GetReplyLog(ctx).push_back("integer:" + std::to_string(value));
     return REDISMODULE_OK;
   };
+  RedisModule_ReplyWithDouble = [](RedisModuleCtx *ctx, double value) {
+    RMCK_GetReplyLog(ctx).push_back("double:" + std::to_string(value));
+    return REDISMODULE_OK;
+  };
   EXPECT_EQ(InfoReplyReducer(mr, replies.size(), replies.data()), REDISMODULE_OK);
   RedisModule_ReplyWithSimpleString = savedString;
   RedisModule_ReplyWithLongLong = savedInteger;
+  RedisModule_ReplyWithDouble = savedDouble;
   auto output = RMCK_GetReplyLog(ctx);
 
   for (auto *reply : replies) MRReply_Free(reply);
@@ -250,25 +256,52 @@ TEST_F(FieldDiskMetricsTest, NoDiskMetricsAcrossShards) {
 }
 
 
-TEST_F(FieldDiskMetricsTest, InfoReducerSumsDictionaryColumnFamilyResources) {
-  for (const char *group : {"text", "tag"}) {
-    SCOPED_TRACE(group);
-    auto shardReply = [group](long long metadata, long long memtable, long long storage) {
-      Resp r;
-      r.arr(2).str("column_families").arr(2).str(group).arr(6)
-          .str("ram_metadata_bytes").integer(metadata)
-          .str("memtable_bytes").integer(memtable)
-          .str("storage_bytes").integer(storage);
-      return parseReply(r.s);
-    };
-    const auto output = reduceInfoReplies({shardReply(100, 20, 1000), shardReply(200, 50, 4000)});
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextColumnFamilyResources) {
+  auto shardReply = [](long long metadata, long long memtable, long long storage) {
+    Resp r;
+    r.arr(2).str("column_families").arr(2).str("text").arr(6)
+        .str("ram_metadata_bytes").integer(metadata)
+        .str("memtable_bytes").integer(memtable)
+        .str("storage_bytes").integer(storage);
+    return parseReply(r.s);
+  };
+  const auto output = reduceInfoReplies({shardReply(100, 20, 1000), shardReply(200, 50, 4000)});
 
-    const std::vector<std::string> expected = {
-        "string:column_families", "map:postponed", std::string("string:") + group, "map:postponed",
-        "string:ram_metadata_bytes", "integer:300", "string:memtable_bytes", "integer:70",
-        "string:storage_bytes", "integer:5000", "setmap:3", "setmap:1"};
-    EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()), output.end());
-  }
+  const std::vector<std::string> expected = {
+      "string:column_families", "map:postponed", "string:text", "map:postponed",
+      "string:ram_metadata_bytes", "integer:300", "string:memtable_bytes", "integer:70",
+      "string:storage_bytes", "integer:5000", "setmap:3", "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()), output.end());
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
+  auto shardReply = [](const char *overhead, long long memtable, long long storage) {
+    Resp r;
+    r.arr(4)
+        .str("tag_overhead_sz_mb")
+        .str(overhead)
+        .str("column_families")
+        .arr(2)
+        .str("tag")
+        .arr(4)
+        .str("memtable_bytes")
+        .integer(memtable)
+        .str("storage_bytes")
+        .integer(storage);
+    return parseReply(r.s);
+  };
+  const auto output = reduceInfoReplies({shardReply("0.25", 20, 1000), shardReply("0.5", 50, 4000)});
+
+  const std::vector<std::string> overhead = {"string:tag_overhead_sz_mb", "double:0.750000"};
+  EXPECT_NE(std::search(output.begin(), output.end(), overhead.begin(), overhead.end()),
+            output.end());
+
+  const std::vector<std::string> resources = {
+      "string:column_families", "map:postponed", "string:tag", "map:postponed",
+      "string:memtable_bytes", "integer:70", "string:storage_bytes", "integer:5000",
+      "setmap:2", "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
+            output.end());
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
