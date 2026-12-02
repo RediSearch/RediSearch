@@ -21,6 +21,7 @@
 struct TagIndex;
 struct NumericRangeTree;
 struct SparseVectorIndex;
+struct CompositeIndex;
 
 #ifdef __cplusplus
 #define RS_ENUM_BITWISE_HELPER(T)   \
@@ -40,9 +41,11 @@ typedef enum {
   INDEXFLD_T_VECTOR = 0x10,
   INDEXFLD_T_GEOMETRY = 0x20,
   INDEXFLD_T_SPARSE_VECTOR = 0x40,
+  // `FieldSpec.types` is an 8-bit bitfield: this is its last free bit.
+  INDEXFLD_T_COMPOSITE = 0x80,
 } FieldType;
 
-#define INDEXFLD_NUM_TYPES 7
+#define INDEXFLD_NUM_TYPES 8
 
 // clang-format off
 // otherwise, it looks h o r r i b l e
@@ -53,7 +56,8 @@ typedef enum {
   (T == INDEXFLD_T_TAG            ? 3 :  \
   (T == INDEXFLD_T_VECTOR         ? 4 :  \
   (T == INDEXFLD_T_GEOMETRY       ? 5 :  \
-  (T == INDEXFLD_T_SPARSE_VECTOR  ? 6 : -1)))))))
+  (T == INDEXFLD_T_SPARSE_VECTOR  ? 6 :  \
+  (T == INDEXFLD_T_COMPOSITE      ? 7 : -1))))))))
 
 #define INDEXTYPE_FROM_POS(P) (1<<(P))
 // clang-format on
@@ -65,6 +69,36 @@ typedef enum {
 #define IXFLDPOS_VECTOR INDEXTYPE_TO_POS(INDEXFLD_T_VECTOR)
 #define IXFLDPOS_GEOMETRY INDEXTYPE_TO_POS(INDEXFLD_T_GEOMETRY)
 #define IXFLDPOS_SPARSE_VECTOR INDEXTYPE_TO_POS(INDEXFLD_T_SPARSE_VECTOR)
+#define IXFLDPOS_COMPOSITE INDEXTYPE_TO_POS(INDEXFLD_T_COMPOSITE)
+
+// A COMPOSITE field is one to three TAG attributes, then one NUMERIC one.
+#define COMPOSITE_MAX_TAGS 3
+#define COMPOSITE_MAX_ATTRIBUTES (COMPOSITE_MAX_TAGS + 1)
+
+/* One attribute of a COMPOSITE field's records, such as `$.metric AS metric TAG`. */
+typedef struct CompositeAttribute {
+  char *name;
+  // Evaluated on the record, e.g. `$.metric`, where `$` is the record itself. NULL for the KEY
+  // attribute, which is the member name of the record instead of anything inside it.
+  char *path;
+  // Compiled `path`; NULL until compiled, which needs RedisJSON.
+  JSONPath compiledPath;
+  // INDEXFLD_T_TAG or INDEXFLD_T_NUMERIC.
+  FieldType type;
+  // TAG: CASESENSITIVE.
+  bool caseSensitive;
+  // Declared as `KEY`: the record is a member of an object, and this attribute is its name.
+  bool isKey;
+} CompositeAttribute;
+
+/* A COMPOSITE field's definition. The attributes are in declaration order, which is the order of
+ * the key. */
+typedef struct CompositeDef {
+  CompositeAttribute attributes[COMPOSITE_MAX_ATTRIBUTES];
+  uint8_t numAttributes;
+  // Whether one of the attributes is the KEY: the records are the members of an object.
+  bool keyed;
+} CompositeDef;
 
 RS_ENUM_BITWISE_HELPER(FieldType)
 
@@ -147,6 +181,14 @@ typedef struct FieldSpec {
       // The field's posting lists, created on the first write. Opaque Rust object.
       struct SparseVectorIndex *sparseVecIndex;
     } sparseVecOpts;
+    struct {
+      // The definition, on the heap so the union stays as small as for other types. Set as soon
+      // as the field is known to be COMPOSITE, before anything else is parsed or loaded.
+      struct CompositeDef *def;
+      // The records' tree and the dictionaries of their TAG values. Opaque Rust object, built
+      // with the field.
+      struct CompositeIndex *compositeIndex;
+    } compositeOpts;
   };
 
   // TODO: Move into union above when we stop supporting multi-type fields
@@ -183,6 +225,18 @@ typedef struct FieldSpec {
 
 void FieldSpec_SetSortable(FieldSpec* fs);
 void FieldSpec_Cleanup(FieldSpec* fs);
+
+/* Mark `fs` as a COMPOSITE field and give it an empty definition. Call it before parsing or loading
+ * the definition, so a failure part-way is freed correctly by FieldSpec_Cleanup. */
+void FieldSpec_InitComposite(FieldSpec *fs);
+
+/* Build a COMPOSITE field's index from its attributes, replacing any existing one.
+ * Returns false, with a NUL-terminated reason in `err`, when they do not make a key. */
+bool FieldSpec_BuildCompositeIndex(FieldSpec *fs, char *err, size_t errLen);
+
+/* Compile every attribute path of a COMPOSITE field that is not compiled yet. Needs RedisJSON.
+ * Returns false when a path does not parse. */
+bool FieldSpec_CompileCompositePaths(FieldSpec *fs);
 
 /* The sparse vector field's index, created first if `create_if_missing` and there is none.
  * Returns NULL only when the index does not exist and `create_if_missing` is false. */

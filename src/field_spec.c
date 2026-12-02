@@ -18,6 +18,7 @@
 #include "tag_index.h"
 #include "numeric_range_tree_ffi.h"
 #include "sparse_vector_index_ffi.h"
+#include "composite_index_ffi.h"
 #include "info/global_stats.h"
 #include "obfuscation/obfuscation_api.h"
 #include "search_disk.h"
@@ -83,6 +84,62 @@ void FieldSpec_Cleanup(FieldSpec* fs) {
     SparseVectorIndex_Free(fs->sparseVecOpts.sparseVecIndex);
     fs->sparseVecOpts.sparseVecIndex = NULL;
   }
+  if (FIELD_IS(fs, INDEXFLD_T_COMPOSITE)) {
+    CompositeIndex_Free(fs->compositeOpts.compositeIndex);
+    fs->compositeOpts.compositeIndex = NULL;
+    CompositeDef *def = fs->compositeOpts.def;
+    for (uint8_t i = 0; def && i < def->numAttributes; i++) {
+      CompositeAttribute *attr = &def->attributes[i];
+      if (attr->compiledPath) {
+        japi->pathFree(attr->compiledPath);
+      }
+      rm_free(attr->name);
+      rm_free(attr->path);
+    }
+    rm_free(def);
+    fs->compositeOpts.def = NULL;
+  }
+}
+
+void FieldSpec_InitComposite(FieldSpec *fs) {
+  // Field creation writes TAG defaults into the shared union; overwrite them before anything
+  // can fail and reach FieldSpec_Cleanup.
+  fs->compositeOpts.def = rm_calloc(1, sizeof(*fs->compositeOpts.def));
+  fs->compositeOpts.compositeIndex = NULL;
+  fs->types |= INDEXFLD_T_COMPOSITE;
+}
+
+bool FieldSpec_BuildCompositeIndex(FieldSpec *fs, char *err, size_t errLen) {
+  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_COMPOSITE));
+  const CompositeDef *def = fs->compositeOpts.def;
+  CompositeAttributeKind kinds[COMPOSITE_MAX_ATTRIBUTES];
+  RS_ASSERT(def->numAttributes <= COMPOSITE_MAX_ATTRIBUTES);
+  for (uint8_t i = 0; i < def->numAttributes; i++) {
+    kinds[i] = def->attributes[i].type == INDEXFLD_T_TAG ? CompositeAttributeKind_Tag
+                                                         : CompositeAttributeKind_Numeric;
+  }
+  struct CompositeIndex *index = CompositeIndex_New(kinds, def->numAttributes,
+                                                    RSGlobalConfig.numericCompress, err, errLen);
+  if (!index) {
+    return false;
+  }
+  CompositeIndex_Free(fs->compositeOpts.compositeIndex);
+  fs->compositeOpts.compositeIndex = index;
+  return true;
+}
+
+bool FieldSpec_CompileCompositePaths(FieldSpec *fs) {
+  RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_COMPOSITE));
+  for (uint8_t i = 0; i < fs->compositeOpts.def->numAttributes; i++) {
+    CompositeAttribute *attr = &fs->compositeOpts.def->attributes[i];
+    if (!attr->isKey && !attr->compiledPath) {
+      attr->compiledPath = japi->pathParseNoErrorMsg(attr->path);
+      if (!attr->compiledPath) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 struct SparseVectorIndex *FieldSpec_OpenSparseVectorIndex(FieldSpec *fs, bool create_if_missing) {
@@ -108,7 +165,7 @@ const char *FieldSpec_GetTypeNames(int idx) {
   case IXFLDPOS_VECTOR:        return SPEC_VECTOR_STR;
   case IXFLDPOS_GEOMETRY:      return SPEC_GEOMETRY_STR;
   case IXFLDPOS_SPARSE_VECTOR: return SPEC_SPARSE_VECTOR_STR;
-
+  case IXFLDPOS_COMPOSITE:     return SPEC_COMPOSITE_STR;
   default:
     RS_ABORT_ALWAYS("oops");
   }

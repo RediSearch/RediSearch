@@ -62,6 +62,16 @@ struct IndexesScanner;
   "SPARSEVECTOR is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
   "with `CONFIG SET search-enable-unstable-features yes`"
 
+#define SPEC_COMPOSITE_STR "COMPOSITE"
+// The path of a COMPOSITE attribute that is the member name of a keyed record.
+#define SPEC_COMPOSITE_KEY_STR "KEY"
+
+// COMPOSITE fields are behind ENABLE_UNSTABLE_FEATURES, gated like sparse vectors: creating one is
+// rejected while the flag is off, and an existing one keeps loading and indexing.
+#define COMPOSITE_UNSTABLE_ERR                                                  \
+  "COMPOSITE is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
+  "with `CONFIG SET search-enable-unstable-features yes`"
+
 #define SPEC_NOOFFSETS_STR "NOOFFSETS"
 #define SPEC_NOFIELDS_STR "NOFIELDS"
 #define SPEC_NOFREQS_STR "NOFREQS"
@@ -208,7 +218,11 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 31
+#define INDEX_CURRENT_VERSION 32
+// Only a COMPOSITE field writes its block, so the bytes of a schema without one do not change.
+#define INDEX_COMPOSITE_VERSION 32
+// The layout of a COMPOSITE field's RDB definition, saved first so it can change on its own.
+#define COMPOSITE_RDB_FORMAT 1
 #define INDEX_SPARSE_VECTOR_VERSION 31
 #define INDEX_SST_TAG_VALUES_VERSION 30
 #define INDEX_SST_SPEC_ID_VERSION 29
