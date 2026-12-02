@@ -41,6 +41,11 @@ Usage:
         --sample-pct 50 \\
         --missing-fields \\
         --output-dir ./output
+
+    # Multi-term TAG query files for a published dataset
+    python3 generate_msmarco_dataset.py \\
+        --tag-queries-only --dataset-name 6M-msmarco-documents \\
+        --num-queries 300000 --output-dir ./output
 """
 
 import argparse
@@ -51,6 +56,7 @@ import re
 import sys
 import tarfile
 import zlib
+from collections.abc import Iterable
 from glob import glob
 from pathlib import Path
 from typing import Iterator, List, Tuple, Optional
@@ -472,6 +478,21 @@ BENCHMARK_QUERIES = {
     ],
 }
 
+# Keep the existing "all" mix stable. These workloads run separately with
+# search-min-prefix=1 so the two-digit vocabulary exercises suffix and infix expansion.
+TAG_QUERY_GROUPS = {
+    "tag_prefix": ["@tags:{t3*}", "@tags:{t4*}", "@tags:{t5*}"],
+    "tag_suffix": ["@tags:{*3}", "@tags:{*4}", "@tags:{*5}"],
+    "tag_contains": ["@tags:{*3*}", "@tags:{*4*}", "@tags:{*5*}"],
+    "tag_wildcard": ["@tags:{w't?3'}", "@tags:{w't?4'}", "@tags:{w't?5'}"],
+    "tag_text": [
+        "@tags:{t3*} @title:diabetes",
+        "@tags:{*5} @body:covid",
+        "@tags:{*4*} @headings:guideline",
+        "@tags:{w't?3'} health",
+    ],
+}
+
 # NUMERIC benchmark queries. Each group runs as its own benchmark, and every
 # group's queries return result sets of roughly the SAME size (within ~2x):
 # the exported metrics are per-group aggregates, so a group mixing (say) 1%
@@ -545,7 +566,8 @@ def generate_query_commands(
 
     Args:
         output_file: Path to output CSV file
-        query_category: A BENCHMARK_QUERIES or MISSING_QUERY_GROUPS key, or "all"
+        query_category: A key from BENCHMARK_QUERIES, TAG_QUERY_GROUPS,
+            MISSING_QUERY_GROUPS, or "all"
         index_name: RediSearch index name
         num_queries: Number of queries to generate (cycles through available queries)
 
@@ -565,6 +587,9 @@ def generate_query_commands(
             queries.extend(cat_queries)
     elif query_category in BENCHMARK_QUERIES:
         queries = BENCHMARK_QUERIES[query_category]
+    elif query_category in TAG_QUERY_GROUPS:
+        queries = TAG_QUERY_GROUPS[query_category]
+        extra_args = ["DIALECT", "2"]
     elif query_category in MISSING_QUERY_GROUPS:
         queries = MISSING_QUERY_GROUPS[query_category]
         # Per row rather than DEFAULT_DIALECT, so the workload needs no config.
@@ -597,6 +622,18 @@ def generate_query_commands(
 
     print(f"✓ Generated {query_count:,} {query_category} queries (with NOCONTENT)")
     return query_count
+
+
+def write_query_categories(
+    output_dir: Path,
+    dataset_name: str,
+    index_name: str,
+    num_queries: int,
+    categories: Iterable[str],
+) -> None:
+    for category in categories:
+        query_file = output_dir / f"{dataset_name}.redisearch.commands.BENCH.QUERY_{category}.csv"
+        generate_query_commands(query_file, category, index_name, num_queries)
 
 
 def print_tag_stats(tag_counts: dict, doc_count: int):
@@ -650,7 +687,7 @@ def main():
     )
 
     # Source options (mutually exclusive)
-    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument(
         "--shards-dir",
         type=Path,
@@ -720,13 +757,30 @@ def main():
         default=100000,
         help="Number of queries per category to generate (default: 100K)"
     )
-    parser.add_argument(
+    query_mode = parser.add_mutually_exclusive_group()
+    query_mode.add_argument(
         "--skip-queries",
         action="store_true",
         help="Skip query file generation (only generate SETUP.csv)"
     )
+    query_mode.add_argument(
+        "--tag-queries-only",
+        action="store_true",
+        help="Generate only the multi-term TAG query CSVs for an existing dataset"
+    )
 
     args = parser.parse_args()
+    if args.tag_queries_only:
+        if args.shards_dir or args.tar_path:
+            parser.error("--tag-queries-only uses an existing dataset and takes no source")
+        if not args.dataset_name:
+            parser.error("--tag-queries-only requires --dataset-name")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        write_query_categories(args.output_dir, args.dataset_name, args.index_name,
+                               args.num_queries, TAG_QUERY_GROUPS)
+        return
+    if not (args.shards_dir or args.tar_path):
+        parser.error("one of --shards-dir or --tar-path is required for dataset generation")
 
     # Auto-generate dataset name if not provided. The JSON and missing-fields
     # datasets get their own prefixes (…-msmarco-json-documents,
@@ -777,12 +831,11 @@ def main():
         # Both HASH and JSON index tags (tags TAG SEPARATOR ","), so every query
         # category — including tag predicates — is valid for both formats.
         query_categories = ["baseline", "phrase", "and", "or", "not", "tag",
-                            "numeric", *NUMERIC_QUERY_GROUPS, "all"]
+                            *TAG_QUERY_GROUPS, "numeric", *NUMERIC_QUERY_GROUPS, "all"]
         if args.missing_fields:
             query_categories += MISSING_QUERY_GROUPS
-        for category in query_categories:
-            query_file = args.output_dir / f"{args.dataset_name}.redisearch.commands.BENCH.QUERY_{category}.csv"
-            generate_query_commands(query_file, category, args.index_name, args.num_queries)
+        write_query_categories(args.output_dir, args.dataset_name, args.index_name,
+                               args.num_queries, query_categories)
 
     print(f"\n{'='*70}")
     print(f"✓ Dataset generation complete!")
