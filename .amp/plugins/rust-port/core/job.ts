@@ -14,7 +14,7 @@
 import { createHash } from 'node:crypto';
 import type { CheckResult } from './checks.ts';
 import type { Size } from './diff.ts';
-import type { Plan } from './plan.ts';
+import { planParts, type Amendment, type Plan } from './plan.ts';
 import type { PR, Stage } from './ports.ts';
 
 /** Assessments a job may run before an operator grants more. */
@@ -57,6 +57,7 @@ export interface Job<X = {}> {
   planReviewed?: string;
   /** The threads that reviewed the plan, asked again about each amendment. */
   planReviewers?: { reviewer: string; thread?: string }[];
+  amendments?: Amendment[];
   /** {@link progressMark} at the last automatic continuation. */
   continued?: string;
   retro?: Retro;
@@ -73,6 +74,8 @@ export interface Evidence {
   checks: CheckResult[];
   /** Empty when a check failed, because then the reviewers do not run. */
   reviewers: { reviewer: string; thread?: string }[];
+  /** Number of amendments the reviewers had seen for this assessment. */
+  amendments?: number;
   size: Size;
 }
 
@@ -221,6 +224,17 @@ export const stageOrder = (job: Job): Stage[] => Object.keys(job.plan.stages);
 export const previousStage = (job: Job, stage: Stage): Stage | undefined =>
   stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
 
+/** Admission depends on the header and the stage's prefix, never on a later part. */
+export const stagePlanHash = (job: Job, stage: Stage): string => {
+  const parts = planParts(job.plan);
+  return hash(
+    parts.header,
+    ...stageOrder(job)
+      .slice(0, stageOrder(job).indexOf(stage) + 1)
+      .map((s) => parts[s]),
+  );
+};
+
 /** Whether the stage was admitted with nothing to change, as its base. */
 export const unchanged = (job: Job, stage: Stage): boolean =>
   !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
@@ -229,7 +243,7 @@ export const unchanged = (job: Job, stage: Stage): boolean =>
 export function isAdmitted(job: Job, stage: Stage): boolean {
   const admission = job.admitted[stage];
   const prev = previousStage(job, stage);
-  if (admission?.plan !== job.planHash) return false;
+  if (admission?.plan !== stagePlanHash(job, stage)) return false;
   return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev]!.candidate);
 }
 
@@ -239,11 +253,9 @@ export const evidenceKey = (stage: Stage, o: { candidate: string; base: string; 
 
 export const passed = (evidence: Evidence) => evidence.checks.every((c) => !c.problem);
 
-/** The stage's reviewed evidence under the current plan, oldest first. */
+/** The stage's reviewed evidence, including before amendments, oldest first. */
 export const reviewedEvidence = (state: State, stage: Stage) =>
-  Object.values(state.evidence).filter(
-    (e) => e.stage === stage && e.plan === state.job.planHash && e.reviewers.length,
-  );
+  Object.values(state.evidence).filter((e) => e.stage === stage && e.reviewers.length);
 
 /**
  * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
@@ -466,6 +478,13 @@ export function runReport(state: State): string {
       ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`),
       ...job.retro.improvements.map(
         (i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`,
+      ),
+    );
+  if (job.amendments?.length)
+    lines.push(
+      '\n### Plan amendments\n',
+      ...job.amendments.map(
+        (a) => `- ${a.reason} (${a.parts.join(', ')})\n\n\`\`\`diff\n${a.diff}\n\`\`\``,
       ),
     );
   return lines.join('\n');

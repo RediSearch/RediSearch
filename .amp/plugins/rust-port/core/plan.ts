@@ -12,6 +12,7 @@
  * the prose reviewers and PRs show of it.
  */
 import type { Check } from './checks.ts';
+import { isDeepStrictEqual } from 'node:util';
 import type { Profile, Stage } from './ports.ts';
 
 /** A test named as evidence: `name` is defined in the file at `path` from `stage` on. */
@@ -48,6 +49,48 @@ export type Plan<X = {}> = X & {
 };
 
 type Languages = Profile['languages'];
+
+/** The whole header and the ordered stage parts; every non-stage field belongs to the header. */
+export function planParts(plan: Plan): Record<string, unknown> {
+  const { stages, ...header } = plan;
+  return { header, ...stages };
+}
+
+/** A replacement-part amendment, retained for reviewers and the PR record. */
+export interface Amendment {
+  reason: string;
+  parts: string[];
+  diff: string;
+}
+
+/** Only changed parts, with unchanged leading and trailing lines omitted from each diff. */
+export function planChange(before: Plan, after: Plan, reason: string): Amendment {
+  const old = planParts(before);
+  const next = planParts(after);
+  const parts = Object.keys(next).filter((part) => !isDeepStrictEqual(old[part], next[part]));
+  const diff = parts
+    .map((part) => {
+      const a = JSON.stringify(old[part], null, 2).split('\n');
+      const b = JSON.stringify(next[part], null, 2).split('\n');
+      let start = 0;
+      while (start < a.length && start < b.length && a[start] === b[start]) start++;
+      let endA = a.length;
+      let endB = b.length;
+      while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+        endA--;
+        endB--;
+      }
+      return [
+        `--- ${part}`,
+        `+++ ${part}`,
+        `@@ -${start + 1},${endA - start} +${start + 1},${endB - start} @@`,
+        ...a.slice(start, endA).map((line) => `-${line}`),
+        ...b.slice(start, endB).map((line) => `+${line}`),
+      ].join('\n');
+    })
+    .join('\n\n');
+  return { reason, parts, diff };
+}
 
 const blank = (text: unknown) => typeof text !== 'string' || !text.trim();
 const sides = (languages: Languages) => [languages.from, languages.to].map((l) => l.toLowerCase());

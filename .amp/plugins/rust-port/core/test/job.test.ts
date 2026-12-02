@@ -19,6 +19,7 @@ import {
   hash,
   blocksAdmission,
   isAdmitted,
+  stagePlanHash,
   newState,
   outstanding,
   passed,
@@ -42,8 +43,12 @@ const prs = (f: Finding) => f.replies?.map((r) => r.pr);
 
 function admitted(): State {
   const state = fresh();
-  state.job.admitted.a = { candidate: 'rust-1', base: 'main', plan: state.job.planHash };
-  state.job.admitted.b = { candidate: 'swap-1', base: 'rust-1', plan: state.job.planHash };
+  state.job.admitted.a = { candidate: 'rust-1', base: 'main', plan: stagePlanHash(state.job, 'a') };
+  state.job.admitted.b = {
+    candidate: 'swap-1',
+    base: 'rust-1',
+    plan: stagePlanHash(state.job, 'b'),
+  };
   return state;
 }
 
@@ -67,7 +72,7 @@ describe('admission', () => {
 
   test('amending the plan invalidates every stage', () => {
     const { job } = admitted();
-    job.planHash = hash('amended');
+    job.plan = { ...job.plan, structure: 'amended' };
     assert.deepEqual([isAdmitted(job, 'a'), isAdmitted(job, 'b')], [false, false]);
   });
 
@@ -302,7 +307,7 @@ test('the run record counts assessments and findings, and ends in the retrospect
   assert.match(run(), /Closed: 1 fixed, 0 no-change/);
   assert.doesNotMatch(run(), /Retrospective/);
   // An amendment invalidates the admissions it leaves in place.
-  state.job.planHash = hash('amended');
+  state.job.plan = { ...state.job.plan, structure: 'amended' };
   assert.match(run(), /`b` assessed 0 times\./);
   const evidence = [{ finding: 'F1' }];
   state.job.retro = {

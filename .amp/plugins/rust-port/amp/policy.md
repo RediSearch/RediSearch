@@ -1,6 +1,6 @@
 # Port worker policy: Amp
 
-The operations of the core policy are tools named `port_<operation>`: `port_plan`, `port_claim`,
+The operations of the core policy are tools named `port_<operation>`: `port_plan`, `port_amend`, `port_claim`,
 `port_close`, `port_findings`, `port_blocked` and `port_retro`.
 
 ## One thread per job
