@@ -21,11 +21,13 @@
 
 mod dictionary;
 mod error;
+mod gc;
 mod index;
 mod query;
 
 pub use dictionary::Dictionary;
 pub use error::IndexError;
+pub use gc::{NodeGc, Prefix, RemovedRecords, prefix_of, scan_node};
 pub use index::{CompositeIndex, IndexDelta, Record, Stats, Value};
 pub use query::{LeafPlan, NumberRange, PlanError};
 // What a schema is made of, and the largest it can be.

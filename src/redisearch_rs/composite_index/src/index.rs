@@ -7,12 +7,16 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
+use inverted_index::DocLiveness;
 use inverted_index::codec::tuple::{KeyError, KeyShape, Slot, SlotKind};
-use numeric_range_tree::{TupleKey, TupleRangeTree};
+use numeric_range_tree::{
+    CompactIfSparseResult, NodeIndex, SingleNodeGcResult, TupleKey, TupleRangeTree,
+};
 use rqe_core::DocId;
 
+use crate::gc::{NodeGc, Prefix, prefix_of};
 use crate::{Dictionary, IndexError};
 
 /// One attribute of a record, as the index stores it.
@@ -66,9 +70,9 @@ pub struct CompositeIndex {
     shape: KeyShape,
     /// One per attribute: `Some` for a TAG attribute.
     dictionaries: Vec<Option<Dictionary>>,
-    /// The ordinals of every TAG attribute of a record, `0` for a NUMERIC one, for each
-    /// distinct combination a record has been indexed under.
-    prefixes: HashSet<[u32; KeyShape::MAX_SLOTS]>,
+    /// The records of each combination of TAG values (see [`Prefix`]) that has any, those of
+    /// retired documents included until they are collected.
+    prefixes: HashMap<Prefix, u64>,
 }
 
 impl CompositeIndex {
@@ -87,7 +91,7 @@ impl CompositeIndex {
                 .iter()
                 .map(|kind| (*kind == SlotKind::Tag).then(Dictionary::default))
                 .collect(),
-            prefixes: HashSet::new(),
+            prefixes: HashMap::new(),
         })
     }
 
@@ -145,6 +149,13 @@ impl CompositeIndex {
         self.tree.num_entries()
     }
 
+    /// The records the counts of [`Stats::distinct_prefixes`] hold: those of every
+    /// combination of TAG values. It equals [`num_records`](Self::num_records) except where
+    /// a garbage collection removed records it could not count, which it never undercounts.
+    pub fn counted_records(&self) -> u64 {
+        self.prefixes.values().sum()
+    }
+
     /// The field's statistics.
     pub fn stats(&self) -> Stats {
         let dictionaries: usize = self
@@ -153,7 +164,7 @@ impl CompositeIndex {
             .flatten()
             .map(Dictionary::memory_usage)
             .sum();
-        let prefixes = self.prefixes.capacity() * std::mem::size_of::<[u32; KeyShape::MAX_SLOTS]>();
+        let prefixes = self.prefixes.capacity() * std::mem::size_of::<(Prefix, u64)>();
         Stats {
             records: self.tree.num_entries(),
             distinct_prefixes: self.prefixes.len(),
@@ -237,10 +248,8 @@ impl CompositeIndex {
         }
 
         let mut keys = Vec::with_capacity(records.len());
-        let mut prefixes = Vec::with_capacity(records.len());
         for (r, record) in records.iter().enumerate() {
             let mut slots = [Slot::Numeric(0.0); KeyShape::MAX_SLOTS];
-            let mut prefix = [0; KeyShape::MAX_SLOTS];
             for (attribute, value) in record.iter().enumerate() {
                 slots[attribute] = match *value {
                     Value::Tag(tag) => {
@@ -250,7 +259,6 @@ impl CompositeIndex {
                         let ordinal = dictionary
                             .intern(tag)
                             .ok_or(IndexError::OrdinalsExhausted { attribute })?;
-                        prefix[attribute] = ordinal;
                         Slot::Tag(ordinal)
                     }
                     // `+ 0.0` stores `-0.0` as the `0.0` the numeric encoding makes of it.
@@ -260,7 +268,6 @@ impl CompositeIndex {
             let key = TupleKey::new(&slots[..self.shape.len()])
                 .map_err(|source| IndexError::InvalidKey { record: r, source })?;
             keys.push(key);
-            prefixes.push(prefix);
         }
         // One entry per distinct key: a record repeated in a document adds nothing.
         keys.sort_unstable();
@@ -274,8 +281,101 @@ impl CompositeIndex {
             delta.records += i64::from(added.num_records_delta);
             delta.size_delta += added.size_delta;
             delta.block_delta += i64::from(added.block_count_delta);
+            // Not skipped: the document id was checked above, and a document may repeat in
+            // a tree of multivalued documents.
+            self.count_records(prefix_of(key), 1);
         }
-        self.prefixes.extend(prefixes);
         Ok(delta)
+    }
+
+    /// Count `n` more records under `prefix`, for the combination and for each of its TAG
+    /// values.
+    fn count_records(&mut self, prefix: Prefix, n: u64) {
+        *self.prefixes.entry(prefix).or_insert(0) += n;
+        for (attribute, dictionary) in self.dictionaries.iter_mut().enumerate() {
+            if let Some(dictionary) = dictionary {
+                dictionary.add_records(prefix[attribute], n);
+            }
+        }
+    }
+
+    /// Count `removed` records fewer, as garbage collection took them out of the tree.
+    ///
+    /// A combination or a value left without records stops being counted, but keeps its
+    /// ordinal; see [`Dictionary`]. Never counts a combination below zero: counting too many
+    /// records is harmless, as the counts only report, while counting too few would
+    /// report a series gone that still has records.
+    fn forget_records(&mut self, removed: &[(Prefix, u64)]) {
+        for (prefix, n) in removed {
+            let Some(count) = self.prefixes.get_mut(prefix) else {
+                continue;
+            };
+            let n = (*n).min(*count);
+            *count -= n;
+            if *count == 0 {
+                self.prefixes.remove(prefix);
+            }
+            for (attribute, dictionary) in self.dictionaries.iter_mut().enumerate() {
+                if let Some(dictionary) = dictionary {
+                    dictionary.remove_records(prefix[attribute], n);
+                }
+            }
+        }
+        // A table keeps the capacity of its largest size, which the field reports as memory.
+        if self.prefixes.len() * 4 < self.prefixes.capacity() {
+            self.prefixes.shrink_to_fit();
+        }
+    }
+
+    /// Apply the delta of the node `node_idx`, a scan of the tree as it was, to the tree and
+    /// to the counts of the records.
+    ///
+    /// Returns what the tree reports, or `None` when the node is no longer in the tree.
+    /// `live` is as for [`RangeTree::apply_gc_to_node_with`](numeric_range_tree::RangeTree).
+    ///
+    /// The counts follow the tree: a record is subtracted only if the tree removed it. The
+    /// delta of the last block is dropped when the block grew since the scan, and replaced by
+    /// a rescan when `live` is given; neither leaves a count that is certain, so the records
+    /// of the last block are subtracted only from a delta that applied whole, and are left
+    /// counted otherwise. A record left counted is never a wrong answer, and one a later
+    /// scan finds is not subtracted twice, since the tree no longer holds it.
+    ///
+    /// The delta of an internal node removes no record of its own: the entries of the tree
+    /// are in its leaves.
+    pub fn apply_node_gc(
+        &mut self,
+        node_idx: NodeIndex,
+        gc: NodeGc,
+        live: Option<&dyn DocLiveness>,
+    ) -> Option<SingleNodeGcResult> {
+        let NodeGc { delta, removed } = gc;
+        let counts_records = delta.scanned_leaf && self.tree.try_node(node_idx)?.is_leaf();
+        let result = self.tree.apply_gc_to_node_with(node_idx, delta, live)?;
+        if !counts_records {
+            return Some(result);
+        }
+
+        let info = result.index_gc_info;
+        let settled = removed.settled_total();
+        let whole = settled + removed.last_block_total();
+        if info.rescanned_last_block {
+            // Its blocks but the last were applied as scanned; the last is what a rescan
+            // kept, which the scan did not count.
+            self.forget_records(&removed.settled);
+        } else if info.ignored_last_block {
+            if info.entries_removed as u64 == settled {
+                self.forget_records(&removed.settled);
+            }
+        } else if info.entries_removed as u64 == whole {
+            self.forget_records(&removed.settled);
+            self.forget_records(&removed.last_block);
+        }
+        Some(result)
+    }
+
+    /// Trim the empty leaves of the tree, and compact it, if enough of them are empty; see
+    /// [`RangeTree::compact_if_sparse`](numeric_range_tree::RangeTree::compact_if_sparse).
+    pub fn compact_if_sparse(&mut self) -> CompactIfSparseResult {
+        self.tree.compact_if_sparse()
     }
 }
