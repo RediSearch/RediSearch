@@ -121,6 +121,7 @@ fn results(leaf: ConstantLeaf) -> Vec<LeafResult> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "exhaustive over every case: too slow under Miri")]
 fn bound_covers_every_document_the_leaf_can_score() {
     let max_doc_score = SCORES.into_iter().fold(f32::MIN, f32::max);
     for scorer in BOUNDED {
@@ -175,6 +176,7 @@ fn score_and_max() -> impl Strategy<Value = (f32, f32)> {
 
 proptest! {
     #[test]
+    #[cfg_attr(miri, ignore = "proptest calls getcwd, which Miri forbids")]
     fn bound_covers_generated_documents(
         scorer in bounded_scorer(),
         (leaf, r) in leaf_result(),
