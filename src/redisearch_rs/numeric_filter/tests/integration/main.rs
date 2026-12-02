@@ -10,9 +10,6 @@
 use numeric_filter::{
     Bound, Inclusivity, Inclusivity::*, Side, Side::*, Sign, Sign::*, parse_bound,
 };
-
-// The generated tests below only run outside Miri's isolation.
-#[cfg(not(miri))]
 use proptest::prelude::*;
 
 fn endpoint(text: &[u8], side: Side, sign: Sign) -> (f64, Inclusivity) {
@@ -20,9 +17,14 @@ fn endpoint(text: &[u8], side: Side, sign: Sign) -> (f64, Inclusivity) {
     (parsed.value, parsed.inclusivity)
 }
 
-// Proptest uses randomness and filesystem persistence outside Miri's isolation.
-#[cfg(not(miri))]
 proptest::proptest! {
+    // Miri isolation cannot access proptest's persistence files; cap trials for its time budget.
+    #![proptest_config(if cfg!(miri) {
+        ProptestConfig { cases: 4, failure_persistence: None, ..ProptestConfig::default() }
+    } else {
+        ProptestConfig::default()
+    })]
+
     #[test]
     fn signed_decimal_bounds_round_to_binary64(value in any::<f64>().prop_filter("finite", |x| x.is_finite())) {
         for text in [format!("{value:e}"), format!("{value:.17e}")] {
