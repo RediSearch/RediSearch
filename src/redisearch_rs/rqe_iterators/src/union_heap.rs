@@ -159,6 +159,11 @@ impl<'query, Rf: Ref, I, const QUICK_EXIT: bool> RawUnionHeap<'query, Rf, I, QUI
     pub fn child_at(&self, idx: usize) -> Option<&I> {
         self.children.get(idx)
     }
+
+    /// Returns every child still held, in storage order.
+    pub fn children(&self) -> Vec<&I> {
+        self.children.iter().collect()
+    }
 }
 
 impl<'index, I, const QUICK_EXIT: bool> UnionHeap<'index, I, QUICK_EXIT>

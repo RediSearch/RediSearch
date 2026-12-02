@@ -188,7 +188,9 @@ static double scoreNaN(const ScoringFunctionArgs *, const RSIndexResult *,
 // for.
 class ScoreThresholdChainTest : public EmptyIndexTest {
  protected:
-  static constexpr size_t kDocs = 20;
+  // Above the sorter's initial heap capacity (SORTER_HEAP_INITIAL_CAPACITY, 1024), so a test can
+  // make the heap grow.
+  static constexpr size_t kDocs = 2200;
   RLookup lookup = RLookup_New();
 
   void SetUp() override {
@@ -264,6 +266,18 @@ TEST_F(ScoreThresholdChainTest, reachesTheRootThroughScorerProfileAndMetrics) {
   EXPECT_EQ(thresholdReads, n - k + 1);
   EXPECT_EQ(lastThreshold, (double)(n - k + 1));
   EXPECT_EQ(qctx.minCompetitiveScore, (double)(n - k + 1));
+}
+
+// The heap starts at 1024, below K = 2000, and grows to it: the threshold appears only once it holds K rows, not
+// when it fills its current capacity.
+TEST_F(ScoreThresholdChainTest, growingHeapPublishesOnlyOnceItHoldsK) {
+  const size_t n = kDocs, k = 2000;
+  pushIndex(n);
+  push(newScorer());
+  push(RPSorter_NewByScore(k, NULL, true));
+  drain();
+  EXPECT_EQ(thresholdReads, n - k + 1);
+  EXPECT_EQ(lastThreshold, (double)(n - k + 1));
 }
 
 // A RAM root reports no bounds, so its index RP never reads the threshold: a full heap does not

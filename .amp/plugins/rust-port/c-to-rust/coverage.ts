@@ -79,13 +79,12 @@ export async function judgeCoverage(
     return { problem: `has no coverage of ${missing.join(', ')}: is it compiled into the module?` };
   const rows = sources.map((s) => {
     const lines = [...files.get(s)!].sort(([a], [b]) => a - b);
-    const total = lines.length;
     const uncovered = lines.filter(([, n]) => n === 0).map(([line]) => line);
-    const covered = total - uncovered.length;
+    const covered = lines.length - uncovered.length;
     const ranges = lineRanges(uncovered);
     const listed = ranges.slice(0, MAX_RANGES).join(', ');
     const more = ranges.length > MAX_RANGES ? ` and ${ranges.length - MAX_RANGES} more` : '';
-    return `| \`${s}\` | ${covered}/${total} | ${((100 * covered) / total).toFixed(1)}% | ${listed || 'none'}${more} |`;
+    return `| \`${s}\` | ${covered}/${lines.length} | ${((100 * covered) / lines.length).toFixed(1)}% | ${listed || 'none'}${more} |`;
   });
   return {
     report: `### Flow test coverage

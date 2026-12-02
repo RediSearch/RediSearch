@@ -41,8 +41,8 @@
 //! # Ownership
 //!
 //! All children — including those outside the active window — are kept
-//! alive in the `Vec`. Profile display queries children dynamically
-//! via [`UnionTrimmed::child_at`], so trimmed-away children must remain
+//! alive in the `Vec`. Profile display lists them through
+//! [`UnionTrimmed::children`], so trimmed-away children must remain
 //! accessible even though they are inactive.
 
 use index_result::{RSIndexResult, RawIndexResult};
@@ -157,6 +157,11 @@ impl<'query, Rf: Ref, I> RawUnionTrimmed<'query, Rf, I> {
     /// Returns `None` if the index is out of range.
     pub fn child_at(&self, idx: usize) -> Option<&I> {
         self.children.get(idx)
+    }
+
+    /// Returns every child still held, in storage order.
+    pub fn children(&self) -> Vec<&I> {
+        self.children.iter().collect()
     }
 }
 

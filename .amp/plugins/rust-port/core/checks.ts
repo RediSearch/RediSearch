@@ -64,6 +64,7 @@ export const readLog = async (path: string) =>
  */
 export async function runChecks(run: CheckEnv, checks: Check[]): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
+  const { root, plan } = run;
   for (const [index, check] of checks.entries()) {
     const log = join(run.dir, `check-${index}-${check.kind}.log`);
     const started = Date.now();
@@ -74,12 +75,7 @@ export async function runChecks(run: CheckEnv, checks: Check[]): Promise<CheckRe
         ? { problem: 'timed out' }
         : exitCode !== 0
           ? { problem: `exited ${exitCode}` }
-          : await run.judges[check.kind]?.({
-              check: result,
-              log: await readLog(log),
-              root: run.root,
-              plan: run.plan,
-            });
+          : await run.judges[check.kind]?.({ check: result, log: await readLog(log), root, plan });
     Object.assign(result, verdict);
     run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
     results.push(result);

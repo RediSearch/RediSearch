@@ -260,6 +260,7 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
         return NULL;
       }
       RS_ASSERT(q->sctx->limits);
+      // PARAM_VEC borrows the executing AREQ's held argv, released after the iterator tree.
       return NewVectorTopKIterator(vecsim, vq->knn.vector, blobSize, &qParams, vq->knn.k,
                                    q->opts->flags & Search_CanSkipRichResults, child_it,
                                    q->sctx->limits, q->sctx, &filterCtx);

@@ -144,6 +144,7 @@ impl MockData {
             resume_reseeks_past_end: false,
             revalidate_reseeks_to: None,
             revalidate_moves_in_place: false,
+            profile_label: c"MOCK",
             drop_count: 0,
             suspended_drop_count: 0,
         })))
@@ -195,6 +196,12 @@ impl MockData {
     /// object.
     pub fn set_revalidate_moves_in_place(&mut self, in_place: bool) -> &mut Self {
         self.0.borrow_mut().revalidate_moves_in_place = in_place;
+        self
+    }
+
+    /// Set the `Type` the mock prints in a profile, so a test can tell mocks apart.
+    pub fn set_profile_label(&mut self, label: &'static std::ffi::CStr) -> &mut Self {
+        self.0.borrow_mut().profile_label = label;
         self
     }
 
@@ -330,6 +337,8 @@ struct MockDataInternal {
     /// If true, `revalidate` reports `Moved` without moving — see
     /// [`MockData::set_revalidate_moves_in_place`].
     revalidate_moves_in_place: bool,
+    /// See [`MockData::set_profile_label`].
+    profile_label: &'static std::ffi::CStr,
     /// See [`MockData::drop_count`].
     drop_count: usize,
     /// See [`MockData::suspended_drop_count`].
@@ -681,7 +690,7 @@ impl<const N: usize> rqe_iterators::profile_print::ProfilePrint for Mock<'_, N> 
         map: &mut redis_reply::MapBuilder<'_>,
         _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
     ) {
-        map.kv_simple_string(c"Type", c"MOCK");
+        map.kv_simple_string(c"Type", self.data.0.borrow().profile_label);
     }
 }
 
@@ -1215,7 +1224,7 @@ impl<const N: usize> rqe_iterators::profile_print::ProfilePrint for MockSuspende
         map: &mut redis_reply::MapBuilder<'_>,
         _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
     ) {
-        map.kv_simple_string(c"Type", c"MOCK");
+        map.kv_simple_string(c"Type", self.data.0.borrow().profile_label);
     }
 }
 

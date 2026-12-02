@@ -70,6 +70,8 @@ extern "C" {
  *    evaluation, as required by [`QueryEvalContext::new`]. Until the document
  *    key map is ready, the caller must also hold the GIL for metadata lookup.
  * 4. `status` must be a non-null pointer to a valid [`QueryError`].
+ * 5. The raw blobs of KNN nodes must meet the lifetime requirement of
+ *    [`QueryEvalContext::new`].
  *
  * Together these are exactly the invariants documented on
  * [`QueryEvalContext::new`] for the assembled context, which remains valid for
