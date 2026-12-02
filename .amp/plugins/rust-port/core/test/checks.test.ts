@@ -12,34 +12,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { testRan, runChecks, type CheckEnv } from '../checks.ts';
+import type { Plan } from '../plan.ts';
 import type { Vcs } from '../ports.ts';
 
 async function run(judges: CheckEnv['judges'] = {}): Promise<CheckEnv> {
   const dir = await mkdtemp(join(tmpdir(), 'checks-'));
-  const vcs = {} as Vcs;
   return {
-    root: dir,
-    dir,
-    vcs,
+    ...{ root: dir, dir, vcs: {} as Vcs, plan: {} as Plan, vars: {}, judges, debug: () => {} },
     signal: new AbortController().signal,
-    vars: {},
-    judges,
-    debug: () => {},
   };
 }
 
 test('checks stop at the first that exits non-zero', async () => {
   const checks = ['true', 'exit 3', 'true'].map((command) => ({ kind: 'test', command }));
-  const results = await runChecks(await run(), checks);
-  assert.deepEqual(
-    results.map((r) => r.exitCode),
-    [0, 3],
-  );
+  const exitCodes = (await runChecks(await run(), checks)).map((r) => r.exitCode);
+  assert.deepEqual(exitCodes, [0, 3]);
 });
 
 test('a check that exits 0 is judged by its kind from its log, and stops the rest on a problem', async () => {
   const judges = {
-    miri: ({ log }: { log: string }) => (log.includes('0 tests') ? 'ran nothing' : undefined),
+    miri: ({ log }: { log: string }) => ({
+      problem: log.includes('0 tests') ? 'ran nothing' : undefined,
+      report: 'No tests were measured.',
+    }),
   };
   const checks = [
     { kind: 'test', command: 'echo 0 tests' },
@@ -47,10 +42,9 @@ test('a check that exits 0 is judged by its kind from its log, and stops the res
     { kind: 'lint', command: 'true' },
   ];
   const results = await runChecks(await run(judges), checks);
-  assert.deepEqual(
-    results.map((r) => r.problem),
-    [undefined, 'ran nothing'],
-  );
+  const problems = results.map((r) => r.problem);
+  assert.deepEqual(problems, [undefined, 'ran nothing']);
+  assert.equal(results[1].report, 'No tests were measured.');
 });
 
 test('a test ran if some check ran it, not if every check ignored or skipped it', () => {

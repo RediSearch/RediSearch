@@ -410,7 +410,7 @@ static void ProcessKNNSearchResult(searchResult *res, searchReducerCtx *rCtx, do
     scoredSearchResultWrapper *resWrapper = rm_malloc(sizeof(scoredSearchResultWrapper));
     resWrapper->result = res;
     resWrapper->score = score;
-    heap_offerx(knnCtx->pq, resWrapper);
+    heap_offer(&knnCtx->pq, resWrapper);
   } else {
     // Check for upper bound
     scoredSearchResultWrapper tmpWrapper;
@@ -551,6 +551,16 @@ static void debugCheckAndPauseBeforeReduce(searchReducerCtx *rCtx) {
 }
 #endif
 
+// The reducer heaps keep up to offset+limit (or K) results. Neither is bounded by MAXSEARCHRESULTS
+// on the coordinator (K only by MAX_KNN_K), so the heaps start at most this large and grow as shard
+// results arrive.
+#define COORD_HEAP_INITIAL_CAPACITY 1024
+
+// The heap grows on insert, so its capacity is not the bound; read it from the request.
+static inline bool reducerHeapHasRoom(const searchReducerCtx *rCtx) {
+  return (long long)heap_count(rCtx->pq) < rCtx->searchCtx->requestedResultsCount;
+}
+
 static void processSearchReplyResult(searchResult *res, searchReducerCtx *rCtx) {
 #ifdef ENABLE_ASSERT
   debugCheckAndPauseBeforeReduce(rCtx);
@@ -569,8 +579,8 @@ static void processSearchReplyResult(searchResult *res, searchReducerCtx *rCtx) 
   rCtx->cachedResult = NULL;
 
   // TODO: minmax_heap?
-  if (heap_count(rCtx->pq) < heap_size(rCtx->pq)) {
-    heap_offerx(rCtx->pq, res);
+  if (reducerHeapHasRoom(rCtx)) {
+    heap_offer(&rCtx->pq, res);
   } else {
     searchResult *smallest = heap_peek(rCtx->pq);
     int c = cmp_results(res, smallest, rCtx->searchCtx);
@@ -681,8 +691,8 @@ static void knnPostProcess(searchReducerCtx *rCtx) {
       scoredSearchResultWrapper *wrappedResult = heap_poll(reducerSpecialCaseCtx->knn.pq);
       searchResult *res = wrappedResult->result;
       rm_free(wrappedResult);
-      if (heap_count(rCtx->pq) < heap_size(rCtx->pq)) {
-        heap_offerx(rCtx->pq, res);
+      if (reducerHeapHasRoom(rCtx)) {
+        heap_offer(&rCtx->pq, res);
       } else {
         searchResult *smallest = heap_peek(rCtx->pq);
         int c = cmp_results(res, smallest, rCtx->searchCtx);
@@ -696,7 +706,7 @@ static void knnPostProcess(searchReducerCtx *rCtx) {
       }
     }
     // `shouldSort`: ProcessKNNSearchReply never accumulated the shards'
-    // total_results, it only fed the K-bounded knn.pq. rCtx->pq is sized
+    // total_results, it only fed the K-bounded knn.pq. rCtx->pq is bounded by
     // MAX(K, offset+count) on this path (see setKNNSpecialCase), so the merge
     // above dropped nothing and its count is exactly the number of matching
     // documents, min(K, global matches).
@@ -704,7 +714,7 @@ static void knnPostProcess(searchReducerCtx *rCtx) {
   } else {
     // SORTBY by the distance field: processSearchReply already summed each
     // shard's total_results, i.e. sum_i min(K, matches_i). rCtx->pq here is only
-    // a response window sized MIN(K, offset+count), so its count is not a hit
+    // a response window bounded by MIN(K, offset+count), so its count is not a hit
     // count. Clamping the sum to K is exact: if every shard has at most K
     // matches the sum *is* the global match count, and otherwise both the sum
     // and the global match count are >= K.
@@ -792,6 +802,10 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
 
     RedisModule_ReplyKV_Array(reply, "results");  // >results
 
+#ifdef ENABLE_ASSERT
+    if (!req->serializeInReplyCallback) SyncPoint_Wait("CoordSearchReplyStarted");
+#endif
+
     // id, the optional sections below, and the trailing "values" placeholder.
     const size_t entries = 2 + req->withScores + req->withPayload +
                            (req->withSortingKeys && req->withSortby) + !req->noContent;
@@ -840,6 +854,10 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
   else  // RESP2
   {
     RedisModule_Reply_LongLong(reply, rCtx->totalReplies);
+
+#ifdef ENABLE_ASSERT
+    if (!req->serializeInReplyCallback) SyncPoint_Wait("CoordSearchReplyStarted");
+#endif
 
     for (pos = rCtx->searchCtx->offset; pos < qlen && pos < num; pos++) {
       searchResult *res = results[pos];
@@ -950,6 +968,52 @@ void sendSearchResults_EmptyResults(RedisModule_Reply *reply, searchRequestCtx *
   }
 }
 
+// Replies with the request's stored error, or with its reduced results, which it consumes.
+// The error stays stored for the reply callback's accounting.
+// ctx must target the client or its blocked-client reply buffer.
+static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
+  struct MRCtx *mrctx = req->mrctx;
+  QueryError *err = &req->base.reply.err;
+  if (QueryError_HasError(err)) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(err));
+    return;
+  }
+  if (MRCtx_GetNumReplied(mrctx) == 0) {
+    // Can happen in a topology error, before or after we sent the command to the cluster
+    RedisModule_ReplyWithError(ctx, "Could not send query to cluster");
+    return;
+  }
+
+  searchReducerCtx *rCtx = req->rctx;
+  // If NumReplied > 0 we expect ReducerCtx to be initialized
+  RS_ASSERT(rCtx);
+
+  RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
+  // A worker context opened after the client left reports RESP2 whatever the command used,
+  // while the shard replies and the blocked client's reply buffer keep the dispatch protocol.
+  reply->resp3 = MRCtx_GetCommandProtocol(mrctx) == 3;
+  if (req->profileArgs > 0) {
+    profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
+                       &req->profileClock, rs_wall_clock_now_ns());
+  } else {
+    sendSearchResults(reply, rCtx);
+  }
+  RedisModule_EndReply(reply);
+}
+
+void CoordSearchReducer_ReplyFromBackground(searchRequestCtx *req) {
+  if (req->serializeInReplyCallback ||
+      QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    return;
+  }
+  RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(MRCtx_GetBlockedClient(req->mrctx));
+  serializeSearchReply(ctx, req);
+  RedisModule_FreeThreadSafeContext(ctx);
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("CoordSearchReplySerialized");
+#endif
+}
+
 static void searchResultReducer_wrapper(void *mc_v) {
   struct MRCtx *mc = mc_v;
   searchRequestCtx *req = MRCtx_GetPrivData(mc);
@@ -1058,7 +1122,7 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   getReplyOffsets(rCtx->searchCtx, &rCtx->offsets);
 
   // Init results heap.
-  num = req->requestedResultsCount;
+  num = MIN(req->requestedResultsCount, COORD_HEAP_INITIAL_CAPACITY);
   rCtx->pq = rm_malloc(heap_sizeof(num));
   heap_init(rCtx->pq, cmp_results, req, num);
 
@@ -1074,8 +1138,9 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
         rCtx->postProcess = (postProcessReplyCB)knnPostProcess;
         rCtx->reduceSpecialCaseCtxKnn = knnCtx;
         if (knnCtx->knn.shouldSort) {
-          knnCtx->knn.pq = rm_malloc(heap_sizeof(knnCtx->knn.k));
-          heap_init(knnCtx->knn.pq, cmp_scored_results, NULL, knnCtx->knn.k);
+          size_t knnInitial = MIN(knnCtx->knn.k, COORD_HEAP_INITIAL_CAPACITY);
+          knnCtx->knn.pq = rm_malloc(heap_sizeof(knnInitial));
+          heap_init(knnCtx->knn.pq, cmp_scored_results, NULL, knnInitial);
           rCtx->processReply = (processReplyCB)ProcessKNNSearchReply;
           break;
         }
@@ -1154,6 +1219,10 @@ cleanup:
     searchReqCtx_SetExecutionStage(req, QUERY_TIMEOUT_STAGE_REPLY);
   }
 
+  if (!fromTimeout) {
+    CoordSearchReducer_ReplyFromBackground(req);
+  }
+
   if (bc && !fromTimeout && !QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
     RedisModule_BlockedClientMeasureTimeEnd(bc);
   }
@@ -1173,37 +1242,25 @@ int CoordSearchReducer_Reply(RedisModuleCtx *ctx, RedisModuleString **argv, int 
     searchRequestCtx *req = QueryRequest_GetSearch(request);
     struct MRCtx *mrctx = req->mrctx;
 
-    // Check if we have an error and return it
+    if (req->serializeInReplyCallback) {
+      serializeSearchReply(ctx, req);
+    }
+
     if (QueryError_HasError(&request->reply.err)) {
       // Track error in global statistics
       QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&request->reply.err), 1,
                                          COORD_ERR_WARN);
-      QueryError_ReplyAndClear(ctx, &request->reply.err);
+      QueryError_ClearError(&request->reply.err);
       return REDISMODULE_OK;
     }
 
     if (MRCtx_GetNumReplied(mrctx) == 0) {
-      // Can happen in a topology error, before or after we sent the command to the cluster
-      RedisModule_ReplyWithError(ctx, "Could not send query to cluster");
+      // Zero-send fanout unblocks directly, without a worker to encode the error.
+      if (!req->serializeInReplyCallback) {
+        RedisModule_ReplyWithError(ctx, "Could not send query to cluster");
+      }
       return REDISMODULE_OK;
     }
-
-    searchReducerCtx *rCtx = req->rctx;
-    // If NumReplied > 0 we expect ReducerCtx to be initialized
-    RS_ASSERT(rCtx)
-
-    RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
-
-    if (req->profileArgs > 0) {
-      // Profile command
-      profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
-                         &req->profileClock, rs_wall_clock_now_ns());
-    } else {
-      // Non-profile command
-      sendSearchResults(reply, rCtx);
-    }
-
-    RedisModule_EndReply(reply);
 
     rs_wall_clock_ns_t duration = rs_wall_clock_elapsed_ns(&req->initClock);
     TotalGlobalStats_CountQuery(QEXEC_F_IS_SEARCH, duration);

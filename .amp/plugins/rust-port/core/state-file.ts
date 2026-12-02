@@ -36,8 +36,7 @@ export function stateFile<X>(o: {
 
   async function load(): Promise<State<X> | undefined> {
     const text = await readFile(file, 'utf8').catch((error) => {
-      if (error.code === 'ENOENT') return undefined;
-      throw error;
+      if (error.code !== 'ENOENT') throw error;
     });
     if (text === undefined) return;
     const state = JSON.parse(text);
@@ -81,11 +80,7 @@ export function stateFile<X>(o: {
     enqueue,
 
     /** Hooks must not fail the turn, so an unreadable state means no job. */
-    loadQuietly: () =>
-      load().catch((error) => {
-        debug(`ignoring the state: ${error}`);
-        return undefined;
-      }),
+    loadQuietly: () => load().catch((error) => void debug(`ignoring the state: ${error}`)),
 
     /** Runs `fn` in the queue on the job `thread` owns, and saves it after. */
     withOwnedJob<T>(name: string, thread: string, fn: (state: State<X>) => Promise<T>) {

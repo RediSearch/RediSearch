@@ -19,6 +19,12 @@ void CoordSearchReducer_Free(searchRequestCtx *request);
 /* Schedules reduction while retaining the transport through worker completion. */
 int CoordSearchReducer_Schedule(struct MRCtx *ctx, int count, MRReply **replies);
 
+/* Encodes the request's stored error or reduced results into the blocked client's reply
+ * buffer, for requests that do not serialize in the reply callback. Call it on the worker
+ * that owns result production, before it unblocks the client. A no-op once the timeout
+ * callback has replied: Redis discards the buffer of a client that already left. */
+void CoordSearchReducer_ReplyFromBackground(searchRequestCtx *request);
+
 /* Blocked-client callbacks share the request's result-production claim. */
 int CoordSearchReducer_Reply(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 int CoordSearchReducer_TimeoutFail(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);

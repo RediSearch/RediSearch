@@ -55,12 +55,13 @@
 use std::ptr::NonNull;
 
 use ffi::t_docId;
-use index_result::RSIndexResult;
+use index_result::{RSIndexResult, RawIndexResult};
 use index_spec::IndexSpecReadGuard;
+use ref_mode::{Active, Suspended};
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQEValidateStatus, ResumeOutcome, SkipToOutcome,
-    c2rust,
+    profile_print::{ProfilePrint, ProfilePrintCtx},
 };
 
 /// Concrete-typed active iterator trait — the new shape of
@@ -88,7 +89,7 @@ pub trait RQEIteratorBoxed<'index>: RQEIterator<'index> + 'index {
     /// Transition to the suspended state.
     ///
     /// Must be called while the spec read lock is still held: an implementation may still read
-    /// index memory, as [`CRQEIterator`](c2rust::CRQEIterator) does to snapshot its estimate.
+    /// index memory, as [`CRQEIterator`](crate::c2rust::CRQEIterator) does to snapshot its estimate.
     fn suspend(self: Box<Self>) -> Box<Self::Suspended>;
 }
 
@@ -107,14 +108,18 @@ pub trait RQEIteratorBoxed<'index>: RQEIterator<'index> + 'index {
 /// That is why this trait carries `'query` instead of a `'static` bound: a
 /// suspended iterator holds no live *index* references, but may still borrow
 /// query-pipeline data for `'query`.
-pub trait RQESuspendedIterator<'query> {
+///
+/// It is also [`ProfilePrint`]: `FT.PROFILE`
+/// prints the iterator tree after the query has suspended it, and must not
+/// resume it to do so.
+pub trait RQESuspendedIterator<'query>: ProfilePrint {
     /// The active counterpart this iterator resumes into, parameterised by
     /// the lifetime of the freshly re-acquired read guard.
     ///
     /// `'query: 'index` is required because the retained query-pipeline
     /// borrows must outlive the (shorter) guard window the iterator is
     /// resumed into.
-    type Resumed<'index>: RQEIteratorBoxed<'index>
+    type Resumed<'index>: RQEIteratorBoxed<'index> + ProfilePrint
     where
         'query: 'index;
 
@@ -166,19 +171,16 @@ pub trait RQESuspendedIterator<'query> {
     /// resuming. Used by FFI introspection (`FT.PROFILE` printing) which
     /// is called after the iterator has been suspended at the unlock site.
     ///
-    /// The value is an estimate, so returning a snapshot from construction
-    /// is acceptable — the underlying invariant is that the FFI consumer
-    /// uses it for display only. Default returns 0 for iterators that do
-    /// not maintain a cached estimate.
+    /// The value is an estimate, so returning one cached before the suspend is
+    /// acceptable — the FFI consumer uses it for display only.
     fn num_estimated(&self) -> usize;
 }
 
 /// Dyn-safe sibling of [`RQEIteratorBoxed`].
 ///
-/// You shouldn't implement this trait by hand; the blanket
-/// `impl<T: RQEIteratorBoxed<'index> + 'index> RQEDynIterator<'index> for T` below
-/// produces it for every concrete iterator.
-pub trait RQEDynIterator<'index>: RQEIterator<'index> + 'index {
+/// You shouldn't implement this trait by hand; the blanket impl below produces
+/// it for every concrete [`RQEIteratorBoxed`] that is also [`ProfilePrint`].
+pub trait RQEDynIterator<'index>: RQEIterator<'index> + ProfilePrint + 'index {
     /// Type-erased counterpart of [`RQEIteratorBoxed::suspend`].
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index>;
 }
@@ -188,7 +190,7 @@ pub trait RQEDynIterator<'index>: RQEIterator<'index> + 'index {
 /// As with [`RQEDynIterator`], implementers don't write this directly — the
 /// blanket bridge below produces it from any
 /// `T: RQESuspendedIterator`.
-pub trait RQEDynSuspendedIterator<'query> {
+pub trait RQEDynSuspendedIterator<'query>: ProfilePrint {
     /// Type-erased counterpart of [`RQESuspendedIterator::resume`].
     fn resume<'index>(
         self: Box<Self>,
@@ -223,8 +225,19 @@ pub struct TypeErasedRQESuspendedIterator<'query>(
 
 impl<'index> TypeErasedRQEIterator<'index> {
     /// Wrap a concrete iterator into the type-erased wrapper.
-    pub fn new<I: RQEIteratorBoxed<'index> + 'index>(iter: Box<I>) -> Self {
+    pub fn new<I>(iter: Box<I>) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
         Self(iter as Box<dyn RQEDynIterator<'index> + 'index>)
+    }
+
+    /// Box `iter` and wrap it, as [`TypeErasedRQEIterator::new`].
+    pub fn boxed<I>(iter: I) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
+        Self::new(Box::new(iter))
     }
 }
 
@@ -249,6 +262,74 @@ pub const fn assert_layout_compatible<A, B>() {
         std::mem::align_of::<A>() == std::mem::align_of::<B>(),
         "alignment mismatch across suspend/resume transition: active and suspended representations must have identical alignment"
     );
+}
+
+/// Compile-time assertion that resuming `I`'s suspended form yields `I`.
+///
+/// Relabelling a slot back to `I` after [`resume_child_slot_in_place`] needs
+/// this type identity; equal layouts alone do not make the value valid as `I`.
+pub const fn assert_resumes_to_itself<I>()
+where
+    I: RQEIteratorBoxed<'static>,
+    I::Suspended: RQESuspendedIterator<'static, Resumed<'static> = I>,
+{
+}
+
+/// Suspend, in place, an iterator whose only [`Ref`](ref_mode::Ref)-dependent
+/// state is the owned result `result` projects onto, returning `slot` as its
+/// suspended form `S`. The allocation never moves.
+///
+/// # Safety
+///
+/// 1. `slot` is aligned, points to an initialized `A`, and is unaliased for the
+///    duration of the call.
+/// 2. `result` returns a field of its argument, and `S` is `A` with that field
+///    retyped to a [`Suspended`] [`RawIndexResult`]: same layout, and every
+///    other field valid unchanged at `S`.
+pub(crate) unsafe fn suspend_owned_result_in_place<'index, A, S>(
+    mut slot: NonNull<A>,
+    result: impl FnOnce(&mut A) -> &mut RSIndexResult<'index>,
+) -> NonNull<S> {
+    const { assert_layout_compatible::<A, S>() };
+    // SAFETY: caller's 1; the reference ends before `slot` is used again.
+    let result_slot = NonNull::from(result(unsafe { slot.as_mut() }));
+    // SAFETY:
+    // 1. An initialized field of `*slot` (caller's 1, 2).
+    // 2. The projecting reference is dead (caller's 1).
+    unsafe { RawIndexResult::<Active<'index>>::into_suspended_in_place(result_slot) };
+    // Caller's 2: every field is now valid at `S`.
+    slot.cast::<S>()
+}
+
+/// Reverse [`suspend_owned_result_in_place`], returning `slot` as its active
+/// form `A`.
+///
+/// # Safety
+///
+/// 1. `slot` is aligned, points to an initialized `S`, and is unaliased for the
+///    duration of the call.
+/// 2. `result` returns a field of its argument, and `A` is `S` with that field
+///    retyped to an [`Active`] [`RSIndexResult`] for `'a`: same layout, and
+///    every other field valid unchanged at `A`.
+/// 3. The preconditions of [`RawIndexResult::into_active`] hold for that field
+///    at `'a`.
+pub(crate) unsafe fn resume_owned_result_in_place<'query, 'a, S, A>(
+    mut slot: NonNull<S>,
+    result: impl FnOnce(&mut S) -> &mut RawIndexResult<'query, Suspended>,
+) -> NonNull<A>
+where
+    'query: 'a,
+{
+    const { assert_layout_compatible::<S, A>() };
+    // SAFETY: caller's 1; the reference ends before `slot` is used again.
+    let result_slot = NonNull::from(result(unsafe { slot.as_mut() }));
+    // SAFETY:
+    // 1. An initialized field of `*slot` (caller's 1, 2).
+    // 2. The projecting reference is dead (caller's 1).
+    // 3. Caller's 3.
+    unsafe { RawIndexResult::<'query, Suspended>::into_active_in_place::<'a>(result_slot) };
+    // Caller's 2: every field is now valid at `A`.
+    slot.cast::<A>()
 }
 
 /// Suspend a single child slot in place: read the value out, call its
@@ -559,7 +640,10 @@ impl<S> Drop for UninitBox<S> {
 /// Only `suspend` is bridged here — the read/skip surface is inherited from
 /// the legacy [`RQEIterator`] supertrait, which the
 /// concrete iterator already implements.
-impl<'index, T: RQEIteratorBoxed<'index> + 'index> RQEDynIterator<'index> for T {
+impl<'index, T> RQEDynIterator<'index> for T
+where
+    T: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+{
     #[inline(always)]
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index> {
         let suspended = <T as RQEIteratorBoxed<'index>>::suspend(self);
@@ -662,13 +746,42 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     }
 
     #[inline(always)]
-    fn as_c_iterator(&self) -> Option<&c2rust::CRQEIterator> {
-        self.0.as_c_iterator()
+    fn intersection_sort_weight(&self, prioritize_union_children: bool) -> f64 {
+        self.0.intersection_sort_weight(prioritize_union_children)
+    }
+
+    fn reports_score_bounds(&self) -> bool {
+        self.0.reports_score_bounds()
+    }
+
+    fn current_max_score(&self) -> f64 {
+        self.0.current_max_score()
+    }
+
+    fn current_block_bound(&self) -> Option<crate::score_bound::BlockBound> {
+        self.0.current_block_bound()
     }
 
     #[inline(always)]
-    fn intersection_sort_weight(&self, prioritize_union_children: bool) -> f64 {
-        self.0.intersection_sort_weight(prioritize_union_children)
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        self.0.read_with_threshold(min_competitive_score)
+    }
+}
+
+/// Forwarding [`ProfilePrint`] impl, so a
+/// [`TypeErasedRQEIterator`] meets the same
+/// [`ProfilePrint`] bound as the concrete
+/// iterators it erases, and can be erased again, nested as a composite's child,
+/// or lowered to C.
+///
+/// Delegates to the erased iterator, so `FT.PROFILE` prints the same tree
+/// whether or not a node was type-erased on its way into it.
+impl ProfilePrint for TypeErasedRQEIterator<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        self.0.print_profile(map, ctx);
     }
 }
 
@@ -722,5 +835,12 @@ impl<'query> RQESuspendedIterator<'query> for TypeErasedRQESuspendedIterator<'qu
     #[inline(always)]
     fn num_estimated(&self) -> usize {
         self.0.num_estimated()
+    }
+}
+
+/// Prints as the erased iterator, so type erasure does not hide it from `FT.PROFILE`.
+impl ProfilePrint for TypeErasedRQESuspendedIterator<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        self.0.print_profile(map, ctx);
     }
 }
