@@ -1188,7 +1188,7 @@ def testThreadGCKeepsACursorOnTheTerminalsLeft():
     a_cursor_survives_gc_dropping_terminals('THREAD')
 
 
-@skip(no_json=True, cluster=True)
+@skip(no_json=True)
 @unstable_features
 def testNumericNestedResultAlias(env):
     """The group yields one matching element's indexed value to aggregate and search."""
@@ -1223,7 +1223,7 @@ def testNumericNestedResultAlias(env):
     env.assertEqual(rows(alias), [(16, 32)])
 
 
-@skip(no_json=True, cluster=True)
+@skip(no_json=True)
 @unstable_features
 def testRejectNestedResultAliasOnTagTerminal(env):
     create(env, '$.items[*]', 'AS', 'items', 'NESTED', 2,
@@ -1231,3 +1231,147 @@ def testRejectNestedResultAliasOnTagTerminal(env):
            'INDEX', 2, 'color', 'size').ok()
     env.expect('FT.AGGREGATE', 'idx', '@items:(@color:{red})=>{$as: value}',
                'DIALECT', 2).error().contains('NUMERIC terminal')
+
+
+# `$.metrics[*] AS metrics NESTED 3 ... INDEX 3 k p v`: one element per (metric, period), beside a
+# top-level `region` the groups compose with.
+METRICS = ['$.region', 'AS', 'region', 'TAG',
+           '$.metrics[*]', 'AS', 'metrics', 'NESTED', 3,
+           '$.k', 'AS', 'k', 'TAG',
+           '$.p', 'AS', 'p', 'TAG',
+           '$.v', 'AS', 'v', 'NUMERIC',
+           'INDEX', 3, 'k', 'p', 'v']
+
+
+# Tag queries split unescaped punctuation into words, so the period's `-` is escaped.
+def metric_group(k, p=r'2026\-06', v='[-inf +inf]'):
+    return f'@metrics:( @k:{{{k}}} @p:{{{p}}} @v:{v} )'
+
+
+def setup_metrics(env, docs):
+    """`docs` maps a key to `(region, {(k, p): v or [v, ...]})`."""
+    conn = getConnectionByEnv(env)
+    create(env, *METRICS).ok()
+    for key, (region, metrics) in docs.items():
+        elements = [{'k': k, 'p': p, 'v': v}
+                    for (k, p), vs in metrics.items()
+                    for v in (vs if isinstance(vs, list) else [vs])]
+        conn.execute_command('JSON.SET', key, '$',
+                             json.dumps({'region': region, 'metrics': elements}))
+    return conn
+
+
+def aggregate_rows(env, query, *args):
+    """FT.AGGREGATE rows as dicts, after the leading count (which a cluster may report
+    differently)."""
+    res = env.cmd('FT.AGGREGATE', 'idx', query, *args, 'DIALECT', 2)
+    return [to_dict(row) for row in res[1:]]
+
+
+SCREEN = {
+    'doc:1': ('eu', {('revenue', '2026-06'): 10, ('cost', '2026-06'): 4,
+                     ('revenue', '2026-05'): 99}),
+    'doc:2': ('eu', {('revenue', '2026-06'): 30, ('cost', '2026-06'): 35}),
+    # No revenue for the period: the optional group does not match it.
+    'doc:3': ('eu', {('revenue', '2026-05'): 50, ('cost', '2026-06'): 1}),
+    'doc:4': ('eu', {}),
+    'doc:5': ('us', {('revenue', '2026-06'): 20}),
+}
+
+
+@skip(no_json=True)
+@unstable_features
+def testOptionalGroupAliasSortsAppliesAndFilters(env):
+    """`~group => {$as}` keeps every document; only those the group matched carry the value, and
+    they sort first in both directions."""
+    setup_metrics(env, SCREEN)
+    rev = '~' + metric_group('revenue') + '=>{$as: rev}'
+    query = '@region:{eu} ' + rev
+
+    rows = aggregate_rows(env, query, 'LOAD', 1, '@__key', 'SORTBY', 2, '@rev', 'DESC')
+    env.assertEqual(rows[:2], [{'__key': 'doc:2', 'rev': '30'}, {'__key': 'doc:1', 'rev': '10'}])
+    env.assertEqual(sorted(row['__key'] for row in rows[2:]), ['doc:3', 'doc:4'])
+    env.assertEqual([row for row in rows[2:] if 'rev' in row], [])
+    rows = aggregate_rows(env, query, 'LOAD', 1, '@__key', 'SORTBY', 2, '@rev', 'ASC')
+    env.assertEqual([row.get('rev') for row in rows[:2]], ['10', '30'])
+    # A parameter is one tag value, so the period needs no escaping.
+    params = '@region:{eu} ~@metrics:( @k:{$k} @p:{$p} @v:[-inf +inf] )=>{$as: rev}'
+    rows = aggregate_rows(env, params, 'SORTBY', 2, '@rev', 'DESC', 'MAX', 2,
+                          'PARAMS', 4, 'k', 'revenue', 'p', '2026-06')
+    env.assertEqual(rows, [{'rev': '30'}, {'rev': '10'}])
+
+    rows = aggregate_rows(env, query, 'FILTER', 'exists(@rev)', 'APPLY', '@rev * 2', 'AS', 'twice',
+                          'FILTER', '@twice > 30')
+    env.assertEqual(rows, [{'rev': '30', 'twice': '60'}])
+
+    # FT.SEARCH sorts on the alias as well, with the document's own fields never loaded.
+    env.expect('FT.SEARCH', 'idx', query, 'RETURN', 1, 'rev', 'SORTBY', 'rev', 'DESC',
+               'LIMIT', 0, 2, 'DIALECT', 2).equal([4, 'doc:2', ['rev', '30'], 'doc:1', ['rev', '10']])
+
+    # An optional group alone matches every document.
+    rows = aggregate_rows(env, rev, 'LOAD', 1, '@__key', 'SORTBY', 2, '@__key', 'ASC')
+    env.assertEqual([row.get('rev') for row in rows], ['10', '30', None, None, '20'])
+
+
+@skip(no_json=True)
+@unstable_features
+def testRequiredGroupAliasComposesWithOtherClauses(env):
+    """A required group with an alias intersects with clauses on other fields and on the same
+    NESTED field."""
+    setup_metrics(env, SCREEN)
+    query = ('@region:{eu} ' + metric_group('revenue', v='[5 +inf]') + '=>{$as: rev} '
+             + metric_group('cost', v='[0 10]'))
+    rows = aggregate_rows(env, query, 'LOAD', 1, '@__key')
+    env.assertEqual(rows, [{'__key': 'doc:1', 'rev': '10'}])
+
+
+@skip(no_json=True)
+@unstable_features
+def testSeveralGroupAliasesInOneQuery(env):
+    """Each group yields its own element's value: required and optional groups combine in APPLY,
+    and a document missing one of them keeps the other."""
+    setup_metrics(env, SCREEN)
+    query = ('@region:{eu} ~' + metric_group('revenue') + '=>{$as: rev} '
+             + metric_group('cost') + '=>{$as: cost}')
+    # As for any missing property, APPLY reads an absent alias only behind `exists`.
+    rows = aggregate_rows(env, query, 'LOAD', 1, '@__key',
+                          'APPLY', 'case(exists(@rev), @rev - @cost, 0)', 'AS', 'profit',
+                          'SORTBY', 2, '@__key', 'ASC')
+    env.assertEqual([(r['__key'], r.get('rev'), r['cost'], r['profit']) for r in rows],
+                    [('doc:1', '10', '4', '6'), ('doc:2', '30', '35', '-5'),
+                     ('doc:3', None, '1', '0')])
+
+    query = ('~' + metric_group('revenue') + '=>{$as: rev} ~'
+             + metric_group('cost') + '=>{$as: cost}')
+    rows = aggregate_rows(env, query, 'LOAD', 1, '@__key', 'SORTBY', 4, '@cost', 'DESC',
+                          '@rev', 'DESC')
+    env.assertEqual([(r['__key'], r.get('rev'), r.get('cost')) for r in rows[:4]],
+                    [('doc:2', '30', '35'), ('doc:1', '10', '4'), ('doc:3', None, '1'),
+                     ('doc:5', '20', None)])
+
+
+@skip(no_json=True)
+@unstable_features
+def testAGroupMatchingSeveralElementsYieldsOneOfThem(env):
+    """As for a NUMERIC clause on a multi-value field, the value is one of the matching elements',
+    and the document is returned once."""
+    setup_metrics(env, {
+        'doc:1': ('eu', {('revenue', '2026-06'): [7, 3, 5]}),
+        'doc:2': ('eu', {('revenue', '2026-06'): [8], ('revenue', '2026-05'): [1, 9]}),
+    })
+    for group, expected in [(metric_group('revenue'), {'doc:1': ['3', '5', '7'], 'doc:2': ['8']}),
+                            (metric_group('revenue', v='[4 +inf]'),
+                             {'doc:1': ['5', '7'], 'doc:2': ['8']}),
+                            (metric_group('revenue', v='[4 6]'), {'doc:1': ['5']}),
+                            # Two terminals, one per period, under one group.
+                            (metric_group('revenue', p=r'2026\-0*'),
+                             {'doc:1': ['3', '5', '7'], 'doc:2': ['1', '8', '9']})]:
+        for prefix, keys in [('', sorted(expected)), ('~', ['doc:1', 'doc:2'])]:
+            query = prefix + group + '=>{$as: rev}'
+            rows = aggregate_rows(env, query, 'LOAD', 1, '@__key')
+            env.assertEqual(sorted(row['__key'] for row in rows), keys, message=query)
+            env.assertEqual(sorted(row['__key'] for row in rows if 'rev' in row), sorted(expected),
+                            message=query)
+            for row in rows:
+                if 'rev' in row:
+                    env.assertContains(row['rev'], expected[row['__key']], message=query)
