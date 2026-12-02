@@ -107,7 +107,8 @@ mod optional_reducer_tests {
         use inverted_index::{InvertedIndex, doc_ids_only::DocIdsOnly};
         use rqe_iterators::{IteratorType, inverted_index::Wildcard as InvIdxWildcard};
 
-        const MAX_DOC_ID: DocId = 4;
+        // The native test mirrors the C++ fixture; Miri only needs a nonempty index.
+        const MAX_DOC_ID: DocId = if cfg!(miri) { 4 } else { 1000 };
         const INITIAL_WEIGHT: f64 = 1.0;
         const NEW_WEIGHT: f64 = 2.0;
 

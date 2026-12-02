@@ -69,7 +69,7 @@ mod legacy {
         // SAFETY: null uses the default unit, with no bytes to read (1).
         let filter = unsafe { NewGeoFilter(12.0, 24.0, 2.0, ptr::null(), 0) };
         // SAFETY: the exact C layout is shared with the owning filter; it is live and exclusive.
-        let view = unsafe { &mut *filter.cast::<ffi::GeoFilter>() };
+        let view = unsafe { filter.cast::<ffi::GeoFilter>().as_mut() }.unwrap();
         // SAFETY: the freshly allocated filter has no attached ranges and remains alive.
         let count = unsafe { rqe_iterators::build_geo_numeric_filters(view, 0) }
             .unwrap()
@@ -83,20 +83,23 @@ mod legacy {
 
     #[test]
     fn legacy_parse_errors_keep_cursor_position_and_private_details() {
-        for (args, offset, public, private) in [
+        for (case, args, offset, public, private) in [
             (
+                "too_few_arguments",
                 &[b"point", b"bad" as &[u8], b"2", b"mi"][..],
                 0,
                 c"GEOFILTER requires 5 arguments",
                 b"SEARCH_PARSE_ARGS GEOFILTER requires 5 arguments" as &[u8],
             ),
             (
+                "malformed_lat_is_not_consumed",
                 &[b"point", b"1.5" as &[u8], b"bad", b"2", b"mi"][..],
                 2,
                 c"Bad arguments",
                 b"SEARCH_PARSE_ARGS Bad arguments for <lat>: Could not convert argument to expected type",
             ),
             (
+                "unknown_unit_is_consumed",
                 &[b"point", b"1.5" as &[u8], b"3", b"2", b"\xff\0prefix-only"][..],
                 5,
                 c"Unknown distance unit",
@@ -109,14 +112,14 @@ mod legacy {
                 let mut status = QueryError::default();
                 // SAFETY: the initialized arguments and writable out slot live through this call.
                 let code = unsafe { GeoFilter_LegacyParse(&mut out, cursor, &mut empty, status.as_opaque_mut_ptr()) };
-                assert_eq!(code, redis_module::REDISMODULE_ERR as i32);
-                assert_eq!(status.code(), QueryErrorCode::ParseArgs);
-                assert_eq!(status.public_message(), Some(public));
-                assert_eq!(status.private_message().unwrap().to_bytes(), private);
-                assert_eq!(cursor.offset, offset);
-                assert!(!empty);
-                assert!(out.base.is_null());
-                assert_eq!(out.field, c"untouched".as_ptr());
+                assert_eq!(code, redis_module::REDISMODULE_ERR as i32, "{case}");
+                assert_eq!(status.code(), QueryErrorCode::ParseArgs, "{case}");
+                assert_eq!(status.public_message(), Some(public), "{case}");
+                assert_eq!(status.private_message().map(CStr::to_bytes), Some(private), "{case}");
+                assert_eq!(cursor.offset, offset, "{case}");
+                assert!(!empty, "{case}");
+                assert!(out.base.is_null(), "{case}");
+                assert_eq!(out.field, c"untouched".as_ptr(), "{case}");
             });
         }
     }
@@ -145,7 +148,7 @@ mod legacy {
                     // SAFETY: a successful parse initializes out and transfers a live filter to it.
                     let out = unsafe { out.assume_init() };
                     // SAFETY: the descriptor owns this filter until it is freed below.
-                    let filter = unsafe { &*out.base };
+                    let filter = unsafe { out.base.as_ref() }.unwrap();
                     assert_eq!((filter.lon, filter.lat, filter.radius), expected);
                     assert!(empty);
                     // SAFETY: the descriptor still owns the filter and it is no longer borrowed.
@@ -187,7 +190,7 @@ mod legacy {
             base
         };
         // SAFETY: the allocation lives independently of the descriptor and its borrowed strings.
-        let filter = unsafe { &*base };
+        let filter = unsafe { base.as_ref() }.unwrap();
         assert_eq!((filter.lon, filter.lat, filter.radius), (12.0, -34.0, 0.5));
         assert!(matches!(filter.unit_type, GeoDistance::GeoDistanceMi));
         // SAFETY: base is the allocation transferred from out and is no longer borrowed.
@@ -200,7 +203,7 @@ fn inline_construction_defaults_to_kilometres() {
     // SAFETY: null requests the default unit without reading any bytes.
     let filter = unsafe { NewGeoFilter(-17.0, 35.0, 2.0, ptr::null(), 0) };
     // SAFETY: NewGeoFilter returned an initialized, owned allocation.
-    let borrowed = unsafe { &*filter };
+    let borrowed = unsafe { filter.as_ref() }.unwrap();
     assert_eq!(
         (borrowed.lon, borrowed.lat, borrowed.radius),
         (-17.0, 35.0, 2.0)
@@ -227,7 +230,7 @@ fn formatted_units_are_lowercase() {
 }
 
 #[test]
-fn encoding_unindexable_coordinates_returns_negative_one() {
-    assert_eq!(encodeGeo(0.0, 89.0), -1.0);
-    assert_eq!(INVALID_GEOHASH, -1.0);
+fn encoding_unindexable_coordinates_returns_the_invalid_sentinel() {
+    assert_eq!(encodeGeo(0.0, 89.0), INVALID_GEOHASH);
+    assert!(encodeGeo(0.0, 89.0) < 0.0, "must not be an indexable score");
 }

@@ -62,6 +62,19 @@ pub struct GeoFilter {
     numeric_filters: *mut *mut ffi::NumericFilter,
 }
 
+impl GeoFilter {
+    fn new_raw(lon: f64, lat: f64, radius: f64, unit_type: GeoDistance) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            field_index: RS_INVALID_FIELD_INDEX,
+            lat,
+            lon,
+            radius,
+            unit_type,
+            numeric_filters: ptr::null_mut(),
+        }))
+    }
+}
+
 impl Drop for GeoFilter {
     fn drop(&mut self) {
         // SAFETY: ownership transfers here from build_geo_numeric_filters, and Drop runs once.
@@ -145,14 +158,7 @@ pub unsafe extern "C" fn NewGeoFilter(
         // SAFETY: 1 guarantees the non-null pointer covers the required token.
         unsafe { GeoDistance_Parse_Buffer(unit, len) }
     };
-    Box::into_raw(Box::new(GeoFilter {
-        field_index: RS_INVALID_FIELD_INDEX,
-        lat,
-        lon,
-        radius,
-        unit_type,
-        numeric_filters: ptr::null_mut(),
-    }))
+    GeoFilter::new_raw(lon, lat, radius, unit_type)
 }
 
 /// Save the field's stable index, or mark the filter as unresolved.
@@ -293,14 +299,7 @@ pub unsafe extern "C" fn GeoFilter_LegacyParse(
         status.set_code_and_messages(code, Some(public.to_owned()), CString::new(detail).ok());
         return err;
     }
-    let base = Box::into_raw(Box::new(GeoFilter {
-        field_index: RS_INVALID_FIELD_INDEX,
-        lat,
-        lon,
-        radius,
-        unit_type,
-        numeric_filters: ptr::null_mut(),
-    }));
+    let base = GeoFilter::new_raw(lon, lat, radius, unit_type);
     let out = non_null(out);
     // SAFETY: 1 and 4 permit writing the descriptor without reading or dropping the old slot.
     unsafe { out.as_ptr().write(LegacyGeoFilter { base, field }) };
