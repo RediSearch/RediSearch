@@ -422,12 +422,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["invIdxDictType", "isCrdt", "missingFieldDictType"],
     },
     HeaderAllowlist {
-        path: "src/stemmer.h",
-        fns: &["NewStemmer"],
-        types: &["Stemmer", "StemmerType"],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/suffix.h",
         fns: &[
             "Suffix_IterateContains",
@@ -649,11 +643,10 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `query_error_ffi.h` only because cheadergen emits the type and the
     // function surface in two files).
     "query_error.h",
-    // `src/stemmer.h` includes `language.h`, which carries the `RSLanguage_*`
-    // declarations and the `RSLanguage` enum.
-    // The enum is embedded by value in `Stemmer`, `Document` and
-    // `RSSearchOptions`, so its full definition is required.
+    // `Document` and `RSSearchOptions` embed the language enum by value.
     "language.h",
+    // `src/redisearch.h` and `src/tokenize.h` include it for `Stemmer` and `STEM_PREFIX`.
+    "stemmer.h",
     // `QEFlags` is included by `src/aggregate/aggregate.h`.
     "query_flags.h",
     // `QueryNodeType` is taken by value in `src/query_node.h`. `src/ext/default.h`
