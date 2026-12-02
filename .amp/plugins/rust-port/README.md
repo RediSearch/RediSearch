@@ -51,8 +51,9 @@ The worker uses local `gh` for GitHub reads and the plugin collects feedback at 
 When only CI or comments remain, resume it later; the lean worker has no subscription tools.
 
 The worker's `tool.call` hook rejects direct reads, searches, edits and shell commands touching
-plugin implementation or Amp configuration, including tool calls from its scoped subagents.
-Run logs under `.amp/rust-port/runs/` remain readable. This is a deterrent against inspecting
+plugin implementation, Amp configuration or private runtime records under `.amp/rust-port/`,
+including tool calls from its scoped subagents. Run logs under `.amp/rust-port/runs/` remain
+readable; `state.json` and `debug.log` do not. This is a deterrent against inspecting
 gate limits, not a security boundary against arbitrary shell programs. Operator threads are
 not restricted; investigate plugin errors there, not in a port worker.
 

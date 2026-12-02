@@ -165,6 +165,16 @@ test('the worker mode exposes only port work, loads phase skills, and guards its
     ],
     ['Read', { path: '.amp/settings.json' }],
     ['edit_file', { path: '/home/user/.config/amp/settings.json' }],
+    ['Read', { path: '.amp/rust-port/state.json' }],
+    ['Read', { path: '.amp/rust-port/debug.log' }],
+    ['Read', { path: '.amp/rust-port/runs/../state.json' }],
+    ['Read', { path: '.amp/rust-port/runs-old/state.json' }],
+    ['Grep', { pattern: 'size', path: '.amp/rust-port/state.json' }],
+    ['Grep', { pattern: 'size', path: '.amp/rust-port' }],
+    ['glob', { filePattern: '.amp/rust-port/**/*.log' }],
+    ['shell_command', { command: 'tail .amp/rust-port/debug.log', workdir: root }],
+    ['shell_command', { command: 'rg size .amp/rust-port', workdir: root }],
+    ['shell_command', { command: 'cat state.json', workdir: join(root, '.amp/rust-port') }],
   ] as const) {
     const call: ToolCallEvent = { tool, input, toolUseID: 'call', thread: { id: 'T-worker' } };
     const rejected = await handlers['tool.call'](call);
@@ -180,6 +190,10 @@ test('the worker mode exposes only port work, loads phase skills, and guards its
     ['Grep', { pattern: 'GeoFilter', path: 'src' }],
     ['shell_command', { command: 'cargo test -p geo', workdir: root }],
     ['Read', { path: '.amp/rust-port/runs/1/miri.log' }],
+    ['Grep', { pattern: 'failure', path: '.amp/rust-port/runs' }],
+    ['glob', { filePattern: '.amp/rust-port/runs/**/*.log' }],
+    ['shell_command', { command: 'rg failure .amp/rust-port/runs', workdir: root }],
+    ['shell_command', { command: 'cat miri.log', workdir: join(root, '.amp/rust-port/runs/1') }],
     ['port_findings', {}],
     ['port_blocked', { reason: 'Plugin error mentions .amp/plugins/rust-port/core/engine.ts' }],
   ] as const)

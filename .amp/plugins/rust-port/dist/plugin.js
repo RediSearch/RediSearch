@@ -17760,11 +17760,11 @@ function workerAccess(root, event) {
     const text = JSON.stringify(event.input);
     const cwd = resolve(root, String(event.input.workdir ?? event.input.cwd ?? event.input.dir ?? '.'));
     const paths = [cwd, ...text.split(/[\s"'`<>|;&()[\]{},=]+/)].map((p) => resolve(cwd, p));
-    const protectedPath = /(?:\.amp\/plugins(?:\/|$)|\.amp\/settings\.json|\.config\/amp\/(?:plugins(?:\/|$)|settings\.json))/;
-    if (protectedPath.test(text) || paths.some((p) => protectedPath.test(p)))
+    const protectedPath = /(?:\.amp\/(?:plugins(?:\/|$)|settings\.json|rust-port(?:\/(?!runs(?:\/|$))|$))|\.config\/amp\/(?:plugins(?:\/|$)|settings\.json))/;
+    if (paths.some((p) => protectedPath.test(p)))
         return {
             action: 'reject-and-continue',
-            message: 'Port workers cannot inspect or change plugin implementation or configuration. Use the port operations and the phase skill named in their messages. If an operation gives no actionable next step, report its error with port_blocked for the operator.',
+            message: 'Port workers cannot inspect or change plugin implementation, configuration or internal records. Check run logs under .amp/rust-port/runs/ remain available for evidence. Use the port operations and the phase skill named in their messages. If an operation gives no actionable next step, report its error with port_blocked for the operator.',
         };
     return { action: 'allow' };
 }
