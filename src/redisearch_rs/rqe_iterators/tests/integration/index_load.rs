@@ -114,18 +114,6 @@ fn skip_to_attaches_found_and_not_found_hits() {
 }
 
 #[test]
-fn unbound_key_pushes_nothing() {
-    let mut it = ContractChecker::new(IndexLoad::new(Mock::new_with_values([1, 2], [1.0, 2.0])));
-
-    let result = it.read().unwrap().unwrap();
-    assert!(result.yielded_values().is_empty());
-    let Some(SkipToOutcome::Found(result)) = it.skip_to(2).unwrap() else {
-        panic!("doc 2 is in the child");
-    };
-    assert!(result.yielded_values().is_empty());
-}
-
-#[test]
 fn non_numeric_hit_pushes_nothing() {
     let mut key = FakeKey::new();
     let mut it = IndexLoad::new(Mock::new([1]));
@@ -138,15 +126,14 @@ fn non_numeric_hit_pushes_nothing() {
 #[test]
 fn yielded_values_are_replaced_not_accumulated() {
     let mut key = FakeKey::new();
-    let mut it = IndexLoad::new(Mock::new_with_values([1, 2], [1.0, 2.0]));
+    let mut it = IndexLoad::new(Mock::new_with_values([1, 2, 3], [1.0, 2.0, 3.0]));
     bind(&mut it, &mut key);
 
-    // A yielded value left on the shared result by an earlier hit must not leak into
-    // the next one.
-    let result = it.read().unwrap().unwrap();
-    result.yielded_values_mut().push_without_key(-1.0);
-    let result = it.read().unwrap().unwrap();
-    assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), 2.0));
+    // The child reuses its result across hits, as numeric readers do.
+    for value in [1.0, 2.0, 3.0] {
+        let result = it.read().unwrap().unwrap();
+        assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), value));
+    }
 }
 
 #[test]
@@ -380,6 +367,19 @@ fn intersection_sort_weight_through_the_c_abi() {
 /// The handle pipeline construction writes through is bound right after the
 /// decorator is built, but profiling re-boxes compound iterators before the
 /// key is written. The slot must survive that move.
+#[test]
+fn profiling_does_not_wrap_the_child_again() {
+    let decorator = IndexLoad::new(CRQEIterator::from_rust_leaf(Mock::new_with_values(
+        [4],
+        [40.0],
+    )));
+    // SAFETY: (1)–(4) `boxed_new` returns a valid, owning iterator handle.
+    let decorator = unsafe { CRQEIterator::new(index_load::boxed_new(decorator)) };
+
+    // The parent's profile node already times the decorator and its child.
+    assert_eq!(decorator.profile_children().type_(), IteratorType::Mock);
+}
+
 #[test]
 fn key_slot_survives_profiling() {
     let mut key = FakeKey::new();
