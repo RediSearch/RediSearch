@@ -414,6 +414,7 @@ dependencies = [
  "redis_mock",
  "redisearch_rs",
  "rqe_core",
+ "serde",
  "thiserror",
  "workspace_hack",
 ]
@@ -782,6 +783,7 @@ dependencies = [
 name = "field_spec"
 version = "0.0.1"
 dependencies = [
+ "composite_index",
  "enumflags2",
  "ffi",
  "field_spec",
@@ -1127,6 +1129,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "composite_index",
  "criterion",
  "deleted_docs",
  "dict",

@@ -15,6 +15,7 @@ use std::{
     ptr::{self, NonNull},
 };
 
+use composite_index::{CompositeIndex, SlotKind, Value};
 use deleted_docs::{DeletedDocs, RoaringTreemap};
 use dict::{KeysDictType, MissingFieldDictType, OwnedDict};
 use ffi::IndexFlags_Index_DocIdsOnly;
@@ -56,6 +57,11 @@ struct TestSpec {
         reason = "the field specs retain pointers to individually pinned tree allocations"
     )]
     trees: Vec<Box<NumericRangeTree>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "the field specs retain pointers to individually pinned index allocations"
+    )]
+    composites: Vec<Box<CompositeIndex>>,
     lock_attempts: usize,
     /// Set by the first read lock; the concurrent-writer hooks below fire only on a
     /// write lock that follows a scan.
@@ -122,6 +128,7 @@ impl TestSpec {
             _missing_dict: missing_dict,
             field_specs,
             trees,
+            composites: Vec::new(),
             lock_attempts: 0,
             scanned: false,
             fail_lock_on_attempt: None,
@@ -168,6 +175,20 @@ impl TestSpec {
             .try_insert(&hidden, doc_ids_only_index(doc_count))
             .unwrap_or_else(|_| panic!("field already present in the missing-docs dict"));
         self.spec.existingDocs = Box::into_raw(doc_ids_only_index(doc_count)).cast();
+    }
+
+    /// Add a COMPOSITE field holding `index`.
+    fn add_composite(&mut self, name: &'static CStr, index: CompositeIndex) {
+        let mut fs = FieldSpecBuilder::new(name)
+            .with_types(FieldSpecType::Composite.into())
+            .finish();
+        let mut index = Box::new(index);
+        fs.__bindgen_anon_1.compositeOpts.compositeIndex = ptr::from_mut(&mut *index).cast();
+        self.composites.push(index);
+        self.field_specs.push(fs);
+        // The push may have moved the array.
+        self.spec.fields = self.field_specs.as_mut_ptr();
+        self.spec.numFields = self.field_specs.len() as u16;
     }
 
     fn has_term(&self, term: &[u8]) -> bool {
@@ -798,4 +819,60 @@ fn gc_counters_fold_a_delta_into_the_stats() {
     assert_eq!(stats.totalCollected, 14);
     assert_eq!(stats.gcBlocksDenied, 4);
     assert_eq!(stats.gcNumericNodesMissed, 2);
+}
+
+/// `(metric, period) -> value` records, document `d` holding one: `docs` of them, over
+/// many numbers so that the tree splits.
+fn observations(docs: std::ops::RangeInclusive<u64>) -> CompositeIndex {
+    let mut index =
+        CompositeIndex::new(&[SlotKind::Tag, SlotKind::Tag, SlotKind::Numeric], false).unwrap();
+    for doc in docs {
+        let metric = format!("m{}", doc % 3);
+        let period = format!("p{}", doc % 7);
+        index
+            .index_document(
+                doc,
+                &[&[
+                    Value::Tag(metric.as_bytes()),
+                    Value::Tag(period.as_bytes()),
+                    Value::Numeric((doc % 700) as f64),
+                ]],
+            )
+            .unwrap();
+    }
+    index
+}
+
+#[test]
+fn a_cycle_collects_a_composite_field_and_its_counts() {
+    // The fixture's deleted set is `1..=1024`: those documents go, the others stay.
+    let mut spec = TestSpec::create(std::iter::empty::<(&[u8], u64)>(), vec![]);
+    let mut index = observations(1..=1024);
+    for doc in 2001..=2300u64 {
+        let metric = format!("m{}", doc % 3);
+        index
+            .index_document(
+                doc,
+                &[&[
+                    Value::Tag(metric.as_bytes()),
+                    Value::Tag(b"live"),
+                    Value::Numeric((doc % 700) as f64),
+                ]],
+            )
+            .unwrap();
+    }
+    assert!(index.tree().num_leaves() > 1, "the tree must have split");
+    spec.add_composite(c"obs", index);
+    let mut recorder = Recorder::default();
+
+    let report = run_cycle(&mut spec, &mut recorder, true).unwrap();
+
+    let index = &spec.composites[0];
+    assert_eq!(index.num_records(), 300);
+    assert_eq!(index.counted_records(), 300);
+    // Only the series of the surviving documents are left.
+    assert_eq!(index.stats().distinct_prefixes, 3);
+    assert_eq!(index.dictionary(1).unwrap().live_values(), 1);
+    assert_eq!(recorder.total().records_removed, 1024);
+    assert_eq!(report.retained, 0);
 }

@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Coordination of the five fork-GC scanners.
+//! Coordination of the fork-GC scanners.
 //!
 //! The child writes each scanner's stream in a fixed order. The parent must
 //! consume those streams in exactly the same order before verifying the child
@@ -20,6 +20,7 @@ use inverted_index::DocLiveness;
 
 use super::{frame::TERMINATOR, io_result_ext::IoResultExt};
 use crate::scanners::{
+    composite::{collect_composite, handle_composite},
     existing_docs::{collect_existing_docs, handle_existing_docs},
     missing_docs::{collect_missing_docs, handle_missing_docs},
     numeric::{collect_numeric, handle_numeric},
@@ -57,6 +58,8 @@ pub fn collect_scanners(
         collect_sparse_vectors(&mut writer, spec, docs).unwrap_or_exit();
         collect_missing_docs(&mut writer, spec, docs).unwrap_or_exit();
         collect_existing_docs(&mut writer, spec, docs).unwrap_or_exit();
+        // Last, so the sections before it are the bytes they were without COMPOSITE fields.
+        collect_composite(&mut writer, spec, docs).unwrap_or_exit();
     }
 
     // SAFETY: this Redis API function pointer is initialized by the module
@@ -96,6 +99,7 @@ pub fn handle_scanners(fgc: &mut ForkPipe) -> Result<HandleOutcome, (&'static st
     handle_individual_scanner(fgc, "sparse vectors", handle_sparse_vectors)?;
     handle_individual_scanner(fgc, "missing docs", handle_missing_docs)?;
     handle_individual_scanner(fgc, "existing docs", handle_existing_docs)?;
+    handle_individual_scanner(fgc, "composite", handle_composite)?;
 
     let mut completion = [0; size_of::<usize>()];
     fgc.reader().read_exact(&mut completion).map_err(|error| {

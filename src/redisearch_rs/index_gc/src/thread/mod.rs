@@ -54,6 +54,11 @@ use numeric_range_tree::NodeIndex;
 use crate::liveness::GoneIds;
 use crate::{
     GcApplyStats, GcError,
+    scanners::composite::{
+        CompositeNodeSnapshot, CompositeTreeKey, apply_composite_node_with, compact_composite,
+        composite_tree_keys, ranges_of_nodes_added_since as composite_ranges_added_since,
+        snapshot_composite_node,
+    },
     scanners::existing_docs::{
         ExistingDocsEntry, apply_existing_docs_with, snapshot_existing_docs,
     },
@@ -130,7 +135,7 @@ impl SpecLockAccess for IndexSpecWeakRef {
 /// What one cycle did: how it used the spec lock, and what it left for a later one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CycleReport {
-    /// Read-lock holds: one that copies the deleted set, one per scanner that
+    /// Read-lock holds: one that copies the deleted set and lists the COMPOSITE trees, one per scanner that
     /// lists its keys up front (numeric nodes, missing fields, the existing-docs
     /// index), one per scan chunk, and one per numeric tree that checks for
     /// leaves split since its nodes were listed.
@@ -439,6 +444,72 @@ impl<S: SpecLockAccess, G: GcStatsSink> Driver<'_, '_, S, G> {
         Ok(())
     }
 
+    /// The COMPOSITE fields, one tree after another, as [`Self::numeric`] does for a NUMERIC
+    /// field's.
+    ///
+    /// `trees` were listed when the cycle began, with the deleted set: a field with none
+    /// costs the cycle no lock. A tree that changed since is handled as a NUMERIC one is
+    /// when its nodes changed after they were listed.
+    fn composite(
+        &mut self,
+        trees: &[CompositeTreeKey],
+        clean_empty_nodes: bool,
+    ) -> Result<(), GcError> {
+        let live = self.deleted;
+        let mut buffers = Buffers::new();
+        for tree in trees {
+            let id = tree.id;
+            let snapshot_chunk = keyed(&tree.nodes, |guard, &node_idx: &NodeIndex| {
+                snapshot_composite_node(guard, &id, node_idx, &live)
+            });
+            let scan_snapshot = |snapshot: CompositeNodeSnapshot| {
+                let tail = snapshot.last_block_doc_id_range();
+                let span = snapshot.doc_id_range();
+                Ok(snapshot
+                    .scan(live)
+                    .map_err(|e| (e, span))?
+                    .map(|node| (node, tail)))
+            };
+            let apply_delta = |node, guard: &mut IndexSpecWriteGuard<'_>| {
+                let index = id.index_mut(guard)?;
+                Ok(
+                    apply_composite_node_with(index, node, Some(&live)).unwrap_or(GcApplyStats {
+                        numeric_nodes_missed: 1,
+                        ..GcApplyStats::default()
+                    }),
+                )
+            };
+            let had_work = self.run(
+                "composite",
+                &mut buffers,
+                snapshot_chunk,
+                scan_snapshot,
+                apply_delta,
+            )?;
+
+            for range in self.read(|guard| composite_ranges_added_since(guard, tree))? {
+                self.deleted.insert_gone_in(range, &mut self.retained);
+            }
+
+            if clean_empty_nodes && had_work {
+                self.write(|guard, stats| {
+                    match compact_composite(guard, id) {
+                        Ok(compacted) => stats.record(compacted),
+                        Err(GcError::TargetGone(reason)) => {
+                            tracing::debug!(
+                                reason,
+                                "thread GC skipped compacting a composite tree"
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn tags(&mut self) -> Result<(), GcError> {
         let mut cursor = TagsCursor::default();
         let live = self.deleted;
@@ -563,9 +634,12 @@ pub fn run_cycle(
     clean_numeric_empty_nodes: bool,
 ) -> Result<CycleReport, (&'static str, GcError)> {
     let mut report = CycleReport::default();
-    let dead = report
+    let (dead, composite_trees) = report
         .read(spec, |guard| {
-            guard.deleted_docs().map(DeletedDocs::snapshot)
+            (
+                guard.deleted_docs().map(DeletedDocs::snapshot),
+                composite_tree_keys(guard),
+            )
         })
         .map_err(|e| ("deleted docs", e))?;
 
@@ -597,6 +671,9 @@ pub fn run_cycle(
     driver.sparse_vectors().map_err(|e| ("sparse vectors", e))?;
     driver.missing_docs().map_err(|e| ("missing docs", e))?;
     driver.existing_docs().map_err(|e| ("existing docs", e))?;
+    driver
+        .composite(&composite_trees, clean_numeric_empty_nodes)
+        .map_err(|e| ("composite", e))?;
 
     let Driver {
         spec,

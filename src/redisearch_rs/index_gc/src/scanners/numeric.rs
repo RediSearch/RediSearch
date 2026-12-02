@@ -17,7 +17,7 @@ use std::{
 
 use field_spec::FieldSpecType;
 use index_spec::{IndexSpecReadGuard, IndexSpecWriteGuard};
-use inverted_index::{DocId, DocLiveness};
+use inverted_index::{DocId, DocLiveness, GcApplyInfo};
 use serde::{Deserialize, Serialize};
 
 use numeric_range_tree::{NodeGcDelta, NodeIndex, NumericRangeTree};
@@ -365,15 +365,19 @@ pub(crate) fn apply_numeric_node_with(
         live,
     )?;
 
-    let info = result.index_gc_info;
-    Some(GcApplyStats {
+    Some(apply_stats_of(result.index_gc_info))
+}
+
+/// What applying a node's delta to a range tree's index changed, as [`GcApplyStats`].
+pub(crate) fn apply_stats_of(info: GcApplyInfo) -> GcApplyStats {
+    GcApplyStats {
         records_removed: info.entries_removed,
         bytes_collected: info.bytes_freed,
         bytes_allocated: info.bytes_allocated,
         block_count_delta: info.block_count_delta,
         blocks_denied: info.ignored_last_block as u64,
         ..GcApplyStats::default()
-    })
+    }
 }
 
 /// Apply every node delta in one field's stream, re-acquiring the spec lock per node.
