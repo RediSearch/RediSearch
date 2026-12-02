@@ -237,12 +237,12 @@ test('every PR lists the divergences, then folds away the plan and the run recor
 test('the brief renders the stage, its limits and the plan as prose, not JSON', () => {
   const text = reviewBrief(reviewersOf(profile, 'rust')[0], {
     ...{ plan, profile, stage: 'rust', candidate: 'c1', base: 'b1', diff: '/runs/1/diff.patch' },
-    ...{ stat: 'src/lib.rs | +3 -0', lines: 120, notes: '## Miri exclusions this stage adds' },
+    ...{ stat: 'src/lib.rs | +3 -0', notes: '## Miri exclusions this stage adds' },
   });
   for (const expected of [
     '# rust / Correctness review, stage 2 of 3',
     'rust deliverable',
-    'It may change only `src/redisearch_rs/geo/`, and adds 120 lines.',
+    'It may change only `src/redisearch_rs/geo/`.',
     'Later stages: `swap`: swap deliverable',
     'src/lib.rs | +3 -0',
     '`cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p geo`',

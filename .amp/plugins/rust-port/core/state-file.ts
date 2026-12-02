@@ -39,8 +39,8 @@ export function stateFile<X>(o: {
       if (error.code !== 'ENOENT') throw error;
     });
     if (text === undefined) return;
-    const state = JSON.parse(text);
-    if (typeof state?.job?.planHash !== 'string')
+    const state: State<X> = JSON.parse(text);
+    if (typeof state?.job?.planHash !== 'string' || typeof state.job?.sizeBase?.tokens !== 'number')
       throw new Error(`${file} was not written by this version; move it aside to start a job`);
     o.prepare(state);
     return state;

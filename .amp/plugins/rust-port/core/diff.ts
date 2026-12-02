@@ -12,17 +12,12 @@
  * gates take of them.
  */
 import { hash } from './job.ts';
-import type { Profile } from './ports.ts';
 
 const GIT_FILE = 'diff --git ';
-const SIZE_NOTES = {
-  M: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
-  L: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
-  XL: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
-};
 
 export interface FileChange {
   path: string;
+  oldPath?: string;
   added: string[];
   removed: string[];
   /** The file before and after, where the caller read them. */
@@ -53,6 +48,8 @@ export function parseDiff(diff: string): FileChange[] {
       const sides = line.slice(GIT_FILE.length);
       start(sides.slice(0, (sides.length - 1) / 2));
       inHeader = true;
+    } else if (inHeader && line.startsWith('rename from ')) {
+      file!.oldPath = line.slice('rename from '.length);
     } else if (inHeader && line.startsWith('rename to ')) {
       file!.path = line.slice('rename to '.length);
     } else if (mayBeHeader && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
@@ -74,48 +71,6 @@ export const patchId = (diff: string) =>
 /** Lines added and removed per file, as reviewers skim a change. */
 export const diffStat = (files: FileChange[]) =>
   files.map((f) => `${f.path} | +${f.added.length} -${f.removed.length}`).join('\n');
-
-export interface Size {
-  /** Lines added, Markdown and `.gitignore` aside as the PR size label counts. */
-  lines: number;
-  /**
-   * Lines of code added minus deleted, tests and generated files aside: the growth floor. In a
-   * file whose texts are known and whose language holds tests in sources, only production lines
-   * count.
-   */
-  code: number;
-  files: number;
-}
-
-export function measureSize(
-  files: FileChange[],
-  profile: Pick<Profile, 'classify' | 'stripTests'>,
-): Size {
-  const size = { lines: 0, code: 0, files: 0 };
-  const lines = (text: string) => text.split('\n').filter((line) => line.trim()).length;
-  for (const { path, added, removed, texts } of files) {
-    if (path.endsWith('.md') || path.endsWith('.gitignore')) continue;
-    size.lines += added.length;
-    size.files++;
-    if (['test', 'generated'].includes(profile.classify(path))) continue;
-    const [before, after] = (texts ?? []).map((t) => profile.stripTests?.(path, t ?? ''));
-    size.code +=
-      before !== undefined && after !== undefined
-        ? lines(after) - lines(before)
-        : added.length - removed.length;
-  }
-  return size;
-}
-
-/**
- * Pushback by lines added, which grows with them; nothing up to 250. The classes end where the PR
- * size label's do, and XL blocks. Deletions do not count: the classes counter bloat.
- */
-export function sizeClass(lines: number): { label: string; note: string } | undefined {
-  if (lines <= 250) return;
-  const label = lines <= 500 ? 'M' : lines <= 1000 ? 'L' : 'XL';
-  return { label, note: SIZE_NOTES[label] };
-}
 
 /** Files changed only in blank lines; other whitespace may matter, in a string or in Python. */
 export function blankOnlyFiles(files: FileChange[]): string[] {

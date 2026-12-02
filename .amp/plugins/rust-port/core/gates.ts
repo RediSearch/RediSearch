@@ -8,14 +8,8 @@
  */
 
 /** What rejects a claim before anything runs, so a rejection costs no assessment. */
-import {
-  blankOnlyFiles,
-  measureSize,
-  filesOutside,
-  parseDiff,
-  sizeClass,
-  type Size,
-} from './diff.ts';
+import { blankOnlyFiles, filesOutside, parseDiff } from './diff.ts';
+import { measureSize, type Size } from './size.ts';
 import { reviewedEvidence, type State } from './job.ts';
 import { citedTests } from './plan.ts';
 import type { Profile, Stage, Vcs } from './ports.ts';
@@ -67,23 +61,20 @@ export async function checkClaim<X extends object>(o: {
     own.map((f) => f.path),
     paths,
   );
+  const size = await measureSize(vcs, profile, state.job.sizeBase?.revision ?? base, candidate);
   if (stray.length)
     return {
       problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
-      size: { lines: 0, code: 0, files: 0 },
+      size,
     };
   for (const f of files)
     f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
-  const size = measureSize(files, profile);
   const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
-  const tooBig = sizeClass(size.lines);
-  if (tooBig?.label === 'XL') problems.push(`it adds ${size.lines} lines: ${tooBig.note}`);
-  // Once reviewed, a stage's code may not grow: a fix pays for itself in deleted code.
-  const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.code));
-  if (size.code > floor)
+  // Tests count too: moving reviewed code to a test cannot buy room for a fix.
+  const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.tokens));
+  if (size.tokens > floor)
     problems.push(
-      `it adds ${size.code} net lines of code (tests aside), its reviewed version ${floor}: ` +
-        'a fix must delete as much code as it adds',
+      'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
     );
   for (const { path, texts } of files) {
     const [before, after] = texts!;

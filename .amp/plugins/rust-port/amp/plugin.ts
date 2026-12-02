@@ -35,11 +35,12 @@ function threadID(id: string): ThreadID {
 
 /** Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`. */
 export function ampHost(
-  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent'>,
+  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'ui'>,
   name: string,
 ): Host {
   return {
     threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
+    notify: (message) => amp.ui.notify(message),
     toolName: (operation) => `port_${operation}`,
 
     async startReviewer({ parent, labels, role }) {
