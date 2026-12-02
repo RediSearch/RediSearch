@@ -459,19 +459,19 @@ fn numeric(doc_id: DocId, has_exp: bool) -> RSIndexResult<'static> {
 #[test]
 fn numeric_seek_reports_expiration_bit_across_blocks() {
     let mut ii = InvertedIndex::<Numeric>::new(IndexFlags_Index_StoreNumeric);
-    // Six blocks' worth of docs, small enough for miri. Every third doc in the upper half has a
-    // TTL, so the lower three blocks have no bitset and the upper three do.
+    // Miri uses fewer full blocks; only the upper half needs expiration bitsets.
+    let blocks = if cfg!(miri) { 4 } else { 6 };
     let per_block = DocId::from(<Numeric as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
-    let last = 6 * per_block;
+    let last = blocks as DocId * per_block;
     let has_exp = |doc_id: DocId| doc_id > last / 2 && doc_id.is_multiple_of(3);
     for doc_id in 1..=last {
         ii.add_record(&numeric(doc_id, has_exp(doc_id))).unwrap();
     }
-    assert_eq!(ii.number_of_blocks(), 6);
+    assert_eq!(ii.number_of_blocks(), blocks);
     for i in 0..ii.number_of_blocks() {
         assert_eq!(
             ii.expiration[i].mem_usage() > 0,
-            i >= 3,
+            i >= blocks / 2,
             "bitset presence of block {i}"
         );
     }
@@ -480,7 +480,7 @@ fn numeric_seek_reports_expiration_bit_across_blocks() {
     // included so the end of the index is checked too.
     let mut reader = ii.reader();
     let mut result = numeric(0, false);
-    for target in (1..=last).step_by(7).chain([last]) {
+    for target in (1..last - 1).step_by(7).chain([last]) {
         assert!(reader.seek_record(target, &mut result).unwrap());
         assert_eq!(
             (result.doc_id, result.has_field_expiration),
@@ -501,7 +501,7 @@ fn numeric_seek_reports_expiration_bit_across_blocks() {
 
     // Seeks that skip several blocks at once, through the binary search over block bounds.
     let mut reader = ii.reader();
-    for target in [1, 4 * per_block + per_block / 2, last - 1] {
+    for target in [1, last / 2 + per_block + per_block / 2, last - 1] {
         assert!(reader.seek_record(target, &mut result).unwrap());
         assert_eq!(
             (result.doc_id, result.has_field_expiration),
