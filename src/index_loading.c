@@ -38,8 +38,7 @@ int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *sta
     return 0;
   }
   if (qn->type == QN_NUMERIC && qn->nn.subField != NESTED_NO_SUB_FIELD) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
-                        "Apply `$as` to the whole NESTED group");
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR, "Apply `$as` to the whole NESTED group");
     return 0;
   }
   if (qn->type == QN_NESTED && qn->nested.hasTagTerminal) {
@@ -48,8 +47,9 @@ int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *sta
     return 0;
   }
   if (qn->type != QN_NUMERIC && qn->type != QN_NESTED) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
-                        "`$as` is supported only on NUMERIC clauses and numeric-terminal NESTED groups");
+    QueryError_SetError(
+        status, QUERY_ERROR_CODE_BAD_ATTR,
+        "`$as` is supported only on NUMERIC clauses and numeric-terminal NESTED groups");
     return 0;
   }
   if (!isValidPropertyName(attr->value, attr->vallen)) {
