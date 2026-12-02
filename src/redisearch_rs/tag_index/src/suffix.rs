@@ -44,14 +44,14 @@
 
 use std::{
     alloc::{Layout, alloc, dealloc, handle_alloc_error},
+    ffi::CStr,
     ptr::NonNull,
 };
 
-use rqe_wildcard::WildcardPattern;
 use thin_vec::{AlignedU32, ThinVec};
 use trie_rs::{
     TrieMap,
-    iter::{LendingIter, WildcardIter, filter::VisitAll},
+    iter::{LendingIter, PatternLendingIter, PatternMode, filter::VisitAll},
 };
 
 use crate::Tag;
@@ -130,27 +130,7 @@ impl Drop for OwnedTerm {
 ///
 /// The pointee is owned by the [`OwnedTerm`] of the member's own trie entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TermPtr(NonNull<u8>);
-
-impl TermPtr {
-    /// Full allocation size in bytes (term bytes + the trailing NUL).
-    ///
-    /// # Safety
-    /// The [`OwnedTerm`] this pointer was taken from must still be alive.
-    pub const unsafe fn alloc_size(&self) -> usize {
-        // This cast doesn't change size, we care about only the NULL
-        let ptr = self.0.as_ptr().cast::<std::ffi::c_char>().cast_const();
-        // SAFETY: the pointee is a live allocation from [`OwnedTerm::new`], which
-        // NUL-terminates it.
-        unsafe { std::ffi::CStr::from_ptr(ptr) }
-            .to_bytes_with_nul()
-            .len()
-    }
-
-    pub const fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr()
-    }
-}
+struct TermPtr(NonNull<u8>);
 
 /// Payload of one trie entry.
 #[derive(Debug, Default)]
@@ -169,8 +149,12 @@ impl SuffixData {
     ///
     /// The order is important because a [`crate::SuffixQuery::Wildcard`] expansion
     /// could truncate the sequence at its `max_prefix_expansions`.
-    pub fn members(&self) -> impl Iterator<Item = TermPtr> + '_ {
-        self.members.iter().copied()
+    pub fn members(&self) -> impl Iterator<Item = &CStr> {
+        self.members.iter().map(|term| {
+            // SAFETY: the trie keeps all referenced, NUL-terminated terms alive
+            // while this entry is borrowed. Removal unlinks members before freeing a term.
+            unsafe { CStr::from_ptr(term.0.as_ptr().cast()) }
+        })
     }
 
     /// Bytes this payload owns outside its trie node: the term allocation it holds,
@@ -269,25 +253,50 @@ impl TagSuffixIndex {
         }
     }
 
+    /// Remove a term while keeping buckets that still belong to other terms.
+    pub fn remove(&mut self, term: &[u8]) {
+        let Some(owned) = self
+            .entries
+            .find_mut(term)
+            .and_then(|entry| entry.full_term.take())
+        else {
+            return;
+        };
+        // The member pointers must be removed before their allocation is freed.
+        let member = owned.borrowed();
+        self.nested_mem_usage -= owned.alloc_size();
+        for start in 0..term.len() {
+            let key = &term[start..];
+            let data = self
+                .entries
+                .find_mut(key)
+                .expect("each term owns all its suffixes");
+            let pos = data
+                .members
+                .iter()
+                .position(|ptr| *ptr == member)
+                .expect("every suffix bucket contains the term");
+            data.members.swap_remove(pos);
+            if data.members.is_empty() {
+                self.nested_mem_usage -= data.nested_mem_usage();
+                self.entries.remove(key);
+            }
+        }
+    }
+
     /// Iterate over all `(suffix, data)` entries, in lexicographical order of
     /// the suffix.
     pub fn lending_iter(&self) -> LendingIter<'_, SuffixData, VisitAll> {
         self.entries.lending_iter()
     }
 
-    /// Iterate over the `(suffix, data)` entries whose key starts with `prefix`,
-    /// in lexicographical order.
-    pub fn prefixed_iter(&self, prefix: &[u8]) -> trie_rs::iter::Iter<'_, SuffixData, VisitAll> {
-        self.entries.prefixed_iter(prefix)
-    }
-
-    /// Iterate over all `(suffix, data)` entries whose suffix matches the
-    /// wildcard `pattern`.
-    pub fn wildcard_iter<'tm, 'p>(
+    /// Walk buckets with the same stop checks as the values trie.
+    pub fn pattern_iter<'tm, 'p>(
         &'tm self,
-        pattern: WildcardPattern<'p>,
-    ) -> WildcardIter<'tm, 'p, SuffixData> {
-        self.entries.wildcard_iter(pattern)
+        pattern: &'p [u8],
+        mode: PatternMode,
+    ) -> PatternLendingIter<'tm, 'p, SuffixData> {
+        self.entries.pattern_lending_iter(pattern, mode)
     }
 
     /// The entry keyed by exactly `key`, if any.
@@ -330,14 +339,7 @@ mod tests {
     /// stripped.
     fn read_members(data: &SuffixData) -> Vec<Vec<u8>> {
         data.members()
-            .map(|ptr| {
-                // SAFETY: `data` is borrowed from a live index, so the `OwnedTerm`
-                // each of its members points at is alive too.
-                let len = unsafe { ptr.alloc_size() };
-                // SAFETY: as above — the allocation holds `len` initialized bytes.
-                let with_nul = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) };
-                with_nul[..len - 1].to_vec()
-            })
+            .map(|term| term.to_bytes().to_vec())
             .collect()
     }
 
@@ -407,7 +409,7 @@ mod tests {
     /// Re-adding a term already in the trie must be ignored. The second insert
     /// would otherwise overwrite the entry's [`OwnedTerm`], freeing the
     /// allocation that every suffix entry's [`TermPtr`] still points at.
-    /// [`TagIndex::commit`](crate::TagIndex::commit) runs once per document, so
+    /// [`TagIndex::commit`](crate::TagIndex::<crate::InMemoryMode>::commit) runs once per document, so
     /// any tag value shared by two documents takes this path.
     #[test]
     fn add_of_an_already_indexed_term_is_ignored() {
@@ -427,7 +429,7 @@ mod tests {
                 String::from_utf8_lossy(suffix)
             );
             assert!(
-                data.members().eq(term.members()),
+                data.members.iter().eq(term.members.iter()),
                 "the surviving reference must point at the live term allocation"
             );
         }
@@ -528,6 +530,8 @@ mod tests {
             "`lo` already had an entry, so its term allocation is the only guaranteed \
              growth — and it has to be counted"
         );
+        assert_counter_is_exact(&idx);
+        idx.remove(b"hello");
         assert_counter_is_exact(&idx);
     }
 

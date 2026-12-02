@@ -456,6 +456,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/tag_index.h",
         fns: &[
+            "NewTagIndex",
             "TagIndex_Commit",
             "TagIndex_DeleteTagSuffix",
             "TagIndex_DeleteTagValue",
@@ -588,7 +589,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/wildcard/wildcard.h",
-        fns: &["Wildcard_RemoveEscape"],
+        fns: &["Wildcard_RemoveEscape", "Wildcard_MatchChar"],
         types: &[],
         vars: &[],
     },
