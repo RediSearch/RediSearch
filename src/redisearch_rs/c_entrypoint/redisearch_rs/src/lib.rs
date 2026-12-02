@@ -49,6 +49,7 @@ pub use stopwords_ffi as stopwords;
 pub use string_utils_ffi as string_utils;
 pub use term_dictionary_ffi as term_dictionary;
 pub use term_suffix_index_ffi as term_suffix_index;
+pub use tokenize_ffi as tokenize;
 pub use toksep_ffi as toksep;
 pub use trie_rdb_ffi as trie_rdb;
 pub use triemap_ffi as triemap;

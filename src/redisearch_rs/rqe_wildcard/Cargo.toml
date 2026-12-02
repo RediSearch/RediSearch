@@ -64,6 +64,7 @@ sorting_vector_ffi = { path = "../c_entrypoint/sorting_vector_ffi" }
 sparse_vector_index_ffi = { path = "../c_entrypoint/sparse_vector_index_ffi" }
 stemmer_ffi = { path = "../c_entrypoint/stemmer_ffi" }
 stopwords_ffi = { path = "../c_entrypoint/stopwords_ffi" }
+tokenize_ffi = { path = "../c_entrypoint/tokenize_ffi" }
 toksep_ffi = { path = "../c_entrypoint/toksep_ffi" }
 triemap_ffi = { path = "../c_entrypoint/triemap_ffi" }
 ttl_table_ffi = { path = "../c_entrypoint/ttl_table_ffi" }

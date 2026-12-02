@@ -56,6 +56,7 @@ stopwords_ffi = { path = "../stopwords_ffi" }
 string_utils_ffi = { path = "../string_utils_ffi" }
 term_dictionary_ffi = { path = "../term_dictionary_ffi" }
 term_suffix_index_ffi = { path = "../term_suffix_index_ffi" }
+tokenize_ffi = { path = "../tokenize_ffi" }
 toksep_ffi = { path = "../toksep_ffi" }
 triemap_ffi = { path = "../triemap_ffi" }
 trie_rdb_ffi = { path = "../trie_rdb_ffi" }

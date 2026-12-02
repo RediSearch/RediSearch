@@ -29,9 +29,9 @@ struct HeaderAllowlist {
 /// bindgen emits. Sorted alphabetically by `path` for easy scanning.
 const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
-        path: "src/tokenize.h",
-        fns: &["NewSimpleTokenizer"],
-        types: &["Token", "RSTokenizer"],
+        path: "src/util/mempool/mempool.h",
+        fns: &["mempool_get", "mempool_release", "mempool_test_set_global"],
+        types: &["mempool_t", "mempool_options"],
         vars: &[],
     },
     // `c_wrappers/vecsim`: query replies and their iterators.
@@ -706,6 +706,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "triemap_ffi.h",
     // `src/tokenize.h` includes the stopword list declarations.
     "stopwords.h",
+    // `forward_index.h` exposes Token to callers that build it by value.
+    "tokenize.h",
     // `aggregate.h` includes `value_ffi.h`.
     "value_ffi.h",
     // `src/byte_offsets.h` defines `static inline` functions that call

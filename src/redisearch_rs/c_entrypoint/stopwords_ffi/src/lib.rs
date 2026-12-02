@@ -62,6 +62,36 @@ impl From<stopwords::StopWordList> for StopWordList {
     }
 }
 
+/// One retained C list reference, released on replacement or destruction.
+pub struct RetainedStopWords(NonNull<StopWordList>);
+
+impl RetainedStopWords {
+    /// Retain a non-null list; null means no filtering.
+    ///
+    /// # Safety
+    /// 1. `list` is null or a live [`StopWordList`] constructor pointer. Borrowed lists
+    ///    must outlive this handle; counted lists need one live reference during this call.
+    pub unsafe fn retain(list: *mut StopWordList) -> Option<Self> {
+        let pointer = NonNull::new(list)?;
+        // SAFETY: 1. The caller keeps a constructor pointer alive through retention.
+        unsafe { StopWordList_Ref(list) };
+        Some(Self(pointer))
+    }
+
+    /// Borrow the native list while its retained reference is live.
+    pub const fn words(&self) -> &stopwords::StopWordList {
+        // SAFETY: retain's contract and this handle keep the immutable list alive.
+        &unsafe { self.0.as_ref() }.words
+    }
+}
+
+impl Drop for RetainedStopWords {
+    fn drop(&mut self) {
+        // SAFETY: This handle owns exactly the reference acquired by retain.
+        unsafe { StopWordList_Unref(self.0.as_ptr()) };
+    }
+}
+
 // Boxed so each list lives outside its slot: locking a slot borrows its contents
 // exclusively, which would invalidate pointers to a list stored inline.
 static DEFAULT: Mutex<Option<Box<StopWordList>>> = Mutex::new(None);
