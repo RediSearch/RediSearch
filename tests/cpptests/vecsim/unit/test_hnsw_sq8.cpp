@@ -2064,3 +2064,9 @@ TEST(SQ8TieredHNSWTest, MeanCenteredFP16L2BufferedAndMigratedValues) {
         verify_queries();
     }
 }
+
+TEST(HNSWSQ8NeighborScanTest, matchesBruteForce) {
+    runNeighborScanMatchesBruteForceTest<float, float>(
+        VecSimType_FLOAT32, populateNeighborScanFloatData<float>, {624, 625, 1520, 1521, 8177},
+        VecSimQuant_SQ8);
+}

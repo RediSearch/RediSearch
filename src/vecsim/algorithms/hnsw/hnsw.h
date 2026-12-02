@@ -39,6 +39,8 @@
 #include <random>
 #include <iostream>
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <unordered_map>
 #include <sys/resource.h>
 #include <fstream>
@@ -148,6 +150,25 @@ protected:
     idType entrypointNode;
     size_t maxLevel; // this is the top level of the entry point's element
 
+    // Zero selects the one-neighbor lookahead for layouts where batching costs more than it saves.
+    const size_t neighborPrefetchBytes;
+
+    static constexpr size_t selectNeighborPrefetchBytes(VecSimQuantType quant, size_t storedBytes) {
+        if (quant == VecSimQuant_SQ8 || quant == VecSimQuant_SQ4) {
+#if defined(__aarch64__) && !defined(__APPLE__)
+            // On Neoverse V2, whole-vector prefetch loses its advantage on wider packed vectors.
+            return storedBytes <= 1536 ? storedBytes : 0;
+#elif defined(__x86_64__)
+            // On Ice Lake, fetching more lines per candidate can slow the scan.
+            const size_t maxBatchedBytes = quant == VecSimQuant_SQ4 ? 5376 : 8192;
+            return storedBytes <= maxBatchedBytes ? std::min(storedBytes, size_t{640}) : 0;
+#else
+            return 0;
+#endif
+        }
+        return storedBytes <= 1024 ? storedBytes : 256;
+    }
+
     // Index data
     vecsim_stl::vector<DataBlock> graphDataBlocks;
     mutable vecsim_stl::vector<vecsim_stl::one_byte_mutex> elementLocks;
@@ -164,6 +185,8 @@ protected:
 #include "hnsw_serializer_declarations.h"
 
 public:
+    size_t getNeighborPrefetchBytes() const { return neighborPrefetchBytes; }
+
     // Serialization-only fields for V5 format (SQ8 support)
     VecSimQuantType quantType = VecSimQuant_NONE;
     std::vector<float> serializedMeanVector; // Mean vector for SQ8 indices (empty if not SQ8)
@@ -174,6 +197,11 @@ protected:
     HNSWIndex() = delete;                  // default constructor is disabled.
     HNSWIndex(const HNSWIndex &) = delete; // default (shallow) copy constructor is disabled.
     size_t getRandomLevel(double reverse_size);
+    bool markNeighborIfUnvisited(idType id, tag_t *tags, tag_t visited_tag) const noexcept;
+    const char *prefetchNeighbor(idType id, const tag_t *tags) const noexcept;
+    template <typename Visitor>
+    void forEachUnvisitedNeighbor(const ElementLevelData &node_level, tag_t *elements_tags,
+                                  tag_t visited_tag, Visitor &&visit) const;
     template <typename Identifier> // Either idType or labelType
     void processCandidate(idType curNodeId, const void *data_point, size_t layer, size_t ef,
                           tag_t *elements_tags, tag_t visited_tag,
@@ -300,7 +328,7 @@ public:
     VecSimIndexBasicInfo basicInfo() const override;
     VecSimDebugInfoIterator *debugInfoIterator() const override;
     bool preferAdHocSearch(size_t subsetSize, size_t k, bool initial_check) const override;
-    const char *getDataByInternalId(idType internal_id) const;
+    const char *getDataByInternalId(idType internal_id) const noexcept;
     ElementGraphData *getGraphDataByInternalId(idType internal_id) const;
     ElementLevelData &getElementLevelData(idType internal_id, size_t level) const;
     ElementLevelData &getElementLevelData(ElementGraphData *element, size_t level) const;
@@ -501,7 +529,7 @@ labelType HNSWIndex<DataType, DistType>::getEntryPointLabel() const {
 }
 
 template <typename DataType, typename DistType>
-const char *HNSWIndex<DataType, DistType>::getDataByInternalId(idType internal_id) const {
+const char *HNSWIndex<DataType, DistType>::getDataByInternalId(idType internal_id) const noexcept {
     // `vectors` is always a DataBlocksContainer; skip the RawDataContainer vtable on the hot path.
     return static_cast<const DataBlocksContainer *>(this->vectors)
         ->DataBlocksContainer::getElement(internal_id);
@@ -708,6 +736,109 @@ void HNSWIndex<DataType, DistType>::emplaceToHeap(
     heap.emplace(dist, getExternalLabel(id));
 }
 
+template <typename DataType, typename DistType>
+bool HNSWIndex<DataType, DistType>::markNeighborIfUnvisited(idType id, tag_t *tags,
+                                                            tag_t visited_tag) const noexcept {
+    if (tags[id] == visited_tag || isInProcess(id))
+        return false;
+    tags[id] = visited_tag;
+    return true;
+}
+
+template <typename DataType, typename DistType>
+const char *HNSWIndex<DataType, DistType>::prefetchNeighbor(idType id,
+                                                            const tag_t *tags) const noexcept {
+    __builtin_prefetch(tags + id);
+    const char *data = getDataByInternalId(id);
+    __builtin_prefetch(data);
+    return data;
+}
+
+namespace hnsw {
+// A smaller step than the real line repeats prefetches. A larger step skips lines.
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t CACHE_LINE_SIZE = 128; // Apple M-series
+#else
+inline constexpr size_t CACHE_LINE_SIZE = 64; // x86, Arm Neoverse (Graviton, Grace, Ampere)
+#endif
+
+// Packed vectors may start partway through a cache line. A whole-vector prefetch covers
+// every line from the one holding the first byte through the one holding the last.
+inline void prefetchVector(const char *data, size_t vector_size, bool whole,
+                           size_t prefix_lines) noexcept {
+    const uintptr_t address = std::bit_cast<uintptr_t>(data);
+    const uintptr_t first = address / CACHE_LINE_SIZE;
+    const uintptr_t last = (address + vector_size - 1) / CACHE_LINE_SIZE;
+    const size_t lines = whole ? last - first + 1 : prefix_lines;
+    // Counting lines keeps GCC from dropping the loop when the end is capped at run time.
+    for (size_t i = 0; i < lines; i++) {
+        __builtin_prefetch(std::bit_cast<const char *>((first + i) * CACHE_LINE_SIZE));
+    }
+}
+} // namespace hnsw
+
+// Calls `visit(candidate_id, candidate_data)`, in link order, for every neighbor in `node_level`
+// that is neither visited nor in process, marking each one visited first. The caller holds the
+// node's links lock.
+//
+// The batched scan filters visited neighbors before fetching their vectors. The single-neighbor
+// path overlaps scoring with the first cache miss for the next neighbor.
+template <typename DataType, typename DistType>
+template <typename Visitor>
+void HNSWIndex<DataType, DistType>::forEachUnvisitedNeighbor(const ElementLevelData &node_level,
+                                                             tag_t *elements_tags,
+                                                             tag_t visited_tag,
+                                                             Visitor &&visit) const {
+    constexpr size_t VECTOR_PREFETCH_AHEAD = 4;
+    constexpr size_t BATCH_SIZE = 64;
+    const size_t num_links = node_level.getNumLinks();
+    if (num_links == 0) {
+        return;
+    }
+
+    if (neighborPrefetchBytes == 0) {
+        idType id = node_level.getLinkAtPos(0);
+        const char *data = prefetchNeighbor(id, elements_tags);
+        for (size_t j = 1; j < num_links; ++j) {
+            const idType next = node_level.getLinkAtPos(j);
+            const char *nextData = prefetchNeighbor(next, elements_tags);
+            if (markNeighborIfUnvisited(id, elements_tags, visited_tag))
+                visit(id, data);
+            id = next;
+            data = nextData;
+        }
+        if (markNeighborIfUnvisited(id, elements_tags, visited_tag))
+            visit(id, data);
+        return;
+    }
+
+    const size_t vector_size = this->getStoredDataSize();
+    const bool whole = vector_size == neighborPrefetchBytes;
+    const size_t prefix_lines = neighborPrefetchBytes / hnsw::CACHE_LINE_SIZE;
+
+    std::array<idType, BATCH_SIZE> batch;
+    for (size_t start = 0; start < num_links; start += BATCH_SIZE) {
+        const size_t end = std::min(num_links, start + BATCH_SIZE);
+        size_t batch_size = 0;
+        for (size_t j = start; j < end; j++) {
+            const idType id = node_level.getLinkAtPos(j);
+            if (markNeighborIfUnvisited(id, elements_tags, visited_tag))
+                batch[batch_size++] = id;
+        }
+
+        for (size_t i = 0; i < std::min(batch_size, VECTOR_PREFETCH_AHEAD); i++) {
+            hnsw::prefetchVector(getDataByInternalId(batch[i]), vector_size, whole, prefix_lines);
+        }
+        for (size_t i = 0; i < batch_size; i++) {
+            if (i + VECTOR_PREFETCH_AHEAD < batch_size) {
+                hnsw::prefetchVector(getDataByInternalId(batch[i + VECTOR_PREFETCH_AHEAD]),
+                                     vector_size, whole, prefix_lines);
+            }
+            visit(batch[i], getDataByInternalId(batch[i]));
+        }
+    }
+}
+
 // This function handles both label heaps and internal ids heaps. It uses the `emplaceToHeap`
 // overloading to emplace correctly for both cases.
 template <typename DataType, typename DistType>
@@ -720,78 +851,28 @@ void HNSWIndex<DataType, DistType>::processCandidate(
     ElementGraphData *cur_element = getGraphDataByInternalId(curNodeId);
     lockNodeLinks(curNodeId);
     ElementLevelData &node_level = getElementLevelData(cur_element, layer);
-    linkListSize num_links = node_level.getNumLinks();
-    if (num_links > 0) {
+    auto visit = [this, query_data, ef, &top_candidates, &candidate_set,
+                  &lowerBound](idType candidate_id, const char *cur_data) {
+        DistType cur_dist = this->calcDistanceForQuery(cur_data, query_data);
+        if (lowerBound > cur_dist || top_candidates.size() < ef) {
 
-        const char *cur_data, *next_data;
-        // Pre-fetch first candidate tag address.
-        __builtin_prefetch(elements_tags + node_level.getLinkAtPos(0));
-        // Pre-fetch first candidate data block address.
-        next_data = getDataByInternalId(node_level.getLinkAtPos(0));
-        __builtin_prefetch(next_data);
+            candidate_set.emplace(-cur_dist, candidate_id);
 
-        for (linkListSize j = 0; j < num_links - 1; j++) {
-            idType candidate_id = node_level.getLinkAtPos(j);
-            cur_data = next_data;
+            // Insert the candidate to the top candidates heap only if it is not marked as
+            // deleted.
+            if (!isMarkedDeleted(candidate_id))
+                emplaceToHeap(top_candidates, cur_dist, candidate_id);
 
-            // Pre-fetch next candidate tag address.
-            __builtin_prefetch(elements_tags + node_level.getLinkAtPos(j + 1));
-            // Pre-fetch next candidate data block address.
-            next_data = getDataByInternalId(node_level.getLinkAtPos(j + 1));
-            __builtin_prefetch(next_data);
+            if (top_candidates.size() > ef)
+                top_candidates.pop();
 
-            if (elements_tags[candidate_id] == visited_tag || isInProcess(candidate_id))
-                continue;
-
-            elements_tags[candidate_id] = visited_tag;
-
-            DistType cur_dist = this->calcDistanceForQuery(cur_data, query_data);
-            if (lowerBound > cur_dist || top_candidates.size() < ef) {
-
-                candidate_set.emplace(-cur_dist, candidate_id);
-
-                // Insert the candidate to the top candidates heap only if it is not marked as
-                // deleted.
-                if (!isMarkedDeleted(candidate_id))
-                    emplaceToHeap(top_candidates, cur_dist, candidate_id);
-
-                if (top_candidates.size() > ef)
-                    top_candidates.pop();
-
-                // If we have marked deleted elements, we need to verify that `top_candidates` is
-                // not empty (since we might have not added any non-deleted element yet).
-                if (!top_candidates.empty())
-                    lowerBound = top_candidates.top().first;
-            }
+            // If we have marked deleted elements, we need to verify that `top_candidates` is
+            // not empty (since we might have not added any non-deleted element yet).
+            if (!top_candidates.empty())
+                lowerBound = top_candidates.top().first;
         }
-
-        // Running the last neighbor outside the loop to avoid prefetching invalid neighbor
-        idType candidate_id = node_level.getLinkAtPos(num_links - 1);
-        cur_data = next_data;
-
-        if (elements_tags[candidate_id] != visited_tag && !isInProcess(candidate_id)) {
-
-            elements_tags[candidate_id] = visited_tag;
-
-            DistType cur_dist = this->calcDistanceForQuery(cur_data, query_data);
-            if (lowerBound > cur_dist || top_candidates.size() < ef) {
-                candidate_set.emplace(-cur_dist, candidate_id);
-
-                // Insert the candidate to the top candidates heap only if it is not marked as
-                // deleted.
-                if (!isMarkedDeleted(candidate_id))
-                    emplaceToHeap(top_candidates, cur_dist, candidate_id);
-
-                if (top_candidates.size() > ef)
-                    top_candidates.pop();
-
-                // If we have marked deleted elements, we need to verify that `top_candidates` is
-                // not empty (since we might have not added any non-deleted element yet).
-                if (!top_candidates.empty())
-                    lowerBound = top_candidates.top().first;
-            }
-        }
-    }
+    };
+    forEachUnvisitedNeighbor(node_level, elements_tags, visited_tag, visit);
     unlockNodeLinks(curNodeId);
 }
 
@@ -804,61 +885,19 @@ void HNSWIndex<DataType, DistType>::processCandidate_RangeSearch(
     auto *cur_element = getGraphDataByInternalId(curNodeId);
     lockNodeLinks(curNodeId);
     ElementLevelData &node_level = getElementLevelData(cur_element, layer);
-    linkListSize num_links = node_level.getNumLinks();
+    auto visit = [this, query_data, dyn_range, radius, &candidate_set,
+                  &results](idType candidate_id, const char *cur_data) {
+        DistType cur_dist = this->calcDistanceForQuery(cur_data, query_data);
+        if (cur_dist < dyn_range) {
+            candidate_set.emplace(-cur_dist, candidate_id);
 
-    if (num_links > 0) {
-
-        const char *cur_data, *next_data;
-        // Pre-fetch first candidate tag address.
-        __builtin_prefetch(elements_tags + node_level.getLinkAtPos(0));
-        // Pre-fetch first candidate data block address.
-        next_data = getDataByInternalId(node_level.getLinkAtPos(0));
-        __builtin_prefetch(next_data);
-
-        for (linkListSize j = 0; j < num_links - 1; j++) {
-            idType candidate_id = node_level.getLinkAtPos(j);
-            cur_data = next_data;
-
-            // Pre-fetch next candidate tag address.
-            __builtin_prefetch(elements_tags + node_level.getLinkAtPos(j + 1));
-            // Pre-fetch next candidate data block address.
-            next_data = getDataByInternalId(node_level.getLinkAtPos(j + 1));
-            __builtin_prefetch(next_data);
-
-            if (elements_tags[candidate_id] == visited_tag || isInProcess(candidate_id))
-                continue;
-
-            elements_tags[candidate_id] = visited_tag;
-
-            DistType cur_dist = this->calcDistanceForQuery(cur_data, query_data);
-            if (cur_dist < dyn_range) {
-                candidate_set.emplace(-cur_dist, candidate_id);
-
-                // If the new candidate is in the requested radius, add it to the results set.
-                if (cur_dist <= radius && !isMarkedDeleted(candidate_id)) {
-                    results->emplace(getExternalLabel(candidate_id), cur_dist);
-                }
+            // If the new candidate is in the requested radius, add it to the results set.
+            if (cur_dist <= radius && !isMarkedDeleted(candidate_id)) {
+                results->emplace(getExternalLabel(candidate_id), cur_dist);
             }
         }
-        // Running the last candidate outside the loop to avoid prefetching invalid candidate
-        idType candidate_id = node_level.getLinkAtPos(num_links - 1);
-        cur_data = next_data;
-
-        if (elements_tags[candidate_id] != visited_tag && !isInProcess(candidate_id)) {
-
-            elements_tags[candidate_id] = visited_tag;
-
-            DistType cur_dist = this->calcDistanceForQuery(cur_data, query_data);
-            if (cur_dist < dyn_range) {
-                candidate_set.emplace(-cur_dist, candidate_id);
-
-                // If the new candidate is in the requested radius, add it to the results set.
-                if (cur_dist <= radius && !isMarkedDeleted(candidate_id)) {
-                    results->emplace(getExternalLabel(candidate_id), cur_dist);
-                }
-            }
-        }
-    }
+    };
+    forEachUnvisitedNeighbor(node_level, elements_tags, visited_tag, visit);
     unlockNodeLinks(curNodeId);
 }
 
@@ -1803,9 +1842,11 @@ HNSWIndex<DataType, DistType>::HNSWIndex(const HNSWParams *params,
                                          const IndexComponents<DataType, DistType> &components,
                                          size_t random_seed)
     : VecSimIndexAbstract<DataType, DistType>(abstractInitParams, components),
-      VecSimIndexTombstone(), maxElements(0), graphDataBlocks(this->allocator),
-      elementLocks(this->allocator), idToMetaData(this->allocator),
-      visitedNodesHandlerPool(0, this->allocator) {
+      VecSimIndexTombstone(), maxElements(0),
+      neighborPrefetchBytes(
+          selectNeighborPrefetchBytes(params->quantType, abstractInitParams.storedDataSize)),
+      graphDataBlocks(this->allocator), elementLocks(this->allocator),
+      idToMetaData(this->allocator), visitedNodesHandlerPool(0, this->allocator) {
 
     M = params->M ? params->M : HNSW_DEFAULT_M;
     M0 = M * 2;

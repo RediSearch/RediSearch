@@ -567,4 +567,100 @@ TEST(HNSWSQ4Factory, RejectsInvalidParams) {
         }
     }
 }
+
+TEST(HNSWSQ4NeighborScanTest, matchesBruteForce) {
+    runNeighborScanMatchesBruteForceTest<float, float>(VecSimType_FLOAT32,
+                                                       populateNeighborScanFloatData<float>,
+                                                       {1248, 1249, 3040, 3041}, VecSimQuant_SQ4);
+}
+
+TEST(HNSWNeighborScanTest, packedPrefetchBoundariesSurviveReload) {
+    const auto path = temp_index_path("packed_prefetch_");
+    for (const auto quant : {VecSimQuant_SQ4, VecSimQuant_SQ8}) {
+        for (size_t bytes : {639, 640, 641, 1536, 1537, 5376, 5377, 8192, 8193}) {
+            const size_t codes = bytes - 4 * sizeof(float); // L2 reconstruction metadata.
+            const size_t dim = quant == VecSimQuant_SQ4 ? 2 * codes : codes;
+            HNSWParams params{.dim = dim, .metric = VecSimMetric_L2, .quantType = quant};
+            IndexPtr index(test_utils::CreateNewIndex(params, VecSimType_FLOAT32),
+                           VecSimIndex_Free);
+            auto *hnsw = dynamic_cast<HNSWIndex<float, float> *>(index.get());
+            ASSERT_NE(hnsw, nullptr);
+            ASSERT_EQ(hnsw->getStoredDataSize(), bytes);
+#if defined(__aarch64__) && !defined(__APPLE__)
+            const size_t expected = bytes <= 1536 ? bytes : 0;
+#elif defined(__x86_64__)
+            const size_t limit = quant == VecSimQuant_SQ4 ? 5376 : 8192;
+            const size_t expected = bytes <= limit ? std::min(bytes, size_t{640}) : 0;
+#else
+            const size_t expected = 0;
+#endif
+            EXPECT_EQ(hnsw->getNeighborPrefetchBytes(), expected);
+            std::vector<float> row(dim, 1.0f);
+            ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), 0), 1);
+            std::fill(row.begin(), row.end(), 3.0f);
+            ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), 1), 1);
+            hnsw->saveIndex(path);
+            IndexPtr loaded(HNSWFactory::NewIndex(path), VecSimIndex_Free);
+            auto *restored = dynamic_cast<HNSWIndex<float, float> *>(loaded.get());
+            ASSERT_NE(restored, nullptr);
+            EXPECT_EQ(restored->getNeighborPrefetchBytes(), expected);
+            runTopKSearchTest(loaded.get(), row.data(), 2,
+                              [](size_t id, double, size_t rank) { EXPECT_EQ(id, 1 - rank); });
+            runRangeQueryTest(
+                loaded.get(), row.data(), double(dim),
+                [](size_t id, double, size_t) { EXPECT_EQ(id, 1); }, 1, BY_SCORE);
+            std::remove(path.c_str());
+        }
+    }
+}
 } // namespace
+
+TEST(HNSWSQ4NeighborScanTest, skipsUnavailableNeighbors) {
+    // The small vector uses batched prefetch on x86 and Linux Arm. The wide vector uses
+    // one-neighbor lookahead on all platforms.
+    for (size_t dim : {32, 16384}) {
+        SCOPED_TRACE(dim);
+        HNSWParams params = sq4_params(VecSimMetric_L2, false, dim, {});
+        IndexPtr index(test_utils::CreateNewIndex(params, VecSimType_FLOAT32), VecSimIndex_Free);
+        auto *hnsw = dynamic_cast<HNSWIndex<float, float> *>(index.get());
+        ASSERT_NE(hnsw, nullptr);
+        std::vector<float> query(dim, 0.0f);
+        std::vector<float> row(dim);
+        auto check_neighbors = [&](const std::vector<size_t> &labels) {
+            Results expected;
+            for (size_t label : labels) {
+                expected.emplace_back(label, (label + 1) * (label + 1) * dim);
+            }
+            EXPECT_EQ(top_k(index.get(), query.data(), 3), expected);
+            runRangeQueryTest(
+                index.get(), query.data(), 16 * dim,
+                [&](size_t label, double score, size_t rank) {
+                    EXPECT_EQ(std::make_pair(label, score), expected.at(rank));
+                },
+                labels.size(), BY_SCORE);
+        };
+
+        std::vector<size_t> labels;
+        for (size_t label = 0; label < 3; label++) {
+            std::fill(row.begin(), row.end(), float(label + 1));
+            ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), label), 1);
+            ASSERT_EQ(hnsw->getElementLevelData(hnsw->getEntryPointLabel(), 0).getNumLinks(),
+                      label);
+            labels.push_back(label);
+            check_neighbors(labels);
+        }
+
+        const auto entry = hnsw->getEntryPointLabel();
+        const auto &links = hnsw->getElementLevelData(entry, 0);
+        const auto deleted = links.getLinkAtPos(0);
+        const auto in_process = links.getLinkAtPos(1);
+        // Model an insertion that has linked this node into the graph and still owns its
+        // IN_PROCESS flag. Keep the edge to the deleted node available for traversal.
+        hnsw->markAs<IN_PROCESS>(in_process);
+        ASSERT_EQ(hnsw->markDelete(deleted).size(), 1);
+        check_neighbors({entry});
+
+        hnsw->unmarkInProcess(in_process);
+        check_neighbors({std::min<size_t>(entry, in_process), std::max<size_t>(entry, in_process)});
+    }
+}

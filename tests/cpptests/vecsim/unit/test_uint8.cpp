@@ -1022,3 +1022,9 @@ TEST_F(UINT8TieredTest, getElementNeighbors) {
     HNSWParams params = {.dim = 4, .M = 20};
     get_element_neighbors(params);
 }
+
+// The HNSW neighbor scan returns exactly the brute-force results; see the helper for coverage.
+TEST(UINT8NeighborScanTest, matchesBruteForce) {
+    runNeighborScanMatchesBruteForceTest<uint8_t, float>(VecSimType_UINT8,
+                                                         test_utils::populate_uint8_vec);
+}

@@ -9,7 +9,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <functional>
+#include <initializer_list>
+#include <memory>
+#include <type_traits>
+#include <vector>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -19,6 +24,7 @@
 #include "vecsim/algorithms/hnsw/hnsw_tiered.h"
 #include "vecsim/types/sq8.h"
 #include "mock_thread_pool.h"
+#include "tests_utils.h"
 #include "gtest/gtest.h"
 
 using sq8 = vecsim_types::sq8;
@@ -317,3 +323,83 @@ std::vector<std::string> getTieredHNSWFields();
         FAIL() << "exception '" << MESSAGE << "' not thrown with expected type '"                  \
                << #EXCEPTION_TYPE << "'!";                                                         \
     }
+
+template <typename data_t, auto convert = std::identity{}>
+static void populateNeighborScanFloatData(data_t *data, size_t count, int seed) {
+    if constexpr (std::is_same_v<data_t, float>) {
+        test_utils::populate_float_vec(data, count, seed);
+    } else {
+        std::vector<float> values(count);
+        test_utils::populate_float_vec(values.data(), values.size(), seed);
+        std::transform(values.begin(), values.end(), data, convert);
+    }
+}
+
+// M=48 allows layer-zero lists to cross a scan batch. With ef equal to the index size,
+// a brute-force pass supplies the exact score at each rank, including ties.
+template <typename data_t, typename dist_t>
+void runNeighborScanMatchesBruteForceTest(
+    VecSimType type, void (*populate_data)(data_t *, size_t, int),
+    std::initializer_list<size_t> dimensions = {16, 1200 / sizeof(data_t)},
+    VecSimQuantType quant_type = VecSimQuant_NONE) {
+    constexpr size_t n = 1000, k = 10, n_range = 20, n_queries = 5;
+    for (size_t dim : dimensions) {
+        HNSWParams params = {.dim = dim,
+                             .metric = VecSimMetric_L2,
+                             .M = 48,
+                             .efConstruction = 200,
+                             .quantType = quant_type};
+        std::unique_ptr<VecSimIndex, decltype(&VecSimIndex_Free)> index(
+            test_utils::CreateNewIndex(params, type), VecSimIndex_Free);
+        ASSERT_NE(index, nullptr);
+        std::vector<data_t> data((n + n_queries) * dim);
+        populate_data(data.data(), data.size(), 42);
+        for (size_t i = 0; i < n; i++) {
+            VecSimIndex_AddVector(index.get(), data.data() + i * dim, i);
+        }
+        ASSERT_EQ(VecSimIndex_IndexSize(index.get()), n);
+
+        auto *hnsw = dynamic_cast<HNSWIndex<data_t, dist_t> *>(index.get());
+        ASSERT_NE(hnsw, nullptr);
+        size_t max_links = 0;
+        for (idType id = 0; id < n; id++) {
+            max_links = std::max<size_t>(max_links, hnsw->getElementLevelData(id, 0).getNumLinks());
+        }
+        ASSERT_GT(max_links, 64);
+
+        auto exact_params = CreateQueryParams(HNSWRuntimeParams{.efRuntime = n});
+        auto small_ef_params = CreateQueryParams(HNSWRuntimeParams{.efRuntime = k});
+        auto range_params = CreateQueryParams(HNSWRuntimeParams{.epsilon = 10.0});
+        for (size_t q = 0; q < n_queries; q++) {
+            const data_t *query = data.data() + (n + q) * dim;
+            std::vector<dist_t> scores_by_label(n);
+            for (size_t i = 0; i < n; i++) {
+                scores_by_label[i] = VecSimIndex_GetDistanceFrom_Unsafe(index.get(), i, query);
+            }
+            auto sorted_scores = scores_by_label;
+            std::sort(sorted_scores.begin(), sorted_scores.end());
+
+            auto check_rank = [&](size_t label, double score, size_t rank) {
+                ASSERT_LT(label, n);
+                ASSERT_TYPE_EQ(dist_t(score), scores_by_label[label]);
+                ASSERT_TYPE_EQ(dist_t(score), sorted_scores.at(rank));
+            };
+            runTopKSearchTest(index.get(), query, k, check_rank, &exact_params);
+            runTopKSearchTest(
+                index.get(), query, k,
+                [&](size_t label, double score, size_t) {
+                    ASSERT_LT(label, n);
+                    ASSERT_TYPE_EQ(dist_t(score), scores_by_label[label]);
+                },
+                &small_ef_params);
+
+            // An inclusive radius includes every label tied with the last selected score.
+            const dist_t radius = sorted_scores[n_range - 1];
+            const size_t count =
+                std::upper_bound(sorted_scores.begin(), sorted_scores.end(), radius) -
+                sorted_scores.begin();
+            runRangeQueryTest(index.get(), query, radius, check_rank, count, BY_SCORE,
+                              &range_params);
+        }
+    }
+}

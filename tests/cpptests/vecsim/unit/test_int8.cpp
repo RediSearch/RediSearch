@@ -1179,3 +1179,9 @@ TEST_F(INT8TieredTest, CosineBlobCorrectness) {
         VecSimBatchIterator_Free(batchIterator);
     }
 }
+
+// The HNSW neighbor scan returns exactly the brute-force results; see the helper for coverage.
+TEST(INT8NeighborScanTest, matchesBruteForce) {
+    runNeighborScanMatchesBruteForceTest<int8_t, float>(VecSimType_INT8,
+                                                        test_utils::populate_int8_vec);
+}
