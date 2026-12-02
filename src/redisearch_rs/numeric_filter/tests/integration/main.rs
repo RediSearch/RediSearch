@@ -7,15 +7,17 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use numeric_filter::{Side, Side::*, Sign, Sign::*, parse_bound};
+use numeric_filter::{
+    Bound, Inclusivity, Inclusivity::*, Side, Side::*, Sign, Sign::*, parse_bound,
+};
 
 // The generated tests below only run outside Miri's isolation.
 #[cfg(not(miri))]
 use proptest::prelude::*;
 
-fn endpoint(text: &[u8], side: Side, sign: Sign) -> (f64, bool) {
+fn endpoint(text: &[u8], side: Side, sign: Sign) -> (f64, Inclusivity) {
     let parsed = parse_bound(text, side, sign).unwrap();
-    (parsed.value, parsed.exclusive)
+    (parsed.value, parsed.inclusivity)
 }
 
 // Proptest uses randomness and filesystem persistence outside Miri's isolation.
@@ -55,12 +57,32 @@ proptest::proptest! {
         let open = format!("({plain}");
         for side in [Lower, Upper] {
             for sign in [Keep, Negate] {
-                let (closed_value, closed_exclusive) = endpoint(plain.as_bytes(), side, sign);
-                let (open_value, open_exclusive) = endpoint(open.as_bytes(), side, sign);
-                prop_assert!(!closed_exclusive);
-                prop_assert!(open_exclusive);
+                let (closed_value, closed) = endpoint(plain.as_bytes(), side, sign);
+                let (open_value, open) = endpoint(open.as_bytes(), side, sign);
+                prop_assert_eq!(closed, Inclusive);
+                prop_assert_eq!(open, Exclusive);
                 prop_assert_eq!(closed_value.to_bits(), open_value.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn accepts_nan_spellings_and_ascii_payloads(text in r"[+-]?[nN][aA][nN](\([A-Za-z0-9_]{0,8}\))?") {
+        prop_assert!(endpoint(text.as_bytes(), Lower, Keep).0.is_nan());
+    }
+
+    #[test]
+    fn rejects_malformed_nan_payloads(prefix in "[A-Za-z0-9_]{0,8}", bad in "[[:punct:]&&[^_]]", suffix in "[A-Za-z0-9_]{0,8}") {
+        let text = format!("nAn({prefix}{bad}{suffix})");
+        prop_assert_eq!(parse_bound(text.as_bytes(), Upper, Keep), Err(text.as_bytes()));
+    }
+
+    #[test]
+    fn underflow_preserves_zero_sign(digit in 1..=9, exponent in 400..1000) {
+        for (prefix, zero) in [("-", -0.0f64), ("+", 0.0), ("", 0.0)] {
+            let text = format!("{prefix}{digit}e-{exponent}");
+            prop_assert_eq!(endpoint(text.as_bytes(), Lower, Keep).0.to_bits(), zero.to_bits());
+            prop_assert_eq!(endpoint(text.as_bytes(), Upper, Negate).0.to_bits(), (-zero).to_bits());
         }
     }
 }
@@ -74,11 +96,19 @@ fn infinity_spelling_depends_on_endpoint_and_sign() {
         ("negated upper", "-INF", Upper, Negate, f64::INFINITY),
     ] {
         assert_eq!(
-            parse_bound(text.as_bytes(), side, sign).unwrap().value,
-            value,
+            parse_bound(text.as_bytes(), side, sign),
+            Ok(Bound {
+                value,
+                inclusivity: Inclusive
+            }),
             "{name}"
         );
     }
+    assert_eq!(
+        endpoint(b"(-InF", Lower, Keep),
+        (f64::NEG_INFINITY, Exclusive)
+    );
+    assert_eq!(endpoint(b"(+inf", Upper, Keep), (f64::INFINITY, Exclusive));
     for (name, text, side, sign) in [
         ("positive lower", "+inf", Lower, Keep),
         ("negative upper", "-inf", Upper, Keep),
@@ -103,6 +133,13 @@ fn rejects_nondecimal_and_overflowing_bounds() {
         ("hexadecimal", &b"0x1p0"[..]),
         ("exponent without digits", &b"1e+"[..]),
         ("non-UTF-8 bytes", &b"\xff"[..]),
+        ("trailing whitespace", &b"2.5 "[..]),
+        ("non-ASCII whitespace", "\u{a0}2.5".as_bytes()),
+        ("whitespace before infinity", &b" +inf"[..]),
+        ("payload after infinity", &b"inf(x)"[..]),
+        ("invalid payload character", &b"nan(a-b)"[..]),
+        ("suffix after payload", &b"nan(a)tail"[..]),
+        ("unclosed payload", &b"nan(a"[..]),
     ] {
         assert_eq!(parse_bound(text, Upper, Keep), Err(text), "{name}");
     }
@@ -115,65 +152,11 @@ fn error_bytes_drop_only_first_parenthesis() {
 
 #[test]
 fn leading_ascii_space_and_empty_bounds() {
-    assert_eq!(endpoint(b"", Lower, Keep), (0.0, false));
-    assert_eq!(endpoint(b" \x0c\r\n", Lower, Keep), (0.0, false));
+    assert_eq!(endpoint(b"", Lower, Keep), (0.0, Inclusive));
+    assert_eq!(endpoint(b" \x0c\r\n", Lower, Keep), (0.0, Inclusive));
 }
 
 #[test]
-fn trailing_whitespace_is_rejected() {
-    assert_eq!(parse_bound(b"2.5 ", Upper, Keep), Err(b"2.5 ".as_slice()));
-}
-
-#[test]
-fn non_ascii_whitespace_is_rejected() {
-    assert_eq!(
-        parse_bound("\u{a0}2.5".as_bytes(), Upper, Keep),
-        Err("\u{a0}2.5".as_bytes())
-    );
-}
-
-#[test]
-fn whitespace_before_infinity_is_rejected() {
-    assert_eq!(parse_bound(b" +inf", Upper, Keep), Err(b" +inf".as_slice()));
-}
-
-#[test]
-fn accepts_nan_spellings_and_ascii_payloads() {
-    for (name, text) in [
-        ("mixed case", "nAn"),
-        ("leading ASCII space", " -NAN"),
-        ("positive sign with payload", "+NaN(a_9Z)"),
-        ("empty payload", "nan()"),
-    ] {
-        assert!(endpoint(text.as_bytes(), Lower, Keep).0.is_nan(), "{name}");
-    }
-}
-
-#[test]
-fn rejects_malformed_nan_payloads() {
-    for (name, text) in [
-        ("payload after infinity", "inf(x)"),
-        ("non-alphanumeric payload", "nan(a-b)"),
-        ("suffix after payload", "nan(a)tail"),
-        ("unclosed payload", "nan(a"),
-    ] {
-        assert_eq!(
-            parse_bound(text.as_bytes(), Upper, Keep),
-            Err(text.as_bytes()),
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn underflow_preserves_zero_sign() {
-    assert_eq!(
-        endpoint(b"-1e-999", Lower, Keep).0.to_bits(),
-        (-0.0f64).to_bits()
-    );
-}
-
-#[test]
-fn negating_negative_zero_gives_positive_zero() {
-    assert_eq!(endpoint(b"-0", Lower, Negate).0.to_bits(), 0.0f64.to_bits());
+fn leading_whitespace_before_nan_with_payload() {
+    assert!(endpoint(b"\x0c -NaN(a_9Z)", Lower, Keep).0.is_nan());
 }
