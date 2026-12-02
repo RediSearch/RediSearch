@@ -33,7 +33,7 @@ pub mod score_batch;
 pub mod source;
 
 pub use disk::DiskRangeIndex;
-pub use range_index::NumericRangeIndex;
+pub use range_index::{FilteredTree, NumericRangeIndex};
 pub use range_iterator::{NumericRangeIterator, NumericTreeRef};
 pub use reducer::{HeapReserveError, new_numeric_top_k, new_numeric_top_k_over};
 pub use score_batch::NumericScoreBatch;
@@ -67,7 +67,7 @@ pub type NumericTopKIterator<
     E = NoOpChecker,
     T = NoTimeoutChecker,
     I = CRQEIterator,
-    R = NumericTreeRef<'index>,
+    R = FilteredTree<'index>,
 > = TopKIterator<'index, NumericScoreSource<'index, V, E, T, R>, I, RuntimeOrder>;
 
 /// Construct an unfiltered [`NumericTopKIterator`] (no filter child).

@@ -198,7 +198,7 @@ pub unsafe extern "C" fn NewDiskNumericTopKIterator(
     let child = NonNull::new(child).map(|c| unsafe { CRQEIterator::new(c) });
 
     let reduced = new_numeric_top_k_over(
-        ranges, filter, k, num_docs, mode, validity, expiration, timeout, child,
+        ranges, k, num_docs, mode, validity, expiration, timeout, child,
     );
     match reduced {
         Ok(reduced) => box_reduced(reduced),
