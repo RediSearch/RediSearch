@@ -274,6 +274,13 @@ pub unsafe fn build_geo_range_iterator(
         .flat_map(|(_, variants)| variants.into_iter().map(CRQEIterator::from_rust_leaf))
         .collect();
 
-    let iter = build_union(children, true, min_union_iter_heap, QueryNodeType::Geo, 1.0);
+    let iter = build_union(
+        children,
+        true,
+        min_union_iter_heap,
+        QueryNodeType::Geo,
+        1.0,
+        crate::score_bound::BoundComposition::Conservative,
+    );
     Some(iter)
 }

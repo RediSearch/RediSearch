@@ -16,6 +16,7 @@ use index_result::{RSIndexResult, RSOffsetSlice};
 use index_spec::IndexSpecReadGuard;
 use proptest::prelude::*;
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
+use rqe_iterators::score_bound::BoundComposition;
 use rqe_iterators::utils::{NoTimeoutChecker, TimeoutContext};
 use rqe_iterators::{
     Intersection, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
@@ -452,11 +453,27 @@ pub(crate) enum Tree {
     },
 }
 
+/// The score a scorer that ignores the query tree (`DOCSCORE`) gives `doc`, the same under every
+/// leaf that matches it.
+pub(crate) fn document_score(doc: DocId) -> f64 {
+    ((doc * 7) % 17) as f64 * 0.5
+}
+
 impl Tree {
-    /// Builds the iterator, collecting the logs of its leaves.
+    /// [`Self::build_with`] the composition of a composite built without knowing the scorer.
     pub(crate) fn build(
         &self,
         logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
+    ) -> Box<dyn RQEIterator<'static>> {
+        self.build_with(logs, BoundComposition::Conservative)
+    }
+
+    /// Builds the iterator, its composites combining bounds as `composition` does, collecting the
+    /// logs of its leaves.
+    pub(crate) fn build_with(
+        &self,
+        logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
+        composition: BoundComposition,
     ) -> Box<dyn RQEIterator<'static>> {
         match self {
             Self::Leaf(spec) => {
@@ -468,25 +485,91 @@ impl Tree {
                     Box::new(leaf.without_block_bounds())
                 }
             }
-            Self::And(children) => Box::new(Intersection::new(
-                children.iter().map(|child| child.build(logs)).collect(),
-                1.0,
-                false,
-            )),
+            Self::And(children) => Box::new(
+                Intersection::new(
+                    children
+                        .iter()
+                        .map(|child| child.build_with(logs, composition))
+                        .collect(),
+                    1.0,
+                    false,
+                )
+                .with_bound_composition(composition),
+            ),
             Self::Or {
                 children,
                 heap,
                 quick_exit,
             } => {
-                let children: Vec<_> = children.iter().map(|child| child.build(logs)).collect();
-                match (*heap, *quick_exit) {
-                    (true, false) => Box::new(UnionFullHeap::new(children)),
-                    (false, false) => Box::new(UnionFullFlat::new(children)),
-                    (true, true) => Box::new(UnionQuickHeap::new(children)),
-                    (false, true) => Box::new(UnionQuickFlat::new(children)),
-                }
+                let children: Vec<_> = children
+                    .iter()
+                    .map(|child| child.build_with(logs, composition))
+                    .collect();
+                let mut union: Box<dyn RQEIterator<'static>> = match (*heap, *quick_exit) {
+                    (true, false) => {
+                        Box::new(UnionFullHeap::new(children).with_bound_composition(composition))
+                    }
+                    (false, false) => {
+                        Box::new(UnionFullFlat::new(children).with_bound_composition(composition))
+                    }
+                    (true, true) => {
+                        Box::new(UnionQuickHeap::new(children).with_bound_composition(composition))
+                    }
+                    (false, true) => {
+                        Box::new(UnionQuickFlat::new(children).with_bound_composition(composition))
+                    }
+                };
+                // The query builder sets every node's weight; a union's result starts at 0.
+                union
+                    .current()
+                    .expect("an unread union over children holds a result")
+                    .weight = 1.0;
+                union
             }
         }
+    }
+
+    /// The same tree with every leaf scoring each document by [`document_score`], as a scorer
+    /// that ignores the tree does. Each block keeps the slack its maximum had over its scores.
+    pub(crate) fn with_document_scores(&self) -> Self {
+        match self {
+            Self::Leaf(spec) => Self::Leaf(LeafSpec {
+                blocks: spec
+                    .blocks
+                    .iter()
+                    .map(|block| {
+                        let slack = block.max_score - Block::tight(&block.docs).max_score;
+                        let docs: Vec<_> = block
+                            .docs
+                            .iter()
+                            .map(|&(doc, _)| (doc, document_score(doc)))
+                            .collect();
+                        Block::loose(&docs, Block::tight(&docs).max_score + slack)
+                    })
+                    .collect(),
+                reports_blocks: spec.reports_blocks,
+            }),
+            Self::And(children) => {
+                Self::And(children.iter().map(Self::with_document_scores).collect())
+            }
+            Self::Or {
+                children,
+                heap,
+                quick_exit,
+            } => Self::Or {
+                children: children.iter().map(Self::with_document_scores).collect(),
+                heap: *heap,
+                quick_exit: *quick_exit,
+            },
+        }
+    }
+
+    /// The score a scorer that ignores the tree gives each document the tree matches.
+    pub(crate) fn document_scores(&self) -> BTreeMap<DocId, f64> {
+        self.scores()
+            .into_keys()
+            .map(|doc| (doc, document_score(doc)))
+            .collect()
     }
 
     /// The score of every matching document, as the composites define it at weight 1: an
