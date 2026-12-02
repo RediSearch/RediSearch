@@ -318,8 +318,9 @@ pub unsafe extern "C" fn CompositeIndex_Stats(index: *const CompositeIndex) -> C
     }
 }
 
-/// The number of distinct values interned for attribute `attribute`, or `0` for a NUMERIC
-/// attribute.
+/// The number of distinct values of attribute `attribute` that have a record, or `0` for a
+/// NUMERIC attribute. A value whose records were all collected is not counted, though it keeps
+/// its entry in the dictionary.
 ///
 /// # Safety
 ///
@@ -336,5 +337,5 @@ pub unsafe extern "C" fn CompositeIndex_DistinctValues(
     let index = unsafe { &*index };
     index
         .dictionary(attribute)
-        .map_or(0, composite_index::Dictionary::len)
+        .map_or(0, composite_index::Dictionary::live_values)
 }

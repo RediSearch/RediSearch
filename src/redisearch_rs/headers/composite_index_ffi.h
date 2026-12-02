@@ -83,8 +83,9 @@ extern "C" {
 #endif // __cplusplus
 
 /**
- * The number of distinct values interned for attribute `attribute`, or `0` for a NUMERIC
- * attribute.
+ * The number of distinct values of attribute `attribute` that have a record, or `0` for a
+ * NUMERIC attribute. A value whose records were all collected is not counted, though it keeps
+ * its entry in the dictionary.
  *
  * # Safety
  *

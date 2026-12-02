@@ -20,6 +20,7 @@ build_utils.workspace = true
 inverted_index.workspace = true
 numeric_range_tree.workspace = true
 rqe_core.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 workspace_hack.workspace = true
 

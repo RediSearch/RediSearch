@@ -539,13 +539,24 @@ impl Tuple {
         block: &crate::IndexBlock,
         mut visit: impl FnMut(TupleKey),
     ) -> std::io::Result<()> {
+        Self::for_each_entry_in_block(block, |_, key| visit(key))
+    }
+
+    /// Visit the document and the key of every record of `block`, in order.
+    ///
+    /// For callers that tell records apart by the document they belong to, such as a
+    /// count of the records garbage collection removes.
+    pub fn for_each_entry_in_block(
+        block: &crate::IndexBlock,
+        mut visit: impl FnMut(DocId, TupleKey),
+    ) -> std::io::Result<()> {
         let mut cursor = Cursor::new(block.data());
         let mut result = Self::base_result();
         let mut base = block.first_block_id();
         for _ in 0..block.num_entries() {
             Self::decode(&mut cursor, base, &mut result)?;
             base = result.doc_id;
-            visit(Self::key_of(&result));
+            visit(result.doc_id, Self::key_of(&result));
         }
         Ok(())
     }
