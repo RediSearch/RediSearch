@@ -161,12 +161,12 @@ fn numeric_type() {
 #[test]
 /// test reading from Numeric iterator
 fn numeric_read() {
-    let test = NumericBaseTest::new(100);
+    // Miri needs fewer records to stay below the per-test time limit.
+    let test = NumericBaseTest::new(if cfg!(miri) { 16 } else { 100 });
     let mut it = ContractChecker::new(test.create_iterator());
     test.test.read(&mut it, test.test.docs_ids_iter());
 
     // same but using a passthrough filter
-    let test = NumericBaseTest::new(100);
     let filter = NumericFilter::default();
     let reader = test.test.ii.reader();
     let reader = FilterNumericReader::new(filter, reader);

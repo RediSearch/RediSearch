@@ -136,7 +136,6 @@ mod legacy {
             });
         }
     }
-
     #[test]
     fn legacy_empty_numeric_arguments_preserve_the_sticky_flag() {
         with_cursor(
@@ -158,7 +157,6 @@ mod legacy {
             },
         );
     }
-
     #[test]
     fn legacy_parse_transfers_the_filter_allocation() {
         let base = with_cursor(
