@@ -9,18 +9,17 @@
 
 use decorum::R64;
 
-use crate::hash::{GEO_STEP_MAX, GeoHashBits, decode_to_lon_lat, haversine_distance};
+use crate::hash::{GEO_LONG_MAX, GEO_STEP_MAX, GeoHashBits, decode_to_lon_lat, haversine_distance};
+
+// GEO queries accept polar latitudes, even though the geohash index does not.
+const MAX_QUERY_LATITUDE: f64 = 90.0;
 
 /// A supported unit for a GEO query radius.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DistanceUnit {
-    /// Kilometres.
     Kilometres,
-    /// Metres.
     Metres,
-    /// Feet.
     Feet,
-    /// Miles.
     Miles,
 }
 
@@ -32,8 +31,7 @@ impl DistanceUnit {
             .find(|unit| name.eq_ignore_ascii_case(unit.as_str().as_bytes()))
     }
 
-    /// Parse an inline unit token, which must fit in the query parser's
-    /// 16-byte buffer including its NUL terminator.
+    /// Parse a query unit of at most 15 bytes, stopping at the first NUL.
     pub fn parse_literal(token: &[u8]) -> Option<Self> {
         if token.len() >= 16 {
             return None;
@@ -53,34 +51,29 @@ impl DistanceUnit {
 
     /// Convert a radius in this unit to metres.
     pub fn to_metres(self, radius: f64) -> f64 {
-        radius
-            * match self {
-                Self::Kilometres => 1000.0,
-                Self::Metres => 1.0,
-                Self::Feet => 0.3048,
-                Self::Miles => 1609.34,
-            }
+        let metres_per_unit = match self {
+            Self::Kilometres => 1000.0,
+            Self::Metres => 1.0,
+            Self::Feet => 0.3048,
+            Self::Miles => 1609.34,
+        };
+        radius * metres_per_unit
     }
 }
 
-/// The first invalid component of a GEO query filter.
+/// A GEO filter validation error. An invalid unit is reported before invalid
+/// coordinates, and invalid coordinates before an invalid radius.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidRadiusFilter {
-    /// The distance unit was not recognized.
     #[error("Invalid GeoFilter unit")]
     Unit,
-    /// The longitude or latitude is outside the query syntax bounds.
     #[error("Invalid GeoFilter lat/lon")]
     Coordinates,
-    /// The radius is zero or negative.
     #[error("Invalid GeoFilter radius")]
     Radius,
 }
 
-/// A syntactically valid GEO radius query, ready to test encoded points.
-///
-/// The query syntax does not require a center that can be indexed. An
-/// unmeasurable center or a NaN radius cannot match any points.
+/// A GEO query's center and radius in metres.
 #[derive(Clone, Copy, Debug)]
 pub struct RadiusFilter {
     center: Option<(R64, R64)>,
@@ -88,8 +81,7 @@ pub struct RadiusFilter {
 }
 
 impl RadiusFilter {
-    /// Validate the unit, center (longitude first) and radius, in that order.
-    /// Query syntax uses geographic bounds, not the narrower geohash bounds.
+    /// Validate a GEO filter and convert its radius to metres.
     pub fn new(
         lon: f64,
         lat: f64,
@@ -97,7 +89,7 @@ impl RadiusFilter {
         unit: Option<DistanceUnit>,
     ) -> Result<Self, InvalidRadiusFilter> {
         let unit = unit.ok_or(InvalidRadiusFilter::Unit)?;
-        if lat.abs() > 90.0 || lon.abs() > 180.0 {
+        if lat.abs() > MAX_QUERY_LATITUDE || lon.abs() > GEO_LONG_MAX {
             return Err(InvalidRadiusFilter::Coordinates);
         }
         if radius <= 0.0 {
@@ -109,8 +101,9 @@ impl RadiusFilter {
         })
     }
 
-    /// Return the measured distance in metres and whether it is within the
-    /// radius (inclusive), or [`None`] when the center cannot be measured.
+    /// Decode a stored geohash score and report its distance from the center
+    /// in metres and whether it falls within the radius, including equality.
+    /// Return [`None`] if a center coordinate is NaN.
     pub fn measure(self, score: f64) -> Option<(f64, bool)> {
         let (lon, lat) = self.center?;
         let (point_lon, point_lat) = decode_to_lon_lat(GeoHashBits {
