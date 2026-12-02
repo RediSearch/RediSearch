@@ -427,7 +427,8 @@ fn numeric_no_range_tree_resume() {
 }
 
 fn geo_radius(metres: f64) -> geo::RadiusFilter {
-    geo::RadiusFilter::new(0.0, 0.0, metres, Some(geo::DistanceUnit::Metres)).unwrap()
+    use {geo::DistanceUnit::Metres, rqe_iterators::validate_geo_radius};
+    validate_geo_radius(0.0, 0.0, metres, Some(Metres), &mut Default::default()).unwrap()
 }
 
 /// A [`GeoFilter`] with a non-null address so `is_numeric_filter()` returns `false`.

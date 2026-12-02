@@ -29,9 +29,7 @@ pub fn validate_geo_radius(
     status: &mut QueryError,
 ) -> Option<RadiusFilter> {
     RadiusFilter::new(lon, lat, radius, unit)
-        .map_err(|error| {
-            status.set_error(QueryErrorCode::Syntax, &error.to_string());
-        })
+        .inspect_err(|error| status.set_error(QueryErrorCode::Syntax, &error.to_string()))
         .ok()
 }
 

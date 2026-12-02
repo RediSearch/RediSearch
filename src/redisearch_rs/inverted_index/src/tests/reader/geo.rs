@@ -7,10 +7,10 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use crate::{FilterGeoReader, IndexReader, InvertedIndex, numeric::Numeric};
+use crate::{FilterGeoReader, IndexReader, InvertedIndex, geo_distance_unit, numeric::Numeric};
 use ffi::IndexFlags_Index_StoreNumeric;
+use geo::RadiusFilter;
 use geo::hash::{GEO_STEP_MAX, WGS84Coordinates, align_52bits, encode_wgs84};
-use geo::{DistanceUnit, RadiusFilter};
 use index_result::RSIndexResult;
 use pretty_assertions::assert_eq;
 
@@ -27,12 +27,12 @@ fn reading_filter_based_on_geo_filter() {
     }
 
     for (case, unit, radius) in [
-        ("km", DistanceUnit::Kilometres, 0.02),
-        ("m", DistanceUnit::Metres, 20.0),
-        ("ft", DistanceUnit::Feet, 66.0),
-        ("mi", DistanceUnit::Miles, 0.012),
+        ("km", ffi::GeoDistance_GEO_DISTANCE_KM, 0.02),
+        ("m", ffi::GeoDistance_GEO_DISTANCE_M, 20.0),
+        ("ft", ffi::GeoDistance_GEO_DISTANCE_FT, 66.0),
+        ("mi", ffi::GeoDistance_GEO_DISTANCE_MI, 0.012),
     ] {
-        let filter = RadiusFilter::new(0.0, 0.0, radius, Some(unit)).expect(case);
+        let filter = RadiusFilter::new(0.0, 0.0, radius, geo_distance_unit(unit)).expect(case);
         let mut reader = FilterGeoReader::new(filter, index.reader());
         let mut result = RSIndexResult::build_numeric(0.0).build();
 
