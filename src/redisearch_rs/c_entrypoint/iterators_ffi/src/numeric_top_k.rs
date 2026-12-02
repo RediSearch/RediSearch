@@ -175,7 +175,7 @@ pub unsafe extern "C" fn NewDiskNumericTopKIterator(
 
     // SAFETY: guaranteed by 2; a disk-backed spec always has the enterprise
     // iterators registered.
-    let ranges = match unsafe { disk.numeric_ranges(filter.field_index, view) } {
+    let ranges = match unsafe { disk.numeric_ranges(filter.field_index, &filter, view) } {
         Ok(ranges) => DiskRangeIndex::new(ranges),
         Err(err) => {
             // SAFETY: guaranteed by 3.

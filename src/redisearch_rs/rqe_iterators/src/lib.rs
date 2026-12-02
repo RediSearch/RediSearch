@@ -593,8 +593,12 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<Box<dyn RQEIteratorPrintable<'index> + 'index>, Box<dyn std::error::Error>>;
 
-    /// Value-ordered access to the numeric index at the given field index, for
-    /// the numeric top-k optimizer.
+    /// Value-ordered access to the numeric index at the given field index,
+    /// restricted to `filter`, for the numeric top-k optimizer.
+    ///
+    /// Called under the spec read lock, like the other iterator constructors;
+    /// see [`DiskNumericRanges`](disk_numeric_ranges::DiskNumericRanges) for
+    /// what the provider must capture before the lock is released.
     ///
     /// The default reports the optimizer as unsupported, which fails the query
     /// rather than silently scanning the whole field.
@@ -602,6 +606,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         &self,
         _index: &'index mut ffi::RedisSearchDiskIndexSpec,
         _field_index: FieldIndex,
+        _filter: &::inverted_index::NumericFilter,
         _view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<
         Box<dyn disk_numeric_ranges::DiskNumericRanges<'index> + 'index>,

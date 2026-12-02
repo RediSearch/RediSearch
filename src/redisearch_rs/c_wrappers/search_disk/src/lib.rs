@@ -113,6 +113,7 @@ impl SearchDiskHandle {
     pub unsafe fn numeric_ranges<'index>(
         self,
         field_index: FieldIndex,
+        filter: &NumericFilter,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<Box<dyn DiskNumericRanges<'index> + 'index>, Box<dyn std::error::Error>> {
         // SAFETY: precondition (2) — a disk-backed spec always has the
@@ -126,7 +127,7 @@ impl SearchDiskHandle {
         // lifetime and exclusive access of the returned reference.
         let disk_spec = unsafe { &mut *self.0.as_ptr() };
 
-        api.numeric_ranges_on_disk(disk_spec, field_index, view)
+        api.numeric_ranges_on_disk(disk_spec, field_index, filter, view)
     }
 
     /// Build a geo-radius filter iterator backed by this on-disk index.
