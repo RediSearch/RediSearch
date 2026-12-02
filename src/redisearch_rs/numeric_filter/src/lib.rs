@@ -60,18 +60,18 @@ pub struct Bound {
 }
 
 /// Blank bounds mean zero for legacy compatibility. Errors omit any leading `(`.
-/// Infinity must be explicit and point out of the interval after applying `sign`.
+/// Infinity is explicit: the lower bound expects `-inf`, reversed by grammar negation.
 #[inline]
 pub fn parse_bound(input: &[u8], side: Side, sign: Sign) -> Result<Bound, &[u8]> {
     let (text, inclusivity) = match input.strip_prefix(b"(") {
         Some(text) => (text, Inclusivity::Exclusive),
         None => (input, Inclusivity::Inclusive),
     };
-    let negative = matches!(side, Side::Lower) == matches!(sign, Sign::Keep);
+    let expects_negative_inf = matches!(side, Side::Lower) != matches!(sign, Sign::Negate);
     let value = match text {
-        [b'-', b'i' | b'I', b'n' | b'N', b'f' | b'F'] if negative => f64::NEG_INFINITY,
+        [b'-', b'i' | b'I', b'n' | b'N', b'f' | b'F'] if expects_negative_inf => f64::NEG_INFINITY,
         [b'+', b'i' | b'I', b'n' | b'N', b'f' | b'F'] | [b'i' | b'I', b'n' | b'N', b'f' | b'F']
-            if !negative =>
+            if !expects_negative_inf =>
         {
             f64::INFINITY
         }
@@ -94,7 +94,7 @@ fn parse_number(text: &[u8]) -> Option<f64> {
         // Decimal overflow is not an explicit unbounded endpoint.
         return (!value.is_infinite()).then_some(value);
     }
-
+    // Rust's float parser rejects the legacy C spelling `nan(payload)`.
     let (head, payload) = text.split_once('(')?;
     payload
         .strip_suffix(')')
