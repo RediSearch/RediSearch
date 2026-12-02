@@ -897,7 +897,8 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
                           "only after all nodes have upgraded");
       return 0;
     }
-    if (hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT16) {
+    if (hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT16 &&
+        hnswParams->type != VecSimType_FLOAT64) {
       const char *typeName = VecSimType_ToString(hnswParams->type);
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
         "Disk index does not support %s vector type", typeName);
@@ -1130,6 +1131,19 @@ static int parseVectorField_svs(FieldSpec *fs, TieredIndexParams *tieredParams, 
   }
   if (!VecSim_IsLeanVecCompressionType(params->algoParams.svsParams.quantBits) && params->algoParams.svsParams.leanvec_dim > 0) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "REDUCE is irrelevant when compression is not of type LeanVec");
+    return 0;
+  }
+  // Resolved before validation so the memory estimate sees the real reduced dimension. The floor
+  // of 1 keeps DIM 1 from defaulting to a zero-dimensional reduction.
+  if (VecSim_IsLeanVecCompressionType(params->algoParams.svsParams.quantBits) &&
+      params->algoParams.svsParams.leanvec_dim == 0) {
+    params->algoParams.svsParams.leanvec_dim = MAX(1, params->algoParams.svsParams.dim / 2);
+  }
+  // LeanVec training sizes its projection and buffers by the reduced dimension, and SVS throws
+  // (terminating the server) on a reduction it cannot perform. RDB load clamps instead of
+  // rejecting, see VecSim_RdbLoad_v4_v5.
+  if (params->algoParams.svsParams.leanvec_dim > params->algoParams.svsParams.dim) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "REDUCE cannot be greater than DIM");
     return 0;
   }
   // Calculating expected blob size of a vector in bytes.
@@ -1390,11 +1404,6 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
     if (!(params->primaryIndexParams->algoParams.svsParams.quantBits == VecSimSvsQuant_NONE)
       && (params->specificParams.tieredSVSParams.trainingTriggerThreshold == 0)) {
         params->specificParams.tieredSVSParams.trainingTriggerThreshold = SVS_VAMANA_DEFAULT_TRAINING_THRESHOLD;
-    }
-    if (VecSim_IsLeanVecCompressionType(params->primaryIndexParams->algoParams.svsParams.quantBits) &&
-        params->primaryIndexParams->algoParams.svsParams.leanvec_dim == 0) {
-      params->primaryIndexParams->algoParams.svsParams.leanvec_dim =
-        params->primaryIndexParams->algoParams.svsParams.dim / 2;  // default value
     }
 
   } else {
@@ -1862,12 +1871,38 @@ static void IndexSpec_TrackIndexMissingField(IndexSpec *sp, const FieldSpec *fs)
   }
 }
 
+static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
+                                        QueryError *status) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
+    return 1;
+  }
+
+  const VecSimParams *primary =
+      fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+  if (primary->algoParams.hnswParams.type != VecSimType_FLOAT64) {
+    return 1;
+  }
+
+  if (ctx) {
+    const int flags = RedisModule_GetContextFlags(ctx);
+    if ((flags & REDISMODULE_CTX_FLAGS_REPLICATED) ||
+        (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)))) {
+      return 1;
+    }
+  }
+
+  QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                      "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
+                      "only after all receivers support it");
+  return 0;
+}
+
 /**
  * Add fields to an existing (or newly created) index. If the addition fails,
  * restore the schema state that was mutated while parsing this field batch.
  */
-static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCursor *ac,
-                                       QueryError *status, int isNew) {
+static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisModuleCtx *ctx,
+                                       ArgsCursor *ac, QueryError *status, int isNew) {
   if (AC_IsAtEnd(ac)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Fields arguments are missing");
     return 0;
@@ -1925,6 +1960,9 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCu
 
     if (isSpecOnDiskForValidation(sp))
     {
+      if (!validateDiskFloat64Admission(ctx, fs, status)) {
+        goto reset;
+      }
       if (!validateDiskJsonPath(sp, fs, status)) {
         goto reset;
       }
@@ -2045,7 +2083,7 @@ int IndexSpec_AddFields(StrongRef spec_ref, IndexSpec *sp, RedisModuleCtx *ctx, 
                         QueryError *status) {
   setMemoryInfo(ctx);
 
-  return IndexSpec_AddFieldsInternal(sp, spec_ref, ac, status, 0);
+  return IndexSpec_AddFieldsInternal(sp, spec_ref, ctx, ac, status, 0);
 }
 
 bool IndexSpec_IsCoherent(IndexSpec *spec, RedisModuleString **prefixes, size_t n_prefixes) {
@@ -2218,7 +2256,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
     goto failure;
   }
 
-  if (!IndexSpec_AddFieldsInternal(spec, spec_ref, ac, status, 1)) {
+  if (!IndexSpec_AddFieldsInternal(spec, spec_ref, ctx, ac, status, 1)) {
     goto failure;
   }
 
@@ -2455,8 +2493,17 @@ static void IndexSpec_FreeUnlinkedData(IndexSpec *spec) {
   //  Closing here — before any of the trie/dict/lock
   // teardown below — keeps every field those callbacks might touch valid.
   if (spec->diskSpec) {
-    SearchDisk_CloseIndex(spec->diskSpec);
+    const bool closed = SearchDisk_CloseIndex(spec->diskSpec);
     spec->diskSpec = NULL;
+    if (!closed) {
+      // The disk context is gone (shutdown), so the index was leaked instead of closed and its
+      // background jobs may still call back into this spec. Leak the spec too; the process is
+      // exiting. Assert builds free it anyway so that leak checkers (valgrind, ASan) stay quiet;
+      // compactions of a dropped index were already disabled when it was marked for deletion.
+#ifndef ENABLE_ASSERT
+      return;
+#endif
+    }
   }
   if (spec->pendingDiskRdbState) {
     SearchDisk_FreeRdbState(spec->pendingDiskRdbState);
@@ -4826,6 +4873,10 @@ bool IndexSpec_IsLocked(const IndexSpec *sp) {
 
 bool IndexSpec_IsReadLocked(const IndexSpec *sp) {
   return lock_state.spec == sp && lock_state.state == SPEC_LOCK_READ;
+}
+
+bool IndexSpec_UnlockWillRelease(const IndexSpec *sp) {
+  return IndexSpec_IsLocked(sp) && !lock_state.unlock_suppressed;
 }
 
 void IndexSpec_AssertLockNotHeld(void) {

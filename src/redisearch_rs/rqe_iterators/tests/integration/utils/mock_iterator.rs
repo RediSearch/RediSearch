@@ -146,6 +146,8 @@ impl MockData {
             resume_reseeks_past_end: false,
             revalidate_reseeks_to: None,
             revalidate_moves_in_place: false,
+            profile_label: c"MOCK",
+            resume_relocates: false,
             drop_count: 0,
             suspended_drop_count: 0,
         })))
@@ -197,6 +199,19 @@ impl MockData {
     /// object.
     pub fn set_revalidate_moves_in_place(&mut self, in_place: bool) -> &mut Self {
         self.0.borrow_mut().revalidate_moves_in_place = in_place;
+        self
+    }
+
+    /// Set the `Type` the mock prints in a profile, so a test can tell mocks apart.
+    pub fn set_profile_label(&mut self, label: &'static std::ffi::CStr) -> &mut Self {
+        self.0.borrow_mut().profile_label = label;
+        self
+    }
+
+    /// Make `resume` hand back the resumed mock in a new allocation, breaking
+    /// the in-place contract, to check that the contract is enforced.
+    pub fn set_resume_relocates(&mut self, relocates: bool) -> &mut Self {
+        self.0.borrow_mut().resume_relocates = relocates;
         self
     }
 
@@ -332,6 +347,10 @@ struct MockDataInternal {
     /// If true, `revalidate` reports `Moved` without moving — see
     /// [`MockData::set_revalidate_moves_in_place`].
     revalidate_moves_in_place: bool,
+    /// See [`MockData::set_profile_label`].
+    profile_label: &'static std::ffi::CStr,
+    /// See [`MockData::set_resume_relocates`].
+    resume_relocates: bool,
     /// See [`MockData::drop_count`].
     drop_count: usize,
     /// See [`MockData::suspended_drop_count`].
@@ -446,7 +465,8 @@ impl<'index, const N: usize> Mock<'index, N> {
     /// Replace `self.result` with the appropriate result for the document at `index`.
     ///
     /// If positions are configured, builds a term result with owned offsets for
-    /// that document. Otherwise builds a virtual result.
+    /// that document. With values configured, updates the numeric result in
+    /// place, as real readers do. Otherwise updates the virtual result's doc id.
     fn set_result(&mut self, index: usize) {
         let doc_id = self.doc_ids[index];
         if let Some(positions) = self.positions {
@@ -459,7 +479,7 @@ impl<'index, const N: usize> Mock<'index, N> {
                 .owned_record(None, offsets)
                 .build();
         } else if let Some(values) = self.values {
-            self.result = numeric_result(doc_id, values[index]);
+            set_numeric_result(&mut self.result, doc_id, values[index]);
         } else {
             self.result.doc_id = doc_id;
         }
@@ -694,7 +714,7 @@ impl<const N: usize> rqe_iterators::profile_print::ProfilePrint for Mock<'_, N> 
         map: &mut redis_reply::MapBuilder<'_>,
         _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
     ) {
-        map.kv_simple_string(c"Type", c"MOCK");
+        map.kv_simple_string(c"Type", self.data.0.borrow().profile_label);
     }
 }
 
@@ -776,7 +796,7 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
         // [`MockData`] — mirrors what `Mock::revalidate` does on the legacy
         // path, so tests driving suspend/resume see the same per-mock
         // outcomes as before.
-        let (revalidate_result, resume_error, reseeks_past_end, moves_in_place) = {
+        let (revalidate_result, resume_error, reseeks_past_end, moves_in_place, relocates) = {
             let mut data = self.data.0.borrow_mut();
             data.validation_count += 1;
             (
@@ -784,6 +804,7 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
                 data.resume_error,
                 data.resume_reseeks_past_end,
                 data.revalidate_moves_in_place,
+                data.resume_relocates,
             )
         };
         // Injected resume failure (see `MockData::set_error_on_resume`): drop the
@@ -836,7 +857,7 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
                             .owned_record(None, offsets)
                             .build();
                     } else if let Some(values) = self.values {
-                        self.result = numeric_result(doc_id, values[index]);
+                        set_numeric_result(&mut self.result, doc_id, values[index]);
                     } else {
                         self.result.doc_id = doc_id;
                     }
@@ -856,7 +877,10 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
         };
         let raw = Box::into_raw(self);
         // SAFETY: layout-identical (see [`Mock::suspend`]).
-        let active = unsafe { Box::from_raw(raw as *mut Mock<'a, N>) };
+        let mut active = unsafe { Box::from_raw(raw as *mut Mock<'a, N>) };
+        if relocates {
+            active = Box::new(*active);
+        }
         Ok(if moved {
             rqe_iterators::ResumeOutcome::Moved(active)
         } else {
@@ -877,6 +901,16 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query> for Moc
 }
 
 /// The numeric record a [`Mock`] built by [`Mock::new_with_values`] yields.
+/// Point `result` at `(doc_id, value)`, reusing it when it is already numeric
+/// so that whatever a caller left on it, such as metrics, carries over.
+fn set_numeric_result(result: &mut RSIndexResult<'_>, doc_id: DocId, value: f64) {
+    match result.as_numeric_mut() {
+        Some(number) => *number = value,
+        None => *result = numeric_result(doc_id, value),
+    }
+    result.doc_id = doc_id;
+}
+
 fn numeric_result<'index>(doc_id: DocId, value: f64) -> RSIndexResult<'index> {
     RSIndexResult::build_numeric(value)
         .doc_id(doc_id)
@@ -1241,7 +1275,17 @@ impl<const N: usize> rqe_iterators::profile_print::ProfilePrint for MockSuspende
         map: &mut redis_reply::MapBuilder<'_>,
         _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
     ) {
-        map.kv_simple_string(c"Type", c"MOCK");
+        map.kv_simple_string(c"Type", self.data.0.borrow().profile_label);
+    }
+}
+
+impl rqe_iterators::profile_print::ProfilePrint for MockVec<'_> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        map.kv_simple_string(c"Type", c"MOCK VEC");
     }
 }
 

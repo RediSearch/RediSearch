@@ -191,13 +191,19 @@ impl<'query, Rf: Ref, I, const QUICK_EXIT: bool> RawUnionFlat<'query, Rf, I, QUI
     ///
     /// Returns `None` if the child was permanently removed (e.g. aborted during
     /// revalidation). Scans the children to find the one whose `original_index`
-    /// matches, so this is O(n) — intended for profile display, not hot-path
-    /// iteration.
+    /// matches, so this is O(n) — not for hot-path iteration.
     pub fn child_at(&self, idx: usize) -> Option<&I> {
         self.children
             .iter()
             .find(|c| c.original_index == idx)
             .map(|c| &c.inner)
+    }
+
+    /// Returns every child still held, in insertion order.
+    pub fn children(&self) -> Vec<&I> {
+        let mut children: Vec<_> = self.children.iter().collect();
+        children.sort_unstable_by_key(|c| c.original_index);
+        children.into_iter().map(|c| &c.inner).collect()
     }
 }
 
@@ -1278,19 +1284,18 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
     }
 }
 
-// Union variants are always wrapped by `UnionOpaque`, which prints the real
-// `UNION` profile (including children); this impl exists only to satisfy the
-// `ProfilePrint` supertrait of `RQESuspendedIterator`, and is not reached in
-// practice. It is limited to the suspended form so the active one cannot print a
-// placeholder by mistake.
-impl<I, const QUICK_EXIT: bool> crate::profile_print::ProfilePrint
-    for RawUnionFlat<'_, Suspended, I, QUICK_EXIT>
+// `UnionOpaque` adds the query type when it wraps a variant. A bare variant,
+// such as the sparse vector union holds, prints its children itself.
+impl<Rf: Ref, I, const QUICK_EXIT: bool> crate::profile_print::ProfilePrint
+    for RawUnionFlat<'_, Rf, I, QUICK_EXIT>
+where
+    I: crate::profile_print::ProfilePrint,
 {
     fn print_profile(
         &self,
         map: &mut redis_reply::MapBuilder<'_>,
         ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
     ) {
-        ctx.print_leaf(c"UNION", map);
+        crate::union_opaque::print_union_variant(map, ctx, self.children());
     }
 }

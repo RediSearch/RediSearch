@@ -372,8 +372,8 @@ QueryIterator *NewNumericFilterIterator(const RedisSearchCtx *ctx, const struct 
  * Construct a numeric top-k iterator and expose it as a C [`QueryIterator`].
  *
  * This call can reduce to an `Empty` iterator (`k == 0`, or a child that can
- * never match). It returns `NULL` when `k` is too large to allocate the top-k
- * heap for, leaving `child` owned by the caller.
+ * never match). It returns `NULL` when the heap's initial, capped reservation
+ * fails, leaving `child` owned by the caller.
  *
  * Pass `child = NULL` for a plain `SORTBY numeric` range scan; pass a valid
  * owning child iterator for a filtered query, whose selectivity sizes the
@@ -463,8 +463,10 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * # Safety
  *
  * 1. `index` is non-null and [valid], and outlives the returned iterator.
- * 2. `query_vector` is [valid] for `vector_byte_len` bytes, and
- *    `vector_byte_len` equals the index's expected query-vector size.
+ * 2. `query_vector` is a non-null pointer to the raw query blob for `index`, and
+ *    `vector_byte_len` is its validated length. The bytes must remain [valid]
+ *    for reads and unmodified at the same address until the returned iterator
+ *    is freed, including across cursor reads.
  * 3. `query_params` is non-null and [valid] for a [`VecSimQueryParams`].
  * 4. `child`, when non-null, is a [valid], owning `QueryIterator *` with every
  *    callback populated.

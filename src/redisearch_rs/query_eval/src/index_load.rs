@@ -10,7 +10,7 @@
 //! Evaluation of index loading, the `$as` query attribute on a numeric clause.
 //!
 //! The parser admits it only on numeric nodes while unstable features are
-//! enabled, marking the node with [`QueryNodeFlags::LoadsValue`] and storing
+//! enabled, marking the node with [`QueryNodeFlags::LoadsValueAs`] and storing
 //! the alias on its [`dist_field`](query_types::QueryNodeOptions::dist_field).
 //! Evaluation reserves a metric request under the alias and wraps the clause's
 //! iterator in an [`IndexLoad`] decorator bound to it.
@@ -31,7 +31,7 @@ use crate::{Evaluated, QueryEvalContext, QueryNodeRef, into_child_iterator};
 /// [`status`](QueryEvalContext::status), when the clause is under a `NOT`: the
 /// documents a `NOT` yields are the ones the clause did not match, so there is
 /// no value to load.
-pub(crate) fn reserve(
+pub(crate) fn reserve_alias_request(
     ctx: &mut QueryEvalContext,
     node: &QueryNodeRef,
 ) -> Option<Option<MetricRequestId>> {
@@ -55,7 +55,7 @@ pub(crate) fn reserve(
 
 /// Wrap `evaluated` in an index-loading decorator bound to `request`, or hand
 /// it back unchanged when the clause loads nothing.
-pub(crate) fn decorate<'index>(
+pub(crate) fn wrap_in_value_loader<'index>(
     ctx: &mut QueryEvalContext,
     request: Option<MetricRequestId>,
     evaluated: Evaluated<'index>,
@@ -64,10 +64,11 @@ pub(crate) fn decorate<'index>(
         return evaluated;
     };
     let mut decorator = IndexLoad::new(into_child_iterator(Some(evaluated)));
-    // SAFETY: (1) `request` was reserved on `ctx` by `reserve`. (2) The key slot
-    // is the decorator's own, which keeps its address until the decorator is
-    // freed. (3) The handle is installed on the decorator just below. (4) The
-    // AST, which owns the metric-request array, outlives the iterator tree.
+    // SAFETY: (1) `request` was reserved on `ctx` by `reserve_alias_request`.
+    // (2) The key slot is the decorator's own, which keeps its address until
+    // the decorator is freed. (3) The handle is installed on the decorator just
+    // below. (4) The AST, which owns the metric-request array, outlives the
+    // iterator tree.
     let handle = unsafe { ctx.bind_metric_request_key(request, decorator.key_slot()) };
     // SAFETY: (1) `handle` lives as long as the AST, and only this decorator,
     // which clears its validity flag when freed, writes it.
@@ -77,7 +78,7 @@ pub(crate) fn decorate<'index>(
 
 /// Whether `node` itself loads a value.
 fn loads(node: &QueryNodeRef) -> bool {
-    node.opts().flags.contains(QueryNodeFlags::LoadsValue)
+    node.opts().flags.contains(QueryNodeFlags::LoadsValueAs)
 }
 
 /// Whether `node` or a node under it loads a value.

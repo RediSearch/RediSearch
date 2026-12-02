@@ -10,14 +10,26 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { git } from '../git.ts';
 import { github, readFeedback } from '../github.ts';
 
 const CI = { gate: 'pr-validation', advisory: /sonar|codecov/i };
 
+const nodes = (...nodes: object[]) => ({ nodes });
+const data = (pr: object) => ({
+  repository: {
+    pullRequest: {
+      ...{ state: 'OPEN', headRefOid: 'h', reviews: nodes(), comments: nodes(), commits: nodes() },
+      reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
+      ...pr,
+    },
+  },
+});
+
 /** The feedback with its comments and CI failures apart, as the assertions read them. */
-function read(data: object, stage: string, number: number, posted?: number[], head?: string) {
-  const { findings, pending } = readFeedback(CI, data, stage, number, posted, head);
+function read(pr: object, stage = 'rust', number = 1, posted?: number[], head?: string) {
+  const { findings, pending } = readFeedback(CI, data(pr), stage, number, posted, head);
   return {
     pending,
     comments: findings.filter((f) => f.source === 'comment'),
@@ -25,111 +37,74 @@ function read(data: object, stage: string, number: number, posted?: number[], he
   };
 }
 
-const comment = (id: number, login: string, body: string) => ({
+const comment = (id: number, login: string, body: string, __typename?: string) => ({
   databaseId: id,
-  author: { login },
+  author: { login, __typename },
   body,
   url: `u${id}`,
 });
-
-function data(pr: Record<string, unknown>) {
-  return {
-    repository: {
-      pullRequest: {
-        state: 'OPEN',
-        headRefOid: 'h',
-        reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
-        reviews: { nodes: [] },
-        comments: { nodes: [] },
-        commits: { nodes: [] },
-        ...pr,
-      },
-    },
-  };
-}
-
-const checks = (...contexts: object[]) => ({
-  nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: contexts } } } }],
+const thread = (id: number, comments: object[], more?: object) => ({
+  ...{ id: `t${id}`, isResolved: false, path: 'a.rs', line: 1, root: nodes({ databaseId: id }) },
+  ...{ comments: nodes(...comments), ...more },
 });
+
+const checks = (...contexts: object[]) =>
+  nodes({ commit: { statusCheckRollup: { contexts: nodes(...contexts) } } });
 const run = (name: string, conclusion: string | null) => ({ name, conclusion, detailsUrl: name });
 
+function setEnv(t: TestContext, vars: Record<string, string | undefined>) {
+  const env = process.env;
+  process.env = { ...env, ...vars };
+  t.after(() => (process.env = env));
+}
+
+const script = (dir: string, name: string, body: string) =>
+  writeFile(join(dir, name), `#!${process.execPath}\n${body}`, { mode: 0o755 });
+
 test('a comment is keyed by its text, so the same comment on a stacked PR matches', () => {
-  const thread = (line: number, id: number) => ({
-    id: `t${id}`,
-    isResolved: false,
-    path: 'a.cpp',
-    line,
-    root: { nodes: [{ databaseId: id }] },
-    comments: {
-      nodes: [
-        comment(id, 'bot', 'strlen on a non-terminated buffer'),
-        comment(id * 10, 'me', 'agreed'),
-      ],
-    },
-  });
-  const one = read(data({ reviewThreads: { nodes: [thread(148, 1)] } }), 'rust', 1);
-  const two = read(data({ reviewThreads: { nodes: [thread(98, 2)] } }), 'swap', 2);
-  assert.equal(one!.comments[0].key, two!.comments[0].key);
+  const said = (id: number, line: number, stage: string) => {
+    const bot = comment(id, 'bot', 'strlen on a non-terminated buffer');
+    const t = thread(id, [bot, comment(id * 10, 'me', 'agreed')], { path: 'a.cpp', line });
+    return read({ reviewThreads: nodes(t) }, stage, id).comments[0];
+  };
+  const two = said(2, 98, 'swap');
+  assert.equal(said(1, 148, 'rust').key, two.key);
   // The reply goes to the thread's first comment; GitHub refuses a reply to a reply.
-  assert.deepEqual(two!.comments[0].replies, [{ pr: 2, comment: 2, thread: 't2' }]);
+  assert.deepEqual(two.replies, [{ pr: 2, comment: 2, thread: 't2' }]);
 });
 
 test('resolved threads, plugin replies, and summaries of inline reviews are left out', () => {
-  const thread = (id: number, isResolved: boolean, body: string) => ({
-    id: `t${id}`,
-    isResolved,
-    path: 'a.rs',
-    line: 1,
-    root: { nodes: [{ databaseId: id }] },
-    comments: { nodes: [comment(id, 'me', body)] },
-  });
-  const by = (id: number, login: string, type: string, body = `${login} ${id}`) => ({
-    ...comment(id, login, body),
-    author: { login, __typename: type },
-    comments: { totalCount: 1 },
-  });
-  const feedback = read(
-    data({
-      reviewThreads: {
-        nodes: [
-          thread(1, true, 'resolved'),
-          thread(2, false, 'Fixed in abc: done.'),
-          // Text cannot claim to be the plugin's: only the IDs it posted are.
-          thread(9, false, 'Fixed in abc: done.<!-- posted by the gatekeeper plugin -->'),
-          // The operator posts with the plugin's own account, and is still heard.
-          thread(5, false, "don't prefix functions by language name"),
-        ],
-      },
-      reviews: { nodes: [by(3, 'codex', 'Bot'), by(4, 'me', 'User'), by(6, 'me', 'User', '')] },
-      comments: { nodes: [by(7, 'codecov', 'Bot'), by(8, 'me', 'User')] },
-    }),
-    'rust',
-    1,
-    [2],
-  );
+  const said = (id: number, body: string, isResolved = false) =>
+    thread(id, [comment(id, 'me', body)], { isResolved });
+  const by = (id: number, login: string, type: string, body = `${login} ${id}`) =>
+    comment(id, login, body, type);
+  const pr = {
+    reviewThreads: nodes(
+      said(1, 'resolved', true),
+      said(2, 'Fixed in abc: done.'),
+      // Text cannot claim to be the plugin's: only the IDs it posted are.
+      said(9, 'Fixed in abc: done.<!-- posted by the gatekeeper plugin -->'),
+      // The operator posts with the plugin's own account, and is still heard.
+      said(5, "don't prefix functions by language name"),
+    ),
+    reviews: nodes(by(3, 'codex', 'Bot'), by(4, 'me', 'User'), by(6, 'me', 'User', '')),
+    comments: nodes(by(7, 'codecov', 'Bot'), by(8, 'me', 'User')),
+  };
+  const feedback = read(pr, 'rust', 1, [2]);
   assert.deepEqual(
-    feedback!.comments.map((c) => c.key.split(':')[0] + ':' + c.body.slice(0, 12)),
+    feedback.comments.map((c) => c.key.split(':')[0] + ':' + c.body.slice(0, 12)),
     ['comment:me: Fixed in', "comment:me: don't pr", 'review:me 4', 'comment:me 8'],
   );
 });
 
 test('bot markup is stripped from comment text', () => {
-  const thread = {
-    id: 't',
-    isResolved: false,
-    path: 'a.rs',
-    line: 1,
-    root: { nodes: [{ databaseId: 1 }] },
-    comments: {
-      nodes: [comment(1, 'bot', 'Real issue.<!-- meta --><details>badges</details>')],
-    },
-  };
-  const feedback = read(data({ reviewThreads: { nodes: [thread] } }), 'rust', 1);
-  assert.equal(feedback!.comments[0].body, 'bot: Real issue.');
+  const markup = comment(1, 'bot', 'Real issue.<!-- meta --><details>badges</details>');
+  const [said] = read({ reviewThreads: nodes(thread(1, [markup])) }).comments;
+  assert.equal(said.body, 'bot: Real issue.');
 });
 
 test('one CI finding lists the failed checks: at once, then as the gate decides', () => {
-  const ci = (...runs: object[]) => read(data({ commits: checks(...runs) }), 'swap', 2)!;
+  const ci = (...runs: object[]) => read({ commits: checks(...runs) }, 'swap', 2);
   const failing = ci(
     run('pr-validation', 'FAILURE'),
     run('miri', 'FAILURE'),
@@ -137,15 +112,11 @@ test('one CI finding lists the failed checks: at once, then as the gate decides'
     run('lint', 'SUCCESS'),
   );
   assert.equal(failing.pending, false);
-  assert.deepEqual(
-    failing.failures.map((f) => [f.key, f.body.split('\n')[0]]),
-    [['ci:swap', '- miri: miri']],
-  );
+  const summary = failing.failures.map((f) => [f.key, f.body.split('\n')[0]]);
+  assert.deepEqual(summary, [['ci:swap', '- miri: miri']]);
   const early = ci(run('miri', 'FAILURE'));
-  assert.deepEqual(
-    early.failures.map((f) => f.body.split('\n')[0]),
-    ['- miri: miri'],
-  );
+  const lines = early.failures.map((f) => f.body.split('\n')[0]);
+  assert.deepEqual(lines, ['- miri: miri']);
   assert.equal(early.pending, true);
   assert.deepEqual(ci(run('pr-validation', null), run('lint', 'SUCCESS')).failures, []);
   for (const conclusion of ['STALE', 'SKIPPED', 'NEUTRAL'])
@@ -156,133 +127,77 @@ test('one CI finding lists the failed checks: at once, then as the gate decides'
 
 test('a merged PR still reports a gate that did not pass', () => {
   const merged = (conclusion: string | null) =>
-    read(data({ state: 'MERGED', commits: checks(run('pr-validation', conclusion)) }), 'rust', 1)!;
+    read({ state: 'MERGED', commits: checks(run('pr-validation', conclusion)) });
   assert.deepEqual(merged('SUCCESS').failures, []);
   assert.equal(merged('FAILURE').failures.length, 1);
   assert.equal(merged(null).pending, true);
 });
 
 test('a PR that no longer carries the published head is a CI finding; its comments still count', () => {
-  const said = {
-    nodes: [{ ...comment(9, 'maintainer', 'Please split this.'), author: { login: 'm' } }],
-  };
-  const closed = read(data({ state: 'CLOSED', comments: said }), 'rust', 1, [], 'h')!;
+  const said = nodes(comment(9, 'm', 'Please split this.'));
+  const closed = read({ state: 'CLOSED', comments: said }, 'rust', 1, [], 'h');
   assert.match(closed.failures[0].title, /closed without merging/);
   assert.equal(closed.comments.length, 1);
-  const moved = read(data({}), 'rust', 1, [], 'other')!;
+  const moved = read({}, 'rust', 1, [], 'other');
   assert.match(moved.failures[0].title, /head is h, not the published other/);
-  assert.deepEqual(read(data({}), 'rust', 1, [], 'h')!.failures, []);
+  assert.equal(moved.failures[0].revision, 'other');
+  assert.equal(closed.failures[0].revision, 'h');
+  assert.deepEqual(read({}, 'rust', 1, [], 'h').failures, []);
 });
 
 test('two threads with the same text stay two findings; an edited comment is a new one', () => {
-  const thread = (id: number) => ({
-    id: `t${id}`,
-    isResolved: false,
-    path: 'a.rs',
-    line: id,
-    root: { nodes: [{ databaseId: id }] },
-    comments: { nodes: [comment(id, 'me', 'use expect here')] },
-  });
-  const both = read(data({ reviewThreads: { nodes: [thread(1), thread(2)] } }), 'rust', 1);
-  assert.equal(new Set(both!.comments.map((c) => c.key)).size, 2);
-  const issue = (body: string) => ({
-    ...comment(7, 'me', body),
-    author: { login: 'me', __typename: 'User' },
-  });
+  const said = (id: number) => thread(id, [comment(id, 'me', 'use expect here')], { line: id });
+  const both = read({ reviewThreads: nodes(said(1), said(2)) });
+  assert.equal(new Set(both.comments.map((c) => c.key)).size, 2);
   const key = (body: string) =>
-    read(data({ comments: { nodes: [issue(body)] } }), 'rust', 1)!.comments[0].key;
+    read({ comments: nodes(comment(7, 'me', body, 'User')) }).comments[0].key;
   assert.notEqual(key('rename this'), key('rename that'));
 });
 
 test('GitHub feedback uses local gh when primary credentials are missing or denied', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'github-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const scenario of [
-    { name: 'environment token works without gh', env: 'app-token', primary: 200 },
-    { name: 'git helper works without gh', git: 'app-token', primary: 200 },
-    { name: 'no git credentials', primary: 401, gh: true },
-    { name: 'bad environment token', env: 'app-token', primary: 401, gh: true },
-    { name: 'App lacks access', git: 'app-token', primary: 403, gh: true },
-    { name: 'repository hidden from App', env: 'app-token', primary: 404, gh: true },
-    {
-      name: 'network error is not an auth failure',
-      env: 'app-token',
-      primary: 0,
-      gh: true,
-      error: 'offline',
-    },
-    {
-      name: 'a denied write is not retried',
-      env: 'app-token',
-      primary: 200,
-      gh: true,
-      write: true,
-      error: 403,
-    },
-    {
-      name: 'server error is not an auth failure',
-      env: 'app-token',
-      primary: 500,
-      gh: true,
-      error: 500,
-    },
-    {
-      name: 'no gh login preserves access error',
-      env: 'app-token',
-      primary: 403,
-      gh: false,
-      error: 403,
-    },
-    { name: 'no gh executable preserves access error', env: 'app-token', primary: 404, error: 404 },
-    { name: 'no credentials anywhere', primary: 401, error: 'No GitHub credentials' },
-  ]) {
-    await t.test(scenario.name, async (t) => {
-      const env = { ...process.env };
-      t.after(() => {
-        process.env = env;
-      });
-      process.env.PATH = root;
-      delete process.env.GH_TOKEN;
-      delete process.env.GITHUB_TOKEN;
-      if (scenario.env) {
-        process.env.GH_TOKEN = scenario.env;
-        process.env.GITHUB_TOKEN = 'secondary-token';
-      }
-      await writeFile(
-        join(root, 'git'),
-        `#!${process.execPath}
-if (!${Boolean(scenario.git)}) process.exit(1);
-process.stdout.write(${JSON.stringify(`password=${scenario.git}\n`)});`,
-        { mode: 0o755 },
+  for (const [name, scenario] of Object.entries({
+    'environment token works without gh': { env: true, primary: 200 },
+    'git helper works without gh': { git: true, primary: 200 },
+    'no git credentials': { primary: 401, gh: true },
+    'bad environment token': { env: true, primary: 401, gh: true },
+    'App lacks access': { git: true, primary: 403, gh: true },
+    'repository hidden from App': { env: true, primary: 404, gh: true },
+    'network error is not an auth failure': { env: true, primary: 0, gh: true, error: 'offline' },
+    'a denied write is not retried': { env: true, primary: 200, gh: true, write: true, error: 403 },
+    'server error is not an auth failure': { env: true, primary: 500, gh: true, error: 500 },
+    'no gh login preserves access error': { env: true, primary: 403, gh: false, error: 403 },
+    'no gh executable preserves access error': { env: true, primary: 404, error: 404 },
+    'no credentials anywhere': { primary: 401, error: 'No GitHub credentials' },
+  })) {
+    await t.test(name, async (t) => {
+      const [GH_TOKEN, GITHUB_TOKEN] = scenario.env ? ['app-token', 'secondary-token'] : [];
+      setEnv(t, { PATH: root, GH_TOKEN, GITHUB_TOKEN });
+      await script(
+        root,
+        'git',
+        `if (!${!!scenario.git}) process.exit(1);
+process.stdout.write('password=app-token\\n');`,
       );
       await rm(join(root, 'gh'), { force: true });
       if (scenario.gh !== undefined)
-        await writeFile(
-          join(root, 'gh'),
-          `#!${process.execPath}
-if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || !${scenario.gh}) process.exit(1);
+        await script(
+          root,
+          'gh',
+          `if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || !${scenario.gh}) process.exit(1);
 process.stdout.write('cli-token\\n');`,
-          { mode: 0o755 },
         );
       t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
-        const auth = new Headers(options.headers).get('authorization');
         if (!scenario.primary) throw new Error('offline');
-        const status =
-          auth === 'token cli-token'
-            ? 200
-            : scenario.write && options.method === 'POST'
-              ? 403
-              : scenario.primary;
-        const body =
-          status === 200
-            ? options.method === 'POST'
-              ? { data: data({ commits: checks(run('pr-validation', 'SUCCESS')) }) }
-              : { id: 1 }
-            : { message: `GitHub status ${status}` };
-        return new Response(JSON.stringify(body), {
-          status,
-          headers: { 'content-type': 'application/json' },
-        });
+        const post = options.method === 'POST';
+        const cli = new Headers(options.headers).get('authorization') === 'token cli-token';
+        const status = cli ? 200 : scenario.write && post ? 403 : scenario.primary;
+        if (status !== 200)
+          return Response.json({ message: `GitHub status ${status}` }, { status });
+        return Response.json(
+          post ? { data: data({ commits: checks(run('pr-validation', 'SUCCESS')) }) } : { id: 1 },
+        );
       });
       const forge = github({ root, repository: 'o/r', ci: CI });
       const feedback = () =>
@@ -309,72 +224,51 @@ test('the stage PRs are registered as one GitHub stack when gh can link them', a
   ]) {
     await t.test(scenario.name, async (t) => {
       const root = await mkdtemp(join(tmpdir(), 'github-stack-'));
-      const env = { ...process.env };
-      t.after(async () => {
-        process.env = env;
-        await rm(root, { recursive: true, force: true });
-      });
-      process.env.PATH = root;
-      process.env.GH_TOKEN = scenario.fallback ? 'denied-token' : 'verified-token';
-      process.env.GITHUB_TOKEN = 'unverified-token';
-      process.env.GH_REPO = 'other/repo';
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const GH_TOKEN = scenario.fallback ? 'denied-token' : 'verified-token';
+      setEnv(t, { PATH: root, GH_TOKEN, GITHUB_TOKEN: 'unverified-token', GH_REPO: 'other/repo' });
       const linked = join(root, 'stack.json');
       if (!scenario.missing)
-        await writeFile(
-          join(root, 'gh'),
-          `#!${process.execPath}
-const { writeFileSync } = require('node:fs');
-const args = process.argv.slice(2);
+        await script(
+          root,
+          'gh',
+          `const args = process.argv.slice(2);
 if (args[0] === 'auth') {
   if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) process.exit(2);
   console.log('verified-token');
 } else {
   if (args[0] !== 'stack' || args[1] !== 'link') process.exit(3);
   if (args[2] === '--help') process.exit(${scenario.unsupported ? 1 : 0});
-  writeFileSync(${JSON.stringify(linked)}, JSON.stringify({
+  require('node:fs').writeFileSync(${JSON.stringify(linked)}, JSON.stringify({
     token: process.env.GH_TOKEN === process.env.GITHUB_TOKEN && process.env.GH_TOKEN,
     repo: process.env.GH_REPO,
     args: args.slice(2),
   }));
-  if (${Boolean(scenario.fail)}) {
+  if (${!!scenario.fail}) {
     console.error('stack registration failed');
     process.exit(1);
   }
 }`,
-          { mode: 0o755 },
         );
       t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
-        const request = new URL(url);
-        const auth = new Headers(options.headers).get('authorization');
-        let status = 200;
-        let body: unknown;
-        if (auth !== 'token verified-token') {
-          status = 403;
-          body = { message: 'access denied' };
-        } else if (request.pathname === '/repos/o/r') body = { id: 1 };
-        else {
-          const number = Number(request.pathname.split('/').pop());
-          const merged = scenario.merged && number === 11;
-          body = { number, state: merged ? 'closed' : 'open', merged };
-        }
-        return new Response(JSON.stringify(body), {
-          status,
-          headers: { 'content-type': 'application/json' },
-        });
+        const { pathname } = new URL(url);
+        if (new Headers(options.headers).get('authorization') !== 'token verified-token')
+          return Response.json({ message: 'access denied' }, { status: 403 });
+        if (pathname === '/repos/o/r') return Response.json({ id: 1 });
+        const number = Number(pathname.split('/').pop());
+        const merged = scenario.merged && number === 11;
+        return Response.json({ number, state: merged ? 'closed' : 'open', merged });
       });
-      const pr = (number: number) => ({
+      const prs = (scenario.single ? [11] : [11, 12, 13]).map((number) => ({
         number,
         url: `https://github.com/o/r/pull/${number}`,
         head: 'h',
-      });
-      const prs = scenario.single ? [pr(11)] : [11, 12, 13].map(pr);
+      }));
       const link = github({ root, repository: 'o/r', ci: CI }).linkStack({ base: 'release', prs });
       if (scenario.fail) await assert.rejects(link, /stack registration failed/);
       else await link;
-      if (!scenario.link && !scenario.fail) {
-        await assert.rejects(readFile(linked), { code: 'ENOENT' });
-        return;
-      }
+      if (!scenario.link && !scenario.fail)
+        return assert.rejects(readFile(linked), { code: 'ENOENT' });
       assert.deepEqual(JSON.parse(await readFile(linked, 'utf8')), {
         token: 'verified-token',
         repo: 'o/r',
@@ -382,4 +276,29 @@ if (args[0] === 'auth') {
       });
     });
   }
+});
+
+test('a fresh job refuses stage branches that already exist on the remote', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'github-remote-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, 'work');
+  await git(dir, ['init', '-q', '--bare', 'o/r']);
+  await git(dir, ['init', '-q', '-b', 'main', root]);
+  const ssh = join(dir, 'ssh');
+  const serve = `#!/bin/sh\nfor command; do :; done\ncd '${dir}' && eval "$command"\n`;
+  await writeFile(ssh, serve, { mode: 0o755 });
+  setEnv(t, { GIT_SSH_COMMAND: ssh });
+  for (const args of [
+    ['remote', 'add', 'origin', 'git@github.com:o/r'],
+    ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'c'],
+    ['push', '-q', 'origin', 'HEAD:refs/heads/p-b'],
+  ])
+    await git(root, args);
+  const forge = github({ root, repository: 'o/r', ci: CI });
+  const check = (fresh: boolean) =>
+    forge.checkRemote({ remote: 'origin', branches: ['p-a', 'p-b'], fresh });
+  assert.deepEqual(await check(true), [
+    'p-b already exists on origin: choose another branchPrefix or delete it',
+  ]);
+  assert.deepEqual(await check(false), []);
 });

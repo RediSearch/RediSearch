@@ -92,7 +92,7 @@ impl NumericFixture {
         if let Some(alias) = &alias {
             // The evaluator only reads the alias; the fixture owns it.
             node.opts_mut().dist_field = alias.as_ptr().cast_mut();
-            node.opts_mut().flags |= QueryNodeFlags::LoadsValue;
+            node.opts_mut().flags |= QueryNodeFlags::LoadsValueAs;
         }
 
         Self {

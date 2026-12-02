@@ -76,14 +76,9 @@ CreateQuantizedIndexComponents(const std::shared_ptr<VecSimAllocator> &allocator
         vecsim_stl::vector<float> mean_vec(allocator);
         mean_vec.assign(mean_ptr, mean_ptr + dim);
 
-        float mean_sum_squares = 0.0f;
-        for (float v : mean_vec) {
-            mean_sum_squares += v * v;
-        }
-
         pp = new (allocator) Preprocessor(allocator, dim, mean_vec);
         calc = new (allocator) DistanceCalculatorWithNorm<DataType, float, Metric, StorageType>(
-            allocator, asym_func, sym_func, mean_sum_squares);
+            allocator, asym_func, sym_func, MeanSumSquares({mean_ptr, dim}));
     } else {
         pp = new (allocator) Preprocessor(allocator, dim);
         calc = new (allocator) DistanceCalculatorCommon<DistType>(allocator, sym_func, asym_func);

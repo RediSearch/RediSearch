@@ -1460,14 +1460,13 @@ static int QueryNode_ApplyAttribute(QueryNode *qn, QueryAttribute *attr, QueryEr
     return res;
   }
 
-  // Apply slop: [-1 ... INF]
   if (STR_EQCASE(attr->name, attr->namelen, SLOP_ATTR)) {
     long long n;
-    if (!ParseInteger(attr->value, &n) || n < -1) {
+    if (!ParseInteger(attr->value, &n) || n < -1 || n > INT32_MAX) {
       MK_INVALID_VALUE();
       return res;
     }
-    qn->opts.maxSlop = n;
+    qn->opts.maxSlop = (int32_t)n;
     res = 1;
 
   } else if (STR_EQCASE(attr->name, attr->namelen, INORDER_ATTR)) {

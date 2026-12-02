@@ -108,7 +108,7 @@ pub(crate) fn eval<'index>(
     // the spec the query holds.
     let def = unsafe { def.as_ref() };
     // Reserve the output name even if this field has no matching documents.
-    let load = index_load::reserve(ctx, &node)?;
+    let load = index_load::reserve_alias_request(ctx, &node)?;
     // A field whose index could not be built matches nothing.
     let index = NonNull::new(opts.nestedIndex.cast::<NestedIndex>())?;
     // SAFETY: the index belongs to the field; the query's spec read lock keeps it
@@ -163,7 +163,7 @@ pub(crate) fn eval<'index>(
             );
             // Every reader under a numeric group carries its matching indexed number.
             // As for an ordinary NUMERIC clause, any one matching value may be yielded.
-            Some(index_load::decorate(
+            Some(index_load::wrap_in_value_loader(
                 ctx,
                 load,
                 Evaluated::RustCompound(iter),

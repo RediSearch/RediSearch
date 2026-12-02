@@ -20,7 +20,7 @@
  * loading it from the document. An unstable feature, gated on
  * `search-enable-unstable-features`.
  *
- * A loading node carries `QueryNodeFlags_LoadsValue` and stores the alias on its
+ * A loading node carries `QueryNodeFlags_LoadsValueAs` and stores the alias on its
  * `opts.distField`; query evaluation reserves a metric under it and wraps the
  * clause's iterator so each hit carries the value. */
 
@@ -32,7 +32,7 @@ int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *sta
 
 /* Whether `qn` loads a value through `$as`. */
 static inline bool IndexLoading_NodeLoads(const QueryNode *qn) {
-  return qn->opts.flags & QueryNodeFlags_LoadsValue;
+  return qn->opts.flags & QueryNodeFlags_LoadsValueAs;
 }
 
 /* Whether a node of the tree under `root` loads a value through `$as`. */

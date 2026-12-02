@@ -28,6 +28,15 @@ on:
           Indicates the change set is confined to tests/pytests/** -- no other code,
           workflow, or test file changed. Safe signal to skip unit tests.
         value: ${{ jobs.change-checks.outputs.ONLY_PY_TESTS_CHANGED }}
+      AMP_CHANGED:
+        description: "Indicates if the Amp plugins under .amp/ were modified"
+        value: ${{ jobs.change-checks.outputs.AMP_CHANGED }}
+      ONLY_AMP_CHANGED:
+        description: >-
+          Indicates the change set touches .amp/** and no code, workflow, or test file.
+          Safe signal to run only the Amp plugin tests and skip the C/C++, Rust and
+          Python suites.
+        value: ${{ jobs.change-checks.outputs.ONLY_AMP_CHANGED }}
       MIRI_RELEVANT:
         description: >-
           False only when the change is confined to a category MIRI can't be affected
@@ -62,6 +71,18 @@ jobs:
           steps.check-py-tests.outputs.changed == 'true' &&
           steps.check-cpp-tests.outputs.changed != 'true' &&
           steps.check-other-tests.outputs.changed != 'true' &&
+          steps.check-code.outputs.changed != 'true' &&
+          steps.check-cmake.outputs.changed != 'true' &&
+          steps.check-workflows.outputs.changed != 'true'
+        }}
+      AMP_CHANGED: ${{ steps.check-amp.outputs.changed == 'true' || steps.check-workflows.outputs.changed == 'true' }}
+      # Same conservative shape as the ONLY_*_TESTS_CHANGED outputs above. Files that are in
+      # none of the checked groups (docs, markdown, .skills/) run no test suite on their own,
+      # so they don't break the "only" either.
+      ONLY_AMP_CHANGED: >-
+        ${{
+          steps.check-amp.outputs.changed == 'true' &&
+          steps.check-tests.outputs.changed != 'true' &&
           steps.check-code.outputs.changed != 'true' &&
           steps.check-cmake.outputs.changed != 'true' &&
           steps.check-workflows.outputs.changed != 'true'
@@ -178,6 +199,12 @@ jobs:
                 tests/cpptests/**
                 tests/pytests/**
                 tests/benchmarks/**
+      - name: Check if Amp plugins were changed
+        id: check-amp
+        uses: redislabsdev/redisearch-ci-common/.github/actions/changed-paths@v1
+        with:
+          files: |
+                .amp/**
       - name: Check if rust micro-benchmarks were changed
         id: check-micro-benchmarks
         uses: redislabsdev/redisearch-ci-common/.github/actions/changed-paths@v1

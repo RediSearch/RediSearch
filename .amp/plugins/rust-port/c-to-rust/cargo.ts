@@ -76,18 +76,18 @@ async function median(file: string, since: number): Promise<number | undefined> 
  * Judges each Criterion group measured since `since` by the ratio of its `rust` and `c` medians,
  * which may exceed 1 by at most `slowdownPercent`. A group with neither side fresh is an earlier
  * run's, left in the shared target directory. Saves the medians and percentage time differences
- * before another run can overwrite them.
+ * before another run can overwrite them, and reports each group's ratio as its measurement.
  */
 export async function judgeBenchmarks(
   dirs: string[],
   since: number,
   slowdownPercent: number,
-): Promise<Pick<CheckResult, 'problem' | 'report'>> {
+): Promise<Pick<CheckResult, 'problem' | 'report' | 'measurements'>> {
   const measurements: { name: string; c: number; rust: number; ratio: number }[] = [];
   const halves: string[] = [];
   for (const dir of dirs) {
     const files = await readdir(dir, { recursive: true }).catch(() => [] as string[]);
-    const names = new Set(files.map((f) => f.match(ESTIMATES)?.[1]).filter((n) => n !== undefined));
+    const names = new Set(files.flatMap((f) => f.match(ESTIMATES)?.[1] ?? []));
     for (const name of names) {
       const [c, rust] = await Promise.all(
         ['c', 'rust'].map((impl) => median(join(dir, name, impl, 'new', 'estimates.json'), since)),
@@ -118,6 +118,7 @@ export async function judgeBenchmarks(
       return `| ${label} | ${c.toPrecision(6)} | ${rust.toPrecision(6)} | ${delta > 0 ? '+' : ''}${delta.toFixed(2)}% |`;
     });
   return {
+    measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
     problem: slow.length
       ? `is slower than C beyond ${limit.toFixed(2)}x: ${slow.join(', ')}`
       : undefined,
@@ -162,11 +163,7 @@ export async function missingCargoTools(root: string, workspace: string): Promis
  * passed to Criterion. Benchmarks a run skips leave stale results the judge ignores.
  */
 export function benchFilter(command: string): string | undefined {
-  const args =
-    command
-      .match(/cargo bench\b([^;&|]*)/)?.[1]
-      .trim()
-      .split(/\s+/) ?? [];
+  const args = (command.match(/cargo bench\b([^;&|]*)/)?.[1] ?? '').trim().split(/\s+/);
   const valued = ['-p', '--package', '--manifest-path', '--features', '-F', '--profile'];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--' || args[i] === '--bench' || args[i].startsWith('--bench=')) return args[i];

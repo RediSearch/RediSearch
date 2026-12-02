@@ -97,7 +97,17 @@ static bool blockedClientTimedOut(void *arg) {
  * downstream.
  *******************************************************************************************************************/
 
-static int UnlockSpec_and_ReturnRPResult(RedisSearchCtx *sctx, int result_status) {
+/**
+ * Release the spec read lock, suspending `it` first if the lock is really released: an iterator
+ * whose lock stays held (never taken on disk, or suppressed by a hybrid scope) is not revalidated
+ * before its next read, so it must stay active.
+ */
+static int UnlockSpec_and_ReturnRPResult(QueryIterator *it, RedisSearchCtx *sctx,
+                                         int result_status) {
+  RS_ASSERT(it != NULL);
+  if (IndexSpec_UnlockWillRelease(sctx->spec)) {
+    it->Suspend(it);
+  }
   IndexSpec_Unlock(sctx->spec);
   return result_status;
 }
@@ -167,6 +177,23 @@ readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *q
   // TODO(MOD-21193): once the metadata of a candidate is read, compare its exact score with the
   // threshold to count reads caused by bound quantization.
   return rc;
+}
+
+void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
+  if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX) {
+    return;
+  }
+  RPQueryIterator *root = (RPQueryIterator *)qctx->rootProc;
+  // A disk spec may still hold the lock it was built under, but its iterators read through the
+  // query view and are never revalidated, so suspending them would leave them unreadable.
+  if (root->sctx->spec->diskSpec) {
+    return;
+  }
+  // See `UnlockSpec_and_ReturnRPResult`.
+  if (!IndexSpec_UnlockWillRelease(root->sctx->spec)) {
+    return;
+  }
+  root->iterator->Suspend(root->iterator);
 }
 
 /****
@@ -378,7 +405,8 @@ static RSTimeoutPolicy RP_StopPolicy(const ResultProcessor *rp) {
 // Records that a buffering processor keeps its rows past a memory stop, for the reply's warning.
 static void RP_HoldStop(const ResultProcessor *rp) {
   if (rp->parent->limits && QueryRequestLimits_IsMemoryStopped(rp->parent->limits)) {
-    rp->parent->oomCut = true;
+    // A subquery stage runs on a depleter thread while the tail may read the flag.
+    RS_AtomicBoolStoreRelaxed(&rp->parent->oomCut, true);
   }
 }
 
@@ -470,12 +498,13 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
   // Handle spec lock and revalidation
   RevalidateOutcome revalidateOutcome = handleSpecLockAndRevalidate(self);
   if (revalidateOutcome == REVALIDATE_TIMEDOUT) {
-    return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_STOPPED);
+    // A timed-out revalidation replaced (and freed) the iterator `it` still points to.
+    return UnlockSpec_and_ReturnRPResult(self->iterator, sctx, RS_RESULT_STOPPED);
   }
   if (revalidateOutcome == REVALIDATE_ABORTED && self->failOnRevalidateAbort) {
     QueryError_SetWithoutUserDataFmt(base->parent->err, QUERY_ERROR_CODE_SAFE_DEPLETER_FAILURE,
                                      "Index changed before the query started; retry");
-    return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_ERROR);
+    return UnlockSpec_and_ReturnRPResult(self->iterator, sctx, RS_RESULT_ERROR);
   }
   bool needToValidateCurrent = (revalidateOutcome == REVALIDATE_VALIDATE_CURRENT);
 
@@ -496,16 +525,16 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
 
   while (1) {
     if (QueryRequestLimits_IsTimedOut(sctx->limits)) {
-      return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_STOPPED);
+      return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
     }
 
     if (!needToValidateCurrent) {
       IteratorStatus rc = readCandidate(it, withThreshold, base->parent);
       switch (rc) {
         case ITERATOR_EOF:
-          return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_EOF);
+          return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_EOF);
         case ITERATOR_STOPPED:
-          return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_STOPPED);
+          return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
         default:
           RS_ASSERT(rc == ITERATOR_OK);
       }
@@ -545,7 +574,8 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
   // but the timeout is answered defensively, so that a disk spec which one day does revalidate
   // reports the timeout instead of reading past it as end-of-results.
   if (handleSpecLockAndRevalidate(self) == REVALIDATE_TIMEDOUT) {
-    return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_STOPPED);
+    // A timed-out revalidation replaced (and freed) the iterator `it` still points to.
+    return UnlockSpec_and_ReturnRPResult(self->iterator, sctx, RS_RESULT_STOPPED);
   }
 
   // Always update it after revalidation as iterator may have been replaced
@@ -561,7 +591,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
 
   while (1) {
     if (QueryRequestLimits_IsTimedOut(sctx->limits)) {
-      return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_STOPPED);
+      return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
     }
 
     // Free the previous deep-copied IndexResult if any
@@ -574,7 +604,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
     int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled);
     if (refillResult == RS_RESULT_STOPPED) {
-      return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_STOPPED);
+      return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
     }
 
     // Step 1b: Submit any queued results to async pool (keep pipeline full)
@@ -613,12 +643,12 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     // which is too coarse once an iteration can sleep. Re-check unthrottled after a
     // blocking poll.
     if (index_poll_timeout_ms > 0 && QueryRequestLimits_IsTimedOutExact(sctx->limits)) {
-      return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_STOPPED);
+      return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
     }
 
     // Step 4: Check if we're completely done
     if (IndexResultAsyncRead_IsIterationComplete(&self->async, it->atEOF, pendingCount)) {
-      return UnlockSpec_and_ReturnRPResult(sctx, RS_RESULT_EOF);
+      return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_EOF);
     }
 
     // Loop back to serve results (I/O for next batch is already running)
@@ -755,7 +785,8 @@ void RPQueryIterator_GetCandidateCounts(ResultProcessor *rp, uint64_t *discarded
 
 static int rpQueryItNext_Stopped(ResultProcessor *base, SearchResult *res) {
   (void)res;
-  return UnlockSpec_and_ReturnRPResult(((RPQueryIterator *)base)->sctx, RS_RESULT_STOPPED);
+  RPQueryIterator *self = (RPQueryIterator *)base;
+  return UnlockSpec_and_ReturnRPResult(self->iterator, self->sctx, RS_RESULT_STOPPED);
 }
 
 void RP_EndRowSourceOnStop(QueryProcessingCtx *qctx) {
@@ -951,6 +982,10 @@ typedef struct {
   // The heap. We use a min-max heap here
   mm_heap_t *pq;
 
+  // How many results the heap keeps. The heap's capacity may start below this bound and grows on
+  // insert, so it is not the bound.
+  size_t maxResults;
+
   // the compare function for the heap. We use it to test if a result needs to be added to the heap
   RPSorterCompareFunc cmp;
 
@@ -971,8 +1006,8 @@ typedef struct {
 
   ScoreThresholdMode scoreThreshold;
 
-  // Whether a timeout warning needs to be propagated down the downstream
-  bool timedOut;
+  // Whether the stop warning needs to be propagated down the downstream
+  bool stopped;
 } RPSorter;
 
 /* Yield - pops the current top result from the heap */
@@ -985,8 +1020,8 @@ static int rpsortNext_Yield(ResultProcessor *rp, SearchResult *r) {
     rm_free(cur_best);
     return RS_RESULT_OK;
   }
-  int ret = self->timedOut ? RS_RESULT_STOPPED : RS_RESULT_EOF;
-  self->timedOut = false;
+  int ret = self->stopped ? RS_RESULT_STOPPED : RS_RESULT_EOF;
+  self->stopped = false;
   return ret;
 }
 
@@ -1018,7 +1053,7 @@ static int rpsortNext_Stopped(ResultProcessor *rp, SearchResult *r) {
   // and the main-thread drain pops the heap.
   rp->Next = rpsortNext_Yield;
   if (policy == TimeoutPolicy_Return) {
-    self->timedOut = true;
+    self->stopped = true;
     RP_HoldStop(rp);
     return rpsortNext_Yield(rp, r);
   }
@@ -1077,7 +1112,7 @@ static bool chainKeepsScoreThreshold(const ResultProcessor *rp) {
  */
 static inline int pullCandidate(RPSorter *self) {
   ResultProcessor *upstream = self->base.upstream;
-  if (self->scoreThreshold != ScoreThreshold_Off && self->pq->count == self->pq->size) {
+  if (self->scoreThreshold != ScoreThreshold_Off && self->pq->count == self->maxResults) {
     if (self->scoreThreshold == ScoreThreshold_Undecided) {
       self->scoreThreshold =
           chainKeepsScoreThreshold(upstream) ? ScoreThreshold_Publish : ScoreThreshold_Off;
@@ -1107,7 +1142,7 @@ static int rpsortNext_innerLoop(ResultProcessor *rp, SearchResult *r) {
   }
 
   // If the queue is not full - we just push the result into it
-  if (self->pq->count < self->pq->size) {
+  if (self->pq->count < self->maxResults) {
 
     // The pooled result currently borrows `it->current` from the source
     // iterator; the next Read() overwrites that slot, so the borrow would
@@ -1197,6 +1232,10 @@ static int cmpByFields(const void *e1, const void *e2, const void *udata) {
       h1, h2, self->fieldcmp.ascendMap, qerr);
 }
 
+// Caps the up-front heap allocation: `maxresults` comes from the user's LIMIT or SORTBY MAX and
+// may be orders of magnitude larger than the number of matching documents.
+#define SORTER_HEAP_INITIAL_CAPACITY 1024
+
 static void srDtor(void *p) {
   if (p) {
     SearchResult_Destroy(p);
@@ -1213,7 +1252,9 @@ ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys
   ret->fieldcmp.keys = keys;
   ret->fieldcmp.nkeys = nkeys;
 
-  ret->pq = mmh_init_with_size(maxresults, ret->cmp, ret->cmpCtx, srDtor);
+  ret->maxResults = maxresults;
+  ret->pq = mmh_init_with_size(MIN(maxresults, SORTER_HEAP_INITIAL_CAPACITY), ret->cmp, ret->cmpCtx,
+                               srDtor);
   ret->pooledResult = rm_calloc(1, sizeof(*ret->pooledResult));
   *ret->pooledResult = SearchResult_New();
   ret->base.Next = rpsortNext_Accum;
@@ -1636,18 +1677,18 @@ static void rpSafeLoader_TruncateBuffer(RPSafeLoader *self, size_t end) {
 
 static void rpSafeLoader_Load(RPSafeLoader *self) {
   SearchResult *curr_res;
-  // The pipeline's timeout state, NULL where it runs without memory checkpoints (hybrid).
-  QueryRequestLimits *timeout = self->base_loader.base.parent->limits;
+  // The pipeline's request limits, NULL for a pipeline built without a request.
+  QueryRequestLimits *limits = self->base_loader.base.parent->limits;
   // A stop requested while buffering already chose to load the whole buffer (RETURN), and an
   // upstream hold ends the stream when that stage drains, so only memory found short while loading,
   // with nothing held upstream, cuts the load.
-  const bool checkMemory = timeout && !QueryRequestLimits_IsMemoryStopped(timeout);
+  const bool checkMemory = limits && !QueryRequestLimits_IsMemoryStopped(limits);
 
   // iterate the buffer.
   // TODO: implement `GetNextResult` that gets the current block to save calculation time.
   while ((curr_res = GetNextResult(self))) {
     // A timeout never cuts the load: its callback waits for this worker.
-    if (checkMemory && QueryMemory_Checkpoint(timeout)) {
+    if (checkMemory && QueryMemory_Checkpoint(limits)) {
       // Rows load in order, so the loaded prefix ends here: the yield phase hands it out, then
       // ends on the stop. The rest still matched the query, so they are not counted as skipped.
       self->last_buffered_rc = RS_RESULT_STOPPED;
@@ -1698,7 +1739,7 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
   uint32_t bufferLimit = rp->parent->resultLimit;
   SearchResult resToBuffer = SearchResult_New();
   SearchResult *currBlock = NULL;
-  QueryRequestLimits *timeout = rp->parent->limits;
+  QueryRequestLimits *limits = rp->parent->limits;
   // Whether this loader's own checkpoint raised the stop, as opposed to an upstream stage that
   // holds its rows past a stop and yields them over several reads.
   bool ownStop = false;
@@ -1714,9 +1755,9 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
     currBlock = InsertResult(self, &resToBuffer, currBlock);
 
     resToBuffer = SearchResult_New();
-    const bool heldUpstream = timeout && QueryRequestLimits_IsMemoryStopped(timeout);
+    const bool heldUpstream = limits && QueryRequestLimits_IsMemoryStopped(limits);
     const bool fillStopped = RP_FillShouldStop(rp);
-    ownStop |= !heldUpstream && timeout && QueryRequestLimits_IsMemoryStopped(timeout);
+    ownStop |= !heldUpstream && limits && QueryRequestLimits_IsMemoryStopped(limits);
     if (fillStopped) {
       result_status = RS_RESULT_STOPPED;
       break;
@@ -1742,6 +1783,7 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
   // Now we have the data of all documents that pass the query filters,
   // let's lock Redis to provide safe access to Redis keyspace
 
+  QITR_SuspendRootIterator(rp->parent);
   // First, we verify that we unlocked the spec before we lock Redis.
   IndexSpec_Unlock(sctx->spec);
 
@@ -2141,7 +2183,7 @@ void Profile_AddRPs(QueryProcessingCtx *qctx) {
    const RLookupKey *scoreKey;
    SearchResult *pooledResult;
    arrayof(SearchResult *) pool;
-   bool timedOut;
+   bool stopped;
  } RPMaxScoreNormalizer;
 
 
@@ -2157,8 +2199,8 @@ void Profile_AddRPs(QueryProcessingCtx *qctx) {
    size_t length = array_len(self->pool);
    if (length == 0) {
     // We've already yielded all results, return EOF
-    int ret = self->timedOut ? RS_RESULT_STOPPED : RS_RESULT_EOF;
-    self->timedOut = false;
+    int ret = self->stopped ? RS_RESULT_STOPPED : RS_RESULT_EOF;
+    self->stopped = false;
     return ret;
    }
   SearchResult *poppedResult = array_pop(self->pool);
@@ -2182,7 +2224,7 @@ void Profile_AddRPs(QueryProcessingCtx *qctx) {
    if (RP_StopPolicy(rp) != TimeoutPolicy_Return) {
      return RS_RESULT_STOPPED;
    }
-   ((RPMaxScoreNormalizer *)rp)->timedOut = true;
+   ((RPMaxScoreNormalizer *)rp)->stopped = true;
    RP_HoldStop(rp);
    rp->Next = RPMaxScoreNormalizer_Yield;
    return rp->Next(rp, r);
@@ -2423,12 +2465,12 @@ static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self) {
     array_append(self->results, r);
     r = rm_calloc(1, sizeof(*r));
     *r = SearchResult_New();
-    // Notice a memory stop or a blocked-client (RETURN_STRICT) timeout
-    // promptly when another thread flips its flag.
-    // The wall-clock deadline is already handled by the upstream's own checks.
-    QueryRequestLimits *timeout = self->depletingThreadCtx->limits;
-    if (QueryRequestLimits_IsMemoryStopped(timeout) ||
-        QueryRequestLimits_IsBlockedClientTimedOut(timeout)) {
+    // Check memory, and end at once on a stop whose policy discards the rows (an OOM stop under
+    // ON_OOM FAIL). Under a RETURN policy the upstream ends the rows. The blocked-client flag is
+    // read here because a filled sorter yields from its heap without checking it, and the
+    // timeout callback waits for this drain; the wall-clock deadline is the upstream's own check.
+    if (RP_FillShouldStop(&self->base) ||
+        QueryRequestLimits_IsBlockedClientTimedOut(self->depletingThreadCtx->limits)) {
       rc = RS_RESULT_STOPPED;
       break;
     }
@@ -2437,14 +2479,21 @@ static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self) {
 
   // Save the last return code from the upstream.
   self->last_rc = rc;
+  if (rc == RS_RESULT_STOPPED) {
+    // A blocked-client timeout wins over an OOM stop, so it records no OOM cut.
+    if (!QueryRequestLimits_IsBlockedClientTimedOut(self->depletingThreadCtx->limits)) {
+      RP_HoldStop(&self->base);
+    }
+  }
 
-  // If TIMEOUT with policy FAIL, we can already clear the results - will not be used
-  if (rc == RS_RESULT_STOPPED && self->base.parent->timeoutPolicy == TimeoutPolicy_Fail) {
+  // A stop (a timeout or an OOM stop) under a FAIL policy replies no rows, so clear them now
+  if (rc == RS_RESULT_STOPPED && RP_StopPolicy(&self->base) == TimeoutPolicy_Fail) {
     RPSafeDepleter_ClearResults(self);
   }
 
   // A sub-pipeline that stops before its query iterator reaches EOF leaves the
   // iterator's read lock held on this pool thread.
+  QITR_SuspendRootIterator(self->base.parent);
   IndexSpec_Unlock(self->depletingThreadCtx->spec);
 }
 
@@ -2465,13 +2514,13 @@ static void RPSafeDepleter_Deplete(void *arg) {
   rs_wall_clock depletionStart;
   rs_wall_clock_init(&depletionStart);
 
-  // Check if timeout was exceeded before starting execution.
-  QueryRequestLimits *timeout = self->depletingThreadCtx->limits;
-  bool timed_out = QueryRequestLimits_ShouldStopExact(timeout);
-  if (!timed_out) {
+  // Check if a timeout or a memory stop already fired before starting execution.
+  QueryRequestLimits *limits = self->depletingThreadCtx->limits;
+  bool stopped = QueryRequestLimits_ShouldStopExact(limits);
+  if (!stopped) {
     RPSafeDepleter_DepleteFromUpstream(self);
   } else {
-    // Timeout before starting - no need to do any work
+    // Stopped before starting - no need to do any work
     self->last_rc = RS_RESULT_STOPPED;
   }
 
@@ -2778,14 +2827,36 @@ static bool RPHybridMerger_HasReturnCode(const RPHybridMerger *self, int returnC
   return false;
 }
 
-/* Helper function to check if any upstream timed out */
-static inline bool RPHybridMerger_TimedOut(const RPHybridMerger *self) {
-  return RPHybridMerger_HasReturnCode(self, RS_RESULT_STOPPED);
+/* Whether an upstream ended on a stop that is not a memory stop: ApplyOomStop maps a memory stop,
+ * so it is not reported as a timeout. */
+static bool RPHybridMerger_TimedOut(const RPHybridMerger *self) {
+  for (size_t i = 0; i < self->numUpstreams; i++) {
+    const QueryProcessingCtx *parent = self->upstreams[i]->parent;
+    if (self->upstreamReturnCodes[i] == RS_RESULT_STOPPED &&
+        (!parent || !parent->limits || !QueryRequestLimits_IsMemoryStopped(parent->limits))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /* Helper function to check if any upstream errored */
 static inline bool RPHybridMerger_Error(const RPHybridMerger *self) {
   return RPHybridMerger_HasReturnCode(self, RS_RESULT_ERROR);
+}
+
+/* Whether a stop ends the query without yielding: each stopped upstream applies its own
+ * subquery's stop policy, so an OOM stop there follows ON_OOM. */
+static bool RPHybridMerger_StopFails(const RPHybridMerger *self) {
+  for (size_t i = 0; i < self->numUpstreams; i++) {
+    // An upstream outside a pipeline (unit tests) applies the tail's policy.
+    const ResultProcessor *upstream = self->upstreams[i]->parent ? self->upstreams[i] : &self->base;
+    if (self->upstreamReturnCodes[i] == RS_RESULT_STOPPED &&
+        RP_StopPolicy(upstream) == TimeoutPolicy_Fail) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /* Helper function to store a result from an upstream into the hybrid merger's dictionary
@@ -2857,6 +2928,8 @@ static bool hybridMergerStoreUpstreamResult(RPHybridMerger *self, SearchResult *
          --consumed; // avoid wrong rank in RRF
        }
    }
+   // A cleared row keeps its capacity.
+   SearchResult_Destroy(r);
    rm_free(r);
    return rc;
  }
@@ -2874,7 +2947,7 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
     return ret;
   } else if (QueryRequestLimits_IsMemoryStopped(self->sctx->limits) ||
              QueryRequestLimits_IsTimedOut(self->sctx->limits)) {
-    // Timed out before we could yield all results
+    // Stopped (a timeout or an OOM stop) before we could yield all results
     return RS_RESULT_STOPPED;
   }
 
@@ -2943,8 +3016,8 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
 
   if (RPHybridMerger_Error(self)) {
     return RS_RESULT_ERROR;
-  } else if (RPHybridMerger_TimedOut(self) && rp->parent->timeoutPolicy == TimeoutPolicy_Fail) {
-    // If any of the threads timed out and we're in FAIL mode, return timeout without yielding any result
+  } else if (RPHybridMerger_StopFails(self)) {
+    // An upstream stopped (a timeout or an OOM stop) under a FAIL policy: end without yielding
     return RS_RESULT_STOPPED;
   }
 
@@ -3557,6 +3630,12 @@ void RPDepleter_StartDepletion(ResultProcessor *base) {
 rs_wall_clock_ns_t RPDepleter_GetDepletionTime(const ResultProcessor *base) {
   const RPDepleter *self = (const RPDepleter *)base;
   return self->depletionTime;
+}
+
+RPStatus RPDepleter_GetReturnCode(const ResultProcessor *depleter) {
+  RS_ASSERT(depleter->type == RP_DEPLETER || depleter->type == RP_SAFE_DEPLETER);
+  return depleter->type == RP_DEPLETER ? ((const RPDepleter *)depleter)->last_rc
+                                       : ((const RPSafeDepleter *)depleter)->last_rc;
 }
 
 int RPDepleter_DepleteAll(arrayof(ResultProcessor*) depleters) {

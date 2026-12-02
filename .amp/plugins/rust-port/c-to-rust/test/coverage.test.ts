@@ -13,8 +13,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { judgeCoverage, lineRanges } from '../coverage.ts';
 
-const record = (path: string, lines: [number, number][]) =>
-  `SF:${path}\n${lines.map(([l, n]) => `DA:${l},${n}`).join('\n')}\nend_of_record\n`;
+const record = (path: string, ...lines: string[]) =>
+  `SF:${path}\n${lines.map((l) => `DA:${l}`).join('\n')}\nend_of_record\n`;
 
 async function checkout() {
   const root = await mkdtemp(join(tmpdir(), 'coverage-'));
@@ -35,17 +35,9 @@ test('coverage adds up the records of a source, however its path is spelled', as
   const info = join(root, 'cov.info');
   await writeFile(
     info,
-    record(join(root, 'src/geo.c'), [
-      [1, 0],
-      [2, 3],
-      [3, 0],
-      [4, 0],
-    ]) +
-      record(join(link, 'src/geo.c'), [
-        [3, 1],
-        [4, 0],
-      ]) +
-      record(join(root, 'src/other.c'), [[1, 0]]),
+    record(join(root, 'src/geo.c'), '1,0', '2,3', '3,0', '4,0') +
+      record(join(link, 'src/geo.c'), '3,1', '4,0') +
+      record(join(root, 'src/other.c'), '1,0'),
   );
   const { problem, report } = await judgeCoverage(info, ['src/geo.c'], 0, root);
   assert.equal(problem, undefined);
@@ -60,7 +52,7 @@ test('a run that wrote no fresh tracefile, or missed a source, fails', async () 
     (await judgeCoverage(info, ['src/geo.c'], 0, root)).problem,
     'wrote no fresh coverage to cov.info',
   );
-  await writeFile(info, record(join(root, 'src/geo.c'), [[1, 1]]));
+  await writeFile(info, record(join(root, 'src/geo.c'), '1,1'));
   assert.equal(
     (await judgeCoverage(info, ['src/geo.c'], Date.now() + 60_000, root)).problem,
     'wrote no fresh coverage to cov.info',
