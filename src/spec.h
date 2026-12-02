@@ -786,6 +786,10 @@ typedef enum {
   INDEXSPEC_LOAD_NOTIMERUPDATE = 0x04,
   INDEXSPEC_LOAD_NOCOUNTERINC = 0x08,  // Don't increment either command counter
   INDEXSPEC_LOAD_QUERY = 0x10,         // Increment queryCounter instead of adminCounter
+  // With INDEXSPEC_LOAD_KEY_RSTRING: match all of the name's bytes rather than stopping at a NUL,
+  // so an index or alias restored with a NUL in its name can still be removed. A command that
+  // checks ACLs on the coordinator must look the name up the same way there and on the shard.
+  INDEXSPEC_LOAD_EXACT_NAME = 0x20,
 } IndexLoadOptionsFlags;
 
 typedef struct {
