@@ -166,6 +166,18 @@ impl TupleIndex {
         }
         Ok(())
     }
+
+    /// Visit the document and the key of every entry in block `block_idx`.
+    pub fn for_each_entry_in_block(
+        &self,
+        block_idx: usize,
+        visit: impl FnMut(DocId, TupleKey),
+    ) -> std::io::Result<()> {
+        if let Some(block) = self.0.block_ref(block_idx) {
+            Tuple::for_each_entry_in_block(block, visit)?;
+        }
+        Ok(())
+    }
 }
 
 impl KeyIndex<TupleKey> for TupleIndex {
