@@ -1219,11 +1219,10 @@ static void SSTPersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint6
   switch (subevent) {
     case REDISMODULE_SUBEVENT_SST_PERSISTENCE_PRE_CHECKPOINT:
       RedisModule_Log(ctx, "notice", "SST persistence: PRE_CHECKPOINT");
-      // A window SST replication already holds covers this checkpoint too.
-      if (!DiskConsistencyWindow_IsOpen()) {
-        DiskConsistencyWindow_Begin();
-        g_sstPersistenceWindow = true;
-      }
+      // Redis starts no backup inside an SST replication session or another backup.
+      RS_ASSERT(!DiskConsistencyWindow_IsOpen());
+      DiskConsistencyWindow_Begin();
+      g_sstPersistenceWindow = true;
       break;
     case REDISMODULE_SUBEVENT_SST_PERSISTENCE_SNAPSHOT_TAKEN:
     case REDISMODULE_SUBEVENT_SST_PERSISTENCE_ABORT:
@@ -1297,11 +1296,13 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       RedisModule_Log(ctx, "notice", "SAVE start mode=HOT_RESTART proc=main sst=true disk_index=preserved");
       // Latch so the upcoming shutdown keeps the on-disk DBs (see ShutdownDiskClose).
       g_hotRestartSave = true;
-      // If the save also takes an SST backup, its PRE_CHECKPOINT already opened the
-      // window. Take it over: the hot-restart end below keeps the DBs frozen until exit,
-      // which the backup's SNAPSHOT_TAKEN would undo.
-      g_sstPersistenceWindow = false;
-      if (!DiskConsistencyWindow_IsOpen()) {
+      // Redis starts no hot-restart save inside an SST replication session, so an open
+      // window is this save's own SST backup. Take it over: the hot-restart end below keeps
+      // the DBs frozen until exit, which the backup's SNAPSHOT_TAKEN would undo.
+      RS_ASSERT(DiskConsistencyWindow_IsOpen() == g_sstPersistenceWindow);
+      if (g_sstPersistenceWindow) {
+        g_sstPersistenceWindow = false;
+      } else {
         DiskConsistencyWindow_Begin();
       }
     }
