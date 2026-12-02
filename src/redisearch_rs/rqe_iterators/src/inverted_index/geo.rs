@@ -126,8 +126,7 @@ pub unsafe fn build_geo_numeric_filters<'index>(
 /// must stay in lockstep with it. Each piece is reclaimed with the allocator
 /// that produced it: the array container with the Rust allocator (`Box::from_raw`
 /// undoing the `Box::into_raw`) and each entry with `NumericFilter_Free` (the C
-/// allocator `NewNumericFilter` used). The query's owning GEO filter calls this
-/// when dropped.
+/// allocator `NewNumericFilter` used).
 ///
 /// Does nothing when `filters` is [`None`].
 ///

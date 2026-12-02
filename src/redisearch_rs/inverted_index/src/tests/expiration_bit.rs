@@ -623,24 +623,28 @@ fn gc_keeps_bitset_of_last_block_written_after_scan() {
 #[test]
 fn gc_keeps_bitsets_of_blocks_appended_after_scan() {
     let mut ii = InvertedIndex::<Numeric>::new(IndexFlags_Index_StoreNumeric);
-    let per_block = DocId::from(<Numeric as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
+    let n = DocId::from(<Numeric as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
+    // Miri opens sparse blocks via numeric delta overflow instead of filling them.
+    let (per_block, stride) = if cfg!(miri) {
+        (4, (1 << 56) + 4)
+    } else {
+        (n, n)
+    };
+    let docs = |block: DocId| (1..=per_block).map(move |id| block * stride + id);
     let has_exp = |doc_id: DocId| doc_id.is_multiple_of(3);
-    for doc_id in 1..=2 * per_block {
+    for doc_id in (0..2).flat_map(docs) {
         ii.add_record(&numeric(doc_id, has_exp(doc_id))).unwrap();
     }
     assert_eq!(ii.number_of_blocks(), 2);
 
-    // Delete the first block, and fill two more blocks after the scan.
-    let after_scan: Vec<_> = (2 * per_block + 1..=4 * per_block)
-        .map(|d| (d, has_exp(d)))
-        .collect();
+    let after_scan: Vec<_> = (2..4).flat_map(docs).map(|d| (d, has_exp(d))).collect();
     let info = gc_with_writes_after_scan(&mut ii, |doc_id| doc_id > per_block, &after_scan);
     assert!(!info.ignored_last_block);
     assert_eq!(ii.number_of_blocks(), 3);
 
     let mut reader = ii.reader();
     let mut result = numeric(0, false);
-    for doc_id in per_block + 1..=4 * per_block {
+    for doc_id in (1..4).flat_map(docs) {
         assert!(reader.next_record(&mut result).unwrap());
         assert_eq!(
             (result.doc_id, result.has_field_expiration),

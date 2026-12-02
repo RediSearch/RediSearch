@@ -745,14 +745,11 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
             let (record, delta, value) = handmade_decimal(delta_bytes, mantissa_bytes);
             // Every length from the record alone to enough for the widest load. The trailing
             // bytes are all ones, so any of them leaking into a field changes the result.
-            let first_fast_load = 17 - record.len();
+            let first_fast_load = 17_usize - record.len();
+            let miri_samples = [0, first_fast_load.saturating_sub(1), first_fast_load];
             for trailing in 0..=16 {
                 // Under Miri sample the record alone and both sides of the load threshold.
-                if cfg!(miri)
-                    && trailing != 0
-                    && trailing + 1 != first_fast_load
-                    && trailing != first_fast_load
-                {
+                if cfg!(miri) && !miri_samples.contains(&trailing) {
                     continue;
                 }
                 let mut buf = record.clone();

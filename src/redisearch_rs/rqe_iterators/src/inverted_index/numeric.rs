@@ -616,7 +616,7 @@ impl<'index> NumericIteratorVariant<'index> {
                 let reader = range.entries().reader();
 
                 // SAFETY: 1. guarantees `sctx` and `sctx.spec` are valid for the iterators' lifetime.
-                let expiration_checker = unsafe {
+                let expiry = unsafe {
                     crate::FieldExpirationChecker::new(
                         sctx,
                         field::FieldFilterContext {
@@ -628,18 +628,11 @@ impl<'index> NumericIteratorVariant<'index> {
                 };
 
                 // SAFETY: by 3.
-                let source = unsafe { RangeSource::new(tree, node) };
+                let source = Some(unsafe { RangeSource::new(tree, node) });
                 if let Some(radius) = radius {
                     // SAFETY: `reader` reads the range `node` holds.
                     return unsafe {
-                        Self::new_geo(
-                            reader,
-                            radius,
-                            expiration_checker,
-                            Some(source),
-                            min_val,
-                            max_val,
-                        )
+                        Self::new_geo(reader, radius, expiry, source, min_val, max_val)
                     };
                 }
                 // A wholly contained numeric range needs no per-record checks.
@@ -647,16 +640,7 @@ impl<'index> NumericIteratorVariant<'index> {
                     && filter.value_in_range(max_val)))
                 .then_some(filter);
                 // SAFETY: 1. `reader` reads the range `node` holds.
-                unsafe {
-                    Self::new(
-                        reader,
-                        reader_filter,
-                        expiration_checker,
-                        Some(source),
-                        min_val,
-                        max_val,
-                    )
-                }
+                unsafe { Self::new(reader, reader_filter, expiry, source, min_val, max_val) }
             })
             .collect()
     }
