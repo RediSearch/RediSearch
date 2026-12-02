@@ -84,12 +84,49 @@ class FileDiff:
 HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
 
+C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote(name: str) -> str:
+    """Decode a name git wrote as a C-style quoted string (special characters,
+    and non-ASCII bytes unless `core.quotepath` is off)."""
+    if len(name) < 2 or name[0] != '"' or name[-1] != '"':
+        return name
+    out = bytearray()
+    body, i = name[1:-1], 0
+    while i < len(body):
+        c = body[i]
+        if c != "\\" or i + 1 == len(body):
+            out += c.encode()
+            i += 1
+        elif body[i + 1] in C_ESCAPES:
+            out.append(C_ESCAPES[body[i + 1]])
+            i += 2
+        else:
+            out.append(int(body[i + 1 : i + 4], 8))
+            i += 4
+    return out.decode(errors="replace")
+
+
 def _strip(name: str, prefix: str) -> str | None:
     # Git appends a tab to a name containing a space.
-    name = name.rstrip("\t")
+    name = _unquote(name.rstrip("\t"))
     if name == "/dev/null":
         return None
     return name.removeprefix(prefix)
+
+
+def _header_names(rest: str) -> tuple[str, str]:
+    """The two names of a `diff --git` line, either of which may be quoted."""
+    if rest.startswith('"'):
+        end = 1
+        while end < len(rest) and rest[end] != '"':
+            end += 2 if rest[end] == "\\" else 1
+        return rest[: end + 1], rest[end + 2 :]
+    if rest.endswith('"') and (start := rest.rfind(' "b/')) != -1:
+        return rest[:start], rest[start + 1 :]
+    a, _, b = rest.partition(" b/")
+    return a, "b/" + b
 
 
 def parse_diff(diff: str) -> list[FileDiff]:
@@ -109,8 +146,8 @@ def parse_diff(diff: str) -> list[FileDiff]:
             if text.startswith(("-", " ")) or not text:
                 old_left -= 1
         elif text.startswith("diff --git "):
-            a, _, b = text[len("diff --git ") :].partition(" b/")
-            cur = FileDiff(_strip(a, "a/"), b)
+            a, b = _header_names(text[len("diff --git ") :])
+            cur = FileDiff(_strip(a, "a/"), _strip(b, "b/"))
             files.append(cur)
         elif cur is None:
             continue
@@ -119,9 +156,9 @@ def parse_diff(diff: str) -> list[FileDiff]:
         elif text.startswith("deleted file mode"):
             cur.new_path = None
         elif text.startswith("rename from "):
-            cur.old_path = text[len("rename from ") :]
+            cur.old_path = _unquote(text[len("rename from ") :])
         elif text.startswith("rename to "):
-            cur.new_path = text[len("rename to ") :]
+            cur.new_path = _unquote(text[len("rename to ") :])
         elif text.startswith("--- "):
             cur.old_path = _strip(text[4:], "a/")
         elif text.startswith("+++ "):
@@ -232,6 +269,9 @@ def test_names(f: FileDiff, prefix: str) -> Iterator[str]:
     """Names of the test functions whose definition line is on the changed
     lines of one side (`-` removed, `+` added)."""
     rust = f.path.endswith(".rs")
+    # Only Rust marks a test in the code itself; elsewhere a `test_` name is just a name.
+    if not rust and not is_test(f.path):
+        return
     pending = False
     for changed, text in f.side(prefix):
         if rust:
@@ -253,7 +293,7 @@ def deleted_test_functions(files: Sequence[FileDiff]) -> Iterator[tuple[str, str
     # A name removed in one file and added in any file is a move. A removed name
     # left over is offset by a new name added in the same file, a rename in
     # place. Only what remains is a test the PR deletes.
-    removed = [(f.old_path or f.path, Counter(test_names(f, "-"))) for f in files]
+    removed = [(f.path, Counter(test_names(f, "-"))) for f in files]
     added = {f.path: Counter(test_names(f, "+")) for f in files}
     all_removed = sum((c for _, c in removed), Counter())
     all_added = sum(added.values(), Counter())

@@ -169,6 +169,49 @@ class FloorTests(unittest.TestCase):
         )
         self.assertEqual(result["tier"], "T0")
 
+    def test_test_renamed_in_place_in_a_renamed_file_is_not_deleted(self) -> None:
+        diff = (
+            "diff --git a/tests/pytests/test_a.py b/tests/pytests/test_b.py\n"
+            "similarity index 90%\n"
+            "rename from tests/pytests/test_a.py\nrename to tests/pytests/test_b.py\n"
+            "--- a/tests/pytests/test_a.py\n+++ b/tests/pytests/test_b.py\n"
+            "@@ -1,2 +1,2 @@\n import x\n-def test_old(env):\n+def test_new(env):\n"
+        )
+        self.assertEqual(floor(diff)["tier"], "T0")
+
+    def test_test_named_helper_outside_tests_is_not_a_test(self) -> None:
+        result = floor(
+            modified("sbin/tools/check.py", " import x", "-def test_connection(host):"),
+            modified("src/util/x.c", "-  TEST(a, b);"),
+        )
+        self.assertEqual(result["tier"], "T0")
+
+    def test_quoted_path_matches_its_rule(self) -> None:
+        name = '"src/gc/f\\303\\251\\"x.c"'
+        diff = (
+            f'diff --git "a/{name[1:]} "b/{name[1:]}\nindex 1111111..2222222 100644\n'
+            f'--- "a/{name[1:]}\n+++ "b/{name[1:]}\n@@ -1 +1 @@\n-a\n+b\n'
+        )
+        self.assertEqual(rules(floor(diff)), {("T3 path", 'src/gc/fé"x.c')})
+
+    def test_mode_only_change(self) -> None:
+        diff = "diff --git a/src/gc/gc.c b/src/gc/gc.c\nold mode 100644\nnew mode 100755\n"
+        result = floor(diff)
+        self.assertEqual(rules(result), {("T3 path", "src/gc/gc.c")})
+        self.assertEqual(result["changed_lines"], {"raw": 0, "counted": 0})
+
+    def test_rename_with_an_edit(self) -> None:
+        diff = (
+            "diff --git a/src/util/x.c b/src/gc/x.c\nsimilarity index 90%\n"
+            "rename from src/util/x.c\nrename to src/gc/x.c\n"
+            "--- a/src/util/x.c\n+++ b/src/gc/x.c\n@@ -1 +1 @@\n-a\n+b\n"
+        )
+        files = review_tier.parse_diff(diff)
+        self.assertEqual(
+            [(f.old_path, f.new_path) for f in files], [("src/util/x.c", "src/gc/x.c")]
+        )
+        self.assertEqual(rules(floor(diff)), {("T3 path", "src/gc/x.c")})
+
     def test_moved_test_file_is_not_deleted(self) -> None:
         result = floor(
             deleted("tests/pytests/test_a.py", "def test_x(env):", "    pass"),

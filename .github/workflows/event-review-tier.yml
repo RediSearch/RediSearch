@@ -72,7 +72,9 @@ jobs:
           # The merge base comes from the live base branch, as GitHub's diff does;
           # the event's base.sha can be older.
           base=$(git merge-base "origin/$(jq -r .baseRefName .ci/tier/pr.json)" "$HEAD_SHA")
-          git diff --no-color --no-ext-diff "$base" "$HEAD_SHA" > .ci/tier/pr.diff
+          # Unquoted UTF-8 names; review_tier.py decodes the ones git still quotes.
+          git -c core.quotepath=off diff --no-color --no-ext-diff "$base" "$HEAD_SHA" \
+            > .ci/tier/pr.diff
           git log --no-color --format='commit %h%n%B' "$base..$HEAD_SHA" > .ci/tier/commits.txt
           wc -l .ci/tier/*
 
