@@ -346,9 +346,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVNUM("sortable_values_size_mb", sortables_size / (float)0x100000);
     REPLY_KVNUM("key_table_size_mb", DocTable_KeyMapMemoryUsage(&sp->docs) / (float)0x100000);
   }
-  if (!isDisk) {
-    REPLY_KVNUM("tag_overhead_sz_mb", tags_overhead / (float)0x100000);
-  }
+  REPLY_KVNUM("tag_overhead_sz_mb", tags_overhead / (float)0x100000);
   if (isDisk) {
     CachedIndexMetrics resources = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
     TextResourceMetrics text = resources.text;
@@ -365,7 +363,6 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("storage_bytes", text.storage_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("tag");
-    REPLY_KVINT("ram_metadata_bytes", tags_overhead);
     REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
     REPLY_MAP_END;
