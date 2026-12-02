@@ -189,6 +189,28 @@ typedef struct MetricsSlice {
 } MetricsSlice;
 
 /**
+ * The payload of a numeric result: its value and, for a record of a tuple range tree, the
+ * record's packed key.
+ *
+ * The value comes first, at the offset a [`Metric`](RawResultData::Metric)'s value has, so
+ * reading a numeric value does not depend on which numeric kind a result is. The key is
+ * opaque here: the tuple codec writes and reads it, with the shape that
+ * [`RawResultData::Numeric`] holds. Results of any other numeric index leave it zeroed;
+ * nothing outside the tuple tree reads it.
+ */
+typedef struct NumericRecord {
+  /**
+   * The number.
+   */
+  double value;
+  /**
+   * The packed key of a tuple record, with the bytes of its first NUMERIC slot left
+   * zero because [`NumericRecord::value`] is that number; zero elsewhere.
+   */
+  uint8_t tuple_key[24];
+} NumericRecord;
+
+/**
  * The [`Active`] instantiation of [`RawOffsetSlice`]: a borrowed view whose data
  * pointer is a live `&'a [u8]`.
  */
@@ -516,6 +538,9 @@ enum RawResultData_Active_Tag
   RawResultData_Active_Intersection = 2,
   RawResultData_Active_Term = 4,
   RawResultData_Active_Virtual = 8,
+  /**
+   * A number, and for a tuple record its packed key.
+   */
   RawResultData_Active_Numeric = 16,
   RawResultData_Active_Metric = 32,
   RawResultData_Active_HybridMetric = 64,
@@ -531,6 +556,21 @@ enum RawResultData_Active_Tag
 typedef uint8_t RawResultData_Active_Tag;
 #endif // __cplusplus
 
+typedef struct RawResultData_Active_Numeric_Body {
+  RawResultData_Active_Tag tag;
+  /**
+   * The code of the slot kinds [`NumericRecord::tuple_key`] holds; zero elsewhere.
+   * Without it a decoded record could not be written back, since the key's bytes do
+   * not say where one slot ends. It sits in the padding after the tag, so the result
+   * is no larger than its widest other kind.
+   */
+  uint8_t tuple_shape;
+  /**
+   * The number and the packed key.
+   */
+  struct NumericRecord record;
+} RawResultData_Active_Numeric_Body;
+
 typedef union RawResultData_Active {
   RawResultData_Active_Tag tag;
   struct {
@@ -545,10 +585,7 @@ typedef union RawResultData_Active {
     RawResultData_Active_Tag term_tag;
     union RawTermRecord_Active term;
   };
-  struct {
-    RawResultData_Active_Tag numeric_tag;
-    double numeric;
-  };
+  struct RawResultData_Active_Numeric_Body numeric;
   struct {
     RawResultData_Active_Tag metric_tag;
     double metric;

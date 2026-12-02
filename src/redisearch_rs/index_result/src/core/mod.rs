@@ -15,7 +15,7 @@ use super::aggregate::RawAggregateResult;
 use super::kind::RSResultKind;
 use super::metrics::MetricsVec;
 use super::offsets::{RSOffsetVector, RawOffsetSlice};
-use super::result_data::RawResultData;
+use super::result_data::{NumericRecord, RawResultData};
 use super::term_record::RawTermRecord;
 use ffi::RSDocumentMetadata;
 use query_term::RSQueryTerm;
@@ -103,7 +103,10 @@ impl<'query, R: Ref> RawIndexResultBuilder<'query, R> {
             doc_id: 0,
             field_mask: RS_FIELDMASK_ALL,
             freq: 1,
-            data: RawResultData::Numeric(num),
+            data: RawResultData::Numeric {
+                tuple_shape: 0,
+                record: NumericRecord::new(num),
+            },
             weight: 1.0,
             has_field_expiration: false,
         }
@@ -617,7 +620,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::HybridMetric(agg) => agg.reset(),
             RawResultData::Term(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_) => {}
         }
@@ -639,7 +642,10 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
         );
 
         match &self.data {
-            RawResultData::Numeric(numeric)
+            RawResultData::Numeric {
+                record: NumericRecord { value: numeric, .. },
+                ..
+            }
             | RawResultData::Metric(numeric)
             | RawResultData::SparseScore(numeric) => *numeric,
             RawResultData::Union(_)
@@ -669,7 +675,10 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
         );
 
         match &mut self.data {
-            RawResultData::Numeric(numeric)
+            RawResultData::Numeric {
+                record: NumericRecord { value: numeric, .. },
+                ..
+            }
             | RawResultData::Metric(numeric)
             | RawResultData::SparseScore(numeric) => numeric,
             RawResultData::Union(_)
@@ -687,7 +696,10 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     /// `None`.
     pub const fn as_numeric(&self) -> Option<f64> {
         match &self.data {
-            RawResultData::Numeric(numeric)
+            RawResultData::Numeric {
+                record: NumericRecord { value: numeric, .. },
+                ..
+            }
             | RawResultData::Metric(numeric)
             | RawResultData::SparseScore(numeric) => Some(*numeric),
             RawResultData::HybridMetric(_)
@@ -702,7 +714,10 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     /// returns `None`.
     pub const fn as_numeric_mut(&mut self) -> Option<&mut f64> {
         match &mut self.data {
-            RawResultData::Numeric(numeric)
+            RawResultData::Numeric {
+                record: NumericRecord { value: numeric, .. },
+                ..
+            }
             | RawResultData::Metric(numeric)
             | RawResultData::SparseScore(numeric) => Some(numeric),
             RawResultData::HybridMetric(_)
@@ -710,6 +725,47 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::Intersection(_)
             | RawResultData::Term(_)
             | RawResultData::Virtual => None,
+        }
+    }
+
+    /// The packed tuple key of a numeric result and the code of its shape, or `None` for any
+    /// other kind. Zeroed unless a tuple record decoded into the result.
+    pub const fn tuple_key(&self) -> Option<(&[u8; NumericRecord::TUPLE_KEY_BYTES], u8)> {
+        match &self.data {
+            RawResultData::Numeric {
+                tuple_shape,
+                record,
+            } => Some((&record.tuple_key, *tuple_shape)),
+            _ => None,
+        }
+    }
+
+    /// Set the packed tuple key of a numeric result and the code of its shape, without
+    /// checking its kind.
+    ///
+    /// # Safety
+    ///
+    /// 1. `self` holds a [`RawResultData::Numeric`] result.
+    pub unsafe fn set_tuple_key_unchecked(
+        &mut self,
+        key: [u8; NumericRecord::TUPLE_KEY_BYTES],
+        shape: u8,
+    ) {
+        debug_assert!(
+            matches!(self.data, RawResultData::Numeric { .. }),
+            "`set_tuple_key_unchecked` was invoked on a {} result",
+            self.kind()
+        );
+        match &mut self.data {
+            RawResultData::Numeric {
+                tuple_shape,
+                record,
+            } => {
+                record.tuple_key = key;
+                *tuple_shape = shape;
+            }
+            // SAFETY: unreachable because of safety condition 1
+            _ => unsafe { std::hint::unreachable_unchecked() },
         }
     }
 
@@ -733,7 +789,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             RawResultData::Union(_)
             | RawResultData::Intersection(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_)
             | RawResultData::HybridMetric(_) => {
@@ -751,7 +807,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             RawResultData::Union(_)
             | RawResultData::Intersection(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_)
             | RawResultData::HybridMetric(_) => None,
@@ -766,7 +822,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             RawResultData::Union(_)
             | RawResultData::Intersection(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_)
             | RawResultData::HybridMetric(_) => None,
@@ -792,7 +848,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::HybridMetric(agg) => Some(agg),
             RawResultData::Term(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_) => {
                 // SAFETY:
@@ -811,7 +867,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::HybridMetric(agg) => Some(agg),
             RawResultData::Term(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_) => None,
         }
@@ -826,7 +882,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::HybridMetric(agg) => Some(agg),
             RawResultData::Term(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_) => None,
         }
@@ -853,7 +909,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::HybridMetric(agg) => Some(agg),
             RawResultData::Term(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_) => {
                 // SAFETY:
@@ -877,7 +933,9 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     const fn is_numeric(&self) -> bool {
         matches!(
             self.data,
-            RawResultData::Numeric(_) | RawResultData::Metric(_) | RawResultData::SparseScore(_)
+            RawResultData::Numeric { .. }
+                | RawResultData::Metric(_)
+                | RawResultData::SparseScore(_)
         )
     }
 
@@ -908,7 +966,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::HybridMetric(RawAggregateResult::Borrowed(_))
             | RawResultData::Term(RawTermRecord::Borrowed { .. })
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_) => false,
         }
@@ -1005,7 +1063,7 @@ impl<'a> RSIndexResult<'a> {
             | RawResultData::HybridMetric(agg) => agg.get(index),
             RawResultData::Term(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_) => None,
         }
@@ -1086,7 +1144,7 @@ impl<'a> RSIndexResult<'a> {
                 .get_mut(index),
             RawResultData::Term(_)
             | RawResultData::Virtual
-            | RawResultData::Numeric(_)
+            | RawResultData::Numeric { .. }
             | RawResultData::Metric(_)
             | RawResultData::SparseScore(_) => None,
         }

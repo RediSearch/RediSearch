@@ -12,7 +12,8 @@
 //! The tree only ever compares, hashes and splits keys, and stores entries in a
 //! leaf index the key type names, so every key type gets the same splitting,
 //! balancing, querying and garbage collection. [`f64`](prim@f64) is the key of a NUMERIC or
-//! GEO field.
+//! GEO field; [`TupleKey`](inverted_index::codec::tuple::TupleKey) packs a list of TAG and
+//! NUMERIC slots (see [`crate::tuple`]).
 
 use std::cmp::Ordering;
 use std::fmt::Debug;
