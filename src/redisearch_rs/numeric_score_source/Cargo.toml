@@ -26,6 +26,7 @@ top_k.workspace = true
 workspace_hack.workspace = true
 
 [dev-dependencies]
+index_spec.workspace = true
 itertools.workspace = true
 numeric_range_tree = {workspace = true, features = ["test-utils"]}
 numeric_score_source = {path = ".", features = ["unittest"]}

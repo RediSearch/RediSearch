@@ -72,6 +72,14 @@ typedef struct NumericFilter NumericFilter;
 typedef struct NumericRangeTree NumericRangeTree;
 
 /**
+ * An opaque query error which can be passed by value to C.
+ *
+ * The size and alignment of this struct must match the Rust `QueryError`
+ * structure exactly.
+ */
+typedef struct QueryError QueryError;
+
+/**
  * A single term being evaluated at query time.
  *
  * Each term carries scoring metadata ([`idf`](RSQueryTerm::idf),
@@ -140,6 +148,33 @@ QueryIterator *IntoProfiled(QueryIterator *iter);
  * `it`, when non-null, must point to a valid [`QueryIterator`].
  */
 bool IsWildcardIterator(const QueryIterator *it);
+
+/**
+ * [`NewNumericTopKIterator`] for an index backed by search-on-disk, reading
+ * the sort field through
+ * [`SearchEnterpriseIterators::numeric_ranges_on_disk`](rqe_iterators::SearchEnterpriseIterators::numeric_ranges_on_disk).
+ *
+ * The sort field is `filter.fieldIndex`. `num_docs` is the index's document
+ * count. Returns `NULL`, leaving `child` owned by the caller, when `k` is too
+ * large to allocate the heap for, or with `status` set when the disk backend
+ * cannot provide the field's ranges.
+ *
+ * Deletions are checked against the disk index's deletion set rather than the
+ * doc table, which a disk index does not fill: the disk readers still yield
+ * deleted documents until GC reclaims them.
+ *
+ * # Safety
+ *
+ * 1. `filter`, `child` and `filter_ctx` as for [`NewNumericTopKIterator`].
+ * 2. `sctx` as for [`NewNumericTopKIterator`], with a non-null
+ *    `spec.diskSpec` and `diskQueryView` that stay valid for the returned
+ *    iterator's lifetime, and no other live Rust reference to the disk spec.
+ * 3. `status` is non-null and [valid] for a `QueryError` created by
+ *    `QueryError_Default`.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+QueryIterator *NewDiskNumericTopKIterator(const struct NumericFilter *filter, size_t k, size_t num_docs, enum NumericOptimizerMode mode, QueryIterator *child, const RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx, struct QueryError *status);
 
 /**
  * Creates a new empty iterator.
