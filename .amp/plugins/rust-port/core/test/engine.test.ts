@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { git, gitVcs } from '../git.ts';
 import { engine } from '../engine.ts';
-import type { State } from '../job.ts';
+import { evidenceKey, hash, type State } from '../job.ts';
 import type { Host, Profile } from '../ports.ts';
 import { fakeForge, fakeHost, plan, profile } from './fakes.ts';
 
@@ -217,6 +217,30 @@ test('only the plan that starts a job finds existing stage branches foreign', as
   );
   await assert.rejects(run('plan', { plan }, 'T-other'), /Another thread owns the job/);
   assert.equal(remotes.length, 2);
+});
+
+test('saved flat plans must be amended before assessment or cached evidence reuse', async () => {
+  for (const cached of [false, true]) {
+    const { run, commit, edit, state, published } = await setup();
+    const a = await commit({ 'a/t.txt': 'pins\n' });
+    if (cached) await run('claim', { stage: 'a', revision: a });
+    await edit((saved) => {
+      for (const stage of Object.values(saved.job.plan.stages))
+        stage.checks = stage.checks.flat() as unknown as typeof stage.checks;
+      saved.job.planHash = saved.job.planReviewed = hash(saved.job.plan);
+      saved.evidence = Object.fromEntries(
+        Object.values(saved.evidence).map((e) => {
+          e.plan = saved.job.planHash;
+          return [evidenceKey(e.stage, e), e];
+        }),
+      );
+    });
+    await assert.rejects(run('claim', { stage: 'a', revision: a }), /amend.*port_plan.*groups/s);
+    assert.equal((await state()).job.used, cached ? 1 : 0);
+    assert.equal(published.length, cached ? 1 : 0);
+    await run('plan', { plan });
+    assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  }
 });
 
 test('a claim reports every failure in its group with log paths and raw tails, not commands', async () => {

@@ -16211,6 +16211,9 @@ function engine(o) {
     // assessed, unless passing evidence for it exists, and admitted if nothing holds it back.
     async function claim(state, stage, revision, signal) {
         const { job } = state;
+        const errors = validatePlan(job.plan, profile);
+        if (errors.length)
+            throw new Error(`The saved plan is no longer valid; amend it with ${tool('plan')} before claiming:\n${errors.join('\n')}`);
         delete job.blocked;
         if (job.planReviewed !== job.planHash)
             throw new Error(`The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`);

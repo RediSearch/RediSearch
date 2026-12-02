@@ -403,6 +403,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
 
   async function claim(state: State<X>, stage: Stage, revision: string, signal: AbortSignal) {
     const { job } = state;
+    const errors = validatePlan(job.plan, profile);
+    if (errors.length)
+      throw new Error(
+        `The saved plan is no longer valid; amend it with ${tool('plan')} before claiming:\n${errors.join('\n')}`,
+      );
     delete job.blocked;
     if (job.planReviewed !== job.planHash)
       throw new Error(
