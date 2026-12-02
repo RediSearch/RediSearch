@@ -219,6 +219,31 @@ test('only the plan that starts a job finds existing stage branches foreign', as
   assert.equal(remotes.length, 2);
 });
 
+test('a claim reports every failure in its group with log paths and raw tails, not commands', async () => {
+  const failing = structuredClone(plan);
+  failing.stages.a.checks = [
+    [
+      { kind: 'test', command: 'printf "raw first failure\\n" && exit 3' },
+      { kind: 'test', command: 'printf "raw second failure\\n" && exit 4' },
+    ],
+    [{ kind: 'bench', command: 'echo should-not-run' }],
+  ];
+  const { run, commit, state, published } = await setup(fakeHost().host, {}, failing);
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  const reply = await run('claim', { stage: 'a', revision: a });
+  const saved = await state();
+  const findings = Object.values(saved.findings).filter((f) => f.source === 'check');
+  assert.equal(findings.length, 2);
+  for (const [i, word] of ['first', 'second'].entries()) {
+    assert.match(findings[i].title, new RegExp(`test check exited ${i + 3}`));
+    assert.match(findings[i].body, new RegExp(`Log: .+check-${i}-test.log`));
+    assert.ok(reply.includes(`raw ${word} failure`));
+    assert.ok(!reply.includes(failing.stages.a.checks[0][i].command));
+  }
+  assert.equal(Object.values(saved.evidence)[0].checks.length, 2);
+  assert.equal(published.length, 0);
+});
+
 test('passing evidence is reused for free, and its reports lead the PR body', async () => {
   const report = '### Microbenchmark results\n\n| Scan | 40 ns | 30 ns | -25.00% |';
   const { run, commit, state, published } = await setup(fakeHost().host, {
@@ -440,8 +465,8 @@ async function measuring(
   another = false,
 ) {
   const benched = structuredClone(plan);
-  benched.stages.a.checks.push({ kind: 'bench', command: 'cat a/code.txt' });
-  if (another) benched.stages.a.checks.push({ kind: 'bench', command: 'cat a/t.txt' });
+  benched.stages.a.checks.push([{ kind: 'bench', command: 'cat a/code.txt' }]);
+  if (another) benched.stages.a.checks.push([{ kind: 'bench', command: 'cat a/t.txt' }]);
   let runs = 0;
   const judges: Profile['judges'] = {
     bench: ({ log }) => ({

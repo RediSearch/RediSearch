@@ -54,6 +54,7 @@ export function fakeForge() {
 /** Two stages, `a` and `b`, each needing a test check, reviewed by one reviewer. */
 export const profile: Profile = {
   name: 'port',
+  checkGroups: [['test'], ['bench']],
   stages: [
     { name: 'a', checks: { test: [] } },
     { name: 'b', checks: { test: [] } },
@@ -85,7 +86,7 @@ export const plan: Plan = {
       {
         deliverable: `${s} deliverable`,
         paths: [`${s}/`],
-        checks: [{ kind: 'test', command: 'echo pins' }],
+        checks: [[{ kind: 'test', command: 'echo pins' }]],
         title: `t ${s}`,
         body: `b ${s}`,
       },
