@@ -319,7 +319,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   size_t total_ii_blocks = IndexSpec_TotalBlockCount(sp);
   size_t offset_vecs_size = isDisk ? 0 : sp->stats.offsetVecsSize;
   size_t sortables_size = isDisk ? 0 : sp->docs.sortablesSize;
-  size_t tags_overhead = isDisk ? 0 : IndexSpec_collect_tags_overhead(sp);
+  size_t tags_overhead = IndexSpec_collect_tags_overhead(sp);
   size_t text_overhead = IndexSpec_collect_text_overhead(sp);
   size_t total_memory = IndexSpec_TotalMemUsage(specForOpeningIndexes, tags_overhead, text_overhead,
                                                 vector_indexes_size);
@@ -361,6 +361,10 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("ram_metadata_bytes", text_overhead);
     REPLY_KVINT("memtable_bytes", text.memtable_bytes);
     REPLY_KVINT("storage_bytes", text.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("missing");
+    REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
     REPLY_MAP_END;
     REPLY_MAP_END;
   } else {
@@ -409,7 +413,10 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   IndexSpec_Unlock(sctx->spec);
 
   if (sp->flags & Index_HasCustomStopwords) {
-    ReplyWithStopWordsList(reply, sp->stopwords);
+    RedisModule_Reply_SimpleString(reply, "stopwords_list");
+    ReplyWithStopWordsList(reply->ctx, sp->stopwords);
+    // The Rust function emits the array directly through ctx, bypassing the reply wrapper.
+    RedisModule_Reply_ExternalElement(reply);
   }
 
   REPLY_KVMAP("dialect_stats");

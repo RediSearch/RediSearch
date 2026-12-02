@@ -2566,6 +2566,7 @@ static searchRequestCtx *initSearchRequestCtx(RedisModuleString **argv, int argc
   }
 
   req->base.async.requiresAggregateResultsSync = timeoutConfig.timeoutPolicy == TimeoutPolicy_ReturnStrict;
+  req->serializeInReplyCallback = timeoutConfig.timeoutPolicy == TimeoutPolicy_ReturnStrict;
   return req;
 }
 
@@ -3207,6 +3208,7 @@ static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
   // RETURN-STRICT may own reduction on main; only the result owner can publish an error.
   if (QueryRequest_TryClaimResults(request)) {
     QueryError_CloneFrom(status, &request->reply.err);
+    CoordSearchReducer_ReplyFromBackground(QueryRequest_GetSearch(request));
     QueryRequest_SignalResultsComplete(request);
   }
   // Clear the original status after cloning (or if timeout owns reply) to avoid double-free or

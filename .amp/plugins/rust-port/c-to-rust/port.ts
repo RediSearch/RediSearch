@@ -80,14 +80,13 @@ export async function checkPortPlan(
   if (!plan.module?.some((p) => p?.endsWith?.('.c')) || !plan.module.some((p) => p.endsWith('.h')))
     errors.push('module needs the C files being ported: sources and headers');
   if (!plan.symbols?.length) errors.push('symbols needs every function the headers declare');
-  for (const [i, s] of (plan.symbols ?? []).entries()) {
+  for (const [i, s] of (plan.symbols ?? []).entries())
     if (
       !nonblank(s?.c) ||
       !nonblank(s?.rust ?? s?.retired) ||
       (s?.rust !== undefined && s?.retired !== undefined)
     )
       errors.push(`symbols[${i}] needs c and exactly one of rust or a retired reason`);
-  }
   const swap = stages.at(-1)!.name;
   const cited = citedTests(plan, swap);
   if (!Array.isArray(plan.replacedTests)) errors.push('replacedTests is required, even if empty');
@@ -103,11 +102,10 @@ export async function checkPortPlan(
     else if (filesOutside([r.path], plan.stages[swap]?.paths ?? []).length)
       errors.push(`replacedTests[${i}]: ${swap} may not change ${r.path}; add it to its paths`);
   }
-  for (const t of cited)
-    if (namedForArtifact(t.name))
-      errors.push(
-        `${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`,
-      );
+  for (const t of cited.filter((t) => namedForArtifact(t.name)))
+    errors.push(
+      `${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`,
+    );
   for (const { name } of stages) {
     const filter = benchFilter(
       plan.stages[name].checks.find((c) => c.kind === 'bench')?.command ?? '',
@@ -192,7 +190,7 @@ export async function checkSwap(
     if (!(await definesRust(layout, tracked, read, s.rust)))
       problems.push(`${s.rust}, which replaces ${s.c}, is not defined`);
     // A replacement may be kept as a static inline shim or a macro, which declare no function.
-    if (!(await anyFileMatches(headers, read, wholeWord(s.c))))
+    if (!(await filesMatching(headers, read, wholeWord(s.c))).length)
       problems.push(`no generated header exports ${s.c}`);
   }
   for (const path of o.plan.module)
@@ -238,21 +236,19 @@ type Read = (path: string) => Promise<string>;
 /** Reads files of the checkout at `root` once each. */
 export function fileReader(root: string): Read {
   const texts = new Map<string, Promise<string>>();
+  const load = (path: string) => readFile(join(root, path), 'utf8').catch(() => '');
   return (path) => {
-    if (!texts.has(path))
-      texts.set(
-        path,
-        readFile(join(root, path), 'utf8').catch(() => ''),
-      );
+    if (!texts.has(path)) texts.set(path, load(path));
     return texts.get(path)!;
   };
 }
 
 const wholeWord = (pattern: string) => new RegExp(`(?<!\\w)(?:${pattern})(?!\\w)`);
 
-async function anyFileMatches(paths: string[], read: Read, pattern: RegExp) {
-  for (const path of paths) if (pattern.test(await read(path))) return true;
-  return false;
+async function filesMatching(paths: string[], read: Read, pattern: RegExp) {
+  const hits = [];
+  for (const path of paths) if (pattern.test(await read(path))) hits.push(path);
+  return hits;
 }
 
 /**
@@ -261,21 +257,14 @@ async function anyFileMatches(paths: string[], read: Read, pattern: RegExp) {
  */
 async function definesRust(layout: Layout, tracked: string[], read: Read, path: string) {
   const [crate, ...items] = path.split('::');
-  const named = new RegExp(`^name = "${crate}"`, 'm');
-  let manifest: string | undefined;
-  for (const f of tracked)
-    if (f.startsWith(layout.workspace) && f.endsWith('Cargo.toml') && named.test(await read(f))) {
-      manifest = f;
-      break;
-    }
+  const manifests = tracked.filter(
+    (f) => f.startsWith(layout.workspace) && f.endsWith('Cargo.toml'),
+  );
+  const [manifest] = await filesMatching(manifests, read, new RegExp(`^name = "${crate}"`, 'm'));
   if (!manifest || !items.length) return false;
   const dir = manifest.replace(/Cargo\.toml$/, '');
   const inCrate = tracked.filter((f) => f.startsWith(dir));
-  const files = async (pattern: string) => {
-    const hits = [];
-    for (const f of inCrate) if (wholeWord(pattern).test(await read(f))) hits.push(f);
-    return hits;
-  };
+  const files = (pattern: string) => filesMatching(inCrate, read, wholeWord(pattern));
   for (const item of items.slice(0, -1))
     if (!(await files(`(struct|enum|trait|type|mod) ${item}`)).length) return false;
   const [owner, item] = [items.at(-2), items.at(-1)!];
@@ -312,13 +301,11 @@ export async function orphanedExports(
   const exported = new Set<string>();
   for (const path of tracked.filter((f) => f.endsWith('.rs'))) {
     const lines = (await read(path)).split('\n');
-    for (const [i, line] of lines.entries())
-      if (line.includes('#[unsafe(no_mangle)]'))
-        for (const m of lines
-          .slice(i, i + 5)
-          .join('\n')
-          .matchAll(/\bfn\s+(\w+)/g))
-          if (touched.has(m[1])) exported.add(m[1]);
+    for (const [i, line] of lines.entries()) {
+      if (!line.includes('#[unsafe(no_mangle)]')) continue;
+      const window = lines.slice(i, i + 5).join('\n');
+      for (const [, fn] of window.matchAll(/\bfn\s+(\w+)/g)) if (touched.has(fn)) exported.add(fn);
+    }
   }
   const callers = tracked.filter(
     (f) => SOURCES.test(f) && !f.startsWith(layout.headers) && !layout.isTest(f),
@@ -329,14 +316,10 @@ export async function orphanedExports(
     const call = (line: string) =>
       named.test(line) && !/^(\/\/|\/?\*)/.test(line.trim()) && !/\bfn\s/.test(line);
     let used = false;
-    for (const path of callers) {
+    for (const path of await filesMatching(callers, read, named)) {
       const text = await read(path);
-      if (!named.test(text)) continue;
       // A Rust file's own `#[cfg(test)]` items are tests too.
-      if ((path.endsWith('.rs') ? withoutTests(text) : text).split('\n').some(call)) {
-        used = true;
-        break;
-      }
+      used ||= (path.endsWith('.rs') ? withoutTests(text) : text).split('\n').some(call);
     }
     if (!used) result.push(name);
   }
@@ -345,7 +328,9 @@ export async function orphanedExports(
 
 /**
  * The reviewers of the `stages` that write Rust: correctness against the plan, and idiomatic Rust
- * checked against `guides` rule by rule, citing `ruleFiles`.
+ * checked against `guides` rule by rule, citing `ruleFiles`. Before any stage is built, each
+ * challenges the plan's ownership boundaries, which a stage review against the plan would
+ * otherwise take as given.
  */
 export const portReviewers = (guides: string, ruleFiles: string, stages: Stage[]): Reviewer[] => [
   {
@@ -368,6 +353,13 @@ At the FFI boundary, check every pointer for three things separately, because on
 another: initialization (writable memory may be uninitialized, so write through the raw pointer
 instead of making a reference to it), aliasing (no reference may overlap another live one or
 outlive what it points to), and ownership (who frees it, with which allocator, exactly once).`,
+    plan: `Challenge who owns what across the C boundary:
+- Every foreign resource the Rust holds, such as a C allocation or a handle a C library creates
+  and deletes: which Rust type owns it, so that its Drop releases it exactly once on every path,
+  a panic unwinding through the caller included. Creating and deleting it by hand at call sites,
+  or leaving its owner to a later stage while earlier code already holds it, is a finding.
+- Every API that takes or returns C strings or buffers: it exposes the logical length, terminator
+  excluded, so no caller subtracts one. A slice or length that includes the NUL is a finding.`,
   },
   {
     name: 'Idiomatic Rust',
@@ -380,5 +372,15 @@ line of the rule a finding breaks, in ${ruleFiles}. Matters of taste cite no rul
 A property test must state an invariant the implementation does not spell out, such as a round
 trip, an ordering, or agreement with a simpler model. One that restates the implementation's
 expression proves nothing: give it a deletion patch.`,
+    plan: `Challenge where the code will live:
+- Benchmarks, tests and production use one reusable, safe implementation. A benchmark or test
+  that sets up the C or a foreign resource by hand, with its own unsafe calls, duplicates what
+  production needs and leaves the production path untested: a finding.
+- Pure logic stays in the pure crate, free of C types; creating, calling and releasing C lives in
+  one safe wrapper at the C boundary. Moving ownership into the pure crate, or a trait with a
+  single implementation standing in for a backend, is a finding: use the concrete type.
+- Every deferral, something a stage leaves to a later one, says why it cannot be done earlier,
+  and the PR body of the stage that defers it names what is deferred and to which stage. An
+  unjustified deferral, or one a PR body hides, is a finding.`,
   },
 ];

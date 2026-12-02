@@ -640,7 +640,7 @@ struct MRIteratorCtx {
   short inProcess;  // Number of currently running commands on shards
   bool timedOut;    // whether the coordinator experienced a timeout
   bool memoryCheckpoint;
-  bool memoryStopped;        // set on the IO thread, read by the reader
+  bool memoryStopped;        // set by the IO thread or the reader, read by both
   uint32_t shardOomReplies;  // counted on the IO thread, read by the reader
   // reference counter of the iterator.
   // When it reaches 0, both readers and the writer agree that the iterator can be released
