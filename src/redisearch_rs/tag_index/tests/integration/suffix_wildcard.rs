@@ -17,7 +17,7 @@
 
 use tag_index::{InMemoryMode, SuffixQuery, SuffixWildcardPattern, TagIndex};
 
-use crate::util::commit_mem;
+use crate::util::{as_tag, commit_mem, index_mem};
 
 const NO_CAP: u64 = u64::MAX;
 
@@ -154,4 +154,46 @@ fn max_prefix_expansions_cuts_members_in_registration_order() {
         .collect();
 
     assert_eq!(got, [b"beat".to_vec(), b"heat".to_vec()]);
+}
+
+#[test]
+fn removed_member_is_replaced_by_bucket_tail() {
+    let tags: &[&[u8]] = &[b"beat", b"heat", b"eat", b"meat"];
+    let mut idx = indexed(tags);
+    index_mem(&mut idx, tags, 1);
+    assert!(idx.remove_value(b"heat"));
+    assert!(!idx.remove_value(b"heat"));
+    let members = idx.suffix_expand(SuffixQuery::Suffix(as_tag(b"eat")), None);
+    assert!(members.eq([c"beat", c"meat", c"eat"]));
+    let mut removed = idx.suffix_expand(SuffixQuery::Suffix(as_tag(b"heat")), None);
+    assert_eq!(removed.next(), None);
+}
+
+#[test]
+fn competing_tokens_still_match_the_full_pattern() {
+    let idx = indexed(&[
+        b"ax-middle-end",
+        b"other-middle-end",
+        b"ax-middle-wrong",
+        b"ax-end",
+    ]);
+    assert_eq!(
+        matches(&idx, b"ax*middle*end", NO_CAP),
+        Some(vec![b"ax-middle-end".to_vec()])
+    );
+}
+
+#[test]
+fn long_wildcards_match_without_truncating_the_pattern() {
+    // The native run crosses the long-pattern backend threshold. A shorter
+    // stem exercises the full-pattern recheck within Miri's slow-test budget.
+    let stem = "a".repeat(if cfg!(miri) { 16 } else { 130 });
+    let pattern = format!("*{stem}?");
+    let matched = format!("x{stem}b");
+    let too_long = format!("y{stem}bc");
+    let idx = indexed(&[matched.as_bytes(), too_long.as_bytes()]);
+    assert_eq!(
+        matches(&idx, pattern.as_bytes(), NO_CAP),
+        Some(vec![matched.into_bytes()])
+    );
 }

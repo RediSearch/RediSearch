@@ -47,11 +47,10 @@ use std::{
     ptr::NonNull,
 };
 
-use rqe_wildcard::WildcardPattern;
 use thin_vec::{AlignedU32, ThinVec};
 use trie_rs::{
     TrieMap,
-    iter::{LendingIter, WildcardIter, filter::VisitAll},
+    iter::{LendingIter, PatternLendingIter, PatternMode, filter::VisitAll},
 };
 
 use crate::Tag;
@@ -137,6 +136,7 @@ impl TermPtr {
     ///
     /// # Safety
     /// The [`OwnedTerm`] this pointer was taken from must still be alive.
+    #[cfg(test)]
     pub const unsafe fn alloc_size(&self) -> usize {
         // This cast doesn't change size, we care about only the NULL
         let ptr = self.0.as_ptr().cast::<std::ffi::c_char>().cast_const();
@@ -269,25 +269,49 @@ impl TagSuffixIndex {
         }
     }
 
+    /// Remove a term while keeping buckets that still belong to other terms.
+    pub fn remove(&mut self, term: &[u8]) {
+        let Some(full) = self.entries.find_mut(term) else {
+            return;
+        };
+        let Some(owned) = full.full_term.take() else {
+            return;
+        };
+        // The member pointers must be removed before their allocation is freed.
+        let member = owned.borrowed();
+        self.nested_mem_usage -= owned.alloc_size();
+        for start in 0..term.len() {
+            let key = &term[start..];
+            let data = self
+                .entries
+                .find_mut(key)
+                .expect("each term owns all its suffixes");
+            let pos = data
+                .members
+                .iter()
+                .position(|ptr| *ptr == member)
+                .expect("every suffix bucket contains the term");
+            data.members.swap_remove(pos);
+            if data.members.is_empty() {
+                self.nested_mem_usage -= data.nested_mem_usage();
+                self.entries.remove(key);
+            }
+        }
+    }
+
     /// Iterate over all `(suffix, data)` entries, in lexicographical order of
     /// the suffix.
     pub fn lending_iter(&self) -> LendingIter<'_, SuffixData, VisitAll> {
         self.entries.lending_iter()
     }
 
-    /// Iterate over the `(suffix, data)` entries whose key starts with `prefix`,
-    /// in lexicographical order.
-    pub fn prefixed_iter(&self, prefix: &[u8]) -> trie_rs::iter::Iter<'_, SuffixData, VisitAll> {
-        self.entries.prefixed_iter(prefix)
-    }
-
-    /// Iterate over all `(suffix, data)` entries whose suffix matches the
-    /// wildcard `pattern`.
-    pub fn wildcard_iter<'tm, 'p>(
+    /// Walk buckets with the same stop checks as the values trie.
+    pub fn pattern_iter<'tm, 'p>(
         &'tm self,
-        pattern: WildcardPattern<'p>,
-    ) -> WildcardIter<'tm, 'p, SuffixData> {
-        self.entries.wildcard_iter(pattern)
+        pattern: &'p [u8],
+        mode: PatternMode,
+    ) -> PatternLendingIter<'tm, 'p, SuffixData> {
+        self.entries.pattern_lending_iter(pattern, mode)
     }
 
     /// The entry keyed by exactly `key`, if any.
@@ -407,7 +431,7 @@ mod tests {
     /// Re-adding a term already in the trie must be ignored. The second insert
     /// would otherwise overwrite the entry's [`OwnedTerm`], freeing the
     /// allocation that every suffix entry's [`TermPtr`] still points at.
-    /// [`TagIndex::commit`](crate::TagIndex::commit) runs once per document, so
+    /// [`TagIndex::commit`](crate::TagIndex::<crate::InMemoryMode>::commit) runs once per document, so
     /// any tag value shared by two documents takes this path.
     #[test]
     fn add_of_an_already_indexed_term_is_ignored() {
@@ -528,6 +552,8 @@ mod tests {
             "`lo` already had an entry, so its term allocation is the only guaranteed \
              growth — and it has to be counted"
         );
+        assert_counter_is_exact(&idx);
+        idx.remove(b"hello");
         assert_counter_is_exact(&idx);
     }
 

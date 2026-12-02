@@ -11,7 +11,9 @@
 
 use ffi::timespec;
 use inverted_index::DocId;
-use tag_index::{InMemoryMode, MemTagIndexIterator, Tag, TagIndex, WritePostingsDelta};
+use tag_index::{
+    DocIdEncoding, InMemoryMode, MemTagIndexIterator, Tag, TagIndex, WritePostingsDelta,
+};
 
 /// Wrap a NUL-free test literal into a [`Tag`].
 pub fn as_tag(bytes: &[u8]) -> Tag<'_> {
@@ -42,7 +44,7 @@ pub fn index_mem(
     tags: &[&[u8]],
     doc_id: DocId,
 ) -> WritePostingsDelta {
-    idx.index(&tag_values(tags), doc_id, false)
+    idx.index(&tag_values(tags), doc_id, false, DocIdEncoding::Varint)
 }
 
 /// Run the post-indexing commit phase for `tags` on a memory-mode index.

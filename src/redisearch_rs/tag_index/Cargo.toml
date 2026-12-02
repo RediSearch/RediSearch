@@ -25,13 +25,17 @@ index_result.workspace = true
 inverted_index.workspace = true
 lending-iterator.workspace = true
 query_term.workspace = true
+rdb_io.workspace = true
 rqe_iterators.workspace = true
 rqe_wildcard.workspace = true
+string_utils.workspace = true
 thin_vec.workspace = true
+trie_rdb.workspace = true
 trie_rs.workspace = true
 workspace_hack.workspace = true
 
 [dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
 tag_index = { path = ".", features = ["unittest", "test-utils"] }
 redis_mock.workspace = true
 rqe_iterators_test_utils.workspace = true

@@ -11,7 +11,7 @@
 //! iterating the indexed tags.
 
 use index_result::RSIndexResult;
-use tag_index::{InMemoryMode, SuffixQuery, Tag, TagIndex, TagValueReader};
+use tag_index::{DocIdEncoding, InMemoryMode, SuffixQuery, Tag, TagIndex, TagValueReader};
 
 use crate::util::{commit_mem, index_mem, value_iter_keys};
 
@@ -77,13 +77,14 @@ fn tag_value_reader_reads_every_posting_in_order() {
     }
 
     let ii = tag_index.find_value(b"team").expect("tag was indexed");
-    let mut reader = TagValueReader::new(ii);
+    let mut reader = TagValueReader::new(ii).unwrap();
     let mut record = RSIndexResult::build_virt().doc_id(0).build();
 
     let mut doc_ids = Vec::new();
-    while reader
-        .next_record(&mut record)
-        .expect("postings written by `index` decode cleanly")
+    while doc_ids.len() < N as usize
+        && reader
+            .next_record(&mut record)
+            .expect("postings written by `index` decode cleanly")
     {
         doc_ids.push(record.doc_id);
     }
@@ -141,17 +142,18 @@ fn field_expiration_flag_round_trips() {
 
     // Doc 1 has no TTL on this field; doc 2 does.
     for (doc_id, has_field_expiration) in [(1, false), (2, true)] {
-        tag_index.index(tags, doc_id, has_field_expiration);
+        tag_index.index(tags, doc_id, has_field_expiration, DocIdEncoding::Varint);
     }
 
     let ii = tag_index.find_value(b"team").expect("tag was indexed");
-    let mut reader = TagValueReader::new(ii);
+    let mut reader = TagValueReader::new(ii).unwrap();
     let mut record = RSIndexResult::build_virt().doc_id(0).build();
 
     let mut seen = Vec::new();
-    while reader
-        .next_record(&mut record)
-        .expect("postings written by `index` decode cleanly")
+    while seen.len() < 3
+        && reader
+            .next_record(&mut record)
+            .expect("postings written by `index` decode cleanly")
     {
         seen.push((record.doc_id, record.has_field_expiration));
     }

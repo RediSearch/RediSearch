@@ -160,6 +160,9 @@ fn set_timeout_bounds_the_nonmatches_a_suffix_walk_skips() {
         it.advance().is_none(),
         "an elapsed deadline must stop the walk before it reaches the match"
     );
+    let mut it = tag_index.value_iter_filtered(as_tag(b"oo"), IterMode::Suffix);
+    it.set_stop_check(&|| true);
+    assert!(it.advance().is_none());
 }
 
 /// An elapsed deadline also stops a `Contains` walk early, not just the
