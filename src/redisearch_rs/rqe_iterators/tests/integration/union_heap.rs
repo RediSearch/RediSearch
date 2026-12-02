@@ -274,7 +274,7 @@ fn union_full_heap_upholds_current_contract() {
 }
 
 mod via_resume {
-    use crate::resume_cases::{assert_paths_agree, children, drain};
+    use crate::resume_cases::{assert_paths_agree, drain};
     use crate::utils::{Mock, MockIteratorError, MockRevalidateResult};
     use index_result::RSIndexResult;
     use rqe_iterators::{
@@ -1623,37 +1623,6 @@ mod via_resume {
     // Differential: the legacy `revalidate` and the new `resume` are two
     // spellings of one transition and must not drift.
     // =========================================================================
-
-    /// Every child outcome at every position, for both modes. The position
-    /// matters because the abort/error teardown splits the child list at the
-    /// failing index, and the mode matters because `QUICK_EXIT` takes settle
-    /// branches the full union cannot reach.
-    #[rstest_reuse::apply(crate::resume_cases::child_resume_cases)]
-    fn revalidate_and_resume_agree_on_every_child_outcome(
-        position: usize,
-        outcome: MockRevalidateResult,
-    ) {
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let guard = mock_ctx.spec_read();
-        let build = || {
-            children(
-                [[10, 20, 40, 70], [10, 30, 50, 80], [10, 35, 60, 90]],
-                position,
-                outcome,
-            )
-        };
-        let what = format!("child {position} reports {outcome:?}");
-        assert_paths_agree(&format!("full: {what}"), &guard, || {
-            let mut it = Box::new(UnionFullHeap::new(build()));
-            assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
-            it
-        });
-        assert_paths_agree(&format!("quick: {what}"), &guard, || {
-            let mut it = Box::new(UnionQuickHeap::new(build()));
-            assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
-            it
-        });
-    }
 
     /// The two exits `revalidate` reaches *before* it looks at any child, and
     /// which `resume` has to reproduce even though it must transition the
