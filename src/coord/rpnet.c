@@ -706,7 +706,7 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
     // After the deadline check: an elapsed deadline keeps its ON_TIMEOUT outcome.
     if (!nc->drainOnly && RPNet_MemoryShouldStop(nc)) {
       // Without a cursor, so the shards' cursors are deleted rather than read.
-      MRIteratorCallback_SetTimedOut(MRIterator_GetCtx(nc->it));
+      MRIterator_SetMemoryStopped(nc->it);
       return RS_RESULT_STOPPED;
     }
     if (!nc->drainOnly && MRIteratorCallback_GetTimedOut(MRIterator_GetCtx(nc->it))) {
@@ -719,7 +719,11 @@ int rpnetNext(ResultProcessor *self, SearchResult *r) {
     if (ret == RS_RESULT_EOF) {
       return RS_RESULT_EOF;
     } else if (ret == RS_RESULT_STOPPED) {
-      MRIteratorCallback_SetTimedOut(MRIterator_GetCtx(nc->it));
+      if (QueryRequestLimits_IsMemoryStopped(&areq->base.limits)) {
+        MRIterator_SetMemoryStopped(nc->it);
+      } else {
+        MRIteratorCallback_SetTimedOut(MRIterator_GetCtx(nc->it));
+      }
       return RS_RESULT_STOPPED;
     } else if (ret == RS_RESULT_ERROR) {
       // Mapping-stage warning escalated under a FAIL policy (see

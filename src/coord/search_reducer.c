@@ -71,6 +71,9 @@ typedef struct searchReducerCtx {
 
   // Bit per QueryWarningCode seen in the shards' replies.
   uint32_t warningCodes;
+  // First shard warning that has no code (e.g. an indexing failure), relayed verbatim. Points into
+  // a reply that outlives the reducer.
+  MRReply *uncodedWarning;
 
   // Whether merging checks memory per row (mergeRowShouldStop).
   bool rowStopChecks;
@@ -440,8 +443,14 @@ static void ProcessKNNSearchResult(searchResult *res, searchReducerCtx *rCtx, do
 static void collectShardWarnings(searchReducerCtx *rCtx, MRReply *warnings) {
   const size_t len = MRReply_Length(warnings);
   for (size_t i = 0; i < len; ++i) {
-    const char *str = MRReply_String(MRReply_ArrayElement(warnings, i), NULL);
-    rCtx->warningCodes |= 1u << QueryWarningCode_GetCodeFromMessage(str);
+    MRReply *warning = MRReply_ArrayElement(warnings, i);
+    const QueryWarningCode code =
+        QueryWarningCode_GetCodeFromMessage(MRReply_String(warning, NULL));
+    if (code != QUERY_WARNING_CODE_OK) {
+      rCtx->warningCodes |= 1u << code;
+    } else if (!rCtx->uncodedWarning) {
+      rCtx->uncodedWarning = warning;
+    }
   }
 }
 
@@ -839,14 +848,17 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
     RedisModule_Reply_ArrayEnd(reply);  // >results
 
     // After the results, so a reply cut short for memory still carries its warning.
-    // Shard codes and the timeout, each once in code order; the coordinator's own OOM follows.
-    uint32_t bits = rCtx->warningCodes & ~(1u << QUERY_WARNING_CODE_OK);
-    if (req->timedOut &&
-        (rCtx->warningCodes == 0 || QueryRequestLimits_IsMemoryStopped(&req->base.limits))) {
+    // The shards' uncoded warning, then their codes and the timeout, each once in code order, then
+    // the coordinator's own OOM.
+    uint32_t bits = rCtx->warningCodes;
+    if (req->timedOut && ((!bits && !rCtx->uncodedWarning) ||
+                          QueryRequestLimits_IsMemoryStopped(&req->base.limits))) {
       bits |= 1u << QUERY_WARNING_CODE_TIMED_OUT;
     }
     RedisModule_Reply_SimpleString(reply, "warning");  // >warning
-    RedisModule_Reply_ArrayWithLen(reply, __builtin_popcount(bits) + req->queryOOM);
+    RedisModule_Reply_ArrayWithLen(
+        reply, !!rCtx->uncodedWarning + __builtin_popcount(bits) + req->queryOOM);
+    if (rCtx->uncodedWarning) MR_ReplyWithMRReply(reply, rCtx->uncodedWarning);
     for (; bits; bits &= bits - 1) {
       const QueryWarningCode code = __builtin_ctz(bits);
       QueryWarningsGlobalStats_UpdateWarning(code, 1, COORD_ERR_WARN);

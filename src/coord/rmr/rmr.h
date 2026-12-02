@@ -285,8 +285,10 @@ bool MRIteratorCallback_HasMemoryCheckpoint(MRIteratorCallbackCtx *ctx);
 
 /* Memory ran short while shard replies were landing: called on the IO thread, which has no
  * request to stop. No command is resent: shard cursors are deleted as on a timeout. The reader
- * polls MRIterator_IsMemoryStopped and stops its request. Sticky. */
+ * polls MRIterator_IsMemoryStopped and stops its request. Sticky. The reader's own memory stop
+ * sets the same flag (MRIterator_SetMemoryStopped). */
 void MRIteratorCallback_SetMemoryStopped(MRIteratorCallbackCtx *ctx);
+void MRIterator_SetMemoryStopped(MRIterator *it);
 bool MRIterator_IsMemoryStopped(MRIterator *it);
 
 /* A shard replied an OOM error, or a reply that carries the shard OOM warning (see

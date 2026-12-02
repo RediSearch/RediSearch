@@ -24,7 +24,7 @@
 #include "query_memory.h"
 #include "debug_commands.h"
 
-static bool getCursorCommand(long long cursorId, MRCommand *cmd, MRIteratorCtx *ctx, bool shardTimedOut);
+static bool getCursorCommand(long long cursorId, MRCommand *cmd, MRIteratorCtx *ctx, bool stopRead);
 
 // Helper function to extract total_results from a shard reply
 // Returns true if total_results was found, false otherwise
@@ -239,7 +239,8 @@ void netCursorCallback(MRIteratorCallbackCtx *ctx, MRReply *rep) {
 
 // Get cursor command using a cursor id and an existing aggregate command
 // Returns true if the cursor is not done (i.e., not depleted)
-static bool getCursorCommand(long long cursorId, MRCommand *cmd, MRIteratorCtx *ctx, bool shardTimedOut) {
+static bool getCursorCommand(long long cursorId, MRCommand *cmd, MRIteratorCtx *ctx,
+                             bool stopRead) {
   if (cursorId == CURSOR_EOF) {
     // Cursor was set to 0, end of reply chain. cmd->depleted will be set in `MRIteratorCallback_Done`.
     return false;
@@ -247,8 +248,9 @@ static bool getCursorCommand(long long cursorId, MRCommand *cmd, MRIteratorCtx *
 
   RS_LOG_ASSERT(cmd->num >= 2, "Invalid command?!");
 
-  // Check if the coordinator experienced a timeout or not
-  bool timedout = MRIteratorCallback_GetTimedOut(ctx) || shardTimedOut;
+  // Delete instead of read when the coordinator timed out, or the caller saw a shard timeout or a
+  // memory stop (`stopRead`)
+  bool timedout = MRIteratorCallback_GetTimedOut(ctx) || stopRead;
 
   if (cmd->rootCommand == C_AGG) {
     char buf[24]; // enough digits for a long long

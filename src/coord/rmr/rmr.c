@@ -723,9 +723,12 @@ bool MRIteratorCallback_HasMemoryCheckpoint(MRIteratorCallbackCtx *ctx) {
   return ctx->it->ctx.memoryCheckpoint;
 }
 
+void MRIterator_SetMemoryStopped(MRIterator *it) {
+  __atomic_store_n(&it->ctx.memoryStopped, true, __ATOMIC_RELAXED);
+}
+
 void MRIteratorCallback_SetMemoryStopped(MRIteratorCallbackCtx *ctx) {
-  MRIteratorCtx *itCtx = &ctx->it->ctx;
-  __atomic_store_n(&itCtx->memoryStopped, true, __ATOMIC_RELAXED);
+  MRIterator_SetMemoryStopped(ctx->it);
 }
 
 bool MRIterator_IsMemoryStopped(MRIterator *it) {
