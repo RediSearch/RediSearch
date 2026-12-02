@@ -13,6 +13,31 @@ use geo::{DistanceUnit, InvalidRadiusFilter, RadiusFilter};
 const METRES: Option<DistanceUnit> = Some(DistanceUnit::Metres);
 
 #[test]
+fn unit_spellings_are_case_insensitive() {
+    for (name, unit) in [
+        (b"km".as_slice(), DistanceUnit::Kilometres),
+        (b"m", DistanceUnit::Metres),
+        (b"ft", DistanceUnit::Feet),
+        (b"mi", DistanceUnit::Miles),
+    ] {
+        for mask in 0..(1 << name.len()) {
+            let spelling: Vec<_> = name
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| {
+                    if (mask & (1 << i)) != 0 {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b
+                    }
+                })
+                .collect();
+            assert_eq!(DistanceUnit::parse(&spelling), Some(unit), "{spelling:?}");
+        }
+    }
+}
+
+#[test]
 fn unit_names_render_in_lowercase() {
     for (unit, name) in [
         (DistanceUnit::Kilometres, "km"),
@@ -98,7 +123,7 @@ fn decoded_distance_is_measured_in_metres() {
 }
 
 #[test]
-fn finite_radius_membership_uses_the_selected_unit() {
+fn distance_units_scale_radii_in_metres() {
     let point = WGS84Coordinates::from_f64(2.015, 0.0).unwrap();
     let score = align_52bits(encode_wgs84(point, GEO_STEP_MAX)) as f64;
     // The point is about 1668 m away: between 1.6 and 1.7 km,
@@ -161,17 +186,6 @@ mod generated {
 
     proptest! {
         #[test]
-        fn unit_spellings_are_case_insensitive(mask in 0u8..4) {
-            for (name, unit) in [(b"km".as_slice(), DistanceUnit::Kilometres), (b"m", DistanceUnit::Metres),
-                (b"ft", DistanceUnit::Feet), (b"mi", DistanceUnit::Miles)] {
-                let spelling: Vec<_> = name.iter().enumerate().map(|(i, &b)| {
-                    if (mask & (1 << i)) != 0 { b.to_ascii_uppercase() } else { b }
-                }).collect();
-                prop_assert_eq!(DistanceUnit::parse(&spelling), Some(unit), "{:?}", spelling);
-            }
-        }
-
-        #[test]
         fn centers_outside_coordinate_limits_are_rejected(lon in 180.0_f64.next_up()..=1000.0,
                 lat in 90.0_f64.next_up()..=1000.0) {
             for (name, x, y) in [("west", -lon, 12.0), ("east", lon, 12.0),
@@ -193,21 +207,17 @@ mod generated {
         }
 
         #[test]
-        fn distance_units_scale_radii_in_metres(radius in 0.001_f64..1.0e12) {
-            for (unit, metres_at_two) in [(DistanceUnit::Kilometres, 2000.0), (DistanceUnit::Metres, 2.0),
-                (DistanceUnit::Feet, 0.6096), (DistanceUnit::Miles, 3218.68)] {
-                let expected_ratio = radius / 2.0;
-                let measured_ratio = unit.to_metres(radius) / metres_at_two;
-                prop_assert!((measured_ratio / expected_ratio - 1.0).abs() < 1.0e-14, "{:?}", unit);
-            }
-        }
-
-        #[test]
         fn valid_centres_can_measure_any_geohash(lon in -180.0..=180.0, lat in -90.0..=90.0,
                 score in 0u64..(1u64 << 52)) {
             let filter = RadiusFilter::new(lon, lat, 1.0, METRES).unwrap();
             let (distance, _) = filter.measure(score as f64).unwrap();
             prop_assert!(distance.is_finite() && distance >= 0.0);
+            if distance > 0.0 {
+                let at_radius = RadiusFilter::new(lon, lat, distance, METRES).unwrap();
+                let below_radius = RadiusFilter::new(lon, lat, distance.next_down(), METRES).unwrap();
+                prop_assert_eq!(at_radius.measure(score as f64), Some((distance, true)));
+                prop_assert_eq!(below_radius.measure(score as f64), Some((distance, false)));
+            }
         }
     }
 }
