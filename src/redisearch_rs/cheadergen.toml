@@ -38,8 +38,20 @@ header_name = "ttl_table"
 # Named `language.h` so the existing `#include "language.h"` lines in C resolve to it.
 header_name = "language"
 
+[package.toksep_ffi]
+header_name = "toksep"
+
+[package.stopwords_ffi]
+header_name = "stopwords"
+
+[package.stemmer_ffi]
+header_name = "stemmer"
+
 [c]
 cpp_compat = true
+
+[header.stopwords]
+includes = ["reply.h", "redismodule.h", "rmutil/args.h"]
 
 [header.rqe_core]
 includes = ["<time.h>"]
@@ -330,6 +342,7 @@ typedef struct QueryProcessingCtx {
   rs_wall_clock initTime;
   rs_wall_clock_ns_t queryGILTime;
   double minScore;
+  double minCompetitiveScore;
   uint32_t totalResults;
   uint32_t skippedResults;
   uint32_t resultLimit;
@@ -339,6 +352,9 @@ typedef struct QueryProcessingCtx {
   RSTimeoutPolicy timeoutPolicy;
   bool canYieldPartialResults;
   bool skipIndexResultDeepCopy;
+  struct QueryRequestLimits *limits;
+  RSOomPolicy oomPolicy;
+  bool oomCut;
 } QueryProcessingCtx;
 """
 

@@ -41,8 +41,8 @@
 //! # Ownership
 //!
 //! All children — including those outside the active window — are kept
-//! alive in the `Vec`. Profile display queries children dynamically
-//! via [`UnionTrimmed::child_at`], so trimmed-away children must remain
+//! alive in the `Vec`. Profile display lists them through
+//! [`UnionTrimmed::children`], so trimmed-away children must remain
 //! accessible even though they are inactive.
 
 use index_result::{RSIndexResult, RawIndexResult};
@@ -138,6 +138,33 @@ const _: () = {
     assert!(align_of::<A>() == align_of::<S>());
 };
 
+impl<'query, Rf: Ref, I> RawUnionTrimmed<'query, Rf, I> {
+    /// Returns the total number of children (including trimmed and exhausted ones).
+    pub const fn num_children_total(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Returns the number of currently active (non-exhausted, non-trimmed) children.
+    pub const fn num_children_active(&self) -> usize {
+        if self.is_eof {
+            0
+        } else {
+            self.cursor - self.trim_start + 1
+        }
+    }
+
+    /// Returns a shared reference to the child at `idx` (across all children).
+    /// Returns `None` if the index is out of range.
+    pub fn child_at(&self, idx: usize) -> Option<&I> {
+        self.children.get(idx)
+    }
+
+    /// Returns every child still held, in storage order.
+    pub fn children(&self) -> Vec<&I> {
+        self.children.iter().collect()
+    }
+}
+
 impl<'index, I> UnionTrimmed<'index, I>
 where
     I: RQEIterator<'index>,
@@ -221,26 +248,6 @@ where
             cursor: end - 1,
             is_eof: false,
         }
-    }
-
-    /// Returns the total number of children (including trimmed and exhausted ones).
-    pub const fn num_children_total(&self) -> usize {
-        self.children.len()
-    }
-
-    /// Returns the number of currently active (non-exhausted, non-trimmed) children.
-    pub const fn num_children_active(&self) -> usize {
-        if self.is_eof {
-            0
-        } else {
-            self.cursor - self.trim_start + 1
-        }
-    }
-
-    /// Returns a shared reference to the child at `idx` (across all children).
-    /// Returns `None` if the index is out of range.
-    pub fn child_at(&self, idx: usize) -> Option<&I> {
-        self.children.get(idx)
     }
 
     /// Returns a mutable iterator over all children (including trimmed and exhausted ones).
@@ -434,5 +441,19 @@ where
 
     fn num_estimated(&self) -> usize {
         self.num_estimated
+    }
+}
+
+// `UnionOpaque` adds the query type when it wraps a variant. A bare variant,
+// such as the sparse vector union holds, prints its children itself.
+impl<Rf: Ref, I: crate::profile_print::ProfilePrint> crate::profile_print::ProfilePrint
+    for RawUnionTrimmed<'_, Rf, I>
+{
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        crate::union_opaque::print_union_variant(map, ctx, self.children());
     }
 }

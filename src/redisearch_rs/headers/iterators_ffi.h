@@ -32,22 +32,6 @@ typedef struct timespec timespec;
 typedef struct InvertedIndex InvertedIndex;
 
 /**
- * Builder for Redis maps.
- *
- * Operates in two modes based on construction:
- * - **Dynamic** (via [`Replier::map`]): Length is set on drop via Redis API
- * - **Fixed** (via [`Replier::fixed_map`]): Length was declared upfront; validates on drop
- *
- * Note: Unlike arrays, map length counts key-value pairs, not individual elements.
- *
- * # Panics
- *
- * In fixed mode, panics when dropped if the number of key-value pairs added doesn't match
- * the declared length.
- */
-typedef struct MapBuilder MapBuilder;
-
-/**
  * Filter details to apply to numeric values
  */
 typedef struct NumericFilter NumericFilter;
@@ -388,8 +372,8 @@ QueryIterator *NewNumericFilterIterator(const RedisSearchCtx *ctx, const struct 
  * Construct a numeric top-k iterator and expose it as a C [`QueryIterator`].
  *
  * This call can reduce to an `Empty` iterator (`k == 0`, or a child that can
- * never match). It returns `NULL` when `k` is too large to allocate the top-k
- * heap for, leaving `child` owned by the caller.
+ * never match). It returns `NULL` when the heap's initial, capped reservation
+ * fails, leaving `child` owned by the caller.
  *
  * Pass `child = NULL` for a plain `SORTBY numeric` range scan; pass a valid
  * owning child iterator for a filtered query, whose selectivity sizes the
@@ -474,11 +458,15 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * carrying just the vector score instead of a deep copy of the child's scoring
  * subtree. It has no effect on a pure KNN query, which is metric-only anyway.
  *
+ * A set `sctx->maxVisibleDocId` keeps later documents out of the k results.
+ *
  * # Safety
  *
  * 1. `index` is non-null and [valid], and outlives the returned iterator.
- * 2. `query_vector` is [valid] for `vector_byte_len` bytes, and
- *    `vector_byte_len` equals the index's expected query-vector size.
+ * 2. `query_vector` is a non-null pointer to the raw query blob for `index`, and
+ *    `vector_byte_len` is its validated length. The bytes must remain [valid]
+ *    for reads and unmodified at the same address until the returned iterator
+ *    is freed, including across cursor reads.
  * 3. `query_params` is non-null and [valid] for a [`VecSimQueryParams`].
  * 4. `child`, when non-null, is a [valid], owning `QueryIterator *` with every
  *    callback populated.
@@ -498,17 +486,6 @@ QueryIterator *NewVectorTopKIterator(VecSimIndex *index, const void *query_vecto
  * Creates a new non-optimized wildcard iterator over the `[0, max_id]` document id range.
  */
 QueryIterator *NewWildcardIterator_NonOptimized(t_docId max_id, double weight);
-
-/**
- * `PrintProfile` vtable entry for Optimus (optimizer) iterators.
- *
- * # Safety
- *
- * 1. `self_` must be a valid pointer to an Optimus iterator.
- * 2. `map` must be a valid pointer to a [`redis_reply::MapBuilder`].
- * 3. `ctx` must be a valid pointer to a [`ProfilePrintCtx`].
- */
-void Optimus_PrintProfile(const QueryIterator *self_, struct MapBuilder *map, struct ProfilePrintCtx *ctx);
 
 /**
  * Print iterator profile tree as a Redis reply.

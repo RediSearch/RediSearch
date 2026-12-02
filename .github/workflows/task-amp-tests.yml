@@ -1,0 +1,49 @@
+name: Amp plugin tests
+
+# Format, type-check and test the Amp plugins under .amp/ (`npm run check`).
+
+on:
+  workflow_call:
+    secrets:
+      SECURITY_API_TOKEN:
+        description: Tracebit API token for CI canary credentials
+        required: false
+
+permissions: {}
+
+jobs:
+  rust-port:
+    name: rust-port plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # actions/checkout
+    defaults:
+      run:
+        working-directory: .amp/plugins/rust-port
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Configure Tracebit canary credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: sha5oz2y
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: administrator
+          profile-region: us-east-1
+          async: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # The tests are run as TypeScript directly, which needs Node's built-in type stripping.
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check formatting, types and tests
+        run: npm run check
