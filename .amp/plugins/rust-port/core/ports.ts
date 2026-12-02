@@ -26,14 +26,14 @@ export interface Host {
   startReviewer(o: { parent: string; labels: string[]; role: string }): Promise<string>;
   sendMessage(thread: string, message: string): Promise<void>;
   /**
-   * Sends `message` and waits for the reply. When it fails, times out or `signal` aborts, the
+   * Sends `message` and waits for a validated tool submission. When it fails, times out or `signal` aborts, the
    * thread's turn is cancelled, so a retry never runs beside it.
    */
-  ask(
+  ask<T>(
     thread: string,
     message: string,
-    o: { signal: AbortSignal; timeoutMs: number },
-  ): Promise<string>;
+    o: { signal: AbortSignal; timeoutMs: number; validate: (input: unknown) => T },
+  ): Promise<T>;
 }
 
 export interface PR {

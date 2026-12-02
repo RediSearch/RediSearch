@@ -25,7 +25,10 @@ export function fakeHost(
       return id;
     },
     sendMessage: async (thread, message) => void sent.push({ thread, message }),
-    ask: async (thread, message) => (sent.push({ thread, message }), reply(thread, message)),
+    ask: async (thread, message, { validate }) => (
+      sent.push({ thread, message }),
+      validate(JSON.parse(reply(thread, message)))
+    ),
   };
   return { host, started, sent };
 }

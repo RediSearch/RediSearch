@@ -75,7 +75,7 @@ import {
 import { citedTests, pullRequest, validatePlan, type Plan } from './plan.ts';
 import type { Forge, Host, Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
-import { disputeBrief, parseVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
+import { disputeBrief, validateVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
 import { stateFile } from './state-file.ts';
 
 /** How long one assessment's checks and reviewers may take. */
@@ -674,9 +674,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     try {
       const timeoutMs = DISPUTE_MINUTES * 60_000;
       const cancel = AbortSignal.any([signal, o.disposed]);
-      const reply = await host.ask(thread, disputeBrief(f), { signal: cancel, timeoutMs });
+      verdict = await host.ask(thread, disputeBrief(f), {
+        signal: cancel,
+        timeoutMs,
+        validate: validateVerdict,
+      });
       cancel.throwIfAborted();
-      verdict = parseVerdict(reply);
     } catch (error) {
       if (signal.aborted || o.disposed.aborted) throw error;
       return escalate(`its reviewer could not be asked (${error})`);
