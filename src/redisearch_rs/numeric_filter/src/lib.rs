@@ -41,27 +41,33 @@ pub enum Sign {
     Negate,
 }
 
+/// Whether the argument includes its endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inclusivity {
+    /// No explicit exclusion was requested.
+    Inclusive,
+    /// The argument has a leading `(`.
+    Exclusive,
+}
+
 /// A parsed endpoint, before applying any inclusivity from the query grammar.
 #[derive(Debug, PartialEq)]
 pub struct Bound {
     /// The signed endpoint value.
     pub value: f64,
-    /// Whether the argument explicitly excluded this value with an opening parenthesis.
-    pub exclusive: bool,
+    /// The [`Inclusivity`] specified by the argument.
+    pub inclusivity: Inclusivity,
 }
 
 /// Parses a range argument, returning the invalid text without the optional `(` on failure.
 /// Infinity must be spelled explicitly and point out of the interval after applying `sign`.
 #[inline]
 pub fn parse_bound(input: &[u8], side: Side, sign: Sign) -> Result<Bound, &[u8]> {
-    let (text, exclusive) = match input.strip_prefix(b"(") {
-        Some(text) => (text, true),
-        None => (input, false),
+    let (text, inclusivity) = match input.strip_prefix(b"(") {
+        Some(text) => (text, Inclusivity::Exclusive),
+        None => (input, Inclusivity::Inclusive),
     };
-    let negative = matches!(
-        (side, sign),
-        (Side::Lower, Sign::Keep) | (Side::Upper, Sign::Negate)
-    );
+    let negative = matches!(side, Side::Lower) == matches!(sign, Sign::Keep);
     let value = match text {
         [b'-', b'i' | b'I', b'n' | b'N', b'f' | b'F'] if negative => f64::NEG_INFINITY,
         [b'+', b'i' | b'I', b'n' | b'N', b'f' | b'F'] | [b'i' | b'I', b'n' | b'N', b'f' | b'F']
@@ -75,7 +81,7 @@ pub fn parse_bound(input: &[u8], side: Side, sign: Sign) -> Result<Bound, &[u8]>
         Sign::Keep => value,
         Sign::Negate => -value,
     };
-    Ok(Bound { value, exclusive })
+    Ok(Bound { value, inclusivity })
 }
 
 fn parse_number(text: &[u8]) -> Option<f64> {
@@ -90,14 +96,8 @@ fn parse_number(text: &[u8]) -> Option<f64> {
     }
 
     let (head, payload) = text.split_once('(')?;
-    let unsigned = head.strip_prefix(['+', '-']).unwrap_or(head);
-    if !unsigned.eq_ignore_ascii_case("nan")
-        || !payload
-            .strip_suffix(')')?
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return None;
-    }
-    head.parse().ok()
+    payload
+        .strip_suffix(')')
+        .filter(|text| text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))?;
+    head.parse::<f64>().ok().filter(|value| value.is_nan())
 }
