@@ -59,8 +59,9 @@ pub struct Bound {
     pub inclusivity: Inclusivity,
 }
 
-/// Blank bounds mean zero for legacy compatibility. Errors omit any leading `(`.
+/// For C compatibility, blank bounds mean zero and signed NaNs may have a payload.
 /// Infinity is explicit: the lower bound expects `-inf`, reversed by grammar negation.
+/// On error, returns the input with one leading `(` removed if present.
 #[inline]
 pub fn parse_bound(input: &[u8], side: Side, sign: Sign) -> Result<Bound, &[u8]> {
     let (text, inclusivity) = match input.strip_prefix(b"(") {
@@ -68,7 +69,7 @@ pub fn parse_bound(input: &[u8], side: Side, sign: Sign) -> Result<Bound, &[u8]>
         None => (input, Inclusivity::Inclusive),
     };
     let expects_negative_inf = matches!(side, Side::Lower) != matches!(sign, Sign::Negate);
-    let value = match text {
+    let mut value = match text {
         [b'-', b'i' | b'I', b'n' | b'N', b'f' | b'F'] if expects_negative_inf => f64::NEG_INFINITY,
         [b'+', b'i' | b'I', b'n' | b'N', b'f' | b'F'] | [b'i' | b'I', b'n' | b'N', b'f' | b'F']
             if !expects_negative_inf =>
@@ -77,10 +78,9 @@ pub fn parse_bound(input: &[u8], side: Side, sign: Sign) -> Result<Bound, &[u8]>
         }
         _ => parse_number(text).ok_or(text)?,
     };
-    let value = match sign {
-        Sign::Keep => value,
-        Sign::Negate => -value,
-    };
+    if matches!(sign, Sign::Negate) {
+        value = -value;
+    }
     Ok(Bound { value, inclusivity })
 }
 
@@ -94,7 +94,7 @@ fn parse_number(text: &[u8]) -> Option<f64> {
         // Decimal overflow is not an explicit unbounded endpoint.
         return (!value.is_infinite()).then_some(value);
     }
-    // Rust's float parser rejects the legacy C spelling `nan(payload)`.
+    // Only the C-compatibility fallback needs to validate payloads; Rust already parses bare NaNs.
     let (head, payload) = text.split_once('(')?;
     payload
         .strip_suffix(')')
