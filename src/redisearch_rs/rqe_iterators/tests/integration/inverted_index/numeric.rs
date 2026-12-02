@@ -891,8 +891,7 @@ mod variant_resume {
         }
     }
 
-    /// Encode a WGS-84 point the way the geo indexer does, so `isWithinRadius`
-    /// decodes the stored value back to `(lon, lat)`.
+    /// Encode a WGS-84 point the way the geo indexer does.
     fn geo_score(lon: f64, lat: f64) -> f64 {
         let coords =
             geo::hash::WGS84Coordinates::from_f64(lon, lat).expect("coordinates must be in bounds");
@@ -1176,10 +1175,8 @@ mod variant_resume {
     #[test]
     /// `Geo` survives a suspend/resume cycle.
     ///
-    /// This one deliberately round-trips *before* the first read, so it can run
-    /// under Miri: `FilterGeoReader`'s radius check calls the C `isWithinRadius`,
-    /// which Miri cannot execute. The post-read continuation is covered by
-    /// [`geo_round_trip_after_read`].
+    /// This round-trips before the first read; [`geo_round_trip_after_read`]
+    /// covers resuming a positioned reader.
     fn geo_round_trip() {
         let ctx = MockContext::new(0, 0);
         let geo_filter = super::geo_filter_stub();
@@ -1238,11 +1235,6 @@ mod variant_resume {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "FilterGeoReader's radius check calls the C `isWithinRadius`, which Miri cannot \
-                  execute"
-    )]
     /// A positioned `Geo` iterator resumes onto the same arm and keeps reading
     /// where an uninterrupted run would have.
     fn geo_round_trip_after_read() {
@@ -1717,11 +1709,6 @@ mod variant_resume {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "FilterGeoReader's radius check calls the C `isWithinRadius`, which Miri \
-                  cannot execute"
-    )]
     /// `Geo` moves over a point outside the radius — the geo twin of
     /// [`filtered_moved_after_current_document_deleted`], and worth its own test
     /// for the same reason: `FilterGeoReader::seek_record` has its own

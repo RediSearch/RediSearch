@@ -753,17 +753,15 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
                 let decoded =
                     Numeric::decode_new(&mut cursor, base).expect("to decode numeric record");
 
-                let case = format!(
-                    "delta bytes: {delta_bytes}, mantissa bytes: {mantissa_bytes}, \
-                     trailing bytes: {trailing}"
-                );
-                assert_eq!(decoded.doc_id, base + delta, "{case}");
                 assert_eq!(
-                    decoded.as_numeric().unwrap().to_bits(),
-                    value.to_bits(),
-                    "{case}"
+                    (
+                        decoded.doc_id,
+                        decoded.as_numeric().unwrap().to_bits(),
+                        cursor.position()
+                    ),
+                    (base + delta, value.to_bits(), record.len() as u64),
+                    "delta bytes: {delta_bytes}, mantissa bytes: {mantissa_bytes}, trailing bytes: {trailing}"
                 );
-                assert_eq!(cursor.position(), record.len() as u64, "{case}");
             }
         }
     }

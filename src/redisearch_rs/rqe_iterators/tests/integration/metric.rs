@@ -202,6 +202,13 @@ mod metrics_tests {
     /// Skip between any (ordered) pair of IDs in the list, testing all combinations
     #[apply(id_cases)]
     fn skip_between_any_pair(#[case] case: &[u64]) {
+        // Under Miri the full quadratic matrix is too slow. The shorter case
+        // still crosses multiple search midpoints.
+        let case = if cfg!(miri) {
+            &case[..case.len().min(24)]
+        } else {
+            case
+        };
         if case.len() < 2 {
             return;
         }

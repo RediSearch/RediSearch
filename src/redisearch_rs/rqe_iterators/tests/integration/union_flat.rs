@@ -1439,15 +1439,15 @@ mod via_resume {
     /// matters because the abort/error teardown splits the child list at the
     /// failing index, and the mode matters because `QUICK_EXIT` takes settle
     /// branches the full union cannot reach.
-    #[test]
-    fn revalidate_and_resume_agree_on_every_child_outcome() {
+    #[rstest::rstest]
+    fn revalidate_and_resume_agree_on_every_child_outcome(#[values(0, 1, 2)] position: usize) {
         let outcomes = [
             MockRevalidateResult::Ok,
             MockRevalidateResult::Move,
             MockRevalidateResult::Abort,
             MockRevalidateResult::TimedOut,
         ];
-        for position in 0..3 {
+        {
             for outcome in outcomes {
                 let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
                 let guard = mock_ctx.spec_read();

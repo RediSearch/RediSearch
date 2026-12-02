@@ -33,7 +33,9 @@ pub use reader::{
 };
 
 // Re-export filter types.
-pub use reader::{FilterGeoReader, FilterMaskReader, FilterNumericReader, ReadFilter};
+pub use reader::{
+    FilterGeoReader, FilterMaskReader, FilterNumericReader, ReadFilter, geo_distance_unit,
+};
 
 // Re-export core types.
 pub use rqe_core::{DocId, FieldMask};

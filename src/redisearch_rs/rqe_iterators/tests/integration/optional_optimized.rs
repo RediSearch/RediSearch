@@ -277,8 +277,11 @@ mod optional_optimized_iterator_tests {
         let child = utils::Mock::new(CHILD_DOCS_EXH);
         let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_EXH, WEIGHT_EXH));
 
-        for &from_id in &WILDCARD_DOCS {
-            for skip_to_id in (from_id + 1)..=*WILDCARD_DOCS.last().unwrap() {
+        // Sampling pairs under Miri still covers exact hits and gaps for both
+        // real and virtual results (the starting positions alternate parity).
+        let (from_step, target_step) = if cfg!(miri) { (3, 2) } else { (1, 1) };
+        for &from_id in WILDCARD_DOCS.iter().step_by(from_step) {
+            for skip_to_id in ((from_id + 1)..=MAX_EXH).step_by(target_step) {
                 it.rewind();
 
                 // Position at from_id.

@@ -7,6 +7,41 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include "rmutil/args.h"
+#include "rqe_core.h"
+typedef struct FieldSpec FieldSpec;
+
+
+/**
+ * The query parser's unit slot, including its invalid sentinel.
+ */
+typedef enum GeoDistance {
+  /**
+   * Unrecognized unit.
+   */
+  GEO_DISTANCE_INVALID = -1,
+  /**
+   * Kilometres.
+   */
+  GEO_DISTANCE_KM = 0,
+  /**
+   * Metres.
+   */
+  GEO_DISTANCE_M = 1,
+  /**
+   * Feet.
+   */
+  GEO_DISTANCE_FT = 2,
+  /**
+   * Miles.
+   */
+  GEO_DISTANCE_MI = 3,
+} GeoDistance;
+
+/**
+ * Filter details to apply to numeric values
+ */
+typedef struct NumericFilter NumericFilter;
 
 /**
  * An opaque query error which can be passed by value to C.
@@ -15,6 +50,50 @@
  * structure exactly.
  */
 typedef struct QueryError QueryError;
+
+/**
+ * A stationary GEO filter; the query parser binds parameters into its fields.
+ */
+typedef struct GeoFilter {
+  /**
+   * Resolve through the current spec instead of storing a stale field pointer.
+   */
+  t_fieldIndex fieldIndex;
+  /**
+   * Center latitude in degrees.
+   */
+  double lat;
+  /**
+   * Center longitude in degrees.
+   */
+  double lon;
+  /**
+   * Radius in the requested unit.
+   */
+  double radius;
+  /**
+   * Radius unit.
+   */
+  enum GeoDistance unitType;
+  /**
+   * Range filters attached by the evaluator; null until built.
+   */
+  NumericFilter * *numericFilters;
+} GeoFilter;
+
+/**
+ * A legacy filter that has not been resolved against an index spec.
+ */
+typedef struct LegacyGeoFilter {
+  /**
+   * Owned filter, transferred to the AST after field resolution.
+   */
+  struct GeoFilter *base;
+  /**
+   * NUL-terminated field name borrowed from the request arguments.
+   */
+  const char *field;
+} LegacyGeoFilter;
 
 /**
  * WGS-84 latitude upper bound (EPSG:900913).
@@ -41,9 +120,96 @@ typedef struct QueryError QueryError;
  */
 #define GEO_RANGE_COUNT 9
 
+/**
+ * Sentinel returned by [`encodeGeo`] for coordinates outside the indexable range.
+ */
+#define INVALID_GEOHASH -1.0
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * Parse a C-string unit name into a query parser unit slot.
+ *
+ * # Safety
+ * 1. `unit` must point to a readable NUL-terminated string.
+ */
+enum GeoDistance GeoDistance_Parse(const char *unit);
+
+/**
+ * Parse a bounded query token into a query parser unit slot.
+ *
+ * # Safety
+ * 1. `unit` must be [valid] for reads of `len` initialized bytes, even for an empty token.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+enum GeoDistance GeoDistance_Parse_Buffer(const char *unit, size_t len);
+
+/**
+ * Return the canonical NUL-terminated unit name for query explanations.
+ */
+const char *GeoDistance_ToString(enum GeoDistance unit);
+
+/**
+ * Drop a filter and any attached ranges.
+ *
+ * # Safety
+ * 1. `filter` must be the [valid] owning pointer returned by [`NewGeoFilter`] or
+ *    [`GeoFilter_LegacyParse`], with no other live references and not yet freed.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void GeoFilter_Free(struct GeoFilter *filter);
+
+/**
+ * Parse the five arguments after `GEOFILTER`, writing `out` only on success.
+ *
+ * # Safety
+ * 1. `out` must be [valid] for a write and not already own a filter.
+ * 2. `cursor` must point to an initialized, exclusively borrowed [`ffi::ArgsCursor`] with
+ *    a valid offset and readable, NUL-terminated arguments. Argument storage
+ *    must outlive the returned descriptor's use of the field name.
+ * 3. `has_empty` and `status` must be initialized, [valid] for exclusive access,
+ *    and disjoint from each other, `cursor`, its arguments, and `out`.
+ * 4. `out` must not alias `cursor` or its arguments.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+int GeoFilter_LegacyParse(struct LegacyGeoFilter *out, ArgsCursor *cursor, bool *has_empty, struct QueryError *status);
+
+/**
+ * Save the field's stable index, or mark the filter as unresolved.
+ *
+ * # Safety
+ * 1. `filter` must be an initialized, exclusively borrowed [`GeoFilter`], [valid] for writes.
+ * 2. `field` must be null or an initialized [`ffi::FieldSpec`] [valid] for reads and not aliasing `filter`.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+void GeoFilter_SetField(struct GeoFilter *filter, const FieldSpec *field);
+
+/**
+ * Check the filter's syntax, reporting the first invalid component.
+ *
+ * # Safety
+ * 1. `filter` must be a [valid] shared pointer to an initialized filter.
+ * 2. `status` must be a [valid] exclusive pointer to an initialized query error, disjoint from `filter`.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+int GeoFilter_Validate(const struct GeoFilter *filter, struct QueryError *status);
+
+/**
+ * Allocate a query filter before resolving its field and parameters.
+ *
+ * # Safety
+ * 1. `unit` must be null or [valid] for reads of `len` initialized bytes.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct GeoFilter *NewGeoFilter(double lon, double lat, double radius, const char *unit, size_t len);
 
 /**
  * Decode a geohash `f64` back into a `[longitude, latitude]` pair.
@@ -72,26 +238,6 @@ double encodeGeo(double lon, double lat);
  * All coordinates are in degrees. Returns distance in meters.
  */
 double geohashGetDistance(double lon1, double lat1, double lon2, double lat2);
-
-/**
- * Return `true` if the distance between two lon/lat points is within `radius`
- * meters.
- *
- * If `distance` is non-null, the actual distance (in meters) is written to it.
- *
- * # Panics
- *
- * If any coordinate is non-finite (NaN or infinity). This cannot happen in
- * practice: `lon1`/`lat1` come from `GeoFilter` which is range-checked by
- * `GeoFilter_Validate`, and `lon2`/`lat2` come from `decodeGeo` which
- * produces finite values by construction (integer bit-arithmetic scaled to
- * WGS-84 bounds).
- *
- * # Safety
- *
- * - `distance` must be either null or a valid pointer to a writable `f64`.
- */
-bool isWithinRadiusLonLat(double lon1, double lat1, double lon2, double lat2, double radius, double *distance);
 
 /**
  * Parse a `"lon,lat"` or `"lon lat"` string into separate longitude and

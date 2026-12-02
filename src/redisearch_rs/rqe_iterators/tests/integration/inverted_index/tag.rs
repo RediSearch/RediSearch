@@ -603,24 +603,30 @@ fn tag_revalidate_after_write_reads_through_a_live_pointer() {
 /// cached before the write.
 #[test]
 fn tag_revalidate_after_write_to_a_later_block_reads_on() {
-    use inverted_index::Encoder;
-
-    // One past a full block, so the index spans two and the reader parks in the
-    // first while the append lands in the second.
-    let n = DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES) + 1;
-    let mock_ctx = MockContext::new(n, n as usize);
-    let ii = new_tag_index(n);
+    let n = DocId::from(u32::MAX) + 4;
+    let mock_ctx = MockContext::new(n, 4);
+    let ii = new_two_block_tag_index(n);
 
     let mut it = tag_parked_across_a_write(ii, &mock_ctx, 2, append(n + 1));
     assert!(
         revalidate_in_place(&mut it, &mock_ctx),
         "a write past the reader's block must not force a re-seek"
     );
-    assert_eq!(drain(&mut it), (3..=n + 1).collect::<Vec<_>>());
+    assert_eq!(drain(&mut it), [3, n, n + 1]);
 
     drop(it);
-    // SAFETY: allocated by `new_tag_index`; the iterator using it is gone.
+    // SAFETY: allocated by `new_two_block_tag_index`; the iterator using it is gone.
     drop(unsafe { Box::from_raw(ii) });
+}
+
+fn new_two_block_tag_index(second_block: DocId) -> *mut inverted_index::InvertedIndex<DocIdsOnly> {
+    // The gap exceeds the codec's delta width, opening a second block without filling the first.
+    let mut ii = inverted_index::InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly);
+    for doc_id in [1, 2, 3, second_block] {
+        append(doc_id)(&mut ii);
+    }
+    assert_eq!(ii.number_of_blocks(), 2);
+    Box::into_raw(Box::new(ii))
 }
 
 /// As [`tag_revalidate_after_write_reads_through_a_live_pointer`], with an
@@ -682,11 +688,9 @@ fn tag_resume_after_write_reads_through_a_live_pointer() {
 /// [`tag_revalidate_after_write_to_a_later_block_reads_on`].
 #[test]
 fn tag_resume_after_write_to_a_later_block_reads_on() {
-    use inverted_index::Encoder;
-
-    let n = DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES) + 1;
-    let mock_ctx = MockContext::new(n, n as usize);
-    let ii = new_tag_index(n);
+    let n = DocId::from(u32::MAX) + 4;
+    let mock_ctx = MockContext::new(n, 4);
+    let ii = new_two_block_tag_index(n);
 
     let it = tag_parked_across_a_write(ii, &mock_ctx, 2, append(n + 1));
     let (mut it, kept_position) = resume_parked(it, &mock_ctx.spec_read());
@@ -694,10 +698,10 @@ fn tag_resume_after_write_to_a_later_block_reads_on() {
         kept_position,
         "a write past the reader's block must not force a re-seek"
     );
-    assert_eq!(drain(&mut it), (3..=n + 1).collect::<Vec<_>>());
+    assert_eq!(drain(&mut it), [3, n, n + 1]);
 
     drop(it);
-    // SAFETY: allocated by `new_tag_index`; the iterator using it is gone.
+    // SAFETY: allocated by `new_two_block_tag_index`; the iterator using it is gone.
     drop(unsafe { Box::from_raw(ii) });
 }
 

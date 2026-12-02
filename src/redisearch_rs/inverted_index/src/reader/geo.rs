@@ -13,17 +13,19 @@ use super::{
 };
 use crate::{DecodedBy, Decoder, InvertedIndex};
 use ffi::{GeoFilter, IndexFlags};
+use geo::{DistanceUnit, RadiusFilter};
 use index_result::RSIndexResult;
 use rqe_core::DocId;
 
-// Manually define some C functions, because we'll create a circular dependency if we use the FFI
-// crate to make them automatically.
-unsafe extern "C" {
-    /// Checks if a value (distance) is within the given geo filter.
-    ///
-    /// # Safety
-    /// The [`GeoFilter`] should not be null and a valid instance
-    unsafe fn isWithinRadius(gf: *const GeoFilter, d: f64, distance: *mut f64) -> bool;
+/// Interpret the query filter's C unit discriminant as a supported [`DistanceUnit`].
+pub const fn geo_distance_unit(unit: ffi::GeoDistance) -> Option<DistanceUnit> {
+    match unit {
+        ffi::GeoDistance_GEO_DISTANCE_KM => Some(DistanceUnit::Kilometres),
+        ffi::GeoDistance_GEO_DISTANCE_M => Some(DistanceUnit::Metres),
+        ffi::GeoDistance_GEO_DISTANCE_FT => Some(DistanceUnit::Feet),
+        ffi::GeoDistance_GEO_DISTANCE_MI => Some(DistanceUnit::Miles),
+        _ => None,
+    }
 }
 
 /// A reader that filters out records that do not match a given geo filter. It is used to
@@ -54,6 +56,8 @@ pub struct FilterGeoReader<IR> {
     /// alias it for the reader's lifetime.
     geo_filter: Box<GeoFilter>,
 
+    radius_filter: RadiusFilter,
+
     /// The inner reader that will be used to read the records from the index.
     inner: IR,
 }
@@ -70,6 +74,7 @@ const _: () = {
     type S = FilterGeoReader<RawIndexReaderCore<Suspended, Numeric>>;
     assert!(offset_of!(A, filter) == offset_of!(S, filter));
     assert!(offset_of!(A, geo_filter) == offset_of!(S, geo_filter));
+    assert!(offset_of!(A, radius_filter) == offset_of!(S, radius_filter));
     assert!(offset_of!(A, inner) == offset_of!(S, inner));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
@@ -89,10 +94,21 @@ impl<'index, IR: NumericReader<'index>> FilterGeoReader<IR> {
             "FilterGeoReader needs the geo filter to be set on the numeric filter"
         );
 
-        // SAFETY: we just asserted the filter is set and the caller is to ensure it is a valid
-        // `GeoFilter` instance. We copy the geo filter onto the heap so we own it for the
-        // reader's lifetime.
-        let geo_filter = Box::new(unsafe { *(filter.geo_filter as *const GeoFilter) });
+        // SAFETY: the caller supplies a live GeoFilter for construction.
+        let source = unsafe { filter.geo_filter.cast::<GeoFilter>().as_ref() }
+            .expect("a GEO reader requires a GEO filter");
+        let radius_filter = RadiusFilter::new(
+            source.lon,
+            source.lat,
+            source.radius,
+            geo_distance_unit(source.unitType),
+        )
+        .expect("GEO readers are built from validated radius filters");
+        // Numeric ranges belong to the query, never this stable reader view.
+        let geo_filter = Box::new(GeoFilter {
+            numericFilters: std::ptr::null_mut(),
+            ..*source
+        });
 
         // Rebind `filter.geo_filter` to our owned heap copy. The box's address is stable across
         // moves of `Self`, so this pointer stays valid for as long as the reader is alive.
@@ -101,8 +117,18 @@ impl<'index, IR: NumericReader<'index>> FilterGeoReader<IR> {
         Self {
             filter,
             geo_filter,
+            radius_filter,
             inner,
         }
+    }
+
+    fn matches(&self, value: &mut f64) -> bool {
+        self.radius_filter
+            .measure(*value)
+            .is_some_and(|(distance, inside)| {
+                *value = distance;
+                inside
+            })
     }
 }
 
@@ -168,10 +194,7 @@ impl<'index, IR: NumericReader<'index>> IndexReader<'index> for FilterGeoReader<
             // SAFETY: the caller must ensure the result is numeric
             let value = unsafe { result.as_numeric_unchecked_mut() };
 
-            // SAFETY: we know the filter is not a null pointer since we hold a reference to it
-            let in_radius = unsafe { isWithinRadius(&*self.geo_filter, *value, value) };
-
-            if in_radius {
+            if self.matches(value) {
                 return Ok(true);
             }
         }
@@ -197,10 +220,7 @@ impl<'index, IR: NumericReader<'index>> IndexReader<'index> for FilterGeoReader<
         // SAFETY: the caller must ensure the result is numeric
         let value = unsafe { result.as_numeric_unchecked_mut() };
 
-        // SAFETY: we know the filter is not a null pointer since we hold a reference to it
-        let in_radius = unsafe { isWithinRadius(&*self.geo_filter, *value, value) };
-
-        if in_radius {
+        if self.matches(value) {
             Ok(true)
         } else {
             self.next_record(result)
