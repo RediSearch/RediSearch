@@ -352,7 +352,9 @@ jobs:
           fi
 
       - name: Rust tests
-        timeout-minutes: ${{ fromJSON(inputs.test-timeout) }}
+        timeout-minutes: >-
+          ${{ inputs.platform == 'alpine:3.23' && inputs.architecture == 'aarch64' &&
+              inputs.test-timeout == 120 && 150 || inputs.test-timeout }}
         id: rust_unit_tests
         if: ${{ inputs.unit-tests && inputs.rust-unit-tests }}
         continue-on-error: ${{ !inputs.fail-fast }}

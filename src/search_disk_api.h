@@ -559,36 +559,39 @@ typedef struct IndexDiskAPI {
   bool (*indexTags)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const char **values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex);
 
   /**
-   * @brief Stages a numeric value for a document on a write batch.
+   * @brief Stages every numeric value of a document's field on a write batch.
    *
-   * Routes the value to the tightest-upper-bound bucket in the field's in-memory
-   * ordered map and appends a single-entry Merge operand to `batch` at the
-   * corresponding key. The write is not durable until the batch is committed
-   * via `commitWriteBatch`.
+   * Called once per field: with one value for a single-value field, or with
+   * every value a multi-value JSON field yields. The values may come in any
+   * order and may repeat; a document matches a range if any of them falls in
+   * it, and repeated values count once. The writes are not durable until the
+   * batch is committed via `commitWriteBatch`.
    *
    * Creates a new column family the first time `fieldIndex` is indexed and
    * registers it with Redis BigModule via `ctx`, matching the tag-indexing
    * lifecycle — so dynamically-added CFs are visible to checkpoint/SST
    * replication without waiting for a reopen.
    *
-   * Called once per `(doc, value)` — the OSS bulk indexer loops over multi-value
-   * numeric fields. GEO fields stage their geohash through this call too;
-   * `fieldType` tells the storage layer which of the two the field is, so it
-   * can keep their postings apart without consulting the schema.
+   * GEO fields stage their geohashes through this call too; `fieldType` tells
+   * the storage layer which of the two the field is, so it can keep their
+   * postings apart without consulting the schema.
+   *
+   * On `false` (a NaN value, more values than one entry can hold, or a
+   * `fieldType` other than NUMERIC or GEO), nothing from this call is staged,
+   * but earlier fields of the document may be; the caller is expected to
+   * surface the failure so the OSS indexing flow aborts the batch.
    *
    * @param ctx Redis module context for BigModule APIs (used to register new CFs)
    * @param index Pointer to the index
-   * @param batch Open write batch to append the write to (must have been returned by
-   * `createWriteBatch(index)`)
+   * @param batch Open write batch to append the writes to (must have been returned by `createWriteBatch(index)`)
+   * @param values The field's numeric values, or a GEO field's geohashes. May be NULL only when `numValues` is 0.
+   * @param numValues Number of values in the array; 0 stages nothing and returns true
    * @param docId Document ID to index
-   * @param value Numeric value, or a GEO field's geohash, to associate with the document
    * @param fieldIndex Field index for the numeric or GEO field
    * @param fieldType `INDEXFLD_T_NUMERIC` or `INDEXFLD_T_GEO`
-   * @return true if the write was staged successfully, false if the input was rejected
+   * @return true if the writes were staged successfully, false if the input was rejected
    */
-  bool (*indexNumeric)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
-                       SearchDiskWriteBatchHandle *batch, t_docId docId, double value,
-                       t_fieldIndex fieldIndex, FieldType fieldType);
+  bool (*indexNumerics)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const double *values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex, FieldType fieldType);
 
   /**
    * @brief Deletes a document by its doc ID directly, removing it from the doc table and marking its ID as deleted
@@ -646,12 +649,13 @@ typedef struct IndexDiskAPI {
    * @param tok Pointer to the token (contains tag string and length)
    * @param fieldIndex Field index for the tag field
    * @param weight Weight for the iterator (used in scoring)
+   * @param numDocs The tag's document count from the TAG trie, reported as the iterator's estimate
    * @param view Required per-query read view. Must have been returned by
    *                 `createQueryView(index)` and must remain valid until the returned iterator is freed.
    * @param status QueryError to populate with the cause when creation fails (may be NULL)
    * @return Pointer to the created iterator, or NULL if creation failed
    */
-  QueryIterator *(*newTagIterator)(RedisSearchDiskIndexSpec* index, const RSToken* tok, t_fieldIndex fieldIndex, double weight, RedisSearchDiskQueryView *view, QueryError* status);
+  QueryIterator *(*newTagIterator)(RedisSearchDiskIndexSpec* index, const RSToken* tok, t_fieldIndex fieldIndex, double weight, size_t numDocs, RedisSearchDiskQueryView *view, QueryError* status);
 
   /**
    * @brief Open a per-query read view of this index.
@@ -1192,13 +1196,31 @@ typedef struct TextResourceMetrics {
   uint64_t storage_bytes;
 } TextResourceMetrics;
 
+typedef struct DocTableResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} DocTableResourceMetrics;
+
+typedef struct MissingResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} MissingResourceMetrics;
+
 /* Numeric cached values; reading these never collects native properties. */
 typedef struct CachedIndexMetrics {
   uint64_t memory;
   uint64_t disk_usage;
   uint64_t blocks;
   TextResourceMetrics text;
+  DocTableResourceMetrics doc_table;
+  MissingResourceMetrics missing;
 } CachedIndexMetrics;
+
+/* Search-owned totals across local indexes for INFO output. */
+typedef struct IndexInfoTotals {
+  uint64_t text_ram_metadata_bytes;
+  uint64_t num_docs;
+} IndexInfoTotals;
 
 typedef struct MetricsDiskAPI {
   /* Stop and join collection before index teardown; idempotent, main thread only. */
@@ -1283,9 +1305,10 @@ typedef struct MetricsDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param ctx Redis module info context
-   * @param textRamMetadataBytes Aggregate TEXT metadata RAM measured by the caller
+   * @param totals Non-null Search-owned totals, borrowed only for this call
    */
-  void (*outputInfoMetrics)(RedisSearchDisk *disk, RedisModuleInfoCtx *ctx, uint64_t textRamMetadataBytes);
+  void (*outputInfoMetrics)(RedisSearchDisk *disk, RedisModuleInfoCtx *ctx,
+                            const IndexInfoTotals *totals);
 
   /**
    * @brief Get per-field disk metrics for a TEXT field.
