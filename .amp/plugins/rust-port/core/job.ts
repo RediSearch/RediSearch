@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { CheckResult } from './checks.ts';
-import type { Size } from './diff.ts';
+import type { Band, Size } from './size.ts';
 import type { Plan } from './plan.ts';
 import type { PR, Stage } from './ports.ts';
 
@@ -40,6 +40,9 @@ export interface Job<X = {}> {
   plan: Plan<X>;
   /** Evidence and admissions hold only under the plan they were gathered under. */
   planHash: string;
+  /** Frozen before the first stage; amendments cannot buy more room. */
+  sizeBase?: { revision: string; tokens: number };
+  pressure?: { band: Band; repeats: number };
   started: string;
   admitted: Partial<Record<Stage, { candidate: string; base: string; plan: string }>>;
   prs: Partial<Record<Stage, PR>>;

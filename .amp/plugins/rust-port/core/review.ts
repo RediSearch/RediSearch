@@ -11,7 +11,6 @@
  * Reviewer threads: what they are told, how a stage's reviewers run, and the proposals they reply
  * with, which {@link confirmProposals} then tries.
  */
-import { sizeClass } from './diff.ts';
 import type { FileRef, Finding, Measurement, Repro } from './job.ts';
 import { describePlan, type Plan } from './plan.ts';
 import type { Host, Profile, Stage } from './ports.ts';
@@ -72,7 +71,6 @@ interface StageReview<X extends object> {
   base: string;
   diff: string;
   stat: string;
-  lines: number;
   /** What the profile asks reviewers to look at in this diff. */
   notes?: string;
 }
@@ -111,7 +109,6 @@ export function reviewBrief<X extends object>(reviewer: Reviewer, o: StageReview
   const { deliverable, paths, checks } = o.plan.stages[o.stage];
   const stages = o.profile.stages.map((s) => s.name);
   const number = stages.indexOf(o.stage) + 1;
-  const big = sizeClass(o.lines);
   const later = stages.slice(number).map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`);
   return `# ${reviewerLabel(o.stage, reviewer)} review, stage ${number} of ${stages.length}
 
@@ -119,7 +116,7 @@ export function reviewBrief<X extends object>(reviewer: Reviewer, o: StageReview
 
 ${deliverable}
 
-It may change only ${paths.map((p) => `\`${p}\``).join(', ')}, and adds ${o.lines} lines.${big ? ` ${big.note}` : ''}
+It may change only ${paths.map((p) => `\`${p}\``).join(', ')}.
 Later stages: ${later.join(' ') || 'none'}
 
 ## Candidate

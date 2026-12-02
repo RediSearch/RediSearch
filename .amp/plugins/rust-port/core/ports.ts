@@ -20,6 +20,8 @@ export type Stage = string;
 /** Where the worker and its reviewers run as threads. */
 export interface Host {
   threadUrl(thread: string): string;
+  /** Alerts the operator without feeding private measurements back to the worker. */
+  notify?(message: string): Promise<void>;
   /** The name the worker calls an operation by. */
   toolName(operation: string): string;
   /** A read-only reviewer thread under the worker `parent`, told it is `role`. */
@@ -122,6 +124,8 @@ export interface Profile<X = {}> {
   /** The language ported from and to; the divergence fields are their lowercase names. */
   languages: { from: string; to: string };
   classify(path: string): 'build' | 'rule' | 'generated' | 'test' | 'source';
+  /** Original module files whose syntax determines the port's private size allowance. */
+  sizeSources?(plan: Plan<X>): string[];
   /** The text outside the tests a source file holds, where its language puts tests there. */
   stripTests?(path: string, text: string): string | undefined;
   /** An added line that switches a test off. */

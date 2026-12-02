@@ -39,7 +39,7 @@ function threadID(id: string): ThreadID {
  * passes each turn ending to {@link endReview} rather than this registering its own.
  */
 export function ampHost(
-  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'registerTool'>,
+  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'registerTool' | 'ui'>,
   name: string,
 ): Host & { endReview(thread: string, status: string): AgentEndResult } {
   const pending = new Map<string, { submit(input: unknown): void; end(status: string): boolean }>();
@@ -111,6 +111,7 @@ export function ampHost(
         };
     },
     threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
+    notify: (message) => amp.ui.notify(message),
     toolName: (operation) => `port_${operation}`,
 
     async startReviewer({ parent, labels, role }) {
