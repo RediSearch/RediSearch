@@ -23,6 +23,7 @@
 #include "reply_macros.h"
 #include "redismodule.h"
 #include "module.h"
+#include "query_memory.h"
 #include "cluster.h"
 #include "chan.h"
 #include "rq.h"
@@ -98,7 +99,6 @@ typedef struct MRCtx {
   MRReduceFunc fn;
 
   const RS_Atomic(bool) * abortFlag;
-  MRReplyCheckpoint replyCheckpoint;
   MRCtxFreePrivDataCB freePrivDataCB;
 } MRCtx;
 
@@ -213,10 +213,6 @@ bool MRCtx_IsAborted(const struct MRCtx *ctx) {
   return ctx->abortFlag && RS_AtomicBoolLoadRelaxed(ctx->abortFlag);
 }
 
-void MRCtx_SetReplyCheckpoint(struct MRCtx *ctx, MRReplyCheckpoint checkpoint) {
-  ctx->replyCheckpoint = checkpoint;
-}
-
 void MRCtx_SetValidateConnections(struct MRCtx *ctx, bool validateConnections) {
   ctx->validateConnections = validateConnections;
 }
@@ -288,8 +284,9 @@ static void searchFanoutCallback(redisAsyncContext *c, void *r, void *privdata) 
   MRCtx *ctx = privdata;
   if (!MRCtx_IsAborted(ctx)) {
     // Failed sends and error replies hold no rows; they reach the reducer as before.
-    if (r && MRReply_Type(r) != MR_REPLY_ERROR && ctx->replyCheckpoint &&
-        ctx->replyCheckpoint(ctx)) {
+    // Every shard reply is held until the last one lands, so memory is read once per reply.
+    if (r && MRReply_Type(r) != MR_REPLY_ERROR &&
+        QueryMemory_CheckpointExact(&((searchRequestCtx *)ctx->privdata)->base.limits)) {
       // The reducer still owns the reply: count this one as errored and complete as usual.
       MRReply_Free(r);
       r = NULL;
@@ -729,21 +726,18 @@ bool MRIteratorCallback_HasMemoryCheckpoint(MRIteratorCallbackCtx *ctx) {
 void MRIteratorCallback_SetMemoryStopped(MRIteratorCallbackCtx *ctx) {
   MRIteratorCtx *itCtx = &ctx->it->ctx;
   __atomic_store_n(&itCtx->memoryStopped, true, __ATOMIC_RELAXED);
-  // Release: a reader that acquires this timedOut also sees memoryStopped, so it never resets
-  // timedOut for a memory stop it cannot see.
-  __atomic_store_n(&itCtx->timedOut, true, __ATOMIC_RELEASE);
 }
 
 bool MRIterator_IsMemoryStopped(MRIterator *it) {
-  return __atomic_load_n(&it->ctx.memoryStopped, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&it->ctx.memoryStopped, __ATOMIC_RELAXED);
 }
 
 void MRIterator_CountShardOomReply(MRIterator *it) {
-  __atomic_add_fetch(&it->ctx.shardOomReplies, 1, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&it->ctx.shardOomReplies, 1, __ATOMIC_RELAXED);
 }
 
 uint32_t MRIterator_ShardOomReplies(MRIterator *it) {
-  return __atomic_load_n(&it->ctx.shardOomReplies, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&it->ctx.shardOomReplies, __ATOMIC_RELAXED);
 }
 
 void MRIteratorCallback_SetTimedOut(MRIteratorCtx *ctx) {
@@ -921,7 +915,7 @@ void MRIterator_ArmShardCursorRead(MRIterator *it, uint16_t shardIdx, long long 
   char buf[24];
   int buf_len = snprintf(buf, sizeof(buf), "%lld", cursorId);
   MRCommand_ReplaceArg(&cbx->cmd, 3, buf, buf_len);
-  if (MRIteratorCallback_GetTimedOut(&it->ctx)) {
+  if (MRIteratorCallback_GetTimedOut(&it->ctx) || MRIterator_IsMemoryStopped(it)) {
     MRCommand_ReplaceArg(&cbx->cmd, 1, "DEL", 3);
     cbx->cmd.rootCommand = C_DEL;
   }

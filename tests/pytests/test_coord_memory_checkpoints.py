@@ -686,7 +686,7 @@ def test_search_fanout_stop_then_timeout():
                 # Every reply was discarded by the stop.
                 env.assertFalse(isinstance(res, Exception), message=(case, res))
                 env.assertEqual(search_ids(env, res), [], message=(case, res))
-                env.assertEqual(res['warning'], [COORD_OOM_WARNING, 'Timeout limit was reached'],
+                env.assertEqual(res['warning'], ['Timeout limit was reached', COORD_OOM_WARNING],
                                 message=(case, res))
             wait_for_condition(
                 lambda: (coord.execute_command('INFO', 'CLIENTS')['blocked_clients'] == 0, {}),
@@ -1091,7 +1091,7 @@ def test_timeout_owned_reduction_after_shard_warning_and_oom_stop():
         # Without a coordinator stop the shard warning stands in for the timeout warning.
         for coord_stops, expected in (
                 (False, [SHARD_OOM_WARNING]),
-                (True, [SHARD_OOM_WARNING, COORD_OOM_WARNING, 'Timeout limit was reached'])):
+                (True, ['Timeout limit was reached', SHARD_OOM_WARNING, COORD_OOM_WARNING])):
             arm_remote_shards()
             if coord_stops:
                 coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', last_reply_read)
@@ -1124,8 +1124,8 @@ def test_timeout_after_reducer_claim_beats_the_fanout_oom_stop():
     """The fan-out recorded an OOM stop under ON_OOM FAIL, the background reducer claims reduction
     and is held there, and the RETURN-STRICT timeout fires meanwhile: the timeout callback owns the
     reply, so it replies the timeout's partial result and warning, not the OOM error the reducer
-    would map from the stop. The reducer self-releases, since the callback blocks the main thread
-    that would signal it."""
+    would map from the stop. The reducer is held until the timeout fires (the pause spins on the
+    blocked-client timeout flag)."""
     env = Env(protocol=3)
     skipIfNoEnableAssert(env)
     create_index(env)
@@ -1135,18 +1135,19 @@ def test_timeout_after_reducer_claim_beats_the_fanout_oom_stop():
         last_reply_read = last_fanout_reply_read(coord, SEARCH)
         coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', last_reply_read)
         sync_point(coord, 'CLEAR')
-        # Held until it self-releases, as the timeout callback blocks the main thread.
-        sync_point(coord, 'ARM', 'CoordSearchReducerClaimed', 5000)
+        pause = (debug_cmd(), 'QUERY_CONTROLLER')
+        coord.execute_command(*pause, 'SET_PAUSE_BEFORE_REDUCE', PAUSE_BEFORE_REDUCER_INIT)
         try:
             thread, result = run_in_thread(coord, SEARCH)
-            wait_for_sync_point(coord, 'CoordSearchReducerClaimed')
+            wait_for_condition(
+                lambda: (coord.execute_command(*pause, 'GET_IS_COORD_REDUCE_PAUSED') == 1, {}),
+                'Timeout waiting for the reducer to pause after its claim')
             env.assertEqual(unblock_search_by_timeout(coord), 1)
             thread.join(timeout=30)
             env.assertFalse(thread.is_alive())
-            env.assertEqual(sync_point(coord, 'HIT_COUNT', 'CoordSearchReducerClaimed'), 1)
         finally:
+            coord.execute_command(*pause, 'SET_PAUSE_BEFORE_REDUCE', NO_PAUSE)
             coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
-            sync_point(coord, 'CLEAR')
         res = result[0]
         env.assertFalse(isinstance(res, Exception), message=res)
         env.assertEqual(res['warning'], ['Timeout limit was reached'], message=res)

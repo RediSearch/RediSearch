@@ -56,8 +56,8 @@ typedef void (*MRCtxFreePrivDataCB)(struct MRCtx *ctx);
 int MR_Fanout(struct MRCtx *ctx, MRReduceFunc reducer, MRCommand cmd);
 
 /* Search fanout uses the caller's blocked client and MRCtx_SetReduceFunction callback,
- * discarding replies after the MRCtx_SetAbortFlag flag is set, or once the query stops
- * (MRCtx_SetReplyCheckpoint). */
+ * discarding replies after the MRCtx_SetAbortFlag flag is set, or once the query's memory limit
+ * stops it. The MRCtx private data must be the searchRequestCtx. */
 int MR_FanoutSearch(struct MRCtx *ctx, MRCommand cmd);
 
 /* Initialize the MapReduce engine with a given number of I/O threads and connections per each node in the Cluster */
@@ -138,13 +138,6 @@ void MRCtx_SetBlockedClient(struct MRCtx *ctx, RedisModuleBlockedClient *bc);
  * remaining MRCtx reference releases must not access it. NULL disables aborts. */
 void MRCtx_SetAbortFlag(struct MRCtx *ctx, const RS_Atomic(bool) * abortFlag);
 bool MRCtx_IsAborted(const struct MRCtx *ctx);
-
-/* Runs on the I/O thread for each search reply with rows before it is kept; true means the query
- * stops and the reply is discarded. Unlike an abort, nothing else owns the reply: the reduce
- * function still runs when the last reply lands, over the replies kept before the stop. Error
- * replies and failed sends are kept as before. */
-typedef bool (*MRReplyCheckpoint)(struct MRCtx *ctx);
-void MRCtx_SetReplyCheckpoint(struct MRCtx *ctx, MRReplyCheckpoint checkpoint);
 
 void MRCtx_SetValidateConnections(struct MRCtx *ctx, bool validateConnections);
 bool MRCtx_GetValidateConnections(struct MRCtx *ctx);
@@ -291,18 +284,18 @@ void MRIteratorCallback_ResetTimedOut(MRIteratorCtx *ctx);
 bool MRIteratorCallback_HasMemoryCheckpoint(MRIteratorCallbackCtx *ctx);
 
 /* Memory ran short while shard replies were landing: called on the IO thread, which has no
- * request to stop. Also sets the timed-out flag (MRIteratorCallback_SetTimedOut), so no command
- * is resent; a reader that sees that flag also sees the memory stop. The reader polls
- * MRIterator_IsMemoryStopped and stops its request. Sticky. */
+ * request to stop. No command is resent: shard cursors are deleted as on a timeout. The reader
+ * polls MRIterator_IsMemoryStopped and stops its request. Sticky. */
 void MRIteratorCallback_SetMemoryStopped(MRIteratorCallbackCtx *ctx);
 bool MRIterator_IsMemoryStopped(MRIterator *it);
 
 /* A shard replied an OOM error, or a reply that carries the shard OOM warning (see
  * ShardReply_ReportsOom). The IO thread counts it before pushing that reply, so a reader that pops
- * the reply, or any reply pushed after it, also sees the count. MRIterator_ShardOomReplies covers
- * every such reply received, the ones the reader already consumed included; a reader that counts
- * the ones it popped can tell those still queued. A count, not a flag: RETURN warns only for OOM
- * replies a cursor read has not read yet, so queued and read OOM replies must be told apart. */
+ * the reply, or any reply pushed after it, also sees the count (the channel lock orders them).
+ * MRIterator_ShardOomReplies covers every such reply received, the ones the reader already consumed
+ * included; a reader that counts the ones it popped can tell those still queued. A count, not a
+ * flag: RETURN warns only for OOM replies a cursor read has not read yet, so queued and read OOM
+ * replies must be told apart. */
 void MRIterator_CountShardOomReply(MRIterator *it);
 uint32_t MRIterator_ShardOomReplies(MRIterator *it);
 

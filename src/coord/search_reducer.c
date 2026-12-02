@@ -54,9 +54,6 @@ typedef struct {
   int sortKey;
 } searchReplyOffsets;
 
-// More distinct warnings than the shards can send.
-#define SEARCH_REDUCER_MAX_WARNINGS 8
-
 typedef struct searchReducerCtx {
   MRReply *fieldNames;
   MRReply *lastError;
@@ -72,10 +69,8 @@ typedef struct searchReducerCtx {
   specialCaseCtx *reduceSpecialCaseCtxKnn;
   specialCaseCtx *reduceSpecialCaseCtxSortby;
 
-  // Distinct warnings of the shards' replies, in arrival order. Each points into a reply that
-  // outlives the reducer.
-  MRReply *warnings[SEARCH_REDUCER_MAX_WARNINGS];
-  size_t numWarnings;
+  // Bit per QueryWarningCode seen in the shards' replies.
+  uint32_t warningCodes;
 
   // Whether merging checks memory per row (mergeRowShouldStop).
   bool rowStopChecks;
@@ -442,23 +437,11 @@ static void ProcessKNNSearchResult(searchResult *res, searchReducerCtx *rCtx, do
   }
 }
 
-// Keeps each distinct warning once, so that shards stopping for different reasons are all
-// reported.
 static void collectShardWarnings(searchReducerCtx *rCtx, MRReply *warnings) {
   const size_t len = MRReply_Length(warnings);
   for (size_t i = 0; i < len; ++i) {
-    MRReply *warning = MRReply_ArrayElement(warnings, i);
-    size_t warningLen;
-    const char *str = MRReply_String(warning, &warningLen);
-    bool known = false;
-    for (size_t j = 0; j < rCtx->numWarnings && !known; ++j) {
-      size_t knownLen;
-      const char *knownStr = MRReply_String(rCtx->warnings[j], &knownLen);
-      known = knownLen == warningLen && !memcmp(str, knownStr, warningLen);
-    }
-    if (!known && rCtx->numWarnings < SEARCH_REDUCER_MAX_WARNINGS) {
-      rCtx->warnings[rCtx->numWarnings++] = warning;
-    }
+    const char *str = MRReply_String(MRReply_ArrayElement(warnings, i), NULL);
+    rCtx->warningCodes |= 1u << QueryWarningCode_GetCodeFromMessage(str);
   }
 }
 
@@ -856,32 +839,23 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
     RedisModule_Reply_ArrayEnd(reply);  // >results
 
     // After the results, so a reply cut short for memory still carries its warning.
-    // Each distinct warning once: the shards', then the coordinator's own stops. Without a memory
-    // stop, shard warnings stand in for the timeout warning.
-    RedisModule_Reply_SimpleString(reply, "warning");  // >warning
-    const char *timeoutWarning = QueryWarning_Strwarning(QUERY_WARNING_CODE_TIMED_OUT);
-    bool addTimeoutWarning =
-        req->timedOut &&
-        (rCtx->numWarnings == 0 || QueryRequestLimits_IsMemoryStopped(&req->base.limits));
-    for (size_t i = 0; i < rCtx->numWarnings && addTimeoutWarning; ++i) {
-      addTimeoutWarning = strcmp(MRReply_String(rCtx->warnings[i], NULL), timeoutWarning) != 0;
+    // Shard codes and the timeout, each once in code order; the coordinator's own OOM follows.
+    uint32_t bits = rCtx->warningCodes & ~(1u << QUERY_WARNING_CODE_OK);
+    if (req->timedOut &&
+        (rCtx->warningCodes == 0 || QueryRequestLimits_IsMemoryStopped(&req->base.limits))) {
+      bits |= 1u << QUERY_WARNING_CODE_TIMED_OUT;
     }
-    RedisModule_Reply_ArrayWithLen(reply, rCtx->numWarnings + req->queryOOM + addTimeoutWarning);
-    for (size_t i = 0; i < rCtx->numWarnings; ++i) {
-      MRReply *currentWarning = rCtx->warnings[i];
-      const char *warning_str = MRReply_String(currentWarning, NULL);
-      QueryWarningCode warningCode = QueryWarningCode_GetCodeFromMessage(warning_str);
-      QueryWarningsGlobalStats_UpdateWarning(warningCode, 1, COORD_ERR_WARN);
-      MR_ReplyWithMRReply(reply, currentWarning);
+    RedisModule_Reply_SimpleString(reply, "warning");  // >warning
+    RedisModule_Reply_ArrayWithLen(reply, __builtin_popcount(bits) + req->queryOOM);
+    for (; bits; bits &= bits - 1) {
+      const QueryWarningCode code = __builtin_ctz(bits);
+      QueryWarningsGlobalStats_UpdateWarning(code, 1, COORD_ERR_WARN);
+      RedisModule_Reply_SimpleString(reply, QueryWarning_Strwarning(code));
     }
     if (req->queryOOM) {
       QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1,
                                              COORD_ERR_WARN);
       RedisModule_Reply_SimpleString(reply, QUERY_WOOM_COORD);
-    }
-    if (addTimeoutWarning) {
-      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_TIMED_OUT, 1, COORD_ERR_WARN);
-      RedisModule_Reply_SimpleString(reply, timeoutWarning);
     }
   }
   //-------------------------------------------------------------------------------------------

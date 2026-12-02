@@ -110,7 +110,7 @@ void netCursorCallback(MRIteratorCallbackCtx *ctx, MRReply *rep) {
     const char* error = MRReply_String(rep, NULL);
     RedisModule_Log(RSDummyContext, "notice", "Coordinator got an error '%.*s' from a shard", GetRedisErrorCodeLength(error), error);
     RedisModule_Log(RSDummyContext, "verbose", "Shard error: %s", error);
-    // Before the push, so a reader that pops this reply sees the flag (release / acquire).
+    // Before the push, so a reader that pops this reply sees the count.
     if (ShardReply_ReportsOom(cmd, rep))
       MRIterator_CountShardOomReply(MRIteratorCallback_GetIterator(ctx));
     MRIteratorCallback_AddReply(ctx, rep); // to be picked up by getNextReply
@@ -209,7 +209,8 @@ void netCursorCallback(MRIteratorCallbackCtx *ctx, MRReply *rep) {
   // This reply is kept; the reader stops its request.
   MRIteratorCtx *itCtx = MRIteratorCallback_GetCtx(ctx);
   if (cursorId != CURSOR_EOF && !cmd->forCursor && !cmd->forProfiling &&
-      MRIteratorCallback_HasMemoryCheckpoint(ctx) && !MRIteratorCallback_GetTimedOut(itCtx)) {
+      MRIteratorCallback_HasMemoryCheckpoint(ctx) && !MRIteratorCallback_GetTimedOut(itCtx) &&
+      !MRIterator_IsMemoryStopped(MRIteratorCallback_GetIterator(ctx))) {
 #ifdef ENABLE_ASSERT
     SyncPoint_Wait(SYNC_POINT_BEFORE_CURSOR_RESEND_CHECKPOINT);
 #endif
@@ -225,7 +226,9 @@ void netCursorCallback(MRIteratorCallbackCtx *ctx, MRReply *rep) {
 
   // rewrite and resend the cursor command if needed
   // should only be determined based on the cursor and not on the set of results we get
-  if (!getCursorCommand(cursorId, cmd, MRIteratorCallback_GetCtx(ctx), shardTimedOut)) {
+  if (!getCursorCommand(
+          cursorId, cmd, MRIteratorCallback_GetCtx(ctx),
+          shardTimedOut || MRIterator_IsMemoryStopped(MRIteratorCallback_GetIterator(ctx)))) {
     MRIteratorCallback_Done(ctx, 0);
   } else if (cmd->forCursor) {
     MRIteratorCallback_ProcessDone(ctx);

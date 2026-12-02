@@ -412,11 +412,7 @@ static void executeAggregateDeferred(void *arg) {
     }
 
     // The plan may never read the iterator (LIMIT 0 0), so publish its memory stop here.
-    // Like rpnetNext, read memory only before the deadline: a query already past it keeps its
-    // ON_TIMEOUT outcome instead of a late OOM.
-    if (!QueryRequestLimits_IsTimedOutExact(&r->base.limits)) {
-      RPNet_MemoryShouldStop(nc);
-    }
+    RPNet_MemoryShouldStop(nc);
     // Such a plan ends EOF, which ApplyOomStop leaves as is, so a requested OOM stop puts its
     // warning on the reply here. Under ON_OOM FAIL the buffering pipeline sees the stop and fails.
     if (QueryRequestLimits_IsMemoryStopped(&r->base.limits) &&
