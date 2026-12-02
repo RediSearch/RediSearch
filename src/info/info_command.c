@@ -29,8 +29,8 @@
 #include "obfuscation/obfuscation_api.h"
 #include "query_error_ffi.h"
 #include "search_disk.h"
-#include "VecSim/vec_sim.h"
-#include "VecSim/vec_sim_common.h"
+#include "vecsim/vec_sim.h"
+#include "vecsim/vec_sim_common.h"
 #include "field_spec.h"
 #include "gc/gc.h"
 #include "geometry/geometry_types.h"
@@ -205,6 +205,13 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
       }
     }
 
+    if (FIELD_IS(fs, INDEXFLD_T_SPARSE_VECTOR)) {
+      REPLY_KVSTR("data_type", "FLOAT32");
+      REPLY_KVINT("dim", fs->sparseVecOpts.dim);
+      REPLY_KVSTR("distance_metric",
+                  fs->sparseVecOpts.metric == SparseMetric_Cosine ? "COSINE" : "IP");
+    }
+
     if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
       VecSimParams vec_params = fs->vectorOpts.vecSimParams;
       VecSimAlgo field_algo = vec_params.algo;
@@ -324,6 +331,13 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   REPLY_KVINT("num_records", num_records);
   REPLY_KVNUM("inverted_sz_mb", inverted_size / (float)0x100000);
   REPLY_KVNUM("vector_index_sz_mb", vector_indexes_size / (float)0x100000);
+  // Only indexes with a sparse field report it, so FT.INFO of every other index is unchanged
+  // while the feature is unstable (SPARSE_VECTOR_UNSTABLE_ERR). Already counted in
+  // `inverted_sz_mb`: sparse posting lists are inverted indexes.
+  if (sp->flags & Index_HasSparseVec) {
+    REPLY_KVNUM("sparse_vector_index_sz_mb",
+                IndexSpec_GetSparseVectorIndexesStats(sp).memory / (float)0x100000);
+  }
   REPLY_KVINT("total_inverted_index_blocks", total_ii_blocks);
   REPLY_KVNUM("offset_vectors_sz_mb", offset_vecs_size / (float)0x100000);
   if (!isDisk) {
@@ -406,7 +420,10 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   IndexSpec_Unlock(sctx->spec);
 
   if (sp->flags & Index_HasCustomStopwords) {
-    ReplyWithStopWordsList(reply, sp->stopwords);
+    RedisModule_Reply_SimpleString(reply, "stopwords_list");
+    ReplyWithStopWordsList(reply->ctx, sp->stopwords);
+    // The Rust function emits the array directly through ctx, bypassing the reply wrapper.
+    RedisModule_Reply_ExternalElement(reply);
   }
 
   REPLY_KVMAP("dialect_stats");

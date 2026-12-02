@@ -10,14 +10,15 @@
 //! [`VectorScoreSource`] — [`ScoreSource`] implementation backed by VecSim.
 
 use std::{
+    borrow::Cow,
     ffi::c_void,
     num::NonZeroUsize,
     ptr::{self, NonNull},
 };
 
 use ffi::{
-    QueryRequestLimits, RS_VecSimCheckTimeout, VecSearchMode, VecSearchMode_HYBRID_BATCHES,
-    VecSimIndex, VecSimQueryParams,
+    QueryRequestLimits, RS_VecSimCheckMemory, RS_VecSimCheckMemoryEvery, RS_VecSimCheckTimeout,
+    VecSearchMode, VecSearchMode_HYBRID_BATCHES, VecSimIndex, VecSimQueryParams,
 };
 use index_result::RSIndexResult;
 use rlookup::{KeyHandleSlot, RLookupKey};
@@ -62,8 +63,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// caller keeps the index alive for at least `'index`, which outlives this
     /// struct.
     index: IndexRef<'index>,
-    /// Query vector, length-checked against [`index`](Self::index) at
-    /// construction. Owned by `self` and reused by every query path.
+    /// Query vector reused by every query path.
     query_vector: QueryVector<'index>,
     query_params: VecSimQueryParams,
     k: usize,
@@ -90,7 +90,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// on rewind.
     ///
     /// Both lifetime slots are `'index`: the iterator borrows the index and may read the
-    /// request-owned timeout referenced by [`VecSimQueryParams::timeoutCtx`]. The
+    /// request-owned timeout referenced by [`VecSimQueryParams::stopCtx`]. The
     /// [`VectorScoreSource::new`] contract guarantees that both outlive this iterator.
     batch_iter: Option<BatchIterator<'index, 'index>>,
     /// Number of batches consumed over the whole evaluation.
@@ -118,6 +118,9 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// the timeout context and could spuriously fail). A timed-out query
     /// leaves this clear so a retry re-issues it. Reset by `rewind`.
     unfiltered_consumed: bool,
+    /// Highest doc id a candidate may have to take a heap slot. Set by
+    /// [`with_max_doc_id`](Self::with_max_doc_id).
+    max_doc_id: DocId,
 
     /// Score key for this iterator's metric output. The metrics loader writes
     /// through the address returned by [`interop::own_key_ref`]. Boxed so that
@@ -138,7 +141,8 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
 // SAFETY: VectorScoreSource is used from a single thread (the query execution
 // thread). The `index`, `timeout`, `own_key` and `key_handle` pointers are non-owning; the
 // constructor contract requires the first two to outlive the source, and the caller keeps the
-// key pointers valid for as long. Everything else is owned and managed by the struct itself.
+// key pointers valid for as long. The query vector is owned or immutably borrowed for the
+// source's lifetime.
 unsafe impl<E: ExpirationChecker + Send> Send for VectorScoreSource<'_, E> {}
 
 impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
@@ -152,9 +156,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     ///
     /// 1. `index` must remain valid for `'index`, which outlives the returned
     ///    `VectorScoreSource<'index>`.
-    /// 2. `query_vector` must satisfy the [`QueryVector`] length invariant for
-    ///    `index`, which VecSim reads in full on every query path (a shorter
-    ///    blob is read out of bounds).
+    /// 2. `query_vector` must satisfy the requirements of [`QueryVector::new`] for `index`.
     /// 3. `timeout` must remain valid for the returned source's lifetime. Its active source may
     ///    change only while no operation on the returned source is running. Operations on one
     ///    source must remain serialized because clock checks mutate the request-owned counter;
@@ -163,7 +165,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     #[expect(clippy::too_many_arguments)]
     pub unsafe fn new(
         index: NonNull<VecSimIndex>,
-        query_vector: Vec<u8>,
+        query_vector: impl Into<Cow<'index, [u8]>>,
         query_params: VecSimQueryParams,
         k: usize,
         timeout: NonNull<QueryRequestLimits>,
@@ -173,8 +175,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     ) -> Self {
         // SAFETY: caller-upheld: `index` is valid for the struct's lifetime.
         let index = unsafe { IndexRef::from_raw(index) };
-        // SAFETY: caller-upheld: `query_vector` satisfies the `QueryVector`
-        // length invariant for `index`, the layout VecSim reads on every query path.
+        // SAFETY: 2 guarantees the input length and layout.
         let query_vector = unsafe { QueryVector::new(index, query_vector) };
         let is_disk = index.is_disk();
         let should_rerank = index.disk_rerank(&query_params) == Some(true);
@@ -204,13 +205,21 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             k_remaining: k,
             expiration,
             unfiltered_consumed: false,
+            max_doc_id: DocId::MAX,
             own_key: Box::new(ptr::null_mut()),
             key_handle: KeyHandleSlot::new(),
         }
     }
 
+    /// Reject candidates above `max_doc_id`, so documents added after the
+    /// caller's view of the index cannot take one of the k places.
+    pub fn with_max_doc_id(mut self, max_doc_id: DocId) -> Self {
+        self.max_doc_id = max_doc_id;
+        self
+    }
+
     /// Return the request-owned timeout as the opaque context expected by VecSim.
-    fn timeout_ctx_ptr(&self) -> *mut c_void {
+    fn stop_ctx_ptr(&self) -> *mut c_void {
         self.timeout.as_ptr().cast()
     }
 
@@ -260,7 +269,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         if self.unfiltered_consumed {
             return Ok(None);
         }
-        self.query_params.timeoutCtx = self.timeout_ctx_ptr();
+        self.query_params.stopCtx = self.stop_ctx_ptr();
         let reply = self
             .index
             .top_k_query(
@@ -269,7 +278,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
                 &mut self.query_params,
                 ReplyOrder::ByScore,
             )
-            .map_err(|QueryError::TimedOut| RQEIteratorError::TimedOut)?;
+            .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
         // Mark consumed only after the query succeeds: a timeout above propagates
         // with the flag still clear, so a retry re-issues the query instead of
         // taking the fast path and returning EOF.
@@ -280,16 +289,17 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     }
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
-        // Timeout is propagated via self.query_params.timeoutCtx. VecSim checks it
-        // internally and returns VecSim_QueryReply_TimedOut from Next/New.
+        // The stop context is propagated via self.query_params.stopCtx. VecSim checks it
+        // internally and returns VecSim_QueryReply_Stopped from Next/New.
 
+        let further_batch = self.batch_iter.is_some();
         // Lazily create the batch iterator on first call.
         if self.batch_iter.is_none() {
             if self.initial_child_num_estimated == 0 {
                 return Ok(None);
             }
-            // Pass timeout context via query params so VecSim handles it.
-            self.query_params.timeoutCtx = self.timeout_ctx_ptr();
+            // Pass the stop context via query params so VecSim handles it.
+            self.query_params.stopCtx = self.stop_ctx_ptr();
             // Raw pointer rather than `&mut self.query_params`: the iterator is
             // stored back into `self`, so a `'params` borrow of our own field
             // would be self-referential. `batch_iterator_unchecked` lets us pick
@@ -298,7 +308,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             // SAFETY:
             // - `params` points to `self.query_params`, valid for this call.
             // - The returned iterator's `'params` is unified with `'index`. The constructor
-            //   contract guarantees that the request-owned timeout referenced by `timeoutCtx`
+            //   contract guarantees that the request-owned timeout referenced by `stopCtx`
             //   outlives the iterator despite the widened `'index`.
             self.batch_iter = unsafe {
                 self.index
@@ -322,6 +332,14 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             return Ok(None);
         }
 
+        // A further batch of this scan is more VecSim work, and what the batch iterator retains
+        // across batches can reach the index size under a weak filter.
+        // SAFETY: the constructor contract keeps the request timeout valid; the callee reads its
+        // flags, may request a stop atomically, and does not retain the pointer.
+        if further_batch && unsafe { RS_VecSimCheckMemory(self.timeout.as_ptr()) } != 0 {
+            return Err(RQEIteratorError::Stopped);
+        }
+
         let batch_size = self.compute_next_batch_size();
         self.num_iterations += 1;
 
@@ -336,10 +354,14 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         let batch_iter = self.batch_iter.as_mut().expect("just initialised above");
         let reply = batch_iter
             .next(batch_size, ReplyOrder::ById)
-            .map_err(|QueryError::TimedOut| RQEIteratorError::TimedOut)?;
+            .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
         Ok(reply
             .and_then(|r| r.into_results())
             .map(VecSimScoreBatch::new))
+    }
+
+    fn accept_candidate(&mut self, doc_id: DocId, _score: f64) -> Result<bool, RQEIteratorError> {
+        Ok(doc_id <= self.max_doc_id)
     }
 
     fn lookup_score(&mut self, doc_id: DocId) -> Option<f64> {
@@ -366,10 +388,9 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
                     "begin_adhoc called twice without end_adhoc"
                 );
                 // SAFETY: discharges `acquire_shared_locks`' conditions for the
-                // guard's lifetime, which `begin_adhoc`/`end_adhoc` bound:
-                // `query_vector` is owned by `self`, so its heap buffer stays
-                // allocated (1) at a stable address across moves (2), and it is
-                // never mutated while the guard is held (3).
+                // guard's lifetime, which `begin_adhoc`/`end_adhoc` bound. The
+                // blob is either immutably borrowed or owned in a heap allocation,
+                // and we neither replace nor mutate it while the guard is held.
                 *guard = Some(unsafe { self.index.acquire_shared_locks(&self.query_vector) });
             }
             AdhocPathState::Disk { ctx } => {
@@ -516,7 +537,26 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         // retain the pointer.
         let timeout = unsafe { RS_VecSimCheckTimeout(self.timeout.as_ptr()) };
         if timeout != 0 {
-            return Err(RQEIteratorError::TimedOut);
+            return Err(RQEIteratorError::Stopped);
+        }
+        Ok(())
+    }
+
+    fn check_memory(&mut self) -> Result<(), RQEIteratorError> {
+        // SAFETY: the constructor contract keeps the request timeout valid; the callee reads its
+        // flags, updates its relaxed atomic call counter, may request a stop atomically, and does
+        // not retain the pointer.
+        let stop = unsafe { RS_VecSimCheckMemoryEvery(self.timeout.as_ptr()) };
+        if stop != 0 {
+            return Err(RQEIteratorError::Stopped);
+        }
+        Ok(())
+    }
+
+    fn check_memory_now(&mut self) -> Result<(), RQEIteratorError> {
+        // SAFETY: as in `check_memory`; this variant has no counter.
+        if unsafe { RS_VecSimCheckMemory(self.timeout.as_ptr()) } != 0 {
+            return Err(RQEIteratorError::Stopped);
         }
         Ok(())
     }
@@ -812,7 +852,7 @@ mod tests {
 
         source.next_batch().unwrap();
         assert_eq!(
-            source.query_params.timeoutCtx.cast::<QueryRequestLimits>(),
+            source.query_params.stopCtx.cast::<QueryRequestLimits>(),
             index.timeout_ptr(),
             "VecSim must be handed the same timeout storage"
         );

@@ -102,7 +102,7 @@ impl MockIteratorError {
                 if let Some(delay) = opt_delay {
                     std::thread::sleep(delay);
                 }
-                rqe_iterators::RQEIteratorError::TimedOut
+                rqe_iterators::RQEIteratorError::Stopped
             }
         }
     }
@@ -144,7 +144,9 @@ impl MockData {
             resume_reseeks_past_end: false,
             revalidate_reseeks_to: None,
             revalidate_moves_in_place: false,
+            profile_label: c"MOCK",
             drop_count: 0,
+            suspended_drop_count: 0,
         })))
     }
 
@@ -194,6 +196,12 @@ impl MockData {
     /// object.
     pub fn set_revalidate_moves_in_place(&mut self, in_place: bool) -> &mut Self {
         self.0.borrow_mut().revalidate_moves_in_place = in_place;
+        self
+    }
+
+    /// Set the `Type` the mock prints in a profile, so a test can tell mocks apart.
+    pub fn set_profile_label(&mut self, label: &'static std::ffi::CStr) -> &mut Self {
+        self.0.borrow_mut().profile_label = label;
         self
     }
 
@@ -271,12 +279,15 @@ impl MockData {
         self.0.borrow().validation_count
     }
 
-    /// Number of [`Mock`] values that have been dropped, to check that an iterator is freed
-    /// exactly once.
-    ///
-    /// A mock dropped while suspended, as a [`MockSuspended`], is not counted.
+    /// Number of times the mock has been dropped, active or suspended, to check
+    /// that an iterator is freed exactly once.
     pub fn drop_count(&self) -> usize {
         self.0.borrow().drop_count
+    }
+
+    /// Number of those drops that happened while suspended, as a [`MockSuspended`].
+    pub fn suspended_drop_count(&self) -> usize {
+        self.0.borrow().suspended_drop_count
     }
 
     /// Force the next call to `read()` to return `None` even if not at EOF.
@@ -326,8 +337,12 @@ struct MockDataInternal {
     /// If true, `revalidate` reports `Moved` without moving — see
     /// [`MockData::set_revalidate_moves_in_place`].
     revalidate_moves_in_place: bool,
-    /// Number of [`Mock`] values dropped — see [`MockData::drop_count`].
+    /// See [`MockData::set_profile_label`].
+    profile_label: &'static std::ffi::CStr,
+    /// See [`MockData::drop_count`].
     drop_count: usize,
+    /// See [`MockData::suspended_drop_count`].
+    suspended_drop_count: usize,
 }
 
 impl MockDataInternal {
@@ -368,7 +383,7 @@ impl MockRevalidateResult {
     /// iterator unusable — so both paths funnel their failing outcomes through here.
     fn as_error(self) -> Option<rqe_iterators::RQEIteratorError> {
         match self {
-            Self::TimedOut => Some(rqe_iterators::RQEIteratorError::TimedOut),
+            Self::TimedOut => Some(rqe_iterators::RQEIteratorError::Stopped),
             Self::IoError => Some(rqe_iterators::RQEIteratorError::IoError(
                 std::io::Error::other("mock revalidation failure"),
             )),
@@ -675,7 +690,7 @@ impl<const N: usize> rqe_iterators::profile_print::ProfilePrint for Mock<'_, N> 
         map: &mut redis_reply::MapBuilder<'_>,
         _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
     ) {
-        map.kv_simple_string(c"Type", c"MOCK");
+        map.kv_simple_string(c"Type", self.data.0.borrow().profile_label);
     }
 }
 
@@ -696,6 +711,15 @@ pub struct MockSuspended<const N: usize> {
     positions: Option<[u8; N]>,
     next_index: usize,
     data: MockData,
+}
+
+// A wrapper that is suspended when C frees it drops this form, not `Mock`, so it has to count too.
+impl<const N: usize> Drop for MockSuspended<N> {
+    fn drop(&mut self) {
+        let mut data = self.data.0.borrow_mut();
+        data.drop_count += 1;
+        data.suspended_drop_count += 1;
+    }
 }
 
 // Compile-time proof that the `Mock` and `MockSuspended` are layout-identical.
@@ -1192,4 +1216,24 @@ fn mock_vec_upholds_current_contract() {
     let mut it = MockVec::new(CONTRACT_DOCS.to_vec());
     assert_eq!(assert_current_contract(&mut it), CONTRACT_DOCS);
     assert_current_contract_via_skip_to(&mut it, 81);
+}
+
+impl<const N: usize> rqe_iterators::profile_print::ProfilePrint for MockSuspended<N> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        map.kv_simple_string(c"Type", self.data.0.borrow().profile_label);
+    }
+}
+
+impl rqe_iterators::profile_print::ProfilePrint for MockVecSuspended {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        _ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        map.kv_simple_string(c"Type", c"MOCK VEC");
+    }
 }

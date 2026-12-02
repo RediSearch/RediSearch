@@ -11,15 +11,16 @@
 //! adhoc-BF helpers it can produce: [`SharedLockGuard`] for RAM indexes and
 //! [`AdhocBfCtx`] for disk indexes.
 
-use std::{ffi::c_void, marker::PhantomData, ptr::NonNull};
+use std::{borrow::Cow, ffi::c_void, marker::PhantomData, ptr::NonNull};
 
 use crate::{BatchIterator, QueryError, QueryReply, ReplyOrder};
 use ffi::{
-    VecSim_Normalize, VecSimAdhocBfCtx, VecSimBool_VecSimBool_TRUE, VecSimIndex,
-    VecSimIndex_AdhocBfCtx_Free, VecSimIndex_AdhocBfCtx_GetDistanceFrom,
-    VecSimIndex_AdhocBfCtx_GetExactDistances, VecSimIndex_AdhocBfCtx_New, VecSimIndex_BasicInfo,
-    VecSimIndex_GetDistanceFrom_Unsafe, VecSimIndex_IndexSize, VecSimIndex_PreferAdHocSearch,
-    VecSimIndex_RangeQuery, VecSimIndex_TopKQuery, VecSimMetric_VecSimMetric_Cosine,
+    VecSim_Normalize, VecSimAdhocBfCtx, VecSimAlgo_VecSimAlgo_BF, VecSimAlgo_VecSimAlgo_HNSWLIB,
+    VecSimBool_VecSimBool_TRUE, VecSimIndex, VecSimIndex_AdhocBfCtx_Free,
+    VecSimIndex_AdhocBfCtx_GetDistanceFrom, VecSimIndex_AdhocBfCtx_GetExactDistances,
+    VecSimIndex_AdhocBfCtx_New, VecSimIndex_BasicInfo, VecSimIndex_GetDistanceFrom_Unsafe,
+    VecSimIndex_IndexSize, VecSimIndex_PreferAdHocSearch, VecSimIndex_RangeQuery,
+    VecSimIndex_TopKQuery, VecSimIndexBasicInfo, VecSimMetric_VecSimMetric_Cosine,
     VecSimParams_GetQueryBlobSize, VecSimQueryParams, VecSimTieredIndex_AcquireSharedLocks,
     VecSimTieredIndex_ReleaseSharedLocks, VecSimType_VecSimType_BFLOAT16,
     VecSimType_VecSimType_FLOAT16, VecSimType_VecSimType_FLOAT32, VecSimType_VecSimType_FLOAT64,
@@ -47,34 +48,38 @@ pub struct IndexRef<'index> {
 /// `dim × bytes-per-element` bytes, both taken from the index's immutable
 /// metadata.
 ///
-/// The length match is a type invariant that safe query methods rely on
-/// without re-validating, so [`QueryVector::new`] is `unsafe`.
-///
-/// `'index` ties the blob to the index *lifetime*, not its *identity*: it does
-/// not prevent using the blob with a different index of the same lifetime.
+/// Query methods rely on the size and alignment established by [`Self::new`].
 pub struct QueryVector<'index> {
-    /// Query blob, laid out as the index expects.
-    blob: Vec<u8>,
-    _marker: PhantomData<&'index VecSimIndex>,
+    blob: Cow<'index, [u8]>,
 }
 
 impl<'index> QueryVector<'index> {
     /// Wrap `blob` as a query vector for `index`.
     ///
+    /// A borrowed slice can be unaligned. Copy it unless all query paths for the
+    /// index can consume it as bytes before interpreting its elements.
+    ///
     /// # Safety
     ///
-    /// `blob` must have the length required by [`QueryVector`] for `index`, laid
-    /// out as the index expects (e.g. `f32`s for a 32-bit-float index).
-    pub unsafe fn new(index: IndexRef<'index>, blob: Vec<u8>) -> Self {
-        debug_assert_eq!(
-            blob.len(),
-            expected_blob_len(index.inner),
-            "query_vector length does not match the index's expected blob size"
-        );
-        Self {
-            blob,
-            _marker: PhantomData,
+    /// 1. `blob` must have the length and element layout required by [`QueryVector`] for `index`.
+    /// 2. The returned blob must only be used to query `index`.
+    pub unsafe fn new(index: IndexRef<'index>, blob: impl Into<Cow<'index, [u8]>>) -> Self {
+        let mut blob = blob.into();
+        if cfg!(debug_assertions) || matches!(blob, Cow::Borrowed(_)) {
+            // SAFETY: `index` keeps its pointer valid.
+            let info = unsafe { VecSimIndex_BasicInfo(index.inner.as_ptr()) };
+            debug_assert_eq!(
+                blob.len(),
+                expected_blob_len(info),
+                "query_vector length does not match the index's expected blob size"
+            );
+            if let Cow::Borrowed(bytes) = blob
+                && !accepts_unaligned_query(info)
+            {
+                blob = Cow::Owned(bytes.to_vec());
+            }
         }
+        Self { blob }
     }
 
     /// The query blob, laid out as the index expects.
@@ -83,13 +88,21 @@ impl<'index> QueryVector<'index> {
     }
 }
 
-/// Returns the byte length every [`QueryVector`] must have for `ptr`.
-///
-/// Multiplies the index's immutable `dim` by its per-element size. Intended for
-/// `debug_assert!` checks only; not for use on hot paths in release builds.
-fn expected_blob_len(ptr: NonNull<VecSimIndex>) -> usize {
-    // SAFETY: `ptr` is a valid VecSimIndex for at least as long as the caller's borrow.
-    let info = unsafe { VecSimIndex_BasicInfo(ptr.as_ptr()) };
+/// Whether VecSim can consume the raw query bytes without an aligned buffer.
+const fn accepts_unaligned_query(info: VecSimIndexBasicInfo) -> bool {
+    // FLAT normalizes into a private buffer before reading any float values.
+    // Tiered HNSW always sends the raw query through its unquantized FLAT
+    // frontend first, even with an empty frontend or a quantized backend.
+    // RAM ad-hoc BF likewise copies and normalizes before looking up distances.
+    !info.isDisk
+        && info.type_ == VecSimType_VecSimType_FLOAT32
+        && info.metric == VecSimMetric_VecSimMetric_Cosine
+        && (info.algo == VecSimAlgo_VecSimAlgo_BF
+            || (info.isTiered && info.algo == VecSimAlgo_VecSimAlgo_HNSWLIB))
+}
+
+/// Raw byte length for the debug size check in [`QueryVector::new`].
+fn expected_blob_len(info: VecSimIndexBasicInfo) -> usize {
     let bytes_per_elem: usize = match info.type_ {
         t if t == VecSimType_VecSimType_FLOAT32 => 4,
         t if t == VecSimType_VecSimType_FLOAT64 => 8,
@@ -177,7 +190,7 @@ impl<'index> IndexRef<'index> {
 
     /// Run a single-shot top-`k` query.
     ///
-    /// `params` is mutated by VecSim (e.g. it reads/writes `timeoutCtx`). See
+    /// `params` is mutated by VecSim (e.g. it reads/writes `stopCtx`). See
     /// [`QueryReply::from_raw_checked`] for the timeout/null handling contract.
     pub fn top_k_query(
         &self,
@@ -210,8 +223,8 @@ impl<'index> IndexRef<'index> {
     ///
     /// # Safety
     ///
-    /// The `timeoutCtx` referenced by `params` must be [valid] for this call:
-    /// VecSim passes it to the registered timeout callback, which reads it as a
+    /// The `stopCtx` referenced by `params` must be [valid] for this call:
+    /// VecSim passes it to the registered stop callback, which reads it as a
     /// `QueryRequestLimits`.
     ///
     /// # Panics
@@ -237,7 +250,7 @@ impl<'index> IndexRef<'index> {
         // 2. `query_vector`'s blob is sized to the index by the `QueryVector`
         //    invariant, so the pointer is valid for the bytes VecSim reads.
         // 3. `params` is exclusively borrowed for this call, and the caller keeps
-        //    its `timeoutCtx` valid for it.
+        //    its `stopCtx` valid for it.
         let raw = unsafe {
             VecSimIndex_RangeQuery(
                 self.inner.as_ptr(),
@@ -258,7 +271,7 @@ impl<'index> IndexRef<'index> {
     /// # Safety
     ///
     /// - `params` must point to a valid `VecSimQueryParams` for this call.
-    /// - The `timeoutCtx` referenced by `*params` must remain valid for the
+    /// - The `stopCtx` referenced by `*params` must remain valid for the
     ///   whole of `'params`, since the iterator copies it and reads it on every
     ///   [`BatchIterator::next`] call.
     pub unsafe fn batch_iterator_unchecked<'params>(
@@ -283,7 +296,7 @@ impl<'index> IndexRef<'index> {
         // 1. `inner` invariant: `ptr` is non-null and freshly returned by
         //    `VecSimBatchIterator_New`.
         // 2. `'index` is bounded by the index lifetime.
-        // 3. `'params` is caller-chosen; the caller guarantees the `timeoutCtx`
+        // 3. `'params` is caller-chosen; the caller guarantees the `stopCtx`
         //    referent outlives it.
         Some(unsafe { BatchIterator::from_raw(ptr) })
     }

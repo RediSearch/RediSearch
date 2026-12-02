@@ -99,6 +99,7 @@ typedef struct PLN_ArrangeStep {
   PLN_BaseStep base;
   const RLookupKey **sortkeysLK;  // simple array
   const char **sortKeys;          // array_*
+  char *ownedSortKey;             // Score alias owned only by the coordinator-local KNN step
   uint64_t sortAscMap;            // Mapping of ascending/descending. Bitwise
   bool isLimited;                 // Flag if `LIMIT` keyword was used.
   bool runLocal;                  // Indicator that this step should run only local (not in shards)
@@ -202,8 +203,8 @@ typedef struct PLN_Reducer PLN_Reducer;
  * Find a reducer by name and args in the group step
  * @param gstp the group step
  * @param name the name of the reducer
- * @param ac arguments to the reducer; if an alias is used, it is provided
- *  here as well. The reducer borrows the `AS` alias, so its string must outlive the plan.
+ * @param ac the reducer's `<nargs> <args...>`, optionally followed by `AS <alias>`; the
+ *  alias is not part of the match, since it names the output rather than the reducer.
  */
 PLN_Reducer *PLNGroupStep_FindReducer(PLN_GroupStep *gstp, const char *name, ArgsCursor *ac);
 
@@ -263,8 +264,7 @@ PLN_ArrangeStep *NewArrangeStep();
  * as this is the first one to be executed before the rest of the local pipeline.
  * @param pln the local aggregate plan the was built.
  * @param k the number of results to return from this step onward.
- * @param distFieldName the field that stores the vector metric distance of some result from the
- * query vector to sort by it (note that this is owned  by the query node).
+ * @param distFieldName the distance field to sort by; the arrange step takes a copy.
  * @return the newly created step
  */
 PLN_ArrangeStep *AGPLN_AddKNNArrangeStep(AGGPlan *pln, size_t k, const char *distFieldName);

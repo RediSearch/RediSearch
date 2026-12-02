@@ -70,6 +70,8 @@ extern "C" {
  *    evaluation, as required by [`QueryEvalContext::new`]. Until the document
  *    key map is ready, the caller must also hold the GIL for metadata lookup.
  * 4. `status` must be a non-null pointer to a valid [`QueryError`].
+ * 5. The raw blobs of KNN nodes must meet the lifetime requirement of
+ *    [`QueryEvalContext::new`].
  *
  * Together these are exactly the invariants documented on
  * [`QueryEvalContext::new`] for the assembled context, which remains valid for
@@ -104,7 +106,7 @@ void QueryIteratorTree_Free(struct QueryIteratorTree *tree);
  *    whose `spec` is a valid, non-null [`IndexSpec`](ffi::IndexSpec), and
  *    must outlive the returned processor.
  */
-ResultProcessor *QueryIteratorTree_IntoResultProcessor(struct QueryIteratorTree *tree, const struct RedisModuleSlotRangeArray *query_slots, uint32_t key_space_version, RedisSearchCtx *sctx, bool is_profiled);
+ResultProcessor *QueryIteratorTree_IntoResultProcessor(struct QueryIteratorTree *tree, const struct RedisModuleSlotRangeArray *query_slots, uint32_t key_space_version, RedisSearchCtx *sctx, bool is_profiled, bool fail_on_revalidate_abort);
 
 /**
  * Profile `tree` in place, via [`QueryIteratorTree::into_profiled`].

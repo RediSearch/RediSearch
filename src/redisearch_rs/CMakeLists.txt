@@ -78,6 +78,7 @@ set(RUST_BUILD_CONFIG_CONTENT
   "TOOLCHAIN_MODIFIER=${TOOLCHAIN_MODIFIER}\n"
 )
 set(RUST_BUILD_STAMP "${RUST_TARGET_DIR}/${RUST_ARTIFACT_DIR}/.redisearch_rs_cmake_build")
+set(RUST_BUILT_CONFIG "${RUST_TARGET_DIR}/${RUST_ARTIFACT_DIR}/.redisearch_rs_build_config")
 
 file(WRITE "${RUST_BUILD_CONFIG_TMP}" "${RUST_BUILD_CONFIG_CONTENT}")
 configure_file("${RUST_BUILD_CONFIG_TMP}" "${RUST_BUILD_CONFIG}" COPYONLY)
@@ -175,13 +176,19 @@ set(RUST_FFI_INPUTS ${RUST_FFI_FILTERED_INPUTS})
 list(REMOVE_DUPLICATES RUST_FFI_INPUTS)
 
 set(RUST_BUILD_DEPENDS
-  "${RUST_BUILD_CONFIG}"
+  "${RUST_BUILT_CONFIG}"
   ${RUST_BUILD_INPUTS}
   ${RUST_FFI_INPUTS}
 )
 
 # Check if we're being used as a subdirectory to avoid target conflicts
 if(NOT TARGET redisearch_rs_build)
+  add_custom_target(redisearch_rs_build_config
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${RUST_TARGET_DIR}/${RUST_ARTIFACT_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RUST_BUILD_CONFIG}" "${RUST_BUILT_CONFIG}"
+    BYPRODUCTS "${RUST_BUILT_CONFIG}"
+    VERBATIM
+  )
   add_custom_command(
     OUTPUT "${RUST_LIB_PATH}" "${RUST_BUILD_STAMP}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${RUST_TARGET_DIR}/${RUST_ARTIFACT_DIR}"
@@ -202,6 +209,7 @@ if(NOT TARGET redisearch_rs_build)
   add_custom_target(redisearch_rs_build
     DEPENDS "${RUST_LIB_PATH}" "${RUST_BUILD_STAMP}"
   )
+  add_dependencies(redisearch_rs_build redisearch_rs_build_config)
 endif()
 
 # Generate C headers from Rust FFI crates using cheadergen.
