@@ -39,6 +39,10 @@ export interface Reviewer {
   plan?: string;
   /** The stages it reviews; every stage when absent. */
   stages?: Stage[];
+  /** Stages that also get an independent, fresh read of this role. */
+  fresh?: Stage[];
+  /** A fresh correctness read can block only on a reproduced bug. */
+  blocking?: 'reproduced';
 }
 
 /** A finding as a reviewer reported it, before the plugin checks its evidence. */
@@ -61,8 +65,11 @@ export interface Review {
   proposals: Proposal[];
 }
 
-type Prior = { reviewer: string; thread?: string }[];
-type Run = Pick<Options, 'owner' | 'signal' | 'timeoutMs'> & { debug: (message: string) => void };
+type Run = Pick<Options, 'owner' | 'signal' | 'timeoutMs'> & {
+  threads: Record<string, string>;
+  findings: Finding[];
+  debug: (message: string) => void;
+};
 
 interface StageReview<X extends object> {
   plan: Plan<X>;
@@ -83,7 +90,10 @@ const at = (r: { path: string; line?: number }) => `${r.path}${r.line ? `:${r.li
 export const runnerList = (profile: Pick<Profile, 'testRunners'>) =>
   profile.testRunners.map((r) => `\`${r}\``).join(', ');
 
-const replyFormat = (profile: Pick<Profile, 'testRunners' | 'ruleFiles'>) => `
+const replyFormat = (
+  profile: Pick<Profile, 'testRunners' | 'ruleFiles'>,
+  blocking?: Reviewer['blocking'],
+) => `
 Reply with only a JSON object:
 {"findings": [{"location": "file:line or symbol",
   "scenario": "the input or state, and the wrong result it produces",
@@ -95,8 +105,11 @@ Reply with only a JSON object:
 \`refs\` cites where the defect is and, for a broken rule, the rule's line in ${profile.ruleFiles};
 cite deleted code by its line in the diff file. A finding whose refs do not hold is discarded. A
 finding blocks only when the plugin confirms it: its repro patch, touching tests only, applies and
-its command (one of ${runnerList(profile)}) then fails; its deletion patch, touching no test, removes more than
-it adds and every test check still passes; or it cites a rule. Anything else is a suggestion. Report each problem once; return
+its command (one of ${runnerList(profile)}) then fails.${
+  blocking === 'reproduced'
+    ? ' Rule citations, deletions and other concerns are suggestions.'
+    : ' Its deletion patch also confirms it when, touching no test, it removes more than it adds and every test check still passes; or it cites a rule. Anything else is a suggestion.'
+} Report each problem once; return
 {"findings": []} when there is nothing to report.`;
 
 /** The reviewers of `stage`. */
@@ -144,11 +157,6 @@ ${describePlan(o.plan, o.profile)}
 `;
 }
 
-const PLAN_ROLE = `You are an independent, read-only reviewer of a design, before any of it is
-built. The author's plan reads well and may still be wrong; anything you let through gets built,
-reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
-the code it will call, as far as a finding needs, with Grep before Read.`;
-
 const planReplyFormat = (stages: Stage[]) => `
 Reply with only a JSON object:
 {"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
@@ -160,16 +168,21 @@ Reply with only a JSON object:
 stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
 not wording; report each once; return {"findings": []} when the plan holds.`;
 
+/** A role can review both the design and code without changing agents between stages. */
+function reviewerRole(
+  reviewer: Reviewer,
+  profile: Pick<Profile, 'stages' | 'testRunners' | 'ruleFiles'>,
+) {
+  return `${ROLE}\n\n## Code reviews\n\n${reviewer.instructions}\n${replyFormat(profile, reviewer.blocking)}${reviewer.plan ? `\n## Plan reviews\n\n${reviewer.plan}\n${planReplyFormat(profile.stages.map((s) => s.name))}` : ''}`;
+}
+
 /**
- * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
- * asked about each amendment. A reviewer that fails twice throws, because then the plan is
- * unreviewed.
+ * The plan reviews use the job's role threads, also used for code reviews.
  */
 export async function reviewPlan<X extends object>(
   host: Host,
-  o: Run & { plan: Plan<X>; profile: Profile<X>; prior?: Prior },
+  o: Run & { plan: Plan<X>; profile: Profile<X> },
 ): Promise<Review[]> {
-  const stages = o.profile.stages.map((s) => s.name);
   const prs = o.profile.stages.map(({ name }) => {
     const { deliverable, title, body } = o.plan.stages[name];
     return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
@@ -193,7 +206,7 @@ ${describePlan(o.plan, o.profile)}
     stage: 'plan',
     reviewers: o.profile.reviewers.filter((r) => r.plan),
     brief: () => brief,
-    role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
+    role: (r) => reviewerRole(r, o.profile),
     followUp: `# Plan amended
 
 The author amended the plan; all of it follows. Raise again, worded as before, each of your
@@ -342,36 +355,42 @@ async function tryReviewer(host: Host, o: Options, resume?: Options['resume']): 
 }
 
 /**
- * The stage's reviews: fresh threads on the first review under the plan, then the same threads
- * asked about the change since `prior`. A reviewer that fails twice throws, because that says
- * nothing about the candidate.
+ * The stage's reviews use the job's role threads; configured stages also get a fresh read.
  */
 export async function reviewStage<X extends object>(
   host: Host,
-  o: StageReview<X> & Run & { delta?: string; prior?: { candidate: string; reviewers: Prior } },
+  o: StageReview<X> & Run & { delta?: string; prior?: { candidate: string } },
 ): Promise<Review[]> {
-  return runReviewers(host, {
+  const options = {
     ...o,
-    reviewers: reviewersOf(o.profile, o.stage),
-    prior: o.prior?.reviewers,
-    brief: (r) => reviewBrief(r, o),
-    role: (r) => `${ROLE}\n\n${r.instructions}\n${replyFormat(o.profile)}`,
+    brief: (r: Reviewer) => reviewBrief(r, o),
+    role: (r: Reviewer) => reviewerRole(r, o.profile),
     followUp: o.prior && followUpBrief({ ...o, previous: o.prior.candidate }),
     unrecorded: 'Nothing was charged; claim again.',
-  });
+  };
+  const reviewers = reviewersOf(o.profile, o.stage);
+  const fresh = reviewers
+    .filter((r) => r.fresh?.includes(o.stage))
+    .map((r) => ({
+      ...r,
+      name: `Fresh ${r.name}`,
+      plan: undefined,
+      fresh: undefined,
+      blocking: 'reproduced' as const,
+      freshRead: true,
+    }));
+  return runReviewers(host, { ...options, reviewers: [...reviewers, ...fresh] });
 }
 
 /**
- * Runs `reviewers` side by side, each on a fresh thread, or on its thread in `prior` asked
- * `followUp` when there is one. A reviewer that fails twice throws, with `unrecorded` saying what
- * the caller left undone, because a missing review says nothing about what it was to review.
+ * Runs the job's role threads side by side, rotating large contexts with their finding history.
+ * A missing review fails the assessment rather than admitting an unreviewed candidate.
  */
 async function runReviewers(
   host: Host,
   o: Run & {
-    reviewers: Reviewer[];
+    reviewers: (Reviewer & { freshRead?: boolean })[];
     stage: Stage;
-    prior?: Prior;
     brief: (reviewer: Reviewer) => string;
     role: (reviewer: Reviewer) => string;
     followUp?: string;
@@ -381,20 +400,43 @@ async function runReviewers(
   const { stage, owner, signal, timeoutMs, followUp } = o;
   const reviews = await Promise.all(
     o.reviewers.map(async (reviewer) => {
-      const thread = o.prior?.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
+      let thread = reviewer.freshRead ? undefined : o.threads[reviewer.name];
+      if (thread && (await host.reviewerTokens(thread).catch(() => 200_000)) >= 200_000) {
+        o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
+        thread = undefined;
+      }
+      const handoff =
+        !thread && !reviewer.freshRead
+          ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(
+              o.findings
+                .filter((f) => f.reviewer?.label.endsWith(` / ${reviewer.name}`))
+                .map(({ id, stage, title, body, closed, dispute }) => ({
+                  id,
+                  stage,
+                  title,
+                  body,
+                  closed,
+                  dispute,
+                })),
+              null,
+              2,
+            )}`
+          : '';
       const review = await runReviewer(host, {
         ...{ reviewer, stage, owner, signal, timeoutMs },
-        ...{ brief: o.brief(reviewer), role: o.role(reviewer) },
-        resume: thread && followUp ? { thread, message: followUp } : undefined,
+        ...{ brief: o.brief(reviewer) + handoff, role: o.role(reviewer) },
+        resume: thread ? { thread, message: followUp ?? o.brief(reviewer) } : undefined,
       });
+      if (review.thread && !reviewer.freshRead) o.threads[reviewer.name] = review.thread;
       o.debug(
         `${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`,
       );
       return review;
     }),
   );
+  signal.throwIfAborted();
   const failed = reviews.filter((r) => r.error);
-  if (failed.length && !signal.aborted)
+  if (failed.length)
     throw new Error(
       `${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. ${o.unrecorded}`,
     );

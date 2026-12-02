@@ -19,6 +19,7 @@ export function fakeHost(
   const host: Host = {
     threadUrl: (thread) => `https://host/${thread}`,
     toolName: (operation) => `port_${operation}`,
+    reviewerTokens: async () => 0,
     async startReviewer(o) {
       const id = `T-${started.length + 1}`;
       started.push({ id, ...o });

@@ -471,10 +471,15 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const { job } = state;
     const timeoutMs = ASSESSMENT_MINUTES * 60_000;
     const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
-    const reviews = await reviewPlan(host, {
-      ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
-      ...{ signal: stop, timeoutMs, debug },
-    });
+    const reviews = await rememberReviewers(
+      state,
+      reviewPlan(host, {
+        ...{ plan: job.plan, profile, owner: job.owner },
+        threads: (job.reviewers ??= {}),
+        findings: Object.values(state.findings),
+        ...{ signal: stop, timeoutMs, debug },
+      }),
+    );
     stop.throwIfAborted();
     const findings = await planFindings(root, reviews, {
       ...{ base, stages, link: host.threadUrl, debug },
@@ -483,8 +488,21 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const raised = findings.filter((f) => f.stage === stage);
       replaceFindings(state, stage, 'plan', raised);
     }
-    job.planReviewers = reviews.map((r) => ({ reviewer: r.label, thread: r.thread }));
     job.planReviewed = job.planHash;
+  }
+
+  /** Failed assessments retain their role threads, but no unreviewed plan or evidence. */
+  async function rememberReviewers(state: State<X>, reviews: Promise<Review[]>): Promise<Review[]> {
+    try {
+      return await reviews;
+    } catch (error) {
+      const recorded = await load();
+      if (recorded) {
+        recorded.job.reviewers = state.job.reviewers;
+        await save(recorded);
+      }
+      throw error;
+    }
   }
 
   /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
@@ -570,13 +588,18 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const delta = prior?.base === base ? join(dir, 'delta.patch') : undefined;
       if (delta)
         await writeFile(delta, await vcs.diff(prior!.candidate, candidate, { renames: true }));
-      reviews = await reviewStage(host, {
-        ...{ plan: job.plan, profile, stage, owner: job.owner },
-        ...{ candidate, base, diff, delta, prior },
-        ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
-        notes: profile.describeChange?.(parseDiff(text)),
-        ...{ signal: stop, timeoutMs, debug },
-      });
+      reviews = await rememberReviewers(
+        state,
+        reviewStage(host, {
+          ...{ plan: job.plan, profile, stage, owner: job.owner },
+          threads: (job.reviewers ??= {}),
+          findings: Object.values(state.findings),
+          ...{ candidate, base, diff, delta, prior },
+          ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+          notes: profile.describeChange?.(parseDiff(text)),
+          ...{ signal: stop, timeoutMs, debug },
+        }),
+      );
     }
     cancel.throwIfAborted();
     const evidence: Evidence = {
@@ -668,7 +691,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       return escalate(
         `the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`,
       );
-    const thread = f.reviewer?.thread;
+    const role = profile.reviewers.find((r) => f.reviewer?.label.endsWith(` / ${r.name}`));
+    const thread = (role && state.job.reviewers?.[role.name]) || f.reviewer?.thread;
     if (!thread) return escalate('no reviewer thread is on record for it');
     let verdict;
     try {

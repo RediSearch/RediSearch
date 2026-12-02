@@ -60,6 +60,21 @@ export function ampHost(
         .appendUserMessage({ type: 'user-message', content: message });
     },
 
+    async reviewerTokens(thread) {
+      const messages = await amp.threads
+        .get(threadID(thread))
+        .messages({ from: 'end', limit: 20, roles: ['assistant'] });
+      const latest = messages.findLast((m) => m.role === 'assistant' && m.usage);
+      if (latest?.role !== 'assistant' || !latest.usage) return 0;
+      const u = latest.usage;
+      return (
+        u.inputTokens +
+        (u.cacheCreationInputTokens ?? 0) +
+        (u.cacheReadInputTokens ?? 0) +
+        u.outputTokens
+      );
+    },
+
     async ask(thread, message, { signal, timeoutMs }) {
       const child = amp.threads.get(threadID(thread));
       const cancel = () => void child.cancel().catch(() => {});

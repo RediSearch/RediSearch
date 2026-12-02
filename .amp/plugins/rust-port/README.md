@@ -65,9 +65,11 @@ A claim under an unreviewed plan, such as one recorded by an older version, is r
    for the swap.
 2. **Checks**, one at a time, stopping at the first failure; then every fixed finding's
    reproduction.
-3. **Reviewers**, if all passed: fresh threads on a stage's first review, then the same threads
-   asked about the change since. A finding blocks only if its failing test fails, its deletion
-   keeps the tests passing, or it cites a rule.
+3. **Reviewers**, if all passed: one thread per role for the whole job, including the plan and
+   its amendments. Threads rotate near 200k context tokens with their role's open and closed
+   findings. A finding blocks only if its failing test fails, its deletion keeps the tests
+   passing, or it cites a rule. The final swap also gets a fresh Correctness read, which blocks
+   only on reproduced bugs.
 4. **Admission**, if the evidence passed and no blocking finding holds the stage: the stage PR is
    opened or updated, stacked on the one before it, and the same worker goes on to the next
    stage.

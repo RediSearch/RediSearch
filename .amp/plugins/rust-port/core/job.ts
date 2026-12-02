@@ -55,8 +55,8 @@ export interface Job<X = {}> {
   blocked?: string;
   /** The {@link Job.planHash} the reviewers last reviewed; no stage is claimed before it is current. */
   planReviewed?: string;
-  /** The threads that reviewed the plan, asked again about each amendment. */
-  planReviewers?: { reviewer: string; thread?: string }[];
+  /** One thread per reviewer role, shared by plan reviews and every stage of this job. */
+  reviewers?: Record<string, string>;
   /** {@link progressMark} at the last automatic continuation. */
   continued?: string;
   retro?: Retro;

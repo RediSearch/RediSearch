@@ -142,13 +142,10 @@ test('the worker that plans the job claims every stage, each PR stacked on the o
       ['p-b', 'p-a'],
     ],
   );
-  // The only threads started are each stage's reviewer, under the worker.
+  // The same reviewer follows the worker through every stage.
   assert.deepEqual(
     started.map((s) => [s.id, s.parent, s.labels]),
-    [
-      ['T-1', WORKER, ['a', 'reviewer']],
-      ['T-2', WORKER, ['b', 'reviewer']],
-    ],
+    [['T-1', WORKER, ['a', 'reviewer']]],
   );
   assert.match(
     ((await port.endTurn(WORKER)) as { continue: string }).continue,
@@ -356,14 +353,24 @@ const disputing = (verdict: string) =>
   fakeHost((_, message) => (message.startsWith('# Dispute') ? verdict : '{"findings": []}'));
 
 test('a confirmed finding closes as no-change only once its reviewer accepts', async () => {
-  const { host, sent } = disputing('{"accept": true, "reason": "The benchmark shows it."}');
-  const { run, state } = await withConfirmedFinding(host, reviewer);
-  assert.match(await run('close', proposal), /Closed F1: its reviewer accepted/);
-  const [asked] = sent.filter((s) => s.thread === 'T-rev');
-  assert.match(asked.message, /# Dispute: F1[\s\S]*the case check is redundant/);
-  assert.match(asked.message, /Callers never pass mixed case\.[\s\S]*`README:1`/);
-  const { closed } = (await state()).findings.F1;
-  assert.deepEqual([closed?.resolution, closed?.approvedBy], ['no-change', 'https://host/T-rev']);
+  for (const rotated of [false, true]) {
+    const { host, sent } = disputing('{"accept": true, "reason": "The benchmark shows it."}');
+    const { run, state, edit } = await withConfirmedFinding(host, reviewer);
+    if (rotated)
+      await edit((saved) => {
+        saved.job.reviewers = { Reviewer: 'T-rotated' };
+      });
+    assert.match(await run('close', proposal), /Closed F1: its reviewer accepted/);
+    const thread = rotated ? 'T-rotated' : 'T-rev';
+    const [asked] = sent.filter((s) => s.thread === thread);
+    assert.match(asked.message, /# Dispute: F1[\s\S]*the case check is redundant/);
+    assert.match(asked.message, /Callers never pass mixed case\.[\s\S]*`README:1`/);
+    const { closed } = (await state()).findings.F1;
+    assert.deepEqual(
+      [closed?.resolution, closed?.approvedBy],
+      ['no-change', `https://host/${thread}`],
+    );
+  }
 });
 
 test('a rejected no-change keeps blocking, gets no second round, and waits for a human ruling', async () => {
@@ -574,7 +581,10 @@ test('the plan is reviewed before any claim, and its findings block the stage th
   const { port, run, commit, state } = await setup(host, {}, plan, reviewers);
   const planner = started[0];
   assert.deepEqual([planner.id, planner.labels], ['T-1', ['plan', 'reviewer']]);
-  assert.match(planner.role!, /reviewer of a design[\s\S]*Challenge ownership\./);
+  assert.match(
+    planner.role!,
+    /Code reviews[\s\S]*Review it\.[\s\S]*Plan reviews[\s\S]*Challenge ownership\./,
+  );
   assert.match(sent[0].message, /# Plan review[\s\S]*`b`: t b[\s\S]*PR body:\n\n> b b/);
   const f = (await state()).findings.F1;
   assert.deepEqual([f.source, f.stage, f.blocking], ['plan', 'b', true]);
@@ -591,9 +601,12 @@ test('the plan is reviewed before any claim, and its findings block the stage th
   reply = '{"findings": []}';
   const amended = { ...plan, structure: 'One Stemmer type owns the handle; benches use it.' };
   await run('plan', { plan: amended }, owner);
-  const asked = sent.filter((s) => s.thread === 'T-1').map((s) => s.message.split('\n')[0]);
+  const asked = sent
+    .filter((s) => s.thread === 'T-1' && s.message.startsWith('# Plan'))
+    .map((s) => s.message.split('\n')[0]);
   assert.deepEqual(asked, ['# Plan review, before any stage is built', '# Plan amended']);
-  assert.equal(started.filter((s) => s.labels[0] === 'plan').length, 1);
+  assert.equal(started.length, 1);
+  assert.deepEqual((await state()).job.reviewers, { Reviewer: 'T-1' });
   assert.equal((await state()).findings.F1.closed?.resolution, 'passed');
 });
 
@@ -624,4 +637,22 @@ test('no stage is claimed under a plan its reviewers have not reviewed', async (
   fail = false;
   await run('plan', { plan });
   assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+});
+
+test('a failed assessment retains its reviewer threads without recording evidence', async () => {
+  let fail = true;
+  const { host, sent } = fakeHost(() => {
+    if (fail) throw new Error('No submission');
+    return '{"findings": []}';
+  });
+  const { run, commit, state } = await setup(host);
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision: a }), /No submission/);
+  const failed = await state();
+  const thread = failed.job.reviewers!.Reviewer;
+  assert.ok(thread);
+  assert.deepEqual(failed.evidence, {});
+  fail = false;
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  assert.equal(sent.at(-1)!.thread, thread);
 });
