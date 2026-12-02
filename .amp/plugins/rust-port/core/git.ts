@@ -39,10 +39,8 @@ export function gitVcs(root: string): Vcs {
       return sh(['rev-parse', 'HEAD']);
     },
     resolveRevision: (revision) => sh(['rev-parse', '--verify', `${revision}^{commit}`]),
-    async fetchBranch(remote, branch) {
-      await sh(['fetch', remote, branch]);
-      return sh(['rev-parse', 'FETCH_HEAD']);
-    },
+    fetchBranch: (remote, branch) =>
+      sh(['fetch', remote, branch]).then(() => sh(['rev-parse', 'FETCH_HEAD'])),
     mergeBase: (a, b) => sh(['merge-base', a, b]),
     diff: (from, to, o) =>
       sh([

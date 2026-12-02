@@ -79,6 +79,10 @@ updated, stacked on the stage before it. A stage with nothing to change is claim
 revision: it is skipped at no cost, with no checks, no review and no PR, and the next stage stacks
 on the closest stage before it that has a PR.
 
+While you work, run only the narrowest tests that show your change works. Leave the stage's
+checks to the claim, which runs them all, stops at the first that fails and quotes its log:
+running them yourself first runs every check twice, and a failed claim costs one assessment.
+
 If the workspace root has a `.jj/` directory, it is a jj checkout colocated with git: use `jj`
 for every version-control operation, never `git commit`, `checkout`, `switch`, `rebase`,
 `reset`, `branch` or `stash`, which jj would record as foreign rewrites. Make each stage its own
