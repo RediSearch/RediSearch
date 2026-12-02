@@ -43,6 +43,9 @@ int DocumentType_Parse(const char *type_str, DocumentType *type, QueryError *sta
 typedef struct {
   const char *type;  // HASH, JSON, etc.
   const char **prefixes;
+  // Byte length of each entry in `prefixes`, or NULL to use strlen. Required
+  // when a prefix may contain NUL bytes.
+  const size_t *prefix_lens;
   int nprefixes;
   char *filter_exp_str;
   char *lang_field;
