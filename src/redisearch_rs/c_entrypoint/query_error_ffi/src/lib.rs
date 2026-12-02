@@ -454,8 +454,9 @@ pub unsafe extern "C" fn QueryError_SetQueryOOMWarning(query_error: *mut OpaqueQ
 
 /// Returns a [`QueryWarningCode`] given an warnings message.
 ///
-/// Every code other than [`QueryWarningCode::Ok`] is matched by its [`QueryWarningCode::to_c_str`] message.
-/// If another message is provided, [`QueryWarningCode::Ok`] is returned.
+/// Every code other than [`QueryWarningCode::Ok`] is matched by its
+/// [`QueryWarningCode::to_c_str`] message. If another message is provided,
+/// [`QueryWarningCode::Ok`] is returned.
 ///
 /// If the message is a null pointer, returns [`QueryWarningCode::Ok`].
 ///
