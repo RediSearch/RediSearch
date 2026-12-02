@@ -52,6 +52,8 @@ typedef struct RedisSearchCtx {
   unsigned int apiVersion; // API Version to allow for backward compatibility / alternative functionality
   unsigned int expanded; // Reply format
   RSContextFlags flags;
+  // The index's max doc id at the moment this was set. 0 means unset.
+  t_docId maxVisibleDocId;
 } RedisSearchCtx;
 
 #define SEARCH_CTX_SORTABLES(ctx) ((ctx && ctx->spec) ? ctx->spec->sortables : NULL)
@@ -68,8 +70,14 @@ static inline RedisSearchCtx SEARCH_CTX_STATIC(RedisModuleCtx *ctx, IndexSpec *s
                           .key_ = NULL,
                           .spec = sp,
                           .time = {.current = { 0, 0 }, .timeout = { 0, 0 }, .skipTimeoutChecks = false},
-                          .flags = RS_CTX_UNSET,};
+                          .flags = RS_CTX_UNSET,
+                          .maxVisibleDocId = 0,};
   return sctx;
+}
+
+// Whether `docId` is within the query's `maxVisibleDocId` bound.
+static inline bool SearchCtx_IsDocVisible(const RedisSearchCtx *sctx, t_docId docId) {
+  return !sctx->maxVisibleDocId || docId <= sctx->maxVisibleDocId;
 }
 
 void SearchCtx_UpdateTime(RedisSearchCtx *sctx, int32_t durationNS);
