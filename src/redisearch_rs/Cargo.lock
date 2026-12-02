@@ -2332,6 +2332,7 @@ dependencies = [
  "syn 2.0.118",
  "term_dictionary_ffi",
  "term_suffix_index_ffi",
+ "tokenize_ffi",
  "toksep_ffi",
  "toml",
  "trie_rdb_ffi",
@@ -2718,6 +2719,7 @@ dependencies = [
  "sparse_vector_index_ffi",
  "stemmer_ffi",
  "stopwords_ffi",
+ "tokenize_ffi",
  "toksep_ffi",
  "triemap_ffi",
  "ttl_table_ffi",
@@ -3553,12 +3555,33 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "criterion",
- "ffi",
+ "language",
  "redis_mock",
  "redisearch_rs",
+ "stemmer",
+ "stopwords",
+ "tokenize",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cheadergen",
+ "ffi",
+ "global_config",
+ "language_ffi",
+ "libc",
+ "redis-module",
+ "redis_mock",
+ "redisearch_rs",
+ "stemmer_ffi",
  "stopwords",
  "stopwords_ffi",
  "tokenize",
+ "tokenize_ffi",
  "workspace_hack",
 ]
 

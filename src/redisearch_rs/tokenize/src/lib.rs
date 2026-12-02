@@ -208,6 +208,14 @@ impl Cursor {
         self.options = options;
     }
 
+    /// Whether the current document may still produce terms.
+    ///
+    /// Returns `false` before the first [`Self::start`] and once [`Self::next`] has returned
+    /// [`None`], until the next [`Self::start`].
+    pub const fn is_scanning(&self) -> bool {
+        self.next.is_some()
+    }
+
     /// Expansion options selected for the current document.
     pub const fn options(&self) -> Options {
         self.options
