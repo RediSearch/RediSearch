@@ -151,7 +151,7 @@ pub unsafe fn new_disk_numeric_top_k_query_iterator(
     let disk = unsafe { SearchDiskHandle::new(disk_spec) }.expect("sctx.spec.diskSpec is non-null");
     // SAFETY: guaranteed by 1; a disk-backed spec always has the enterprise
     // iterators registered.
-    let ranges = match unsafe { disk.numeric_ranges(field_index, view) } {
+    let ranges = match unsafe { disk.numeric_ranges(field_index, &filter, view) } {
         Ok(ranges) => DiskRangeIndex::new(ranges),
         Err(err) => {
             return Err(DiskNumericTopKError::Ranges {

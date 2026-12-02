@@ -35,13 +35,19 @@ use rqe_iterators::{
 /// entries, counting how many buckets readers were opened over.
 struct MockDiskRanges {
     buckets: Vec<Vec<(DocId, f64)>>,
+    filter: NumericFilter,
     multivalued: bool,
     opened_buckets: Rc<Cell<usize>>,
 }
 
 impl MockDiskRanges {
-    /// Split `entries` into buckets of `bucket_size` consecutive values.
-    fn new(entries: &[(DocId, f64)], bucket_size: usize) -> (Self, Rc<Cell<usize>>) {
+    /// Split `entries` into buckets of `bucket_size` consecutive values, opened
+    /// for `filter`.
+    fn new(
+        entries: &[(DocId, f64)],
+        bucket_size: usize,
+        filter: NumericFilter,
+    ) -> (Self, Rc<Cell<usize>>) {
         let mut sorted = entries.to_vec();
         sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
         let mut docs = BTreeMap::<DocId, usize>::new();
@@ -51,6 +57,7 @@ impl MockDiskRanges {
         let opened_buckets = Rc::new(Cell::new(0));
         let ranges = Self {
             buckets: sorted.chunks(bucket_size).map(<[_]>::to_vec).collect(),
+            filter,
             multivalued: docs.values().any(|&n| n > 1),
             opened_buckets: Rc::clone(&opened_buckets),
         };
@@ -73,7 +80,8 @@ impl MockDiskRanges {
 }
 
 impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
-    fn find(&mut self, filter: &NumericFilter) -> Vec<DiskNumericRange> {
+    fn find(&mut self) -> Vec<DiskNumericRange> {
+        let filter = &self.filter;
         let mut found: Vec<DiskNumericRange> = self
             .buckets
             .iter()
@@ -107,10 +115,10 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
     fn open(
         &mut self,
         ranges: &[DiskNumericRange],
-        filter: &NumericFilter,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
         self.opened_buckets
             .set(self.opened_buckets.get() + ranges.len());
+        let filter = &self.filter;
         let pick: fn(f64, f64) -> f64 = if filter.ascending { f64::min } else { f64::max };
         let mut best = BTreeMap::<DocId, f64>::new();
         for range in ranges {
@@ -293,7 +301,7 @@ fn sorted_by_doc(mut v: Vec<(DocId, f64)>) -> Vec<(DocId, f64)> {
 fn unfiltered_disk_top_k_returns_the_best_values_and_stops_early() {
     let entries = shuffled_entries(1000);
     for ascending in [true, false] {
-        let (ranges, opened) = MockDiskRanges::new(&entries, 10);
+        let (ranges, opened) = MockDiskRanges::new(&entries, 10, full_range(ascending));
         let source = NumericScoreSource::unfiltered_over(
             DiskRangeIndex::new(Box::new(ranges)),
             full_range(ascending),
@@ -322,7 +330,7 @@ fn filtered_disk_top_k_widens_past_a_sparse_first_window() {
     // Every 25th doc: a 4% child, sparse enough that the first window misses k.
     let child_ids: Vec<DocId> = (1..=1000).filter(|id| id % 25 == 0).collect();
     for ascending in [true, false] {
-        let (ranges, _) = MockDiskRanges::new(&entries, 10);
+        let (ranges, _) = MockDiskRanges::new(&entries, 10, full_range(ascending));
         let window = RangeWindow {
             offset: 0,
             limit: 100,
@@ -357,7 +365,7 @@ fn multivalue_disk_doc_is_scored_once_on_its_best_value() {
     entries.push((1, -1.0));
     entries.push((1, 1000.0));
     for ascending in [true, false] {
-        let (ranges, _) = MockDiskRanges::new(&entries, 5);
+        let (ranges, _) = MockDiskRanges::new(&entries, 5, full_range(ascending));
         let source = NumericScoreSource::unfiltered_over(
             DiskRangeIndex::new(Box::new(ranges)),
             full_range(ascending),
@@ -380,10 +388,11 @@ fn multivalue_disk_doc_is_scored_once_on_its_best_value() {
     }
 }
 
-/// Docs `0..100` with `doc = value`, in buckets of ten consecutive values.
-fn ten_buckets() -> DiskRangeIndex<'static> {
+/// Docs `0..100` with `doc = value`, in buckets of ten consecutive values,
+/// opened for `filter`.
+fn ten_buckets(filter: NumericFilter) -> DiskRangeIndex<'static> {
     let entries: Vec<(DocId, f64)> = (0..100).map(|id| (id, id as f64)).collect();
-    DiskRangeIndex::new(Box::new(MockDiskRanges::new(&entries, 10).0))
+    DiskRangeIndex::new(Box::new(MockDiskRanges::new(&entries, 10, filter).0))
 }
 
 fn window_ids(
@@ -400,7 +409,6 @@ fn window_ids(
 
 #[test]
 fn a_partially_covered_first_range_counts_its_estimated_matches() {
-    let mut index = ten_buckets();
     let window = RangeWindow {
         offset: 0,
         limit: 10,
@@ -410,21 +418,25 @@ fn a_partially_covered_first_range_counts_its_estimated_matches() {
         ..full_range(true)
     };
     // Bucket 0 holds only five matches, so the window also takes bucket 1.
-    assert_eq!(window_ids(&mut index, &partial, window), [0, 1]);
-    assert_eq!(window_ids(&mut index, &full_range(true), window), [0]);
+    assert_eq!(
+        window_ids(&mut ten_buckets(partial), &partial, window),
+        [0, 1]
+    );
+    let full = full_range(true);
+    assert_eq!(window_ids(&mut ten_buckets(full), &full, window), [0]);
     // Its estimated five matches do cover a window of five.
     let small = RangeWindow {
         offset: 0,
         limit: 5,
     };
-    assert_eq!(window_ids(&mut index, &partial, small), [0]);
+    assert_eq!(window_ids(&mut ten_buckets(partial), &partial, small), [0]);
 }
 
 #[test]
 fn successive_windows_tile_the_ranges() {
-    let mut index = ten_buckets();
     for ascending in [true, false] {
         let filter = full_range(ascending);
+        let mut index = ten_buckets(filter);
         let mut tiled = Vec::new();
         for offset in (0..100).step_by(30) {
             let window = RangeWindow { offset, limit: 30 };

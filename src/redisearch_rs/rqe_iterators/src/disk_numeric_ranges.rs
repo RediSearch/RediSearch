@@ -11,7 +11,6 @@
 //! optimizer reads, provided by SearchEnterprise through
 //! [`SearchEnterpriseIterators::numeric_ranges_on_disk`](crate::SearchEnterpriseIterators::numeric_ranges_on_disk).
 
-use inverted_index::NumericFilter;
 use numeric_range_tree::RangeCoverage;
 
 #[cfg(doc)]
@@ -34,7 +33,8 @@ pub struct DiskNumericRange {
     pub coverage: RangeCoverage,
 }
 
-/// Value-ordered access to one numeric field of an on-disk index.
+/// Value-ordered access to one numeric field of an on-disk index, for the
+/// filter it was opened with.
 ///
 /// Mirrors what the numeric top-k optimizer reads from an in-memory
 /// [`NumericRangeTree`]: disjoint value ranges in sort order, per-range entry
@@ -42,19 +42,20 @@ pub struct DiskNumericRange {
 /// optimizer layers on top (windowing, expand-and-retry, timeouts, multivalue
 /// deduplication across batches) stays on the RediSearch side.
 ///
-/// An implementation is created for one query and reads through that query's
-/// disk read view, so it may outlive a spec lock release: it must not hold
-/// state that a concurrent write invalidates without also changing
-/// [`revision`](Self::revision).
+/// An implementation is created for one query, under the spec read lock, and
+/// read after the query releases it. Every reader it hands out must see the
+/// field as it was at creation, as the per-bucket readers of an ordinary
+/// numeric query do: a split or compaction that runs mid-query must not hide
+/// an entry.
 pub trait DiskNumericRanges<'index> {
-    /// Every range holding values `filter` admits, in `filter.ascending` order —
-    /// the contract of [`NumericRangeTree::find`].
+    /// Every range holding values the filter admits, in the filter's
+    /// `ascending` order — the contract of [`NumericRangeTree::find`].
     ///
     /// Ranges must be disjoint in value, so that a range sorting later never
     /// holds a value that sorts before one of an earlier range. The optimizer
     /// applies its [`RangeWindow`] to the result with a [`WindowCursor`], as
     /// the tree does.
-    fn find(&mut self, filter: &NumericFilter) -> Vec<DiskNumericRange>;
+    fn find(&mut self) -> Vec<DiskNumericRange>;
 
     /// Whether any document of the field carries more than one value.
     ///
@@ -62,16 +63,15 @@ pub trait DiskNumericRanges<'index> {
     /// a top-k slot.
     fn has_multivalued_docs(&self) -> bool;
 
-    /// Open a reader over the entries of `ranges` that `filter` admits.
+    /// Open a reader over the entries of `ranges` that the filter admits.
     ///
     /// `ranges` is a consecutive run of one [`find`](Self::find) result, as
     /// windowed by the optimizer. The reader yields each document at most once, in doc-id order,
     /// as a numeric result carrying the document's best value among those
-    /// entries in `filter.ascending` order.
+    /// entries in the filter's sort order.
     fn open(
         &mut self,
         ranges: &[DiskNumericRange],
-        filter: &NumericFilter,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
 
     /// A value that changes whenever previously returned [`DiskNumericRange`]s
