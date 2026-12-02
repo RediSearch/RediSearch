@@ -287,12 +287,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["RedisJSONAPI_MIN_API_VER", "japi", "japi_ver"],
     },
     HeaderAllowlist {
-        path: "src/numeric_filter.h",
-        fns: &["NewNumericFilter", "NumericFilter_Free", "parseDoubleRange"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/obfuscation/hidden.h",
         fns: &[
             "HiddenString_CompareC",
@@ -713,6 +707,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "language.h",
     // `src/redisearch.h` and `src/tokenize.h` include it for `Stemmer` and `STEM_PREFIX`.
     "stemmer.h",
+    // `search_options.h` supplies the filter declarations to the v1 query parser.
+    "numeric_filter_ffi.h",
     // `QEFlags` is included by `src/aggregate/aggregate.h`.
     "query_flags.h",
     // `QueryNodeType` is taken by value in `src/query_node.h`. `src/ext/default.h`
