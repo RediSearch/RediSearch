@@ -95,7 +95,7 @@ ticked.
     "coverage": {
       "deliverable": "...",
       "paths": ["src/geo_index.c", "tests/pytests/test_geo.py"],
-      "checks": [{ "kind": "test", "command": "./build.sh RUN_PYTEST COV=1" }],
+      "checks": [[{ "kind": "test", "command": "./build.sh RUN_PYTEST COV=1" }]],
       "title": "...",
       "body": "...",
     },
@@ -107,20 +107,28 @@ ticked.
         "tests/pytests/test_geo.py",
       ],
       "checks": [
-        { "kind": "test", "command": "..." },
-        {
-          "kind": "miri",
-          "command": "cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p geo",
-        },
-        { "kind": "mutants", "command": "see Checks" },
-        {
-          "kind": "lint",
-          "command": "make lint && make fmt CHECK=1 && cd src/redisearch_rs && cargo hakari generate --diff && cargo hakari manage-deps --dry-run",
-        },
-        {
-          "kind": "bench",
-          "command": "cargo bench --manifest-path src/redisearch_rs/Cargo.toml -p geo_bencher",
-        },
+        [
+          {
+            "kind": "lint",
+            "command": "make lint && make fmt CHECK=1 && cd src/redisearch_rs && cargo hakari generate --diff && cargo hakari manage-deps --dry-run",
+          },
+        ],
+        [
+          { "kind": "test", "command": "..." },
+          { "kind": "mutants", "command": "see Checks" },
+        ],
+        [
+          {
+            "kind": "miri",
+            "command": "cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p geo",
+          },
+        ],
+        [
+          {
+            "kind": "bench",
+            "command": "cargo bench --manifest-path src/redisearch_rs/Cargo.toml -p geo_bencher",
+          },
+        ],
       ],
       "title": "...",
       "body": "...",
@@ -137,6 +145,7 @@ ticked.
 
 Make the checks catch what CI would, as `port-c-module`'s _Verify as CI Does_ describes. Use
 `CLAIM_BASE` and `CLAIM_CANDIDATE` as the mutants diff range.
+Group checks in this order: `fmt`/`lint`/`clippy`, `test`/`mutants`, `miri`, then `bench` alone.
 
 - **`test`:** the Rust tests of the crates you touch, and the Python and C tests the contract
   names. In `coverage`, every flow test with coverage, `./build.sh RUN_PYTEST COV=1` without
@@ -146,14 +155,20 @@ Make the checks catch what CI would, as `port-c-module`'s _Verify as CI Does_ de
   serves every command, so select the flow tests the plan cites with `TEST=`. Only `coverage`
   measures coverage (`COV=1`).
 - **`miri`** (`rust` and `swap`): the tests of every crate the stage adds or changes, on the
-  nightly toolchain `.rust-nightly` pins, as CI does. A test nextest reports as `SLOW` fails the
-  check.
+  nightly toolchain `.rust-nightly` pins, as CI does. Use the invocation in the example with
+  `-p <crate>` for each crate and no other options except the empty-suite opt-in below; the
+  plugin sets parallelism. A test nextest reports as `SLOW` fails the check. If every test needs
+  foreign C that Miri cannot execute, exclude them with `cfg(not(miri))`, explain that in the
+  plan, and opt into an empty suite with `--no-tests=pass` in a check of its own. That run must
+  still report a nextest summary, skip no tests, be the command's only nextest run, and select
+  packages only with `-p`: a test filter, a filterset, a Cargo target option such as `--lib`, or
+  `ignore` fails the check.
 - **`mutants`** (`rust`, and `swap` if it adds Rust that is not an `unsafe extern` export). A
   run that finds no mutants fails, because it covers nothing.
 - **`lint`:** `make lint`, `make fmt CHECK=1` and both `cargo hakari` commands.
 - **`bench`** (`rust`): the `<module>_bencher` crate `port-c-module` describes, every benchmark of
-  it. The plugin asks Cargo where Criterion wrote its results; Rust may be at most 5% slower than
-  C in any group, and every group must measure both its `c` and its `rust` function. Keep
+  it. The plugin asks Cargo where Criterion wrote its results; optimize Rust that the check
+  reports as too slow compared with C, and measure both `c` and `rust` in every group. Keep
   Criterion's default output path. `swap` deletes the `c` functions and the C linking along with
   the module; the `rust` functions stay as the module's benchmark.
 

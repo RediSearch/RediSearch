@@ -25,7 +25,8 @@ use std::{marker::PhantomData, ptr::NonNull};
 
 use query_types::{QueryNodeOptions, scorers::slop_forces_offsets};
 use rqe_iterators::{
-    Empty, IteratorType, RQEIteratorPrintable, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
+    Empty, IteratorType, RQEIteratorBoxed, RQEIteratorPrintable, TypeErasedRQEIterator,
+    c2rust::CRQEIterator, interop::RQEIteratorWrapper, profile_print::ProfilePrint,
 };
 
 // The query wrapper types live in the `query` crate (`c_wrappers/query`), and
@@ -49,10 +50,9 @@ use nodes::{
     sparse_vector, tag, token, union, vector, wildcard, wildcard_query,
 };
 
-/// The return type of [`eval_node`]: a boxed Rust iterator that implements
-/// both [`RQEIterator`](rqe_iterators::RQEIterator) and
-/// [`ProfilePrint`](rqe_iterators::profile_print::ProfilePrint).
-pub type EvalResult<'index> = Box<dyn RQEIteratorPrintable<'index> + 'index>;
+/// The return type of [`eval_node`]: a type-erased Rust iterator, see
+/// [`TypeErasedRQEIterator`].
+pub type EvalResult<'index> = TypeErasedRQEIterator<'index>;
 
 /// The outcome of evaluating a query node.
 ///
@@ -125,6 +125,14 @@ pub enum Evaluated<'index> {
 }
 
 impl<'index> Evaluated<'index> {
+    /// Type-erase a Rust iterator into an [`Evaluated::RustLeaf`].
+    pub(crate) fn rust_leaf<I>(iter: I) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
+        Self::RustLeaf(TypeErasedRQEIterator::boxed(iter))
+    }
+
     /// Consume into an owning C [`QueryIterator`](ffi::QueryIterator) pointer.
     ///
     /// An [`Evaluated::RustLeaf`] iterator is lowered via
@@ -151,7 +159,7 @@ impl<'index> Evaluated<'index> {
                 // a C iterator constructor, `Evaluated::RustCompound` from an
                 // `RQEIteratorWrapper` constructor — exactly the
                 // preconditions of `CRQEIterator::new`.
-                Box::new(unsafe { CRQEIterator::new(it) })
+                TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(it) })
             }
         }
     }

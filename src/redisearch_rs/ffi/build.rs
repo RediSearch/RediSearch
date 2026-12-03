@@ -98,6 +98,12 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "deps/phonetics/double_metaphone.h",
+        fns: &["DoubleMetaphone", "DoubleMetaphone_Free"],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "deps/rmutil/args.h",
         fns: &["AC_GetStringNC"],
         types: &["ArgsCursor", "ACType"],
@@ -299,6 +305,12 @@ const HEADERS: &[HeaderAllowlist] = &[
             "QueryVerbatimNode",
             "RSQueryNode",
         ],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/phonetic_manager.h",
+        fns: &["PhoneticManager_ExpandPhonetics"],
+        types: &[],
         vars: &[],
     },
     HeaderAllowlist {
