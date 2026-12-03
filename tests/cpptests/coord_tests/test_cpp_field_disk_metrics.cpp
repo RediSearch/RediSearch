@@ -336,40 +336,92 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
             output.end());
 }
 
-TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesDocTableResources) {
-  auto shardReply = [](long long docs, long long maxId, long long memtable, long long storage) {
-    Resp r;
-    r.arr(2)
-        .str("column_families")
-        .arr(2)
-        .str("doc_table")
-        .arr(8)
-        .str("num_docs")
-        .integer(docs)
-        .str("max_doc_id")
-        .integer(maxId)
-        .str("memtable_bytes")
-        .integer(memtable)
-        .str("storage_bytes")
-        .integer(storage);
-    return parseReply(r.s);
-  };
-  const auto output = reduceInfoReplies({shardReply(3, 9, 20, 1000), shardReply(5, 7, 50, 4000)});
+TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamilyResources) {
+  Resp resp2;
+  resp2.arr(18)
+      .str("num_docs")
+      .integer(3)
+      .str("max_doc_id")
+      .integer(9)
+      .str("num_terms")
+      .integer(2)
+      .str("num_records")
+      .integer(6)
+      .str("offset_vectors_sz_mb")
+      .str("0")
+      .str("doc_table_size_mb")
+      .str("0")
+      .str("sortable_values_size_mb")
+      .str("0")
+      .str("key_table_size_mb")
+      .str("0")
+      .str("column_families")
+      .arr(2)
+      .str("doc_table")
+      .arr(4)
+      .str("memtable_bytes")
+      .integer(20)
+      .str("storage_bytes")
+      .integer(1000);
+  Resp resp3;
+  resp3.map(9)
+      .str("num_docs")
+      .integer(5)
+      .str("max_doc_id")
+      .integer(7)
+      .str("num_terms")
+      .integer(4)
+      .str("num_records")
+      .integer(10)
+      .str("offset_vectors_sz_mb")
+      .real("0")
+      .str("doc_table_size_mb")
+      .real("0")
+      .str("sortable_values_size_mb")
+      .real("0")
+      .str("key_table_size_mb")
+      .real("0")
+      .str("column_families")
+      .map(1)
+      .str("doc_table")
+      .map(2)
+      .str("memtable_bytes")
+      .integer(50)
+      .str("storage_bytes")
+      .integer(4000);
+  const auto output = reduceInfoReplies({parseReply(resp2.s), parseReply(resp3.s)});
 
-  const std::vector<std::string> expected = {"string:column_families",
-                                             "map:postponed",
-                                             "string:doc_table",
-                                             "map:postponed",
-                                             "string:num_docs",
+  const std::vector<std::string> topLevel = {"string:num_docs",
                                              "integer:8",
                                              "string:max_doc_id",
                                              "integer:9",
-                                             "string:memtable_bytes",
-                                             "integer:70",
-                                             "string:storage_bytes",
-                                             "integer:5000",
-                                             "setmap:4",
-                                             "setmap:1"};
-  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+                                             "string:num_terms",
+                                             "integer:6",
+                                             "string:num_records",
+                                             "integer:16",
+                                             "string:offset_vectors_sz_mb",
+                                             "double:0.000000",
+                                             "string:doc_table_size_mb",
+                                             "double:0.000000",
+                                             "string:sortable_values_size_mb",
+                                             "double:0.000000",
+                                             "string:key_table_size_mb",
+                                             "double:0.000000",
+                                             "string:records_per_doc_avg",
+                                             "double:2.000000"};
+  EXPECT_NE(std::search(output.begin(), output.end(), topLevel.begin(), topLevel.end()),
+            output.end());
+
+  const std::vector<std::string> resources = {"string:column_families",
+                                              "map:postponed",
+                                              "string:doc_table",
+                                              "map:postponed",
+                                              "string:memtable_bytes",
+                                              "integer:70",
+                                              "string:storage_bytes",
+                                              "integer:5000",
+                                              "setmap:2",
+                                              "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());
 }
