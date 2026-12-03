@@ -35,9 +35,76 @@ function threadID(id: string): ThreadID {
 
 /** Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`. */
 export function ampHost(
-  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent'>,
+  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'registerTool' | 'on'>,
   name: string,
 ): Host {
+  const pending = new Map<string, { submit(input: unknown): void; end(status: string): boolean }>();
+  amp.registerTool({
+    name: 'submit_review',
+    description:
+      'Submit findings for your pending review, or a verdict for a pending dispute. Invalid input throws so you can correct it and submit again.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        findings: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              stage: { type: 'string' },
+              location: { type: 'string' },
+              scenario: { type: 'string' },
+              correction: { type: 'string' },
+              refs: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    path: { type: 'string' },
+                    line: { type: 'integer', minimum: 1 },
+                    test: { type: 'string' },
+                  },
+                  required: ['path'],
+                },
+              },
+              repro: {
+                type: 'object',
+                properties: Object.fromEntries(
+                  ['path', 'test', 'command', 'patch'].map((key) => [key, { type: 'string' }]),
+                ),
+                required: ['path', 'test', 'command', 'patch'],
+              },
+              deletion: {
+                type: 'object',
+                properties: { patch: { type: 'string' } },
+                required: ['patch'],
+              },
+            },
+            required: ['location', 'scenario', 'correction', 'refs'],
+          },
+        },
+        accept: { type: 'boolean' },
+        exercised: { type: 'boolean' },
+        reason: { type: 'string' },
+      },
+    },
+    execute: async (input, ctx) => {
+      const review = pending.get(ctx.thread.id);
+      if (!review) throw new Error('This thread has no pending review');
+      review.submit(input);
+      return 'Review submitted.';
+    },
+  });
+  amp.on('agent.end', (event) => {
+    const review = pending.get(event.thread.id);
+    if (review?.end(event.status))
+      return {
+        action: 'continue',
+        userMessage:
+          'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
+        maxContinuations: 1,
+      };
+  });
   return {
     threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
     toolName: (operation) => `port_${operation}`,
@@ -46,7 +113,10 @@ export function ampHost(
       const agent = amp.createAgent({
         model: 'anthropic/claude-opus-5-5',
         instructions: role,
-        tools: { include: ['Read', 'Grep', 'glob'], exclude: ['tool_search', 'code_exec'] },
+        tools: {
+          include: ['Read', 'Grep', 'glob', 'submit_review'],
+          exclude: ['tool_search', 'code_exec'],
+        },
       });
       const child = await agent.createThread({ parentThreadID: threadID(parent) });
       // Amp generates thread titles itself; labels are what a plugin can set to name the reviewer.
@@ -60,22 +130,65 @@ export function ampHost(
         .appendUserMessage({ type: 'user-message', content: message });
     },
 
-    async ask(thread, message, { signal, timeoutMs }) {
+    async ask<T>(
+      thread: string,
+      message: string,
+      {
+        signal,
+        timeoutMs,
+        validate,
+      }: {
+        signal: AbortSignal;
+        timeoutMs: number;
+        validate: (input: unknown) => T;
+      },
+    ) {
+      signal.throwIfAborted();
+      if (pending.has(thread)) throw new Error(`A review is already pending for ${thread}`);
       const child = amp.threads.get(threadID(thread));
-      const cancel = () => void child.cancel().catch(() => {});
+      let reject!: (error: unknown) => void;
+      let timer: ReturnType<typeof setTimeout>;
+      const response = new Promise<T>((resolve, fail) => {
+        reject = fail;
+        function deadline(ms: number, reason: string) {
+          clearTimeout(timer);
+          timer = setTimeout(() => fail(new Error(reason)), ms);
+        }
+        let nudged = false;
+        let submitted: { value: T } | undefined;
+        pending.set(thread, {
+          submit(input) {
+            if (submitted) throw new Error('This review has already been submitted');
+            submitted = { value: validate(input) };
+            deadline(120_000, 'Reviewer submitted but its turn did not end');
+          },
+          end(status) {
+            if (submitted && status === 'done') {
+              resolve(submitted.value);
+              return false;
+            }
+            if (status !== 'done' || nudged) {
+              fail(new Error(`Reviewer ended ${status} without submit_review`));
+              return false;
+            }
+            nudged = true;
+            deadline(120_000, 'Reviewer did not submit after its nudge');
+            return true;
+          },
+        });
+        deadline(timeoutMs, 'Reviewer submission timed out');
+      });
+      const cancel = () => reject(signal.reason);
       signal.addEventListener('abort', cancel, { once: true });
-      // An abort while the thread was being created or looked up fired before the listener.
-      if (signal.aborted) cancel();
       try {
-        const response = child.waitForResponse({ timeoutMs });
-        response.catch(() => {}); // Observed below; this keeps an early failure from going unhandled.
-        await child.appendUserMessage({ type: 'user-message', content: message });
-        const reply = await response;
-        return reply.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+        void child.appendUserMessage({ type: 'user-message', content: message }).catch(reject);
+        return await response;
       } catch (error) {
-        cancel();
+        await child.cancel().catch(() => {});
         throw error;
       } finally {
+        clearTimeout(timer!);
+        pending.delete(thread);
         signal.removeEventListener('abort', cancel);
       }
     },

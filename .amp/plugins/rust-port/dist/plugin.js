@@ -8,7 +8,7 @@ import process$2, { platform, hrtime, execPath, execArgv } from 'node:process';
 import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import tty from 'node:tty';
-import { setTimeout, scheduler, setImmediate } from 'node:timers/promises';
+import { setTimeout as setTimeout$1, scheduler, setImmediate } from 'node:timers/promises';
 import { constants, availableParallelism } from 'node:os';
 import { once, addAbortListener, EventEmitter, on, setMaxListeners } from 'node:events';
 import { serialize } from 'node:v8';
@@ -1760,7 +1760,7 @@ const throwOnTimeout = (kill, timeout, context, controller) => timeout === 0 || 
 	: [killAfterTimeout(kill, timeout, context, controller)];
 
 const killAfterTimeout = async (kill, timeout, context, {signal}) => {
-	await setTimeout(timeout, undefined, {signal});
+	await setTimeout$1(timeout, undefined, {signal});
 	context.terminationReason ??= 'timeout';
 	kill();
 	throw new DiscardedError();
@@ -1846,7 +1846,7 @@ const killOnTimeout = async ({kill, forceKillAfterDelay, context, controllerSign
 	}
 
 	try {
-		await setTimeout(forceKillAfterDelay, undefined, {signal: controllerSignal});
+		await setTimeout$1(forceKillAfterDelay, undefined, {signal: controllerSignal});
 		if (kill('SIGKILL')) {
 			context.isForcefullyTerminated ??= true;
 		}
@@ -15287,7 +15287,7 @@ const at = (r) => `${r.path}${r.line ? `:${r.line}` : ''}`;
 /** The runners a reproduction may use, as the reviewers and the worker read them. */
 const runnerList = (profile) => profile.testRunners.map((r) => `\`${r}\``).join(', ');
 const replyFormat = (profile) => `
-Reply with only a JSON object:
+Call submit_review with:
 {"findings": [{"location": "file:line or symbol",
   "scenario": "the input or state, and the wrong result it produces",
   "correction": "the smallest change that fixes it; prefer deleting code to adding it",
@@ -15300,7 +15300,7 @@ cite deleted code by its line in the diff file. A finding whose refs do not hold
 finding blocks only when the plugin confirms it: its repro patch, touching tests only, applies and
 its command (one of ${runnerList(profile)}) then fails; its deletion patch, touching no test, removes more than
 it adds and every test check still passes; or it cites a rule. Anything else is a suggestion. Report each problem once; return
-{"findings": []} when there is nothing to report.`;
+{"findings": []} when there is nothing to report. Your final message is not a submission.`;
 /** The reviewers of `stage`. */
 const reviewersOf = (profile, stage) => profile.reviewers.filter((r) => !r.stages || r.stages.includes(stage));
 /** How findings, logs and thread labels name a reviewer, e.g. `swap / Correctness`. */
@@ -15350,7 +15350,7 @@ built. The author's plan reads well and may still be wrong; anything you let thr
 reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
 the code it will call, as far as a finding needs, with Grep before Read.`;
 const planReplyFormat = (stages) => `
-Reply with only a JSON object:
+Call submit_review with:
 {"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
   "location": "the part of the plan, e.g. structure, interfaces or stages.<name>.body",
   "scenario": "what goes wrong if the stages are built as planned",
@@ -15361,7 +15361,7 @@ stage until the author fixes it or amends the plan so you no longer raise it. Ra
 not wording; report each once; return {"findings": []} when the plan holds.`;
 /**
  * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
- * asked about each amendment. A reviewer that fails twice throws, because then the plan is
+ * asked about each amendment. A missing submission throws, because then the plan is
  * unreviewed.
  */
 async function reviewPlan(host, o) {
@@ -15387,6 +15387,7 @@ ${describePlan(o.plan, o.profile)}
     return runReviewers(host, {
         ...o,
         stage: 'plan',
+        planStages: stages,
         reviewers: o.profile.reviewers.filter((r) => r.plan),
         brief: () => brief,
         role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
@@ -15394,7 +15395,7 @@ ${describePlan(o.plan, o.profile)}
 
 The author amended the plan; all of it follows. Raise again, worded as before, each of your
 earlier findings it does not address, and drop those it does. Raise new findings only on what
-changed. Reply in the same JSON format.
+changed. Call submit_review with your findings.
 
 ${brief}`,
         unrecorded: 'The plan was not recorded; call it again.',
@@ -15420,7 +15421,7 @@ Review the change, not the whole stage again:
 - If a fix draws a new problem in the same hunk, raise it once as a design decision, naming the
   trade-off, rather than a third variation of the same concern.
 ${o.notes ? `\n${o.notes}\n` : ''}
-Reply in the same JSON format. An empty list is a good outcome.
+Call submit_review with your findings. An empty list is a good outcome.
 `;
 }
 /**
@@ -15445,7 +15446,7 @@ the finding does not apply as you raised it; a reason that only asserts a benefi
 evidence you can check, is not enough. If you reject it, a human decides; the author does not
 answer again.
 ${p ? measurementSection(p) : ''}
-Reply with only a JSON object: {"accept": true or false, ${p ? '"exercised": true or false, ' : ''}"reason": "one or two sentences"}
+Call submit_review with {"accept": true or false, ${p ? '"exercised": true or false, ' : ''}"reason": "one or two sentences"}
 `;
 }
 function measurementSection(p) {
@@ -15464,45 +15465,71 @@ author says it speeds up; an input that leaves that path early does not. For thi
 read the benchmark logs: ${p.logs.map((l) => `\`${l}\``).join(', ')}.
 `;
 }
-/** A reviewer's answer to {@link disputeBrief}; throws if it holds no readable verdict. */
-function parseVerdict(text) {
-    const json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+/** A reviewer's submission to {@link disputeBrief}; invalid input stays with the reviewer. */
+function validateVerdict(input) {
+    const json = object(input, 'verdict');
     if (typeof json.accept !== 'boolean')
         throw new Error('the reply has no accept verdict');
+    requiredText(json.reason, 'reason');
+    if (json.exercised !== undefined && typeof json.exercised !== 'boolean')
+        throw new Error('exercised must be a boolean');
     const exercised = typeof json.exercised === 'boolean' ? json.exercised : undefined;
     return { accept: json.accept, exercised, reason: String(json.reason ?? '').trim() };
 }
-/** The proposals in a reviewer's reply; throws if it holds no readable verdict. */
-function parseProposals(text) {
-    const json = text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
-    // Malformed proposals are kept for the plugin to drop and log, so one does not fail the rest.
-    return JSON.parse(json).findings.map((f) => {
-        const { path, test, patch, command } = f.repro ?? {};
-        const given = (v) => typeof v === 'string' && v !== '';
-        const repro = [path, test, patch, command].every(given) ? f.repro : undefined;
-        const deletion = given(f.deletion?.patch) ? f.deletion : undefined;
-        return { ...f, refs: Array.isArray(f.refs) ? f.refs : [], repro, deletion };
-    });
+function object(input, name) {
+    if (!input || typeof input !== 'object' || Array.isArray(input))
+        throw new Error(`${name} must be an object`);
+    return input;
+}
+function requiredText(input, name) {
+    if (typeof input !== 'string' || !input.trim())
+        throw new Error(`${name} must be nonempty text`);
+}
+/** Validates the entire submission before any finding is accepted. */
+function validateProposals(input, stages) {
+    const { findings } = object(input, 'review');
+    if (!Array.isArray(findings))
+        throw new Error('findings must be an array');
+    for (const [i, input] of findings.entries()) {
+        const f = object(input, `findings[${i}]`);
+        for (const key of ['location', 'scenario', 'correction'])
+            requiredText(f[key], key);
+        if (stages && !stages.includes(f.stage))
+            throw new Error(`stage must be one of ${stages.join(', ')}`);
+        if (!Array.isArray(f.refs))
+            throw new Error('refs must be an array');
+        for (const input of f.refs) {
+            const ref = object(input, 'ref');
+            requiredText(ref.path, 'ref.path');
+            if (ref.line !== undefined && (!Number.isSafeInteger(ref.line) || ref.line < 1))
+                throw new Error('ref.line must be a positive integer');
+            if (ref.test !== undefined)
+                requiredText(ref.test, 'ref.test');
+        }
+        if (f.repro !== undefined) {
+            const repro = object(f.repro, 'repro');
+            for (const key of ['path', 'test', 'patch', 'command'])
+                requiredText(repro[key], `repro.${key}`);
+        }
+        if (f.deletion !== undefined)
+            requiredText(object(f.deletion, 'deletion').patch, 'deletion.patch');
+    }
+    return findings;
 }
 /**
- * Runs a read-only reviewer thread, or resumes its earlier one, and parses what it proposes. A
- * failed thread is retried once with a fresh one, unless the review was cancelled.
+ * Runs a read-only reviewer thread, or resumes its earlier one, awaiting a validated submission.
  */
 async function runReviewer(host, o) {
-    const resumed = o.resume && (await tryReviewer(host, o, o.resume));
-    if (resumed && (!resumed.error || o.signal.aborted))
-        return resumed;
-    const first = await tryReviewer(host, o);
-    return first.error && !o.signal.aborted ? tryReviewer(host, o) : first;
-}
-async function tryReviewer(host, o, resume) {
     const name = reviewerLabel(o.stage, o.reviewer);
-    let thread = resume?.thread;
+    let thread = o.resume?.thread;
     try {
         const slug = o.reviewer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
         thread ??= await host.startReviewer({ parent: o.owner, labels: [o.stage, slug], role: o.role });
-        const text = await host.ask(thread, resume?.message ?? o.brief, o);
-        return { reviewer: o.reviewer, label: name, thread, proposals: parseProposals(text) };
+        const proposals = await host.ask(thread, o.resume?.message ?? o.brief, {
+            ...o,
+            validate: (input) => validateProposals(input, o.planStages),
+        });
+        return { reviewer: o.reviewer, label: name, thread, proposals };
     }
     catch (error) {
         return { reviewer: o.reviewer, label: name, thread, error: String(error), proposals: [] };
@@ -15510,7 +15537,7 @@ async function tryReviewer(host, o, resume) {
 }
 /**
  * The stage's reviews: fresh threads on the first review under the plan, then the same threads
- * asked about the change since `prior`. A reviewer that fails twice throws, because that says
+ * asked about the change since `prior`. A missing submission throws, because that says
  * nothing about the candidate.
  */
 async function reviewStage(host, o) {
@@ -15526,7 +15553,7 @@ async function reviewStage(host, o) {
 }
 /**
  * Runs `reviewers` side by side, each on a fresh thread, or on its thread in `prior` asked
- * `followUp` when there is one. A reviewer that fails twice throws, with `unrecorded` saying what
+ * `followUp` when there is one. A missing submission throws, with `unrecorded` saying what
  * the caller left undone, because a missing review says nothing about what it was to review.
  */
 async function runReviewers(host, o) {
@@ -15534,7 +15561,7 @@ async function runReviewers(host, o) {
     const reviews = await Promise.all(o.reviewers.map(async (reviewer) => {
         const thread = o.prior?.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
         const review = await runReviewer(host, {
-            ...{ reviewer, stage, owner, signal, timeoutMs },
+            ...{ reviewer, stage, owner, signal, timeoutMs, planStages: o.planStages },
             ...{ brief: o.brief(reviewer), role: o.role(reviewer) },
             resume: thread && followUp ? { thread, message: followUp } : undefined,
         });
@@ -16462,9 +16489,12 @@ function engine(o) {
         try {
             const timeoutMs = DISPUTE_MINUTES * 60_000;
             const cancel = AbortSignal.any([signal, o.disposed]);
-            const reply = await host.ask(thread, disputeBrief(f), { signal: cancel, timeoutMs });
+            verdict = await host.ask(thread, disputeBrief(f), {
+                signal: cancel,
+                timeoutMs,
+                validate: validateVerdict,
+            });
             cancel.throwIfAborted();
-            verdict = parseVerdict(reply);
         }
         catch (error) {
             if (signal.aborted || o.disposed.aborted)
@@ -17698,6 +17728,70 @@ function threadID(id) {
 }
 /** Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`. */
 function ampHost(amp, name) {
+    const pending = new Map();
+    amp.registerTool({
+        name: 'submit_review',
+        description: 'Submit findings for your pending review, or a verdict for a pending dispute. Invalid input throws so you can correct it and submit again.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                findings: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            stage: { type: 'string' },
+                            location: { type: 'string' },
+                            scenario: { type: 'string' },
+                            correction: { type: 'string' },
+                            refs: {
+                                type: 'array',
+                                items: {
+                                    type: 'object',
+                                    properties: {
+                                        path: { type: 'string' },
+                                        line: { type: 'integer', minimum: 1 },
+                                        test: { type: 'string' },
+                                    },
+                                    required: ['path'],
+                                },
+                            },
+                            repro: {
+                                type: 'object',
+                                properties: Object.fromEntries(['path', 'test', 'command', 'patch'].map((key) => [key, { type: 'string' }])),
+                                required: ['path', 'test', 'command', 'patch'],
+                            },
+                            deletion: {
+                                type: 'object',
+                                properties: { patch: { type: 'string' } },
+                                required: ['patch'],
+                            },
+                        },
+                        required: ['location', 'scenario', 'correction', 'refs'],
+                    },
+                },
+                accept: { type: 'boolean' },
+                exercised: { type: 'boolean' },
+                reason: { type: 'string' },
+            },
+        },
+        execute: async (input, ctx) => {
+            const review = pending.get(ctx.thread.id);
+            if (!review)
+                throw new Error('This thread has no pending review');
+            review.submit(input);
+            return 'Review submitted.';
+        },
+    });
+    amp.on('agent.end', (event) => {
+        const review = pending.get(event.thread.id);
+        if (review?.end(event.status))
+            return {
+                action: 'continue',
+                userMessage: 'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
+                maxContinuations: 1,
+            };
+    });
     return {
         threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
         toolName: (operation) => `port_${operation}`,
@@ -17705,7 +17799,10 @@ function ampHost(amp, name) {
             const agent = amp.createAgent({
                 model: 'anthropic/claude-opus-5-5',
                 instructions: role,
-                tools: { include: ['Read', 'Grep', 'glob'], exclude: ['tool_search', 'code_exec'] },
+                tools: {
+                    include: ['Read', 'Grep', 'glob', 'submit_review'],
+                    exclude: ['tool_search', 'code_exec'],
+                },
             });
             const child = await agent.createThread({ parentThreadID: threadID(parent) });
             // Amp generates thread titles itself; labels are what a plugin can set to name the reviewer.
@@ -17717,25 +17814,57 @@ function ampHost(amp, name) {
                 .get(threadID(thread))
                 .appendUserMessage({ type: 'user-message', content: message });
         },
-        async ask(thread, message, { signal, timeoutMs }) {
+        async ask(thread, message, { signal, timeoutMs, validate, }) {
+            signal.throwIfAborted();
+            if (pending.has(thread))
+                throw new Error(`A review is already pending for ${thread}`);
             const child = amp.threads.get(threadID(thread));
-            const cancel = () => void child.cancel().catch(() => { });
+            let reject;
+            let timer;
+            const response = new Promise((resolve, fail) => {
+                reject = fail;
+                function deadline(ms, reason) {
+                    clearTimeout(timer);
+                    timer = setTimeout(() => fail(new Error(reason)), ms);
+                }
+                let nudged = false;
+                let submitted;
+                pending.set(thread, {
+                    submit(input) {
+                        if (submitted)
+                            throw new Error('This review has already been submitted');
+                        submitted = { value: validate(input) };
+                        deadline(120_000, 'Reviewer submitted but its turn did not end');
+                    },
+                    end(status) {
+                        if (submitted && status === 'done') {
+                            resolve(submitted.value);
+                            return false;
+                        }
+                        if (status !== 'done' || nudged) {
+                            fail(new Error(`Reviewer ended ${status} without submit_review`));
+                            return false;
+                        }
+                        nudged = true;
+                        deadline(120_000, 'Reviewer did not submit after its nudge');
+                        return true;
+                    },
+                });
+                deadline(timeoutMs, 'Reviewer submission timed out');
+            });
+            const cancel = () => reject(signal.reason);
             signal.addEventListener('abort', cancel, { once: true });
-            // An abort while the thread was being created or looked up fired before the listener.
-            if (signal.aborted)
-                cancel();
             try {
-                const response = child.waitForResponse({ timeoutMs });
-                response.catch(() => { }); // Observed below; this keeps an early failure from going unhandled.
-                await child.appendUserMessage({ type: 'user-message', content: message });
-                const reply = await response;
-                return reply.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+                void child.appendUserMessage({ type: 'user-message', content: message }).catch(reject);
+                return await response;
             }
             catch (error) {
-                cancel();
+                await child.cancel().catch(() => { });
                 throw error;
             }
             finally {
+                clearTimeout(timer);
+                pending.delete(thread);
                 signal.removeEventListener('abort', cancel);
             }
         },
