@@ -238,10 +238,11 @@ static void cnTokenizer_Reset(RSTokenizer *base, Stemmer *stemmer, StopWordList 
   base->ctx.lastOffset = 0;
 }
 
-RSTokenizer *NewChineseTokenizer(Stemmer *stemmer, StopWordList *stopwords, uint16_t opts) {
+RSTokenizer *ChineseTokenizer_New(Stemmer *stemmer, StopWordList *stopwords, uint16_t opts) {
   cnTokenizer *tokenizer = rm_calloc(1, sizeof(*tokenizer));
   tokenizer->fTask = friso_new_task();
   maybeFrisoInit();
+  tokenizer->base.backend = TokenizerBackend_Chinese;
   tokenizer->base.ctx.options = opts;
   tokenizer->base.ctx.stopwords = stopwords;
   tokenizer->base.Start = cnTokenizer_Start;
