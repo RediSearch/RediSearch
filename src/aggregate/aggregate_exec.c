@@ -385,6 +385,14 @@ static void serializeResult(AREQ *req, RedisModule_Reply *reply, const SearchRes
     serializeSchemaResult(req, reply, r, cv, schema);
   else
     serializeLegacyResult(req, reply, r, cv);
+
+#ifdef ENABLE_ASSERT
+  if (req->encodeReplyInBackground) {
+    // Pause after a row is encoded; signaling disarms the hook for later rows.
+    SyncPoint_Wait(IsCoordinator(req) ? SYNC_POINT_DURING_COORD_BACKGROUND_REPLY_ENCODE
+                                      : SYNC_POINT_DURING_BACKGROUND_REPLY_ENCODE);
+  }
+#endif
 }
 
 #ifdef ENABLE_ASSERT
@@ -505,7 +513,7 @@ static void startPipeline(AREQ *req, ResultProcessor *rp, SearchResult ***result
 
 /**
  * Store pipeline results for reply_callback path.
- * Called after startPipeline when using reply_callback mode (FAIL policy with workers).
+ * Called after startPipeline when serialization is deferred to reply_callback.
  * Stores results in req->base.reply so serializeAndReplyResults can be called
  * from the reply_callback on the main thread.
  *
@@ -613,12 +621,25 @@ static inline void recordAREQTimeoutStage(AREQ *req, bool isError) {
  */
 static bool handleSendChunkError(AREQ *req, RedisModule_Reply *reply,
   QueryProcessingCtx *qctx, int rc) {
+#ifdef ENABLE_ASSERT
+  if (req->encodeReplyInBackground) {
+    SyncPoint_Wait(IsCoordinator(req) ? SYNC_POINT_BEFORE_COORD_BACKGROUND_REPLY_ENCODE
+                                      : SYNC_POINT_BEFORE_BACKGROUND_REPLY_ENCODE);
+  }
+#endif
+  // The timeout callback already counted errors for discarded background replies.
+  const bool countError = !(req->encodeReplyInBackground &&
+                            QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits));
   if (ShouldReplyWithError(QueryError_GetCode(qctx->err), req->base.limits.timeout.config.timeoutPolicy, IsProfile(req))) {
-    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(qctx->err), 1, !IsInternal(req));
+    if (countError) {
+      QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(qctx->err), 1, !IsInternal(req));
+    }
     RedisModule_Reply_Error(reply, QueryError_GetUserError(qctx->err));
     return true;
   } else if (ShouldReplyWithTimeoutError(rc, req->base.limits.timeout.config.timeoutPolicy, IsProfile(req))) {
-    QueryErrorsGlobalStats_UpdateError(QUERY_ERROR_CODE_TIMED_OUT, 1, !IsInternal(req));
+    if (countError) {
+      QueryErrorsGlobalStats_UpdateError(QUERY_ERROR_CODE_TIMED_OUT, 1, !IsInternal(req));
+    }
     ReplyWithTimeoutError(reply);
     return true;
   }
@@ -1126,6 +1147,12 @@ void sendChunk(AREQ *req, RedisModule_Reply *reply, size_t limit) {
     sendChunk_Resp2(req, reply, limit, cv);
   }
 
+#ifdef ENABLE_ASSERT
+  if (req->encodeReplyInBackground) {
+    SyncPoint_Wait(IsCoordinator(req) ? SYNC_POINT_AFTER_COORD_BACKGROUND_REPLY_ENCODE
+                                      : SYNC_POINT_AFTER_BACKGROUND_REPLY_ENCODE);
+  }
+#endif
   if (sctx->spec) {
     IndexSpec_DecrActiveQueries(sctx->spec);
   }
@@ -1337,6 +1364,10 @@ void AREQ_ReplyErrorOrDefer(AREQ *req, RedisModuleCtx *ctx) {
     if (AREQ_RequiresThreadsSyncResults(req)) {
       AREQ_SignalAggregateResultsComplete(req);
     }
+  } else if (req->encodeReplyInBackground &&
+             QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    // The timeout callback already replied and counted the error.
+    QueryError_ClearError(err);
   } else {
     QueryRequest_RecordInlineReply(&req->base);
     QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(err), 1, !IsInternal(req));
@@ -1624,8 +1655,9 @@ static int prepareRequest(AREQ **r_ptr, RedisModuleCtx *ctx, CommandType type, P
 
 // Timeout callback for AREQ execution in Run in Threads mode.
 // Called on the main thread when the blocking client times out (for FAIL policy only).
-// Simply sets the timeout flag and replies with error - no synchronization needed
-// because AREQ uses reply_callback pattern (background thread does not reply directly).
+// Simply sets the timeout flag and replies with error - no synchronization needed:
+// a worker either defers to the reply callback, or encodes into the blocked client's
+// reply buffer, which Redis discards once this callback has replied.
 static int QueryTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   UNUSED(argv);
   UNUSED(argc);
@@ -1780,7 +1812,7 @@ void AREQ_ReplyWithStoredResults(RedisModuleCtx *ctx, AREQ *req) {
   }
 }
 
-// Reply callback for AREQ execution in Run in Threads mode (FAIL policy).
+// Reply callback for AREQ paths that defer serialization to the main thread.
 // Called on the main thread when the background thread calls UnblockClient.
 // The background thread stored results in req->base.reply, which we use to build the reply.
 // Note: This callback is NOT called if timeout fired first (bc->client becomes NULL).
@@ -1881,7 +1913,7 @@ static int CursorReadTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModul
   return REDISMODULE_OK;
 }
 
-// Shard FT.CURSOR READ FAIL-path reply callback.
+// Shard FT.CURSOR READ callback for paths that defer serialization.
 // Mirrors QueryReplyCallback. Not invoked if the timeout fired first.
 // Can be consolidated with QueryReplyCallback - See MOD-15038.
 static int CursorReadReplyCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
@@ -1988,7 +2020,11 @@ static int buildPipelineAndExecute(AREQ *r, RedisModuleCtx *ctx, QueryError *sta
           : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE;
   QueryRequestLimits_BeginCycle(&r->base.limits, timeoutKind);
 
+  // Select the callback-free FAIL worker path for this dispatch.
+  r->encodeReplyInBackground = false;
   if (runInThread) {
+    r->encodeReplyInBackground = policy == TimeoutPolicy_Fail && !IsCoordinator(r) &&
+                                 !IsHybrid(r) && (IsSearch(r) || IsAggregate(r));
     StrongRef spec_ref = IndexSpec_GetStrongRefUnsafe(sctx->spec);
 
     RedisModuleCmdFunc replyCallback = NULL;
@@ -2003,7 +2039,7 @@ static int buildPipelineAndExecute(AREQ *r, RedisModuleCtx *ctx, QueryError *sta
         r->base.async.requiresAggregateResultsSync = true;
         timeoutCallback = QueryTimeoutReturnStrictCallback;
       }
-      replyCallback = QueryReplyCallback;
+      replyCallback = r->encodeReplyInBackground ? NULL : QueryReplyCallback;
       timeoutMS = r->base.limits.timeout.config.queryTimeoutMS;
     }
 
@@ -2404,9 +2440,10 @@ static void coordCursorRead_ctx(void *p) {
 }
 
 /* Block the client with the taken cursor's request as private data and dispatch a
- * slim coordCursorRead_ctx job to the coordinator pool. FAIL/RETURN_STRICT pass
- * reply/timeout callbacks and a timer; RETURN passes none and the BG job
- * replies inline through a thread-safe ctx. */
+ * slim coordCursorRead_ctx job to the coordinator pool. RETURN_STRICT passes
+ * reply/timeout callbacks and a timer; FAIL passes a timeout callback and a
+ * timer, and RETURN passes none: for both the BG job replies inline through a
+ * thread-safe ctx. */
 static int cursorReadDispatchTaken(RedisModuleCtx *ctx, Cursor *cursor, long long count,
                                    RedisModuleCmdFunc reply_cb, RedisModuleCmdFunc timeout_cb,
                                    rs_wall_clock_ms_t timeout_ms) {
@@ -2540,6 +2577,11 @@ int RSCursorReadCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
     if (RSConfig_CapQueryTimeoutToForegroundLimit(&cursor_req->base.limits.timeout.config.queryTimeoutMS)) {
       cursor_req->stateflags |= QEXEC_S_MAX_TIMEOUT_CAPPED;
     }
+
+    // A cursor can alternate between workers and inline execution across READs.
+    // Do not retain the previous dispatch's encoding choice or infer its origin
+    // from IsAggregate: that flag is cleared when a cursor is resumed.
+    cursor_req->encodeReplyInBackground = false;
   }
 
   if (CURSOR_IS_COORD(cursor->id) &&
@@ -2550,6 +2592,7 @@ int RSCursorReadCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
     // without one (single-cursor hybrid) are not user-reachable.
     AREQ *req = Cursor_AREQ(cursor);
     RS_ASSERT(req != NULL);
+    req->encodeReplyInBackground = cursor->queryTimeoutPolicy == TimeoutPolicy_Fail;
     RedisModuleCmdFunc replyCallback = NULL;
     RedisModuleCmdFunc timeoutCallback = NULL;
     rs_wall_clock_ms_t timeoutMS = 0;
@@ -2568,15 +2611,15 @@ int RSCursorReadCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
           "_MAX_FOREGROUND_TIMEOUT_LIMIT (from %zu ms to %lld ms)",
           cursor->queryTimeoutMS, capped);
       }
-      replyCallback = DistAggregateReplyCallback;
+      replyCallback = req->encodeReplyInBackground ? NULL : DistAggregateReplyCallback;
       timeoutCallback = (cursor->queryTimeoutPolicy == TimeoutPolicy_Fail)
           ? DistAggregateTimeoutFailCallback
           : DistCursorReadTimeoutReturnStrictCallback;
       timeoutMS = (rs_wall_clock_ms_t)capped;
     }
-    QueryRequestLimits_BeginCycle(
-        &req->base.limits, replyCallback ? QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT
-                                          : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+    QueryRequestLimits_BeginCycle(&req->base.limits, timeoutCallback
+                                                         ? QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT
+                                                         : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
     // Reused cursor AREQ: a prior read left the marker at PIPELINE/REPLY, so
     // reset it to QUEUE after selecting the new cycle's source; the BG job
     // advances it back to PIPELINE at pickup. A timed-out RETURN_STRICT read
@@ -2590,6 +2633,9 @@ int RSCursorReadCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
     // the blocked-client timer with reply/timeout callbacks.
     AREQ *req = Cursor_AREQ(cursor);
     RS_ASSERT(req != NULL);
+    req->encodeReplyInBackground = cursor->queryTimeoutPolicy == TimeoutPolicy_Fail &&
+                                   !CURSOR_IS_COORD(cursor->id) && !IsCoordinator(req) &&
+                                   !IsHybrid(req);
     RedisModuleCmdFunc replyCallback = NULL;
     RedisModuleCmdFunc timeoutCallback = NULL;
     rs_wall_clock_ms_t timeoutMS = 0;
@@ -2603,15 +2649,15 @@ int RSCursorReadCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
         // BeginCycle performs the per-read reset.
         req->base.async.requiresAggregateResultsSync = true;
       }
-      replyCallback = CursorReadReplyCallback;
+      replyCallback = req->encodeReplyInBackground ? NULL : CursorReadReplyCallback;
       timeoutCallback =
           cursor->queryTimeoutPolicy == TimeoutPolicy_Fail ? CursorReadTimeoutFailCallback
                                                            : CursorReadTimeoutReturnStrictCallback;
       timeoutMS = (rs_wall_clock_ms_t)cursor->queryTimeoutMS;
     }
-    QueryRequestLimits_BeginCycle(
-        &req->base.limits, replyCallback ? QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT
-                                          : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
+    QueryRequestLimits_BeginCycle(&req->base.limits, timeoutCallback
+                                                         ? QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT
+                                                         : QUERY_REQUEST_TIMEOUT_CLOCK_DEADLINE);
     // Reused cursor AREQ: a prior read left the marker at PIPELINE/REPLY, so
     // reset it to QUEUE after selecting the new cycle's source; cursorRead_ctx
     // advances it back to PIPELINE at pickup. A timed-out RETURN_STRICT read

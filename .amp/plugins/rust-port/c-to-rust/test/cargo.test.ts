@@ -11,7 +11,15 @@ import { mkdir, mkdtemp, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { benchFilter, judgeBenchmarks, judgeMiri, judgeMutants, isTestCommand } from '../cargo.ts';
+import type { Plan } from '../../core/plan.ts';
+import {
+  benchFilter,
+  cargoJudges,
+  judgeBenchmarks,
+  judgeMiri,
+  judgeMutants,
+  isTestCommand,
+} from '../cargo.ts';
 
 const RUNNERS = ['cargo test', 'cargo nextest run', './build.sh RUN_*'];
 
@@ -26,6 +34,66 @@ ${summary}`;
   assert.equal(judgeMiri(`${log.split('\n')[0]}\n${summary}`), undefined);
   // A command that never reached nextest, such as `true # miri`.
   assert.match(judgeMiri('')!, /ran no tests/);
+});
+
+test('an empty Miri suite needs explicit nextest opt-in and a real summary', async () => {
+  const summary = '     Summary [   0.000s] 0 tests run: 0 passed, 0 skipped';
+  const judge = (command: string, log = summary) =>
+    cargoJudges('', 5).miri({
+      check: { kind: 'miri', command, exitCode: 0, started: 0, ms: 0, log: '' },
+      log,
+      root: '',
+      plan: {} as Plan,
+    });
+  const command = 'cargo +nightly miri nextest run -p foreign_backend';
+  for (const option of ['--no-tests=pass', '--no-tests pass']) {
+    assert.equal((await judge(`${command} ${option}`)).problem, undefined, option);
+    assert.match((await judge(`${command} ${option}`, '')).problem!, /ran no tests/);
+    assert.match(
+      (await judge(`${command} ${option}`, ` SLOW [> 10.000s] (1/1) suite::test\n${summary}`))
+        .problem!,
+      /marked slow/,
+    );
+  }
+  for (const option of ['', '--no-tests=warn', '--no-tests=fail', '--no-tests=passing'])
+    assert.match((await judge(`${command} ${option}`)).problem!, /without opting into/, option);
+  // Filtered-out or ignored tests count as skipped: the command selected nothing.
+  const filtered = '     Summary [   0.000s] 0 tests run: 0 passed, 3 skipped';
+  assert.match((await judge(`${command} typo --no-tests=pass`, filtered)).problem!, /skipped 3/);
+  // Target selection and filtersets can leave tests out without counting them as skipped.
+  for (const option of [
+    "-E 'binary(typo)'",
+    '--filterset=package(other)',
+    '--lib',
+    '--test integration',
+    '--bins',
+    '--all-targets',
+  ])
+    assert.match(
+      (await judge(`${command} ${option} --no-tests=pass`)).problem!,
+      /can leave tests out/,
+      option,
+    );
+  // The opt-in and options are read from the whole command, so they cannot vouch for one of
+  // several runs.
+  const full = '     Summary [   1.000s] 2 tests run: 2 passed, 0 skipped';
+  for (const log of [`${full}\n${summary}`, `${summary}\n${full}`])
+    assert.match(
+      (await judge(`${command} && ${command}_b --no-tests=pass`, log)).problem!,
+      /one of 2 nextest runs/,
+    );
+  // Without a skipped count, nothing was skipped.
+  assert.equal(
+    (await judge(`${command} --no-tests=pass`, '     Summary [   0.000s] 0 tests run: 0 passed'))
+      .problem,
+    undefined,
+  );
+  // A non-empty run may skip tests and narrow its targets.
+  assert.equal(
+    (await judge(`${command} --lib`, '     Summary [   1.000s] 2 tests run: 2 passed, 3 skipped'))
+      .problem,
+    undefined,
+  );
 });
 
 test('a mutation run that finds no mutants covers nothing, so it fails', () => {
@@ -60,7 +128,7 @@ test('each group is judged by the ratio of its Rust and C medians', async () => 
   });
   assert.equal(
     (await judgeBenchmarks([dir], 0, 5)).problem,
-    'is slower than C beyond 1.05x: geo/radius 1.20x',
+    'is too slow compared with C: geo/radius 1.20x. Optimize the Rust and claim again.',
   );
   const { problem, report, measurements } = await judgeBenchmarks([dir], 0, 25);
   assert.equal(problem, undefined);
@@ -99,18 +167,13 @@ test('results from before the check, missing pairs and unreadable estimates fail
     'measured only one of `c` and `rust` for: scan, sort',
   );
   assert.match((await judgeBenchmarks([join(stale, 'nowhere')], 0, 5)).problem!, missing);
-  const broken = await criterion({ 'parse/c': median(1), 'parse/rust': '{"mean"' });
-  assert.equal(
-    (await judgeBenchmarks([broken], 0, 5)).problem,
-    'left unreadable Criterion estimates for: parse',
-  );
-  for (const estimate of ['"1"', '0', '-1', '1e999']) {
-    const invalid = await criterion({
-      'parse/c': median(1),
-      'parse/rust': `{"median":{"point_estimate":${estimate}}}`,
-    });
+  for (const rust of [
+    '{"mean"',
+    ...['"1"', '0', '-1', '1e999'].map((e) => `{"median":{"point_estimate":${e}}}`),
+  ]) {
+    const invalid = await criterion({ 'parse/c': median(1), 'parse/rust': rust });
     const result = await judgeBenchmarks([invalid], 0, 5);
-    assert.match(result.problem!, /unreadable Criterion estimates/);
+    assert.equal(result.problem, 'left unreadable Criterion estimates for: parse');
     assert.equal(result.report, undefined);
   }
 });

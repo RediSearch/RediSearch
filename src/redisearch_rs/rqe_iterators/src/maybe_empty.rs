@@ -18,7 +18,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place},
     empty::Empty,
 };
@@ -87,14 +87,6 @@ where
             MaybeEmptyOption::Some(it) => MaybeEmpty(MaybeEmptyOption::Some(f(it))),
         }
     }
-
-    /// Consume the iterator, if there is any, and return if so.
-    pub fn take_iterator(&mut self) -> Option<I> {
-        if let MaybeEmptyOption::Some(iterator) = std::mem::take(&mut self.0) {
-            return Some(iterator);
-        }
-        None
-    }
 }
 
 impl<'index, I> Default for MaybeEmpty<I>
@@ -111,12 +103,6 @@ where
 enum MaybeEmptyOption<I> {
     None(Empty),
     Some(I),
-}
-
-impl<I> Default for MaybeEmptyOption<I> {
-    fn default() -> Self {
-        MaybeEmptyOption::None(Empty)
-    }
 }
 
 impl<'index, I> RQEIterator<'index> for MaybeEmpty<I>
@@ -147,17 +133,6 @@ where
         match &mut self.0 {
             MaybeEmptyOption::None(empty) => empty.skip_to(doc_id),
             MaybeEmptyOption::Some(it) => it.skip_to(doc_id),
-        }
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        match &mut self.0 {
-            MaybeEmptyOption::None(empty) => empty.revalidate(spec),
-            MaybeEmptyOption::Some(it) => it.revalidate(spec),
         }
     }
 

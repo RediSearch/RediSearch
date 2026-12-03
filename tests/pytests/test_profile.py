@@ -2057,3 +2057,39 @@ def test_strict_profile_empty_channel_resp2():
 @skip(cluster=False)
 def test_strict_profile_empty_channel_resp3():
   _test_strict_profile_pending_shards(3, 2)
+
+
+@skip(cluster=True)
+def test_profile_lists_union_children_surviving_an_aborted_sibling(env):
+  """A union child whose term GC removed aborts when the query resumes; FT.PROFILE must still
+  list the children inserted after it.
+
+  The internal cursor keeps the iterator tree suspended between reads, so deleting the only
+  `aaa` document and running GC in between drops that term's index, and the next read resumes
+  the union without its first child.
+  """
+  conn = getConnectionByEnv(env)
+  env.expect('DEBUG', 'MARK-INTERNAL-CLIENT').ok()
+  env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+  conn.execute_command('HSET', 'doc1', 't', 'aaa')
+  conn.execute_command('HSET', 'doc2', 't', 'bbb')
+  conn.execute_command('HSET', 'doc3', 't', 'bbb')
+
+  res, cid, _ = env.cmd('_FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', 'aaa|bbb',
+                        'LOAD', 1, '@__key',
+                        '_SLOTS_INFO', generate_slots(), 'WITHCURSOR', 'COUNT', '1')
+  env.assertEqual(res, [1, ['__key', 'doc1']])
+  env.assertNotEqual(cid, 0)
+
+  env.assertEqual(conn.execute_command('DEL', 'doc1'), 1)
+  forceInvokeGC(env)
+
+  res, _, _ = env.cmd('_FT.CURSOR', 'READ', 'idx', cid)
+  env.assertEqual(res, [1, ['__key', 'doc2']],
+                  message='the surviving child keeps serving results')
+  profile = env.cmd('_FT.CURSOR', 'PROFILE', 'idx', cid)
+
+  shard = to_dict(profile[2][1][0])
+  union = to_dict(shard['Iterators profile'])
+  terms = [to_dict(child)['Term'] for child in union['Child iterators']]
+  env.assertEqual(terms, ['bbb'], message=union)

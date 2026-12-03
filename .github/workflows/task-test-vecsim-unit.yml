@@ -1,0 +1,252 @@
+name: Common Flow for VecSim Unit Tests
+
+# Documentation: https://redislabs.atlassian.net/wiki/spaces/DX/pages/3967844669/RediSearch+CI+refactor
+#
+# Reusable workflow that builds and runs the VecSim unit tests. VecSim units use
+# their own component build (bin/vecsim/) so their test-only definitions do not
+# affect the shipped module; nothing here depends on the module build from
+# `task-build.yml`. Callers should therefore start this job alongside the module
+# build rather than after it: compiling the VecSim test suite dominates the job,
+# and running it behind the module build would put it on the pipeline's
+# critical path.
+
+on:
+  workflow_call:
+    inputs:
+      san:
+        type: string
+      coverage:
+        type: boolean
+        default: false
+      test-timeout:
+        type: number
+        default: 120
+      fail-fast:
+        type: boolean
+        default: false
+        description: "If true, the workflow will terminate as soon as one test step fails."
+      # Resolved platform config — produced by task-get-config.yml at the
+      # pipeline level so this workflow doesn't redo it. Caller must supply.
+      name:
+        type: string
+        default: ''
+      container:
+        type: string
+        default: ''
+      env:
+        type: string
+        default: ''
+      install-mode:
+        type: string
+        default: ''
+      setup-script:
+        type: string
+        default: ''
+      post-setup-script:
+        type: string
+        default: ''
+      # Prebuilt container image (task-build-cached-container.yml outputs).
+      image:
+        type: string
+        default: ''
+      image-built:
+        description: "'true' when the prebuilt image is available; falls back to inputs.container otherwise."
+        type: string
+        default: 'false'
+
+env:
+  SETUP_RETRY_LOOP: |
+    SUCCESS=0
+    for i in 1 2 3 4 5; do
+      echo "Attempt $i of 5"
+      if {0}; then
+        echo "Setup succeeded"
+        SUCCESS=1
+        break
+      fi
+      if [ $i -lt 5 ]; then
+        echo "Setup failed, retrying in 30 seconds..."
+        sleep 30
+      fi
+    done
+    [ $SUCCESS -eq 1 ] || exit 1
+
+jobs:
+  common-flow:
+    name: VecSim unit tests on ${{ inputs.name }}
+    # Coverage lands on the Intel instance type so the Intel-only SVS code paths
+    # (LVQ, LeanVec) are exercised; see "Require an Intel CPU" in task-test.yml.
+    runs-on: ${{ (inputs.coverage && endsWith(inputs.env, '-u-x64-medium') && fromJSON(format('["{0}","ghr-ec2-instance-type:m6i.xlarge"]', inputs.env))) || inputs.env || vars.RUNS_ON || 'ubuntu-latest' }}
+    # Runner-local env is unavailable while GitHub creates the job container.
+    # Use the resolved runner label as the pre-container signal for GitHub-hosted
+    # mounts; runner-local env is not available yet.
+    container: ${{
+      inputs.container
+        && fromJSON(
+          format('{{"image":"{0}","options":"--user root {1} {2}"}}',
+            inputs.image-built == 'true' && inputs.image || inputs.container,
+            startsWith(inputs.container, 'alpine:') && (startsWith(inputs.env || vars.RUNS_ON || 'ubuntu-latest', 'ubuntu') && '-v /opt:/opt:rw,rshared -v /opt:/__e/node20:ro,rshared -v /opt:/__e/node24:ro,rshared' || '-v /opt/gha-alpine-node:/opt:rw -v /opt/gha-alpine-node:/__e/node20:ro -v /opt/gha-alpine-node:/__e/node24:ro') || '',
+            startsWith(inputs.env || vars.RUNS_ON || 'ubuntu-latest', 'ubuntu') && '-v /usr/share/dotnet:/host/usr/share/dotnet -v /usr/local/lib/android:/host/usr/local/lib/android -v /opt/ghc:/host/opt/ghc -v /opt/hostedtoolcache:/host/opt/hostedtoolcache' || '')
+        )
+      || null }}
+
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+
+    env:
+      IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+
+    defaults:
+      run:
+        shell: bash -l -eo pipefail {0}
+    steps:
+      - name: Install bash
+        if: startsWith(inputs.container, 'alpine:')
+        shell: sh -l -eo pipefail {0}
+        run: ${{ format(env.SETUP_RETRY_LOOP, 'apk add bash') }}
+
+      - name: Setup Dependencies
+        if: inputs.image-built != 'true' && inputs.setup-script
+        env:
+          SETUP_SCRIPT: ${{ inputs.setup-script }}
+        uses: redislabsdev/redisearch-ci-common/.github/actions/retry-command@v1
+        with:
+          command: eval "$SETUP_SCRIPT"
+
+      - name: Post-setup
+        if: inputs.post-setup-script
+        env:
+          POST_SETUP_SCRIPT: ${{ inputs.post-setup-script }}
+        run: eval "$POST_SETUP_SCRIPT"
+
+      - name: Full checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: recursive
+
+      - name: Free up disk space
+        uses: ./.github/actions/github-hosted-runner-cleanup
+      - name: Fix HOME Directory
+        if: ${{ inputs.image-built == 'true' && inputs.container }}
+        shell: bash
+        run: |
+          h=$(getent passwd "$(id -un)" | cut -d: -f6)
+          if [ "$h" = "$HOME" ]; then
+            echo "HOME fine: $HOME"
+            exit 0
+          fi
+          echo "HOME=$HOME was broken. Setting it to $h"
+          ls -ld "$HOME"
+          ls -ld "$h"
+          echo "USER: $USER"
+          echo "id: $(id)"
+          echo "HOME=$h" >> "$GITHUB_ENV"
+
+      - name: Configure Tracebit canary credentials
+        uses: ./.github/actions/tracebit-container
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          install-mode: ${{ inputs.install-mode }}
+          image-built: ${{ inputs.image-built }}
+          san: ${{ inputs.san }}
+          install-script: 'true'
+          github-token: ${{ github.token }}
+          sanitizer-setup: 'true'
+
+      - name: Setup LCOV
+        if: inputs.coverage
+        uses: ./.github/actions/setup-lcov
+
+      - name: Set Artifact Names
+        # Used by failure-path log upload below.
+        id: artifact-names
+        env:
+          SAN_LABEL: ${{ inputs.san == 'address' && 'sanitizer' || '' }}
+          COV_LABEL: ${{ inputs.coverage && 'coverage test' || '' }}
+          PLATFORM: ${{ inputs.container || inputs.env }}
+          ARCH: ${{ runner.arch }}
+        run: |
+          UNIQUE_ID="$RANDOM$RANDOM"
+          ARTIFACT_NAME=$(echo "${SAN_LABEL} ${COV_LABEL} ${PLATFORM} ${ARCH} vecsim unit - ${UNIQUE_ID}" | \
+                       sed -e 's/[":\/\\<>\|*?]/_/g' -e 's/__*/_/g' -e 's/^_//' -e 's/_$//')
+          echo "Artifact name: ${ARTIFACT_NAME}"
+          echo "name=${ARTIFACT_NAME}" >> $GITHUB_OUTPUT
+
+      - name: VecSim unit tests
+        id: vecsim_unit_tests
+        timeout-minutes: ${{ fromJSON(inputs.test-timeout) }}
+        continue-on-error: ${{ !inputs.fail-fast }}
+        env:
+          SAN: ${{ inputs.san }}
+          VECSIM_COVERAGE: ${{ inputs.coverage }}
+        run: |
+          if [[ "$VECSIM_COVERAGE" == "true" ]]; then
+            make vecsim-coverage
+          else
+            make vecsim-tests
+          fi
+
+      - name: Upload Test Logs (failure)
+        if: failure() || steps.vecsim_unit_tests.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Unit Test Logs ${{ steps.artifact-names.outputs.name }}
+          path: |
+            bin/vecsim/**/Testing/Temporary/**
+          if-no-files-found: ignore
+
+      - name: Collect failed-test-only logs
+        # Focused bundle for the PR triage workflow (it downloads
+        # "Failed Test Logs *").
+        if: ${{ steps.vecsim_unit_tests.outcome == 'failure' }}
+        run: |
+          set +e
+          DEST="failed-test-logs"
+          mkdir -p "$DEST"
+          find bin/vecsim -path '*/Testing/Temporary/*.log' -type f | while read -r log; do
+            mkdir -p "$DEST/$(dirname "$log")"
+            cp "$log" "$DEST/$log"
+          done
+
+          echo "Failed-test logs bundled: $(find "$DEST" -type f | wc -l)"
+          exit 0
+
+      - name: Upload Failed-Only Test Logs
+        # Guard kept in lockstep with "Collect failed-test-only logs" above.
+        if: ${{ steps.vecsim_unit_tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Failed Test Logs ${{ steps.artifact-names.outputs.name }}
+          path: failed-test-logs/
+          if-no-files-found: ignore
+
+      - name: Fail flow if tests failed
+        if: failure() || steps.vecsim_unit_tests.outcome == 'failure'
+        run: |
+          echo "VecSim tests: ${{ steps.vecsim_unit_tests.outcome }}"
+          exit 1
+
+      - name: Summarize branch coverage
+        if: inputs.coverage
+        run: |
+          python3 .github/scripts/coverage_summary.py \
+            --lcov "VecSim unit" bin/vecsim.info
+
+      - name: Import Codecov GPG public key
+        if: inputs.coverage
+        run: gpg --import .github/codecov_gpg.pub
+      - name: Upload VecSim unit coverage
+        if: inputs.coverage
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2 NOSONAR
+        with:
+          files: bin/vecsim.info
+          disable_search: true
+          flags: unit
+          fail_ci_if_error: ${{ env.IS_FORK_PR != 'true' }}
+          token: ${{ secrets.CODECOV_TOKEN }}

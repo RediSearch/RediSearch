@@ -17,11 +17,10 @@ import {
   sizeClass,
 } from '../diff.ts';
 
-const KINDS = {
-  classify: (path: string) => (/(^|\/)tests\//.test(path) ? 'test' : 'source'),
-} as const;
+const KINDS = { classify: (p: string) => (/(^|\/)tests\//.test(p) ? 'test' : 'source') } as const;
 const read = (diff: string) =>
   parseDiff(diff).map(({ path, added, removed }) => ({ path, added, removed }));
+const paths = (diff: string) => parseDiff(diff).map((f) => f.path);
 
 test('a diff is read file by file, ignoring hunk counts and lines that look like headers', () => {
   const git = `diff --git a/src/a.rs b/src/a.rs
@@ -73,10 +72,7 @@ diff --git a/build.sh b/build.sh
 old mode 100644
 new mode 100755
 `;
-  assert.deepEqual(
-    read(git).map((f) => f.path),
-    ['img/logo.png', 'src/empty.rs', 'build.sh'],
-  );
+  assert.deepEqual(paths(git), ['img/logo.png', 'src/empty.rs', 'build.sh']);
 });
 
 test('a reviewer patch with git file lines but no index line has headers, not content', () => {
@@ -95,10 +91,7 @@ similarity index 100%
 rename from src/old.rs
 rename to src/new_name.rs
 `;
-  assert.deepEqual(
-    read(git).map((f) => f.path),
-    ['src/new_name.rs'],
-  );
+  assert.deepEqual(paths(git), ['src/new_name.rs']);
 });
 
 test('a patch keeps its ID when rebased, and loses it when any line changes', () => {

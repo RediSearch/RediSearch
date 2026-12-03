@@ -34,7 +34,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome, UnionFullFlat,
+    ResumeOutcome, SkipToOutcome, UnionFullFlat,
     c2rust::CRQEIterator,
     interop::RQEIteratorWrapper,
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -213,6 +213,11 @@ impl<'query, Rf: Ref, I> RawUnionOpaque<'query, Rf, I> {
     pub fn child_at(&self, idx: usize) -> Option<&I> {
         delegate_variant_ref!(self, child_at, idx)
     }
+
+    /// Returns every child still held, skipping removed ones.
+    pub fn children(&self) -> Vec<&I> {
+        delegate_variant_ref!(self, children)
+    }
 }
 
 impl<'index, I: RQEIterator<'index>> UnionOpaque<'index, I> {
@@ -253,14 +258,6 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for UnionOpaque<'index,
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
         delegate_variant_ref_mut!(self, skip_to, doc_id)
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        delegate_variant_ref_mut!(self, revalidate, spec)
     }
 
     #[inline(always)]
@@ -360,20 +357,40 @@ where
         let num_children = self.num_children_total();
 
         if print_full {
-            let mut arr = map.kv_array(c"Child iterators");
-            for i in 0..num_children {
-                if let Some(child) = self.child_at(i) {
-                    let mut child_map = arr.map();
-                    let mut child_ctx = ctx.child_ctx();
-                    child.print_profile(&mut child_map, &mut child_ctx);
-                }
-            }
+            print_union_children(map, ctx, self.children());
         } else {
             let msg = format!("The number of iterators in the union is {num_children}");
             let msg_cstr = std::ffi::CString::new(msg).unwrap();
             map.kv_simple_string(c"Child iterators", &msg_cstr);
         }
     }
+}
+
+/// Print the `Child iterators` array of a union profile, one entry per child.
+pub(crate) fn print_union_children<'c, I: ProfilePrint + 'c>(
+    map: &mut redis_reply::MapBuilder<'_>,
+    ctx: &ProfilePrintCtx<'_>,
+    children: impl IntoIterator<Item = &'c I>,
+) {
+    let mut arr = map.kv_array(c"Child iterators");
+    for child in children {
+        let mut child_map = arr.map();
+        let mut child_ctx = ctx.child_ctx();
+        child.print_profile(&mut child_map, &mut child_ctx);
+    }
+}
+
+/// Print a bare union variant, for when it is printed outside a
+/// [`UnionOpaque`]. The variant does not know the query node type, so it
+/// prints no `Query type` and always lists its children in full.
+pub(crate) fn print_union_variant<'c, I: ProfilePrint + 'c>(
+    map: &mut redis_reply::MapBuilder<'_>,
+    ctx: &mut ProfilePrintCtx<'_>,
+    children: impl IntoIterator<Item = &'c I>,
+) {
+    map.kv_simple_string(c"Type", c"UNION");
+    ctx.print_optional_counters(map);
+    print_union_children(map, ctx, children);
 }
 
 /// Concrete [`RQEIteratorWrapper`] used to expose a [`UnionOpaque`] to C.

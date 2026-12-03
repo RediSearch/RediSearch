@@ -15,7 +15,7 @@ use query_error::QueryErrorCode;
 use query_term::RSQueryTerm;
 use rqe_core::FieldMask;
 use rqe_iterators::{
-    ConstantBound, RQEIteratorPrintable, TermScoringContext, c2rust::CRQEIterator,
+    ConstantBound, TermScoringContext, TypeErasedRQEIterator, c2rust::CRQEIterator,
     interop::RQEIteratorWrapper,
 };
 use search_disk::SearchDiskHandle;
@@ -52,7 +52,7 @@ pub(crate) fn new_term_iterator<'index>(
     num_docs: usize,
     needs_offsets: bool,
     scorer: Option<BuiltInScorer>,
-) -> Option<Box<dyn RQEIteratorPrintable<'index> + 'index>> {
+) -> Option<crate::EvalResult<'index>> {
     let view = NonNull::new(ctx.sctx().diskQueryView)
         .expect("query.sctx.diskQueryView is null for a disk-backed query");
     let scoring = scoring_context(&term, scorer, weight, avg_doc_len(ctx.spec()));
@@ -115,7 +115,7 @@ pub(crate) fn with_constant_bound<'index>(
     max_score: Option<f64>,
 ) -> EvalResult<'index> {
     match max_score {
-        Some(max_score) => Box::new(ConstantBound::new(leaf, max_score)),
+        Some(max_score) => TypeErasedRQEIterator::boxed(ConstantBound::new(leaf, max_score)),
         None => leaf,
     }
 }
@@ -134,7 +134,7 @@ pub(crate) unsafe fn with_constant_bound_c(
         return leaf;
     };
     // SAFETY: guaranteed by the caller.
-    let leaf: EvalResult<'_> = Box::new(unsafe { CRQEIterator::new(leaf) });
+    let leaf: EvalResult<'_> = TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(leaf) });
     // Lowered as a boxed trait object, the shape every disk leaf already has on the C side.
     RQEIteratorWrapper::boxed_new(with_constant_bound(leaf, Some(max_score)))
 }
