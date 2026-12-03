@@ -119,14 +119,17 @@ test('a nudge can be answered with a validated dispute verdict', async () => {
   assert.equal((await response).accept, true);
 });
 
-test('the nudge deadline bounds a missing second turn to two minutes', async (t) => {
+test('a nudged or submitted review must finish within two minutes', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { threads, end, seen } = amp();
-  const response = threads.ask('T-r', 'brief', { ...asked, timeoutMs: 90 * 60_000 });
-  end();
-  t.mock.timers.tick(120_000);
-  await assert.rejects(response, /after its nudge/);
-  assert.equal(seen.cancelled, 1);
+  for (const submitted of [false, true]) {
+    const { threads, end, submit, seen } = amp();
+    const response = threads.ask('T-r', 'brief', { ...asked, timeoutMs: 90 * 60_000 });
+    if (submitted) await submit({ findings: [] });
+    else end();
+    t.mock.timers.tick(120_000);
+    await assert.rejects(response, submitted ? /turn did not end/ : /after its nudge/);
+    assert.equal(seen.cancelled, 1);
+  }
 });
 
 test('aborting or timing out cancels the reviewer and clears its pending submission', async (t) => {

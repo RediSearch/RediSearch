@@ -17748,6 +17748,10 @@ function ampHost(amp, name) {
             let timer;
             const response = new Promise((resolve, fail) => {
                 reject = fail;
+                function deadline(ms, reason) {
+                    clearTimeout(timer);
+                    timer = setTimeout(() => fail(new Error(reason)), ms);
+                }
                 let nudged = false;
                 let submitted;
                 pending.set(thread, {
@@ -17755,8 +17759,7 @@ function ampHost(amp, name) {
                         if (submitted)
                             throw new Error('This review has already been submitted');
                         submitted = { value: validate(input) };
-                        clearTimeout(timer);
-                        timer = setTimeout(() => fail(new Error('Reviewer submitted but its turn did not end')), 120_000);
+                        deadline(120_000, 'Reviewer submitted but its turn did not end');
                     },
                     end(status) {
                         if (submitted && status === 'done') {
@@ -17768,14 +17771,12 @@ function ampHost(amp, name) {
                             return false;
                         }
                         nudged = true;
-                        clearTimeout(timer);
-                        timer = setTimeout(() => fail(new Error('Reviewer did not submit after its nudge')), 120_000);
+                        deadline(120_000, 'Reviewer did not submit after its nudge');
                         return true;
                     },
                 });
-                timer = setTimeout(() => fail(new Error('Reviewer submission timed out')), timeoutMs);
+                deadline(timeoutMs, 'Reviewer submission timed out');
             });
-            response.catch(() => { });
             const cancel = () => reject(signal.reason);
             signal.addEventListener('abort', cancel, { once: true });
             try {
