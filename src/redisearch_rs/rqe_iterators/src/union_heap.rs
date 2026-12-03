@@ -16,7 +16,7 @@ use std::ptr::NonNull;
 
 use crate::composite::FreeSuspendedShell;
 use crate::union::{
-    RebuildOutcome, SettleOutcome, rebuild_borrowed_entries, restore_gathered_metrics,
+    RebuildOutcome, SettleOutcome, rebuild_borrowed_entries, restore_gathered_yielded_values,
     result_is_borrowed_union,
 };
 use crate::utils::{DocIdMinHeap, HeapEntry};
@@ -242,9 +242,9 @@ where
         &mut self,
         original_last_doc_id: DocId,
     ) -> Result<SettleOutcome, RQEIteratorError> {
-        // A move to another document publishes that document's metrics, drained
+        // A move to another document publishes that document's yielded values, drained
         // afresh by the rebuild; staying put has to restore these.
-        let gathered = std::mem::take(&mut self.result.metrics);
+        let gathered = std::mem::take(&mut self.result.yielded_values);
 
         let Some(mut min) = self.heap.peek() else {
             self.is_eof = true;
@@ -298,7 +298,7 @@ where
                     "staying put must leave the position untouched",
                 );
 
-                restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+                restore_gathered_yielded_values::<QUICK_EXIT>(&mut self.result, gathered);
                 return Ok(SettleOutcome::Unchanged);
             }
 
@@ -327,7 +327,7 @@ where
                     "staying put must leave the position untouched",
                 );
 
-                restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+                restore_gathered_yielded_values::<QUICK_EXIT>(&mut self.result, gathered);
                 return Ok(SettleOutcome::Unchanged);
             }
 
@@ -359,7 +359,7 @@ where
         }
 
         if self.last_doc_id() == original_last_doc_id {
-            restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+            restore_gathered_yielded_values::<QUICK_EXIT>(&mut self.result, gathered);
             return Ok(SettleOutcome::Unchanged);
         }
 
@@ -511,14 +511,14 @@ where
         let result = &mut self.result;
         for_each_contributor(self.heap.as_slice(), min_id, |child_idx| {
             if let Some(child_result) = children[child_idx].current() {
-                let drained_metrics = std::mem::take(&mut child_result.metrics);
+                let drained_yielded_values = std::mem::take(&mut child_result.yielded_values);
                 let child_ptr: *const RSIndexResult<'index> = child_result;
                 // SAFETY: We need a raw pointer to decouple the borrow of the child's
                 // result from `&mut self.result`. This is sound because:
                 // 1. `self.children[i]` and `self.result` are disjoint fields — no aliasing.
                 // 2. The child is owned by `self`, so the 'index data remains valid.
                 let child_ref = unsafe { &*child_ptr };
-                result.push_borrowed(child_ref, drained_metrics);
+                result.push_borrowed(child_ref, drained_yielded_values);
             }
         });
     }
@@ -610,14 +610,14 @@ where
         self.result.doc_id = child.last_doc_id();
 
         if let Some(child_result) = child.current() {
-            let drained_metrics = std::mem::take(&mut child_result.metrics);
+            let drained_yielded_values = std::mem::take(&mut child_result.yielded_values);
             let child_ptr: *const RSIndexResult<'index> = child_result;
             // SAFETY: We need a raw pointer to decouple the borrow of the child's
             // result from `&mut self.result`. This is sound because:
             // 1. `self.children[i]` and `self.result` are disjoint fields — no aliasing.
             // 2. The child is owned by `self`, so the 'index data remains valid.
             let child_ref = unsafe { &*child_ptr };
-            self.result.push_borrowed(child_ref, drained_metrics);
+            self.result.push_borrowed(child_ref, drained_yielded_values);
         }
     }
 }
@@ -751,9 +751,9 @@ where
 ///
 /// A quick union reports a single child, and when no child changed, the
 /// rebuild of its entries has to keep that backer: re-picking is not neutral
-/// even among children on the same document. The backer's metrics were moved
+/// even among children on the same document. The backer's yielded values were moved
 /// into the union when it was picked, so a different backer would publish one
-/// child's entry beside another's metrics.
+/// child's entry beside another's yielded values.
 ///
 /// The backer is recognised by address; only the address is compared, so the
 /// stale entry is never read. The precondition that makes that match exact is
@@ -779,7 +779,7 @@ where
             // moved either (`resume_child_slot_in_place`). Every candidate is a live,
             // distinct object, and at most one of them sits at `backer`. A child breaking
             // that would at worst be mistaken for the backer — still a child on `doc_id`,
-            // so the entry stays sound and only the metrics are misattributed.
+            // so the entry stays sound and only the yielded values are misattributed.
             current.doc_id == doc_id && std::ptr::addr_eq(backer, &raw const *current)
         })
     })

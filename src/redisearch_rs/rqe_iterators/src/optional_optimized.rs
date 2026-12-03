@@ -595,7 +595,7 @@ where
         // `current()`/`read()`/`skip_to`, and on resume its `Suspended → Active`
         // reinterpretation would assert index borrows we cannot re-validate. Only
         // `data` is `Rf`-parametrized, so `kind() == Virtual` is the whole
-        // condition (`dmd`/`metrics` are not touched by the reinterpretation).
+        // condition (`dmd`/`yielded_values` are not touched by the reinterpretation).
         // Checked safely via `&self`, before `Box::into_raw`, so a violation just
         // drops `self`; we abort the resume rather than risk UB.
         if self.virt.kind() != RSResultKind::Virtual {
