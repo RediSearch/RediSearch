@@ -7,6 +7,15 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#![expect(dead_code, reason = "helpers shared by separate test binaries")]
+#![allow(
+    unused_imports,
+    reason = "each test binary uses a different subset of these fixture re-exports"
+)]
+
+redis_mock::mock_or_stub_missing_redis_c_symbols!();
+extern crate redisearch_rs;
+
 pub(crate) mod blocked;
 mod mock_enterprise_iterators;
 mod mock_iterator;
@@ -199,6 +208,15 @@ pub(crate) fn create_union_children(
     num_children: usize,
     base_result_set: &[u64],
 ) -> (Vec<Box<dyn RQEIterator<'static>>>, Vec<DocId>) {
+    // Keep a sparse tail and overlapping multiples, without quadratic rewind/seek
+    // work over long lists under interpretation. The child-count cases stay intact.
+    #[cfg(miri)]
+    let base_result_set = &base_result_set
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i < 3 || i + 1 == base_result_set.len())
+        .map(|(_, &id)| id)
+        .collect::<Vec<_>>();
     let mut expected = BTreeSet::new();
     let children: Vec<Box<dyn RQEIterator<'static>>> = (1..=num_children)
         .map(|i| {
