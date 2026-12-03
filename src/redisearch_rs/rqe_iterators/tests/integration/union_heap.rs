@@ -794,7 +794,11 @@ fn quick_resume_keeps_the_backer_it_reported() {
     fn backer_kind<'index>(union: &mut impl RQEIterator<'index>) -> RSResultKind {
         let current = union.current().expect("positioned on doc 20");
         assert_eq!(current.doc_id, 20);
-        assert_eq!(current.yielded_values.len(), 1, "the scored child's yielded value");
+        assert_eq!(
+            current.yielded_values.len(),
+            1,
+            "the scored child's yielded value"
+        );
         let aggregate = current.as_aggregate().expect("a union result");
         assert_eq!(aggregate.len(), 1, "quick mode reports one child");
         aggregate.get(0).expect("one entry").kind()
