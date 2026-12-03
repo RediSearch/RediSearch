@@ -274,7 +274,8 @@ fn union_full_heap_upholds_current_contract() {
 }
 
 mod via_resume {
-    use crate::resume_cases::{assert_paths_agree, drain};
+    use crate::resume::assert_paths_agree;
+    use crate::utils::drain_doc_ids as drain;
     use crate::utils::{Mock, MockIteratorError, MockRevalidateResult};
     use index_result::RSIndexResult;
     use rqe_iterators::{

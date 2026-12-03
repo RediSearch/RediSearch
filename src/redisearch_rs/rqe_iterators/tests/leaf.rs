@@ -7,7 +7,8 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-include!("integration/preamble.rs");
+#[path = "integration/utils/mod.rs"]
+mod utils;
 
 use rstest_reuse::template;
 

@@ -302,8 +302,7 @@ fn top_k_by_score(mut pairs: Vec<(DocId, f64)>, k: usize, ascending: bool) -> Ve
 #[test]
 fn filtered_top_k_over_interleaved_ranges_matches_brute_force() {
     // Odd ids take high values and even ids low ones, so ranges interleave.
-    let n_docs = if cfg!(miri) { 20 } else { 40 };
-    let pairs: Vec<(u64, f64)> = (1..=n_docs)
+    let pairs: Vec<(u64, f64)> = (1..=40)
         .map(|id| (id, (id % 2 * 100 + id) as f64))
         .collect();
     assert!(tree_from(&pairs).find(&full_range(true)).len() >= 2);
@@ -325,8 +324,7 @@ fn filtered_top_k_over_interleaved_ranges_matches_brute_force() {
 fn filtered_top_k_on_a_multivalue_field_matches_brute_force() {
     // Each doc's two values sit in different ranges.
     let mut tree = NumericRangeTree::new(false);
-    let n_docs = if cfg!(miri) { 20 } else { 60 };
-    for id in 1..=n_docs {
+    for id in 1..=60 {
         tree.add(id, id as f64, false, true, 0);
         tree.add(id, 200.0 - id as f64, false, true, 0);
     }
@@ -340,14 +338,14 @@ fn filtered_top_k_on_a_multivalue_field_matches_brute_force() {
             };
             let matching = child_ids
                 .iter()
-                .filter(|&&id| id <= n_docs)
+                .filter(|&&id| id <= 60)
                 .map(|&id| (id, best(id)));
             let expected = top_k_by_score(matching.collect(), 5, ascending);
             let source = NumericScoreSource::filtered(
                 &tree,
                 full_range(ascending),
                 RangeWindow::UNBOUNDED,
-                n_docs as usize,
+                60,
             )
             .with_range_batch_size(range_batch_size);
             let k = NonZeroUsize::new(5).unwrap();
@@ -422,8 +420,7 @@ fn filtered_retry_reaches_match_past_multivalue_inflated_ranges() {
     // k=1, and the only child match sits alone in the lowest leaf.
     let mut tree = NumericRangeTree::new(false);
     for d in 1..=4u64 {
-        let values_per_doc = if cfg!(miri) { 36 } else { 100 };
-        for j in 0..values_per_doc {
+        for j in 0..100u64 {
             tree.add(d, 1000.0 + (j as f64) * 100.0 + (d as f64), false, true, 0);
         }
     }

@@ -7,9 +7,11 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-include!("integration/preamble.rs");
+#[path = "integration/utils/mod.rs"]
+mod utils;
+
+#[path = "integration/utils/resume.rs"]
+mod resume;
 
 #[path = "integration/intersection.rs"]
 mod intersection;
-#[path = "integration/resume_cases.rs"]
-mod resume_cases;

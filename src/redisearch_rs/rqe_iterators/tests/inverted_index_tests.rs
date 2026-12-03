@@ -16,7 +16,8 @@
     )
 )]
 
-include!("integration/preamble.rs");
+#[path = "integration/utils/mod.rs"]
+mod utils;
 
 #[path = "integration/inverted_index/mod.rs"]
 mod inverted_index;

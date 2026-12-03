@@ -1765,12 +1765,12 @@ macro_rules! union_common_tests {
         /// matters because the abort/error teardown splits the child list at the
         /// failing index, and the mode matters because `QUICK_EXIT` takes settle
         /// branches the full union cannot reach.
-        #[rstest_reuse::apply(crate::resume_cases::child_resume_cases)]
+        #[rstest_reuse::apply(crate::resume::child_resume_cases)]
         fn revalidate_and_resume_agree_on_every_child_outcome(
             position: usize,
             outcome: MockRevalidateResult,
         ) {
-            use crate::resume_cases::{assert_paths_agree, children};
+            use crate::resume::{assert_paths_agree, children};
 
             let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
             let guard = mock_ctx.spec_read();

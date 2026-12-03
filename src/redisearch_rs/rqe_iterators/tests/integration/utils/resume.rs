@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use crate::utils::{Mock, MockRevalidateResult};
+use crate::utils::{Mock, MockRevalidateResult, drain_doc_ids as drain};
 use index_spec::IndexSpecReadGuard;
 use rqe_core::{DocId, FieldMask};
 use rqe_iterators::{
@@ -57,15 +57,6 @@ pub(crate) enum Outcome {
     Moved,
     Aborted,
     Failed,
-}
-
-/// Read an iterator to completion, collecting the document IDs it yields.
-pub(crate) fn drain<'index>(it: &mut impl RQEIterator<'index>) -> Vec<DocId> {
-    let mut seen = Vec::new();
-    while let Some(doc) = it.read().expect("read failed") {
-        seen.push(doc.doc_id);
-    }
-    seen
 }
 
 /// The result a parent emits after a move or keeps after an unchanged transition.

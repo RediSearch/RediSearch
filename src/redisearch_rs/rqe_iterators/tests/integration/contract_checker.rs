@@ -28,6 +28,22 @@ use rqe_iterators_test_utils::{
     ContractChecker, MockContext, assert_current_contract, assert_current_contract_via_skip_to,
 };
 
+const CONTRACT_DOCS: [DocId; 5] = [10, 20, 30, 50, 80];
+
+#[test]
+fn mock_upholds_current_contract() {
+    let mut it = crate::utils::Mock::new(CONTRACT_DOCS);
+    assert_eq!(assert_current_contract(&mut it), CONTRACT_DOCS);
+    assert_current_contract_via_skip_to(&mut it, 81);
+}
+
+#[test]
+fn mock_vec_upholds_current_contract() {
+    let mut it = crate::utils::MockVec::new(CONTRACT_DOCS.to_vec());
+    assert_eq!(assert_current_contract(&mut it), CONTRACT_DOCS);
+    assert_current_contract_via_skip_to(&mut it, 81);
+}
+
 #[test]
 fn well_behaved_iterator_passes_transparently() {
     let mut it = ContractChecker::new(IdListSorted::new(vec![10, 20, 30, 50, 80]));

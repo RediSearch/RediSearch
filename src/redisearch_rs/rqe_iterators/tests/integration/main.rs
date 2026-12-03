@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 #![cfg_attr(miri, allow(dead_code, unused_imports))]
-include!("preamble.rs");
+mod utils;
 
 mod c2rust;
 mod contract_checker;

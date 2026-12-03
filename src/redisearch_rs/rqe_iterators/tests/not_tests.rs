@@ -12,7 +12,8 @@
     expect(unused_imports, reason = "imports for tests unavailable under Miri")
 )]
 
-include!("integration/preamble.rs");
+#[path = "integration/utils/mod.rs"]
+mod utils;
 
 #[path = "integration/not.rs"]
 mod not;

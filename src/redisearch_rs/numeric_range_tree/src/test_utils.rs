@@ -85,12 +85,11 @@ pub fn build_large_tree() -> NumericRangeTree {
 /// Returns `(tree, next_doc_id)` where `tree` has `num_leaves() == 1` and
 /// `tree.add(next_doc_id, next_doc_id as f64, false, 0)` will trigger a split.
 pub fn build_tree_at_split_edge() -> (NumericRangeTree, u64) {
-    // Grow once to discover the boundary, then rebuild just the pre-split tree.
-    // Rebuilding every prefix would make fixture construction quadratic.
-    let mut tree = NumericRangeTree::new(false);
+    // Find the smallest n where build_tree(n) first causes a split.
+    // SPLIT_TRIGGER is an upper bound, so this terminates quickly.
     let mut n = 1u64;
     loop {
-        tree.add(n, n as f64, false, false, 0);
+        let tree = build_tree(n, false, 0);
         if tree.num_leaves() > 1 {
             let tree = build_tree(n - 1, false, 0);
             assert_eq!(

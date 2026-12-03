@@ -16,8 +16,10 @@ use index_result::{RSIndexResult, RSOffsetSlice};
 
 /// Use the real codec with smaller blocks so interpreted fixtures can cross the same
 /// block boundaries without filling production-sized blocks.
+#[cfg(miri)]
 pub struct SmallBlocks<E, const ENTRIES: u16>(std::marker::PhantomData<E>);
 
+#[cfg(miri)]
 impl<E: crate::Encoder, const ENTRIES: u16> SmallBlocks<E, ENTRIES> {
     /// Keep the fixture's encoded blocks but use the original codec's index type,
     /// so readers that require a concrete encoding can read it too.
@@ -32,6 +34,7 @@ impl<E: crate::Encoder, const ENTRIES: u16> SmallBlocks<E, ENTRIES> {
     }
 }
 
+#[cfg(miri)]
 impl<E: crate::Encoder, const ENTRIES: u16> crate::Encoder for SmallBlocks<E, ENTRIES> {
     type Delta = E::Delta;
     const ALLOW_DUPLICATES: bool = E::ALLOW_DUPLICATES;
@@ -50,6 +53,7 @@ impl<E: crate::Encoder, const ENTRIES: u16> crate::Encoder for SmallBlocks<E, EN
     }
 }
 
+#[cfg(miri)]
 impl<E: crate::DecodedBy, const ENTRIES: u16> crate::DecodedBy for SmallBlocks<E, ENTRIES> {
     type Decoder = E::Decoder;
 }

@@ -218,10 +218,7 @@ fn test_find_windowed_with_fewer_matches_than_limit() {
     // gap between them wide enough that the split value lands inside it.
     let mut tree = NumericRangeTree::new(false);
     let mut doc: u64 = 1;
-    // One full value cycle still splits the two clusters; repeating it only
-    // adds duplicate values to the same leaves under interpretation.
-    let repeats = if cfg!(miri) { 50 } else { 500 };
-    for i in 0..repeats {
+    for i in 0..500u64 {
         tree.add(doc, 5.0 + (i % 50) as f64 * 0.08, false, false, 0);
         doc += 1;
         tree.add(doc, 21.0 + (i % 50) as f64 * 0.08, false, false, 0);

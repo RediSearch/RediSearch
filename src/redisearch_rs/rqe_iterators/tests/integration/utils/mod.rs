@@ -7,6 +7,15 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#![expect(
+    dead_code,
+    unused_imports,
+    reason = "helpers shared by separate test binaries"
+)]
+
+redis_mock::mock_or_stub_missing_redis_c_symbols!();
+extern crate redisearch_rs;
+
 pub(crate) mod blocked;
 mod mock_enterprise_iterators;
 mod mock_iterator;

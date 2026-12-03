@@ -1494,7 +1494,8 @@ fn revalidate_at_eof_ignores_a_substituted_result() {
 
 mod via_resume {
     use super::*;
-    use crate::resume_cases::{Outcome, assert_paths_agree, children, drain};
+    use crate::resume::{Outcome, assert_paths_agree, children};
+    use crate::utils::drain_doc_ids as drain;
     use rqe_iterators::{ResumeOutcome, TypeErasedRQEIterator};
     use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
 
@@ -2675,7 +2676,7 @@ mod via_resume {
     /// `revalidate` and `resume` must agree on every child outcome at every
     /// position; the position matters because the error teardown splits the
     /// children at the failing index.
-    #[rstest_reuse::apply(crate::resume_cases::child_resume_cases)]
+    #[rstest_reuse::apply(crate::resume::child_resume_cases)]
     fn revalidate_and_resume_agree_on_every_child_outcome(
         position: usize,
         outcome: MockRevalidateResult,
