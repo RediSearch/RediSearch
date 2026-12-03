@@ -407,6 +407,13 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     RedisModule_Reply_MapEnd(reply);
   }
 
+  // Without sp->gc as well: a search-no-gc node keeps the overrides for a node that collects.
+  // A TEMPORARY index takes none, so it has nothing to report.
+  if (!(sp->flags & Index_Temporary)) {
+    RedisModule_Reply_SimpleString(reply, "gc_settings");
+    IndexGCSettings_RenderInfo(reply, &sp->gcSettings, isDisk);
+  }
+
   Cursors_RenderStats(&g_CursorsList, &g_CursorsListCoord, sp, reply);
 
   // Unlock spec

@@ -87,6 +87,15 @@ int IndexGCSettings_RdbLoad(RedisModuleIO *rdb, IndexGCSettings *settings);
 // indexes it holds.
 void IndexGCSettings_ReportSkipped(void);
 
+struct RedisModule_Reply;
+
+// Replies with FT.INFO's gc_settings map: for each setting, keyed by its GC SET keyword in
+// lowercase, a map of its `override`, null when unset, and its `effective` value. Disk GC ignores
+// the overrides and the policy, so for a disk index `effective` is the search-fork-gc-* value it
+// reads.
+void IndexGCSettings_RenderInfo(struct RedisModule_Reply *reply, const IndexGCSettings *settings,
+                                bool disk);
+
 #ifdef __cplusplus
 }
 #endif

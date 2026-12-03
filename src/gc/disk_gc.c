@@ -143,8 +143,6 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
         forced->outcome = GC_FORCED_RUN_COMPACT_ALL_INCOMPLETE;
       }
     }
-
-    gc->intervalSec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
   } else if (forced && forced->compactAll) {
     forced->outcome = GC_FORCED_RUN_COMPACT_ALL_INCOMPLETE;
   }
@@ -242,10 +240,11 @@ static void getStatsCb(void *gcCtx, InfoGCStats *out) {
   out->lastRunTimeMs = (long long)atomic_load(&gc->lastRunTimeMs);
 }
 
+// Read at each arm, so FT.INFO's effective interval is the one the next timer uses.
 static GCTimerPlan nextTimerCb(void *ctx) {
-  const DiskGC *gc = ctx;
-  return (GCTimerPlan){.kind = GC_TIMER_RUN_INTERVAL,
-                       .intervalMs = GC_IntervalSecToMs(gc->intervalSec)};
+  (void)ctx;
+  const size_t sec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
+  return (GCTimerPlan){.kind = GC_TIMER_RUN_INTERVAL, .intervalMs = GC_IntervalSecToMs(sec)};
 }
 
 static bool indexExistsCb(void *ctx) {
@@ -276,7 +275,6 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
       .logicallyDeleted = 0,
   };
   recordLogicalDeletes(gc, (size_t)restoredDeletes);
-  gc->intervalSec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
 
   callbacks->onTerm = onTerminateCb;
   callbacks->periodicCallback = periodicCb;
