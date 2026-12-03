@@ -281,6 +281,46 @@ fn a_document_needing_more_ordinals_than_are_left_is_rejected_whole() {
 }
 
 #[test]
+fn a_bad_record_is_reported_before_exhausted_ordinals() {
+    let mut index = CompositeIndex::with_max_ordinal(&[Tag, Numeric], false, 1).unwrap();
+    assert_eq!(
+        index.index_document(
+            1,
+            &[
+                &[tag("a"), num(1.0)],
+                &[tag("b"), num(2.0)],
+                &[tag("c"), num(f64::NAN)]
+            ]
+        ),
+        Err(IndexError::NotANumber {
+            record: 2,
+            attribute: 1
+        })
+    );
+    assert_eq!(index.num_records(), 0);
+    assert!(index.dictionary(0).unwrap().is_empty());
+}
+
+#[test]
+fn new_values_take_ordinals_in_the_order_of_first_use() {
+    let mut index = CompositeIndex::new(&[Tag, Tag], false).unwrap();
+    index
+        .index_document(
+            1,
+            &[
+                &[tag("b"), tag("y")],
+                &[tag("a"), tag("y")],
+                &[tag("b"), tag("x")],
+            ],
+        )
+        .unwrap();
+    let first = index.dictionary(0).unwrap();
+    assert_eq!((first.get(b"b"), first.get(b"a")), (Some(1), Some(2)));
+    let second = index.dictionary(1).unwrap();
+    assert_eq!((second.get(b"y"), second.get(b"x")), (Some(1), Some(2)));
+}
+
+#[test]
 fn each_tag_attribute_runs_out_of_ordinals_on_its_own() {
     let mut index = CompositeIndex::with_max_ordinal(&[Tag, Tag], false, 1).unwrap();
     index.index_document(1, &[&[tag("a"), tag("x")]]).unwrap();

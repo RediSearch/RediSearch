@@ -7,10 +7,12 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+
+use ahash::RandomState;
 
 use inverted_index::DocLiveness;
-use inverted_index::codec::tuple::{KeyError, KeyShape, Slot, SlotKind};
+use inverted_index::codec::tuple::{KeyError, KeyShape, SlotKind, encode_f64};
 use numeric_range_tree::{
     CompactIfSparseResult, NodeIndex, SingleNodeGcResult, TupleKey, TupleRangeTree,
 };
@@ -54,6 +56,14 @@ pub struct Stats {
     pub distinct_prefixes: usize,
     /// Bytes the field uses: the tree, the dictionaries and the combinations.
     pub memory: usize,
+}
+
+/// A document [`CompositeIndex::resolve_document`] accepted, not written yet.
+struct ResolvedDocument<'a> {
+    /// One key per record, in record order.
+    keys: Vec<TupleKey>,
+    /// Per attribute, the values to intern, in the order of the ordinals `keys` give them.
+    new_values: Vec<Vec<&'a [u8]>>,
 }
 
 /// The index of a COMPOSITE field: one [`TupleRangeTree`] for the whole field, and one
@@ -180,6 +190,20 @@ impl CompositeIndex {
     /// The first record of the wrong shape or type, or the first TAG attribute that has
     /// fewer ordinals left than the document has new values for it.
     pub fn check_document(&self, records: &[Record<'_>]) -> Result<(), IndexError> {
+        self.resolve_document(records).map(drop)
+    }
+
+    /// The keys of a document's records, each TAG value looked up once: a new value gets
+    /// the ordinal it will be interned under, so nothing is written until the whole
+    /// document is known to fit.
+    ///
+    /// # Errors
+    ///
+    /// See [`check_document`](Self::check_document).
+    fn resolve_document<'a>(
+        &self,
+        records: &[Record<'a>],
+    ) -> Result<ResolvedDocument<'a>, IndexError> {
         for (r, record) in records.iter().enumerate() {
             if record.len() != self.shape.len() {
                 return Err(IndexError::WrongArity {
@@ -207,24 +231,54 @@ impl CompositeIndex {
                 }
             }
         }
-        // Every new value takes the next ordinal: a document whose new values would not
-        // fit is rejected before anything is written.
-        for (attribute, dictionary) in self.dictionaries.iter().enumerate() {
-            let Some(dictionary) = dictionary else {
-                continue;
-            };
-            let new: BTreeSet<&[u8]> = records
-                .iter()
-                .filter_map(|record| match record[attribute] {
-                    Value::Tag(value) if dictionary.get(value).is_none() => Some(value),
-                    _ => None,
-                })
-                .collect();
-            if !dictionary.has_room_for(new.len()) {
+
+        let len = self.shape.len();
+        let mut new_values: Vec<Vec<&'a [u8]>> = vec![Vec::new(); len];
+        let mut pending: Vec<HashMap<&'a [u8], u64, RandomState>> = (0..len)
+            .map(|_| HashMap::with_hasher(RandomState::new()))
+            .collect();
+        let mut keys = Vec::with_capacity(records.len());
+        for (r, record) in records.iter().enumerate() {
+            let mut raw = [0u64; KeyShape::MAX_SLOTS];
+            for (attribute, value) in record.iter().enumerate() {
+                raw[attribute] = match *value {
+                    Value::Tag(tag) => {
+                        let dictionary = self.dictionaries[attribute]
+                            .as_ref()
+                            .expect("a TAG value is checked to sit on a TAG attribute");
+                        match dictionary.get(tag) {
+                            Some(ordinal) => u64::from(ordinal),
+                            None => {
+                                let new = &mut new_values[attribute];
+                                let next = dictionary.next_ordinal() + new.len() as u64;
+                                let ordinal = *pending[attribute].entry(tag).or_insert_with(|| {
+                                    new.push(tag);
+                                    next
+                                });
+                                // Past the last ordinal only when the document is rejected
+                                // below, which discards its keys.
+                                ordinal.min(u64::from(u32::MAX))
+                            }
+                        }
+                    }
+                    // `+ 0.0` stores `-0.0` as the `0.0` the numeric encoding makes of it.
+                    Value::Numeric(n) => encode_f64(n + 0.0),
+                };
+            }
+            let key = TupleKey::from_raw(self.shape, &raw[..len])
+                .map_err(|source| IndexError::InvalidKey { record: r, source })?;
+            keys.push(key);
+        }
+
+        for (attribute, (dictionary, new)) in self.dictionaries.iter().zip(&new_values).enumerate()
+        {
+            if let Some(dictionary) = dictionary
+                && !dictionary.has_room_for(new.len())
+            {
                 return Err(IndexError::OrdinalsExhausted { attribute });
             }
         }
-        Ok(())
+        Ok(ResolvedDocument { keys, new_values })
     }
 
     /// Index every record of the document `doc_id`, or none: a document that
@@ -241,34 +295,23 @@ impl CompositeIndex {
         doc_id: DocId,
         records: &[Record<'_>],
     ) -> Result<IndexDelta, IndexError> {
-        self.check_document(records)?;
+        let ResolvedDocument {
+            mut keys,
+            new_values,
+        } = self.resolve_document(records)?;
         // Checked before anything is interned: a skipped document must not use ordinals.
         if doc_id < self.tree.last_doc_id() {
             return Ok(IndexDelta::default());
         }
-
-        let mut keys = Vec::with_capacity(records.len());
-        for (r, record) in records.iter().enumerate() {
-            let mut slots = [Slot::Numeric(0.0); KeyShape::MAX_SLOTS];
-            for (attribute, value) in record.iter().enumerate() {
-                slots[attribute] = match *value {
-                    Value::Tag(tag) => {
-                        let dictionary = self.dictionaries[attribute]
-                            .as_mut()
-                            .expect("a TAG value is checked to sit on a TAG attribute");
-                        let ordinal = dictionary
-                            .intern(tag)
-                            .ok_or(IndexError::OrdinalsExhausted { attribute })?;
-                        Slot::Tag(ordinal)
-                    }
-                    // `+ 0.0` stores `-0.0` as the `0.0` the numeric encoding makes of it.
-                    Value::Numeric(n) => Slot::Numeric(n + 0.0),
-                };
+        for (dictionary, new) in self.dictionaries.iter_mut().zip(new_values) {
+            for value in new {
+                dictionary
+                    .as_mut()
+                    .expect("only a TAG attribute has new values")
+                    .insert_new(value);
             }
-            let key = TupleKey::new(&slots[..self.shape.len()])
-                .map_err(|source| IndexError::InvalidKey { record: r, source })?;
-            keys.push(key);
         }
+
         // One entry per distinct key: a record repeated in a document adds nothing.
         keys.sort_unstable();
         keys.dedup();

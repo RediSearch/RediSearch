@@ -7,7 +7,8 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::collections::BTreeMap;
+use ahash::RandomState;
+use hashbrown::HashTable;
 
 /// The ordinals of one TAG attribute: each value its records use, mapped to the number its
 /// key slot holds.
@@ -19,20 +20,20 @@ use std::collections::BTreeMap;
 ///
 /// The dictionary also counts the records each value has, so that garbage collection can
 /// tell a value no record uses any more. Such a value keeps its entry, and so its ordinal:
-/// dropping the mapping would need a way from an ordinal back to its value, and would only
-/// save the value's bytes, while a value that comes back reuses its own ordinal, which no
-/// other value ever holds. A query for it finds no record either way.
+/// dropping it would only save the value's bytes, while a value that comes back reuses its
+/// own ordinal, which no other value ever holds. A query for it finds no record either way.
 #[derive(Debug)]
 pub struct Dictionary {
-    /// Value to ordinal, in byte order, so that the values with a given prefix are one range.
-    by_value: BTreeMap<Box<[u8]>, u32>,
-    /// The records of each value, at the position of its ordinal less one: ordinals are
-    /// handed out in order, so this holds one count per ordinal issued.
+    /// The value of each ordinal, at the position of the ordinal less one: ordinals are
+    /// handed out in order, so this holds one value per ordinal issued.
+    values: Vec<Box<[u8]>>,
+    /// The ordinals, keyed by the hash of their value.
+    by_value: HashTable<u32>,
+    hasher: RandomState,
+    /// The records of each value, at the position of its ordinal less one.
     records: Vec<u64>,
     /// The values with at least one record.
     live: usize,
-    /// How many ordinals have been handed out. The next one is `issued + 1`.
-    issued: u32,
     /// The largest ordinal the dictionary hands out: [`u32::MAX`], lowered by tests.
     max_ordinal: u32,
 }
@@ -40,10 +41,11 @@ pub struct Dictionary {
 impl Default for Dictionary {
     fn default() -> Self {
         Self {
-            by_value: BTreeMap::new(),
+            values: Vec::new(),
+            by_value: HashTable::new(),
+            hasher: RandomState::new(),
             records: Vec::new(),
             live: 0,
-            issued: 0,
             max_ordinal: u32::MAX,
         }
     }
@@ -61,8 +63,14 @@ impl Dictionary {
     }
 
     /// The number of distinct values interned.
-    pub fn len(&self) -> usize {
-        self.by_value.len()
+    pub const fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// How many ordinals have been handed out. The next one is this plus one.
+    const fn issued(&self) -> u32 {
+        // `values` holds one value per ordinal, and ordinals are `u32`s.
+        self.values.len() as u32
     }
 
     /// The number of values with at least one record.
@@ -112,42 +120,74 @@ impl Dictionary {
     }
 
     /// Whether no value has been interned.
-    pub fn is_empty(&self) -> bool {
-        self.by_value.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.values.is_empty()
     }
 
     /// The ordinal of `value`, if it has been interned.
     pub fn get(&self, value: &[u8]) -> Option<u32> {
-        self.by_value.get(value).copied()
+        let hash = self.hasher.hash_one(value);
+        self.by_value
+            .find(hash, |&ordinal| &*self.values[ordinal as usize - 1] == value)
+            .copied()
+    }
+
+    /// The ordinal the next new value gets, past [`u32::MAX`] once none is left.
+    pub fn next_ordinal(&self) -> u64 {
+        u64::from(self.issued()) + 1
     }
 
     /// Whether `n` more values can be interned before the ordinals run out.
     pub fn has_room_for(&self, n: usize) -> bool {
-        u64::from(self.issued).saturating_add(n as u64) <= u64::from(self.max_ordinal)
+        u64::from(self.issued()).saturating_add(n as u64) <= u64::from(self.max_ordinal)
     }
 
     /// The ordinal of `value`, interning it under the next ordinal if it is new. `None`
     /// once every ordinal has been handed out.
     pub fn intern(&mut self, value: &[u8]) -> Option<u32> {
-        if let Some(&ordinal) = self.by_value.get(value) {
+        if let Some(ordinal) = self.get(value) {
             return Some(ordinal);
         }
         if !self.has_room_for(1) {
             return None;
         }
-        self.issued += 1;
+        Some(self.insert_new(value))
+    }
+
+    /// Intern `value`, which must not be interned yet, under the next ordinal, and return
+    /// it.
+    ///
+    /// # Panics
+    ///
+    /// When no ordinal is left; see [`Dictionary::has_room_for`].
+    pub fn insert_new(&mut self, value: &[u8]) -> u32 {
+        assert!(self.has_room_for(1), "no ordinal is left");
+        debug_assert!(self.get(value).is_none(), "the value is interned already");
+        let Self {
+            values,
+            by_value,
+            hasher,
+            ..
+        } = self;
+        let hash = hasher.hash_one(value);
+        values.push(value.into());
+        let ordinal = values.len() as u32;
+        by_value.insert_unique(hash, ordinal, |&o| {
+            hasher.hash_one(&*values[o as usize - 1])
+        });
         self.records.push(0);
-        self.by_value.insert(value.into(), self.issued);
-        Some(self.issued)
+        ordinal
     }
 
     /// Heap and inline bytes the dictionary uses, approximately.
     pub fn memory_usage(&self) -> usize {
-        let value_bytes: usize = self.by_value.keys().map(|v| v.len()).sum();
-        let entry = std::mem::size_of::<Box<[u8]>>() + std::mem::size_of::<u32>();
+        let value_bytes: usize = self.values.iter().map(|v| v.len()).sum();
+        // A table slot is the ordinal and one control byte.
+        let slot = std::mem::size_of::<u32>() + 1;
         std::mem::size_of::<Self>()
             + value_bytes
-            + self.by_value.len() * entry
+            + self.values.capacity() * std::mem::size_of::<Box<[u8]>>()
+            + self.by_value.capacity() * slot
             + self.records.capacity() * std::mem::size_of::<u64>()
     }
 }
@@ -228,10 +268,12 @@ mod tests {
     }
 
     #[test]
-    fn the_last_u32_ordinal_is_usable() {
+    fn room_counts_every_ordinal_up_to_the_last_u32() {
         let mut dictionary = Dictionary::default();
-        dictionary.issued = u32::MAX - 1;
-        assert_eq!(dictionary.intern(b"last"), Some(u32::MAX));
-        assert_eq!(dictionary.intern(b"more"), None);
+        dictionary.intern(b"a");
+        dictionary.intern(b"b");
+        let left = usize::try_from(u32::MAX - 2).unwrap();
+        assert!(dictionary.has_room_for(left));
+        assert!(!dictionary.has_room_for(left + 1));
     }
 }

@@ -17,6 +17,8 @@ workspace = true
 build_utils.workspace = true
 
 [dependencies]
+ahash.workspace = true
+hashbrown.workspace = true
 inverted_index.workspace = true
 numeric_range_tree.workspace = true
 rqe_core.workspace = true
