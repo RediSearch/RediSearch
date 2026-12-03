@@ -15974,7 +15974,7 @@ function engine(o) {
     const stages = profile.stages.map((s) => s.name);
     const { toolName: tool } = host;
     const prefix = `[${profile.name}]`;
-    const guidance = (phase) => `Load ${o.skills[phase]}.`;
+    const guidance = (skill) => `Load ${profile.name}:${skill}.`;
     // The job's stage order is the profile's: every plan is recorded in it, and a state written
     // before that rule is brought into it when loaded.
     const inStageOrder = (plan) => {
@@ -15991,7 +15991,7 @@ function engine(o) {
     const operations = [
         {
             name: 'plan',
-            description: `${guidance('plan')} Record or amend the plan. Blocks for design review and returns findings. Amending invalidates admissions, not the budget.`,
+            description: `${guidance('planning')} Record or amend the plan. Blocks for design review and returns findings. Amending invalidates admissions, not the budget.`,
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
             run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
@@ -16021,12 +16021,12 @@ function engine(o) {
                 if (state.job.planReviewed !== state.job.planHash)
                     await reviewDesign(state, base, signal);
                 await save(state);
-                return newFindingsMessage(state, `${summary(state)} ${guidance('claim')}`);
+                return newFindingsMessage(state, `${summary(state)} ${guidance('claiming')}`);
             }),
         },
         {
             name: 'claim',
-            description: `${guidance('claim')} Claim a committed, checked-out stage revision. Blocks for checks and review; publishes on admission and returns findings.`,
+            description: `${guidance('claiming')} Claim a committed, checked-out stage revision. Blocks for checks and review; publishes on admission and returns findings.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -16051,7 +16051,7 @@ function engine(o) {
         },
         {
             name: 'close',
-            description: `${guidance('findings')} Close a reviewer finding or comment with evidence. A confirmed finding's no-change needs reviewer acceptance or a human ruling. Checks and CI close themselves.`,
+            description: `${guidance('resolving-findings')} Close a reviewer finding or comment with evidence. A confirmed finding's no-change needs reviewer acceptance or a human ruling. Checks and CI close themselves.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -16103,7 +16103,7 @@ function engine(o) {
         },
         {
             name: 'retro',
-            description: `${guidance('retro')} Record an evidence-backed postmortem after all stages are admitted, findings closed and CI green. Finishes the job.`,
+            description: `${guidance('retrospecting')} Record an evidence-backed postmortem after all stages are admitted, findings closed and CI green. Finishes the job.`,
             schema: { type: 'object', properties: RETRO_SCHEMA, required: Object.keys(RETRO) },
             run: (input, thread) => withOwnedJob(tool('retro'), thread, async (state) => {
                 const pending = await collectFeedback(state);
@@ -16130,11 +16130,11 @@ function engine(o) {
         },
         {
             name: 'findings',
-            description: `${guidance('findings')} List every outstanding finding.`,
+            description: `${guidance('resolving-findings')} List every outstanding finding.`,
             schema: { type: 'object', properties: {} },
             run: (_, thread) => withOwnedJob(tool('findings'), thread, async (state) => {
                 const listed = formatFindings(outstanding(state), tool('close'));
-                return `${summary(state)}\n\n${listed ? `${guidance('findings')}\n${listed}` : 'No outstanding findings.'}`;
+                return `${summary(state)}\n\n${listed ? `${guidance('resolving-findings')}\n${listed}` : 'No outstanding findings.'}`;
             }),
         },
     ];
@@ -16198,7 +16198,7 @@ function engine(o) {
             await save(state);
             return {
                 continue: done(state)
-                    ? `Every stage is admitted, findings closed and CI green. ${guidance('retro')} Write the retrospective with ${tool('retro')}.`
+                    ? `Every stage is admitted, findings closed and CI green. ${guidance('retrospecting')} Write the retrospective with ${tool('retro')}.`
                     : `Continue the ${profile.name} job.`,
             };
         });
@@ -16602,7 +16602,7 @@ function engine(o) {
         const findings = `Findings: ${fresh.length} new, ${total} outstanding (${tool('findings')} lists all).`;
         return [
             `${headline} ${findings}`,
-            fresh.length ? guidance('findings') : '',
+            fresh.length ? guidance('resolving-findings') : '',
             formatFindings(fresh, tool('close')),
         ]
             .filter(Boolean)
@@ -16613,9 +16613,6 @@ function engine(o) {
         debug,
         startTurn,
         endTurn,
-        async ownsThread(thread) {
-            return (await loadQuietly())?.job.owner === thread;
-        },
         async summary() {
             const state = await load();
             return state && summary(state);
@@ -17669,12 +17666,6 @@ const profile = {
  */
 const PLUGIN = '.amp/plugins/rust-port/';
 const WORKER = 'rust-port-worker';
-const SKILLS = {
-    plan: 'planning',
-    claim: 'claiming',
-    findings: 'resolving-findings',
-    retro: 'retrospecting',
-};
 const isThread = (id) => id.startsWith('T-');
 function threadID(id) {
     if (!isThread(id))
@@ -17780,13 +17771,12 @@ async function plugin (amp) {
     const port = engine({
         ...{ root, dir: join(root, '.amp', profile.name), profile, host: threads, vcs: gitVcs(root) },
         forge: (repository) => github({ root, repository, ci }),
-        skills: Object.fromEntries(Object.entries(SKILLS).map(([phase, name]) => [phase, `${profile.name}:${name}`])),
         log: (message) => amp.logger.log(message),
         saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
         disposed: disposed.signal,
     });
     const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
-    for (const name of Object.values(SKILLS))
+    for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
         await amp.registerSkill({ path: `skills/${name}`, listed: false });
     const worker = amp.createAgent({
         name: WORKER,
@@ -17871,10 +17861,9 @@ async function plugin (amp) {
     });
     amp.on('agent.start', async (event) => {
         const { definition } = await amp.threads.get(event.thread.id).agent();
-        if ((definition.kind === 'agent-definition' && definition.name === WORKER) ||
-            (await port.ownsThread(event.thread.id)))
-            workers.add(event.thread.id);
         const content = await port.startTurn(event.thread.id);
+        if (content || (definition.kind === 'agent-definition' && definition.name === WORKER))
+            workers.add(event.thread.id);
         return content ? { message: { content, display: true } } : {};
     });
     amp.on('agent.end', async (event) => {

@@ -23,12 +23,6 @@ import { ci, profile } from '../redisearch/profile.ts';
 
 const PLUGIN = '.amp/plugins/rust-port/';
 const WORKER = 'rust-port-worker';
-const SKILLS = {
-  plan: 'planning',
-  claim: 'claiming',
-  findings: 'resolving-findings',
-  retro: 'retrospecting',
-};
 
 type Handler = Parameters<PluginAPI['registerCommand']>[2];
 const isThread = (id: string): id is ThreadID => id.startsWith('T-');
@@ -154,16 +148,13 @@ export default async function (amp: PluginAPI) {
   const port = engine({
     ...{ root, dir: join(root, '.amp', profile.name), profile, host: threads, vcs: gitVcs(root) },
     forge: (repository) => github({ root, repository, ci }),
-    skills: Object.fromEntries(
-      Object.entries(SKILLS).map(([phase, name]) => [phase, `${profile.name}:${name}`]),
-    ) as Record<keyof typeof SKILLS, string>,
     log: (message) => amp.logger.log(message),
     saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
     disposed: disposed.signal,
   });
 
   const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
-  for (const name of Object.values(SKILLS))
+  for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
     await amp.registerSkill({ path: `skills/${name}`, listed: false });
   const worker = amp.createAgent({
     name: WORKER,
@@ -255,12 +246,9 @@ export default async function (amp: PluginAPI) {
 
   amp.on('agent.start', async (event) => {
     const { definition } = await amp.threads.get(event.thread.id).agent();
-    if (
-      (definition.kind === 'agent-definition' && definition.name === WORKER) ||
-      (await port.ownsThread(event.thread.id))
-    )
-      workers.add(event.thread.id);
     const content = await port.startTurn(event.thread.id);
+    if (content || (definition.kind === 'agent-definition' && definition.name === WORKER))
+      workers.add(event.thread.id);
     return content ? { message: { content, display: true } } : {};
   });
 

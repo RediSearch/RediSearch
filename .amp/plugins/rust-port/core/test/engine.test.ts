@@ -46,12 +46,6 @@ async function setup(
   const port = engine({
     ...{ root, dir, profile: { ...profile, judges, reviewers }, host, vcs: gitVcs(root) },
     forge: () => forge,
-    skills: {
-      plan: 'planning',
-      claim: 'claiming',
-      findings: 'resolving-findings',
-      retro: 'retrospecting',
-    },
     log: () => {},
     disposed: new AbortController().signal,
   });
