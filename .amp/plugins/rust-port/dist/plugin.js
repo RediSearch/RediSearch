@@ -14448,6 +14448,7 @@ function hash(...parts) {
 function newState(owner, plan) {
     const job = {
         ...{ owner, plan, planHash: hash(plan), started: new Date().toISOString() },
+        sourceTokens: 0,
         ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
     };
     return { job, evidence: {}, findings: {} };
@@ -19858,7 +19859,7 @@ async function countTokens(source, path) {
         tree.delete();
     }
 }
-/** Positive per-file growth from the port's original base, with renames matched before clipping. */
+/** Positive per-file growth, with renames matched before clipping. */
 async function measureSize(vcs, profile, base, candidate) {
     const excluded = (path) => profile.classify(path) === 'generated' || /\.(md|markdown)$/i.test(path);
     const files = [];
@@ -19936,28 +19937,21 @@ function ruleViolations(rules, path, before, after) {
         .filter((r) => r.applies(path) && r.count(after) > (before === undefined ? 0 : r.count(before)))
         .map((r) => `${path} ${r.message}`);
 }
-/**
- * Why the candidate cannot be the stage, and its size: everything that rejects a claim before
- * anything runs, so a rejection costs no assessment.
- */
+/** Why the candidate cannot be the stage, before spending an assessment. */
 async function checkClaim(o) {
-    const { root, vcs, profile, state, stage, base, candidate } = o;
+    const { root, vcs, profile, state, stage, base, candidate, tokens } = o;
     const { plan } = state.job;
     const files = parseDiff(await vcs.diff(base, candidate));
     const own = files.filter((f) => profile.classify(f.path) !== 'generated');
     const { paths } = plan.stages[stage];
     // Without rename detection a moved file names both its paths, so neither escapes the scope.
     const stray = filesOutside(own.map((f) => f.path), paths);
-    const size = await measureSize(vcs, profile, state.job.sizeBase?.revision ?? base, candidate);
     if (stray.length)
-        return {
-            problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
-            size,
-        };
+        return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
     const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
     // Tests count too: moving reviewed code to a test cannot buy room for a fix.
     const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.tokens));
-    if (size.tokens > floor)
+    if (tokens > floor)
         problems.push('this fix adds code to a reviewed stage. pay for it by deleting as much as you add');
     for (const { path } of files) {
         const before = await vcs.readFileAt(base, path);
@@ -19967,7 +19961,7 @@ async function checkClaim(o) {
     }
     const tests = citedTests(plan, stage).map((t) => ({ path: t.path, test: t.name }));
     problems.push(...(await checkRefs(root, tests)), ...(await missingFixes(vcs, state, stage, candidate)), ...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []));
-    return { problems, size };
+    return problems;
 }
 /**
  * The stage's findings closed as fixed whose fix the candidate lacks: it changes none of the files
@@ -20016,7 +20010,7 @@ function stateFile(o) {
         if (text === undefined)
             return;
         const state = JSON.parse(text);
-        if (typeof state?.job?.planHash !== 'string' || typeof state.job?.sizeBase?.tokens !== 'number')
+        if (typeof state?.job?.planHash !== 'string' || typeof state.job?.sourceTokens !== 'number')
             throw new Error(`${file} was not written by this version; move it aside to start a job`);
         o.prepare(state);
         return state;
@@ -20171,15 +20165,13 @@ function engine(o) {
                     throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
                 state.job.plan = plan;
                 state.job.planHash = hash(plan);
-                if (!state.job.sizeBase) {
-                    let tokens = 0;
+                if (!recorded) {
                     for (const path of new Set(profile.sizeSources?.(plan) ?? [])) {
                         const text = await vcs.readFileAt(base, path);
                         if (text === undefined)
                             throw new Error(`The module source ${path} is missing`);
-                        tokens += await countTokens(text, path);
+                        state.job.sourceTokens += await countTokens(text, path);
                     }
-                    state.job.sizeBase = { revision: base, tokens };
                 }
                 // Recording the same plan again only reviews it if it never was, as for an older job.
                 if (state.job.planReviewed !== state.job.planHash)
@@ -20382,15 +20374,17 @@ function engine(o) {
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
-        const base = await stageBase(state, stage, candidate);
+        const portBase = await vcs.mergeBase(candidate, await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch));
+        const base = await stageBase(state, stage, candidate, portBase);
         const claimed = { root, vcs, profile, state, stage, base, candidate };
-        const { problems, size } = await checkClaim(claimed);
-        const band = sizeBand(size.tokens, job.sizeBase.tokens);
+        const size = await measureSize(vcs, profile, portBase, candidate);
+        const problems = await checkClaim({ ...claimed, tokens: size.tokens });
+        const band = sizeBand(size.tokens, job.sourceTokens);
         const prior = job.pressure;
         const repeats = prior?.band === band ? prior.repeats + 1 : 0;
         job.pressure = { band, repeats };
         const pressure = sizePressure(size, band, repeats);
-        debug(`size ${stage} ${candidate}: ${JSON.stringify({ ...size, source: job.sizeBase.tokens, ratio: job.sizeBase.tokens ? size.tokens / job.sizeBase.tokens : null, band, repeats })}`);
+        debug(`size ${stage} ${candidate}: ${JSON.stringify({ ...size, source: job.sourceTokens, ratio: job.sourceTokens ? size.tokens / job.sourceTokens : null, band, repeats })}`);
         if (band === 'far' && prior?.band !== 'far')
             await host
                 .notify?.(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
@@ -20462,11 +20456,11 @@ function engine(o) {
         job.planReviewed = job.planHash;
     }
     /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
-    async function stageBase(state, stage, candidate) {
-        const { plan, admitted } = state.job;
+    async function stageBase(state, stage, candidate, portBase) {
+        const { admitted } = state.job;
         const prev = previousStage(state.job, stage);
         if (!prev)
-            return vcs.mergeBase(candidate, await vcs.fetchBranch(plan.remote, plan.baseBranch));
+            return portBase;
         if (!isAdmitted(state.job, prev))
             throw new Error(`Get ${prev} admitted before ${stage}`);
         const base = admitted[prev].candidate;
@@ -20598,7 +20592,7 @@ function engine(o) {
             .findLast((s) => job.prs[s] && !unchanged(job, s));
         const evidence = state.evidence[evidenceKey(stage, job.admitted[stage])];
         const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
-        const overBudget = evidence && sizeBand(evidence.size.tokens, job.sizeBase.tokens) === 'far';
+        const overBudget = evidence && sizeBand(evidence.size.tokens, job.sourceTokens) === 'far';
         const forge = o.forge(job.plan.repository);
         const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
         job.prs[stage] = await forge.publish({

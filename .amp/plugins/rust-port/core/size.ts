@@ -88,7 +88,7 @@ export async function countTokens(source: string, path: string): Promise<number>
   }
 }
 
-/** Positive per-file growth from the port's original base, with renames matched before clipping. */
+/** Positive per-file growth, with renames matched before clipping. */
 export async function measureSize(
   vcs: Vcs,
   profile: Pick<Profile, 'classify'>,

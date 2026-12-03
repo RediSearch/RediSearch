@@ -89,9 +89,11 @@ an inconclusive measurement goes straight to the operator.
 A `coverage` stage's test check reports each module source's flow test coverage and the lines
 still uncovered on its PR, the same way.
 
-Size pressure measures positive per-file syntax-token growth from the port's original base,
-across all stages, including tests and benches. Comments, Markdown and generated files do not
-count. `core/size.ts` owns the counter, calibrated boundaries and maintainer-editable messages.
+Size pressure measures positive per-file syntax-token growth across all stages, including tests
+and benches. Its base follows the target branch's merge base, so rebases do not count upstream
+work; only the C token count used for the allowance stays frozen at planning. Comments, Markdown
+and generated files do not count. `core/size.ts` owns the counter, calibrated boundaries and
+maintainer-editable messages.
 Its pinned tree-sitter grammars recover malformed syntax; only unsupported languages use a
 lexer. Every size can be assessed and admitted; unusually large ports alert the operator and
 carry a human-review notice on the PR. Measurements stay in the private run state and debug

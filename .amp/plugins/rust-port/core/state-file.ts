@@ -40,7 +40,7 @@ export function stateFile<X>(o: {
     });
     if (text === undefined) return;
     const state: State<X> = JSON.parse(text);
-    if (typeof state?.job?.planHash !== 'string' || typeof state.job?.sizeBase?.tokens !== 'number')
+    if (typeof state?.job?.planHash !== 'string' || typeof state.job?.sourceTokens !== 'number')
       throw new Error(`${file} was not written by this version; move it aside to start a job`);
     o.prepare(state);
     return state;
