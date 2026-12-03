@@ -334,7 +334,9 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
         RLookup *lk = AGPLN_GetLookup(&pipeline->ap, stp, AGPLN_GETLOOKUP_PREV);
         scoreTieBreakKey = RLookup_GetKey_Read(lk, astp->scoreTieBreakField, RLOOKUP_F_HIDDEN);
       }
-      rp = RPSorter_NewByScore(maxResults, scoreTieBreakKey, params->diskScoreSkippingQuery);
+      // WITHCOUNT's total must count every match, so it publishes no threshold.
+      rp = RPSorter_NewByScore(maxResults, scoreTieBreakKey,
+                               params->diskScoreSkippingQuery && !HasWithCount(&params->common));
       up = pushRP(&pipeline->qctx, rp, up);
     }
   }
