@@ -1841,6 +1841,17 @@ def testAggregateBadLoadArgs(env):
     # before the pipeline gets a chance to validate them.
     env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '2', '@title', 'AS').error() \
         .contains("LOAD path AS name - must be accompanied with NAME")
+    for alias in ('AS', 'as', 'As'):
+        env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '3', '@title', 'AS', alias).error() \
+            .contains("Alias for LOAD cannot be `AS`")
+
+def testAggregateLoadAliasWithASPrefix(env):
+    """Tests that a LOAD alias merely starting with `AS` is not mistaken for the reserved `AS`"""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', '{doc}:1', 'title', 'hello')
+    env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '3', '@title', 'AS', 'AS_title').equal(
+        [1, ['AS_title', 'hello']])
 
 def testeAggregateBadApplyFunction(env):
     """Tests that we get a proper error message when passing a bad function to APPLY"""

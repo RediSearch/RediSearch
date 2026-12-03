@@ -25,7 +25,8 @@ use std::{marker::PhantomData, ptr::NonNull};
 
 use query_types::{QueryNodeOptions, scorers::slop_forces_offsets};
 use rqe_iterators::{
-    Empty, IteratorType, RQEIteratorPrintable, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
+    Empty, IteratorType, RQEIteratorBoxed, RQEIteratorPrintable, TypeErasedRQEIterator,
+    c2rust::CRQEIterator, interop::RQEIteratorWrapper, profile_print::ProfilePrint,
 };
 
 // The query wrapper types live in the `query` crate (`c_wrappers/query`), and
@@ -40,6 +41,7 @@ mod config;
 pub mod constant_leaf_bound;
 mod disk;
 mod expansion;
+mod index_load;
 mod nodes;
 
 pub use config::Config;
@@ -49,10 +51,9 @@ use nodes::{
     sparse_vector, tag, token, union, vector, wildcard, wildcard_query,
 };
 
-/// The return type of [`eval_node`]: a boxed Rust iterator that implements
-/// both [`RQEIterator`](rqe_iterators::RQEIterator) and
-/// [`ProfilePrint`](rqe_iterators::profile_print::ProfilePrint).
-pub type EvalResult<'index> = Box<dyn RQEIteratorPrintable<'index> + 'index>;
+/// The return type of [`eval_node`]: a type-erased Rust iterator, see
+/// [`TypeErasedRQEIterator`].
+pub type EvalResult<'index> = TypeErasedRQEIterator<'index>;
 
 /// The outcome of evaluating a query node.
 ///
@@ -125,6 +126,14 @@ pub enum Evaluated<'index> {
 }
 
 impl<'index> Evaluated<'index> {
+    /// Type-erase a Rust iterator into an [`Evaluated::RustLeaf`].
+    pub(crate) fn rust_leaf<I>(iter: I) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
+        Self::RustLeaf(TypeErasedRQEIterator::boxed(iter))
+    }
+
     /// Consume into an owning C [`QueryIterator`](ffi::QueryIterator) pointer.
     ///
     /// An [`Evaluated::RustLeaf`] iterator is lowered via
@@ -148,10 +157,10 @@ impl<'index> Evaluated<'index> {
             Evaluated::C(it) | Evaluated::RustCompound(it) => {
                 // SAFETY: both handle variants hold a valid, owning `QueryIterator`
                 // with all required callbacks populated — `Evaluated::C` came from
-                // a C iterator constructor, `Evaluated::RustCompound` from
-                // `RQEIteratorWrapper::boxed_new_compound` — exactly the
+                // a C iterator constructor, `Evaluated::RustCompound` from an
+                // `RQEIteratorWrapper` constructor — exactly the
                 // preconditions of `CRQEIterator::new`.
-                Box::new(unsafe { CRQEIterator::new(it) })
+                TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(it) })
             }
         }
     }
@@ -336,7 +345,7 @@ fn eval_node_with_offsets<'index>(
         QueryNode::Not => Some(not::eval(ctx, node, config)),
         QueryNode::Phrase { exact } => phrase::eval(ctx, node, exact, config, offsets),
         QueryNode::Union => Some(union::eval(ctx, node, config, offsets)),
-        QueryNode::Numeric { nf } => numeric::eval(ctx, nf, config),
+        QueryNode::Numeric { nf } => numeric::eval(ctx, &node, nf, config),
         QueryNode::Geo { gf } => geo::eval(ctx, gf, config),
         QueryNode::Token { tok } => token::eval(ctx, &node, tok, config, offsets),
         QueryNode::Geometry { geomq } => geometry::eval(ctx, geomq),

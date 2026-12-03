@@ -213,7 +213,8 @@ TEST_F(DocTableSlotsTest, NumericTopKPreservesVisibilityAcrossConstructorReducti
       {"profiled filtered", 1, ChildKind::Filtered, std::vector<t_docId>{otherSlot}},
       {"empty child", 1, ChildKind::Empty, std::vector<t_docId>{}},
       {"zero k", 0, ChildKind::Filtered, std::vector<t_docId>{}},
-      {"oversized k", std::numeric_limits<size_t>::max(), ChildKind::Filtered, std::nullopt},
+      {"huge k", std::numeric_limits<size_t>::max(), ChildKind::Filtered,
+       std::vector<t_docId>{otherSlot}},
   };
   auto freeIterator = [](QueryIterator *it) { it->Free(it); };
   using IteratorHandle = std::unique_ptr<QueryIterator, decltype(freeIterator)>;
@@ -240,14 +241,6 @@ TEST_F(DocTableSlotsTest, NumericTopKPreservesVisibilityAcrossConstructorReducti
                                              &sctx, &filterCtx),
                       freeIterator);
     if (it) child.release();
-    if (!testCase.expectedRows) {
-      ASSERT_EQ(it, nullptr);
-      // Failed construction must leave the child usable and owned by the caller.
-      ASSERT_NE(child, nullptr);
-      ASSERT_EQ(child->Read(child.get()), ITERATOR_OK);
-      EXPECT_EQ(child->current->docId, hidden);
-      continue;
-    }
     ASSERT_NE(it, nullptr);
     EXPECT_EQ(it->type, testCase.expectedRows->empty() ? EMPTY_ITERATOR : OPTIMUS_ITERATOR);
     if (!testCase.expectedRows->empty()) {
