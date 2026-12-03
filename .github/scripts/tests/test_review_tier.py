@@ -31,6 +31,12 @@ def modified(path: str, *lines: str) -> str:
     )
 
 
+def in_function(diff: str, function: str) -> str:
+    """Add the enclosing function git prints after a hunk's `@@` counts."""
+    head, sep, rest = diff.partition(" @@\n")
+    return f"{head} @@ {function}\n{rest}"
+
+
 def deleted(path: str, *lines: str) -> str:
     body = "".join("-" + t + "\n" for t in lines)
     return (
@@ -81,6 +87,27 @@ class FloorTests(unittest.TestCase):
     def test_rdb_io_hunk(self) -> None:
         result = floor(modified("src/spec.c", " x", "+  RedisModule_SaveUnsigned(rdb, n);"))
         self.assertEqual(rules(result), {("RDB I/O", "src/spec.c")})
+
+    def test_hunk_inside_an_rdb_load_function(self) -> None:
+        diff = in_function(
+            modified("src/rules.c", " x", "+    prefix_lens[i] = len;"),
+            "int SchemaRule_RdbLoad(StrongRef ref, RedisModuleIO *rdb, int encver) {",
+        )
+        self.assertEqual(rules(floor(diff)), {("RDB function", "src/rules.c")})
+
+    def test_hunk_inside_an_rdb_loading_helper_is_not_rdb_code(self) -> None:
+        diff = in_function(
+            modified("src/notifications.c", " x", "+  y();"),
+            "static void Indexes_StartRDBLoadingEvent(void) {",
+        )
+        self.assertEqual(rules(floor(diff)), set())
+
+    def test_rdb_function_in_a_test_is_not_rdb_code(self) -> None:
+        diff = in_function(
+            modified("tests/cpptests/test_cpp_rdb.cpp", " x", "+  y();"),
+            "TEST_F(RdbTest, SchemaRule_RdbLoad) {",
+        )
+        self.assertEqual(rules(floor(diff)), set())
 
     def test_encoding_version_hunk(self) -> None:
         result = floor(

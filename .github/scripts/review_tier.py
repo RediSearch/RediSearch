@@ -8,10 +8,11 @@
 """Compute a PR's lowest possible review risk tier, and merge it with the AI's.
 
 `floor` reads a unified diff and applies a few rules that need no judgment:
-files wholly on the procedure's T3 list, hunks that touch RDB I/O, encoding
-versions, locks or command registration, and changes that remove tests or edit
-agent instructions. The review-tier session may raise the result but never
-lower it, so every rule here must be one a reviewer would never overturn.
+files wholly on the procedure's T3 list, hunks that touch RDB I/O or sit inside
+an RDB save or load function, encoding versions, locks or command registration,
+and changes that remove tests or edit agent instructions. The review-tier session
+may raise the result but never lower it, so every rule here must be one a
+reviewer would never overturn.
 
 `decide` takes the floor, the session's structured output and the PR's current
 labels, and prints the labels to set and the comment to post.
@@ -61,6 +62,8 @@ class FileDiff:
     new_path: str | None  # None for a deleted file
     # Each hunk line with its prefix: " " context, "-" removed, "+" added.
     lines: list[str] = field(default_factory=list)
+    # The enclosing function git prints after each hunk's `@@` counts, if any.
+    functions: list[str] = field(default_factory=list)
 
     @property
     def path(self) -> str:
@@ -169,6 +172,8 @@ def parse_diff(diff: str) -> list[FileDiff]:
             old_count, new_count = m.groups()
             old_left = 1 if old_count is None else int(old_count)
             new_left = 1 if new_count is None else int(new_count)
+            if function := text[m.end() :].strip():
+                cur.functions.append(function)
     return files
 
 
@@ -250,6 +255,23 @@ def hunks(pattern: str, where: Callable[[str], bool] = lambda _: True) -> Matche
             for text in f.changed():
                 if not COMMENT.match(text) and (m := rx.search(text)):
                     yield f.path, f"`{m.group(0)}` in `{text.strip()[:160]}`"
+                    break
+
+    return match
+
+
+def in_functions(pattern: str) -> Matcher:
+    """Match a hunk's enclosing function, in non-test sources. It catches a change
+    inside RDB code whose changed lines themselves call no RDB I/O."""
+    rx = re.compile(pattern)
+
+    def match(files: Sequence[FileDiff]) -> Iterator[tuple[str, str]]:
+        for f in files:
+            if not is_source(f.path) or is_test(f.path) or is_vendored(f.path):
+                continue
+            for function in f.functions:
+                if m := rx.search(function):
+                    yield f.path, f"hunk inside `{m.group(0)}`: `{function[:160]}`"
                     break
 
     return match
@@ -351,6 +373,12 @@ RULES: tuple[Rule, ...] = (
             r"|\bRedisModule_SaveAuxField\b|\b\w+_IOError\b|\baux_(?:save|load)\w*"
             r"|\bRedisModuleTypeAux(?:Save|Load)Func\b"
         ),
+    ),
+    Rule(
+        Tier.T3,
+        "RDB function",
+        # `(?![a-z])` keeps out helpers such as `isRdbLoading`.
+        in_functions(r"\w*(?:Rdb|RDB)(?:Save|Load)(?![a-z])\w*|\brdb_(?:save|load)\w*"),
     ),
     Rule(Tier.T3, "encoding version", hunks(r"\bINDEX_\w*VERSION\b")),
     Rule(
