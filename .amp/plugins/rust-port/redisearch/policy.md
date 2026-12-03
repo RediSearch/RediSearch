@@ -156,8 +156,13 @@ Group checks in this order: `fmt`/`lint`/`clippy`, `test`/`mutants`, `miri`, the
   measures coverage (`COV=1`).
 - **`miri`** (`rust` and `swap`): the tests of every crate the stage adds or changes, on the
   nightly toolchain `.rust-nightly` pins, as CI does. Use the invocation in the example with
-  `-p <crate>` for each crate and no other options; the plugin sets parallelism. A test nextest
-  reports as `SLOW` fails the check.
+  `-p <crate>` for each crate and no other options except the empty-suite opt-in below; the
+  plugin sets parallelism. A test nextest reports as `SLOW` fails the check. If every test needs
+  foreign C that Miri cannot execute, exclude them with `cfg(not(miri))`, explain that in the
+  plan, and opt into an empty suite with `--no-tests=pass` in a check of its own. That run must
+  still report a nextest summary, skip no tests, be the command's only nextest run, and select
+  packages only with `-p`: a test filter, a filterset, a Cargo target option such as `--lib`, or
+  `ignore` fails the check.
 - **`mutants`** (`rust`, and `swap` if it adds Rust that is not an `unsafe extern` export). A
   run that finds no mutants fails, because it covers nothing.
 - **`lint`:** `make lint`, `make fmt CHECK=1` and both `cargo hakari` commands.
