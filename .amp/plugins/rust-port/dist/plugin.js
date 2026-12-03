@@ -16022,6 +16022,23 @@ function engine(o) {
         },
         saved: (state) => o.saved?.(summary(state)),
     });
+    /** Initial plans and amendments pass the same local, remote and project checks. */
+    async function checkPlan(plan, fresh) {
+        const errors = validatePlan(plan, profile);
+        if (errors.length)
+            throw new Error(errors.join('\n'));
+        inStageOrder(plan);
+        errors.push(...(await o.forge(plan.repository).checkRemote({
+            remote: plan.remote,
+            branches: stages.map((s) => `${plan.branchPrefix}-${s}`),
+            fresh,
+        })));
+        const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+        errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+        if (errors.length)
+            throw new Error(errors.join('\n'));
+        return base;
+    }
     // ## The worker's operations
     //
     // Every operation but `plan` acts on the job the calling thread owns, in the queue.
@@ -16037,18 +16054,7 @@ function engine(o) {
                     throw new Error('Another thread owns the job');
                 if (recorded)
                     throw new Error('A plan is recorded; amend it.');
-                const errors = validatePlan(plan, profile);
-                let base = '';
-                if (!errors.length) {
-                    inStageOrder(plan);
-                    const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
-                    const remote = { remote: plan.remote, branches, fresh: !recorded };
-                    errors.push(...(await o.forge(plan.repository).checkRemote(remote)));
-                    base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-                    errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
-                }
-                if (errors.length)
-                    throw new Error(errors.join('\n'));
+                const base = await checkPlan(plan, true);
                 const state = newState(thread, plan);
                 await reviewDesign(state, base, signal);
                 await save(state);
@@ -16085,26 +16091,13 @@ function engine(o) {
                     ...(header ?? oldHeader),
                     stages: { ...oldStages, ...replacements },
                 };
-                const errors = validatePlan(plan, profile);
-                if (errors.length)
-                    throw new Error(errors.join('\n'));
-                inStageOrder(plan);
+                const base = await checkPlan(plan, false);
                 const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
                 if (Object.keys(job.prs).length && hash(where(job.plan)) !== hash(where(plan)))
                     throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
                 const amendment = planChange(job.plan, plan, reason.trim());
                 if (!amendment.parts.length)
                     throw new Error('No plan parts changed');
-                const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-                errors.push(...(await o.forge(plan.repository).checkRemote({
-                    remote: plan.remote,
-                    branches: stages.map((s) => `${plan.branchPrefix}-${s}`),
-                    fresh: false,
-                })));
-                errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
-                if (errors.length)
-                    throw new Error(errors.join('\n'));
-                const kept = stages.filter((s) => isAdmitted(job, s));
                 job.plan = plan;
                 job.planHash = hash(plan);
                 job.amendments = [...(job.amendments ?? []), amendment];
@@ -16116,7 +16109,7 @@ function engine(o) {
                 await save(state);
                 for (const stage of stages.filter((s) => job.prs[s]))
                     await publish(state, stage, job.prs[stage].head);
-                const surviving = kept.filter((s) => isAdmitted(job, s));
+                const surviving = stages.filter((s) => isAdmitted(job, s));
                 return newFindingsMessage(state, `Amended ${amendment.parts.join(', ')} (${reason.trim()}). Kept: ${surviving.join(', ') || 'none'}. Claim again: ${stages.filter((s) => !isAdmitted(job, s)).join(', ') || 'none'}. ${summary(state)}`);
             }),
         },
