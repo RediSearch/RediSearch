@@ -14,7 +14,7 @@ use std::ptr::NonNull;
 use query_error::QueryErrorCode;
 use query_term::RSQueryTerm;
 use rqe_core::FieldMask;
-use rqe_iterators::{RQEIteratorPrintable, TermScoringContext};
+use rqe_iterators::TermScoringContext;
 use search_disk::SearchDiskHandle;
 
 use crate::{QueryEvalContext, scorers::BuiltInScorer};
@@ -44,7 +44,7 @@ pub(crate) fn new_term_iterator<'index>(
     num_docs: usize,
     needs_offsets: bool,
     scorer: Option<BuiltInScorer>,
-) -> Option<Box<dyn RQEIteratorPrintable<'index> + 'index>> {
+) -> Option<crate::EvalResult<'index>> {
     let view = NonNull::new(ctx.sctx().diskQueryView)
         .expect("query.sctx.diskQueryView is null for a disk-backed query");
     let scoring = scoring_context(&term, scorer, weight, avg_doc_len(ctx.spec()));

@@ -15,13 +15,7 @@ import { CRATE_LINTS, profile, RULES } from '../profile.ts';
 const FFI = 'src/redisearch_rs/c_entrypoint/geo_ffi/src/lib.rs';
 const PURE = 'src/redisearch_rs/geo/src/filter.rs';
 const rules = (path: string, before: string | undefined, after: string) =>
-  ruleViolations(RULES, path, before, after).map((v) =>
-    v
-      .slice(path.length + 1)
-      .split(' ')
-      .slice(0, 3)
-      .join(' '),
-  );
+  ruleViolations(RULES, path, before, after).map((v) => v.split(' ', 4).slice(1).join(' '));
 
 test('a rule is a ratchet: only violations the change adds count', () => {
   const old = 'let a = x.unwrap();\n';
@@ -52,28 +46,18 @@ test('a # Safety section numbers its pre-conditions', () => {
 });
 
 test('allocation, errors, allocators, test names and C ABI items follow the house rules', () => {
-  assert.deepEqual(rules(FFI, '', 'unsafe { RedisModule_Alloc.unwrap() }'), [
-    'adds `unwrap()` outside',
-    'calls the Redis',
-  ]);
-  assert.deepEqual(rules(PURE, '', "fn new() -> Result<Self, &'static str> {}"), [
-    "returns a `&'static",
-  ]);
-  assert.deepEqual(rules('src/redisearch_rs/geo/tests/a.rs', '', '#[global_allocator]'), [
-    'adds an allocator;',
-  ]);
-  assert.deepEqual(rules('tests/pytests/test_geo.py', '', 'def testGeoFilterContract(env):'), [
-    'adds a test',
-  ]);
-  assert.deepEqual(rules('tests/cpptests/test_q.cpp', '', 'TEST_F(Q, testGeoFilterABI) {'), [
-    'adds a test',
-  ]);
   const tests = 'src/redisearch_rs/query_eval/tests/integration/geo.rs';
-  assert.deepEqual(rules(tests, '', 'unsafe extern "C" { fn isWithinRadius(); }'), [
-    'declares C functions',
-  ]);
-  assert.deepEqual(rules(PURE, '', 'unsafe extern "C" { fn f(); }'), ['adds C ABI']);
-  assert.deepEqual(rules(FFI.replace('src/lib.rs', 'src/x.rs'), '', '#[unsafe(no_mangle)]'), []);
+  for (const [path, after, expected] of [
+    [FFI, 'unsafe { RedisModule_Alloc.unwrap() }', ['adds `unwrap()` outside', 'calls the Redis']],
+    [PURE, "fn new() -> Result<Self, &'static str> {}", ["returns a `&'static"]],
+    ['src/redisearch_rs/geo/tests/a.rs', '#[global_allocator]', ['adds an allocator;']],
+    ['tests/pytests/test_geo.py', 'def testGeoFilterContract(env):', ['adds a test']],
+    ['tests/cpptests/test_q.cpp', 'TEST_F(Q, testGeoFilterABI) {', ['adds a test']],
+    [tests, 'unsafe extern "C" { fn isWithinRadius(); }', ['declares C functions']],
+    [PURE, 'unsafe extern "C" { fn f(); }', ['adds C ABI']],
+    [FFI.replace('src/lib.rs', 'src/x.rs'), '#[unsafe(no_mangle)]', []],
+  ] as const)
+    assert.deepEqual(rules(path, '', after), expected, after);
 });
 
 test('a new crate opts into the lints the workspace does not enable yet, and none drops one', () => {
