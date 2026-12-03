@@ -7,8 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+use crate::utils::TimeoutContext;
 use ffi::IndexFlags;
-use std::ptr::NonNull;
+use std::{cell::Cell, ptr::NonNull};
 
 use index_result::{RSIndexResult, RawIndexResult, RawOffsetSlice, RawTermRecord};
 use index_spec::IndexSpecReadGuard;
@@ -505,6 +506,7 @@ where
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         let skip_multi = self.reader.has_duplicates();
         debug_assert!(
@@ -515,19 +517,31 @@ where
             return Ok(None);
         }
         let check_expiration = self.expiration_checker.has_expiration();
-        while self
-            .reader
-            .next_record_with_threshold(&mut self.result, min_competitive_score)?
-        {
-            if skip_multi && self.last_doc_id == self.result.doc_id {
-                continue;
-            }
-            if check_expiration && self.is_current_doc_expired() {
+        // A stop leaves the reader where a later call resumes, so it must not end the iterator.
+        let stopped = Cell::new(false);
+        let mut should_stop = || {
+            stopped.set(timeout.check_timeout().is_err());
+            stopped.get()
+        };
+        while self.reader.next_record_with_threshold(
+            &mut self.result,
+            min_competitive_score,
+            &mut should_stop,
+        )? {
+            if (skip_multi && self.last_doc_id == self.result.doc_id)
+                || (check_expiration && self.is_current_doc_expired())
+            {
+                if should_stop() {
+                    break;
+                }
                 continue;
             }
             debug_assert!(!can_drop(self.current_max_score(), min_competitive_score));
             self.last_doc_id = self.result.doc_id;
             return Ok(Some(&mut self.result));
+        }
+        if stopped.get() {
+            return Err(RQEIteratorError::Stopped);
         }
         self.at_eos = true;
         Ok(None)

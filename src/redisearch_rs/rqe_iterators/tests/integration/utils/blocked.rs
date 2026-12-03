@@ -16,6 +16,7 @@ use index_result::{RSIndexResult, RSOffsetSlice};
 use index_spec::IndexSpecReadGuard;
 use proptest::prelude::*;
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
+use rqe_iterators::utils::{NoTimeoutChecker, TimeoutContext};
 use rqe_iterators::{
     Intersection, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
     RQESuspendedIterator, ResumeOutcome, SkipToOutcome, UnionFullFlat, UnionFullHeap,
@@ -246,6 +247,7 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        _timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         {
             let mut log = self.log.borrow_mut();
@@ -406,7 +408,7 @@ pub(crate) fn drain_above<'index>(
 ) -> Vec<DocId> {
     let mut docs = Vec::new();
     while let Some(doc) = it
-        .read_with_threshold(min_competitive_score)
+        .read_with_threshold(min_competitive_score, &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id)
     {

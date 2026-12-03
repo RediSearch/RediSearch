@@ -120,14 +120,22 @@ pub trait IndexReader<'index> {
     /// that cannot. The default decodes each record and drops it from its own bound; a reader
     /// that knows its storage blocks overrides it to pass over a whole block from the block's
     /// bound.
+    ///
+    /// Calls `should_stop` after each record or block it passes over. Once that returns `true`
+    /// it returns `Ok(false)`, standing after what it passed over, so a later call resumes; the
+    /// caller tells this from the end by what its `should_stop` answered.
     fn next_record_with_threshold(
         &mut self,
         result: &mut RSIndexResult<'index>,
         min_competitive_score: MinCompetitiveScore,
+        should_stop: &mut dyn FnMut() -> bool,
     ) -> std::io::Result<bool> {
         while self.next_record(result)? {
             if !can_drop(self.current_record_max_score(), min_competitive_score) {
                 return Ok(true);
+            }
+            if should_stop() {
+                return Ok(false);
             }
         }
         Ok(false)

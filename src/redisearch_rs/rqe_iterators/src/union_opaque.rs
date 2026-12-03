@@ -21,6 +21,7 @@
 //! and call methods such as [`UnionOpaque::num_children_active`] directly,
 //! without going through a C FFI trampoline.
 
+use crate::utils::TimeoutContext;
 use std::ffi::CStr;
 use std::ptr::NonNull;
 
@@ -302,8 +303,9 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for UnionOpaque<'index,
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        delegate_variant_ref_mut!(self, read_with_threshold, min_competitive_score)
+        delegate_variant_ref_mut!(self, read_with_threshold, min_competitive_score, timeout)
     }
 }
 

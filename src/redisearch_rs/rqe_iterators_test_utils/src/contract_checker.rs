@@ -18,7 +18,9 @@
 
 use index_result::RSIndexResult;
 use rqe_core::DocId;
-use rqe_iterators::{IteratorType, RQEIterator, RQEIteratorError, SkipToOutcome};
+use rqe_iterators::{
+    IteratorType, RQEIterator, RQEIteratorError, SkipToOutcome, utils::TimeoutContext,
+};
 
 /// Where the checker believes the wrapped iterator stands, updated on every
 /// operation that can move it.
@@ -564,10 +566,11 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ContractChecker<I> 
     fn read_with_threshold(
         &mut self,
         min_competitive_score: rqe_iterators::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         let yielded = self
             .checked_read("read_with_threshold", |inner| {
-                inner.read_with_threshold(min_competitive_score)
+                inner.read_with_threshold(min_competitive_score, timeout)
             })?
             .is_some();
         if !yielded {

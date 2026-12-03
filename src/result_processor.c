@@ -160,10 +160,12 @@ static inline __attribute__((always_inline)) void recordCandidate(RPQueryIterato
  * sorter raises it between pulls; until it is positive there is none. Every candidate read with a
  * threshold is already competitive: `ReadWithThreshold` never yields a document whose
  * `CurrentMaxScore` is below it, so this only asserts it. Documents the iterators skip are never
- * seen here and are not counted in `totalResults`.
+ * seen here and are not counted in `totalResults`. The iterators poll `limits` while they skip,
+ * since one call can pass over many documents between the caller's own deadline checks.
  */
 static inline __attribute__((always_inline)) IteratorStatus
-readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *qctx) {
+readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *qctx,
+              QueryRequestLimits *limits) {
   if (!withThreshold) {
     return it->Read(it);
   }
@@ -172,7 +174,7 @@ readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *q
   if (!(minCompetitiveScore > 0)) {
     return it->Read(it);
   }
-  const IteratorStatus rc = it->ReadWithThreshold(it, minCompetitiveScore);
+  const IteratorStatus rc = it->ReadWithThreshold(it, minCompetitiveScore, limits);
   RS_ASSERT(rc != ITERATOR_OK || it->CurrentMaxScore(it) >= minCompetitiveScore);
   // TODO(MOD-21193): once the metadata of a candidate is read, compare its exact score with the
   // threshold to count reads caused by bound quantization.
@@ -288,7 +290,7 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
       return RS_RESULT_STOPPED;
     }
 
-    IteratorStatus rc = readCandidate(it, withThreshold, self->base.parent);
+    IteratorStatus rc = readCandidate(it, withThreshold, self->base.parent, sctx->limits);
     if (rc == ITERATOR_EOF) {
       break;
     } else if (rc == ITERATOR_STOPPED) {
@@ -529,7 +531,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     }
 
     if (!needToValidateCurrent) {
-      IteratorStatus rc = readCandidate(it, withThreshold, base->parent);
+      IteratorStatus rc = readCandidate(it, withThreshold, base->parent, sctx->limits);
       switch (rc) {
         case ITERATOR_EOF:
           return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_EOF);

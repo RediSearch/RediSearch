@@ -14,10 +14,12 @@
 //! The violations are staged through [`Misbehaving`], a minimal sorted-id-list
 //! iterator that misbehaves in exactly one configurable way per instance.
 
+use rqe_iterators::utils::NoTimeoutChecker;
 use std::cell::Cell;
 
 use index_result::RSIndexResult;
 use rqe_core::DocId;
+use rqe_iterators::utils::TimeoutContext;
 use rqe_iterators::{
     IteratorType, RQEIterator, RQEIteratorError, SkipToOutcome,
     id_list::{IdListSorted, IdListUnsorted},
@@ -324,6 +326,7 @@ impl<'index> RQEIterator<'index> for Misbehaving<'index> {
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        _timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         if self.fault == Fault::IgnoresThreshold {
             return self.read();
@@ -610,16 +613,23 @@ fn min_score(value: f64) -> MinCompetitiveScore {
 fn threshold_read_passes_competitive_results_and_eof() {
     let mut it = ContractChecker::new(Misbehaving::new(vec![1, 2, 3, 4], Fault::Conforming));
     let mut yielded = Vec::new();
-    while let Some(r) = it.read_with_threshold(min_score(3.0)).unwrap() {
+    while let Some(r) = it
+        .read_with_threshold(min_score(3.0), &mut NoTimeoutChecker)
+        .unwrap()
+    {
         yielded.push(r.doc_id);
     }
     assert_eq!(yielded, [3, 4]);
-    assert!(it.read_with_threshold(min_score(3.0)).unwrap().is_none());
+    assert!(
+        it.read_with_threshold(min_score(3.0), &mut NoTimeoutChecker)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
 #[should_panic(expected = "read_with_threshold: yielded doc 1 whose bound 1 cannot reach")]
 fn catches_threshold_read_yielding_below_the_threshold() {
     let mut it = ContractChecker::new(Misbehaving::new(vec![1, 2], Fault::IgnoresThreshold));
-    let _ = it.read_with_threshold(min_score(2.0));
+    let _ = it.read_with_threshold(min_score(2.0), &mut NoTimeoutChecker);
 }

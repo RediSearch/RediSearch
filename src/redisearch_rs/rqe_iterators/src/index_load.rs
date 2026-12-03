@@ -229,9 +229,12 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for IndexLoad<'index, I
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn crate::utils::TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         let key = self.binding.key.get();
-        let mut result = self.child.read_with_threshold(min_competitive_score)?;
+        let mut result = self
+            .child
+            .read_with_threshold(min_competitive_score, timeout)?;
         if let Some(result) = result.as_deref_mut() {
             attach(result, key);
         }

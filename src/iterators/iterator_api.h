@@ -18,6 +18,7 @@
 
 struct RLookupKey; // Forward declaration
 struct IndexSpec;
+struct QueryRequestLimits;
 typedef struct MapBuilder RsMapBuilder; // Opaque Rust type (redis_reply::MapBuilder)
 typedef struct ProfilePrintCtx RsProfilePrintCtx; // Opaque Rust type (rqe_iterators::profile_print::ProfilePrintCtx)
 
@@ -175,8 +176,12 @@ typedef struct QueryIterator {
    * positive (see `QueryProcessingCtx::minCompetitiveScore`): a caller without a threshold calls
    * `Read`.
    * `Default_ReadWithThreshold`, a plain `Read`, is only correct for an iterator that does not
-   * report bounds: one that does must implement this. */
-  IteratorStatus (*ReadWithThreshold)(struct QueryIterator *self, double minCompetitiveScore);
+   * report bounds: one that does must implement this.
+   * A single call can pass over many documents, so an iterator that loops polls `limits`, the
+   * query's deadline, and returns `ITERATOR_STOPPED` once it has passed, leaving itself where a
+   * later call resumes. `NULL` means no deadline. */
+  IteratorStatus (*ReadWithThreshold)(struct QueryIterator *self, double minCompetitiveScore,
+                                      struct QueryRequestLimits *limits);
 
   /* Callbacks added after the others go last, so that adding them leaves the offsets of the
    * earlier ones unchanged. A header that never sets one (e.g. a zero-initialised C/C++
@@ -231,7 +236,8 @@ static inline bool Default_CurrentBlockBound(const struct QueryIterator *self, t
 }
 
 static inline IteratorStatus Default_ReadWithThreshold(struct QueryIterator *self,
-                                                       double minCompetitiveScore) {
+                                                       double minCompetitiveScore,
+                                                       struct QueryRequestLimits *limits) {
   return self->Read(self);
 }
 

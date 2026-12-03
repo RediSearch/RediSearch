@@ -13,6 +13,7 @@
 //! as the threshold. Both runs must accept the same candidates into the heap, in the same order,
 //! and end with the same top K.
 
+use rqe_iterators::utils::NoTimeoutChecker;
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
@@ -116,7 +117,7 @@ fn thresholded_run(tree: &Tree, k: usize, scores: &BTreeMap<DocId, f64>) -> Run 
     loop {
         let threshold = heap.theta().and_then(min_competitive);
         let yielded = match threshold {
-            Some(min) => it.read_with_threshold(min),
+            Some(min) => it.read_with_threshold(min, &mut NoTimeoutChecker),
             None => it.read(),
         }
         .expect("read failed")

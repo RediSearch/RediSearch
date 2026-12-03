@@ -20,6 +20,7 @@ use rqe_iterators::{
     index_load::IndexLoad,
     score_bound::{BlockBound, MinCompetitiveScore},
     union_opaque::build_union,
+    utils::NoTimeoutChecker,
 };
 use rqe_iterators_test_utils::{
     ContractChecker, MockContext, ResumeOutcomeExt, revalidate_via_resume,
@@ -312,10 +313,17 @@ fn forwards_score_bounds_to_the_child() {
 
     let threshold = MinCompetitiveScore::new(4.5).expect("a finite threshold applies");
     assert_eq!(
-        it.read_with_threshold(threshold).unwrap().unwrap().doc_id,
+        it.read_with_threshold(threshold, &mut NoTimeoutChecker)
+            .unwrap()
+            .unwrap()
+            .doc_id,
         2
     );
-    assert!(it.read_with_threshold(threshold).unwrap().is_none());
+    assert!(
+        it.read_with_threshold(threshold, &mut NoTimeoutChecker)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// A C-ABI parent sees through the decorator to its child's sort weight: here
@@ -395,7 +403,10 @@ fn read_with_threshold_attaches() {
     bind(&mut it, &mut key);
 
     let threshold = MinCompetitiveScore::new(1.0).expect("a finite threshold applies");
-    let result = it.read_with_threshold(threshold).unwrap().unwrap();
+    let result = it
+        .read_with_threshold(threshold, &mut NoTimeoutChecker)
+        .unwrap()
+        .unwrap();
     assert_eq!(sole_metric(result), (fake_key_ptr(&key), 5.0));
 }
 

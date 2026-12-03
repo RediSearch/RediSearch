@@ -31,6 +31,7 @@ use index_result::{RSIndexResult, RawIndexResult};
 pub use query_error::QueryError;
 use query_term::RSQueryTerm;
 use query_types::scorers::BuiltInScorer;
+use utils::TimeoutContext;
 
 pub mod boxed;
 pub mod c2rust;
@@ -333,9 +334,15 @@ pub trait RQEIterator<'index> {
     /// [`current_block_bound`](Self::current_block_bound)s show cannot reach the threshold: the
     /// intersection whole windows, the union up to a Block-Max WAND pivot.
     /// [`skip_to`](Self::skip_to) has no thresholded form.
+    ///
+    /// One call can pass over many documents between the caller's own deadline checks, so an
+    /// implementation that loops calls [`TimeoutContext::check_timeout`] on `timeout` once per
+    /// step and returns its [`RQEIteratorError::Stopped`]. It stops between steps, so a later
+    /// call resumes where it stood.
     fn read_with_threshold(
         &mut self,
         _min_competitive_score: score_bound::MinCompetitiveScore,
+        _timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         self.read()
     }
@@ -400,8 +407,9 @@ impl<'index, I: RQEIterator<'index> + ?Sized + 'index> RQEIterator<'index> for B
     fn read_with_threshold(
         &mut self,
         min_competitive_score: score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        (**self).read_with_threshold(min_competitive_score)
+        (**self).read_with_threshold(min_competitive_score, timeout)
     }
 }
 

@@ -48,6 +48,12 @@ pub trait TimeoutContext {
     /// for variants that do not maintain any internal counter (such as
     /// [`NoTimeoutChecker`]).
     fn reset_counter(&mut self);
+
+    /// The query's request limits this context reads, for a callee that only takes the raw
+    /// limits, such as a C iterator's `ReadWithThreshold`. Null when it reads none.
+    fn request_limits(&self) -> *mut QueryRequestLimits {
+        std::ptr::null_mut()
+    }
 }
 
 impl<TC: TimeoutChecker> TimeoutContext for TC {
@@ -225,8 +231,19 @@ impl AnyTimeoutContext {
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
     pub unsafe fn from_sctx(sctx: NonNull<RedisSearchCtx>, granularity: u32) -> Self {
         // SAFETY: the caller guarantees `sctx` is valid throughout this call.
-        let timeout = unsafe { (*sctx.as_ptr()).limits };
-        match NonNull::new(timeout) {
+        let limits = unsafe { (*sctx.as_ptr()).limits };
+        // SAFETY: the caller guarantees `sctx.limits` upholds `from_limits`'s contract.
+        unsafe { Self::from_limits(limits, granularity) }
+    }
+
+    /// Build a context from a query's request limits, or one without a timeout when `limits` is
+    /// null.
+    ///
+    /// # Safety
+    ///
+    /// A non-null `limits` must uphold the requirements of [`TimeoutContextRequest::new`].
+    pub unsafe fn from_limits(limits: *mut QueryRequestLimits, granularity: u32) -> Self {
+        match NonNull::new(limits) {
             Some(timeout) => {
                 // SAFETY: the caller guarantees the retained request satisfies `new`'s contract.
                 Self::Request(unsafe { TimeoutContextRequest::new(timeout, granularity) })
@@ -250,6 +267,13 @@ impl TimeoutContext for AnyTimeoutContext {
         match self {
             Self::Request(request) => TimeoutContext::reset_counter(request),
             Self::NoTimeout(no_timeout) => TimeoutContext::reset_counter(no_timeout),
+        }
+    }
+
+    fn request_limits(&self) -> *mut QueryRequestLimits {
+        match self {
+            Self::Request(request) => request.timeout.as_ptr(),
+            Self::NoTimeout(_) => std::ptr::null_mut(),
         }
     }
 }

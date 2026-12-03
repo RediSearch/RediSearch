@@ -1079,8 +1079,9 @@ impl<'index> RQEIterator<'index> for DiskWildcardIterator<'index> {
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn crate::utils::TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        self.0.read_with_threshold(min_competitive_score)
+        self.0.read_with_threshold(min_competitive_score, timeout)
     }
 }
 

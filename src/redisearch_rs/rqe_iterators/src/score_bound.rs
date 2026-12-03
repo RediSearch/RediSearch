@@ -16,3 +16,8 @@
 use crate::RQEIterator;
 
 pub use inverted_index::score_bound::{BlockBound, MinCompetitiveScore, can_drop};
+
+/// Steps of a [`read_with_threshold`](RQEIterator::read_with_threshold) between two looks at
+/// the query's deadline. A step moves a child or passes over a block, which costs far more than
+/// the clock read.
+pub const THRESHOLDED_READ_TIMEOUT_GRANULARITY: u32 = 100;

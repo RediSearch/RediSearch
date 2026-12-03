@@ -20,15 +20,20 @@ use inverted_index::{
 use proptest::prelude::*;
 use rqe_core::{DocId, FieldMask, RS_FIELDMASK_ALL};
 use rqe_iterators::{
-    ExpirationChecker, NoOpChecker, RQEIterator, ResumeOutcome, TypeErasedRQEIterator,
+    ExpirationChecker, NoOpChecker, RQEIterator, RQEIteratorError, ResumeOutcome,
+    TypeErasedRQEIterator,
     inverted_index::InvIndIterator,
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
+    utils::NoTimeoutChecker,
 };
 use rqe_iterators_test_utils::{ContractChecker, revalidate_via_resume};
 
-use crate::utils::{
-    blocked::{Block, drain_above},
-    drain_doc_ids,
+use crate::{
+    score_bound_deadline::{ExpiresAfter, drain_with_stops},
+    utils::{
+        blocked::{Block, drain_above},
+        drain_doc_ids,
+    },
 };
 
 /// What a [`BlockedReader`] did, shared with the test that built it.
@@ -209,6 +214,7 @@ impl<'a> IndexReader<'a> for BlockedReader {
         &mut self,
         result: &mut RSIndexResult<'a>,
         min_competitive_score: MinCompetitiveScore,
+        should_stop: &mut dyn FnMut() -> bool,
     ) -> std::io::Result<bool> {
         loop {
             let (block, index) = self.next;
@@ -221,13 +227,16 @@ impl<'a> IndexReader<'a> for BlockedReader {
             {
                 self.log.borrow_mut().blocks_skipped += 1;
                 self.next = (block + 1, 0);
-                continue;
+            } else {
+                if !self.next_record(result)? {
+                    return Ok(false);
+                }
+                if !can_drop(self.current_record_max_score(), min_competitive_score) {
+                    return Ok(true);
+                }
             }
-            if !self.next_record(result)? {
+            if should_stop() {
                 return Ok(false);
-            }
-            if !can_drop(self.current_record_max_score(), min_competitive_score) {
-                return Ok(true);
             }
         }
     }
@@ -369,6 +378,23 @@ fn hooks_follow_skip_to_and_a_revalidation_that_moves() {
             last_doc_id: 4,
             max_score: 0.5
         }),
+    );
+}
+
+/// The reader passes over weak blocks without returning, so the leaf polls the deadline between
+/// them; a stopped read neither ends the iterator nor loses its place.
+#[test]
+fn thresholded_read_stops_at_the_deadline_and_resumes() {
+    let mut it = iterator(BlockedReader::new(weak_strong_weak()));
+    let stopped = it.read_with_threshold(threshold(1.0), &mut ExpiresAfter::new(1));
+    assert!(matches!(stopped, Err(RQEIteratorError::Stopped)));
+    assert!(!it.at_eof(), "a stop does not end the iterator");
+
+    let (docs, stops) = drain_with_stops(&mut it, threshold(1.0), 2);
+    assert_eq!(docs, [3]);
+    assert!(
+        stops > 0,
+        "the last weak block is passed over after a check"
     );
 }
 
@@ -514,6 +540,71 @@ fn field_mask_reader_forwards_the_bounds_and_still_filters() {
         None,
         "exhausted, even though the inner reader is still on its last block",
     );
+}
+
+/// Asserts that `it` stops on its first deadline check without ending, then resumes onto
+/// `next`.
+fn stops_then_resumes_onto<'index>(
+    it: &mut impl RQEIterator<'index>,
+    min: MinCompetitiveScore,
+    next: DocId,
+) {
+    let stopped = it.read_with_threshold(min, &mut ExpiresAfter::new(1));
+    assert!(
+        matches!(stopped, Err(RQEIteratorError::Stopped)),
+        "{stopped:?}"
+    );
+    assert!(!it.at_eof(), "a stop does not end the iterator");
+    let doc = it
+        .read_with_threshold(min, &mut NoTimeoutChecker)
+        .expect("read failed")
+        .map(|r| r.doc_id);
+    assert_eq!(doc, Some(next));
+}
+
+/// The default reader method stops after a record it drops.
+#[test]
+fn the_default_reader_method_stops_after_a_dropped_record() {
+    let mut it = iterator(DefaultThresholdRead(BlockedReader::new(weak_strong_weak())));
+    stops_then_resumes_onto(&mut it, threshold(1.0), 3);
+}
+
+/// The field-mask reader stops after a competitive record its mask rejects.
+#[test]
+fn the_field_mask_reader_stops_after_a_masked_out_record() {
+    let reader = BlockedReader::new(vec![Block::tight(&[(2, 4.0), (3, 6.0)])])
+        .with_masks([(2, 0b01), (3, 0b10)]);
+    let mut it = iterator(FilterMaskReader::new(0b10, reader));
+    stops_then_resumes_onto(&mut it, threshold(3.0), 3);
+}
+
+/// The leaf stops after a competitive record it drops as expired.
+#[test]
+fn the_leaf_stops_after_an_expired_record() {
+    let reader = BlockedReader::new(vec![Block::tight(&[(2, 5.0), (3, 6.0)])]);
+    let mut it = InvIndIterator::new(
+        reader,
+        RSIndexResult::build_virt().build(),
+        ExpiringDocs(vec![2]),
+    );
+    stops_then_resumes_onto(&mut it, threshold(1.0), 3);
+}
+
+/// The leaf stops after a repeated record of a document it already yielded.
+#[test]
+fn the_leaf_stops_after_a_duplicate_record() {
+    let reader = MultiValueReader(BlockedReader::new(vec![Block::tight(&[
+        (1, 0.9),
+        (1, 0.9),
+        (2, 0.7),
+    ])]));
+    let mut it = iterator(reader);
+    let first = it
+        .read_with_threshold(threshold(0.5), &mut NoTimeoutChecker)
+        .expect("read failed")
+        .map(|r| r.doc_id);
+    assert_eq!(first, Some(1));
+    stops_then_resumes_onto(&mut it, threshold(0.5), 2);
 }
 
 #[test]

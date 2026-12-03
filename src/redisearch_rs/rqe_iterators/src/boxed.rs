@@ -51,6 +51,7 @@
 //! directly into [`RQEIteratorBoxed`] / [`RQEDynIterator`], and
 //! [`RQEIteratorBoxed`] will be renamed back to `RQEIterator`.
 
+use crate::utils::TimeoutContext;
 use std::ptr::NonNull;
 
 use ffi::t_docId;
@@ -808,8 +809,9 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        self.0.read_with_threshold(min_competitive_score)
+        self.0.read_with_threshold(min_competitive_score, timeout)
     }
 }
 
