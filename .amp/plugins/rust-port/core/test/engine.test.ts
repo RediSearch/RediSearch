@@ -47,13 +47,7 @@ async function setup(
   await sh(['checkout', '-q', '-b', 'work']);
   const { forge, published, linked, feedback, remotes } = fakeForge();
   const port = engine({
-    ...{
-      root,
-      dir,
-      profile: { ...profile, judges, reviewers, sizeSources: () => ['module.c', 'module.h'] },
-      host,
-      vcs: gitVcs(root),
-    },
+    ...{ root, dir, profile: { ...profile, judges, reviewers }, host, vcs: gitVcs(root) },
     forge: () => forge,
     ...{ policy: ['core.md', 'host.md'], log: () => {}, disposed: new AbortController().signal },
   });
@@ -107,7 +101,7 @@ test('rebasing a reviewed port excludes upstream growth without resetting its al
   await run('claim', { stage: 'a', revision: a });
   const b = await commit({ 'b/lib.rs': 'fn b() {}' });
   await run('claim', { stage: 'b', revision: b });
-  const sizes = Object.values((await state()).evidence).map((e) => e.size);
+  const sizes = Object.values((await state()).evidence).map((e) => e.tokens);
 
   await git(root, ['checkout', '-q', 'main']);
   await commit({ 'upstream.rs': 'fn upstream() {}', 'module.c': 'int x; int y;' });
@@ -123,7 +117,7 @@ test('rebasing a reviewed port excludes upstream growth without resetting its al
   assert.deepEqual(
     Object.values(saved.evidence)
       .slice(-2)
-      .map((e) => e.size),
+      .map((e) => e.tokens),
     sizes,
   );
   assert.equal(saved.job.sourceTokens, original);

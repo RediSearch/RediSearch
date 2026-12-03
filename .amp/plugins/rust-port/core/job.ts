@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { CheckResult } from './checks.ts';
-import type { Band, Size } from './size.ts';
+import type { Band } from './size.ts';
 import type { Plan } from './plan.ts';
 import type { PR, Stage } from './ports.ts';
 
@@ -76,7 +76,7 @@ export interface Evidence {
   checks: CheckResult[];
   /** Empty when a check failed, because then the reviewers do not run. */
   reviewers: { reviewer: string; thread?: string }[];
-  size: Size;
+  tokens: number;
 }
 
 /** A file in the workspace, a line of it, or a test it names, as evidence the plugin checks. */

@@ -75,7 +75,7 @@ describe('admission', () => {
     const check = { kind: 'test', command: 'c', exitCode: 0, started: 0, ms: 1, log: 'l' };
     const rest = {
       ...{ stage: 'a' as const, candidate: 'c', base: 'b', plan: 'p', patch: 'x' },
-      ...{ reviewers: [{ reviewer: 'R' }], size: { tokens: 1, largest: [] } },
+      ...{ reviewers: [{ reviewer: 'R' }], tokens: 1 },
     };
     assert.equal(passed({ checks: [check], ...rest }), true);
     assert.equal(passed({ checks: [{ ...check, problem: 'is too slow' }], ...rest }), false);

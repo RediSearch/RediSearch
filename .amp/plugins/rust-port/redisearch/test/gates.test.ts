@@ -66,25 +66,20 @@ test('the gates report every problem of an in-scope claim, and only the scope ot
   });
   const state = newState('T-1', plan);
   const claim = (base: string, candidate: string) =>
-    checkClaim({ root, vcs, profile, state, stage: 'rust', base, candidate, tokens: 1 });
+    checkClaim({ root, vcs, profile, state, stage: 'rust', base, candidate });
   const stray = await commit({ 'src/geo.c': 'int f;\n' });
   assert.deepEqual(await claim(base, stray), [
     `it changes src/geo.c, outside ${crate}; revert or amend`,
   ]);
 
-  // Tests count toward growth, and dropping a lint is caught though nothing replaces it.
+  // Dropping a lint is caught though nothing replaces it.
   const candidate = await commit({
     [`${crate}src/filter.rs`]:
       'pub fn f() { x.unwrap(); }\npub fn g() {}\npub fn h() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n',
     [`${crate}src/lib.rs`]: lints.replace('    clippy::todo,\n', ''),
   });
-  state.evidence.reviewed = {
-    ...{ stage: 'rust', candidate: base, base, plan: state.job.planHash, patch: 'p', checks: [] },
-    ...{ reviewers: [{ reviewer: 'R' }], size: { tokens: 0, largest: [] } },
-  };
   const heads = (await claim(stray, candidate)).map((p) => p.split(/[:;]/)[0]);
   assert.deepEqual(heads, [
-    'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
     `${crate}src/filter.rs adds \`unwrap()\` outside tests`,
     `${crate}src/lib.rs lacks lints of the crate lint block`,
     `${crate}tests/a.rs does not exist`,

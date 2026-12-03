@@ -3,7 +3,6 @@ import resolve from '@rollup/plugin-node-resolve';
 import typescript from '@rollup/plugin-typescript';
 import { builtinModules } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 
 export default {
   input: 'amp/plugin.ts',
@@ -12,29 +11,14 @@ export default {
   external: (id) => id.startsWith('node:') || builtinModules.includes(id),
   plugins: [
     {
-      name: 'syntax-wasm',
+      name: 'runtime-wasm',
       generateBundle() {
-        const licenses = [];
-        for (const name of [
-          'web-tree-sitter',
-          'tree-sitter-c',
-          'tree-sitter-cpp',
-          'tree-sitter-python',
-          'tree-sitter-rust',
-        ]) {
-          const fileName = `${name}.wasm`;
-          const url = import.meta.resolve(`${name}/${fileName}`);
-          this.emitFile({
-            type: 'asset',
-            fileName,
-            source: readFileSync(fileURLToPath(url)),
-          });
-          licenses.push(`${name}\n\n${readFileSync(new URL('./LICENSE', url), 'utf8')}`);
-        }
         this.emitFile({
           type: 'asset',
-          fileName: 'syntax-LICENSES.txt',
-          source: licenses.join('\n\n'),
+          fileName: 'web-tree-sitter.wasm',
+          source: readFileSync(
+            new URL(import.meta.resolve('web-tree-sitter/web-tree-sitter.wasm')),
+          ),
         });
       },
     },
