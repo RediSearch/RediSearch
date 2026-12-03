@@ -42,19 +42,16 @@ test('pressure uses the calibrated boundaries plus fixed room for tiny ports', (
 });
 
 test('pressure names the largest growers without leaking measurements and sharpens on repeats', () => {
-  const size = {
-    tokens: 12345,
-    largest: ['src/lib.rs', 'tests/test.py'],
-  };
-  assert.equal(sizePressure(size, 'quiet', 0), '');
+  const files = ['src/lib.rs', 'tests/test.py'];
+  assert.equal(sizePressure(files, 'quiet', 0), '');
   for (const band of ['large', 'over', 'far'] as const) {
-    const messages = PRESSURE[band].map((_, i) => sizePressure(size, band, i));
+    const messages = PRESSURE[band].map((_, i) => sizePressure(files, band, i));
     assert.equal(new Set(messages).size, 4);
     for (const message of messages) {
       assert.match(message, /`src\/lib.rs`.*`tests\/test.py`/);
       assert.doesNotMatch(message, /\d|token|budget|band|\[[^\]]+\]/i);
       assert.equal(message, message.toLowerCase());
     }
-    assert.equal(sizePressure(size, band, 99), messages.at(-1));
+    assert.equal(sizePressure(files, band, 99), messages.at(-1));
   }
 });

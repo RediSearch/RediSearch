@@ -19799,7 +19799,7 @@ var finalizer5 = newFinalizer((address) => {
 /** Private size evidence; none of its measurements belong in a model's brief or result. */
 // IDF, query term and empty iterator each needed roughly this much Rust including validation.
 const FIXED_BASE = 1000;
-const parsers = new Map();
+const parsers = {};
 let initialized;
 const languages = {
     '.rs': 'rust',
@@ -19812,16 +19812,6 @@ const languages = {
     '.hpp': 'cpp',
     '.hh': 'cpp',
 };
-/** Use each grammar's WASM, not its native Node addon. Parse errors keep their recovered tree. */
-async function parserFor(language) {
-    if (!parsers.has(language))
-        parsers.set(language, (async () => {
-            await (initialized ??= Parser.init());
-            const grammar = await Language.load(fileURLToPath(new URL(`../dist/tree-sitter-${language}.wasm`, import.meta.url)));
-            return new Parser().setLanguage(grammar);
-        })());
-    return parsers.get(language);
-}
 /** Concrete leaves, with comments excluded and valid literals atomic, as in the calibration. */
 async function countTokens(source, path) {
     if (!source || source.includes('\0'))
@@ -19832,7 +19822,9 @@ async function countTokens(source, path) {
         const tokens = source.match(/\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\b\d[\w.]*|[\p{L}_][\p{L}\p{N}_]*|[^\s]/gu) ?? [];
         return tokens.filter((t) => !/^(\s|\/\/|\/\*|#)/.test(t)).length;
     }
-    const tree = (await parserFor(language)).parse(source);
+    await (initialized ??= Parser.init());
+    const parser = await (parsers[language] ??= Language.load(fileURLToPath(new URL(`../syntax/tree-sitter-${language}.wasm`, import.meta.url))).then((grammar) => new Parser().setLanguage(grammar)));
+    const tree = parser.parse(source);
     let count = 0;
     const pending = [tree.rootNode];
     try {
@@ -19914,10 +19906,10 @@ const PRESSURE = {
     ],
 };
 /** Quiet claims say nothing; repeated pressure saturates rather than becoming mild again. */
-function sizePressure(size, band, repeats) {
+function sizePressure(paths, band, repeats) {
     if (band === 'quiet')
         return '';
-    const files = size.largest.map((path) => `\`${path}\``).join(', ');
+    const files = paths.map((path) => `\`${path}\``).join(', ');
     const variants = PRESSURE[band];
     return variants[Math.min(repeats, variants.length - 1)].replaceAll('$files', () => files);
 }
@@ -19939,7 +19931,7 @@ function ruleViolations(rules, path, before, after) {
 }
 /** Why the candidate cannot be the stage, before spending an assessment. */
 async function checkClaim(o) {
-    const { root, vcs, profile, state, stage, base, candidate, tokens } = o;
+    const { root, vcs, profile, state, stage, base, candidate } = o;
     const { plan } = state.job;
     const files = parseDiff(await vcs.diff(base, candidate));
     const own = files.filter((f) => profile.classify(f.path) !== 'generated');
@@ -19949,10 +19941,6 @@ async function checkClaim(o) {
     if (stray.length)
         return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
     const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
-    // Tests count too: moving reviewed code to a test cannot buy room for a fix.
-    const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.tokens));
-    if (tokens > floor)
-        problems.push('this fix adds code to a reviewed stage. pay for it by deleting as much as you add');
     for (const { path } of files) {
         const before = await vcs.readFileAt(base, path);
         const after = await vcs.readFileAt(candidate, path);
@@ -20010,7 +19998,9 @@ function stateFile(o) {
         if (text === undefined)
             return;
         const state = JSON.parse(text);
-        if (typeof state?.job?.planHash !== 'string' || typeof state.job?.sourceTokens !== 'number')
+        if (typeof state?.job?.planHash !== 'string' ||
+            typeof state.job?.sourceTokens !== 'number' ||
+            Object.values(state.evidence).some((e) => typeof e.tokens !== 'number'))
             throw new Error(`${file} was not written by this version; move it aside to start a job`);
         o.prepare(state);
         return state;
@@ -20166,7 +20156,7 @@ function engine(o) {
                 state.job.plan = plan;
                 state.job.planHash = hash(plan);
                 if (!recorded) {
-                    for (const path of new Set(profile.sizeSources?.(plan) ?? [])) {
+                    for (const path of new Set(profile.sizeSources(plan))) {
                         const text = await vcs.readFileAt(base, path);
                         if (text === undefined)
                             throw new Error(`The module source ${path} is missing`);
@@ -20377,17 +20367,19 @@ function engine(o) {
         const portBase = await vcs.mergeBase(candidate, await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch));
         const base = await stageBase(state, stage, candidate, portBase);
         const claimed = { root, vcs, profile, state, stage, base, candidate };
-        const size = await measureSize(vcs, profile, portBase, candidate);
-        const problems = await checkClaim({ ...claimed, tokens: size.tokens });
-        const band = sizeBand(size.tokens, job.sourceTokens);
+        const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+        const problems = await checkClaim(claimed);
+        if (tokens > Math.min(...reviewedEvidence(state, stage).map((e) => e.tokens)))
+            problems.push('this fix adds code to a reviewed stage. pay for it by deleting as much as you add');
+        const band = sizeBand(tokens, job.sourceTokens);
         const prior = job.pressure;
         const repeats = prior?.band === band ? prior.repeats + 1 : 0;
         job.pressure = { band, repeats };
-        const pressure = sizePressure(size, band, repeats);
-        debug(`size ${stage} ${candidate}: ${JSON.stringify({ ...size, source: job.sourceTokens, ratio: job.sourceTokens ? size.tokens / job.sourceTokens : null, band, repeats })}`);
+        const pressure = sizePressure(largest, band, repeats);
+        debug(`size ${stage} ${candidate}: ${JSON.stringify({ tokens, largest, source: job.sourceTokens, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`);
         if (band === 'far' && prior?.band !== 'far')
             await host
-                .notify?.(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
+                .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
                 .catch((e) => debug(`size notification failed: ${e}`));
         await save(state);
         if (problems.length)
@@ -20404,7 +20396,7 @@ function engine(o) {
             const reason = stopReason(job);
             if (reason)
                 throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-            const assessment = assess(state, stage, candidate, base, size, signal);
+            const assessment = assess(state, stage, candidate, base, tokens, signal);
             const { evidence, findings } = await assessment.finally(discardCheckChanges);
             if ((await vcs.currentRevision().catch(() => '')) !== candidate)
                 throw new Error('The checkout changed during assessment; its evidence was discarded');
@@ -20475,7 +20467,7 @@ function engine(o) {
      * that fails twice, or a cancelled claim, throws and records nothing, because that says nothing
      * about the candidate.
      */
-    async function assess(state, stage, candidate, base, size, signal) {
+    async function assess(state, stage, candidate, base, tokens, signal) {
         const { job } = state;
         const dir = join(o.dir, 'runs', `${job.used + 1}-${stage}`);
         await mkdir(dir, { recursive: true });
@@ -20539,7 +20531,7 @@ function engine(o) {
         }
         cancel.throwIfAborted();
         const evidence = {
-            ...{ stage, candidate, base, plan: job.planHash, patch, checks, size },
+            ...{ stage, candidate, base, plan: job.planHash, patch, checks, tokens },
             reviewers: same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
         };
         const findings = await confirmProposals(env, profile, reviews, {
@@ -20592,7 +20584,7 @@ function engine(o) {
             .findLast((s) => job.prs[s] && !unchanged(job, s));
         const evidence = state.evidence[evidenceKey(stage, job.admitted[stage])];
         const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
-        const overBudget = evidence && sizeBand(evidence.size.tokens, job.sourceTokens) === 'far';
+        const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
         const forge = o.forge(job.plan.repository);
         const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
         job.prs[stage] = await forge.publish({

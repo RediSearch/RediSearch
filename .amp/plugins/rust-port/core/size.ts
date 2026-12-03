@@ -14,16 +14,11 @@ import { Language, Parser, type Node } from 'web-tree-sitter';
 import { parseDiff } from './diff.ts';
 import type { Profile, Vcs } from './ports.ts';
 
-export interface Size {
-  tokens: number;
-  largest: string[];
-}
-
 export type Band = 'quiet' | 'large' | 'over' | 'far';
 
 // IDF, query term and empty iterator each needed roughly this much Rust including validation.
 const FIXED_BASE = 1000;
-const parsers = new Map<string, Promise<Parser>>();
+const parsers: Record<string, Promise<Parser>> = {};
 let initialized: Promise<void> | undefined;
 const languages: Record<string, string> = {
   '.rs': 'rust',
@@ -37,22 +32,6 @@ const languages: Record<string, string> = {
   '.hh': 'cpp',
 };
 
-/** Use each grammar's WASM, not its native Node addon. Parse errors keep their recovered tree. */
-async function parserFor(language: string): Promise<Parser> {
-  if (!parsers.has(language))
-    parsers.set(
-      language,
-      (async () => {
-        await (initialized ??= Parser.init());
-        const grammar = await Language.load(
-          fileURLToPath(new URL(`../dist/tree-sitter-${language}.wasm`, import.meta.url)),
-        );
-        return new Parser().setLanguage(grammar);
-      })(),
-    );
-  return parsers.get(language)!;
-}
-
 /** Concrete leaves, with comments excluded and valid literals atomic, as in the calibration. */
 export async function countTokens(source: string, path: string): Promise<number> {
   if (!source || source.includes('\0')) return 0;
@@ -65,7 +44,11 @@ export async function countTokens(source: string, path: string): Promise<number>
       ) ?? [];
     return tokens.filter((t) => !/^(\s|\/\/|\/\*|#)/.test(t)).length;
   }
-  const tree = (await parserFor(language)).parse(source)!;
+  await (initialized ??= Parser.init());
+  const parser = await (parsers[language] ??= Language.load(
+    fileURLToPath(new URL(`../syntax/tree-sitter-${language}.wasm`, import.meta.url)),
+  ).then((grammar) => new Parser().setLanguage(grammar)));
+  const tree = parser.parse(source)!;
   let count = 0;
   const pending: Node[] = [tree.rootNode];
   try {
@@ -94,7 +77,7 @@ export async function measureSize(
   profile: Pick<Profile, 'classify'>,
   base: string,
   candidate: string,
-): Promise<Size> {
+) {
   const excluded = (path: string) =>
     profile.classify(path) === 'generated' || /\.(md|markdown)$/i.test(path);
   const files: { path: string; tokens: number }[] = [];
@@ -149,9 +132,9 @@ export const PRESSURE = {
 };
 
 /** Quiet claims say nothing; repeated pressure saturates rather than becoming mild again. */
-export function sizePressure(size: Size, band: Band, repeats: number): string {
+export function sizePressure(paths: string[], band: Band, repeats: number): string {
   if (band === 'quiet') return '';
-  const files = size.largest.map((path) => `\`${path}\``).join(', ');
+  const files = paths.map((path) => `\`${path}\``).join(', ');
   const variants = PRESSURE[band];
   return variants[Math.min(repeats, variants.length - 1)].replaceAll('$files', () => files);
 }

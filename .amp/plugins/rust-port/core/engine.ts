@@ -33,7 +33,7 @@ import {
   withPatch,
 } from './confirm.ts';
 import { diffStat, parseDiff, patchId } from './diff.ts';
-import { countTokens, measureSize, sizeBand, sizePressure, type Size } from './size.ts';
+import { countTokens, measureSize, sizeBand, sizePressure } from './size.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
@@ -198,7 +198,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           state.job.plan = plan;
           state.job.planHash = hash(plan);
           if (!recorded) {
-            for (const path of new Set(profile.sizeSources?.(plan) ?? [])) {
+            for (const path of new Set(profile.sizeSources(plan))) {
               const text = await vcs.readFileAt(base, path);
               if (text === undefined) throw new Error(`The module source ${path} is missing`);
               state.job.sourceTokens += await countTokens(text, path);
@@ -430,19 +430,23 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     );
     const base = await stageBase(state, stage, candidate, portBase);
     const claimed = { root, vcs, profile, state, stage, base, candidate };
-    const size = await measureSize(vcs, profile, portBase, candidate);
-    const problems = await checkClaim({ ...claimed, tokens: size.tokens });
-    const band = sizeBand(size.tokens, job.sourceTokens);
+    const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+    const problems = await checkClaim(claimed);
+    if (tokens > Math.min(...reviewedEvidence(state, stage).map((e) => e.tokens)))
+      problems.push(
+        'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
+      );
+    const band = sizeBand(tokens, job.sourceTokens);
     const prior = job.pressure;
     const repeats = prior?.band === band ? prior.repeats + 1 : 0;
     job.pressure = { band, repeats };
-    const pressure = sizePressure(size, band, repeats);
+    const pressure = sizePressure(largest, band, repeats);
     debug(
-      `size ${stage} ${candidate}: ${JSON.stringify({ ...size, source: job.sourceTokens, ratio: job.sourceTokens ? size.tokens / job.sourceTokens : null, band, repeats })}`,
+      `size ${stage} ${candidate}: ${JSON.stringify({ tokens, largest, source: job.sourceTokens, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`,
     );
     if (band === 'far' && prior?.band !== 'far')
       await host
-        .notify?.(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
+        .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
         .catch((e) => debug(`size notification failed: ${e}`));
     await save(state);
     if (problems.length)
@@ -460,7 +464,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const reason = stopReason(job);
       if (reason)
         throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-      const assessment = assess(state, stage, candidate, base, size, signal);
+      const assessment = assess(state, stage, candidate, base, tokens, signal);
       const { evidence, findings } = await assessment.finally(discardCheckChanges);
       if ((await vcs.currentRevision().catch(() => '')) !== candidate)
         throw new Error('The checkout changed during assessment; its evidence was discarded');
@@ -547,7 +551,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     stage: Stage,
     candidate: string,
     base: string,
-    size: Size,
+    tokens: number,
     signal: AbortSignal,
   ) {
     const { job } = state;
@@ -616,7 +620,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     }
     cancel.throwIfAborted();
     const evidence: Evidence = {
-      ...{ stage, candidate, base, plan: job.planHash, patch, checks, size },
+      ...{ stage, candidate, base, plan: job.planHash, patch, checks, tokens },
       reviewers:
         same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
     };
@@ -674,7 +678,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       .findLast((s) => job.prs[s] && !unchanged(job, s));
     const evidence = state.evidence[evidenceKey(stage, job.admitted[stage]!)];
     const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
-    const overBudget = evidence && sizeBand(evidence.size.tokens, job.sourceTokens) === 'far';
+    const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
     const forge = o.forge(job.plan.repository);
     const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
     job.prs[stage] = await forge.publish({

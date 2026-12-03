@@ -9,7 +9,7 @@
 
 /** What rejects a claim before anything runs, so a rejection costs no assessment. */
 import { blankOnlyFiles, filesOutside, parseDiff } from './diff.ts';
-import { reviewedEvidence, type State } from './job.ts';
+import type { State } from './job.ts';
 import { citedTests } from './plan.ts';
 import type { Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
@@ -46,9 +46,8 @@ export async function checkClaim<X extends object>(o: {
   stage: Stage;
   base: string;
   candidate: string;
-  tokens: number;
 }): Promise<string[]> {
-  const { root, vcs, profile, state, stage, base, candidate, tokens } = o;
+  const { root, vcs, profile, state, stage, base, candidate } = o;
   const { plan } = state.job;
   const files = parseDiff(await vcs.diff(base, candidate));
   const own = files.filter((f) => profile.classify(f.path) !== 'generated');
@@ -61,12 +60,6 @@ export async function checkClaim<X extends object>(o: {
   if (stray.length)
     return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
   const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
-  // Tests count too: moving reviewed code to a test cannot buy room for a fix.
-  const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.tokens));
-  if (tokens > floor)
-    problems.push(
-      'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
-    );
   for (const { path } of files) {
     const before = await vcs.readFileAt(base, path);
     const after = await vcs.readFileAt(candidate, path);
