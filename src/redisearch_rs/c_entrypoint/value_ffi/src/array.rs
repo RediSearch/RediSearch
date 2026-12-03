@@ -113,9 +113,11 @@ pub unsafe extern "C" fn RSValue_ArrayItem(value: *const RSValue, index: u32) ->
     }
 }
 
-/// Writes the elements of an array [`RSValue`] to `out` in order, skipping any
-/// whose [hash][value::hash::hash] equals an earlier element's, and returns how
-/// many it wrote. The written pointers are borrowed from the array.
+/// Writes the distinct elements of an array [`RSValue`] to `out` in order, and
+/// returns how many it wrote. Distinct means a different
+/// [hash][value::hash::hash], which is how GROUPBY tells groups apart; a later
+/// element whose hash equals an earlier one's is skipped. The written pointers are
+/// borrowed from the array.
 ///
 /// # Safety
 ///
@@ -151,26 +153,54 @@ pub unsafe extern "C" fn RSValue_ArrayDistinct(
         std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<*const RSValue>>(), array.len())
     };
 
-    // GROUPBY calls this per row, and most arrays are short: compare those against
-    // the earlier hashes directly rather than allocating a set.
-    const SHORT: usize = 16;
-    let mut short = [0; SHORT];
-    let mut long =
-        (array.len() > SHORT).then(|| std::collections::HashSet::with_capacity(array.len()));
+    let mut seen = SeenHashes::with_capacity(array.len());
     let mut written = 0;
     for element in array.iter() {
-        let hash = value::hash::hash(element, 0);
-        let is_new = match &mut long {
-            Some(seen) => seen.insert(hash),
-            None => !short[..written].contains(&hash),
-        };
-        if is_new {
-            if long.is_none() {
-                short[written] = hash;
-            }
+        if seen.insert(value::hash::hash(element, 0)) {
             out[written].write(as_rs_value(element));
             written += 1;
         }
     }
     u32::try_from(written).expect("an array's length fits in u32")
+}
+
+/// The hashes [`RSValue_ArrayDistinct`] has seen. GROUPBY calls it per row and
+/// most arrays are short, so a short one is searched directly rather than put in an
+/// allocated set.
+enum SeenHashes {
+    Few {
+        hashes: [u64; Self::FEW],
+        len: usize,
+    },
+    Many(std::collections::HashSet<u64>),
+}
+
+impl SeenHashes {
+    const FEW: usize = 16;
+
+    fn with_capacity(capacity: usize) -> Self {
+        if capacity <= Self::FEW {
+            Self::Few {
+                hashes: [0; Self::FEW],
+                len: 0,
+            }
+        } else {
+            Self::Many(std::collections::HashSet::with_capacity(capacity))
+        }
+    }
+
+    /// Records `hash`, and whether it was not seen before.
+    fn insert(&mut self, hash: u64) -> bool {
+        match self {
+            Self::Few { hashes, len } => {
+                let is_new = !hashes[..*len].contains(&hash);
+                if is_new {
+                    hashes[*len] = hash;
+                    *len += 1;
+                }
+                is_new
+            }
+            Self::Many(hashes) => hashes.insert(hash),
+        }
+    }
 }

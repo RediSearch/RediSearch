@@ -9,7 +9,7 @@
 
 The schema is in utils/multi_value_aggregation.py. Every FT.AGGREGATE query is
 checked in DIALECT 1, 2 and 3 and must return the same rows there, and in
-cluster mode the same rows as standalone.
+cluster mode, where the shards run each GROUPBY here, the same rows as standalone.
 """
 
 from common import *
@@ -124,12 +124,57 @@ def test_groupby_on_a_load_alias_groups_the_loaded_value(env):
 
 
 @skip(no_json=True)
+def test_groupby_on_a_load_alias_of_the_field_groups_the_loaded_value(env):
+    """Under another name the field is what LOAD returns: its first value before
+    DIALECT 3."""
+    index_docs(env, A, B)
+    expect_rows(env, 'LOAD 3 @tags AS t GROUPBY 1 @t REDUCE COUNT 0 AS count', [
+        {'t': 'cat', 'count': '1'},
+        {'t': 'fox', 'count': '1'},
+    ], dialects=(1, 2))
+
+
+@skip(no_json=True)
+def test_reducer_over_the_grouped_field_still_reads_the_first_value(env):
+    """Reducers do not take every value yet: in each group TOLIST lists its
+    documents' first tags."""
+    index_docs(env, A, B)
+    expect_rows(env, 'GROUPBY 1 @tags REDUCE TOLIST 1 @tags AS list', [
+        {'tags': 'bat', 'list': ['fox']},
+        {'tags': 'cat', 'list': ['cat', 'fox']},
+        {'tags': 'fox', 'list': ['fox']},
+    ], dialects=(1, 2))
+
+
+@skip(no_json=True)
 def test_groupby_on_an_apply_alias_groups_the_computed_value(env):
     """A value computed under the field's name replaces the field."""
     index_docs(env, A, B)
     expect_rows(env, "APPLY '\"pet\"' AS tags GROUPBY 1 @tags REDUCE COUNT 0 AS count", [
         {'tags': 'pet', 'count': '2'},
     ])
+
+
+@skip(no_json=True)
+def test_groupby_on_a_path_matching_an_array_groups_its_elements(env):
+    """M's one item holds a tags array, which joins a group per tag, as it is indexed."""
+    index_docs(env, {'name': 'M', 'items': [{'tags': ['cat', 'fox']}]})
+    expect_rows(env, 'GROUPBY 1 @item_tags REDUCE COUNT 0 AS count', [
+        {'item_tags': 'cat', 'count': '1'},
+        {'item_tags': 'fox', 'count': '1'},
+    ])
+
+
+@skip(no_json=True)
+def test_groupby_on_a_single_path_to_an_array_is_unchanged(env):
+    """A single path (`$.tags`) is a single-valued field even when its value is an
+    array: the whole array is one group, its JSON text."""
+    index_docs(env, B)
+    for dialect in (1, 2):
+        env.assertEqual(aggregate(env, 'GROUPBY 1 @whole_tags', dialect=dialect),
+                        [{'whole_tags': '["fox","bat","cat"]'}], message=f'DIALECT {dialect}')
+    env.assertEqual(aggregate(env, 'GROUPBY 1 @whole_tags', dialect=3),
+                    [{'whole_tags': '[["fox","bat","cat"]]'}])
 
 
 @skip(no_json=True)

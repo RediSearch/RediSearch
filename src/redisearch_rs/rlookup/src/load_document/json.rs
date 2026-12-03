@@ -294,18 +294,25 @@ fn json_iter_to_value_expanded(
 }
 
 /// The value of an [all-values key][RLookup::get_key_all_values]: an array of the
-/// iterator's non-null matches, empty when there are none.
+/// iterator's non-null values, empty when there are none. A match that is itself
+/// an array (`$.items[*].tags` on one item) contributes its elements, as the index
+/// does when it indexes the match.
 fn json_iter_to_all_values(
     ctx: NonNull<redis_module::RedisModuleCtx>,
-    iter: redis_json_api::ResultsIter<'_>,
+    mut iter: redis_json_api::ResultsIter<'_>,
 ) -> SharedValue {
-    let values: Box<_> = iter
-        .map_into_iter(|json_val| {
-            (json_val.get_type() != JsonType::Null)
-                .then(|| json_val_to_value_expanded(ctx, json_val))
-        })
-        .flatten()
-        .collect();
+    let is_value = |value: &&SharedValue| !matches!(***value, Value::Null);
+    let mut values = Vec::new();
+    while let Some(json_val) = iter.next() {
+        if json_val.get_type() == JsonType::Null {
+            continue;
+        }
+        let value = json_val_to_value_expanded(ctx, json_val);
+        match &*value {
+            Value::Array(elements) => values.extend(elements.iter().filter(is_value).cloned()),
+            _ => values.push(value),
+        }
+    }
 
     SharedValue::new_array(values)
 }

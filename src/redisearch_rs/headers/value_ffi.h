@@ -138,9 +138,11 @@ extern "C" {
 #endif // __cplusplus
 
 /**
- * Writes the elements of an array [`RSValue`] to `out` in order, skipping any
- * whose [hash][value::hash::hash] equals an earlier element's, and returns how
- * many it wrote. The written pointers are borrowed from the array.
+ * Writes the distinct elements of an array [`RSValue`] to `out` in order, and
+ * returns how many it wrote. Distinct means a different
+ * [hash][value::hash::hash], which is how GROUPBY tells groups apart; a later
+ * element whose hash equals an earlier one's is skipped. The written pointers are
+ * borrowed from the array.
  *
  * # Safety
  *

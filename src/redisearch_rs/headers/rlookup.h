@@ -115,11 +115,6 @@ enum RLookup_Opt
    * later calls to GetKey in read mode to create a key (from the schema) even if it is not sortable
    */
   RLOOKUP_OPT_ALLLOADED = 0x02,
-  /**
-   * Lets [`RLookup::get_key_all_values`] hand out all-values keys. Set on
-   * FT.AGGREGATE's first lookup.
-   */
-  RLOOKUP_OPT_ALLVALUES = 0x04,
 };
 #ifndef __cplusplus
 typedef uint32_t RLookup_Opt;

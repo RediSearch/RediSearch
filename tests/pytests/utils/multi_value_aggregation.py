@@ -16,14 +16,18 @@ from common import getConnectionByEnv
 def index_docs(env, *docs, sortable=False):
     """A fresh JSON index `idx` over `docs`, each stored as doc:<name>.
 
-    `name` is single-valued; `tags` (TAG) and `nums` (NUMERIC) are multi-value.
+    `name` is single-valued; `tags` (TAG), `nums` (NUMERIC) and `item_tags` (TAG,
+    the tags of each of a document's `items`) are multi-value; `whole_tags` (TAG)
+    is `tags` again, on the single path to the array.
     """
     env.flush()
     multi_value_options = ['SORTABLE'] if sortable else []
     env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA',
                '$.name', 'AS', 'name', 'TAG',
                '$.tags[*]', 'AS', 'tags', 'TAG', *multi_value_options,
-               '$.nums[*]', 'AS', 'nums', 'NUMERIC', *multi_value_options).ok()
+               '$.nums[*]', 'AS', 'nums', 'NUMERIC', *multi_value_options,
+               '$.items[*].tags', 'AS', 'item_tags', 'TAG',
+               '$.tags', 'AS', 'whole_tags', 'TAG').ok()
     conn = getConnectionByEnv(env)
     for doc in docs:
         conn.execute_command('JSON.SET', f'doc:{doc["name"]}', '$', json.dumps(doc))
@@ -48,5 +52,8 @@ def _canonical(reply_rows):
 
 
 def _canonical_dicts(rows):
-    # GROUPBY returns its groups in no defined order.
+    # Neither the groups nor the lists a reducer returns have a defined order, so no
+    # order is checked.
+    rows = [{k: sorted(v, key=repr) if isinstance(v, list) else v for k, v in row.items()}
+            for row in rows]
     return sorted(rows, key=lambda row: repr(sorted(row.items(), key=repr)))

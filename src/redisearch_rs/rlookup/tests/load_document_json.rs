@@ -30,7 +30,7 @@ use redis_module::RedisString;
 use rlookup::{
     DocumentFormat, FieldLoader, FieldSpecBuilder, FieldSpecType, IndexSpecCache,
     JsonDocumentFormat, JsonPathCache, LoadAllError, RLookup, RLookupKey, RLookupKeyFlag,
-    RLookupKeyFlags, RLookupOption, RLookupRow,
+    RLookupKeyFlags, RLookupRow,
 };
 use serde_json::json;
 use std::ffi::{CStr, CString};
@@ -477,7 +477,7 @@ fn borrow_falls_back_to_open_by_name() {
 
 // ===== All-values keys =====
 
-/// FT.AGGREGATE's first lookup over a JSON index with a multi-value field `tags` on
+/// A lookup over a JSON index with a multi-value field `tags` on
 /// `$[*]` and a single-valued field `name` on `$.name`.
 fn rlookup_with_multi_value_field() -> RLookup<'static> {
     redis_mock::init_redis_module_mock();
@@ -494,7 +494,6 @@ fn rlookup_with_multi_value_field() -> RLookup<'static> {
             .with_types(FieldSpecType::Tag.into())
             .finish(),
     ])));
-    rlookup.enable_options(RLookupOption::AllValues.into());
     rlookup
 }
 
@@ -542,6 +541,13 @@ fn all_values_key_loads_every_non_null_value() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn all_values_key_takes_the_elements_of_a_match_that_is_an_array() {
+    let value = load_all_values(json!(["cat", ["fox", null, "bat"]])).unwrap();
+    assert_eq!(strings(&value), ["cat", "fox", "bat"]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn all_values_key_of_a_document_holding_only_nulls_is_empty() {
     // Present but empty, unlike a key whose path matches nothing: a coordinator
     // falls back to the field's ordinary value only for a missing key.
@@ -578,15 +584,6 @@ fn single_valued_field_has_no_all_values_key() {
         &mut rlookup_with_multi_value_field(),
         c"name"
     ));
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn lookup_without_the_option_has_no_all_values_key() {
-    // As FT.HYBRID's and a coordinator's.
-    let mut rlookup = rlookup_with_multi_value_field();
-    rlookup.disable_options(RLookupOption::AllValues.into());
-    assert!(!has_all_values_key(&mut rlookup, c"tags"));
 }
 
 #[test]
