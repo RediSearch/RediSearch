@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { CheckResult } from './checks.ts';
-import type { Size } from './diff.ts';
+import type { Band } from './size.ts';
 import type { Plan } from './plan.ts';
 import type { PR, Stage } from './ports.ts';
 
@@ -40,6 +40,9 @@ export interface Job<X = {}> {
   plan: Plan<X>;
   /** Evidence and admissions hold only under the plan they were gathered under. */
   planHash: string;
+  /** Frozen before the first stage; amendments cannot buy more room. */
+  sourceTokens: number;
+  pressure?: { band: Band; repeats: number };
   started: string;
   admitted: Partial<Record<Stage, { candidate: string; base: string; plan: string }>>;
   prs: Partial<Record<Stage, PR>>;
@@ -73,7 +76,7 @@ export interface Evidence {
   checks: CheckResult[];
   /** Empty when a check failed, because then the reviewers do not run. */
   reviewers: { reviewer: string; thread?: string }[];
-  size: Size;
+  tokens: number;
 }
 
 /** A file in the workspace, a line of it, or a test it names, as evidence the plugin checks. */
@@ -195,6 +198,7 @@ export function hash(...parts: unknown[]): string {
 export function newState<X extends object>(owner: string, plan: Plan<X>): State<X> {
   const job: Job<X> = {
     ...{ owner, plan, planHash: hash(plan), started: new Date().toISOString() },
+    sourceTokens: 0,
     ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
   };
   return { job, evidence: {}, findings: {} };

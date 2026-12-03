@@ -27,7 +27,7 @@ npm --prefix .amp/plugins/rust-port ci
 npm --prefix .amp/plugins/rust-port run build
 ```
 
-Amp loads `dist/plugin.js`, one bundle of every directory, through `index.js`; rebuild after a
+Amp loads `dist/plugin.js` and its sibling syntax-parser WASMs through `index.js`; rebuild after a
 source change, then run **plugins: reload**. Until it is reloaded, every `port_*` operation
 refuses to run once the checkout's `dist/plugin.js` is not the build that is running, as after
 the worker checks out a revision with another plugin, so the policies the worker reads always
@@ -59,8 +59,8 @@ A claim under an unreviewed plan, such as one recorded by an older version, is r
 `port_plan` records it again. Each
 `port_claim` of a committed, checked-out revision:
 
-1. **Gates**, at no cost: the scope, blank-line-only files, the XL size class, the growth floor
-   (a reviewed stage's net code may not grow), the house rules, the cited tests, fixes the
+1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor
+   (a reviewed stage's token growth, tests included, may not grow), the house rules, the cited tests, fixes the
    candidate lacks, and the profile's own gates, such as everything the plan's `symbols` promise
    for the swap.
 2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
@@ -86,6 +86,14 @@ an inconclusive measurement goes straight to the operator.
 
 A `coverage` stage's test check reports each module source's flow test coverage and the lines
 still uncovered on its PR, the same way.
+
+Size pressure in `core/size.ts` spans the whole port, tests and benches included. The C allowance
+is frozen at planning; the comparison follows rebases without charging upstream work. Every size
+can be assessed and admitted; unusually large ports alert the operator and mark the PR for human
+review. Measurements stay in private state and logs, not worker results or reviewer briefs.
+The pinned grammar WASMs live in `syntax/`; their npm versions and shared MIT notice are in
+`syntax/LICENSE`. Updating a grammar means replacing its WASM from that package. Only the runtime
+is installed and bundled; no grammar source packages or native addons are needed.
 
 The benchmark check saves each fresh C/Rust pair's Criterion medians and percentage time
 difference with that evidence. The Rust PR shows the table outside the folded run record,

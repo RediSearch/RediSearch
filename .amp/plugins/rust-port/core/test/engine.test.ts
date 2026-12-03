@@ -7,13 +7,14 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { git, gitVcs } from '../git.ts';
 import { engine } from '../engine.ts';
 import { evidenceKey, hash, type State } from '../job.ts';
+import { measureSize } from '../size.ts';
 import type { Host, Profile } from '../ports.ts';
 import { fakeForge, fakeHost, plan, profile } from './fakes.ts';
 
@@ -30,16 +31,18 @@ async function setup(
   const dir = await mkdtemp(join(tmpdir(), 'engine-state-'));
   const sh = (args: string[]) => git(root, args);
   await sh(['init', '-q', '-b', 'main']);
+  await sh(['config', 'user.name', 't']);
+  await sh(['config', 'user.email', 't@t']);
   const commit = async (files: Record<string, string>) => {
     for (const [path, text] of Object.entries(files)) {
       await mkdir(dirname(join(root, path)), { recursive: true });
       await writeFile(join(root, path), text);
     }
     await sh(['add', '.']);
-    await sh(['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'c']);
+    await sh(['commit', '-qm', 'c']);
     return sh(['rev-parse', 'HEAD']);
   };
-  await commit({ README: 'r\n' });
+  await commit({ README: 'r\n', 'module.c': 'int x;', 'module.h': 'extern int x;' });
   // The work goes on a branch of its own, so `main` stays the base the first stage diffs against.
   await sh(['checkout', '-q', '-b', 'work']);
   const { forge, published, linked, feedback, remotes } = fakeForge();
@@ -60,6 +63,113 @@ async function setup(
   await run('plan', { plan: planned });
   return { port, run, commit, state, edit, published, linked, forge, feedback, remotes, root };
 }
+
+test('size spans stages, cannot be reset by amendments, and never prevents admission', async () => {
+  const { host } = fakeHost();
+  const notices: string[] = [];
+  host.notify = async (message) => void notices.push(message);
+  const { run, commit, state, published } = await setup(host);
+  const original = (await state()).job.sourceTokens;
+  assert.equal(original, 7);
+  // Just below the first boundary alone; the next stage must not get a fresh allowance.
+  const a = await commit({ 'a/t.txt': `pins ${'x '.repeat(999)}` });
+  assert.doesNotMatch(await run('claim', { stage: 'a', revision: a }), /getting pretty big/);
+  const b = await commit({ 'b/test.py': 'x = 1\n'.repeat(15) });
+  const first = await run('claim', { stage: 'b', revision: b });
+  assert.match(first, /Stage b admitted.*this is way too much/s);
+  assert.match(first, /a\/t.txt.*b\/test.py/s);
+  assert.doesNotMatch(first, /tokens?|\b(?:band|budget|1000|1045)\b/i);
+  assert.doesNotMatch(published.at(-1)!.body, /Over budget/);
+  const second = await run('claim', { stage: 'b', revision: b });
+  assert.match(second, /this is still too much/);
+  assert.equal((await state()).job.used, 2);
+  await run('plan', { plan: { ...plan, structure: 'amended' } });
+  assert.equal((await state()).job.sourceTokens, original);
+  // A fresh port can be admitted even far beyond its allowance.
+  const separate = await setup(host);
+  const far = await separate.commit({ 'a/t.txt': `pins\n${'x\n'.repeat(2000)}` });
+  assert.match(await separate.run('claim', { stage: 'a', revision: far }), /Stage a admitted/);
+  assert.match(separate.published[0].body, /Over budget — human size review required/);
+  assert.equal(notices.length, 1);
+  assert.equal((await separate.state()).job.used, 1);
+});
+
+test('rebasing a reviewed port excludes upstream growth without resetting its allowance', async () => {
+  const { run, commit, state, root } = await setup();
+  const original = (await state()).job.sourceTokens;
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const b = await commit({ 'b/lib.rs': 'fn b() {}' });
+  await run('claim', { stage: 'b', revision: b });
+  const sizes = Object.values((await state()).evidence).map((e) => e.tokens);
+
+  await git(root, ['checkout', '-q', 'main']);
+  await commit({ 'upstream.rs': 'fn upstream() {}', 'module.c': 'int x; int y;' });
+  await git(root, ['checkout', '-q', 'work']);
+  await git(root, ['rebase', 'main']);
+  const rebasedA = await git(root, ['rev-parse', 'HEAD^']);
+  await git(root, ['checkout', '-q', '--detach', rebasedA]);
+  assert.match(await run('claim', { stage: 'a', revision: rebasedA }), /Stage a admitted/);
+  await git(root, ['checkout', '-q', 'work']);
+  const rebasedB = await git(root, ['rev-parse', 'HEAD']);
+  assert.match(await run('claim', { stage: 'b', revision: rebasedB }), /Stage b admitted/);
+  const saved = await state();
+  assert.deepEqual(
+    Object.values(saved.evidence)
+      .slice(-2)
+      .map((e) => e.tokens),
+    sizes,
+  );
+  assert.equal(saved.job.sourceTokens, original);
+});
+
+test('size clips each file, follows renames, and excludes generated files and Markdown', async () => {
+  const { commit, root } = await setup();
+  const base = await commit({
+    'old.rs': 'fn f() { 1 }',
+    'shrinks.c': 'int x; int y;',
+    'a.rs': 'fn a() {}',
+  });
+  await rename(join(root, 'old.rs'), join(root, 'renamed.rs'));
+  const candidate = await commit({
+    'shrinks.c': '',
+    'a.rs': 'fn a() { 1 }',
+    'tests/test.py': 'x = 1',
+    'benches/b.rs': 'fn b() {}',
+    'extra.txt': 'one two',
+    'Cargo.lock': 'ignored = 1',
+    'README.md': 'ignored',
+    'generated.h': 'int ignored;',
+  });
+  const size = await measureSize(
+    gitVcs(root),
+    {
+      classify: (p) => (p === 'generated.h' || p === 'Cargo.lock' ? 'generated' : 'source'),
+    },
+    base,
+    candidate,
+  );
+  assert.deepEqual(size, {
+    tokens: 12,
+    largest: ['benches/b.rs', 'tests/test.py', 'extra.txt'],
+  });
+});
+
+test('reviewed stages cannot grow tokens, even in tests or on the same physical line', async () => {
+  const { run, commit, state } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const grows = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(
+    run('claim', { stage: 'a', revision: grows }),
+    /this fix adds code.*pay for it/s,
+  );
+  const tests = await commit({ 'a/lib.rs': 'fn a() { 1 }', 'a/test.py': 'x = 1' });
+  await assert.rejects(run('claim', { stage: 'a', revision: tests }), /this fix adds code/);
+  const compact = await commit({ 'a/lib.rs': '// longer explanation\nfn a(){1}', 'a/test.py': '' });
+  assert.match(await run('claim', { stage: 'a', revision: compact }), /Stage a admitted/);
+  assert.equal((await state()).job.used, 2);
+});
 
 async function bothClaimed() {
   const ctx = await setup();

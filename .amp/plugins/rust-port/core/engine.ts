@@ -32,7 +32,8 @@ import {
   runReproduction,
   withPatch,
 } from './confirm.ts';
-import { diffStat, parseDiff, patchId, sizeClass, type Size } from './diff.ts';
+import { diffStat, parseDiff, patchId } from './diff.ts';
+import { countTokens, measureSize, sizeBand, sizePressure } from './size.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
@@ -196,6 +197,13 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             );
           state.job.plan = plan;
           state.job.planHash = hash(plan);
+          if (!recorded) {
+            for (const path of new Set(profile.sizeSources(plan))) {
+              const text = await vcs.readFileAt(base, path);
+              if (text === undefined) throw new Error(`The module source ${path} is missing`);
+              state.job.sourceTokens += await countTokens(text, path);
+            }
+          }
           // Recording the same plan again only reviews it if it never was, as for an older job.
           if (state.job.planReviewed !== state.job.planHash)
             await reviewDesign(state, base, signal);
@@ -416,11 +424,35 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const candidate = await vcs.resolveRevision(revision);
     if ((await vcs.currentRevision()) !== candidate)
       throw new Error(`Check out ${candidate} before claiming it`);
-    const base = await stageBase(state, stage, candidate);
+    const portBase = await vcs.mergeBase(
+      candidate,
+      await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch),
+    );
+    const base = await stageBase(state, stage, candidate, portBase);
     const claimed = { root, vcs, profile, state, stage, base, candidate };
-    const { problems, size } = await checkClaim(claimed);
+    const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+    const problems = await checkClaim(claimed);
+    if (tokens > Math.min(...reviewedEvidence(state, stage).map((e) => e.tokens)))
+      problems.push(
+        'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
+      );
+    const band = sizeBand(tokens, job.sourceTokens);
+    const prior = job.pressure;
+    const repeats = prior?.band === band ? prior.repeats + 1 : 0;
+    job.pressure = { band, repeats };
+    const pressure = sizePressure(largest, band, repeats);
+    debug(
+      `size ${stage} ${candidate}: ${JSON.stringify({ tokens, largest, source: job.sourceTokens, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`,
+    );
+    if (band === 'far' && prior?.band !== 'far')
+      await host
+        .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
+        .catch((e) => debug(`size notification failed: ${e}`));
+    await save(state);
     if (problems.length)
-      throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}`);
+      throw new Error(
+        `${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${pressure ? `\n\n${pressure}` : ''}`,
+      );
 
     // Evidence is bound to stage, candidate, base and plan; changing any misses.
     const key = evidenceKey(stage, { candidate, base, plan: job.planHash });
@@ -432,7 +464,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const reason = stopReason(job);
       if (reason)
         throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-      const assessment = assess(state, stage, candidate, base, size, signal);
+      const assessment = assess(state, stage, candidate, base, tokens, signal);
       const { evidence, findings } = await assessment.finally(discardCheckChanges);
       if ((await vcs.currentRevision().catch(() => '')) !== candidate)
         throw new Error('The checkout changed during assessment; its evidence was discarded');
@@ -458,12 +490,10 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       job.admitted[stage] = { candidate, base, plan: job.planHash };
       await publish(state, stage, candidate);
     }
-    const big = sizeClass(size.lines);
     return newFindingsMessage(
       state,
       `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
-        `It adds ${size.lines} lines in ${size.files} files, ${size.code} net lines of code.` +
-        (big ? ` ${big.label}: ${big.note}` : ''),
+        pressure,
     );
   }
 
@@ -493,10 +523,15 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   }
 
   /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
-  async function stageBase(state: State<X>, stage: Stage, candidate: string): Promise<string> {
-    const { plan, admitted } = state.job;
+  async function stageBase(
+    state: State<X>,
+    stage: Stage,
+    candidate: string,
+    portBase: string,
+  ): Promise<string> {
+    const { admitted } = state.job;
     const prev = previousStage(state.job, stage);
-    if (!prev) return vcs.mergeBase(candidate, await vcs.fetchBranch(plan.remote, plan.baseBranch));
+    if (!prev) return portBase;
     if (!isAdmitted(state.job, prev)) throw new Error(`Get ${prev} admitted before ${stage}`);
     const base = admitted[prev]!.candidate;
     if ((await vcs.mergeBase(base, candidate).catch(() => '')) !== base)
@@ -516,7 +551,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     stage: Stage,
     candidate: string,
     base: string,
-    size: Size,
+    tokens: number,
     signal: AbortSignal,
   ) {
     const { job } = state;
@@ -578,14 +613,14 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       reviews = await reviewStage(host, {
         ...{ plan: job.plan, profile, stage, owner: job.owner },
         ...{ candidate, base, diff, delta, prior },
-        ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+        stat: diffStat(parseDiff(text)),
         notes: profile.describeChange?.(parseDiff(text)),
         ...{ signal: stop, timeoutMs, debug },
       });
     }
     cancel.throwIfAborted();
     const evidence: Evidence = {
-      ...{ stage, candidate, base, plan: job.planHash, patch, checks, size },
+      ...{ stage, candidate, base, plan: job.planHash, patch, checks, tokens },
       reviewers:
         same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
     };
@@ -643,9 +678,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       .findLast((s) => job.prs[s] && !unchanged(job, s));
     const evidence = state.evidence[evidenceKey(stage, job.admitted[stage]!)];
     const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
+    const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
     const forge = o.forge(job.plan.repository);
+    const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
     job.prs[stage] = await forge.publish({
-      ...pullRequest(job.plan, profile, stage, runReport(state), reports),
+      ...pr,
+      body: overBudget ? `**Over budget — human size review required.**\n\n${pr.body}` : pr.body,
       ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
       base: prev ? branch(prev) : job.plan.baseBranch,
     });
