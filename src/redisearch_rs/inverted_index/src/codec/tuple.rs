@@ -270,9 +270,7 @@ pub const fn decode_f64(encoded: u64) -> f64 {
 ///
 /// Ordered by the bytes, then the shape. For the keys of one field, which share a shape,
 /// that is the order of their slots, first slot first.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TupleKey {
     bytes: [u8; TupleKey::BYTES],
     shape: KeyShape,
@@ -440,6 +438,42 @@ impl TupleKey {
         let mut floor = self;
         floor.bytes[self.shape.offset(first)..].fill(0);
         Some(floor)
+    }
+}
+
+// Big-endian words compare as the bytes they hold, without a call to `memcmp`.
+const _: () = assert!(TupleKey::BYTES.is_multiple_of(8));
+
+impl TupleKey {
+    /// The packed bytes as big-endian words.
+    #[inline(always)]
+    fn words(&self) -> [u64; Self::BYTES / 8] {
+        let mut words = [0; Self::BYTES / 8];
+        for (word, chunk) in words.iter_mut().zip(self.bytes.as_chunks::<8>().0) {
+            *word = u64::from_be_bytes(*chunk);
+        }
+        words
+    }
+}
+
+impl Ord for TupleKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (a, b) = (self.words(), other.words());
+        for (a, b) in a.iter().zip(&b) {
+            match a.cmp(b) {
+                std::cmp::Ordering::Equal => {}
+                order => return order,
+            }
+        }
+        self.shape.cmp(&other.shape)
+    }
+}
+
+impl PartialOrd for TupleKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -1044,6 +1078,25 @@ mod tests {
                 let k = key(slots);
                 assert!(TupleKey::MIN < k && k < TupleKey::MAX);
             }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn keys_order_as_their_bytes_then_their_shape(
+            a in proptest::array::uniform24(proptest::prelude::any::<u8>()),
+            b in proptest::array::uniform24(proptest::prelude::any::<u8>()),
+            shapes in (0u8..=u8::MAX, 0u8..=u8::MAX),
+            shared in 0usize..=TupleKey::BYTES,
+        ) {
+            // Keys that share a leading run of bytes reach the later words.
+            let mut b = b;
+            b[..shared].copy_from_slice(&a[..shared]);
+            let x = TupleKey { bytes: a, shape: KeyShape(shapes.0) };
+            let y = TupleKey { bytes: b, shape: KeyShape(shapes.1) };
+            proptest::prop_assert_eq!(x.cmp(&y), (a, shapes.0).cmp(&(b, shapes.1)));
+            proptest::prop_assert_eq!(x.partial_cmp(&y), Some(x.cmp(&y)));
+            proptest::prop_assert_eq!(x == y, x.cmp(&y) == Ordering::Equal);
         }
     }
 
