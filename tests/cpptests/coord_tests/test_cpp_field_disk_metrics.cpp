@@ -30,20 +30,26 @@ extern "C" {
 #include <string>
 #include <vector>
 
-// Minimal RESP2 serializer used to hand-build shard replies. RESP2 arrays are
-// fine: AggregatedFieldSpecInfo_Deserialize reinterprets even-length arrays as
-// maps, and the MR_REPLY_* type codes match hiredis' REDIS_REPLY_* values.
+// Minimal RESP serializer for synthetic shard replies.
 namespace {
 
 class Resp {
  public:
   std::string s;
   Resp &arr(size_t n) { s += "*" + std::to_string(n) + "\r\n"; return *this; }
+  Resp &map(size_t n) {
+    s += "%" + std::to_string(n) + "\r\n";
+    return *this;
+  }
   Resp &str(const std::string &v) {
     s += "$" + std::to_string(v.size()) + "\r\n" + v + "\r\n";
     return *this;
   }
   Resp &integer(long long v) { s += ":" + std::to_string(v) + "\r\n"; return *this; }
+  Resp &real(const std::string &v) {
+    s += "," + v + "\r\n";
+    return *this;
+  }
 };
 
 // Append an "N/A" (no-error) Index Errors sub-object: 4 key/value pairs.
@@ -108,6 +114,7 @@ std::vector<std::string> reduceInfoReplies(std::vector<MRReply *> replies) {
 
   auto savedString = RedisModule_ReplyWithSimpleString;
   auto savedInteger = RedisModule_ReplyWithLongLong;
+  auto savedDouble = RedisModule_ReplyWithDouble;
   RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
     RMCK_GetReplyLog(ctx).push_back("string:" + std::string(value));
     return REDISMODULE_OK;
@@ -116,9 +123,14 @@ std::vector<std::string> reduceInfoReplies(std::vector<MRReply *> replies) {
     RMCK_GetReplyLog(ctx).push_back("integer:" + std::to_string(value));
     return REDISMODULE_OK;
   };
+  RedisModule_ReplyWithDouble = [](RedisModuleCtx *ctx, double value) {
+    RMCK_GetReplyLog(ctx).push_back("double:" + std::to_string(value));
+    return REDISMODULE_OK;
+  };
   EXPECT_EQ(InfoReplyReducer(mr, replies.size(), replies.data()), REDISMODULE_OK);
   RedisModule_ReplyWithSimpleString = savedString;
   RedisModule_ReplyWithLongLong = savedInteger;
+  RedisModule_ReplyWithDouble = savedDouble;
   auto output = RMCK_GetReplyLog(ctx);
 
   for (auto *reply : replies) MRReply_Free(reply);
@@ -249,23 +261,49 @@ TEST_F(FieldDiskMetricsTest, NoDiskMetricsAcrossShards) {
   AggregatedFieldSpecInfo_Clear(&agg);
 }
 
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextOverheadAndColumnFamilyResources) {
+  Resp resp2;
+  resp2.arr(4)
+      .str("text_overhead_sz_mb")
+      .str("0.25")
+      .str("column_families")
+      .arr(2)
+      .str("text")
+      .arr(6)
+      .str("ram_metadata_bytes")
+      .integer(262144)
+      .str("memtable_bytes")
+      .integer(20)
+      .str("storage_bytes")
+      .integer(1000);
+  Resp resp3;
+  resp3.map(2)
+      .str("text_overhead_sz_mb")
+      .real("0.5")
+      .str("column_families")
+      .map(1)
+      .str("text")
+      .map(2)
+      .str("memtable_bytes")
+      .integer(50)
+      .str("storage_bytes")
+      .integer(4000);
+  const auto output = reduceInfoReplies({parseReply(resp2.s), parseReply(resp3.s)});
 
-TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextColumnFamilyResources) {
-  auto shardReply = [](long long metadata, long long memtable, long long storage) {
-    Resp r;
-    r.arr(2).str("column_families").arr(2).str("text").arr(6)
-        .str("ram_metadata_bytes").integer(metadata)
-        .str("memtable_bytes").integer(memtable)
-        .str("storage_bytes").integer(storage);
-    return parseReply(r.s);
-  };
-  const auto output = reduceInfoReplies({shardReply(100, 20, 1000), shardReply(200, 50, 4000)});
-
-  const std::vector<std::string> expected = {
-      "string:column_families", "map:postponed", "string:text", "map:postponed",
-      "string:ram_metadata_bytes", "integer:300", "string:memtable_bytes", "integer:70",
-      "string:storage_bytes", "integer:5000", "setmap:3", "setmap:1"};
-  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()), output.end());
+  const std::vector<std::string> expected = {"string:text_overhead_sz_mb",
+                                             "double:0.750000",
+                                             "string:column_families",
+                                             "map:postponed",
+                                             "string:text",
+                                             "map:postponed",
+                                             "string:memtable_bytes",
+                                             "integer:70",
+                                             "string:storage_bytes",
+                                             "integer:5000",
+                                             "setmap:2",
+                                             "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+            output.end());
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
