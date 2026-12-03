@@ -140,8 +140,8 @@ def testGeoDistanceFile(env):
 # causes server crash before MOD-5646 fix
 @skip(cluster=True)
 def testGeoOnReopen(env:Env):
-  env.expect(config_cmd(), 'SET', 'FORK_GC_CLEAN_THRESHOLD', 0).ok()
-  env.expect(config_cmd(), 'SET', 'FORK_GC_RUN_INTERVAL', 1000).ok()
+  set_thread_gc_config(env, clean_threshold=0)
+  set_thread_gc_config(env, run_interval=1000)
   env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT', 'location', 'GEO').ok()
   conn = getConnectionByEnv(env)
 
@@ -241,3 +241,92 @@ def testGeoParseTrailingWhitespace(env):
   conn.execute_command('HSET', 'ws2', 'g', '1.23, 4.56 ')
 
   assertInfoField(env, 'idx', 'hash_indexing_failures', 0)
+
+
+@skip(cluster=True)
+def testDialect1GeoQueryOnANonGeoFieldMatchesNothing(env):
+    # DIALECT 2 rejects a geo filter on a non-GEO field. DIALECT 1 accepts it and it matches
+    # nothing, also inside an intersection. A NUMERIC field's range tree holds plain numbers, which
+    # the filter's geohash ranges used to be matched against.
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 't', 'TAG', 'loc', 'GEO').ok()
+    # `n` holds the geohash score of the query center, so matching the filter's geohash ranges
+    # against the numeric tree would find the document.
+    conn.execute_command('GEOADD', 'geohash_probe', 1, 1, 'p')
+    center_score = conn.execute_command('ZSCORE', 'geohash_probe', 'p')
+    conn.execute_command('DEL', 'geohash_probe')
+    conn.execute_command('HSET', 'doc:1', 'n', center_score, 't', 'red', 'loc', '1,1')
+    for field in ['n', 't']:
+        env.expect('FT.SEARCH', 'idx', f'@{field}:[1 1 10 km]', 'DIALECT', 1).equal([0])
+        env.expect('FT.SEARCH', 'idx', f'@{field}:[1 1 10 km] @loc:[1 1 10 km]',
+                   'DIALECT', 1).equal([0])
+    env.expect('FT.SEARCH', 'idx', '@loc:[1 1 10 km]', 'NOCONTENT', 'DIALECT', 1).equal([1, 'doc:1'])
+
+
+@skip(cluster=True)
+def testGeoFilterFeet(env):
+    """Feet are converted to meters before testing decoded document coordinates."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    conn.execute_command('HSET', 'near', 'g', '0.005,0')
+    conn.execute_command('HSET', 'far', 'g', '0.01,0')
+    for dialect in [1, 2]:
+        env.expect('FT.SEARCH', 'idx', '@g:[0 0 2000 ft]',
+                   'NOCONTENT', 'DIALECT', dialect).equal([1, 'near'])
+
+
+@skip(cluster=True)
+def testGeoFilterOverlongUnit(env):
+    """A literal unit too long for the unit parser is rejected before evaluation."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    env.expect('FT.SEARCH', 'idx', '@g:[0 0 1 abcdefghijklmnop]',
+               'DIALECT', 2).error().contains('Invalid GeoFilter unit')
+
+
+@skip(cluster=True)
+def testGeoFilterBinaryLegacyNames(env):
+    """Legacy field and unit arguments retain their C-string prefix semantics."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    conn.execute_command('HSET', 'near', 'g', '0.005,0')
+    conn.execute_command('HSET', 'far', 'g', '0.01,0')
+    env.expect('FT.SEARCH', 'idx', '*', 'GEOFILTER', b'g\0suffix', 0, 0, 2000,
+               b'FT\0suffix', 'NOCONTENT', 'DIALECT', 2).equal([1, 'near'])
+
+
+@skip(cluster=True)
+def testGeoFilterNaNParametersMatchNothing(env):
+    """Nonfinite filter centers and NaN radii produce empty in-memory results."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    conn.execute_command('HSET', 'doc', 'g', '1,2')
+    for parameter in ['lon', 'lat', 'radius']:
+        values = {'lon': '1', 'lat': '2', 'radius': '10'}
+        values[parameter] = 'nan'
+        env.expect('FT.SEARCH', 'idx', '@g:[$lon $lat $radius km]', 'PARAMS', 6,
+                   'lon', values['lon'], 'lat', values['lat'], 'radius', values['radius'],
+                   'NOCONTENT', 'DIALECT', 2).equal([0])
+
+
+@skip(cluster=True)
+def testGeoFilterInfiniteRadiusMatchesAll(env):
+    """Positive infinity remains a valid radius spanning the whole geo index."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    conn.execute_command('HSET', 'near', 'g', '1,2')
+    conn.execute_command('HSET', 'far', 'g', '120,-60')
+    env.expect('FT.SEARCH', 'idx', '@g:[1 2 $radius km]', 'PARAMS', 2,
+               'radius', 'inf', 'NOCONTENT', 'DIALECT', 2).equal([2, 'near', 'far'])
+
+
+@skip(cluster=True)
+def testGeoFilterValidationPrecedenceAndCoordinateLimits(env):
+    """GEO syntax checks the unit before the center, and the center before the radius."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    for center in ['12 91', '12 -91', '-181 24']:
+        env.expect('FT.SEARCH', 'idx', f'@g:[{center} 1 km]', 'DIALECT', 2).error().contains(
+            'Invalid GeoFilter lat/lon')
+    env.expect('FT.SEARCH', 'idx', '@g:[12 91 -1 bogus]', 'DIALECT', 2).error().contains(
+        'Invalid GeoFilter unit')
+    env.expect('FT.SEARCH', 'idx', '@g:[12 91 -1 km]', 'DIALECT', 2).error().contains(
+        'Invalid GeoFilter lat/lon')

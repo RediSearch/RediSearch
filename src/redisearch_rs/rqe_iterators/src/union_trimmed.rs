@@ -41,8 +41,8 @@
 //! # Ownership
 //!
 //! All children — including those outside the active window — are kept
-//! alive in the `Vec`. Profile display queries children dynamically
-//! via [`UnionTrimmed::child_at`], so trimmed-away children must remain
+//! alive in the `Vec`. Profile display lists them through
+//! [`UnionTrimmed::children`], so trimmed-away children must remain
 //! accessible even though they are inactive.
 
 use index_result::{RSIndexResult, RawIndexResult};
@@ -72,12 +72,20 @@ use index_spec::IndexSpecReadGuard;
 /// - [`skip_to`](RQEIterator::skip_to): children are drained sequentially
 ///   (not in doc-id order), so skipping to a specific doc-id has no
 ///   meaningful semantics.
-/// - [`revalidate`](RQEIterator::revalidate): trimmed unions run in a
-///   single, short-lived read path that does not interleave with GC cycles,
-///   so revalidation should never be needed.
-/// - [`suspend`](RQEIteratorBoxed::suspend) and
-///   [`resume`](RQESuspendedIterator::resume): the suspend/resume successors of
-///   [`revalidate`](RQEIterator::revalidate), unreachable for the same reason.
+/// - [`revalidate`](RQEIterator::revalidate): see *Suspend and resume*.
+///
+/// # Suspend and resume
+///
+/// The partial-range pipeline drains a trimmed union in one locked pass and
+/// never reads it after releasing the lock. It has no position to re-derive
+/// anyway, since it yields out of doc-id order.
+///
+/// [`suspend`](RQEIteratorBoxed::suspend) is supported for the lock release
+/// that ends the drain. [`resume`](RQESuspendedIterator::resume) always reports
+/// [`Aborted`](ResumeOutcome::Aborted), as a panic would abort the server across
+/// the C ABI. Aborting an undrained union would silently truncate the results,
+/// so a resume debug-asserts that the union is at EOF.
+/// [`revalidate`](RQEIterator::revalidate) still panics.
 ///
 /// # Type Parameters
 ///
@@ -109,6 +117,53 @@ pub struct RawUnionTrimmed<'query, Rf: Ref, I> {
 /// Alias for an [`Active`] [`RawUnionTrimmed`] — the only instantiation
 /// with an [`RQEIterator`] impl today.
 pub type UnionTrimmed<'index, I> = RawUnionTrimmed<'index, Active<'index>, I>;
+
+// Compile-time proof that the `Active` and `Suspended` instantiations are
+// layout-identical, which the whole-box cast in `suspend` relies on.
+const _: () = {
+    use crate::Wildcard;
+    use std::mem::{align_of, offset_of, size_of};
+    type AChild = Wildcard<'static>;
+    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type A = RawUnionTrimmed<'static, Active<'static>, AChild>;
+    type S = RawUnionTrimmed<'static, Suspended, SChild>;
+    assert!(offset_of!(A, children) == offset_of!(S, children));
+    assert!(offset_of!(A, trim_start) == offset_of!(S, trim_start));
+    assert!(offset_of!(A, trim_end) == offset_of!(S, trim_end));
+    assert!(offset_of!(A, num_estimated) == offset_of!(S, num_estimated));
+    assert!(offset_of!(A, cursor) == offset_of!(S, cursor));
+    assert!(offset_of!(A, is_eof) == offset_of!(S, is_eof));
+    assert!(offset_of!(A, result) == offset_of!(S, result));
+    assert!(size_of::<A>() == size_of::<S>());
+    assert!(align_of::<A>() == align_of::<S>());
+};
+
+impl<'query, Rf: Ref, I> RawUnionTrimmed<'query, Rf, I> {
+    /// Returns the total number of children (including trimmed and exhausted ones).
+    pub const fn num_children_total(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Returns the number of currently active (non-exhausted, non-trimmed) children.
+    pub const fn num_children_active(&self) -> usize {
+        if self.is_eof {
+            0
+        } else {
+            self.cursor - self.trim_start + 1
+        }
+    }
+
+    /// Returns a shared reference to the child at `idx` (across all children).
+    /// Returns `None` if the index is out of range.
+    pub fn child_at(&self, idx: usize) -> Option<&I> {
+        self.children.get(idx)
+    }
+
+    /// Returns every child still held, in storage order.
+    pub fn children(&self) -> Vec<&I> {
+        self.children.iter().collect()
+    }
+}
 
 impl<'index, I> UnionTrimmed<'index, I>
 where
@@ -193,26 +248,6 @@ where
             cursor: end - 1,
             is_eof: false,
         }
-    }
-
-    /// Returns the total number of children (including trimmed and exhausted ones).
-    pub const fn num_children_total(&self) -> usize {
-        self.children.len()
-    }
-
-    /// Returns the number of currently active (non-exhausted, non-trimmed) children.
-    pub const fn num_children_active(&self) -> usize {
-        if self.is_eof {
-            0
-        } else {
-            self.cursor - self.trim_start + 1
-        }
-    }
-
-    /// Returns a shared reference to the child at `idx` (across all children).
-    /// Returns `None` if the index is out of range.
-    pub fn child_at(&self, idx: usize) -> Option<&I> {
-        self.children.get(idx)
     }
 
     /// Returns a mutable iterator over all children (including trimmed and exhausted ones).
@@ -348,29 +383,37 @@ where
     type Suspended = RawUnionTrimmed<'index, Suspended, I::Suspended>;
 
     fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        // Unreachable for the reason `RQEIterator::revalidate` documents: the
-        // partial-range pipeline never releases the spec read lock underneath a
-        // trimmed union. A trimmed union is also always the *root* iterator —
-        // `QOptimizer_Iterators` only trims when the AST root is a numeric node
-        // whose iterator is the union itself — so no composite parent has to
-        // transition it as a child slot either.
+        const {
+            crate::boxed::assert_layout_compatible::<Self, Self::Suspended>();
+        };
+        let raw = Box::into_raw(self);
+        // Children outside the trimmed window are suspended too: the whole
+        // buffer is relabelled below.
         //
-        // On top of being unnecessary, implementing the transition would be
-        // pointless: the only thing to do with a suspended trimmed union is
-        // resume it, and `resume` cannot exist (see its own panic). Refusing
-        // here reports the misuse at the call that requested it, one lock cycle
-        // before `resume` would.
-        unreachable!(
-            "suspend is not supported on UnionTrimmed — trimmed unions are not subject to GC"
+        // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned for
+        // the rest of this function.
+        let children = unsafe { std::ptr::NonNull::from(&mut (*raw).children) };
+        // SAFETY: 1. `children` is valid and unaliased, as above. 2. Each
+        // element is the child itself. 3. The cast below relabels every slot as
+        // `I::Suspended`.
+        unsafe { crate::boxed::suspend_children_in_place(children, |child| child) };
+        // SAFETY: every child slot now holds its suspended counterpart, and the
+        // two instantiations are layout-identical (both `const` proofs).
+        unsafe { Box::from_raw(raw as *mut RawUnionTrimmed<'index, Suspended, I::Suspended>) }
+    }
+}
+
+impl<S> RawUnionTrimmed<'_, Suspended, S> {
+    /// Debug-assert that the union was drained, as a resume requires (see
+    /// [`RawUnionTrimmed`]).
+    pub(crate) fn debug_assert_drained_on_resume(&self) {
+        debug_assert!(
+            self.is_eof,
+            "UnionTrimmed resumed before its drain finished; aborting it truncates the results"
         );
     }
 }
 
-/// Suspended counterpart of the [`RQEIteratorBoxed`] impl above. It exists only
-/// to name a type satisfying that trait's
-/// [`Suspended`](RQEIteratorBoxed::Suspended) bound — no value of it can be
-/// built, since [`suspend`](RQEIteratorBoxed::suspend) panics instead of
-/// producing one.
 impl<'query, S> RQESuspendedIterator<'query> for RawUnionTrimmed<'query, Suspended, S>
 where
     S: RQESuspendedIterator<'query>,
@@ -387,14 +430,9 @@ where
     where
         'query: 'a,
     {
-        // This is a design constraint, not a gap to be filled later: a trimmed
-        // union yields documents out of doc-id order and its `skip_to` panics,
-        // so there is no position to re-derive once the children have moved.
-        // That is also why `suspend` — the only way to obtain a `self` to call
-        // this on — refuses to run.
-        unreachable!(
-            "resume is not supported on UnionTrimmed — a trimmed union has no position to re-derive"
-        );
+        // See the type's docs for why this always aborts.
+        self.debug_assert_drained_on_resume();
+        Ok(ResumeOutcome::Aborted)
     }
 
     fn last_doc_id(&self) -> DocId {
@@ -403,5 +441,19 @@ where
 
     fn num_estimated(&self) -> usize {
         self.num_estimated
+    }
+}
+
+// `UnionOpaque` adds the query type when it wraps a variant. A bare variant,
+// such as the sparse vector union holds, prints its children itself.
+impl<Rf: Ref, I: crate::profile_print::ProfilePrint> crate::profile_print::ProfilePrint
+    for RawUnionTrimmed<'_, Rf, I>
+{
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        crate::union_opaque::print_union_variant(map, ctx, self.children());
     }
 }

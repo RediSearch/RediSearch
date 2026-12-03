@@ -23,7 +23,7 @@
 #include "spec.h"
 #include "indexes.h"
 #include "doc_id_meta.h"
-#include "VecSim/vec_sim.h"
+#include "vecsim/vec_sim.h"
 
 // `openVectorIndex` is declared outside vector_index.h's own extern "C" block.
 extern "C" {
@@ -70,6 +70,13 @@ static VecSimRelabelCode refuseThenDelegate(VecSimIndex *index, size_t oldLabel,
   }
   return VecSimIndex_RelabelVector(index, oldLabel, newLabel);
 }
+
+// Counts the relabels the indexer asks for, then defers to VecSim.
+static int relabelCalls = 0;
+static VecSimRelabelCode countThenDelegate(VecSimIndex *index, size_t oldLabel, size_t newLabel) {
+  ++relabelCalls;
+  return VecSimIndex_RelabelVector(index, oldLabel, newLabel);
+}
 #endif
 
 class VectorRelabelTest : public PartialUpdateTest {
@@ -78,11 +85,35 @@ class VectorRelabelTest : public PartialUpdateTest {
   }
 
   void TearDown() override {
+    // Undo markVectorFieldDiskBacked before the spec is torn down, so the disk teardown path
+    // never runs on a RAM index.
+    if (diskMarkedField) {
+      rm_free((void *)diskMarkedField->vectorOpts.diskCtx.indexName);
+      diskMarkedField->vectorOpts.diskCtx.indexName = nullptr;
+      diskMarkedField = nullptr;
+    }
 #ifdef ENABLE_ASSERT
     VectorIndex_SetRelabelFnForTests(nullptr);
     relabelRefusalsLeft = 0;
+    relabelCalls = 0;
 #endif
     PartialUpdateTest::TearDown();
+  }
+
+  // Disk FLAT cannot be created in this repository, so the indexer's only view of it, a
+  // vector field with `diskCtx.indexName` set and the FLAT algorithm, is put on a RAM FLAT field.
+  // The storage stays unset, so the index itself is still the RAM one.
+  FieldSpec *diskMarkedField = nullptr;
+  void markVectorFieldDiskBacked() {
+    for (size_t i = 0; i < spec->numFields; ++i) {
+      FieldSpec *fs = &spec->fields[i];
+      if (fs->types & INDEXFLD_T_VECTOR) {
+        fs->vectorOpts.diskCtx.indexName = rm_strdup("disk");
+        diskMarkedField = fs;
+        return;
+      }
+    }
+    FAIL() << "no vector field";
   }
 
   // `vectorAlias` is the AS alias for the vector field, or nullptr for none. The
@@ -697,6 +728,80 @@ TEST_F(VectorRelabelTest, relabelRequiresOptimizePartialUpdate) {
   EXPECT_TRUE(labelHolds(second, kVecB))
       << "with the flag off the vector must be re-read and re-added, not relabeled";
   EXPECT_FALSE(labelHolds(second, kVecA));
+  EXPECT_TRUE(labelAbsent(first));
+}
+
+// A disk FLAT field cannot relabel, so even a change set that proves the vector unchanged must
+// re-read and re-add it. Same understated-change-set probe as
+// `relabelMovesTheExistingEntryRatherThanReReading`, whose outcome is the opposite on a RAM
+// field: there the new label holds the moved (old) blob, here it must hold the current one.
+TEST_F(VectorRelabelTest, diskFlatReAddsEvenWhenChangeSetSaysUnchanged) {
+  createIndex(nullptr, "FLAT");
+  markVectorFieldDiskBacked();
+  t_docId first = indexFresh("doc:1", "hello", kVecA);
+  ASSERT_NE(first, 0);
+
+  RMCK::hset(ctx, "doc:1", "title", "goodbye");
+  RMCK::hset(ctx, "doc:1", "vec", kVecB, false);
+  t_docId second = reindexWithChangeSet("doc:1", {"title"});
+
+  ASSERT_NE(second, 0);
+  ASSERT_NE(second, first);
+  EXPECT_TRUE(labelHolds(second, kVecB)) << "the vector must be re-read, not relabeled";
+  EXPECT_FALSE(labelHolds(second, kVecA));
+  EXPECT_TRUE(labelAbsent(first));
+  EXPECT_EQ(VecSimIndex_IndexSize(vecsim()), 1u) << "no orphan at the old label";
+}
+
+// With no change set the indexer would compare the stored vector with the new one, which on a
+// disk index is a SpeedB read on the main thread under the spec write lock. For disk FLAT it
+// must not: the update re-adds the vector and never asks VecSim to relabel it. The relabel count
+// is what tells the two apart, because for an unchanged vector a move and a re-add leave the
+// same label, distance and size. The RAM FLAT control shows the probe sees the relabel.
+TEST_F(VectorRelabelTest, diskFlatSkipsTheComparisonWithoutAChangeSet) {
+#ifndef ENABLE_ASSERT
+  GTEST_SKIP() << "needs the ENABLE_ASSERT relabel seam";
+#else
+  VectorIndex_SetRelabelFnForTests(countThenDelegate);
+
+  // Control: a RAM FLAT field compares, finds the vector unchanged and relabels it.
+  createIndex(nullptr, "FLAT");
+  t_docId ramFirst = indexFresh("doc:1", "hello", kVecA);
+  ASSERT_NE(ramFirst, 0);
+  RMCK::hset(ctx, "doc:1", "title", "goodbye");
+  ASSERT_NE(reindexWithChangeSet("doc:1", {}), 0);
+  ASSERT_EQ(relabelCalls, 1) << "the control must relabel, or this test proves nothing";
+  relabelCalls = 0;
+
+  // The same update on a disk-backed field: no comparison, so no relabel.
+  markVectorFieldDiskBacked();
+  RMCK::hset(ctx, "doc:1", "title", "again");
+  t_docId diskSecond = reindexWithChangeSet("doc:1", {});
+  ASSERT_NE(diskSecond, 0);
+  EXPECT_EQ(relabelCalls, 0) << "disk FLAT must not compare or relabel";
+  EXPECT_TRUE(labelHolds(diskSecond, kVecA));
+  EXPECT_EQ(VecSimIndex_IndexSize(vecsim()), 1u) << "no orphan at the old label";
+#endif
+}
+
+// The guard is for disk FLAT only. A disk-backed field on another algorithm, disk HNSW, can
+// relabel, so it keeps the existing behavior (tracked separately in MOD-21714): with the same
+// understated change set as `diskFlatReAddsEvenWhenChangeSetSaysUnchanged`, the new label
+// holds the moved (old) blob.
+TEST_F(VectorRelabelTest, diskBackedHnswStillRelabels) {
+  createIndex(nullptr, "HNSW");
+  markVectorFieldDiskBacked();
+  t_docId first = indexFresh("doc:1", "hello", kVecA);
+  ASSERT_NE(first, 0);
+
+  RMCK::hset(ctx, "doc:1", "title", "goodbye");
+  RMCK::hset(ctx, "doc:1", "vec", kVecB, false);
+  t_docId second = reindexWithChangeSet("doc:1", {"title"});
+
+  ASSERT_NE(second, 0);
+  ASSERT_NE(second, first);
+  EXPECT_TRUE(labelHolds(second, kVecA)) << "a disk-backed HNSW field must still relabel";
+  EXPECT_FALSE(labelHolds(second, kVecB));
   EXPECT_TRUE(labelAbsent(first));
 }
 

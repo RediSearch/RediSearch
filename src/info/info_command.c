@@ -29,8 +29,8 @@
 #include "obfuscation/obfuscation_api.h"
 #include "query_error_ffi.h"
 #include "search_disk.h"
-#include "VecSim/vec_sim.h"
-#include "VecSim/vec_sim_common.h"
+#include "vecsim/vec_sim.h"
+#include "vecsim/vec_sim_common.h"
 #include "field_spec.h"
 #include "gc/gc.h"
 #include "geometry/geometry_types.h"
@@ -205,6 +205,13 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
       }
     }
 
+    if (FIELD_IS(fs, INDEXFLD_T_SPARSE_VECTOR)) {
+      REPLY_KVSTR("data_type", "FLOAT32");
+      REPLY_KVINT("dim", fs->sparseVecOpts.dim);
+      REPLY_KVSTR("distance_metric",
+                  fs->sparseVecOpts.metric == SparseMetric_Cosine ? "COSINE" : "IP");
+    }
+
     if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
       VecSimParams vec_params = fs->vectorOpts.vecSimParams;
       VecSimAlgo field_algo = vec_params.algo;
@@ -288,14 +295,18 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     RedisModule_Reply_MapOrArrayEnd(reply); // >>field
   }
 
-  RedisModule_Reply_ArrayEnd(reply); // >attributes
-
-  REPLY_KVINT("num_docs", sp->stats.scoring.numDocuments);
-  t_docId maxDocId = sp->diskSpec ? SearchDisk_GetMaxDocId(sp->diskSpec) : sp->docs.maxDocId;
-  REPLY_KVINT("max_doc_id", maxDocId);
-  REPLY_KVINT("num_terms", sp->stats.scoring.numTerms);
+  RedisModule_Reply_ArrayEnd(reply);  // >attributes
 
   const bool isDisk = sp->diskSpec != NULL;
+  if (!isDisk) {
+    REPLY_KVINT("num_docs", sp->stats.scoring.numDocuments);
+  }
+  t_docId maxDocId = sp->diskSpec ? SearchDisk_GetMaxDocId(sp->diskSpec) : sp->docs.maxDocId;
+  if (!isDisk) {
+    REPLY_KVINT("max_doc_id", maxDocId);
+  }
+  REPLY_KVINT("num_terms", sp->stats.scoring.numTerms);
+
   size_t num_records = isDisk ? SearchDisk_GetNumRecords(sp->diskSpec) : sp->stats.numRecords;
   // Vector indexes (e.g. HNSW) remain in memory even when the rest of the
   // index is stored on disk, so their memory must always be reported.
@@ -308,27 +319,57 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   size_t total_ii_blocks = IndexSpec_TotalBlockCount(sp);
   size_t offset_vecs_size = isDisk ? 0 : sp->stats.offsetVecsSize;
   size_t sortables_size = isDisk ? 0 : sp->docs.sortablesSize;
-  size_t tags_overhead = isDisk ? 0 : IndexSpec_collect_tags_overhead(sp);
+  size_t tags_overhead = IndexSpec_collect_tags_overhead(sp);
   size_t text_overhead = IndexSpec_collect_text_overhead(sp);
-  size_t total_memory = IndexSpec_TotalMemUsage(specForOpeningIndexes, tags_overhead,
-    text_overhead, vector_indexes_size);
-  size_t inverted_size = isDisk ? SearchDisk_GetInvertedIndexTotalMemory(sp->diskSpec) :
-    sp->stats.invertedSize;
-  size_t doc_table_size = isDisk ? SearchDisk_GetDocTableTotalMemory(sp->diskSpec) :
-    sp->docs.memsize;
+  size_t total_memory = IndexSpec_TotalMemUsage(specForOpeningIndexes, tags_overhead, text_overhead,
+                                                vector_indexes_size);
+  size_t inverted_size =
+      isDisk ? SearchDisk_GetInvertedIndexTotalMemory(sp->diskSpec) : sp->stats.invertedSize;
   size_t geoshapes_size = isDisk ? 0 : geom_idx_sz;
   size_t offset_vec_records = isDisk ? 0 : sp->stats.offsetVecRecords;
 
   REPLY_KVINT("num_records", num_records);
   REPLY_KVNUM("inverted_sz_mb", inverted_size / (float)0x100000);
   REPLY_KVNUM("vector_index_sz_mb", vector_indexes_size / (float)0x100000);
+  // Only indexes with a sparse field report it, so FT.INFO of every other index is unchanged
+  // while the feature is unstable (SPARSE_VECTOR_UNSTABLE_ERR). Already counted in
+  // `inverted_sz_mb`: sparse posting lists are inverted indexes.
+  if (sp->flags & Index_HasSparseVec) {
+    REPLY_KVNUM("sparse_vector_index_sz_mb",
+                IndexSpec_GetSparseVectorIndexesStats(sp).memory / (float)0x100000);
+  }
   REPLY_KVINT("total_inverted_index_blocks", total_ii_blocks);
   REPLY_KVNUM("offset_vectors_sz_mb", offset_vecs_size / (float)0x100000);
-  REPLY_KVNUM("doc_table_size_mb", doc_table_size / (float)0x100000);
-  REPLY_KVNUM("sortable_values_size_mb", sortables_size / (float)0x100000);
-  REPLY_KVNUM("key_table_size_mb", DocTable_KeyMapMemoryUsage(&sp->docs) / (float)0x100000);
+  if (!isDisk) {
+    REPLY_KVNUM("doc_table_size_mb",
+                (sp->docs.memsize + DocTable_DeletedDocsMemoryUsage(&sp->docs)) / (float)0x100000);
+    REPLY_KVNUM("sortable_values_size_mb", sortables_size / (float)0x100000);
+    REPLY_KVNUM("key_table_size_mb", DocTable_KeyMapMemoryUsage(&sp->docs) / (float)0x100000);
+  }
   REPLY_KVNUM("tag_overhead_sz_mb", tags_overhead / (float)0x100000);
-  REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
+  if (isDisk) {
+    CachedIndexMetrics resources = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
+    TextResourceMetrics text = resources.text;
+    REPLY_KVMAP("column_families");
+    REPLY_KVMAP("doc_table");
+    REPLY_KVINT("num_docs", sp->stats.scoring.numDocuments);
+    REPLY_KVINT("max_doc_id", maxDocId);
+    REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("text");
+    REPLY_KVINT("ram_metadata_bytes", text_overhead);
+    REPLY_KVINT("memtable_bytes", text.memtable_bytes);
+    REPLY_KVINT("storage_bytes", text.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("missing");
+    REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_MAP_END;
+  } else {
+    REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
+  }
   REPLY_KVNUM("total_index_memory_sz_mb", total_memory / (float)0x100000);
   REPLY_KVNUM("geoshapes_sz_mb", geoshapes_size / (float)0x100000);
   REPLY_KVNUM("records_per_doc_avg",
@@ -372,7 +413,10 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   IndexSpec_Unlock(sctx->spec);
 
   if (sp->flags & Index_HasCustomStopwords) {
-    ReplyWithStopWordsList(reply, sp->stopwords);
+    RedisModule_Reply_SimpleString(reply, "stopwords_list");
+    ReplyWithStopWordsList(reply->ctx, sp->stopwords);
+    // The Rust function emits the array directly through ctx, bypassing the reply wrapper.
+    RedisModule_Reply_ExternalElement(reply);
   }
 
   REPLY_KVMAP("dialect_stats");

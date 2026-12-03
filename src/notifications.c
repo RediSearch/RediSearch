@@ -20,6 +20,7 @@
 #include "doc_id_meta.h"
 #include "spec.h"
 #include "indexes.h"
+#include "indexer.h"
 #include "doc_types.h"
 #include "redismodule.h"
 #include "rdb.h"
@@ -745,7 +746,11 @@ static void DeleteDiskIndexesOnShutdown(RedisModuleCtx *ctx) {
 #endif
 }
 
+// Workers are not waited for: one that still holds a dropped index (for example after FLUSHALL)
+// finds the disk context closed when it releases it, and SearchDisk_CloseIndex then leaks the
+// index instead of closing it. Its files are reclaimed by the startup cleanup of the storage.
 void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data) {
+  SlotCleanup_StopDiskJobs();
   RedisModule_Log(ctx, "notice", "%s", "Begin releasing RediSearch DiskAPI resources on shutdown");
   if (!g_hotRestartSave) {
     RedisModule_Log(ctx, "notice", "%s",
@@ -761,6 +766,12 @@ void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subev
     DiskGC_UnlockRuns();
   }
   SearchDisk_Close(ctx);
+#ifdef ENABLE_ASSERT
+  // Lets a worker that holds a dropped index release it now that the context is closed, and keeps
+  // the process alive long enough for it to do so.
+  SyncPoint_Signal(SYNC_POINT_BEFORE_AREQ_SPEC_RELEASE);
+  SyncPoint_Wait(SYNC_POINT_AFTER_DISK_CONTEXT_CLOSE);
+#endif
   RedisModule_Log(ctx, "notice", "%s", "End releasing RediSearch DiskAPI resources");
 }
 
@@ -1015,6 +1026,7 @@ static void DiskConsistencyWindow_Quiesce(void) {
     disk_window_held |= DISK_WINDOW_GC_PAUSED;
   }
 
+  SlotCleanup_PauseDiskJobs();
   ForEachIndex(SearchDisk_OpenConsistencyWindow);  // disable + cancel compactions
   disk_window_held |= DISK_WINDOW_INDEX_HOOKS;
 }
@@ -1108,6 +1120,9 @@ static void DiskConsistencyWindow_End(DiskWindowEnd how) {
   if (disk_window_held & DISK_WINDOW_VECSIM_LOCK) {
     VecSimDisk_ReleaseConsistencyLock();
     disk_window_held &= ~(unsigned)DISK_WINDOW_VECSIM_LOCK;
+  }
+  if (how == DISK_WINDOW_END_RESUME) {
+    SlotCleanup_ResumeDiskJobs();
   }
 }
 
@@ -1250,7 +1265,19 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
   }
 }
 
+// Jobs can stall after startup on enqueue/storage failure or a checkpoint pause.
+// Retry them periodically and reap completed jobs; disk work stays on CleanPool.
+static void RetryDiskSlotCleanup(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
+                                 void *data) {
+  if (SearchDisk_IsInitialized() && !g_isLoading) {
+    SlotCleanup_RetryDiskJobs();
+  }
+}
+
 void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
+  if (SearchDisk_IsEnabled()) {
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_CronLoop, RetryDiskSlotCleanup);
+  }
   // RedisModule_SubscribeToServerEvent should exist since redis 6.0
   // We can assume it is always present
 

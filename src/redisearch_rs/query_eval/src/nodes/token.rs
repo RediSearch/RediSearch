@@ -102,7 +102,7 @@ fn open_term_reader<'index>(
     // heap-allocated query term whose ownership transfers to the iterator.
     let iter = unsafe {
         build_term_iterator(
-            idx.as_ptr(),
+            idx,
             sctx,
             FieldMaskOrIndex::Mask(effective_field_mask),
             term,
@@ -154,8 +154,15 @@ fn eval_disk<'index>(
 
     let needs_offsets = expansion_needs_offsets(ctx, opts, config, offsets);
 
-    let iter =
-        disk::new_term_iterator(ctx, disk, term, effective_field_mask, weight, needs_offsets)?;
+    let iter = disk::new_term_iterator(
+        ctx,
+        disk,
+        term,
+        effective_field_mask,
+        weight,
+        num_docs_in_term,
+        needs_offsets,
+    )?;
 
     Some(Evaluated::RustLeaf(iter))
 }

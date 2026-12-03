@@ -294,6 +294,16 @@ impl<'index> SteerableChild<'index> {
     }
 }
 
+impl rqe_iterators::profile_print::ProfilePrint for SteerableChild<'_> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        ctx.print_leaf(c"STEERABLE", map);
+    }
+}
+
 impl<'index> RQEIterator<'index> for SteerableChild<'index> {
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.positioned {
@@ -332,7 +342,7 @@ impl<'index> RQEIterator<'index> for SteerableChild<'index> {
                 current: self.current(),
             }),
             ChildOutcome::Aborted => Ok(RQEValidateStatus::Aborted),
-            ChildOutcome::Failed => Err(RQEIteratorError::TimedOut),
+            ChildOutcome::Failed => Err(RQEIteratorError::Stopped),
         }
     }
 
@@ -390,7 +400,7 @@ impl<'query> RQESuspendedIterator<'query> for SteerableChild<'query> {
     {
         let outcome = self.outcome;
         if outcome == ChildOutcome::Failed {
-            return Err(RQEIteratorError::TimedOut);
+            return Err(RQEIteratorError::Stopped);
         }
         if outcome == ChildOutcome::Aborted {
             // Consumed and dropped, as an aborted resume must be.
@@ -529,6 +539,28 @@ fn resume_preserves_box_address() {
     );
 }
 
+/// `FT.PROFILE` prints the tree after the query has suspended it, so a suspended
+/// top-k must hand its source the same child subtree the active one does.
+#[cfg(not(miri))]
+#[test]
+fn a_suspended_top_k_prints_the_profile_of_its_active_form() {
+    let mut it = Box::new(TopKIterator::new(
+        source_over(&[1, 2]),
+        IdList::<true>::new(vec![1, 2]),
+        NonZeroUsize::new(2).unwrap(),
+        Ascending,
+    ));
+    assert_eq!(it.read().unwrap().expect("expected doc").doc_id, 1);
+    let suspended = rqe_iterators_test_utils::assert_suspended_prints_as_active(it);
+
+    insta::assert_debug_snapshot!(suspended, @r#"
+    {
+      "Type": "MOCK SCORE SOURCE",
+      "Child iterator": {"Type": "ID-LIST-SORTED"}
+    }
+    "#);
+}
+
 /// A type-erased child crosses the suspend boundary through a vtable swap, not a
 /// byte cast — the active and suspended erased forms are different `dyn` types.
 /// A concrete-child round trip cannot catch a wrong-vtable bug; this one (also
@@ -613,7 +645,7 @@ fn resume_propagates_a_child_error() {
 
     assert!(matches!(
         it.suspend().resume(&guard),
-        Err(RQEIteratorError::TimedOut)
+        Err(RQEIteratorError::Stopped)
     ));
 }
 
@@ -633,11 +665,11 @@ fn child_timeout_precedes_nonresumable_source_abort() {
     // Before collection, this source would abort at either lock-release boundary.
     assert!(matches!(
         make_iterator().revalidate(&guard),
-        Err(RQEIteratorError::TimedOut)
+        Err(RQEIteratorError::Stopped)
     ));
     assert!(matches!(
         make_iterator().suspend().resume(&guard),
-        Err(RQEIteratorError::TimedOut)
+        Err(RQEIteratorError::Stopped)
     ));
 }
 

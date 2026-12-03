@@ -9,7 +9,7 @@
 
 mod proximity;
 
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use super::aggregate::RawAggregateResult;
 use super::kind::RSResultKind;
@@ -116,6 +116,18 @@ impl<'query, R: Ref> RawIndexResultBuilder<'query, R> {
             field_mask: RS_FIELDMASK_ALL,
             freq: 0,
             data: RawResultData::Metric(num),
+            weight: 1.0,
+            has_field_expiration: false,
+        }
+    }
+
+    /// Create a builder for a sparse vector score result with the given number
+    const fn sparse_score(num: f64) -> Self {
+        Self {
+            doc_id: 0,
+            field_mask: RS_FIELDMASK_ALL,
+            freq: 0,
+            data: RawResultData::SparseScore(num),
             weight: 1.0,
             has_field_expiration: false,
         }
@@ -419,16 +431,13 @@ impl<'a> RSIndexResult<'a> {
     ///
     /// The caller must guarantee that:
     ///
-    /// 1. `slot` is non-null, aligned, and points to an initialized
-    ///    `RSIndexResult<'a>`.
+    /// 1. `slot` is aligned and points to an initialized [`RSIndexResult`].
     /// 2. `slot` must be unaliased for the duration of the call: no other
     ///    reference or pointer may be used to access the slot while this runs,
     ///    since the value is moved out and written back through `slot` alone.
     pub const unsafe fn into_suspended_in_place(
-        slot: *mut Self,
-    ) -> *mut RawIndexResult<'a, Suspended> {
-        debug_assert!(!slot.is_null());
-
+        slot: NonNull<Self>,
+    ) -> NonNull<RawIndexResult<'a, Suspended>> {
         // SAFETY: `slot` is valid for reads and aligned (caller contract); `read`
         // moves the value out without dropping, leaving the slot logically uninit
         // until the `write` below re-initializes it.
@@ -523,19 +532,17 @@ impl<'query> RawIndexResult<'query, Suspended> {
     ///
     /// The caller must guarantee that:
     ///
-    /// 1. `slot` is non-null, aligned, and points to an initialized
-    ///    `RawIndexResult<Suspended>`.
+    /// 1. `slot` is aligned and points to an initialized
+    ///    [`RawIndexResult`] in the [`Suspended`] state.
     /// 2. `slot` must be unaliased for the duration of the call: no other
     ///    reference or pointer may be used to access the slot while this runs,
     ///    since the value is moved out and written back through `slot` alone.
     /// 3. The safety preconditions of [`RawIndexResult::into_active`] must hold
     ///    for the chosen lifetime `'a`.
-    pub const unsafe fn into_active_in_place<'a>(slot: *mut Self) -> *mut RSIndexResult<'a>
+    pub const unsafe fn into_active_in_place<'a>(slot: NonNull<Self>) -> NonNull<RSIndexResult<'a>>
     where
         'query: 'a,
     {
-        debug_assert!(!slot.is_null());
-
         // SAFETY: `slot` is valid for reads and aligned (caller contract); `read`
         // moves the value out without dropping, leaving the slot logically uninit
         // until the `write` below re-initializes it.
@@ -566,6 +573,11 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     /// Create a builder for a metric index result with the given number
     pub const fn build_metric(num: f64) -> RawIndexResultBuilder<'query, R> {
         RawIndexResultBuilder::metric(num)
+    }
+
+    /// Create a builder for a sparse vector score result with the given number
+    pub const fn build_sparse_score(num: f64) -> RawIndexResultBuilder<'query, R> {
+        RawIndexResultBuilder::sparse_score(num)
     }
 
     /// Create a builder for an intersection index result with the given capacity
@@ -606,7 +618,8 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             RawResultData::Term(_)
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
-            | RawResultData::Metric(_) => {}
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => {}
         }
         self.metrics.reset();
     }
@@ -626,7 +639,9 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
         );
 
         match &self.data {
-            RawResultData::Numeric(numeric) | RawResultData::Metric(numeric) => *numeric,
+            RawResultData::Numeric(numeric)
+            | RawResultData::Metric(numeric)
+            | RawResultData::SparseScore(numeric) => *numeric,
             RawResultData::Union(_)
             | RawResultData::Intersection(_)
             | RawResultData::Term(_)
@@ -654,7 +669,9 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
         );
 
         match &mut self.data {
-            RawResultData::Numeric(numeric) | RawResultData::Metric(numeric) => numeric,
+            RawResultData::Numeric(numeric)
+            | RawResultData::Metric(numeric)
+            | RawResultData::SparseScore(numeric) => numeric,
             RawResultData::Union(_)
             | RawResultData::Intersection(_)
             | RawResultData::Term(_)
@@ -670,7 +687,9 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     /// `None`.
     pub const fn as_numeric(&self) -> Option<f64> {
         match &self.data {
-            RawResultData::Numeric(numeric) | RawResultData::Metric(numeric) => Some(*numeric),
+            RawResultData::Numeric(numeric)
+            | RawResultData::Metric(numeric)
+            | RawResultData::SparseScore(numeric) => Some(*numeric),
             RawResultData::HybridMetric(_)
             | RawResultData::Union(_)
             | RawResultData::Intersection(_)
@@ -683,7 +702,9 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     /// returns `None`.
     pub const fn as_numeric_mut(&mut self) -> Option<&mut f64> {
         match &mut self.data {
-            RawResultData::Numeric(numeric) | RawResultData::Metric(numeric) => Some(numeric),
+            RawResultData::Numeric(numeric)
+            | RawResultData::Metric(numeric)
+            | RawResultData::SparseScore(numeric) => Some(numeric),
             RawResultData::HybridMetric(_)
             | RawResultData::Union(_)
             | RawResultData::Intersection(_)
@@ -714,6 +735,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
             | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_)
             | RawResultData::HybridMetric(_) => {
                 // SAFETY: unreachable because of safety condition 1
                 unsafe { std::hint::unreachable_unchecked() }
@@ -731,6 +753,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
             | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_)
             | RawResultData::HybridMetric(_) => None,
         }
     }
@@ -745,6 +768,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
             | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_)
             | RawResultData::HybridMetric(_) => None,
         }
     }
@@ -769,7 +793,8 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             RawResultData::Term(_)
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
-            | RawResultData::Metric(_) => {
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => {
                 // SAFETY:
                 // - Thanks to safety precondition 1., we'll never reach this statement.
                 unsafe { std::hint::unreachable_unchecked() }
@@ -787,7 +812,8 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             RawResultData::Term(_)
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
-            | RawResultData::Metric(_) => None,
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => None,
         }
     }
 
@@ -801,7 +827,8 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             RawResultData::Term(_)
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
-            | RawResultData::Metric(_) => None,
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => None,
         }
     }
 
@@ -827,7 +854,8 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             RawResultData::Term(_)
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
-            | RawResultData::Metric(_) => {
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => {
                 // SAFETY:
                 // - Thanks to safety precondition 1., we'll never reach this statement.
                 unsafe { std::hint::unreachable_unchecked() }
@@ -849,7 +877,7 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
     const fn is_numeric(&self) -> bool {
         matches!(
             self.data,
-            RawResultData::Numeric(_) | RawResultData::Metric(_)
+            RawResultData::Numeric(_) | RawResultData::Metric(_) | RawResultData::SparseScore(_)
         )
     }
 
@@ -881,7 +909,8 @@ impl<'query, R: Ref> RawIndexResult<'query, R> {
             | RawResultData::Term(RawTermRecord::Borrowed { .. })
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
-            | RawResultData::Metric(_) => false,
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => false,
         }
     }
 }
@@ -977,7 +1006,8 @@ impl<'a> RSIndexResult<'a> {
             RawResultData::Term(_)
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
-            | RawResultData::Metric(_) => None,
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => None,
         }
     }
 
@@ -1057,7 +1087,8 @@ impl<'a> RSIndexResult<'a> {
             RawResultData::Term(_)
             | RawResultData::Virtual
             | RawResultData::Numeric(_)
-            | RawResultData::Metric(_) => None,
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => None,
         }
     }
 }

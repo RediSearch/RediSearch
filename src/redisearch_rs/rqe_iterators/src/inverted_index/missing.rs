@@ -8,7 +8,7 @@
 */
 
 use std::{
-    ffi::{CString, c_char},
+    ffi::{CStr, CString},
     ptr::NonNull,
 };
 
@@ -83,8 +83,8 @@ impl<'query, Rf: Ref, E: DecodedBy, C, RA> RawMissing<'query, Rf, E, C, RA> {
 
     /// Get the field name tracked by this missing-field iterator.
     /// The field name is stored as an owned [`CString`].
-    pub fn field_name(&self) -> (*const c_char, usize) {
-        (self.field_name.as_ptr(), self.field_name.as_bytes().len())
+    pub fn field_name(&self) -> &CStr {
+        &self.field_name
     }
 }
 
@@ -295,11 +295,11 @@ where
     }
 }
 
-impl<'index, E, C> ProfilePrint for Missing<'index, E, C>
+impl<'query, Rf: Ref, E: DecodedBy, C, RA> ProfilePrint for RawMissing<'query, Rf, E, C, RA>
 where
-    E: DecodedBy + OpaqueEncoding<Storage = inverted_index::InvertedIndex<E>> + 'index,
+    E: OpaqueEncoding<Storage = inverted_index::InvertedIndex<E>> + 'static,
     <E as DecodedBy>::Decoder: DocIdsDecoder,
-    C: ExpirationChecker,
+    C: ExpirationChecker + 'static,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         map.kv_simple_string(c"Type", c"MISSING");

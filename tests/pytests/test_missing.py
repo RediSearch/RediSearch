@@ -543,7 +543,7 @@ def testMissingGC():
     env.assertEqual(res, [1, 'doc2'])
 
     # Set the GC clean threshold to 0, and stop its periodic execution
-    env.expect(config_cmd(), 'SET', 'FORK_GC_CLEAN_THRESHOLD', '0').ok()
+    set_thread_gc_config(env, clean_threshold='0')
     env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
 
     # Delete `doc2`
@@ -578,7 +578,7 @@ def testMissingGC():
         conn.execute_command('HSET', f'doc{2 * i + 1}', 't2', fake.name())
 
     # Set the GC clean threshold to 0, and stop its periodic execution
-    env.expect(config_cmd(), 'SET', 'FORK_GC_CLEAN_THRESHOLD', '0').ok()
+    set_thread_gc_config(env, clean_threshold='0')
     env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
 
     # Delete docs with 'missing values'
@@ -773,3 +773,60 @@ def test_alter_add_sortable_noindex_field_indexes_existing_docs(env):
     env.assertEqual(int(index_info(env, 'idx')['num_docs']), 2)
     env.expect('FT.SEARCH', 'idx', '*', 'SORTBY', 'sortable_noindex', 'DESC', 'LIMIT', '0', '1',
                'RETURN', '1', 'sortable_noindex').equal([2, 'doc:2', ['sortable_noindex', 'x']])
+
+# JSON shapes a multi-value field can take, by key suffix.
+JSON_MULTI_VALUE_MISSING_DOCS = {
+    'missing': {'other': 'x'},
+    'null': {'f': None},
+    'empty_str': {'f': ''},
+    'empty_arr': {'f': []},
+    'all_nulls': {'f': [None, None]},
+    'non_empty': {'f': ['foo', 'bar']},
+}
+
+# Path -> docs matching `ismissing`. `$.f` yields one result even for `null`
+# and `[]`, so the field counts as present. `$.f[*]` yields zero results for
+# scalars and `[]`, which makes the field missing.
+JSON_MULTI_VALUE_EXPECTED_MISSING = {
+    '$.f': {'missing'},
+    '$.f[*]': {'missing', 'null', 'empty_str', 'empty_arr'},
+}
+
+# (path, field type, SORTABLE) -> docs that fail to index; absent keys mean none.
+# NUMERIC rejects the string values.
+JSON_MULTI_VALUE_INDEXING_FAILURES = {
+    ('$.f', 'NUMERIC', False): {'empty_str', 'non_empty'},
+    ('$.f', 'NUMERIC', True): {'empty_str', 'non_empty'},
+    ('$.f[*]', 'NUMERIC', False): {'non_empty'},
+    ('$.f[*]', 'NUMERIC', True): {'non_empty'},
+}
+
+@skip(cluster=True, no_json=True)
+def testJsonMultiValueMissing():
+    """Pins which JSON multi-value shapes (`null`, `""`, `[]`, all-null arrays)
+    INDEXMISSING treats as missing, for each path form, field type and SORTABLE
+    (which builds a multi-value sort key)."""
+
+    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+    conn = getConnectionByEnv(env)
+
+    for path, expected in JSON_MULTI_VALUE_EXPECTED_MISSING.items():
+        for field_type in ('TAG', 'TEXT', 'NUMERIC'):
+            for options in ([], ['SORTABLE']):
+                case = f'{path} {field_type} {options}'
+                env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'PREFIX', '1', 'doc:', 'SCHEMA',
+                           path, 'AS', 'f', field_type, 'INDEXMISSING', *options).ok()
+                # A doc that fails to index also looks absent, so check each insert.
+                failed = JSON_MULTI_VALUE_INDEXING_FAILURES.get(
+                    (path, field_type, bool(options)), set())
+                failures = 0
+                for suffix, doc in JSON_MULTI_VALUE_MISSING_DOCS.items():
+                    conn.execute_command('JSON.SET', f'doc:{suffix}', '$', json.dumps(doc))
+                    total = index_info(env, 'idx')['hash_indexing_failures']
+                    env.assertEqual(total > failures, suffix in failed, message=f'{case} {suffix}')
+                    failures = total
+
+                res = env.cmd('FT.SEARCH', 'idx', 'ismissing(@f)', 'NOCONTENT', 'LIMIT', '0', '100')
+                env.assertEqual(res[0], len(expected), message=f'{case}: {res}')
+                env.assertEqual(set(res[1:]), {f'doc:{s}' for s in expected}, message=case)
+                env.flush()

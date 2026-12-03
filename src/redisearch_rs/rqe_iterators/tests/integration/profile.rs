@@ -70,7 +70,7 @@ fn initial_read_timed_out() {
 
     assert!(matches!(
         profile.read(),
-        Err(rqe_iterators::RQEIteratorError::TimedOut),
+        Err(rqe_iterators::RQEIteratorError::Stopped),
     ));
 
     assert!(profile.inner().wall_time_ns() >= 1_000_000_000);
@@ -106,7 +106,7 @@ fn initial_skip_to_timedout() {
 
     assert!(matches!(
         profile.skip_to(1),
-        Err(rqe_iterators::RQEIteratorError::TimedOut),
+        Err(rqe_iterators::RQEIteratorError::Stopped),
     ));
 
     assert!(profile.inner().wall_time_ns() >= 1_000_000_000);
@@ -301,7 +301,7 @@ mod via_resume {
         use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome};
 
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let child = TypeErasedRQEIterator::new(Box::new(Wildcard::new(10, 1.0)));
+        let child = TypeErasedRQEIterator::boxed(Wildcard::new(10, 1.0));
         let mut profile = Box::new(Profile::new(child));
 
         let _ = profile.read(); // doc 1
@@ -370,7 +370,7 @@ mod via_resume {
         let mock = Mock::new([1, 2, 3]);
         mock.data()
             .set_revalidate_result(MockRevalidateResult::Abort);
-        let child = TypeErasedRQEIterator::new(Box::new(mock));
+        let child = TypeErasedRQEIterator::boxed(mock);
         let mut profile = Box::new(Profile::new(child));
 
         let _ = profile.read(); // doc 1

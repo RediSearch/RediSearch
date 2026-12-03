@@ -18,7 +18,7 @@ use rqe_core::RS_INVALID_FIELD_INDEX;
 use rqe_iterators::build_numeric_filter_iterator;
 use search_disk::SearchDiskHandle;
 
-use crate::{Config, Evaluated, QueryEvalContext};
+use crate::{Config, Evaluated, QueryEvalContext, QueryNodeRef, index_load};
 
 /// `QN_NUMERIC` — a numeric range filter on a numeric field.
 ///
@@ -26,10 +26,15 @@ use crate::{Config, Evaluated, QueryEvalContext};
 /// numeric iterator via [`SearchDiskHandle::new_numeric_iterator`]. Otherwise
 /// opens the field's numeric range tree and builds a union over the matching
 /// sub-ranges. Returns `None` when the field has no numeric index yet,
-/// no sub-range matches, or the disk iterator not be created
-/// (in which case the failure is reported via [`status`](QueryEvalContext::status)).
+/// no sub-range matches, or, with the failure reported via
+/// [`status`](QueryEvalContext::status), when the disk iterator cannot be
+/// created or the node's `$as` alias is rejected.
+///
+/// A node with a `$as` alias is otherwise wrapped by
+/// [`index_load::wrap_in_value_loader`].
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
+    node: &QueryNodeRef,
     nf: &NumericFilter,
     config: Config,
 ) -> Option<Evaluated<'index>> {
@@ -40,6 +45,27 @@ pub(crate) fn eval<'index>(
         "numeric node must have a resolved field index"
     );
     let field_index = nf.field_index;
+    if cfg!(debug_assertions) {
+        let spec = ctx.spec();
+        assert!(
+            field_index < spec.numFields,
+            "field_index must be within the spec's current field count"
+        );
+        // SAFETY: `field_index` is within `spec.numFields` (checked above), so this
+        // stays within the bounds of the `numFields`-sized array `spec.fields` points to.
+        let field_ptr = unsafe { spec.fields.add(field_index as usize) };
+        // SAFETY: `field_ptr` points into the live spec's field array, which the
+        // query's spec read lock keeps alive and unmodified throughout evaluation.
+        let field = unsafe { &*field_ptr };
+        // Both query parsers and the legacy `FILTER` argument build a numeric node only on a
+        // NUMERIC field.
+        assert!(
+            field.types() & ffi::FieldType_INDEXFLD_T_NUMERIC != 0,
+            "a numeric node must reference a numeric field"
+        );
+    }
+
+    let load = index_load::reserve_alias_request(ctx, node)?;
 
     // Disk-index path: when the spec is backed by an on-disk index, delegate to
     // the enterprise numeric iterator instead of opening the in-memory range
@@ -50,15 +76,19 @@ pub(crate) fn eval<'index>(
     // (`QueryEvalContext` invariants 1/2). `SearchDiskHandle::new` yields `None`
     // for the null (in-memory) case.
     if let Some(disk) = unsafe { SearchDiskHandle::new(ctx.spec().diskSpec) } {
-        let snapshot = NonNull::new(ctx.sctx().diskSnapshot)
-            .expect("query.sctx.diskSnapshot is null for a disk-backed numeric query");
+        let view = NonNull::new(ctx.sctx().diskQueryView)
+            .expect("query.sctx.diskQueryView is null for a disk-backed numeric query");
         // SAFETY: the wrapped disk spec is valid for `'index` (`QueryEvalContext`
         // invariants 1/2) and single-threaded query evaluation gives us the only
         // live reference to it; the enterprise iterators are registered whenever
         // a disk index is in use; `field_index` belongs to the numeric node's
-        // field spec; `snapshot` is the disk snapshot taken at query start.
-        return match unsafe { disk.new_numeric_iterator(nf, field_index, snapshot) } {
-            Ok(it) => Some(Evaluated::RustLeaf(it)),
+        // field spec; `view` is the disk read view taken at query start.
+        return match unsafe { disk.new_numeric_iterator(nf, field_index, view) } {
+            Ok(it) => Some(index_load::wrap_in_value_loader(
+                ctx,
+                load,
+                Evaluated::RustLeaf(it),
+            )),
             Err(err) => {
                 // Surface the failure via `status` so the query aborts with an
                 // error rather than silently returning empty results.
@@ -84,5 +114,5 @@ pub(crate) fn eval<'index>(
     let iter =
         unsafe { build_numeric_filter_iterator(ctx.sctx(), nf, min_union_iter_heap, &field_ctx) };
 
-    iter.map(Evaluated::RustCompound)
+    iter.map(|it| index_load::wrap_in_value_loader(ctx, load, Evaluated::RustCompound(it)))
 }

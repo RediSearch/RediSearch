@@ -91,6 +91,12 @@ struct RLookup;
 // into result_processor_rs.h which is included above.
 
 QueryIterator *QITR_GetRootFilter(QueryProcessingCtx *it);
+/**
+ * Suspend the root query iterator of this pipeline before its spec lock is released. A no-op
+ * when the pipeline has no `RP_INDEX` root (coordinator pipelines), reads a disk spec, or the
+ * next unlock will not release the lock.
+ */
+void QITR_SuspendRootIterator(QueryProcessingCtx *qctx);
 void QITR_PushRP(QueryProcessingCtx *it, struct ResultProcessor *rp);
 void QITR_FreeChain(QueryProcessingCtx *qitr);
 
@@ -197,6 +203,18 @@ ResultProcessor *RPQueryIterator_New(QueryIterator *itr,
 void RPQueryIterator_GetCandidateCounts(ResultProcessor *rp, uint64_t *discarded,
                                         uint64_t *notDiscarded);
 
+/**
+ * Enable async metadata reads when supported and configured; otherwise keep synchronous reads.
+ * Call once after attaching the processor to its query context, before execution.
+ */
+void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
+
+/**
+ * For profiled queries only: write accumulated metadata completion-wait time to out_ns in
+ * nanoseconds. Return false without writing when the processor has no async read pool.
+ */
+bool RPQueryIterator_GetAsyncWaitTime(ResultProcessor *rp, uint64_t *out_ns);
+
 ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
                               const ScoringFunctionArgs *fnargs,
                               const RLookupKey *rlk);
@@ -221,8 +239,12 @@ ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys
 /**
  * Creates a sorter result processor that sorts by score.
  * @param scoreTieBreakKey if non-NULL, score ties break by this key's value, not the doc id.
+ * @param scoreSkipping whether a full heap may publish its minimum as the pipeline's
+ * `minCompetitiveScore`: the request's `diskScoreSkippingQuery`, taken when the request was
+ * created.
  */
-ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreTieBreakKey);
+ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreTieBreakKey,
+                                     bool scoreSkipping);
 
 ResultProcessor *RPPager_New(size_t offset, size_t limit);
 
@@ -351,6 +373,8 @@ rs_wall_clock_ns_t RPSafeDepleter_GetDepletionTime(const ResultProcessor *rp);
 */
 ResultProcessor *RPDepleter_New();
 
+/** Marks a depleter whose pipeline root preloads the total (coordinator WITHCOUNT). */
+void RPDepleter_SetTotalPreloaded(ResultProcessor *base);
 
 /**
 * Consumes and buffers all upstream results without yielding any to the caller.
@@ -367,6 +391,12 @@ void RPDepleter_StartDepletion(ResultProcessor *depleter);
 * @return The depletion time in nanoseconds
 */
 rs_wall_clock_ns_t RPDepleter_GetDepletionTime(const ResultProcessor *depleter);
+
+/**
+ * The upstream's final return code for a depleter (RP_DEPLETER or RP_SAFE_DEPLETER). Valid once
+ * its depletion is over and before its rows are first read.
+ */
+RPStatus RPDepleter_GetReturnCode(const ResultProcessor *depleter);
 
 /**
  * Triggers depletion for all depleters in the array.
@@ -474,6 +504,24 @@ enum CrashLocation {
 };
 ResultProcessor *RPCrash_New(enum CrashLocation location);
 void PipelineAddCrash(struct AREQ *r, enum CrashLocation location);
+
+/**
+ * Memory checkpoint of a processor that buffers rows or grows per row: true when it must end now
+ * with RS_RESULT_STOPPED. Under a RETURN stop policy it goes on instead: the stop ends the row
+ * source (RP_EndRowSourceOnStop), so upstream reads nothing new, and it ends on upstream's
+ * RS_RESULT_STOPPED and keeps the rows buffering stages upstream already held. Always false for
+ * a pipeline without a timeout state.
+ */
+bool RP_FillShouldStop(ResultProcessor *rp);
+
+/**
+ * Memory checkpoint of a processor that cuts its own output at its stop: true when it must end now
+ * with RS_RESULT_STOPPED, also under a RETURN stop policy. Rows it already emitted are kept, and
+ * rows a buffering stage upstream still holds are not drained through it. A stop that an upstream
+ * stage already holds rows for (see RP_FillShouldStop) is not its own: this returns false and the
+ * held rows pass.
+ */
+bool RP_FillShouldCut(ResultProcessor *rp);
 
 /*******************************************************************************************************************
  *  Pause Processor - DEBUG ONLY

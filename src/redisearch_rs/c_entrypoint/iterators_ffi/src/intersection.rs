@@ -105,7 +105,7 @@ pub unsafe extern "C" fn NewIntersectionIterator(
                 max_slop,
                 in_order,
             );
-            RQEIteratorWrapper::boxed_new_compound(intersection)
+            RQEIteratorWrapper::boxed_new_compound(intersection).as_ptr()
         }
     };
 
@@ -134,14 +134,17 @@ pub unsafe extern "C" fn AddIntersectionIteratorChild(
     child: *mut QueryIterator,
 ) {
     debug_assert!(!header.is_null());
+    // SAFETY: `header` is non-null per 1.
+    let header = unsafe { NonNull::new_unchecked(header) };
     debug_assert_eq!(
         // SAFETY: safe thanks to 1
-        unsafe { (*header).type_ },
+        unsafe { header.as_ref().type_ },
         IteratorType::Intersect,
         "Expected an INTERSECT_ITERATOR"
     );
     debug_assert!(!child.is_null());
-    // SAFETY: safe thanks to 1
+    // SAFETY: 1. and 2. by 1. 3. C does not touch the intersection while adding a child to
+    // it. 4. The borrow ends within this call, while 1 keeps the iterator alive.
     let wrapper = unsafe {
         RQEIteratorWrapper::<Intersection<CRQEIterator>>::mut_ref_from_header_ptr(header)
     };
@@ -149,5 +152,5 @@ pub unsafe extern "C" fn AddIntersectionIteratorChild(
     // justified by the same contract point.
     #[expect(clippy::multiple_unsafe_ops_per_block)]
     let child = unsafe { CRQEIterator::new(NonNull::new_unchecked(child)) };
-    wrapper.inner.push_child(child);
+    wrapper.inner_mut().push_child(child);
 }

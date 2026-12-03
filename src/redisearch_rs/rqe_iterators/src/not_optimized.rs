@@ -9,6 +9,8 @@
 
 //! Supporting types for [`NotOptimized`].
 
+use std::ptr::NonNull;
+
 use index_result::{RSIndexResult, RSResultKind, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
 
@@ -77,6 +79,13 @@ pub struct RawNotOptimized<'query, Rf: Ref, W, I, TC> {
 /// Alias for an [`Active`] [`RawNotOptimized`] — the only instantiation
 /// with an [`RQEIterator`] impl today.
 pub type NotOptimized<'index, W, I, TC> = RawNotOptimized<'index, Active<'index>, W, I, TC>;
+
+impl<'query, Rf: Ref, W, I, TC> RawNotOptimized<'query, Rf, W, I, TC> {
+    /// Get a shared reference to the _child_ iterator.
+    pub const fn child(&self) -> Option<&I> {
+        self.child.as_ref()
+    }
+}
 
 // Compile-time proof of invariant 1 on `RawNotOptimized`: for representative
 // concrete `wcii`/`child` types, the `Active` and `Suspended` instantiations are
@@ -158,11 +167,6 @@ where
             return Ok(false);
         }
         Ok(true)
-    }
-
-    /// Get a shared reference to the _child_ iterator.
-    pub const fn child(&self) -> Option<&I> {
-        self.child.as_ref()
     }
 
     /// Whether there is another result to yield: the iterator has not run past its
@@ -487,11 +491,15 @@ where
         // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
         // exclusively owned); `&raw mut` forms a field pointer to `wcii`.
         let wcii = unsafe { &raw mut (*raw).wcii };
+        // SAFETY: `wcii` is a field pointer derived from the non-null `raw`, so it is non-null too.
+        let wcii = unsafe { NonNull::new_unchecked(wcii) };
         // SAFETY: `wcii` points at a valid, owned `W`; the helper dispatches its
         // `suspend` and reinitialises the slot as a valid `W::Suspended`.
         unsafe { suspend_child_slot_in_place(wcii) };
         // SAFETY: `&raw mut` forms a field pointer to `child`.
         let child = unsafe { &raw mut (*raw).child };
+        // SAFETY: `child` is a field pointer derived from the non-null `raw`, so it is non-null too.
+        let child = unsafe { NonNull::new_unchecked(child) };
         // SAFETY: `child` points at a valid, owned `MaybeEmpty<I>`; the helper
         // dispatches its `suspend` and reinitialises the slot as a valid
         // `MaybeEmpty<I::Suspended>`.
@@ -710,8 +718,8 @@ where
 impl<'index, W, TC> crate::interop::ProfileChildren<'index>
     for NotOptimized<'index, W, crate::c2rust::CRQEIterator, TC>
 where
-    W: crate::WildcardIterator<'index> + 'index,
-    TC: TimeoutContext + 'index,
+    W: crate::RQEIteratorBoxed<'index> + 'index,
+    TC: TimeoutContext + 'static,
 {
     fn profile_children(self) -> Self {
         NotOptimized {
@@ -725,10 +733,9 @@ where
     }
 }
 
-impl<'index, W, I, TC> ProfilePrint for NotOptimized<'index, W, I, TC>
+impl<'query, Rf: Ref, W, I, TC> ProfilePrint for RawNotOptimized<'query, Rf, W, I, TC>
 where
-    W: crate::WildcardIterator<'index>,
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
     TC: TimeoutContext,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {

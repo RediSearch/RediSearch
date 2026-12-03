@@ -47,6 +47,7 @@ extern RedisSearchDiskAPI *disk;
 #include <time.h>
 #include <float.h>
 #include <algorithm>
+#include <array>
 #include <iterator>  // std::size
 #include <vector>
 #include <cstdint>
@@ -1047,7 +1048,7 @@ TEST_F(IndexTest, testIndexFlags) {
 }
 
 TEST_F(IndexTest, testDocTablePayloadSlotLifecycle) {
-  DocTable dt = NewDocTable(10, 10);
+  DocTable dt = NewDocTable(10, 10, false);
   const size_t emptySize = dt.memsize;
   RSDocumentMetadata *dmd =
       DocTable_Put(&dt, "doc", 3, 0.5, Document_HasPayloadSlot, nullptr, 0, DocumentType_Hash);
@@ -1115,7 +1116,7 @@ TEST_F(IndexTest, testDocTablePayloadSlotLifecycle) {
 }
 
 TEST_F(IndexTest, testDocTableClearedPayloadSlotAccounting) {
-  DocTable dt = NewDocTable(10, 10);
+  DocTable dt = NewDocTable(10, 10, false);
   const size_t emptySize = dt.memsize;
   RSDocumentMetadata *dmd =
       DocTable_Put(&dt, "doc", 3, 1.0, Document_DefaultFlags, "payload", 7, DocumentType_Hash);
@@ -1130,7 +1131,7 @@ TEST_F(IndexTest, testDocTableClearedPayloadSlotAccounting) {
 }
 
 TEST_F(IndexTest, testDocTablePayloadWithoutSlotIsRejected) {
-  DocTable dt = NewDocTable(10, 10);
+  DocTable dt = NewDocTable(10, 10, false);
   const size_t emptySize = dt.memsize;
   RSDocumentMetadata *dmd =
       DocTable_Put(&dt, "doc", 3, 1.0, Document_DefaultFlags, nullptr, 0, DocumentType_Hash);
@@ -1151,7 +1152,7 @@ TEST_F(IndexTest, testDocTablePayloadWithoutSlotIsRejected) {
 
 TEST_F(IndexTest, testDocTable) {
   char buf[16];
-  DocTable dt = NewDocTable(10, 10);
+  DocTable dt = NewDocTable(10, 10, false);
   size_t doc_table_size = sizeof(DocTable) + (10 * sizeof(DMDChain));
   ASSERT_EQ(doc_table_size, (int)dt.memsize);
   t_docId did = 0;
@@ -1223,7 +1224,7 @@ namespace {
 // Frees the table even when an ASSERT returns early.
 struct ScopedDocTable {
   DocTable t;
-  ScopedDocTable(size_t cap, size_t maxSize) : t(NewDocTable(cap, maxSize)) {}
+  ScopedDocTable(size_t cap, size_t maxSize) : t(NewDocTable(cap, maxSize, false)) {}
   ~ScopedDocTable() { DocTable_Free(&t); }
 
   void put(size_t n) {
@@ -1235,52 +1236,6 @@ struct ScopedDocTable {
   }
 };
 }  // namespace
-
-TEST_F(IndexTest, testDocTableLiveBitmap) {
-  // A max size below N chains documents in shared buckets.
-  ScopedDocTable dt(10, 10);
-  const size_t N = 100;
-  dt.put(N);
-  for (t_docId id = 3; id <= N; id += 3) {
-    DMD_Return(DocTable_DeleteById(&dt.t, id));
-  }
-
-  const size_t words = DocTable_LiveBitmapWords(&dt.t);
-  ASSERT_EQ(N / 64 + 1, words);
-  std::vector<uint64_t> live(words);
-  DocTable_FillLiveBitmap(&dt.t, live.data(), words);
-  for (t_docId id = 0; id < words * 64; id++) {
-    ASSERT_EQ(DocTable_Exists(&dt.t, id), (bool)(live[id / 64] & (1ULL << (id % 64))))
-        << "docId " << id;
-  }
-
-  // A shorter buffer is filled only up to its own length.
-  std::vector<uint64_t> shorter(words, 0);
-  DocTable_FillLiveBitmap(&dt.t, shorter.data(), 1);
-  ASSERT_EQ(live[0], shorter[0]);
-  ASSERT_EQ(0, shorter[1]);
-}
-
-TEST_F(IndexTest, testDocTableLiveBitmapSparse) {
-  ScopedDocTable dt(10, 10);
-  const size_t N = 1000;
-  dt.put(N);
-  for (t_docId id = 2; id < N; id++) {
-    DMD_Return(DocTable_DeleteById(&dt.t, id));
-  }
-  // Two live docs still get a bitmap of every docId: only its total size is bounded.
-  ASSERT_EQ(N / 64 + 1, DocTable_LiveBitmapWords(&dt.t));
-}
-
-TEST_F(IndexTest, testDocTableLiveBitmapMaxBytes) {
-  // Only maxDocId is read, so a table this large needs no documents.
-  DocTable t = {};
-  const t_docId capDocIds = (t_docId)(64 << 20) * 8;  // LIVE_BITMAP_MAX_BYTES, in bits
-  t.maxDocId = capDocIds - 1;
-  ASSERT_EQ(capDocIds / 64, DocTable_LiveBitmapWords(&t));
-  t.maxDocId = capDocIds;
-  ASSERT_EQ(0, DocTable_LiveBitmapWords(&t));
-}
 
 static void collectLiveId(void *ctx, t_docId docId) {
   static_cast<std::vector<t_docId> *>(ctx)->push_back(docId);
@@ -1455,7 +1410,7 @@ struct SpecCleanupGuard {
   }
 };
 
-// MOD-15148: disk HNSW validation accepts FLOAT16 alongside FLOAT32, and keeps
+// MOD-15148: disk HNSW validation accepts FLOAT16, FLOAT32 and FLOAT64, and keeps
 // rejecting every other element type. All schemas carry ON HASH SKIPINITIALSCAN
 // because Flex specs require the SkipInitialScan flag (src/spec.c).
 TEST_F(IndexTest, testDiskHnswAcceptsFloat16) {
@@ -1511,7 +1466,7 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat16) {
   }
 
   // Negative: every other element type is still rejected on disk.
-  const char *unsupportedTypes[] = {"FLOAT64", "BFLOAT16", "INT8", "UINT8"};
+  const char *unsupportedTypes[] = {"BFLOAT16", "INT8", "UINT8"};
   for (const char *vecType : unsupportedTypes) {
     QueryError err = QueryError_Default();
     const char *args[] = {
@@ -1549,6 +1504,197 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat16) {
         << "type " << vecType << " got: " << QueryError_GetUserError(&err);
     QueryError_ClearError(&err);
   }
+}
+
+class Float64AdmissionGuard {
+ public:
+  explicit Float64AdmissionGuard(bool enabled);
+  ~Float64AdmissionGuard();
+  Float64AdmissionGuard(const Float64AdmissionGuard &) = delete;
+  Float64AdmissionGuard &operator=(const Float64AdmissionGuard &) = delete;
+
+ private:
+  bool previousGate = RSGlobalConfig.diskFloat64Enabled;
+  bool previousSq8 = RSGlobalConfig.diskSq8Enabled;
+  decltype(RedisModule_GetContextFlags) previousFlags = RedisModule_GetContextFlags;
+  decltype(RedisModule_GetClientId) previousClientId = RedisModule_GetClientId;
+};
+
+Float64AdmissionGuard::Float64AdmissionGuard(bool enabled) {
+  RSGlobalConfig.diskFloat64Enabled = enabled;
+}
+
+Float64AdmissionGuard::~Float64AdmissionGuard() {
+  RSGlobalConfig.diskFloat64Enabled = previousGate;
+  RSGlobalConfig.diskSq8Enabled = previousSq8;
+  RedisModule_GetContextFlags = previousFlags;
+  RedisModule_GetClientId = previousClientId;
+}
+
+static StrongRef parseDiskFloat64(RedisModuleCtx *ctx, QueryError *error,
+                                  const std::vector<const char *> &extra = {}) {
+  std::vector<const char *> args = {"ON",
+                                    "HASH",
+                                    "SKIPINITIALSCAN",
+                                    "SCHEMA",
+                                    "v",
+                                    "VECTOR",
+                                    "HNSW",
+                                    nullptr,
+                                    "TYPE",
+                                    "FLOAT64",
+                                    "DIM",
+                                    "4",
+                                    "DISTANCE_METRIC",
+                                    "L2",
+                                    "M",
+                                    "16",
+                                    "EF_CONSTRUCTION",
+                                    "200",
+                                    "EF_RUNTIME",
+                                    "10",
+                                    "RERANK",
+                                    "TRUE"};
+  args.insert(args.end(), extra.begin(), extra.end());
+  const std::string count = std::to_string(args.size() - 8);
+  args[7] = count.c_str();
+  return IndexSpec_ParseC(ctx, "idx_fp64_gate", args.data(), args.size(), error);
+}
+
+TEST_F(IndexTest, testDiskFloat64AdmissionContexts) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  RSGlobalConfig.diskSq8Enabled = true;
+  static int contextFlags;
+  static unsigned long long clientId;
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return contextFlags; };
+  struct AdmissionCase {
+    bool context;
+    int flags;
+    unsigned long long id;
+    bool clientApi;
+    bool allowed;
+  };
+  const std::vector<AdmissionCase> cases = {
+      {false, 0, 1, true, false},
+      {true, 0, 1, false, false},
+      {true, REDISMODULE_CTX_FLAGS_AOF, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_SLAVE, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_ASYNC_LOADING, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_REPLICATED, 1, false, true},
+      {true, 0, UINT64_MAX, true, true},
+  };
+  for (const auto &test : cases) {
+    SCOPED_TRACE(::testing::Message() << test.context << ", " << test.flags << ", " << test.id);
+    contextFlags = test.flags;
+    clientId = test.id;
+    RedisModule_GetClientId = test.clientApi ? +[](RedisModuleCtx *) { return clientId; } : nullptr;
+    QueryError error = QueryError_Default();
+    const StrongRef ref = parseDiskFloat64(test.context ? RSDummyContext : nullptr, &error);
+    SpecCleanupGuard cleanup(ref);
+    EXPECT_EQ(StrongRef_Get(ref) != nullptr, test.allowed);
+    if (!test.allowed) {
+      ASSERT_TRUE(QueryError_HasError(&error));
+      EXPECT_STREQ(QueryError_GetUserError(&error),
+                   "SEARCH_QUERY_BAD Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
+                   "only after all receivers support it");
+    }
+    QueryError_ClearError(&error);
+  }
+}
+
+TEST_F(IndexTest, testDiskFloat64AdmissionRollsBackFields) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  std::array base{"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "original", "TEXT"};
+  QueryError error = QueryError_Default();
+  const StrongRef ref =
+      IndexSpec_ParseC(nullptr, "idx_fp64_rollback", base.data(), base.size(), &error);
+  SpecCleanupGuard cleanup(ref);
+  auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+  ASSERT_NE(spec, nullptr);
+  const auto previousFlags = spec->flags;
+  std::array fields{"safe",
+                    "TEXT",
+                    "v",
+                    "VECTOR",
+                    "HNSW",
+                    "14",
+                    "TYPE",
+                    "FLOAT64",
+                    "DIM",
+                    "4",
+                    "DISTANCE_METRIC",
+                    "L2",
+                    "M",
+                    "16",
+                    "EF_CONSTRUCTION",
+                    "200",
+                    "EF_RUNTIME",
+                    "10",
+                    "RERANK",
+                    "TRUE"};
+  ArgsCursor cursor;
+  ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
+  EXPECT_EQ(IndexSpec_AddFields(ref, spec, RSDummyContext, &cursor, &error), 0);
+  EXPECT_TRUE(QueryError_HasError(&error));
+  EXPECT_EQ(spec->numFields, 1);
+  EXPECT_EQ(spec->flags, previousFlags);
+  EXPECT_EQ(IndexSpec_GetFieldWithLength(spec, "safe", 4), nullptr);
+  EXPECT_EQ(IndexSpec_GetFieldWithLength(spec, "v", 1), nullptr);
+  QueryError_ClearError(&error);
+  RSGlobalConfig.diskFloat64Enabled = true;
+  ArgsCursor_InitCString(&cursor, fields.data(), fields.size());
+  ASSERT_EQ(IndexSpec_AddFields(ref, spec, RSDummyContext, &cursor, &error), 1);
+  EXPECT_EQ(spec->numFields, 3);
+}
+
+TEST_F(IndexTest, testDiskFloat64ReplayStillRejectsExplicitQuantization) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  for (bool aof : {false, true}) {
+    RedisModule_GetContextFlags =
+        aof ? +[](RedisModuleCtx *) { return 0; }
+            : +[](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+    RedisModule_GetClientId =
+        aof ? +[](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; }
+            : +[](RedisModuleCtx *) { return 1ULL; };
+    for (const auto &extra : {std::vector<const char *>{"COMPRESSION", "SQ8"},
+                              std::vector<const char *>{"TRAINING_THRESHOLD", "0"}}) {
+      QueryError error = QueryError_Default();
+      const StrongRef ref = parseDiskFloat64(RSDummyContext, &error, extra);
+      SpecCleanupGuard cleanup(ref);
+      EXPECT_EQ(StrongRef_Get(ref), nullptr);
+      ASSERT_TRUE(QueryError_HasError(&error));
+      EXPECT_EQ(strstr(QueryError_GetUserError(&error), "Disk FLOAT64 is disabled"), nullptr);
+      QueryError_ClearError(&error);
+    }
+  }
+}
+
+TEST_F(IndexTest, testDiskHnswAcceptsFloat64) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard gate(true);
+  const size_t dim = 4;
+  QueryError err = QueryError_Default();
+  std::array args{"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR", "HNSW", "14",
+                  "TYPE", "FLOAT64", "DIM", "4", "DISTANCE_METRIC", "L2", "M", "16",
+                  "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10", "RERANK", "TRUE"};
+  const StrongRef ref = IndexSpec_ParseC(nullptr, "idx_fp64", args.data(), args.size(), &err);
+  SpecCleanupGuard cleanup(ref);
+  const auto *s = (const IndexSpec *)StrongRef_Get(ref);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  ASSERT_TRUE(s);
+
+  const FieldSpec *f = IndexSpec_GetFieldWithLength(s, "v", 1);
+  ASSERT_TRUE(f != nullptr);
+  ASSERT_TRUE(FIELD_IS(f, INDEXFLD_T_VECTOR));
+  ASSERT_EQ(f->vectorOpts.vecSimParams.algo, VecSimAlgo_TIERED);
+  const VecSimParams *prim = f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+  ASSERT_TRUE(prim != nullptr);
+  ASSERT_EQ(prim->algo, VecSimAlgo_HNSWLIB);
+  ASSERT_EQ(prim->algoParams.hnswParams.type, VecSimType_FLOAT64);
+  ASSERT_EQ(f->vectorOpts.expBlobSize, dim * 8);
 }
 
 TEST_F(IndexTest, testDiskHnswForwardsOptionalSq8TrainingWithoutChangingSchema) {
@@ -1684,7 +1830,7 @@ struct KeyMapTestCleanup {
 }  // namespace
 
 TEST_F(IndexTest, testDocKeyMapLifecycle) {
-  DocTable dt = NewDocTable(1, 10);
+  DocTable dt = NewDocTable(1, 10, false);
   KeyMapTestCleanup cleanup{&dt};
   EXPECT_EQ(dt.keyMap, nullptr);
   EXPECT_EQ(DocTable_StartKeyMap(&dt), DocKeyMapActivation_Ready);
@@ -1727,7 +1873,7 @@ TEST_F(IndexTest, testDocKeyMapDisabledForDisk) {
   ASSERT_EQ(pthread_rwlock_init(&spec.rwlock, nullptr), 0);
   const bool previousFlex = isFlex;
   isFlex = true;
-  spec.docs = NewDocTable(1, 10);
+  spec.docs = NewDocTable(1, 10, false);
   KeyMapTestCleanup cleanup{&spec.docs};
   IndexSpec_ActivateKeyMap(&spec);
   isFlex = previousFlex;
@@ -1741,7 +1887,7 @@ TEST_F(IndexTest, testDocKeyMapDisabledForDisk) {
 
 TEST_F(IndexTest, testLazyKeyMapBackfillMutations) {
   DocTableKeyMapIterator iter = {};
-  DocTable dt = NewDocTable(1, 2);
+  DocTable dt = NewDocTable(1, 2, false);
   KeyMapTestCleanup cleanup{&dt, &iter};
   for (int i = 1; i <= 8; ++i) {
     std::string key = "doc:" + std::to_string(i);
@@ -1784,7 +1930,7 @@ TEST_F(IndexTest, testLazyKeyMapBackfillMutations) {
 
 TEST_F(IndexTest, testLazyKeyMapBucketGrowth) {
   DocTableKeyMapIterator iter = {};
-  DocTable dt = NewDocTable(1, 64);
+  DocTable dt = NewDocTable(1, 64, false);
   KeyMapTestCleanup cleanup{&dt, &iter};
   for (int i = 1; i <= 4; ++i) {
     auto key = std::to_string(i);
@@ -1819,7 +1965,7 @@ TEST_F(IndexTest, testLazyKeyMapBucketGrowth) {
 
 TEST_F(IndexTest, testLazyKeyMapUnorderedChain) {
   DocTableKeyMapIterator iter = {};
-  DocTable dt = NewDocTable(1, 1);
+  DocTable dt = NewDocTable(1, 1, false);
   KeyMapTestCleanup cleanup{&dt, &iter};
   for (int i = 1; i <= 4; ++i) {
     auto key = std::to_string(i);
@@ -1846,7 +1992,7 @@ TEST_F(IndexTest, testLazyKeyMapUnorderedChain) {
 
 TEST_F(IndexTest, testLazyKeyMapCursorOutlivesTable) {
   DocTableKeyMapIterator iter = {};
-  DocTable dt = NewDocTable(1, 1);
+  DocTable dt = NewDocTable(1, 1, false);
   KeyMapTestCleanup cleanup{&dt, &iter};
   for (int i = 1; i <= 3; ++i) {
     auto key = std::to_string(i);

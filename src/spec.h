@@ -29,6 +29,7 @@
 #include <pthread.h>
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
+#include "index_flags.h"
 #include "search_disk_api.h"
 #include "rs_wall_clock.h"
 
@@ -52,6 +53,14 @@ struct IndexesScanner;
 #define SPEC_TEXT_STR "TEXT"
 #define SPEC_VECTOR_STR "VECTOR"
 #define SPEC_NUMERIC_STR "NUMERIC"
+#define SPEC_SPARSE_VECTOR_STR "SPARSEVECTOR"
+
+// Sparse vectors are behind ENABLE_UNSTABLE_FEATURES (docs/CONTRIBUTING-unstable-features.md).
+// Only creating a field and querying one are gated: a field created while the flag was on keeps
+// loading from RDB and indexing documents after it is turned off, so its index stays correct.
+#define SPARSE_VECTOR_UNSTABLE_ERR                                                 \
+  "SPARSEVECTOR is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
+  "with `CONFIG SET search-enable-unstable-features yes`"
 
 #define SPEC_NOOFFSETS_STR "NOOFFSETS"
 #define SPEC_NOFIELDS_STR "NOFIELDS"
@@ -172,34 +181,6 @@ static inline void IndexStats_BlockCountAdd(IndexStats *stats, int64_t delta) {
   }
 }
 
-typedef enum {
-  Index_StoreTermOffsets = 0x01,
-  Index_StoreFieldFlags = 0x02,
-  Index_HasMultiValue = 0x04,
-  Index_HasCustomStopwords = 0x08,
-  Index_StoreFreqs = 0x010,
-  Index_StoreNumeric = 0x020,
-  Index_StoreByteOffsets = 0x40,
-  Index_WideSchema = 0x080,
-  Index_HasSmap = 0x100,
-  Index_Temporary = 0x200,
-  Index_DocIdsOnly = 0x00,
-
-  // If any of the fields has phonetics. This is just a cache for quick lookup
-  Index_HasPhonetic = 0x400,
-  Index_Async = 0x800,
-  Index_SkipInitialScan = 0x1000,
-  Index_HasFieldAlias = 0x4000,
-  Index_HasVecSim = 0x8000,
-  Index_HasSuffixTrie = 0x10000,
-  // If any of the fields has undefined order. This is just a cache for quick lookup
-  Index_HasUndefinedOrder = 0x20000,
-
-  Index_HasGeometry = 0x40000,
-
-  Index_HasNonEmpty = 0x80000,  // Index has at least one field that does not indexes empty values
-} IndexFlags;
-
 // redis version (its here because most file include it with no problem,
 // we should introduce proper common.h file)
 
@@ -227,7 +208,9 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 29
+#define INDEX_CURRENT_VERSION 31
+#define INDEX_SPARSE_VECTOR_VERSION 31
+#define INDEX_SST_TAG_VALUES_VERSION 30
 #define INDEX_SST_SPEC_ID_VERSION 29
 #define INDEX_HNSW_QUANT_VERSION 28
 #define INDEX_VECTOR_RERANK_VERSION 27
@@ -676,15 +659,45 @@ int IndexSpec_DeleteDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString 
 void IndexSpec_DeleteDoc_Unsafe(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *key,
                                 RedisModuleKey *openKey);
 
+typedef enum {
+  INDEX_DISK_TRIM_RETRY,
+  INDEX_DISK_TRIM_MORE,
+  INDEX_DISK_TRIM_FINISHED,
+  INDEX_DISK_TRIM_CANCELLED,
+} IndexSpecDiskSlotTrimResult;
+
+typedef struct IndexSpecSlotTrimJob IndexSpecSlotTrimJob;
+
+// Main thread: register RAM-only trim intent and hide its slots at the returned cutoff.
+// The returned job is caller-owned; scheduling is separate. NULL leaves the index unchanged.
+IndexSpecSlotTrimJob *IndexSpec_RegisterDiskSlotTrim(StrongRef specRef,
+                                                   const SearchDiskSlotRange *ranges,
+                                                   size_t numRanges);
+// Worker, without the GIL: scan and apply one bounded batch. Free the job on completion.
+// Run on cleanPool so checkpoint pause and shutdown drain cover the complete turn.
+IndexSpecDiskSlotTrimResult IndexSpec_RunDiskSlotTrim(IndexSpecSlotTrimJob *job);
+// Release only after worker calls stop. Unfinished intent and query hiding remain for resumption.
+void IndexSpec_FreeDiskSlotTrim(IndexSpecSlotTrimJob *job);
+// Main thread, after disk restore: schedule unfinished backend jobs.
+void IndexSpec_ResumeDiskSlotTrims(IndexSpec *spec);
+// Caller holds the spec write lock.
+void IndexSpec_RemoveDocFromMemoryIndexes(IndexSpec *spec, t_docId docId);
+
 // Delete a document from the index by its docId directly, without needing
 // to look it up by key name. Removes the document from the DocTable but does
 // NOT clean up DocIdMeta on the key. No-op if the docId is not present.
-void IndexSpec_DeleteDocById(IndexSpec *spec, t_docId docId);
+// `key` is the key that maps to `docId`; the disk path needs it to tell a document a slot
+// trim already removed from a live one (unused, and may be NULL, in memory mode).
+// `docLen` is the document's length as recorded in DocIdMeta, or DOCID_META_DOCLEN_UNKNOWN,
+// in which case the disk path reads it from the doc-table row.
+void IndexSpec_DeleteDocById(IndexSpec *spec, const RedisModuleString *key, t_docId docId,
+                             uint32_t docLen);
 
 // Same as IndexSpec_DeleteDocById, for a caller already holding the spec write lock, except that it
 // leaves the GC notification to the caller: GCContext_OnDelete on the main thread, otherwise
 // IndexSpec_DeferGCDeletes. Returns whether the doc was deleted.
-bool IndexSpec_DeleteDocById_Unsafe(IndexSpec *spec, t_docId docId);
+bool IndexSpec_DeleteDocById_Unsafe(IndexSpec *spec, const RedisModuleString *key, t_docId docId,
+                                    uint32_t docLen);
 
 // Resolve a key -> docId for this spec via the DocIdMeta key metadata (the
 // replacement for the former in-memory DocTable key trie). Returns 0 if the key
@@ -927,6 +940,9 @@ void CleanPool_ThreadPoolDestroy();
 int CleanPool_AddWork(void (*work)(void *), void *arg);
 // Block until every queued clean-pool job has finished.
 void CleanPool_Wait();
+void CleanPool_Pause(void);
+void CleanPool_Resume(void);
+bool CleanPool_IsPaused(void);
 size_t CleanInProgressOrPending();
 
 
@@ -949,6 +965,8 @@ void IndexSpec_LockWrite(IndexSpec *sp);
 void IndexSpec_Unlock(IndexSpec *sp);
 bool IndexSpec_IsLocked(const IndexSpec *sp);
 bool IndexSpec_IsReadLocked(const IndexSpec *sp);
+// Whether the next Unlock on this thread releases `sp`'s lock: held and not suppressed.
+bool IndexSpec_UnlockWillRelease(const IndexSpec *sp);
 // Debug-only check at worker-cycle boundaries, independent of request/context lifetime.
 void IndexSpec_AssertLockNotHeld(void);
 

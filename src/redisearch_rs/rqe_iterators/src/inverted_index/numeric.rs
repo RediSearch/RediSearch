@@ -395,11 +395,7 @@ where
     }
 }
 
-impl<'index, R, E> ProfilePrint for Numeric<'index, R, E>
-where
-    R: NumericReader<'index>,
-    E: ExpirationChecker,
-{
+impl<'query, Rf: Ref, R, E, RA> ProfilePrint for RawNumeric<'query, Rf, R, E, RA> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         map.kv_simple_string(c"Type", c"NUMERIC");
         let term_str = format!(
@@ -810,7 +806,7 @@ impl<'index> RQEIterator<'index> for NumericIteratorVariant<'index> {
     }
 }
 
-impl ProfilePrint for NumericIteratorVariant<'_> {
+impl<Rf: Ref> ProfilePrint for RawNumericIteratorVariant<'_, Rf> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         match self {
             Self::Unfiltered(it) => it.print_profile(map, ctx),
@@ -1021,15 +1017,15 @@ impl<'index> RQEIteratorBoxed<'index> for NumericIteratorVariant<'index> {
             NumericIteratorVariant::Unfiltered(it) => {
                 // SAFETY: `it` is the valid, exclusively-owned payload; the
                 // helper reinitialises the slot as its `Suspended` form in place.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
             NumericIteratorVariant::Filtered(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
             NumericIteratorVariant::Geo(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
         }
         // SAFETY: the payload now holds its `Suspended` form at the same offset,
@@ -1067,15 +1063,15 @@ impl<'query> RQESuspendedIterator<'query> for NumericIteratorVariantSuspended<'q
         let outcome = match unsafe { raw.as_mut() }.expect("`Box::into_raw` never returns null") {
             NumericIteratorVariantSuspended::Unfiltered(it) => {
                 // SAFETY: `it` is the valid, exclusively-owned payload.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, guard) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), guard) }
             }
             NumericIteratorVariantSuspended::Filtered(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, guard) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), guard) }
             }
             NumericIteratorVariantSuspended::Geo(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, guard) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), guard) }
             }
         };
 

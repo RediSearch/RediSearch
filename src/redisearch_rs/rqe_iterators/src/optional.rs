@@ -9,6 +9,8 @@
 
 //! Supporting types for [`Optional`].
 
+use std::ptr::NonNull;
+
 use index_result::{RSIndexResult, RSResultKind, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
 use std::cmp;
@@ -135,6 +137,14 @@ impl<I> OptionalChild<I> {
 /// [`RQEIterator`] impl today.
 pub type Optional<'index, I> = RawOptional<'index, Active<'index>, I>;
 
+impl<'query, Rf: Ref, I> RawOptional<'query, Rf, I> {
+    /// Get a shared reference to the _child_ iterator
+    /// wrapped by this [`Optional`] iterator.
+    pub const fn child(&self) -> Option<&I> {
+        self.child.as_ref()
+    }
+}
+
 // Compile-time proof of invariant 1 on `RawOptional`: for a representative
 // concrete child, the `Active` and `Suspended` instantiations are
 // layout-identical. The `result: RawIndexResult<Rf>` field's own cross-`Rf`
@@ -182,12 +192,6 @@ where
             child: OptionalChild::Present(child),
             past_end: false,
         }
-    }
-
-    /// Get a shared reference to the _child_ iterator
-    /// wrapped by this [`Optional`] iterator.
-    pub const fn child(&self) -> Option<&I> {
-        self.child.as_ref()
     }
 
     /// Whether this iterator owes no further result, recording it if the
@@ -398,7 +402,7 @@ where
         if let OptionalChild::Present(c) = unsafe { &mut (*raw).child } {
             // SAFETY: `c` points at a valid, exclusively-owned `I`; the helper
             // reinitialises the slot as a valid `I::Suspended` in place.
-            unsafe { suspend_child_slot_in_place(c as *mut I) };
+            unsafe { suspend_child_slot_in_place(NonNull::from(c)) };
         }
         // SAFETY: the `Present` child (if any) now holds `I::Suspended` and `Gone`
         // has no payload, so the allocation is a valid
@@ -478,7 +482,7 @@ where
                 // payload. On Unchanged/Moved the helper rewrites the slot as a
                 // valid `S::Resumed<'a>`; on Aborted/Err it consumes the child,
                 // leaving the payload uninitialised (handled below).
-                match unsafe { resume_child_slot_in_place(c as *mut S, guard) } {
+                match unsafe { resume_child_slot_in_place(NonNull::from(c), guard) } {
                     Ok(ResumeSlotOutcome::Unchanged) => ChildResume::Active { last, moved: false },
                     Ok(ResumeSlotOutcome::Moved) => ChildResume::Active { last, moved: true },
                     Ok(ResumeSlotOutcome::Aborted) => ChildResume::Aborted { last },
@@ -575,9 +579,9 @@ impl<'index> crate::interop::ProfileChildren<'index>
     }
 }
 
-impl<'index, I> ProfilePrint for Optional<'index, I>
+impl<'query, Rf: Ref, I> ProfilePrint for RawOptional<'query, Rf, I>
 where
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         ctx.print_single_child(c"OPTIONAL", self.child(), map);

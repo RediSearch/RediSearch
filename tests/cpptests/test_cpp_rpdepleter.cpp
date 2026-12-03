@@ -16,6 +16,8 @@
 #include "rmalloc.h"
 #include "common.h"
 #include "module.h"
+#include "config.h"
+#include "query_memory.h"
 #include <thread>
 #include <chrono>
 #include "redismock/redismock.h"
@@ -41,6 +43,11 @@ protected:
 
     MockUpstream(int max_docs = 3, int final_result = RS_RESULT_EOF, int sleep_ms = 0, int doc_id_offset = 0) {
       memset(this, 0, sizeof(*this));
+      // RP_INDEX has discriminant 0, so memset would mark this mock as an
+      // RP_INDEX. QITR_SuspendRootIterator (called before lock release) then
+      // tries to cast the mock to RPQueryIterator and read its `iterator`
+      // field, which crashes since this mock does not have that field.
+      this->type = RP_LOADER;
       this->Next = NextFn;
       this->max_docs = max_docs;
       this->final_result = final_result;
@@ -176,6 +183,36 @@ TEST_F(RPSafeDepleterTest, RPSafeDepleter_Timeout) {
 
   // The last return code should be RS_RESULT_STOPPED, as the upstream last returned.
   ASSERT_EQ(runDepleterToCompletion(&mockUpstream, n_docs), RS_RESULT_STOPPED);
+}
+
+TEST_F(RPSafeDepleterTest, RPSafeDepleter_BlockedClientTimeoutEndsTheDrain) {
+  // A blocked-client timeout raised mid-drain ends the drain at the next row boundary: a filled
+  // sorter yields its heap without checking it, and the timeout callback waits for the drain.
+  struct TimingOutUpstream : public MockUpstream {
+    QueryRequestLimits *limits;
+    int timeoutAt;
+
+    TimingOutUpstream(int max_docs, QueryRequestLimits *limits, int timeoutAt)
+        : MockUpstream(max_docs, RS_RESULT_EOF), limits(limits), timeoutAt(timeoutAt) {
+      this->Next = NextFn;
+    }
+
+    static int NextFn(ResultProcessor *rp, SearchResult *res) {
+      auto *self = static_cast<TimingOutUpstream *>(rp);
+      int rc = MockUpstream::NextFn(rp, res);
+      if (rc == RS_RESULT_OK && self->count == self->timeoutAt) {
+        QueryRequestLimits_MarkTimedOut(self->limits);
+      }
+      return rc;
+    }
+  };
+
+  QueryRequestLimits_BeginCycle(timeouts[0], QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT);
+  const int timeoutAt = 3;
+  TimingOutUpstream upstream(100, timeouts[0], timeoutAt);
+
+  ASSERT_EQ(runDepleterToCompletion(&upstream, timeoutAt), RS_RESULT_STOPPED);
+  ASSERT_EQ(upstream.count, timeoutAt);
 }
 
 TEST_F(RPSafeDepleterTest, RPSafeDepleter_CrossWakeup) {
@@ -324,7 +361,9 @@ TEST_F(RPSafeDepleterTest, SharedContextOwnership) {
 
     GatedUpstream(std::shared_future<void> gate, IndexSpec *spec)
         : ResultProcessor{}, gate(gate), spec(spec) {
-      Next = [](ResultProcessor *base, SearchResult *result) -> int {
+      // Not an index source: see MockUpstream.
+      type = RP_LOADER;
+      Next =[](ResultProcessor *base, SearchResult *result) -> int {
         auto *self = static_cast<GatedUpstream *>(base);
         if (!IndexSpec_IsLocked(self->spec)) {
           IndexSpec_LockRead(self->spec);
@@ -385,4 +424,78 @@ TEST_F(RPSafeDepleterTest, SharedContextOwnership) {
   }
   array_free(depleters);
   QueryError_ClearError(&error);
+}
+
+namespace {
+// Replays `left` rows regardless of any stop, as a stage that holds rows does.
+struct HeldRowsUpstream : public ResultProcessor {
+  int left;
+  explicit HeldRowsUpstream(int rows) {
+    memset(static_cast<ResultProcessor *>(this), 0, sizeof(ResultProcessor));
+    // Not an index source, so the stop's end-of-row-source does not touch it.
+    type = RP_COUNTER;
+    left = rows;
+    Next = [](ResultProcessor *rp, SearchResult *res) -> int {
+      auto *self = static_cast<HeldRowsUpstream *>(rp);
+      if (self->left == 0) return RS_RESULT_EOF;
+      SearchResult_SetDocId(res, self->left--);
+      return RS_RESULT_OK;
+    };
+  }
+};
+
+// Depletes `rows` held rows with the memory stop firing at the depleter's first checkpoint.
+void depleteUnderOwnStop(int rows, size_t *yielded, int *lastRc, bool *oomCut) {
+  const auto previousPolicy = RSGlobalConfig.requestConfigParams.oomPolicy;
+  RSGlobalConfig.requestConfigParams.oomPolicy = OomPolicy_Return;
+  QueryMemory_SetPressureAtCall(1);
+
+  QueryRequestLimits limits = {};
+  TimeoutConfig config = {};
+  config.timeoutPolicy = TimeoutPolicy_Return;
+  QueryRequestLimits_Init(&limits, &config);
+  QueryProcessingCtx qitr = {0};
+  qitr.limits = &limits;
+  qitr.timeoutPolicy = TimeoutPolicy_Return;
+  qitr.oomPolicy = OomPolicy_Return;
+  HeldRowsUpstream upstream(rows);
+  ResultProcessor *depleter = RPDepleter_New();
+  QITR_PushRP(&qitr, &upstream);
+  QITR_PushRP(&qitr, depleter);
+
+  SearchResult r = SearchResult_New();
+  *yielded = 0;
+  while ((*lastRc = depleter->Next(depleter, &r)) == RS_RESULT_OK) {
+    ++*yielded;
+    SearchResult_Clear(&r);
+  }
+  *oomCut = qitr.oomCut;
+  SearchResult_Destroy(&r);
+  depleter->Free(depleter);
+  QueryMemory_ResetFakePressure();
+  RSGlobalConfig.requestConfigParams.oomPolicy = previousPolicy;
+}
+}  // namespace
+
+// A stop at the depleter's own checkpoint with more rows still replayed behind it cuts the
+// depletion and holds the rows kept, so the reply warns.
+TEST(RPDepleterStopTest, OwnStopWithRowsLeftCutsAndWarns) {
+  size_t yielded;
+  int lastRc;
+  bool oomCut;
+  depleteUnderOwnStop(3, &yielded, &lastRc, &oomCut);
+  EXPECT_EQ(yielded, 1u);
+  EXPECT_EQ(lastRc, RS_RESULT_STOPPED);
+  EXPECT_TRUE(oomCut);
+}
+
+// A stop on the last row loses nothing, so the reply is complete and does not warn.
+TEST(RPDepleterStopTest, OwnStopOnTheLastRowDoesNotWarn) {
+  size_t yielded;
+  int lastRc;
+  bool oomCut;
+  depleteUnderOwnStop(1, &yielded, &lastRc, &oomCut);
+  EXPECT_EQ(yielded, 1u);
+  EXPECT_EQ(lastRc, RS_RESULT_EOF);
+  EXPECT_FALSE(oomCut);
 }

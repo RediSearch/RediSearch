@@ -1101,6 +1101,37 @@ def testContains(env):
                                                                  ['t', 'abba'], \
                                                                  ['t', 'abbabb']]))
 
+@skip(cluster=True)
+def testStringFunctionsWithEmbeddedNul(env):
+    """Search and compare complete HASH values, including NUL bytes in either argument."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'marker', 'TAG').ok()
+    cases = [
+        (b'a\x00b', b'b', 1, 0),
+        (b'a\x00b', b'a\x00c', 0, 0),
+        (b'ab', b'ab\x00c', 0, 0),
+        (b'a\x00b', b'a\x00b', 1, 1),
+        (b'a\x00b', b'a\x00', 1, 1),
+        (b'a\x00ba\x00b', b'a\x00b', 2, 1),
+        (b'a\x00b', b'\x00b', 1, 0),
+        (b'\x00\x00\x00', b'\x00\x00', 2, 1),
+        (b'a\x00b\x00', b'\x00', 2, 0),
+        (b'ab', b'ab\x00', 0, 0),
+        (b'a\x00b', b'', 4, 1),
+        (b'', b'\x00', 0, 0),
+        (b'', b'', 1, 1),
+        (b'aaaa', b'aa', 3, 1),
+    ]
+    for value, needle, count, prefix in cases:
+        conn.execute_command('HSET', 'doc', 'marker', 'test', 'value', value, 'needle', needle)
+        res = env.cmd('FT.AGGREGATE', 'idx', '*', 'LOAD', 2, '@value', '@needle',
+                      'APPLY', 'contains(@value,@needle)', 'AS', 'count',
+                      'APPLY', 'startswith(@value,@needle)', 'AS', 'prefix',
+                      'GROUPBY', 2, '@count', '@prefix')
+        env.assertEqual(res, [1, ['count', str(count), 'prefix', str(prefix)]],
+                        message=repr((value, needle)))
+
+
 def testStrLen(env):
     conn = getConnectionByEnv(env)
     env.cmd('ft.create', 'idx', 'SCHEMA', 't', 'TEXT', 'SORTABLE')
@@ -1613,6 +1644,29 @@ def testWithKNN(env):
                             'PARAMS', '2', 'blob', create_np_array_typed([0] * dim).tobytes(), 'DIALECT', 2)
     env.assertEqual(res[1:], expected_res)
 
+
+@skip(cluster=False)
+def testKnnCursorPreservesScoreAlias(env):
+    """The coordinator uses the same KNN score alias on every cursor page."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    for i, tag in enumerate((1, 3, 1), start=1):
+        conn.execute_command('HSET', f'doc{i}{{{tag}}}', 'v', create_np_array_typed([i, 0]).tobytes())
+
+    page, cursor = env.cmd(
+        'FT.AGGREGATE', 'idx', '*=>[KNN 3 @v $blob AS $score]',
+        'PARAMS', 4, 'blob', create_np_array_typed([0, 0]).tobytes(), 'score', 'dist',
+        'WITHCURSOR', 'COUNT', 1, 'DIALECT', 2)
+    env.assertEqual(page[1:], [['dist', '1']])
+    for distance in ('4', '9'):
+        env.assertNotEqual(cursor, 0, message=page)
+        page, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)
+        env.assertEqual(page[1:], [['dist', distance]])
+    if cursor:
+        env.assertEqual(env.cmd('FT.CURSOR', 'READ', 'idx', cursor), [[0], 0])
+
+
 def setup_missing_values_index(index_missing):
     env = Env(moduleArgs="DEFAULT_DIALECT 2 ON_TIMEOUT FAIL")
     conn = getConnectionByEnv(env)
@@ -1899,7 +1953,6 @@ def testAggregateWithoutCountSortByThenGroupByFirstValueOrdering(env):
     env.assertEqual(res, [1, ['brand', 'acme', 'first', 'alpha', 'cnt', '1']])
 
 
-@skip(cluster=True)
 def testFirstValueByPrefersNonNullSortKeyRegardlessOfRowOrder(env):
     """FIRST_VALUE ... BY keeps the row with the best non-null sort key, however the rows are
     ordered: a row without the sort property must not win over one that has it."""

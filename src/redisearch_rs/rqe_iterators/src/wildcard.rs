@@ -408,7 +408,7 @@ impl<'index> RQEIterator<'index> for OptimizedWildcard<'index> {
 
 impl<'index> WildcardIterator<'index> for OptimizedWildcard<'index> {}
 
-impl crate::profile_print::ProfilePrint for OptimizedWildcard<'_> {
+impl<Rf: Ref> crate::profile_print::ProfilePrint for RawOptimizedWildcard<'_, Rf> {
     fn print_profile(
         &self,
         map: &mut redis_reply::MapBuilder<'_>,
@@ -521,11 +521,11 @@ impl<'index> RQEIteratorBoxed<'index> for OptimizedWildcard<'index> {
             RawOptimizedWildcard::DocIdsOnly(it) => {
                 // SAFETY: `it` is the valid, exclusively-owned payload; the
                 // helper reinitialises the slot as its `Suspended` form in place.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
             RawOptimizedWildcard::RawDocIdsOnly(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
         }
         // SAFETY: the payload now holds its `Suspended` form at the same offset,
@@ -566,11 +566,11 @@ impl<'query> RQESuspendedIterator<'query> for OptimizedWildcardSuspended<'query>
         let outcome = match unsafe { raw.as_mut() }.expect("`Box::into_raw` never returns null") {
             RawOptimizedWildcard::DocIdsOnly(it) => {
                 // SAFETY: `it` is the valid, exclusively-owned payload.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, spec) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), spec) }
             }
             RawOptimizedWildcard::RawDocIdsOnly(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, spec) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), spec) }
             }
         };
 
@@ -750,19 +750,19 @@ impl<'index> RQEIteratorBoxed<'index> for NewWildcardIterator<'index> {
             NewWildcardIterator::NotOptimized(it) => {
                 // SAFETY: `it` is the valid, exclusively-owned payload; the
                 // helper reinitialises the slot as its `Suspended` form in place.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
             NewWildcardIterator::Optimized(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
             NewWildcardIterator::Empty(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
             NewWildcardIterator::Disk(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(it as *mut _) }
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
             }
         }
         // SAFETY: every payload now holds its `Suspended` form at the same
@@ -796,19 +796,19 @@ impl<'query> RQESuspendedIterator<'query> for NewWildcardSuspended<'query> {
         let outcome = match unsafe { raw.as_mut() }.expect("`Box::into_raw` never returns null") {
             NewWildcardSuspended::NotOptimized(it) => {
                 // SAFETY: `it` is the valid, exclusively-owned payload.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, guard) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), guard) }
             }
             NewWildcardSuspended::Optimized(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, guard) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), guard) }
             }
             NewWildcardSuspended::Empty(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, guard) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), guard) }
             }
             NewWildcardSuspended::Disk(it) => {
                 // SAFETY: as above.
-                unsafe { crate::boxed::resume_child_slot_in_place(it as *mut _, guard) }
+                unsafe { crate::boxed::resume_child_slot_in_place(NonNull::from(it), guard) }
             }
         };
 
@@ -902,7 +902,7 @@ pub unsafe fn new_wildcard_iterator_optimized<'index>(
 /// and wraps the resulting iterator in a [`DiskWildcardIterator`].
 ///
 /// If the enterprise iterator cannot be created, this function populates
-/// `status` (when non-null) with the cause and falls back to an empty iterator;
+/// `status` (when present) with the cause and falls back to an empty iterator;
 /// the query then aborts with an error rather than returning empty results.
 ///
 /// # Safety
@@ -910,26 +910,32 @@ pub unsafe fn new_wildcard_iterator_optimized<'index>(
 /// 1. `disk_spec` must reference a valid [`RedisSearchDiskIndexSpec`](ffi::RedisSearchDiskIndexSpec)
 ///    that remains valid for `'index`.
 /// 2. [`SEARCH_ENTERPRISE_ITERATORS`] must be initialized before calling this function.
-/// 3. `snapshot` must be a [`RedisSearchDiskSnapshot`](ffi::RedisSearchDiskSnapshot) handle
+/// 3. `view` must be a [`RedisSearchDiskQueryView`](ffi::RedisSearchDiskQueryView) handle
 ///    for `disk_spec` and must remain valid for `'index`.
-/// 4. `status`, when non-null, must point to a valid [`QueryError`](ffi::QueryError).
+/// 4. `status`, when present, must point to a valid [`QueryError`](ffi::QueryError).
 pub unsafe fn new_wildcard_iterator_on_disk<'index>(
     disk_spec: &'index mut ffi::RedisSearchDiskIndexSpec,
     weight: f64,
-    snapshot: std::ptr::NonNull<ffi::RedisSearchDiskSnapshot>,
-    status: *mut ffi::QueryError,
+    view: NonNull<ffi::RedisSearchDiskQueryView>,
+    status: Option<NonNull<ffi::QueryError>>,
 ) -> NewWildcardIterator<'index> {
     // SAFETY: Caller guarantees `SEARCH_ENTERPRISE_ITERATORS` is
     // initialized when `spec.diskSpec` is non-null (8).
     let enterprise_iters_api = SEARCH_ENTERPRISE_ITERATORS
         .get()
         .expect("SEARCH_ENTERPRISE_ITERATORS not initialized");
-    // SAFETY: caller guarantees `status`, when non-null, points to a valid `QueryError` (4).
-    let status = unsafe { QueryError::from_opaque_mut_ptr(status.cast()) };
+    // SAFETY: caller guarantees `status`, when present, points to a valid
+    // `QueryError` (4). An absent `status` becomes null, which converts back
+    // to `None`.
+    let status = unsafe {
+        QueryError::from_opaque_mut_ptr(
+            status.map_or(std::ptr::null_mut(), |status| status.as_ptr().cast()),
+        )
+    };
     // On failure the enterprise implementation populates `status` with the
     // cause; we just fall back to an empty iterator so the query aborts via the
     // existing `QueryError_HasError` check rather than returning empty results.
-    match enterprise_iters_api.new_wildcard_on_disk(disk_spec, weight, snapshot, status) {
+    match enterprise_iters_api.new_wildcard_on_disk(disk_spec, weight, view, status) {
         Ok(it) => NewWildcardIterator::Disk(it),
         Err(err) => {
             tracing::warn!(
@@ -971,8 +977,8 @@ pub unsafe fn new_wildcard_iterator_on_disk<'index>(
 ///    [`RedisSearchDiskIndexSpec`](ffi::RedisSearchDiskIndexSpec) that remains valid for `'index`.
 /// 8. When `query.sctx.spec.diskSpec` is non-null, [`SEARCH_ENTERPRISE_ITERATORS`] must be
 ///    initialized.
-/// 9. When `query.sctx.spec.diskSpec` is non-null, `query.sctx.diskSnapshot` must be a
-///    non-null [`RedisSearchDiskSnapshot`](ffi::RedisSearchDiskSnapshot) handle for
+/// 9. When `query.sctx.spec.diskSpec` is non-null, `query.sctx.diskQueryView` must be a
+///    non-null [`RedisSearchDiskQueryView`](ffi::RedisSearchDiskQueryView) handle for
 ///    `query.sctx.spec.diskSpec` and must remain valid for `'index`.
 pub unsafe fn new_wildcard_iterator<'index>(
     query: NonNull<ffi::QueryEvalCtx>,
@@ -991,12 +997,14 @@ pub unsafe fn new_wildcard_iterator<'index>(
         // pointer to a `RedisSearchDiskIndexSpec` that remains valid for
         // `'index` (7).
         let disk_spec = unsafe { &mut *spec.diskSpec };
-        let snapshot = NonNull::new(sctx_ref.diskSnapshot)
-            .expect("query.sctx.diskSnapshot is null for a disk-backed wildcard query");
+        let view = NonNull::new(sctx_ref.diskQueryView)
+            .expect("query.sctx.diskQueryView is null for a disk-backed wildcard query");
         // SAFETY: Caller guarantees all preconditions of
         // `new_wildcard_iterator_on_disk` hold (7, 8, 9); `query.status` is the
         // valid `QueryError` of the evaluating query.
-        return unsafe { new_wildcard_iterator_on_disk(disk_spec, weight, snapshot, query.status) };
+        return unsafe {
+            new_wildcard_iterator_on_disk(disk_spec, weight, view, NonNull::new(query.status))
+        };
     }
 
     let index_all = NonNull::new(spec.rule)
@@ -1032,7 +1040,7 @@ pub type DiskWildcardIterator<'index> = Box<dyn RQEIteratorPrintable<'index> + '
 /// [`DiskWildcardIterator`] matches all documents on the disk index.
 impl<'index> WildcardIterator<'index> for DiskWildcardIterator<'index> {}
 
-impl ProfilePrint for Wildcard<'_> {
+impl<'query, Rf: Ref> ProfilePrint for RawWildcard<'query, Rf> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         ctx.print_leaf(c"WILDCARD", map);
     }
@@ -1114,5 +1122,25 @@ impl<'query> RQESuspendedIterator<'query> for DiskWildcardSuspended<'query> {
     fn num_estimated(&self) -> usize {
         // See `last_doc_id`.
         RQEIterator::num_estimated(&*self.0)
+    }
+}
+
+/// Prints the enterprise backend iterator's own profile.
+impl ProfilePrint for DiskWildcardSuspended<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        // Lock released: relies on the cached-state contract of
+        // `SearchEnterpriseIterators::new_wildcard_on_disk`.
+        self.0.print_profile(map, ctx);
+    }
+}
+
+impl ProfilePrint for NewWildcardSuspended<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        match self {
+            Self::NotOptimized(it) => it.print_profile(map, ctx),
+            Self::Optimized(it) => it.print_profile(map, ctx),
+            Self::Empty(it) => it.print_profile(map, ctx),
+            Self::Disk(it) => it.print_profile(map, ctx),
+        }
     }
 }

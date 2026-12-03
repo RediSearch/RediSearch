@@ -21,6 +21,10 @@ mod metadata;
 mod trait_impls;
 mod trie_ops;
 
+/// The most children a [`Node`] can have: children are told apart by the first
+/// byte of their label, so there is at most one per [`u8`] value.
+const MAX_CHILDREN: usize = 1 << u8::BITS;
+
 /// A node in a [`TrieMap`](crate::TrieMap).
 ///
 /// Each node stores:
@@ -55,6 +59,22 @@ impl<Data> Node<Data> {
         unsafe { Self::new_unchecked(label, [], value) }
     }
 
+    /// Creates a path for `key`, with data at its terminal node.
+    ///
+    /// Returns the root and the memory used by all nodes in the path. Each
+    /// label fits [`u16::MAX`], even when the complete key does not.
+    pub(crate) fn new_path(key: &[u8], value: Option<Data>) -> (Self, usize) {
+        let last_chunk = key.len().saturating_sub(1) / u16::MAX as usize * u16::MAX as usize;
+        let mut root = Self::new_leaf(&key[last_chunk..], value);
+        let mut memory_usage = root.mem_usage();
+        for label in key[..last_chunk].rchunks(u16::MAX as usize) {
+            // SAFETY: Every nonterminal chunk and its sole child have nonempty labels.
+            root = unsafe { Self::new_unchecked(label, [root], None) };
+            memory_usage += root.mem_usage();
+        }
+        (root, memory_usage)
+    }
+
     /// # Requirements
     ///
     /// To guarantee `Node`'s invariants, the caller must ensure that:
@@ -69,7 +89,7 @@ impl<Data> Node<Data> {
     /// # Panics
     ///
     /// Panics if the label length exceeds [`u16::MAX`].
-    /// Panics if the number of children exceeds [`u8::MAX`].
+    /// Panics if there are more children than [`MAX_CHILDREN`].
     ///
     /// # Safety
     ///
@@ -80,11 +100,10 @@ impl<Data> Node<Data> {
         value: Option<Data>,
     ) -> Self {
         // This has no runtime overhead, since the number of children is known at compile time.
-        if N > u8::MAX as usize {
+        if N > MAX_CHILDREN {
             panic!(
                 "There are {} children, which exceeds the maximum allowed number, {}",
-                N,
-                u8::MAX
+                N, MAX_CHILDREN
             );
         }
         let Ok(label_len) = label.len().try_into() else {
@@ -118,9 +137,8 @@ impl<Data> Node<Data> {
         let header = NodeHeader {
             // We don't support labels longer than u16::MAX.
             label_len,
-            // A node can have at most 255 children, since that's
-            // the number of unique `u8` values.
-            n_children: N as u8,
+            // Checked against `MAX_CHILDREN` above.
+            n_children: N as u16,
         };
         let mut new_ptr = header.metadata().allocate();
         // Initialize the allocated buffer with valid values.
@@ -636,6 +654,10 @@ impl<Data> Node<Data> {
             "Index out of bounds: {} > {}",
             i,
             self.n_children()
+        );
+        debug_assert!(
+            (self.n_children() as usize) < MAX_CHILDREN,
+            "A node can't have more than {MAX_CHILDREN} children"
         );
         let old_root_size = self.mem_usage();
         let new_root_size: usize;
