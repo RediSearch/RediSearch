@@ -14,3 +14,6 @@ procfuzz-redis.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }

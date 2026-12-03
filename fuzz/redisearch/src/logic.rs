@@ -23,6 +23,7 @@
 //! set, such as the default dialect.
 
 use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use procfuzz::system::{Notes, Step, in_completion_order};
 use procfuzz_redis::resp::{Bytes, Value};
@@ -72,15 +73,33 @@ pub enum Compared {
 }
 
 pub fn check(model: &RediSearch, ops: &[Op], steps: &[Step<Value>], notes: &mut Notes) {
-    for broken in broken(model, ops, steps) {
+    let broken = comparisons(model, ops, steps, |rule, query, total| {
+        let mut hash = DefaultHasher::new();
+        key(rule, query).hash(&mut hash);
+        total.clamp(0, 2).hash(&mut hash);
+        notes.saw("oracle", hash.finish());
+    });
+    for broken in broken {
         notes.fail("logic", broken.key);
     }
 }
 
 /// Every rule the run broke.
 pub fn broken(model: &RediSearch, ops: &[Op], steps: &[Step<Value>]) -> Vec<Broken> {
+    comparisons(model, ops, steps, |_, _, _| {})
+}
+
+fn comparisons(
+    model: &RediSearch,
+    ops: &[Op],
+    steps: &[Step<Value>],
+    mut checked: impl FnMut(&str, &Query, i64),
+) -> Vec<Broken> {
     let mut broken = Vec::new();
     let results = comparable_results(model, ops, steps);
+    for result in &results {
+        checked("ready", result.query, result.total);
+    }
     for (i, a) in results.iter().enumerate() {
         for b in &results[i + 1..] {
             if a.window != b.window || a.query != b.query || a.options != b.options {
@@ -93,6 +112,7 @@ pub fn broken(model: &RediSearch, ops: &[Op], steps: &[Step<Value>]) -> Vec<Brok
             } else {
                 continue;
             };
+            checked(rule, a.query, a.total);
             let keys_differ = matches!((&a.keys, &b.keys), (Some(x), Some(y)) if x != y);
             if a.total != b.total || keys_differ {
                 broken.push(Broken {
@@ -119,18 +139,18 @@ pub fn broken(model: &RediSearch, ops: &[Op], steps: &[Step<Value>]) -> Vec<Brok
                 && known_fields(whole.query, &whole.key)
                 && known_fields(part, &whole.key);
             let complement = parts.iter().find(|(p, negated, _)| *negated && *p == part);
-            if checkable
-                && let Some(&(_, _, without)) = complement
-                && with.total + without.total != whole.total
-            {
-                broken.push(Broken {
-                    key: key("partition", whole.query),
-                    steps: Compared::Partition {
-                        whole: whole.at,
-                        part: with.at,
-                        rest: without.at,
-                    },
-                });
+            if checkable && let Some(&(_, _, without)) = complement {
+                checked("partition", whole.query, whole.total);
+                if with.total + without.total != whole.total {
+                    broken.push(Broken {
+                        key: key("partition", whole.query),
+                        steps: Compared::Partition {
+                            whole: whole.at,
+                            part: with.at,
+                            rest: without.at,
+                        },
+                    });
+                }
             }
         }
     }
@@ -310,7 +330,7 @@ mod tests {
     /// The findings for a run in which every op succeeded in turn and each
     /// search matched the paired number of documents, with the steps then
     /// changed by `edit`.
-    fn findings(ops: &[(Action, i64)], edit: impl FnOnce(&mut Vec<Step<Value>>)) -> Vec<String> {
+    fn run_notes(ops: &[(Action, i64)], edit: impl FnOnce(&mut Vec<Step<Value>>)) -> Notes {
         let mut steps: Vec<Step<Value>> = ops
             .iter()
             .enumerate()
@@ -335,7 +355,47 @@ mod tests {
             .collect();
         let mut notes = Notes::default();
         check(&RediSearch, &ops, &steps, &mut notes);
-        notes.findings.iter().map(Finding::to_string).collect()
+        notes
+    }
+
+    fn findings(ops: &[(Action, i64)], edit: impl FnOnce(&mut Vec<Step<Value>>)) -> Vec<String> {
+        run_notes(ops, edit)
+            .findings
+            .iter()
+            .map(Finding::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn comparable_queries_contribute_oracle_features_only_in_a_stable_window() {
+        let search = Action::Query {
+            index: "i".into(),
+            query: Query::Term("hello".into()),
+            options: QueryOptions::default(),
+        };
+        let config = (
+            Action::command(&["CONFIG", "SET", "search-on-timeout", "fail"]),
+            0,
+        );
+        let mut program = vec![
+            config,
+            (Action::Settle, 0),
+            (search.clone(), 0),
+            (search.clone(), 0),
+        ];
+        let ready = run_notes(&program[..3], |_| {});
+        assert_eq!(ready.features.len(), 1);
+        let empty = run_notes(&program, |_| {});
+        assert_eq!(empty.features.len(), 3);
+        assert!(empty.features.contains(&ready.features[0]));
+        program[2].1 = 2;
+        program[3].1 = 2;
+        let populated = run_notes(&program, |_| {});
+        assert_eq!(populated.features.len(), 3);
+        assert_ne!(empty.features, populated.features);
+
+        program[1].0 = Action::command(&["PING"]);
+        assert!(run_notes(&program, |_| {}).features.is_empty());
     }
 
     #[test]

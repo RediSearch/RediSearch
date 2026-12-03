@@ -11,6 +11,7 @@
 //! op uses, such as an index or a cursor slot, comes from the state.
 
 use procfuzz::draw::Draw;
+use procfuzz::model::Made;
 use procfuzz_redis::resp::{Argv, Bytes, argv};
 
 use crate::effect::DEBUG;
@@ -62,18 +63,25 @@ pub fn next(state: &State, draw: &mut Draw) -> Op {
         return Op::new(Action::command(&[DEBUG, "WORKERS", "RESUME"]));
     }
     if let Some(comparable) = &state.comparable
-        && let Some(schema) = state.indexes.get(&comparable.index)
+        && let Some(schema) = state
+            .indexes
+            .get(&comparable.index)
+            .and_then(Option::as_ref)
         && draw.one_in(2)
     {
         return Op::new(related(state, comparable, schema, draw));
     }
-    let indexes: Vec<(&Bytes, &Schema)> = state.indexes.iter().collect();
+    let indexes: Vec<(&Bytes, &Schema)> = state
+        .indexes
+        .iter()
+        .filter_map(|(name, schema)| schema.as_ref().map(|schema| (name, schema)))
+        .collect();
     let Some(&(name, schema)) = draw.pick(&indexes) else {
         return Op::new(create(state, draw));
     };
     let action = match draw.below(21) {
         0 => Action::Settle,
-        1..=6 => write_key(schema, draw),
+        1..=6 => write_key(state, schema, draw),
         7 => Action::Populate {
             on: schema.on,
             prefix: schema.prefix.clone(),
@@ -93,7 +101,7 @@ pub fn next(state: &State, draw: &mut Draw) -> Op {
                 options,
             }
         }
-        12 => aggregate(name, schema, draw),
+        12 => aggregate(name, schema, state.paused, draw),
         13 => {
             let slots: Vec<u8> = state.cursors.keys().copied().collect();
             match draw.pick(&slots).copied() {
@@ -104,11 +112,11 @@ pub fn next(state: &State, draw: &mut Draw) -> Op {
                         .one_in(2)
                         .then(|| small(draw.between(1, MOST_CURSOR_COUNT))),
                 },
-                None => aggregate(name, schema, draw),
+                None => aggregate(name, schema, state.paused, draw),
             }
         }
         14 => {
-            let key = key(&schema.prefix, small(draw.below(KEYS)));
+            let key = key(&schema.prefix, key_number(state, &schema.prefix, draw));
             Action::Command {
                 argv: vec!["DEL".into(), key],
             }
@@ -161,6 +169,100 @@ pub fn next(state: &State, draw: &mut Draw) -> Op {
         defer: (searches && state.paused) || draw.one_in(8),
         action,
     }
+}
+
+/// Change a value in a recorded command while preserving its names and grammar.
+pub fn edit_command(op: &Op, donor: &[Made<Op>], draw: &mut Draw) -> Option<Op> {
+    let Action::Command { argv } = &op.action else {
+        return None;
+    };
+    let name = String::from_utf8_lossy(argv.first()?.as_slice()).to_ascii_uppercase();
+    let mut slots = Vec::new();
+    let after = |keyword: &[u8]| {
+        argv.iter()
+            .position(|arg| arg.as_slice().eq_ignore_ascii_case(keyword))
+            .map(|at| at + 1)
+            .filter(|&at| at < argv.len())
+    };
+    match name.as_str() {
+        "FT.HYBRID" => {
+            for keyword in [b"SEARCH".as_slice(), b"KNN", b"K"] {
+                if let Some(at) = after(keyword) {
+                    slots.push((at, keyword != b"SEARCH"));
+                }
+            }
+        }
+        "FT.PROFILE" => slots.extend(after(b"QUERY").map(|at| (at, false))),
+        "FT.SEARCH" | "FT.AGGREGATE" | "FT.SPELLCHECK" | "FT.SUGGET" | "FT.SUGDEL" => {
+            if argv.len() > 2 {
+                slots.push((2, false));
+            }
+        }
+        "FT.SUGADD" if argv.len() > 3 => slots.extend([(2, false), (3, true)]),
+        "FT.SYNUPDATE" => {
+            slots.extend((3..argv.len()).map(|at| (at, false)));
+        }
+        "FT.DICTADD" => slots.extend((2..argv.len()).map(|at| (at, false))),
+        "HSET" => {
+            slots.extend(
+                (3..argv.len())
+                    .step_by(2)
+                    .filter(|&at| {
+                        argv[at]
+                            .as_slice()
+                            .iter()
+                            .all(|b| b.is_ascii_graphic() || *b == b' ')
+                    })
+                    .map(|at| {
+                        let numeric = std::str::from_utf8(argv[at].as_slice())
+                            .ok()
+                            .is_some_and(|value| value.parse::<f64>().is_ok());
+                        (at, numeric)
+                    }),
+            );
+        }
+        _ => return None,
+    }
+    let &(at, numeric) = draw.pick(&slots)?;
+    let alternatives: Vec<&Bytes> = donor
+        .iter()
+        .filter_map(|made| match &made.op.action {
+            Action::Command { argv: other }
+                if other
+                    .first()
+                    .is_some_and(|verb| verb.as_slice().eq_ignore_ascii_case(name.as_bytes()))
+                    && (at == 2 || other.get(at - 1) == argv.get(at - 1)) =>
+            {
+                other.get(at)
+            }
+            _ => None,
+        })
+        .filter(|value| {
+            **value != argv[at]
+                && (!numeric
+                    || std::str::from_utf8(value.as_slice())
+                        .ok()
+                        .is_some_and(|value| value.parse::<f64>().is_ok()))
+        })
+        .collect();
+    let replacement = if draw.one_in(2) {
+        draw.pick(&alternatives).copied().cloned()
+    } else {
+        None
+    };
+    let replacement = replacement.unwrap_or_else(|| {
+        if numeric {
+            draw.between(1, 10).to_string().into()
+        } else {
+            word(draw)
+        }
+    });
+    let mut changed = op.clone();
+    let Action::Command { argv } = &mut changed.action else {
+        unreachable!("recorded command")
+    };
+    argv[at] = replacement;
+    Some(changed)
 }
 
 /// A search the logic rules can relate to the last comparable one: the same
@@ -220,7 +322,7 @@ fn create(state: &State, draw: &mut Draw) -> Action {
         .filter(|&name| !state.indexes.contains_key(&name.into()))
         .collect();
     let index: Bytes = (*draw.pick(&unused).unwrap_or_else(|| &INDEXES[0])).into();
-    let schemas: Vec<&Schema> = state.indexes.values().collect();
+    let schemas: Vec<&Schema> = state.indexes.values().filter_map(Option::as_ref).collect();
     if let Some(original) = draw.pick(&schemas)
         && draw.one_in(3)
     {
@@ -283,12 +385,12 @@ fn sortable(kind: &FieldKind, draw: &mut Draw) -> bool {
     matches!(kind, FieldKind::Text | FieldKind::Numeric | FieldKind::Tag) && draw.one_in(4)
 }
 
-fn aggregate(index: &Bytes, schema: &Schema, draw: &mut Draw) -> Action {
+fn aggregate(index: &Bytes, schema: &Schema, paused: bool, draw: &mut Draw) -> Action {
     Action::Aggregate {
         index: index.clone(),
         query: query(schema, draw, QUERY_DEPTH),
         pipeline: pipeline(schema, draw),
-        cursor: draw.one_in(3).then(|| CursorSlot {
+        cursor: (!paused && draw.one_in(3)).then(|| CursorSlot {
             slot: tiny(draw.below(CURSOR_SLOTS)),
             count: small(draw.between(1, MOST_CURSOR_COUNT)),
         }),
@@ -337,8 +439,8 @@ fn pipeline(schema: &Schema, draw: &mut Draw) -> Argv {
 }
 
 /// A write to one key that sets at least one field.
-fn write_key(schema: &Schema, draw: &mut Draw) -> Action {
-    let key = key(&schema.prefix, small(draw.below(KEYS)));
+fn write_key(state: &State, schema: &Schema, draw: &mut Draw) -> Action {
+    let key = key(&schema.prefix, key_number(state, &schema.prefix, draw));
     let mut values = Vec::new();
     for field in &schema.fields {
         if values.is_empty() || !draw.one_in(4) {
@@ -350,6 +452,13 @@ fn write_key(schema: &Schema, draw: &mut Draw) -> Action {
     }
 }
 
+/// Prefer small keys, but occasionally target the full attempted Populate range.
+fn key_number(state: &State, prefix: &Bytes, draw: &mut Draw) -> u32 {
+    let n = u64::from(state.populate_ranges.get(prefix).copied().unwrap_or(0)).max(KEYS);
+    let range = if n > KEYS && draw.one_in(4) { n } else { KEYS };
+    small(draw.below(range))
+}
+
 /// `All` appears only as the whole query, since `*` inside a group is a
 /// syntax error.
 fn query(schema: &Schema, draw: &mut Draw, depth: u32) -> Query {
@@ -357,14 +466,16 @@ fn query(schema: &Schema, draw: &mut Draw, depth: u32) -> Query {
         let fields: Vec<&Field> = schema.fields.iter().filter(|f| f.kind == kind).collect();
         draw.pick(&fields).map(|f| f.name.clone())
     };
-    let vector_field = schema.fields.iter().find_map(|f| match f.kind {
-        FieldKind::Vector { dim, .. } => Some((f.name.clone(), dim)),
-        _ => None,
-    });
-    if let Some((field, dim)) = vector_field
-        && depth == QUERY_DEPTH
-        && draw.one_in(3)
-    {
+    let vector_fields: Vec<_> = schema
+        .fields
+        .iter()
+        .filter_map(|f| match f.kind {
+            FieldKind::Vector { dim, .. } => Some((&f.name, dim)),
+            _ => None,
+        })
+        .collect();
+    if depth == QUERY_DEPTH && !vector_fields.is_empty() && draw.one_in(3) {
+        let &(field, dim) = draw.pick(&vector_fields).expect("nonempty vector fields");
         let filter = if draw.one_in(2) {
             query(schema, draw, depth - 1)
         } else {
@@ -372,7 +483,7 @@ fn query(schema: &Schema, draw: &mut Draw, depth: u32) -> Query {
         };
         return Query::Knn {
             filter: Box::new(filter),
-            field,
+            field: field.clone(),
             k: small(draw.between(1, 10)),
             vector: vector(dim, draw),
         };
@@ -461,30 +572,254 @@ mod tests {
     use procfuzz::commands::load;
     use procfuzz::edit::mutate;
     use procfuzz::model::{Model, generate};
+    use procfuzz::service::Input;
+    use procfuzz_redis::resp::Value;
+    use proptest::prelude::*;
 
     use super::*;
     use crate::{Program, RediSearch};
 
-    const PROGRAMS: usize = 30;
-    const PROGRAM_OPS: usize = 30;
-
-    /// Mutating and shrinking rely on an op being made again, in the same
-    /// state, from the draws that made it.
     #[test]
-    fn generated_ops_remake_from_their_draws_and_mutants_round_trip() {
-        let mut draw = Draw::new(0);
-        for _ in 0..PROGRAMS {
-            let donor = generate(&RediSearch, &mut draw, PROGRAM_OPS);
-            let parent = generate(&RediSearch, &mut draw, PROGRAM_OPS);
+    fn recorded_hybrid_queries_mutate_without_losing_their_search_setup() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let parent: Program = load(&root.join("seeds/hybrid.json")).unwrap();
+        let mut draw = Draw::replaying(&[5, 5, 1, 0, 1, 0], 0);
+        let child = mutate(&RediSearch, &parent, &parent, &mut draw);
+        assert_eq!(child.ops.len(), parent.ops.len());
+        assert!(child.ops[5].from.is_empty());
+        let (Action::Command { argv: before }, Action::Command { argv: after }) =
+            (&parent.ops[5].op.action, &child.ops[5].op.action)
+        else {
+            panic!("recorded hybrid query changed command family");
+        };
+        assert_eq!(&after[..3], &before[..3]);
+        assert_eq!(after[3], Bytes::from("shoes"));
+        assert_eq!(&after[4..], &before[4..]);
+        assert_eq!(&child.ops[..5], &parent.ops[..5]);
+        assert_eq!(&child.ops[6..], &parent.ops[6..]);
+    }
+
+    #[test]
+    fn recorded_numeric_values_stay_numeric_and_donors_match_the_field() {
+        let op = Op::new(Action::command(&["HSET", "d:1", "price", "42"]));
+        let wrong_field = Made {
+            op: Op::new(Action::command(&["HSET", "d:1", "title", "words"])),
+            from: vec![],
+        };
+        let edited =
+            edit_command(&op, &[wrong_field], &mut Draw::replaying(&[0, 1, 0, 0], 0)).unwrap();
+        let Action::Command { argv } = edited.action else {
+            unreachable!();
+        };
+        assert_eq!(argv[3], Bytes::from("1"));
+
+        let same_field = Made {
+            op: Op::new(Action::command(&["HSET", "d:2", "price", "17"])),
+            from: vec![],
+        };
+        let edited = edit_command(&op, &[same_field], &mut Draw::replaying(&[0, 1, 0], 0)).unwrap();
+        let Action::Command { argv } = edited.action else {
+            unreachable!();
+        };
+        assert_eq!(argv[3], Bytes::from("17"));
+    }
+
+    #[test]
+    fn a_recorded_search_can_borrow_a_query_from_another_index() {
+        let op = Op::new(Action::command(&["FT.SEARCH", "i1", "hello"]));
+        let donor = Made {
+            op: Op::new(Action::command(&["FT.SEARCH", "i2", "goodbye"])),
+            from: vec![],
+        };
+        let edited = edit_command(&op, &[donor], &mut Draw::replaying(&[0, 1, 0], 0)).unwrap();
+        let Action::Command { argv: actual } = edited.action else {
+            unreachable!();
+        };
+        assert_eq!(actual, argv(&["FT.SEARCH", "i1", "goodbye"]));
+    }
+
+    #[test]
+    fn typed_generation_skips_a_raw_index_with_unknown_schema() {
+        let mut state = State {
+            fails_on_timeout: true,
+            ..State::default()
+        };
+        state.apply(
+            &Op::new(Action::command(&[
+                "FT.CREATE",
+                "raw",
+                "SCHEMA",
+                "t",
+                "TEXT",
+            ])),
+            None,
+        );
+        assert!(matches!(
+            next(&state, &mut Draw::replaying(&[0], 0)).action,
+            Action::Create { .. }
+        ));
+        state.apply(
+            &Op::new(Action::Create {
+                index: "known".into(),
+                on: DataType::Hash,
+                prefix: "d:".into(),
+                fields: vec![Field {
+                    name: "t".into(),
+                    kind: FieldKind::Text,
+                    sortable: false,
+                }],
+            }),
+            None,
+        );
+        for seed in 0..200 {
+            let action = next(&state, &mut Draw::new(seed)).action;
+            if let Action::Query { index, .. } | Action::Aggregate { index, .. } = action {
+                assert_eq!(index, Bytes::from("known"));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_writes_and_deletes_reach_populated_keys_but_favor_small_keys() {
+        let mut state = State {
+            fails_on_timeout: true,
+            ..State::default()
+        };
+        let schema = Schema {
+            on: DataType::Hash,
+            prefix: "d:".into(),
+            fields: vec![Field {
+                name: "t".into(),
+                kind: FieldKind::Text,
+                sortable: false,
+            }],
+        };
+        state.indexes.insert("i".into(), Some(schema.clone()));
+        state.indexes.insert(
+            "j".into(),
+            Some(Schema {
+                prefix: "j:".into(),
+                ..schema.clone()
+            }),
+        );
+        let before = next(&state, &mut Draw::replaying(&[0, 14, 15], 0));
+        let Action::Command { argv } = before.action else {
+            panic!("expected a delete command");
+        };
+        assert_eq!(argv[1], Bytes::from("d:15"));
+
+        let populate = |prefix: &str, n| {
+            Op::new(Action::Populate {
+                on: DataType::Hash,
+                prefix: prefix.into(),
+                fields: schema.fields.clone(),
+                n,
+                seed: 0,
+            })
+        };
+        state.apply(
+            &populate("d:", 500),
+            Some(&Value::Error("last write failed".into())),
+        );
+        state.apply(&populate("d:", 12), None);
+        state.apply(&populate("j:", 24), None);
+        for (name, draws, expected) in [
+            ("write in full range", [0, 1, 3, 499], "d:499"),
+            ("delete in full range", [0, 14, 3, 499], "d:499"),
+            ("write in small range", [0, 1, 0, 15], "d:15"),
+            ("delete in small range", [0, 14, 0, 15], "d:15"),
+            ("other prefix range", [1, 14, 3, 23], "j:23"),
+        ] {
+            let op = next(&state, &mut Draw::replaying(&draws, 0));
+            let Action::Command { argv } = op.action else {
+                panic!("expected a {name} command");
+            };
+            assert_eq!(argv[1], Bytes::from(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn knn_can_choose_each_vector_field_with_its_own_dimension() {
+        let schema = Schema {
+            on: DataType::Hash,
+            prefix: "d:".into(),
+            fields: [("v2", 2), ("v8", 8)]
+                .into_iter()
+                .map(|(name, dim)| Field {
+                    name: name.into(),
+                    kind: FieldKind::Vector {
+                        algorithm: Algorithm::Flat,
+                        dim,
+                        metric: Metric::L2,
+                    },
+                    sortable: false,
+                })
+                .collect(),
+        };
+        for (name, pick, bytes) in [("v2", 0, 8), ("v8", 1, 32)] {
+            let generated = query(
+                &schema,
+                &mut Draw::replaying(&[2, pick, 0, 0], 0),
+                QUERY_DEPTH,
+            );
+            let Query::Knn { field, vector, .. } = generated else {
+                panic!("expected KNN query: {generated:?}");
+            };
+            assert_eq!(field, Bytes::from(name));
+            assert_eq!(vector.as_slice().len(), bytes);
+        }
+    }
+
+    #[test]
+    fn paused_workers_generate_aggregates_without_forced_cursor_waits() {
+        let mut state = State {
+            fails_on_timeout: true,
+            paused: true,
+            ..State::default()
+        };
+        state.indexes.insert(
+            "i".into(),
+            Some(Schema {
+                on: DataType::Hash,
+                prefix: "d:".into(),
+                fields: Vec::new(),
+            }),
+        );
+        for draws in [&[0, 0, 12][..], &[0, 0, 13, 0]] {
+            let op = next(&state, &mut Draw::replaying(draws, 0));
+            assert!(matches!(op.action, Action::Aggregate { cursor: None, .. }));
+            assert!(matches!(op.lower(&state), Input::Send { wait: false, .. }));
+        }
+
+        state.paused = false;
+        let op = next(&state, &mut Draw::replaying(&[0, 12, 0, 0, 0, 0, 2], 0));
+        assert!(matches!(
+            op.action,
+            Action::Aggregate {
+                cursor: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(op.lower(&state), Input::Send { wait: true, .. }));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn generated_ops_replay_and_mutants_round_trip(seed in any::<u64>(), len in 0..45usize) {
+            let mut draw = Draw::new(seed);
+            let donor = generate(&RediSearch, &mut draw, len);
+            let parent = generate(&RediSearch, &mut draw, len);
             let mut state = State::default();
             for made in &parent.ops {
                 let remade = RediSearch.next(&state, &mut Draw::replaying(&made.from, 0));
-                assert_eq!(remade, made.op);
+                prop_assert_eq!(remade, made.op.clone());
                 state.apply(&made.op, None);
             }
             let program = mutate(&RediSearch, &parent, &donor, &mut draw);
             let json = serde_json::to_string(&program).unwrap();
-            assert_eq!(serde_json::from_str::<Program>(&json).unwrap(), program);
+            prop_assert_eq!(serde_json::from_str::<Program>(&json).unwrap(), program);
         }
     }
 

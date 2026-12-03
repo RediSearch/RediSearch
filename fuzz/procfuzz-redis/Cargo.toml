@@ -9,3 +9,6 @@ license-file = "../../LICENSE.txt"
 [dependencies]
 procfuzz.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }

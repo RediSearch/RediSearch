@@ -12,7 +12,7 @@
 //! a program that is the shortest to reach some feature. The search sees a
 //! program only through one function from program to features.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ use crate::system::Feature;
 
 const MUTATIONS_PER_PICK: usize = 8;
 /// One pick in this many is of any kept program rather than of a shortest.
-const ANY_PROGRAM_ONE_IN: u64 = 20;
+const ANY_PROGRAM_ONE_IN: u64 = 2;
 const STATUS_EVERY: Duration = Duration::from_secs(10);
 /// Runs that may fail in a row, as when the machine is briefly out of
 /// resources, before the campaign gives up.
@@ -79,7 +79,6 @@ where
         kept: Mutex::new(Kept {
             programs: Vec::new(),
             shortest: HashMap::new(),
-            unstable: HashSet::new(),
             status: (Instant::now(), 0),
         }),
     };
@@ -125,7 +124,7 @@ where
         Ok(())
     };
     let worker = &worker;
-    std::thread::scope(|scope| {
+    let result = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..jobs)
             .map(|n| {
                 std::thread::Builder::new()
@@ -137,7 +136,19 @@ where
         workers
             .into_iter()
             .try_for_each(|worker| worker.join().expect("workers do not panic"))
-    })
+    });
+    let kept = search.kept.lock().expect("not poisoned");
+    let mut spaces = BTreeMap::new();
+    for feature in kept.shortest.keys() {
+        *spaces.entry(feature.space).or_insert(0usize) += 1;
+    }
+    info!(
+        "finished: {} runs, {} programs kept, {} features {spaces:?}",
+        search.runs.load(Ordering::Relaxed),
+        kept.programs.len(),
+        kept.shortest.len()
+    );
+    result
 }
 
 struct Search<'a, O, F> {
@@ -155,8 +166,6 @@ struct Kept<O> {
     programs: Vec<Program<O>>,
     /// For each feature reached, the shortest program kept that reaches it.
     shortest: HashMap<Feature, usize>,
-    /// Shown by one run of a program and not by another.
-    unstable: HashSet<Feature>,
     /// When the last status line was logged, and the runs by then.
     status: (Instant, u64),
 }
@@ -174,25 +183,22 @@ where
                 .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    /// Runs `program` and keeps it if it reaches a new feature, as a second
-    /// run confirms. A run that fails counts against `failures`, the runs
-    /// failed in a row.
+    /// Runs `program` and keeps it if a second run confirms a new feature
+    /// or a shorter way to reach one. A failed run counts against `failures`.
     fn observe(&self, program: &Program<O>, failures: &mut u32) -> io::Result<()> {
         let Some(first) = self.run(program, failures)? else {
             return Ok(());
         };
-        if !self.lock().is_new(&first) {
+        if self.stopping() || !self.lock().is_improvement(&first, program.ops.len()) {
             return Ok(());
         }
         let Some(again) = self.run(program, failures)? else {
             return Ok(());
         };
-        let again: HashSet<Feature> = again.into_iter().collect();
+        let mut first: HashSet<_> = first.into_iter().collect();
+        let stable: Vec<_> = again.into_iter().filter(|f| first.remove(f)).collect();
         let mut kept = self.lock();
-        let first: HashSet<Feature> = first.into_iter().collect();
-        kept.unstable.extend(first.symmetric_difference(&again));
-        let stable: Vec<Feature> = first.intersection(&again).copied().collect();
-        if kept.is_new(&stable) {
+        if kept.is_improvement(&stable, program.ops.len()) {
             kept.keep(program, &stable, self.corpus)?;
         }
         Ok(())
@@ -212,6 +218,7 @@ where
         }
         let (since, before) = kept.status;
         if since.elapsed() >= STATUS_EVERY {
+            let runs = self.runs.load(Ordering::Relaxed);
             kept.status = (Instant::now(), runs);
             let minutes = self.began.elapsed().as_secs() / 60;
             let per_second = (runs - before) / since.elapsed().as_secs().max(1);
@@ -242,10 +249,12 @@ where
 }
 
 impl<O: Clone + Serialize> Kept<O> {
-    fn is_new(&self, features: &[Feature]) -> bool {
-        features
-            .iter()
-            .any(|f| !self.unstable.contains(f) && !self.shortest.contains_key(f))
+    fn is_improvement(&self, features: &[Feature], len: usize) -> bool {
+        features.iter().any(|feature| {
+            self.shortest
+                .get(feature)
+                .is_none_or(|&at| len < self.programs[at].ops.len())
+        })
     }
 
     fn keep(
@@ -274,14 +283,13 @@ impl<O: Clone + Serialize> Kept<O> {
         if self.programs.is_empty() {
             return (Program::default(), Program::default());
         }
-        let any = |rng: &mut Draw| rng.index(self.programs.len());
         let parent = if rng.one_in(ANY_PROGRAM_ONE_IN) {
-            any(rng)
+            rng.index(self.programs.len())
         } else {
-            let shortest: Vec<usize> = self.shortest.values().copied().collect();
-            shortest[rng.index(shortest.len())]
+            let at = rng.index(self.shortest.len());
+            *self.shortest.values().nth(at).unwrap()
         };
-        let donor = any(rng);
+        let donor = rng.index(self.programs.len());
         (self.programs[parent].clone(), self.programs[donor].clone())
     }
 }
@@ -294,6 +302,7 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
@@ -303,33 +312,79 @@ mod tests {
         Feature { space: "edge", id }
     }
 
-    /// A program shows edge 1 every run and edge 2 every other run, so only
-    /// the first program to show edge 1 is kept.
+    fn seed(dir: &Path, op: u8, len: usize) {
+        let program = Program {
+            ops: vec![Made { op, from: vec![] }; len],
+        };
+        std::fs::write(dir.join("seed.json"), serde_json::to_vec(&program).unwrap()).unwrap();
+    }
+
     #[test]
-    fn only_features_two_runs_agree_on_count() {
+    fn a_run_finishing_after_the_deadline_does_not_start_a_confirmation() {
         let corpus = tempfile::tempdir().unwrap();
-        let campaign = Campaign {
-            seeds: &[],
+        let calls = AtomicUsize::new(0);
+        let search = Search {
+            execute: |_: &Program<u8>| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![edge(1)])
+            },
             corpus: corpus.path(),
-            duration: Some(Duration::from_millis(200)),
+            deadline: Some(Instant::now()),
+            stop: AtomicBool::new(false),
+            runs: AtomicU64::new(0),
+            began: Instant::now(),
+            kept: Mutex::new(Kept {
+                programs: Vec::new(),
+                shortest: HashMap::new(),
+                status: (Instant::now(), 0),
+            }),
         };
-        let runs = AtomicUsize::new(0);
-        let execute = |_: &Program<u8>| {
-            let mut features = vec![edge(1)];
-            if runs.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
-                features.push(edge(2));
-            }
-            Ok(features)
+        search.observe(&Program::default(), &mut 0).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stable_edges_and_shorter_witnesses_from_later_seeds_are_kept() {
+        let first = tempfile::tempdir().unwrap();
+        let later = tempfile::tempdir().unwrap();
+        let shortest = tempfile::tempdir().unwrap();
+        let corpus = tempfile::tempdir().unwrap();
+        seed(first.path(), 1, 40);
+        seed(later.path(), 2, 20);
+        seed(shortest.path(), 3, 1);
+        let campaign = Campaign {
+            seeds: &[
+                first.path().to_owned(),
+                later.path().to_owned(),
+                shortest.path().to_owned(),
+            ],
+            corpus: corpus.path(),
+            duration: None,
         };
-        let mutate = |parent: &Program<u8>, _: &Program<u8>, _: &mut Draw| {
-            let mut child = parent.clone();
-            child.ops.push(Made {
-                op: 1,
-                from: Vec::new(),
-            });
-            child
-        };
-        fuzz(&campaign, 1, execute, mutate).unwrap();
-        assert_eq!(std::fs::read_dir(corpus.path()).unwrap().count(), 1);
+        let first_runs = AtomicUsize::new(0);
+        fuzz(
+            &campaign,
+            0,
+            |program: &Program<u8>| {
+                let edges = match program.ops[0].op {
+                    1 if first_runs.fetch_add(1, Ordering::Relaxed) == 0 => vec![edge(1), edge(2)],
+                    1 => vec![edge(1)],
+                    2 => vec![edge(1), edge(2)],
+                    3 => vec![edge(1)],
+                    _ => unreachable!(),
+                };
+                Ok(edges)
+            },
+            |parent, _, _| parent.clone(),
+        )
+        .unwrap();
+        let kept: BTreeSet<(u8, usize)> = std::fs::read_dir(corpus.path())
+            .unwrap()
+            .map(|entry| {
+                let program: Program<u8> = load(&entry.unwrap().path()).unwrap();
+                (program.ops[0].op, program.ops.len())
+            })
+            .collect();
+        assert_eq!(kept, BTreeSet::from([(1, 40), (2, 20), (3, 1)]));
     }
 }

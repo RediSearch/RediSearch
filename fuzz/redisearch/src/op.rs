@@ -781,6 +781,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_cursor_read_still_sends_the_ordinary_id_zero_command() {
+        let read = Op::new(Action::CursorRead {
+            slot: 1,
+            count: None,
+        });
+        assert_eq!(
+            read.lower(&State::default()),
+            Input::Send {
+                conn: 0,
+                wait: true,
+                requests: vec![words("FT.CURSOR;READ;i0;0")],
+            }
+        );
+    }
+
+    #[test]
     fn a_settle_behind_a_paused_scan_is_not_sent() {
         let create = Op::new(Action::Create {
             index: "i".into(),

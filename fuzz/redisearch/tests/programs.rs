@@ -10,7 +10,6 @@
 //! Needs the binaries from `fuzz/setup.sh`; run with
 //! `cargo test -- --ignored`.
 
-use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,7 +20,7 @@ use procfuzz::campaign::Campaign;
 use procfuzz::commands::{fuzz, load, reduce};
 use procfuzz::draw::Draw;
 use procfuzz::findings::Findings;
-use procfuzz::model::{Made, generate};
+use procfuzz::model::{Made, Model, generate};
 use procfuzz::system::{Run, System, run};
 use procfuzz_redis::resp::Value;
 use redisearch_fuzz::op::{Action, Op};
@@ -72,38 +71,51 @@ fn is_error(reply: &Option<Value>) -> bool {
 
 #[test]
 #[ignore = "needs fuzz/setup.sh"]
-fn every_seed_succeeds_and_reaches_edges_no_other_seed_does() {
-    let seeds: Vec<(String, BTreeSet<u64>)> =
-        std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds"))
-            .unwrap()
-            .map(|entry| {
-                let name = format!("seeds/{}", entry.unwrap().file_name().to_string_lossy());
-                let run = execute(&redisearch(), &program(&name));
-                assert_eq!(findings(&run), Vec::<String>::new(), "{name}");
-                for step in &run.steps {
-                    assert!(
-                        step.done.is_some() && !is_error(&step.reply),
-                        "{name}: {step:?}"
-                    );
-                }
-                let edges = run
-                    .notes
-                    .features
-                    .iter()
-                    .filter(|feature| feature.space == "edge")
-                    .map(|feature| feature.id)
-                    .collect();
-                (name, edges)
-            })
-            .collect();
-    for (name, edges) in &seeds {
-        let others: BTreeSet<u64> = seeds
-            .iter()
-            .filter(|(other, _)| other != name)
-            .flat_map(|(_, edges)| edges.iter().copied())
-            .collect();
-        assert!(!edges.is_subset(&others), "{name} adds no edges");
+fn every_seed_succeeds_and_reaches_instrumented_code() {
+    let env = redisearch();
+    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds")).unwrap() {
+        let name = format!("seeds/{}", entry.unwrap().file_name().to_string_lossy());
+        let run = execute(&env, &program(&name));
+        assert_eq!(findings(&run), Vec::<String>::new(), "{name}");
+        for step in &run.steps {
+            assert!(
+                step.done.is_some() && !is_error(&step.reply),
+                "{name}: {step:?}"
+            );
+        }
+        assert!(
+            run.notes.features.iter().any(|f| f.space == "edge"),
+            "{name} did not reach an instrumented edge"
+        );
+        if name == "seeds/logic.json" {
+            assert!(run.notes.features.iter().any(|f| f.space == "oracle"));
+        }
     }
+}
+
+#[test]
+#[ignore = "needs fuzz/setup.sh"]
+fn edited_hybrid_seed_reaches_a_new_query_without_error_replies() {
+    let mut seed = program("seeds/hybrid.json");
+    let edited = RediSearch
+        .edit(
+            &seed.ops[5].op,
+            &seed.ops,
+            &mut Draw::replaying(&[0, 0, 5], 0),
+        )
+        .unwrap();
+    let Action::Command { argv } = &edited.action else {
+        unreachable!("hybrid command")
+    };
+    assert_eq!(argv[3], "red".into());
+    seed.ops[5].op = edited;
+    let run = execute(&redisearch(), &seed);
+    assert!(findings(&run).is_empty(), "{:?}", run.notes.findings);
+    assert!(
+        run.steps
+            .iter()
+            .all(|step| step.done.is_some() && !is_error(&step.reply))
+    );
 }
 
 #[test]

@@ -181,31 +181,49 @@ fn to_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn decode(buf: &[u8]) -> Result<Option<(Value, usize)>, String> {
         Resp2.decode(buf)
     }
 
-    #[test]
-    fn replies_decode_only_once_complete_and_violations_are_errors() {
-        let reply = b"*4\r\n$5\r\na\r\nbc\r\n:-7\r\n*1\r\n+x\r\n$-1\r\n-ERR no\r\n";
-        let first_len = reply.len() - b"-ERR no\r\n".len();
-        for end in 0..first_len {
-            assert_eq!(decode(&reply[..end]), Ok(None), "prefix of length {end}");
+    proptest! {
+        #[test]
+        fn encoded_requests_decode_at_every_byte_boundary(
+            args in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..64), 0..12)
+        ) {
+            let words: Argv = args.into_iter().map(Bytes).collect();
+            let expected = Value::Array(words.iter().cloned().map(Value::Bulk).collect());
+            let mut buf = Vec::new();
+            Resp2.encode(&words, &mut buf);
+            for end in 0..buf.len() {
+                prop_assert_eq!(decode(&buf[..end]), Ok(None), "prefix of length {}", end);
+            }
+            let encoded_len = buf.len();
+            buf.extend_from_slice(b"+NEXT\r\n");
+            prop_assert_eq!(decode(&buf), Ok(Some((expected, encoded_len))));
         }
+    }
+
+    #[test]
+    fn heterogeneous_replies_decode() {
         assert_eq!(
-            decode(reply),
+            decode(b"*3\r\n:-7\r\n*1\r\n+hello\r\n$-1\r\n"),
             Ok(Some((
                 Value::Array(vec![
-                    Value::Bulk("a\r\nbc".into()),
                     Value::Int(-7),
-                    Value::Array(vec![Value::Simple("x".into())]),
+                    Value::Array(vec![Value::Simple("hello".into())]),
                     Value::Nil,
                 ]),
-                first_len
+                26,
             )))
         );
+    }
+
+    #[test]
+    fn protocol_violations_are_errors() {
         for bad in [
             &b"?x\r\n"[..],
             b":abc\r\n",

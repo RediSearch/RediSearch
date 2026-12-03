@@ -58,10 +58,25 @@ pub fn service(
         shutdown: argv(&["SHUTDOWN", "NOSAVE"]),
         heal: Box::new(|_| ()),
         idle: Box::new(|_| true),
-        findings: Box::new(|log| sanitizer::findings(log, failure)),
+        findings: Box::new(redis_findings),
         site: Box::new(move |log| crash_site(log, blamed.as_deref())),
         timing: Timing::default(),
     }
+}
+
+/// Ignore sanitizer reports in Redis's mapped-memory diagnostic scan after a
+/// crash, while retaining an earlier primary report or a Redis assertion.
+fn redis_findings(log: &str) -> Vec<Finding> {
+    let before_crash = log
+        .split_once("=== REDIS BUG REPORT START:")
+        .map_or(log, |(before, _)| before);
+    let mut found = sanitizer::findings(before_crash, failure);
+    if found.iter().all(|finding| finding.kind == "leak")
+        && let Some(redis) = log.lines().find_map(failure)
+    {
+        found.push(redis);
+    }
+    found
 }
 
 /// A Redis assertion, `==> /src/tag_index.c:337 'x' is not true`, or a
@@ -127,6 +142,26 @@ fn stack_frame(line: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_asan_after_a_crash_does_not_replace_the_original_failure() {
+        let diagnostic = "SUMMARY: AddressSanitizer: stack-buffer-overflow /redis/debug.c:2600 in memtest_test_linux_anonymous_maps";
+        let report = format!("=== REDIS BUG REPORT START: diagnostic ===\n{diagnostic}\n");
+        assert!(redis_findings(&report).is_empty());
+        let assertion = format!("{report}==> /src/tag_index.c:337 'x' is not true\n");
+        assert_eq!(
+            redis_findings(&assertion)[0].to_string(),
+            "assert:tag_index.c:337"
+        );
+        let primary = format!(
+            "SUMMARY: AddressSanitizer: heap-use-after-free /src/spec.c:123:7 in IndexSpec_Free\n{report}"
+        );
+        assert_eq!(redis_findings(&primary).len(), 1);
+        assert_eq!(
+            redis_findings(&primary)[0].to_string(),
+            "asan:heap-use-after-free:IndexSpec_Free:spec.c:123"
+        );
+    }
 
     #[test]
     fn crash_reports_become_findings() {

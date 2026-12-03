@@ -26,7 +26,7 @@ pub enum Effect {
     Writes,
 }
 
-/// What a command does to the state the model tracks, when it succeeds.
+/// What a successful command does to the model or to scheduling controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     None,
@@ -46,6 +46,8 @@ pub enum Change {
     /// Sets the configuration parameters named by every other word from the
     /// third, to the word after each.
     Configures,
+    /// Holds a scheduling control the model does not track but healing releases.
+    HoldsControl,
 }
 
 /// What `command` does, judged by its first four words.
@@ -66,7 +68,10 @@ pub fn describe(command: &[Bytes]) -> (Effect, Change) {
         (DEBUG, "BG_SCAN_CONTROLLER", "SET_BG_INDEX_RESUME") => {
             (Effect::Reads, Change::ResumesScan)
         }
-        (DEBUG, "GC_FORCEINVOKE" | "GC_STOP_SCHEDULE" | "GC_CONTINUE_SCHEDULE", _)
+        (DEBUG, "GC_STOP_SCHEDULE", _) | (DEBUG, "SYNC_POINT", "ARM") => {
+            (Effect::Reads, Change::HoldsControl)
+        }
+        (DEBUG, "GC_FORCEINVOKE" | "GC_CONTINUE_SCHEDULE", _)
         | (DEBUG, "WORKERS" | "BG_SCAN_CONTROLLER" | "SYNC_POINT", _) => {
             (Effect::Reads, Change::None)
         }

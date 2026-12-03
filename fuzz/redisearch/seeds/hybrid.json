@@ -103,6 +103,30 @@
           }
         ]
       }
+    },
+    {
+      "op": {
+        "op": "command",
+        "argv": [
+          "FT.HYBRID",
+          "idx",
+          "SEARCH",
+          "shoes",
+          "VSIM",
+          "@embedding",
+          "$BLOB",
+          "KNN",
+          "2",
+          "K",
+          "1",
+          "PARAMS",
+          "2",
+          "BLOB",
+          {
+            "hex": "9a99993fcdcc4c3e"
+          }
+        ]
+      }
     }
   ]
 }

@@ -230,7 +230,7 @@ fn fold_completed<M: Model>(
 
 /// The indexes of the steps completed after the tick `since`, in the order
 /// they completed.
-fn completed_since<R>(steps: &[Step<R>], since: u32) -> Vec<usize> {
+pub fn completed_since<R>(steps: &[Step<R>], since: u32) -> Vec<usize> {
     let mut completed: Vec<(u32, usize)> = steps
         .iter()
         .enumerate()

@@ -123,25 +123,22 @@ pub fn monitored(line: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::resp::argv;
 
-    #[test]
-    fn joined_words_split_back() {
-        let words = vec![
-            Bytes::from("FT.SEARCH"),
-            Bytes::from("hello world"),
-            Bytes::from(""),
-            Bytes::from("日本語"),
-            Bytes::from("say \"hi\"\n\\"),
-            Bytes(vec![0, 0xff, b'a']),
-        ];
-        let line = join(&words);
-        assert_eq!(
-            line,
-            r#"FT.SEARCH "hello world" "" 日本語 "say \"hi\"\n\\" "\x00\xffa""#
-        );
-        assert_eq!(split(&line), Ok(words));
+    proptest! {
+        #[test]
+        fn joined_words_split_back(words in prop::collection::vec(
+            prop_oneof![
+                any::<String>().prop_map(Bytes::from),
+                prop::collection::vec(any::<u8>(), 0..64).prop_map(Bytes),
+            ],
+            0..12,
+        )) {
+            prop_assert_eq!(split(&join(&words)), Ok(words));
+        }
     }
 
     #[test]

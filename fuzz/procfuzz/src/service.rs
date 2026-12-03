@@ -16,7 +16,7 @@ use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use tempfile::TempDir;
 
 use crate::coverage::CoverageMap;
 use crate::process::Process;
-use crate::system::{Finding, Run, Session, System};
+use crate::system::{Finding, Notes, Run, Session, System};
 
 const READY_POLL: Duration = Duration::from_millis(1);
 const IDLE_POLL: Duration = Duration::from_millis(10);
@@ -445,19 +445,55 @@ impl<C: Codec> Session for Live<'_, C> {
         for finding in (service.findings)(&text) {
             run.notes.fail(finding.kind, finding.key);
         }
-        let site = (service.site)(&text);
-        if hung {
-            run.notes
-                .fail("hang", site.unwrap_or_else(|| "no reply".to_owned()));
-        } else if run.notes.findings.is_empty()
-            && let Some(status) = status.filter(|status| !status.success())
-        {
-            let cause = match (status.signal(), status.code()) {
-                (Some(signal), _) => format!("signal {signal}"),
-                (None, code) => format!("exit {}", code.unwrap_or(-1)),
-            };
-            run.notes.fail("crash", site.unwrap_or(cause));
-        }
+        record_exit(&mut run.notes, hung, status, (service.site)(&text));
         run.files.push((LOG.to_owned(), log));
+    }
+}
+
+/// A nonzero exit remains a crash unless a more specific process failure
+/// already explains it; a protocol finding alone does not.
+fn record_exit(notes: &mut Notes, hung: bool, status: Option<ExitStatus>, site: Option<String>) {
+    if hung {
+        notes.fail("hang", site.unwrap_or_else(|| "no reply".to_owned()));
+    } else if !notes
+        .findings
+        .iter()
+        .any(|finding| matches!(finding.kind, "asan" | "leak" | "assert" | "panic" | "crash"))
+        && let Some(status) = status.filter(|status| !status.success())
+    {
+        let cause = match (status.signal(), status.code()) {
+            (Some(signal), _) => format!("signal {signal}"),
+            (None, code) => format!("exit {}", code.unwrap_or(-1)),
+        };
+        notes.fail("crash", site.unwrap_or(cause));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_finding_does_not_hide_a_failed_process() {
+        let mut notes = Notes::default();
+        notes.fail("protocol", "bad reply");
+        record_exit(
+            &mut notes,
+            false,
+            Some(ExitStatus::from_raw(9 << 8)),
+            Some("server.c".into()),
+        );
+        assert_eq!(notes.findings.len(), 2);
+        assert!(notes.shows("protocol:bad reply"));
+        assert!(notes.shows("crash:server.c"));
+    }
+
+    #[test]
+    fn parsed_sanitizer_finding_already_explains_a_failed_process() {
+        let mut notes = Notes::default();
+        notes.fail("asan", "use-after-free");
+        record_exit(&mut notes, false, Some(ExitStatus::from_raw(9 << 8)), None);
+        assert_eq!(notes.findings.len(), 1);
+        assert!(notes.shows("asan:use-after-free"));
     }
 }

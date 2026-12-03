@@ -269,8 +269,10 @@ with different `SORTABLE` flags), and half the time follows a comparable
 search with a related op: the same query again, on the same index or a twin,
 with a part added or subtracted, a settle, or a forced GC.
 
-**Features** are anything worth reaching: coverage edges from `Service`, and
-from the RediSearch check nothing yet.
+**Features** are coverage edges from `Service` and bounded search-oracle
+milestones from RediSearch: a valid query in a settled comparison window, or
+an equivalence, twin, or partition comparison actually checked. The oracle
+features distinguish query shape and zero, one, or multiple results.
 
 ## Coverage
 
@@ -306,17 +308,22 @@ behaviour, and each false novelty costs a server start.
 searches name existing indexes and use fields of the right type, a `Create`
 takes an unused name, cursor ops name a slot that holds a cursor, and while
 workers are paused searches are deferred and a resume is likely. Words and
-numbers come from a fixed vocabulary.
+numbers come from a fixed vocabulary. Indexes changed by raw commands have
+unknown schemas and are not chosen for typed writes and queries. A write ends
+the generator's current comparison, as it does for the logic rules.
 
 `mutate` makes one edit, chosen by weight:
 
 | Edit | Weight |
 |---|---|
-| Insert one to three fresh ops anywhere, made in the state the ops before them predict | 4 |
-| Redraw an op: replace one of its draws, draw the rest fresh, and make it again | 3 |
+| Insert one to three fresh ops anywhere, made in the state the ops before them predict | 5 |
+| Redraw an op: vary a recorded command's value, or replace one of a generated op's draws and make it again | 3 |
 | Delete an op | 1 |
 | Append up to four ops of a donor program | 1 |
-| Append a fresh op | 1 |
+
+Recorded queries and suggestions keep their command grammar and names; their
+values may come from a related kept command or the existing word and number
+vocabulary. Unknown command families still use the ordinary redraw.
 
 `shrink` deletes runs of ops, halving the run length down to single ops, then
 lowers each draw of each op to 0 or to half, keeping a candidate only if it
@@ -324,27 +331,33 @@ still fails and its op needed no draw beyond the lowered record (it may need
 fewer, as when an optional part is dropped), and repeats until neither helps.
 Hand-written ops have no draws and shrink by deletion only. Each candidate
 strictly decreases the op count or its op's record, ordered by length and
-then draw by draw, so shrinking terminates. `reduce` shrinks a program while it still yields a finding, then
-runs the result ten times and records the reproduction rate. A racy finding
-can shrink into a program that hits it less often; the rate in the manifest
-is the signal.
+then draw by draw, so shrinking terminates. The library's `reduce` function
+can run to completion. The `reduce` CLI stops starting candidates or
+confirmations after one minute, but finishes an in-flight run. The best
+program gets up to five confirmations; the manifest records the actual
+attempts. A racy finding can shrink into a program that hits it less often.
+If no confirmation reproduces, reduction keeps the original observed
+program, trace, and log instead, with a rate of 1/1 for that observation; it
+does not claim that the original reproduces consistently.
 
 ## Campaign
 
 The search sees a program only through one function from program to
 features. It keeps a program when it reaches a feature no kept program
 reaches, and remembers, for each feature, the shortest kept program that
-reaches it. It picks a parent among those shortest programs, or one time in
-twenty among all kept programs, and a donor among all, and runs eight
+reaches it. It picks a parent half the time among those shortest programs and
+half the time among all kept programs, and a donor among all, and runs eight
 mutants of the pair. It:
 
-- **confirms new features**: when a run shows a feature not seen before, it
-  runs the program again, counts only the features both runs showed, and
-  never counts the others again. Edges that depend on timing would otherwise
-  make many programs look new;
+- **confirms improvements**: when a run shows a new feature or a shorter way
+  to reach an existing one, it runs the program again. Only features both
+  runs showed can be added or have their shortest representative replaced.
+  A feature missed on one confirmation can still be confirmed by a later
+  program; timing-dependent edges do not permanently block stable witnesses;
 - lets a run fail three times in a row before giving up, and ends the search
   when its duration is spent, a worker failed, or the process was
-  interrupted.
+  interrupted. It does not start a second coverage confirmation after the
+  deadline has elapsed during the first run.
 
 Findings never enter the corpus. Without seeds a campaign starts from the
 empty program. Kept programs are written to the corpus directory as JSON and
@@ -352,7 +365,8 @@ reloaded with the seeds when a campaign starts again.
 
 `fuzz --jobs N` (by default one per core) searches in N worker threads that
 share the kept programs and one findings directory. Each finding new to the
-directory is written with how often it reproduces in five runs.
+directory is saved directly from the observed run. Its manifest records 1/1;
+replay and reduction happen on demand, without holding up campaign workers.
 
 The confirmation and the preference for short programs were chosen by
 comparing setups with a fixed run budget, 8 trials each (tasks, 11.11). On
@@ -380,10 +394,10 @@ tested against while master has no known bug.
 ## Findings
 
 ```
-findings/<finding>/
-  repro.py         the reduced program as a standalone redis-py script
-  program.json     the reduced program
-  original.json    the program before reduction
+findings/<sanitized-finding>-<hash>/
+  repro.py         the saved program as a standalone redis-py script
+  program.json     the observed program; or, after reduce, its confirmed reduced form
+  original.json    the input program when its reduced form was confirmed
   trace.json       the steps and the run's findings
   server.log
   manifest.json    the finding, reproduction rate, and setup: each binary with
@@ -391,8 +405,8 @@ findings/<finding>/
                    server environment, and the timing
 ```
 
-Every finding is reduced before it is written. `repro.py` is the
-reproduction to share: the reduced program as redis-py calls against a server
+Campaign findings are written without replay or reduction. `repro.py` is the
+reproduction to share: the saved program as redis-py calls against a server
 the reader starts, with the server's command line and what goes wrong in its
 docstring. A reply that was an error is wrapped in `suppress`, a connection
 with a deferred reply is a bare `redis.Connection`, a cursor id is read from
@@ -453,8 +467,8 @@ way, for features the generator does not reach.
   file and a Rust static library in one shared object loaded by an
   uninstrumented host, with and without AddressSanitizer, including an edge hit
   only in a forked child.
-- **Tested in live tests:** every seed without an error reply and with edges
-  of its own; a hang; a held-back reply released by healing; a settle that
+- **Tested in live tests:** every seed without an error reply and reaching
+  instrumented code; a hang; a held-back reply released by healing; a settle that
   cannot complete; a crash reduced to the crashing command; real sanitizer
   and assertion reports from the planted bugs; a failing worker stopping the
   campaign; a short campaign finding a planted bug.

@@ -132,32 +132,48 @@ The binaries are the ones under `bin/fuzz/`, or those named by
 `fuzz` runs a coverage-guided campaign in one worker thread per core
 (`--jobs N` to change), logging a status line every 10 seconds. The workers
 share the programs they keep, start from those in `--seeds` and in `corpus/`,
-and write what they keep to `corpus/`. A program counts as new only if a
-second run shows the same new features. Ctrl-C lets the runs in progress
-finish and cleans up their servers.
+and write what they keep to `corpus/`. A program is kept when a second run
+confirms a new feature or a shorter route to a known feature. Ctrl-C lets the
+runs in progress finish and cleans up their servers. A redraw can vary values
+in recorded search, suggestion, and other supported commands without losing
+their setup; hand-written ops still shrink by deletion. Coverage also rewards
+valid queries in stable comparison windows and search relations actually
+checked, with bounded result-count classes.
 
-Each new finding is reduced to the smallest program that still shows it, run
-five more times for its reproduction rate, and written to
-`findings/<finding>/`:
+`fuzz` writes each new finding immediately, without replaying or reducing it:
+`findings/<sanitized-finding>-<hash>/` contains:
 
-- `repro.py`, the finding to share: the reduced program as a standalone
+- `repro.py`, the finding to share: the saved program as a standalone
   redis-py script against a server you start, saying how to start it and what
   goes wrong. A broken logic rule ends in the assertion that fails. To make a
   regression test, move its commands into a test with `getConnectionByEnv(env)`;
-- `program.json` and `original.json`, the reduced and the found program;
-- `trace.json`, `server.log`, and `manifest.json`, with the reproduction rate,
-  the binaries and the files they resolve to, the server environment, and the
-  timing.
+- `program.json`, the observed program;
+- `trace.json`, `server.log`, and `manifest.json`, with a rate of 1/1 for the
+  observed run (not a repeatability estimate), the binaries and the files they
+  resolve to, the server environment, and the configured timeouts.
 
-A finding that already has a directory there is not reported again, so
-creating an empty directory marks a known bug. `corpus/` and `findings/` are
-ignored by git.
+Run `reduce findings/<finding>/program.json --finding '<signature>'` after the
+campaign to minimize a finding separately. It updates the bundle with up to
+five confirmations and `original.json` when reduction succeeds. It starts no
+new reduction or confirmation runs after 60 seconds, but finishes an in-flight
+run; the manifest counts only completed confirmations. If the reduced program
+does not reproduce, it retains the original observation and records 1/1.
 
-`reduce` does the same for a program at hand, for its first finding or the
-one named by `--finding`; it exits with 1 when it wrote one, and 2 on an
-error such as a server that fails to start. `generate` prints a generated
-program; the same seed gives the same program. `import` reads `redis-cli`
+For programs that leave scheduling controls held, `repro.py` heals them at the
+end; it does not reproduce healing triggered by a mid-program reply timeout.
+
+An existing finding directory suppresses re-reporting; the suffix
+distinguishes signatures that sanitize to the same name. `corpus/` and
+`findings/` are ignored by git.
+
+`reduce` uses the first finding or the one named by `--finding`; it exits with
+1 when it wrote one, and 2 on an error such as a server that fails to start.
+`generate` prints a generated program; the same seed gives the same program.
+`import` reads `redis-cli`
 lines, or a `MONITOR` recording, into a program on one connection.
+
+The library's `reduce` function can be used without the one-minute limit when
+full minimization matters more than a bounded CLI run.
 
 To turn a Python test into a seed, run it against a server you started while
 `redis-cli MONITOR` records:
@@ -182,7 +198,7 @@ cargo test -- --ignored                                      # live tests, after
 ```
 
 The live tests run against the real server: every seed runs without an
-error reply and reaches code no other seed does; the programs under
+error reply and reaches instrumented code; the programs under
 `tests/programs/` give a hang, a stall that healing releases, and a settle
 that cannot complete; most replies to generated programs are not errors; a
 crash inside a generated program reduces to the crashing command; the

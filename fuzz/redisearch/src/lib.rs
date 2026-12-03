@@ -23,7 +23,7 @@ pub mod server;
 pub mod state;
 
 use procfuzz::draw::Draw;
-use procfuzz::model::Model;
+use procfuzz::model::{Made, Model};
 use procfuzz::service::Input;
 use procfuzz::system::{Notes, Step};
 use procfuzz_redis::resp::{Argv, Value};
@@ -43,6 +43,10 @@ impl Model for RediSearch {
 
     fn next(&self, state: &State, draw: &mut Draw) -> Op {
         generate::next(state, draw)
+    }
+
+    fn edit(&self, op: &Op, donor: &[Made<Op>], draw: &mut Draw) -> Option<Op> {
+        generate::edit_command(op, donor, draw)
     }
 
     fn apply(&self, state: &mut State, op: &Op, reply: Option<&Value>) {

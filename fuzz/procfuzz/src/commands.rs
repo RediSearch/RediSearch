@@ -29,10 +29,10 @@
 use std::fmt::Debug;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Subcommand;
-use log::info;
+use log::{info, warn};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -101,14 +101,23 @@ impl Command {
             } => {
                 let findings = Findings::new(&findings, setup)?;
                 let program = load(&program)?;
-                let finding = run(model, system, &program)?
+                let observed = run(model, system, &program)?;
+                let finding = observed
                     .notes
                     .findings
                     .iter()
                     .map(ToString::to_string)
                     .find(|found| finding.as_deref().is_none_or(|wanted| wanted == found))
                     .ok_or_else(|| io::Error::other("the program does not yield that finding"))?;
-                report(model, system, &findings, &program, &finding)?;
+                report(
+                    model,
+                    system,
+                    &findings,
+                    &program,
+                    &finding,
+                    &observed,
+                    Instant::now() + REPORT_BUDGET,
+                )?;
                 Ok(true)
             }
             Command::Fuzz {
@@ -144,6 +153,8 @@ impl Command {
 
 /// Runs of a new finding's program that tell how often it reproduces.
 const REPRODUCTIONS: u32 = 5;
+/// A rare, slow-to-reproduce program should not consume an unbounded reduction run.
+const REPORT_BUDGET: Duration = Duration::from_secs(60);
 
 pub fn load<O: DeserializeOwned>(path: &Path) -> io::Result<Program<O>> {
     let text = std::fs::read_to_string(path)?;
@@ -166,55 +177,97 @@ where
     M: Model,
     S: System<Input = M::Input, Reply = M::Reply>,
 {
+    reduce_until(model, system, program, finding, None)
+}
+
+/// Stops starting new candidate runs at `deadline`, after any in-flight run.
+fn reduce_until<M, S>(
+    model: &M,
+    system: &S,
+    program: &Program<M::Op>,
+    finding: &str,
+    deadline: Option<Instant>,
+) -> Program<M::Op>
+where
+    M: Model,
+    S: System<Input = M::Input, Reply = M::Reply>,
+{
     info!("reducing {finding} from {} ops", program.ops.len());
     shrink(model, program, |candidate| {
-        run(model, system, candidate).is_ok_and(|run| run.notes.shows(finding))
+        deadline.is_none_or(|end| Instant::now() < end)
+            && run(model, system, candidate).is_ok_and(|run| run.notes.shows(finding))
     })
 }
 
-/// Reduces `program` to `finding`, runs the result [`REPRODUCTIONS`] times,
-/// and writes the finding with the model's reproduction script.
-pub fn report<M, S>(
+/// Stops starting reduction and confirmation runs at `deadline`. Writes a
+/// script for the best confirmed result. `observed` must have shown `finding`;
+/// it is saved if no smaller program is confirmed before the deadline.
+fn report<M, S>(
     model: &M,
     system: &S,
     findings: &Findings,
     program: &Program<M::Op>,
     finding: &str,
+    observed: &crate::system::Run<M::Reply>,
+    deadline: Instant,
 ) -> io::Result<()>
 where
     M: Model,
     M::Reply: Serialize,
     S: System<Input = M::Input, Reply = M::Reply>,
 {
-    let reduced = reduce(model, system, program, finding);
+    let reduced = reduce_until(model, system, program, finding, Some(deadline));
     let mut reproduced = 0;
+    let mut runs = 0;
     let mut kept = None;
     for _ in 0..REPRODUCTIONS {
+        if Instant::now() >= deadline {
+            break;
+        }
         let run = run(model, system, &reduced)?;
+        runs += 1;
         let shows = run.notes.shows(finding);
         reproduced += u32::from(shows);
-        if reproduced == 0 || (shows && reproduced == 1) {
+        if shows && reproduced == 1 {
             kept = Some(run);
         }
     }
-    let mut run = kept.expect("ran");
-    if let Some((name, script)) = model.reproduction(&reduced.ops(), &run.steps, finding) {
-        run.files.push((name.to_owned(), script.into_bytes()));
+    if runs < REPRODUCTIONS {
+        warn!(
+            "report budget exhausted for {finding}; completed {runs}/{REPRODUCTIONS} confirmations"
+        );
     }
-    let rate = Rate {
-        reproduced,
-        runs: REPRODUCTIONS,
+    let (saved, original, witness, rate) = if reproduced == 0 {
+        warn!("no confirmed reduced run for {finding}; preserving the original observed run");
+        (
+            program,
+            None,
+            observed,
+            Rate {
+                reproduced: 1,
+                runs: 1,
+            },
+        )
+    } else {
+        (
+            &reduced,
+            Some(program),
+            kept.as_ref().expect("a reproduction was kept"),
+            Rate { reproduced, runs },
+        )
     };
-    let dir = findings.write(finding, &reduced, Some(program), &run, rate)?;
+    let reproduction = model.reproduction(&saved.ops(), &witness.steps, finding);
+    let dir = findings.write(finding, saved, original, witness, rate, reproduction)?;
     info!(
-        "{reproduced}/{REPRODUCTIONS} {finding} -> {}",
+        "{}/{} {finding} -> {}",
+        rate.reproduced,
+        rate.runs,
         dir.display()
     );
     Ok(())
 }
 
-/// Runs a campaign in `jobs` threads, and [reports](report) each new
-/// finding to `findings`.
+/// Runs a campaign in `jobs` threads, saving each new finding to `findings`.
 pub fn fuzz<M, S>(
     model: &M,
     system: &S,
@@ -231,9 +284,32 @@ where
         let run = run(model, system, program)?;
         for finding in &run.notes.findings {
             let name = finding.to_string();
-            if findings.claim(&name) {
+            if findings.claim(&name)? {
                 info!("new finding: {name}");
-                report(model, system, findings, program, &name)?;
+                let reproduction = model.reproduction(&program.ops(), &run.steps, &name);
+                let written = findings.write(
+                    &name,
+                    program,
+                    None,
+                    &run,
+                    Rate {
+                        reproduced: 1,
+                        runs: 1,
+                    },
+                    reproduction,
+                );
+                let dir = match written {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        findings.release(&name).map_err(|release| {
+                            io::Error::other(format!(
+                                "reporting {name} failed: {error}; releasing its claim failed: {release}"
+                            ))
+                        })?;
+                        return Err(error);
+                    }
+                };
+                info!("1/1 {name} -> {}", dir.display());
             }
         }
         Ok(run.notes.features)
@@ -242,4 +318,223 @@ where
         mutate(model, parent, donor, rng)
     };
     campaign::fuzz(campaign, jobs, execute, mutate)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::ControlFlow;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::system::{Notes, Run, Session, Step};
+
+    struct Empty;
+
+    impl Model for Empty {
+        type Op = u8;
+        type State = ();
+        type Input = ();
+        type Reply = ();
+
+        fn next(&self, _: &(), _: &mut Draw) -> u8 {
+            0
+        }
+
+        fn apply(&self, _: &mut (), _: &u8, _: Option<&()>) {}
+
+        fn lower(&self, _: &(), _: &u8) {}
+
+        fn check(&self, _: &[u8], _: &[Step<()>], notes: &mut Notes) {
+            notes.fail("crash", "retry");
+        }
+    }
+
+    struct Intermittent {
+        short_witness: AtomicBool,
+    }
+
+    impl Model for Intermittent {
+        type Op = u8;
+        type State = ();
+        type Input = ();
+        type Reply = ();
+
+        fn next(&self, _: &(), _: &mut Draw) -> u8 {
+            0
+        }
+
+        fn apply(&self, _: &mut (), _: &u8, _: Option<&()>) {}
+
+        fn lower(&self, _: &(), _: &u8) {}
+
+        fn check(&self, ops: &[u8], _: &[Step<()>], notes: &mut Notes) {
+            if ops.len() == 2
+                || (ops.len() == 1 && self.short_witness.swap(false, Ordering::Relaxed))
+            {
+                notes.fail("crash", "intermittent");
+            }
+        }
+
+        fn reproduction(
+            &self,
+            ops: &[u8],
+            steps: &[Step<()>],
+            _: &str,
+        ) -> Option<(&'static str, String)> {
+            Some((
+                "repro.txt",
+                format!("{} ops, {} steps", ops.len(), steps.len()),
+            ))
+        }
+    }
+
+    struct SessionThatFinishes {
+        bad_file: bool,
+    }
+
+    impl Session for SessionThatFinishes {
+        type Input = ();
+        type Reply = ();
+
+        fn step(&mut self, at: usize, _: &(), run: &mut Run<()>) -> ControlFlow<()> {
+            run.done(at, None);
+            ControlFlow::Continue(())
+        }
+
+        fn stop(self, run: &mut Run<()>) {
+            if self.bad_file {
+                run.files.push(("missing/log".into(), Vec::new()));
+            }
+            run.files.push((
+                "server.log".into(),
+                run.steps.len().to_string().into_bytes(),
+            ));
+        }
+    }
+
+    fn only_finding(root: &Path) -> PathBuf {
+        let mut dirs = std::fs::read_dir(root).unwrap();
+        let dir = dirs.next().unwrap().unwrap().path();
+        assert!(dirs.next().is_none());
+        dir
+    }
+
+    #[test]
+    fn an_expired_report_budget_keeps_its_observed_trace_without_more_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let findings = Findings::new(root.path(), &()).unwrap();
+        let starts = AtomicUsize::new(0);
+        let system = || {
+            starts.fetch_add(1, Ordering::Relaxed);
+            Ok(SessionThatFinishes { bad_file: false })
+        };
+        let program = Program {
+            ops: vec![crate::model::Made {
+                op: 1,
+                from: vec![],
+            }],
+        };
+        let observed = run(&Empty, &system, &program).unwrap();
+        report(
+            &Empty,
+            &system,
+            &findings,
+            &program,
+            "crash:retry",
+            &observed,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        assert!(only_finding(root.path()).join("trace.json").exists());
+    }
+
+    #[test]
+    fn a_reduced_program_that_stops_reproducing_keeps_the_original_witness() {
+        let root = tempfile::tempdir().unwrap();
+        let findings = Findings::new(root.path(), &()).unwrap();
+        let model = Intermittent {
+            short_witness: AtomicBool::new(true),
+        };
+        let system = || Ok(SessionThatFinishes { bad_file: false });
+        let program = Program {
+            ops: [1, 2]
+                .into_iter()
+                .map(|op| crate::model::Made { op, from: vec![] })
+                .collect(),
+        };
+        let observed = run(&model, &system, &program).unwrap();
+        assert!(observed.notes.shows("crash:intermittent"));
+        report(
+            &model,
+            &system,
+            &findings,
+            &program,
+            "crash:intermittent",
+            &observed,
+            Instant::now() + REPORT_BUDGET,
+        )
+        .unwrap();
+
+        let dir = only_finding(root.path());
+        let saved: Program<u8> = load(&dir.join("program.json")).unwrap();
+        assert_eq!(saved, program);
+        assert!(!dir.join("original.json").exists());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            (manifest["reproduced"].as_u64(), manifest["runs"].as_u64()),
+            (Some(1), Some(1))
+        );
+        let trace: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("trace.json")).unwrap()).unwrap();
+        assert_eq!(trace["findings"][0], "crash:intermittent");
+        assert_eq!(trace["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("server.log")).unwrap(),
+            "2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("repro.txt")).unwrap(),
+            "2 ops, 2 steps"
+        );
+        assert!(!model.short_witness.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_failed_capture_releases_its_claim_for_a_later_run() {
+        let root = tempfile::tempdir().unwrap();
+        let corpus = root.path().join("corpus");
+        let findings = Findings::new(&root.path().join("findings"), &()).unwrap();
+        let campaign = Campaign {
+            seeds: &[],
+            corpus: &corpus,
+            duration: Some(Duration::from_millis(20)),
+        };
+        let fails = AtomicBool::new(true);
+        let system = || -> io::Result<_> {
+            Ok(SessionThatFinishes {
+                bad_file: fails.load(Ordering::Relaxed),
+            })
+        };
+
+        assert!(fuzz(&Empty, &system, &findings, &campaign, 1).is_err());
+        assert_eq!(
+            std::fs::read_dir(root.path().join("findings"))
+                .unwrap()
+                .count(),
+            0
+        );
+
+        fails.store(false, Ordering::Relaxed);
+        fuzz(&Empty, &system, &findings, &campaign, 1).unwrap();
+        let dir = only_finding(&root.path().join("findings"));
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["finding"], "crash:retry");
+        assert_eq!(manifest["reproduced"], 1);
+        assert_eq!(manifest["runs"], 1);
+        assert!(dir.join("trace.json").exists());
+    }
 }

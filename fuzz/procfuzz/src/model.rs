@@ -33,6 +33,13 @@ pub trait Model: Sync {
     /// An op that makes sense in `state`, from the decisions in `draw`.
     fn next(&self, state: &Self::State, draw: &mut Draw) -> Self::Op;
 
+    /// Varies a hand-written op using `donor` without replacing it with an
+    /// unrelated generated op. `None` uses the usual redraw.
+    fn edit(&self, op: &Self::Op, donor: &[Made<Self::Op>], draw: &mut Draw) -> Option<Self::Op> {
+        let _ = (op, donor, draw);
+        None
+    }
+
     /// Folds `op` into `state`. `reply` is `None` when predicting, and when
     /// the op's input has no reply.
     fn apply(&self, state: &mut Self::State, op: &Self::Op, reply: Option<&Self::Reply>);

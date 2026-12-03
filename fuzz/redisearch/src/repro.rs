@@ -13,10 +13,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use procfuzz::service::Input;
-use procfuzz::system::Step;
+use procfuzz::system::{Step, completed_since};
 use procfuzz_redis::resp::{Argv, Bytes, Value};
 
 use crate::RediSearch;
+use crate::effect::{Change, describe, undo_all};
 use crate::logic::{Compared, broken};
 use crate::op::{Action, Op};
 use crate::state::State;
@@ -68,6 +69,15 @@ pub fn script(model: &RediSearch, ops: &[Op], steps: &[Step<Value>], finding: &s
         ),
         None => None,
     };
+    if kind != "hang" && ops.iter().any(needs_healing) {
+        script.body += "# The harness resumes earlier too if a reply times out; this script only heals at the end.\n";
+        script.body += "indexes = r.execute_command('FT._LIST')\n";
+        for command in undo_all(&[]) {
+            script.body += &format!("r.execute_command({})\n", args(&command, None));
+        }
+        script.body += "for index in indexes:\n    r.execute_command('_FT.DEBUG', 'GC_CONTINUE_SCHEDULE', index)\n";
+        script.drain_all();
+    }
     if let Some(check) = check {
         script.drain_all();
         script.body.push('\n');
@@ -79,11 +89,23 @@ pub fn script(model: &RediSearch, ops: &[Op], steps: &[Step<Value>], finding: &s
     script.finish(finding, kind, compared)
 }
 
+/// Whether a program can leave a control held that the harness heals.
+fn needs_healing(op: &Op) -> bool {
+    let Action::Command { argv } = &op.action else {
+        return false;
+    };
+    matches!(
+        describe(argv).1,
+        Change::PausesWorkers | Change::PausesScans(true) | Change::HoldsControl
+    )
+}
+
 struct Script {
     /// Each op's input, with names resolved against the state the recorded
     /// replies of the ops before it left.
     inputs: Vec<Input<Argv>>,
-    states: Vec<State>,
+    /// Cursor slots that had server-assigned IDs when their ops were sent.
+    cursor_ids: Vec<Option<u8>>,
     /// Connections that leave replies to be read later, which redis-py
     /// does only on a bare `Connection`.
     bare: BTreeSet<u8>,
@@ -105,11 +127,23 @@ impl Script {
     fn new(ops: &[Op], steps: &[Step<Value>], compared: Option<Compared>) -> Script {
         let mut state = State::default();
         let mut inputs = Vec::new();
-        let mut states = Vec::new();
+        let mut cursor_ids = Vec::new();
+        let completed = completed_since(steps, 0);
+        let mut next = 0;
         for (op, step) in ops.iter().zip(steps) {
+            while let Some(&at) = completed.get(next)
+                && steps[at].done.expect("completed") < step.sent
+            {
+                state.apply(&ops[at], steps[at].reply.as_ref());
+                next += 1;
+            }
             inputs.push(op.lower(&state));
-            states.push(state.clone());
-            state.apply(op, step.reply.as_ref());
+            cursor_ids.push(cursor_id(op).filter(|slot| {
+                state
+                    .cursors
+                    .get(slot)
+                    .is_some_and(|cursor| cursor.id.is_some())
+            }));
         }
         let bare = inputs
             .iter()
@@ -131,7 +165,7 @@ impl Script {
         };
         Script {
             inputs,
-            states,
+            cursor_ids,
             bare,
             named,
             pending: BTreeMap::new(),
@@ -167,14 +201,7 @@ impl Script {
                 requests,
             } => {
                 let target = self.target(at, op, reply);
-                let id = cursor_id(op)
-                    .filter(|slot| {
-                        self.states[at]
-                            .cursors
-                            .get(slot)
-                            .is_some_and(|cursor| cursor.id.is_some())
-                    })
-                    .map(|slot| format!("cursor{slot}"));
+                let id = self.cursor_ids[at].map(|slot| format!("cursor{slot}"));
                 let commands: Vec<String> = requests
                     .iter()
                     .map(|argv| args(argv, id.as_deref()))
@@ -363,7 +390,7 @@ fn cursor_slot(op: &Op) -> Option<u8> {
     }
 }
 
-/// The slot whose cursor id is the op's last word.
+/// The slot whose cursor id is the fourth word of the op's command.
 fn cursor_id(op: &Op) -> Option<u8> {
     match &op.action {
         Action::CursorRead { slot, .. } | Action::CursorDel { slot } => Some(*slot),
@@ -371,11 +398,11 @@ fn cursor_id(op: &Op) -> Option<u8> {
     }
 }
 
-/// The words as Python arguments, with the last one replaced by `last`.
-fn args(argv: &Argv, last: Option<&str>) -> String {
+/// The words as Python arguments, with the cursor id replaced when present.
+fn args(argv: &Argv, id: Option<&str>) -> String {
     let mut words: Vec<String> = argv.iter().map(literal).collect();
-    if let (Some(last), Some(word)) = (last, words.last_mut()) {
-        *word = last.to_owned();
+    if let Some(id) = id {
+        words[3] = id.to_owned();
     }
     words.join(", ")
 }
@@ -511,7 +538,7 @@ r.execute_command('_FT.DEBUG', 'GC_FORCEINVOKE', 'i0')
         deferred.defer = true;
         let mut read = Op::new(Action::CursorRead {
             slot: 0,
-            count: None,
+            count: Some(2),
         });
         read.conn = 1;
         let aggregate = Op::new(Action::Aggregate {
@@ -550,7 +577,7 @@ first = r.execute_command('FT.SEARCH', 'i0', '*')
 cursor0 = r.execute_command('FT.AGGREGATE', 'i0', '*', 'WITHCURSOR', 'COUNT', '1')[1]
 conn1.send_command('FT.SEARCH', 'i0', '*')
 second = conn1.read_response()
-conn1.send_command('FT.CURSOR', 'READ', 'i0', cursor0)
+conn1.send_command('FT.CURSOR', 'READ', 'i0', cursor0, 'COUNT', '2')
 cursor0 = conn1.read_response()[1]
 
 # Both searches must return the same documents.
@@ -563,6 +590,86 @@ assert documents(first) == documents(second), (first, second)
             "def documents(reply):",
         ] {
             assert!(script.contains(line), "{line}\n{script}");
+        }
+    }
+
+    #[test]
+    fn a_deferred_cursor_delete_does_not_change_the_preceding_read() {
+        let aggregate = Op::new(Action::Aggregate {
+            index: "i0".into(),
+            query: Query::All,
+            pipeline: argv(&[]),
+            cursor: Some(CursorSlot { slot: 0, count: 1 }),
+        });
+        let mut delete = Op::new(Action::CursorDel { slot: 0 });
+        delete.conn = 1;
+        delete.defer = true;
+        let read = Op::new(Action::CursorRead {
+            slot: 0,
+            count: None,
+        });
+        let (ops, mut steps) = run(vec![
+            (create(), ok()),
+            (
+                aggregate,
+                Some(Value::Array(vec![Value::Array(Vec::new()), Value::Int(77)])),
+            ),
+            (delete, Some(Value::Int(1))),
+            (
+                read,
+                Some(Value::Array(vec![Value::Array(Vec::new()), Value::Int(0)])),
+            ),
+        ]);
+        steps[2].done = Some(9);
+        let output = script(&RediSearch, &ops, &steps, "crash:cursor");
+        assert!(
+            output.contains("'FT.CURSOR', 'READ', 'i0', cursor0)"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn a_deferred_search_is_drained_after_the_harness_resumes_workers() {
+        let mut deferred = search("i0");
+        deferred.conn = 1;
+        deferred.defer = true;
+        let (ops, steps) = run(vec![
+            (create(), ok()),
+            (Op::new(Action::command(&[DEBUG, "WORKERS", "PAUSE"])), ok()),
+            (deferred, Some(Value::Array(vec![Value::Int(1)]))),
+        ]);
+        let output = script(&RediSearch, &ops, &steps, "crash:resume");
+        let sent = output.find("conn1.send_command('FT.SEARCH'").unwrap();
+        let listed = output
+            .find("indexes = r.execute_command('FT._LIST')")
+            .unwrap();
+        let resumed = output
+            .find("r.execute_command('_FT.DEBUG', 'WORKERS', 'RESUME')")
+            .unwrap();
+        let read = output.find("conn1.read_response()").unwrap();
+        assert!(
+            sent < listed && listed < resumed && resumed < read,
+            "{output}"
+        );
+        assert!(output.contains("r.execute_command('_FT.DEBUG', 'GC_CONTINUE_SCHEDULE', index)"));
+    }
+
+    #[test]
+    fn mixed_case_scheduling_controls_are_healed() {
+        for command in [
+            &["_ft.debug", "gc_stop_schedule", "i0"][..],
+            &["_ft.debug", "sync_point", "arm", "BeforeFirstRead"],
+        ] {
+            let (ops, steps) = run(vec![(Op::new(Action::command(command)), ok())]);
+            let output = script(&RediSearch, &ops, &steps, "crash:control");
+            assert!(
+                output.contains("indexes = r.execute_command('FT._LIST')"),
+                "{output}"
+            );
+            assert!(
+                output.contains("'GC_CONTINUE_SCHEDULE', index)"),
+                "{output}"
+            );
         }
     }
 }

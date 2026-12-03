@@ -13,13 +13,6 @@
 use crate::draw::Draw;
 use crate::model::{Model, Program, make, predict, remake};
 
-/// Each edit with its relative weight.
-const EDITS: [(Edit, u64); 4] = [
-    (Edit::Insert, 5),
-    (Edit::Redraw, 3),
-    (Edit::Delete, 1),
-    (Edit::Splice, 1),
-];
 const MOST_INSERTED: u64 = 3;
 const MOST_SPLICED: usize = 4;
 /// A program this long only shrinks, so that it stays fast to run.
@@ -47,21 +40,41 @@ pub fn mutate<M: Model>(
 ) -> Program<M::Op> {
     let mut child = parent.clone();
     let len = child.ops.len();
-    let edit = match pick_edit(rng) {
+    let edit = match rng.below(10) {
+        0..=4 => Edit::Insert,
+        5..=7 => Edit::Redraw,
+        8 => Edit::Delete,
+        _ => Edit::Splice,
+    };
+    let edit = match edit {
         Edit::Insert | Edit::Splice if len >= MOST_OPS => Edit::Delete,
         edit => edit,
     };
     match edit {
         Edit::Redraw if len > 0 => {
             let at = rng.index(len);
-            let mut from = child.ops[at].from.clone();
-            if from.is_empty() {
-                from.push(0);
+            let edited = if child.ops[at].from.is_empty() {
+                let alternate = if donor.ops.is_empty() || rng.one_in(2) {
+                    parent
+                } else {
+                    donor
+                };
+                model.edit(&child.ops[at].op, &alternate.ops, rng)
+            } else {
+                None
+            };
+            if let Some(op) = edited {
+                child.ops[at].op = op;
+            } else {
+                let mut from = child.ops[at].from.clone();
+                if from.is_empty() {
+                    from.push(0);
+                }
+                let replaced = rng.index(from.len());
+                from[replaced] = rng.raw();
+                from.truncate(replaced + 1);
+                child = remake(model, &child, at, &from, rng.raw());
             }
-            let replaced = rng.index(from.len());
-            from[replaced] = rng.raw();
-            from.truncate(replaced + 1);
-            child = remake(model, &child, at, &from, rng.raw());
         }
         Edit::Delete if len > 1 => {
             child.ops.remove(rng.index(len));
@@ -85,18 +98,6 @@ pub fn mutate<M: Model>(
         }
     }
     child
-}
-
-fn pick_edit(rng: &mut Draw) -> Edit {
-    let total: u64 = EDITS.iter().map(|&(_, weight)| weight).sum();
-    let mut left = rng.below(total);
-    for (edit, weight) in EDITS {
-        if left < weight {
-            return edit;
-        }
-        left -= weight;
-    }
-    unreachable!("the weights sum to the total")
 }
 
 /// A smaller program for which `fails` still holds: first with runs of ops
@@ -152,7 +153,8 @@ fn lower_draws<M: Model>(
 ) -> bool {
     let mut improved = false;
     for at in 0..best.ops.len() {
-        for draw in 0..best.ops[at].from.len() {
+        let mut draw = 0;
+        while draw < best.ops[at].from.len() {
             let value = best.ops[at].from[draw];
             for lower in [0, value / 2] {
                 if lower >= value {
@@ -167,7 +169,48 @@ fn lower_draws<M: Model>(
                     break;
                 }
             }
+            draw += 1;
         }
     }
     improved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Made;
+
+    struct Optional;
+
+    impl Model for Optional {
+        type Op = u8;
+        type State = ();
+        type Input = ();
+        type Reply = ();
+
+        fn next(&self, _: &(), draw: &mut Draw) -> u8 {
+            let choice = draw.below(2);
+            if choice == 1 {
+                draw.below(3);
+            }
+            choice as u8
+        }
+
+        fn apply(&self, _: &mut (), _: &u8, _: Option<&()>) {}
+
+        fn lower(&self, _: &(), _: &u8) {}
+    }
+
+    #[test]
+    fn shrinking_an_optional_choice_can_drop_a_draw() {
+        let program = Program {
+            ops: vec![Made {
+                op: 1,
+                from: vec![1, 1],
+            }],
+        };
+        let reduced = shrink(&Optional, &program, |candidate| !candidate.ops.is_empty());
+        assert_eq!(reduced.ops[0].op, 0);
+        assert_eq!(reduced.ops[0].from, [0]);
+    }
 }
