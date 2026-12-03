@@ -80,6 +80,11 @@ static InfoFieldSpec textResourceSpecs[] = {
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
+static InfoFieldSpec tagResourceSpecs[] = {
+    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "storage_bytes", .type = InfoField_WholeSum},
+};
+
 static InfoFieldSpec missingResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
@@ -147,6 +152,7 @@ typedef struct {
   MRReply *stopWordList;
   InfoValue dialectValues[NUM_DIALECT_FIELDS_SPEC];
   InfoValue textResources[ARRAY_SIZE(textResourceSpecs)];
+  InfoValue tagResources[ARRAY_SIZE(tagResourceSpecs)];
   InfoValue missingResources[ARRAY_SIZE(missingResourceSpecs)];
   InfoValue docTable[ARRAY_SIZE(docTableSpecs)];
 } InfoFields;
@@ -326,6 +332,9 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
         } else if (group && !strcmp(group, "text")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->textResources,
                          textResourceSpecs, ARRAY_SIZE(textResourceSpecs), 1, error);
+        } else if (group && !strcmp(group, "tag")) {
+          processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->tagResources,
+                         tagResourceSpecs, ARRAY_SIZE(tagResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "missing")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->missingResources,
                          missingResourceSpecs, ARRAY_SIZE(missingResourceSpecs), 1, error);
@@ -469,7 +478,7 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
   replyKvArray(reply, fields, fields->toplevelValues, toplevelSpecs_g, NUM_FIELDS_SPEC);
   replyIndexAverages(reply, fields);
   if (fields->textResources[0].isSet || fields->docTable[0].isSet ||
-      fields->missingResources[0].isSet) {
+      fields->missingResources[0].isSet || fields->tagResources[0].isSet) {
     RedisModule_ReplyKV_Map(reply, "column_families");
     if (fields->docTable[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "doc_table");
@@ -480,6 +489,12 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
       RedisModule_ReplyKV_Map(reply, "text");
       replyKvArray(reply, fields, fields->textResources, textResourceSpecs,
                    ARRAY_SIZE(textResourceSpecs));
+      RedisModule_Reply_MapEnd(reply);
+    }
+    if (fields->tagResources[0].isSet) {
+      RedisModule_ReplyKV_Map(reply, "tag");
+      replyKvArray(reply, fields, fields->tagResources, tagResourceSpecs,
+                   ARRAY_SIZE(tagResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
     if (fields->missingResources[0].isSet) {
