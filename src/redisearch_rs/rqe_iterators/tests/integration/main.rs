@@ -40,6 +40,7 @@ mod empty;
 mod format_g;
 mod geo_shape;
 mod id_list;
+mod index_load;
 mod interop;
 mod intersection;
 mod inverted_index;
@@ -56,6 +57,7 @@ mod profilable;
 mod profile;
 #[cfg(not(miri))]
 mod profile_print;
+mod score_bound;
 mod timeout_context;
 #[macro_use]
 mod union_common;

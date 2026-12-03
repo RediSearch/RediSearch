@@ -5,21 +5,13 @@ description: Guidelines for writing Python flow tests (end-to-end behavioral tes
 
 # Writing Python Flow Tests
 
-Guidelines for writing new end-to-end Python flow tests in `tests/pytests/`.
-
 ## Framework
 
-Tests use the `RLTest` framework. The typical pattern is:
-1. Create an index with `env.expect('FT.CREATE', ...).ok()`
-2. Load data with `conn.execute_command('HSET', ...)`
-3. Assert query results with `env.cmd(...)` or `env.expect(...)`
+Use RLTest in `tests/pytests/`; index creation and assertions follow the sections below.
 
 ## Finding where to add tests
 
-- Search existing test files in `tests/pytests/` for related functionality using Grep
-  (function names, command names, feature names).
-- Determine whether an existing test can be extended or a new test is needed.
-- Look at nearby tests in the same file for style and patterns specific to that file.
+- Search related functions/commands/features, extend existing tests where possible, and follow nearby patterns.
 
 ## Test function signature
 
@@ -51,15 +43,10 @@ Tests use the `RLTest` framework. The typical pattern is:
 
 ## Assertions
 
-- **Compare the full result** when the response is deterministic and small:
+- Compare the full result when deterministic and small:
   ```python
-  # Good — full result comparison
   res = env.cmd('FT.SEARCH', 'idx', '@t:{al*}', 'NOCONTENT')
   env.assertEqual(res, [1, 'doc1'])
-
-  # Good — empty result
-  res = env.cmd('FT.SEARCH', 'idx', '@t:{a*}', 'NOCONTENT')
-  env.assertEqual(res, [0])
   ```
 - **Add `message=res`** when the assertion checks only part of the result (e.g., `assertGreaterEqual`), so failures show the actual response:
   ```python
@@ -77,8 +64,7 @@ and check the one you pick reaches the code path under test.
 
 ## Deprecated commands
 
-- Do not use `FT.ADD` — use `HSET` via `conn.execute_command('HSET', ...)` instead.
-- `FT.ADD` does not work in cluster mode and is deprecated.
+- Use `conn.execute_command('HSET', ...)`, not deprecated/non-cluster `FT.ADD`.
 
 ## Test structure
 

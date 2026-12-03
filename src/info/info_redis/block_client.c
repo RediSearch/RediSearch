@@ -115,12 +115,20 @@ void QueryRequest_EndCycle(QueryRequest *request) {
 
 void QueryRequest_OnFree(RedisModuleCtx *ctx, void *privdata) {
   QueryRequest *request = privdata;
+  // FAIL without a reply callback: the timeout callback set the flag on the main thread
+  // before this cleanup runs; timed-out cursors must not become idle.
+  const bool timedOutBackgroundReply = !QueryRequest_UsesReplyCallback(request) &&
+                                       QueryRequestLimits_IsBlockedClientTimedOut(&request->limits);
+  if (timedOutBackgroundReply) {
+    request->cursorInfo.disposition = CURSOR_DISPOSITION_FREE;
+  }
 #ifdef ENABLE_ASSERT
   RS_ASSERT(request->blockedClientCycleActive);
   if (QueryRequest_UsesReplyCallback(request)) {
     RS_ASSERT(request->inlineReplyCount == 0);
   } else {
-    RS_ASSERT(request->inlineReplyCount == 1);
+    // A worker that finds the request already timed out skips its reply.
+    RS_ASSERT(request->inlineReplyCount == 1 || timedOutBackgroundReply);
     RS_ASSERT(!request->reply.hasStoredResults && request->reply.results == NULL);
   }
   // Debug-only counter so tests can deterministically observe that
@@ -154,8 +162,8 @@ RedisModuleBlockedClient *BlockQueryClientWithTimeout(RedisModuleCtx *ctx,
                                                       RedisModuleCmdFunc reply_cb,
                                                       RedisModuleCmdFunc timeout_cb,
                                                       rs_wall_clock_ms_t timeout_ms) {
-  // If a timeout is armed, both callbacks must be provided.
-  RS_ASSERT(timeout_ms == 0 || (timeout_cb != NULL && reply_cb != NULL));
+  // A timeout callback is required for deadlines; replies may be buffered by a worker.
+  RS_ASSERT(timeout_ms == 0 || timeout_cb != NULL);
 
   RedisModuleBlockedClient *bc = RedisModule_BlockClient(ctx, reply_cb, timeout_cb,
                                                          QueryRequest_OnFree, timeout_ms);
@@ -171,7 +179,7 @@ RedisModuleBlockedClient *BlockCursorClientWithTimeout(RedisModuleCtx *ctx, Curs
                                                        RedisModuleCmdFunc timeout_cb,
                                                        rs_wall_clock_ms_t timeout_ms) {
   RS_ASSERT(cursor->query == request);
-  RS_ASSERT(timeout_ms == 0 || (timeout_cb != NULL && reply_cb != NULL));
+  RS_ASSERT(timeout_ms == 0 || timeout_cb != NULL);
 
   RedisModuleBlockedClient *bc = RedisModule_BlockClient(ctx, reply_cb, timeout_cb,
                                                          QueryRequest_OnFree, timeout_ms);

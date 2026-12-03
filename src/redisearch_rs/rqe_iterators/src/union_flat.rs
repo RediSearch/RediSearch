@@ -176,6 +176,37 @@ const _: () = {
 };
 
 // Methods used in both modes.
+impl<'query, Rf: Ref, I, const QUICK_EXIT: bool> RawUnionFlat<'query, Rf, I, QUICK_EXIT> {
+    /// Returns the total number of children (including exhausted ones).
+    pub const fn num_children_total(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Returns the number of currently active (non-exhausted) children.
+    pub const fn num_children_active(&self) -> usize {
+        self.num_active
+    }
+
+    /// Returns a shared reference to the child originally at insertion index `idx`.
+    ///
+    /// Returns `None` if the child was permanently removed (e.g. aborted during
+    /// revalidation). Scans the children to find the one whose `original_index`
+    /// matches, so this is O(n) — not for hot-path iteration.
+    pub fn child_at(&self, idx: usize) -> Option<&I> {
+        self.children
+            .iter()
+            .find(|c| c.original_index == idx)
+            .map(|c| &c.inner)
+    }
+
+    /// Returns every child still held, in insertion order.
+    pub fn children(&self) -> Vec<&I> {
+        let mut children: Vec<_> = self.children.iter().collect();
+        children.sort_unstable_by_key(|c| c.original_index);
+        children.into_iter().map(|c| &c.inner).collect()
+    }
+}
+
 impl<'index, I, const QUICK_EXIT: bool> UnionFlat<'index, I, QUICK_EXIT>
 where
     I: RQEIterator<'index>,
@@ -212,29 +243,6 @@ where
             is_eof: false,
             result: RSIndexResult::build_union(num_children).build(),
         }
-    }
-
-    /// Returns the total number of children (including exhausted ones).
-    pub const fn num_children_total(&self) -> usize {
-        self.children.len()
-    }
-
-    /// Returns the number of currently active (non-exhausted) children.
-    pub const fn num_children_active(&self) -> usize {
-        self.num_active
-    }
-
-    /// Returns a shared reference to the child originally at insertion index `idx`.
-    ///
-    /// Returns `None` if the child was permanently removed (e.g. aborted during
-    /// revalidation). Scans the children to find the one whose `original_index`
-    /// matches, so this is O(n) — intended for profile display, not hot-path
-    /// iteration.
-    pub fn child_at(&self, idx: usize) -> Option<&I> {
-        self.children
-            .iter()
-            .find(|c| c.original_index == idx)
-            .map(|c| &c.inner)
     }
 
     /// Returns a mutable iterator over all children (including exhausted ones).
@@ -1273,5 +1281,21 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             is_eof: self.is_eof,
             result: self.result,
         }
+    }
+}
+
+// `UnionOpaque` adds the query type when it wraps a variant. A bare variant,
+// such as the sparse vector union holds, prints its children itself.
+impl<Rf: Ref, I, const QUICK_EXIT: bool> crate::profile_print::ProfilePrint
+    for RawUnionFlat<'_, Rf, I, QUICK_EXIT>
+where
+    I: crate::profile_print::ProfilePrint,
+{
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        crate::union_opaque::print_union_variant(map, ctx, self.children());
     }
 }

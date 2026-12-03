@@ -24,8 +24,8 @@
 //! - Dimension IDs are integers with no prefix queries, so a hashmap replaces
 //!   the trie text terms use, and memory grows with the dimensions in use, not
 //!   with the field's [`dim`](SparseVectorIndex::dim).
-//! - Weights are `f32`. [`NumericFloatCompression`] stores a value that fits an
-//!   `f32` exactly in 4 bytes, so they round-trip losslessly.
+//! - Weights are `f32`. [`NumericFloatCompression`] stores any value that fits an
+//!   `f32` exactly, in at most 4 bytes, so they round-trip losslessly.
 //! - The [`SparseMetric`] is fixed when the field is created. Under
 //!   [`SparseMetric::Cosine`] every vector is L2-normalized before it is
 //!   written, so scoring is always a plain dot product.
@@ -44,7 +44,10 @@ use inverted_index::{
 };
 use rustc_hash::FxHashMap;
 
-pub use query::{DimensionIterator, SparseVectorIterator};
+pub use query::{
+    DimensionIterator, RawDimensionIterator, RawSparseVectorIterator, SparseVectorIterator,
+    SuspendedDimensionIterator, SuspendedSparseVectorIterator,
+};
 pub use vector::{SparseVectorError, parse_blob, prepare};
 
 /// The posting list of one dimension: `(doc_id, weight)` pairs in doc-ID order.
