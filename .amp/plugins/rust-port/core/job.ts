@@ -41,7 +41,7 @@ export interface Job<X = {}> {
   /** Evidence and admissions hold only under the plan they were gathered under. */
   planHash: string;
   /** Frozen before the first stage; amendments cannot buy more room. */
-  sizeBase?: { revision: string; tokens: number };
+  sourceTokens: number;
   pressure?: { band: Band; repeats: number };
   started: string;
   admitted: Partial<Record<Stage, { candidate: string; base: string; plan: string }>>;
@@ -198,6 +198,7 @@ export function hash(...parts: unknown[]): string {
 export function newState<X extends object>(owner: string, plan: Plan<X>): State<X> {
   const job: Job<X> = {
     ...{ owner, plan, planHash: hash(plan), started: new Date().toISOString() },
+    sourceTokens: 0,
     ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
   };
   return { job, evidence: {}, findings: {} };

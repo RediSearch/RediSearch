@@ -66,9 +66,9 @@ test('the gates report every problem of an in-scope claim, and only the scope ot
   });
   const state = newState('T-1', plan);
   const claim = (base: string, candidate: string) =>
-    checkClaim({ root, vcs, profile, state, stage: 'rust', base, candidate });
+    checkClaim({ root, vcs, profile, state, stage: 'rust', base, candidate, tokens: 1 });
   const stray = await commit({ 'src/geo.c': 'int f;\n' });
-  assert.deepEqual((await claim(base, stray)).problems, [
+  assert.deepEqual(await claim(base, stray), [
     `it changes src/geo.c, outside ${crate}; revert or amend`,
   ]);
 
@@ -82,7 +82,7 @@ test('the gates report every problem of an in-scope claim, and only the scope ot
     ...{ stage: 'rust', candidate: base, base, plan: state.job.planHash, patch: 'p', checks: [] },
     ...{ reviewers: [{ reviewer: 'R' }], size: { tokens: 0, largest: [] } },
   };
-  const heads = (await claim(stray, candidate)).problems.map((p) => p.split(/[:;]/)[0]);
+  const heads = (await claim(stray, candidate)).map((p) => p.split(/[:;]/)[0]);
   assert.deepEqual(heads, [
     'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
     `${crate}src/filter.rs adds \`unwrap()\` outside tests`,

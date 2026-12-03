@@ -9,7 +9,6 @@
 
 /** What rejects a claim before anything runs, so a rejection costs no assessment. */
 import { blankOnlyFiles, filesOutside, parseDiff } from './diff.ts';
-import { measureSize, type Size } from './size.ts';
 import { reviewedEvidence, type State } from './job.ts';
 import { citedTests } from './plan.ts';
 import type { Profile, Stage, Vcs } from './ports.ts';
@@ -38,10 +37,7 @@ export function ruleViolations(
     .map((r) => `${path} ${r.message}`);
 }
 
-/**
- * Why the candidate cannot be the stage, and its size: everything that rejects a claim before
- * anything runs, so a rejection costs no assessment.
- */
+/** Why the candidate cannot be the stage, before spending an assessment. */
 export async function checkClaim<X extends object>(o: {
   root: string;
   vcs: Vcs;
@@ -50,8 +46,9 @@ export async function checkClaim<X extends object>(o: {
   stage: Stage;
   base: string;
   candidate: string;
-}): Promise<{ problems: string[]; size: Size }> {
-  const { root, vcs, profile, state, stage, base, candidate } = o;
+  tokens: number;
+}): Promise<string[]> {
+  const { root, vcs, profile, state, stage, base, candidate, tokens } = o;
   const { plan } = state.job;
   const files = parseDiff(await vcs.diff(base, candidate));
   const own = files.filter((f) => profile.classify(f.path) !== 'generated');
@@ -61,16 +58,12 @@ export async function checkClaim<X extends object>(o: {
     own.map((f) => f.path),
     paths,
   );
-  const size = await measureSize(vcs, profile, state.job.sizeBase?.revision ?? base, candidate);
   if (stray.length)
-    return {
-      problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
-      size,
-    };
+    return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
   const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
   // Tests count too: moving reviewed code to a test cannot buy room for a fix.
   const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.tokens));
-  if (size.tokens > floor)
+  if (tokens > floor)
     problems.push(
       'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
     );
@@ -85,7 +78,7 @@ export async function checkClaim<X extends object>(o: {
     ...(await missingFixes(vcs, state, stage, candidate)),
     ...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []),
   );
-  return { problems, size };
+  return problems;
 }
 
 /**

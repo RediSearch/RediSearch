@@ -33,7 +33,7 @@ import {
   withPatch,
 } from './confirm.ts';
 import { diffStat, parseDiff, patchId } from './diff.ts';
-import { countTokens, sizeBand, sizePressure, type Size } from './size.ts';
+import { countTokens, measureSize, sizeBand, sizePressure, type Size } from './size.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
@@ -197,14 +197,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             );
           state.job.plan = plan;
           state.job.planHash = hash(plan);
-          if (!state.job.sizeBase) {
-            let tokens = 0;
+          if (!recorded) {
             for (const path of new Set(profile.sizeSources?.(plan) ?? [])) {
               const text = await vcs.readFileAt(base, path);
               if (text === undefined) throw new Error(`The module source ${path} is missing`);
-              tokens += await countTokens(text, path);
+              state.job.sourceTokens += await countTokens(text, path);
             }
-            state.job.sizeBase = { revision: base, tokens };
           }
           // Recording the same plan again only reviews it if it never was, as for an older job.
           if (state.job.planReviewed !== state.job.planHash)
@@ -426,16 +424,21 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const candidate = await vcs.resolveRevision(revision);
     if ((await vcs.currentRevision()) !== candidate)
       throw new Error(`Check out ${candidate} before claiming it`);
-    const base = await stageBase(state, stage, candidate);
+    const portBase = await vcs.mergeBase(
+      candidate,
+      await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch),
+    );
+    const base = await stageBase(state, stage, candidate, portBase);
     const claimed = { root, vcs, profile, state, stage, base, candidate };
-    const { problems, size } = await checkClaim(claimed);
-    const band = sizeBand(size.tokens, job.sizeBase!.tokens);
+    const size = await measureSize(vcs, profile, portBase, candidate);
+    const problems = await checkClaim({ ...claimed, tokens: size.tokens });
+    const band = sizeBand(size.tokens, job.sourceTokens);
     const prior = job.pressure;
     const repeats = prior?.band === band ? prior.repeats + 1 : 0;
     job.pressure = { band, repeats };
     const pressure = sizePressure(size, band, repeats);
     debug(
-      `size ${stage} ${candidate}: ${JSON.stringify({ ...size, source: job.sizeBase!.tokens, ratio: job.sizeBase!.tokens ? size.tokens / job.sizeBase!.tokens : null, band, repeats })}`,
+      `size ${stage} ${candidate}: ${JSON.stringify({ ...size, source: job.sourceTokens, ratio: job.sourceTokens ? size.tokens / job.sourceTokens : null, band, repeats })}`,
     );
     if (band === 'far' && prior?.band !== 'far')
       await host
@@ -516,10 +519,15 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   }
 
   /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
-  async function stageBase(state: State<X>, stage: Stage, candidate: string): Promise<string> {
-    const { plan, admitted } = state.job;
+  async function stageBase(
+    state: State<X>,
+    stage: Stage,
+    candidate: string,
+    portBase: string,
+  ): Promise<string> {
+    const { admitted } = state.job;
     const prev = previousStage(state.job, stage);
-    if (!prev) return vcs.mergeBase(candidate, await vcs.fetchBranch(plan.remote, plan.baseBranch));
+    if (!prev) return portBase;
     if (!isAdmitted(state.job, prev)) throw new Error(`Get ${prev} admitted before ${stage}`);
     const base = admitted[prev]!.candidate;
     if ((await vcs.mergeBase(base, candidate).catch(() => '')) !== base)
@@ -666,7 +674,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       .findLast((s) => job.prs[s] && !unchanged(job, s));
     const evidence = state.evidence[evidenceKey(stage, job.admitted[stage]!)];
     const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
-    const overBudget = evidence && sizeBand(evidence.size.tokens, job.sizeBase!.tokens) === 'far';
+    const overBudget = evidence && sizeBand(evidence.size.tokens, job.sourceTokens) === 'far';
     const forge = o.forge(job.plan.repository);
     const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
     job.prs[stage] = await forge.publish({

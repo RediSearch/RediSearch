@@ -73,8 +73,8 @@ test('size spans stages, cannot be reset by amendments, and never prevents admis
   const notices: string[] = [];
   host.notify = async (message) => void notices.push(message);
   const { run, commit, state, published } = await setup(host);
-  const original = (await state()).job.sizeBase;
-  assert.equal(original?.tokens, 7);
+  const original = (await state()).job.sourceTokens;
+  assert.equal(original, 7);
   // Just below the first boundary alone; the next stage must not get a fresh allowance.
   const a = await commit({ 'a/t.txt': `pins ${'x '.repeat(999)}` });
   assert.doesNotMatch(await run('claim', { stage: 'a', revision: a }), /getting pretty big/);
@@ -88,7 +88,7 @@ test('size spans stages, cannot be reset by amendments, and never prevents admis
   assert.match(second, /this is still too much/);
   assert.equal((await state()).job.used, 2);
   await run('plan', { plan: { ...plan, structure: 'amended' } });
-  assert.deepEqual((await state()).job.sizeBase, original);
+  assert.equal((await state()).job.sourceTokens, original);
   // A fresh port can be admitted even far beyond its allowance.
   const separate = await setup(host);
   const far = await separate.commit({ 'a/t.txt': `pins\n${'x\n'.repeat(2000)}` });
@@ -96,6 +96,35 @@ test('size spans stages, cannot be reset by amendments, and never prevents admis
   assert.match(separate.published[0].body, /Over budget — human size review required/);
   assert.equal(notices.length, 1);
   assert.equal((await separate.state()).job.used, 1);
+});
+
+test('rebasing a reviewed port excludes upstream growth without resetting its allowance', async () => {
+  const { run, commit, state, root } = await setup();
+  const original = (await state()).job.sourceTokens;
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const b = await commit({ 'b/lib.rs': 'fn b() {}' });
+  await run('claim', { stage: 'b', revision: b });
+  const sizes = Object.values((await state()).evidence).map((e) => e.size);
+
+  await git(root, ['checkout', '-q', 'main']);
+  await commit({ 'upstream.rs': 'fn upstream() {}', 'module.c': 'int x; int y;' });
+  await git(root, ['checkout', '-q', 'work']);
+  await git(root, ['rebase', 'main']);
+  const rebasedA = await git(root, ['rev-parse', 'HEAD^']);
+  await git(root, ['checkout', '-q', '--detach', rebasedA]);
+  assert.match(await run('claim', { stage: 'a', revision: rebasedA }), /Stage a admitted/);
+  await git(root, ['checkout', '-q', 'work']);
+  const rebasedB = await git(root, ['rev-parse', 'HEAD']);
+  assert.match(await run('claim', { stage: 'b', revision: rebasedB }), /Stage b admitted/);
+  const saved = await state();
+  assert.deepEqual(
+    Object.values(saved.evidence)
+      .slice(-2)
+      .map((e) => e.size),
+    sizes,
+  );
+  assert.equal(saved.job.sourceTokens, original);
 });
 
 test('size clips each file, follows renames, and excludes generated files and Markdown', async () => {
@@ -111,6 +140,7 @@ test('size clips each file, follows renames, and excludes generated files and Ma
     'a.rs': 'fn a() { 1 }',
     'tests/test.py': 'x = 1',
     'benches/b.rs': 'fn b() {}',
+    'extra.txt': 'one two',
     'Cargo.lock': 'ignored = 1',
     'README.md': 'ignored',
     'generated.h': 'int ignored;',
@@ -124,8 +154,8 @@ test('size clips each file, follows renames, and excludes generated files and Ma
     candidate,
   );
   assert.deepEqual(size, {
-    tokens: 10,
-    largest: ['benches/b.rs', 'tests/test.py', 'a.rs'],
+    tokens: 12,
+    largest: ['benches/b.rs', 'tests/test.py', 'extra.txt'],
   });
 });
 
