@@ -38,10 +38,12 @@ admitted under. Amending the plan invalidates every admission, so every stage is
 
 ## Checks
 
-Your checks run before any reviewer, so make them catch what CI would. Each check's command runs
+Your checks are groups ordered by cost, for example `[[fmt, lint], [test, mutants], [miri], [bench]]`.
+Every check in a group runs serially; all its failures are reported together, then later groups
+are skipped. Bench checks run alone, last. Your checks run before any reviewer, so make them
+catch what CI would. Each check's command runs
 from the workspace root with `CLAIM_BASE` and `CLAIM_CANDIDATE` set to the stage's base and
-candidate revisions. The plugin stops at the first check that fails, and a check passes only if
-every command in it does: chain them with `&&`.
+candidate revisions. A check passes only if every command in it does: chain them with `&&`.
 
 ## Write less code
 
@@ -80,7 +82,7 @@ revision: it is skipped at no cost, with no checks, no review and no PR, and the
 on the closest stage before it that has a PR.
 
 While you work, run only the narrowest tests that show your change works. Leave the stage's
-checks to the claim, which runs them all, stops at the first that fails and quotes its log:
+checks to the claim, which stops after the first failing group and quotes each failure's log:
 running them yourself first runs every check twice, and a failed claim costs one assessment.
 
 If the workspace root has a `.jj/` directory, it is a jj checkout colocated with git: use `jj`

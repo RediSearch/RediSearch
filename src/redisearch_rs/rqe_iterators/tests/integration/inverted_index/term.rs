@@ -92,7 +92,9 @@ fn term_type() {
 #[test]
 /// test reading from Term iterator
 fn term_read() {
-    let test = TermBaseTest::new(100);
+    let n_docs = if cfg!(miri) { 8 } else { 100 };
+    let test = TermBaseTest::new(n_docs);
+    assert_eq!(test.test.ii.number_of_blocks(), 2);
     let mut it = ContractChecker::new(test.create_iterator());
 
     // Read the first record and verify the term, weight, and IDF are correct.
@@ -104,11 +106,14 @@ fn term_read() {
         .query_term()
         .expect("expected query term");
 
-    // IDF is computed by Term::new() from MockContext's numDocuments (0) and unique_docs (101).
-    // calculate_idf(0, 101) = floor(log2(1 + 1/101)) = floor(~0.014) = 0.0
+    // The context has no documents, so BM25 clamps the corpus size to the term's
+    // document count, while the floored TF-IDF remains zero.
     assert_eq!(term.idf(), 0.0);
-    // calculate_idf_bm25(0, 101) — total_docs clamped to term_docs (101).
-    assert_abs_diff_eq!(term.bm25_idf(), 0.004914014802429163);
+    assert_abs_diff_eq!(
+        term.bm25_idf(),
+        (1.0 + 0.5 / (n_docs as f64 + 1.5)).ln(),
+        epsilon = 1e-14
+    );
 
     it.rewind();
     test.test.read(&mut it, test.test.docs_ids_iter());

@@ -25,7 +25,10 @@ export function fakeHost(
       return id;
     },
     sendMessage: async (thread, message) => void sent.push({ thread, message }),
-    ask: async (thread, message) => (sent.push({ thread, message }), reply(thread, message)),
+    ask: async (thread, message, { validate }) => (
+      sent.push({ thread, message }),
+      validate(JSON.parse(reply(thread, message)))
+    ),
   };
   return { host, started, sent };
 }
@@ -54,6 +57,7 @@ export function fakeForge() {
 /** Two stages, `a` and `b`, each needing a test check, reviewed by one reviewer. */
 export const profile: Profile = {
   name: 'port',
+  checkGroups: [['test'], ['bench']],
   stages: [
     { name: 'a', checks: { test: [] } },
     { name: 'b', checks: { test: [] } },
@@ -85,7 +89,7 @@ export const plan: Plan = {
       {
         deliverable: `${s} deliverable`,
         paths: [`${s}/`],
-        checks: [{ kind: 'test', command: 'echo pins' }],
+        checks: [[{ kind: 'test', command: 'echo pins' }]],
         title: `t ${s}`,
         body: `b ${s}`,
       },

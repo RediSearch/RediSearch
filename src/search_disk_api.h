@@ -238,6 +238,7 @@ typedef struct BasicDiskAPI {
    * @param indexName Name of the index
    * @param obfuscatedName Obfuscated name of the index (for logging)
    * @param obfuscatedNameLen Length of the obfuscated name
+   * @param specId Index incarnation ID used to derive the storage path
    * @param type Document type
    * @param deleteBeforeOpen If true, delete any existing data before opening
    * @param flags The index's `IndexSpec::flags`. Selects which per-posting data TEXT
@@ -259,8 +260,9 @@ typedef struct BasicDiskAPI {
    */
   RedisSearchDiskIndexSpec *(*openIndexSpec)(
       RedisModuleCtx *ctx, RedisSearchDisk *disk, const HiddenString *indexName,
-      const char *obfuscatedName, size_t obfuscatedNameLen, DocumentType type,
-      bool deleteBeforeOpen, IndexFlags flags, const SearchDiskField *fields, size_t numFields,
+      const char *obfuscatedName, size_t obfuscatedNameLen, uint64_t specId,
+      DocumentType type, bool deleteBeforeOpen, IndexFlags flags, const SearchDiskField *fields,
+      size_t numFields,
       const SearchDiskCompactionCallbacks *callbacks, void *private_data, QueryError *status);
   /**
    * @brief Close an index spec
@@ -342,6 +344,7 @@ typedef struct BasicDiskAPI {
    * @param indexName Name of the index
    * @param obfuscatedName Obfuscated name of the index (for logging)
    * @param obfuscatedNameLen Length of the obfuscated name
+   * @param specId Index incarnation ID used to derive the storage path
    * @param type Document type for this index
    * @param rdbState Temporary RDB state from loadRdbToTempObject (will be consumed)
    * @param flags The index's `IndexSpec::flags`, as for openIndexSpec.
@@ -355,9 +358,9 @@ typedef struct BasicDiskAPI {
    */
   RedisSearchDiskIndexSpec *(*openIndexSpecWithRdbState)(
       RedisModuleCtx *ctx, RedisSearchDisk *disk, const HiddenString *indexName,
-      const char *obfuscatedName, size_t obfuscatedNameLen, DocumentType type,
-      RedisSearchDiskRdbState *rdbState, IndexFlags flags, const SearchDiskField *fields,
-      size_t numFields, const SearchDiskCompactionCallbacks *callbacks, void *private_data);
+      const char *obfuscatedName, size_t obfuscatedNameLen, uint64_t specId,
+      DocumentType type, RedisSearchDiskRdbState *rdbState, IndexFlags flags,
+      const SearchDiskField *fields, size_t numFields, const SearchDiskCompactionCallbacks *callbacks, void *private_data);
 
   /**
    * @brief Free a temporary RDB state object.

@@ -525,10 +525,18 @@ fn tag_parked_across_a_write<'index>(
 }
 
 fn new_tag_index(n_docs: DocId) -> *mut inverted_index::InvertedIndex<DocIdsOnly> {
+    #[cfg(not(miri))]
     let mut ii = inverted_index::InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly);
+    #[cfg(miri)]
+    let mut ii = inverted_index::InvertedIndex::<
+        inverted_index::test_utils::SmallBlocks<DocIdsOnly, 8>,
+    >::new(IndexFlags_Index_DocIdsOnly);
     for doc_id in 1..=n_docs {
-        append(doc_id)(&mut ii);
+        ii.add_record(&TagBaseTest::expected_record(doc_id))
+            .expect("append failed");
     }
+    #[cfg(miri)]
+    let ii = inverted_index::test_utils::SmallBlocks::into_inner(ii);
     Box::into_raw(Box::new(ii))
 }
 
@@ -607,7 +615,11 @@ fn tag_revalidate_after_write_to_a_later_block_reads_on() {
 
     // One past a full block, so the index spans two and the reader parks in the
     // first while the append lands in the second.
-    let n = DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES) + 1;
+    let n = if cfg!(miri) {
+        8
+    } else {
+        DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES)
+    } + 1;
     let mock_ctx = MockContext::new(n, n as usize);
     let ii = new_tag_index(n);
 
@@ -684,7 +696,11 @@ fn tag_resume_after_write_reads_through_a_live_pointer() {
 fn tag_resume_after_write_to_a_later_block_reads_on() {
     use inverted_index::Encoder;
 
-    let n = DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES) + 1;
+    let n = if cfg!(miri) {
+        8
+    } else {
+        DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES)
+    } + 1;
     let mock_ctx = MockContext::new(n, n as usize);
     let ii = new_tag_index(n);
 

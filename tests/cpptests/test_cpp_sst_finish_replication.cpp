@@ -60,7 +60,7 @@ class SSTFinishReplicationTestBase : public ::testing::Test {
     RSGlobalConfig.gcConfigParams.enableGC = false;
     api.basic.openIndexSpecWithRdbState =
         [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *, const char *, size_t,
-           DocumentType, RedisSearchDiskRdbState *, IndexFlags, const SearchDiskField *, size_t,
+           uint64_t, DocumentType, RedisSearchDiskRdbState *, IndexFlags, const SearchDiskField *, size_t,
            const SearchDiskCompactionCallbacks *, void *privateData) {
           ++opens[privateData];
           return reinterpret_cast<RedisSearchDiskIndexSpec *>(privateData);
@@ -105,7 +105,7 @@ TEST_F(SSTFinishReplicationTestBase, FailedOpenAbortsCompletion) {
   stageSpec("sst_finish_open_failure");
   api.basic.openIndexSpecWithRdbState =
       [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *, const char *, size_t,
-         DocumentType, RedisSearchDiskRdbState *, IndexFlags, const SearchDiskField *, size_t,
+         uint64_t, DocumentType, RedisSearchDiskRdbState *, IndexFlags, const SearchDiskField *, size_t,
          const SearchDiskCompactionCallbacks *,
          void *) { return static_cast<RedisSearchDiskIndexSpec *>(nullptr); };
   Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
