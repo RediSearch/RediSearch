@@ -1965,6 +1965,27 @@ static bool searchSortbyNeedsLoader(AREQ *r, const IndexSpec *spec) {
   return false;
 }
 
+// Whether `qn` or any node below it searches a FLAT vector field. The caller has established that the
+// index is a disk index, where a FLAT field is always a disk FLAT field.
+static bool queryHasFlatVectorNode(const QueryNode *qn, const IndexSpec *spec) {
+  if (!qn) {
+    return false;
+  }
+  if (qn->type == QN_VECTOR) {
+    const t_fieldIndex ix = qn->vn.vq->fieldIndex;
+    if (ix != RS_INVALID_FIELD_INDEX && ix < spec->numFields &&
+        spec->fields[ix].vectorOpts.vecSimParams.algo == VecSimAlgo_BF) {
+      return true;
+    }
+  }
+  for (size_t i = 0; i < QueryNode_NumChildren(qn); i++) {
+    if (queryHasFlatVectorNode(qn->children[i], spec)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Reject disk (flex) requests whose pipeline would carry the async loader when
  * execution is about to happen inline on the main thread: the loader blocks on
@@ -1973,6 +1994,10 @@ static bool searchSortbyNeedsLoader(AREQ *r, const IndexSpec *spec) {
  * rejected (a predictable error beats a plan-shape-dependent one); searches
  * load fields unless NOCONTENT / RETURN 0 was given without a schema-field
  * SORTBY, so those stay usable in MULTI/Lua.
+ *
+ * A search over a disk FLAT vector field (KNN, RANGE or hybrid, with or without
+ * NOCONTENT) is rejected whatever it loads: FLAT scans every vector, which is a
+ * device read the main thread must not wait on, and a hybrid query repeats the scan.
  *
  * Returns REDISMODULE_ERR with `status` set (thread-local spec cleared) when
  * the request must be rejected, REDISMODULE_OK otherwise.
@@ -1986,6 +2011,10 @@ static int rejectDiskLoaderInlineExecution(AREQ *r, const RedisSearchCtx *sctx,
   if (IsAggregate(r)) {
     error = "FT.AGGREGATE in a context that cannot block (MULTI/EXEC or Lua "
             "scripts) is not supported in Redis Flex";
+  } else if (IsSearch(r) && queryHasFlatVectorNode(r->ast.root, sctx->spec)) {
+    error = "FT.SEARCH on a disk FLAT vector field in a context that cannot block (MULTI/EXEC "
+            "or Lua scripts) is not supported in Redis Flex: disk FLAT vector queries need "
+            "worker execution";
   } else if (IsSearch(r) && searchSortbyNeedsLoader(r, sctx->spec)) {
     // Precedes the field-return check: NOCONTENT/RETURN 0 is not a sufficient
     // workaround when a sort key still has to load.
