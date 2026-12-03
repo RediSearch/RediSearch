@@ -22,6 +22,8 @@ the run. A fired stop must reply the OOM error under ON_OOM FAIL; under RETURN a
 source ended may change nothing, so a stage that ignored its checkpoint is caught only where it
 would have cut the reply. ON_OOM IGNORE runs once, with pressure on every call."""
 
+import math
+
 from common import *
 from test_cursors import getCursorStats
 from test_info_modules import (
@@ -60,12 +62,14 @@ class Shape:
     is the order the complete result is sorted in (by `n`), if any; `cursor` reads the reply to
     its end over FT.CURSOR READ; `profile` unwraps an FT.PROFILE reply. `docs` are the doc numbers
     the complete result holds (None: not pinned, as for an approximate HNSW search); `group`
-    names the test that runs the shape; `top_k` is the K of a KNN that does not reach every doc.
+    names the test that runs the shape; `top_k` is the K of a KNN that does not reach every doc,
+    `min_doc` the lowest doc number its prefilter accepts.
     `counted`: the reply's total_results is the match or group count (FT.SEARCH, WITHCOUNT,
     GROUPBY)."""
     def __init__(self, kind, query, key, order=None, cursor=False, profile=False,
-                 docs=range(N_DOCS), group='core', top_k=None, counted=None):
+                 docs=range(N_DOCS), group='core', top_k=None, counted=None, min_doc=0):
         self.kind, self.query, self.key, self.order, self.top_k = kind, query, key, order, top_k
+        self.min_doc = min_doc
         self.cursor, self.profile, self.group = cursor, profile, group
         self.counted = (kind in ('search', 'groupby')) if counted is None else counted
         self.docs = None if docs is None else set(docs)
@@ -80,6 +84,9 @@ def _term(i):
 # The docs within edit distance 1 of word1: word0 to word19 and word21.
 FUZZY_DOCS = set(range(20)) | {21}
 KNN_K = 10
+# Selective filters: the first docs fail them, so a stop that skips the predicate lets them in.
+FILTER_MIN_M = 12
+KNN_MIN_DOC = 6
 # Past the memory read interval on each of 3 shards (_create_indexes checks it against the read
 # interval the module reports), with several brute-force blocks of BIG_BLOCK_SIZE.
 N_BIG = 900
@@ -128,7 +135,9 @@ SHAPES = {
     'withcount': Shape('aggregate', ['FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'LOAD', 1, '@n'],
                        'n', counted=True),
     'apply_filter': Shape('aggregate', ['FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n',
-                                        'APPLY', '@n * 2', 'AS', 'm', 'FILTER', '@m >= 0'], 'n'),
+                                        'APPLY', '@n * 2', 'AS', 'm',
+                                        'FILTER', f'@m >= {FILTER_MIN_M}'],
+                          'n', docs=range(FILTER_MIN_M // 2, N_DOCS)),
     'prefix': Shape('search', _search('idx', 'wor*'), 'id'),
     'wildcard': Shape('search', _search('idx', "w'wo*d*'", 'DIALECT', 2), 'id'),
     'fuzzy': Shape('search', _search('idx', f'%{_term(1)}%'), 'id', docs=FUZZY_DOCS),
@@ -136,12 +145,14 @@ SHAPES = {
                                         'shape', GEO_WITHIN, 'DIALECT', 3), 'id'),
     # SORTBY: without it the cluster reply is not in distance order.
     'knn': Shape('search', _knn('idx', 'v', N_DOCS, '*'), 'id', 'asc'),
-    'knn_batches': Shape('search', _knn('idx', 'v', KNN_K, '(@n:[0 +inf])',
+    'knn_batches': Shape('search', _knn('idx', 'v', KNN_K, f'(@n:[{KNN_MIN_DOC} +inf])',
                                         'HYBRID_POLICY', 'BATCHES', 'BATCH_SIZE', 2),
-                         'id', 'asc', docs=range(KNN_K), top_k=KNN_K),
-    'knn_adhoc': Shape('search', _knn('idx', 'v', KNN_K, '(@n:[0 +inf])',
+                         'id', 'asc', docs=range(KNN_MIN_DOC, KNN_MIN_DOC + KNN_K), top_k=KNN_K,
+                         min_doc=KNN_MIN_DOC),
+    'knn_adhoc': Shape('search', _knn('idx', 'v', KNN_K, f'(@n:[{KNN_MIN_DOC} +inf])',
                                       'HYBRID_POLICY', 'ADHOC_BF'), 'id', 'asc',
-                       docs=range(KNN_K), top_k=KNN_K),
+                       docs=range(KNN_MIN_DOC, KNN_MIN_DOC + KNN_K), top_k=KNN_K,
+                       min_doc=KNN_MIN_DOC),
     'range': Shape('search', _search('idx', '@v:[VECTOR_RANGE $r $b]=>{$YIELD_DISTANCE_AS: d}',
                                      'PARAMS', 4, 'b', ORIGIN, 'r', RADIUS, 'SORTBY', 'd'),
                    'id', 'asc', docs=None),
@@ -230,12 +241,12 @@ def _parse(shape, res):
 
 class Reply:
     """One pressured run: rows, warnings, or the error it ended with. `total` is the reply's total
-    count, kept where it counts the matches (Shape.counted). `reads` holds each cursor read's
-    warnings
-    (RESP3); `embedded_error` whether an error came inside a reply rather than as the reply."""
-    def __init__(self, rows=(), warnings=None, error=None, total=None, reads=()):
+    count, kept where it counts the matches (Shape.counted); `reads_total` holds it for every cursor
+    read. `reads` holds each cursor read's warnings (RESP3); `embedded_error` whether an error came
+    inside a reply rather than as the reply."""
+    def __init__(self, rows=(), warnings=None, error=None, total=None, reads=(), reads_total=()):
         self.rows, self.warnings, self.error, self.total = list(rows), warnings, error, total
-        self.reads = list(reads)
+        self.reads, self.reads_total = list(reads), list(reads_total)
         self.read_rows = []
         self.embedded_error = False
 
@@ -263,7 +274,7 @@ def _run_once(env, shape):
 
     rows, warnings, reads, embedded = [], [] if env.protocol == 3 else None, [], False
     total = None
-    read_rows = []
+    read_rows, reads_total = [], []
     try:
         res, cid = env.cmd(*shape.query)
     except redis_exceptions.ResponseError as e:
@@ -275,6 +286,9 @@ def _run_once(env, shape):
             total = chunk_total
         rows += chunk
         read_rows.append(len(chunk))
+        if shape.kind != 'groupby':
+            # A grouped cursor's reads after the first report a total of 0.
+            reads_total.append(chunk_total)
         if warnings is not None:
             warnings += chunk_warnings
             reads.append(chunk_warnings)
@@ -283,12 +297,13 @@ def _run_once(env, shape):
         try:
             res, cid = env.cmd('FT.CURSOR', 'READ', shape.index, cid)
         except redis_exceptions.ResponseError as e:
-            got = Reply(rows, warnings, error=str(e), total=total, reads=reads)
+            got = Reply(rows, warnings, error=str(e), total=total, reads=reads,
+                        reads_total=reads_total)
             got.embedded_error = embedded
             return got
     else:
         env.assertTrue(False, message=('cursor did not end', shape.query))
-    got = Reply(rows, warnings, total=total, reads=reads)
+    got = Reply(rows, warnings, total=total, reads=reads, reads_total=reads_total)
     got.embedded_error = embedded
     got.read_rows = read_rows
     return got
@@ -398,7 +413,8 @@ class Cell:
             prefix = 'doc' if shape.index == 'idx' else 'b'
             universe = set()
             for conn in env.getOSSMasterNodesConnectionList():
-                keys = sorted(conn.execute_command('KEYS', f'{prefix}*'), key=_doc_number)
+                keys = sorted((k for k in conn.execute_command('KEYS', f'{prefix}*')
+                               if _doc_number(k) >= shape.min_doc), key=_doc_number)
                 universe |= set(keys[:shape.top_k])
             return universe
         return set(self.complete_keys)
@@ -452,6 +468,9 @@ class Cell:
             env.assertTrue(complete, message=('not complete without a stop',) + msg)
             if got.warnings is not None:
                 env.assertEqual(got.warnings, [], message=('warning without a stop',) + msg)
+            # A cursor's later reads repeat the count.
+            env.assertEqual({t for t in got.reads_total if t is not None} - {self.complete.total},
+                            set(), message=('read total without a stop',) + msg)
             env.assertEqual(counters, (0, 0), message=('counted without a stop',) + msg)
             return False
 
@@ -478,6 +497,9 @@ class Cell:
             # A cut reply counts at least its rows and no more than the complete result.
             env.assertTrue(len(got.rows) <= got.total <= self.complete.total,
                            message=('total not consistent with the rows',) + msg)
+            for total in got.reads_total:
+                env.assertTrue(len(got.rows) <= total <= self.complete.total,
+                               message=('read total not consistent with the rows',) + msg)
         if got.warnings is not None:
             if not complete:
                 env.assertNotEqual(got.warnings, [], message=('cut without a warning',) + msg)
@@ -524,6 +546,15 @@ class Cell:
                 # A returned group holds at least one row.
                 most = self.complete_counts.get(_key_of(self.shape, r), 0)
                 env.assertTrue(1 <= int(r['c']) <= most, message=msg)
+                if 'list' in r:
+                    # Every `n` is unique, so each reducer sees the group's rows once, partial
+                    # group or not.
+                    env.assertEqual({len(r['list']), int(r['distinct']), len(r['rows'])},
+                                    {int(r['c'])}, message=('reducer payload',) + msg)
+        if self.shape.kind == 'hybrid':
+            for r in got.rows:
+                score = float(r.get('__score', 'nan'))
+                env.assertTrue(math.isfinite(score), message=('hybrid score',) + msg)
         if self.shape.order:
             ns = [_n_of(r) for r in got.rows]
             env.assertEqual(ns, sorted(ns, reverse=self.shape.order == 'desc'), message=msg)
