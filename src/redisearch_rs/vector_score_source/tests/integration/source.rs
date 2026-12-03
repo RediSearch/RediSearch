@@ -16,7 +16,7 @@
 //! neighbours are simply the highest ids — making every expected ordering
 //! trivially predictable.
 
-use std::{collections::HashSet, num::NonZeroUsize, ptr};
+use std::{collections::HashSet, num::NonZeroUsize, ptr, ptr::NonNull};
 
 use ffi::{RLookupKey, t_docId};
 use index_result::{RSIndexResult, RSResultKind};
@@ -26,12 +26,30 @@ use rqe_iterators::{
 };
 use rqe_iterators_test_utils::{MockContext, MockExpirationChecker};
 use top_k::{ScoreSource, TopKIterator, TopKMode};
+use vecsim::{IndexRef, QueryVector};
 use vector_score_source::test_utils::{TestIndex, asc, collect_ids, make_child, uniform_blob};
 use vector_score_source::{
     VectorScoreSource, new_vector_top_k_filtered, new_vector_top_k_unfiltered,
 };
 
 const DIM: usize = 4;
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn raw_query_blob_is_borrowed_only_if_the_index_can_preprocess_it() {
+    let blob = uniform_blob(1.0, DIM);
+    for (index, borrows) in [
+        (TestIndex::flat_cosine(1, DIM), true),
+        (TestIndex::flat(1, DIM), false),
+    ] {
+        // SAFETY: The fixture owns the live index until `query` is dropped.
+        let index_ref = unsafe { IndexRef::from_raw(NonNull::new(index.as_ptr()).unwrap()) };
+        // SAFETY: The blob matches this FLOAT32 index and is not passed to another index.
+        let query = unsafe { QueryVector::new(index_ref, blob.as_slice()) };
+        assert_eq!(query.as_bytes(), blob);
+        assert_eq!(ptr::eq(query.as_bytes().as_ptr(), blob.as_ptr()), borrows);
+    }
+}
 
 /// HNSW index of `n` vectors `[i; DIM]` at this suite's fixed dimensionality.
 fn build_hnsw_index(n: usize) -> TestIndex {
@@ -368,6 +386,54 @@ fn filtered_adhoc_drops_expired_without_refill() {
 
     let ids = collect_ids(&mut it);
     assert_eq!(ids, vec![99, 98]);
+}
+
+/// Runs a filtered top-3 over `90..=100` with the bound at 97 in `mode`. The
+/// three nearest documents are above the bound.
+fn filtered_ids_with_max_doc_id(mode: TopKMode) -> Vec<t_docId> {
+    let n = 100;
+    let k = 3;
+    let index = build_hnsw_index(n);
+    let child_ids: Vec<t_docId> = (90..=100).collect();
+    let source = make_source(&index, n, k, child_ids.len()).with_max_doc_id(97);
+    let mut it = TopKIterator::new_with_mode(
+        source,
+        Some(make_child(child_ids)),
+        NonZeroUsize::new(k).unwrap(),
+        asc(),
+        mode,
+    );
+    collect_ids(&mut it)
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn filtered_batches_refills_k_below_max_doc_id() {
+    assert_eq!(
+        filtered_ids_with_max_doc_id(TopKMode::ForcedBatches),
+        vec![97, 96, 95]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn filtered_adhoc_refills_k_below_max_doc_id() {
+    assert_eq!(
+        filtered_ids_with_max_doc_id(TopKMode::AdhocBF),
+        vec![97, 96, 95]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn unfiltered_drops_above_max_doc_id_without_refill() {
+    let n = 100;
+    let k = 3;
+    let index = build_hnsw_index(n);
+    // VecSim picks the k results itself, so the ones above the bound are not replaced.
+    let source = make_source(&index, n, k, 0).with_max_doc_id(98);
+    let mut it = new_vector_top_k_unfiltered(source, NonZeroUsize::new(k).unwrap());
+    assert_eq!(collect_ids(&mut it), vec![98]);
 }
 
 #[test]

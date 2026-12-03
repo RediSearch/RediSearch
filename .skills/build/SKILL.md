@@ -5,18 +5,10 @@ description: Build and validate RediSearch after code, dependency, bootstrap, to
 
 # Build Skill
 
-Compile the project to verify changes build successfully.
-
-## Usage
-Run this skill after code, dependency, bootstrap, toolchain, or build-system changes.
-
 ## Instructions
 
 ### Local sccache Environment
-Before running a build command locally, enable `sccache` for both C/C++ and Rust if it is
-installed. This snippet assumes a Bash/POSIX shell, matching `build.sh`; on native Windows
-PowerShell or `cmd.exe`, use Git Bash/WSL or set equivalent environment variables manually.
-Run the setup in the same shell invocation as the build command so the exported variables apply.
+Enable installed sccache for C/C++ and Rust in the **same shell invocation** as the build. This is Bash/POSIX; on native Windows use Git Bash/WSL or equivalent environment settings.
 ```bash
 if command -v sccache >/dev/null 2>&1; then
   repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
@@ -34,27 +26,19 @@ if command -v sccache >/dev/null 2>&1; then
   fi
 fi
 ```
-`build.sh` already configures CMake to use `sccache` for C/C++ when it is available.
-`RUSTC_WRAPPER` is needed so Cargo also routes Rust compilation through `sccache`.
-The default `SCCACHE_BASEDIRS` is the parent directory of the current Git checkout, so sibling
-worktrees share normalized paths. Override it explicitly if worktrees live in multiple locations.
-Use the OS-specific separator required by `sccache` when setting multiple base directories.
+`build.sh` sets CMake's C/C++ wrapper; `RUSTC_WRAPPER` adds Rust. The parent-directory base normalizes sibling worktrees; override for worktrees elsewhere using sccache's OS-specific separator for multiple bases.
 
 If verifying cache use, run:
 ```bash
 sccache --show-stats
 ```
-Check that `Base directories` and `Max cache size` reflect the exported settings. If they do
-not, the `sccache` server was probably already running with older settings. Do not restart it
-while another build may be active; otherwise restart it once after exporting the variables:
+Check `Base directories`/`Max cache size` match exports. If stale, restart once after exporting, **only if no other build may be active**:
 ```bash
 sccache --stop-server || true
 sccache --start-server
 ```
 
-Do not set `CARGO_INCREMENTAL=0` by default. Use it only when the goal is better Rust cache
-reuse across clean worktrees, since disabling incremental compilation can slow tight local
-edit-build loops in a single worktree.
+Set `CARGO_INCREMENTAL=0` only to improve Rust cache reuse across clean worktrees, not by default for local iteration.
 
 ### Bootstrap and Dependency Changes
 
@@ -103,11 +87,7 @@ running individual test binaries directly (e.g., `rstest --gtest_filter=...`).
 
 ### If Build Fails
 
-- Read the compiler errors carefully.
-- C errors: check for missing includes, incompatible pointer types, implicit function
-  declarations (all promoted to errors).
-- Rust errors: check for FFI signature mismatches if C headers changed.
-- Fix the issues and re-run the build.
+Check C includes/pointer types/implicit declarations (warnings promoted to errors), or Rust FFI signature mismatches after C-header changes. Fix and rebuild.
 
 ## Clean Build
 
@@ -120,3 +100,13 @@ For Rust only:
 ```bash
 (cd src/redisearch_rs && cargo clean && cargo build)   # subshell keeps clean+build co-located
 ```
+
+### VecSim component tooling
+
+VecSim is in-tree under `src/vecsim`; build the Search module normally to verify
+its integration. Component units are covered by
+[/run-c-unit-tests](../run-c-unit-tests/SKILL.md). `make vecsim-python` builds the
+optional developer bindings; it is not required for the shipped module or C++
+benchmarks. Dataset-backed benchmarks use `make vecsim-benchmark-data
+BM_FILTER=<suite>` followed by `make vecsim-benchmarks BM_FILTER=<suite>`;
+see [the benchmark guide](../../docs/vecsim/benchmarks.md).

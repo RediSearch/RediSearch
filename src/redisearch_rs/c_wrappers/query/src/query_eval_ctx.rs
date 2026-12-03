@@ -121,6 +121,8 @@ impl QueryEvalContext {
     ///    document key map is ready.
     /// 3. The caller must have exclusive access to the pointer for the
     ///    lifetime of the returned [`QueryEvalContext`].
+    /// 4. Raw KNN blobs evaluated in this context must stay [valid] for reads
+    ///    and unmodified at the same address until their iterators are freed.
     ///
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
     pub const unsafe fn new(ptr: NonNull<ffi::QueryEvalCtx>) -> Self {

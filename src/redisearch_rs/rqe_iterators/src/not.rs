@@ -122,11 +122,11 @@ where
     /// Wrapper around [`TimeoutContext::check_timeout`] to ensure that in case of an error (timeout),
     /// we also mark this iterator as EOF.
     ///
-    /// Returns error [`RQEIteratorError::TimedOut`] if the deadline has been reached or exceeded.
+    /// Returns error [`RQEIteratorError::Stopped`] if the deadline has been reached or exceeded.
     #[inline(always)]
     fn check_timeout(&mut self) -> Result<(), RQEIteratorError> {
         let result = self.timeout_ctx.check_timeout();
-        if matches!(result, Err(RQEIteratorError::TimedOut)) {
+        if matches!(result, Err(RQEIteratorError::Stopped)) {
             // NOTE: this is not done for optimized version of NOT iterator in C
             self.forced_eof = true;
         }
@@ -138,7 +138,9 @@ where
     fn reset_timeout(&mut self) {
         self.timeout_ctx.reset_counter();
     }
+}
 
+impl<'query, Rf: Ref, I, TC> RawNot<'query, Rf, I, TC> {
     /// Get a shared reference to the _child_ iterator
     /// wrapped by this [`Not`] iterator.
     pub const fn child(&self) -> Option<&I> {
@@ -521,7 +523,7 @@ where
 impl<'index, TC> crate::interop::ProfileChildren<'index>
     for Not<'index, crate::c2rust::CRQEIterator, TC>
 where
-    TC: TimeoutContext + 'index,
+    TC: TimeoutContext + 'static,
 {
     fn profile_children(self) -> Self {
         Not {
@@ -535,9 +537,9 @@ where
     }
 }
 
-impl<'index, I, TC> ProfilePrint for Not<'index, I, TC>
+impl<'query, Rf: Ref, I, TC> ProfilePrint for RawNot<'query, Rf, I, TC>
 where
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
     TC: TimeoutContext,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {

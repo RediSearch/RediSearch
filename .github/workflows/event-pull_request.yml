@@ -24,11 +24,15 @@ jobs:
   get-latest-redis-tag:
     permissions: {}
     uses: ./.github/workflows/task-get-redis-tag.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   check-what-changed:
     permissions: # actions/checkout
       contents: read
     uses: ./.github/workflows/task-check-changes.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   lint:
     needs: check-what-changed
@@ -56,6 +60,8 @@ jobs:
     permissions:
       contents: read # actions/checkout
     uses: ./.github/workflows/task-zizmor.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   # ------------------------------------------------------------------
   # Per-job-type pipelines. Each runs its own build → test fan-out
@@ -64,7 +70,8 @@ jobs:
 
   basic-test:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    if: ${{ (needs.check-what-changed.outputs.CODE_CHANGED == 'true' || needs.check-what-changed.outputs.TESTS_CHANGED == 'true' || contains(github.event.pull_request.labels.*.name, 'enforce:test')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # A change confined to .amp/ runs only the Amp plugin tests, unless the label asks for more.
+    if: ${{ (needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' || contains(github.event.pull_request.labels.*.name, 'enforce:test')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -80,13 +87,14 @@ jobs:
       redis-ref: ${{ needs.get-latest-redis-tag.outputs.tag }}
       test-config: QUICK=1
       rejson-branch: master
-      # Skip a suite this change can't affect, unless enforce:test asks for everything.
-      skip-unit-tests: ${{ needs.check-what-changed.outputs.ONLY_PY_TESTS_CHANGED == 'true' && !contains(github.event.pull_request.labels.*.name, 'enforce:test') }}
-      skip-flow-tests: ${{ needs.check-what-changed.outputs.ONLY_CPP_TESTS_CHANGED == 'true' && !contains(github.event.pull_request.labels.*.name, 'enforce:test') }}
+      # Component units run on every PR; retain flow filtering for unrelated changes.
+      skip-unit-tests: false
+      skip-flow-tests: ${{ (needs.check-what-changed.outputs.ONLY_CPP_TESTS_CHANGED == 'true' || (needs.check-what-changed.outputs.CODE_CHANGED != 'true' && needs.check-what-changed.outputs.TESTS_CHANGED != 'true')) && !contains(github.event.pull_request.labels.*.name, 'enforce:test') }}
 
   coverage:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    if: ${{ vars.ENABLE_CODE_COVERAGE != 'false' && ((!github.event.pull_request.draft && needs.check-what-changed.outputs.CODE_CHANGED == 'true') || (!github.event.pull_request.draft && needs.check-what-changed.outputs.TESTS_CHANGED == 'true') || contains(github.event.pull_request.labels.*.name, 'enforce:coverage')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # Skipped as a whole for a change confined to .amp/: it has no C, Rust or Python lines to cover.
+    if: ${{ vars.ENABLE_CODE_COVERAGE != 'false' && needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -108,7 +116,8 @@ jobs:
 
   sanitize:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    if: ${{ ((!github.event.pull_request.draft && needs.check-what-changed.outputs.CODE_CHANGED == 'true') || (!github.event.pull_request.draft && needs.check-what-changed.outputs.TESTS_CHANGED == 'true') || contains(github.event.pull_request.labels.*.name, 'enforce:sanitize')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # A change confined to .amp/ runs only the Amp plugin tests, unless the label asks for more.
+    if: ${{ (needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' || contains(github.event.pull_request.labels.*.name, 'enforce:sanitize')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -123,9 +132,9 @@ jobs:
       redis-ref: ${{ needs.get-latest-redis-tag.outputs.tag }}
       test-config: QUICK=1
       rejson-branch: master
-      # Skip a suite this change can't affect, unless enforce:sanitize asks for everything.
-      skip-unit-tests: ${{ needs.check-what-changed.outputs.ONLY_PY_TESTS_CHANGED == 'true' && !contains(github.event.pull_request.labels.*.name, 'enforce:sanitize') }}
-      skip-flow-tests: ${{ needs.check-what-changed.outputs.ONLY_CPP_TESTS_CHANGED == 'true' && !contains(github.event.pull_request.labels.*.name, 'enforce:sanitize') }}
+      # Component units run on every PR; retain flow filtering for unrelated changes.
+      skip-unit-tests: false
+      skip-flow-tests: ${{ (needs.check-what-changed.outputs.ONLY_CPP_TESTS_CHANGED == 'true' || (needs.check-what-changed.outputs.CODE_CHANGED != 'true' && needs.check-what-changed.outputs.TESTS_CHANGED != 'true')) && !contains(github.event.pull_request.labels.*.name, 'enforce:sanitize') }}
 
   # ------------------------------------------------------------------
   # MIRI runs independently — no build artifact reuse possible, and we
@@ -177,12 +186,32 @@ jobs:
     secrets: inherit
     with:
       tool: valgrind
-      platform: ubuntu:noble
+      platform: ubuntu:resolute
       architecture: x86_64
+
+  vecsim:
+    needs: check-what-changed
+    if: ${{ needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' }}
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    uses: ./.github/workflows/task-vecsim-checks.yml
+
+  amp-tests:
+    needs: check-what-changed
+    if: ${{ needs.check-what-changed.outputs.AMP_CHANGED == 'true' }}
+    permissions:
+      contents: read # actions/checkout
+    uses: ./.github/workflows/task-amp-tests.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   pr-validation:
     permissions: {} # aggregation gate: inspects needs.* only
     needs:
+      - vecsim
+      - amp-tests
       - get-latest-redis-tag
       - check-what-changed
       - spellcheck
@@ -196,5 +225,14 @@ jobs:
     runs-on: ubuntu-slim
     if: ${{ !cancelled() }}
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      - name: Configure Tracebit canary credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: sha5oz2y
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: administrator
+          profile-region: us-east-1
+          async: true
+      # VecSim must have run and passed, except for a change confined to .amp/, which skips it.
+      - if: (needs.vecsim.result != 'success' && !(needs.vecsim.result == 'skipped' && needs.check-what-changed.outputs.ONLY_AMP_CHANGED == 'true')) || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1

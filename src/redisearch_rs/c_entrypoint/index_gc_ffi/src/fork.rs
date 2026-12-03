@@ -9,15 +9,38 @@
 
 //! C ABI entrypoints for the Fork GC child and parent orchestration.
 
+use index_gc::liveness::GoneIds;
 use index_gc::{
-    DocExistence, GcError, HandleOutcome,
+    GcError, HandleOutcome,
     fork::cycle::{collect_scanners, handle_scanners},
 };
 use index_spec::IndexSpecReadGuard;
 use tracing::Level;
 use tracing_log_error::log_error;
 
-use crate::{ForkGCError, util::borrow_fork_pipe};
+use crate::util::borrow_fork_pipe;
+
+/// Status code returned by Fork GC parent-side pipe-receive operations.
+#[cheadergen::config(export)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkGCError {
+    /// Data has been collected; more may follow.
+    #[cheadergen(rename = "FORK_GC_COLLECTED")]
+    Collected = 0,
+    /// No more data remains; iteration is complete.
+    #[cheadergen(rename = "FORK_GC_DONE")]
+    Done = 1,
+    /// Pipe error — the child process likely crashed.
+    #[cheadergen(rename = "FORK_GC_CHILD_ERROR")]
+    ChildError = 2,
+    /// Error on the parent side.
+    #[cheadergen(rename = "FORK_GC_PARENT_ERROR")]
+    ParentError = 3,
+    /// The index spec was deleted.
+    #[cheadergen(rename = "FORK_GC_SPEC_DELETED")]
+    SpecDeleted = 4,
+}
 
 /// Scan every Fork GC index kind and send its deltas to the parent process.
 ///
@@ -29,7 +52,7 @@ use crate::{ForkGCError, util::borrow_fork_pipe};
 /// 3. This function should only be called when it has exclusive access to the [`ffi::IndexSpec`].
 /// 4. This function must only be called in a forked GC child, where the spec's
 ///    document table never changes again: the scanners answer existence checks
-///    from a [`DocExistence::snapshot`] of it.
+///    from a [`GoneIds::of_table`] of it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ForkGC_childScanIndexes(gc: *mut ffi::IndexGC, spec: *mut ffi::IndexSpec) {
     // SAFETY: caller guarantees (1).
@@ -42,8 +65,8 @@ pub unsafe extern "C" fn ForkGC_childScanIndexes(gc: *mut ffi::IndexGC, spec: *m
     let guard = unsafe { IndexSpecReadGuard::from_locked(spec) };
 
     // Taken once for all scanners: (4) keeps it right for the whole scan.
-    let docs = DocExistence::snapshot(&guard);
-    collect_scanners(fgc, &guard, &docs);
+    let gone = GoneIds::of_table(&guard);
+    collect_scanners(fgc, &guard, &gone);
 }
 
 /// Consume every Fork GC scanner stream and apply its deltas in the parent.
@@ -68,7 +91,10 @@ pub unsafe extern "C" fn ForkGC_parentHandleFromChild(gc: *mut ffi::IndexGC) -> 
             log_error!(error, level: Level::WARN, "ForkPipe: {scanner}: index spec deleted");
             ForkGCError::SpecDeleted
         }
-        Err((scanner, error @ GcError::ApplyError(_))) => {
+        Err((
+            scanner,
+            error @ (GcError::TargetGone(_) | GcError::ApplyError(_) | GcError::DeletionsUntracked),
+        )) => {
             log_error!(error, level: Level::WARN, "ForkPipe: {scanner}: apply error");
             ForkGCError::ParentError
         }

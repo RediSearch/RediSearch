@@ -218,22 +218,14 @@ fn revalidate_with_an_unread_sibling_does_not_move_the_union_backwards() {
 }
 
 mod via_resume {
+    use crate::resume::assert_paths_agree;
+    use crate::utils::drain_doc_ids as drain;
     use crate::utils::{Mock, MockIteratorError, MockRevalidateResult};
-    use rqe_core::DocId;
     use rqe_iterators::{
         RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, RQEValidateStatus,
-        ResumeOutcome, TypeErasedRQEIterator, UnionFlat, UnionFullFlat, UnionQuickFlat,
+        ResumeOutcome, TypeErasedRQEIterator, UnionFullFlat, UnionQuickFlat,
     };
     use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
-
-    /// Read `it` to completion, collecting the doc ids it yields.
-    fn drain<'index>(it: &mut impl RQEIterator<'index>) -> Vec<DocId> {
-        let mut seen = Vec::new();
-        while let Some(doc) = it.read().expect("read failed") {
-            seen.push(doc.doc_id);
-        }
-        seen
-    }
 
     /// Wrap three mocks as the type-erased children a composite really holds:
     /// their active and suspended forms carry different vtables, which a
@@ -876,7 +868,7 @@ mod via_resume {
         assert_eq!(union.read().unwrap().unwrap().doc_id, 10);
 
         match revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(union)), &guard) {
-            Err(e) => assert!(matches!(e, RQEIteratorError::TimedOut)),
+            Err(e) => assert!(matches!(e, RQEIteratorError::Stopped)),
             Ok(_) => panic!("the failing child's error must reach the caller"),
         }
     }
@@ -904,7 +896,7 @@ mod via_resume {
         assert_eq!(union.read().unwrap().unwrap().doc_id, 10);
 
         match revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(union)), &guard) {
-            Err(e) => assert!(matches!(e, RQEIteratorError::TimedOut)),
+            Err(e) => assert!(matches!(e, RQEIteratorError::Stopped)),
             Ok(_) => panic!("the failing child's error must reach the caller"),
         }
     }
@@ -1288,7 +1280,7 @@ mod via_resume {
             .set_revalidate_result(MockRevalidateResult::Abort);
         let union = stranded(child0, Mock::new([10, 50, 200]));
         match revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(union)), &guard) {
-            Err(e) => assert!(matches!(e, RQEIteratorError::TimedOut)),
+            Err(e) => assert!(matches!(e, RQEIteratorError::Stopped)),
             Ok(_) => panic!("the lagger's failed seek must reach the caller"),
         }
 
@@ -1298,7 +1290,7 @@ mod via_resume {
             .set_revalidate_result(MockRevalidateResult::Abort);
         let mut union = stranded(child0, Mock::new([10, 50, 200]));
         match union.revalidate(&guard) {
-            Err(e) => assert!(matches!(e, RQEIteratorError::TimedOut)),
+            Err(e) => assert!(matches!(e, RQEIteratorError::Stopped)),
             Ok(_) => panic!("the lagger's failed seek must reach the caller"),
         }
     }
@@ -1351,139 +1343,6 @@ mod via_resume {
     // spellings of one transition and must not drift.
     // =========================================================================
 
-    /// The outcome shape the legacy and resume paths share.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Outcome {
-        Ok,
-        Moved,
-        Aborted,
-        Failed,
-    }
-
-    /// What a union publishes as its `current()` right after the transition —
-    /// the result a parent emits on `Moved` or keeps on `Ok` without reading.
-    ///
-    /// Entries are counted rather than identified: the two paths remove an
-    /// aborted child differently, so the same contributor can sit in a
-    /// different slot on each.
-    #[derive(Debug, PartialEq, Eq)]
-    struct Published {
-        doc_id: DocId,
-        freq: u32,
-        field_mask: rqe_core::FieldMask,
-        entries: usize,
-        metrics: usize,
-    }
-
-    fn published<'index>(it: &mut impl RQEIterator<'index>) -> Option<Published> {
-        it.current().map(|r| Published {
-            doc_id: r.doc_id,
-            freq: r.freq,
-            field_mask: r.field_mask,
-            entries: r.as_aggregate().map_or(0, |aggregate| aggregate.len()),
-            metrics: r.metrics.len(),
-        })
-    }
-
-    /// Drive `build()` through the legacy `revalidate` and through
-    /// `suspend`/`resume`, and require both to agree on the outcome, on the
-    /// result published at the new position, *and* on everything read
-    /// afterwards. `what` names the scenario in the failure.
-    #[track_caller]
-    fn assert_paths_agree<'index, const QUICK_EXIT: bool>(
-        what: &str,
-        guard: &index_spec::IndexSpecReadGuard<'index>,
-        build: impl Fn() -> Box<UnionFlat<'index, TypeErasedRQEIterator<'index>, QUICK_EXIT>>,
-    ) {
-        let mut legacy = build();
-        let legacy_outcome = match legacy.revalidate(guard) {
-            Ok(RQEValidateStatus::Ok) => Outcome::Ok,
-            Ok(RQEValidateStatus::Moved { .. }) => Outcome::Moved,
-            Ok(RQEValidateStatus::Aborted) => Outcome::Aborted,
-            Err(_) => Outcome::Failed,
-        };
-        // An aborted or failed iterator is dropped rather than used, so there is
-        // nothing left to read on either path.
-        let (legacy_published, legacy_tail) = match legacy_outcome {
-            Outcome::Ok | Outcome::Moved => (published(&mut *legacy), drain(&mut *legacy)),
-            Outcome::Aborted | Outcome::Failed => (None, Vec::new()),
-        };
-
-        let (resumed_outcome, resumed_published, resumed_tail) = match build()
-            .suspend()
-            .resume(guard)
-        {
-            Ok(ResumeOutcome::Ok(mut it)) => (Outcome::Ok, published(&mut *it), drain(&mut *it)),
-            Ok(ResumeOutcome::Moved(mut it)) => {
-                (Outcome::Moved, published(&mut *it), drain(&mut *it))
-            }
-            Ok(ResumeOutcome::Aborted) => (Outcome::Aborted, None, Vec::new()),
-            Err(_) => (Outcome::Failed, None, Vec::new()),
-        };
-
-        assert_eq!(
-            legacy_outcome, resumed_outcome,
-            "{what}: the two paths disagree on the outcome",
-        );
-        assert_eq!(
-            legacy_published, resumed_published,
-            "{what}: the two paths disagree on the published result",
-        );
-        assert_eq!(
-            legacy_tail, resumed_tail,
-            "{what}: the two paths disagree on what is read afterwards",
-        );
-    }
-
-    /// Every child outcome at every position, for both modes. The position
-    /// matters because the abort/error teardown splits the child list at the
-    /// failing index, and the mode matters because `QUICK_EXIT` takes settle
-    /// branches the full union cannot reach.
-    #[test]
-    fn revalidate_and_resume_agree_on_every_child_outcome() {
-        let outcomes = [
-            MockRevalidateResult::Ok,
-            MockRevalidateResult::Move,
-            MockRevalidateResult::Abort,
-            MockRevalidateResult::TimedOut,
-        ];
-        for position in 0..3 {
-            for outcome in outcomes {
-                let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-                let guard = mock_ctx.spec_read();
-                let build = || {
-                    let child0: Mock<'_, 4> = Mock::new([10, 20, 40, 70]);
-                    let child1: Mock<'_, 4> = Mock::new([10, 30, 50, 80]);
-                    let child2: Mock<'_, 4> = Mock::new([10, 35, 60, 90]);
-                    for (i, data) in [child0.data(), child1.data(), child2.data()]
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        data.set_revalidate_result(if i == position {
-                            outcome
-                        } else {
-                            MockRevalidateResult::Ok
-                        });
-                    }
-                    (child0, child1, child2)
-                };
-                let what = format!("child {position} reports {outcome:?}");
-                assert_paths_agree(&format!("full: {what}"), &guard, || {
-                    let (c0, c1, c2) = build();
-                    let mut it = Box::new(UnionFullFlat::new(boxed_children(c0, c1, c2)));
-                    assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
-                    it
-                });
-                assert_paths_agree(&format!("quick: {what}"), &guard, || {
-                    let (c0, c1, c2) = build();
-                    let mut it = Box::new(UnionQuickFlat::new(boxed_children(c0, c1, c2)));
-                    assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
-                    it
-                });
-            }
-        }
-    }
-
     /// The two exits `revalidate` reaches *before* it looks at any child, and
     /// which `resume` has to reproduce even though it must transition the
     /// children regardless: a union that has already finished, and a union that
@@ -1518,10 +1377,10 @@ mod via_resume {
         }
 
         assert_paths_agree("full, empty", &guard, || {
-            Box::new(UnionFullFlat::new(Vec::new()))
+            Box::new(UnionFullFlat::new(Vec::<TypeErasedRQEIterator<'_>>::new()))
         });
         assert_paths_agree("quick, empty", &guard, || {
-            Box::new(UnionQuickFlat::new(Vec::new()))
+            Box::new(UnionQuickFlat::new(Vec::<TypeErasedRQEIterator<'_>>::new()))
         });
     }
 

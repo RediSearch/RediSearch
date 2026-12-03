@@ -9,6 +9,18 @@ from common import *
 import threading
 import time
 
+@skip(cluster=True)
+def testGcForceInvokeTimeoutArg(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+    # Keep scheduled cycles from competing with the forced cycle under test.
+    env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
+    env.cmd(debug_cmd(), 'GC_WAIT_FOR_JOBS')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000').equal('DONE')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'notanumber').error().contains('Invalid TIMEOUT value')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '-1').error().contains('Invalid TIMEOUT value')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000', '30000').error().contains(
+        'wrong number of arguments')
+
 class TestDebugCommands(object):
 
     def __init__(self):
@@ -31,13 +43,6 @@ class TestDebugCommands(object):
         self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'invalid_idx').error().contains('SEARCH_INDEX_NOT_FOUND')
         self.env.expect(debug_cmd(), 'SET_MONITOR_EXPIRATION', 'invalid_idx').error().contains('SEARCH_INDEX_NOT_FOUND')
 
-    def testGcForceInvokeTimeoutArg(self):
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000').equal('DONE')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'notanumber').error().contains('Invalid TIMEOUT value')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '-1').error().contains('Invalid TIMEOUT value')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000', '30000').error().contains(
-            'wrong number of arguments')
-
     def testGcForceInvokeCompactAllNeedsDiskIndex(self):
         """COMPACT_ALL compacts disk storage, so on a RAM index it is an error."""
         self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'COMPACT_ALL').error().contains(
@@ -55,10 +60,14 @@ class TestDebugCommands(object):
         self.env.assertIn(res, (0, 1, True, False),
                           message=f'expected a boolean, got {res!r}')
 
-    def testDiskLiveSnapshotsIsZeroWithoutDisk(self):
-        """No disk snapshot is ever taken on a RAM index, so the counter stays at zero."""
+    def testDiskLiveQueryViewsIsZeroWithoutDisk(self):
+        """No disk query view is ever opened on a RAM index, so the counter stays at zero.
+
+        The former subcommand name stays registered as an alias.
+        """
+        self.env.expect(debug_cmd(), 'DISK_LIVE_QUERY_VIEWS').equal(0)
         self.env.expect(debug_cmd(), 'DISK_LIVE_SNAPSHOTS').equal(0)
-        self.env.expect(debug_cmd(), 'DISK_LIVE_SNAPSHOTS', 'extra').error().contains(
+        self.env.expect(debug_cmd(), 'DISK_LIVE_QUERY_VIEWS', 'extra').error().contains(
             'wrong number of arguments')
 
     def testDiskStatsRequiresDiskIndex(self):
@@ -81,6 +90,8 @@ class TestDebugCommands(object):
             "DUMP_NUMIDXTREE",
             "DUMP_TAGIDX",
             "INFO_TAGIDX",
+            "INFO_SPARSEIDX",
+            "DUMP_SPARSEIDX",
             "DUMP_GEOMIDX",
             "DUMP_PREFIX_TRIE",
             "IDTODOCID",
@@ -96,6 +107,7 @@ class TestDebugCommands(object):
             "GC_FORCEBGINVOKE",
             "DISK_FLUSH",
             "DISK_FLUSH_NOWAIT",
+            "DISK_LIVE_QUERY_VIEWS",
             "DISK_LIVE_SNAPSHOTS",
             "DISK_PAUSE_BG_WORK",
             "DISK_RESUME_BG_WORK",
@@ -103,6 +115,7 @@ class TestDebugCommands(object):
             "GC_STOP_SCHEDULE",
             "GC_CONTINUE_SCHEDULE",
             "GC_WAIT_FOR_JOBS",
+            "GC_THREADS_ALIVE",
             "GIT_SHA",
             "TTL",
             "TTL_PAUSE",
@@ -157,10 +170,10 @@ class TestDebugCommands(object):
 
         self.env.expect(debug_cmd(), 'help').equal(help_list)
 
-        arity_2_cmds = ['GIT_SHA', 'DUMP_PREFIX_TRIE', 'GC_WAIT_FOR_JOBS', 'DELETE_LOCAL_CURSORS',
+        arity_2_cmds = ['GIT_SHA', 'DUMP_PREFIX_TRIE', 'GC_WAIT_FOR_JOBS', 'GC_THREADS_ALIVE', 'DELETE_LOCAL_CURSORS',
                         'DELETE_LOCAL_COORD_CURSORS', 'SHARD_CONNECTION_STATES',
                         'PAUSE_TOPOLOGY_UPDATER', 'RESUME_TOPOLOGY_UPDATER', 'CLEAR_PENDING_TOPOLOGY', 'INFO', 'INDEXES', 'GET_HIDE_USER_DATA_FROM_LOGS',
-                        'HASH_SUBKEY_NOTIFICATIONS', 'DISK_LIVE_SNAPSHOTS',
+                        'HASH_SUBKEY_NOTIFICATIONS', 'DISK_LIVE_QUERY_VIEWS', 'DISK_LIVE_SNAPSHOTS',
                         'REGISTER_TEST_SCORERS', 'BG_PENDING_REPLIES',
                         'IO_RUNTIME_PENDING_REQUESTS']
         for cmd in [c for c in help_list if c not in arity_2_cmds]:
@@ -428,6 +441,7 @@ def testDumpHNSW(env):
     env.cmd(*['JSON.SET', '_doc2', '$', '{\"v_HNSW\":[3, 3], \"v_HNSW_multi\":[[3, 3], [4, 4]], \"v_flat\":[3, 3]}'])
     env.cmd(*['JSON.SET', '_doc3', '$', '{\"v_HNSW_multi\":[[5, 5], [6, 6]], \"v_flat\":[5, 5]}'])
     env.expect(index_info(env, 'temp-idx')['num_docs'], 3)
+    drain_workers(env)
 
     # Test error handling
     env.expect(debug_cmd(), 'DUMP_HNSW', 'temp-idx').error() \
@@ -1872,8 +1886,8 @@ def test_max_doc_id(env):
 
 @skip(cluster=True)
 def test_dump_deleted_ids(env):
-    """Tests that FT.DEBUG DUMP_DELETED_IDS returns the correct deleted ids.
-    On RAM we have no such notion, so it should always be empty"""
+    """Tests that FT.DEBUG DUMP_DELETED_IDS returns the correct deleted ids: under the default
+    THREAD GC policy a RAM index tracks the IDs it deleted until a GC cycle collects them."""
 
     # Create an index
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
@@ -1891,8 +1905,7 @@ def test_dump_deleted_ids(env):
     # Delete some documents
     env.cmd('DEL', 'doc2', 'doc5', 'doc7')
 
-    # For in-memory indexes, we don't track deleted IDs, so should still be empty
-    env.expect(debug_cmd(), 'DUMP_DELETED_IDS', 'idx').equal([])
+    env.expect(debug_cmd(), 'DUMP_DELETED_IDS', 'idx').equal([3, 6, 8])
 
     # Test error handling - wrong arity
     env.expect(debug_cmd(), 'DUMP_DELETED_IDS').error().contains('wrong number of arguments')

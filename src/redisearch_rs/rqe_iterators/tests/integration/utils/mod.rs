@@ -7,6 +7,16 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#![expect(dead_code, reason = "helpers shared by separate test binaries")]
+#![allow(
+    unused_imports,
+    reason = "each test binary uses a different subset of these fixture re-exports"
+)]
+
+redis_mock::mock_or_stub_missing_redis_c_symbols!();
+extern crate redisearch_rs;
+
+pub(crate) mod blocked;
 mod mock_enterprise_iterators;
 mod mock_iterator;
 mod wildcard_helper;
@@ -15,7 +25,9 @@ pub(crate) use mock_iterator::{Mock, MockData, MockIteratorError, MockRevalidate
 pub(crate) use wildcard_helper::WildcardHelper;
 
 use index_result::RSIndexResult;
-use rqe_iterators::{IteratorType, RQEIterator, RQEIteratorError, SkipToOutcome};
+use rqe_iterators::{
+    IteratorType, RQEIterator, RQEIteratorError, SkipToOutcome, TypeErasedRQEIterator,
+};
 
 /// A mock iterator that produces results with a specific [`FieldMask`](inverted_index::FieldMask).
 ///
@@ -138,6 +150,17 @@ pub(crate) fn drain_doc_ids<'index, I: RQEIterator<'index>>(it: &mut I) -> Vec<D
     docs
 }
 
+/// Create `n` type-erased [`Mock`] children, the `i`-th (1-based) holding the
+/// single document `i`.
+pub(crate) fn erased_single_doc_children(n: DocId) -> Vec<TypeErasedRQEIterator<'static>> {
+    (1..=n)
+        .map(|doc_id| {
+            let child: Mock<'_, 1> = Mock::new([doc_id]);
+            TypeErasedRQEIterator::new(Box::new(child))
+        })
+        .collect()
+}
+
 /// Create a single [`Mock`] child and return it as a boxed trait object
 /// together with a handle to its [`MockData`].
 pub(crate) fn create_mock_1<const N: usize>(
@@ -185,6 +208,15 @@ pub(crate) fn create_union_children(
     num_children: usize,
     base_result_set: &[u64],
 ) -> (Vec<Box<dyn RQEIterator<'static>>>, Vec<DocId>) {
+    // Keep a sparse tail and overlapping multiples, without quadratic rewind/seek
+    // work over long lists under interpretation. The child-count cases stay intact.
+    #[cfg(miri)]
+    let base_result_set = &base_result_set
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i < 3 || i + 1 == base_result_set.len())
+        .map(|(_, &id)| id)
+        .collect::<Vec<_>>();
     let mut expected = BTreeSet::new();
     let children: Vec<Box<dyn RQEIterator<'static>>> = (1..=num_children)
         .map(|i| {

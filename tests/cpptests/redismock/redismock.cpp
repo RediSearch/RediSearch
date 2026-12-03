@@ -27,7 +27,9 @@
 #include <sys/wait.h>
 #include <climits>
 #include <cassert>
+#include <atomic>
 #include <mutex>
+#include <thread>
 
 #define __ignore__(X) \
     do { \
@@ -37,6 +39,9 @@
     } while(0)
 
 static std::mutex RMCK_GlobalLock;
+// Owner of RMCK_GlobalLock. Real Redis crashes on an Unlock without a matching Lock on the same
+// thread (newer Enterprise builds read the current client in it), so the mock does too.
+static std::atomic<std::thread::id> RMCK_GlobalLockOwner{};
 
 // KeyMeta mock storage
 static std::map<std::string, std::map<RedisModuleKeyMetaClassId, uint64_t>> keyMetaStorage;
@@ -46,6 +51,7 @@ static RedisModuleKeyMetaClassId nextClassId = 1;
 static std::set<std::pair<std::string, RedisModuleKeyMetaClassId>> keyMetaDirty;
 static std::map<RedisModuleKeyMetaClassId, RedisModuleKeyMetaClassConfig> classConfigs;
 static std::map<std::string, RedisModuleKeyMetaClassId> classNames;
+static std::map<RedisModuleKeyMetaClassId, int> classVersions;
 
 std::string HashValue::Key::makeKey() const {
   if (flags & REDISMODULE_HASH_CFIELDS) {
@@ -176,6 +182,9 @@ RedisModuleString **HashValue::kvarray(RedisModuleCtx *allocctx) const {
 }
 
 RedisModuleKey *RMCK_OpenKey(RedisModuleCtx *ctx, RedisModuleString *s, int mode) {
+  if (!(mode & REDISMODULE_OPEN_KEY_ACCESS_TRIMMED) && ctx->db->trimmed.count(*s)) {
+    return NULL;
+  }
   // Look up in db:
   Value *vv = ctx->db->get(s);
   // Always return a valid key handle, matching real Redis behavior.
@@ -1165,10 +1174,24 @@ void RMCK_AutoMemory(RedisModuleCtx *ctx) {
 
 void RMCK_ThreadSafeContextLock(RedisModuleCtx *) {
   RMCK_GlobalLock.lock();
+  RMCK_GlobalLockOwner = std::this_thread::get_id();
 }
 
 void RMCK_ThreadSafeContextUnlock(RedisModuleCtx *) {
+  if (RMCK_GlobalLockOwner != std::this_thread::get_id()) {
+    fprintf(stderr, "redismock: ThreadSafeContextUnlock without a matching Lock on this thread\n");
+    abort();
+  }
+  RMCK_GlobalLockOwner = std::thread::id{};
   RMCK_GlobalLock.unlock();
+}
+
+int RMCK_ThreadSafeContextTryLock(RedisModuleCtx *) {
+  if (!RMCK_GlobalLock.try_lock()) {
+    return REDISMODULE_ERR;
+  }
+  RMCK_GlobalLockOwner = std::this_thread::get_id();
+  return REDISMODULE_OK;
 }
 
 static RedisModuleCallReply *RMCK_CallSet(RedisModuleCtx *ctx, const char *cmd, const char *fmt,
@@ -1682,11 +1705,16 @@ static RedisModuleKeyMetaClassId RMCK_CreateKeyMetaClass(RedisModuleCtx *ctx,
                                                          int encver,
                                                          RedisModuleKeyMetaClassConfig *config) {
   REDISMODULE_NOT_USED(ctx);
-  REDISMODULE_NOT_USED(encver);
   RedisModuleKeyMetaClassId classId = nextClassId++;
   classConfigs[classId] = *config;
   classNames[name] = classId;
+  classVersions[classId] = encver;
   return classId;
+}
+
+int RMCK_GetKeyMetaClassVersion(RedisModuleKeyMetaClassId classId) {
+  auto it = classVersions.find(classId);
+  return it == classVersions.end() ? -1 : it->second;
 }
 
 static int RMCK_GetKeyMeta(RedisModuleKeyMetaClassId class_id,
@@ -1926,6 +1954,7 @@ static void registerApis() {
   REGISTER_API(FreeThreadSafeContext);
   REGISTER_API(ThreadSafeContextLock);
   REGISTER_API(ThreadSafeContextUnlock);
+  REGISTER_API(ThreadSafeContextTryLock);
   REGISTER_API(StringCompare);
   REGISTER_API(AutoMemory);
   REGISTER_API(ExportSharedAPI);

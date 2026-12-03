@@ -33,7 +33,9 @@ impl<'a> RLookup<'a> {
     /// - it is not a multi-value field: one whose JSON path can match several
     ///   values (the field spec's `multiValue`);
     /// - an earlier step put a value of its own under that name, such as an
-    ///   `APPLY` result or a `LOAD` alias of another field.
+    ///   `APPLY` result or a `LOAD` alias of another field;
+    /// - the lookup has no room for another key, which resolving as usual
+    ///   reports.
     pub fn get_key_all_values(&mut self, field_name: &CStr) -> Option<(&RLookupKey<'a>, bool)> {
         let (slot, is_new) = self.get_key_all_values_slot(field_name)?;
         Some((self.keys.get(slot)?, is_new))
@@ -91,7 +93,7 @@ impl<'a> RLookup<'a> {
         key.update_from_field_spec(fs);
         key.flags
             .remove(RLookupKeyFlag::SvSrc | RLookupKeyFlag::ValAvailable);
-        Some((self.keys.push_slot(key), true))
+        self.keys.push(key).map(|slot| (slot, true))
     }
 }
 

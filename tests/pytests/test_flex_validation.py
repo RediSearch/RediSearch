@@ -116,17 +116,26 @@ def test_valid_flex_arguments(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
+def test_flex_storage_flag_arguments(env):
+    """NOOFFSETS and NOFIELDS are accepted in Flex mode and reported by FT.INFO"""
+    # NOOFFSETS also drops byte offsets, so FT.INFO reports NOHL with it, as in RAM.
+    for name, args, expected in [
+            ('idx_nooffsets', ['NOOFFSETS'], ['NOOFFSETS', 'NOHL']),
+            ('idx_nofields', ['NOFIELDS'], ['NOFIELDS']),
+            ('idx_both', ['NOOFFSETS', 'NOFIELDS'], ['NOFIELDS', 'NOOFFSETS', 'NOHL'])]:
+        env.expect('FT.CREATE', name, 'ON', 'HASH', 'SKIPINITIALSCAN', *args,
+                   'SCHEMA', 'field', 'TEXT').ok()
+        options = to_dict(env.cmd('FT.INFO', name))['index_options']
+        env.assertEqual(sorted(options), sorted(expected), message=name)
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
 def test_unsupported_flex_arguments(env):
     """Test that unsupported FT.CREATE arguments fail in Flex mode"""
     # Test unsupported arguments that are valid in regular mode
-    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'NOOFFSETS', 'SCHEMA', 'field', 'TEXT') \
-        .error().contains('Unsupported argument for Flex index: `NOOFFSETS`')
-
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'NOHL', 'SCHEMA', 'field', 'TEXT') \
         .error().contains('Unsupported argument for Flex index: `NOHL`')
-
-    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'NOFIELDS', 'SCHEMA', 'field', 'TEXT') \
-        .error().contains('Unsupported argument for Flex index: `NOFIELDS`')
 
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'NOFREQS', 'SCHEMA', 'field', 'TEXT') \
         .error().contains('Unsupported argument for Flex index: `NOFREQS`')
@@ -165,37 +174,95 @@ def test_on_json_is_supported(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_disk_json_rejects_multi_value_jsonpath(env):
-    """Test that disk validation rejects non-single JSONPath fields"""
+def test_disk_json_rejects_multi_value_vector_jsonpath(env):
+    """Test that disk validation rejects a dynamic JSONPath for a VECTOR field"""
+    # A field rejected after an accepted one leaves no index behind.
     env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
-               '$.field[*]', 'AS', 'field', 'TEXT') \
-        .error().contains('Disk JSON index supports only single-value JSONPath fields')
+               '$.a[*]', 'AS', 't', 'TEXT',
+               '$.a[*]', 'AS', 'vec', 'VECTOR', 'HNSW', '14',
+               'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
+               'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE') \
+        .error().contains('Disk index does not support multi-value vectors')
+    env.expect('FT.INFO', 'idx').error().contains('Index not found')
+
+    # The vector parser rejects a dynamic path before the JSONPath check runs.
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vec[*]', 'AS', 'vec', 'VECTOR', 'HNSW', '14',
+               'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
+               'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE') \
+        .error().contains('Disk index does not support multi-value vectors')
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vec[*]', 'AS', 'vec', 'VECTOR', 'HNSW', '14',
+               'TYPE', 'FLOAT64', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
+               'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE') \
+        .error().contains('Disk index does not support multi-value vectors')
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
 
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_disk_json_ingestion_rejects_array_payload_for_single_path_field(env):
-    """Valid disk JSON schema should be created, but array payload ingestion should fail."""
+def test_disk_json_accepts_multi_value_text_tag_numeric_and_geo_jsonpath(env):
+    """Test that disk validation accepts dynamic JSONPaths for TEXT, TAG, NUMERIC and GEO
+    fields, but not invalid ones"""
+    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.words[*]', 'AS', 'words', 'TEXT', '$..name', 'AS', 'name', 'TEXT').ok()
+    env.expect('FT.CREATE', 'idx_twice', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.words[*]', 'AS', 'w1', 'TEXT', '$.words[*]', 'AS', 'w2', 'TEXT').ok()
+    env.expect('FT.CREATE', 'idx_tag', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.tags[*]', 'AS', 'tags', 'TAG', '$..label', 'AS', 'label', 'TAG').ok()
+    env.expect('FT.CREATE', 'idx_text_tag', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.a[*]', 'AS', 't', 'TEXT', '$.a[*]', 'AS', 'g', 'TAG').ok()
+    env.expect('FT.CREATE', 'idx_numeric', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.prices[*]', 'AS', 'prices', 'NUMERIC', '$..amount', 'AS', 'amount',
+               'NUMERIC').ok()
+    env.expect('FT.CREATE', 'idx_text_tag_numeric', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.a[*]', 'AS', 't', 'TEXT', '$.a[*]', 'AS', 'g', 'TAG',
+               '$.a[*]', 'AS', 'n', 'NUMERIC').ok()
+    env.expect('FT.CREATE', 'idx_geo', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.locs[*]', 'AS', 'locs', 'GEO', '$..loc', 'AS', 'loc', 'GEO').ok()
+    env.expect('FT.CREATE', 'idx_text_tag_geo', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.a[*]', 'AS', 't', 'TEXT', '$.a[*]', 'AS', 'g', 'TAG',
+               '$.a[*]', 'AS', 'l', 'GEO').ok()
+
+    # Without an alias, only the disk validation rejects a path that failed to compile.
+    for field_type in ['TEXT', 'TAG', 'NUMERIC', 'GEO']:
+        env.expect('FT.CREATE', f'idx_bad_{field_type}', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+                   '$.words[', field_type) \
+            .error().contains('Invalid JSONPath')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_disk_json_ingestion_accepts_multi_value_text_tag_numeric_and_geo(env):
+    """Test that disk validation lets multi-value TEXT, TAG, NUMERIC and GEO content through at
+    load, both from a dynamic JSONPath and from an array at a single path."""
 
     env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'PREFIX', '1', 'doc:',
-               'SCHEMA', '$.name', 'AS', 'name', 'TEXT').ok()
+               'SCHEMA', '$.words[*]', 'AS', 'words', 'TEXT', '$.name', 'AS', 'name', 'TEXT',
+               '$.tags[*]', 'AS', 'tags', 'TAG', '$.color', 'AS', 'color', 'TAG',
+               '$.prices[*]', 'AS', 'prices', 'NUMERIC', '$.sizes', 'AS', 'sizes',
+               'NUMERIC', '$.locs[*]', 'AS', 'locs', 'GEO', '$.loc', 'AS', 'loc', 'GEO').ok()
+
+    env.expect('JSON.SET', 'doc:1', '$',
+               '{"words":["red","blue"],"name":["alice","bob"],'
+               '"tags":["news","sports"],"color":["green","yellow"],'
+               '"prices":[5,15],"sizes":[3,7],'
+               '"locs":["1,2","30,40"],"loc":["5,6","50,60"]}').ok()
 
     errs = index_errors(env, 'idx')
     env.assertEqual(int(errs['indexing failures']), 0)
 
-    env.expect('JSON.SET', 'doc:1', '$', '{"name":["a","b"]}').ok()
-
-    errs = index_errors(env, 'idx')
-    env.assertEqual(int(errs['indexing failures']), 1)
-    env.assertContains('Disk JSON index supports JSON array values only for VECTOR fields',
-                       errs['last indexing error'])
-
-    env.expect('FT.SEARCH', 'idx', '@name:a', 'NOCONTENT').equal([0])
-    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([0])
-
-    # Valid scalar value should be indexed after the failed attempt.
-    env.expect('JSON.SET', 'doc:1', '$.name', '"alice"').ok()
-    env.expect('FT.SEARCH', 'idx', '@name:alice', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@words:blue', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@name:bob', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@tags:{sports}', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@color:{yellow}', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@prices:[15 15]', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@sizes:[7 7]', 'NOCONTENT').equal([1, 'doc:1'])
+    # A radius around the second point only, so a doc indexed with its first point alone
+    # would not match.
+    env.expect('FT.SEARCH', 'idx', '@locs:[30 40 1 km]', 'NOCONTENT').equal([1, 'doc:1'])
+    env.expect('FT.SEARCH', 'idx', '@loc:[50 60 1 km]', 'NOCONTENT').equal([1, 'doc:1'])
 
 
 @skip(cluster=True)
@@ -330,6 +397,30 @@ def test_flex_aggregate_allows_sortby(env):
     env.expect('FT.AGGREGATE', 'idx', '*', 'SORTBY', '2', '@t', 'ASC').noError()
     env.expect('FT.AGGREGATE', 'idx', '*', 'SORTBY', '4', '@t', 'ASC', '@u', 'DESC') \
         .noError()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_allows_slop_and_inorder(env):
+    _create_flex_search(env)
+
+    for args in (['SLOP', '0'], ['INORDER'], ['SLOP', '0', 'INORDER']):
+        env.expect('FT.SEARCH', 'idx', 'hello world', 'NOCONTENT', *args) \
+            .equal([1, 'doc:1'])
+        env.expect('FT.AGGREGATE', 'idx', 'hello world', *args,
+                   'GROUPBY', '0', 'REDUCE', 'COUNT', '0', 'AS', 'n') \
+            .equal([1, ['n', '1']])
+        env.expect('FT.PROFILE', 'idx', 'SEARCH', 'QUERY', 'hello world',
+                   'NOCONTENT', *args).noError()
+        env.expect('FT.PROFILE', 'idx', 'AGGREGATE', 'QUERY', 'hello world',
+                   *args).noError()
+
+    # The arguments are applied, not just accepted.
+    env.expect('FT.SEARCH', 'idx', 'world hello', 'NOCONTENT', 'INORDER') \
+        .equal([0])
+    env.expect('FT.AGGREGATE', 'idx', 'world hello', 'INORDER',
+               'GROUPBY', '0', 'REDUCE', 'COUNT', '0', 'AS', 'n') \
+        .equal([0])
 
 
 @skip(cluster=True)
@@ -477,8 +568,7 @@ def test_flex_disk_hnsw_rerank_value(env):
 @skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_disk_hnsw_float16(env):
-    # MOD-15148: disk HNSW vector indexes accept FLOAT16 in addition to FLOAT32,
-    # while every other element type is still rejected. Creation only.
+    # Disk HNSW accepts FLOAT16, FLOAT32 and FLOAT64. Creation only.
     env.expect(
         'FT.CREATE', 'idx_fp16', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
         'v', 'VECTOR', 'HNSW', '14',
@@ -504,8 +594,17 @@ def test_flex_disk_hnsw_float16(env):
         'RERANK', 'TRUE',
     ).ok()
 
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    env.expect(
+        'FT.CREATE', 'idx_fp64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+        'v', 'VECTOR', 'HNSW', '14',
+        'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2',
+        'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE',
+    ).ok()
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+
     # Unsupported element types are still rejected on disk.
-    for vec_type in ('FLOAT64', 'BFLOAT16', 'INT8', 'UINT8'):
+    for vec_type in ('BFLOAT16', 'INT8', 'UINT8'):
         env.expect(
             'FT.CREATE', f'idx_{vec_type.lower()}', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
             'v', 'VECTOR', 'HNSW', '14',
@@ -905,16 +1004,6 @@ def test_flex_blocks_suggest_commands(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_blocks_slop_argument(env):
-    """Test that SLOP argument is blocked in Redis Flex"""
-    _create_flex_search(env)
-
-    env.expect('FT.SEARCH', 'idx', 'hello world', 'NOCONTENT', 'SLOP', '1') \
-        .error().contains('SLOP is not supported in Redis Flex')
-
-
-@skip(cluster=True)
-@with_simulate_in_flex(True)
 def test_flex_blocks_drop_and_dropindex_dd(env):
     """Test that FT.DROP and FT.DROPINDEX with DD are not supported in Flex mode"""
     _create_flex_search(env)
@@ -929,16 +1018,6 @@ def test_flex_blocks_drop_and_dropindex_dd(env):
 
     # FT.DROPINDEX without DD should work
     env.expect('FT.DROPINDEX', 'idx').ok()
-
-
-@skip(cluster=True)
-@with_simulate_in_flex(True)
-def test_flex_blocks_inorder_argument(env):
-    """Test that INORDER argument is blocked in Redis Flex"""
-    _create_flex_search(env)
-
-    env.expect('FT.SEARCH', 'idx', 'hello world', 'NOCONTENT', 'INORDER') \
-        .error().contains('INORDER is not supported in Redis Flex')
 
 
 @skip(cluster=True)
@@ -1115,14 +1194,13 @@ def test_flex_blocks_deprecated_get_commands(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_blocks_tagvals_command(env):
-    """Test that FT.TAGVALS is blocked in Redis Flex"""
+def test_flex_allows_tagvals_command(env):
+    """Test that FT.TAGVALS is allowed in Flex validation mode"""
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN',
                'SCHEMA', 'tag_field', 'TAG').ok()
     env.expect('HSET', 'doc:1', 'tag_field', 'value1').equal(1)
 
-    env.expect('FT.TAGVALS', 'idx', 'tag_field') \
-        .error().contains('FT.TAGVALS is not supported in Redis Flex')
+    env.expect('FT.TAGVALS', 'idx', 'tag_field').equal(['value1'])
 
 
 @skip(cluster=True)
@@ -1142,22 +1220,22 @@ def _create_flex_tag(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_blocks_tag_prefix_query(env):
-    """Test that prefix queries on TAG fields are blocked in Flex mode"""
+def test_flex_allows_tag_prefix_query(env):
+    """Test that TAG prefix queries are allowed in Flex validation mode"""
     _create_flex_tag(env)
 
     env.expect('FT.SEARCH', 'idx', '@tag:{hel*}', 'NOCONTENT') \
-        .error().contains('TAG prefix/suffix/infix queries are not supported on Flex indexes')
+        .equal([1, 'doc:1'])
 
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_blocks_tag_wildcard_query(env):
-    """Test that wildcard pattern queries on TAG fields are blocked in Flex mode"""
+def test_flex_allows_tag_wildcard_query(env):
+    """Test that TAG wildcard queries are allowed in Flex validation mode"""
     _create_flex_tag(env)
 
     env.expect('FT.SEARCH', 'idx', "@tag:{w'hel*o'}", 'NOCONTENT', 'DIALECT', '2') \
-        .error().contains('TAG wildcard queries are not supported on Flex indexes')
+        .equal([1, 'doc:1'])
 
 
 @skip(cluster=True)
@@ -1177,3 +1255,32 @@ def test_flex_blocks_synonym_commands(env):
     # FT.SYNADD is deprecated and blocked (returns different error but should be blocked)
     env.expect('FT.SYNADD', 'idx', 'hello', 'hi') \
         .error().contains('FT.SYNADD is not supported in Redis Flex')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_float64_admission_is_independent(env):
+    params = ['TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2',
+              'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE']
+    env.expect('CONFIG', 'SET', 'search-disk-sq8-enabled', 'yes').ok()
+    env.expect('CONFIG', 'GET', 'search-disk-float64-enabled').equal(
+        ['search-disk-float64-enabled', 'no'])
+    env.expect('FT.CREATE', 'denied', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'safe', 'TEXT', 'v', 'VECTOR', 'HNSW', len(params), *params).error().contains(
+        'Disk FLOAT64 is disabled; enable search-disk-float64-enabled '
+        'only after all receivers support it')
+    env.expect('FT.INFO', 'denied').error().contains('Index not found')
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    env.expect('FT.CREATE', 'allowed', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'HNSW', len(params), *params).ok()
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    env.expect('FT.CREATE', 'denied_again', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'HNSW', len(params), *params).error().contains('Disk FLOAT64 is disabled')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(False)
+def test_ram_float64_ignores_disk_admission(env):
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    env.expect('FT.CREATE', 'ram_fp64', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
+               'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()

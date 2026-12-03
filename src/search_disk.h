@@ -101,11 +101,14 @@ void SearchDisk_ReleaseCreateFailure(void);
  *        without SST persistence to ensure stale data is cleared)
  * @param c_index_spec Pointer to the C IndexSpec used as private callback data for
  *        compaction. Must outlive the returned RedisSearchDiskIndexSpec.
+ * @param status Receives the disk layer's reason when the open fails and it has one; left
+ *        clear otherwise. May be NULL.
  * @return Pointer to the index, or NULL if it does not exist
  */
-RedisSearchDiskIndexSpec *SearchDisk_OpenIndex(
-    RedisModuleCtx *ctx, const HiddenString *indexName, const char *obfuscatedName,
-    DocumentType type, bool deleteBeforeOpen, IndexSpec *c_index_spec);
+RedisSearchDiskIndexSpec *SearchDisk_OpenIndex(RedisModuleCtx *ctx, const HiddenString *indexName,
+                                               const char *obfuscatedName, DocumentType type,
+                                               bool deleteBeforeOpen, IndexSpec *c_index_spec,
+                                               QueryError *status);
 
 /**
  * @brief Mark an index for deletion, the index will be deleted from the disk only after SearchDisk_CloseIndex is called
@@ -135,9 +138,18 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec);
 /**
  * @brief Close an index, **Important** must be called once and only once for every index
  *
+ * Safe to call from any thread, including after the disk context was closed at shutdown: the last
+ * reference of a dropped index can be released by a worker that outlives it. In that case the index
+ * is not closed and, if it was marked for deletion, its files are not destroyed. The leftover is
+ * reclaimed by the startup cleanup of the storage (or, after a hot restart, as an unclaimed
+ * database), not by this call.
+ *
  * @param index Pointer to the index to close
+ * @return true if the index was closed; false if the disk context was already closed, in which
+ *         case the index handle is leaked and everything it may reference, such as the owning
+ *         IndexSpec, must stay allocated
  */
-void SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index);
+bool SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index);
 
 /**
  * @brief Save the disk-related data of the index to the rdb file
@@ -230,6 +242,9 @@ ResultProcessor *SearchDisk_NewAsyncLoaderResultProcessor(RedisSearchCtx *sctx, 
  */
 void SearchDisk_AsyncLoader_SetSyncCtx(ResultProcessor *rp, QueryRequest *request);
 
+/** See BasicDiskAPI.asyncLoaderGetAsyncWaitTime. */
+uint64_t SearchDisk_AsyncLoader_GetAsyncWaitTime(ResultProcessor *rp);
+
 // Index API wrappers
 
 /**
@@ -269,30 +284,22 @@ bool SearchDisk_IndexMissingFields(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec
                                    SearchDiskWriteBatchHandle *batch, const t_fieldIndex *fields,
                                    size_t numFields, t_docId docId);
 
-/** Open missing postings using sctx's query snapshot. See IndexDiskAPI.newMissingIterator. */
+/** Open missing postings through sctx's query read view. See IndexDiskAPI.newMissingIterator. */
 QueryIterator *SearchDisk_NewMissingIterator(RedisSearchDiskIndexSpec *index,
                                              const RedisSearchCtx *sctx, t_fieldIndex fieldIndex,
                                              QueryError *status);
 
 /**
- * @brief Stage a numeric value for a document on a write batch.
+ * @brief Stage every numeric value of a document's field on a write batch.
  *
- * Called once per `(doc, value)`. Multi-value numeric fields loop in the
- * OSS bulk indexer. The write is not durable until `batch` is committed via
- * `SearchDisk_CommitWriteBatch`.
- *
- * The CF is created and registered with Redis BigModule via `ctx` on the
- * first call per field, mirroring `SearchDisk_IndexTags`.
- *
- * @param ctx Redis module context for BigModule APIs (used to register new CFs)
- * @param index Pointer to the index
- * @param batch Open write batch the numeric write is staged into
- * @param docId Document ID to index
- * @param value Numeric value to associate with the document
- * @param fieldIndex Field index for the numeric field
- * @return true if successful, false otherwise
+ * The contract, including what a `false` return leaves staged, is
+ * `IndexDiskAPI.indexNumerics`. The writes are not durable until `batch` is
+ * committed via `SearchDisk_CommitWriteBatch`.
  */
-bool SearchDisk_IndexNumeric(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, t_docId docId, double value, t_fieldIndex fieldIndex);
+bool SearchDisk_IndexNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                              SearchDiskWriteBatchHandle *batch, const double *values,
+                              size_t numValues, t_docId docId, t_fieldIndex fieldIndex,
+                              FieldType fieldType);
 
 /**
  * @brief Open a new write batch bound to the given disk index.
@@ -345,13 +352,16 @@ void SearchDisk_FreeWriteBatch(SearchDiskWriteBatchHandle *batch);
  * @brief Delete a document by its doc ID directly, removing it from the doc table and marking its ID as deleted
  *
  * Used by the metadata unlink callback where the docId is already known.
- *
- * @param handle Handle to the document table
- * @param docId Document ID to delete
- * @param oldLen Optional pointer to receive the old document length (can be NULL)
- * @return true if the document was found and deleted, false if not found
+ * Parameters and result are those of `IndexDiskAPI.deleteDocumentById`.
  */
-bool SearchDisk_DeleteDocumentById(RedisSearchDiskIndexSpec *handle, t_docId docId, uint32_t *oldLen);
+bool SearchDisk_DeleteDocumentById(RedisSearchDiskIndexSpec *handle, t_docId docId, const char *key, size_t keyLen);
+
+/**
+ * @brief Read a document's length from its doc-table row
+ *
+ * Parameters and result are those of `IndexDiskAPI.getDocumentLength`.
+ */
+bool SearchDisk_GetDocumentLength(RedisSearchDiskIndexSpec *handle, t_docId docId, uint32_t *docLen);
 
 /**
  * @brief Run a GC compaction cycle on the disk index
@@ -368,82 +378,84 @@ bool SearchDisk_DeleteDocumentById(RedisSearchDiskIndexSpec *handle, t_docId doc
  *
  * On return, `stats` is populated with per-cycle counters
  * (see `DiskGCRunStats` in `search_disk_api.h`). Caller MUST zero-initialize
- * `stats` before the call.
+ * `stats` before the call. See `DiskGCRunResult` for recoverable failure handling.
  *
  * @param index Pointer to the disk index
  * @param stats Caller-allocated, zero-initialized stats out-parameter
  *              (MUST NOT be NULL; RS_ASSERT)
  */
-void SearchDisk_RunGC(RedisSearchDiskIndexSpec *index, DiskGCRunStats *stats);
+DiskGCRunResult SearchDisk_RunGC(RedisSearchDiskIndexSpec *index, DiskGCRunStats *stats);
 
 /**
  * @brief Create an IndexIterator for a term in the inverted index
  *
  * This function creates a full IndexIterator that wraps the disk API and can be used
  * in RediSearch query execution pipelines. It allocates the RSQueryTerm internally
- * and handles cleanup on failure. The disk snapshot is taken from `sctx->diskSnapshot`
- * (which must be non-NULL), so the same snapshot is shared by every iterator created
- * during one query without having to thread it through each call site.
+ * and handles cleanup on failure. The per-query read view is taken from `sctx->diskQueryView`
+ * (which must be non-NULL), so every iterator created during one query shares it without
+ * having to thread it through each call site.
  *
  * @param index Pointer to the index
- * @param sctx Search context whose `diskSnapshot` field selects the read view. The
- *             `diskSnapshot` field is required to be non-NULL.
+ * @param sctx Search context whose `diskQueryView` field carries the query's read view. The
+ *             `diskQueryView` field is required to be non-NULL.
  * @param tok Pointer to the token (contains term string) (token information is copied into the term, caller keeps ownership of the token)
  * @param tokenId Token ID for the term
  * @param fieldMask Field mask indicating which fields are present
  * @param weight Weight for the term (used in scoring)
+ * @param numDocs The term's document count from the terms trie, reported as the iterator's estimate
  * @param idf Inverse document frequency for the term
  * @param bm25_idf BM25 inverse document frequency for the term
  * @param needsOffsets Whether the query needs term offset data (for scoring or phrase matching)
  * @param status QueryError to populate with the cause when creation fails (may be NULL)
  * @return Pointer to the IndexIterator, or NULL on error
  */
-QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, RSToken *tok, int tokenId, t_fieldMask fieldMask, double weight, double idf, double bm25_idf, bool needsOffsets, QueryError *status);
+QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, RSToken *tok, int tokenId, t_fieldMask fieldMask, double weight, size_t numDocs, double idf, double bm25_idf, bool needsOffsets, QueryError *status);
 
 /**
  * @brief Create a tag IndexIterator for a specific tag value
  *
  * This function creates a tag IndexIterator that wraps the disk API and can be used
- * in RediSearch query execution pipelines. The disk snapshot is taken from
- * `sctx->diskSnapshot` (which must be non-NULL).
+ * in RediSearch query execution pipelines. The per-query read view is taken from
+ * `sctx->diskQueryView` (which must be non-NULL).
  *
  * @param index Pointer to the index
- * @param sctx Search context whose `diskSnapshot` field selects the read view. The
- *             `diskSnapshot` field is required to be non-NULL.
+ * @param sctx Search context whose `diskQueryView` field carries the query's read view. The
+ *             `diskQueryView` field is required to be non-NULL.
  * @param tok Pointer to the token (contains tag value string)
  * @param fieldIndex Field index for the tag field
  * @param weight Weight for the term (used in scoring)
  * @param status QueryError to populate with the cause when creation fails (may be NULL)
  * @return Pointer to the IndexIterator, or NULL on error
  */
-QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, t_fieldIndex fieldIndex, double weight, QueryError *status);
+QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status);
 
 /**
- * @brief Take a point-in-time snapshot of the disk database for this index.
+ * @brief Open a per-query read view of this index.
  *
- * The returned snapshot can be passed to the iterator-creation wrappers so that all
- * iterators created during one query observe the same database state. Must be released
- * by `SearchDisk_FreeSnapshot` after every iterator created from it has been freed.
+ * The returned handle is stored on the query's search context and passed to the
+ * iterator-creation and metadata-read wrappers, so they all agree on which documents the
+ * query can see. Must be released by `SearchDisk_FreeQueryView` according to the lifetime
+ * contract in `IndexDiskAPI.createQueryView`.
  *
  * @param index Pointer to the index spec
- * @return Snapshot handle, or NULL on error
+ * @return View handle, or NULL on error
  */
-RedisSearchDiskSnapshot* SearchDisk_CreateSnapshot(RedisSearchDiskIndexSpec *index);
+RedisSearchDiskQueryView* SearchDisk_CreateQueryView(RedisSearchDiskIndexSpec *index);
 
 /**
- * @brief Release a snapshot previously returned by `SearchDisk_CreateSnapshot`.
+ * @brief Release a read view previously returned by `SearchDisk_CreateQueryView`.
  *
- * Safe to call with NULL (no-op). After this call, the snapshot pointer must not be used.
+ * Safe to call with NULL (no-op). After this call, the handle must not be used.
  *
- * @param snapshot Snapshot handle returned by `SearchDisk_CreateSnapshot`
+ * @param view View handle returned by `SearchDisk_CreateQueryView`
  */
-void SearchDisk_FreeSnapshot(RedisSearchDiskSnapshot *snapshot);
+void SearchDisk_FreeQueryView(RedisSearchDiskQueryView *view);
 
 /**
- * @brief Number of snapshots created by `SearchDisk_CreateSnapshot` and not yet released
- * by `SearchDisk_FreeSnapshot`, across all indexes.
+ * @brief Number of read views opened by `SearchDisk_CreateQueryView` and not yet released
+ * by `SearchDisk_FreeQueryView`, across all indexes.
  */
-size_t SearchDisk_GetLiveSnapshotCount(void);
+size_t SearchDisk_GetLiveQueryViewCount(void);
 
 // DocTable API wrappers
 
@@ -458,23 +470,25 @@ size_t SearchDisk_GetLiveSnapshotCount(void);
  * @param flags Document flags
  * @param maxTermFreq Maximum frequency of any single term in the document
  * @param totalFreq Total frequency of the document
- * @param oldLen Pointer to an integer to store the length of the deleted document
+ * @param oldLen Pointer to an integer to store the length of the replaced document
  * @param documentTtl Document expiration time (must be positive if Document_HasExpiration flag is set; must be 0 and is ignored if the flag is not set)
- * @param oldDocId Old document ID from DocIdMeta (0 if new document)
+ * @param oldDocId In/out old ID from DocIdMeta; cleared when its row is known to be gone
+ * @param knownOldLen The old document's length from DocIdMeta, or DOCID_META_DOCLEN_UNKNOWN;
+ *        see `DocTableDiskAPI.putDocument`
  * @return New document ID, or 0 on error
  */
-t_docId SearchDisk_PutDocument(RedisSearchDiskIndexSpec *handle, SearchDiskWriteBatchHandle *batch, const char *key, size_t keyLen, float score, uint32_t flags, uint32_t maxTermFreq, uint32_t totalFreq, uint32_t *oldLen, t_expirationTimePoint documentTtl, t_docId oldDocId);
+t_docId SearchDisk_PutDocument(RedisSearchDiskIndexSpec *handle, SearchDiskWriteBatchHandle *batch, const char *key, size_t keyLen, float score, uint32_t flags, uint32_t maxTermFreq, uint32_t totalFreq, uint32_t *oldLen, t_expirationTimePoint documentTtl, t_docId *oldDocId, uint32_t knownOldLen);
 
 /**
  * @brief Get document metadata by document ID
  *
- * Reads through the snapshot stored on `sctx` (if any), so the metadata observed
- * here matches the on-disk view the iterators built from the same `sctx` are reading.
- * Pass `sctx == NULL` to read the live state (used by debug commands and other
- * out-of-query paths).
+ * Reads through the query's read view stored on `sctx` (if any), so the documents
+ * observed here are the ones the iterators built from the same `sctx` can return.
+ * An `sctx` that has not opened a view, or `sctx == NULL`, reads outside any query
+ * (debug commands and other out-of-query paths).
  *
  * @param handle Handle to the document table
- * @param sctx Search context whose `diskSnapshot` selects the read view (may be NULL).
+ * @param sctx Search context whose `diskQueryView` carries the query's read view (may be NULL).
  * @param docId Document ID
  * @param dmd Pointer to the document metadata structure to populate
  * @param current_time Current time for expiration check.
@@ -486,9 +500,9 @@ bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const Redi
 /**
  * @brief Check if a document ID is deleted
  *
- * Deletions live in the storage layer's in-memory deleted-id bitmap, not in
- * SpeedB, so this check always reads the live bitmap — it cannot be pinned to
- * a query's `sctx->diskSnapshot`.
+ * The storage layer tracks deletions outside the per-query read view, so this
+ * check always reflects the current state; it cannot be pinned to a query's
+ * `sctx->diskQueryView`.
  *
  * @param handle Handle to the document table
  * @param docId Document ID
@@ -562,17 +576,18 @@ bool SearchDisk_ReplaceKey(RedisSearchDiskIndexSpec *handle, t_docId docId, cons
 /**
  * @brief Create an async read pool for batched document metadata reads
  *
- * Pins the pool to the snapshot stored on `sctx` (if any), so every read issued
- * through this pool matches the on-disk view the iterators built from the same
- * `sctx` are reading. Pass `sctx == NULL` to read the live state.
+ * Reads through the query's read view stored on `sctx` (if any), so every read issued
+ * through this pool observes the documents the iterators built from the same `sctx`
+ * can return. Pass `sctx == NULL` to read outside any query.
  *
  * @param handle Handle to the index
- * @param sctx Search context whose `diskSnapshot` pins the pool's read view (may be NULL).
- *             The snapshot must outlive the pool.
+ * @param sctx Search context whose `diskQueryView` carries the pool's read view (may be NULL).
+ *             The view must outlive the pool.
  * @param max_concurrent Maximum number of concurrent pending reads
+ * @param isProfiled Enable completion-wait timing for FT.PROFILE
  * @return Opaque handle to the pool, or NULL on error
  */
-RedisSearchDiskAsyncReadPool SearchDisk_CreateAsyncReadPool(RedisSearchDiskIndexSpec *handle, const RedisSearchCtx *sctx, uint16_t max_concurrent);
+RedisSearchDiskAsyncReadPool SearchDisk_CreateAsyncReadPool(RedisSearchDiskIndexSpec *handle, const RedisSearchCtx *sctx, uint16_t max_concurrent, bool isProfiled);
 
 /**
  * @brief Add an async read request to the pool
@@ -599,6 +614,9 @@ bool SearchDisk_AddAsyncRead(RedisSearchDiskAsyncReadPool pool, t_docId docId, u
  */
 uint16_t SearchDisk_PollAsyncReads(RedisSearchDiskAsyncReadPool pool, uint32_t timeout_ms, arrayof(AsyncReadResult) results, arrayof(AsyncReadFailure) failed_reads, const t_expirationTimePoint *expiration_point);
 
+/** See DocTableDiskAPI.asyncReadPoolGetAsyncWaitTime. */
+uint64_t SearchDisk_AsyncReadPool_GetAsyncWaitTime(RedisSearchDiskAsyncReadPool pool);
+
 /**
  * @brief Free the async read pool
  *
@@ -616,6 +634,16 @@ void SearchDisk_FreeAsyncReadPool(RedisSearchDiskAsyncReadPool pool);
  * @return true if the disk backend supports async I/O operations, false otherwise
  */
 bool SearchDisk_IsAsyncIOSupported();
+
+/**
+ * @brief Reads the backend's async I/O support into the copy SearchDisk_IsAsyncIOSupported returns.
+ *
+ * Done once when the disk context opens (SearchDisk_Initialize), since the backend fixes the
+ * answer then, and workers must not pass the context to the backend while shutdown may free it.
+ * Tests that install their own context and backend call it after doing so, and again after
+ * removing them.
+ */
+void SearchDisk_CacheAsyncIOSupport();
 
 /**
  * @brief Enable or disable async I/O globally
@@ -658,6 +686,18 @@ bool SearchDisk_IsEnabled();
  * @return true if enabled, false otherwise
  */
 bool SearchDisk_IsEnabledForValidation();
+
+/**
+ * @brief Check if a disk JSON index supports multi-value fields of the given type:
+ * dynamic JSONPaths and JSON arrays at a single path.
+ *
+ * VECTOR must stay false here: an array at a single path is a vector's blob,
+ * and multi-value vectors need their own disk support.
+ *
+ * @param types The field's type
+ * @return true if multi-value is supported for the type, false otherwise
+ */
+bool SearchDisk_SupportsMultiValue(FieldType types);
 
 /**
  * @brief Report whether disk vector indexes are currently throttling writers.
@@ -764,7 +804,7 @@ bool SearchDisk_BindVectorIndexStorage(RedisModuleCtx *ctx, RedisSearchDiskIndex
  */
 
 void SearchDisk_ActivateUsage(IndexSpec *spec);
-CachedIndexMetrics SearchDisk_ReadCachedIndexMetrics(RedisSearchDiskIndexSpec *index);
+CachedIndexMetrics SearchDisk_CollectInfoIndexMetrics(RedisSearchDiskIndexSpec *index);
 
 /**
  * @brief Collect metrics for an index and store them in the disk context
@@ -835,7 +875,7 @@ uint64_t SearchDisk_GetInvertedIndexTotalBlocks(RedisSearchDiskIndexSpec* index)
  *
  * @param ctx Redis module info context
  */
-void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx* ctx);
+void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx *ctx, const IndexInfoTotals *totals);
 
 /**
  * @brief Get per-field disk metrics for a TEXT field.
@@ -1057,6 +1097,15 @@ unsigned int SearchDisk_DebugCoordinatorReached(int site);
  */
 void SearchDisk_DebugResetCompactionController(void);
 
+// These wrappers follow the thread, locking and persistence contract in SlotMigrationAPI.
+bool SearchDisk_RegisterSlotTrim(RedisSearchDiskIndexSpec *index, const SearchDiskSlotRange *ranges,
+                                 size_t numRanges, t_docId *maxDocId);
+void SearchDisk_ForEachPendingSlotTrim(RedisSearchDiskIndexSpec *index,
+                                       SearchDiskPendingSlotTrimCallback callback, void *ctx);
+SearchDiskSlotTrimResult SearchDisk_RunSlotTrimBatch(
+    RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch,
+    const SearchDiskSlotRange *ranges, size_t numRanges, t_docId maxDocId,
+    size_t maxScanned, SearchDiskSlotTrimCallback callback, void *ctx);
 #ifdef __cplusplus
 }
 #endif

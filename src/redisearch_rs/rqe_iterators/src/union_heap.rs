@@ -141,6 +141,31 @@ fn for_each_contributor(heap: &[HeapEntry], min_id: DocId, mut f: impl FnMut(usi
 }
 
 // Methods used in both modes.
+impl<'query, Rf: Ref, I, const QUICK_EXIT: bool> RawUnionHeap<'query, Rf, I, QUICK_EXIT> {
+    /// Returns the total number of children (including exhausted ones).
+    pub const fn num_children_total(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Returns the number of currently active (non-exhausted) children.
+    pub const fn num_children_active(&self) -> usize {
+        self.num_active
+    }
+
+    /// Returns a shared reference to the child originally at insertion index `idx`.
+    ///
+    /// If any child was removed, there is no guarantee that the same child will be at this position.
+    /// Returns [`None`] if the child is out of range.
+    pub fn child_at(&self, idx: usize) -> Option<&I> {
+        self.children.get(idx)
+    }
+
+    /// Returns every child still held, in storage order.
+    pub fn children(&self) -> Vec<&I> {
+        self.children.iter().collect()
+    }
+}
+
 impl<'index, I, const QUICK_EXIT: bool> UnionHeap<'index, I, QUICK_EXIT>
 where
     I: RQEIterator<'index>,
@@ -171,24 +196,6 @@ where
             result: RSIndexResult::build_union(num_children).build(),
             heap: DocIdMinHeap::with_capacity(num_children),
         }
-    }
-
-    /// Returns the total number of children (including exhausted ones).
-    pub const fn num_children_total(&self) -> usize {
-        self.children.len()
-    }
-
-    /// Returns the number of currently active (non-exhausted) children.
-    pub const fn num_children_active(&self) -> usize {
-        self.num_active
-    }
-
-    /// Returns a shared reference to the child originally at insertion index `idx`.
-    ///
-    /// If any child was removed, there is no guarantee that the same child will be at this position.
-    /// Returns [`None`] if the child is out of range.
-    pub fn child_at(&self, idx: usize) -> Option<&I> {
-        self.children.get(idx)
     }
 
     /// Returns a mutable iterator over all children (including exhausted ones).
@@ -813,32 +820,13 @@ where
 
     fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
         let raw = Box::into_raw(self);
-        // Walk children: dispatch each child's `suspend` through the trait
-        // so dyn-erased `I` correctly transitions its vtable. See
-        // [`crate::boxed::suspend_child_slot_in_place`] for the rationale.
-        //
-        // Walked through the buffer pointer rather than `iter_mut`, as `resume`
-        // does: each transition retypes a slot from `I` to `I::Suspended`, so a
-        // typed `IterMut<I>` would still be describing the buffer as `I` after
-        // the first one. Nothing here re-reads a transitioned slot, so that
-        // iterator would not actually be misused — but the borrow claims
-        // something that stops being true half way through, and every other
-        // caller of the slot helper already hands it a raw pointer.
-        let (base, len) = {
-            // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned
-            // for the rest of this function, so the children Vec is reachable
-            // and unaliased. The borrow is used only to reach the buffer pointer
-            // and length, and ends here.
-            let children: &mut Vec<I> = unsafe { &mut (*raw).children };
-            (children.as_mut_ptr(), children.len())
-        };
-        for i in 0..len {
-            // SAFETY: `i` is in bounds of the children buffer.
-            let slot = NonNull::new(unsafe { base.add(i) }).expect("child slot is non-null");
-            // SAFETY: `slot` holds a valid, owned `I`; the helper leaves it
-            // holding a valid `I::Suspended`.
-            unsafe { crate::boxed::suspend_child_slot_in_place(slot) };
-        }
+        // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned for
+        // the rest of this function.
+        let children = unsafe { NonNull::from(&mut (*raw).children) };
+        // SAFETY: 1. `children` is valid and unaliased, as above. 2. Each
+        // element is the child itself. 3. The cast below relabels every slot as
+        // `I::Suspended`.
+        unsafe { crate::boxed::suspend_children_in_place(children, |child| child) };
         // SAFETY: `RawUnionHeap` is `#[repr(C)]` over `Vec<I>` (now byte-
         // rewritten as `Vec<I::Suspended>` contents), `result:
         // RawIndexResult<Rf>` (layout-compatible via `SharedPtr`), and
@@ -1227,5 +1215,21 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             result: self.result,
             heap: self.heap,
         }
+    }
+}
+
+// `UnionOpaque` adds the query type when it wraps a variant. A bare variant,
+// such as the sparse vector union holds, prints its children itself.
+impl<Rf: Ref, I, const QUICK_EXIT: bool> crate::profile_print::ProfilePrint
+    for RawUnionHeap<'_, Rf, I, QUICK_EXIT>
+where
+    I: crate::profile_print::ProfilePrint,
+{
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        crate::union_opaque::print_union_variant(map, ctx, self.children());
     }
 }

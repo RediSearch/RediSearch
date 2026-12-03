@@ -72,7 +72,6 @@ fn c_include_roots(root: &Path) -> Vec<PathBuf> {
         root.join("src"),
         root.join("deps"),
         root.join("src").join("redisearch_rs").join("headers"),
-        root.join("deps").join("VectorSimilarity").join("src"),
         root.join("src").join("buffer"),
         root.join("src").join("ttl_table"),
     ]
@@ -99,11 +98,9 @@ fn c_include_roots(root: &Path) -> Vec<PathBuf> {
 /// under `_GNU_SOURCE`, and the top-level `CMakeLists.txt` promotes implicit
 /// declarations to errors.
 ///
-/// `REDIS_MODULE_TARGET` is deliberately *not* set. It would route `rm_malloc`
-/// through `RedisModule_Alloc`, but CMake defines it only when
-/// `USE_REDIS_ALLOCATOR` is on, so forcing it here could disagree with how
-/// `libredisearch_c_bundle.a` was actually built. No shim calls `rm_*` today —
-/// they use `RedisModule_Alloc` directly where the module owns the buffer.
+/// That fallback routes every `rm_*` call to libc, whereas the CMake build
+/// routes them to `RedisModule_Alloc`. It is harmless only because no shim calls
+/// `rm_*`.
 ///
 /// # Panics
 ///

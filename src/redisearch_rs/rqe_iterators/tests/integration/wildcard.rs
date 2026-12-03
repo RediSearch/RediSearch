@@ -582,21 +582,17 @@ mod via_resume {
 /// Suspend/resume coverage for [`DiskWildcardIterator`] — the type-erased
 /// wildcard the enterprise disk backend hands back.
 ///
-/// Unlike the other wildcards this one is a `Box<dyn RQEIteratorPrintable>`,
-/// so its suspended form cannot weaken anything: the payload is opaque. Two
-/// properties are therefore worth pinning, and neither is visible from a
-/// concrete-child test:
+/// Unlike the other wildcards this one wraps a type-erased iterator, so its
+/// suspend and resume delegate to the backend's own through the dyn vtable and
+/// rewrite the outer allocation in place. Three properties are therefore worth
+/// pinning, and none is visible from a concrete-child test:
 ///
-/// * The cast keeps the **same trait object**. `DiskWildcardSuspended` holds
-///   `dyn RQEIteratorPrintable`, not the `dyn RQEIterator` supertrait — a
-///   `dyn Sub` and a `dyn Super` do not share a vtable, so a wrapper typed at
-///   the supertrait would carry a vtable for the wrong trait. The suspended
-///   accessors below dispatch through that vtable, which is what makes this
-///   observable at all; under miri the mismatch is caught earlier still, at the
-///   point the value is constructed.
-/// * `resume` shortens the suspended type's `'query` to the guard's lifetime
-///   with a cast, so the round trip has to end with a usable iterator at the
-///   guard's lifetime rather than one that merely type-checks.
+/// * The outer allocation survives both transitions, so a pointer the owner
+///   holds into the box stays valid across the cycle.
+/// * The suspended accessors answer from the backend's suspended form.
+/// * `resume` hands back an iterator at the guard's lifetime, so the round trip
+///   has to end with one that is usable there rather than one that merely
+///   type-checks.
 mod disk_via_resume {
     use rqe_iterators::{
         NewWildcardIterator, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
@@ -610,7 +606,7 @@ mod disk_via_resume {
 
     /// A disk wildcard from the mock enterprise backend.
     ///
-    /// The mock ignores both the disk spec and the snapshot, so a null cell and
+    /// The mock ignores both the disk spec and the view, so a null cell and
     /// a dangling sentinel are enough — all the production path checks is that
     /// they are non-null. `disk_spec` is borrowed from the caller's frame
     /// rather than leaked so that it outlives the iterator, which is what the
@@ -620,15 +616,15 @@ mod disk_via_resume {
         disk_spec: &'index mut ffi::RedisSearchDiskIndexSpec,
     ) -> Box<rqe_iterators::wildcard::DiskWildcardIterator<'index>> {
         init_enterprise_iterators();
-        ctx.set_dummy_disk_snapshot();
+        ctx.set_dummy_disk_query_view();
 
-        let snapshot = std::ptr::NonNull::<ffi::RedisSearchDiskSnapshot>::dangling();
+        let view = std::ptr::NonNull::<ffi::RedisSearchDiskQueryView>::dangling();
         let status = None;
 
         // SAFETY: `SEARCH_ENTERPRISE_ITERATORS` is initialised just above;
-        // `disk_spec` and `snapshot` are non-null and never dereferenced by the
+        // `disk_spec` and `view` are non-null and never dereferenced by the
         // mock; `status` is absent, which the factory accepts.
-        let it = unsafe { new_wildcard_iterator_on_disk(disk_spec, 1.0, snapshot, status) };
+        let it = unsafe { new_wildcard_iterator_on_disk(disk_spec, 1.0, view, status) };
         let NewWildcardIterator::Disk(disk) = it else {
             panic!("the mock enterprise backend must produce the Disk variant");
         };
@@ -647,12 +643,13 @@ mod disk_via_resume {
     ) -> Box<rqe_iterators::wildcard::DiskWildcardIterator<'static>> {
         let mock = Mock::new(MOCK_DOC_IDS);
         mock.data().set_revalidate_result(outcome);
-        Box::new(Box::new(mock))
+        Box::new(rqe_iterators::wildcard::DiskWildcardIterator::new(
+            rqe_iterators::TypeErasedRQEIterator::boxed(mock),
+        ))
     }
 
     /// The round trip, end to end: the box address survives, the suspended
-    /// accessors answer through the preserved vtable, and the resumed iterator
-    /// still reads.
+    /// accessors answer from the backend, and the resumed iterator still reads.
     #[test]
     fn resume_round_trip() {
         let ctx = MockContext::new(0, 0);
@@ -668,9 +665,8 @@ mod disk_via_resume {
             &*suspended as *const _ as usize, box_addr,
             "suspend must reuse the allocation",
         );
-        // Dispatched through the inner trait object while suspended. A wrapper
-        // typed at the wrong trait would read these out of the wrong vtable
-        // slots; the mock's sentinel `top_id` makes a wrong answer obvious.
+        // Forwarded to the backend's suspended form; the mock's sentinel
+        // `top_id` makes an answer from anywhere else obvious.
         assert_eq!(
             RQESuspendedIterator::num_estimated(&*suspended),
             MOCK_DISK_WILDCARD_TOP_ID as usize,
@@ -763,7 +759,7 @@ mod disk_via_resume {
         };
         match failure {
             MockRevalidateResult::TimedOut => {
-                assert!(matches!(err, RQEIteratorError::TimedOut))
+                assert!(matches!(err, RQEIteratorError::Stopped))
             }
             MockRevalidateResult::IoError => {
                 assert!(matches!(err, RQEIteratorError::IoError(_)))
@@ -979,7 +975,45 @@ mod new_wildcard_via_resume {
         let guard = ctx.spec_read();
         assert!(matches!(
             it.suspend().resume(&guard),
-            Err(RQEIteratorError::TimedOut)
+            Err(RQEIteratorError::Stopped)
         ));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn every_suspended_arm_prints_the_profile_of_its_active_form() {
+        let not_optimized = Box::new(NewWildcardIterator::NotOptimized(Wildcard::new(10, 1.0)));
+        insta::assert_debug_snapshot!(
+            rqe_iterators_test_utils::assert_suspended_prints_as_active(not_optimized),
+            @r#"{"Type": "WILDCARD"}"#
+        );
+
+        let fixture = ExistingDocs::doc_ids_only();
+        let optimized = Box::new(NewWildcardIterator::Optimized(
+            OptimizedWildcard::DocIdsOnly(InvIdxWildcard::new(
+                fixture
+                    .typed::<inverted_index::doc_ids_only::DocIdsOnly>()
+                    .reader(),
+                1.0,
+            )),
+        ));
+        insta::assert_debug_snapshot!(
+            rqe_iterators_test_utils::assert_suspended_prints_as_active(optimized),
+            @r#"{"Type": "WILDCARD"}"#
+        );
+
+        let empty = Box::new(NewWildcardIterator::Empty(Empty));
+        insta::assert_debug_snapshot!(
+            rqe_iterators_test_utils::assert_suspended_prints_as_active(empty),
+            @r#"{"Type": "EMPTY"}"#
+        );
+
+        let disk = Box::new(NewWildcardIterator::Disk(*mock_disk_wildcard(
+            MockRevalidateResult::Ok,
+        )));
+        insta::assert_debug_snapshot!(
+            rqe_iterators_test_utils::assert_suspended_prints_as_active(disk),
+            @r#"{"Type": "MOCK"}"#
+        );
     }
 }

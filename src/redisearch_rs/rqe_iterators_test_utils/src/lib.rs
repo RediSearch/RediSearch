@@ -17,6 +17,7 @@ pub mod contract_checker;
 #[expect(clippy::multiple_unsafe_ops_per_block)]
 pub mod mock_context;
 pub mod mock_expiration;
+pub mod profile_capture;
 #[expect(clippy::undocumented_unsafe_blocks)]
 #[expect(clippy::multiple_unsafe_ops_per_block)]
 pub mod test_context;
@@ -25,11 +26,13 @@ pub use contract_checker::ContractChecker;
 use index_spec::IndexSpecReadGuard;
 pub use mock_context::MockContext;
 pub use mock_expiration::MockExpirationChecker;
+pub use profile_capture::{assert_suspended_prints_as_active, capture_profile, profile_of};
 use rqe_core::DocId;
 use rqe_iterators::{
-    RQEIterator, ResumeOutcome, TypeErasedRQEIterator, TypeErasedRQESuspendedIterator,
+    RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
+    TypeErasedRQESuspendedIterator,
 };
-pub use test_context::{GlobalGuard, TestContext, with_c_globals_locked};
+pub use test_context::{DocIdEncoding, GlobalGuard, TestContext, with_c_globals_locked};
 
 /// Drive `it` from its current position to exhaustion, asserting that it
 /// upholds the contract on [`current`](RQEIterator::current) and
@@ -235,13 +238,12 @@ pub fn revalidate_via_resume<'borrow, 'index>(
         <TypeErasedRQEIterator<'index> as rqe_iterators::RQEIteratorBoxed<'index>>::suspend(
             Box::new(it),
         );
-    // Resume via the dyn path: it yields a single `TypeErasedRQEIterator`,
-    // whereas the concrete `RQESuspendedIterator::resume` on the already-erased
-    // suspended type would double-box. `resume` re-reads/seeks the index to
-    // restore position and can fail with an `RQEIteratorError` (e.g. timeout);
-    // propagate it like the production path.
-    let TypeErasedRQESuspendedIterator(inner) = *suspended;
-    let outcome = inner.resume(spec)?;
+    // `resume` re-reads/seeks the index to restore position and can fail with
+    // an `RQEIteratorError` (e.g. timeout); propagate it like the production path.
+    let outcome = <TypeErasedRQESuspendedIterator<'index> as RQESuspendedIterator<'index>>::resume(
+        suspended, spec,
+    )?
+    .map(|it| *it);
 
     // `Aborted` yields no iterator to inspect; every other outcome does.
     if let ResumeOutcome::Ok(it) | ResumeOutcome::Moved(it) = &outcome {

@@ -161,12 +161,14 @@ fn numeric_type() {
 #[test]
 /// test reading from Numeric iterator
 fn numeric_read() {
-    let test = NumericBaseTest::new(100);
+    let n_docs = if cfg!(miri) { 8 } else { 100 };
+    let test = NumericBaseTest::new(n_docs);
+    assert_eq!(test.test.ii.number_of_blocks(), 2);
     let mut it = ContractChecker::new(test.create_iterator());
     test.test.read(&mut it, test.test.docs_ids_iter());
 
     // same but using a passthrough filter
-    let test = NumericBaseTest::new(100);
+    let test = NumericBaseTest::new(n_docs);
     let filter = NumericFilter::default();
     let reader = test.test.ii.reader();
     let reader = FilterNumericReader::new(filter, reader);
@@ -2149,6 +2151,42 @@ mod not_miri {
         };
         use rqe_iterators::{ResumeOutcome, TypeErasedRQEIterator};
         use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
+
+        /// The suspended form can no longer read the live count, so it reports the
+        /// one cached at its last resume: an index that grew while the iterator was
+        /// suspended must not see its estimate fall back to the construction-time count.
+        #[test]
+        fn numeric_suspend_keeps_the_estimate_the_active_iterator_last_reported() {
+            use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator};
+
+            let test = NumericRevalidateTest::new(10);
+            let it = Box::new(test.create_iterator());
+            let constructed = it.num_estimated();
+            let suspended = it.suspend();
+
+            // The lock is released while the iterator is suspended, so the index may grow.
+            // Doc ids in this fixture are odd and end at 2 * n_docs + 1; append a
+            // fresh, larger one.
+            test.test
+                .context
+                .numeric_inverted_index()
+                .add_record(&NumericRevalidateTest::expected_record(23));
+
+            let guard = test.test.context.spec_read();
+            let ResumeOutcome::Ok(it) = suspended
+                .resume(&guard)
+                .expect("resume should not fail in this test")
+            else {
+                panic!("resume should find the iterator where it was");
+            };
+            assert_eq!(it.num_estimated(), constructed + 1);
+
+            let suspended = it.suspend();
+            assert_eq!(
+                RQESuspendedIterator::num_estimated(&*suspended),
+                constructed + 1
+            );
+        }
 
         #[test]
         fn numeric_revalidate_basic() {

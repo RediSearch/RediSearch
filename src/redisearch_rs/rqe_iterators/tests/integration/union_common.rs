@@ -1761,6 +1761,39 @@ macro_rules! union_common_tests {
         // Quick vs Full mode tests
         // =============================================================================
 
+        /// Every child outcome at every position, for both modes. The position
+        /// matters because the abort/error teardown splits the child list at the
+        /// failing index, and the mode matters because `QUICK_EXIT` takes settle
+        /// branches the full union cannot reach.
+        #[rstest_reuse::apply(crate::resume::child_resume_cases)]
+        fn revalidate_and_resume_agree_on_every_child_outcome(
+            position: usize,
+            outcome: MockRevalidateResult,
+        ) {
+            use crate::resume::{assert_paths_agree, children};
+
+            let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+            let guard = mock_ctx.spec_read();
+            let build = || {
+                children(
+                    [[10, 20, 40, 70], [10, 30, 50, 80], [10, 35, 60, 90]],
+                    position,
+                    outcome,
+                )
+            };
+            let what = format!("child {position} reports {outcome:?}");
+            assert_paths_agree(&format!("full: {what}"), &guard, || {
+                let mut it = Box::new($UnionFull::new(build()));
+                assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
+                it
+            });
+            assert_paths_agree(&format!("quick: {what}"), &guard, || {
+                let mut it = Box::new($UnionQuick::new(build()));
+                assert_eq!(it.read().expect("read failed").expect("doc").doc_id, 10);
+                it
+            });
+        }
+
         #[test]
         fn mode_quick_variant_produces_same_doc_ids() {
             let (full_children, _) = create_mock_2([10, 20, 30, 40, 50], [15, 25, 35, 45, 55]);
@@ -2045,7 +2078,7 @@ macro_rules! union_common_tests {
             loop {
                 match union.read() {
                     Ok(Some(_)) => continue,
-                    Err(RQEIteratorError::TimedOut) => return,
+                    Err(RQEIteratorError::Stopped) => return,
                     Ok(None) => panic!("expected timeout error, got EOF"),
                     Err(e) => panic!("expected timeout error, got {e:?}"),
                 }
@@ -2062,7 +2095,7 @@ macro_rules! union_common_tests {
                     Ok(Some(SkipToOutcome::Found(_) | SkipToOutcome::NotFound(_))) => {
                         next = union.last_doc_id() + 1;
                     }
-                    Err(RQEIteratorError::TimedOut) => return,
+                    Err(RQEIteratorError::Stopped) => return,
                     Ok(None) => panic!("expected timeout error, got EOF"),
                     Err(e) => panic!("expected timeout error, got {e:?}"),
                 }

@@ -310,6 +310,46 @@ mod not_miri {
         use rqe_iterators::{ResumeOutcome, TypeErasedRQEIterator};
         use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
 
+        /// The suspended form can no longer read the live count, so it reports the
+        /// one cached at its last resume: an index that grew while the iterator was
+        /// suspended must not see its estimate fall back to the construction-time count.
+        #[test]
+        fn tag_suspend_keeps_the_estimate_the_active_iterator_last_reported() {
+            use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator};
+
+            let test = TagRevalidateTest::new(10);
+            let it = Box::new(test.create_iterator());
+            let constructed = it.num_estimated();
+            let suspended = it.suspend();
+
+            // The lock is released while the iterator is suspended, so the index may grow.
+            // Doc ids in this fixture are odd and end at 2 * n_docs + 1; append a
+            // fresh, larger one.
+            DocIdsOnly::from_mut_opaque(test.test.context.tag_inverted_index())
+                .add_record(
+                    &RSIndexResult::build_term()
+                        .doc_id(23)
+                        .field_mask(RS_FIELDMASK_ALL)
+                        .build(),
+                )
+                .expect("failed to add record");
+
+            let guard = test.test.context.spec_read();
+            let ResumeOutcome::Ok(it) = suspended
+                .resume(&guard)
+                .expect("resume should not fail in this test")
+            else {
+                panic!("resume should find the iterator where it was");
+            };
+            assert_eq!(it.num_estimated(), constructed + 1);
+
+            let suspended = it.suspend();
+            assert_eq!(
+                RQESuspendedIterator::num_estimated(&*suspended),
+                constructed + 1
+            );
+        }
+
         #[test]
         fn tag_revalidate_basic() {
             let test = TagRevalidateTest::new(10);
@@ -485,10 +525,18 @@ fn tag_parked_across_a_write<'index>(
 }
 
 fn new_tag_index(n_docs: DocId) -> *mut inverted_index::InvertedIndex<DocIdsOnly> {
+    #[cfg(not(miri))]
     let mut ii = inverted_index::InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly);
+    #[cfg(miri)]
+    let mut ii = inverted_index::InvertedIndex::<
+        inverted_index::test_utils::SmallBlocks<DocIdsOnly, 8>,
+    >::new(IndexFlags_Index_DocIdsOnly);
     for doc_id in 1..=n_docs {
-        append(doc_id)(&mut ii);
+        ii.add_record(&TagBaseTest::expected_record(doc_id))
+            .expect("append failed");
     }
+    #[cfg(miri)]
+    let ii = inverted_index::test_utils::SmallBlocks::into_inner(ii);
     Box::into_raw(Box::new(ii))
 }
 
@@ -567,7 +615,11 @@ fn tag_revalidate_after_write_to_a_later_block_reads_on() {
 
     // One past a full block, so the index spans two and the reader parks in the
     // first while the append lands in the second.
-    let n = DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES) + 1;
+    let n = if cfg!(miri) {
+        8
+    } else {
+        DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES)
+    } + 1;
     let mock_ctx = MockContext::new(n, n as usize);
     let ii = new_tag_index(n);
 
@@ -644,7 +696,11 @@ fn tag_resume_after_write_reads_through_a_live_pointer() {
 fn tag_resume_after_write_to_a_later_block_reads_on() {
     use inverted_index::Encoder;
 
-    let n = DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES) + 1;
+    let n = if cfg!(miri) {
+        8
+    } else {
+        DocId::from(DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES)
+    } + 1;
     let mock_ctx = MockContext::new(n, n as usize);
     let ii = new_tag_index(n);
 

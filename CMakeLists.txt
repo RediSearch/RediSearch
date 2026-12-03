@@ -128,7 +128,6 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/ExtractDebugSymbols.cmake)
 
 #----------------------------------------------------------------------------------------------
 # Command line options with default values
-option(USE_REDIS_ALLOCATOR "Use redis allocator" ON)
 option(BUILD_SEARCH_UNIT_TESTS "Build unit tests" OFF)
 option(VERBOSE_UTESTS "Enable verbose unit tests" OFF)
 option(ENABLE_ASSERT "Enable assertions" OFF)
@@ -287,14 +286,11 @@ endif()
 add_compile_definitions(
     "REDISEARCH_MODULE_NAME=\"${MODULE_NAME}\""
     REDISMODULE_SDK_RLEC
+    REDIS_MODULE_TARGET
     _GNU_SOURCE)
 
 if(BUILD_INTEL_SVS_OPT)
     add_compile_definitions("BUILD_INTEL_SVS_OPT=1")
-endif()
-
-if(USE_REDIS_ALLOCATOR)
-    add_compile_definitions(REDIS_MODULE_TARGET)
 endif()
 
 if(VERBOSE_UTESTS)
@@ -372,7 +368,6 @@ include_directories(
     ${root}/src/redisearch_rs/headers
     ${root}/deps/libuv/include
     ${root}/deps
-    ${root}/deps/VectorSimilarity/src
     ${root}/deps/rmalloc
     ${BOOST_DIR}
     ${root})

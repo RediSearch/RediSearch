@@ -20,6 +20,7 @@
 #include "doc_id_meta.h"
 #include "spec.h"
 #include "indexes.h"
+#include "indexer.h"
 #include "doc_types.h"
 #include "redismodule.h"
 #include "rdb.h"
@@ -288,6 +289,13 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // document we must copy it
       if (!IS_SST_RDB_LOADING(ctx)) {
         key = RedisModule_CreateStringFromString(ctx, key);
+        // Without SST the index is rebuilt from the keyspace, so any D-ID the key
+        // arrived with names the saving process's documents. Clearing it here, rather
+        // than dropping it in docIdMetaRDBLoad, keeps that callback faithful for Flex,
+        // which reuses it to read keys back from flash during the load.
+        if (SearchDisk_IsEnabled()) {
+          DocIdMeta_Clear(ctx, key);
+        }
         Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields); //TODO: avoid getDocTypeFromString ?
         RedisModule_FreeString(ctx, key);
       }
@@ -738,7 +746,11 @@ static void DeleteDiskIndexesOnShutdown(RedisModuleCtx *ctx) {
 #endif
 }
 
+// Workers are not waited for: one that still holds a dropped index (for example after FLUSHALL)
+// finds the disk context closed when it releases it, and SearchDisk_CloseIndex then leaks the
+// index instead of closing it. Its files are reclaimed by the startup cleanup of the storage.
 void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data) {
+  SlotCleanup_StopDiskJobs();
   RedisModule_Log(ctx, "notice", "%s", "Begin releasing RediSearch DiskAPI resources on shutdown");
   if (!g_hotRestartSave) {
     RedisModule_Log(ctx, "notice", "%s",
@@ -754,6 +766,12 @@ void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subev
     DiskGC_UnlockRuns();
   }
   SearchDisk_Close(ctx);
+#ifdef ENABLE_ASSERT
+  // Lets a worker that holds a dropped index release it now that the context is closed, and keeps
+  // the process alive long enough for it to do so.
+  SyncPoint_Signal(SYNC_POINT_BEFORE_AREQ_SPEC_RELEASE);
+  SyncPoint_Wait(SYNC_POINT_AFTER_DISK_CONTEXT_CLOSE);
+#endif
   RedisModule_Log(ctx, "notice", "%s", "End releasing RediSearch DiskAPI resources");
 }
 
@@ -1008,6 +1026,7 @@ static void DiskConsistencyWindow_Quiesce(void) {
     disk_window_held |= DISK_WINDOW_GC_PAUSED;
   }
 
+  SlotCleanup_PauseDiskJobs();
   ForEachIndex(SearchDisk_OpenConsistencyWindow);  // disable + cancel compactions
   disk_window_held |= DISK_WINDOW_INDEX_HOOKS;
 }
@@ -1101,6 +1120,9 @@ static void DiskConsistencyWindow_End(DiskWindowEnd how) {
   if (disk_window_held & DISK_WINDOW_VECSIM_LOCK) {
     VecSimDisk_ReleaseConsistencyLock();
     disk_window_held &= ~(unsigned)DISK_WINDOW_VECSIM_LOCK;
+  }
+  if (how == DISK_WINDOW_END_RESUME) {
+    SlotCleanup_ResumeDiskJobs();
   }
 }
 
@@ -1243,7 +1265,19 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
   }
 }
 
+// Jobs can stall after startup on enqueue/storage failure or a checkpoint pause.
+// Retry them periodically and reap completed jobs; disk work stays on CleanPool.
+static void RetryDiskSlotCleanup(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
+                                 void *data) {
+  if (SearchDisk_IsInitialized() && !g_isLoading) {
+    SlotCleanup_RetryDiskJobs();
+  }
+}
+
 void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
+  if (SearchDisk_IsEnabled()) {
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_CronLoop, RetryDiskSlotCleanup);
+  }
   // RedisModule_SubscribeToServerEvent should exist since redis 6.0
   // We can assume it is always present
 
@@ -1347,13 +1381,16 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     //  - disk strategy (driven by useSst): on an SST load the disk state
     //    arrives via the SST files and the streamed keys carry their DocIdMeta,
     //    so we KEEP the meta and reuse the on-disk index. On any non-SST load
-    //    the index is rebuilt from the keyspace and the stale docIds are
-    //    meaningless, so we FORGET. A replication or RDB-file load can be
-    //    either SST or non-SST, so source and strategy are independent.
+    //    the index is rebuilt from the keyspace, and the loaded_cmd handler
+    //    clears each key's stale DocIdMeta before reindexing it. A replication
+    //    or RDB-file load can be either SST or non-SST, so source and strategy
+    //    are independent.
+    // The DocIdMeta RDB callbacks stay on for the whole load: Flex swaps keys
+    // to and from flash through them, and a swap that dropped the meta would
+    // lose the docIds the reindex just assigned.
     const char *source = subevent == REDISMODULE_SUBEVENT_LOADING_AOF_START    ? "AOF"
                          : subevent == REDISMODULE_SUBEVENT_LOADING_REPL_START ? "REPLICATION"
                                                                                : "RDB_FILE";
-    DocIdMeta_SetForgetDocIdMetadata(!useSst);
     Indexes_StartRDBLoadingEvent(ctx);
     workersThreadPool_OnEventStart();
     RedisModule_Log(RSDummyContext, "notice", "LOAD start source=%s sst=%s disk=%s", source,
@@ -1374,8 +1411,6 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     // (see g_sstLoadStaged), so decide from the latch as well as the flag.
     bool finishSst = useSst || g_sstLoadStaged;
     g_sstLoadStaged = false;
-    // Re-enable the DocIdMeta RDB callbacks now that this load is done.
-    DocIdMeta_SetForgetDocIdMetadata(false);
     if (!SearchDisk_IsEnabled()) {
       // This only handles legacy indices that are not available in disk
       Indexes_EndRDBLoadingEvent(ctx);
@@ -1394,7 +1429,6 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     // staged for the round so the next attempt starts from a clean slate.
     // No-op when no specs are staged.
     g_sstLoadStaged = false;
-    DocIdMeta_SetForgetDocIdMetadata(false);
     if (SearchDisk_IsEnabled()) {
       Indexes_AbortSSTReplicationLoading(ctx);
     }

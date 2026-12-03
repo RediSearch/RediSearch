@@ -1,5 +1,9 @@
 on:
   workflow_call:
+    secrets:
+      SECURITY_API_TOKEN:
+        description: Tracebit API token for CI canary credentials
+        required: false
     outputs:
       CODE_CHANGED:
         description: "Indicates if code has been modified"
@@ -24,6 +28,15 @@ on:
           Indicates the change set is confined to tests/pytests/** -- no other code,
           workflow, or test file changed. Safe signal to skip unit tests.
         value: ${{ jobs.change-checks.outputs.ONLY_PY_TESTS_CHANGED }}
+      AMP_CHANGED:
+        description: "Indicates if the Amp plugins under .amp/ were modified"
+        value: ${{ jobs.change-checks.outputs.AMP_CHANGED }}
+      ONLY_AMP_CHANGED:
+        description: >-
+          Indicates the change set touches .amp/** and no code, workflow, or test file.
+          Safe signal to run only the Amp plugin tests and skip the C/C++, Rust and
+          Python suites.
+        value: ${{ jobs.change-checks.outputs.ONLY_AMP_CHANGED }}
       MIRI_RELEVANT:
         description: >-
           False only when the change is confined to a category MIRI can't be affected
@@ -62,11 +75,32 @@ jobs:
           steps.check-cmake.outputs.changed != 'true' &&
           steps.check-workflows.outputs.changed != 'true'
         }}
+      AMP_CHANGED: ${{ steps.check-amp.outputs.changed == 'true' || steps.check-workflows.outputs.changed == 'true' }}
+      # Same conservative shape as the ONLY_*_TESTS_CHANGED outputs above. Files that are in
+      # none of the checked groups (docs, markdown, .skills/) run no test suite on their own,
+      # so they don't break the "only" either.
+      ONLY_AMP_CHANGED: >-
+        ${{
+          steps.check-amp.outputs.changed == 'true' &&
+          steps.check-tests.outputs.changed != 'true' &&
+          steps.check-code.outputs.changed != 'true' &&
+          steps.check-cmake.outputs.changed != 'true' &&
+          steps.check-workflows.outputs.changed != 'true'
+        }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0 # required by changed-paths
+
+      - name: Configure Tracebit canary credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: sha5oz2y
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: administrator
+          profile-region: us-east-1
+          async: true
 
       - name: Check if any workflows were changed
         id: check-workflows
@@ -165,6 +199,12 @@ jobs:
                 tests/cpptests/**
                 tests/pytests/**
                 tests/benchmarks/**
+      - name: Check if Amp plugins were changed
+        id: check-amp
+        uses: redislabsdev/redisearch-ci-common/.github/actions/changed-paths@v1
+        with:
+          files: |
+                .amp/**
       - name: Check if rust micro-benchmarks were changed
         id: check-micro-benchmarks
         uses: redislabsdev/redisearch-ci-common/.github/actions/changed-paths@v1

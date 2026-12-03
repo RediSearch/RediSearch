@@ -25,7 +25,7 @@ pub(super) struct NodeHeader {
     /// It can be 0, for the root node.
     pub label_len: u16,
     /// The number of children of this node.
-    pub n_children: u8,
+    pub n_children: u16,
 }
 
 impl NodeHeader {
@@ -68,7 +68,7 @@ impl NodeHeader {
 /// #[repr(C)]
 /// struct Node<Data> {
 ///     label_len: u16,
-///     n_children: u8,
+///     n_children: u16,
 ///     label: [u8; self.label_len],
 ///     children_first_bytes: [u8; self.n_children],
 ///     children: [NonNull<std::ffi::c_void>; self.n_children],
@@ -83,7 +83,7 @@ impl NodeHeader {
 /// #[repr(C)]
 /// struct Node<Data> {
 ///     label_len: u16,
-///     n_children: u8,
+///     n_children: u16,
 ///     label: [u8],
 ///     children_first_bytes: [u8],
 ///     children: [NonNull<std::ffi::c_void>],
@@ -106,7 +106,7 @@ impl NodeHeader {
 /// to align our type.
 ///
 /// We have optimized, in particular, for `Data=NonNull<*mut c_void>`, the scenario we have in
-/// the FFI layer. In that case, padding is minimal: `(2 + 1 + label_len + n_children) % 8`,
+/// the FFI layer. In that case, padding is minimal: `(2 + 2 + label_len + n_children) % 8`,
 /// located between the end of the array of children first bytes and the start of the
 /// array of children pointers.
 ///
@@ -165,7 +165,7 @@ impl<Data> PtrMetadata<Data> {
             unreachable!()
         };
         let Ok((_, offset)) = layout.extend(label) else {
-            // `2 (header) + 1 (label)` is guaranteed to be less than `isize::MAX`.
+            // `4 (header) + 1 (label)` is guaranteed to be less than `isize::MAX`.
             unreachable!()
         };
         offset
@@ -182,29 +182,29 @@ impl<Data> PtrMetadata<Data> {
             unreachable!()
         };
         let Ok((layout, _)) = layout.extend(label) else {
-            // `2 + u16::MAX` is guaranteed to be less than `isize::MAX`.
+            // `4 + u16::MAX` is guaranteed to be less than `isize::MAX`.
             unreachable!()
         };
 
         // Children first-bytes
         let Ok(first_bytes) = Layout::array::<u8>(header.n_children as usize) else {
-            // The number of children is a `u8`, so we will never overflow `isize::MAX` here
-            // since `u8::MAX` is less than `isize::MAX`.
+            // The number of children is a `u16`, so we will never overflow `isize::MAX` here
+            // since `u16::MAX` is less than `isize::MAX`.
             unreachable!()
         };
         let Ok((layout, children_first_bytes_offset)) = layout.extend(first_bytes) else {
-            // `2 + u16::MAX + u8::MAX` is guaranteed to be less than `isize::MAX`.
+            // `4 + u16::MAX + u16::MAX` is guaranteed to be less than `isize::MAX`.
             unreachable!()
         };
 
         // Children pointers
         let Ok(children_pointers) = Layout::array::<Node<Data>>(header.n_children as usize) else {
-            // The number of children is a `u8`, so we will never overflow `isize::MAX` here
-            // since `u8::MAX * size_of::<usize>` is less than `isize::MAX`.
+            // The number of children is a `u16`, so we will never overflow `isize::MAX` here
+            // since `u16::MAX * size_of::<usize>` is less than `isize::MAX`.
             unreachable!()
         };
         let Ok((layout, children_offset)) = layout.extend(children_pointers) else {
-            // `2 + u16::MAX + u8::MAX + u8::MAX * size_of::<usize>` is guaranteed to be less
+            // `4 + u16::MAX + u16::MAX + u16::MAX * size_of::<usize>` is guaranteed to be less
             // than `isize::MAX`.
             unreachable!()
         };
