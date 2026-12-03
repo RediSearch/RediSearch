@@ -138,7 +138,7 @@ bool FieldSpec_CompileNestedPaths(FieldSpec *fs) {
   RS_ASSERT(FIELD_IS(fs, INDEXFLD_T_NESTED));
   for (uint8_t i = 0; i < fs->nestedOpts.def->numSubFields; i++) {
     NestedSubField *sub = &fs->nestedOpts.def->subFields[i];
-    if (!sub->compiledPath) {
+    if (!sub->isKey && !sub->compiledPath) {
       sub->compiledPath = japi->pathParseNoErrorMsg(sub->path);
       if (!sub->compiledPath) {
         return false;

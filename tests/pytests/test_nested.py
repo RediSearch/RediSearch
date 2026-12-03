@@ -1375,3 +1375,122 @@ def testAGroupMatchingSeveralElementsYieldsOneOfThem(env):
             for row in rows:
                 if 'rev' in row:
                     env.assertContains(row['rev'], expected[row['__key']], message=query)
+
+
+# `$.m AS m NESTED 2 KEY AS k TAG $ AS v NUMERIC INDEX 2 k v`: one element per member of `m`,
+# keyed by the member name, valued by the member itself.
+KEYED = ['$.m', 'AS', 'm', 'NESTED', 2,
+         'KEY', 'AS', 'k', 'TAG',
+         '$', 'AS', 'v', 'NUMERIC',
+         'INDEX', 2, 'k', 'v']
+
+
+def put_map(conn, key, members):
+    conn.execute_command('JSON.SET', key, '$', json.dumps({'m': members}))
+
+
+def search_keys(env, query):
+    res = env.cmd('FT.SEARCH', 'idx', query, 'NOCONTENT', 'DIALECT', 2)
+    return sorted(res[1:])
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testKeyedFieldIndexesEveryMember(env):
+    conn = getConnectionByEnv(env)
+    create(env, *KEYED).ok()
+    key, value = [to_dict(s) for s in nested_attribute(env)['sub_fields']]
+    env.assertEqual((key['identifier'], key['type']), ('KEY', 'TAG'))
+    env.assertEqual(value['identifier'], '$')
+
+    put_map(conn, 'doc:1', {'L1': 1840, 'L2': 3.2e9})
+    # Member names fold case like other TAG sub-fields; a null member and an empty name are skipped.
+    put_map(conn, 'doc:2', {'l1': 20, 'L3': None, '': 5})
+    put_map(conn, 'doc:3', {})
+    env.assertEqual(nested_attribute(env)['terminals'], 2)
+    env.assertEqual(int(index_info(env)['num_records']), 3)
+    env.assertEqual(int(errors(env)['indexing failures']), 0)
+
+    env.assertEqual(search_keys(env, '@m:( @k:{L1} @v:[0 2000] )'), ['doc:1', 'doc:2'])
+    env.assertEqual(search_keys(env, '@m:( @k:{L1} @v:[100 2000] )'), ['doc:1'])
+    env.assertEqual(search_keys(env, '@m:( @k:{L2} @v:[1e9 +inf] )'), ['doc:1'])
+    # The key and the value come from the same member.
+    env.assertEqual(search_keys(env, '@m:( @k:{L2} @v:[0 2000] )'), [])
+    env.assertEqual(search_keys(env, '@m:( @k:{L3} )'), [])
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testKeyedFieldValuePathsAreRelativeToTheMember(env):
+    conn = getConnectionByEnv(env)
+    create(env, '$.m', 'AS', 'm', 'NESTED', 3,
+           'KEY', 'AS', 'k', 'TAG', 'CASESENSITIVE',
+           '$.p', 'AS', 'p', 'TAG',
+           '$.v', 'AS', 'v', 'NUMERIC',
+           'INDEX', 3, 'p', 'k', 'v').ok()
+    # A scalar member has no `$.p`: skipped, as an element missing a sub-field.
+    put_map(conn, 'doc:1', {'Rev': {'p': 'q1', 'v': 7}, 'cost': {'p': 'q1', 'v': 3}, 'x': 1})
+    env.assertEqual(int(index_info(env)['num_records']), 2)
+    env.assertEqual(search_keys(env, '@m:( @p:{q1} @k:{Rev} @v:[7 7] )'), ['doc:1'])
+    env.assertEqual(search_keys(env, '@m:( @k:{rev} )'), [])
+
+
+@skip(no_json=True)
+@unstable_features
+def testKeyedFieldResultAlias(env):
+    conn = getConnectionByEnv(env)
+    create(env, *KEYED).ok()
+    put_map(conn, 'doc:1', {'L1': 1840, 'L2': 3.2e9})
+    put_map(conn, 'doc:2', {'L2': 5})
+    rows = aggregate_rows(env, '~@m:( @k:{L1} )=>{$as: x}', 'LOAD', 1, '@__key',
+                          'SORTBY', 2, '@__key', 'ASC')
+    env.assertEqual([(r['__key'], r.get('x')) for r in rows], [('doc:1', '1840'), ('doc:2', None)])
+    rows = aggregate_rows(env, '@m:( @k:{L2} @v:[1 +inf] )=>{$as: x}', 'LOAD', 1, '@__key',
+                          'SORTBY', 2, '@x', 'DESC')
+    env.assertEqual([(r['__key'], float(r['x'])) for r in rows], [('doc:1', 3.2e9), ('doc:2', 5)])
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testReloadKeepsTheKeyedDefinition(env):
+    conn = getConnectionByEnv(env)
+    create(env, *KEYED).ok()
+    for n in range(10):
+        put_map(conn, f'doc:{n}', {f'L{n % 3}': n, 'all': n})
+    before = nested_attribute(env)
+
+    for _ in env.reloadingIterator():
+        waitForIndex(env)
+        env.assertEqual(nested_attribute(env), before)
+        env.assertEqual(search_keys(env, '@m:( @k:{L1} @v:[4 7] )'), ['doc:4', 'doc:7'])
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testInvalidKeyedDefinitionsAreRejected(env):
+    cases = [
+        ('a NUMERIC KEY',
+         ['NESTED', 2, 'KEY', 'AS', 'k', 'NUMERIC', '$', 'AS', 'v', 'TAG', 'INDEX', 2, 'v', 'k'],
+         'the KEY sub-field `k` must be TAG'),
+        ('two KEYs',
+         ['NESTED', 3, 'KEY', 'AS', 'k', 'TAG', 'key', 'AS', 'j', 'TAG', '$', 'AS', 'v', 'NUMERIC',
+          'INDEX', 3, 'k', 'j', 'v'], 'at most one sub-field can be KEY'),
+    ]
+    for name, definition, error in cases:
+        create(env, '$.m', 'AS', 'm', *definition).error().contains(error)
+        env.expect('FT._LIST').equal([])
+
+
+@skip(no_json=True, cluster=True)
+@unstable_features
+def testKeyedFieldRejectsAnArray(env):
+    conn = getConnectionByEnv(env)
+    create(env, *KEYED).ok()
+    conn.execute_command('JSON.SET', 'doc:1', '$', json.dumps({'m': [{'L1': 1}]}))
+    env.assertContains('NESTED field with a KEY sub-field must select objects',
+                       errors(env)['last indexing error'])
+    conn.execute_command('JSON.SET', 'doc:2', '$', json.dumps({'m': {'L1': 'one'}}))
+    env.assertContains('must hold a number', errors(env)['last indexing error'])
+    env.assertEqual(int(index_info(env)['num_docs']), 0)
+    put_map(conn, 'doc:3', None)
+    env.assertEqual(int(errors(env)['indexing failures']), 2)

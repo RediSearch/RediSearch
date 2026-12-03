@@ -78,7 +78,7 @@ typedef enum {
 /* One attribute of a NESTED field's elements, such as `$.color AS color TAG`. */
 typedef struct NestedSubField {
   char *name;
-  // Relative to the element, e.g. `$.color`.
+  // Relative to the element, e.g. `$.color`, or `SPEC_NESTED_KEY_STR` for the KEY sub-field.
   char *path;
   // Compiled `path`; NULL until compiled, which needs RedisJSON.
   JSONPath compiledPath;
@@ -92,6 +92,9 @@ typedef struct NestedSubField {
   bool hasRange;
   double rangeMin;
   double rangeMax;
+  // `path` is `SPEC_NESTED_KEY_STR`: each element is a member of an object, and this sub-field is
+  // its name. Derived from `path`, which is what is persisted.
+  bool isKey;
 } NestedSubField;
 
 /* A NESTED field's definition: its sub-fields and their `INDEX` order. */
@@ -102,6 +105,8 @@ typedef struct NestedDef {
   // `INDEX` order: an index into `subFields` per level, the terminal last.
   uint8_t levels[NESTED_MAX_SUBFIELDS];
   uint8_t numLevels;
+  // One sub-field is the KEY: the elements are the members of the objects the path selects.
+  bool keyed;
 } NestedDef;
 
 RS_ENUM_BITWISE_HELPER(FieldType)

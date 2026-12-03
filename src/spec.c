@@ -1535,10 +1535,20 @@ static bool NestedDef_Validate(const NestedDef *def, char *err, size_t errLen) {
   if (def->numSubFields == 0 || def->numSubFields > NESTED_MAX_SUBFIELDS) {
     REJECT("expected between 1 and %d sub-fields", NESTED_MAX_SUBFIELDS);
   }
+  uint8_t numKeys = 0;
   for (uint8_t i = 0; i < def->numSubFields; i++) {
     const NestedSubField *sub = &def->subFields[i];
-    if (!sub->name || !*sub->name || !sub->path || sub->path[0] != '$') {
-      REJECT("each sub-field needs a name and a path relative to the element, starting with `$`");
+    bool isKey = sub->path && !strcmp(sub->path, SPEC_NESTED_KEY_STR);
+    if (!sub->name || !*sub->name || !sub->path || (sub->path[0] != '$' && !isKey)) {
+      REJECT(
+          "each sub-field needs a name and a path relative to the element, starting with `$`,"
+          " or KEY");
+    }
+    if (isKey && numKeys++) {
+      REJECT("at most one sub-field can be KEY");
+    }
+    if (isKey && sub->type != INDEXFLD_T_TAG) {
+      REJECT("the KEY sub-field `%s` must be TAG", sub->name);
     }
     for (uint8_t j = 0; j < i; j++) {
       if (!strcmp(def->subFields[j].name, sub->name)) REJECT("duplicate sub-field `%s`", sub->name);
@@ -1585,6 +1595,15 @@ static bool NestedDef_Validate(const NestedDef *def, char *err, size_t errLen) {
 #undef REJECT
 }
 
+/* Derive the KEY flags of a definition `NestedDef_Validate` accepted. */
+static void NestedDef_MarkKey(NestedDef *def) {
+  def->keyed = false;
+  for (uint8_t i = 0; i < def->numSubFields; i++) {
+    def->subFields[i].isKey = !strcmp(def->subFields[i].path, SPEC_NESTED_KEY_STR);
+    def->keyed |= def->subFields[i].isKey;
+  }
+}
+
 #define NESTED_ERR(...)                                                                         \
   do {                                                                                          \
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Bad NESTED definition", \
@@ -1598,7 +1617,7 @@ static int getNestedString(ArgsCursor *ac, const char **out) {
   return AC_GetString(ac, out, &len, 0) == AC_OK && len > 0 && strlen(*out) == len;
 }
 
-/* Parse one sub-field: `<path> AS <name> TAG|NUMERIC [options]`. Its options end at the first
+/* Parse one sub-field: `<path>|KEY AS <name> TAG|NUMERIC [options]`. Its options end at the first
  * argument that is not one of them, the next sub-field's path or `INDEX`. Each option is given at
  * most once. */
 static int parseNestedSubField(ArgsCursor *ac, NestedSubField *sub, QueryError *status) {
@@ -1607,7 +1626,8 @@ static int parseNestedSubField(ArgsCursor *ac, NestedSubField *sub, QueryError *
       !getNestedString(ac, &name)) {
     NESTED_ERR("expected `<path> AS <name>` for each sub-field, both non-empty");
   }
-  sub->path = rm_strdup(path);
+  // Stored as written for a path, canonical for KEY, so the RDB keeps it as path text.
+  sub->path = rm_strdup(strcasecmp(path, SPEC_NESTED_KEY_STR) ? path : SPEC_NESTED_KEY_STR);
   sub->name = rm_strdup(name);
   if (AC_AdvanceIfMatch(ac, SPEC_TAG_STR)) {
     sub->type = INDEXFLD_T_TAG;
@@ -1688,6 +1708,7 @@ static int parseNestedField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, QueryE
   if (!NestedDef_Validate(def, err, sizeof(err))) {
     NESTED_ERR("%s", err);
   }
+  NestedDef_MarkKey(def);
   if (!FieldSpec_CompileNestedPaths(fs)) {
     NESTED_ERR("a sub-field path is not a valid JSONPath");
   }
@@ -3217,6 +3238,7 @@ static int loadNestedField(RedisModuleIO *rdb, FieldSpec *f) {
     RedisModule_LogIOError(rdb, "warning", "Invalid NESTED field: %s", err);
     return REDISMODULE_ERR;
   }
+  NestedDef_MarkKey(f->nestedOpts.def);
   if (!FieldSpec_BuildNestedIndex(f, err, sizeof(err))) {
     RedisModule_LogIOError(rdb, "warning", "Invalid NESTED field: %s", err);
     return REDISMODULE_ERR;

@@ -66,6 +66,7 @@ struct IndexesScanner;
 #define SPEC_NESTED_INDEX_STR "INDEX"
 #define SPEC_NESTED_MAXCARD_STR "MAXCARD"
 #define SPEC_NESTED_RANGE_STR "RANGE"
+#define SPEC_NESTED_KEY_STR "KEY"
 
 // NESTED fields are behind ENABLE_UNSTABLE_FEATURES, gated like sparse vectors: creating one is
 // rejected while the flag is off, and an existing one keeps loading and indexing.
