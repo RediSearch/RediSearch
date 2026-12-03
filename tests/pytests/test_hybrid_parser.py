@@ -94,8 +94,7 @@ def test_hybrid_rrf_extreme_constant(env):
                    'COMBINE', 'RRF', '2', 'CONSTANT', bad,
                    'PARAMS', '2', 'v', vec1).error()
 
-    # ±inf must be rejected as well; strtod() parses these to ±HUGE_VAL, which
-    # AC_GetDouble already rejects, but assert it here so the contract is pinned.
+    # ±inf must be rejected as well (they fall outside CONSTANT's range).
     for bad in ('inf', '-inf', 'infinity', '-infinity'):
         env.expect('FT.HYBRID', 'idx',
                    'SEARCH', '*',

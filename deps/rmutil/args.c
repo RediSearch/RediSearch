@@ -176,9 +176,6 @@ int AC_GetDouble(ArgsCursor *ac, double *d, int flags) {
       return AC_ERR_PARSE;
     }
   }
-  if (!isfinite(tmpd)) {
-    return AC_ERR_PARSE;
-  }
   if ((flags & AC_F_GE0) && tmpd < 0.0) {
     return AC_ERR_ELIMIT;
   }
