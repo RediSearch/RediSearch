@@ -1,9 +1,10 @@
 # rust-port
 
 An Amp plugin that gates a staged C-to-Rust port. The worker reasons; the plugin runs the checks,
-records evidence, decides admission, opens the stage PRs and tracks what is left to do. The worker
-follows [`core/policy.md`](core/policy.md), [`amp/policy.md`](amp/policy.md) and
-[`redisearch/policy.md`](redisearch/policy.md).
+records evidence, decides admission, opens the stage PRs and tracks what is left to do. Select the
+**Port worker** mode (`rust-port-worker`) for a job. It carries only the worker's tools and the
+short [core policy](core/policy.md); the plugin names an unlisted [phase skill](skills/) when it
+is needed. Review submissions are not worker tools.
 
 ```
 amp  --drives-->  core  --configured by, calls hooks in-->  redisearch  --composes-->  c-to-rust
@@ -30,8 +31,8 @@ npm --prefix .amp/plugins/rust-port run build
 Amp loads `dist/plugin.js`, one bundle of every directory, through `index.js`; rebuild after a
 source change, then run **plugins: reload**. Until it is reloaded, every `port_*` operation
 refuses to run once the checkout's `dist/plugin.js` is not the build that is running, as after
-the worker checks out a revision with another plugin, so the policies the worker reads always
-describe the gates that run. `npm run check` (format, type-check, tests) runs before every
+the worker checks out a revision with another plugin, so its phase skills describe the gates
+that run. `npm run check` (format, type-check, tests) runs before every
 commit.
 
 GitHub calls use `GH_TOKEN`/`GITHUB_TOKEN`, else the token git's credential helper has for
@@ -46,8 +47,15 @@ tracking or extra branch pushes. Once a stage merges, the stack is left as regis
 stack support, or when registration fails, the PRs stay ordinary PRs chained through their
 bases; a failure is only logged.
 
-Amp GitHub subscriptions are optional when the App cannot access the repository and local
-`gh` works; see the [host policy](amp/policy.md#waiting-for-ci-and-comments) for the manual-resume fallback.
+The worker uses local `gh` for GitHub reads and the plugin collects feedback at turn starts.
+When only CI or comments remain, resume it later; the lean worker has no subscription tools.
+
+The worker's `tool.call` hook rejects direct reads, searches, edits and shell commands touching
+plugin implementation, Amp configuration or private runtime records under `.amp/rust-port/`,
+including tool calls from its scoped subagents. Run logs under `.amp/rust-port/runs/` remain
+readable; `state.json` and `debug.log` do not. This is a deterrent against inspecting
+gate limits, not a security boundary against arbitrary shell programs. Operator threads are
+not restricted; investigate plugin errors there, not in a port worker.
 
 ## How a job runs
 
