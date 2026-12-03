@@ -24,9 +24,12 @@ use hashbrown::HashTable;
 /// own ordinal, which no other value ever holds. A query for it finds no record either way.
 #[derive(Debug)]
 pub struct Dictionary {
-    /// The value of each ordinal, at the position of the ordinal less one: ordinals are
-    /// handed out in order, so this holds one value per ordinal issued.
-    values: Vec<Box<[u8]>>,
+    /// The bytes of every value, in the order of their ordinals: one allocation, where a
+    /// box per value would cost a pointer and an allocation each.
+    bytes: Vec<u8>,
+    /// Where the value of each ordinal ends in `bytes`, at the position of the ordinal less
+    /// one: ordinals are handed out in order, so this holds one end per ordinal issued.
+    ends: Vec<usize>,
     /// The ordinals, keyed by the hash of their value.
     by_value: HashTable<u32>,
     hasher: RandomState,
@@ -41,7 +44,8 @@ pub struct Dictionary {
 impl Default for Dictionary {
     fn default() -> Self {
         Self {
-            values: Vec::new(),
+            bytes: Vec::new(),
+            ends: Vec::new(),
             by_value: HashTable::new(),
             hasher: RandomState::new(),
             records: Vec::new(),
@@ -64,13 +68,13 @@ impl Dictionary {
 
     /// The number of distinct values interned.
     pub const fn len(&self) -> usize {
-        self.values.len()
+        self.ends.len()
     }
 
     /// How many ordinals have been handed out. The next one is this plus one.
     const fn issued(&self) -> u32 {
-        // `values` holds one value per ordinal, and ordinals are `u32`s.
-        self.values.len() as u32
+        // `ends` holds one end per ordinal, and ordinals are `u32`s.
+        self.ends.len() as u32
     }
 
     /// The number of values with at least one record.
@@ -121,7 +125,7 @@ impl Dictionary {
 
     /// Whether no value has been interned.
     pub const fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.ends.is_empty()
     }
 
     /// The ordinal of `value`, if it has been interned.
@@ -129,7 +133,7 @@ impl Dictionary {
         let hash = self.hasher.hash_one(value);
         self.by_value
             .find(hash, |&ordinal| {
-                &*self.values[ordinal as usize - 1] == value
+                value_of(&self.bytes, &self.ends, ordinal) == value
             })
             .copied()
     }
@@ -166,16 +170,18 @@ impl Dictionary {
         assert!(self.has_room_for(1), "no ordinal is left");
         debug_assert!(self.get(value).is_none(), "the value is interned already");
         let Self {
-            values,
+            bytes,
+            ends,
             by_value,
             hasher,
             ..
         } = self;
         let hash = hasher.hash_one(value);
-        values.push(value.into());
-        let ordinal = values.len() as u32;
+        bytes.extend_from_slice(value);
+        ends.push(bytes.len());
+        let ordinal = ends.len() as u32;
         by_value.insert_unique(hash, ordinal, |&o| {
-            hasher.hash_one(&*values[o as usize - 1])
+            hasher.hash_one(value_of(bytes, ends, o))
         });
         self.records.push(0);
         ordinal
@@ -183,15 +189,22 @@ impl Dictionary {
 
     /// Heap and inline bytes the dictionary uses, approximately.
     pub fn memory_usage(&self) -> usize {
-        let value_bytes: usize = self.values.iter().map(|v| v.len()).sum();
         // A table slot is the ordinal and one control byte.
         let slot = std::mem::size_of::<u32>() + 1;
         std::mem::size_of::<Self>()
-            + value_bytes
-            + self.values.capacity() * std::mem::size_of::<Box<[u8]>>()
+            + self.bytes.capacity()
+            + self.ends.capacity() * std::mem::size_of::<usize>()
             + self.by_value.capacity() * slot
             + self.records.capacity() * std::mem::size_of::<u64>()
     }
+}
+
+/// The value of `ordinal`, one [`Dictionary`] handed out, in the dictionary's `bytes` and
+/// `ends`.
+fn value_of<'a>(bytes: &'a [u8], ends: &[usize], ordinal: u32) -> &'a [u8] {
+    let i = ordinal as usize - 1;
+    let start = if i == 0 { 0 } else { ends[i - 1] };
+    &bytes[start..ends[i]]
 }
 
 #[cfg(test)]
@@ -211,6 +224,19 @@ mod tests {
         assert_eq!(dictionary.get(b"a"), Some(2));
         assert_eq!(dictionary.get(b"c"), None);
         assert_eq!(dictionary.len(), 2);
+    }
+
+    #[test]
+    fn values_stored_side_by_side_stay_apart() {
+        let mut dictionary = Dictionary::default();
+        for value in [&b"a"[..], b"", b"b", b"ab", b"ba"] {
+            dictionary.intern(value);
+        }
+        assert_eq!(dictionary.get(b"ab"), Some(4));
+        assert_eq!(dictionary.get(b"ba"), Some(5));
+        assert_eq!(dictionary.get(b""), Some(2));
+        assert_eq!(dictionary.get(b"aba"), None);
+        assert_eq!(dictionary.get(b"bab"), None);
     }
 
     #[test]
