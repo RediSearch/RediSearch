@@ -5,21 +5,7 @@ description: Dirty repo, uncommitted changes, commit, amend, split, changeset, P
 
 # Commit Guidelines
 
-Use this workflow whenever the worktree is already dirty or you are about to
-commit, split, amend, squash, or otherwise touch revision history.
-
-Prefer local checkpoint commits or jj changesets during substantial work.
-
-- Use them to preserve progress before risky edits, broad refactors, or context
-  switches.
-- Keep each checkpoint atomic: one clear intent, with matching tests, docs, or
-  config when they are required for that intent.
-- Prefer checkpoints that can pass [/verify](../verify/SKILL.md) on their own. Builds and
-  test runs here take minutes, so if a full verification is too expensive or not yet
-  possible, run the narrowest relevant check — [/lint](../lint/SKILL.md) or
-  [/build](../build/SKILL.md) — and state what remains unverified.
-- When the history is not yours to reshape (see *When history may be rewritten* below),
-  add follow-up revisions instead.
+Prefer atomic local checkpoints before risky edits/refactors/context switches. Verify each independently; if full [`verify`](../verify/SKILL.md) is too expensive or unavailable, use the narrowest relevant [`lint`](../lint/SKILL.md)/[`build`](../build/SKILL.md) check and state what remains unverified. Use follow-ups when history is no longer yours to reshape.
 
 ## Workflow
 
@@ -36,9 +22,7 @@ Prefer local checkpoint commits or jj changesets during substantial work.
 
 ## Inspect the starting state
 
-Use the repository's active VCS. This repo has a `.jj/` directory, so `jj` is normally
-the active VCS — prefer it. Fall back to Git only when `.jj/` is absent (for example in a
-`git worktree` created outside jj).
+Use jj if `.jj/` exists (including colocated checkouts); otherwise Git.
 
 ```bash
 # jj (default)
@@ -53,22 +37,7 @@ git diff --cached
 git log --oneline -10
 ```
 
-Do this whenever you inherit a dirty working copy, not only immediately before
-creating a commit.
-
-Inheriting a dirty working copy is a grouping question, not a branching one — resolve it
-below. `AGENTS.md` § *Common Workflows* says when a worktree is warranted instead, and
-how to create one.
-
-If the repository already has uncommitted changes, decide whether the new work:
-
-- extends the same in-progress intent and should stay together
-- is unrelated and should go into a separate commit or changeset
-
-If that relationship is unclear, ask the user before mixing work.
-
-Also decide whether the target branch or changeset is still yours to reshape — see
-*When history may be rewritten* below.
+Inspect on inheriting dirt, not just before commits. Keep changes together only when they extend the same intent; otherwise separate them. Ask if unclear. Dirt is a grouping question, not a reason for another worktree (`AGENTS.md` § *Common Workflows*).
 
 If the target revision or its ancestors are conflicted, resolve that first with
 [/jj-fix-conflicts](../jj-fix-conflicts/SKILL.md) — reshaping a stack on top of
@@ -76,18 +45,7 @@ unresolved conflicts compounds them.
 
 ## When history may be rewritten
 
-Rewriting history on a branch with an open pull request is fine while **no human has left
-a review or comment on it**. Bot comments do not count.
-
-Draft status is not sufficient on its own: a human comment on a draft PR ends the window,
-because force-pushing detaches review threads from the lines they were anchored to.
-
-Once a human has reviewed or commented, preserve that history — address the feedback with
-follow-up commits and regular pushes, and do not amend, rebase, squash, or force-push
-unless the user explicitly asks for history rewriting.
-
-Before a PR exists, history cleanup is fine whenever it is useful and does not discard the
-user's work.
+Before a PR, cleanup is allowed if useful and preserves user work. On an open PR (even draft), rewriting is allowed only until the first **human** review/comment. Thereafter use follow-up commits and regular pushes; amend/rebase/squash/force-push require an explicit user request to rewrite history. Bots do not close this window.
 
 Get the inputs for the decision with:
 
@@ -95,8 +53,7 @@ Get the inputs for the decision with:
 gh pr view <number> --json comments,reviews,author
 ```
 
-`comments[].author` gives only a login, with no bot marker, so you have to recognise the
-automated ones. On this repo they are:
+`comments[].author` has no bot marker. Recognized automation:
 
 | Login | Posts |
 |---|---|
@@ -105,12 +62,7 @@ automated ones. On this repo they are:
 | `chatgpt-codex-connector` | automated review output |
 | `fcostaoliveira` | **benchmark reports only** |
 
-`fcostaoliveira` is the exception that matters: it is a real person's account that also
-posts automated benchmark reports. The benchmark reports do not count as human feedback —
-anything else from that account does. Read the comment before deciding.
-
-The list is not exhaustive and new bots appear. If you cannot tell whether a commenter is
-human, assume human and do not rewrite.
+Read `fcostaoliveira` comments: only benchmark reports are automated; anything else counts as human. This list is not exhaustive; assume human when uncertain.
 
 ## Grouping rules
 
@@ -143,9 +95,6 @@ To split a changeset — including hunk-level splits inside a single file — fo
 [/jj-split-changeset](../jj-split-changeset/SKILL.md). Do not reach for `jj split`
 directly; splitting the wrong way loses work, and that skill exists to prevent it.
 
-Reshape the jj stack freely while the history is still yours per the decision above; once
-it is not, stop rewriting and stack follow-up changesets on top.
-
 ## Git workflow
 
 Use this only when `.jj/` is absent.
@@ -162,9 +111,6 @@ git diff --cached
 # then /verify (or the narrowest relevant check)
 git commit -m "<intent>"
 ```
-
-Same rule as above: reshape local history while it is still yours, then switch to
-follow-up commits.
 
 ## Output
 
