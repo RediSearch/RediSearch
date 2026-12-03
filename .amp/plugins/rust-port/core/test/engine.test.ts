@@ -125,11 +125,7 @@ test('size clips each file, follows renames, and excludes generated files and Ma
   );
   assert.deepEqual(size, {
     tokens: 10,
-    files: [
-      { path: 'benches/b.rs', tokens: 6 },
-      { path: 'tests/test.py', tokens: 3 },
-      { path: 'a.rs', tokens: 1 },
-    ],
+    largest: ['benches/b.rs', 'tests/test.py', 'a.rs'],
   });
 });
 

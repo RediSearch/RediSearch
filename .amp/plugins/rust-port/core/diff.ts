@@ -20,8 +20,6 @@ export interface FileChange {
   oldPath?: string;
   added: string[];
   removed: string[];
-  /** The file before and after, where the caller read them. */
-  texts?: [before: string | undefined, after: string | undefined];
 }
 
 /**

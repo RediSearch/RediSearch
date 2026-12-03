@@ -67,8 +67,6 @@ export async function checkClaim<X extends object>(o: {
       problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
       size,
     };
-  for (const f of files)
-    f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
   const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
   // Tests count too: moving reviewed code to a test cannot buy room for a fix.
   const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.tokens));
@@ -76,8 +74,9 @@ export async function checkClaim<X extends object>(o: {
     problems.push(
       'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
     );
-  for (const { path, texts } of files) {
-    const [before, after] = texts!;
+  for (const { path } of files) {
+    const before = await vcs.readFileAt(base, path);
+    const after = await vcs.readFileAt(candidate, path);
     if (after !== undefined) problems.push(...ruleViolations(profile.rules, path, before, after));
   }
   const tests = citedTests(plan, stage).map((t) => ({ path: t.path, test: t.name }));

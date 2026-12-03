@@ -439,12 +439,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     );
     if (band === 'far' && prior?.band !== 'far')
       await host
-        .notify?.(
-          `${profile.name}: ${stage} needs a human size review. ${size.files
-            .slice(0, 3)
-            .map((f) => f.path)
-            .join(', ')}`,
-        )
+        .notify?.(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
         .catch((e) => debug(`size notification failed: ${e}`));
     await save(state);
     if (problems.length)
