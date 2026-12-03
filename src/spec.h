@@ -62,16 +62,18 @@ struct IndexesScanner;
   "SPARSEVECTOR is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
   "with `CONFIG SET search-enable-unstable-features yes`"
 
+#define SPEC_COMPOUND_STR "COMPOUND"
+// Accepted on FT.CREATE in place of `COMPOUND`; FT.INFO reports `COMPOUND`.
 #define SPEC_NESTED_STR "NESTED"
 #define SPEC_NESTED_INDEX_STR "INDEX"
 #define SPEC_NESTED_MAXCARD_STR "MAXCARD"
 #define SPEC_NESTED_RANGE_STR "RANGE"
 #define SPEC_NESTED_KEY_STR "KEY"
 
-// NESTED fields are behind ENABLE_UNSTABLE_FEATURES, gated like sparse vectors: creating one is
+// COMPOUND fields are behind ENABLE_UNSTABLE_FEATURES, gated like sparse vectors: creating one is
 // rejected while the flag is off, and an existing one keeps loading and indexing.
-#define NESTED_UNSTABLE_ERR                                                  \
-  "NESTED is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
+#define NESTED_UNSTABLE_ERR                                                    \
+  "COMPOUND is unavailable when `ENABLE_UNSTABLE_FEATURES` is off. Enable it " \
   "with `CONFIG SET search-enable-unstable-features yes`"
 
 #define SPEC_NOOFFSETS_STR "NOOFFSETS"

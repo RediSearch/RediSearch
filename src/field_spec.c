@@ -172,7 +172,7 @@ const char *FieldSpec_GetTypeNames(int idx) {
   case IXFLDPOS_GEOMETRY:      return SPEC_GEOMETRY_STR;
   case IXFLDPOS_SPARSE_VECTOR: return SPEC_SPARSE_VECTOR_STR;
   case IXFLDPOS_NESTED:
-    return SPEC_NESTED_STR;
+    return SPEC_COMPOUND_STR;
 
   default:
     RS_ABORT_ALWAYS("oops");

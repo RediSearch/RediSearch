@@ -12,7 +12,7 @@ import json
 
 from common import *
 
-GATE_ERROR = 'NESTED is unavailable when `ENABLE_UNSTABLE_FEATURES` is off'
+GATE_ERROR = 'COMPOUND is unavailable when `ENABLE_UNSTABLE_FEATURES` is off'
 TIMEOUT_WARNING = 'Timeout limit was reached'
 
 # `$.items[*] AS items NESTED 3 ... INDEX 3 color size price`.
@@ -34,7 +34,7 @@ def put(conn, key, items):
 
 def nested_attribute(env):
     attribute = [to_dict(a) for a in index_info(env)['attributes']
-                 if to_dict(a)['type'] == 'NESTED']
+                 if to_dict(a)['type'] == 'COMPOUND']
     return attribute[0]
 
 
@@ -97,7 +97,7 @@ def testNestedEndsTheOptionsOfThePreviousFieldWithTheFlagOn(env):
                '$.items[*]', 'NESTED', 2, '$.c', 'AS', 'c', 'TAG', '$.p', 'AS', 'p', 'NUMERIC',
                'INDEX', 2, 'c', 'p').ok()
     types = [a[a.index('type') + 1] for a in index_info(env)['attributes']]
-    env.assertEqual(types, ['TEXT', 'NESTED'])
+    env.assertEqual(types, ['TEXT', 'COMPOUND'])
 
 
 @skip(no_json=True, cluster=True)
@@ -151,9 +151,9 @@ def testInvalidDefinitionsAreRejected(env):
         ('a duplicate sub-field',
          ['NESTED', 2, *sub('$.c', 'c', 'TAG'), *sub('$.d', 'c', 'NUMERIC'),
           'INDEX', 2, 'c', 'c'], 'duplicate sub-field'),
-        ('a missing INDEX',
-         ['NESTED', 2, *sub('$.c', 'c', 'TAG'), *sub('$.p', 'p', 'NUMERIC')],
-         'expected `INDEX'),
+        ('no INDEX, with the NUMERIC sub-field listed first',
+         ['NESTED', 2, *sub('$.p', 'p', 'NUMERIC'), *sub('$.c', 'c', 'TAG')],
+         'the NUMERIC sub-field `p` must be listed last'),
         ('an INDEX leaving a sub-field out',
          ['NESTED', 2, *sub('$.c', 'c', 'TAG'), *sub('$.p', 'p', 'NUMERIC'),
           'INDEX', 1, 'p'], 'every sub-field exactly once'),
@@ -166,10 +166,10 @@ def testInvalidDefinitionsAreRejected(env):
         ('a NUMERIC routing level',
          ['NESTED', 2, *sub('$.y', 'y', 'NUMERIC'), *sub('$.c', 'c', 'TAG'),
           'INDEX', 2, 'y', 'c'], 'NUMERIC sub-field `y` must be last in INDEX'),
-        # Not an option: it reads as the next sub-field's path, which has no `AS`.
+        # Not an option: it reads as the next field's path, whose type `2` is not one.
         ('BUCKETS',
          ['NESTED', 2, *sub('$.c', 'c', 'TAG'), *sub('$.p', 'p', 'NUMERIC', 'BUCKETS', 2, 0, 1),
-          'INDEX', 2, 'c', 'p'], 'expected `INDEX'),
+          'INDEX', 2, 'c', 'p'], 'Invalid field type for field `BUCKETS`'),
         ('MAXCARD, until garbage collection frees stale values',
          ['NESTED', 2, *sub('$.c', 'c', 'TAG', 'MAXCARD', 2), *sub('$.p', 'p', 'NUMERIC'),
           'INDEX', 2, 'c', 'p'], 'MAXCARD (on `c`) is not supported yet'),
@@ -381,7 +381,7 @@ def testQueriesOnANestedFieldDoNotReadItAsAnotherType(env):
 def testObfuscatedInfoHidesSubFieldNames(env):
     create(env).ok()
     info = to_dict(env.cmd(debug_cmd(), 'INFO', OBFUSCATED_IDX)[0])
-    nested = [to_dict(a) for a in info['attributes'] if to_dict(a)['type'] == 'NESTED'][0]
+    nested = [to_dict(a) for a in info['attributes'] if to_dict(a)['type'] == 'COMPOUND'][0]
     sub_fields = [to_dict(s) for s in nested['sub_fields']]
     # Named by the field's position and the sub-field's, never like a top-level `Field@<n>`.
     env.assertEqual([s['attribute'] for s in sub_fields], ['Field@0.0', 'Field@0.1', 'Field@0.2'])
@@ -606,9 +606,9 @@ def testInvalidGroupsAreRejected(env):
         ('@items:( @colour:{red} )', 'Unknown sub-field'),
         ('@items:( @price:{red} )', 'Expected a TAG field'),
         ('@items:( @color:[0 1] )', 'Expected a NUMERIC field'),
-        ('@items:( @color:hello )', 'not supported on a sub-field of a NESTED group'),
-        ('@items:( hello )', 'not supported on a sub-field of a NESTED group'),
-        ('@items:( @color:{*ed} )', 'supported inside a NESTED group'),
+        ('@items:( @color:hello )', 'not supported on a sub-field of a COMPOUND group'),
+        ('@items:( hello )', 'not supported on a sub-field of a COMPOUND group'),
+        ('@items:( @color:{*ed} )', 'supported inside a COMPOUND group'),
         ('@items:( -@color:{re*} )', 'prefix cannot be negated'),
         ('@items:( @items:( @color:{red} ) )', 'cannot be nested'),
         # Five ORs of two: 32 alternatives.
@@ -624,7 +624,7 @@ def testInvalidGroupsAreRejected(env):
     env.expect('FT.SEARCH', 'idx', '@t:(hello world)', 'DIALECT', 2).equal([0])
 
 
-EXPLAINED_GROUP = """NESTED:@items {
+EXPLAINED_GROUP = """COMPOUND:@items {
   INTERSECT {
     TAG:@items.color {
       red
@@ -648,7 +648,7 @@ def testExplainShowsTheGroup(env):
 @skip(no_json=True, cluster=True)
 @unstable_features
 def testProfileShowsTheGroup(env):
-    """FT.PROFILE shows the group as a UNION of query type NESTED over the terminals."""
+    """FT.PROFILE shows the group as a UNION of query type COMPOUND over the terminals."""
     conn = getConnectionByEnv(env)
     create(env).ok()
     for key, items in PAIRED.items():
@@ -658,7 +658,7 @@ def testProfileShowsTheGroup(env):
                   'DIALECT', 2)
     # [1] profile -> [1] shards -> [0] the only shard -> the iterators profile, key and value.
     profile = to_dict(res[1][1][0][3])
-    env.assertEqual((profile['Type'], profile['Query type']), ('UNION', 'NESTED'))
+    env.assertEqual((profile['Type'], profile['Query type']), ('UNION', 'COMPOUND'))
     # Size M sits under both colors: one terminal each, read by one numeric range each.
     children = [to_dict(child) for child in profile['Child iterators']]
     env.assertEqual([c['Type'] for c in children], ['NUMERIC', 'NUMERIC'])
@@ -859,7 +859,7 @@ def testUnsupportedClausesInAGroupSayWhy(env):
                   '@items:( @color:{red} the )', '@items:( @price:[1 2 3 km] )',
                   '@items:( @price:[VECTOR_RANGE 1 $b] )']:
         env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error() \
-            .contains('not supported on a sub-field of a NESTED group')
+            .contains('not supported on a sub-field of a COMPOUND group')
     env.expect('FT.SEARCH', 'idx', '@items:( @price:[5 1] )', 'DIALECT', 2).error() \
         .contains('@items.price')
 
@@ -921,7 +921,7 @@ def testTextClausesInAGroupSayWhy(env):
     for query in ['@items:( @color:red* )', '@items:( @color:"red" )', '@items:( @color:%red% )',
                   '@items:( red* )', '@items:( "red" )', '@items:( @color:{red} ~@size:{M} )']:
         env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error() \
-            .contains('not supported on a sub-field of a NESTED group')
+            .contains('not supported on a sub-field of a COMPOUND group')
 
 
 @skip(no_json=True)
@@ -1217,7 +1217,7 @@ def testNumericNestedResultAlias(env):
     env.assertEqual(rows(alias.replace('{red}', '{green}')), [])
     env.expect('FT.AGGREGATE', 'idx', '-' + alias, 'DIALECT', 2).error().contains('negation')
     inner_alias = '@items:(@color:{red} @price:[10 20]=>{$as: amount})'
-    env.expect('FT.AGGREGATE', 'idx', inner_alias, 'DIALECT', 2).error().contains('whole NESTED')
+    env.expect('FT.AGGREGATE', 'idx', inner_alias, 'DIALECT', 2).error().contains('whole COMPOUND')
     put(conn, 'doc:a', [{'color': 'red', 'size': 's', 'price': 16}])
     conn.execute_command('DEL', 'doc:b')
     env.assertEqual(rows(alias), [(16, 32)])
@@ -1487,7 +1487,7 @@ def testKeyedFieldRejectsAnArray(env):
     conn = getConnectionByEnv(env)
     create(env, *KEYED).ok()
     conn.execute_command('JSON.SET', 'doc:1', '$', json.dumps({'m': [{'L1': 1}]}))
-    env.assertContains('NESTED field with a KEY sub-field must select objects',
+    env.assertContains('COMPOUND field with a KEY sub-field must select objects',
                        errors(env)['last indexing error'])
     conn.execute_command('JSON.SET', 'doc:2', '$', json.dumps({'m': {'L1': 'one'}}))
     env.assertContains('must hold a number', errors(env)['last indexing error'])

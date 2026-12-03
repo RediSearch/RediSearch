@@ -38,23 +38,23 @@ enum GroupError {
     /// A clause the group does not answer, which the parser only lets through without a spec.
     #[error(
         "only TAG and NUMERIC conditions on the group's sub-fields, with AND, OR and NOT, are \
-         supported inside a NESTED group"
+         supported inside a COMPOUND group"
     )]
     Unsupported,
     /// The inner expression could not be planned.
-    #[error("NESTED group: {0}")]
+    #[error("COMPOUND group: {0}")]
     Plan(#[from] PlanError),
     /// The alternatives together reach more terminals than [`NestedLimits::max_terminals`].
-    #[error("NESTED group: the query reaches more than {max} terminals")]
+    #[error("COMPOUND group: the query reaches more than {max} terminals")]
     TooManyTerminals {
         /// The group's limit.
         max: usize,
     },
     /// An alternative's walk failed: the request timed out, or a range cuts a bucket.
-    #[error("NESTED group: {0}")]
+    #[error("COMPOUND group: {0}")]
     Walk(CollectError),
     /// The group opens more iterators than [`NestedLimits::max_readers`].
-    #[error("NESTED group: the query opens more than {max} posting lists")]
+    #[error("COMPOUND group: the query opens more than {max} posting lists")]
     TooManyReaders {
         /// The group's limit.
         max: usize,

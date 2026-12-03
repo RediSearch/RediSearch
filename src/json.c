@@ -1217,7 +1217,7 @@ static char *JSON_NormalizeNestedTag(const char *str, size_t *len, bool caseSens
 static bool JSON_PushNestedTag(const NestedSubField *sub, const char *str, size_t len,
                                bool terminal, struct NestedRows *rows, QueryError *status) {
   if (memchr(str, '\0', len)) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "NESTED TAG sub-field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND TAG sub-field",
                                   " `%s` must not contain a NUL byte", sub->name);
     return false;
   }
@@ -1245,7 +1245,7 @@ static NestedValueStatus JSON_ReadNestedValue(RedisJSON element, const NestedSub
                                               bool terminal, struct NestedRows *rows,
                                               QueryError *status) {
   if (!sub->compiledPath) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid NESTED sub-field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND sub-field",
                                   " path for `%s`", sub->name);
     return NestedValue_Error;
   }
@@ -1258,7 +1258,7 @@ static NestedValueStatus JSON_ReadNestedValue(RedisJSON element, const NestedSub
   RedisJSON value = n == 1 ? japi->next(iter) : NULL;
   JSONType type = value ? japi->getType(value) : JSONType_Null;
   if (n > 1) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "NESTED sub-field",
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND sub-field",
                                   " `%s` has several values in one element", sub->name);
     rv = NestedValue_Error;
   } else if (n == 0 || type == JSONType_Null) {
@@ -1275,7 +1275,8 @@ static NestedValueStatus JSON_ReadNestedValue(RedisJSON element, const NestedSub
       str = NULL;
     }
     if (!str) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD, "NESTED TAG sub-field",
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+                                    "COMPOUND TAG sub-field",
                                     " `%s` must hold a string or a boolean", sub->name);
       rv = NestedValue_Error;
     } else if (!JSON_PushNestedTag(sub, str, len, terminal, rows, status)) {
@@ -1289,13 +1290,13 @@ static NestedValueStatus JSON_ReadNestedValue(RedisJSON element, const NestedSub
       num = (double)integer;
     } else {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                                    "NESTED NUMERIC sub-field", " `%s` must hold a number",
+                                    "COMPOUND NUMERIC sub-field", " `%s` must hold a number",
                                     sub->name);
       japi->freeIter(iter);
       return NestedValue_Error;
     }
     if (sub->hasRange && !(num >= sub->rangeMin && num <= sub->rangeMax)) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "NESTED NUMERIC sub-field",
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "COMPOUND NUMERIC sub-field",
                                     " `%s` value is outside its RANGE", sub->name);
       rv = NestedValue_Error;
     } else {
@@ -1349,7 +1350,7 @@ static int JSON_ReadNestedElement(RedisJSON element, const FieldSpec *fs, struct
   }
   if (japi->getType(element) != JSONType_Object) {
     QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                        "NESTED field elements must be objects");
+                        "COMPOUND field elements must be objects");
     return REDISMODULE_ERR;
   }
   return JSON_ReadNestedSubFields(element, NULL, 0, fs, rows, status);
@@ -1389,7 +1390,7 @@ static int JSON_StoreNestedInDocField(JSONResultsIterator jsonIter, FieldSpec *f
         rv = JSON_ReadNestedMembers(result, fs, rows, status);
       } else if (type != JSONType_Null) {
         QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                            "NESTED field with a KEY sub-field must select objects");
+                            "COMPOUND field with a KEY sub-field must select objects");
         rv = REDISMODULE_ERR;
       }
     } else if (japi->getType(result) == JSONType_Array) {
@@ -1407,7 +1408,7 @@ static int JSON_StoreNestedInDocField(JSONResultsIterator jsonIter, FieldSpec *f
   japi->freeJson(item);
   if (rv != REDISMODULE_OK) {
     if (!QueryError_HasError(status)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid NESTED field value");
+      QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND field value");
     }
     NestedRows_Free(rows);
     return REDISMODULE_ERR;

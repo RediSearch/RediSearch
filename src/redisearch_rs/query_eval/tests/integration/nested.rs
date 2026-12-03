@@ -488,7 +488,7 @@ fn unsupported_clauses_are_errors() {
     let (code, message) = fixture.error(&mut q);
     assert_eq!(code, QueryErrorCode::Syntax);
     assert!(
-        message.contains("supported inside a NESTED group"),
+        message.contains("supported inside a COMPOUND group"),
         "{message}"
     );
     fixture.ctx.status().clear();

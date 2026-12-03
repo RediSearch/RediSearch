@@ -1284,7 +1284,8 @@ static bool startsFieldDefinition(const ArgsCursor *ac) {
   // Types behind ENABLE_UNSTABLE_FEATURES start a field only while it is on: with it off, an
   // argument spelled like one (a field named `nested`) keeps the meaning it had before.
   if (RSGlobalConfig.enableUnstableFeatures) {
-    static const char *const unstable[] = {SPEC_SPARSE_VECTOR_STR, SPEC_NESTED_STR};
+    static const char *const unstable[] = {SPEC_SPARSE_VECTOR_STR, SPEC_COMPOUND_STR,
+                                           SPEC_NESTED_STR};
     for (size_t i = 0; i < sizeof(unstable) / sizeof(*unstable); i++) {
       if (!strcasecmp(next, unstable[i])) {
         return true;
@@ -1604,11 +1605,11 @@ static void NestedDef_MarkKey(NestedDef *def) {
   }
 }
 
-#define NESTED_ERR(...)                                                                         \
-  do {                                                                                          \
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Bad NESTED definition", \
-                                  ": " __VA_ARGS__);                                            \
-    return 0;                                                                                   \
+#define NESTED_ERR(...)                                                                           \
+  do {                                                                                            \
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Bad COMPOUND definition", \
+                                  ": " __VA_ARGS__);                                              \
+    return 0;                                                                                     \
   } while (0)
 
 /* Read one name or path argument: non-empty and free of NUL bytes, which C strings would cut. */
@@ -1661,13 +1662,14 @@ static int parseNestedSubField(ArgsCursor *ac, NestedSubField *sub, QueryError *
   return 1;
 }
 
-/* Parse `NESTED <n> <sub-field>... INDEX <n> <name>...`, check it, and build the field's index. */
+/* Parse `COMPOUND <n> <sub-field>... [INDEX <n> <name>...]`, check it, and build the field's index.
+ * Without INDEX, the sub-fields route in their listed order. */
 static int parseNestedField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, QueryError *status) {
   // First, so a failed parse frees what was parsed through FieldSpec_Cleanup.
   FieldSpec_InitNested(fs);
   NestedDef *def = fs->nestedOpts.def;
   if (!isSpecJson(sp)) {
-    NESTED_ERR("NESTED fields are supported only on JSON indexes");
+    NESTED_ERR("COMPOUND fields are supported only on JSON indexes");
   }
   if (!validateJsonFieldPath(sp, fs, status)) {
     return 0;
@@ -1683,9 +1685,28 @@ static int parseNestedField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, QueryE
     }
   }
 
-  size_t numLevels;
-  if (!AC_AdvanceIfMatch(ac, SPEC_NESTED_INDEX_STR) ||
-      AC_GetSize(ac, &numLevels, AC_F_GE1) != AC_OK || numLevels > NESTED_MAX_SUBFIELDS) {
+  // `INDEX` followed by a number opens the clause; any other `INDEX` is the next field's path.
+  ArgsCursor peek = *ac;
+  long long ignored;
+  bool hasIndex = AC_AdvanceIfMatch(&peek, SPEC_NESTED_INDEX_STR) &&
+                  AC_GetLongLong(&peek, &ignored, 0) == AC_OK;
+  if (!hasIndex) {
+    // The routing order is the listed order, so a NUMERIC sub-field can only be the last.
+    for (uint8_t i = 0; i < def->numSubFields; i++) {
+      if (def->subFields[i].type == INDEXFLD_T_NUMERIC && i + 1 != def->numSubFields) {
+        NESTED_ERR(
+            "without INDEX, sub-fields route in their listed order, so the NUMERIC "
+            "sub-field `%s` must be listed last",
+            def->subFields[i].name);
+      }
+      def->levels[i] = i;
+    }
+    def->numLevels = def->numSubFields;
+  }
+  size_t numLevels = 0;
+  if (hasIndex &&
+      (!AC_AdvanceIfMatch(ac, SPEC_NESTED_INDEX_STR) ||
+       AC_GetSize(ac, &numLevels, AC_F_GE1) != AC_OK || numLevels > NESTED_MAX_SUBFIELDS)) {
     NESTED_ERR("expected `INDEX <n> <sub-field>...` after the sub-fields");
   }
   for (size_t i = 0; i < numLevels; i++) {
@@ -1747,13 +1768,14 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
     if (!parseSparseVectorField(sp, fs, ac, status)) goto error;
     // Like dense vectors, sparse vectors take no SORTABLE or NOINDEX options.
     return 1;
-  } else if (AC_AdvanceIfMatch(ac, SPEC_NESTED_STR)) {  // nested field
+  } else if (AC_AdvanceIfMatch(ac, SPEC_COMPOUND_STR) ||
+             AC_AdvanceIfMatch(ac, SPEC_NESTED_STR)) {  // compound field
     // FT.CREATE and FT.ALTER both parse fields here; RDB load does not.
     if (!RSGlobalConfig.enableUnstableFeatures) {
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, NESTED_UNSTABLE_ERR);
       goto error;
     }
-    if (!SearchDisk_MarkUnsupportedFieldIfDiskEnabled(SPEC_NESTED_STR, fs, status)) goto error;
+    if (!SearchDisk_MarkUnsupportedFieldIfDiskEnabled(SPEC_COMPOUND_STR, fs, status)) goto error;
     if (!parseNestedField(sp, fs, ac, status)) goto error;
     // Sub-fields carry their own options; the field takes no SORTABLE or NOINDEX.
     return 1;
@@ -3188,7 +3210,7 @@ static int loadNestedField(RedisModuleIO *rdb, FieldSpec *f) {
   uint64_t format = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
   uint64_t numSubFields = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
   if (format != NESTED_RDB_FORMAT || numSubFields == 0 || numSubFields > NESTED_MAX_SUBFIELDS) {
-    RedisModule_LogIOError(rdb, "warning", "Invalid NESTED field: format %llu, %llu sub-fields",
+    RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND field: format %llu, %llu sub-fields",
                            (unsigned long long)format, (unsigned long long)numSubFields);
     return REDISMODULE_ERR;
   }
@@ -3198,12 +3220,12 @@ static int loadNestedField(RedisModuleIO *rdb, FieldSpec *f) {
     sub->name = loadNestedString(rdb);
     sub->path = loadNestedString(rdb);
     if (!sub->name || !sub->path) {
-      RedisModule_LogIOError(rdb, "warning", "Invalid NESTED sub-field name or path");
+      RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND sub-field name or path");
       return REDISMODULE_ERR;
     }
     uint64_t type = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
     if (type != INDEXFLD_T_TAG && type != INDEXFLD_T_NUMERIC) {
-      RedisModule_LogIOError(rdb, "warning", "Invalid NESTED sub-field type %llu",
+      RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND sub-field type %llu",
                              (unsigned long long)type);
       return REDISMODULE_ERR;
     }
@@ -3216,7 +3238,7 @@ static int loadNestedField(RedisModuleIO *rdb, FieldSpec *f) {
   }
   uint64_t numLevels = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
   if (numLevels < 2 || numLevels != numSubFields) {
-    RedisModule_LogIOError(rdb, "warning", "Invalid NESTED level count %llu",
+    RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND level count %llu",
                            (unsigned long long)numLevels);
     return REDISMODULE_ERR;
   }
@@ -3224,7 +3246,7 @@ static int loadNestedField(RedisModuleIO *rdb, FieldSpec *f) {
   for (uint64_t i = 0; i < numLevels; i++) {
     uint64_t level = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
     if (level >= numSubFields || used[level]) {
-      RedisModule_LogIOError(rdb, "warning", "Invalid NESTED level %llu",
+      RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND level %llu",
                              (unsigned long long)level);
       return REDISMODULE_ERR;
     }
@@ -3235,12 +3257,12 @@ static int loadNestedField(RedisModuleIO *rdb, FieldSpec *f) {
   char err[256];
   // The same rules FT.CREATE applies: an RDB, or a RESTORE payload, is not trusted further.
   if (!NestedDef_Validate(f->nestedOpts.def, err, sizeof(err))) {
-    RedisModule_LogIOError(rdb, "warning", "Invalid NESTED field: %s", err);
+    RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND field: %s", err);
     return REDISMODULE_ERR;
   }
   NestedDef_MarkKey(f->nestedOpts.def);
   if (!FieldSpec_BuildNestedIndex(f, err, sizeof(err))) {
-    RedisModule_LogIOError(rdb, "warning", "Invalid NESTED field: %s", err);
+    RedisModule_LogIOError(rdb, "warning", "Invalid COMPOUND field: %s", err);
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
@@ -3290,7 +3312,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     // NESTED shares the union with the other types' options, so combined with any of them the
     // loaders below would write one type's options over the other's.
     if (types != INDEXFLD_T_NESTED) {
-      RedisModule_LogIOError(rdb, "warning", "NESTED field combined with types %llu",
+      RedisModule_LogIOError(rdb, "warning", "COMPOUND field combined with types %llu",
                              (unsigned long long)types);
       goto fail;
     }
@@ -3302,7 +3324,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   f->options = LoadUnsigned_IOError(rdb, goto fail);
   f->sortIdx = LoadSigned_IOError(rdb, goto fail);
   if (FIELD_IS(f, INDEXFLD_T_NESTED) && (f->options & FieldSpec_Dynamic)) {
-    RedisModule_LogIOError(rdb, "warning", "NESTED field marked dynamic");
+    RedisModule_LogIOError(rdb, "warning", "COMPOUND field marked dynamic");
     goto fail;
   }
 
@@ -3481,7 +3503,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
 
   if (FIELD_IS(f, INDEXFLD_T_NESTED)) {
     if (encver < INDEX_NESTED_VERSION) {
-      RedisModule_LogIOError(rdb, "warning", "NESTED field in encoding version %d", encver);
+      RedisModule_LogIOError(rdb, "warning", "COMPOUND field in encoding version %d", encver);
       goto fail;
     }
     if (loadNestedField(rdb, f) != REDISMODULE_OK) goto fail;

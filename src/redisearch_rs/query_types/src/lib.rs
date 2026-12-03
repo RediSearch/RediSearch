@@ -94,7 +94,7 @@ impl QueryNodeType {
             Self::Null => "NULL",
             Self::Missing => "MISSING",
             Self::SparseVector => "SPARSE_VECTOR",
-            Self::Nested => "NESTED",
+            Self::Nested => "COMPOUND",
             Self::Max => "MAX",
         }
     }

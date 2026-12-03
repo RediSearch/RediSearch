@@ -729,7 +729,7 @@ FIELD_PREPROCESSOR(nestedPreprocessor) {
     return 0;
   }
   if (field->unionType != FLD_VAR_T_NESTED) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid NESTED field value");
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid COMPOUND field value");
     return -1;
   }
   // Taken over, so the document field no longer frees it.
@@ -743,8 +743,8 @@ FIELD_PREPROCESSOR(nestedPreprocessor) {
   char err[256];
   if (!NestedIndex_CheckDocument(aCtx->spec->fields[fs->index].nestedOpts.nestedIndex,
                                  fdata->nestedRows, err, sizeof(err))) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not index NESTED field",
-                                  ": %s", err);
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL,
+                                  "Could not index COMPOUND field", ": %s", err);
     return -1;
   }
   return 0;
@@ -756,8 +756,8 @@ FIELD_BULK_INDEXER(nestedIndexer) {
   char err[256];
   if (!NestedIndex_IndexDocument(idx, aCtx->doc->docId, fdata->nestedRows,
                                  RSGlobalConfig.numericTreeMaxDepthRange, &rv, err, sizeof(err))) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not index NESTED field",
-                                  ": %s", err);
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL,
+                                  "Could not index COMPOUND field", ": %s", err);
     return -1;
   }
   // The deltas are signed; unsigned addition applies a negative one correctly.

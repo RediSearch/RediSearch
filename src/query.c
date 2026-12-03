@@ -1326,7 +1326,7 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
     } break;
     case QN_NESTED: {
       const FieldSpec *nestedFs = spec->fields + qs->nested.fieldIndex;
-      s = sdscatprintf(s, "NESTED:@%s {\n", HiddenString_GetUnsafe(nestedFs->fieldName, NULL));
+      s = sdscatprintf(s, "COMPOUND:@%s {\n", HiddenString_GetUnsafe(nestedFs->fieldName, NULL));
       s = QueryNode_DumpChildren(s, spec, qs, depth + 1);
       s = doPad(s, depth);
       s = sdscat(s, "}");

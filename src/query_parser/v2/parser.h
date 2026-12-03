@@ -40,3 +40,4 @@
 #define WILDCARD                        40
 #define AS_T                            41
 #define SEMICOLON                       42
+#define COMPOSITE_KEY                   43

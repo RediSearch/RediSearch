@@ -182,7 +182,7 @@ static void reportSyntaxError(QueryError *status, QueryToken* tok, const char *m
 }
 
 #define NESTED_UNSUPPORTED_CLAUSE \
-  "This condition is not supported on a sub-field of a NESTED group: only TAG values and " \
+  "This condition is not supported on a sub-field of a COMPOUND group: only TAG values and " \
   "prefixes, and NUMERIC ranges, are"
 
 /* Report that the field `f` names does not have the `expected` type. Inside a NESTED group, only
@@ -381,6 +381,9 @@ static inline const char *toksep2(const char **s, const char *end, size_t *tokLe
 %type modifier { FieldName }
 
 %type nested_open { FieldName }
+
+%type composite_keys { QueryToken * }
+%destructor composite_keys { array_free($$); }
 
 %type modifierlist { FieldName* }
 %destructor modifierlist {
@@ -726,7 +729,7 @@ modifier(A) ::= MODIFIER(B) . {
       }
     }
     if (!A.sub) {
-      reportSyntaxError(ctx->status, &A.tok, "Unknown sub-field of the NESTED group");
+      reportSyntaxError(ctx->status, &A.tok, "Unknown sub-field of the COMPOUND group");
     }
   } else if (ctx->sctx->spec) {
     A.fs = IndexSpec_GetFieldWithLength(ctx->sctx->spec, B.s, B.len);
@@ -752,7 +755,7 @@ nested_open(A) ::= NESTED_MODIFIER(B) COLON LP . {
              ? IndexSpec_GetFieldWithLength(ctx->sctx->spec, B.s, B.len)
              : NULL;
   if (ctx->inNestedGroup) {
-    reportSyntaxError(ctx->status, &A.tok, "NESTED groups cannot be nested");
+    reportSyntaxError(ctx->status, &A.tok, "COMPOUND groups cannot be nested");
   } else {
     ctx->inNestedGroup = true;
     ctx->nestedField = A.fs;
@@ -770,6 +773,69 @@ expr(A) ::= nested_open(B) expr(C) RP . {
   } else {
     A = C ? NewNestedNode(B.fs, C) : NULL;
   }
+}
+
+/////////////////////////////////////////////////////////////////
+// Bracket shorthand: `@field[tag]…:[min max]`
+/////////////////////////////////////////////////////////////////
+
+// The lexer emits `MODIFIER COMPOSITE_KEY…` for `@field[key]…` (see
+// RSQuery_ParseCompositeKeys_v2), one COMPOSITE_KEY per bracket.
+composite_keys(A) ::= COMPOSITE_KEY(B). {
+  A = array_new(QueryToken, NESTED_MAX_SUBFIELDS);
+  array_append(A, B);
+}
+
+composite_keys(A) ::= composite_keys(B) COMPOSITE_KEY(C). {
+  A = B;
+  array_append(A, C);
+}
+
+// Dispatches on the field's type: on a COMPOUND field it is the group with a TAG clause per
+// bracket, on the routing levels in order, and the range on the terminal.
+expr(A) ::= modifier(B) composite_keys(C) COLON numeric_range(D). {
+  A = NULL;
+  const size_t numKeys = array_len(C);
+  const NestedDef *def = ctx->sctx->spec && !B.sub && B.fs && FIELD_IS(B.fs, INDEXFLD_T_NESTED)
+                             ? B.fs->nestedOpts.def
+                             : NULL;
+  if (ctx->inNestedGroup) {
+    reportSyntaxError(ctx->status, &B.tok, NESTED_UNSUPPORTED_CLAUSE);
+    QueryParam_Free(D);
+  } else if (ctx->sctx->spec && !def) {
+    REPORT_WRONG_FIELD_TYPE(B, SPEC_COMPOUND_STR);
+    QueryParam_Free(D);
+  } else if (def && def->subFields[def->levels[def->numLevels - 1]].type != INDEXFLD_T_NUMERIC) {
+    QueryError_SetWithUserDataFmt(ctx->status, QUERY_ERROR_CODE_SYNTAX,
+      "The bracket form needs a NUMERIC last level", " on `%.*s`", (int)B.tok.len, B.tok.s);
+    QueryParam_Free(D);
+  } else if (numKeys >= NESTED_MAX_SUBFIELDS || (def && numKeys != def->numLevels - 1u)) {
+    // Every routing level is given, in order: none can be left out or left open.
+    QueryError_SetWithUserDataFmt(ctx->status, QUERY_ERROR_CODE_SYNTAX,
+      "Wrong number of COMPOUND key values", " for `%.*s`: got %zu",
+      (int)B.tok.len, B.tok.s, numKeys);
+    QueryParam_Free(D);
+  } else if (D) {
+    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
+    // otherwise it is uninitialised parser-stack garbage, not NULL.
+    const FieldSpec *fs = def ? B.fs : NULL;
+    struct RSQueryNode *inner = NewPhraseNode(0);
+    for (size_t i = 0; i < numKeys; i++) {
+      struct RSQueryNode *tag = NewTagNode(fs);
+      if (def) {
+        tag->tag.subField = def->levels[i];
+      }
+      QueryNode_AddChild(tag, NewTokenNode_WithParams(ctx, &C[i]));
+      QueryNode_AddChild(inner, tag);
+    }
+    struct RSQueryNode *range = NewNumericNode(D, fs);
+    if (def) {
+      range->nn.subField = def->levels[numKeys];
+    }
+    QueryNode_AddChild(inner, range);
+    A = NewNestedNode(fs, inner);
+  }
+  array_free(C);
 }
 
 modifierlist(A) ::= modifier(B) OR term(C). {
