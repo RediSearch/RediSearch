@@ -80,7 +80,7 @@ test('the gates report every problem of an in-scope claim, and only the scope ot
   });
   state.evidence.reviewed = {
     ...{ stage: 'rust', candidate: base, base, plan: state.job.planHash, patch: 'p', checks: [] },
-    ...{ reviewers: [{ reviewer: 'R' }], size: { tokens: 0, files: [] } },
+    ...{ reviewers: [{ reviewer: 'R' }], size: { tokens: 0, largest: [] } },
   };
   const heads = (await claim(stray, candidate)).problems.map((p) => p.split(/[:;]/)[0]);
   assert.deepEqual(heads, [

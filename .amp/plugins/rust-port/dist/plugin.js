@@ -19815,9 +19815,7 @@ const languages = {
 async function parserFor(language) {
     if (!parsers.has(language))
         parsers.set(language, (async () => {
-            await (initialized ??= Parser.init({
-                locateFile: () => fileURLToPath(new URL('../dist/web-tree-sitter.wasm', import.meta.url)),
-            }));
+            await (initialized ??= Parser.init());
             const grammar = await Language.load(fileURLToPath(new URL(`../dist/tree-sitter-${language}.wasm`, import.meta.url)));
             return new Parser().setLanguage(grammar);
         })());
@@ -19863,22 +19861,25 @@ async function countTokens(source, path) {
 /** Positive per-file growth from the port's original base, with renames matched before clipping. */
 async function measureSize(vcs, profile, base, candidate) {
     const excluded = (path) => profile.classify(path) === 'generated' || /\.(md|markdown)$/i.test(path);
-    const size = { tokens: 0, files: [] };
+    const files = [];
     for (const { path, oldPath = path } of parseDiff(await vcs.diff(base, candidate, { renames: true }))) {
-        const before = excluded(oldPath)
-            ? 0
-            : await countTokens((await vcs.readFileAt(base, oldPath)) ?? '', oldPath);
         const after = excluded(path)
             ? 0
             : await countTokens((await vcs.readFileAt(candidate, path)) ?? '', path);
+        if (!after)
+            continue;
+        const before = excluded(oldPath)
+            ? 0
+            : await countTokens((await vcs.readFileAt(base, oldPath)) ?? '', oldPath);
         const tokens = Math.max(0, after - before);
-        if (tokens) {
-            size.tokens += tokens;
-            size.files.push({ path, tokens });
-        }
+        if (tokens)
+            files.push({ path, tokens });
     }
-    size.files.sort((a, b) => b.tokens - a.tokens || a.path.localeCompare(b.path));
-    return size;
+    files.sort((a, b) => b.tokens - a.tokens || a.path.localeCompare(b.path));
+    return {
+        tokens: files.reduce((sum, f) => sum + f.tokens, 0),
+        largest: files.slice(0, 3).map((f) => f.path),
+    };
 }
 /** Accepted-port quartiles, tightened one step, with boilerplate room for tiny modules. */
 function sizeBand(tokens, sourceTokens) {
@@ -19893,34 +19894,31 @@ function sizeBand(tokens, sourceTokens) {
 /** Maintainer-editable wording, increasingly sharp on consecutive claims in the same band. */
 const PRESSURE = {
     large: [
-        (f) => `this is getting pretty big for what the c does. look at ${f} before adding anything else, i'm sure a good chunk can go`,
-        (f) => `this is basically the same size as last time. shaving a little off ${f} doesn't change anything, cut whole pieces`,
-        (f) => `this keeps coming back the same size. stop polishing ${f} and take something out`,
-        (f) => `we're still here. simplify ${f} before writing any more code`,
+        "this is getting pretty big for what the c does. look at $files before adding anything else, i'm sure a good chunk can go",
+        "this is basically the same size as last time. shaving a little off $files doesn't change anything, cut whole pieces",
+        'this keeps coming back the same size. stop polishing $files and take something out',
+        "we're still here. simplify $files before writing any more code",
     ],
     over: [
-        (f) => `look, this is way too much code for what the c does. please simplify and minimize ${f}, i'm sure there are cuts you can make`,
-        (f) => `this is still too much code. trimming ${f} around the edges is not in the spirit of this, remove the layers it doesn't need`,
-        (f) => `we've been through this. stop moving code around in ${f} and cut whole types, helpers and tests the port doesn't need`,
-        (f) => `i'm not asking for another tidy-up of ${f}. rethink it, what would this look like with half the code?`,
+        "look, this is way too much code for what the c does. please simplify and minimize $files, i'm sure there are cuts you can make",
+        "this is still too much code. trimming $files around the edges is not in the spirit of this, remove the layers it doesn't need",
+        "we've been through this. stop moving code around in $files and cut whole types, helpers and tests the port doesn't need",
+        "i'm not asking for another tidy-up of $files. rethink it, what would this look like with half the code?",
     ],
     far: [
-        (f) => `okay this is a problem. nobody is going to review this much code. stop trimming ${f} and rethink it. a human needs to look at this`,
-        (f) => `look, ${f} is still nowhere near reviewable. stop treating this as room to fill and remove whole pieces. a human needs to decide`,
-        (f) => `this keeps coming back and it's not getting simpler. start again with what ${f} actually needs to do. this needs a human decision`,
-        (f) => `enough polishing ${f}. the design is too big, not the formatting. bring a smaller design or leave this for a human`,
+        'okay this is a problem. nobody is going to review this much code. stop trimming $files and rethink it. a human needs to look at this',
+        'look, $files is still nowhere near reviewable. stop treating this as room to fill and remove whole pieces. a human needs to decide',
+        "this keeps coming back and it's not getting simpler. start again with what $files actually needs to do. this needs a human decision",
+        'enough polishing $files. the design is too big, not the formatting. bring a smaller design or leave this for a human',
     ],
 };
 /** Quiet claims say nothing; repeated pressure saturates rather than becoming mild again. */
 function sizePressure(size, band, repeats) {
     if (band === 'quiet')
         return '';
-    const files = size.files
-        .slice(0, 3)
-        .map((f) => `\`${f.path}\``)
-        .join(', ');
+    const files = size.largest.map((path) => `\`${path}\``).join(', ');
     const variants = PRESSURE[band];
-    return variants[Math.min(repeats, variants.length - 1)](files);
+    return variants[Math.min(repeats, variants.length - 1)].replaceAll('$files', () => files);
 }
 
 /*
@@ -19956,15 +19954,14 @@ async function checkClaim(o) {
             problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
             size,
         };
-    for (const f of files)
-        f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
     const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
     // Tests count too: moving reviewed code to a test cannot buy room for a fix.
     const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.tokens));
     if (size.tokens > floor)
         problems.push('this fix adds code to a reviewed stage. pay for it by deleting as much as you add');
-    for (const { path, texts } of files) {
-        const [before, after] = texts;
+    for (const { path } of files) {
+        const before = await vcs.readFileAt(base, path);
+        const after = await vcs.readFileAt(candidate, path);
         if (after !== undefined)
             problems.push(...ruleViolations(profile.rules, path, before, after));
     }
@@ -20396,10 +20393,7 @@ function engine(o) {
         debug(`size ${stage} ${candidate}: ${JSON.stringify({ ...size, source: job.sizeBase.tokens, ratio: job.sizeBase.tokens ? size.tokens / job.sizeBase.tokens : null, band, repeats })}`);
         if (band === 'far' && prior?.band !== 'far')
             await host
-                .notify?.(`${profile.name}: ${stage} needs a human size review. ${size.files
-                .slice(0, 3)
-                .map((f) => f.path)
-                .join(', ')}`)
+                .notify?.(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
                 .catch((e) => debug(`size notification failed: ${e}`));
         await save(state);
         if (problems.length)

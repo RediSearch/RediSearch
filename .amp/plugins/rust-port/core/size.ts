@@ -16,7 +16,7 @@ import type { Profile, Vcs } from './ports.ts';
 
 export interface Size {
   tokens: number;
-  files: { path: string; tokens: number }[];
+  largest: string[];
 }
 
 export type Band = 'quiet' | 'large' | 'over' | 'far';
@@ -43,9 +43,7 @@ async function parserFor(language: string): Promise<Parser> {
     parsers.set(
       language,
       (async () => {
-        await (initialized ??= Parser.init({
-          locateFile: () => fileURLToPath(new URL('../dist/web-tree-sitter.wasm', import.meta.url)),
-        }));
+        await (initialized ??= Parser.init());
         const grammar = await Language.load(
           fileURLToPath(new URL(`../dist/tree-sitter-${language}.wasm`, import.meta.url)),
         );
@@ -99,24 +97,25 @@ export async function measureSize(
 ): Promise<Size> {
   const excluded = (path: string) =>
     profile.classify(path) === 'generated' || /\.(md|markdown)$/i.test(path);
-  const size: Size = { tokens: 0, files: [] };
+  const files: { path: string; tokens: number }[] = [];
   for (const { path, oldPath = path } of parseDiff(
     await vcs.diff(base, candidate, { renames: true }),
   )) {
-    const before = excluded(oldPath)
-      ? 0
-      : await countTokens((await vcs.readFileAt(base, oldPath)) ?? '', oldPath);
     const after = excluded(path)
       ? 0
       : await countTokens((await vcs.readFileAt(candidate, path)) ?? '', path);
+    if (!after) continue;
+    const before = excluded(oldPath)
+      ? 0
+      : await countTokens((await vcs.readFileAt(base, oldPath)) ?? '', oldPath);
     const tokens = Math.max(0, after - before);
-    if (tokens) {
-      size.tokens += tokens;
-      size.files.push({ path, tokens });
-    }
+    if (tokens) files.push({ path, tokens });
   }
-  size.files.sort((a, b) => b.tokens - a.tokens || a.path.localeCompare(b.path));
-  return size;
+  files.sort((a, b) => b.tokens - a.tokens || a.path.localeCompare(b.path));
+  return {
+    tokens: files.reduce((sum, f) => sum + f.tokens, 0),
+    largest: files.slice(0, 3).map((f) => f.path),
+  };
 }
 
 /** Accepted-port quartiles, tightened one step, with boilerplate room for tiny modules. */
@@ -130,43 +129,29 @@ export function sizeBand(tokens: number, sourceTokens: number): Band {
 /** Maintainer-editable wording, increasingly sharp on consecutive claims in the same band. */
 export const PRESSURE = {
   large: [
-    (f: string) =>
-      `this is getting pretty big for what the c does. look at ${f} before adding anything else, i'm sure a good chunk can go`,
-    (f: string) =>
-      `this is basically the same size as last time. shaving a little off ${f} doesn't change anything, cut whole pieces`,
-    (f: string) =>
-      `this keeps coming back the same size. stop polishing ${f} and take something out`,
-    (f: string) => `we're still here. simplify ${f} before writing any more code`,
+    "this is getting pretty big for what the c does. look at $files before adding anything else, i'm sure a good chunk can go",
+    "this is basically the same size as last time. shaving a little off $files doesn't change anything, cut whole pieces",
+    'this keeps coming back the same size. stop polishing $files and take something out',
+    "we're still here. simplify $files before writing any more code",
   ],
   over: [
-    (f: string) =>
-      `look, this is way too much code for what the c does. please simplify and minimize ${f}, i'm sure there are cuts you can make`,
-    (f: string) =>
-      `this is still too much code. trimming ${f} around the edges is not in the spirit of this, remove the layers it doesn't need`,
-    (f: string) =>
-      `we've been through this. stop moving code around in ${f} and cut whole types, helpers and tests the port doesn't need`,
-    (f: string) =>
-      `i'm not asking for another tidy-up of ${f}. rethink it, what would this look like with half the code?`,
+    "look, this is way too much code for what the c does. please simplify and minimize $files, i'm sure there are cuts you can make",
+    "this is still too much code. trimming $files around the edges is not in the spirit of this, remove the layers it doesn't need",
+    "we've been through this. stop moving code around in $files and cut whole types, helpers and tests the port doesn't need",
+    "i'm not asking for another tidy-up of $files. rethink it, what would this look like with half the code?",
   ],
   far: [
-    (f: string) =>
-      `okay this is a problem. nobody is going to review this much code. stop trimming ${f} and rethink it. a human needs to look at this`,
-    (f: string) =>
-      `look, ${f} is still nowhere near reviewable. stop treating this as room to fill and remove whole pieces. a human needs to decide`,
-    (f: string) =>
-      `this keeps coming back and it's not getting simpler. start again with what ${f} actually needs to do. this needs a human decision`,
-    (f: string) =>
-      `enough polishing ${f}. the design is too big, not the formatting. bring a smaller design or leave this for a human`,
+    'okay this is a problem. nobody is going to review this much code. stop trimming $files and rethink it. a human needs to look at this',
+    'look, $files is still nowhere near reviewable. stop treating this as room to fill and remove whole pieces. a human needs to decide',
+    "this keeps coming back and it's not getting simpler. start again with what $files actually needs to do. this needs a human decision",
+    'enough polishing $files. the design is too big, not the formatting. bring a smaller design or leave this for a human',
   ],
 };
 
 /** Quiet claims say nothing; repeated pressure saturates rather than becoming mild again. */
 export function sizePressure(size: Size, band: Band, repeats: number): string {
   if (band === 'quiet') return '';
-  const files = size.files
-    .slice(0, 3)
-    .map((f) => `\`${f.path}\``)
-    .join(', ');
+  const files = size.largest.map((path) => `\`${path}\``).join(', ');
   const variants = PRESSURE[band];
-  return variants[Math.min(repeats, variants.length - 1)](files);
+  return variants[Math.min(repeats, variants.length - 1)].replaceAll('$files', () => files);
 }
