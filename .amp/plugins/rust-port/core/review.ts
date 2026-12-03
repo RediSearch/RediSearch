@@ -41,8 +41,6 @@ export interface Reviewer {
   stages?: Stage[];
   /** Stages that also get an independent, fresh read of this role. */
   fresh?: Stage[];
-  /** A fresh correctness read can block only on a reproduced bug. */
-  blocking?: 'reproduced';
 }
 
 /** A finding as a reviewer reported it, before the plugin checks its evidence. */
@@ -60,16 +58,20 @@ export interface Proposal {
 export interface Review {
   reviewer: Reviewer;
   label: string;
+  /** Independent read, with no role history; only reproduced bugs block. */
+  fresh?: boolean;
   thread?: string;
-  error?: string;
   proposals: Proposal[];
 }
 
-type Run = Pick<Options, 'owner' | 'signal' | 'timeoutMs'> & {
+interface Run {
+  owner: string;
+  signal: AbortSignal;
+  timeoutMs: number;
   threads: Record<string, string>;
   findings: Finding[];
   debug: (message: string) => void;
-};
+}
 
 interface StageReview<X extends object> {
   plan: Plan<X>;
@@ -90,10 +92,7 @@ const at = (r: { path: string; line?: number }) => `${r.path}${r.line ? `:${r.li
 export const runnerList = (profile: Pick<Profile, 'testRunners'>) =>
   profile.testRunners.map((r) => `\`${r}\``).join(', ');
 
-const replyFormat = (
-  profile: Pick<Profile, 'testRunners' | 'ruleFiles'>,
-  blocking?: Reviewer['blocking'],
-) => `
+const replyFormat = (profile: Pick<Profile, 'testRunners' | 'ruleFiles'>, fresh = false) => `
 Reply with only a JSON object:
 {"findings": [{"location": "file:line or symbol",
   "scenario": "the input or state, and the wrong result it produces",
@@ -106,7 +105,7 @@ Reply with only a JSON object:
 cite deleted code by its line in the diff file. A finding whose refs do not hold is discarded. A
 finding blocks only when the plugin confirms it: its repro patch, touching tests only, applies and
 its command (one of ${runnerList(profile)}) then fails.${
-  blocking === 'reproduced'
+  fresh
     ? ' Rule citations, deletions and other concerns are suggestions.'
     : ' Its deletion patch also confirms it when, touching no test, it removes more than it adds and every test check still passes; or it cites a rule. Anything else is a suggestion.'
 } Report each problem once; return
@@ -117,7 +116,8 @@ export const reviewersOf = (profile: Pick<Profile, 'reviewers'>, stage: Stage) =
   profile.reviewers.filter((r) => !r.stages || r.stages.includes(stage));
 
 /** How findings, logs and thread labels name a reviewer, e.g. `swap / Correctness`. */
-export const reviewerLabel = (stage: Stage, reviewer: Reviewer) => `${stage} / ${reviewer.name}`;
+export const reviewerLabel = (stage: Stage, reviewer: Reviewer, fresh = false) =>
+  `${stage} / ${fresh ? 'Fresh ' : ''}${reviewer.name}`;
 
 /** What the stage's reviewers read first. */
 export function reviewBrief<X extends object>(reviewer: Reviewer, o: StageReview<X>): string {
@@ -172,8 +172,9 @@ not wording; report each once; return {"findings": []} when the plan holds.`;
 function reviewerRole(
   reviewer: Reviewer,
   profile: Pick<Profile, 'stages' | 'testRunners' | 'ruleFiles'>,
+  fresh: boolean,
 ) {
-  return `${ROLE}\n\n## Code reviews\n\n${reviewer.instructions}\n${replyFormat(profile, reviewer.blocking)}${reviewer.plan ? `\n## Plan reviews\n\n${reviewer.plan}\n${planReplyFormat(profile.stages.map((s) => s.name))}` : ''}`;
+  return `${ROLE}\n\n## Code reviews\n\n${reviewer.instructions}\n${replyFormat(profile, fresh)}${reviewer.plan && !fresh ? `\n## Plan reviews\n\n${reviewer.plan}\n${planReplyFormat(profile.stages.map((s) => s.name))}` : ''}`;
 }
 
 /**
@@ -206,7 +207,6 @@ ${describePlan(o.plan, o.profile)}
     stage: 'plan',
     reviewers: o.profile.reviewers.filter((r) => r.plan),
     brief: () => brief,
-    role: (r) => reviewerRole(r, o.profile),
     followUp: `# Plan amended
 
 The author amended the plan; all of it follows. Raise again, worded as before, each of your
@@ -317,43 +317,6 @@ export function parseProposals(text: string): Proposal[] {
   });
 }
 
-interface Options {
-  reviewer: Reviewer;
-  /** What the reviewer's thread is told it is. */
-  role: string;
-  stage: Stage;
-  owner: string;
-  brief: string;
-  /** The reviewer's earlier thread and what to ask it, to review the change since. */
-  resume?: { thread: string; message: string };
-  signal: AbortSignal;
-  timeoutMs: number;
-}
-
-/**
- * Runs a read-only reviewer thread, or resumes its earlier one, and parses what it proposes. A
- * failed thread is retried once with a fresh one, unless the review was cancelled.
- */
-export async function runReviewer(host: Host, o: Options): Promise<Review> {
-  const resumed = o.resume && (await tryReviewer(host, o, o.resume));
-  if (resumed && (!resumed.error || o.signal.aborted)) return resumed;
-  const first = await tryReviewer(host, o);
-  return first.error && !o.signal.aborted ? tryReviewer(host, o) : first;
-}
-
-async function tryReviewer(host: Host, o: Options, resume?: Options['resume']): Promise<Review> {
-  const name = reviewerLabel(o.stage, o.reviewer);
-  let thread = resume?.thread;
-  try {
-    const slug = o.reviewer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    thread ??= await host.startReviewer({ parent: o.owner, labels: [o.stage, slug], role: o.role });
-    const text = await host.ask(thread, resume?.message ?? o.brief, o);
-    return { reviewer: o.reviewer, label: name, thread, proposals: parseProposals(text) };
-  } catch (error) {
-    return { reviewer: o.reviewer, label: name, thread, error: String(error), proposals: [] };
-  }
-}
-
 /**
  * The stage's reviews use the job's role threads; configured stages also get a fresh read.
  */
@@ -361,25 +324,13 @@ export async function reviewStage<X extends object>(
   host: Host,
   o: StageReview<X> & Run & { delta?: string; prior?: { candidate: string } },
 ): Promise<Review[]> {
-  const options = {
+  return runReviewers(host, {
     ...o,
+    reviewers: reviewersOf(o.profile, o.stage),
     brief: (r: Reviewer) => reviewBrief(r, o),
-    role: (r: Reviewer) => reviewerRole(r, o.profile),
     followUp: o.prior && followUpBrief({ ...o, previous: o.prior.candidate }),
     unrecorded: 'Nothing was charged; claim again.',
-  };
-  const reviewers = reviewersOf(o.profile, o.stage);
-  const fresh = reviewers
-    .filter((r) => r.fresh?.includes(o.stage))
-    .map((r) => ({
-      ...r,
-      name: `Fresh ${r.name}`,
-      plan: undefined,
-      fresh: undefined,
-      blocking: 'reproduced' as const,
-      freshRead: true,
-    }));
-  return runReviewers(host, { ...options, reviewers: [...reviewers, ...fresh] });
+  });
 }
 
 /**
@@ -389,23 +340,30 @@ export async function reviewStage<X extends object>(
 async function runReviewers(
   host: Host,
   o: Run & {
-    reviewers: (Reviewer & { freshRead?: boolean })[];
+    profile: Pick<Profile, 'stages' | 'testRunners' | 'ruleFiles'>;
+    reviewers: Reviewer[];
     stage: Stage;
     brief: (reviewer: Reviewer) => string;
-    role: (reviewer: Reviewer) => string;
     followUp?: string;
     unrecorded: string;
   },
 ): Promise<Review[]> {
   const { stage, owner, signal, timeoutMs, followUp } = o;
-  const reviews = await Promise.all(
-    o.reviewers.map(async (reviewer) => {
-      let thread = reviewer.freshRead ? undefined : o.threads[reviewer.name];
-      if (thread && (await host.reviewerTokens(thread).catch(() => 200_000)) >= 200_000) {
+  const runs = o.reviewers.flatMap((reviewer) =>
+    (reviewer.fresh?.includes(stage) ? [false, true] : [false]).map((fresh) => ({
+      reviewer,
+      fresh,
+    })),
+  );
+  const reviews = await Promise.allSettled(
+    runs.map(async ({ reviewer, fresh }): Promise<Review> => {
+      const label = reviewerLabel(stage, reviewer, fresh);
+      let thread = fresh ? undefined : o.threads[reviewer.name];
+      if (thread && (await host.reviewerTokens(thread).catch(() => Infinity)) >= 200_000) {
         o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
         thread = undefined;
       }
-      const handoff = !reviewer.freshRead
+      const handoff = !fresh
         ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(
             o.findings
               .filter((f) => f.reviewer?.label.endsWith(` / ${reviewer.name}`))
@@ -421,23 +379,29 @@ async function runReviewers(
             2,
           )}`
         : '';
-      const review = await runReviewer(host, {
-        ...{ reviewer, stage, owner, signal, timeoutMs },
-        ...{ brief: o.brief(reviewer) + handoff, role: o.role(reviewer) },
-        resume: thread ? { thread, message: followUp ?? o.brief(reviewer) } : undefined,
-      });
-      if (review.thread && !reviewer.freshRead) o.threads[reviewer.name] = review.thread;
-      o.debug(
-        `${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`,
-      );
-      return review;
+      const message = thread ? (followUp ?? o.brief(reviewer)) : o.brief(reviewer) + handoff;
+      try {
+        if (!thread) {
+          const slug = `${fresh ? 'fresh-' : ''}${reviewer.name}`
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-');
+          thread = await host.startReviewer({
+            parent: owner,
+            labels: [stage, slug],
+            role: reviewerRole(reviewer, o.profile, fresh),
+          });
+          if (!fresh) o.threads[reviewer.name] = thread;
+        }
+        const proposals = parseProposals(await host.ask(thread, message, { signal, timeoutMs }));
+        o.debug(`${label} reviewer ${thread}: ${proposals.length} proposals`);
+        return { reviewer, fresh, label, thread, proposals };
+      } catch (error) {
+        throw new Error(`${label} reviewer failed (${error})`);
+      }
     }),
   );
   signal.throwIfAborted();
-  const failed = reviews.filter((r) => r.error);
-  if (failed.length)
-    throw new Error(
-      `${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. ${o.unrecorded}`,
-    );
-  return reviews;
+  const failed = reviews.filter((r) => r.status === 'rejected');
+  if (failed.length) throw new Error(`${failed.map((r) => r.reason).join('; ')}. ${o.unrecorded}`);
+  return reviews.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
 }

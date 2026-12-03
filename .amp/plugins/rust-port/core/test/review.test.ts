@@ -12,18 +12,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { confirmProposals, performanceVerdict, toFinding } from '../confirm.ts';
-import { followUpBrief, parseProposals, reviewStage, runReviewer } from '../review.ts';
+import { followUpBrief, parseProposals, reviewStage } from '../review.ts';
 import type { Finding } from '../job.ts';
 import { gitVcs } from '../git.ts';
 import { fakeHost, plan, profile } from './fakes.ts';
 
 const signal = new AbortController().signal;
 const o = {
-  reviewer: { name: 'Plan adherence', instructions: 'Review only the plan.' },
-  role: 'the role',
-  stage: 'swap',
+  plan,
+  profile,
+  stage: 'b',
   owner: 'T-0',
-  brief: 'the brief',
+  findings: [],
+  candidate: 'c',
+  base: 'b',
+  diff: 'diff.patch',
+  stat: '',
+  lines: 1,
+  debug: () => {},
   signal,
   timeoutMs: 1000,
 };
@@ -32,43 +38,42 @@ const raised = { location: 'lib.rs:1', scenario: 's', correction: 'c', refs: [{ 
 test('a reviewer thread starts under the worker, labelled, briefed, and its proposals parsed', async () => {
   const reply = `Done.\n${JSON.stringify({ findings: [raised] })}`;
   const { host, started, sent } = fakeHost(() => reply);
-  const result = await runReviewer(host, o);
+  const [result] = await reviewStage(host, { ...o, threads: {} });
 
-  assert.deepEqual(started, [
-    { id: 'T-1', parent: 'T-0', labels: ['swap', 'plan-adherence'], role: 'the role' },
-  ]);
-  assert.deepEqual(sent, [{ thread: 'T-1', message: 'the brief' }]);
-  assert.equal(result.error, undefined);
+  assert.equal(started[0].parent, 'T-0');
+  assert.deepEqual(started[0].labels, ['b', 'reviewer']);
+  assert.match(started[0].role, /Review it/);
+  assert.equal(sent[0].thread, 'T-1');
+  assert.match(sent[0].message, /Revision `c` is checked out/);
   assert.deepEqual(result.proposals, [{ ...raised, repro: undefined, deletion: undefined }]);
   const confirmed = { stage: 'swap', candidate: 'c', blocking: true, verdict: 'reproduced' };
   const finding = toFinding(result, result.proposals[0], { ...confirmed, link: 'l' });
-  assert.equal(finding.title, 'swap / Plan adherence · lib.rs:1');
+  assert.equal(finding.title, 'b / Reviewer · lib.rs:1');
   assert.match(finding.body, /Evidence: reproduced/);
 });
 
-test('an unreadable verdict is a reviewer failure after one fresh retry, not an empty review', async () => {
+test('a missing review fails the assessment without retrying in a fresh thread', async () => {
   const { host, started } = fakeHost(() => 'Looks fine to me.');
-  const result = await runReviewer(host, o);
-  assert.ok(result.error);
-  assert.deepEqual(result.proposals, []);
-  assert.equal(started.length, 2);
+  const threads = {};
+  await assert.rejects(reviewStage(host, { ...o, threads }), /reviewer failed/);
+  assert.equal(started.length, 1);
+  assert.deepEqual(threads, { Reviewer: 'T-1' });
 });
 
-test('a resumed reviewer that fails is replaced by a fresh one', async () => {
+test('a resumed reviewer that fails keeps its thread for the next claim', async () => {
   const { host, started, sent } = fakeHost((thread) =>
     thread === 'T-old' ? 'garbled' : '{"findings": []}',
   );
-  const result = await runReviewer(host, {
-    ...o,
-    resume: { thread: 'T-old', message: 'the delta' },
-  });
-  assert.equal(result.error, undefined);
-  assert.equal(result.thread, 'T-1');
-  assert.deepEqual(
-    sent.map((s) => `${s.thread}: ${s.message}`),
-    ['T-old: the delta', 'T-1: the brief'],
+  const threads = { Reviewer: 'T-old' };
+  await assert.rejects(
+    reviewStage(host, { ...o, threads, prior: { candidate: 'previous' }, delta: 'delta.patch' }),
+    /reviewer failed/,
   );
-  assert.equal(started.length, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].thread, 'T-old');
+  assert.match(sent[0].message, /changed since: `delta.patch`/);
+  assert.deepEqual(threads, { Reviewer: 'T-old' });
+  assert.equal(started.length, 0);
 });
 
 test('a re-review asks about the change since, or the whole diff after a rebase', () => {
@@ -117,7 +122,6 @@ test('roles rotate at the context boundary with only their own open and closed f
   const options = {
     ...o,
     stage: 'a',
-    plan,
     profile: {
       ...profile,
       reviewers: [...profile.reviewers, { name: 'Other', instructions: 'Other role.' }],
@@ -138,12 +142,6 @@ test('roles rotate at the context boundary with only their own open and closed f
         reviewer: { label: 'b / Other', thread: 'T-other' },
       },
     ],
-    candidate: 'c',
-    base: 'b',
-    diff: 'diff.patch',
-    stat: '',
-    lines: 1,
-    debug: () => {},
   };
   await reviewStage(host, options);
   assert.equal(started.length, 0);
@@ -163,16 +161,8 @@ test('a configured final stage adds a fresh read without replacing its job-long 
   const threads = { Reviewer: 'T-old' };
   const options = {
     ...o,
-    plan,
     profile: { ...profile, reviewers: [{ ...profile.reviewers[0], fresh: ['b'] }] },
     threads,
-    findings: [],
-    candidate: 'c',
-    base: 'b',
-    diff: 'diff.patch',
-    stat: '',
-    lines: 1,
-    debug: () => {},
   };
   assert.equal((await reviewStage(host, { ...options, stage: 'a' })).length, 1);
   for (let i = 0; i < 2; i++) {
@@ -181,7 +171,12 @@ test('a configured final stage adds a fresh read without replacing its job-long 
       reviews.map((r) => r.thread),
       ['T-old', `T-${i + 1}`],
     );
-    assert.equal(reviews[1].reviewer.blocking, 'reproduced');
+    assert.deepEqual(
+      reviews.map((r) => r.fresh),
+      [false, true],
+    );
+    assert.equal(reviews[1].reviewer, options.profile.reviewers[0]);
+    assert.equal(reviews[1].label, 'b / Fresh Reviewer');
   }
   assert.equal(started.length, 2);
   assert.deepEqual(threads, { Reviewer: 'T-old' });
@@ -238,7 +233,8 @@ test('fresh reads block on reproduced bugs, never rules or passing deletion tria
       rules,
       [
         {
-          reviewer: { ...profile.reviewers[0], blocking: fresh ? 'reproduced' : undefined },
+          reviewer: profile.reviewers[0],
+          fresh,
           label: 'b / Reviewer',
           proposals,
         },

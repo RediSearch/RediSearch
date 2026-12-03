@@ -155,11 +155,36 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const inStageOrder = (plan: Plan<X>) => {
     plan.stages = Object.fromEntries(stages.map((s) => [s, plan.stages[s]]));
   };
-  const { debug, load, loadQuietly, save, enqueue, withOwnedJob } = stateFile<X>({
-    ...{ dir: o.dir, name: profile.name, log: o.log },
+  const { debug, load, loadQuietly, save, enqueue } = stateFile<X>({
+    ...{ dir: o.dir, log: o.log },
     prepare: (state) => inStageOrder(state.job.plan),
     saved: (state) => o.saved?.(summary(state)),
   });
+
+  /** Failed operations retain role threads, but never an unreviewed plan or evidence. */
+  async function withState<T>(state: State<X>, fn: () => Promise<T>): Promise<T> {
+    try {
+      const result = await fn();
+      await save(state);
+      return result;
+    } catch (error) {
+      const recorded = await load();
+      if (recorded && hash(recorded.job.reviewers) !== hash(state.job.reviewers)) {
+        recorded.job.reviewers = state.job.reviewers;
+        await save(recorded);
+      }
+      throw error;
+    }
+  }
+
+  function withOwnedJob<T>(name: string, thread: string, fn: (state: State<X>) => Promise<T>) {
+    return enqueue(name, async () => {
+      const state = await load();
+      if (state?.job.owner !== thread)
+        throw new Error(`This thread does not own a ${profile.name} job`);
+      return withState(state, () => fn(state));
+    });
+  }
 
   // ## The worker's operations
   //
@@ -196,11 +221,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             );
           state.job.plan = plan;
           state.job.planHash = hash(plan);
-          // Recording the same plan again only reviews it if it never was, as for an older job.
-          if (state.job.planReviewed !== state.job.planHash)
-            await reviewDesign(state, base, signal);
-          await save(state);
-          return newFindingsMessage(state, `${follow}. ${summary(state)}`);
+          return withState(state, async () => {
+            // Recording the same plan again only reviews it if it never was, as for an older job.
+            if (state.job.planReviewed !== state.job.planHash)
+              await reviewDesign(state, base, signal);
+            return newFindingsMessage(state, `${follow}. ${summary(state)}`);
+          });
         }),
     },
     {
@@ -471,15 +497,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const { job } = state;
     const timeoutMs = ASSESSMENT_MINUTES * 60_000;
     const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
-    const reviews = await rememberReviewers(
-      state,
-      reviewPlan(host, {
-        ...{ plan: job.plan, profile, owner: job.owner },
-        threads: (job.reviewers ??= {}),
-        findings: Object.values(state.findings),
-        ...{ signal: stop, timeoutMs, debug },
-      }),
-    );
+    const reviews = await reviewPlan(host, {
+      ...{ plan: job.plan, profile, owner: job.owner },
+      threads: (job.reviewers ??= {}),
+      findings: Object.values(state.findings),
+      ...{ signal: stop, timeoutMs, debug },
+    });
     stop.throwIfAborted();
     const findings = await planFindings(root, reviews, {
       ...{ base, stages, link: host.threadUrl, debug },
@@ -489,20 +512,6 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       replaceFindings(state, stage, 'plan', raised);
     }
     job.planReviewed = job.planHash;
-  }
-
-  /** Failed assessments retain their role threads, but no unreviewed plan or evidence. */
-  async function rememberReviewers(state: State<X>, reviews: Promise<Review[]>): Promise<Review[]> {
-    try {
-      return await reviews;
-    } catch (error) {
-      const recorded = await load();
-      if (recorded) {
-        recorded.job.reviewers = state.job.reviewers;
-        await save(recorded);
-      }
-      throw error;
-    }
   }
 
   /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
@@ -519,10 +528,9 @@ export function engine<X extends object>(o: EngineOptions<X>) {
 
   /**
    * Runs the stage's checks, re-runs the reproductions of its fixed findings, and, if all pass,
-   * the reviewers: fresh ones on the first review under the plan, then the same threads asked
-   * about the change since. A rebase that leaves the patch unchanged keeps its reviews. A reviewer
-   * that fails twice, or a cancelled claim, throws and records nothing, because that says nothing
-   * about the candidate.
+   * the job's reviewers, asked about the change since their previous review. A rebase that leaves
+   * the patch unchanged keeps its reviews. A failed reviewer or cancelled claim records no
+   * evidence, because that says nothing about the candidate.
    */
   async function assess(
     state: State<X>,
@@ -588,18 +596,15 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const delta = prior?.base === base ? join(dir, 'delta.patch') : undefined;
       if (delta)
         await writeFile(delta, await vcs.diff(prior!.candidate, candidate, { renames: true }));
-      reviews = await rememberReviewers(
-        state,
-        reviewStage(host, {
-          ...{ plan: job.plan, profile, stage, owner: job.owner },
-          threads: (job.reviewers ??= {}),
-          findings: Object.values(state.findings),
-          ...{ candidate, base, diff, delta, prior },
-          ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
-          notes: profile.describeChange?.(parseDiff(text)),
-          ...{ signal: stop, timeoutMs, debug },
-        }),
-      );
+      reviews = await reviewStage(host, {
+        ...{ plan: job.plan, profile, stage, owner: job.owner },
+        threads: (job.reviewers ??= {}),
+        findings: Object.values(state.findings),
+        ...{ candidate, base, diff, delta, prior },
+        ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+        notes: profile.describeChange?.(parseDiff(text)),
+        ...{ signal: stop, timeoutMs, debug },
+      });
     }
     cancel.throwIfAborted();
     const evidence: Evidence = {

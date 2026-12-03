@@ -218,11 +218,9 @@ export async function confirmProposals(
       if (earlier !== undefined && findings[earlier].blocking) continue;
       let result: Trial | undefined;
       if (p.repro) result = await confirmReproduction(run, rules, p.repro, ++n);
-      else if (r.reviewer.blocking !== 'reproduced' && p.deletion && deletions++ < MAX_DELETIONS)
+      else if (!r.fresh && p.deletion && deletions++ < MAX_DELETIONS)
         result = await confirmDeletion(run, rules, p.deletion.patch, o.tests, ++n);
-      const rule =
-        r.reviewer.blocking !== 'reproduced' &&
-        p.refs.find((ref) => rules.classify(ref.path) === 'rule');
+      const rule = !r.fresh && p.refs.find((ref) => rules.classify(ref.path) === 'rule');
       const blocking = !!result?.confirmed || !!rule;
       const verdict = result?.confirmed
         ? result.outcome

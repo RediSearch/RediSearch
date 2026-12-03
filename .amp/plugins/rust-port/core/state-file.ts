@@ -17,8 +17,6 @@ import type { State } from './job.ts';
 
 export function stateFile<X>(o: {
   dir: string;
-  /** Names the job in the error a thread that does not own it gets. */
-  name: string;
   log: (message: string) => void;
   /** Brings a loaded state up to what the engine expects of it. */
   prepare: (state: State<X>) => void;
@@ -81,17 +79,5 @@ export function stateFile<X>(o: {
 
     /** Hooks must not fail the turn, so an unreadable state means no job. */
     loadQuietly: () => load().catch((error) => void debug(`ignoring the state: ${error}`)),
-
-    /** Runs `fn` in the queue on the job `thread` owns, and saves it after. */
-    withOwnedJob<T>(name: string, thread: string, fn: (state: State<X>) => Promise<T>) {
-      return enqueue(name, async () => {
-        const state = await load();
-        if (state?.job.owner !== thread)
-          throw new Error(`This thread does not own a ${o.name} job`);
-        const result = await fn(state);
-        await save(state);
-        return result;
-      });
-    },
   };
 }

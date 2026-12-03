@@ -656,3 +656,24 @@ test('a failed assessment retains its reviewer threads without recording evidenc
   assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
   assert.equal(sent.at(-1)!.thread, thread);
 });
+
+test('discarding an assessment after review retains its threads, not its evidence', async () => {
+  const { host, sent } = fakeHost();
+  const { run, commit, state, root } = await setup(host);
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  const ask = host.ask;
+  host.ask = async (...args) => {
+    const review = await ask(...args);
+    await writeFile(join(root, 'README'), 'changed during assessment\n');
+    return review;
+  };
+  await assert.rejects(run('claim', { stage: 'a', revision: a }), /checks changed files/);
+  const failed = await state();
+  const thread = failed.job.reviewers!.Reviewer;
+  assert.ok(thread);
+  assert.deepEqual(failed.evidence, {});
+  assert.equal(failed.job.used, 0);
+  host.ask = ask;
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  assert.equal(sent.at(-1)!.thread, thread);
+});
