@@ -66,7 +66,9 @@ pub enum QueryNodeType {
     Null = 17,
     Missing = 18,
     SparseVector = 19,
-    Max = 20,
+    /// A `@field[tag]…:[min max]` condition on a COMPOSITE field.
+    Composite = 20,
+    Max = 21,
 }
 
 impl QueryNodeType {
@@ -92,6 +94,7 @@ impl QueryNodeType {
             Self::Null => "NULL",
             Self::Missing => "MISSING",
             Self::SparseVector => "SPARSE_VECTOR",
+            Self::Composite => "COMPOSITE",
             Self::Max => "MAX",
         }
     }
@@ -127,7 +130,8 @@ impl TryFrom<u32> for QueryNodeType {
             17 => Ok(Self::Null),
             18 => Ok(Self::Missing),
             19 => Ok(Self::SparseVector),
-            20 => Ok(Self::Max),
+            20 => Ok(Self::Composite),
+            21 => Ok(Self::Max),
             other => Err(other),
         }
     }
@@ -199,7 +203,7 @@ pub enum QueryNodeFlags {
     HideVectorDistanceField = 0x40,
     /// The node loads the value it matched under the alias stored in
     /// [`QueryNodeOptions::dist_field`] (the `as` query attribute, an
-    /// unstable feature). Only set on numeric nodes.
+    /// unstable feature). Only set on numeric and composite nodes.
     LoadsValueAs = 0x80,
 }
 
@@ -249,7 +253,7 @@ pub struct QueryNodeOptions {
     pub phonetic: PhoneticMode,
     /// Name of the distance field to emit in results (set via the
     /// `yield_distance_as` query attribute on vector nodes), or of the value a
-    /// numeric node loads (see [`QueryNodeFlags::LoadsValueAs`]). Owned
+    /// numeric or composite node loads (see [`QueryNodeFlags::LoadsValueAs`]). Owned
     /// null-terminated C string, freed with `rm_free` when the query
     /// node is destroyed. `NULL` when no distance field is requested.
     pub dist_field: *mut c_char,

@@ -14,15 +14,15 @@
 //! value bounds and estimate cardinality using HyperLogLog.
 
 use hyperloglog::{HyperLogLog6, WyHasher};
-use index_result::RSIndexResult;
 use inverted_index::IndexReader as _;
-use inverted_index::numeric::{PreparedValue, StoredValue};
+use inverted_index::numeric::StoredValue;
 use rqe_core::DocId;
 use serde::{Deserialize, Serialize};
 
-use crate::index::{NumericIndex, NumericIndexReader};
+use crate::index::NumericIndexReader;
+use crate::key::{KeyIndex, RangeKey};
 
-/// Newtype around [`f64`] that hashes via native-endian bytes.
+/// Newtype around [`f64`](prim@f64) that hashes via native-endian bytes.
 ///
 /// Ensures HLL cardinality estimation uses a consistent raw bit representation, so
 /// no float comparison is involved.
@@ -44,27 +44,32 @@ impl std::hash::Hash for NumericValue {
     }
 }
 
-/// The smallest and largest of a set of stored values.
+/// The bounds of an [`f64`](prim@f64)-keyed set: [`KeyBounds`] for a NUMERIC field.
+pub type ValueBounds = KeyBounds<f64>;
+
+/// The smallest and largest of a set of stored keys.
 ///
 /// [`Self::EMPTY`] describes the empty set; it is also the bounds of a range that
 /// has never held an entry or that GC emptied.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ValueBounds {
+#[serde(bound = "")]
+pub struct KeyBounds<K: RangeKey> {
     /// Smallest value in the set.
-    pub min: f64,
+    pub min: K,
     /// Largest value in the set.
-    pub max: f64,
+    pub max: K,
 }
 
-impl ValueBounds {
+impl<K: RangeKey> KeyBounds<K> {
     /// Bounds of the empty set: any included value replaces both ends.
     pub const EMPTY: Self = Self {
-        min: f64::INFINITY,
-        max: f64::NEG_INFINITY,
+        min: K::MAX,
+        max: K::MIN,
     };
 
     /// Widen the bounds to include `value`.
-    pub const fn include(&mut self, value: f64) {
+    #[inline(always)]
+    pub fn include(&mut self, value: K) {
         if value < self.min {
             self.min = value;
         }
@@ -74,7 +79,8 @@ impl ValueBounds {
     }
 
     /// Widen the bounds to include every value in `other`.
-    pub const fn merge(&mut self, other: Self) {
+    #[inline(always)]
+    pub fn merge(&mut self, other: Self) {
         if other.min < self.min {
             self.min = other.min;
         }
@@ -84,11 +90,15 @@ impl ValueBounds {
     }
 }
 
-/// HyperLogLog type used for cardinality estimation.
+/// HyperLogLog type used for cardinality estimation of [`f64`](prim@f64) keys.
 ///
 /// See the [crate-level documentation](crate#cardinality-estimation) for details
-/// on precision, error rate, and memory usage.
+/// on precision, error rate, and memory usage. [`KeyHll`] is the same estimator
+/// for any key type; every instantiation has [`Hll::size`] registers.
 pub type Hll = HyperLogLog6<NumericValue, WyHasher>;
+
+/// The cardinality estimator of a range keyed by `K`.
+pub type KeyHll<K> = HyperLogLog6<<K as RangeKey>::HllItem, WyHasher>;
 
 /// A numeric range is a leaf-level storage unit in the numeric range tree.
 ///
@@ -108,37 +118,60 @@ pub type Hll = HyperLogLog6<NumericValue, WyHasher>;
 /// New ranges start with inverted bounds (`min_val = +∞`, `max_val = -∞`) so
 /// the first added value correctly sets both bounds.
 #[derive(Debug)]
-pub struct NumericRange {
+pub struct KeyRange<K: RangeKey> {
     /// The minimum value stored in this range.
     /// Initialized to `f64::INFINITY` so any value will be smaller.
     ///
     /// A lower bound on the stored values, in [`StoredValue`] form. Adds lower it
     /// and GC resets it to the smallest surviving entry, so it is normally exact.
-    min_val: f64,
+    min_val: K,
     /// The maximum value stored in this range.
     /// Initialized to `f64::NEG_INFINITY` so any value will be larger.
     ///
     /// An upper bound, maintained like [`Self::min_val`].
-    max_val: f64,
+    max_val: K,
     /// HyperLogLog for estimating the number of distinct values (cardinality).
     /// Used to decide when to split the range.
-    hll: Hll,
+    hll: KeyHll<K>,
     /// The inverted index storing (docId, value) entries.
     /// Can be either uncompressed (full f64 precision) or compressed (f64→f32).
-    entries: NumericIndex,
+    entries: K::Index,
 }
 
-impl NumericRange {
+/// A range of a NUMERIC field's tree: a [`KeyRange`] keyed by [`f64`](prim@f64).
+pub type NumericRange = KeyRange<f64>;
+
+impl KeyRange<f64> {
     /// Create a new empty numeric range.
     ///
     /// If `compress_floats` is true, the range will use float compression which
     /// attempts to store f64 values as f32 when precision loss is acceptable (< 0.01).
     pub fn new(compress_floats: bool) -> Self {
+        Self::empty(compress_floats)
+    }
+
+    /// Get a reader for iterating over the entries.
+    ///
+    /// Returns an enum that can be either uncompressed or compressed reader.
+    pub fn reader(&self) -> NumericIndexReader<'_> {
+        self.entries.reader()
+    }
+
+    /// Get a reference to the HyperLogLog.
+    pub const fn hll(&self) -> &Hll {
+        &self.hll
+    }
+}
+
+impl<K: RangeKey> KeyRange<K> {
+    /// Create a new empty range keyed by `K`, with float compression if
+    /// `compress_floats`. [`KeyRange::new`] is this for [`f64`](prim@f64) keys.
+    pub fn empty(compress_floats: bool) -> Self {
         Self {
-            min_val: f64::INFINITY,
-            max_val: f64::NEG_INFINITY,
-            hll: Hll::new(),
-            entries: NumericIndex::new(compress_floats),
+            min_val: K::MAX,
+            max_val: K::MIN,
+            hll: KeyHll::<K>::new(),
+            entries: K::Index::new(compress_floats),
         }
     }
 
@@ -148,17 +181,18 @@ impl NumericRange {
     /// reporting how many bytes the inverted index grew by and how many new index blocks the
     /// write created.
     ///
-    /// Takes the encoder's decision from [`NumericIndex::prepare`], so both statistics
+    /// Takes the encoder's decision from [`NumericIndex::prepare`](crate::NumericIndex::prepare), so both statistics
     /// describe what the index will return.
     ///
     /// [`AddRecordOutcome`]: inverted_index::AddRecordOutcome
+    #[inline]
     pub fn add(
         &mut self,
         doc_id: DocId,
-        value: PreparedValue,
+        value: K::Prepared,
         has_field_expiration: bool,
     ) -> inverted_index::AddRecordOutcome {
-        self.hll.add(&value.stored_value().into());
+        self.hll.add(&K::stored(value).hll_item());
         self.add_without_cardinality(doc_id, value, has_field_expiration)
     }
 
@@ -174,13 +208,14 @@ impl NumericRange {
     ///   node, cardinality is already tracked at the leaf level.
     /// - **Splitting**: When redistributing entries during a split, the caller
     ///   explicitly updates cardinality for each destination range.
+    #[inline]
     pub fn add_without_cardinality(
         &mut self,
         doc_id: DocId,
-        value: PreparedValue,
+        value: K::Prepared,
         has_field_expiration: bool,
     ) -> inverted_index::AddRecordOutcome {
-        let stored = value.stored_value().get();
+        let stored = K::stored(value);
 
         if stored < self.min_val {
             self.min_val = stored;
@@ -190,7 +225,7 @@ impl NumericRange {
         }
 
         self.entries
-            .add_prepared_record(doc_id, value, has_field_expiration)
+            .add_prepared(doc_id, value, has_field_expiration)
     }
 
     /// Get the estimated cardinality (number of distinct values).
@@ -199,32 +234,36 @@ impl NumericRange {
     }
 
     /// Returns true if this range is completely contained within [min, max].
-    pub const fn contained_in(&self, min: f64, max: f64) -> bool {
+    #[inline(always)]
+    pub fn contained_in(&self, min: K, max: K) -> bool {
         self.min_val >= min && self.max_val <= max
     }
 
     /// Returns true if this range overlaps with [min, max].
-    pub const fn overlaps(&self, min: f64, max: f64) -> bool {
+    #[inline(always)]
+    pub fn overlaps(&self, min: K, max: K) -> bool {
         !(min > self.max_val || max < self.min_val)
     }
 
     /// Get the minimum value in this range.
-    pub const fn min_val(&self) -> f64 {
+    pub const fn min_val(&self) -> K {
         self.min_val
     }
 
     /// Get the maximum value in this range.
-    pub const fn max_val(&self) -> f64 {
+    pub const fn max_val(&self) -> K {
         self.max_val
     }
 
     /// Get the number of entries in this range.
-    pub const fn num_entries(&self) -> usize {
+    #[inline(always)]
+    pub fn num_entries(&self) -> usize {
         self.entries.number_of_entries()
     }
 
     /// Get the number of unique documents in this range.
-    pub const fn num_docs(&self) -> u32 {
+    #[inline(always)]
+    pub fn num_docs(&self) -> u32 {
         self.entries.unique_docs()
     }
 
@@ -234,24 +273,22 @@ impl NumericRange {
     }
 
     /// Get a reference to the numeric index entries.
-    pub const fn entries(&self) -> &NumericIndex {
+    pub const fn entries(&self) -> &K::Index {
         &self.entries
     }
 
     /// Get a mutable reference to the numeric index entries.
-    pub const fn entries_mut(&mut self) -> &mut NumericIndex {
+    pub const fn entries_mut(&mut self) -> &mut K::Index {
         &mut self.entries
     }
 
-    /// Get a reader for iterating over the entries.
-    ///
-    /// Returns an enum that can be either uncompressed or compressed reader.
-    pub fn reader(&self) -> NumericIndexReader<'_> {
+    /// Get a reader for iterating over the entries, whatever the key type.
+    pub fn key_reader(&self) -> <K::Index as KeyIndex<K>>::Reader<'_> {
         self.entries.reader()
     }
 
-    /// Get a reference to the HyperLogLog.
-    pub const fn hll(&self) -> &Hll {
+    /// Get a reference to the cardinality estimator.
+    pub const fn key_hll(&self) -> &KeyHll<K> {
         &self.hll
     }
 
@@ -275,7 +312,7 @@ impl NumericRange {
         without_last_block: bool,
         fold_from: Option<DocId>,
         registers: (&[u8; Hll::size()], &[u8; Hll::size()]),
-        bounds: (ValueBounds, ValueBounds),
+        bounds: (KeyBounds<K>, KeyBounds<K>),
     ) {
         let (registers, bounds) = if without_last_block {
             (registers.1, bounds.1)
@@ -287,8 +324,8 @@ impl NumericRange {
     }
 
     /// Widen the range's bounds to include every value in `bounds`.
-    pub(crate) const fn cover(&mut self, bounds: ValueBounds) {
-        let mut own = ValueBounds {
+    pub(crate) fn cover(&mut self, bounds: KeyBounds<K>) {
+        let mut own = KeyBounds {
             min: self.min_val,
             max: self.max_val,
         };
@@ -302,11 +339,11 @@ impl NumericRange {
     ///
     /// Found by ID rather than by block position, because the apply may have
     /// removed the block `from` was taken from, or blocks before it.
-    fn fold_entries_from(&mut self, from: Option<DocId>, mut bounds: ValueBounds) {
+    fn fold_entries_from(&mut self, from: Option<DocId>, mut bounds: KeyBounds<K>) {
         if let Some(from) = from {
             let mut reader = self.entries.reader();
             if reader.skip_to(from) {
-                let mut result = RSIndexResult::build_numeric(0.0).build();
+                let mut result = K::Index::base_result();
                 loop {
                     let read = reader.next_record(&mut result);
                     debug_assert!(
@@ -324,10 +361,10 @@ impl NumericRange {
                     if result.doc_id < from {
                         continue;
                     }
-                    // SAFETY: We know the result contains numeric data
-                    let value = unsafe { result.as_numeric_unchecked() };
+                    // SAFETY: `result` was decoded by a reader of `K::Index`.
+                    let value = unsafe { K::from_result(&result) };
                     // Read back out of the index, so already in stored form.
-                    self.hll.add(&StoredValue::from_decoded(value).into());
+                    self.hll.add(&value.hll_item());
                     bounds.include(value);
                 }
             }
@@ -337,8 +374,8 @@ impl NumericRange {
     }
 }
 
-impl Default for NumericRange {
+impl<K: RangeKey> Default for KeyRange<K> {
     fn default() -> Self {
-        Self::new(false)
+        Self::empty(false)
     }
 }

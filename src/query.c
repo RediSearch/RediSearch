@@ -117,6 +117,13 @@ void QueryNode_Free(QueryNode *n) {
     case QN_NUMERIC:
       NumericFilter_Free((void *)n->nn.nf);
       break;
+    case QN_COMPOSITE:
+      NumericFilter_Free((void *)n->cn.nf);
+      for (size_t i = 0; i < n->cn.numTags; i++) {
+        rm_free(n->cn.tags[i].str);
+      }
+      rm_free(n->cn.tags);
+      break;
     case QN_PREFIX:
       QueryTokenNode_Free(&n->pfx.tok);
       break;
@@ -332,6 +339,32 @@ QueryNode *NewNumericNode(QueryParam *p, const FieldSpec *fs) {
   ret->nn.nf->fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
   p->nf = NULL;
   p->params = NULL;
+  rm_free(p);
+  return ret;
+}
+
+QueryNode *NewCompositeNode_WithParams(QueryParseCtx *q, QueryToken *keys, size_t numKeys,
+                                       QueryParam *p, const FieldSpec *fs) {
+  RS_ASSERT(p->type == QP_NUMERIC_FILTER);
+  RS_ASSERT(numKeys <= COMPOSITE_MAX_TAGS);
+  QueryNode *ret = NewQueryNode(QN_COMPOSITE);
+  ret->cn.nf = p->nf;
+  ret->cn.nf->fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
+  ret->cn.numTags = numKeys;
+  ret->cn.tags = rm_calloc(numKeys ? numKeys : 1, sizeof(*ret->cn.tags));
+
+  // The range's two params, then one per bracket. A bracket is kept as typed, escapes included,
+  // like a TAG value: the evaluator unescapes and case-folds it for its attribute.
+  const size_t numRangeParams = array_len(p->params);
+  QueryNode_InitParams(ret, numRangeParams + numKeys);
+  memcpy(ret->params, p->params, numRangeParams * sizeof(*ret->params));
+  for (size_t i = 0; i < numKeys; i++) {
+    QueryNode_SetParam(q, &ret->params[numRangeParams + i], &ret->cn.tags[i].str,
+                       &ret->cn.tags[i].len, &keys[i]);
+  }
+  array_free(p->params);
+  p->params = NULL;
+  p->nf = NULL;
   rm_free(p);
   return ret;
 }
@@ -726,6 +759,7 @@ int QueryNode_EvalParams(dict *params, QueryNode *n, unsigned int dialectVersion
     case QN_GEO:
     case QN_TOKEN:
     case QN_NUMERIC:
+    case QN_COMPOSITE:
     case QN_TAG:
     case QN_PHRASE:
     case QN_NOT:
@@ -870,6 +904,16 @@ static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions
         }
       }
       break;
+    case QN_COMPOSITE: {
+        // As for a NUMERIC range, which is also only checked when validation runs.
+        if (n->cn.nf->min > n->cn.nf->max) {
+          const FieldSpec *compFs = spec->fields + n->cn.nf->fieldIndex;
+          QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_SYNTAX, "Invalid numeric range (min > max)", ": @%s[...]:[%f %f]",
+                                 HiddenString_GetUnsafe(compFs->fieldName, NULL), n->cn.nf->min, n->cn.nf->max);
+          res = REDISMODULE_ERR;
+        }
+      }
+      break;
     case QN_VECTOR:
       if (effectiveFlags & QAST_NO_VECTOR) {
         QueryError_SetError(status, QUERY_ERROR_CODE_VECTOR_NOT_ALLOWED, NULL);
@@ -1004,7 +1048,7 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
   }
 
   if (qs->opts.fieldMask && qs->opts.fieldMask != RS_FIELDMASK_ALL && qs->type != QN_NUMERIC &&
-      qs->type != QN_GEO && qs->type != QN_IDS) {
+      qs->type != QN_COMPOSITE && qs->type != QN_GEO && qs->type != QN_IDS) {
     // QAST_DumpExplain always passes a valid spec
     RS_ASSERT(spec);
     s = sdscat(s, "@");
@@ -1075,6 +1119,20 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       const FieldSpec *nfFs = spec->fields + f->fieldIndex;
       s = sdscatprintf(s, "NUMERIC {%f %s @%s %s %f}", f->min, f->minInclusive ? "<=" : "<",
                        HiddenString_GetUnsafe(nfFs->fieldName, NULL), f->maxInclusive ? "<=" : "<", f->max);
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
+    } break;
+    case QN_COMPOSITE: {
+      const QueryCompositeNode *c = &qs->cn;
+      const NumericFilter *f = c->nf;
+      const FieldSpec *cFs = spec->fields + f->fieldIndex;
+      s = sdscatprintf(s, "COMPOSITE {@%s", HiddenString_GetUnsafe(cFs->fieldName, NULL));
+      for (size_t i = 0; i < c->numTags; i++) {
+        s = sdscatprintf(s, "[%s]", c->tags[i].str ? c->tags[i].str : "?");
+      }
+      s = sdscatprintf(s, " %f %s value %s %f}", f->min, f->minInclusive ? "<=" : "<",
+                       f->maxInclusive ? "<=" : "<", f->max);
       if (IndexLoading_NodeLoads(qs)) {
         s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
       }

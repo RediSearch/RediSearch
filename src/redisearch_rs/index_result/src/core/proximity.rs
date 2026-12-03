@@ -79,7 +79,7 @@ fn has_offsets(result: &RSIndexResult) -> bool {
             (0..agg.len()).filter_map(|i| agg.get(i)).any(has_offsets)
         }
         RawResultData::Virtual
-        | RawResultData::Numeric(_)
+        | RawResultData::Numeric { .. }
         | RawResultData::Metric(_)
         | RawResultData::SparseScore(_)
         | RawResultData::HybridMetric(_) => false,
@@ -99,7 +99,7 @@ fn iterate_offsets<'a>(result: &'a RSIndexResult) -> OffsetIter<'a> {
             last: 0,
         },
         RawResultData::Virtual
-        | RawResultData::Numeric(_)
+        | RawResultData::Numeric { .. }
         | RawResultData::Metric(_)
         | RawResultData::SparseScore(_)
         | RawResultData::HybridMetric(_) => OffsetIter::Empty,

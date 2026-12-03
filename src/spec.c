@@ -24,6 +24,7 @@
 #include "document.h"
 #include "inverted_index_ffi.h"
 #include "numeric_range_tree_ffi.h"
+#include "composite_index_ffi.h"
 #include "rlookup_load_document.h"
 
 #include <ctype.h>
@@ -1281,6 +1282,11 @@ static bool startsFieldDefinition(const ArgsCursor *ac) {
       return true;
     }
   }
+  // COMPOSITE starts a field only while ENABLE_UNSTABLE_FEATURES is on: with it off, an argument
+  // spelled like it (a field named `composite`) keeps the meaning it had before.
+  if (RSGlobalConfig.enableUnstableFeatures && !strcasecmp(next, SPEC_COMPOSITE_STR)) {
+    return true;
+  }
   return false;
 }
 
@@ -1512,6 +1518,170 @@ static int parseGeometryField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Quer
   return 1;
 }
 
+/* Check a COMPOSITE definition, from FT.CREATE or from an RDB: the rules every later step relies
+ * on. Returns false with a NUL-terminated reason in `err`. */
+static bool CompositeDef_Validate(const CompositeDef *def, char *err, size_t errLen) {
+#define REJECT(...)                     \
+  do {                                  \
+    snprintf(err, errLen, __VA_ARGS__); \
+    return false;                       \
+  } while (0)
+  if (def->numAttributes < 2 || def->numAttributes > COMPOSITE_MAX_ATTRIBUTES) {
+    REJECT("expected between 1 and %d TAG attributes, then one NUMERIC attribute",
+           COMPOSITE_MAX_TAGS);
+  }
+  unsigned numKeys = 0;
+  for (uint8_t i = 0; i < def->numAttributes; i++) {
+    const CompositeAttribute *attr = &def->attributes[i];
+    if (!attr->name || !*attr->name) {
+      REJECT("each attribute needs a name");
+    }
+    for (uint8_t j = 0; j < i; j++) {
+      if (!strcmp(def->attributes[j].name, attr->name)) {
+        REJECT("duplicate attribute `%s`", attr->name);
+      }
+    }
+    if (attr->type != INDEXFLD_T_TAG && attr->type != INDEXFLD_T_NUMERIC) {
+      REJECT("attribute `%s` must be TAG or NUMERIC", attr->name);
+    }
+    if (attr->isKey) {
+      numKeys++;
+      if (attr->path) REJECT("the KEY attribute `%s` has no path", attr->name);
+      if (attr->type != INDEXFLD_T_TAG) REJECT("the KEY attribute `%s` must be TAG", attr->name);
+    } else if (!attr->path || attr->path[0] != '$') {
+      REJECT("attribute `%s` needs a path relative to the record, starting with `$`, or KEY",
+             attr->name);
+    }
+    if (attr->type != INDEXFLD_T_TAG && attr->caseSensitive) {
+      REJECT("CASESENSITIVE applies to TAG attributes, not `%s`", attr->name);
+    }
+    // The shape: TAG attributes, then one NUMERIC one, last.
+    bool last = i + 1 == def->numAttributes;
+    if (last && attr->type != INDEXFLD_T_NUMERIC) {
+      REJECT("the last attribute must be NUMERIC, but `%s` is not", attr->name);
+    }
+    if (!last && attr->type != INDEXFLD_T_TAG) {
+      REJECT("only the last attribute can be NUMERIC, but `%s` is not last", attr->name);
+    }
+    if (attr->isKey && i != 0) {
+      REJECT("the KEY attribute `%s` must be the first attribute", attr->name);
+    }
+  }
+  if (numKeys > 1) {
+    REJECT("at most one attribute can be KEY");
+  }
+  if (def->keyed != (numKeys == 1)) {
+    REJECT("inconsistent KEY attribute");
+  }
+  return true;
+#undef REJECT
+}
+
+#define COMPOSITE_ERR(...)                                                                \
+  do {                                                                                    \
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,                    \
+                                  "Bad COMPOSITE definition", ": " __VA_ARGS__);          \
+    return 0;                                                                             \
+  } while (0)
+
+/* Read one name or path argument: non-empty and free of NUL bytes, which C strings would cut. */
+static int getCompositeString(ArgsCursor *ac, const char **out) {
+  size_t len;
+  return AC_GetString(ac, out, &len, 0) == AC_OK && len > 0 && strlen(*out) == len;
+}
+
+/* Options of the top-level types that an attribute does not take; named so the error says why. */
+static bool isUnsupportedCompositeOption(const char *arg) {
+  static const char *const options[] = {SPEC_SORTABLE_STR,      SPEC_NOINDEX_STR,
+                                        SPEC_INDEXMISSING_STR,  SPEC_INDEXEMPTY_STR,
+                                        SPEC_TAG_SEPARATOR_STR,     SPEC_WITHSUFFIXTRIE_STR,
+                                        SPEC_UNF_STR};
+  for (size_t i = 0; i < sizeof(options) / sizeof(*options); i++) {
+    if (!strcasecmp(arg, options[i])) return true;
+  }
+  return false;
+}
+
+/* Parse one attribute: `<path>|KEY AS <name> TAG|NUMERIC [CASESENSITIVE]`. */
+static int parseCompositeAttribute(ArgsCursor *ac, CompositeAttribute *attr, QueryError *status) {
+  const char *path, *name;
+  if (!getCompositeString(ac, &path) || !AC_AdvanceIfMatch(ac, SPEC_AS_STR) ||
+      !getCompositeString(ac, &name)) {
+    COMPOSITE_ERR("expected `<path> AS <name> TAG|NUMERIC` for each attribute, both non-empty");
+  }
+  attr->name = rm_strdup(name);
+  if (!strcasecmp(path, SPEC_COMPOSITE_KEY_STR)) {
+    attr->isKey = true;
+  } else {
+    attr->path = rm_strdup(path);
+  }
+  if (AC_AdvanceIfMatch(ac, SPEC_TAG_STR)) {
+    attr->type = INDEXFLD_T_TAG;
+  } else if (AC_AdvanceIfMatch(ac, SPEC_NUMERIC_STR)) {
+    attr->type = INDEXFLD_T_NUMERIC;
+  } else {
+    COMPOSITE_ERR("attribute `%s` must be TAG or NUMERIC", name);
+  }
+  while (!AC_IsAtEnd(ac)) {
+    // Read on any type, so that CompositeDef_Validate can say it applies to TAG only.
+    if (AC_AdvanceIfMatch(ac, SPEC_TAG_CASE_SENSITIVE_STR)) {
+      if (attr->caseSensitive) COMPOSITE_ERR("CASESENSITIVE given twice for `%s`", name);
+      attr->caseSensitive = true;
+    } else if (isUnsupportedCompositeOption(AC_StringArg(ac, ac->offset, NULL))) {
+      COMPOSITE_ERR("option `%s` is not supported on attribute `%s`; an attribute takes only "
+                    "CASESENSITIVE, on TAG",
+                    AC_StringArg(ac, ac->offset, NULL), name);
+    } else {
+      break;
+    }
+  }
+  return 1;
+}
+
+/* Parse `COMPOSITE <n> <attribute>...`, check it, and build the field's index. */
+static int parseCompositeField(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, QueryError *status) {
+  // First, so a failed parse frees what was parsed through FieldSpec_Cleanup.
+  FieldSpec_InitComposite(fs);
+  CompositeDef *def = fs->compositeOpts.def;
+  if (!isSpecJson(sp)) {
+    COMPOSITE_ERR("COMPOSITE fields are supported only on JSON indexes");
+  }
+  if (!validateJsonFieldPath(sp, fs, status)) {
+    return 0;
+  }
+  size_t numAttributes;
+  if (AC_GetSize(ac, &numAttributes, AC_F_GE1) != AC_OK || numAttributes < 2 ||
+      numAttributes > COMPOSITE_MAX_ATTRIBUTES) {
+    COMPOSITE_ERR("expected the number of attributes, between 2 and %d: 1 to %d TAG, then 1 "
+                  "NUMERIC",
+                  COMPOSITE_MAX_ATTRIBUTES, COMPOSITE_MAX_TAGS);
+  }
+  for (size_t i = 0; i < numAttributes; i++) {
+    def->numAttributes = i + 1;
+    if (!parseCompositeAttribute(ac, &def->attributes[i], status)) {
+      return 0;
+    }
+    def->keyed |= def->attributes[i].isKey;
+  }
+  if (!AC_IsAtEnd(ac) && isUnsupportedCompositeOption(AC_StringArg(ac, ac->offset, NULL))) {
+    COMPOSITE_ERR("option `%s` is not supported on a COMPOSITE field",
+                  AC_StringArg(ac, ac->offset, NULL));
+  }
+
+  char err[256];
+  if (!CompositeDef_Validate(def, err, sizeof(err))) {
+    COMPOSITE_ERR("%s", err);
+  }
+  if (!FieldSpec_CompileCompositePaths(fs)) {
+    COMPOSITE_ERR("an attribute path is not a valid JSONPath");
+  }
+  if (!FieldSpec_BuildCompositeIndex(fs, err, sizeof(err))) {
+    COMPOSITE_ERR("%s", err);
+  }
+  return 1;
+}
+#undef COMPOSITE_ERR
+
 /* Parse a field definition from argv, at *offset. We advance offset as we progress.
  *  Returns 1 on successful parse, 0 otherwise */
 static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, QueryError *status) {
@@ -1541,6 +1711,16 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
       goto error;
     if (!parseSparseVectorField(sp, fs, ac, status)) goto error;
     // Like dense vectors, sparse vectors take no SORTABLE or NOINDEX options.
+    return 1;
+  } else if (AC_AdvanceIfMatch(ac, SPEC_COMPOSITE_STR)) {  // composite field
+    // FT.CREATE and FT.ALTER both parse fields here; RDB load does not.
+    if (!RSGlobalConfig.enableUnstableFeatures) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, COMPOSITE_UNSTABLE_ERR);
+      goto error;
+    }
+    if (!SearchDisk_MarkUnsupportedFieldIfDiskEnabled(SPEC_COMPOSITE_STR, fs, status)) goto error;
+    if (!parseCompositeField(sp, fs, ac, status)) goto error;
+    // Attributes carry their own options; the field takes no SORTABLE or NOINDEX.
     return 1;
   } else if (AC_AdvanceIfMatch(ac, SPEC_NUMERIC_STR)) {  // numeric field
     fs->types |= INDEXFLD_T_NUMERIC;
@@ -2932,6 +3112,82 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     RedisModule_SaveUnsigned(rdb, f->sparseVecOpts.dim);
     RedisModule_SaveUnsigned(rdb, f->sparseVecOpts.metric);
   }
+  // Only the definition: the records' tree and dictionaries are rebuilt from the keyspace on load.
+  if (FIELD_IS(f, INDEXFLD_T_COMPOSITE)) {
+    const CompositeDef *def = f->compositeOpts.def;
+    RedisModule_SaveUnsigned(rdb, COMPOSITE_RDB_FORMAT);
+    RedisModule_SaveUnsigned(rdb, def->numAttributes);
+    for (uint8_t i = 0; i < def->numAttributes; i++) {
+      const CompositeAttribute *attr = &def->attributes[i];
+      RedisModule_SaveStringBuffer(rdb, attr->name, strlen(attr->name) + 1);
+      // The KEY attribute has no path; the empty string stands for it.
+      const char *path = attr->isKey ? "" : attr->path;
+      RedisModule_SaveStringBuffer(rdb, path, strlen(path) + 1);
+      RedisModule_SaveUnsigned(rdb, attr->type);
+      RedisModule_SaveUnsigned(rdb, attr->caseSensitive);
+      RedisModule_SaveUnsigned(rdb, attr->isKey);
+    }
+  }
+}
+
+/* Load one string written with its NUL terminator, as an `rm_malloc`ed copy, or NULL on error. */
+static char *loadCompositeString(RedisModuleIO *rdb) {
+  size_t len = 0;
+  char *buf = RedisModule_LoadStringBuffer(rdb, &len);
+  if (RedisModule_IsIOError(rdb) || !buf) {
+    return NULL;
+  }
+  // Exactly one NUL, at the end: an embedded one would silently cut the string.
+  char *copy = (len > 0 && buf[len - 1] == '\0' && strlen(buf) == len - 1) ? rm_strdup(buf) : NULL;
+  RedisModule_Free(buf);
+  return copy;
+}
+
+/* Load the definition `FieldSpec_RdbSave` writes for a COMPOSITE field, check it, and rebuild its
+ * index. Its attribute paths are compiled later, with the field's own path. */
+static int loadCompositeField(RedisModuleIO *rdb, FieldSpec *f) {
+  uint64_t format = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
+  uint64_t numAttributes = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
+  if (format != COMPOSITE_RDB_FORMAT || numAttributes == 0 ||
+      numAttributes > COMPOSITE_MAX_ATTRIBUTES) {
+    RedisModule_LogIOError(rdb, "warning", "Invalid COMPOSITE field: format %llu, %llu attributes",
+                           (unsigned long long)format, (unsigned long long)numAttributes);
+    return REDISMODULE_ERR;
+  }
+  CompositeDef *def = f->compositeOpts.def;
+  for (uint64_t i = 0; i < numAttributes; i++) {
+    CompositeAttribute *attr = &def->attributes[i];
+    def->numAttributes = i + 1;
+    attr->name = loadCompositeString(rdb);
+    char *path = loadCompositeString(rdb);
+    if (!attr->name || !path) {
+      rm_free(path);
+      RedisModule_LogIOError(rdb, "warning", "Invalid COMPOSITE attribute name or path");
+      return REDISMODULE_ERR;
+    }
+    uint64_t type = LoadUnsigned_IOError(rdb, rm_free(path); return REDISMODULE_ERR);
+    attr->caseSensitive = LoadUnsigned_IOError(rdb, rm_free(path); return REDISMODULE_ERR) != 0;
+    attr->isKey = LoadUnsigned_IOError(rdb, rm_free(path); return REDISMODULE_ERR) != 0;
+    if (attr->isKey) {
+      rm_free(path);
+    } else {
+      attr->path = path;
+    }
+    def->keyed |= attr->isKey;
+    // Checked by CompositeDef_Validate once it is whole; stored as the loaded value until then.
+    attr->type = (FieldType)type;
+  }
+  char err[256];
+  // The same rules FT.CREATE applies: an RDB, or a RESTORE payload, is not trusted further.
+  if (!CompositeDef_Validate(def, err, sizeof(err))) {
+    RedisModule_LogIOError(rdb, "warning", "Invalid COMPOSITE field: %s", err);
+    return REDISMODULE_ERR;
+  }
+  if (!FieldSpec_BuildCompositeIndex(f, err, sizeof(err))) {
+    RedisModule_LogIOError(rdb, "warning", "Invalid COMPOSITE field: %s", err);
+    return REDISMODULE_ERR;
+  }
+  return REDISMODULE_OK;
 }
 
 static const FieldType fieldTypeMap[] = {[IDXFLD_LEGACY_FULLTEXT] = INDEXFLD_T_FULLTEXT,
@@ -2974,9 +3230,25 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   if (encver < INDEX_MIN_MULTITYPE_VERSION && types > IDXFLD_LEGACY_MAX) {
     goto fail;
   }
-  f->types = types;
+  if (types & INDEXFLD_T_COMPOSITE) {
+    // COMPOSITE shares the union with the other types' options, so combined with any of them the
+    // loaders below would write one type's options over the other's.
+    if (types != INDEXFLD_T_COMPOSITE) {
+      RedisModule_LogIOError(rdb, "warning", "COMPOSITE field combined with types %llu",
+                             (unsigned long long)types);
+      goto fail;
+    }
+    f->types = 0;
+    FieldSpec_InitComposite(f);
+  } else {
+    f->types = types;
+  }
   f->options = LoadUnsigned_IOError(rdb, goto fail);
   f->sortIdx = LoadSigned_IOError(rdb, goto fail);
+  if (FIELD_IS(f, INDEXFLD_T_COMPOSITE) && (f->options & FieldSpec_Dynamic)) {
+    RedisModule_LogIOError(rdb, "warning", "COMPOSITE field marked dynamic");
+    goto fail;
+  }
 
   if (encver < INDEX_MIN_MULTITYPE_VERSION) {
     f->types = fieldTypeMap[f->types];
@@ -3149,6 +3421,14 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     f->sparseVecOpts.dim = dim;
     f->sparseVecOpts.metric = (SparseMetric)metric;
     f->sparseVecOpts.sparseVecIndex = NULL;
+  }
+
+  if (FIELD_IS(f, INDEXFLD_T_COMPOSITE)) {
+    if (encver < INDEX_COMPOSITE_VERSION) {
+      RedisModule_LogIOError(rdb, "warning", "COMPOSITE field in encoding version %d", encver);
+      goto fail;
+    }
+    if (loadCompositeField(rdb, f) != REDISMODULE_OK) goto fail;
   }
 
   return REDISMODULE_OK;
@@ -3589,6 +3869,11 @@ static void compileLoadedJsonPaths(IndexSpec *sp) {
   for (size_t i = 0; i < sp->numFields; ++i) {
     FieldSpec *fs = &sp->fields[i];
     fs->compiledPath = japi->pathParseNoErrorMsg(HiddenString_GetUnsafe(fs->fieldPath, NULL));
+    // An attribute path that no longer parses leaves that attribute uncompiled, and documents with
+    // the field fail to index, as a field whose own path does not parse does.
+    if (FIELD_IS(fs, INDEXFLD_T_COMPOSITE)) {
+      FieldSpec_CompileCompositePaths(fs);
+    }
   }
 }
 
@@ -4091,6 +4376,22 @@ static void fingerprintField(Sha1Context *hash, const FieldSpec *field, bool isD
   if (FIELD_IS(field, INDEXFLD_T_SPARSE_VECTOR)) {
     Sha1_UpdateU64(hash, field->sparseVecOpts.dim);
     Sha1_UpdateU64(hash, field->sparseVecOpts.metric);
+  }
+  // The attributes and their order decide the key every record is indexed under.
+  if (FIELD_IS(field, INDEXFLD_T_COMPOSITE)) {
+    const CompositeDef *def = field->compositeOpts.def;
+    Sha1_UpdateU64(hash, def->numAttributes);
+    for (uint8_t i = 0; i < def->numAttributes; i++) {
+      const CompositeAttribute *attr = &def->attributes[i];
+      const char *path = attr->isKey ? "" : attr->path;
+      Sha1_UpdateU64(hash, strlen(attr->name));
+      Sha1_UpdateBuffer(hash, attr->name, strlen(attr->name));
+      Sha1_UpdateU64(hash, strlen(path));
+      Sha1_UpdateBuffer(hash, path, strlen(path));
+      Sha1_UpdateU64(hash, attr->type);
+      Sha1_UpdateU64(hash, attr->caseSensitive);
+      Sha1_UpdateU64(hash, attr->isKey);
+    }
   }
 }
 

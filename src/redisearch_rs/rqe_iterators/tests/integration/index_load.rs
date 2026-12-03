@@ -33,10 +33,10 @@ use crate::utils::{
 
 /// A stand-in for the key pipeline construction resolves: the decorator only
 /// stores a reference to it, never reads it.
-struct FakeKey(Box<ffi::RLookupKey>);
+pub(crate) struct FakeKey(Box<ffi::RLookupKey>);
 
 impl FakeKey {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // SAFETY: `RLookupKey` is a plain C struct, for which all-zero is a
         // valid value (null pointers, zero indices and flags).
         Self(Box::new(unsafe { std::mem::zeroed() }))
@@ -48,14 +48,17 @@ impl FakeKey {
 }
 
 /// Bind `key` into `it`'s key slot, as pipeline construction does.
-fn bind<'index, I: RQEIterator<'index>>(it: &mut IndexLoad<'index, I>, key: &mut FakeKey) {
+pub(crate) fn bind<'index, I: RQEIterator<'index>>(
+    it: &mut IndexLoad<'index, I>,
+    key: &mut FakeKey,
+) {
     // SAFETY: the slot is the decorator's live heap cell, and nothing reads it
     // while it is written.
     unsafe { *it.key_slot() = key.as_ptr() };
 }
 
 /// The single `(key, value)` metric `result` carries.
-fn sole_metric(result: &RSIndexResult<'_>) -> (*const ffi::RLookupKey, f64) {
+pub(crate) fn sole_metric(result: &RSIndexResult<'_>) -> (*const ffi::RLookupKey, f64) {
     let metrics = result.metrics_ref();
     assert_eq!(metrics.len(), 1, "expected exactly one metric");
     let entry = metrics.get(0).unwrap();
@@ -63,7 +66,7 @@ fn sole_metric(result: &RSIndexResult<'_>) -> (*const ffi::RLookupKey, f64) {
     (key as *const _, entry.value())
 }
 
-fn fake_key_ptr(key: &FakeKey) -> *const ffi::RLookupKey {
+pub(crate) fn fake_key_ptr(key: &FakeKey) -> *const ffi::RLookupKey {
     &*key.0 as *const _
 }
 

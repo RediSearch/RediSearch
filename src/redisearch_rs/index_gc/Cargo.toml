@@ -26,6 +26,7 @@ workspace = true
 
 [dependencies]
 c_trie.workspace = true
+composite_index.workspace = true
 deleted_docs.workspace = true
 ffi.workspace = true
 field_spec.workspace = true

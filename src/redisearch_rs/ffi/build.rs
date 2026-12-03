@@ -296,6 +296,8 @@ const HEADERS: &[HeaderAllowlist] = &[
             "QueryMissingNode",
             "QueryNullNode",
             "QueryNumericNode",
+            "QueryCompositeNode",
+            "QueryCompositeTag",
             "QueryPhraseNode",
             "QueryPrefixNode",
             "QuerySparseVectorNode",

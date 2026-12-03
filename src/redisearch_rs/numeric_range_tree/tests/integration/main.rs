@@ -13,11 +13,13 @@
 mod debug;
 mod find;
 mod gc;
+mod golden;
 mod iter;
 mod node;
 mod properties;
 mod range;
 mod tree;
+mod tuple;
 
 // Link both Rust-provided and C-provided symbols
 extern crate redisearch_rs;

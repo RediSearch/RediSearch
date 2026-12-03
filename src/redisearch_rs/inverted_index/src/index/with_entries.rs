@@ -216,3 +216,21 @@ impl<E: NumericEncoder> EntriesTrackingIndex<E> {
         Ok(result)
     }
 }
+
+impl EntriesTrackingIndex<crate::codec::tuple::Tuple> {
+    /// Add a tuple record — see [`InvertedIndex::add_tuple_record`].
+    pub fn add_tuple_record(
+        &mut self,
+        doc_id: DocId,
+        prepared: crate::codec::tuple::PreparedTuple,
+        has_field_expiration: bool,
+    ) -> std::io::Result<AddRecordOutcome> {
+        let result = self
+            .index
+            .add_tuple_record(doc_id, prepared, has_field_expiration)?;
+
+        self.number_of_entries += 1;
+
+        Ok(result)
+    }
+}

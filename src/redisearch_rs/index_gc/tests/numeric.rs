@@ -934,3 +934,77 @@ fn docs_live_in_the_snapshot_are_kept() {
     assert_eq!(fields.len(), 1);
     assert!(fields[0].entries.is_empty());
 }
+
+/// FNV-1a, enough to pin a byte stream.
+fn digest(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{}:{h:016x}", bytes.len())
+}
+
+/// A multi-leaf tree with float values, half of whose documents a GC removes.
+fn build_golden_tree(compress: bool) -> NumericRangeTree {
+    let mut tree = NumericRangeTree::new(compress);
+    for doc in 1..=3000u64 {
+        tree.add(doc, (doc % 700) as f64 * 1.25 - 40.0, false, false, 0);
+    }
+    tree
+}
+
+/// The fork-GC stream a child writes for a numeric field, and the tree the parent
+/// is left with after applying it, are pinned byte for byte. The digests were taken
+/// before the tree became generic over its key.
+#[test]
+#[cfg_attr(miri, ignore = "calls C functions NewHiddenString")]
+fn fork_gc_stream_and_result_are_unchanged() {
+    for (compress, expected_stream, expected_after) in [
+        (false, "13692:f667f8c1fa21e5ca", "256:4a10e11307fabf25"),
+        (true, "13692:f667f8c1fa21e5ca", "256:4a10e11307fabf25"),
+    ] {
+        let mut test = TestSpec::create(vec![(
+            c"price",
+            FieldSpecType::Numeric.into(),
+            Some(build_golden_tree(compress)),
+        )]);
+        let mut buf = Vec::new();
+        collect_numeric(&mut buf, &test.read_guard(), |id: u64| id % 3 != 0).unwrap();
+        // The stream names the tree by its unique ID, which counts every tree the process
+        // created before; pin the bytes with it zeroed, re-encoded exactly as it is sent.
+        let mut fields = decode_fields(&buf);
+        assert_eq!(fields.len(), 1);
+        let mut field = fields.pop().unwrap();
+        field.unique_id = 0;
+        let canonical = encode_field(field);
+
+        let mut stats = GcApplyStats::default();
+        let outcome =
+            handle_numeric_with(&mut Cursor::new(&buf), &mut test, &mut stats, true).unwrap();
+        assert_eq!(outcome, HandleOutcome::Collected);
+
+        let tree = &test.trees[0];
+        let mut after = Vec::new();
+        for node in tree.iter() {
+            after.extend(node.split_value().unwrap_or(f64::NAN).to_le_bytes());
+            if let Some(range) = node.range() {
+                after.extend(range.min_val().to_le_bytes());
+                after.extend(range.max_val().to_le_bytes());
+                after.extend((range.cardinality() as u64).to_le_bytes());
+                after.extend((range.num_entries() as u64).to_le_bytes());
+                after.extend(range.memory_usage().to_le_bytes());
+            }
+        }
+        after.extend((tree.num_entries() as u64).to_le_bytes());
+        after.extend((tree.num_leaves() as u64).to_le_bytes());
+        after.extend(tree.inverted_indexes_size().to_le_bytes());
+        after.extend(stats.records_removed.to_le_bytes());
+        after.extend(stats.bytes_collected.to_le_bytes());
+        assert_eq!(
+            (digest(&canonical).as_str(), digest(&after).as_str()),
+            (expected_stream, expected_after),
+            "compress={compress}"
+        );
+    }
+}

@@ -402,6 +402,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "composite_index"
+version = "0.0.1"
+dependencies = [
+ "ahash",
+ "build_utils",
+ "composite_index",
+ "hashbrown",
+ "index_result",
+ "inverted_index",
+ "numeric_range_tree",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "rqe_core",
+ "serde",
+ "thiserror",
+ "workspace_hack",
+]
+
+[[package]]
+name = "composite_index_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "composite_index",
+ "ffi",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "console"
 version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -753,6 +785,7 @@ dependencies = [
 name = "field_spec"
 version = "0.0.1"
 dependencies = [
+ "composite_index",
  "enumflags2",
  "ffi",
  "field_spec",
@@ -1098,6 +1131,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "composite_index",
  "criterion",
  "deleted_docs",
  "dict",
@@ -1991,6 +2025,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "composite_index",
  "dict",
  "doc_key_map_ffi",
  "fat_array",
@@ -2300,6 +2335,7 @@ name = "redisearch_rs"
 version = "0.0.1"
 dependencies = [
  "buffer",
+ "composite_index_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
  "fnv_ffi",
@@ -2687,6 +2723,7 @@ name = "rqe_wildcard"
 version = "0.0.1"
 dependencies = [
  "build_utils",
+ "composite_index_ffi",
  "criterion",
  "deleted_docs_ffi",
  "doc_key_map_ffi",

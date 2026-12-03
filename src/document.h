@@ -60,6 +60,8 @@ typedef enum {
   FLD_VAR_T_BLOB_ARRAY = 0x20,
   FLD_VAR_T_GEOMETRY = 0x40,
   FLD_VAR_T_NULL = 0x80,
+  // A COMPOSITE field's records, read into `compositeRows`.
+  FLD_VAR_T_COMPOSITE = 0x100,
 } FieldVarType;
 
 typedef struct DocumentField {
@@ -85,6 +87,8 @@ typedef struct DocumentField {
       char **multiVal;
       size_t arrayLen; // for multiVal TODO: use arr.h
     };
+    // Owned; see CompositeRows_New.
+    struct CompositeRows *compositeRows;
   };
   RSValue *multisv; // sortable value for multi value (pre-calculated during ingestion)
   FieldVarType unionType;
@@ -254,7 +258,7 @@ typedef enum {
  * present, without loading or validating field values. Resolves each field the same way full
  * field loading does -- Hash via FieldSpec.fieldPath and RedisModule_HashGet (as in
  * Document_LoadSchemaFieldHash), JSON via FieldSpec.fieldPath and the RedisJSON API (as in
- * Document_LoadSchemaFieldJson) -- so Hash aliases and nested/multi-value JSONPaths resolve
+ * Document_LoadSchemaFieldJson) -- so Hash aliases and composite/multi-value JSONPaths resolve
  * the same way here as they do for the full load.
  */
 DocumentFieldsProbeResult Document_ProbeFieldsPresent(const IndexSpec *spec, RedisModuleKey *key,

@@ -15,6 +15,7 @@ build_utils.workspace = true
 
 [dependencies]
 c_trie.workspace = true
+composite_index.workspace = true
 dict.workspace = true
 doc_key_map_ffi = { path = "../c_entrypoint/doc_key_map_ffi" }
 fat_array.workspace = true

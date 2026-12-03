@@ -273,7 +273,7 @@ def testAliasErrors(env):
     for query in ['@title:hello => {$as: v}', '@t:{a} => {$as: v}', '@g:[1 1 10 km] => {$as: v}',
                   '(@n:[15 25] @t:{b}) => {$as: v}', '@n != 20 => {$as: v}']:
         env.expect('FT.AGGREGATE', 'idx', query).error() \
-            .contains('`$as` is supported only on NUMERIC clauses')
+            .contains('`$as` is supported only on NUMERIC and COMPOSITE clauses')
 
 
 @skip(cluster=True)
@@ -285,7 +285,7 @@ def testRejectedOnVectorClause(env):
                'DISTANCE_METRIC', 'L2').ok()
     blob = np.array([0.0, 0.0]).astype(np.float32).tobytes()
     env.expect('FT.AGGREGATE', 'idx', '@vec:[VECTOR_RANGE 1 $b] => {$as: v}', 'PARAMS', '2', 'b', blob) \
-        .error().contains('`$as` is supported only on NUMERIC clauses')
+        .error().contains('`$as` is supported only on NUMERIC and COMPOSITE clauses')
 
 
 @skip(cluster=True)

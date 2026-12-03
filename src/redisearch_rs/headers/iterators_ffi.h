@@ -37,37 +37,12 @@ typedef struct InvertedIndex InvertedIndex;
 typedef struct NumericFilter NumericFilter;
 
 /**
- * A numeric range tree for efficient range queries over numeric values.
+ * The range tree of a NUMERIC or GEO field: a [`RangeTree`] keyed by [`f64`](prim@f64).
  *
- * The tree organizes documents by their numeric field values into a balanced
- * binary tree of ranges. Each leaf node contains a range of values, and
- * internal nodes may optionally retain their ranges for query efficiency.
- *
- * # Arena Storage
- *
- * All nodes are stored in a [`NodeArena`]. Children are referenced by
- * [`NodeIndex`] instead of `Box<NumericRangeNode>`. This provides better
- * cache locality, eliminates per-node heap allocation overhead, and makes
- * pruning cheaper (index swaps and a single `realloc` rather than a dealloc
- * for every deleted node).
- *
- * # Splitting Strategy
- *
- * Nodes split based on two conditions:
- *
- * - **Cardinality threshold**: When the HyperLogLog-estimated cardinality exceeds
- *   a depth-dependent limit. The threshold is [`Self::MINIMUM_RANGE_CARDINALITY`] at depth 0,
- *   growing by a factor of [`Self::CARDINALITY_GROWTH_FACTOR`] per depth level until capped
- *   at [`Self::MAXIMUM_RANGE_CARDINALITY`].
- *
- * - **Size overflow**: When entry count exceeds [`Self::MAXIMUM_RANGE_SIZE`] and
- *   cardinality > 1. This handles cases where many documents share few values.
- *   The cardinality check prevents splitting single-value ranges indefinitely.
- *
- * # Balancing
- *
- * The tree uses AVL-like single rotations when depth imbalance exceeds
- * [`Self::MAXIMUM_DEPTH_IMBALANCE`].
+ * A wrapper rather than a type alias so that C keeps seeing the opaque
+ * `struct NumericRangeTree` it always has: a generic instantiation would be named
+ * after the generic in the generated headers. It dereferences to the generic tree,
+ * which has every method, so it costs nothing at run time.
  */
 typedef struct NumericRangeTree NumericRangeTree;
 

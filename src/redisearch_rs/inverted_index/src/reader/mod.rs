@@ -11,6 +11,7 @@ mod core;
 mod field_mask;
 mod geo;
 mod numeric;
+mod tuple;
 
 use ffi::IndexFlags;
 use index_result::RSIndexResult;
@@ -20,6 +21,7 @@ pub use self::core::{IndexReaderCore, RawIndexReaderCore};
 pub use field_mask::FilterMaskReader;
 pub use geo::FilterGeoReader;
 pub use numeric::{FilterNumericReader, NumericFilter};
+pub use tuple::{BranchMatch, FilterTupleReader, SlotMatch, TupleFilter, TupleIntervals};
 
 /// Outcome of [`ResumableReader::refresh_pointers`].
 ///

@@ -21,6 +21,7 @@
 static REDIS_MODULE_ALLOCATOR: over_aligned_alloc::OverAligned<redis_module::alloc::RedisAlloc> =
     over_aligned_alloc::OverAligned(redis_module::alloc::RedisAlloc);
 
+pub use composite_index_ffi as composite_index;
 pub use deleted_docs_ffi as deleted_docs;
 pub use doc_key_map_ffi as doc_key_map;
 pub use fnv_ffi as fnv;

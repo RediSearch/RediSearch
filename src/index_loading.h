@@ -16,8 +16,9 @@
 #include "query_node.h"
 
 /* Index loading: the `$as` query attribute names the value a NUMERIC clause
- * matched, so the pipeline reads it as a field of each result instead of
- * loading it from the document. An unstable feature, gated on
+ * matched, or the NUMERIC attribute of the record a COMPOSITE clause matched,
+ * so the pipeline reads it as a field of each result instead of loading it from
+ * the document. An unstable feature, gated on
  * `search-enable-unstable-features`.
  *
  * A loading node carries `QueryNodeFlags_LoadsValueAs` and stores the alias on its

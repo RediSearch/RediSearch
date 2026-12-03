@@ -7,9 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Evaluation of index loading, the `$as` query attribute on a numeric clause.
+//! Evaluation of index loading, the `$as` query attribute on a numeric or composite clause.
 //!
-//! The parser admits it only on numeric nodes while unstable features are
+//! The parser admits it only on numeric and composite nodes while unstable features are
 //! enabled, marking the node with [`QueryNodeFlags::LoadsValueAs`] and storing
 //! the alias on its [`dist_field`](query_types::QueryNodeOptions::dist_field).
 //! Evaluation reserves a metric request under the alias and wraps the clause's

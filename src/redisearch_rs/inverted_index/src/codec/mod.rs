@@ -17,6 +17,7 @@ pub mod full;
 pub mod numeric;
 pub mod offsets_only;
 pub mod raw_doc_ids_only;
+pub mod tuple;
 
 use std::io::{Cursor, Seek, Write};
 

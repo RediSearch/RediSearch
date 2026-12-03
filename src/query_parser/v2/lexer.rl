@@ -177,6 +177,86 @@ int RSQuery_ParseFieldColonOp_v2(void *pParser, int OperatorType, QueryToken tok
     return 1;
 }
 
+/* Emit `@field[key]…` as the tokens `MODIFIER COMPOSITE_KEY…`, one COMPOSITE_KEY per adjacent
+ * bracket, and set `*next` to where lexing goes on, which is the `:` of the range that follows.
+ *
+ * `ts` points at the '@' and `te` one past the first '['. A bracket holds one TAG value, escaped as
+ * in `{…}`, or a `$parameter`: up to the first unescaped ']', surrounding spaces ignored.
+ *
+ * The single ENABLE_UNSTABLE_FEATURES gate for this syntax; the shard-local and coordinator parses
+ * both come through here. `@field[` is not valid without the flag, so it is rejected with the error
+ * that says how to enable it rather than with the syntax error it used to be. */
+int RSQuery_ParseCompositeKeys_v2(void *pParser, QueryToken tok, QueryParseCtx *q, const char *ts,
+                                  const char *te, const char **next) {
+  if (!RSGlobalConfig.enableUnstableFeatures) {
+    QueryError_SetError(q->status, QUERY_ERROR_CODE_PARSE_ARGS, COMPOSITE_UNSTABLE_ERR);
+    return 0;
+  }
+
+  tok.type = QT_TERM;
+  tok.pos = ts - q->raw;
+  tok.s = ts + 1;
+  tok.len = (te - 1) - (ts + 1);
+  RSQuery_Parse_v2(pParser, MODIFIER, tok, q);
+  if (!QPCTX_ISOK(q)) {
+    return 0;
+  }
+
+  const char *queryEnd = q->raw + q->len;
+  const char *p = te - 1;
+  while (p < queryEnd && *p == '[') {
+    const char *start = p + 1;
+    const char *close = start;
+    const char *valueStart = NULL;
+    const char *valueEnd = NULL;
+    bool escaped = false;
+    bool gap = false;  // an unescaped space after the value began
+    bool twoValues = false;
+    for (; close < queryEnd && (escaped || *close != ']'); ++close) {
+      if (!escaped && isspace((unsigned char)*close)) {
+        gap |= valueStart != NULL;
+        continue;
+      }
+      if (gap) {
+        twoValues = true;
+        break;
+      }
+      if (!valueStart) {
+        valueStart = close;
+      }
+      escaped = !escaped && *close == '\\';
+      valueEnd = close + 1;
+    }
+    if (close >= queryEnd || twoValues || !valueStart) {
+      const char *what = twoValues                         ? "Expected one COMPOSITE key value"
+                         : !valueStart && close < queryEnd ? "Empty COMPOSITE key"
+                                                           : "Unterminated COMPOSITE key";
+      QueryError_SetWithUserDataFmt(q->status, QUERY_ERROR_CODE_SYNTAX, what, " at offset %d",
+                                    (int)(start - q->raw));
+      return 0;
+    }
+
+    bool isParam = *valueStart == '$';
+    tok.type = isParam ? QT_PARAM_TERM_CASE : QT_TERM_CASE;
+    tok.pos = valueStart - q->raw;
+    tok.s = valueStart + isParam;
+    tok.len = valueEnd - tok.s;
+    tok.numval = 0;
+    if (tok.len == 0) {
+      QueryError_SetWithUserDataFmt(q->status, QUERY_ERROR_CODE_SYNTAX, "Empty COMPOSITE key",
+                                    " at offset %d", (int)tok.pos);
+      return 0;
+    }
+    RSQuery_Parse_v2(pParser, COMPOSITE_KEY, tok, q);
+    if (!QPCTX_ISOK(q)) {
+      return 0;
+    }
+    p = close + 1;
+  }
+  *next = p;
+  return 1;
+}
+
 %%{
 
 machine query;
@@ -214,6 +294,7 @@ mod_gt = '@'.term.(space*).'>'.(space*).(number|inf|size|('+'|'-')?.attr) $ 1;
 mod_ge = '@'.term.(space*).'>='.(space*).(number|inf|size|('+'|'-')?.attr) $ 1;
 mod_lt = '@'.term.(space*).'<'.(space*).(number|inf|size|('+'|'-')?.attr) $ 1;
 mod_le = '@'.term.(space*).'<='.(space*).(number|inf|size|('+'|'-')?.attr) $ 1;
+mod_composite = '@'.term.'[' $ 1;
 mod_colon_gt = '@'.term.(space*).':'.(space*).'>' $ 1;
 mod_colon_ge = '@'.term.(space*).':'.(space*).'>=' $ 1;
 mod_colon_lt = '@'.term.(space*).':'.(space*).'<' $ 1;
@@ -306,6 +387,14 @@ main := |*
     if(!RSQuery_ParseNumericOp_v2(pParser, LE, tok, q, ts, te, '<', 2)) {
       fbreak;
     }
+  };
+
+  mod_composite => {
+    const char *next;
+    if(!RSQuery_ParseCompositeKeys_v2(pParser, tok, q, ts, te, &next)) {
+      fbreak;
+    }
+    fexec next;
   };
 
   mod_colon_gt => {

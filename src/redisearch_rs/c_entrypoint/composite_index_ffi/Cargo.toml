@@ -1,0 +1,26 @@
+[package]
+name = "composite_index_ffi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+# This crate has no Rust unit tests—it only contains bindings.
+test = false
+bench = false
+
+[dependencies]
+cheadergen.workspace = true
+composite_index.workspace = true
+ffi.workspace = true
+workspace_hack.workspace = true
+
+[dev-dependencies]
+composite_index = { workspace = true, features = ["unittest"] }
+redis_mock.workspace = true
+# Defines the Rust half of the C symbols the bundle the tests link calls into.
+redisearch_rs = { workspace = true, features = ["mock_allocator"] }

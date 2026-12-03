@@ -9,6 +9,7 @@
 
 //! Safe wrapper around [`ffi::FieldSpec`].
 
+use composite_index::CompositeIndex;
 use enumflags2::BitFlags;
 use enumflags2::bitflags;
 use hidden_string::HiddenString;
@@ -49,6 +50,7 @@ pub enum FieldSpecType {
     Vector = 16,
     Geometry = 32,
     SparseVector = 64,
+    Composite = 128,
 }
 pub type FieldSpecTypes = BitFlags<FieldSpecType>;
 
@@ -114,6 +116,33 @@ impl FieldSpec {
         unsafe {
             std::ptr::NonNull::new(self.0.tree.cast::<NumericRangeTree>()).map(|mut p| p.as_mut())
         }
+    }
+
+    /// Return a reference to the index of a COMPOSITE field, or `None` if the field is not
+    /// COMPOSITE or its index is not built.
+    pub fn composite_index(&self) -> Option<&CompositeIndex> {
+        if !self.types().contains(FieldSpecType::Composite) {
+            return None;
+        }
+        // SAFETY: the field is COMPOSITE, so `compositeOpts` is the active union member.
+        let index = unsafe { self.0.__bindgen_anon_1.compositeOpts.compositeIndex };
+        // SAFETY: when non-null, it is the `CompositeIndex` built with the field, which
+        // lives as long as the field does.
+        unsafe { index.cast::<CompositeIndex>().as_ref() }
+    }
+
+    /// Return a mutable reference to the index of a COMPOSITE field, or `None` if the field
+    /// is not COMPOSITE or its index is not built.
+    pub fn composite_index_mut(&mut self) -> Option<&mut CompositeIndex> {
+        if !self.types().contains(FieldSpecType::Composite) {
+            return None;
+        }
+        // SAFETY: the field is COMPOSITE, so `compositeOpts` is the active union member.
+        let index = unsafe { self.0.__bindgen_anon_1.compositeOpts.compositeIndex };
+        // SAFETY: when non-null, it is the `CompositeIndex` built with the field. We have
+        // exclusive access to `self`, so handing out a mutable reference to the owned index
+        // is sound.
+        unsafe { index.cast::<CompositeIndex>().as_mut() }
     }
 }
 

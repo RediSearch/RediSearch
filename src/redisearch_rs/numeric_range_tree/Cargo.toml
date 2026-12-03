@@ -48,6 +48,10 @@ harness = false
 name = "gc"
 harness = false
 
+[[bench]]
+name = "tuple"
+harness = false
+
 [dev-dependencies]
 criterion.workspace = true
 insta = { workspace = true, features = ["filters"] }

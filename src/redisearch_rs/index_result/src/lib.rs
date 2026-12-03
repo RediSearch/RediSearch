@@ -29,6 +29,6 @@ pub use aggregate::{
 pub use kind::{RSResultKind, RSResultKindMask};
 pub use metrics::{MetricEntry, MetricsSlice, MetricsVec};
 pub use offsets::{RSOffsetSlice, RSOffsetVector, RawOffsetSlice};
-pub use result_data::{RSResultData, RawResultData};
+pub use result_data::{NumericRecord, RSResultData, RawResultData};
 pub use shared_term::SharedQueryTerm;
 pub use term_record::{RSTermRecord, RawTermRecord};

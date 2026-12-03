@@ -161,6 +161,7 @@ static QueryNode *checkQueryTypes(QueryNode *node, t_fieldIndex targetFieldIndex
       }
       break;
 
+    case QN_COMPOSITE: // NO SCORE
     case QN_GEO:       // TODO: ADD GEO support
     case QN_GEOMETRY:
     case QN_IDS:       // NO SCORE

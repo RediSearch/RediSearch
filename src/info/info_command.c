@@ -6,6 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
 */
+#include "composite_index_ffi.h"
 #include <math.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -131,6 +132,20 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
   RedisModule_Reply_MapEnd(reply); // index_definition
 }
 
+/* A COMPOSITE attribute's name or path for FT.INFO, escaped for a simple string as top-level names
+ * are. Obfuscated when asked as `<prefix>@<field>.<position>`, so it never reads as a top-level
+ * field's `<prefix>@<field>`. Free with `rm_free`. */
+static char *CompositeAttribute_Format(const char *value, const FieldSpec *fs, uint8_t position,
+                                       const char *prefix, bool obfuscate) {
+  char obfuscated[64];
+  if (obfuscate) {
+    snprintf(obfuscated, sizeof(obfuscated), "%s@%u.%u", prefix, (unsigned)fs->index,
+             (unsigned)position);
+    value = obfuscated;
+  }
+  return isUnsafeForSimpleString(value) ? escapeSimpleString(value) : rm_strdup(value);
+}
+
 void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool obfuscate, bool withTimes) {
   const bool has_map = RedisModule_IsRESP3(reply);
 
@@ -210,6 +225,39 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
       REPLY_KVINT("dim", fs->sparseVecOpts.dim);
       REPLY_KVSTR("distance_metric",
                   fs->sparseVecOpts.metric == SparseMetric_Cosine ? "COSINE" : "IP");
+    }
+
+    if (FIELD_IS(fs, INDEXFLD_T_COMPOSITE)) {
+      const CompositeDef *def = fs->compositeOpts.def;
+      // In key order, which is the order they were declared in.
+      REPLY_KVARRAY("composite_attributes");
+      for (uint8_t a = 0; a < def->numAttributes; a++) {
+        const CompositeAttribute *attr = &def->attributes[a];
+        RedisModule_Reply_Map(reply);
+        char *path = CompositeAttribute_Format(attr->isKey ? SPEC_COMPOSITE_KEY_STR : attr->path,
+                                               fs, a, "FieldPath", obfuscate);
+        char *attrName = CompositeAttribute_Format(attr->name, fs, a, "Field", obfuscate);
+        REPLY_KVSTR("identifier", path);
+        REPLY_KVSTR("attribute", attrName);
+        rm_free(path);
+        rm_free(attrName);
+        REPLY_KVSTR("type", attr->type == INDEXFLD_T_TAG ? SPEC_TAG_STR : SPEC_NUMERIC_STR);
+        if (attr->caseSensitive) {
+          REPLY_KVSTR("case_sensitive", "true");
+        }
+        if (attr->type == INDEXFLD_T_TAG && fs->compositeOpts.compositeIndex) {
+          REPLY_KVINT("distinct_values",
+                      CompositeIndex_DistinctValues(fs->compositeOpts.compositeIndex, a));
+        }
+        REPLY_MAP_END;
+      }
+      REPLY_ARRAY_END;
+      if (fs->compositeOpts.compositeIndex) {
+        CompositeIndexStats stats = CompositeIndex_Stats(fs->compositeOpts.compositeIndex);
+        REPLY_KVINT("records", stats.records);
+        REPLY_KVINT("distinct_prefixes", stats.distinct_prefixes);
+        REPLY_KVINT("memory", stats.memory);
+      }
     }
 
     if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {

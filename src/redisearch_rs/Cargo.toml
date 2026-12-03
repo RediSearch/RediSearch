@@ -3,6 +3,7 @@ members = [
     "build_utils",
     "c_entrypoint/*",
     "c_wrappers/*",
+    "composite_index",
     "deleted_docs",
     "document",
     "ffi",
@@ -141,6 +142,7 @@ field_spec = { path = "./c_wrappers/field_spec" }
 fnv = { path = "./fnv" }
 index_gc = { path = "./index_gc" }
 generational_slab = { path = "./generational_slab" }
+composite_index = { path = "./composite_index" }
 geo = { path = "./geo" }
 global_config = { path = "./c_wrappers/global_config" }
 hidden_string = { path = "./c_wrappers/hidden_string" }

@@ -17,6 +17,7 @@
 //! the same, scanning and sending in the child and receiving and applying in the
 //! parent.
 
+pub mod composite;
 pub mod existing_docs;
 pub mod missing_docs;
 pub mod numeric;

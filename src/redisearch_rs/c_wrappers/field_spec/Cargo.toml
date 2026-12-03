@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+composite_index.workspace = true
 ffi.workspace = true
 hidden_string.workspace = true
 enumflags2.workspace = true

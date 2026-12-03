@@ -15,6 +15,7 @@ mod missing;
 mod numeric;
 mod tag;
 mod term;
+mod tuple;
 mod wildcard;
 
 pub use core::{InvIndIterator, RawInvIndIterator};
@@ -30,4 +31,5 @@ pub use numeric::{
 
 pub use tag::{Tag, TagLookup};
 pub use term::{Term, TermIndexReader, build_term_iterator};
+pub use tuple::{RawTupleLeaf, TupleLeaf, TupleLeafPlan, build_tuple_iterator};
 pub use wildcard::{RawWildcard, Wildcard};
