@@ -322,6 +322,13 @@ class DiskSlotTrimTest : public ::testing::Test {
     };
     api.index.flush = [](RedisSearchDiskIndexSpec *) { ++state.flushes; };
   }
+  // The server marks a hot-restart save in the event data; a bare SYNC_RDB_START is a SAVE.
+  void startHotRestartSave() {
+    RedisModulePersistenceInfo info = {REDISMODULE_PERSISTENCEINFO_VERSION,
+                                       REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART};
+    state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                           REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &info);
+  }
   void startCleanPool() {
     CleanPool_ThreadPoolStart();
     cleanPoolStarted = true;
@@ -1409,8 +1416,7 @@ TEST_F(DiskSlotTrimTest, SuccessfulHotRestartKeepsCleanupPausedAfterSaveEnds) {
   mockConsistencyWindows();
   ServerEventHooks hooks;
   ASSERT_NE(state.persistenceEvent, nullptr);
-  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, nullptr);
+  startHotRestartSave();
   EXPECT_EQ(state.windowsOpened, 1u);
   EXPECT_EQ(state.flushes, 1u);
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
@@ -1430,8 +1436,7 @@ TEST_F(DiskSlotTrimTest, FailedHotRestartSaveResumesCleanup) {
   mockConsistencyWindows();
   ServerEventHooks hooks;
   ASSERT_NE(state.persistenceEvent, nullptr);
-  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, nullptr);
+  startHotRestartSave();
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
   EXPECT_EQ(state.applyCalls, 0u);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
