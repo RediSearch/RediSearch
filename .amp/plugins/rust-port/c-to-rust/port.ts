@@ -336,6 +336,7 @@ export const portReviewers = (guides: string, ruleFiles: string, stages: Stage[]
   {
     name: 'Correctness',
     stages,
+    fresh: [stages.at(-1)!],
     instructions: `Review correctness against the plan: its contract, its divergences from C, what
 replaces each C function, the stage's deliverable and the recorded interfaces. C behavior the
 contract does not list may change, provided the plan lists the divergence.

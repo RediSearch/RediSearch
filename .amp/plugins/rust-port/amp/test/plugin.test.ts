@@ -6,7 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-import type { CreateAgentConfig } from '@ampcode/plugin';
+import type { CreateAgentConfig, ThreadMessage } from '@ampcode/plugin';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,7 +15,7 @@ import { test } from 'node:test';
 import { ampHost, pluginDrift } from '../plugin.ts';
 
 /** An Amp whose threads record what they were sent, and reply with `text` or fail with it. */
-function amp(text: string | Error) {
+function amp(text: string | Error, messages: ThreadMessage[] = []) {
   const seen: {
     labels?: string[];
     messages: string[];
@@ -25,6 +25,7 @@ function amp(text: string | Error) {
   } = { messages: [], cancelled: 0 };
   const thread = {
     id: 'T-r',
+    messages: async () => messages,
     addLabels: async (labels: string[]) => (seen.labels = labels),
     appendUserMessage: async (m: { content: string }) => void seen.messages.push(m.content),
     waitForResponse: async () => {
@@ -76,6 +77,22 @@ test('a failed question cancels the turn it started, so a retry does not run bes
   const { threads, seen } = amp(new Error('no response'));
   await assert.rejects(threads.ask('T-r', 'the brief', asked), /no response/);
   assert.equal(seen.cancelled, 1);
+});
+
+test('reviewer context uses the latest inference, including cached input, not cumulative usage', async () => {
+  const usage = {
+    inputTokens: 3,
+    outputTokens: 4,
+    cacheCreationInputTokens: 5,
+    cacheReadInputTokens: 200_000,
+  };
+  const { threads } = amp('', [
+    { id: '1', role: 'assistant', content: [], usage: { ...usage, inputTokens: 1_000_000 } },
+    { id: '2', role: 'assistant', content: [], usage },
+    { id: '3', role: 'user', content: [] },
+  ]);
+  assert.equal(await threads.reviewerTokens('T-r'), 200_012);
+  assert.equal(await amp('').threads.reviewerTokens('T-r'), 0);
 });
 
 test('operations wait while the checkout holds another build of the plugin than the one running', async () => {

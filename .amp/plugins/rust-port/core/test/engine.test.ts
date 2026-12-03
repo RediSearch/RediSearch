@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { git, gitVcs } from '../git.ts';
 import { engine } from '../engine.ts';
-import { evidenceKey, hash, type State } from '../job.ts';
+import { hash, type State } from '../job.ts';
 import type { Host, Profile } from '../ports.ts';
 import { fakeForge, fakeHost, plan, profile } from './fakes.ts';
 
@@ -142,13 +142,10 @@ test('the worker that plans the job claims every stage, each PR stacked on the o
       ['p-b', 'p-a'],
     ],
   );
-  // The only threads started are each stage's reviewer, under the worker.
+  // The same reviewer follows the worker through every stage.
   assert.deepEqual(
     started.map((s) => [s.id, s.parent, s.labels]),
-    [
-      ['T-1', WORKER, ['a', 'reviewer']],
-      ['T-2', WORKER, ['b', 'reviewer']],
-    ],
+    [['T-1', WORKER, ['a', 'reviewer']]],
   );
   assert.match(
     ((await port.endTurn(WORKER)) as { continue: string }).continue,
@@ -227,13 +224,8 @@ test('saved flat plans must be amended before assessment or cached evidence reus
     await edit((saved) => {
       for (const stage of Object.values(saved.job.plan.stages))
         stage.checks = stage.checks.flat() as unknown as typeof stage.checks;
-      saved.job.planHash = saved.job.planReviewed = hash(saved.job.plan);
-      saved.evidence = Object.fromEntries(
-        Object.values(saved.evidence).map((e) => {
-          e.plan = saved.job.planHash;
-          return [evidenceKey(e.stage, e), e];
-        }),
-      );
+      saved.job.planHash = hash(saved.job.plan);
+      for (const e of saved.evidence) e.plan = saved.job.planHash;
     });
     await assert.rejects(run('claim', { stage: 'a', revision: a }), /amend.*port_plan.*groups/s);
     assert.equal((await state()).job.used, cached ? 1 : 0);
@@ -264,23 +256,38 @@ test('a claim reports every failure in its group with log paths and raw tails, n
     assert.ok(reply.includes(`raw ${word} failure`));
     assert.ok(!reply.includes(failing.stages.a.checks[0][i].command));
   }
-  assert.equal(Object.values(saved.evidence)[0].checks.length, 2);
+  assert.equal(saved.evidence[0].checks.length, 2);
   assert.equal(published.length, 0);
 });
 
-test('passing evidence is reused for free, and its reports lead the PR body', async () => {
+test('retries keep their history, then reuse passing evidence and its report for free', async () => {
   const report = '### Microbenchmark results\n\n| Scan | 40 ns | 30 ns | -25.00% |';
-  const { run, commit, state, published } = await setup(fakeHost().host, {
-    test: () => ({ report }),
+  let attempts = 0;
+  const { run, commit, state, edit, published } = await setup(fakeHost().host, {
+    test: () => ({ report, problem: ++attempts < 3 ? `failure ${attempts}` : undefined }),
   });
   const a = await commit({ 'a/t.txt': 'pins\n' });
-  await run('claim', { stage: 'a', revision: a });
+  for (let i = 0; i < 2; i++)
+    assert.match(await run('claim', { stage: 'a', revision: a }), /was not admitted/);
+  // The old cache overwrote the first entry and appended backups, not in assessment order.
+  await edit((saved) => {
+    (saved.job as any).planReviewed = saved.job.planHash;
+    (saved as any).evidence = Object.fromEntries(
+      [...saved.evidence].reverse().map((e, i) => [`old-${i}`, e]),
+    );
+  });
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
   assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
   const { job, evidence } = await state();
-  assert.equal(job.used, 1);
-  assert.equal(Object.values(evidence)[0].checks[0].report, report);
+  assert.equal(job.used, 3);
+  assert.deepEqual(
+    evidence.map((e) => e.checks[0].problem),
+    ['failure 1', 'failure 2', undefined],
+  );
+  assert.equal(evidence.at(-1)!.checks[0].report, report);
   assert.equal(published.length, 2);
   for (const pr of published) {
+    assert.match(pr.body, /`a` assessed 3 times/);
     assert.ok(pr.body.includes(report));
     assert.ok(pr.body.indexOf(report) < pr.body.indexOf('<details>'));
   }
@@ -377,7 +384,7 @@ test('an unreachable forge leaves an unfinished job to the no-progress guard', a
 /** A job with a finding the stage `a` reviewer raised and the plugin confirmed, as a review leaves it. */
 async function withConfirmedFinding(
   host: Host,
-  reviewer?: { label: string; thread?: string },
+  reviewer?: { role: string; thread?: string },
   o: { judges?: Profile['judges']; plan?: typeof plan; deletion?: string } = {},
 ) {
   const ctx = await setup(host, o.judges, o.plan);
@@ -398,21 +405,33 @@ const proposal = {
   reason: 'Callers never pass mixed case.',
   evidence: [{ path: 'README', line: 1 }],
 };
-const reviewer = { label: 'a / Reviewer', thread: 'T-rev' };
+const reviewer = { role: 'Reviewer', thread: 'T-rev' };
 
 /** A host whose reviewer `T-rev` answers a dispute with `verdict`, and reviews with no findings. */
 const disputing = (verdict: string) =>
   fakeHost((_, message) => (message.startsWith('# Dispute') ? verdict : '{"findings": []}'));
 
 test('a confirmed finding closes as no-change only once its reviewer accepts', async () => {
-  const { host, sent } = disputing('{"accept": true, "reason": "The benchmark shows it."}');
-  const { run, state } = await withConfirmedFinding(host, reviewer);
-  assert.match(await run('close', proposal), /Closed F1: its reviewer accepted/);
-  const [asked] = sent.filter((s) => s.thread === 'T-rev');
-  assert.match(asked.message, /# Dispute: F1[\s\S]*the case check is redundant/);
-  assert.match(asked.message, /Callers never pass mixed case\.[\s\S]*`README:1`/);
-  const { closed } = (await state()).findings.F1;
-  assert.deepEqual([closed?.resolution, closed?.approvedBy], ['no-change', 'https://host/T-rev']);
+  for (const mode of ['original', 'rotated', 'legacy', 'fresh']) {
+    const { host, sent } = disputing('{"accept": true, "reason": "The benchmark shows it."}');
+    const role = mode === 'fresh' ? 'Fresh Reviewer' : 'Reviewer';
+    const { run, state, edit } = await withConfirmedFinding(host, { ...reviewer, role });
+    await edit((saved) => {
+      if (mode !== 'original') saved.job.reviewers = { Reviewer: 'T-rotated' };
+      if (mode === 'legacy')
+        (saved.findings.F1 as any).reviewer = { label: 'a / Reviewer', thread: 'T-rev' };
+    });
+    assert.match(await run('close', proposal), /Closed F1: its reviewer accepted/);
+    const thread = mode === 'rotated' || mode === 'legacy' ? 'T-rotated' : 'T-rev';
+    const [asked] = sent.filter((s) => s.thread === thread);
+    assert.match(asked.message, /# Dispute: F1[\s\S]*the case check is redundant/);
+    assert.match(asked.message, /Callers never pass mixed case\.[\s\S]*`README:1`/);
+    const { closed } = (await state()).findings.F1;
+    assert.deepEqual(
+      [closed?.resolution, closed?.approvedBy],
+      ['no-change', `https://host/${thread}`],
+    );
+  }
 });
 
 test('a rejected no-change keeps blocking, gets no second round, and waits for a human ruling', async () => {
@@ -623,7 +642,10 @@ test('the plan is reviewed before any claim, and its findings block the stage th
   const { port, run, commit, state } = await setup(host, {}, plan, reviewers);
   const planner = started[0];
   assert.deepEqual([planner.id, planner.labels], ['T-1', ['plan', 'reviewer']]);
-  assert.match(planner.role!, /reviewer of a design[\s\S]*Challenge ownership\./);
+  assert.match(
+    planner.role!,
+    /Code reviews[\s\S]*Review it\.[\s\S]*Plan reviews[\s\S]*Challenge ownership\./,
+  );
   assert.match(sent[0].message, /# Plan review[\s\S]*`b`: t b[\s\S]*PR body:\n\n> b b/);
   const f = (await state()).findings.F1;
   assert.deepEqual([f.source, f.stage, f.blocking], ['plan', 'b', true]);
@@ -640,9 +662,12 @@ test('the plan is reviewed before any claim, and its findings block the stage th
   reply = '{"findings": []}';
   const amended = { ...plan, structure: 'One Stemmer type owns the handle; benches use it.' };
   await run('plan', { plan: amended }, owner);
-  const asked = sent.filter((s) => s.thread === 'T-1').map((s) => s.message.split('\n')[0]);
+  const asked = sent
+    .filter((s) => s.thread === 'T-1' && s.message.startsWith('# Plan'))
+    .map((s) => s.message.split('\n')[0]);
   assert.deepEqual(asked, ['# Plan review, before any stage is built', '# Plan amended']);
-  assert.equal(started.filter((s) => s.labels[0] === 'plan').length, 1);
+  assert.equal(started.length, 1);
+  assert.deepEqual((await state()).job.reviewers, { Reviewer: 'T-1' });
   assert.equal((await state()).findings.F1.closed?.resolution, 'passed');
 });
 
@@ -667,10 +692,51 @@ test('no stage is claimed under a plan its reviewers have not reviewed', async (
   );
   assert.equal((await state()).job.plan.structure, plan.structure);
   // A job recorded before plans were reviewed must have its plan reviewed first.
-  await edit((saved) => delete saved.job.planReviewed);
+  await edit((saved) => {
+    (saved as any).evidence = {};
+  });
   const a = await commit({ 'a/t.txt': 'pins\n' });
   await assert.rejects(run('claim', { stage: 'a', revision: a }), /plan has not been reviewed/);
   fail = false;
   await run('plan', { plan });
   assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+});
+
+test('a failed assessment retains its reviewer threads without recording evidence', async () => {
+  let fail = true;
+  const { host, sent } = fakeHost(() => {
+    if (fail) throw new Error('No submission');
+    return '{"findings": []}';
+  });
+  const { run, commit, state } = await setup(host);
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision: a }), /No submission/);
+  const failed = await state();
+  const thread = failed.job.reviewers!.Reviewer;
+  assert.ok(thread);
+  assert.deepEqual(failed.evidence, []);
+  fail = false;
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  assert.equal(sent.at(-1)!.thread, thread);
+});
+
+test('discarding an assessment after review retains its threads, not its evidence', async () => {
+  const { host, sent } = fakeHost();
+  const { run, commit, state, root } = await setup(host);
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  const ask = host.ask;
+  host.ask = async (...args) => {
+    const review = await ask(...args);
+    await writeFile(join(root, 'README'), 'changed during assessment\n');
+    return review;
+  };
+  await assert.rejects(run('claim', { stage: 'a', revision: a }), /checks changed files/);
+  const failed = await state();
+  const thread = failed.job.reviewers!.Reviewer;
+  assert.ok(thread);
+  assert.deepEqual(failed.evidence, []);
+  assert.equal(failed.job.used, 0);
+  host.ask = ask;
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  assert.equal(sent.at(-1)!.thread, thread);
 });

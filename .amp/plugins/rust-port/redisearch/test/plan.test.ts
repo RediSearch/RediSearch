@@ -218,6 +218,10 @@ test('the flow tests reviewer reviews the coverage stage, the port reviewers the
   // The port reviewers challenge the plan too; no reviewer is added for it.
   const planners = profile.reviewers.flatMap((r) => (r.plan ? [r.name] : []));
   assert.deepEqual(planners, port);
+  assert.deepEqual(
+    profile.reviewers.flatMap((r) => r.fresh?.map((stage) => [r.name, stage]) ?? []),
+    [['Correctness', 'swap']],
+  );
 });
 
 test('every PR lists the divergences, then folds away the plan and the run record', () => {

@@ -30,7 +30,8 @@ export const RETRO = {
 
 export interface State<X = {}> {
   job: Job<X>;
-  evidence: Record<string, Evidence>;
+  /** Completed assessments in order; retries append rather than replacing earlier attempts. */
+  evidence: Evidence[];
   findings: Record<string, Finding>;
 }
 
@@ -38,7 +39,7 @@ export interface Job<X = {}> {
   /** The worker thread, which drives the job from its plan to its retrospective. */
   owner: string;
   plan: Plan<X>;
-  /** Evidence and admissions hold only under the plan they were gathered under. */
+  /** Hash of the last successfully reviewed plan; empty until the first review completes. */
   planHash: string;
   started: string;
   admitted: Partial<Record<Stage, { candidate: string; base: string; plan: string }>>;
@@ -53,10 +54,8 @@ export interface Job<X = {}> {
   posted: number[];
   /** A blocker the worker reported; its next claim clears it. */
   blocked?: string;
-  /** The {@link Job.planHash} the reviewers last reviewed; no stage is claimed before it is current. */
-  planReviewed?: string;
-  /** The threads that reviewed the plan, asked again about each amendment. */
-  planReviewers?: { reviewer: string; thread?: string }[];
+  /** One thread per reviewer role, shared by plan reviews and every stage of this job. */
+  reviewers?: Record<string, string>;
   /** {@link progressMark} at the last automatic continuation. */
   continued?: string;
   retro?: Retro;
@@ -71,8 +70,8 @@ export interface Evidence {
   /** {@link patchId} of the stage's diff: equal for the same change rebased. */
   patch: string;
   checks: CheckResult[];
-  /** Empty when a check failed, because then the reviewers do not run. */
-  reviewers: { reviewer: string; thread?: string }[];
+  /** Historical thread links, not the job's current role registry. Empty when checks failed. */
+  reviewers: string[];
   size: Size;
 }
 
@@ -115,7 +114,7 @@ export interface Finding {
   /** The deletion patch that confirmed it: every test check passed without the code. */
   readonly deletion?: string;
   /** The reviewer that raised it, whose thread decides a no-change of a confirmed finding. */
-  readonly reviewer?: { label: string; thread?: string };
+  readonly reviewer?: { role: string; thread?: string };
   /** The worker's no-change for a confirmed reviewer finding, until it is closed. */
   dispute?: Dispute;
   links: string[];
@@ -194,10 +193,10 @@ export function hash(...parts: unknown[]): string {
 
 export function newState<X extends object>(owner: string, plan: Plan<X>): State<X> {
   const job: Job<X> = {
-    ...{ owner, plan, planHash: hash(plan), started: new Date().toISOString() },
+    ...{ owner, plan, planHash: '', started: new Date().toISOString() },
     ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
   };
-  return { job, evidence: {}, findings: {} };
+  return { job, evidence: [], findings: {} };
 }
 
 export const budget = (job: Job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
@@ -233,15 +232,22 @@ export function isAdmitted(job: Job, stage: Stage): boolean {
   return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev]!.candidate);
 }
 
-/** The key of an assessment's evidence in {@link State.evidence}. */
-export const evidenceKey = (stage: Stage, o: { candidate: string; base: string; plan: string }) =>
-  `${stage}:${o.candidate}:${o.base}:${o.plan}`;
+/** The latest assessment of exactly this stage, candidate, base and plan. */
+export const evidenceFor = (
+  state: State,
+  stage: Stage,
+  o: { candidate: string; base: string; plan: string },
+) =>
+  state.evidence.findLast(
+    (e) =>
+      e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan,
+  );
 
 export const passed = (evidence: Evidence) => evidence.checks.every((c) => !c.problem);
 
 /** The stage's reviewed evidence under the current plan, oldest first. */
 export const reviewedEvidence = (state: State, stage: Stage) =>
-  Object.values(state.evidence).filter(
+  state.evidence.filter(
     (e) => e.stage === stage && e.plan === state.job.planHash && e.reviewers.length,
   );
 
@@ -444,7 +450,7 @@ export function runReport(state: State): string {
   const tally = (key: (f: Finding) => string | undefined, keys: string[]) =>
     keys.map((k) => `${findings.filter((f) => key(f) === k).length} ${k}`).join(', ');
   const assessed = stageOrder(job).map((s) => {
-    const claims = Object.values(state.evidence).filter((e) => e.stage === s).length;
+    const claims = state.evidence.filter((e) => e.stage === s).length;
     const at = isAdmitted(job, s) ? job.admitted[s]!.candidate.slice(0, 10) : undefined;
     return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
   });
