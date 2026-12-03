@@ -39,6 +39,11 @@ class Resp {
  public:
   std::string s;
   Resp &arr(size_t n) { s += "*" + std::to_string(n) + "\r\n"; return *this; }
+  Resp &map(size_t n, bool resp3) {
+    if (!resp3) return arr(2 * n);
+    s += "%" + std::to_string(n) + "\r\n";
+    return *this;
+  }
   Resp &str(const std::string &v) {
     s += "$" + std::to_string(v.size()) + "\r\n" + v + "\r\n";
     return *this;
@@ -59,9 +64,9 @@ void appendEmptyIndexError(Resp &r) {
 // empty error object, plus any extra key/value pairs appended by `extra`.
 template <typename Fn>
 std::string fieldEntry(const char *identifier, const char *attribute, size_t extraPairs,
-                       Fn extra) {
+                       Fn extra, bool resp3 = false) {
   Resp r;
-  r.arr((3 + extraPairs) * 2);
+  r.map(3 + extraPairs, resp3);
   r.str("identifier").str(identifier);
   r.str("attribute").str(attribute);
   r.str("Index Errors");
@@ -296,6 +301,61 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
                                              "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
             output.end());
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsVectorResourcesAndKeepsLegacyMemory) {
+  auto shardReply = [](bool resp3, long long memory, long long ram, bool legacyDisk) {
+    Resp r;
+    r.map(ram ? 3 : 2, resp3);
+    r.str("attributes").arr(1).map(1, resp3).str("type").str("VECTOR");
+    r.str("field statistics").arr(1);
+    r.s += fieldEntry("embedding", "embedding", ram ? 4 : legacyDisk ? 3 : 1, [&](Resp &field) {
+      field.str("memory").integer(memory);
+      if (ram) {
+        field.str("frontend_ram_bytes").integer(ram);
+        field.str("backend_ram_bytes").integer(2 * ram);
+        field.str("management_ram_bytes").integer(3 * ram);
+      } else if (legacyDisk) {
+        field.str("disk_total_bytes").integer(123).str("disk_num_keys").integer(45);
+      }
+    }, resp3);
+    if (ram) {
+      r.str("column_families").map(1, resp3).str("vector").map(5, resp3)
+          .str("frontend_ram_bytes").integer(ram)
+          .str("backend_ram_bytes").integer(2 * ram)
+          .str("management_ram_bytes").integer(3 * ram)
+          .str("memtable_bytes").integer(4 * ram)
+          .str("storage_bytes").integer(5 * ram);
+    }
+    return parseReply(r.s);
+  };
+  auto contains = [](const auto &output, std::initializer_list<std::string> expected) {
+    return std::search(output.begin(), output.end(), expected.begin(), expected.end()) != output.end();
+  };
+  for (bool resp3 : {false, true}) {
+    const auto output = reduceInfoReplies({shardReply(resp3, 60, 10, false),
+                                           shardReply(resp3, 120, 20, false),
+                                           shardReply(resp3, 100, 0, true),
+                                           shardReply(resp3, 80, 0, false)});
+    EXPECT_TRUE(contains(output, {"string:column_families", "map:postponed", "string:vector",
+                                 "map:postponed", "string:frontend_ram_bytes", "integer:30",
+                                 "string:backend_ram_bytes", "integer:60",
+                                 "string:management_ram_bytes", "integer:90",
+                                 "string:memtable_bytes", "integer:120",
+                                 "string:storage_bytes", "integer:150"}));
+    EXPECT_TRUE(contains(output, {"string:memory", "integer:360"}));
+    EXPECT_TRUE(contains(output, {"string:flat_buffer_size", "integer:0",
+                                 "string:frontend_ram_bytes", "integer:30",
+                                 "string:backend_ram_bytes", "integer:60",
+                                 "string:management_ram_bytes", "integer:90"}));
+    EXPECT_FALSE(contains(output, {"string:disk_total_bytes"}));
+    EXPECT_FALSE(contains(output, {"string:disk_num_keys"}));
+
+    const auto ror = reduceInfoReplies({shardReply(resp3, 80, 0, false)});
+    EXPECT_TRUE(contains(ror, {"string:memory", "integer:80"}));
+    EXPECT_FALSE(contains(ror, {"string:frontend_ram_bytes"}));
+    EXPECT_FALSE(contains(ror, {"string:column_families"}));
+  }
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesDocTableResources) {

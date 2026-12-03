@@ -61,6 +61,8 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     if (cachedDisk) {
       diskMetrics = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
       info.text_ram_metadata_bytes += IndexSpec_collect_text_overhead(sp);
+      VectorIndexStats_AddRam(&info.disk_vector_ram, &vec_info.ram);
+      info.has_disk_indexes = true;
     }
     size_t cur_mem = IndexSpec_TotalMemUsageForInfo(sp, vec_info.memory, diskMetrics.memory);
     size_t prev_total_mem = info.total_mem;

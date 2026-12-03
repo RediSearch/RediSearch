@@ -77,6 +77,7 @@ static void FieldSpecStats_Combine(FieldSpecStats *first, const FieldSpecStats *
     }
     if (first->type == INDEXFLD_T_VECTOR) {
         VectorIndexStats_Agg(&first->vecStats, &second->vecStats);
+        first->hasVectorRam |= second->hasVectorRam;
     } else if (first->type == INDEXFLD_T_SPARSE_VECTOR) {
         SparseVectorIndexStats_Combine(&first->sparseStats, &second->sparseStats);
     }
@@ -153,6 +154,15 @@ static void FieldStats_DeserializeDiskMetrics(FieldSpecStats *stats, const MRRep
 
 void FieldSpecStats_DeserializeVectorMetrics(FieldSpecStats *stats, const MRReply *reply) {
     stats->type = INDEXFLD_T_VECTOR;
+    // Older disk shards send the per-field CF pair. Only scalar fields still expose it.
+    stats->cfDisk.available = false;
+    const MRReply *frontend = MRReply_MapElement(reply, "frontend_ram_bytes");
+    const MRReply *backend = MRReply_MapElement(reply, "backend_ram_bytes");
+    const MRReply *management = MRReply_MapElement(reply, "management_ram_bytes");
+    stats->hasVectorRam = frontend || backend || management;
+    if (frontend) stats->vecStats.ram.frontend_ram_bytes = MRReply_Integer(frontend);
+    if (backend) stats->vecStats.ram.backend_ram_bytes = MRReply_Integer(backend);
+    if (management) stats->vecStats.ram.management_ram_bytes = MRReply_Integer(management);
     for (int i = 0; VectorIndexStats_Metrics[i] != NULL; i++) {
         // Newer vector metrics may be absent during rolling upgrades.
         const MRReply *metricReply = MRReply_MapElement(reply, VectorIndexStats_Metrics[i]);
@@ -203,6 +213,11 @@ void FieldSpecStats_Reply(const FieldSpecStats* stats, RedisModule_Reply *reply)
     if (stats->cfDisk.available) {
         REPLY_KVINT(FIELD_DISK_TOTAL_BYTES, stats->cfDisk.total_bytes);
         REPLY_KVINT(FIELD_DISK_NUM_KEYS, stats->cfDisk.estimate_num_keys);
+    }
+    if (stats->hasVectorRam) {
+        REPLY_KVINT("frontend_ram_bytes", stats->vecStats.ram.frontend_ram_bytes);
+        REPLY_KVINT("backend_ram_bytes", stats->vecStats.ram.backend_ram_bytes);
+        REPLY_KVINT("management_ram_bytes", stats->vecStats.ram.management_ram_bytes);
     }
 }
 
@@ -295,6 +310,7 @@ VectorIndexStats IndexSpec_GetVectorIndexStats(FieldSpec *fs){
   stats.marked_deleted += info.numberOfMarkedDeleted;
   stats.direct_hnsw_insertions += info.directHNSWInsertions;
   stats.flat_buffer_size += info.flatBufferSize;
+  stats.ram = info.memoryBreakdown;
   return stats;
 }
 
@@ -305,10 +321,7 @@ VectorIndexStats IndexSpec_GetVectorIndexesStats(IndexSpec *sp) {
     FieldSpec *fs = sp->fields + i;
     if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
       VectorIndexStats field_stats = IndexSpec_GetVectorIndexStats(fs);
-      stats.memory += field_stats.memory;
-      stats.marked_deleted += field_stats.marked_deleted;
-      stats.direct_hnsw_insertions += field_stats.direct_hnsw_insertions;
-      stats.flat_buffer_size += field_stats.flat_buffer_size;
+      VectorIndexStats_Agg(&stats, &field_stats);
     }
   }
   return stats;
@@ -360,10 +373,7 @@ static void FieldSpecStats_PopulateDiskMetrics(FieldSpecStats *stats, const Inde
     // (tag_<i> / numeric_<i>); GEO reuses the numeric CF.
     stats->cfDisk = SearchDisk_GetCfFieldMetrics(sp->diskSpec, fs->index);
   } else if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
-    // Vector CFs are named `vector_<fieldName>`, so they are keyed by name.
-    size_t nameLen;
-    const char *namePtr = HiddenString_GetUnsafe(fs->fieldName, &nameLen);
-    stats->cfDisk = SearchDisk_GetVectorFieldMetrics(sp->diskSpec, namePtr, nameLen);
+    stats->hasVectorRam = true;
   }
 }
 
