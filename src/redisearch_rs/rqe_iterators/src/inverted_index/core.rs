@@ -871,15 +871,19 @@ where
 
 // `RawInvIndIterator` is always reached through an owning iterator that prints
 // the real `FT.PROFILE` type, never on its own; this impl exists only to satisfy
-// the `ProfilePrint` supertrait of `RQESuspendedIterator`, and is not reached in
-// practice. It is limited to the suspended form so the active one cannot print a
-// placeholder by mistake.
-impl<R, E, RA> crate::profile_print::ProfilePrint for RawInvIndIterator<'_, Suspended, R, E, RA> {
+// the `ProfilePrint` bound every iterator form carries.
+impl<Rf: Ref, R, E, RA> crate::profile_print::ProfilePrint for RawInvIndIterator<'_, Rf, R, E, RA> {
     fn print_profile(
         &self,
         map: &mut redis_reply::MapBuilder<'_>,
         ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
     ) {
+        // The placeholder hides the owner's real type, so a bare inverted-index
+        // iterator reaching `FT.PROFILE` is a bug to surface, not to print.
+        debug_assert!(
+            false,
+            "a bare `RawInvIndIterator` was profiled; profile its owner instead"
+        );
         ctx.print_leaf(c"INVERTED INDEX", map);
     }
 }

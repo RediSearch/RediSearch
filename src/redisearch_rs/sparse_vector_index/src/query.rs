@@ -775,11 +775,11 @@ impl ProfilePrint for SuspendedSparseVectorIterator<'_> {
     }
 }
 
-// A dimension is never profiled on its own: its `SparseVectorIterator` prints
-// the whole union. This impl only satisfies the `ProfilePrint` bounds of
-// `RQESuspendedIterator`.
-impl<P: ProfilePrint> ProfilePrint for RawDimensionIterator<P> {
+// `SparseVectorIterator` prints a summary of its union rather than its
+// dimensions. A dimension printed anyway gets a leaf of its own, never its
+// posting-list iterator's placeholder.
+impl<P> ProfilePrint for RawDimensionIterator<P> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
-        self.it.print_profile(map, ctx);
+        ctx.print_leaf(c"SPARSE DIMENSION", map);
     }
 }

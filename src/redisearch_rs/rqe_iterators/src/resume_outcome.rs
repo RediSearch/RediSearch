@@ -36,3 +36,14 @@ pub enum ResumeOutcome<I> {
     /// was dropped.
     Aborted,
 }
+
+impl<I> ResumeOutcome<I> {
+    /// Convert the carried iterator, keeping the variant.
+    pub fn map<J>(self, f: impl FnOnce(I) -> J) -> ResumeOutcome<J> {
+        match self {
+            Self::Ok(it) => ResumeOutcome::Ok(f(it)),
+            Self::Moved(it) => ResumeOutcome::Moved(f(it)),
+            Self::Aborted => ResumeOutcome::Aborted,
+        }
+    }
+}

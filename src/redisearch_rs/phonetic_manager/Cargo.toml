@@ -1,0 +1,26 @@
+[package]
+name = "phonetic_manager"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+unittest = []
+
+[build-dependencies]
+build_utils.workspace = true
+
+[dependencies]
+ffi.workspace = true
+smallvec.workspace = true
+workspace_hack.workspace = true
+
+[dev-dependencies]
+phonetic_manager = { path = ".", features = ["unittest"] }
+proptest = { workspace = true, features = ["std"] }
+redis_mock.workspace = true
+redisearch_rs = { workspace = true, features = ["mock_allocator"] }

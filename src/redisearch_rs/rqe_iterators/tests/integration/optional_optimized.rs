@@ -266,12 +266,20 @@ mod optional_optimized_iterator_tests {
     fn test_skip_to_exhaustive() {
         // Mirror the C++ fixture: wildcard = multiples of 5 in [5..=95],
         // child = even multiples of 10 in [20..=90].
+        #[cfg(not(miri))]
         const WILDCARD_DOCS: [DocId; 19] = [
             5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95,
         ];
+        #[cfg(not(miri))]
         const CHILD_DOCS_EXH: [DocId; 8] = [20, 30, 40, 50, 60, 70, 80, 90];
+        // Still exhaust every ordered pair, with gaps landing on both real and virtual
+        // hits, and virtual hits before, between and after the real hits.
+        #[cfg(miri)]
+        const WILDCARD_DOCS: [DocId; 5] = [2, 4, 6, 8, 10];
+        #[cfg(miri)]
+        const CHILD_DOCS_EXH: [DocId; 2] = [4, 8];
         const WEIGHT_EXH: f64 = 4.6;
-        const MAX_EXH: DocId = 95;
+        const MAX_EXH: DocId = WILDCARD_DOCS[WILDCARD_DOCS.len() - 1];
 
         let wcii = utils::Mock::new(WILDCARD_DOCS);
         let child = utils::Mock::new(CHILD_DOCS_EXH);

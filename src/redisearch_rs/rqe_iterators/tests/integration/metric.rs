@@ -202,6 +202,8 @@ mod metrics_tests {
     /// Skip between any (ordered) pair of IDs in the list, testing all combinations
     #[apply(id_cases)]
     fn skip_between_any_pair(#[case] case: &[u64]) {
+        #[cfg(miri)]
+        let case = &case[..case.len().min(16)];
         if case.len() < 2 {
             return;
         }

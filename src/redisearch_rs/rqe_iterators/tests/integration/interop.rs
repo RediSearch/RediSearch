@@ -15,8 +15,8 @@
 //! Collapsing the two, as this boundary used to, turns a timed-out query into a successful one.
 
 use ffi::{
-    QueryIterator, ValidateStatus, ValidateStatus_VALIDATE_ABORTED, ValidateStatus_VALIDATE_OK,
-    ValidateStatus_VALIDATE_TIMEOUT,
+    QueryIterator, ValidateStatus, ValidateStatus_VALIDATE_ABORTED, ValidateStatus_VALIDATE_MOVED,
+    ValidateStatus_VALIDATE_OK, ValidateStatus_VALIDATE_TIMEOUT,
 };
 use rqe_core::DocId;
 use rqe_iterators::{
@@ -317,6 +317,49 @@ fn suspend_and_resume_leave_the_iterator_where_c_cached_it() {
         handle,
         "the box holding the handle must not move either: a composite that suspended this child \
          in place expects to find it in the same slot",
+    );
+}
+
+/// An erased iterator lowered to C must keep the wrapper's in-place guarantee
+/// like a concrete one, on every outcome.
+#[rstest]
+#[case::ok(MockRevalidateResult::Ok, ValidateStatus_VALIDATE_OK)]
+#[case::moved(MockRevalidateResult::Move, ValidateStatus_VALIDATE_MOVED)]
+#[case::aborted(MockRevalidateResult::Abort, ValidateStatus_VALIDATE_ABORTED)]
+#[case::timed_out(MockRevalidateResult::TimedOut, ValidateStatus_VALIDATE_TIMEOUT)]
+fn a_type_erased_iterator_lowered_to_c_resumes_in_place(
+    #[case] outcome: MockRevalidateResult,
+    #[case] expected: ValidateStatus,
+) {
+    let ctx = MockContext::new(100, 10);
+    let mock = Mock::new([1, 2, 3]);
+    mock.data().set_revalidate_result(outcome);
+
+    let it = RQEIteratorWrapper::boxed_new(TypeErasedRQEIterator::boxed(mock)).as_ptr();
+    // SAFETY: `sctx` is a valid `RedisSearchCtx` owned by the mock context, and its `spec` is the
+    // spec the iterator is revalidated against. `boxed_new` populates every callback.
+    let status = unsafe { suspend_then_revalidate(it, (*ctx.sctx().as_ptr()).spec) };
+    // SAFETY: `it` is the owning pointer returned by `boxed_new` and is not used afterwards.
+    unsafe { ((*it).Free.expect("Free must be populated"))(it) };
+
+    assert_eq!(status, expected);
+}
+
+/// Reusing the outer box of an erased iterator is not enough: C's pointers lead
+/// into the concrete iterator behind it, so a concrete resume that relocates it
+/// must trip the in-place check rather than pass because the outer box stayed.
+/// Driven from Rust, since a panic inside the C callbacks aborts.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the erased iterator resumed into a new allocation")]
+fn a_type_erased_iterator_whose_inner_iterator_relocates_on_resume_is_caught() {
+    let ctx = MockContext::new(100, 10);
+    let mock = Mock::new([1, 2, 3]);
+    mock.data().set_resume_relocates(true);
+
+    let _ = rqe_iterators_test_utils::revalidate_via_resume(
+        TypeErasedRQEIterator::boxed(mock),
+        &ctx.spec_read(),
     );
 }
 
