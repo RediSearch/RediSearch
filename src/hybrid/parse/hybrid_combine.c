@@ -22,6 +22,9 @@
 #include "rmutil/args.h"
 #include "search_options.h"
 
+#define HYBRID_MIN_RRF_CONSTANT 0.0
+#define HYBRID_MAX_RRF_CONSTANT 100000.0 // 100K
+
 static inline bool getVarArgsForClause(ArgsCursor* ac, ArgsCursor* target, const char *clause, QueryError* status) {
   unsigned int count = 0;
   int rc = AC_GetUnsigned(ac, &count, 0);
@@ -130,6 +133,7 @@ static bool parseRRFArgs(ArgsCursor *ac, double *constant, int *window, bool *ha
   ArgParser_AddDoubleV(parser, "CONSTANT", "RRF constant value (must be positive)",
                        constant, ARG_OPT_OPTIONAL,
                        ARG_OPT_DEFAULT_DOUBLE, defaultConstant,
+                       ARG_OPT_RANGE, (double)HYBRID_MIN_RRF_CONSTANT, (double)HYBRID_MAX_RRF_CONSTANT,
                        ARG_OPT_END);
   ArgParser_AddIntV(parser, "WINDOW", "RRF window size (must be positive)",
                     window, ARG_OPT_OPTIONAL,
