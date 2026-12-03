@@ -143,7 +143,10 @@ The full diff is in \`${o.diff}\`.
 ${o.stat}
 \`\`\`
 
-These checks passed: ${checks.map((c) => `\`${c.command}\``).join(', ')}.
+These checks passed: ${checks
+    .flat()
+    .map((c) => `\`${c.command}\``)
+    .join(', ')}.
 ${o.notes ? `\n${o.notes}\n` : ''}
 Repository rules are in ${o.profile.ruleFiles}.
 

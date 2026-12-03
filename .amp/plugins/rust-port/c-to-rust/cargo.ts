@@ -120,7 +120,7 @@ export async function judgeBenchmarks(
   return {
     measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
     problem: slow.length
-      ? `is slower than C beyond ${limit.toFixed(2)}x: ${slow.join(', ')}`
+      ? `is too slow compared with C: ${slow.join(', ')}. Optimize the Rust and claim again.`
       : undefined,
     report: `### Microbenchmark results
 

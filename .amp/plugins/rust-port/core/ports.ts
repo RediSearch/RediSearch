@@ -117,6 +117,10 @@ export interface Profile<X = {}> {
   name: string;
   /** In order; each kind of check a stage's plan must have, and what it must run. */
   stages: { name: Stage; checks: Record<string, string[]> }[];
+  /** Check kinds grouped from cheapest to most expensive. Bench checks run alone at the end. */
+  checkGroups: string[][];
+  /** Plugin-owned environment for checks and reviewer trials. */
+  checkEnv?: Record<string, string>;
   /** The language ported from and to; the divergence fields are their lowercase names. */
   languages: { from: string; to: string };
   classify(path: string): 'build' | 'rule' | 'generated' | 'test' | 'source';
