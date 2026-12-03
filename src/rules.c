@@ -624,16 +624,17 @@ bool SchemaRule_ShouldIndex(struct IndexSpec *sp, RedisModuleString *keyname, Do
     return false;
   }
 
-  const char *keyCstr = RedisModule_StringPtrLen(keyname, NULL);
+  size_t keyLen = 0;
+  const char *keyCstr = RedisModule_StringPtrLen(keyname, &keyLen);
 
   // check prefixes (always found for an index with no prefixes)
   bool match = false;
   HiddenUnicodeString **prefixes = sp->rule->prefixes;
   for (int i = 0; i < array_len(prefixes); ++i) {
-    // Using `strncmp` to compare the prefix, since the key might be longer than the prefix
+    // Keys and prefixes are binary and may contain NUL bytes, so compare lengths and bytes.
     size_t length = 0;
     const char* prefix = HiddenUnicodeString_GetUnsafe(prefixes[i], &length);
-    if (!strncmp(keyCstr, prefix, length)) {
+    if (length <= keyLen && !memcmp(keyCstr, prefix, length)) {
       match = true;
       break;
     }
