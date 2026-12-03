@@ -191,13 +191,19 @@ impl<'query, Rf: Ref, I, const QUICK_EXIT: bool> RawUnionFlat<'query, Rf, I, QUI
     ///
     /// Returns `None` if the child was permanently removed (e.g. aborted during
     /// revalidation). Scans the children to find the one whose `original_index`
-    /// matches, so this is O(n) — intended for profile display, not hot-path
-    /// iteration.
+    /// matches, so this is O(n) — not for hot-path iteration.
     pub fn child_at(&self, idx: usize) -> Option<&I> {
         self.children
             .iter()
             .find(|c| c.original_index == idx)
             .map(|c| &c.inner)
+    }
+
+    /// Returns every child still held, in insertion order.
+    pub fn children(&self) -> Vec<&I> {
+        let mut children: Vec<_> = self.children.iter().collect();
+        children.sort_unstable_by_key(|c| c.original_index);
+        children.into_iter().map(|c| &c.inner).collect()
     }
 }
 

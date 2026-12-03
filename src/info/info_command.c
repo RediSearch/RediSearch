@@ -362,6 +362,10 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("memtable_bytes", text.memtable_bytes);
     REPLY_KVINT("storage_bytes", text.storage_bytes);
     REPLY_MAP_END;
+    REPLY_KVMAP("missing");
+    REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
+    REPLY_MAP_END;
     REPLY_MAP_END;
   } else {
     REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
@@ -409,7 +413,10 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   IndexSpec_Unlock(sctx->spec);
 
   if (sp->flags & Index_HasCustomStopwords) {
-    ReplyWithStopWordsList(reply, sp->stopwords);
+    RedisModule_Reply_SimpleString(reply, "stopwords_list");
+    ReplyWithStopWordsList(reply->ctx, sp->stopwords);
+    // The Rust function emits the array directly through ctx, bypassing the reply wrapper.
+    RedisModule_Reply_ExternalElement(reply);
   }
 
   REPLY_KVMAP("dialect_stats");

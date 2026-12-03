@@ -28,6 +28,7 @@ import {
   artifactNamedTests,
   rustHouseRules,
   countMatches,
+  miriExclusionNote,
   withoutTests,
   type Layout,
 } from '../c-to-rust/rust.ts';
@@ -47,6 +48,10 @@ const FLOW_COVERAGE = 'bin/flow_standalone.info';
 const COVERAGE_RUN = /(^|\s)COV=1(\s|$)/i;
 /** What makes a flow test run cover part of the suite; build.sh reads arguments in any case. */
 const SUBSET_RUN = /(^|\s)(TEST=|QUICK=1(\s|$))/i;
+const FLOW_RUN = /\bRUN_PYTEST\b/i;
+const SELECTED_RUN = /(^|\s)TEST=/i;
+/** Whichever nightly rustup has, which may lack Miri, instead of the one `.rust-nightly` pins. */
+const UNPINNED_NIGHTLY = /\+nightly(?![-\w])/;
 const RELEASE_NOTES = /^- \[([ x])\] This PR (requires|does not require) release notes/gim;
 
 // Miri runs in every stage that writes Rust, because nothing tells reliably whether a change reaches `unsafe` code.
@@ -200,6 +205,19 @@ export const profile: Profile<PortPlan> = {
     ...plan.stages.coverage.checks
       .filter((c) => c.kind === 'test' && SUBSET_RUN.test(c.command))
       .map(() => 'coverage test check selects flow tests with TEST= or QUICK=1; run them all'),
+    ...Object.entries(plan.stages).flatMap(([s, { checks }]) =>
+      checks.flatMap((c) => [
+        ...(UNPINNED_NIGHTLY.test(c.command)
+          ? [`${s} ${c.kind} check runs +nightly; run the toolchain .rust-nightly pins`]
+          : []),
+        ...(s !== 'coverage' && COVERAGE_RUN.test(c.command)
+          ? [`${s} ${c.kind} check measures coverage with COV=1, which only coverage needs`]
+          : []),
+        ...(s === 'rust' && FLOW_RUN.test(c.command) && !SELECTED_RUN.test(c.command)
+          ? [`rust ${c.kind} check runs every flow test; select the ones the plan cites with TEST=`]
+          : []),
+      ]),
+    ),
     // At `coverage` a test runs against the C, so it cannot show the Rust's divergent behavior.
     ...plan.divergences.flatMap((d, i) =>
       d.test.stage === 'coverage' ? [`divergences[${i}] test must be cited at rust or later`] : [],
@@ -215,4 +233,5 @@ export const profile: Profile<PortPlan> = {
         )),
   ],
   describePlan: (plan) => describePortPlan(plan, 'swap'),
+  describeChange: (files) => miriExclusionNote(layout, files),
 };

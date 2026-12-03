@@ -7,19 +7,10 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-#![warn(
-    clippy::unwrap_used,
-    clippy::dbg_macro,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::print_stdout,
-    clippy::panic,
-    clippy::unnecessary_safety_comment,
-    clippy::ptr_as_ptr,
-    clippy::borrow_as_ptr,
-    clippy::ref_as_ptr,
-    clippy::indexing_slicing
-)]
-
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 extern crate redisearch_rs;
+
+// These tests call the C Snowball library, so they cannot run under miri.
+#[cfg(not(miri))]
+mod snowball;
+mod stem_buffer;

@@ -9,8 +9,11 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
+  awaitsRuling,
   BUDGET,
   closeFinding,
+  proposeDismissal,
+  settleDispute,
   done,
   repliesDue,
   hash,
@@ -26,6 +29,7 @@ import {
   stopReason,
   takeNewFindings,
   validateRetro,
+  type Finding,
   type NewFinding,
   type State,
 } from '../job.ts';
@@ -33,6 +37,8 @@ import { plan } from './fakes.ts';
 
 const fresh = () => newState('T-1', plan);
 const cited = [{ path: 'src/lib.rs', line: 3 }];
+const ids = (findings: Finding[]) => findings.map((f) => f.id);
+const prs = (f: Finding) => f.replies?.map((r) => r.pr);
 
 function admitted(): State {
   const state = fresh();
@@ -41,19 +47,10 @@ function admitted(): State {
   return state;
 }
 
-function finding(overrides: Partial<NewFinding> = {}): NewFinding {
-  return {
-    key: 'k',
-    source: 'review',
-    stage: 'b',
-    revision: 'r1',
-    blocking: true,
-    title: 't',
-    body: 'b',
-    links: ['l1'],
-    ...overrides,
-  };
-}
+const finding = (overrides: Partial<NewFinding> = {}): NewFinding => ({
+  ...{ key: 'k', source: 'review', stage: 'b', revision: 'r1', blocking: true, title: 't' },
+  ...{ body: 'b', links: ['l1'], ...overrides },
+});
 
 describe('admission', () => {
   test('a changed stage invalidates the stage built on it', () => {
@@ -91,14 +88,8 @@ describe('admission', () => {
       finding({ key: 'b', source: 'ci' }),
       finding({ key: 'c', stage: 'a' }),
     ]);
-    assert.equal(
-      outstanding(state).some((f) => blocksAdmission(f, 'b')),
-      false,
-    );
-    assert.equal(
-      outstanding(state).some((f) => blocksAdmission(f, 'a')),
-      true,
-    );
+    const blocks = (stage: string) => outstanding(state).some((f) => blocksAdmission(f, stage));
+    assert.deepEqual([blocks('b'), blocks('a')], [false, true]);
   });
 
   test('the job is done only when every stage is admitted and nothing is outstanding', () => {
@@ -124,35 +115,45 @@ describe('findings', () => {
   test('close refuses what the worker may not close, or closes without its reason', () => {
     const thread = { source: 'comment' as const, replies: [{ pr: 1, comment: 7, thread: 't' }] };
     const cases = [
-      [
-        'a failed check',
-        { source: 'check' as const },
-        'no-change',
-        'flaky',
-        cited,
-        /closes itself/,
-      ],
-      ['CI', { source: 'ci' as const }, 'fixed', undefined, cited, /closes itself/],
+      ['a failed check', { source: 'check' }, 'no-change', 'flaky', cited, /closes itself/],
+      ['CI', { source: 'ci' }, 'fixed', undefined, cited, /closes itself/],
       ['no evidence', {}, 'fixed', undefined, [], /Cite evidence/],
       ['no-change without a reason', {}, 'no-change', ' ', cited, /reason/],
       ['a thread without a reason', thread, 'fixed', undefined, cited, /one-line reason/],
       ['a thread with two lines', thread, 'fixed', 'a\nb', cited, /one-line reason/],
       ['a thread with a long reason', thread, 'fixed', 'x'.repeat(281), cited, /one-line reason/],
     ] as const;
-    for (const [name, overrides, resolution, reason, evidence, error] of cases) {
+    for (const [name, overrides, resolution, reason, refs, error] of cases) {
       const state = fresh();
       addFindings(state, [finding(overrides)]);
-      assert.throws(
-        () => closeFinding(state, 'F1', resolution, reason, [...evidence]),
-        error,
-        name,
-      );
+      assert.throws(() => closeFinding(state, 'F1', resolution, reason, [...refs]), error, name);
       assert.equal(state.findings.F1.closed, undefined, name);
     }
     const state = fresh();
     addFindings(state, [finding(thread)]);
     closeFinding(state, 'F1', 'fixed', 'Now rejects NaN radii.', cited);
     assert.equal(state.findings.F1.closed?.reason, 'Now rejects NaN radii.');
+  });
+
+  test('a confirmed reviewer finding closes as no-change only with approval', () => {
+    const state = fresh();
+    addFindings(state, [finding({ key: 'confirmed' }), finding({ key: 's', blocking: false })]);
+    assert.throws(() => closeFinding(state, 'F1', 'no-change', 'Fast.', cited), /needs approval/);
+    // Suggestions and fixes need nobody's approval.
+    closeFinding(state, 'F2', 'no-change', 'Declined.', cited);
+    proposeDismissal(state, 'F1', 'Fast.', cited);
+    assert.equal(state.findings.F1.closed, undefined);
+    state.findings.F1.dispute!.escalated = 'its reviewer rejected it';
+    assert.deepEqual(ids(outstanding(state).filter(awaitsRuling)), ['F1']);
+    assert.throws(() => proposeDismissal(state, 'F1', 'Faster.', cited), /awaits a human ruling/);
+    settleDispute(state, 'F1', 'uphold', 'op@x');
+    assert.equal(awaitsRuling(state.findings.F1), false);
+    assert.throws(
+      () => proposeDismissal(state, 'F1', 'Fast.', cited),
+      /op@x ruled it must be fixed/,
+    );
+    closeFinding(state, 'F1', 'fixed', undefined, cited);
+    assert.deepEqual(outstanding(state), []);
   });
 
   test('a no-change reply is due at once; a fix once its PR moved past the finding', () => {
@@ -186,10 +187,7 @@ describe('findings', () => {
       outstanding(state).map((f) => f.replies?.[0].thread),
       ['t9'],
     );
-    assert.deepEqual(
-      state.findings.F1.replies?.map((r) => r.pr),
-      [2],
-    );
+    assert.deepEqual(prs(state.findings.F1), [2]);
   });
 
   test('a comment repeated on another stacked PR is one finding answered on both', () => {
@@ -198,16 +196,10 @@ describe('findings', () => {
       finding({ source: 'comment', replies: [{ pr, comment: pr * 10, thread: `t${pr}` }] });
     addFindings(state, [comment(1), comment(2), comment(2)]);
     assert.deepEqual(Object.keys(state.findings), ['F1']);
-    assert.deepEqual(
-      state.findings.F1.replies?.map((r) => r.pr),
-      [1, 2],
-    );
+    assert.deepEqual(prs(state.findings.F1), [1, 2]);
     closeFinding(state, 'F1', 'no-change', 'Literals only.', cited);
     addFindings(state, [comment(3)]);
-    assert.deepEqual(
-      state.findings.F1.replies?.map((r) => r.pr),
-      [1, 2, 3],
-    );
+    assert.deepEqual(prs(state.findings.F1), [1, 2, 3]);
   });
 
   test('a failure reported again on a new revision supersedes the open finding', () => {
@@ -217,10 +209,8 @@ describe('findings', () => {
     replaceFindings(state, 'b', 'ci', [failure('r1')]);
     replaceFindings(state, 'b', 'ci', [failure('r2')]);
     assert.equal(state.findings.F1.closed?.resolution, 'superseded');
-    assert.deepEqual(
-      takeNewFindings(state).map((f) => [f.id, f.revision]),
-      [['F2', 'r2']],
-    );
+    assert.deepEqual(takeNewFindings(state), [state.findings.F2]);
+    assert.equal(state.findings.F2.revision, 'r2');
     // A rerun on the same head that fails differently replaces the stale details.
     replaceFindings(state, 'b', 'ci', [{ ...failure('r2'), body: 'lint failed' }]);
     assert.equal(state.findings.F2.closed?.resolution, 'superseded');
@@ -232,15 +222,9 @@ describe('findings', () => {
   test('each finding is delivered once', () => {
     const state = fresh();
     addFindings(state, [finding({ key: 'a' }), finding({ key: 'b' })]);
-    assert.deepEqual(
-      takeNewFindings(state).map((f) => f.id),
-      ['F1', 'F2'],
-    );
+    assert.deepEqual(ids(takeNewFindings(state)), ['F1', 'F2']);
     addFindings(state, [finding({ key: 'c' })]);
-    assert.deepEqual(
-      takeNewFindings(state).map((f) => f.id),
-      ['F3'],
-    );
+    assert.deepEqual(ids(takeNewFindings(state)), ['F3']);
     assert.deepEqual(takeNewFindings(state), []);
   });
 });
@@ -311,17 +295,15 @@ test('the run record counts assessments and findings, and ends in the retrospect
     finding({ key: 's', blocking: false }),
   ]);
   closeFinding(state, 'F2', 'fixed', undefined, cited);
-  assert.match(runReport(state), new RegExp(`4 of ${BUDGET} assessments used`));
-  assert.match(runReport(state), /`b` assessed 0 times, admitted at swap-1/);
-  assert.match(
-    runReport(state),
-    /3 findings: 2 review, 0 comment, 1 check, 0 ci\. 1 of 2 reviewer/,
-  );
-  assert.match(runReport(state), /Closed: 1 fixed, 0 no-change/);
-  assert.doesNotMatch(runReport(state), /Retrospective/);
+  const run = () => runReport(state);
+  assert.match(run(), new RegExp(`4 of ${BUDGET} assessments used`));
+  assert.match(run(), /`b` assessed 0 times, admitted at swap-1/);
+  assert.match(run(), /3 findings: 2 review, 0 plan, 0 comment, 1 check, 0 ci\. 1 of 2 reviewer/);
+  assert.match(run(), /Closed: 1 fixed, 0 no-change/);
+  assert.doesNotMatch(run(), /Retrospective/);
   // An amendment invalidates the admissions it leaves in place.
   state.job.planHash = hash('amended');
-  assert.match(runReport(state), /`b` assessed 0 times\./);
+  assert.match(run(), /`b` assessed 0 times\./);
   const evidence = [{ finding: 'F1' }];
   state.job.retro = {
     mistakes: [
@@ -330,9 +312,6 @@ test('the run record counts assessments and findings, and ends in the retrospect
     cuts: [],
     improvements: [{ problem: 'p', proposal: 'q', target: 'checks', evidence }],
   };
-  assert.match(
-    runReport(state),
-    /- Mistake: Ported the parser twice\. Cost: 3 claims\. Prevention/,
-  );
-  assert.match(runReport(state), /- Improve checks: p Proposal: q/);
+  assert.match(run(), /- Mistake: Ported the parser twice\. Cost: 3 claims\. Prevention/);
+  assert.match(run(), /- Improve checks: p Proposal: q/);
 });
