@@ -617,6 +617,7 @@ def _getRDBFilePath(env: Env):
 LLONG_MAX = (1 << 63) - 1
 INT_MAX = (1 << 31) - 1
 UINT64_MAX = (1 << 64) - 1
+DISK_SST_READER_POOL_SIZE_MAX = 1 << 20
 UINT32_MAX = (1 << 32) - 1
 MAX_AGGREGATE_REQUEST_RESULTS = (1 << 31)
 DEFAULT_MAX_AGGREGATE_REQUEST_RESULTS = MAX_AGGREGATE_REQUEST_RESULTS
@@ -2449,7 +2450,7 @@ def test_flex_disk_resource_config_startup_boundaries():
         },
         {
             'search-disk-cache-limit-percentage': '100',
-            'search-disk-sst-reader-pool-size': str(INT_MAX),
+            'search-disk-sst-reader-pool-size': str(DISK_SST_READER_POOL_SIZE_MAX),
         },
     )
     for expected in accepted:
@@ -2511,12 +2512,12 @@ def test_flex_disk_resource_config_startup_rejections():
         ),
         (
             (('search-disk-sst-reader-pool-size', '0'),),
-            f'argument must be between 1 and {INT_MAX} inclusive',
+            f'argument must be between 1 and {DISK_SST_READER_POOL_SIZE_MAX} inclusive',
             'search-disk-sst-reader-pool-size',
         ),
         (
-            (('search-disk-sst-reader-pool-size', str(INT_MAX + 1)),),
-            f'argument must be between 1 and {INT_MAX} inclusive',
+            (('search-disk-sst-reader-pool-size', str(DISK_SST_READER_POOL_SIZE_MAX + 1)),),
+            f'argument must be between 1 and {DISK_SST_READER_POOL_SIZE_MAX} inclusive',
             'search-disk-sst-reader-pool-size',
         ),
     )
