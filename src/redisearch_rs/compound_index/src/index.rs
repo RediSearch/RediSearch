@@ -143,29 +143,21 @@ impl<T> CompoundIndex<T> {
         if let Some(exceeded) = self.exceeded_cardinality(&[path]) {
             return Err(exceeded);
         }
-        let is_new = self.find(path).is_none();
-        // Built before anything is inserted, so a panicking `init` leaves the index unchanged.
-        let mut terminal = is_new.then(init);
-
-        let depth_of_terminals = self.levels.len();
+        let mut init = Some(init);
+        let mut is_new = false;
+        // One trie walk per level. The first missing level gets the whole rest of the path at
+        // once, built before it is inserted, so a panicking `init` leaves the index unchanged.
         let mut node = &mut self.root;
         for (depth, value) in path.iter().enumerate() {
             let Node::Inner(children) = node else {
                 unreachable!("{INVARIANT}");
             };
-            if children.find(value).is_none() {
-                let child = if depth + 1 == depth_of_terminals {
-                    Node::Terminal(
-                        terminal
-                            .take()
-                            .expect("a new path reaches the terminal depth once"),
-                    )
-                } else {
-                    Node::Inner(TrieMap::new())
-                };
-                children.insert(value, Box::new(child));
-            }
-            node = &mut **children.find_mut(value).expect("present or inserted above");
+            let (child, inserted) = children.get_or_insert_with(value, || {
+                let init = init.take().expect("a new path is built once");
+                Box::new(new_branch(&path[depth + 1..], init()))
+            });
+            is_new |= inserted;
+            node = &mut **child;
         }
         if is_new {
             self.num_terminals += 1;
@@ -510,6 +502,17 @@ impl<'s, T, C: TimeoutChecker> Walk<'s, '_, T, C> {
         }
         Ok(())
     }
+}
+
+/// The nodes of a new branch: `terminal` below one inner node per value of `rest`.
+fn new_branch<T>(rest: &[&[u8]], terminal: T) -> Node<T> {
+    rest.iter()
+        .rev()
+        .fold(Node::Terminal(terminal), |below, value| {
+            let mut children = TrieMap::new();
+            children.insert(value, Box::new(below));
+            Node::Inner(children)
+        })
 }
 
 /// [`CompoundIndex::remove_terminal_if`] below `children`, `path` starting at their level.

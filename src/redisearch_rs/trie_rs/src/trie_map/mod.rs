@@ -121,6 +121,31 @@ impl<Data> TrieMap<Data> {
         self.root.as_mut().and_then(|n| n.find_mut(key))
     }
 
+    /// Get a mutable reference to the value associated with a key, inserting the value `f` returns
+    /// if the key is absent. `f` runs before the trie changes, so a panicking `f` leaves it as it
+    /// was.
+    ///
+    /// Returns the value and whether it was inserted. A key already present costs one walk, as
+    /// [`TrieMap::find_mut`] does.
+    pub fn get_or_insert_with(
+        &mut self,
+        key: &[u8],
+        f: impl FnOnce() -> Data,
+    ) -> (&mut Data, bool) {
+        if let Some(data) = self.find_mut(key) {
+            let data: *mut Data = data;
+            // SAFETY: `data` comes from a live `&mut` borrow of `self` that ends here, and is
+            // handed back with the lifetime of that same borrow; nothing else touches `self` in
+            // between. The detour only works around the borrow checker rejecting a conditional
+            // return of a borrow (NLL problem case #3).
+            return (unsafe { &mut *data }, false);
+        }
+        let data = f();
+        self.insert(key, data);
+        let data = self.find_mut(key).expect("the key was inserted just above");
+        (data, true)
+    }
+
     /// Get a reference to the subtree associated with a key prefix.
     /// Returns `None` if the key prefix is not present.
     fn find_root_for_prefix(&self, key: &[u8]) -> Option<(&Node<Data>, Vec<u8>)> {
