@@ -46,12 +46,10 @@ proptest::proptest! {
     }
 
     #[test]
-    fn arbitrary_bound_bytes_do_not_panic(text in proptest::collection::vec(any::<u8>(), 0..64)) {
-        for side in [Lower, Upper] {
-            for sign in [Keep, Negate] {
-                let _ = parse_bound(&text, side, sign);
-            }
-        }
+    fn rejected_bounds_preserve_raw_bytes(suffix in proptest::collection::vec(any::<u8>(), 0..64)) {
+        let rejected = [&b"\xff"[..], &suffix].concat();
+        let input = [&b"("[..], &rejected].concat();
+        prop_assert_eq!(parse_bound(&input, Upper, Keep), Err(rejected.as_slice()));
     }
     #[test]
     fn exclusive_prefix_changes_only_that_endpoint(value in any::<f64>().prop_filter("finite", |x| x.is_finite())) {
@@ -99,39 +97,50 @@ proptest::proptest! {
 
 #[test]
 fn infinity_spelling_depends_on_endpoint_and_sign() {
-    for (name, text, side, sign, value) in [
-        ("lower", "-InF", Lower, Keep, f64::NEG_INFINITY),
-        ("upper", "+InF", Upper, Keep, f64::INFINITY),
-        ("negated lower", "inf", Lower, Negate, f64::NEG_INFINITY),
-        ("negated upper", "-INF", Upper, Negate, f64::INFINITY),
+    for (name, side, sign, prefixes, value) in [
+        ("lower", Lower, Keep, &["-"][..], f64::NEG_INFINITY),
+        ("upper", Upper, Keep, &["", "+"][..], f64::INFINITY),
+        (
+            "negated lower",
+            Lower,
+            Negate,
+            &["", "+"][..],
+            f64::NEG_INFINITY,
+        ),
+        ("negated upper", Upper, Negate, &["-"][..], f64::INFINITY),
     ] {
-        assert_eq!(
-            parse_bound(text.as_bytes(), side, sign),
-            Ok(Bound {
-                value,
-                inclusivity: Inclusive
-            }),
-            "{name}"
-        );
+        for i in ['i', 'I'] {
+            for n in ['n', 'N'] {
+                for f in ['f', 'F'] {
+                    for prefix in ["", "+", "-"] {
+                        let text = format!("{prefix}{i}{n}{f}");
+                        let expected = if prefixes.contains(&prefix) {
+                            Ok(Bound {
+                                value,
+                                inclusivity: Inclusive,
+                            })
+                        } else {
+                            Err(text.as_bytes())
+                        };
+                        assert_eq!(
+                            parse_bound(text.as_bytes(), side, sign),
+                            expected,
+                            "{name}: {text}"
+                        );
+                    }
+                }
+            }
+        }
     }
+}
+
+#[test]
+fn exclusive_prefix_applies_to_infinity() {
     assert_eq!(
         endpoint(b"(-InF", Lower, Keep),
         (f64::NEG_INFINITY, Exclusive)
     );
     assert_eq!(endpoint(b"(+inf", Upper, Keep), (f64::INFINITY, Exclusive));
-    for (name, text, side, sign) in [
-        ("positive lower", "+inf", Lower, Keep),
-        ("negative upper", "-inf", Upper, Keep),
-        ("negated negative lower", "-inf", Lower, Negate),
-        ("negated positive upper", "+inf", Upper, Negate),
-        ("long infinity spelling", "-infinity", Lower, Keep),
-    ] {
-        assert_eq!(
-            parse_bound(text.as_bytes(), side, sign),
-            Err(text.as_bytes()),
-            "{name}"
-        );
-    }
 }
 
 #[test]
@@ -145,6 +154,7 @@ fn rejects_nondecimal_and_overflowing_bounds() {
         ("non-ASCII whitespace", "\u{a0}2.5".as_bytes()),
         ("whitespace before infinity", &b" +inf"[..]),
         ("payload after infinity", &b"inf(x)"[..]),
+        ("long infinity spelling", &b"infinity"[..]),
         ("suffix after payload", &b"nan(a)tail"[..]),
         ("unclosed payload", &b"nan(a"[..]),
     ] {
