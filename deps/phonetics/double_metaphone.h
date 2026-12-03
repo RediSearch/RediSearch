@@ -32,6 +32,9 @@ typedef struct {
 
 void DoubleMetaphone(const char *str, char **primary_pp, char **secondary_pp);
 
+/* Free an owned code with the backend's configured allocator; NULL is accepted. */
+void DoubleMetaphone_Free(char *code);
+
 #ifdef __cplusplus
 }
 #endif

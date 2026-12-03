@@ -63,8 +63,9 @@ A claim under an unreviewed plan, such as one recorded by an older version, is r
    (a reviewed stage's net code may not grow), the house rules, the cited tests, fixes the
    candidate lacks, and the profile's own gates, such as everything the plan's `symbols` promise
    for the swap.
-2. **Checks**, one at a time, stopping at the first failure; then every fixed finding's
-   reproduction.
+2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
+   are reported together, stopping before the next group if any failed. Bench runs alone, last;
+   then every fixed finding's reproduction.
 3. **Reviewers**, if all passed: fresh threads on a stage's first review, then the same threads
    asked about the change since. A finding blocks only if its failing test fails, its deletion
    keeps the tests passing, or it cites a rule. Reviewers call `submit_review`; invalid findings

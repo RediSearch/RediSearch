@@ -9,7 +9,7 @@ import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, ab
 import { StringDecoder } from 'node:string_decoder';
 import tty from 'node:tty';
 import { setTimeout as setTimeout$1, scheduler, setImmediate } from 'node:timers/promises';
-import { constants } from 'node:os';
+import { constants, availableParallelism } from 'node:os';
 import { once, addAbortListener, EventEmitter, on, setMaxListeners } from 'node:events';
 import { serialize } from 'node:v8';
 import { Buffer } from 'node:buffer';
@@ -9904,26 +9904,35 @@ getIpcExport();
 const ENV = { GIT_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1' };
 const readLog = async (path) => stripVTControlCharacters(await readFile(path, 'utf8').catch(() => ''));
 /**
- * Runs checks one at a time, because builds share the cargo lock, and stops at the first failure,
- * which already rejects the candidate. Each result carries its `problem`, if it has one.
+ * Runs each group serially, because builds share the cargo lock. Reports the whole failing group
+ * before stopping, so cheap failures are fixed together before expensive checks run.
  */
-async function runChecks(run, checks) {
+async function runChecks(run, groups) {
     const results = [];
     const { root, plan } = run;
-    for (const [index, check] of checks.entries()) {
-        const log = join(run.dir, `check-${index}-${check.kind}.log`);
-        const started = Date.now();
-        const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
-        const result = { ...check, exitCode, started, ms: Date.now() - started, log };
-        const verdict = exitCode === null
-            ? { problem: 'timed out' }
-            : exitCode !== 0
-                ? { problem: `exited ${exitCode}` }
-                : await run.judges[check.kind]?.({ check: result, log: await readLog(log), root, plan });
-        Object.assign(result, verdict);
-        run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
-        results.push(result);
-        if (result.problem)
+    for (const group of groups) {
+        let failed = false;
+        for (const check of group) {
+            const log = join(run.dir, `check-${results.length}-${check.kind}.log`);
+            const started = Date.now();
+            const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
+            const result = { ...check, exitCode, started, ms: Date.now() - started, log };
+            const verdict = exitCode === null
+                ? { problem: 'timed out' }
+                : exitCode !== 0
+                    ? { problem: `exited ${exitCode}` }
+                    : await run.judges[check.kind]?.({
+                        check: result,
+                        log: await readLog(log),
+                        root,
+                        plan,
+                    });
+            Object.assign(result, verdict);
+            run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
+            results.push(result);
+            failed ||= !!result.problem;
+        }
+        if (failed)
             break;
     }
     return results;
@@ -15161,12 +15170,31 @@ function validatePlan(plan, profile) {
             errors.push(`${name} needs the paths it may change`);
         if (blank(s?.title) || blank(s?.body))
             errors.push(`${name} needs a PR title and body`);
+        if (!Array.isArray(s?.checks) ||
+            !s.checks.length ||
+            s.checks.some((g) => !Array.isArray(g) || !g.length)) {
+            errors.push(`${name} checks must be nonempty groups ordered by cost`);
+            continue;
+        }
+        let previous = -1;
+        for (const group of s.checks) {
+            const ranks = group.map((c) => profile.checkGroups.findIndex((g) => g.includes(c.kind)));
+            if (ranks.some((r) => r < 0 || r !== ranks[0] || r < previous))
+                errors.push(`${name} checks must follow cost groups: ${profile.checkGroups.map((g) => g.join(', ')).join(' → ')}`);
+            previous = ranks[0];
+            if (group.some((c) => c.kind === 'bench') && group.length !== 1)
+                errors.push(`${name} bench checks must run alone, after every other check`);
+        }
         // A check passes only if every command in it does.
-        for (const c of s?.checks ?? [])
+        for (const c of s.checks.flat())
             if (/\|\||;|(^|[^&])&(?!&)/.test(c?.command ?? ''))
                 errors.push(`${name} ${c.kind} check chains commands with something other than \`&&\``);
         for (const [kind, runs] of Object.entries(checks)) {
-            const command = s?.checks?.find((c) => c.kind === kind)?.command ?? '';
+            const command = s.checks
+                .flat()
+                .filter((c) => c.kind === kind)
+                .map((c) => c.command)
+                .join(' && ');
             if (blank(command) || runs.some((r) => !command.includes(r)))
                 errors.push(`${name} needs a ${kind} check${runs.map((r) => ` running \`${r}\``).join(' and')}`);
         }
@@ -15210,7 +15238,7 @@ ${record}
 function describePlan(plan, profile, withDivergences = true) {
     const stages = profile.stages.map(({ name }) => {
         const { paths, checks } = plan.stages[name];
-        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((c) => `\`${c.command}\``).join(', ')}.`;
+        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
     });
     const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`);
     const extra = profile.describePlan?.(plan);
@@ -15302,7 +15330,10 @@ The full diff is in \`${o.diff}\`.
 ${o.stat}
 \`\`\`
 
-These checks passed: ${checks.map((c) => `\`${c.command}\``).join(', ')}.
+These checks passed: ${checks
+        .flat()
+        .map((c) => `\`${c.command}\``)
+        .join(', ')}.
 ${o.notes ? `\n${o.notes}\n` : ''}
 Repository rules are in ${o.profile.ruleFiles}.
 
@@ -15598,8 +15629,8 @@ async function runReproduction(run, repro, kind) {
     const text = await readFile(join(run.root, repro.path), 'utf8').catch(() => undefined);
     const present = text !== undefined && added.length > 0 && added.every((l) => text.includes(l));
     return present
-        ? (await runChecks(run, check))[0]
-        : withPatch(run, repro.patch, check).then((r) => (typeof r === 'string' ? r : r[0]));
+        ? (await runChecks(run, [check]))[0]
+        : withPatch(run, repro.patch, [check]).then((r) => (typeof r === 'string' ? r : r[0]));
 }
 /**
  * Confirms a finding by its failing test: one test runner whose command passes without the test
@@ -15612,7 +15643,7 @@ async function confirmReproduction(run, rules, repro, n) {
         return no(`its patch must add ${repro.path} and touch only test sources`);
     if (!rules.isTestCommand(repro.command))
         return no(`its command must be one of ${runnerList(rules)}`);
-    const [before] = await runChecks(run, [{ kind: `repro-${n}-before`, command: repro.command }]);
+    const [before] = await runChecks(run, [[{ kind: `repro-${n}-before`, command: repro.command }]]);
     if (before.exitCode !== 0)
         return no(`its command fails without the test (${before.log})`);
     const after = await runReproduction(run, repro, `repro-${n}`);
@@ -15653,7 +15684,7 @@ async function confirmDeletion(run, rules, patch, tests, n) {
     if (net <= 0 || (await deletesTests(rules, patch, read)))
         return no('its patch must remove more than it adds, outside tests');
     const checks = tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` }));
-    const results = await withPatch(run, patch, checks);
+    const results = await withPatch(run, patch, [checks]);
     if (typeof results === 'string')
         return no(results);
     const failed = results.find((r) => r.problem);
@@ -16207,6 +16238,9 @@ function engine(o) {
     // assessed, unless passing evidence for it exists, and admitted if nothing holds it back.
     async function claim(state, stage, revision, signal) {
         const { job } = state;
+        const errors = validatePlan(job.plan, profile);
+        if (errors.length)
+            throw new Error(`The saved plan is no longer valid; amend it with ${tool('plan')} before claiming:\n${errors.join('\n')}`);
         delete job.blocked;
         if (job.planReviewed !== job.planHash)
             throw new Error(`The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`);
@@ -16317,7 +16351,7 @@ function engine(o) {
         const stop = AbortSignal.any([cancel, AbortSignal.timeout(timeoutMs)]);
         const env = {
             ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
-            vars: { CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
+            vars: { ...profile.checkEnv, CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
         };
         const planned = job.plan.stages[stage].checks;
         const checks = await runChecks(env, planned);
@@ -16371,7 +16405,7 @@ function engine(o) {
             reviewers: same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
         };
         const findings = await confirmProposals(env, profile, reviews, {
-            ...{ stage, candidate, tests: planned.filter((c) => c.kind === 'test') },
+            ...{ stage, candidate, tests: planned.flat().filter((c) => c.kind === 'test') },
             link: host.threadUrl,
         });
         // Timed-out trials would weaken findings to suggestions, so a timeout discards the assessment.
@@ -16386,9 +16420,11 @@ function engine(o) {
             .map(async (c) => {
             const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
             return {
-                ...{ key: `check:${stage}:${c.command}`, source: 'check', stage },
+                ...{ key: `check:${stage}:${c.kind}:${c.command}`, source: 'check', stage },
                 ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
-                body: [`\`${c.command}\``, c.log && `Log: ${c.log}`, tail].filter(Boolean).join('\n'),
+                body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', tail]
+                    .filter(Boolean)
+                    .join('\n'),
                 links: [],
             };
         }));
@@ -16488,7 +16524,7 @@ function engine(o) {
             throw new Error(`performance needs the input that exercises the code: ${problems.join('; ')}`);
         if (!f.deletion)
             throw new Error(`${f.id} records no deletion to measure, so its no-change cannot rest on speed`);
-        const bench = job.plan.stages[f.stage].checks.filter((c) => c.kind === 'bench');
+        const bench = job.plan.stages[f.stage].checks.filter((g) => g[0].kind === 'bench');
         if (!bench.length)
             throw new Error(`${f.stage} has no bench check to measure with`);
         const stopped = stopReason(job);
@@ -16506,7 +16542,7 @@ function engine(o) {
             await mkdir(dir, { recursive: true });
             const env = {
                 ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
-                vars: { CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
+                vars: { ...profile.checkEnv, CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
             };
             const results = side === 'kept' ? await runChecks(env, bench) : await withPatch(env, f.deletion, bench);
             stop.throwIfAborted();
@@ -16515,8 +16551,8 @@ function engine(o) {
             // A stage may have several bench checks; the claim names a benchmark of any of them.
             const result = results.find((r) => r.measurements?.[benchmark] !== undefined);
             if (!result) {
-                const problems = results.flatMap((r) => r.problem ? [`\`${r.command}\` ${r.problem}`] : []);
-                throw new Error(`${bench.map((c) => `\`${c.command}\``).join(', ')} measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`);
+                const problems = results.flatMap((r) => r.problem ? [`${r.kind} (${r.log}): ${r.problem}`] : []);
+                throw new Error(`Bench checks measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`);
             }
             logs.push(result.log);
             return result.measurements[benchmark];
@@ -16754,7 +16790,7 @@ async function judgeBenchmarks(dirs, since, slowdownPercent) {
     return {
         measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
         problem: slow.length
-            ? `is slower than C beyond ${limit.toFixed(2)}x: ${slow.join(', ')}`
+            ? `is too slow compared with C: ${slow.join(', ')}. Optimize the Rust and claim again.`
             : undefined,
         report: `### Microbenchmark results
 
@@ -17190,7 +17226,7 @@ async function checkPortPlan(plan, stages, o) {
     for (const t of cited.filter((t) => namedForArtifact(t.name)))
         errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
     for (const { name } of stages) {
-        const filter = benchFilter(plan.stages[name].checks.find((c) => c.kind === 'bench')?.command ?? '');
+        const filter = benchFilter(plan.stages[name].checks.flat().find((c) => c.kind === 'bench')?.command ?? '');
         if (filter)
             errors.push(`${name} bench check filters the benchmarks (${filter}); run them all`);
     }
@@ -17246,7 +17282,7 @@ async function checkSwap(layout, o) {
     const read = fileReader(o.root);
     // Exports are not mutation candidates, but other Rust the swap adds is.
     const pure = o.files.map((f) => f.path).filter((f) => layout.isPure(f) && !layout.isTest(f));
-    if (pure.length && !o.plan.stages[o.stage].checks.some((c) => c.kind === 'mutants'))
+    if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
         problems.push(`${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`);
     const headers = tracked.filter((f) => f.startsWith(layout.headers));
     // A retired function counts as exported only where declared, not where a comment names it.
@@ -17469,6 +17505,8 @@ const FLOW_RUN = /\bRUN_PYTEST\b/i;
 const SELECTED_RUN = /(^|\s)TEST=/i;
 /** Whichever nightly rustup has, which may lack Miri, instead of the one `.rust-nightly` pins. */
 const UNPINNED_NIGHTLY = /\+nightly(?![-\w])/;
+/** Only package selection belongs to the plan; runner parallelism belongs to the plugin. */
+const MIRI_COMMAND = /^cd src\/redisearch_rs\s*&&\s*cargo \+\$\(cat \.\.\/\.\.\/\.rust-nightly\) miri nextest run(?: -p [\w-]+)+$/;
 const RELEASE_NOTES = /^- \[([ x])\] This PR (requires|does not require) release notes/gim;
 // Miri runs in every stage that writes Rust, because nothing tells reliably whether a change reaches `unsafe` code.
 // cargo mutants skips `unsafe extern` functions, so only a swap that adds other Rust needs it.
@@ -17561,6 +17599,8 @@ under an LCOV exclusion. Any other change to the C is a defect of this stage.`,
  */
 const profile = {
     name: 'rust-port',
+    checkGroups: [['fmt', 'lint', 'clippy'], ['test', 'mutants'], ['miri'], ['bench']],
+    checkEnv: { NEXTEST_TEST_THREADS: String(availableParallelism()) },
     stages: [
         // A coverage run is a debug build, so the assertions the stage adds hold under every flow test.
         { name: 'coverage', checks: { test: ['RUN_PYTEST', 'COV=1'] } },
@@ -17607,9 +17647,17 @@ const profile = {
         ...Object.entries(plan.stages).flatMap(([s, { body }]) => releaseNoteErrors(body).map((e) => `${s} body ${e}`)),
         // Coverage of a subset of the flow tests reads as gaps the full suite does not have.
         ...plan.stages.coverage.checks
+            .flat()
             .filter((c) => c.kind === 'test' && SUBSET_RUN.test(c.command))
             .map(() => 'coverage test check selects flow tests with TEST= or QUICK=1; run them all'),
-        ...Object.entries(plan.stages).flatMap(([s, { checks }]) => checks.flatMap((c) => [
+        ...Object.entries(plan.stages).flatMap(([s, { checks }]) => checks
+            .flat()
+            .flatMap((c) => [
+            ...(c.kind === 'miri' && !MIRI_COMMAND.test(c.command)
+                ? [
+                    `${s} miri check must select packages only: cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p <crate>; the plugin sets parallelism`,
+                ]
+                : []),
             ...(UNPINNED_NIGHTLY.test(c.command)
                 ? [`${s} ${c.kind} check runs +nightly; run the toolchain .rust-nightly pins`]
                 : []),
@@ -17617,7 +17665,9 @@ const profile = {
                 ? [`${s} ${c.kind} check measures coverage with COV=1, which only coverage needs`]
                 : []),
             ...(s === 'rust' && FLOW_RUN.test(c.command) && !SELECTED_RUN.test(c.command)
-                ? [`rust ${c.kind} check runs every flow test; select the ones the plan cites with TEST=`]
+                ? [
+                    `rust ${c.kind} check runs every flow test; select the ones the plan cites with TEST=`,
+                ]
                 : []),
         ])),
         // At `coverage` a test runs against the C, so it cannot show the Rust's divergent behavior.
