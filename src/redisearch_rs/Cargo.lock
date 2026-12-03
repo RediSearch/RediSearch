@@ -1744,6 +1744,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "phonetic_manager"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "ffi",
+ "phonetic_manager",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "smallvec",
+ "workspace_hack",
+]
+
+[[package]]
+name = "phonetic_manager_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "phonetic_manager",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "pin-project"
 version = "1.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4348,6 +4375,7 @@ dependencies = [
  "serde_core",
  "serde_derive",
  "serde_json",
+ "smallvec",
  "stable_deref_trait",
  "syn 1.0.109",
  "syn 2.0.118",

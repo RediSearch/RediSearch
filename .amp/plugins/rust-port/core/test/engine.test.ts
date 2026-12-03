@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { git, gitVcs } from '../git.ts';
 import { engine } from '../engine.ts';
-import { evidenceKey, isAdmitted, type State } from '../job.ts';
+import { evidenceKey, hash, isAdmitted, type State } from '../job.ts';
 import type { Host, Profile } from '../ports.ts';
 import { fakeForge, fakeHost, plan, profile } from './fakes.ts';
 
@@ -350,6 +350,55 @@ test('a plan finding on a kept stage invalidates it and its descendants', async 
   );
 });
 
+test('saved flat plans must be amended before assessment or cached evidence reuse', async () => {
+  for (const cached of [false, true]) {
+    const { run, commit, edit, state, published } = await setup();
+    const a = await commit({ 'a/t.txt': 'pins\n' });
+    if (cached) await run('claim', { stage: 'a', revision: a });
+    await edit((saved) => {
+      for (const stage of Object.values(saved.job.plan.stages))
+        stage.checks = stage.checks.flat() as unknown as typeof stage.checks;
+      saved.job.planHash = saved.job.planReviewed = hash(saved.job.plan);
+      saved.evidence = Object.fromEntries(
+        Object.values(saved.evidence).map((e) => {
+          e.plan = saved.job.planHash;
+          return [evidenceKey(e.stage, e), e];
+        }),
+      );
+    });
+    await assert.rejects(run('claim', { stage: 'a', revision: a }), /amend.*port_amend.*groups/s);
+    assert.equal((await state()).job.used, cached ? 1 : 0);
+    assert.equal(published.length, cached ? 1 : 0);
+    await run('amend', { reason: 'Group stage checks', stages: plan.stages });
+    assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  }
+});
+
+test('a claim reports every failure in its group with log paths and raw tails, not commands', async () => {
+  const failing = structuredClone(plan);
+  failing.stages.a.checks = [
+    [
+      { kind: 'test', command: 'printf "raw first failure\\n" && exit 3' },
+      { kind: 'test', command: 'printf "raw second failure\\n" && exit 4' },
+    ],
+    [{ kind: 'bench', command: 'echo should-not-run' }],
+  ];
+  const { run, commit, state, published } = await setup(fakeHost().host, {}, failing);
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  const reply = await run('claim', { stage: 'a', revision: a });
+  const saved = await state();
+  const findings = Object.values(saved.findings).filter((f) => f.source === 'check');
+  assert.equal(findings.length, 2);
+  for (const [i, word] of ['first', 'second'].entries()) {
+    assert.match(findings[i].title, new RegExp(`test check exited ${i + 3}`));
+    assert.match(findings[i].body, new RegExp(`Log: .+check-${i}-test.log`));
+    assert.ok(reply.includes(`raw ${word} failure`));
+    assert.ok(!reply.includes(failing.stages.a.checks[0][i].command));
+  }
+  assert.equal(Object.values(saved.evidence)[0].checks.length, 2);
+  assert.equal(published.length, 0);
+});
+
 test('passing evidence is reused for free, and its reports lead the PR body', async () => {
   const report = '### Microbenchmark results\n\n| Scan | 40 ns | 30 ns | -25.00% |';
   const { run, commit, state, published } = await setup(fakeHost().host, {
@@ -571,8 +620,8 @@ async function measuring(
   another = false,
 ) {
   const benched = structuredClone(plan);
-  benched.stages.a.checks.push({ kind: 'bench', command: 'cat a/code.txt' });
-  if (another) benched.stages.a.checks.push({ kind: 'bench', command: 'cat a/t.txt' });
+  benched.stages.a.checks.push([{ kind: 'bench', command: 'cat a/code.txt' }]);
+  if (another) benched.stages.a.checks.push([{ kind: 'bench', command: 'cat a/t.txt' }]);
   let runs = 0;
   const judges: Profile['judges'] = {
     bench: ({ log }) => ({
