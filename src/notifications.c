@@ -1142,10 +1142,15 @@ static void DiskConsistencyWindow_End(DiskWindowEnd how) {
 // Dispatches each replication sub-event to the matching per-spec wrapper in
 // search_disk.h
 //
+// A Redis Flex native backup capture fires the same sub-events with a
+// RedisModuleSSTCaptureInfo and fails unless each phase is answered OK. Its
+// PRE_CHECKPOINT, POST_CHECKPOINT and PRE_FORK run in one call and its checkpoint follows
+// PRE_FORK, which this sequence already leaves sealed.
+//
 static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
                                 uint64_t subevent, void *data) {
   REDISMODULE_NOT_USED(eid);
-  REDISMODULE_NOT_USED(data);
+  const char *what = data ? "Native SST backup" : "SST replication";
   RS_ASSERT(SearchDisk_IsEnabled());
 
   if (!SearchDisk_IsInitialized()) {
@@ -1154,7 +1159,7 @@ static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
 
   switch (subevent) {
     case REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT:
-      RedisModule_Log(ctx, "notice", "SST replication: PRE_CHECKPOINT");
+      RedisModule_Log(ctx, "notice", "%s: PRE_CHECKPOINT", what);
       // Hold the consistency lock across the checkpoint so background vector
       // index jobs cannot mutate on-disk state while the checkpoint is taken.
       // Released at POST_CHECKPOINT (or unwound by ABORT); PRE_FORK re-seals with
@@ -1162,14 +1167,14 @@ static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       DiskConsistencyWindow_Begin();
       break;
     case REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT:
-      RedisModule_Log(ctx, "notice", "SST replication: POST_CHECKPOINT");
+      RedisModule_Log(ctx, "notice", "%s: POST_CHECKPOINT", what);
       // No matching disk hook here - OSS handles the checkpoint itself - so this gives back
       // only the vector lock and leaves the quiesce for PRE_FORK to inherit.
       RS_ASSERT(disk_window_held & DISK_WINDOW_VECSIM_LOCK);
       DiskConsistencyWindow_End(DISK_WINDOW_END_CHECKPOINT);
       break;
     case REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK:
-      RedisModule_Log(ctx, "notice", "SST replication: PRE_FORK");
+      RedisModule_Log(ctx, "notice", "%s: PRE_FORK", what);
       // Seal only: PRE_CHECKPOINT's quiesce still holds (POST_CHECKPOINT released the
       // VecSim lock and nothing else), so what the fork needs is the drain, the lock again,
       // and a flush of everything written since the checkpoint.
@@ -1182,22 +1187,25 @@ static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       DiskConsistencyWindow_Seal();
       break;
     case REDISMODULE_SUBEVENT_SST_REPL_POST_FORK:
-      RedisModule_Log(ctx, "notice", "SST replication: POST_FORK");
+      RedisModule_Log(ctx, "notice", "%s: POST_FORK", what);
       RS_ASSERT(disk_window_held & DISK_WINDOW_VECSIM_LOCK);
       DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
       break;
     case REDISMODULE_SUBEVENT_SST_REPL_ABORT:
-      RedisModule_Log(ctx, "notice", "SST replication: ABORT");
+      RedisModule_Log(ctx, "notice", "%s: ABORT", what);
       // Can fire anywhere between PRE_CHECKPOINT and POST_FORK, so either half of the
       // window may or may not be held; End unwinds each only if it is.
       DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
       break;
     default:
-      RS_LOG_ASSERT_FMT(false, "Received unknown sub-event %llu for SST replication", (unsigned long long)subevent);
+      RS_LOG_ASSERT_FMT(false, "Received unknown sub-event %llu for %s", (unsigned long long)subevent, what);
       RedisModule_Log(ctx, "warning",
-                      "SST replication: unknown sub-event %llu",
+                      "%s: unknown sub-event %llu", what,
                       (unsigned long long)subevent);
-      break;
+      return;
+  }
+  if (data) {
+    ((RedisModuleSSTCaptureInfo *)data)->status = REDISMODULE_SST_CAPTURE_OK;
   }
 }
 
@@ -1420,6 +1428,10 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
 void Initialize_RdbNotifications(RedisModuleCtx *ctx) {
   int optionsFlags = SearchDisk_IsEnabled() ? REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM : REDISMODULE_OPTIONS_HANDLE_IO_ERRORS;
+  // Set at load: a native backup restore checks it before the server is ready.
+  if (SearchDisk_IsEnabled()) {
+    optionsFlags |= REDISMODULE_OPTIONS_NATIVE_SST_CAPTURE;
+  }
   RedisModule_SetModuleOptions(ctx, optionsFlags);
 }
 
