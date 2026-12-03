@@ -31,13 +31,15 @@ async function setup(
   const dir = await mkdtemp(join(tmpdir(), 'engine-state-'));
   const sh = (args: string[]) => git(root, args);
   await sh(['init', '-q', '-b', 'main']);
+  await sh(['config', 'user.name', 't']);
+  await sh(['config', 'user.email', 't@t']);
   const commit = async (files: Record<string, string>) => {
     for (const [path, text] of Object.entries(files)) {
       await mkdir(dirname(join(root, path)), { recursive: true });
       await writeFile(join(root, path), text);
     }
     await sh(['add', '.']);
-    await sh(['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'c']);
+    await sh(['commit', '-qm', 'c']);
     return sh(['rev-parse', 'HEAD']);
   };
   await commit({ README: 'r\n', 'module.c': 'int x;', 'module.h': 'extern int x;' });
