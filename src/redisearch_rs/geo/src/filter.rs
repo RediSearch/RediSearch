@@ -61,8 +61,7 @@ impl DistanceUnit {
     }
 }
 
-/// A GEO filter validation error. An invalid unit is reported before invalid
-/// coordinates, and invalid coordinates before an invalid radius.
+/// A GEO filter validation error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidRadiusFilter {
     #[error("Invalid GeoFilter unit")]
