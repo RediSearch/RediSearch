@@ -977,3 +977,7 @@ void DoubleMetaphone(const char *str, char **primary_pp, char **secondary_pp) {
   DestroyMetaString(primary);
   DestroyMetaString(secondary);
 }
+
+void DoubleMetaphone_Free(char *code) {
+  META_FREE(code);
+}
