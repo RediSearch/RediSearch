@@ -475,10 +475,7 @@ pub unsafe extern "C" fn RLookup_GetKey_AllValues<'a>(
     .unwrap();
     debug_assert!(!is_new.is_null(), "`is_new` must not be null");
 
-    // Safety: RedisJSON, when loaded, is initialized before any query runs.
-    let found = unsafe { RedisJsonApi::get() }
-        .and_then(|japi| lookup.get_key_all_values_ptr(field_name, &japi));
-    let (key, created) = match found {
+    let (key, created) = match lookup.get_key_all_values_ptr(field_name) {
         Some((key, created)) => (key.as_ptr(), created),
         None => (ptr::null_mut(), false),
     };

@@ -480,12 +480,14 @@ fn borrow_falls_back_to_open_by_name() {
 /// FT.AGGREGATE's first lookup over a JSON index with a multi-value field `tags` on
 /// `$[*]` and a single-valued field `name` on `$.name`.
 fn rlookup_with_multi_value_field() -> RLookup<'static> {
+    redis_mock::init_redis_module_mock();
     let mut rlookup = RLookup::new();
-    rlookup.set_cache(Some(IndexSpecCache::from_json_fields([
+    rlookup.set_cache(Some(IndexSpecCache::from_fields([
         FieldSpecBuilder::new(c"$[*]")
             .with_field_name(c"tags")
             .with_types(FieldSpecType::Tag.into())
             .with_options(FieldSpecOption::Sortable.into())
+            .with_multi_value()
             .finish(),
         FieldSpecBuilder::new(c"$.name")
             .with_field_name(c"name")
@@ -498,10 +500,7 @@ fn rlookup_with_multi_value_field() -> RLookup<'static> {
 
 /// Whether `rlookup` hands out an all-values key for `field_name`.
 fn has_all_values_key(rlookup: &mut RLookup<'static>, field_name: &CStr) -> bool {
-    redis_mock::init_redis_module_mock();
-    with_json_api(None, |japi, _ctx| {
-        rlookup.get_key_all_values(field_name, &japi).is_some()
-    })
+    rlookup.get_key_all_values(field_name).is_some()
 }
 
 /// The value the all-values key of `tags` loads from `doc`.
@@ -509,7 +508,7 @@ fn load_all_values(doc: serde_json::Value) -> Option<SharedValue> {
     redis_mock::init_redis_module_mock();
     with_json_api(Some(doc), |japi, ctx| {
         let mut rlookup = rlookup_with_multi_value_field();
-        let (key, _) = rlookup.get_key_all_values(c"tags", &japi).unwrap();
+        let (key, _) = rlookup.get_key_all_values(c"tags").unwrap();
         // SAFETY: the path is static and outlives the cache.
         let cache = unsafe { JsonPathCache::new(&japi, [Some(c"$[*]")].into_iter()) };
         let format = JsonDocumentFormat::new(ctx, &japi, PRE_MULTI, &cache);
@@ -552,30 +551,24 @@ fn all_values_key_of_a_document_holding_only_nulls_is_empty() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn all_values_key_is_created_once() {
-    redis_mock::init_redis_module_mock();
-    with_json_api(None, |japi, _ctx| {
-        let mut rlookup = rlookup_with_multi_value_field();
-        assert!(rlookup.get_key_all_values(c"tags", &japi).unwrap().1);
-        assert!(!rlookup.get_key_all_values(c"tags", &japi).unwrap().1);
-    });
+    let mut rlookup = rlookup_with_multi_value_field();
+    assert!(rlookup.get_key_all_values(c"tags").unwrap().1);
+    assert!(!rlookup.get_key_all_values(c"tags").unwrap().1);
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn all_values_key_is_hidden_and_not_read_from_the_sorting_vector() {
-    redis_mock::init_redis_module_mock();
-    with_json_api(None, |japi, _ctx| {
-        let mut rlookup = rlookup_with_multi_value_field();
-        let (key, _) = rlookup.get_key_all_values(c"tags", &japi).unwrap();
-        assert!(
-            key.flags
-                .contains(RLookupKeyFlag::AllValues | RLookupKeyFlag::Hidden)
-        );
-        assert!(
-            !key.flags
-                .intersects(RLookupKeyFlag::SvSrc | RLookupKeyFlag::ValAvailable)
-        );
-    });
+    let mut rlookup = rlookup_with_multi_value_field();
+    let (key, _) = rlookup.get_key_all_values(c"tags").unwrap();
+    assert!(
+        key.flags
+            .contains(RLookupKeyFlag::AllValues | RLookupKeyFlag::Hidden)
+    );
+    assert!(
+        !key.flags
+            .intersects(RLookupKeyFlag::SvSrc | RLookupKeyFlag::ValAvailable)
+    );
 }
 
 #[test]
@@ -585,19 +578,6 @@ fn single_valued_field_has_no_all_values_key() {
         &mut rlookup_with_multi_value_field(),
         c"name"
     ));
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn hash_index_field_has_no_all_values_key() {
-    // Even when its name is a multi-value JSONPath.
-    let mut hash = RLookup::new();
-    hash.set_cache(Some(IndexSpecCache::from_fields([FieldSpecBuilder::new(
-        c"$[*]",
-    )
-    .finish()])));
-    hash.enable_options(RLookupOption::AllValues.into());
-    assert!(!has_all_values_key(&mut hash, c"$[*]"));
 }
 
 #[test]

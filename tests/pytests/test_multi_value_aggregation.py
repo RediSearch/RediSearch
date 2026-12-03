@@ -32,6 +32,20 @@ def test_groupby_forms_a_group_per_value(env):
 
 
 @skip(no_json=True)
+def test_groupby_after_a_reload_forms_a_group_per_value(env):
+    """An index loaded from RDB, as after a restart, groups the same way."""
+    for sortable in (False, True):
+        index_docs(env, A, B, sortable=sortable)
+        env.dumpAndReload()
+        waitForIndex(env, 'idx')
+        expect_rows(env, 'GROUPBY 1 @tags REDUCE COUNT 0 AS count', [
+            {'tags': 'bat', 'count': '1'},
+            {'tags': 'cat', 'count': '2'},
+            {'tags': 'fox', 'count': '1'},
+        ])
+
+
+@skip(no_json=True)
 def test_groupby_on_a_filtered_query_sees_every_value_of_a_match(env):
     """Only B matches, and it joins the group of each of its tags, not only fox's."""
     index_docs(env, A, B)
