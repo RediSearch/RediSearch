@@ -14,10 +14,14 @@
 //! are agnostic to how producers derive it; they check that reads (sequential and
 //! seek) and GC re-encoding recover the right bit per entry.
 
+#[cfg(not(miri))]
+use crate::codec::numeric::Numeric;
 use crate::codec::{
-    doc_ids_only::DocIdsOnly, fields_only::FieldsOnly, numeric::Numeric,
-    raw_doc_ids_only::RawDocIdsOnly,
+    doc_ids_only::DocIdsOnly, fields_only::FieldsOnly, raw_doc_ids_only::RawDocIdsOnly,
 };
+// Cross byte boundaries in each bitset, and keep the block count unchanged.
+#[cfg(miri)]
+type Numeric = crate::test_utils::SmallBlocks<crate::codec::numeric::Numeric, 10>;
 use crate::{IndexReader, InvertedIndex, RepairContext, index::ExpirationBits};
 use ffi::{
     IndexFlags_Index_DocIdsOnly, IndexFlags_Index_StoreFieldFlags, IndexFlags_Index_StoreNumeric,
@@ -122,7 +126,7 @@ fn first_expiration_covers_earlier_blocks() {
 
 /// Add records with the given (doc_id, has_expiration) and assert a sequential
 /// read recovers both, for an encoder built from `build`.
-fn assert_sequential_roundtrip<E: crate::Encoder + crate::Decoder>(
+fn assert_sequential_roundtrip<E: crate::Encoder + crate::DecodedBy>(
     flags: ffi::IndexFlags,
     entries: &[(DocId, bool)],
     build: impl Fn(DocId, bool) -> RSIndexResult<'static>,
@@ -459,8 +463,8 @@ fn numeric(doc_id: DocId, has_exp: bool) -> RSIndexResult<'static> {
 #[test]
 fn numeric_seek_reports_expiration_bit_across_blocks() {
     let mut ii = InvertedIndex::<Numeric>::new(IndexFlags_Index_StoreNumeric);
-    // Six blocks' worth of docs, small enough for miri. Every third doc in the upper half has a
-    // TTL, so the lower three blocks have no bitset and the upper three do.
+    // Every third doc in the upper half has a TTL, so the lower three blocks have no
+    // bitset and the upper three do.
     let per_block = DocId::from(<Numeric as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
     let last = 6 * per_block;
     let has_exp = |doc_id: DocId| doc_id > last / 2 && doc_id.is_multiple_of(3);

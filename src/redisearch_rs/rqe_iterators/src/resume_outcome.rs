@@ -11,13 +11,9 @@
 
 /// Outcome of resuming a suspended iterator.
 ///
-/// Mirrors the status returned by the legacy `RQEIterator::revalidate`, but
-/// *owns* the resumed iterator in its recoverable variants: resuming produces a
-/// brand-new active value (suspended and active are distinct types), so — unlike
-/// `revalidate`, which keeps the iterator in place — the outcome carries the
-/// resumed iterator rather than borrowing `current` from `self`. Callers query
-/// `current` on the returned iterator for the [`Moved`](ResumeOutcome::Moved)
-/// case.
+/// Owns the resumed iterator in its recoverable variants, since resuming
+/// produces a new active value. On [`Moved`](ResumeOutcome::Moved), callers
+/// query `current` on the returned iterator.
 ///
 /// Generic over the carried iterator `I` so the same shape serves both the
 /// concrete resume path (which carries `Box<Resumed>`) and the dyn-safe resume
@@ -35,4 +31,15 @@ pub enum ResumeOutcome<I> {
     /// Unrecoverable: no active iterator is produced and the suspended iterator
     /// was dropped.
     Aborted,
+}
+
+impl<I> ResumeOutcome<I> {
+    /// Convert the carried iterator, keeping the variant.
+    pub fn map<J>(self, f: impl FnOnce(I) -> J) -> ResumeOutcome<J> {
+        match self {
+            Self::Ok(it) => ResumeOutcome::Ok(f(it)),
+            Self::Moved(it) => ResumeOutcome::Moved(f(it)),
+            Self::Aborted => ResumeOutcome::Aborted,
+        }
+    }
 }
