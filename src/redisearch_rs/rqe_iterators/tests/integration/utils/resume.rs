@@ -36,17 +36,11 @@ pub(crate) fn children<'index>(
     position: usize,
     outcome: MockRevalidateResult,
 ) -> Vec<TypeErasedRQEIterator<'index>> {
-    docs.into_iter()
-        .enumerate()
-        .map(|(i, docs)| {
-            let child = Mock::new(docs);
-            child.data().set_revalidate_result(if i == position {
-                outcome
-            } else {
-                MockRevalidateResult::Ok
-            });
-            TypeErasedRQEIterator::new(Box::new(child))
-        })
+    let children = docs.map(Mock::new);
+    children[position].data().set_revalidate_result(outcome);
+    children
+        .into_iter()
+        .map(|child| TypeErasedRQEIterator::new(Box::new(child)))
         .collect()
 }
 
@@ -96,12 +90,14 @@ pub(crate) fn assert_paths_agree<'index, I: RQEIteratorBoxed<'index>>(
     };
     // An aborted or failed iterator is dropped rather than used, so there is
     // nothing left to read on either path.
-    let (legacy_published, legacy_tail) = match legacy_outcome {
-        Outcome::Ok | Outcome::Moved => (published(&mut *legacy), drain(&mut *legacy)),
-        Outcome::Aborted | Outcome::Failed => (None, Vec::new()),
+    let expected = match legacy_outcome {
+        Outcome::Ok | Outcome::Moved => {
+            (legacy_outcome, published(&mut *legacy), drain(&mut *legacy))
+        }
+        Outcome::Aborted | Outcome::Failed => (legacy_outcome, None, Vec::new()),
     };
 
-    let (resumed_outcome, resumed_published, resumed_tail) = match build().suspend().resume(guard) {
+    let actual = match build().suspend().resume(guard) {
         Ok(ResumeOutcome::Ok(mut it)) => (Outcome::Ok, published(&mut *it), drain(&mut *it)),
         Ok(ResumeOutcome::Moved(mut it)) => (Outcome::Moved, published(&mut *it), drain(&mut *it)),
         Ok(ResumeOutcome::Aborted) => (Outcome::Aborted, None, Vec::new()),
@@ -109,15 +105,7 @@ pub(crate) fn assert_paths_agree<'index, I: RQEIteratorBoxed<'index>>(
     };
 
     assert_eq!(
-        legacy_outcome, resumed_outcome,
-        "{what}: the two paths disagree on the outcome",
-    );
-    assert_eq!(
-        legacy_published, resumed_published,
-        "{what}: the two paths disagree on the published result",
-    );
-    assert_eq!(
-        legacy_tail, resumed_tail,
-        "{what}: the two paths disagree on what is read afterwards",
+        actual, expected,
+        "{what}: revalidate and resume must agree on outcome, published result and unread tail",
     );
 }

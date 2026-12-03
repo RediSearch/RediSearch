@@ -25,7 +25,4 @@ mod profile;
 mod profile_print;
 mod score_bound;
 mod timeout_context;
-mod union_opaque;
-mod union_reducer;
-mod union_trimmed;
 mod wildcard;

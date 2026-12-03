@@ -7,10 +7,10 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-#![expect(
-    dead_code,
+#![expect(dead_code, reason = "helpers shared by separate test binaries")]
+#![allow(
     unused_imports,
-    reason = "helpers shared by separate test binaries"
+    reason = "each test binary uses a different subset of these fixture re-exports"
 )]
 
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
