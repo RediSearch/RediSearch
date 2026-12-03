@@ -3978,7 +3978,6 @@ def test_alias_delete_preserves_case_distinct_alias(env):
         env.expect('FT.SEARCH', 'alias', '*').error().contains('Index not found')
 
 
-@skip(cluster=True)
 def test_alias_update_preserves_case_distinct_alias(env):
     """Moving an alias leaves the other spelling on its original index."""
     env.expect('FT.CREATE', 'source', 'SCHEMA', 'title', 'TEXT').ok()
@@ -3986,8 +3985,9 @@ def test_alias_update_preserves_case_distinct_alias(env):
     env.expect('FT.ALIASADD', 'Alias', 'source').ok()
     env.expect('FT.ALIASADD', 'alias', 'source').ok()
     env.expect('FT.ALIASUPDATE', 'alias', 'target').ok()
-    env.expect('FT.ALIASLIST', 'source').equal(['Alias'])
-    env.expect('FT.ALIASLIST', 'target').equal(['alias'])
+    for conn in shardsConnections(env):
+        env.assertEqual(conn.execute_command('FT.ALIASLIST', 'source'), ['Alias'])
+        env.assertEqual(conn.execute_command('FT.ALIASLIST', 'target'), ['alias'])
 
 
 def testEmptyDoc(env):
