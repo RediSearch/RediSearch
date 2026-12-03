@@ -24,10 +24,9 @@ impl<'a> RLookup<'a> {
     ///
     /// GROUPBY reads a multi-value field through this key rather than the field's
     /// own, so the other steps of a query keep seeing the field as before. The key
-    /// is [`RLookupKeyFlag::AllValues`] and is always loaded from the document,
-    /// never the sorting vector: the sorting vector normalizes a document holding
-    /// one value but not one holding several, so grouping on it would split equal
-    /// values.
+    /// is [`RLookupKeyFlag::AllValues`]. For a SORTABLE field it is read from the
+    /// sorting vector, which holds every value as stored, and otherwise loaded from
+    /// the document.
     ///
     /// `None` when `field_name` should resolve as usual instead:
     /// - it is not a multi-value field: one whose JSON path can match several
@@ -91,8 +90,14 @@ impl<'a> RLookup<'a> {
                 | RLookupKeyFlag::AllValues,
         );
         key.update_from_field_spec(fs);
-        key.flags
-            .remove(RLookupKeyFlag::SvSrc | RLookupKeyFlag::ValAvailable);
+        // The sorting vector holds the values as stored only when it does not
+        // normalize them (`ValAvailable`), as on every SORTABLE field of a JSON
+        // index. Its entry is not yet the array this key holds, so the key is still
+        // loaded, from the sorting vector.
+        if !key.flags.contains(RLookupKeyFlag::ValAvailable) {
+            key.flags.remove(RLookupKeyFlag::SvSrc);
+        }
+        key.flags.remove(RLookupKeyFlag::ValAvailable);
         self.keys.push(key).map(|slot| (slot, true))
     }
 }

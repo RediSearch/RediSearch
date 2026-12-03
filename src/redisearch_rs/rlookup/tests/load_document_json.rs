@@ -564,7 +564,7 @@ fn all_values_key_is_created_once() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn all_values_key_is_hidden_and_not_read_from_the_sorting_vector() {
+fn all_values_key_of_a_normalized_sortable_field_is_not_read_from_the_sorting_vector() {
     let mut rlookup = rlookup_with_multi_value_field();
     let (key, _) = rlookup.get_key_all_values(c"tags").unwrap();
     assert!(
@@ -575,6 +575,45 @@ fn all_values_key_is_hidden_and_not_read_from_the_sorting_vector() {
         !key.flags
             .intersects(RLookupKeyFlag::SvSrc | RLookupKeyFlag::ValAvailable)
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn all_values_key_is_read_from_a_sorting_vector_that_holds_values_as_stored() {
+    // A JSON index makes every SORTABLE field UNF.
+    redis_mock::init_redis_module_mock();
+    let multi_value = |path, name, types, options| {
+        FieldSpecBuilder::new(path)
+            .with_field_name(name)
+            .with_types(types)
+            .with_options(options)
+            .with_multi_value()
+            .finish()
+    };
+    let mut rlookup = RLookup::new();
+    rlookup.set_cache(Some(IndexSpecCache::from_fields([
+        multi_value(
+            c"$.n[*]",
+            c"nums",
+            FieldSpecType::Numeric.into(),
+            FieldSpecOption::Sortable | FieldSpecOption::Unf,
+        ),
+        multi_value(
+            c"$.t[*]",
+            c"tags",
+            FieldSpecType::Tag.into(),
+            FieldSpecOption::Sortable | FieldSpecOption::Unf,
+        ),
+    ])));
+    for field in [c"nums", c"tags"] {
+        let (key, _) = rlookup.get_key_all_values(field).unwrap();
+        assert!(key.flags.contains(RLookupKeyFlag::SvSrc), "{field:?}");
+        // Its entry is not the array the key holds, so it is still loaded.
+        assert!(
+            !key.flags.contains(RLookupKeyFlag::ValAvailable),
+            "{field:?}"
+        );
+    }
 }
 
 #[test]

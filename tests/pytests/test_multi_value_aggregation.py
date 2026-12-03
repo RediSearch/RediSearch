@@ -59,24 +59,26 @@ def test_groupby_on_a_filtered_query_sees_every_value_of_a_match(env):
 @skip(no_json=True)
 def test_groupby_counts_a_document_once_per_value(env):
     """C lists cat twice but is one document: cat counts 3 documents, not 4."""
-    index_docs(env, A, B, {'name': 'C', 'tags': ['cat', 'cat']})
-    expect_rows(env, 'GROUPBY 1 @tags REDUCE COUNT 0 AS count', [
-        {'tags': 'bat', 'count': '1'},
-        {'tags': 'cat', 'count': '3'},
-        {'tags': 'fox', 'count': '1'},
-    ])
+    for sortable in (False, True):
+        index_docs(env, A, B, {'name': 'C', 'tags': ['cat', 'cat']}, sortable=sortable)
+        expect_rows(env, 'GROUPBY 1 @tags REDUCE COUNT 0 AS count', [
+            {'tags': 'bat', 'count': '1'},
+            {'tags': 'cat', 'count': '3'},
+            {'tags': 'fox', 'count': '1'},
+        ])
 
 
 @skip(no_json=True)
 def test_groupby_numeric_field_forms_a_group_per_value(env):
     """A numeric field groups the same way, by each number."""
-    index_docs(env, A, B)
-    expect_rows(env, 'GROUPBY 1 @nums REDUCE COUNT 0 AS count', [
-        {'nums': '5', 'count': '1'},
-        {'nums': '25', 'count': '1'},
-        {'nums': '30', 'count': '1'},
-        {'nums': '40', 'count': '1'},
-    ])
+    for sortable in (False, True):
+        index_docs(env, A, B, sortable=sortable)
+        expect_rows(env, 'GROUPBY 1 @nums REDUCE COUNT 0 AS count', [
+            {'nums': '5', 'count': '1'},
+            {'nums': '25', 'count': '1'},
+            {'nums': '30', 'count': '1'},
+            {'nums': '40', 'count': '1'},
+        ])
 
 
 @skip(no_json=True)
@@ -180,24 +182,27 @@ def test_groupby_on_a_single_path_to_an_array_is_unchanged(env):
 @skip(no_json=True)
 def test_groupby_document_without_values_groups_under_null(env):
     """An empty array, a missing field and only nulls all group under null."""
-    index_docs(env, {'name': 'E', 'tags': []}, {'name': 'F'}, {'name': 'G', 'tags': [None]})
-    expect_rows(env, 'GROUPBY 1 @tags REDUCE COUNT 0 AS count', [
-        {'tags': None, 'count': '3'},
-    ])
+    for sortable in (False, True):
+        index_docs(env, {'name': 'E', 'tags': []}, {'name': 'F'}, {'name': 'G', 'tags': [None]},
+                   sortable=sortable)
+        expect_rows(env, 'GROUPBY 1 @tags REDUCE COUNT 0 AS count', [
+            {'tags': None, 'count': '3'},
+        ])
 
 
 @skip(no_json=True)
 def test_groupby_skips_null_values(env):
     """H's null is not a value; its cat is."""
-    index_docs(env, {'name': 'H', 'tags': ['cat', None]})
-    expect_rows(env, 'GROUPBY 1 @tags REDUCE COUNT 0 AS count', [
-        {'tags': 'cat', 'count': '1'},
-    ])
+    for sortable in (False, True):
+        index_docs(env, {'name': 'H', 'tags': ['cat', None]}, sortable=sortable)
+        expect_rows(env, 'GROUPBY 1 @tags REDUCE COUNT 0 AS count', [
+            {'tags': 'cat', 'count': '1'},
+        ])
 
 
 @skip(no_json=True)
 def test_groupby_values_are_taken_as_stored(env):
-    """Values come from the document, not normalized, even for a SORTABLE field:
+    """Values are taken as stored, not normalized, even for a SORTABLE field:
     Cat and cat differ."""
     for sortable in (False, True):
         index_docs(env, {'name': 'I', 'tags': ['Cat']}, {'name': 'J', 'tags': ['cat']},
@@ -206,3 +211,4 @@ def test_groupby_values_are_taken_as_stored(env):
             {'tags': 'Cat', 'count': '1'},
             {'tags': 'cat', 'count': '1'},
         ])
+
