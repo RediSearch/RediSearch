@@ -1512,6 +1512,69 @@ TEST_F(DiskSlotTrimTest, SstCheckpointKeepsCleanupPausedUntilAbort) {
   EXPECT_EQ(state.applyCalls, 1u);
 }
 
+// Redis resets the status before every phase, so each one must be answered on its own.
+static int fireNativeCapture(RedisModuleSSTCaptureInfo &info, uint64_t subevent) {
+  info.status = REDISMODULE_SST_CAPTURE_UNKNOWN;
+  state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, subevent, &info);
+  return info.status;
+}
+
+static RedisModuleSSTCaptureInfo nativeCaptureInfo() {
+  return {REDISMODULE_SST_CAPTURE_INFO_VERSION, sizeof(RedisModuleSSTCaptureInfo), 7,
+          REDISMODULE_SST_CAPTURE_UNKNOWN};
+}
+
+TEST_F(DiskSlotTrimTest, NativeCaptureAnswersEveryPhaseAndResumesCleanupAfterTheFork) {
+  mockConsistencyWindows();
+  ServerEventHooks hooks;
+  ASSERT_NE(state.sstEvent, nullptr);
+  auto info = nativeCaptureInfo();
+  EXPECT_EQ(fireNativeCapture(info, REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT),
+            REDISMODULE_SST_CAPTURE_OK);
+  EXPECT_EQ(state.windowsOpened, 1u);
+  EXPECT_EQ(state.flushes, 1u);
+  EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
+  for (const auto event :
+       {REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT, REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK}) {
+    EXPECT_EQ(fireNativeCapture(info, event), REDISMODULE_SST_CAPTURE_OK);
+    EXPECT_EQ(state.windowsClosed, 0u);
+    EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
+  }
+  EXPECT_EQ(state.applyCalls, 0u);
+  EXPECT_EQ(fireNativeCapture(info, REDISMODULE_SUBEVENT_SST_REPL_POST_FORK),
+            REDISMODULE_SST_CAPTURE_OK);
+  EXPECT_EQ(state.windowsClosed, 1u);
+  EXPECT_TRUE(state.lastReopenGate);
+  EXPECT_EQ(trim(), INDEX_DISK_TRIM_FINISHED);
+  EXPECT_EQ(state.applyCalls, 1u);
+}
+
+TEST_F(DiskSlotTrimTest, NativeCaptureAbortResumesCleanupAndIsAnswered) {
+  mockConsistencyWindows();
+  ServerEventHooks hooks;
+  ASSERT_NE(state.sstEvent, nullptr);
+  auto info = nativeCaptureInfo();
+  EXPECT_EQ(fireNativeCapture(info, REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT),
+            REDISMODULE_SST_CAPTURE_OK);
+  EXPECT_EQ(fireNativeCapture(info, REDISMODULE_SUBEVENT_SST_REPL_ABORT),
+            REDISMODULE_SST_CAPTURE_OK);
+  EXPECT_EQ(state.windowsClosed, 1u);
+  EXPECT_TRUE(state.lastReopenGate);
+  EXPECT_EQ(trim(), INDEX_DISK_TRIM_FINISHED);
+  EXPECT_EQ(state.applyCalls, 1u);
+}
+
+TEST_F(DiskSlotTrimTest, NativeCaptureLeavesAnUnknownInfoVersionUnanswered) {
+  mockConsistencyWindows();
+  ServerEventHooks hooks;
+  ASSERT_NE(state.sstEvent, nullptr);
+  auto info = nativeCaptureInfo();
+  info.version = REDISMODULE_SST_CAPTURE_INFO_VERSION + 1;
+  EXPECT_EQ(fireNativeCapture(info, REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT),
+            REDISMODULE_SST_CAPTURE_UNKNOWN);
+  EXPECT_EQ(state.windowsOpened, 0u);
+}
+
 TEST_F(DiskSlotTrimTest, CompactAllRepliesForSuccessCancellationPauseAndIndexDrop) {
   static std::promise<void> unblocked;
   static RedisModuleCmdFunc reply;

@@ -1137,17 +1137,69 @@ static void DiskConsistencyWindow_End(DiskWindowEnd how) {
 }
 
 
+// Native backup capture (Redis Flex BACKUP START), delivered only to a module that sets
+// REDISMODULE_OPTIONS_NATIVE_SST_CAPTURE. It reuses the SST replication sub-events with a
+// RedisModuleSSTCaptureInfo, all within one main-thread call: PRE_CHECKPOINT,
+// POST_CHECKPOINT and PRE_FORK, then Redis takes its one checkpoint and forks, then
+// POST_FORK or ABORT. Redis fails the backup unless every phase is answered OK.
+static void NativeCaptureEvent(RedisModuleCtx *ctx, uint64_t subevent,
+                               RedisModuleSSTCaptureInfo *info) {
+  if (info->version != REDISMODULE_SST_CAPTURE_INFO_VERSION || info->size < sizeof(*info)) {
+    RedisModule_Log(ctx, "warning", "Native capture: unsupported info version %llu",
+                    (unsigned long long)info->version);
+    return;
+  }
+  const unsigned long long op = info->operation_id;
+  // Before the disk DB opens there are no disk indexes to hold.
+  const bool disk = SearchDisk_IsInitialized();
+  switch (subevent) {
+    case REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT:
+      RedisModule_Log(ctx, "notice", "Native capture %llu: PRE_CHECKPOINT", op);
+      if (disk) {
+        // Redis admits no capture while another snapshot holds the disk indexes.
+        RS_ASSERT(!DiskConsistencyWindow_IsOpen());
+        DiskConsistencyWindow_Begin();
+      }
+      break;
+    case REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT:
+      // Unlike replication, no checkpoint precedes this and PRE_FORK follows in the same
+      // call, so the seal stays on.
+      RedisModule_Log(ctx, "notice", "Native capture %llu: POST_CHECKPOINT", op);
+      break;
+    case REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK:
+      RedisModule_Log(ctx, "notice", "Native capture %llu: PRE_FORK", op);
+      RS_ASSERT(!disk || (disk_window_held & DISK_WINDOW_VECSIM_LOCK));
+      break;
+    case REDISMODULE_SUBEVENT_SST_REPL_POST_FORK:
+    case REDISMODULE_SUBEVENT_SST_REPL_ABORT:
+      RedisModule_Log(ctx, "notice", "Native capture %llu: %s", op,
+                      subevent == REDISMODULE_SUBEVENT_SST_REPL_ABORT ? "ABORT" : "POST_FORK");
+      DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
+      break;
+    default:
+      RS_LOG_ASSERT_FMT(false, "Received unknown sub-event %llu for native capture",
+                        (unsigned long long)subevent);
+      RedisModule_Log(ctx, "warning", "Native capture %llu: unknown sub-event %llu", op,
+                      (unsigned long long)subevent);
+      return;
+  }
+  info->status = REDISMODULE_SST_CAPTURE_OK;
+}
+
 // SST replication event handler.
 //
 // Dispatches each replication sub-event to the matching per-spec wrapper in
-// search_disk.h
+// search_disk.h. Replication passes no data; a native backup capture does.
 //
 static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
                                 uint64_t subevent, void *data) {
   REDISMODULE_NOT_USED(eid);
-  REDISMODULE_NOT_USED(data);
   RS_ASSERT(SearchDisk_IsEnabled());
 
+  if (data) {
+    NativeCaptureEvent(ctx, subevent, data);
+    return;
+  }
   if (!SearchDisk_IsInitialized()) {
     return;
   }
@@ -1420,6 +1472,11 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
 void Initialize_RdbNotifications(RedisModuleCtx *ctx) {
   int optionsFlags = SearchDisk_IsEnabled() ? REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM : REDISMODULE_OPTIONS_HANDLE_IO_ERRORS;
+  // Set at load: a native backup restore checks it before the server is ready.
+  if (SearchDisk_IsEnabled() && RedisModule_GetModuleOptionsAll &&
+      (RedisModule_GetModuleOptionsAll() & REDISMODULE_OPTIONS_NATIVE_SST_CAPTURE)) {
+    optionsFlags |= REDISMODULE_OPTIONS_NATIVE_SST_CAPTURE;
+  }
   RedisModule_SetModuleOptions(ctx, optionsFlags);
 }
 

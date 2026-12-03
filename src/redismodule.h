@@ -404,6 +404,13 @@ typedef uint64_t RedisModuleTimerID;
 /* Fork-specific option flags. Placed at high bits to maintain ABI compatibility
  * with OSS Redis, which allocates option flags sequentially from bit 0. */
 
+/* Opt into typed native SST events and acknowledge every capture phase.
+ * Prepare/release callbacks must use direct module/engine operations: no Core
+ * key access, scans, Call, Yield, client blocking or module-option changes.
+ * Core IO completion inside this window violates an internal invariant and is
+ * fatal. Fork requests are refused with EBUSY. Legacy NULL events are unchanged. */
+#define REDISMODULE_OPTIONS_NATIVE_SST_CAPTURE (1<<29)
+
 /* Prevent direct-to-disk key writes during RDB loading and RESTORE in
  * BigRedis mode. See RM_SetModuleOptions for details. */
 #define REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM    (1<<30)
@@ -827,6 +834,25 @@ static const RedisModuleEvent
 #define REDISMODULE_SUBEVENT_REPL_ASYNC_LOAD_ABORTED 1
 #define REDISMODULE_SUBEVENT_REPL_ASYNC_LOAD_COMPLETED 2
 #define _REDISMODULE_SUBEVENT_REPL_ASYNC_LOAD_NEXT 3
+
+/* Optional data on SSTReplication events for native backup only. Replication
+ * continues to pass NULL. Core owns the structure and operation ID. A capable
+ * module explicitly acknowledges each phase; ERR remains sticky until release.
+ * POST_FORK and ABORT must release holds even when status is ERR.
+ * Native capture sends PRE_CHECKPOINT, POST_CHECKPOINT, PRE_FORK, then takes
+ * its sole final checkpoint and forks before POST_FORK. The first pair only
+ * prepares the module lifecycle; unlike replication it has no initial copy.
+ * PRE_FORK must re-establish the final writer hold through POST_FORK/ABORT. */
+#define REDISMODULE_SST_CAPTURE_INFO_VERSION 1
+#define REDISMODULE_SST_CAPTURE_UNKNOWN 0
+#define REDISMODULE_SST_CAPTURE_OK 1
+#define REDISMODULE_SST_CAPTURE_ERR 2
+typedef struct RedisModuleSSTCaptureInfo {
+    uint64_t version;
+    uint64_t size;
+    uint64_t operation_id;
+    int status;
+} RedisModuleSSTCaptureInfo;
 
 #define REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT 0
 #define REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK 1
