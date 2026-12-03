@@ -101,8 +101,10 @@ static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, Quer
     QueryError_SetError(
         status, QUERY_ERROR_CODE_DISK_CREATION,
         restoring
-            ? "Cannot restore disk index: write-buffer budget exceeds Search disk maximum memory"
-            : "Cannot create disk index: write-buffer budget exceeds Search disk maximum memory");
+            ? "Cannot restore disk index: write-buffer budget exceeds Search disk maximum memory; "
+              "raise search-disk-cache-limit-percentage or reduce the number of indexes"
+            : "Cannot create disk index: write-buffer budget exceeds Search disk maximum memory; "
+              "raise search-disk-cache-limit-percentage or reduce the number of indexes");
     return false;
   }
   return true;

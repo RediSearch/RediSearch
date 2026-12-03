@@ -209,8 +209,9 @@ typedef struct BasicDiskAPI {
   /**
    * @brief Open the disk storage context
    * @param ctx Redis module context
-   * @param resourceConfig Resource limits. The shared cache capacity and the shared WBM
-   *        capacity are the maximum-memory percentage of the memory limit.
+   * @param resourceConfig Resource limits. The maximum-memory percentage of the memory limit
+   *        is one budget: the shared cache capacity, to which the shared WBM charges the
+   *        write buffers.
    * @param logObfuscation true to enable obfuscation, false to disable
    * @param dropReadCache When true, hints the OS to evict pages after reading
    * @param useDirectReads When true, opens files with O_DIRECT to bypass the OS page cache
@@ -400,7 +401,7 @@ typedef struct BasicDiskAPI {
   /**
    * Reserve FD headroom for unopened RDB indexes in addition to live disk handles.
    * Does not charge an index or leave a pending create reservation. Successful opens
-   * account for their own caps; an aborted load leaves reusable headroom.
+   * charge the reservation themselves; an aborted load leaves reusable headroom.
    * Must run on the main thread before SST loading is committed.
    */
   bool (*reserveRestoreOpenFiles)(RedisSearchDisk *disk, size_t unopenedIndexCount);
