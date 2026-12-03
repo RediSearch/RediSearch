@@ -2888,7 +2888,8 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
 
   RSTimeoutPolicy policy = r->base.limits.timeout.config.timeoutPolicy;
   if (policy == TimeoutPolicy_Fail || policy == TimeoutPolicy_ReturnStrict) {
-    reply_cb = DistAggregateReplyCallback;
+    r->encodeReplyInBackground = policy == TimeoutPolicy_Fail;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistAggregateReplyCallback : NULL;
     timeout_cb = (policy == TimeoutPolicy_Fail) ? DistAggregateTimeoutFailCallback
                                                 : DistAggregateTimeoutReturnStrictCallback;
     timeout_ms = queryTimeoutMS;
@@ -3014,7 +3015,7 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   hreq->profileClocks.coordStartTime = coordInitialTime;
 
   if (policy != TimeoutPolicy_Return) {
-    reply_cb = DistHybridReplyCallback;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistHybridReplyCallback : NULL;
     timeout_cb = (policy == TimeoutPolicy_Fail) ? DistHybridTimeoutFailCallback
                                                 : DistHybridTimeoutReturnStrictCallback;
     timeout_ms = queryTimeoutMS;
