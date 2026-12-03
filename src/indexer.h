@@ -50,6 +50,8 @@ typedef struct FieldIndexerData {
 
     // A COMPOSITE field's records, taken from the document field; owned
     struct CompositeRows *compositeRows;
+    // A NESTED field's elements, taken from the document field; owned
+    struct NestedRows *nestedRows;
   };
 
 } FieldIndexerData;

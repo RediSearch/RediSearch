@@ -21,3 +21,7 @@ mod utils;
 
 #[path = "integration/inverted_index/mod.rs"]
 mod inverted_index;
+
+// The tuple tests share its fixtures; their tests run here as well as in the integration target.
+#[path = "integration/index_load.rs"]
+mod index_load;

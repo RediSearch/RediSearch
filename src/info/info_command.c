@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 #include "composite_index_ffi.h"
+#include "nested_index_ffi.h"
 #include <math.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -132,11 +133,11 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
   RedisModule_Reply_MapEnd(reply); // index_definition
 }
 
-/* A COMPOSITE attribute's name or path for FT.INFO, escaped for a simple string as top-level names
- * are. Obfuscated when asked as `<prefix>@<field>.<position>`, so it never reads as a top-level
- * field's `<prefix>@<field>`. Free with `rm_free`. */
-static char *CompositeAttribute_Format(const char *value, const FieldSpec *fs, uint8_t position,
-                                       const char *prefix, bool obfuscate) {
+/* A COMPOSITE attribute's or COMPOUND sub-field's name or path for FT.INFO, escaped for a simple
+ * string as top-level names are. Obfuscated when asked as `<prefix>@<field>.<position>`, so it
+ * never reads as a top-level field's `<prefix>@<field>`. Free with `rm_free`. */
+static char *SubAttribute_Format(const char *value, const FieldSpec *fs, uint8_t position,
+                                 const char *prefix, bool obfuscate) {
   char obfuscated[64];
   if (obfuscate) {
     snprintf(obfuscated, sizeof(obfuscated), "%s@%u.%u", prefix, (unsigned)fs->index,
@@ -234,9 +235,9 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
       for (uint8_t a = 0; a < def->numAttributes; a++) {
         const CompositeAttribute *attr = &def->attributes[a];
         RedisModule_Reply_Map(reply);
-        char *path = CompositeAttribute_Format(attr->isKey ? SPEC_COMPOSITE_KEY_STR : attr->path,
+        char *path = SubAttribute_Format(attr->isKey ? SPEC_COMPOSITE_KEY_STR : attr->path,
                                                fs, a, "FieldPath", obfuscate);
-        char *attrName = CompositeAttribute_Format(attr->name, fs, a, "Field", obfuscate);
+        char *attrName = SubAttribute_Format(attr->name, fs, a, "Field", obfuscate);
         REPLY_KVSTR("identifier", path);
         REPLY_KVSTR("attribute", attrName);
         rm_free(path);
@@ -258,6 +259,45 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
         REPLY_KVINT("distinct_prefixes", stats.distinct_prefixes);
         REPLY_KVINT("memory", stats.memory);
       }
+    }
+
+    if (FIELD_IS(fs, INDEXFLD_T_NESTED)) {
+      REPLY_KVARRAY("sub_fields");
+      for (uint8_t s = 0; s < fs->nestedOpts.def->numSubFields; s++) {
+        const NestedSubField *sub = &fs->nestedOpts.def->subFields[s];
+        RedisModule_Reply_Map(reply);
+        char *path = SubAttribute_Format(sub->path, fs, s, "FieldPath", obfuscate);
+        char *subName = SubAttribute_Format(sub->name, fs, s, "Field", obfuscate);
+        REPLY_KVSTR("identifier", path);
+        REPLY_KVSTR("attribute", subName);
+        rm_free(path);
+        rm_free(subName);
+        REPLY_KVSTR("type", sub->type == INDEXFLD_T_TAG ? SPEC_TAG_STR : SPEC_NUMERIC_STR);
+        if (sub->caseSensitive) {
+          REPLY_KVSTR("case_sensitive", "true");
+        }
+        if (sub->maxCardinality) {
+          REPLY_KVINT("max_cardinality", sub->maxCardinality);
+        }
+        if (sub->hasRange) {
+          REPLY_KVNUM("range_min", sub->rangeMin);
+          REPLY_KVNUM("range_max", sub->rangeMax);
+        }
+        REPLY_MAP_END;
+      }
+      REPLY_ARRAY_END;
+      REPLY_KVARRAY("index");
+      for (uint8_t l = 0; l < fs->nestedOpts.def->numLevels; l++) {
+        uint8_t level = fs->nestedOpts.def->levels[l];
+        char *levelName = SubAttribute_Format(fs->nestedOpts.def->subFields[level].name, fs,
+                                                level, "Field", obfuscate);
+        RedisModule_Reply_SimpleString(reply, levelName);
+        rm_free(levelName);
+      }
+      REPLY_ARRAY_END;
+      REPLY_KVINT("terminals", fs->nestedOpts.nestedIndex
+                                   ? NestedIndex_NumTerminals(fs->nestedOpts.nestedIndex)
+                                   : 0);
     }
 
     if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {

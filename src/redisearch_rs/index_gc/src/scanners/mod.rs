@@ -20,6 +20,7 @@
 pub mod composite;
 pub mod existing_docs;
 pub mod missing_docs;
+pub mod nested;
 pub mod numeric;
 pub mod sparse_vectors;
 pub mod tags;

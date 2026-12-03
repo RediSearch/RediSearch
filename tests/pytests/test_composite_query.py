@@ -174,7 +174,7 @@ def testBracketsAreValidated(env):
                            ('@obs[headcount][2026-06', 'Unterminated COMPOSITE key'),
                            ('@obs[headcount][2026-06]', 'Syntax error'),
                            ('@obs[headcount][2026-06]:{a}', 'Syntax error'),
-                           ('@team[a]:[0 1]', 'Expected a COMPOSITE field'),
+                           ('@team[a]:[0 1]', 'Expected a COMPOSITE or COMPOUND field'),
                            ('@nope[a]:[0 1]', 'Unknown field')):
         env.expect('FT.SEARCH', 'idx', query, 'DIALECT', 2).error().contains(message)
 

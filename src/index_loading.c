@@ -37,9 +37,20 @@ int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *sta
                         "Enable it with `CONFIG SET search-enable-unstable-features yes`");
     return 0;
   }
-  if (qn->type != QN_NUMERIC && qn->type != QN_COMPOSITE) {
+  if (qn->type == QN_NUMERIC && qn->nn.subField != NESTED_NO_SUB_FIELD) {
     QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
-                        "`$as` is supported only on NUMERIC and COMPOSITE clauses");
+                        "Apply `$as` to the whole COMPOUND group");
+    return 0;
+  }
+  if (qn->type == QN_NESTED && qn->nested.hasTagTerminal) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
+                        "`$as` requires a NUMERIC terminal on the COMPOUND group");
+    return 0;
+  }
+  if (qn->type != QN_NUMERIC && qn->type != QN_COMPOSITE && qn->type != QN_NESTED) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
+                        "`$as` is supported only on NUMERIC and COMPOSITE clauses and "
+                        "numeric-terminal COMPOUND groups");
     return 0;
   }
   if (!isValidPropertyName(attr->value, attr->vallen)) {

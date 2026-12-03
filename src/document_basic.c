@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 #include "composite_index_ffi.h"
+#include "nested_index_ffi.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -562,6 +563,10 @@ void ClearOwnedField(DocumentField *field) {
     case FLD_VAR_T_COMPOSITE:
       CompositeRows_Free(field->compositeRows);
       field->compositeRows = NULL;
+      break;
+    case FLD_VAR_T_NESTED:
+      NestedRows_Free(field->nestedRows);
+      field->nestedRows = NULL;
       break;
     case FLD_VAR_T_GEO:
     case FLD_VAR_T_NUM:

@@ -17,7 +17,7 @@
 %left OR.
 
 %left ISMISSING.
-%left MODIFIER.
+%left MODIFIER NESTED_MODIFIER.
 
 %left RP RB RSQB.
 
@@ -78,25 +78,6 @@
 #include "config.h"
 #include "util/arr/arr.h"
 
-// unescape a string (non null terminated) and return the new length (may be shorter than the original. This manipulates the string itself
-static size_t unescapen(char *s, size_t sz) {
-
-  char *dst = s;
-  char *src = dst;
-  char *end = s + sz;
-  while (src < end) {
-      // unescape
-      if (*src == '\\' && src + 1 < end &&
-         (ispunct(*(src+1)) || isspace(*(src+1)))) {
-          ++src;
-          continue;
-      }
-      *dst++ = *src++;
-  }
-
-  return (size_t)(dst - s);
-}
-
 // How many TAG values a `@field[…]…:[…]` condition on the COMPOSITE field `fs` gives.
 static size_t compositeNumTags(const FieldSpec *fs) {
   const CompositeDef *def = fs->compositeOpts.def;
@@ -111,7 +92,7 @@ static size_t compositeNumTags(const FieldSpec *fs) {
 static void unescapeFieldName(QueryParseCtx *ctx, QueryToken *tok) {
   if (memchr(tok->s, '\\', tok->len)) {
     char *unescaped = rm_strndup(tok->s, tok->len);
-    tok->len = unescapen(unescaped, tok->len);
+    tok->len = QueryParse_UnescapeFieldName(unescaped, tok->len);
     tok->s = unescaped;
     array_ensure_append_1(ctx->unescapedNames, unescaped);
   }
@@ -210,8 +191,64 @@ static void reportSyntaxError(QueryError *status, QueryToken* tok, const char *m
   }
 }
 
+#define NESTED_UNSUPPORTED_CLAUSE \
+  "This condition is not supported on a sub-field of a COMPOUND group: only TAG values and " \
+  "prefixes, and NUMERIC ranges, are"
+
+/* Report that the field `f` names does not have the `expected` type. Inside a NESTED group, only
+ * a TAG clause on a NUMERIC sub-field, or the reverse, is a type mismatch: any other clause is
+ * one a group does not support, whatever the sub-field's type. */
+static void reportWrongFieldType(QueryParseCtx *ctx, FieldName *f, const char *expected,
+                                 const char *msg) {
+  bool groupType = !strcmp(expected, SPEC_TAG_STR) || !strcmp(expected, SPEC_NUMERIC_STR);
+  const char *subType = !f->sub                         ? NULL
+                        : f->sub->type == INDEXFLD_T_TAG ? SPEC_TAG_STR
+                                                         : SPEC_NUMERIC_STR;
+  if (subType && (!groupType || !strcmp(subType, expected))) {
+    reportSyntaxError(ctx->status, &f->tok, NESTED_UNSUPPORTED_CLAUSE);
+  } else {
+    reportSyntaxError(ctx->status, &f->tok, msg);
+  }
+}
+
 #define REPORT_WRONG_FIELD_TYPE(F, type_literal) \
-  reportSyntaxError(ctx->status, &F.tok, "Expected a " type_literal " field")
+  reportWrongFieldType(ctx, &(F), type_literal, "Expected a " type_literal " field")
+
+/* Whether `n`, the inner expression of a NESTED group, is built only of what a group answers:
+ * AND, OR and NOT over TAG and NUMERIC clauses on its sub-fields. */
+static bool nestedGroupIsSupported(const struct RSQueryNode *n) {
+  switch (n->type) {
+    case QN_TAG:
+    case QN_NUMERIC:
+      return true;
+    case QN_PHRASE:
+      if (n->pn.exact) return false;
+      // fallthrough
+    case QN_UNION:
+    case QN_NOT:
+      for (size_t i = 0; i < QueryNode_NumChildren(n); i++) {
+        if (!nestedGroupIsSupported(n->children[i])) return false;
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+/* Whether the field `F` names has type `T`. Inside a NESTED group `F` names a sub-field, and the
+ * sub-field's type is checked. */
+#define FIELD_NAME_IS(F, T) ((F).sub ? (F).sub->type == (T) : FIELD_IS((F).fs, T))
+
+/* A numeric node on the field `f` names, reading its sub-field inside a NESTED group. */
+static struct RSQueryNode *fieldNumericNode(QueryParseCtx *ctx, QueryParam *qp, FieldName *f) {
+  // `f->fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
+  // otherwise it is uninitialised parser-stack garbage, not NULL.
+  struct RSQueryNode *node = NewNumericNode(qp, ctx->sctx->spec ? f->fs : NULL);
+  if (ctx->sctx->spec && f->sub) {
+    node->nn.subField = f->subField;
+  }
+  return node;
+}
 
 /* Build the expression for `@field:>{v}` and friends.
  *
@@ -353,14 +390,15 @@ static inline const char *toksep2(const char **s, const char *end, size_t *tokLe
 
 %type modifier { FieldName }
 
+%type nested_open { FieldName }
+
+%type composite_keys { QueryToken * }
+%destructor composite_keys { array_free($$); }
+
 %type modifierlist { FieldName* }
 %destructor modifierlist {
   array_free($$);
 }
-
-// The bracket values of `@field[a][b]:[min max]`, in order.
-%type composite_keys { QueryToken * }
-%destructor composite_keys { array_free($$); }
 
 %type num { RangeNumber }
 
@@ -578,7 +616,12 @@ text_expr(A) ::= EXACT(B) . [TERMLIST] {
 }
 
 text_expr(A) ::= param_term(B) . [LOWEST]  {
-  if (B.type == QT_TERM && StopWordList_Contains(ctx->opts->stopwords, B.s, B.len)) {
+  // `sctx` may be NULL for a parse with no index at all.
+  if (ctx->inNestedGroup && ctx->sctx && ctx->sctx->spec) {
+    // Rejected here rather than at evaluation, where a stopword would already be gone.
+    reportSyntaxError(ctx->status, &B, NESTED_UNSUPPORTED_CLAUSE);
+    A = NULL;
+  } else if (B.type == QT_TERM && StopWordList_Contains(ctx->opts->stopwords, B.s, B.len)) {
     A = NULL;
   } else {
     A = NewTokenNode_WithParams(ctx, &B);
@@ -684,12 +727,138 @@ text_expr(A) ::= PERCENT PERCENT PERCENT param_term(B) PERCENT PERCENT PERCENT. 
 modifier(A) ::= MODIFIER(B) . {
   unescapeFieldName(ctx, &B);
   A.tok = B;
-  if (ctx->sctx->spec) {
+  A.sub = NULL;
+  if (ctx->sctx->spec && ctx->nestedField) {
+    // Inside a group, a name is one of the group's sub-fields, never a top-level field.
+    const NestedDef *def = ctx->nestedField->nestedOpts.def;
+    A.fs = ctx->nestedField;
+    for (uint8_t i = 0; i < def->numSubFields; i++) {
+      if (strlen(def->subFields[i].name) == B.len && !memcmp(def->subFields[i].name, B.s, B.len)) {
+        A.sub = &def->subFields[i];
+        A.subField = i;
+      }
+    }
+    if (!A.sub) {
+      reportSyntaxError(ctx->status, &A.tok, "Unknown sub-field of the COMPOUND group");
+    }
+  } else if (ctx->sctx->spec) {
     A.fs = IndexSpec_GetFieldWithLength(ctx->sctx->spec, B.s, B.len);
     if (!A.fs) {
       reportSyntaxError(ctx->status, &A.tok, "Unknown field");
     }
   }
+}
+
+/////////////////////////////////////////////////////////////////
+// NESTED groups: `@items:( @color:{red} @price:[0 10] )`
+/////////////////////////////////////////////////////////////////
+
+// The lexer emits NESTED_MODIFIER for a NESTED field followed by `:(` (see
+// QueryParseCtx_OpensNestedGroup). Reducing this rule, before the first inner field name is
+// reduced, opens the sub-field scope.
+nested_open(A) ::= NESTED_MODIFIER(B) COLON LP . {
+  unescapeFieldName(ctx, &B);
+  A.tok = B;
+  A.sub = NULL;
+  // Without a spec (a coordinator-side parse) the field stays unresolved, as other clauses' do.
+  A.fs = ctx->sctx && ctx->sctx->spec
+             ? IndexSpec_GetFieldWithLength(ctx->sctx->spec, B.s, B.len)
+             : NULL;
+  if (ctx->inNestedGroup) {
+    reportSyntaxError(ctx->status, &A.tok, "COMPOUND groups cannot be nested");
+  } else {
+    ctx->inNestedGroup = true;
+    ctx->nestedField = A.fs;
+  }
+}
+
+expr(A) ::= nested_open(B) expr(C) RP . {
+  ctx->inNestedGroup = false;
+  ctx->nestedField = NULL;
+  if (C && ctx->sctx && ctx->sctx->spec && !nestedGroupIsSupported(C)) {
+    // Text terms, prefixes, phrases and other clauses that are not on a sub-field.
+    reportSyntaxError(ctx->status, &B.tok, NESTED_UNSUPPORTED_CLAUSE);
+    QueryNode_Free(C);
+    A = NULL;
+  } else {
+    A = C ? NewNestedNode(B.fs, C) : NULL;
+  }
+}
+
+/////////////////////////////////////////////////////////////////
+// Bracket shorthand: `@field[tag]…:[min max]`
+/////////////////////////////////////////////////////////////////
+
+// The lexer emits `MODIFIER COMPOSITE_KEY…` for `@field[key]…` (see
+// RSQuery_ParseCompositeKeys_v2), one COMPOSITE_KEY per bracket.
+composite_keys(A) ::= COMPOSITE_KEY(B). {
+  A = array_new(QueryToken, NESTED_MAX_SUBFIELDS);
+  array_append(A, B);
+}
+
+composite_keys(A) ::= composite_keys(B) COMPOSITE_KEY(C). {
+  A = B;
+  array_append(A, C);
+}
+
+// Dispatches on the field's type. On a COMPOSITE field it is one node over the field's tuple tree,
+// a bracket per TAG attribute. On a COMPOUND field it is the group with a TAG clause per bracket,
+// on the routing levels in order, and the range on the terminal.
+expr(A) ::= modifier(B) composite_keys(C) COLON numeric_range(D). {
+  A = NULL;
+  const size_t numKeys = array_len(C);
+  const bool composite =
+      ctx->sctx->spec && !B.sub && B.fs && FIELD_IS(B.fs, INDEXFLD_T_COMPOSITE);
+  const NestedDef *def = ctx->sctx->spec && !B.sub && B.fs && FIELD_IS(B.fs, INDEXFLD_T_NESTED)
+                             ? B.fs->nestedOpts.def
+                             : NULL;
+  if (ctx->inNestedGroup) {
+    reportSyntaxError(ctx->status, &B.tok, NESTED_UNSUPPORTED_CLAUSE);
+    QueryParam_Free(D);
+  } else if (composite) {
+    if (numKeys != compositeNumTags(B.fs)) {
+      // Every TAG attribute is given, in order: none can be left out or left open.
+      QueryError_SetWithUserDataFmt(ctx->status, QUERY_ERROR_CODE_SYNTAX,
+        "Wrong number of COMPOSITE key values", " for `%.*s`: got %zu",
+        (int)B.tok.len, B.tok.s, numKeys);
+      QueryParam_Free(D);
+    } else if (D) {
+      A = NewCompositeNode_WithParams(ctx, C, numKeys, D, B.fs);
+    }
+  } else if (ctx->sctx->spec && !def) {
+    REPORT_WRONG_FIELD_TYPE(B, SPEC_COMPOSITE_STR " or " SPEC_COMPOUND_STR);
+    QueryParam_Free(D);
+  } else if (def && def->subFields[def->levels[def->numLevels - 1]].type != INDEXFLD_T_NUMERIC) {
+    QueryError_SetWithUserDataFmt(ctx->status, QUERY_ERROR_CODE_SYNTAX,
+      "The bracket form needs a NUMERIC last level", " on `%.*s`", (int)B.tok.len, B.tok.s);
+    QueryParam_Free(D);
+  } else if (numKeys >= NESTED_MAX_SUBFIELDS || (def && numKeys != def->numLevels - 1u)) {
+    // Every routing level is given, in order: none can be left out or left open.
+    QueryError_SetWithUserDataFmt(ctx->status, QUERY_ERROR_CODE_SYNTAX,
+      "Wrong number of COMPOUND key values", " for `%.*s`: got %zu",
+      (int)B.tok.len, B.tok.s, numKeys);
+    QueryParam_Free(D);
+  } else if (D) {
+    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
+    // otherwise it is uninitialised parser-stack garbage, not NULL.
+    const FieldSpec *fs = def ? B.fs : NULL;
+    struct RSQueryNode *inner = NewPhraseNode(0);
+    for (size_t i = 0; i < numKeys; i++) {
+      struct RSQueryNode *tag = NewTagNode(fs);
+      if (def) {
+        tag->tag.subField = def->levels[i];
+      }
+      QueryNode_AddChild(tag, NewTokenNode_WithParams(ctx, &C[i]));
+      QueryNode_AddChild(inner, tag);
+    }
+    struct RSQueryNode *range = NewNumericNode(D, fs);
+    if (def) {
+      range->nn.subField = def->levels[numKeys];
+    }
+    QueryNode_AddChild(inner, range);
+    A = NewNestedNode(fs, inner);
+  }
+  array_free(C);
 }
 
 modifierlist(A) ::= modifier(B) OR term(C). {
@@ -745,7 +914,10 @@ modifierlist(A) ::= modifierlist(B) OR term(C). {
 }
 
 expr(A) ::= ISMISSING LP modifier(B) RP . {
-  if (ctx->sctx->spec && !FieldSpec_IndexesMissing(B.fs)) {
+  if (ctx->sctx->spec && B.sub) {
+    reportSyntaxError(ctx->status, &B.tok, NESTED_UNSUPPORTED_CLAUSE);
+    A = NULL;
+  } else if (ctx->sctx->spec && !FieldSpec_IndexesMissing(B.fs)) {
     reportSyntaxError(ctx->status, &B.tok, "'ismissing' requires defining the field with '" SPEC_INDEXMISSING_STR "'");
     A = NULL;
   } else {
@@ -761,13 +933,16 @@ expr(A) ::= ISMISSING LP modifier(B) RP . {
 
 expr(A) ::= modifier(B) COLON LB tag_list(C) RB . {
   A = NULL;
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_TAG)) {
+  if (ctx->sctx->spec && !FIELD_NAME_IS(B, INDEXFLD_T_TAG)) {
     REPORT_WRONG_FIELD_TYPE(B, SPEC_TAG_STR);
     QueryNode_Free(C);
   } else if (C) {
     // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
     // otherwise it is uninitialised parser-stack garbage, not NULL.
     A = NewTagNode(ctx->sctx->spec ? B.fs : NULL);
+    if (ctx->sctx->spec && B.sub) {
+      A->tag.subField = B.subField;
+    }
     QueryNode_AddChildren(A, C->children, QueryNode_NumChildren(C));
 
     // Set the children count on C to 0 so they won't get recursively free'd
@@ -822,14 +997,12 @@ tag_list(A) ::= tag_list(B) OR tag_termlist(C) . [TAGLIST] {
 
 expr(A) ::= modifier(B) COLON numeric_range(C). {
   A = NULL;
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_NUMERIC)) {
+  if (ctx->sctx->spec && !FIELD_NAME_IS(B, INDEXFLD_T_NUMERIC)) {
     REPORT_WRONG_FIELD_TYPE(B, SPEC_NUMERIC_STR);
     QueryParam_Free(C);
   } else if (C) {
     // we keep the capitalization as is
-    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
-    // otherwise it is uninitialised parser-stack garbage, not NULL.
-    A = NewNumericNode(C, ctx->sctx->spec ? B.fs : NULL);
+    A = fieldNumericNode(ctx, C, &B);
   }
 }
 
@@ -877,111 +1050,64 @@ numeric_range(A) ::= LSQB param_num(B) RSQB. [NUMBER]{
   A = NewNumericFilterQueryParam_WithParams(ctx, &B, &B, 1, 1);
 }
 
-/////////////////////////////////////////////////////////////////
-// COMPOSITE fields: `@field[tag]…:[min max]`
-/////////////////////////////////////////////////////////////////
-
-composite_keys(A) ::= COMPOSITE_KEY(B). {
-  A = array_new(QueryToken, COMPOSITE_MAX_TAGS);
-  array_append(A, B);
-}
-
-composite_keys(A) ::= composite_keys(B) COMPOSITE_KEY(C). {
-  A = B;
-  array_append(A, C);
-}
-
-expr(A) ::= modifier(B) composite_keys(C) COLON numeric_range(D). {
-  A = NULL;
-  const size_t numKeys = array_len(C);
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_COMPOSITE)) {
-    REPORT_WRONG_FIELD_TYPE(B, SPEC_COMPOSITE_STR);
-    QueryParam_Free(D);
-  } else if (numKeys > COMPOSITE_MAX_TAGS ||
-             (ctx->sctx->spec && numKeys != compositeNumTags(B.fs))) {
-    // Every TAG attribute is given, in order: none can be left out or left open.
-    QueryError_SetWithUserDataFmt(ctx->status, QUERY_ERROR_CODE_SYNTAX,
-      "Wrong number of COMPOSITE key values", " for `%.*s`: got %zu",
-      B.tok.len, B.tok.s, numKeys);
-    QueryParam_Free(D);
-  } else if (D) {
-    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
-    // otherwise it is uninitialised parser-stack garbage, not NULL.
-    A = NewCompositeNode_WithParams(ctx, C, numKeys, D, ctx->sctx->spec ? B.fs : NULL);
-  }
-  array_free(C);
-}
-
 expr(A) ::= modifier(B) NOT_EQUAL param_num(C) . {
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_NUMERIC)) {
+  if (ctx->sctx->spec && !FIELD_NAME_IS(B, INDEXFLD_T_NUMERIC)) {
     REPORT_WRONG_FIELD_TYPE(B, SPEC_NUMERIC_STR);
     A = NULL;
   } else {
     QueryParam *qp = NewNumericFilterQueryParam_WithParams(ctx, &C, &C, 1, 1);
-    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
-    // otherwise it is uninitialised parser-stack garbage, not NULL.
-    QueryNode* E = NewNumericNode(qp, ctx->sctx->spec ? B.fs : NULL);
+    QueryNode* E = fieldNumericNode(ctx, qp, &B);
     A = not_step(E);
   }
 }
 
 expr(A) ::= modifier(B) EQUALS param_num(C) . {
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_NUMERIC)) {
+  if (ctx->sctx->spec && !FIELD_NAME_IS(B, INDEXFLD_T_NUMERIC)) {
     REPORT_WRONG_FIELD_TYPE(B, SPEC_NUMERIC_STR);
     A = NULL;
   } else {
     QueryParam *qp = NewNumericFilterQueryParam_WithParams(ctx, &C, &C, 1, 1);
-    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
-    // otherwise it is uninitialised parser-stack garbage, not NULL.
-    A = NewNumericNode(qp, ctx->sctx->spec ? B.fs : NULL);
+    A = fieldNumericNode(ctx, qp, &B);
   }
 }
 
 expr(A) ::= modifier(B) GT param_num(C) . {
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_NUMERIC)) {
+  if (ctx->sctx->spec && !FIELD_NAME_IS(B, INDEXFLD_T_NUMERIC)) {
     REPORT_WRONG_FIELD_TYPE(B, SPEC_NUMERIC_STR);
     A = NULL;
   } else {
     QueryParam *qp = NewNumericFilterQueryParam_WithParams(ctx, &C, NULL, 0, 1);
-    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
-    // otherwise it is uninitialised parser-stack garbage, not NULL.
-    A = NewNumericNode(qp, ctx->sctx->spec ? B.fs : NULL);
+    A = fieldNumericNode(ctx, qp, &B);
   }
 }
 
 expr(A) ::= modifier(B) GE param_num(C) . {
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_NUMERIC)) {
+  if (ctx->sctx->spec && !FIELD_NAME_IS(B, INDEXFLD_T_NUMERIC)) {
     REPORT_WRONG_FIELD_TYPE(B, SPEC_NUMERIC_STR);
     A = NULL;
   } else {
     QueryParam *qp = NewNumericFilterQueryParam_WithParams(ctx, &C, NULL, 1, 1);
-    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
-    // otherwise it is uninitialised parser-stack garbage, not NULL.
-    A = NewNumericNode(qp, ctx->sctx->spec ? B.fs : NULL);
+    A = fieldNumericNode(ctx, qp, &B);
   }
 }
 
 expr(A) ::= modifier(B) LT param_num(C) . {
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_NUMERIC)) {
+  if (ctx->sctx->spec && !FIELD_NAME_IS(B, INDEXFLD_T_NUMERIC)) {
     REPORT_WRONG_FIELD_TYPE(B, SPEC_NUMERIC_STR);
     A = NULL;
   } else {
     QueryParam *qp = NewNumericFilterQueryParam_WithParams(ctx, NULL, &C, 1, 0);
-    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
-    // otherwise it is uninitialised parser-stack garbage, not NULL.
-    A = NewNumericNode(qp, ctx->sctx->spec ? B.fs : NULL);
+    A = fieldNumericNode(ctx, qp, &B);
   }
 }
 
 expr(A) ::= modifier(B) LE param_num(C) . {
-  if (ctx->sctx->spec && !FIELD_IS(B.fs, INDEXFLD_T_NUMERIC)) {
+  if (ctx->sctx->spec && !FIELD_NAME_IS(B, INDEXFLD_T_NUMERIC)) {
     REPORT_WRONG_FIELD_TYPE(B, SPEC_NUMERIC_STR);
     A = NULL;
   } else {
     QueryParam *qp = NewNumericFilterQueryParam_WithParams(ctx, NULL, &C, 1, 1);
-    // `B.fs` is only assigned by the `modifier` rule when `ctx->sctx->spec` is set;
-    // otherwise it is uninitialised parser-stack garbage, not NULL.
-    A = NewNumericNode(qp, ctx->sctx->spec ? B.fs : NULL);
+    A = fieldNumericNode(ctx, qp, &B);
   }
 }
 

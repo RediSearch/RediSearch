@@ -68,7 +68,9 @@ pub enum QueryNodeType {
     SparseVector = 19,
     /// A `@field[tag]…:[min max]` condition on a COMPOSITE field.
     Composite = 20,
-    Max = 21,
+    /// A `@field:( … )` group on a NESTED field. Its subtree reads the field's sub-fields.
+    Nested = 21,
+    Max = 22,
 }
 
 impl QueryNodeType {
@@ -95,6 +97,7 @@ impl QueryNodeType {
             Self::Missing => "MISSING",
             Self::SparseVector => "SPARSE_VECTOR",
             Self::Composite => "COMPOSITE",
+            Self::Nested => "COMPOUND",
             Self::Max => "MAX",
         }
     }
@@ -131,7 +134,8 @@ impl TryFrom<u32> for QueryNodeType {
             18 => Ok(Self::Missing),
             19 => Ok(Self::SparseVector),
             20 => Ok(Self::Composite),
-            21 => Ok(Self::Max),
+            21 => Ok(Self::Nested),
+            22 => Ok(Self::Max),
             other => Err(other),
         }
     }

@@ -4,6 +4,7 @@ members = [
     "c_entrypoint/*",
     "c_wrappers/*",
     "composite_index",
+    "compound_index",
     "deleted_docs",
     "document",
     "ffi",
@@ -17,6 +18,7 @@ members = [
     "inverted_index",
     "inverted_index_bencher",
     "language",
+    "nested_index",
     "nul_terminated_bytes",
     "over_aligned_alloc",
     "numeric_range_tree",
@@ -131,6 +133,7 @@ buffer = { path = "./c_wrappers/buffer" }
 build_utils = { path = "./build_utils" }
 c_ffi_utils = { path = "./c_entrypoint/c_ffi_utils" }
 c_trie = { path = "./c_wrappers/c_trie" }
+compound_index = { path = "./compound_index" }
 document = { path = "./document" }
 dict = { path = "./c_wrappers/dict" }
 document_metadata = { path = "./c_wrappers/document_metadata" }
@@ -153,6 +156,7 @@ index_result = { path = "./index_result" }
 index_spec_cache = { path = "./c_wrappers/index_spec_cache" }
 inverted_index = { path = "./inverted_index" }
 language = { path = "./language" }
+nested_index = { path = "./nested_index" }
 nul_terminated_bytes = { path = "./nul_terminated_bytes" }
 over_aligned_alloc = { path = "./over_aligned_alloc" }
 numeric_range_tree = { path = "./numeric_range_tree" }

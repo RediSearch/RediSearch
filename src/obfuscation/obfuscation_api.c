@@ -108,6 +108,8 @@ const char *Obfuscate_QueryNode(struct RSQueryNode *node) {
       return "SparseVector";
     case QN_COMPOSITE:
       return "Composite";
+    case QN_NESTED:
+      return "Nested";
     case QN_WILDCARD_QUERY:
       return "WildcardQuery";
   }

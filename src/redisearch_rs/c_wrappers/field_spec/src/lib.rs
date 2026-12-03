@@ -51,6 +51,7 @@ pub enum FieldSpecType {
     Geometry = 32,
     SparseVector = 64,
     Composite = 128,
+    Nested = 256,
 }
 pub type FieldSpecTypes = BitFlags<FieldSpecType>;
 

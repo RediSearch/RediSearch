@@ -22,6 +22,7 @@ struct TagIndex;
 struct NumericRangeTree;
 struct SparseVectorIndex;
 struct CompositeIndex;
+struct NestedIndex;
 
 #ifdef __cplusplus
 #define RS_ENUM_BITWISE_HELPER(T)   \
@@ -41,11 +42,12 @@ typedef enum {
   INDEXFLD_T_VECTOR = 0x10,
   INDEXFLD_T_GEOMETRY = 0x20,
   INDEXFLD_T_SPARSE_VECTOR = 0x40,
-  // `FieldSpec.types` is an 8-bit bitfield: this is its last free bit.
   INDEXFLD_T_COMPOSITE = 0x80,
+  // Past 8 bits: `FieldSpec.types` is a 16-bit bitfield.
+  INDEXFLD_T_NESTED = 0x100,
 } FieldType;
 
-#define INDEXFLD_NUM_TYPES 8
+#define INDEXFLD_NUM_TYPES 9
 
 // clang-format off
 // otherwise, it looks h o r r i b l e
@@ -57,7 +59,8 @@ typedef enum {
   (T == INDEXFLD_T_VECTOR         ? 4 :  \
   (T == INDEXFLD_T_GEOMETRY       ? 5 :  \
   (T == INDEXFLD_T_SPARSE_VECTOR  ? 6 :  \
-  (T == INDEXFLD_T_COMPOSITE      ? 7 : -1))))))))
+  (T == INDEXFLD_T_COMPOSITE      ? 7 :  \
+  (T == INDEXFLD_T_NESTED         ? 8 : -1)))))))))
 
 #define INDEXTYPE_FROM_POS(P) (1<<(P))
 // clang-format on
@@ -100,6 +103,46 @@ typedef struct CompositeDef {
   bool keyed;
 } CompositeDef;
 
+#define IXFLDPOS_NESTED INDEXTYPE_TO_POS(INDEXFLD_T_NESTED)
+
+// The most sub-fields a NESTED field declares: the routing levels (`MAX_LEVELS` of the
+// `compound_index` crate) plus the terminal.
+#define NESTED_MAX_SUBFIELDS 4
+
+/* One attribute of a NESTED field's elements, such as `$.color AS color TAG`. */
+typedef struct NestedSubField {
+  char *name;
+  // Relative to the element, e.g. `$.color`, or `SPEC_NESTED_KEY_STR` for the KEY sub-field.
+  char *path;
+  // Compiled `path`; NULL until compiled, which needs RedisJSON.
+  JSONPath compiledPath;
+  // INDEXFLD_T_TAG or INDEXFLD_T_NUMERIC.
+  FieldType type;
+  // TAG: CASESENSITIVE.
+  bool caseSensitive;
+  // TAG: MAXCARD, 0 when unset.
+  size_t maxCardinality;
+  // NUMERIC: RANGE, when `hasRange`.
+  bool hasRange;
+  double rangeMin;
+  double rangeMax;
+  // `path` is `SPEC_NESTED_KEY_STR`: each element is a member of an object, and this sub-field is
+  // its name. Derived from `path`, which is what is persisted.
+  bool isKey;
+} NestedSubField;
+
+/* A NESTED field's definition: its sub-fields and their `INDEX` order. */
+typedef struct NestedDef {
+  // The sub-fields, in declaration order.
+  NestedSubField subFields[NESTED_MAX_SUBFIELDS];
+  uint8_t numSubFields;
+  // `INDEX` order: an index into `subFields` per level, the terminal last.
+  uint8_t levels[NESTED_MAX_SUBFIELDS];
+  uint8_t numLevels;
+  // One sub-field is the KEY: the elements are the members of the objects the path selects.
+  bool keyed;
+} NestedDef;
+
 RS_ENUM_BITWISE_HELPER(FieldType)
 
 
@@ -137,7 +180,7 @@ by a bit mask.
 typedef struct FieldSpec {
   HiddenString *fieldName;
   HiddenString *fieldPath;
-  FieldType types : 8;
+  FieldType types : 16;
   FieldSpecOptions options : 16;
 
   /** If this field is sortable, the sortable index. Otherwise -1 */
@@ -189,6 +232,13 @@ typedef struct FieldSpec {
       // with the field.
       struct CompositeIndex *compositeIndex;
     } compositeOpts;
+    struct {
+      // The definition, on the heap so the union stays as small as for other types. Set as soon
+      // as the field is known to be NESTED, before anything else is parsed or loaded.
+      struct NestedDef *def;
+      // The routing levels and terminals. Opaque Rust object, built with the field.
+      struct NestedIndex *nestedIndex;
+    } nestedOpts;
   };
 
   // TODO: Move into union above when we stop supporting multi-type fields
@@ -237,6 +287,17 @@ bool FieldSpec_BuildCompositeIndex(FieldSpec *fs, char *err, size_t errLen);
 /* Compile every attribute path of a COMPOSITE field that is not compiled yet. Needs RedisJSON.
  * Returns false when a path does not parse. */
 bool FieldSpec_CompileCompositePaths(FieldSpec *fs);
+/* Mark `fs` as a NESTED field and give it an empty definition. Call it before parsing or loading
+ * the definition, so a failure part-way is freed correctly by FieldSpec_Cleanup. */
+void FieldSpec_InitNested(FieldSpec *fs);
+
+/* Build a NESTED field's index from its sub-fields and levels, replacing any existing one.
+ * Returns false, with a NUL-terminated reason in `err`, when the levels are rejected. */
+bool FieldSpec_BuildNestedIndex(FieldSpec *fs, char *err, size_t errLen);
+
+/* Compile every sub-field path of a NESTED field that is not compiled yet. Needs RedisJSON.
+ * Returns false when a path does not parse. */
+bool FieldSpec_CompileNestedPaths(FieldSpec *fs);
 
 /* The sparse vector field's index, created first if `create_if_missing` and there is none.
  * Returns NULL only when the index does not exist and `create_if_missing` is false. */

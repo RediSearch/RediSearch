@@ -212,6 +212,24 @@ fn long_key_insert_with_replaces_value() {
     assert_eq!(trie.iter().next(), Some((key, &9)));
 }
 
+#[test]
+fn get_or_insert_with_inserts_once() {
+    let mut trie = TrieMap::new();
+    trie.insert(b"bike", 1);
+
+    let (value, inserted) = trie.get_or_insert_with(b"bi", || 2);
+    assert_eq!((*value, inserted), (2, true));
+    *value += 10;
+
+    let (value, inserted) = trie.get_or_insert_with(b"bi", || unreachable!("bi is present"));
+    assert_eq!((*value, inserted), (12, false));
+    let (value, inserted) = trie.get_or_insert_with(b"bike", || unreachable!("bike is present"));
+    assert_eq!((*value, inserted), (1, false));
+
+    assert_eq!(trie.n_unique_keys(), 2);
+    assert_eq!(trie.find(b"bi"), Some(&12));
+}
+
 fn assert_chunk_boundary(offset: usize) {
     let key = nonuniform_long_key();
     let mut neighbor = key.clone();

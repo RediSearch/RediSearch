@@ -62,6 +62,8 @@ typedef enum {
   FLD_VAR_T_NULL = 0x80,
   // A COMPOSITE field's records, read into `compositeRows`.
   FLD_VAR_T_COMPOSITE = 0x100,
+  // A NESTED field's elements, read into `nestedRows`.
+  FLD_VAR_T_NESTED = 0x200,
 } FieldVarType;
 
 typedef struct DocumentField {
@@ -89,6 +91,8 @@ typedef struct DocumentField {
     };
     // Owned; see CompositeRows_New.
     struct CompositeRows *compositeRows;
+    // Owned; see NestedRows_New.
+    struct NestedRows *nestedRows;
   };
   RSValue *multisv; // sortable value for multi value (pre-calculated during ingestion)
   FieldVarType unionType;

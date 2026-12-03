@@ -190,8 +190,11 @@ int RSQuery_ParseFieldColonOp_v2(void *pParser, int OperatorType, QueryToken tok
  * that says how to enable it rather than with the syntax error it used to be. */
 int RSQuery_ParseCompositeKeys_v2(void *pParser, QueryToken tok, QueryParseCtx *q, const char *ts,
                                   const char *te, const char **next) {
+  // COMPOSITE and COMPOUND fields share this syntax: errors name the type the field has.
+  const bool compound = QueryParseCtx_NamesCompoundField(q, ts + 1, (te - 1) - (ts + 1));
   if (!RSGlobalConfig.enableUnstableFeatures) {
-    QueryError_SetError(q->status, QUERY_ERROR_CODE_PARSE_ARGS, COMPOSITE_UNSTABLE_ERR);
+    QueryError_SetError(q->status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        compound ? NESTED_UNSTABLE_ERR : COMPOSITE_UNSTABLE_ERR);
     return 0;
   }
 
@@ -230,9 +233,11 @@ int RSQuery_ParseCompositeKeys_v2(void *pParser, QueryToken tok, QueryParseCtx *
       valueEnd = close + 1;
     }
     if (close >= queryEnd || twoValues || !valueStart) {
-      const char *what = twoValues                         ? "Expected one COMPOSITE key value"
-                         : !valueStart && close < queryEnd ? "Empty COMPOSITE key"
-                                                           : "Unterminated COMPOSITE key";
+      const char *what = twoValues ? (compound ? "Expected one COMPOUND key value"
+                                               : "Expected one COMPOSITE key value")
+                         : !valueStart && close < queryEnd
+                             ? (compound ? "Empty COMPOUND key" : "Empty COMPOSITE key")
+                             : (compound ? "Unterminated COMPOUND key" : "Unterminated COMPOSITE key");
       QueryError_SetWithUserDataFmt(q->status, QUERY_ERROR_CODE_SYNTAX, what, " at offset %d",
                                     (int)(start - q->raw));
       return 0;
@@ -245,7 +250,8 @@ int RSQuery_ParseCompositeKeys_v2(void *pParser, QueryToken tok, QueryParseCtx *
     tok.len = valueEnd - tok.s;
     tok.numval = 0;
     if (tok.len == 0) {
-      QueryError_SetWithUserDataFmt(q->status, QUERY_ERROR_CODE_SYNTAX, "Empty COMPOSITE key",
+      QueryError_SetWithUserDataFmt(q->status, QUERY_ERROR_CODE_SYNTAX,
+                                    compound ? "Empty COMPOUND key" : "Empty COMPOSITE key",
                                     " at offset %d", (int)tok.pos);
       return 0;
     }
@@ -260,11 +266,11 @@ int RSQuery_ParseCompositeKeys_v2(void *pParser, QueryToken tok, QueryParseCtx *
 }
 
 
-/* #line 714 "lexer.rl" */
+/* #line 722 "lexer.rl" */
 
 
 
-/* #line 268 "lexer.c" */
+/* #line 269 "lexer.c" */
 static const char _query_actions[] = {
 	0, 1, 0, 1, 1, 1, 2, 1, 
 	26, 1, 27, 1, 28, 1, 29, 1, 
@@ -295,10 +301,10 @@ static const char _query_actions[] = {
 };
 
 static const short _query_key_offsets[] = {
-	0, 2, 4, 6, 8, 10, 20, 22, 
-	24, 26, 28, 30, 32, 34, 36, 46, 
-	56, 58, 60, 62, 65, 67, 72, 74, 
-	76, 81, 83, 85, 87, 97, 105, 106, 
+	0, 10, 12, 14, 16, 18, 20, 30, 
+	32, 34, 36, 38, 40, 50, 52, 54, 
+	56, 66, 68, 70, 72, 75, 77, 82, 
+	84, 86, 91, 93, 95, 97, 105, 106, 
 	117, 127, 137, 143, 145, 150, 152, 154, 
 	156, 161, 173, 184, 194, 204, 210, 212, 
 	217, 219, 221, 223, 234, 244, 254, 260, 
@@ -307,11 +313,11 @@ static const short _query_key_offsets[] = {
 	347, 357, 367, 373, 375, 380, 382, 384, 
 	386, 397, 407, 417, 423, 425, 430, 432, 
 	434, 436, 446, 448, 450, 450, 452, 454, 
-	454, 497, 499, 500, 503, 505, 508, 510, 
-	520, 531, 533, 536, 538, 541, 543, 561, 
-	562, 565, 567, 578, 581, 583, 588, 591, 
-	597, 613, 627, 632, 637, 640, 646, 648, 
-	664, 675, 691, 704, 705, 715, 736, 746, 
+	454, 497, 508, 510, 511, 514, 516, 519, 
+	521, 531, 542, 544, 547, 549, 552, 554, 
+	572, 583, 584, 587, 589, 592, 594, 599, 
+	602, 608, 624, 638, 643, 648, 651, 657, 
+	659, 675, 691, 704, 705, 715, 736, 746, 
 	750, 752, 757, 758, 759, 769, 773, 775, 
 	780, 790, 794, 796, 801, 811, 815, 817, 
 	822, 832, 836, 838, 843, 853, 857, 859, 
@@ -320,19 +326,19 @@ static const short _query_key_offsets[] = {
 };
 
 static const char _query_trans_keys[] = {
-	34, 92, 34, 92, 34, 92, 34, 92, 
-	34, 92, 9, 13, 32, 47, 58, 64, 
-	91, 96, 123, 126, 39, 92, 39, 92, 
-	39, 92, 39, 92, 39, 92, 34, 92, 
-	34, 92, 34, 92, 92, 96, 0, 47, 
-	58, 64, 91, 94, 123, 127, 9, 13, 
-	32, 47, 58, 64, 91, 96, 123, 126, 
-	39, 92, 39, 92, 39, 92, 46, 48, 
-	57, 48, 57, 39, 43, 45, 48, 57, 
-	48, 57, 48, 57, 39, 43, 45, 48, 
-	57, 48, 57, 78, 110, 70, 102, 9, 
-	13, 32, 47, 58, 64, 91, 96, 123, 
-	126, 32, 33, 58, 60, 61, 62, 9, 
+	9, 13, 32, 47, 58, 64, 91, 96, 
+	123, 126, 34, 92, 34, 92, 34, 92, 
+	34, 92, 34, 92, 9, 13, 32, 47, 
+	58, 64, 91, 96, 123, 126, 39, 92, 
+	39, 92, 39, 92, 39, 92, 39, 92, 
+	9, 13, 32, 47, 58, 64, 91, 96, 
+	123, 126, 34, 92, 34, 92, 34, 92, 
+	92, 96, 0, 47, 58, 64, 91, 94, 
+	123, 127, 39, 92, 39, 92, 39, 92, 
+	46, 48, 57, 48, 57, 39, 43, 45, 
+	48, 57, 48, 57, 48, 57, 39, 43, 
+	45, 48, 57, 48, 57, 78, 110, 70, 
+	102, 32, 33, 58, 60, 61, 62, 9, 
 	13, 61, 32, 36, 43, 45, 46, 73, 
 	105, 9, 13, 48, 57, 92, 96, 0, 
 	47, 58, 64, 91, 94, 123, 127, 9, 
@@ -382,28 +388,28 @@ static const char _query_trans_keys[] = {
 	92, 93, 95, 97, 105, 119, 123, 124, 
 	125, 126, 127, 0, 8, 9, 13, 14, 
 	31, 33, 47, 48, 57, 60, 63, 94, 
-	96, 34, 92, 42, 34, 42, 92, 34, 
-	92, 34, 42, 92, 34, 92, 92, 96, 
-	0, 47, 58, 64, 91, 94, 123, 127, 
-	42, 92, 96, 0, 47, 58, 64, 91, 
-	94, 123, 127, 39, 92, 39, 42, 92, 
-	39, 92, 39, 42, 92, 39, 92, 34, 
-	36, 39, 43, 45, 46, 92, 96, 0, 
-	47, 48, 57, 58, 64, 91, 94, 123, 
-	127, 42, 34, 42, 92, 34, 92, 42, 
-	92, 96, 0, 47, 58, 64, 91, 94, 
-	123, 127, 39, 42, 92, 39, 92, 42, 
-	69, 101, 48, 57, 42, 48, 57, 42, 
-	46, 69, 101, 48, 57, 42, 46, 69, 
-	92, 96, 101, 0, 47, 48, 57, 58, 
-	64, 91, 94, 123, 127, 39, 42, 43, 
-	45, 92, 96, 0, 47, 58, 64, 91, 
-	94, 123, 127, 46, 73, 105, 48, 57, 
-	42, 69, 101, 48, 57, 42, 48, 57, 
-	42, 46, 69, 101, 48, 57, 48, 57, 
+	96, 42, 92, 96, 0, 47, 58, 64, 
+	91, 94, 123, 127, 34, 92, 42, 34, 
+	42, 92, 34, 92, 34, 42, 92, 34, 
+	92, 92, 96, 0, 47, 58, 64, 91, 
+	94, 123, 127, 42, 92, 96, 0, 47, 
+	58, 64, 91, 94, 123, 127, 39, 92, 
+	39, 42, 92, 39, 92, 39, 42, 92, 
+	39, 92, 34, 36, 39, 43, 45, 46, 
+	92, 96, 0, 47, 48, 57, 58, 64, 
+	91, 94, 123, 127, 42, 92, 96, 0, 
+	47, 58, 64, 91, 94, 123, 127, 42, 
+	34, 42, 92, 34, 92, 39, 42, 92, 
+	39, 92, 42, 69, 101, 48, 57, 42, 
+	48, 57, 42, 46, 69, 101, 48, 57, 
 	42, 46, 69, 92, 96, 101, 0, 47, 
 	48, 57, 58, 64, 91, 94, 123, 127, 
-	42, 92, 96, 0, 47, 58, 64, 91, 
+	39, 42, 43, 45, 92, 96, 0, 47, 
+	58, 64, 91, 94, 123, 127, 46, 73, 
+	105, 48, 57, 42, 69, 101, 48, 57, 
+	42, 48, 57, 42, 46, 69, 101, 48, 
+	57, 48, 57, 42, 46, 69, 92, 96, 
+	101, 0, 47, 48, 57, 58, 64, 91, 
 	94, 123, 127, 39, 42, 43, 45, 92, 
 	96, 0, 47, 48, 57, 58, 64, 91, 
 	94, 123, 127, 42, 92, 96, 0, 47, 
@@ -451,10 +457,10 @@ static const char _query_trans_keys[] = {
 };
 
 static const char _query_single_lengths[] = {
-	2, 2, 2, 2, 2, 0, 2, 2, 
-	2, 2, 2, 2, 2, 2, 2, 0, 
-	2, 2, 2, 1, 0, 3, 0, 0, 
-	3, 0, 2, 2, 0, 6, 1, 7, 
+	0, 2, 2, 2, 2, 2, 0, 2, 
+	2, 2, 2, 2, 0, 2, 2, 2, 
+	2, 2, 2, 2, 1, 0, 3, 0, 
+	0, 3, 0, 2, 2, 6, 1, 7, 
 	2, 0, 4, 0, 3, 0, 2, 2, 
 	3, 8, 7, 2, 0, 4, 0, 3, 
 	0, 2, 2, 7, 2, 0, 4, 0, 
@@ -463,11 +469,11 @@ static const char _query_single_lengths[] = {
 	2, 0, 4, 0, 3, 0, 2, 2, 
 	7, 2, 0, 4, 0, 3, 0, 2, 
 	2, 0, 2, 2, 0, 2, 2, 0, 
-	29, 2, 1, 3, 2, 3, 2, 2, 
-	3, 2, 3, 2, 3, 2, 8, 1, 
-	3, 2, 3, 3, 2, 3, 1, 4, 
-	6, 6, 3, 3, 1, 4, 0, 6, 
-	3, 6, 3, 1, 2, 9, 2, 2, 
+	29, 3, 2, 1, 3, 2, 3, 2, 
+	2, 3, 2, 3, 2, 3, 2, 8, 
+	3, 1, 3, 2, 3, 2, 3, 1, 
+	4, 6, 6, 3, 3, 1, 4, 0, 
+	6, 6, 3, 1, 2, 9, 2, 2, 
 	0, 3, 1, 1, 2, 2, 0, 3, 
 	2, 2, 0, 3, 2, 2, 0, 3, 
 	2, 2, 0, 3, 2, 2, 0, 3, 
@@ -476,10 +482,10 @@ static const char _query_single_lengths[] = {
 };
 
 static const char _query_range_lengths[] = {
-	0, 0, 0, 0, 0, 5, 0, 0, 
-	0, 0, 0, 0, 0, 0, 4, 5, 
-	0, 0, 0, 1, 1, 1, 1, 1, 
-	1, 1, 0, 0, 5, 1, 0, 2, 
+	5, 0, 0, 0, 0, 0, 5, 0, 
+	0, 0, 0, 0, 5, 0, 0, 0, 
+	4, 0, 0, 0, 1, 1, 1, 1, 
+	1, 1, 1, 0, 0, 1, 0, 2, 
 	4, 5, 1, 1, 1, 1, 0, 0, 
 	1, 2, 2, 4, 5, 1, 1, 1, 
 	1, 0, 0, 2, 4, 5, 1, 1, 
@@ -488,11 +494,11 @@ static const char _query_range_lengths[] = {
 	4, 5, 1, 1, 1, 1, 0, 0, 
 	2, 4, 5, 1, 1, 1, 1, 0, 
 	0, 5, 0, 0, 0, 0, 0, 0, 
-	7, 0, 0, 0, 0, 0, 0, 4, 
-	4, 0, 0, 0, 0, 0, 5, 0, 
-	0, 0, 4, 0, 0, 1, 1, 1, 
-	5, 4, 1, 1, 1, 1, 1, 5, 
-	4, 5, 5, 0, 4, 6, 4, 1, 
+	7, 4, 0, 0, 0, 0, 0, 0, 
+	4, 4, 0, 0, 0, 0, 0, 5, 
+	4, 0, 0, 0, 0, 0, 1, 1, 
+	1, 5, 4, 1, 1, 1, 1, 1, 
+	5, 5, 5, 0, 4, 6, 4, 1, 
 	1, 1, 0, 0, 4, 1, 1, 1, 
 	4, 1, 1, 1, 4, 1, 1, 1, 
 	4, 1, 1, 1, 4, 1, 1, 1, 
@@ -501,10 +507,10 @@ static const char _query_range_lengths[] = {
 };
 
 static const short _query_index_offsets[] = {
-	0, 3, 6, 9, 12, 15, 21, 24, 
-	27, 30, 33, 36, 39, 42, 45, 52, 
-	58, 61, 64, 67, 70, 72, 77, 79, 
-	81, 86, 88, 91, 94, 100, 108, 110, 
+	0, 6, 9, 12, 15, 18, 21, 27, 
+	30, 33, 36, 39, 42, 48, 51, 54, 
+	57, 64, 67, 70, 73, 76, 78, 83, 
+	85, 87, 92, 94, 97, 100, 108, 110, 
 	120, 127, 133, 139, 141, 146, 148, 151, 
 	154, 159, 170, 180, 187, 193, 199, 201, 
 	206, 208, 211, 214, 224, 231, 237, 243, 
@@ -513,11 +519,11 @@ static const short _query_index_offsets[] = {
 	325, 332, 338, 344, 346, 351, 353, 356, 
 	359, 369, 376, 382, 388, 390, 395, 397, 
 	400, 403, 409, 412, 415, 416, 419, 422, 
-	423, 460, 463, 465, 469, 472, 476, 479, 
-	486, 494, 497, 501, 504, 508, 511, 525, 
-	527, 531, 534, 542, 546, 549, 554, 557, 
-	563, 575, 586, 591, 596, 599, 605, 607, 
-	619, 627, 639, 648, 650, 657, 673, 680, 
+	423, 460, 468, 471, 473, 477, 480, 484, 
+	487, 494, 502, 505, 509, 512, 516, 519, 
+	533, 541, 543, 547, 550, 554, 557, 562, 
+	565, 571, 583, 594, 599, 604, 607, 613, 
+	615, 627, 639, 648, 650, 657, 673, 680, 
 	684, 686, 691, 693, 695, 702, 706, 708, 
 	713, 720, 724, 726, 731, 738, 742, 744, 
 	749, 756, 760, 762, 767, 774, 778, 780, 
@@ -525,20 +531,20 @@ static const short _query_index_offsets[] = {
 	867, 877, 887, 893
 };
 
-static const char _query_indicies[] = {
-	2, 3, 1, 4, 5, 1, 6, 3, 
-	1, 2, 8, 7, 6, 8, 7, 9, 
-	9, 9, 9, 9, 0, 2, 11, 10, 
-	12, 13, 10, 14, 11, 10, 2, 16, 
-	15, 14, 16, 15, 17, 19, 18, 20, 
-	19, 18, 21, 19, 18, 23, 17, 17, 
-	17, 17, 17, 22, 22, 22, 22, 22, 
-	22, 0, 17, 25, 24, 20, 25, 24, 
-	26, 25, 24, 27, 28, 17, 29, 17, 
-	31, 31, 31, 32, 30, 32, 30, 33, 
-	0, 35, 35, 35, 36, 34, 36, 0, 
-	37, 37, 0, 38, 38, 0, 39, 39, 
-	39, 39, 39, 0, 41, 42, 43, 44, 
+static const unsigned char _query_indicies[] = {
+	1, 1, 1, 1, 1, 0, 3, 4, 
+	2, 5, 6, 2, 7, 4, 2, 3, 
+	9, 8, 7, 9, 8, 10, 10, 10, 
+	10, 10, 0, 3, 12, 11, 13, 14, 
+	11, 15, 12, 11, 3, 17, 16, 15, 
+	17, 16, 18, 18, 18, 18, 18, 0, 
+	19, 21, 20, 22, 21, 20, 23, 21, 
+	20, 24, 19, 19, 19, 19, 19, 18, 
+	19, 26, 25, 22, 26, 25, 27, 26, 
+	25, 28, 29, 19, 30, 19, 32, 32, 
+	32, 33, 31, 33, 31, 34, 0, 36, 
+	36, 36, 37, 35, 37, 0, 38, 38, 
+	0, 39, 39, 0, 41, 42, 43, 44, 
 	45, 46, 41, 40, 47, 40, 47, 48, 
 	49, 49, 50, 52, 52, 47, 51, 40, 
 	54, 40, 40, 40, 40, 40, 53, 53, 
@@ -583,31 +589,31 @@ static const char _query_indicies[] = {
 	151, 152, 154, 155, 156, 157, 158, 159, 
 	160, 161, 162, 163, 158, 159, 164, 165, 
 	166, 167, 168, 140, 140, 141, 140, 142, 
-	153, 142, 142, 39, 170, 3, 1, 172, 
-	171, 2, 173, 3, 1, 2, 3, 1, 
-	2, 175, 8, 7, 2, 8, 7, 177, 
-	176, 176, 176, 176, 176, 9, 179, 177, 
-	178, 178, 178, 178, 178, 9, 170, 11, 
-	10, 2, 180, 11, 10, 2, 11, 10, 
-	2, 181, 16, 15, 2, 16, 15, 183, 
-	184, 185, 186, 186, 27, 23, 182, 182, 
-	187, 182, 182, 182, 22, 189, 188, 20, 
-	190, 19, 18, 20, 19, 18, 193, 23, 
-	192, 192, 192, 192, 192, 22, 20, 194, 
-	25, 24, 20, 25, 24, 193, 195, 195, 
-	29, 192, 193, 32, 192, 193, 29, 195, 
-	195, 28, 192, 193, 29, 196, 23, 192, 
-	196, 192, 187, 192, 192, 192, 22, 31, 
-	193, 31, 31, 23, 192, 192, 192, 192, 
-	192, 22, 197, 199, 199, 198, 0, 179, 
-	201, 201, 33, 200, 179, 36, 200, 179, 
-	33, 201, 201, 198, 200, 33, 176, 179, 
-	33, 203, 204, 202, 203, 202, 153, 202, 
-	202, 202, 39, 179, 204, 0, 0, 0, 
-	0, 0, 39, 35, 179, 35, 35, 204, 
-	205, 205, 206, 205, 205, 205, 39, 179, 
-	204, 200, 200, 206, 200, 200, 200, 39, 
-	207, 176, 208, 176, 176, 176, 176, 176, 
+	153, 142, 142, 1, 169, 170, 0, 0, 
+	0, 0, 0, 1, 172, 4, 2, 174, 
+	173, 3, 175, 4, 2, 3, 4, 2, 
+	3, 177, 9, 8, 3, 9, 8, 179, 
+	178, 178, 178, 178, 178, 10, 169, 179, 
+	180, 180, 180, 180, 180, 10, 172, 12, 
+	11, 3, 181, 12, 11, 3, 12, 11, 
+	3, 182, 17, 16, 3, 17, 16, 184, 
+	185, 186, 187, 187, 28, 24, 183, 183, 
+	188, 183, 183, 183, 18, 190, 24, 189, 
+	189, 189, 189, 189, 18, 192, 191, 22, 
+	193, 21, 20, 22, 21, 20, 22, 195, 
+	26, 25, 22, 26, 25, 190, 196, 196, 
+	30, 189, 190, 33, 189, 190, 30, 196, 
+	196, 29, 189, 190, 30, 197, 24, 189, 
+	197, 189, 188, 189, 189, 189, 18, 32, 
+	190, 32, 32, 24, 189, 189, 189, 189, 
+	189, 18, 198, 200, 200, 199, 0, 169, 
+	202, 202, 34, 201, 169, 37, 201, 169, 
+	34, 202, 202, 199, 201, 34, 178, 169, 
+	34, 204, 170, 203, 204, 203, 153, 203, 
+	203, 203, 1, 36, 169, 36, 36, 170, 
+	205, 205, 206, 205, 205, 205, 1, 169, 
+	170, 201, 201, 206, 201, 201, 201, 1, 
+	207, 178, 208, 178, 178, 178, 178, 178, 
 	133, 41, 42, 43, 44, 45, 46, 210, 
 	208, 209, 209, 41, 209, 209, 209, 209, 
 	133, 54, 211, 211, 211, 211, 211, 53, 
@@ -624,29 +630,29 @@ static const char _query_indicies[] = {
 	117, 223, 114, 224, 224, 109, 223, 126, 
 	225, 225, 225, 225, 225, 125, 226, 226, 
 	127, 225, 130, 225, 127, 226, 226, 123, 
-	225, 179, 227, 204, 205, 227, 205, 205, 
-	205, 205, 39, 179, 228, 229, 204, 205, 
-	228, 229, 205, 205, 205, 205, 39, 179, 
-	230, 204, 205, 230, 205, 205, 205, 205, 
-	39, 179, 231, 204, 205, 231, 205, 205, 
-	205, 205, 39, 179, 232, 204, 205, 232, 
-	205, 205, 205, 205, 39, 179, 233, 204, 
-	205, 233, 205, 205, 205, 205, 39, 179, 
-	234, 204, 205, 234, 205, 205, 205, 205, 
-	39, 179, 235, 204, 205, 235, 205, 205, 
-	205, 205, 39, 179, 236, 204, 205, 236, 
-	205, 205, 205, 205, 39, 179, 237, 204, 
-	205, 237, 205, 205, 205, 205, 39, 39, 
-	39, 39, 39, 39, 176, 238, 239, 179, 
-	204, 205, 205, 205, 205, 205, 39, 0
+	225, 169, 227, 170, 205, 227, 205, 205, 
+	205, 205, 1, 169, 228, 229, 170, 205, 
+	228, 229, 205, 205, 205, 205, 1, 169, 
+	230, 170, 205, 230, 205, 205, 205, 205, 
+	1, 169, 231, 170, 205, 231, 205, 205, 
+	205, 205, 1, 169, 232, 170, 205, 232, 
+	205, 205, 205, 205, 1, 169, 233, 170, 
+	205, 233, 205, 205, 205, 205, 1, 169, 
+	234, 170, 205, 234, 205, 205, 205, 205, 
+	1, 169, 235, 170, 205, 235, 205, 205, 
+	205, 205, 1, 169, 236, 170, 205, 236, 
+	205, 205, 205, 205, 1, 169, 237, 170, 
+	205, 237, 205, 205, 205, 205, 1, 1, 
+	1, 1, 1, 1, 178, 238, 239, 169, 
+	170, 205, 205, 205, 205, 205, 1, 0
 };
 
-static const char _query_trans_targs[] = {
-	96, 0, 98, 1, 99, 2, 101, 3, 
-	4, 104, 6, 7, 106, 8, 108, 9, 
-	10, 96, 12, 13, 111, 112, 114, 15, 
-	17, 18, 115, 20, 119, 117, 96, 22, 
-	118, 123, 96, 25, 124, 27, 96, 128, 
+static const unsigned char _query_trans_targs[] = {
+	96, 97, 1, 99, 2, 100, 3, 102, 
+	4, 5, 105, 7, 8, 107, 9, 109, 
+	10, 11, 112, 96, 14, 15, 113, 114, 
+	12, 18, 19, 116, 21, 120, 118, 96, 
+	23, 119, 124, 96, 26, 125, 28, 96, 
 	96, 29, 30, 40, 41, 60, 70, 31, 
 	32, 34, 35, 137, 38, 134, 33, 135, 
 	96, 37, 136, 39, 96, 138, 139, 42, 
@@ -659,27 +665,27 @@ static const char _query_trans_targs[] = {
 	152, 73, 153, 96, 77, 154, 79, 96, 
 	81, 83, 84, 159, 87, 156, 82, 157, 
 	96, 86, 158, 88, 96, 133, 96, 91, 
-	92, 96, 94, 95, 96, 96, 96, 97, 
-	103, 96, 105, 96, 96, 110, 122, 122, 
-	126, 127, 96, 96, 131, 132, 160, 161, 
-	96, 170, 96, 128, 171, 96, 96, 96, 
-	96, 96, 96, 96, 96, 100, 96, 102, 
-	96, 5, 96, 96, 107, 109, 96, 11, 
-	14, 16, 19, 120, 96, 96, 113, 96, 
-	96, 96, 116, 21, 121, 23, 125, 26, 
-	96, 24, 96, 129, 28, 96, 130, 96, 
+	92, 96, 94, 95, 96, 96, 96, 98, 
+	104, 96, 106, 96, 96, 111, 123, 123, 
+	127, 128, 96, 96, 131, 132, 160, 161, 
+	96, 170, 96, 97, 171, 96, 96, 96, 
+	96, 96, 0, 96, 96, 96, 96, 101, 
+	96, 103, 96, 6, 96, 108, 110, 96, 
+	13, 16, 17, 20, 121, 96, 96, 96, 
+	96, 115, 96, 117, 22, 122, 24, 126, 
+	27, 96, 25, 96, 129, 96, 130, 96, 
 	89, 96, 96, 96, 36, 96, 96, 96, 
 	96, 96, 47, 96, 56, 96, 66, 96, 
-	76, 96, 85, 128, 162, 163, 128, 164, 
-	165, 166, 167, 168, 169, 128, 90, 93
+	76, 96, 85, 97, 162, 163, 97, 164, 
+	165, 166, 167, 168, 169, 97, 90, 93
 };
 
-static const char _query_trans_actions[] = {
-	133, 0, 0, 0, 189, 0, 189, 0, 
-	0, 144, 0, 0, 189, 0, 189, 0, 
-	0, 127, 0, 0, 0, 198, 195, 0, 
-	0, 0, 198, 0, 5, 5, 131, 0, 
-	0, 138, 111, 0, 0, 0, 27, 186, 
+static const unsigned char _query_trans_actions[] = {
+	133, 186, 0, 0, 0, 189, 0, 189, 
+	0, 0, 144, 0, 0, 189, 0, 189, 
+	0, 0, 195, 127, 0, 0, 0, 198, 
+	0, 0, 0, 198, 0, 5, 5, 131, 
+	0, 0, 138, 111, 0, 0, 0, 27, 
 	113, 0, 0, 0, 0, 0, 0, 0, 
 	0, 0, 0, 5, 0, 147, 0, 5, 
 	115, 0, 0, 0, 7, 0, 0, 0, 
@@ -696,18 +702,18 @@ static const char _query_trans_actions[] = {
 	180, 47, 180, 33, 35, 177, 180, 174, 
 	0, 135, 41, 43, 0, 180, 186, 186, 
 	49, 0, 51, 180, 186, 37, 31, 39, 
-	45, 93, 29, 101, 61, 192, 103, 192, 
-	97, 0, 75, 59, 192, 192, 95, 0, 
-	0, 0, 0, 195, 107, 65, 201, 109, 
-	105, 63, 201, 0, 195, 0, 138, 0, 
-	71, 0, 69, 186, 0, 99, 138, 25, 
+	45, 59, 0, 93, 29, 101, 61, 192, 
+	103, 192, 97, 0, 75, 192, 192, 95, 
+	0, 0, 0, 0, 195, 105, 63, 107, 
+	65, 201, 109, 201, 0, 195, 0, 138, 
+	0, 71, 0, 69, 186, 99, 138, 25, 
 	0, 73, 19, 77, 0, 91, 23, 89, 
 	21, 85, 0, 87, 0, 79, 0, 81, 
 	0, 83, 0, 165, 186, 186, 168, 186, 
 	186, 186, 186, 186, 186, 183, 0, 0
 };
 
-static const char _query_to_state_actions[] = {
+static const unsigned char _query_to_state_actions[] = {
 	0, 0, 0, 0, 0, 0, 0, 0, 
 	0, 0, 0, 0, 0, 0, 0, 0, 
 	0, 0, 0, 0, 0, 0, 0, 0, 
@@ -732,7 +738,7 @@ static const char _query_to_state_actions[] = {
 	0, 0, 0, 0
 };
 
-static const char _query_from_state_actions[] = {
+static const unsigned char _query_from_state_actions[] = {
 	0, 0, 0, 0, 0, 0, 0, 0, 
 	0, 0, 0, 0, 0, 0, 0, 0, 
 	0, 0, 0, 0, 0, 0, 0, 0, 
@@ -759,9 +765,9 @@ static const char _query_from_state_actions[] = {
 
 static const short _query_eof_trans[] = {
 	1, 1, 1, 1, 1, 1, 1, 1, 
-	1, 1, 1, 18, 1, 1, 18, 1, 
-	18, 1, 1, 18, 18, 31, 31, 1, 
-	35, 1, 1, 1, 1, 41, 41, 41, 
+	1, 1, 1, 1, 1, 20, 1, 1, 
+	20, 20, 1, 1, 20, 20, 32, 32, 
+	1, 36, 1, 1, 1, 41, 41, 41, 
 	41, 1, 41, 41, 57, 57, 41, 41, 
 	41, 41, 41, 41, 1, 41, 41, 74, 
 	74, 41, 41, 41, 41, 1, 41, 41, 
@@ -770,16 +776,16 @@ static const short _query_eof_trans[] = {
 	41, 1, 41, 41, 116, 116, 41, 41, 
 	41, 41, 1, 41, 41, 129, 129, 41, 
 	41, 1, 135, 135, 135, 135, 135, 135, 
-	0, 170, 172, 172, 175, 172, 175, 177, 
-	179, 177, 172, 175, 172, 175, 183, 189, 
-	189, 192, 193, 189, 192, 193, 193, 193, 
-	193, 193, 1, 201, 201, 201, 177, 203, 
-	1, 206, 201, 177, 177, 210, 212, 212, 
+	0, 1, 172, 174, 174, 177, 174, 177, 
+	179, 181, 179, 174, 177, 174, 177, 184, 
+	190, 192, 192, 195, 192, 195, 190, 190, 
+	190, 190, 190, 1, 202, 202, 202, 179, 
+	204, 206, 202, 179, 179, 210, 212, 212, 
 	212, 212, 214, 216, 218, 218, 218, 218, 
 	220, 220, 220, 220, 222, 222, 222, 222, 
 	224, 224, 224, 224, 226, 226, 226, 226, 
 	206, 206, 206, 206, 206, 206, 206, 206, 
-	206, 206, 177, 206
+	206, 206, 179, 206
 };
 
 static const int query_start = 96;
@@ -789,7 +795,7 @@ static const int query_error = -1;
 static const int query_en_main = 96;
 
 
-/* #line 717 "lexer.rl" */
+/* #line 725 "lexer.rl" */
 
 QueryNode *RSQuery_ParseRaw_v2(QueryParseCtx *q) {
   void *pParser = RSQuery_ParseAlloc_v2(rm_malloc);
@@ -799,7 +805,7 @@ QueryNode *RSQuery_ParseRaw_v2(QueryParseCtx *q) {
   const char* ts = q->raw;          // query start
   const char* te = q->raw + q->len; // query end
   
-/* #line 803 "lexer.c" */
+/* #line 800 "lexer.c" */
 	{
 	cs = query_start;
 	ts = 0;
@@ -807,7 +813,7 @@ QueryNode *RSQuery_ParseRaw_v2(QueryParseCtx *q) {
 	act = 0;
 	}
 
-/* #line 726 "lexer.rl" */
+/* #line 734 "lexer.rl" */
   QueryToken tok = {.len = 0, .pos = 0, .s = 0, .sign = 1};
 
   //parseCtx ctx = {.root = NULL, .ok = 1, .errorMsg = NULL, .q = q};
@@ -816,7 +822,7 @@ QueryNode *RSQuery_ParseRaw_v2(QueryParseCtx *q) {
   const char* eof = pe;
 
   
-/* #line 820 "lexer.c" */
+/* #line 813 "lexer.c" */
 	{
 	int _klen;
 	unsigned int _trans;
@@ -835,7 +841,7 @@ _resume:
 /* #line 1 "NONE" */
 	{ts = p;}
 	break;
-/* #line 839 "lexer.c" */
+/* #line 830 "lexer.c" */
 		}
 	}
 
@@ -906,99 +912,99 @@ _eof_trans:
 	{te = p+1;}
 	break;
 	case 3:
-/* #line 315 "lexer.rl" */
+/* #line 321 "lexer.rl" */
 	{act = 1;}
 	break;
 	case 4:
-/* #line 326 "lexer.rl" */
+/* #line 332 "lexer.rl" */
 	{act = 2;}
 	break;
 	case 5:
-/* #line 337 "lexer.rl" */
+/* #line 343 "lexer.rl" */
 	{act = 3;}
 	break;
 	case 6:
-/* #line 346 "lexer.rl" */
+/* #line 354 "lexer.rl" */
 	{act = 4;}
 	break;
 	case 7:
-/* #line 356 "lexer.rl" */
+/* #line 364 "lexer.rl" */
 	{act = 5;}
 	break;
 	case 8:
-/* #line 362 "lexer.rl" */
+/* #line 370 "lexer.rl" */
 	{act = 6;}
 	break;
 	case 9:
-/* #line 368 "lexer.rl" */
+/* #line 376 "lexer.rl" */
 	{act = 7;}
 	break;
 	case 10:
-/* #line 374 "lexer.rl" */
+/* #line 382 "lexer.rl" */
 	{act = 8;}
 	break;
 	case 11:
-/* #line 380 "lexer.rl" */
+/* #line 388 "lexer.rl" */
 	{act = 9;}
 	break;
 	case 12:
-/* #line 386 "lexer.rl" */
+/* #line 394 "lexer.rl" */
 	{act = 10;}
 	break;
 	case 13:
-/* #line 433 "lexer.rl" */
+/* #line 441 "lexer.rl" */
 	{act = 17;}
 	break;
 	case 14:
-/* #line 442 "lexer.rl" */
+/* #line 450 "lexer.rl" */
 	{act = 18;}
 	break;
 	case 15:
-/* #line 463 "lexer.rl" */
+/* #line 471 "lexer.rl" */
 	{act = 20;}
 	break;
 	case 16:
-/* #line 523 "lexer.rl" */
+/* #line 531 "lexer.rl" */
 	{act = 28;}
 	break;
 	case 17:
-/* #line 537 "lexer.rl" */
+/* #line 545 "lexer.rl" */
 	{act = 30;}
 	break;
 	case 18:
-/* #line 566 "lexer.rl" */
+/* #line 574 "lexer.rl" */
 	{act = 35;}
 	break;
 	case 19:
-/* #line 569 "lexer.rl" */
+/* #line 577 "lexer.rl" */
 	{act = 37;}
 	break;
 	case 20:
-/* #line 578 "lexer.rl" */
+/* #line 586 "lexer.rl" */
 	{act = 38;}
 	break;
 	case 21:
-/* #line 589 "lexer.rl" */
+/* #line 597 "lexer.rl" */
 	{act = 39;}
 	break;
 	case 22:
-/* #line 615 "lexer.rl" */
+/* #line 623 "lexer.rl" */
 	{act = 41;}
 	break;
 	case 23:
-/* #line 629 "lexer.rl" */
+/* #line 637 "lexer.rl" */
 	{act = 42;}
 	break;
 	case 24:
-/* #line 644 "lexer.rl" */
+/* #line 652 "lexer.rl" */
 	{act = 43;}
 	break;
 	case 25:
-/* #line 673 "lexer.rl" */
+/* #line 681 "lexer.rl" */
 	{act = 45;}
 	break;
 	case 26:
-/* #line 356 "lexer.rl" */
+/* #line 364 "lexer.rl" */
 	{te = p+1;{
     if(!RSQuery_ParseNumericOp_v2(pParser, NOT_EQUAL, tok, q, ts, te, '!', 2)) {
       {p++; goto _out; }
@@ -1006,7 +1012,7 @@ _eof_trans:
   }}
 	break;
 	case 27:
-/* #line 362 "lexer.rl" */
+/* #line 370 "lexer.rl" */
 	{te = p+1;{
     if(!RSQuery_ParseNumericOp_v2(pParser, EQUALS, tok, q, ts, te, '=', 2)) {
       {p++; goto _out; }
@@ -1014,7 +1020,7 @@ _eof_trans:
   }}
 	break;
 	case 28:
-/* #line 368 "lexer.rl" */
+/* #line 376 "lexer.rl" */
 	{te = p+1;{
     if(!RSQuery_ParseNumericOp_v2(pParser, GT, tok, q, ts, te, '>', 1)) {
       {p++; goto _out; }
@@ -1022,7 +1028,7 @@ _eof_trans:
   }}
 	break;
 	case 29:
-/* #line 374 "lexer.rl" */
+/* #line 382 "lexer.rl" */
 	{te = p+1;{
     if(!RSQuery_ParseNumericOp_v2(pParser, GE, tok, q, ts, te, '>', 2)) {
       {p++; goto _out; }
@@ -1030,7 +1036,7 @@ _eof_trans:
   }}
 	break;
 	case 30:
-/* #line 380 "lexer.rl" */
+/* #line 388 "lexer.rl" */
 	{te = p+1;{
     if(!RSQuery_ParseNumericOp_v2(pParser, LT, tok, q, ts, te, '<', 1)) {
       {p++; goto _out; }
@@ -1038,7 +1044,7 @@ _eof_trans:
   }}
 	break;
 	case 31:
-/* #line 386 "lexer.rl" */
+/* #line 394 "lexer.rl" */
 	{te = p+1;{
     if(!RSQuery_ParseNumericOp_v2(pParser, LE, tok, q, ts, te, '<', 2)) {
       {p++; goto _out; }
@@ -1046,7 +1052,7 @@ _eof_trans:
   }}
 	break;
 	case 32:
-/* #line 392 "lexer.rl" */
+/* #line 400 "lexer.rl" */
 	{te = p+1;{
     const char *next;
     if(!RSQuery_ParseCompositeKeys_v2(pParser, tok, q, ts, te, &next)) {
@@ -1056,7 +1062,7 @@ _eof_trans:
   }}
 	break;
 	case 33:
-/* #line 406 "lexer.rl" */
+/* #line 414 "lexer.rl" */
 	{te = p+1;{
     if(!RSQuery_ParseFieldColonOp_v2(pParser, GE, tok, q, ts, te, 2)) {
       {p++; goto _out; }
@@ -1064,7 +1070,7 @@ _eof_trans:
   }}
 	break;
 	case 34:
-/* #line 418 "lexer.rl" */
+/* #line 426 "lexer.rl" */
 	{te = p+1;{
     if(!RSQuery_ParseFieldColonOp_v2(pParser, LE, tok, q, ts, te, 2)) {
       {p++; goto _out; }
@@ -1072,7 +1078,7 @@ _eof_trans:
   }}
 	break;
 	case 35:
-/* #line 424 "lexer.rl" */
+/* #line 432 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     tok.len = te - ts;
@@ -1084,7 +1090,7 @@ _eof_trans:
   }}
 	break;
 	case 36:
-/* #line 442 "lexer.rl" */
+/* #line 450 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     tok.s = ts;
@@ -1097,7 +1103,7 @@ _eof_trans:
   }}
 	break;
 	case 37:
-/* #line 453 "lexer.rl" */
+/* #line 461 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     tok.s = "";
@@ -1109,7 +1115,7 @@ _eof_trans:
   }}
 	break;
 	case 38:
-/* #line 472 "lexer.rl" */
+/* #line 480 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, OR, tok, q);
@@ -1119,7 +1125,7 @@ _eof_trans:
   }}
 	break;
 	case 39:
-/* #line 479 "lexer.rl" */
+/* #line 487 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, LP, tok, q);
@@ -1129,7 +1135,7 @@ _eof_trans:
   }}
 	break;
 	case 40:
-/* #line 487 "lexer.rl" */
+/* #line 495 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, RP, tok, q);
@@ -1139,7 +1145,7 @@ _eof_trans:
   }}
 	break;
 	case 41:
-/* #line 494 "lexer.rl" */
+/* #line 502 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, LB, tok, q);
@@ -1149,7 +1155,7 @@ _eof_trans:
   }}
 	break;
 	case 42:
-/* #line 501 "lexer.rl" */
+/* #line 509 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, RB, tok, q);
@@ -1159,7 +1165,7 @@ _eof_trans:
   }}
 	break;
 	case 43:
-/* #line 508 "lexer.rl" */
+/* #line 516 "lexer.rl" */
 	{te = p+1;{
      tok.pos = ts-q->raw;
      RSQuery_Parse_v2(pParser, COLON, tok, q);
@@ -1169,7 +1175,7 @@ _eof_trans:
    }}
 	break;
 	case 44:
-/* #line 515 "lexer.rl" */
+/* #line 523 "lexer.rl" */
 	{te = p+1;{
      tok.pos = ts-q->raw;
      RSQuery_Parse_v2(pParser, SEMICOLON, tok, q);
@@ -1179,7 +1185,7 @@ _eof_trans:
    }}
 	break;
 	case 45:
-/* #line 530 "lexer.rl" */
+/* #line 538 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, TILDE, tok, q);
@@ -1189,7 +1195,7 @@ _eof_trans:
   }}
 	break;
 	case 46:
-/* #line 544 "lexer.rl" */
+/* #line 552 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, PERCENT, tok, q);
@@ -1199,7 +1205,7 @@ _eof_trans:
   }}
 	break;
 	case 47:
-/* #line 551 "lexer.rl" */
+/* #line 559 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, LSQB, tok, q);
@@ -1209,7 +1215,7 @@ _eof_trans:
   }}
 	break;
 	case 48:
-/* #line 558 "lexer.rl" */
+/* #line 566 "lexer.rl" */
 	{te = p+1;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, RSQB, tok, q);
@@ -1219,19 +1225,19 @@ _eof_trans:
   }}
 	break;
 	case 49:
-/* #line 565 "lexer.rl" */
+/* #line 573 "lexer.rl" */
 	{te = p+1;}
 	break;
 	case 50:
-/* #line 566 "lexer.rl" */
+/* #line 574 "lexer.rl" */
 	{te = p+1;}
 	break;
 	case 51:
-/* #line 567 "lexer.rl" */
+/* #line 575 "lexer.rl" */
 	{te = p+1;}
 	break;
 	case 52:
-/* #line 600 "lexer.rl" */
+/* #line 608 "lexer.rl" */
 	{te = p+1;{
     int is_attr = (*ts == '$') ? 1 : 0;
     tok.type = is_attr ? QT_PARAM_TERM : QT_TERM;
@@ -1248,7 +1254,7 @@ _eof_trans:
   }}
 	break;
 	case 53:
-/* #line 615 "lexer.rl" */
+/* #line 623 "lexer.rl" */
 	{te = p+1;{
     tok.type = QT_TERM;
     tok.len = te - (ts + 3); // remove the quotes and the star at the end
@@ -1264,7 +1270,7 @@ _eof_trans:
   }}
 	break;
 	case 54:
-/* #line 658 "lexer.rl" */
+/* #line 666 "lexer.rl" */
 	{te = p+1;{
     int is_attr = (*(ts+1) == '$') ? 1 : 0;
     tok.type = is_attr ? QT_PARAM_TERM : QT_TERM;
@@ -1281,7 +1287,7 @@ _eof_trans:
   }}
 	break;
 	case 55:
-/* #line 673 "lexer.rl" */
+/* #line 681 "lexer.rl" */
 	{te = p+1;{
     tok.type = QT_TERM;
     tok.len = te - (ts + 4); // remove the quotes and the star
@@ -1297,7 +1303,7 @@ _eof_trans:
   }}
 	break;
 	case 56:
-/* #line 700 "lexer.rl" */
+/* #line 708 "lexer.rl" */
 	{te = p+1;{
     int is_attr = (*(ts+2) == '$') ? 1 : 0;
     tok.type = is_attr ? QT_PARAM_WILDCARD : QT_WILDCARD;
@@ -1312,7 +1318,7 @@ _eof_trans:
   }}
 	break;
 	case 57:
-/* #line 315 "lexer.rl" */
+/* #line 321 "lexer.rl" */
 	{te = p;p--;{
     tok.s = ts;
     tok.len = te-ts;
@@ -1326,7 +1332,7 @@ _eof_trans:
   }}
 	break;
 	case 58:
-/* #line 326 "lexer.rl" */
+/* #line 332 "lexer.rl" */
 	{te = p;p--;{
     tok.s = ts;
     tok.len = te-ts;
@@ -1340,19 +1346,21 @@ _eof_trans:
   }}
 	break;
 	case 59:
-/* #line 337 "lexer.rl" */
+/* #line 343 "lexer.rl" */
 	{te = p;p--;{
     tok.pos = ts-q->raw;
     tok.len = te - (ts + 1);
     tok.s = ts+1;
-    RSQuery_Parse_v2(pParser, MODIFIER, tok, q);
+    int modifier = QueryParseCtx_OpensNestedGroup(q, tok.s, tok.len, te, eof) ? NESTED_MODIFIER
+                                                                              : MODIFIER;
+    RSQuery_Parse_v2(pParser, modifier, tok, q);
     if (!QPCTX_ISOK(q)) {
       {p++; goto _out; }
     }
   }}
 	break;
 	case 60:
-/* #line 346 "lexer.rl" */
+/* #line 354 "lexer.rl" */
 	{te = p;p--;{
     tok.pos = ts-q->raw;
     tok.len = te - (ts + 1);
@@ -1364,7 +1372,7 @@ _eof_trans:
   }}
 	break;
 	case 61:
-/* #line 356 "lexer.rl" */
+/* #line 364 "lexer.rl" */
 	{te = p;p--;{
     if(!RSQuery_ParseNumericOp_v2(pParser, NOT_EQUAL, tok, q, ts, te, '!', 2)) {
       {p++; goto _out; }
@@ -1372,7 +1380,7 @@ _eof_trans:
   }}
 	break;
 	case 62:
-/* #line 362 "lexer.rl" */
+/* #line 370 "lexer.rl" */
 	{te = p;p--;{
     if(!RSQuery_ParseNumericOp_v2(pParser, EQUALS, tok, q, ts, te, '=', 2)) {
       {p++; goto _out; }
@@ -1380,7 +1388,7 @@ _eof_trans:
   }}
 	break;
 	case 63:
-/* #line 368 "lexer.rl" */
+/* #line 376 "lexer.rl" */
 	{te = p;p--;{
     if(!RSQuery_ParseNumericOp_v2(pParser, GT, tok, q, ts, te, '>', 1)) {
       {p++; goto _out; }
@@ -1388,7 +1396,7 @@ _eof_trans:
   }}
 	break;
 	case 64:
-/* #line 374 "lexer.rl" */
+/* #line 382 "lexer.rl" */
 	{te = p;p--;{
     if(!RSQuery_ParseNumericOp_v2(pParser, GE, tok, q, ts, te, '>', 2)) {
       {p++; goto _out; }
@@ -1396,7 +1404,7 @@ _eof_trans:
   }}
 	break;
 	case 65:
-/* #line 380 "lexer.rl" */
+/* #line 388 "lexer.rl" */
 	{te = p;p--;{
     if(!RSQuery_ParseNumericOp_v2(pParser, LT, tok, q, ts, te, '<', 1)) {
       {p++; goto _out; }
@@ -1404,7 +1412,7 @@ _eof_trans:
   }}
 	break;
 	case 66:
-/* #line 386 "lexer.rl" */
+/* #line 394 "lexer.rl" */
 	{te = p;p--;{
     if(!RSQuery_ParseNumericOp_v2(pParser, LE, tok, q, ts, te, '<', 2)) {
       {p++; goto _out; }
@@ -1412,7 +1420,7 @@ _eof_trans:
   }}
 	break;
 	case 67:
-/* #line 400 "lexer.rl" */
+/* #line 408 "lexer.rl" */
 	{te = p;p--;{
     if(!RSQuery_ParseFieldColonOp_v2(pParser, GT, tok, q, ts, te, 1)) {
       {p++; goto _out; }
@@ -1420,7 +1428,7 @@ _eof_trans:
   }}
 	break;
 	case 68:
-/* #line 412 "lexer.rl" */
+/* #line 420 "lexer.rl" */
 	{te = p;p--;{
     if(!RSQuery_ParseFieldColonOp_v2(pParser, LT, tok, q, ts, te, 1)) {
       {p++; goto _out; }
@@ -1428,7 +1436,7 @@ _eof_trans:
   }}
 	break;
 	case 69:
-/* #line 463 "lexer.rl" */
+/* #line 471 "lexer.rl" */
 	{te = p;p--;{
     tok.pos = ts-q->raw;
     tok.s = ts;
@@ -1440,7 +1448,7 @@ _eof_trans:
   }}
 	break;
 	case 70:
-/* #line 537 "lexer.rl" */
+/* #line 545 "lexer.rl" */
 	{te = p;p--;{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, STAR, tok, q);
@@ -1450,11 +1458,11 @@ _eof_trans:
   }}
 	break;
 	case 71:
-/* #line 566 "lexer.rl" */
+/* #line 574 "lexer.rl" */
 	{te = p;p--;}
 	break;
 	case 72:
-/* #line 578 "lexer.rl" */
+/* #line 586 "lexer.rl" */
 	{te = p;p--;{
     tok.len = te-ts;
     tok.s = ts;
@@ -1467,7 +1475,7 @@ _eof_trans:
   }}
 	break;
 	case 73:
-/* #line 589 "lexer.rl" */
+/* #line 597 "lexer.rl" */
 	{te = p;p--;{
     tok.len = te - (ts + 2);
     tok.s = ts + 1;
@@ -1480,7 +1488,7 @@ _eof_trans:
   }}
 	break;
 	case 74:
-/* #line 615 "lexer.rl" */
+/* #line 623 "lexer.rl" */
 	{te = p;p--;{
     tok.type = QT_TERM;
     tok.len = te - (ts + 3); // remove the quotes and the star at the end
@@ -1496,7 +1504,7 @@ _eof_trans:
   }}
 	break;
 	case 75:
-/* #line 629 "lexer.rl" */
+/* #line 637 "lexer.rl" */
 	{te = p;p--;{
     int is_attr = (*(ts+1) == '$') ? 1 : 0;
     tok.type = is_attr ? QT_PARAM_TERM : QT_TERM;
@@ -1513,7 +1521,7 @@ _eof_trans:
   }}
 	break;
 	case 76:
-/* #line 644 "lexer.rl" */
+/* #line 652 "lexer.rl" */
 	{te = p;p--;{
     tok.type = QT_TERM;
     tok.len = te - (ts + 3); // remove the quotes at the end
@@ -1529,7 +1537,7 @@ _eof_trans:
   }}
 	break;
 	case 77:
-/* #line 673 "lexer.rl" */
+/* #line 681 "lexer.rl" */
 	{te = p;p--;{
     tok.type = QT_TERM;
     tok.len = te - (ts + 4); // remove the quotes and the star
@@ -1545,7 +1553,7 @@ _eof_trans:
   }}
 	break;
 	case 78:
-/* #line 326 "lexer.rl" */
+/* #line 332 "lexer.rl" */
 	{{p = ((te))-1;}{
     tok.s = ts;
     tok.len = te-ts;
@@ -1559,19 +1567,21 @@ _eof_trans:
   }}
 	break;
 	case 79:
-/* #line 337 "lexer.rl" */
+/* #line 343 "lexer.rl" */
 	{{p = ((te))-1;}{
     tok.pos = ts-q->raw;
     tok.len = te - (ts + 1);
     tok.s = ts+1;
-    RSQuery_Parse_v2(pParser, MODIFIER, tok, q);
+    int modifier = QueryParseCtx_OpensNestedGroup(q, tok.s, tok.len, te, eof) ? NESTED_MODIFIER
+                                                                              : MODIFIER;
+    RSQuery_Parse_v2(pParser, modifier, tok, q);
     if (!QPCTX_ISOK(q)) {
       {p++; goto _out; }
     }
   }}
 	break;
 	case 80:
-/* #line 356 "lexer.rl" */
+/* #line 364 "lexer.rl" */
 	{{p = ((te))-1;}{
     if(!RSQuery_ParseNumericOp_v2(pParser, NOT_EQUAL, tok, q, ts, te, '!', 2)) {
       {p++; goto _out; }
@@ -1579,7 +1589,7 @@ _eof_trans:
   }}
 	break;
 	case 81:
-/* #line 362 "lexer.rl" */
+/* #line 370 "lexer.rl" */
 	{{p = ((te))-1;}{
     if(!RSQuery_ParseNumericOp_v2(pParser, EQUALS, tok, q, ts, te, '=', 2)) {
       {p++; goto _out; }
@@ -1587,7 +1597,7 @@ _eof_trans:
   }}
 	break;
 	case 82:
-/* #line 368 "lexer.rl" */
+/* #line 376 "lexer.rl" */
 	{{p = ((te))-1;}{
     if(!RSQuery_ParseNumericOp_v2(pParser, GT, tok, q, ts, te, '>', 1)) {
       {p++; goto _out; }
@@ -1595,7 +1605,7 @@ _eof_trans:
   }}
 	break;
 	case 83:
-/* #line 374 "lexer.rl" */
+/* #line 382 "lexer.rl" */
 	{{p = ((te))-1;}{
     if(!RSQuery_ParseNumericOp_v2(pParser, GE, tok, q, ts, te, '>', 2)) {
       {p++; goto _out; }
@@ -1603,7 +1613,7 @@ _eof_trans:
   }}
 	break;
 	case 84:
-/* #line 380 "lexer.rl" */
+/* #line 388 "lexer.rl" */
 	{{p = ((te))-1;}{
     if(!RSQuery_ParseNumericOp_v2(pParser, LT, tok, q, ts, te, '<', 1)) {
       {p++; goto _out; }
@@ -1611,7 +1621,7 @@ _eof_trans:
   }}
 	break;
 	case 85:
-/* #line 386 "lexer.rl" */
+/* #line 394 "lexer.rl" */
 	{{p = ((te))-1;}{
     if(!RSQuery_ParseNumericOp_v2(pParser, LE, tok, q, ts, te, '<', 2)) {
       {p++; goto _out; }
@@ -1619,7 +1629,7 @@ _eof_trans:
   }}
 	break;
 	case 86:
-/* #line 537 "lexer.rl" */
+/* #line 545 "lexer.rl" */
 	{{p = ((te))-1;}{
     tok.pos = ts-q->raw;
     RSQuery_Parse_v2(pParser, STAR, tok, q);
@@ -1629,7 +1639,7 @@ _eof_trans:
   }}
 	break;
 	case 87:
-/* #line 578 "lexer.rl" */
+/* #line 586 "lexer.rl" */
 	{{p = ((te))-1;}{
     tok.len = te-ts;
     tok.s = ts;
@@ -1642,7 +1652,7 @@ _eof_trans:
   }}
 	break;
 	case 88:
-/* #line 629 "lexer.rl" */
+/* #line 637 "lexer.rl" */
 	{{p = ((te))-1;}{
     int is_attr = (*(ts+1) == '$') ? 1 : 0;
     tok.type = is_attr ? QT_PARAM_TERM : QT_TERM;
@@ -1692,7 +1702,9 @@ _eof_trans:
     tok.pos = ts-q->raw;
     tok.len = te - (ts + 1);
     tok.s = ts+1;
-    RSQuery_Parse_v2(pParser, MODIFIER, tok, q);
+    int modifier = QueryParseCtx_OpensNestedGroup(q, tok.s, tok.len, te, eof) ? NESTED_MODIFIER
+                                                                              : MODIFIER;
+    RSQuery_Parse_v2(pParser, modifier, tok, q);
     if (!QPCTX_ISOK(q)) {
       {p++; goto _out; }
     }
@@ -1905,7 +1917,7 @@ _eof_trans:
 	}
 	}
 	break;
-/* #line 1909 "lexer.c" */
+/* #line 1817 "lexer.c" */
 		}
 	}
 
@@ -1918,7 +1930,7 @@ _again:
 /* #line 1 "NONE" */
 	{ts = 0;}
 	break;
-/* #line 1922 "lexer.c" */
+/* #line 1828 "lexer.c" */
 		}
 	}
 
@@ -1936,7 +1948,7 @@ _again:
 	_out: {}
 	}
 
-/* #line 734 "lexer.rl" */
+/* #line 742 "lexer.rl" */
 
   if (QPCTX_ISOK(q)) {
     RSQuery_Parse_v2(pParser, 0, tok, q);

@@ -188,8 +188,11 @@ int RSQuery_ParseFieldColonOp_v2(void *pParser, int OperatorType, QueryToken tok
  * that says how to enable it rather than with the syntax error it used to be. */
 int RSQuery_ParseCompositeKeys_v2(void *pParser, QueryToken tok, QueryParseCtx *q, const char *ts,
                                   const char *te, const char **next) {
+  // COMPOSITE and COMPOUND fields share this syntax: errors name the type the field has.
+  const bool compound = QueryParseCtx_NamesCompoundField(q, ts + 1, (te - 1) - (ts + 1));
   if (!RSGlobalConfig.enableUnstableFeatures) {
-    QueryError_SetError(q->status, QUERY_ERROR_CODE_PARSE_ARGS, COMPOSITE_UNSTABLE_ERR);
+    QueryError_SetError(q->status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        compound ? NESTED_UNSTABLE_ERR : COMPOSITE_UNSTABLE_ERR);
     return 0;
   }
 
@@ -228,9 +231,11 @@ int RSQuery_ParseCompositeKeys_v2(void *pParser, QueryToken tok, QueryParseCtx *
       valueEnd = close + 1;
     }
     if (close >= queryEnd || twoValues || !valueStart) {
-      const char *what = twoValues                         ? "Expected one COMPOSITE key value"
-                         : !valueStart && close < queryEnd ? "Empty COMPOSITE key"
-                                                           : "Unterminated COMPOSITE key";
+      const char *what = twoValues ? (compound ? "Expected one COMPOUND key value"
+                                               : "Expected one COMPOSITE key value")
+                         : !valueStart && close < queryEnd
+                             ? (compound ? "Empty COMPOUND key" : "Empty COMPOSITE key")
+                             : (compound ? "Unterminated COMPOUND key" : "Unterminated COMPOSITE key");
       QueryError_SetWithUserDataFmt(q->status, QUERY_ERROR_CODE_SYNTAX, what, " at offset %d",
                                     (int)(start - q->raw));
       return 0;
@@ -243,7 +248,8 @@ int RSQuery_ParseCompositeKeys_v2(void *pParser, QueryToken tok, QueryParseCtx *
     tok.len = valueEnd - tok.s;
     tok.numval = 0;
     if (tok.len == 0) {
-      QueryError_SetWithUserDataFmt(q->status, QUERY_ERROR_CODE_SYNTAX, "Empty COMPOSITE key",
+      QueryError_SetWithUserDataFmt(q->status, QUERY_ERROR_CODE_SYNTAX,
+                                    compound ? "Empty COMPOUND key" : "Empty COMPOSITE key",
                                     " at offset %d", (int)tok.pos);
       return 0;
     }
@@ -338,7 +344,9 @@ main := |*
     tok.pos = ts-q->raw;
     tok.len = te - (ts + 1);
     tok.s = ts+1;
-    RSQuery_Parse_v2(pParser, MODIFIER, tok, q);
+    int modifier = QueryParseCtx_OpensNestedGroup(q, tok.s, tok.len, te, eof) ? NESTED_MODIFIER
+                                                                              : MODIFIER;
+    RSQuery_Parse_v2(pParser, modifier, tok, q);
     if (!QPCTX_ISOK(q)) {
       fbreak;
     }

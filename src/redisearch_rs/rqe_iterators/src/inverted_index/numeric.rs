@@ -10,8 +10,8 @@
 use std::{f64, ptr::NonNull};
 
 use crate::{
-    FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
-    RQESuspendedIterator, RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    AliveToken, FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorBoxed,
+    RQEIteratorError, RQESuspendedIterator, RQEValidateStatus, ResumeOutcome, SkipToOutcome,
     c2rust::CRQEIterator,
     expiration_checker::{ExpirationChecker, NoOpChecker},
     profile_print::{ProfilePrint, ProfilePrintCtx, format_g},
@@ -66,7 +66,7 @@ pub type Numeric<'index, R, E = NoOpChecker> = RawNumeric<'index, Active<'index>
 /// owns it, so revalidation can resolve it again.
 ///
 /// `K` is the tree's key: [`f64`](prim@f64) for a NUMERIC or GEO field, or the tuple key of a
-/// NESTED field, whose leaves revalidate exactly as numeric ones do.
+/// COMPOSITE field, whose leaves revalidate exactly as numeric ones do.
 pub struct RangeSource<K: RangeKey = f64> {
     /// The tree owning the range. A raw pointer rather than a reference, so
     /// that it stays usable across the writes [`RangeSource::new`] allows.
@@ -74,15 +74,20 @@ pub struct RangeSource<K: RangeKey = f64> {
     /// The node holding the range. It resolves to the same range only while the
     /// tree's [revision](NumericRangeTree::revision_id) is unchanged.
     node: NodeIndex,
+    /// Set when the tree's owner may free the tree itself; see [`RangeSource::with_owner`].
+    owner: Option<AliveToken>,
 }
 
+// Not derived: a derive would require `K: Clone`, which the pointer does not need.
 impl<K: RangeKey> Clone for RangeSource<K> {
     fn clone(&self) -> Self {
-        *self
+        Self {
+            tree: self.tree,
+            node: self.node,
+            owner: self.owner.clone(),
+        }
     }
 }
-
-impl<K: RangeKey> Copy for RangeSource<K> {}
 
 impl RangeSource {
     /// [`RangeSource::new`] for a NUMERIC or GEO field's tree, as its owner holds it.
@@ -116,7 +121,23 @@ impl<K: RangeKey> RangeSource<K> {
     ///
     /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
     pub const unsafe fn new(tree: NonNull<RangeTree<K>>, node: NodeIndex) -> Self {
-        Self { tree, node }
+        Self {
+            tree,
+            node,
+            owner: None,
+        }
+    }
+
+    /// The same source, for a tree whose owner may free it: revalidation checks `owner`
+    /// before reading the tree, and aborts once it is revoked.
+    ///
+    /// This lifts 1. of [`RangeSource::new`] once `owner` is revoked; until then the tree must
+    /// stay valid.
+    pub fn with_owner(self, owner: AliveToken) -> Self {
+        Self {
+            owner: Some(owner),
+            ..self
+        }
     }
 }
 
@@ -124,6 +145,9 @@ impl<K: RangeKey> RangeSource<K> {
 struct RangeTreeInfo<K: RangeKey> {
     /// Where the reader's range lives.
     source: RangeSource<K>,
+    /// The tree's unique ID at the time the iterator was created, so a tree swapped in behind
+    /// the same pointer is never mistaken for the one read.
+    unique_id: u32,
     /// The revision ID at the time the iterator was created.
     /// Used to detect if the tree has been modified.
     revision_id: u32,
@@ -172,12 +196,21 @@ impl<'query, Rf: Ref, R, E, RA, K: RangeKey> RawNumeric<'query, Rf, R, E, RA, K>
         let Some(ref info) = self.range_tree_info else {
             return RangeLookup::Untracked;
         };
+        // The tree may be freed once its owner revoked the token, so that is checked first.
+        if info
+            .source
+            .owner
+            .as_ref()
+            .is_some_and(|owner| !owner.is_alive())
+        {
+            return RangeLookup::Gone;
+        }
 
         // SAFETY: 1. and 2. of `RangeSource::new` keep the tree valid for the
         // iterator's lifetime and its pointer valid across writes; by 3. nothing
         // writes to it or borrows it mutably while the iterator revalidates.
         let tree = unsafe { info.source.tree.as_ref() };
-        if tree.revision_id() != info.revision_id {
+        if tree.revision_id() != info.revision_id || u32::from(tree.unique_id()) != info.unique_id {
             return RangeLookup::Gone;
         }
 
@@ -230,10 +263,11 @@ where
 
         let range_tree_info = range_source.map(|source| {
             // SAFETY: 1. and 3. of `RangeSource::new`.
-            let revision_id = unsafe { source.tree.as_ref() }.revision_id();
+            let tree = unsafe { source.tree.as_ref() };
             RangeTreeInfo {
+                unique_id: u32::from(tree.unique_id()),
+                revision_id: tree.revision_id(),
                 source,
-                revision_id,
             }
         });
 
@@ -613,6 +647,28 @@ impl<'index> NumericIteratorVariant<'index> {
         filter: &'index NumericFilter,
         field_ctx: &field::FieldFilterContext,
     ) -> Vec<Self> {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { Self::from_tree_with_owner(tree, None, sctx, filter, field_ctx) }
+    }
+
+    /// [`NumericIteratorVariant::from_tree`] for a tree its owner may free, each source
+    /// built [`with_owner`](RangeSource::with_owner) a clone of `owner` when it is set.
+    ///
+    /// # Safety
+    ///
+    /// 1. `sctx` and `sctx.spec` must remain valid for the lifetime of all returned iterators.
+    /// 2. `field_ctx.field` must be a field index (tag == `FieldMaskOrIndex::Index`), not a
+    ///    field mask.
+    /// 3. `tree` must satisfy the requirements of [`RangeSource::new`] for `'index`, except
+    ///    that with `owner` set it need only stay valid until `owner` is
+    ///    [revoked](AliveToken::revoke), which its owner does before freeing it.
+    pub unsafe fn from_tree_with_owner(
+        tree: NonNull<NumericRangeTree>,
+        owner: Option<AliveToken>,
+        sctx: NonNull<ffi::RedisSearchCtx>,
+        filter: &'index NumericFilter,
+        field_ctx: &field::FieldFilterContext,
+    ) -> Vec<Self> {
         let field_index = match field_ctx.field {
             field::FieldMaskOrIndex::Index(index) => index,
             field::FieldMaskOrIndex::Mask(_) => {
@@ -665,6 +721,10 @@ impl<'index> NumericIteratorVariant<'index> {
 
                 // SAFETY: by 3.
                 let source = unsafe { RangeSource::numeric(tree, node) };
+                let source = match &owner {
+                    Some(owner) => source.with_owner(owner.clone()),
+                    None => source,
+                };
                 // SAFETY: 1. `reader` reads the range `node` holds.
                 unsafe {
                     Self::new(
