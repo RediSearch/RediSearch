@@ -1843,7 +1843,7 @@ macro_rules! union_common_tests {
             let first = union.read().expect("read failed").expect("doc 100");
             assert_eq!(first.doc_id, 100);
             assert_eq!(first.yielded_values.len(), 1);
-            let gathered = first.yielded_values.get(0).expect("one yielded value").value();
+            let gathered = first.yielded_values.get(0).expect("one yielded value").value().clone();
 
             let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
             let mut union =
@@ -1853,7 +1853,7 @@ macro_rules! union_common_tests {
             let current = union.current().expect("still on doc 100");
             assert_eq!(current.doc_id, 100);
             assert_eq!(current.yielded_values.len(), 1, "a quick union publishes a single child's yielded values");
-            assert_eq!(current.yielded_values.get(0).expect("one yielded value").value(), gathered);
+            assert_eq!(current.yielded_values.get(0).expect("one yielded value").value(), &gathered);
         }
 
         /// The yielded values a quick union gathered survive the settle that seeks a
@@ -1891,7 +1891,7 @@ macro_rules! union_common_tests {
             let current = resumed.current().expect("still on doc 20");
             assert_eq!(current.doc_id, 20);
             assert_eq!(current.yielded_values.len(), 1, "the yielded value must survive the settle");
-            assert_eq!(current.yielded_values.get(0).expect("one yielded value").value(), 0.5);
+            assert_eq!(current.yielded_values.get(0).expect("one yielded value").value(), &0.5.into());
         }
 
         /// When no child backs a quick union's document any more, it advances

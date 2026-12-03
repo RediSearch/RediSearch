@@ -7,9 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::ptr::NonNull;
+use std::{ptr::NonNull, rc::Rc};
 
-use index_result::RSIndexResult;
+use index_result::{RSIndexResult, SharedString, YieldedData, YieldedValues};
 use query_types::QueryNodeType;
 use rlookup::{RLookupKey, RLookupKeyHandle};
 use rqe_iterators::{
@@ -17,7 +17,7 @@ use rqe_iterators::{
     ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator,
     c2rust::CRQEIterator,
     index_load,
-    index_load::IndexLoad,
+    index_load::{IndexLoad, KeyBinding},
     score_bound::{BlockBound, MinCompetitiveScore},
     union_opaque::build_union,
 };
@@ -47,11 +47,14 @@ impl FakeKey {
     }
 }
 
-/// Bind `key` into `it`'s key slot, as pipeline construction does.
-fn bind<'index, I: RQEIterator<'index>>(it: &mut IndexLoad<'index, I>, key: &mut FakeKey) {
-    // SAFETY: the slot is the decorator's live heap cell, and nothing reads it
-    // while it is written.
-    unsafe { *it.key_slot() = key.as_ptr() };
+/// A binding with `key` already written into its slot, as pipeline
+/// construction does.
+fn bound(key: &mut FakeKey) -> Rc<KeyBinding<'static>> {
+    let binding = KeyBinding::new();
+    // SAFETY: the slot is the binding's live cell, and nothing reads it while
+    // it is written.
+    unsafe { *binding.key_slot() = key.as_ptr() };
+    binding
 }
 
 /// The single `(key, value)` yielded value `result` carries.
@@ -62,7 +65,10 @@ fn sole_yielded_value(result: &RSIndexResult<'_>) -> (*const ffi::RLookupKey, f6
     let key = entry
         .key()
         .expect("the yielded value must carry the bound key");
-    (key as *const _, entry.value())
+    let &YieldedData::Number(value) = entry.value() else {
+        panic!("expected a number, got {:?}", entry.value());
+    };
+    (key as *const _, value)
 }
 
 fn fake_key_ptr(key: &FakeKey) -> *const ffi::RLookupKey {
@@ -71,15 +77,17 @@ fn fake_key_ptr(key: &FakeKey) -> *const ffi::RLookupKey {
 
 #[test]
 fn reports_the_childs_type() {
-    let it = IndexLoad::new(Mock::new_with_values([1], [1.0]));
+    let it = IndexLoad::new(Mock::new_with_values([1], [1.0]), KeyBinding::new());
     assert_eq!(it.type_(), IteratorType::Mock);
 }
 
 #[test]
 fn read_attaches_each_hits_value() {
     let mut key = FakeKey::new();
-    let mut it = IndexLoad::new(Mock::new_with_values([2, 5, 9], [20.0, 50.0, 90.0]));
-    bind(&mut it, &mut key);
+    let it = IndexLoad::new(
+        Mock::new_with_values([2, 5, 9], [20.0, 50.0, 90.0]),
+        bound(&mut key),
+    );
     let mut it = ContractChecker::new(it);
 
     for (doc_id, value) in [(2, 20.0), (5, 50.0), (9, 90.0)] {
@@ -94,8 +102,10 @@ fn read_attaches_each_hits_value() {
 #[test]
 fn skip_to_attaches_found_and_not_found_hits() {
     let mut key = FakeKey::new();
-    let mut it = IndexLoad::new(Mock::new_with_values([2, 5, 9], [20.0, 50.0, 90.0]));
-    bind(&mut it, &mut key);
+    let it = IndexLoad::new(
+        Mock::new_with_values([2, 5, 9], [20.0, 50.0, 90.0]),
+        bound(&mut key),
+    );
     let mut it = ContractChecker::new(it);
 
     let Some(SkipToOutcome::Found(result)) = it.skip_to(5).unwrap() else {
@@ -116,8 +126,7 @@ fn skip_to_attaches_found_and_not_found_hits() {
 #[test]
 fn non_numeric_hit_pushes_nothing() {
     let mut key = FakeKey::new();
-    let mut it = IndexLoad::new(Mock::new([1]));
-    bind(&mut it, &mut key);
+    let mut it = IndexLoad::new(Mock::new([1]), bound(&mut key));
 
     let result = it.read().unwrap().unwrap();
     assert!(result.yielded_values().is_empty());
@@ -126,8 +135,10 @@ fn non_numeric_hit_pushes_nothing() {
 #[test]
 fn yielded_values_are_replaced_not_accumulated() {
     let mut key = FakeKey::new();
-    let mut it = IndexLoad::new(Mock::new_with_values([1, 2, 3], [1.0, 2.0, 3.0]));
-    bind(&mut it, &mut key);
+    let mut it = IndexLoad::new(
+        Mock::new_with_values([1, 2, 3], [1.0, 2.0, 3.0]),
+        bound(&mut key),
+    );
 
     // The child reuses its result across hits, as numeric readers do.
     for value in [1.0, 2.0, 3.0] {
@@ -147,8 +158,7 @@ fn value_comes_from_the_aggregate_child_that_matched() {
     ];
     let union = build_union(leaves, true, 20, QueryNodeType::Numeric, 1.0);
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
-    let mut it = IndexLoad::new(unsafe { CRQEIterator::new(union) });
-    bind(&mut it, &mut key);
+    let mut it = IndexLoad::new(unsafe { CRQEIterator::new(union) }, bound(&mut key));
 
     for (doc_id, value) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
         let result = it.read().unwrap().unwrap();
@@ -159,7 +169,10 @@ fn value_comes_from_the_aggregate_child_that_matched() {
 
 #[test]
 fn forwards_to_the_child() {
-    let mut it = ContractChecker::new(IndexLoad::new(Mock::new_with_values([3, 4], [3.0, 4.0])));
+    let mut it = ContractChecker::new(IndexLoad::new(
+        Mock::new_with_values([3, 4], [3.0, 4.0]),
+        KeyBinding::new(),
+    ));
     assert_eq!(it.num_estimated(), 2);
     assert_eq!(it.read().unwrap().unwrap().doc_id, 3);
     assert_eq!(it.last_doc_id(), 3);
@@ -177,8 +190,7 @@ fn resume_moved_reattaches() {
     let mut key = FakeKey::new();
     let child = Mock::new_with_values([1, 2, 3], [1.0, 2.0, 3.0]);
     let mut data = child.data();
-    let mut it = Box::new(IndexLoad::new(child));
-    bind(&mut it, &mut key);
+    let mut it = Box::new(IndexLoad::new(child, bound(&mut key)));
 
     // A parent takes the yielded values of the hit it consumed.
     let result = it.read().unwrap().unwrap();
@@ -197,7 +209,10 @@ fn resume_moved_reattaches() {
 fn resume_ok_keeps_position_and_allocation() {
     let mock_ctx = MockContext::new(0, 0);
     let guard = mock_ctx.spec_read();
-    let mut it = Box::new(IndexLoad::new(Mock::new_with_values([1, 2], [1.0, 2.0])));
+    let mut it = Box::new(IndexLoad::new(
+        Mock::new_with_values([1, 2], [1.0, 2.0]),
+        KeyBinding::new(),
+    ));
     assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
     let address = &*it as *const _ as usize;
 
@@ -220,8 +235,10 @@ fn type_erased_child_round_trips_in_place() {
     let mut key = FakeKey::new();
     let child = Mock::new_with_values([1, 2, 3], [1.0, 2.0, 3.0]);
     let mut data = child.data();
-    let mut it = Box::new(IndexLoad::new(TypeErasedRQEIterator::new(Box::new(child))));
-    bind(&mut it, &mut key);
+    let mut it = Box::new(IndexLoad::new(
+        TypeErasedRQEIterator::new(Box::new(child)),
+        bound(&mut key),
+    ));
     assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
     let address = &*it as *const _ as usize;
 
@@ -252,10 +269,11 @@ fn resume_aborted_frees_the_decorator() {
         key_ptr: std::ptr::null_mut(),
         is_valid: true,
     };
-    let mut it = Box::new(IndexLoad::new(child));
+    let binding = KeyBinding::new();
     // SAFETY: (1) `handle` outlives `it`, no handle was attached before, and
     // nothing else borrows `handle` while `it` is dropped.
-    unsafe { it.set_handle(Some(NonNull::from(&mut handle))) };
+    unsafe { binding.set_handle(Some(NonNull::from(&mut handle))) };
+    let it = Box::new(IndexLoad::new(child, binding));
 
     assert!(matches!(
         it.suspend().resume(&guard).unwrap(),
@@ -279,9 +297,10 @@ fn resume_error_frees_the_decorator() {
         key_ptr: std::ptr::null_mut(),
         is_valid: true,
     };
-    let mut it = Box::new(IndexLoad::new(child));
+    let binding = KeyBinding::new();
     // SAFETY: (1) as in `resume_aborted_frees_the_decorator`.
-    unsafe { it.set_handle(Some(NonNull::from(&mut handle))) };
+    unsafe { binding.set_handle(Some(NonNull::from(&mut handle))) };
+    let it = Box::new(IndexLoad::new(child, binding));
 
     assert!(matches!(
         it.suspend().resume(&guard),
@@ -295,10 +314,13 @@ fn resume_error_frees_the_decorator() {
 
 #[test]
 fn forwards_score_bounds_to_the_child() {
-    let it = IndexLoad::new(Blocked::new(vec![
-        Block::tight(&[(1, 3.0), (2, 5.0)]),
-        Block::loose(&[(7, 1.0)], 4.0),
-    ]));
+    let it = IndexLoad::new(
+        Blocked::new(vec![
+            Block::tight(&[(1, 3.0), (2, 5.0)]),
+            Block::loose(&[(7, 1.0)], 4.0),
+        ]),
+        KeyBinding::new(),
+    );
     let mut it = ContractChecker::new(it);
     assert!(it.reports_score_bounds());
 
@@ -332,7 +354,7 @@ fn intersection_sort_weight_through_the_c_abi() {
     let union = build_union(leaves, false, 20, QueryNodeType::Union, 1.0);
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
     let child = unsafe { CRQEIterator::new(union) };
-    let decorator = IndexLoad::new(child);
+    let decorator = IndexLoad::new(child, KeyBinding::new());
     // SAFETY: (1)–(4) `boxed_new` returns a valid, owning iterator handle.
     let it = unsafe { CRQEIterator::new(index_load::boxed_new(decorator)) };
 
@@ -346,10 +368,10 @@ fn intersection_sort_weight_through_the_c_abi() {
 /// key is written. The slot must survive that move.
 #[test]
 fn profiling_does_not_wrap_the_child_again() {
-    let decorator = IndexLoad::new(CRQEIterator::from_rust_leaf(Mock::new_with_values(
-        [4],
-        [40.0],
-    )));
+    let decorator = IndexLoad::new(
+        CRQEIterator::from_rust_leaf(Mock::new_with_values([4], [40.0])),
+        KeyBinding::new(),
+    );
     // SAFETY: (1)–(4) `boxed_new` returns a valid, owning iterator handle.
     let decorator = unsafe { CRQEIterator::new(index_load::boxed_new(decorator)) };
 
@@ -360,17 +382,18 @@ fn profiling_does_not_wrap_the_child_again() {
 #[test]
 fn key_slot_survives_profiling() {
     let mut key = FakeKey::new();
-    let mut decorator = IndexLoad::new(CRQEIterator::from_rust_leaf(Mock::new_with_values(
-        [4],
-        [40.0],
-    )));
+    let binding = KeyBinding::new();
     let mut handle = RLookupKeyHandle {
-        key_ptr: decorator.key_slot(),
+        key_ptr: binding.key_slot(),
         is_valid: true,
     };
     // SAFETY: (1) `handle` outlives the iterator, no handle was attached
     // before, and nothing else borrows `handle` while the iterator is dropped.
-    unsafe { decorator.set_handle(Some(NonNull::from(&mut handle))) };
+    unsafe { binding.set_handle(Some(NonNull::from(&mut handle))) };
+    let decorator = IndexLoad::new(
+        CRQEIterator::from_rust_leaf(Mock::new_with_values([4], [40.0])),
+        binding,
+    );
     let header = index_load::boxed_new(decorator);
 
     // SAFETY: (1)–(4) `header` is a valid, owning iterator handle.
@@ -393,8 +416,7 @@ fn key_slot_survives_profiling() {
 #[test]
 fn read_with_threshold_attaches() {
     let mut key = FakeKey::new();
-    let mut it = IndexLoad::new(Mock::new_with_values([1], [5.0]));
-    bind(&mut it, &mut key);
+    let mut it = IndexLoad::new(Mock::new_with_values([1], [5.0]), bound(&mut key));
 
     let threshold = MinCompetitiveScore::new(1.0).expect("a finite threshold applies");
     let result = it.read_with_threshold(threshold).unwrap().unwrap();
@@ -406,11 +428,10 @@ fn read_with_threshold_attaches() {
 /// when it read that document must survive the rebuild, although the loading
 /// child itself reports no move and pushes nothing again.
 fn union_over_loading_child(key: &mut FakeKey, sibling_outcome: MockResumeResult) -> CRQEIterator {
-    let mut loading = IndexLoad::new(CRQEIterator::from_rust_leaf(Mock::new_with_values(
-        [1, 2],
-        [10.0, 20.0],
-    )));
-    bind(&mut loading, key);
+    let loading = IndexLoad::new(
+        CRQEIterator::from_rust_leaf(Mock::new_with_values([1, 2], [10.0, 20.0])),
+        bound(key),
+    );
     let sibling = Mock::new([1, 3]);
     sibling.data().set_resume_result(sibling_outcome);
     // SAFETY: (1)–(4) `boxed_new` returns a valid, owning iterator handle.
@@ -439,4 +460,199 @@ fn union_keeps_the_value_when_a_sibling_changes_on_resume(
     let result = it.current().unwrap();
     assert_eq!(result.doc_id, 1);
     assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), 10.0));
+}
+
+#[test]
+fn shared_string_holds_its_bytes() {
+    let string = index_load::shared_string(b"tag\xff".to_vec());
+    assert_eq!(string.as_bytes(), b"tag\xff");
+}
+
+#[test]
+fn shared_string_clone_shares_the_allocation() {
+    let string = index_load::shared_string(b"red".to_vec());
+    let clone = string.clone();
+    assert_eq!(string.as_bytes().as_ptr(), clone.as_bytes().as_ptr());
+    drop(string);
+    assert_eq!(clone.as_bytes(), b"red", "the clone keeps the value alive");
+}
+
+#[test]
+fn string_values_compare_by_content() {
+    let red = YieldedData::String(index_load::shared_string(b"red".to_vec()));
+    let other_red = YieldedData::String(index_load::shared_string(b"red".to_vec()));
+    let blue = YieldedData::String(index_load::shared_string(b"blue".to_vec()));
+
+    assert_eq!(
+        red, other_red,
+        "separate allocations of one value are equal"
+    );
+    assert_ne!(red, blue);
+    assert_ne!(red, YieldedData::Number(0.0));
+}
+
+#[test]
+fn yielded_values_clone_and_reset_share_and_release_strings() {
+    let mut values = YieldedValues::new();
+    values.push_without_key(YieldedData::String(index_load::shared_string(
+        b"red".to_vec(),
+    )));
+
+    let cloned = values.clone();
+    assert_eq!(values, cloned);
+    values.reset();
+    drop(cloned);
+    // Miri reports a leaked or doubly released string.
+}
+
+/// The single value `result` yields, which must be a tag under `key`.
+fn sole_tag(result: &RSIndexResult<'_>, key: &FakeKey) -> Vec<u8> {
+    let values = result.yielded_values();
+    assert_eq!(values.len(), 1, "expected exactly one yielded value");
+    let entry = values.get(0).unwrap();
+    assert_eq!(
+        entry.key().map(|key| key as *const _),
+        Some(fake_key_ptr(key))
+    );
+    let YieldedData::String(tag) = entry.value() else {
+        panic!("expected a tag, got {:?}", entry.value());
+    };
+    tag.as_bytes().to_vec()
+}
+
+/// A reader of the tag `value` decorated to load it under `binding`'s key, as
+/// a TAG clause decorates each of its readers.
+fn tag_reader<'index, I: RQEIterator<'index>>(
+    child: I,
+    binding: Rc<KeyBinding<'index>>,
+    value: &[u8],
+) -> IndexLoad<'index, I, SharedString> {
+    IndexLoad::with_source(child, binding, index_load::shared_string(value.to_vec()))
+}
+
+#[test]
+fn tag_source_attaches_its_tag_on_reads_and_skips() {
+    let mut key = FakeKey::new();
+    let mut it = ContractChecker::new(tag_reader(Mock::new([2, 5, 9]), bound(&mut key), b"red"));
+
+    assert_eq!(sole_tag(it.read().unwrap().unwrap(), &key), b"red");
+    let Some(SkipToOutcome::Found(result)) = it.skip_to(5).unwrap() else {
+        panic!("doc 5 is in the child");
+    };
+    assert_eq!(sole_tag(result, &key), b"red");
+    let Some(SkipToOutcome::NotFound(result)) = it.skip_to(7).unwrap() else {
+        panic!("doc 9 follows doc 7");
+    };
+    assert_eq!(sole_tag(result, &key), b"red");
+}
+
+/// Each hit holds a clone of the decorator's one string rather than a copy.
+#[test]
+fn tag_hits_share_one_string() {
+    let mut key = FakeKey::new();
+    let mut it = tag_reader(Mock::new([1, 2]), bound(&mut key), b"red");
+    let mut tag_bytes = || {
+        let result = it.read().unwrap().unwrap();
+        let YieldedData::String(tag) = result.yielded_values().get(0).unwrap().value() else {
+            panic!("expected a tag");
+        };
+        tag.as_bytes().as_ptr()
+    };
+    assert_eq!(tag_bytes(), tag_bytes());
+}
+
+/// The shape a loading TAG clause builds: a full union of readers sharing one
+/// binding. A document under both values carries both tags under the one key,
+/// and the handle stays valid until the last reader is freed.
+#[test]
+fn readers_of_one_clause_share_the_binding() {
+    let mut key = FakeKey::new();
+    let binding = KeyBinding::new();
+    let mut handle = RLookupKeyHandle {
+        key_ptr: binding.key_slot(),
+        is_valid: true,
+    };
+    // SAFETY: (1) `handle` outlives the binding, no handle was attached before,
+    // and nothing else borrows `handle` while the binding is dropped.
+    unsafe { binding.set_handle(Some(NonNull::from(&mut handle))) };
+    let reader = |docs, value: &[u8]| {
+        let child = CRQEIterator::from_rust_leaf(Mock::new(docs));
+        let reader = tag_reader(child, binding.clone(), value);
+        // SAFETY: (1)–(4) `boxed_new` returns a valid, owning iterator handle.
+        unsafe { CRQEIterator::new(index_load::boxed_new(reader)) }
+    };
+    let readers = vec![reader([1, 3], b"red"), reader([2, 3], b"blue")];
+    // SAFETY: the handle is valid, so `key_ptr` points at the live slot, and
+    // nothing reads it while it is written.
+    unsafe { *handle.key_ptr = key.as_ptr() };
+    drop(binding);
+    let union = build_union(readers, false, 20, QueryNodeType::Tag, 1.0);
+    // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
+    let mut it = unsafe { CRQEIterator::new(union) };
+
+    for (doc_id, tags) in [
+        (1, vec![&b"red"[..]]),
+        (2, vec![b"blue"]),
+        (3, vec![b"blue", b"red"]),
+    ] {
+        let result = it.read().unwrap().unwrap();
+        assert_eq!(result.doc_id, doc_id);
+        let mut loaded = result
+            .yielded_values()
+            .iter()
+            .map(|entry| {
+                assert_eq!(
+                    entry.key().map(|key| key as *const _),
+                    Some(fake_key_ptr(&key))
+                );
+                let YieldedData::String(tag) = entry.value() else {
+                    panic!("expected a tag, got {:?}", entry.value());
+                };
+                tag.as_bytes().to_vec()
+            })
+            .collect::<Vec<_>>();
+        loaded.sort();
+        assert_eq!(loaded, tags, "doc {doc_id}");
+    }
+    assert!(handle.is_valid, "the readers still hold the binding");
+    drop(it);
+    assert!(!handle.is_valid, "the last reader invalidates the handle");
+}
+
+#[test]
+fn tag_resume_moved_reattaches() {
+    let mock_ctx = MockContext::new(0, 0);
+    let guard = mock_ctx.spec_read();
+    let mut key = FakeKey::new();
+    let child = Mock::new([1, 2, 3]);
+    let mut data = child.data();
+    let mut it = Box::new(tag_reader(child, bound(&mut key), b"red"));
+
+    // A parent takes the yielded values of the hit it consumed.
+    let result = it.read().unwrap().unwrap();
+    drop(std::mem::take(result.yielded_values_mut()));
+
+    data.set_resume_result(MockResumeResult::Move);
+    let ResumeOutcome::Moved(mut it) = it.suspend().resume(&guard).unwrap() else {
+        panic!("the child moved onto doc 2");
+    };
+    let result = it.current().unwrap();
+    assert_eq!(result.doc_id, 2);
+    assert_eq!(sole_tag(result, &key), b"red");
+}
+
+/// A resume that tears the decorator down drops its string with it.
+#[test]
+fn tag_resume_aborted_frees_the_string() {
+    let mock_ctx = MockContext::new(0, 0);
+    let guard = mock_ctx.spec_read();
+    let child = Mock::new([1]);
+    child.data().set_resume_result(MockResumeResult::Abort);
+    let it = Box::new(tag_reader(child, KeyBinding::new(), b"red"));
+
+    assert!(matches!(
+        it.suspend().resume(&guard).unwrap(),
+        ResumeOutcome::Aborted
+    ));
+    // Miri reports the string leaked otherwise.
 }

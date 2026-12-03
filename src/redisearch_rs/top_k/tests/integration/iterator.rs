@@ -1604,7 +1604,7 @@ fn batches_trim_deep_results_preserves_child_yielded_values() {
 
     let mut emitted = Vec::new();
     while let Some(r) = it.read().unwrap() {
-        let value = r.yielded_values().get(0).map(|m| m.value());
+        let value = r.yielded_values().get(0).map(|m| m.value().clone());
         emitted.push((r.doc_id, r.freq, r.field_mask, value));
     }
 
@@ -1613,8 +1613,8 @@ fn batches_trim_deep_results_preserves_child_yielded_values() {
     assert_eq!(
         emitted,
         vec![
-            (2, 0, RS_FIELDMASK_ALL, Some(42.0)),
-            (1, 0, RS_FIELDMASK_ALL, Some(42.0))
+            (2, 0, RS_FIELDMASK_ALL, Some(42.0.into())),
+            (1, 0, RS_FIELDMASK_ALL, Some(42.0.into()))
         ]
     );
 }

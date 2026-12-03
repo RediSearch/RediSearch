@@ -19,7 +19,7 @@
 use std::{collections::HashSet, num::NonZeroUsize, ptr, ptr::NonNull};
 
 use ffi::{RLookupKey, t_docId};
-use index_result::{RSIndexResult, RSResultKind};
+use index_result::{RSIndexResult, RSResultKind, YieldedData};
 use rqe_iterators::{
     Empty, ExpirationChecker, IdList, NoOpChecker, RQEIterator, RQEIteratorBoxed,
     RQESuspendedIterator, ResumeOutcome,
@@ -482,7 +482,7 @@ fn attach_yielded_score_appends_when_absent() {
     assert_eq!(result.yielded_values.len(), 2);
     assert_eq!(
         result.yielded_values.find_by_key_mut(&own).unwrap().value(),
-        42.0
+        &42.0.into()
     );
     assert_eq!(
         result
@@ -490,7 +490,7 @@ fn attach_yielded_score_appends_when_absent() {
             .find_by_key_mut(&foreign)
             .unwrap()
             .value(),
-        7.0
+        &7.0.into()
     );
 }
 
@@ -517,7 +517,7 @@ fn attach_yielded_score_overwrites_in_place() {
     assert_eq!(result.yielded_values.len(), 1);
     assert_eq!(
         result.yielded_values.find_by_key_mut(&own).unwrap().value(),
-        99.0
+        &99.0.into()
     );
 }
 
@@ -581,11 +581,14 @@ fn trimmed_shared_key_yields(mode: TopKMode) -> Vec<(t_docId, f64, Option<f64>)>
             "the score must land on the child's entry, not beside it"
         );
         let payload = result.as_numeric();
-        let value = result
+        let &YieldedData::Number(value) = result
             .yielded_values
             .find_by_key_mut(&lookup_key)
             .unwrap()
-            .value();
+            .value()
+        else {
+            panic!("the score is a number");
+        };
         emitted.push((result.doc_id, value, payload));
     }
 
