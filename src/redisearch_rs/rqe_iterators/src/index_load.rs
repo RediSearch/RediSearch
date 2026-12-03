@@ -27,7 +27,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     boxed::{
         ResumeSlotOutcome, assert_layout_compatible, finish_resume_in_place,
         resume_child_slot_in_place, suspend_child_slot_in_place,
@@ -203,24 +203,6 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for IndexLoad<'index, I
 
     fn at_eof(&self) -> bool {
         self.child.at_eof()
-    }
-
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        let key = self.binding.key.get();
-        Ok(match self.child.revalidate(spec)? {
-            RQEValidateStatus::Moved {
-                current: Some(result),
-            } => {
-                attach(result, key);
-                RQEValidateStatus::Moved {
-                    current: Some(result),
-                }
-            }
-            status => status,
-        })
     }
 
     #[inline(always)]

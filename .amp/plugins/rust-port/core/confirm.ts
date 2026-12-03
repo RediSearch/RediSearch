@@ -73,7 +73,7 @@ const no = (outcome: string): Trial => ({ confirmed: false, outcome });
 export async function withPatch(
   run: CheckEnv,
   patch: string,
-  checks: Check[],
+  checks: Check[][],
 ): Promise<CheckResult[] | string> {
   const text = patch.endsWith('\n') ? patch : `${patch}\n`;
   if (!(await run.vcs.applyPatch(text))) return 'its patch does not apply';
@@ -93,8 +93,8 @@ export async function runReproduction(run: CheckEnv, repro: Repro, kind: string)
   const text = await readFile(join(run.root, repro.path), 'utf8').catch(() => undefined);
   const present = text !== undefined && added.length > 0 && added.every((l) => text.includes(l));
   return present
-    ? (await runChecks(run, check))[0]
-    : withPatch(run, repro.patch, check).then((r) => (typeof r === 'string' ? r : r[0]));
+    ? (await runChecks(run, [check]))[0]
+    : withPatch(run, repro.patch, [check]).then((r) => (typeof r === 'string' ? r : r[0]));
 }
 
 /**
@@ -113,7 +113,7 @@ async function confirmReproduction(
     return no(`its patch must add ${repro.path} and touch only test sources`);
   if (!rules.isTestCommand(repro.command))
     return no(`its command must be one of ${runnerList(rules)}`);
-  const [before] = await runChecks(run, [{ kind: `repro-${n}-before`, command: repro.command }]);
+  const [before] = await runChecks(run, [[{ kind: `repro-${n}-before`, command: repro.command }]]);
   if (before.exitCode !== 0) return no(`its command fails without the test (${before.log})`);
   const after = await runReproduction(run, repro, `repro-${n}`);
   if (typeof after === 'string') return no(after);
@@ -162,7 +162,7 @@ async function confirmDeletion(
   if (net <= 0 || (await deletesTests(rules, patch, read)))
     return no('its patch must remove more than it adds, outside tests');
   const checks = tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` }));
-  const results = await withPatch(run, patch, checks);
+  const results = await withPatch(run, patch, [checks]);
   if (typeof results === 'string') return no(results);
   const failed = results.find((r) => r.problem);
   if (failed) return no(`\`${failed.command}\` fails without it`);

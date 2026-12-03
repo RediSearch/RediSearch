@@ -21,7 +21,7 @@ use crate::union::{
 };
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place},
 };
 use index_spec::IndexSpecReadGuard;
@@ -63,10 +63,9 @@ impl<I> std::ops::DerefMut for IndexedChild<I> {
 /// Rebuilds a union's borrowed entries for the document `result` describes,
 /// when no child changed position since the aggregate was built.
 ///
-/// Shared by [`RQEIterator::revalidate`] and
-/// [`resume`](RQESuspendedIterator::resume), on the exit that publishes the
-/// aggregate without a settle behind it: there, taking each child mutably to
-/// revalidate or resume it has invalidated the entries borrowed from it.
+/// Used by [`resume`](RQESuspendedIterator::resume), on the exit that publishes
+/// the aggregate without a settle behind it: there, taking each child mutably
+/// to resume it has invalidated the entries borrowed from it.
 ///
 /// Children are offered in slot order, the order the read path scans them in,
 /// so a full union's entries come back as
@@ -265,30 +264,9 @@ where
     /// Settles the union's position after its children have moved, and reports where
     /// that leaves it.
     ///
-    /// [`rebuild_unchanged_entries`] on the active union, for the exit of
-    /// [`revalidate`](RQEIterator::revalidate) where no child changed.
-    fn refresh_aggregate(&mut self) -> RebuildOutcome {
-        // SAFETY: the two `Ref` modes of `RawIndexResult` are layout-identical
-        // (the const proof in `index_result`'s core), and viewing the result as
-        // suspended only weakens its pointers. The rebuild derives every entry
-        // afresh from a live borrow of a child this union owns for `'index`, and
-        // nothing takes `&mut` to a child before the result is read back as
-        // active, so the entries are as valid as `push_borrowed` would make
-        // them. `self.result` is a field disjoint from `self.children`.
-        let result =
-            unsafe { &mut *(&raw mut self.result).cast::<RawIndexResult<'index, Suspended>>() };
-        rebuild_unchanged_entries::<_, QUICK_EXIT>(result, &mut self.children)
-    }
-
-    /// The single place that decides a union's post-change position, shared by
-    /// [`RQEIterator::revalidate`] and
-    /// [`RQESuspendedIterator::resume`] so the two
-    /// cannot drift apart — the legacy and the `Box<Self>` path must make the same
-    /// re-seek and moved-versus-unchanged decisions, and a divergence between them is a
-    /// bug. Each caller re-admits every child first (`num_active = children.len()`),
-    /// because removing an aborted child invalidates the active/parked partition —
-    /// not because a parked child can come back. The scan below re-parks the ones
-    /// that are still exhausted.
+    /// Called by [`RQESuspendedIterator::resume`] after re-admitting every child
+    /// (`num_active = children.len()`), since removing an aborted child invalidates the
+    /// active/parked split. The scan below re-parks the ones still exhausted.
     ///
     /// `original_last_doc_id` is the position the union held before the children moved.
     fn settle_after_children_changed(
@@ -324,25 +302,22 @@ where
         // Every remaining child is at EOF.
         if self.num_active == 0 {
             self.is_eof = true;
-            return Ok(SettleOutcome::Eof);
+            return Ok(SettleOutcome::Moved);
         }
 
         // A minimum *behind* the union is not a position to move to — adopting it
         // would replay documents, because a reported move has the caller emit
         // `current` in place of a read and the read after that resumes from there.
-        // A move is forward by contract, and `Not::revalidate` asserts that of its
+        // A move is forward by contract, and `Not`'s resume asserts that of its
         // child — which is where a `QUICK_EXIT` union usually sits.
         //
         // With `QUICK_EXIT` this is the mode's own early return, and routine:
         // `skip_to_quick` stops on the first exact match, so a later sibling keeps
         // an earlier round's id, or answers 0 having never been read at all.
         //
-        // A full union cannot get here: `advance_and_find_min` leaves no active
-        // child behind the union, and exhaustion is terminal across a revalidation
-        // *and* a resume (see [`RQEIterator::at_eof`]), so a child dropped on EOF
-        // cannot re-enter the active set behind us on either path. Asserted rather
-        // than compensated for — the recovery below is quick mode's, and a full
-        // union arriving in it means a child is broken.
+        // A full union cannot get here: `advance_and_find_min` leaves no active child
+        // behind the union, and exhaustion is terminal (see [`RQEIterator::at_eof`]).
+        // Asserted, since the recovery below is quick mode's.
         if min_doc_id < original_last_doc_id {
             debug_assert!(
                 QUICK_EXIT,
@@ -430,7 +405,7 @@ where
             // Seeking the laggers forward can run the union out of documents.
             if self.num_active == 0 {
                 self.is_eof = true;
-                return Ok(SettleOutcome::Eof);
+                return Ok(SettleOutcome::Moved);
             }
 
             // Every active child now sits at or past the abandoned position, so
@@ -514,14 +489,9 @@ where
     /// Returns the minimum doc_id among active children, or `DocId::MAX` if all are exhausted.
     ///
     /// Only [`Self::read_full`] calls this, so no child can be *behind* `current_id`:
-    /// full-mode [`read`](RQEIterator::read)/[`skip_to`](RQEIterator::skip_to)
-    /// advance every active child, and neither
-    /// [`revalidate`](RQEIterator::revalidate) nor
-    /// [`resume`](RQESuspendedIterator::resume) can leave one behind the union — a child dropped
-    /// on EOF stays dropped, since exhaustion is terminal
-    /// ([`at_eof`](RQEIterator::at_eof)). A child behind would become the minimum
-    /// and hand back a document already delivered, so the invariant is asserted
-    /// rather than handled.
+    /// full-mode [`read`](RQEIterator::read)/[`skip_to`](RQEIterator::skip_to) advance
+    /// every active child, and exhaustion is terminal ([`at_eof`](RQEIterator::at_eof)).
+    /// A child behind would replay a delivered document, so this is asserted.
     fn advance_and_find_min(&mut self, current_id: DocId) -> Result<DocId, RQEIteratorError> {
         if QUICK_EXIT {
             panic!("a quick union reads through skip_to instead");
@@ -898,79 +868,6 @@ where
         self.is_eof
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // Already at EOF - nothing to do
-        if self.is_eof {
-            return Ok(RQEValidateStatus::Ok);
-        }
-
-        let original_last_doc_id = self.last_doc_id();
-        let mut any_change = false;
-
-        // Revalidate ALL children (including exhausted ones past num_active) and remove aborted ones.
-        // The exhausted ones still hold index references, and an aborted one has to go either way —
-        // but they cannot come back active, since exhaustion is terminal (see
-        // [`RQEIterator::at_eof`]).
-        // We use index-based iteration because we need to remove elements while iterating.
-        let mut i = 0;
-        while i < self.children.len() {
-            match self.children[i].revalidate(spec)? {
-                RQEValidateStatus::Aborted => {
-                    // Remove aborted child using swap_remove for O(1) removal.
-                    // Order doesn't matter for union iteration.
-                    self.children.swap_remove(i);
-                    any_change = true;
-                    // Don't increment i - the swapped element needs to be checked
-                }
-                RQEValidateStatus::Moved { .. } => {
-                    any_change = true;
-                    i += 1;
-                }
-                RQEValidateStatus::Ok => {
-                    i += 1;
-                }
-            }
-        }
-
-        // If all children aborted, we abort too (union of nothing is nothing)
-        if self.children.is_empty() {
-            self.is_eof = true;
-            return Ok(RQEValidateStatus::Aborted);
-        }
-
-        // Both the rebuild below and the settle rebuild the aggregate in place.
-        if !result_is_borrowed_union(&self.result) {
-            return Ok(RQEValidateStatus::Aborted);
-        }
-
-        // Nothing moved or aborted: the children still sit on the positions the
-        // aggregate describes, so it stands, with its entries derived afresh.
-        if !any_change {
-            let rebuilt = self.refresh_aggregate();
-            debug_assert_ne!(
-                rebuilt,
-                RebuildOutcome::Unbacked,
-                "a union whose children all revalidated unchanged cannot lose its aggregate",
-            );
-            if rebuilt == RebuildOutcome::Unbacked {
-                return Ok(RQEValidateStatus::Aborted);
-            }
-            return Ok(RQEValidateStatus::Ok);
-        }
-
-        // Removing an aborted child pulls an arbitrary other one into its slot, so
-        // the active/parked split no longer describes anything: rebuild it from
-        // scratch and let the settle re-park the children that are still exhausted.
-        self.num_active = self.children.len();
-
-        Ok(self
-            .settle_after_children_changed(original_last_doc_id)?
-            .into_validate_status(&mut self.result))
-    }
-
     #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::Union
@@ -1046,9 +943,8 @@ where
             return Ok(ResumeOutcome::Aborted);
         }
 
-        // The pre-resume position, read off the suspended form. Unlike
-        // `revalidate` there is no is-EOF return before the walk: the suspended
-        // children must be transitioned regardless of the outcome.
+        // The pre-resume position. No early return for a spent union: every
+        // suspended child must be transitioned regardless.
         let original_last_doc_id = self.result.doc_id;
 
         let raw = Box::into_raw(self);
@@ -1056,7 +952,7 @@ where
         // Resume every child *in place*, including the exhausted tail past
         // `num_active`: the cast below retypes the whole buffer, and [`rewind`]
         // re-admits exhausted children, so none may be left suspended. Aborted
-        // children are removed, as in `revalidate`.
+        // children are removed.
         //
         // [`rewind`]: RQEIterator::rewind
         //
@@ -1113,16 +1009,14 @@ where
             // a valid `S::Resumed<'a>` on `Unchanged`/`Moved`, and consumes it on
             // `Aborted`/`Err`.
             //
-            // An `Err` returns through `?`, dropping `shell` — even for a spent
-            // union, which `revalidate` would report `Ok` without asking any
-            // child: the child was consumed, so there is no union left to hand
-            // back. Pinned by `resume_of_a_spent_union_surfaces_a_child_error`.
+            // An `Err` returns through `?`, dropping `shell`, even for a spent union:
+            // the child was consumed. Pinned by
+            // `resume_of_a_spent_union_surfaces_a_child_error`.
             match unsafe { resume_child_slot_in_place(inner, guard) }? {
                 ResumeSlotOutcome::Unchanged => {}
                 ResumeSlotOutcome::Moved => any_change = true,
                 ResumeSlotOutcome::Aborted => {
-                    // Dropped from the union, as `revalidate` drops an aborted
-                    // child; the hole is compacted over by later survivors.
+                    // Dropped; later survivors compact over the hole.
                     any_change = true;
                     continue;
                 }
@@ -1148,7 +1042,7 @@ where
         // laggers before rebuilding the aggregate itself, which would leave any
         // entry derived here stale, so those paths only clear the records.
         // `freq` and `field_mask` are left for the same rebuild to reset; the
-        // settle's `Eof` exit publishes no `current()` to read them.
+        // settle's EOF exits publish no `current()` to read them.
         //
         // Where it does run, every survivor is offered, including any parked
         // past `num_active`: the rebuild asks each child where it sits, so
@@ -1210,20 +1104,15 @@ where
         // Aborted children shrank the vec; the active region cannot outgrow it.
         active.num_active = active.num_active.min(active.children.len());
 
-        // From here on, mirror `revalidate` decision for decision, in the same
-        // order: a spent union stays spent whatever its children report. Unlike
-        // `revalidate`, its aborted children are already gone, which a later
-        // `rewind` can observe — deliberately, since their state is
-        // unrecoverable. Pinned by
-        // `resume_of_a_spent_union_drops_children_that_revalidate_would_rewind`.
+        // A spent union stays spent whatever its children report. Its aborted
+        // children stay gone after a `rewind`. Pinned by
+        // `resume_of_a_spent_union_drops_an_aborting_child`.
         if active.is_eof {
             return Ok(ResumeOutcome::Ok(active));
         }
 
         // All children aborted → the union aborts (a union of nothing is
-        // nothing). `revalidate` also sets `is_eof` before reporting `Aborted`;
-        // here the box is dropped instead of handed back, so the flag has no
-        // observer.
+        // nothing). `is_eof` is left alone, as the box is dropped.
         if active.children.is_empty() {
             return Ok(ResumeOutcome::Aborted);
         }
@@ -1247,11 +1136,8 @@ where
             return Ok(ResumeOutcome::Ok(active));
         }
 
-        // As in `revalidate`: the compaction over an aborted child moved survivors
-        // between the active region and the parked tail, so the split describes
-        // nothing until it is rebuilt. The settle re-parks the children that are
-        // still exhausted — every one that was, since resume cannot revive them —
-        // and re-derives the union's position.
+        // Compaction over an aborted child moved survivors between the active region and
+        // the parked tail, so re-admit all of them; the settle re-parks the exhausted ones.
         active.num_active = active.children.len();
         let settled = active.settle_after_children_changed(original_last_doc_id)?;
         Ok(settled.into_resume_outcome(active))

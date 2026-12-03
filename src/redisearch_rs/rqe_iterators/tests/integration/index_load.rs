@@ -14,7 +14,7 @@ use query_types::QueryNodeType;
 use rlookup::{RLookupKey, RLookupKeyHandle};
 use rqe_iterators::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator,
+    ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator,
     c2rust::CRQEIterator,
     index_load,
     index_load::IndexLoad,
@@ -27,7 +27,7 @@ use rqe_iterators_test_utils::{
 use rstest::rstest;
 
 use crate::utils::{
-    Mock, MockIteratorError, MockRevalidateResult,
+    Mock, MockIteratorError, MockResumeResult,
     blocked::{Block, Blocked},
 };
 
@@ -171,27 +171,6 @@ fn forwards_to_the_child() {
 }
 
 #[test]
-fn revalidate_moved_reattaches() {
-    let mock_ctx = MockContext::new(0, 0);
-    let mut key = FakeKey::new();
-    let child = Mock::new_with_values([1, 2, 3], [1.0, 2.0, 3.0]);
-    let mut data = child.data();
-    let mut it = IndexLoad::new(child);
-    bind(&mut it, &mut key);
-
-    assert!(it.read().unwrap().is_some());
-    data.set_revalidate_result(MockRevalidateResult::Move);
-    let RQEValidateStatus::Moved {
-        current: Some(result),
-    } = it.revalidate(&mock_ctx.spec_read()).unwrap()
-    else {
-        panic!("the child moved onto doc 2");
-    };
-    assert_eq!(result.doc_id, 2);
-    assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), 2.0));
-}
-
-#[test]
 fn resume_moved_reattaches() {
     let mock_ctx = MockContext::new(0, 0);
     let guard = mock_ctx.spec_read();
@@ -205,7 +184,7 @@ fn resume_moved_reattaches() {
     let result = it.read().unwrap().unwrap();
     drop(std::mem::take(result.yielded_values_mut()));
 
-    data.set_revalidate_result(MockRevalidateResult::Move);
+    data.set_resume_result(MockResumeResult::Move);
     let ResumeOutcome::Moved(mut it) = it.suspend().resume(&guard).unwrap() else {
         panic!("the child moved onto doc 2");
     };
@@ -252,7 +231,7 @@ fn type_erased_child_round_trips_in_place() {
     assert_eq!(&*it as *const _ as usize, address);
     assert_eq!(it.current().unwrap().doc_id, 1);
 
-    data.set_revalidate_result(MockRevalidateResult::Move);
+    data.set_resume_result(MockResumeResult::Move);
     let ResumeOutcome::Moved(mut it) = it.suspend().resume(&guard).unwrap() else {
         panic!("the child moved onto doc 2");
     };
@@ -268,9 +247,7 @@ fn resume_aborted_frees_the_decorator() {
     let mock_ctx = MockContext::new(0, 0);
     let guard = mock_ctx.spec_read();
     let child = Mock::new_with_values([1], [1.0]);
-    child
-        .data()
-        .set_revalidate_result(MockRevalidateResult::Abort);
+    child.data().set_resume_result(MockResumeResult::Abort);
     let mut handle = RLookupKeyHandle {
         key_ptr: std::ptr::null_mut(),
         is_valid: true,
@@ -428,17 +405,14 @@ fn read_with_threshold_attaches() {
 /// revalidation stays on its document. The value it took from the loading child
 /// when it read that document must survive the rebuild, although the loading
 /// child itself reports no move and pushes nothing again.
-fn union_over_loading_child(
-    key: &mut FakeKey,
-    sibling_outcome: MockRevalidateResult,
-) -> CRQEIterator {
+fn union_over_loading_child(key: &mut FakeKey, sibling_outcome: MockResumeResult) -> CRQEIterator {
     let mut loading = IndexLoad::new(CRQEIterator::from_rust_leaf(Mock::new_with_values(
         [1, 2],
         [10.0, 20.0],
     )));
     bind(&mut loading, key);
     let sibling = Mock::new([1, 3]);
-    sibling.data().set_revalidate_result(sibling_outcome);
+    sibling.data().set_resume_result(sibling_outcome);
     // SAFETY: (1)–(4) `boxed_new` returns a valid, owning iterator handle.
     let loading = unsafe { CRQEIterator::new(index_load::boxed_new(loading)) };
     let children = vec![loading, CRQEIterator::from_rust_leaf(sibling)];
@@ -448,36 +422,8 @@ fn union_over_loading_child(
 }
 
 #[rstest]
-fn union_keeps_the_value_when_a_sibling_changes_on_revalidate(
-    #[values(MockRevalidateResult::Abort, MockRevalidateResult::Move)]
-    sibling_outcome: MockRevalidateResult,
-) {
-    let mock_ctx = MockContext::new(0, 0);
-    let mut key = FakeKey::new();
-    let mut it = union_over_loading_child(&mut key, sibling_outcome);
-
-    let result = it.read().unwrap().unwrap();
-    assert_eq!(result.doc_id, 1);
-    assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), 10.0));
-
-    let status = it.revalidate(&mock_ctx.spec_read()).unwrap();
-    assert!(
-        matches!(status, RQEValidateStatus::Ok),
-        "the union stays on doc 1"
-    );
-    let result = it.current().unwrap();
-    assert_eq!(result.doc_id, 1);
-    assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), 10.0));
-
-    let result = it.read().unwrap().unwrap();
-    assert_eq!(result.doc_id, 2);
-    assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), 20.0));
-}
-
-#[rstest]
 fn union_keeps_the_value_when_a_sibling_changes_on_resume(
-    #[values(MockRevalidateResult::Abort, MockRevalidateResult::Move)]
-    sibling_outcome: MockRevalidateResult,
+    #[values(MockResumeResult::Abort, MockResumeResult::Move)] sibling_outcome: MockResumeResult,
 ) {
     let mock_ctx = MockContext::new(0, 0);
     let guard = mock_ctx.spec_read();
