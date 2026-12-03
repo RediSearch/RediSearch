@@ -890,12 +890,6 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
                           "COMPRESSION TQ2 and TQ3 support only the IP and COSINE distance metrics");
       return 0;
     }
-    if (hnswParams->dim > HNSW_TQ_MAX_DIM) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-                                       "COMPRESSION TQ2 and TQ3 require DIM at most %d",
-                                       HNSW_TQ_MAX_DIM);
-      return 0;
-    }
     if (hnswParams->dim % HNSW_TQ_DIM_MULTIPLE != 0) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
                                        "COMPRESSION TQ2 and TQ3 require DIM to be a multiple of %d",

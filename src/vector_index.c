@@ -560,7 +560,7 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
   if (params->quantType == VecSimQuant_TQ2 || params->quantType == VecSimQuant_TQ3) {
     return !SearchDisk_IsEnabledForValidation() && params->type == VecSimType_FLOAT32 &&
            (params->metric == VecSimMetric_IP || params->metric == VecSimMetric_Cosine) &&
-           params->dim <= HNSW_TQ_MAX_DIM && params->dim % HNSW_TQ_DIM_MULTIPLE == 0;
+           params->dim % HNSW_TQ_DIM_MULTIPLE == 0;
   }
   return params->quantType == VecSimQuant_SQ8 && isSupportedHnswQuantDataType(params->type) &&
          isSupportedHnswQuantMetric(params->metric);

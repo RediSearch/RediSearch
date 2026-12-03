@@ -10,7 +10,6 @@ from common import *
 
 
 DEFAULT_TRAINING_THRESHOLD = 10 * 1024
-MAX_TQ_DIM = 65536
 
 
 def tq_params(compression, *extra, data_type='FLOAT32', dim=64, metric='IP'):
@@ -58,29 +57,27 @@ def test_hnsw_tq_create_validation_and_info(env):
             expect_create_error(env, f'dim{dim}', tq_params(compression, dim=dim),
                                 'COMPRESSION TQ2 and TQ3 require DIM to be a multiple of 64')
 
-        expect_create_error(env, 'oversized_tq', tq_params(compression, dim=MAX_TQ_DIM + 64),
-                            f'COMPRESSION TQ2 and TQ3 require DIM at most {MAX_TQ_DIM}')
-
     for unknown in ('TQ', 'TQ4', 'TQ23'):
         expect_create_error(env, f'unknown_{unknown}', tq_params(unknown),
                             'vector similarity HNSW index `COMPRESSION`')
 
 
 @skip(cluster=True)
-def test_hnsw_tq_indexes_at_maximum_dimension(env):
-    vector = np.ones(MAX_TQ_DIM, dtype=np.float32).tobytes()
+def test_hnsw_tq_indexes_above_previous_dimension_cap(env):
+    """Create, index, and search with both TQ widths above the former 65,536 cap."""
+    dim = 65600
+    vector = np.ones(dim, dtype=np.float32).tobytes()
     for compression in ('TQ2', 'TQ3'):
-        create_hnsw(env, 'maxdim',
-                    tq_params(compression, 'TRAINING_THRESHOLD', 0, dim=MAX_TQ_DIM,
-                              metric='COSINE'))
+        create_hnsw(env, 'large_dim',
+                    tq_params(compression, 'TRAINING_THRESHOLD', 0, dim=dim, metric='COSINE'))
         env.expect('HSET', 'vector', 'v', vector).equal(1)
         env.expect(debug_cmd(), 'WORKERS', 'DRAIN').ok()
-        backend = to_dict(get_vecsim_debug_dict(env, 'maxdim', 'v')['BACKEND_INDEX'])
+        backend = to_dict(get_vecsim_debug_dict(env, 'large_dim', 'v')['BACKEND_INDEX'])
         env.assertEqual(backend['INDEX_SIZE'], 1, message=backend)
-        result = env.cmd('FT.SEARCH', 'maxdim', '*=>[KNN 1 @v $q]',
+        result = env.cmd('FT.SEARCH', 'large_dim', '*=>[KNN 1 @v $q]',
                          'PARAMS', 2, 'q', vector, 'NOCONTENT', 'TIMEOUT', 0, 'DIALECT', 2)
         env.assertEqual(result, [1, 'vector'])
-        env.expect('FT.DROPINDEX', 'maxdim', 'DD').ok()
+        env.expect('FT.DROPINDEX', 'large_dim', 'DD').ok()
 
 
 @skip(cluster=True)
