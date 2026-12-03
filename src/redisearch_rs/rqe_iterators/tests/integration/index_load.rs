@@ -144,7 +144,14 @@ fn value_comes_from_the_aggregate_child_that_matched() {
         CRQEIterator::from_rust_leaf(Mock::new_with_values([1, 3], [10.0, 30.0])),
         CRQEIterator::from_rust_leaf(Mock::new_with_values([2], [20.0])),
     ];
-    let union = build_union(leaves, true, 20, QueryNodeType::Numeric, 1.0);
+    let union = build_union(
+        leaves,
+        true,
+        20,
+        QueryNodeType::Numeric,
+        1.0,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
     let mut it = IndexLoad::new(unsafe { CRQEIterator::new(union) });
     bind(&mut it, &mut key);
@@ -335,7 +342,14 @@ fn intersection_sort_weight_through_the_c_abi() {
         CRQEIterator::from_rust_leaf(Mock::new([2])),
         CRQEIterator::from_rust_leaf(Mock::new([3])),
     ];
-    let union = build_union(leaves, false, 20, QueryNodeType::Union, 1.0);
+    let union = build_union(
+        leaves,
+        false,
+        20,
+        QueryNodeType::Union,
+        1.0,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
     let child = unsafe { CRQEIterator::new(union) };
     let decorator = IndexLoad::new(child);
@@ -425,7 +439,14 @@ fn union_over_loading_child(key: &mut FakeKey, sibling_outcome: MockResumeResult
     // SAFETY: (1)–(4) `boxed_new` returns a valid, owning iterator handle.
     let loading = unsafe { CRQEIterator::new(index_load::boxed_new(loading)) };
     let children = vec![loading, CRQEIterator::from_rust_leaf(sibling)];
-    let union = build_union(children, false, 20, QueryNodeType::Union, 1.0);
+    let union = build_union(
+        children,
+        false,
+        20,
+        QueryNodeType::Union,
+        1.0,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
     unsafe { CRQEIterator::new(union) }
 }
