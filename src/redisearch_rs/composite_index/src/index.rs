@@ -82,7 +82,7 @@ pub struct CompositeIndex {
     dictionaries: Vec<Option<Dictionary>>,
     /// The records of each combination of TAG values (see [`Prefix`]) that has any, those of
     /// retired documents included until they are collected.
-    prefixes: HashMap<Prefix, u64>,
+    prefixes: HashMap<Prefix, u64, RandomState>,
 }
 
 impl CompositeIndex {
@@ -101,7 +101,7 @@ impl CompositeIndex {
                 .iter()
                 .map(|kind| (*kind == SlotKind::Tag).then(Dictionary::default))
                 .collect(),
-            prefixes: HashMap::new(),
+            prefixes: HashMap::default(),
         })
     }
 
@@ -317,6 +317,9 @@ impl CompositeIndex {
         keys.dedup();
 
         let mut delta = IndexDelta::default();
+        // Sorted keys put the records of a combination side by side when its TAG slots
+        // lead, so most are counted in one run.
+        let mut run: Option<(Prefix, u64)> = None;
         for key in keys {
             // Never retained on internal nodes: that would copy every record once more per
             // level of the tree.
@@ -326,7 +329,18 @@ impl CompositeIndex {
             delta.block_delta += i64::from(added.block_count_delta);
             // Not skipped: the document id was checked above, and a document may repeat in
             // a tree of multivalued documents.
-            self.count_records(prefix_of(key), 1);
+            let prefix = prefix_of(key);
+            match &mut run {
+                Some((current, n)) if *current == prefix => *n += 1,
+                _ => {
+                    if let Some((done, n)) = run.replace((prefix, 1)) {
+                        self.count_records(done, n);
+                    }
+                }
+            }
+        }
+        if let Some((prefix, n)) = run {
+            self.count_records(prefix, n);
         }
         Ok(delta)
     }

@@ -220,13 +220,18 @@ impl KeyShape {
     /// The byte offset in a key of slot `i`, or of the end of the slots when `i` is
     /// [`KeyShape::len`].
     const fn offset(self, i: usize) -> usize {
-        let mut offset = 0;
-        let mut j = 0;
-        while j < i {
-            offset += self.kind(j).width();
-            j += 1;
-        }
-        offset
+        let len = self.len();
+        assert!(i <= len, "a shape has no such slot");
+        // Every slot takes a TAG slot's width, and a NUMERIC one as much again.
+        let numerics_before = (self.numeric_bits() >> (len - i)).count_ones() as usize;
+        (i + numerics_before) * SlotKind::Tag.width()
+    }
+
+    /// The slot bits of the code, without its leading `1`: slot 0 is the highest.
+    const fn numeric_bits(self) -> u8 {
+        let len = self.len();
+        // `len` is below `u8::BITS`: the leading `1` takes a bit.
+        self.0 & ((1u8 << len) - 1)
     }
 
     /// Each slot's kind and byte offset in a key, in key order.
@@ -241,8 +246,13 @@ impl KeyShape {
     }
 
     /// The index of the first NUMERIC slot, if there is one.
-    pub fn first_numeric(self) -> Option<usize> {
-        self.kinds().position(|k| k == SlotKind::Numeric)
+    pub const fn first_numeric(self) -> Option<usize> {
+        let bits = self.numeric_bits();
+        if bits == 0 {
+            None
+        } else {
+            Some(self.len() - 1 - bits.ilog2() as usize)
+        }
     }
 }
 
@@ -326,11 +336,16 @@ impl TupleKey {
             bytes: [0; Self::BYTES],
             shape,
         };
-        for (i, &value) in raw.iter().enumerate() {
-            if shape.kind(i) == SlotKind::Tag && value > u64::from(u32::MAX) {
-                return Err(KeyError::TagTooLarge);
+        for ((kind, offset), &value) in shape.layout().zip(raw) {
+            match kind {
+                SlotKind::Tag => {
+                    let ordinal = u32::try_from(value).map_err(|_| KeyError::TagTooLarge)?;
+                    key.bytes[offset..offset + 4].copy_from_slice(&ordinal.to_be_bytes());
+                }
+                SlotKind::Numeric => {
+                    key.bytes[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+                }
             }
-            key.put_raw(i, value);
         }
         Ok(key)
     }
@@ -1078,6 +1093,24 @@ mod tests {
                 let k = key(slots);
                 assert!(TupleKey::MIN < k && k < TupleKey::MAX);
             }
+        }
+    }
+
+    #[test]
+    fn offsets_and_the_first_number_follow_the_widths_before_them() {
+        for kinds in every_shape() {
+            let shape = shape(&kinds);
+            let mut offset = 0;
+            for (i, kind) in kinds.iter().enumerate() {
+                assert_eq!(shape.offset(i), offset, "{kinds:?} slot {i}");
+                offset += kind.width();
+            }
+            assert_eq!(shape.bytes(), offset, "{kinds:?}");
+            assert_eq!(
+                shape.first_numeric(),
+                kinds.iter().position(|&k| k == N),
+                "{kinds:?}"
+            );
         }
     }
 

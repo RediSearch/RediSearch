@@ -128,7 +128,9 @@ impl Dictionary {
     pub fn get(&self, value: &[u8]) -> Option<u32> {
         let hash = self.hasher.hash_one(value);
         self.by_value
-            .find(hash, |&ordinal| &*self.values[ordinal as usize - 1] == value)
+            .find(hash, |&ordinal| {
+                &*self.values[ordinal as usize - 1] == value
+            })
             .copied()
     }
 
