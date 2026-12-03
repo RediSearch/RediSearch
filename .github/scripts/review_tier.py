@@ -442,20 +442,11 @@ RISK_LABEL = re.compile(r"^risk:(T[0-3])$")
 QUOTE_WORDS = 12
 WORD = re.compile(r"[a-z0-9]+")
 TAG = re.compile(r"<[^>]*>")
-# A run must sit inside one sentence, list item or cell. Otherwise a checklist of
-# short item names that match the page's (which the comment is asked for) adds up
-# to a quote, though no sentence of the page was copied.
-BLOCK_TAG = re.compile(r"</?(?:p|li|td|th|tr|h[1-6]|br|div|ul|ol|table)\b[^>]*>", re.I)
-BOUNDARY = re.compile(r"[.!?;:](?=\s|$)|\n")
 
 
 def _shingles(text: str) -> set[tuple[str, ...]]:
-    text = html.unescape(TAG.sub(" ", BLOCK_TAG.sub("\n", text))).lower()
-    out = set()
-    for segment in BOUNDARY.split(text):
-        words = WORD.findall(segment)
-        out.update(tuple(words[i : i + QUOTE_WORDS]) for i in range(len(words) - QUOTE_WORDS + 1))
-    return out
+    words = WORD.findall(html.unescape(TAG.sub(" ", text)).lower())
+    return {tuple(words[i : i + QUOTE_WORDS]) for i in range(len(words) - QUOTE_WORDS + 1)}
 
 
 def leaks(comment: str, secrets: Iterable[str], procedure: str) -> bool:
