@@ -321,6 +321,21 @@ class DecideTests(unittest.TestCase):
         self.assertNotIn("pipe protocol", result["body"])
         self.assertIn("withheld", result["body"])
 
+    def test_comment_listing_the_procedures_checklist_is_kept(self) -> None:
+        items = (
+            "Approved design ", "AI adversarial review (with domain skills);",
+            "author self-review; ", "green CI; ", "AI thermo review ", "Blast review",
+            "green benchmarks", "code-owner approval.",
+        )
+        page = "<td><ol>" + "".join(f"<li><p>{i}</p></li>" for i in items) + "</ol></td>"
+        checklist = "**Before merge:**\n" + "".join(
+            f"- [ ] {i.strip(' ;.').capitalize()}\n" for i in items
+        )
+        result = review_tier.decide(
+            T1_FLOOR, {**claude("T3"), "comment": checklist}, [], procedure=page
+        )
+        self.assertIn("- [ ] Blast review\n", result["body"])
+
     def test_comment_paraphrasing_the_procedure_is_kept(self) -> None:
         page = "<p>A change to the fork GC pipe protocol is always T3, even when small.</p>"
         own_words = "The fork GC's pipe format changes here, which the procedure treats as T3."
