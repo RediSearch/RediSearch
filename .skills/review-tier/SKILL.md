@@ -141,3 +141,10 @@ Write it as short prose that a reviewer can read in under a minute, not as a for
 
 Don't set the label or comment on the PR unless the user asks. Labels and comments are visible
 to the team, and this skill only gives an assessment.
+
+## CI
+
+This skill also runs in CI when a PR's author adds the `review-tier` label
+(`.github/workflows/event-review-tier.yml`). The workflow fetches the procedure page and the PR
+for the session, and `.github/scripts/review_tier.py` computes a floor tier from the diff that
+the session may raise but not lower. The workflow then sets the label and posts the comment.
