@@ -104,6 +104,30 @@ fn removing_a_terminal_drops_the_nodes_it_leaves_empty() {
 }
 
 #[test]
+fn a_removed_path_inserted_again_starts_a_new_terminal() {
+    let mut index = orders();
+    let blue_l = [tag("blue"), tag("L")];
+    let owned = blue_l.map(<[u8]>::to_vec);
+    assert!(index.remove_terminal_if(&owned, |_| true));
+    assert_eq!(index.get(&blue_l), None);
+
+    // A new path may take the removed terminal's place; neither sees the other's postings.
+    post(&mut index, &[tag("green"), tag("S")], 7);
+    post(&mut index, &blue_l, 8);
+    assert_eq!(index.get(&[tag("green"), tag("S")]), Some(&vec![7]));
+    assert_eq!(index.get(&blue_l), Some(&vec![8]));
+    assert_eq!(index.terminal_at(&owned), Some(&vec![8]));
+    assert_eq!(index.num_terminals(), 5);
+
+    // Paths whose values concatenate alike stay apart.
+    let mut index = Index::new(vec![tag_level(), tag_level()]).unwrap();
+    post(&mut index, &[tag("ab"), tag("c")], 1);
+    post(&mut index, &[tag("a"), tag("bc")], 2);
+    assert_eq!(index.get(&[tag("ab"), tag("c")]), Some(&vec![1]));
+    assert_eq!(index.get(&[tag("a"), tag("bc")]), Some(&vec![2]));
+}
+
+#[test]
 fn removing_a_terminal_leaves_no_node_a_walk_would_enter() {
     let mut index = Index::new(vec![tag_level(), tag_level()]).unwrap();
     post(&mut index, &[tag("red"), tag("x")], 1);

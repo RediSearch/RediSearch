@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ahash.workspace = true
 lending-iterator.workspace = true
 thiserror.workspace = true
 timeout.workspace = true

@@ -8,7 +8,7 @@
 */
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroUsize,
     ops::ControlFlow,
 };
@@ -30,23 +30,56 @@ pub const MAX_LEVELS: usize = 3;
 ///
 /// See the [crate documentation](crate) for what a path means. Terminals are created on first
 /// insert, by [`CompoundIndex::get_or_insert_with`].
+///
+/// The trie of routing levels orders the terminals for walks. Inserts find a terminal through
+/// [`CompoundIndex::by_path`] instead, one hash lookup rather than a trie walk per level.
 pub struct CompoundIndex<T> {
     levels: Box<[TagLevel]>,
-    root: Node<T>,
+    root: Node,
+    /// The terminals, indexed by the slot a [`Node::Terminal`] holds. `None` marks a free slot.
+    slots: Vec<Option<T>>,
+    free_slots: Vec<Slot>,
+    /// The slot of every terminal, keyed by its path as [`encode_path`] writes it. Holds exactly
+    /// the paths the trie holds.
+    by_path: HashMap<Box<[u8]>, Slot, ahash::RandomState>,
+    /// Scratch space for [`encode_path`], kept to save an allocation per insert.
+    key_buf: Vec<u8>,
     num_terminals: usize,
 }
+
+/// The index of a terminal in [`CompoundIndex::slots`].
+type Slot = usize;
 
 /// A node at some depth of the index. Nodes above the last level are [`Node::Inner`], with their
 /// children keyed by tag value. Nodes at depth [`CompoundIndex::levels`]`.len()` are
 /// [`Node::Terminal`].
-enum Node<T> {
-    Inner(TrieMap<Box<Node<T>>>),
-    Terminal(T),
+enum Node {
+    Inner(TrieMap<Box<Node>>),
+    Terminal(Slot),
 }
 
 const INVARIANT: &str = "a node's kind matches its depth, and every path has one key per level";
+const SLOT_INVARIANT: &str = "a terminal node's slot holds a terminal";
 
-impl<T> Node<T> {
+/// The terminal in `slot`.
+fn terminal<T>(slots: &[Option<T>], slot: Slot) -> &T {
+    slots[slot].as_ref().expect(SLOT_INVARIANT)
+}
+
+/// Writes `path` to `buf` as the key of [`CompoundIndex::by_path`]: each value but the last after
+/// its length, so distinct paths of one index get distinct keys.
+fn encode_path(buf: &mut Vec<u8>, path: &[impl AsRef<[u8]>]) {
+    buf.clear();
+    let (last, init) = path.split_last().expect("a path has at least one value");
+    for value in init {
+        let value = value.as_ref();
+        buf.extend_from_slice(&value.len().to_le_bytes());
+        buf.extend_from_slice(value);
+    }
+    buf.extend_from_slice(last.as_ref());
+}
+
+impl Node {
     /// The children of an inner node. Only called on nodes above the terminal depth.
     fn children(&self) -> &TrieMap<Box<Self>> {
         match self {
@@ -76,6 +109,10 @@ impl<T> CompoundIndex<T> {
         Ok(Self {
             levels: levels.into_boxed_slice(),
             root: Node::Inner(TrieMap::new()),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            by_path: HashMap::default(),
+            key_buf: Vec::new(),
             num_terminals: 0,
         })
     }
@@ -143,29 +180,44 @@ impl<T> CompoundIndex<T> {
         if let Some(exceeded) = self.exceeded_cardinality(&[path]) {
             return Err(exceeded);
         }
-        let mut init = Some(init);
-        let mut is_new = false;
-        // One trie walk per level. The first missing level gets the whole rest of the path at
-        // once, built before it is inserted, so a panicking `init` leaves the index unchanged.
+        encode_path(&mut self.key_buf, path);
+        let slot = match self.by_path.get(&self.key_buf[..]) {
+            Some(&slot) => slot,
+            None => self.insert_path(path, init()),
+        };
+        Ok(self.slots[slot].as_mut().expect(SLOT_INVARIANT))
+    }
+
+    /// Adds the new `path` to the trie and [`CompoundIndex::by_path`], whose key for it is in
+    /// [`CompoundIndex::key_buf`], with `terminal` at its end. Returns the terminal's slot.
+    fn insert_path(&mut self, path: &[&[u8]], terminal: T) -> Slot {
+        let slot = match self.free_slots.pop() {
+            Some(slot) => {
+                self.slots[slot] = Some(terminal);
+                slot
+            }
+            None => {
+                self.slots.push(Some(terminal));
+                self.slots.len() - 1
+            }
+        };
+        // The first missing level gets the whole rest of the path as one branch.
         let mut node = &mut self.root;
         for (depth, value) in path.iter().enumerate() {
             let Node::Inner(children) = node else {
                 unreachable!("{INVARIANT}");
             };
-            let (child, inserted) = children.get_or_insert_with(value, || {
-                let init = init.take().expect("a new path is built once");
-                Box::new(new_branch(&path[depth + 1..], init()))
-            });
-            is_new |= inserted;
+            let (child, _) = children
+                .get_or_insert_with(value, || Box::new(new_branch(&path[depth + 1..], slot)));
             node = &mut **child;
         }
-        if is_new {
-            self.num_terminals += 1;
-        }
-        match node {
-            Node::Terminal(terminal) => Ok(terminal),
-            Node::Inner(_) => unreachable!("{INVARIANT}"),
-        }
+        debug_assert!(
+            matches!(node, Node::Terminal(at) if *at == slot),
+            "a path missing from by_path is missing from the trie"
+        );
+        self.by_path.insert(Box::from(&self.key_buf[..]), slot);
+        self.num_terminals += 1;
+        slot
     }
 
     /// Checks that every path of `paths` can be inserted together, without inserting anything.
@@ -220,6 +272,7 @@ impl<T> CompoundIndex<T> {
         let mut walk = Walk {
             max_terminals,
             timeout,
+            slots: &self.slots,
             out: Vec::new(),
         };
         walk.visit(&self.root, constraints)?;
@@ -228,13 +281,18 @@ impl<T> CompoundIndex<T> {
 
     /// Calls `f` with every terminal and its path, in byte order of the path.
     pub fn for_each_terminal(&self, mut f: impl FnMut(&[Vec<u8>], &T)) {
-        fn walk<T>(node: &Node<T>, path: &mut Vec<Vec<u8>>, f: &mut impl FnMut(&[Vec<u8>], &T)) {
+        fn walk<T>(
+            node: &Node,
+            slots: &[Option<T>],
+            path: &mut Vec<Vec<u8>>,
+            f: &mut impl FnMut(&[Vec<u8>], &T),
+        ) {
             match node {
-                Node::Terminal(terminal) => f(path, terminal),
+                Node::Terminal(slot) => f(path, terminal(slots, *slot)),
                 Node::Inner(children) => {
                     for (value, child) in children.iter() {
                         path.push(value);
-                        walk(child, path, f);
+                        walk(child, slots, path, f);
                         path.pop();
                     }
                 }
@@ -242,6 +300,7 @@ impl<T> CompoundIndex<T> {
         }
         walk(
             &self.root,
+            &self.slots,
             &mut Vec::with_capacity(self.levels.len()),
             &mut f,
         );
@@ -257,7 +316,8 @@ impl<T> CompoundIndex<T> {
         mut f: impl FnMut(&[Vec<u8>], &T) -> ControlFlow<()>,
     ) {
         fn walk<T>(
-            node: &Node<T>,
+            node: &Node,
+            slots: &[Option<T>],
             path: &mut Vec<Vec<u8>>,
             after: Option<&[Vec<u8>]>,
             f: &mut impl FnMut(&[Vec<u8>], &T) -> ControlFlow<()>,
@@ -271,7 +331,7 @@ impl<T> CompoundIndex<T> {
             match node {
                 // The terminal resumed after is skipped.
                 Node::Terminal(_) if after.is_some() => ControlFlow::Continue(()),
-                Node::Terminal(terminal) => f(path, terminal),
+                Node::Terminal(slot) => f(path, terminal(slots, *slot)),
                 Node::Inner(children) => {
                     let filter = RangeFilter {
                         min: start.map(|value| RangeBoundary {
@@ -283,7 +343,7 @@ impl<T> CompoundIndex<T> {
                     for (value, child) in children.range_iter(filter) {
                         let below = (start == Some(value.as_slice())).then_some(rest);
                         path.push(value);
-                        let flow = walk(child, path, below, f);
+                        let flow = walk(child, slots, path, below, f);
                         path.pop();
                         flow?;
                     }
@@ -293,6 +353,7 @@ impl<T> CompoundIndex<T> {
         }
         let _ = walk(
             &self.root,
+            &self.slots,
             &mut Vec::with_capacity(self.levels.len()),
             after,
             &mut f,
@@ -303,6 +364,18 @@ impl<T> CompoundIndex<T> {
     /// if it is still there. Unlike [`CompoundIndex::get`], a path of another length finds
     /// nothing, since a reported path may outlive the terminal it named.
     pub fn terminal_at(&self, path: &[impl AsRef<[u8]>]) -> Option<&T> {
+        let slot = self.slot_at(path)?;
+        Some(terminal(&self.slots, slot))
+    }
+
+    /// [`CompoundIndex::terminal_at`], for writing.
+    pub fn terminal_at_mut(&mut self, path: &[impl AsRef<[u8]>]) -> Option<&mut T> {
+        let slot = self.slot_at(path)?;
+        Some(self.slots[slot].as_mut().expect(SLOT_INVARIANT))
+    }
+
+    /// The slot of the terminal at `path`, found as [`CompoundIndex::terminal_at`] finds it.
+    fn slot_at(&self, path: &[impl AsRef<[u8]>]) -> Option<Slot> {
         let mut node = &self.root;
         for value in path {
             let Node::Inner(children) = node else {
@@ -311,22 +384,7 @@ impl<T> CompoundIndex<T> {
             node = children.find(value.as_ref())?;
         }
         match node {
-            Node::Terminal(terminal) => Some(terminal),
-            Node::Inner(_) => None,
-        }
-    }
-
-    /// [`CompoundIndex::terminal_at`], for writing.
-    pub fn terminal_at_mut(&mut self, path: &[impl AsRef<[u8]>]) -> Option<&mut T> {
-        let mut node = &mut self.root;
-        for value in path {
-            let Node::Inner(children) = node else {
-                return None;
-            };
-            node = children.find_mut(value.as_ref())?;
-        }
-        match node {
-            Node::Terminal(terminal) => Some(terminal),
+            Node::Terminal(slot) => Some(*slot),
             Node::Inner(_) => None,
         }
     }
@@ -342,11 +400,24 @@ impl<T> CompoundIndex<T> {
         let Node::Inner(children) = &mut self.root else {
             unreachable!("{INVARIANT}");
         };
-        let removed = remove_from(children, path, remove);
-        if removed {
-            self.num_terminals -= 1;
-        }
-        removed
+        let slots = &mut self.slots;
+        let removed = remove_from(children, path, |slot| {
+            remove(slots[slot].as_mut().expect(SLOT_INVARIANT))
+        });
+        let Some(slot) = removed else {
+            return false;
+        };
+        self.slots[slot] = None;
+        self.free_slots.push(slot);
+        encode_path(&mut self.key_buf, path);
+        let unmapped = self.by_path.remove(&self.key_buf[..]);
+        debug_assert_eq!(
+            unmapped,
+            Some(slot),
+            "by_path holds the paths the trie holds"
+        );
+        self.num_terminals -= 1;
+        true
     }
 
     /// A path of another length would stop above the terminals or run past them, so it is a
@@ -366,7 +437,7 @@ impl<T> CompoundIndex<T> {
             node = node.child(value)?;
         }
         match node {
-            Node::Terminal(terminal) => Some(terminal),
+            Node::Terminal(slot) => Some(terminal(&self.slots, *slot)),
             Node::Inner(_) => unreachable!("{INVARIANT}"),
         }
     }
@@ -430,6 +501,7 @@ type NewChildren<'k> = (usize, BTreeSet<&'k [u8]>);
 struct Walk<'s, 't, T, C> {
     max_terminals: usize,
     timeout: &'t mut C,
+    slots: &'s [Option<T>],
     out: Vec<&'s T>,
 }
 
@@ -446,24 +518,24 @@ impl<'s, T, C: TimeoutChecker> Walk<'s, '_, T, C> {
 
     /// Visits a child, after checking the timeout. The root is visited without a check, so
     /// every node entered below it, terminals included, costs one check.
-    fn enter(&mut self, node: &'s Node<T>, rest: &[Constraint<'_>]) -> Result<(), CollectError> {
+    fn enter(&mut self, node: &'s Node, rest: &[Constraint<'_>]) -> Result<(), CollectError> {
         self.consider()?;
         self.visit(node, rest)
     }
 
     fn visit(
         &mut self,
-        node: &'s Node<T>,
+        node: &'s Node,
         constraints: &[Constraint<'_>],
     ) -> Result<(), CollectError> {
         let children = match node {
-            Node::Terminal(terminal) => {
+            Node::Terminal(slot) => {
                 if self.out.len() == self.max_terminals {
                     return Err(CollectError::TooManyTerminals {
                         max: self.max_terminals,
                     });
                 }
-                self.out.push(terminal);
+                self.out.push(terminal(self.slots, *slot));
                 return Ok(());
             }
             Node::Inner(children) => children,
@@ -504,47 +576,42 @@ impl<'s, T, C: TimeoutChecker> Walk<'s, '_, T, C> {
     }
 }
 
-/// The nodes of a new branch: `terminal` below one inner node per value of `rest`.
-fn new_branch<T>(rest: &[&[u8]], terminal: T) -> Node<T> {
+/// The nodes of a new branch: the terminal in `slot` below one inner node per value of `rest`.
+fn new_branch(rest: &[&[u8]], slot: Slot) -> Node {
     rest.iter()
         .rev()
-        .fold(Node::Terminal(terminal), |below, value| {
+        .fold(Node::Terminal(slot), |below, value| {
             let mut children = TrieMap::new();
             children.insert(value, Box::new(below));
             Node::Inner(children)
         })
 }
 
-/// [`CompoundIndex::remove_terminal_if`] below `children`, `path` starting at their level.
-fn remove_from<T>(
-    children: &mut TrieMap<Box<Node<T>>>,
+/// [`CompoundIndex::remove_terminal_if`] below `children`, `path` starting at their level:
+/// `remove` gets the terminal's slot. Returns the slot of the terminal it removed from the trie.
+fn remove_from(
+    children: &mut TrieMap<Box<Node>>,
     path: &[impl AsRef<[u8]>],
-    remove: impl FnOnce(&mut T) -> bool,
-) -> bool {
-    let Some((value, rest)) = path.split_first() else {
-        return false;
-    };
+    remove: impl FnOnce(Slot) -> bool,
+) -> Option<Slot> {
+    let (value, rest) = path.split_first()?;
     let value = value.as_ref();
-    let Some(child) = children.find_mut(value) else {
-        return false;
-    };
-    let drop_child = match &mut **child {
-        Node::Terminal(terminal) if rest.is_empty() => {
-            if !remove(terminal) {
-                return false;
+    let child = children.find_mut(value)?;
+    let (slot, drop_child) = match &mut **child {
+        Node::Terminal(slot) if rest.is_empty() => {
+            if !remove(*slot) {
+                return None;
             }
-            true
+            (*slot, true)
         }
         Node::Inner(grandchildren) if !rest.is_empty() => {
-            if !remove_from(grandchildren, rest, remove) {
-                return false;
-            }
-            grandchildren.n_unique_keys() == 0
+            let slot = remove_from(grandchildren, rest, remove)?;
+            (slot, grandchildren.n_unique_keys() == 0)
         }
-        _ => return false,
+        _ => return None,
     };
     if drop_child {
         children.remove(value);
     }
-    true
+    Some(slot)
 }
