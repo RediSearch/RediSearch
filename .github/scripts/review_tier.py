@@ -209,6 +209,8 @@ is_test_data = any_glob(
     "tests/**/data/**",
     *(f"tests/**/*.{e}" for e in ("zip", "gz", "rdb", "txt", "csv", "json", "bin", "v3", "pdf")),
 )
+# Matches the `*.txt` test-data glob, but defines test targets, so it counts.
+is_build_file = any_glob("**/CMakeLists.txt")
 COMMENT = re.compile(r"^\s*(//|/\*|\*)")
 
 
@@ -415,7 +417,7 @@ def changed_lines(files: Sequence[FileDiff], exists: Callable[[str], bool]) -> d
     for f in files:
         n = sum(1 for _ in f.changed())
         raw += n
-        if not (generated(f.path, known) or is_test_data(f.path)):
+        if not (generated(f.path, known) or (is_test_data(f.path) and not is_build_file(f.path))):
             counted += n
     return {"raw": raw, "counted": counted}
 

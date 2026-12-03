@@ -230,6 +230,13 @@ class FloorTests(unittest.TestCase):
         )
         self.assertEqual(result["changed_lines"], {"raw": 8, "counted": 2})
 
+    def test_test_cmakelists_is_counted(self) -> None:
+        result = floor(
+            modified("tests/cpptests/CMakeLists.txt", "-a", "+b"),
+            modified("tests/pytests/data/words.txt", "+x"),
+        )
+        self.assertEqual(result["changed_lines"], {"raw": 3, "counted": 2})
+
     def test_cli_writes_floor_json(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as d:
             diff = Path(d, "pr.diff")
