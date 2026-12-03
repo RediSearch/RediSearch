@@ -25,6 +25,7 @@
 #include "dist_hybrid.h"
 #include "hybrid/hybrid_scoring.h"
 #include "param.h"
+#include "config.h"
 
 #include <string>
 #include <string_view>
@@ -168,23 +169,28 @@ static std::vector<std::string> expectedCombineTokens(const HybridCombineWirePar
   }
   const HybridScoringContext *sc = cp.scoringCtx;
   const bool hasAlias = cp.scoreAlias != nullptr;
+  // WINDOW is omitted when it resolves to 0 (MAXSEARCHRESULTS=0), mirroring
+  // MRCommand_appendCombine: 0 is outside the shard-side input range and the
+  // count/tokens must reflect its absence.
+  const size_t window = HybridScoringContext_GetWindow(sc);
+  const bool hasWindow = window > 0;
   t.emplace_back("COMBINE");
   if (sc->scoringType == HYBRID_SCORING_RRF) {
     t.emplace_back("RRF");
-    t.push_back(std::to_string(hasAlias ? 6 : 4));
+    t.push_back(std::to_string(2 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0)));
     t.emplace_back("CONSTANT");
     t.push_back(fmtWireDouble(sc->rrfCtx.constant));
-    t.emplace_back("WINDOW");
-    t.push_back(std::to_string(sc->rrfCtx.window));
   } else {
     t.emplace_back("LINEAR");
-    t.push_back(std::to_string(hasAlias ? 8 : 6));
+    t.push_back(std::to_string(4 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0)));
     t.emplace_back("ALPHA");
     t.push_back(fmtWireDouble(sc->linearCtx.linearWeights[0]));
     t.emplace_back("BETA");
     t.push_back(fmtWireDouble(sc->linearCtx.linearWeights[1]));
+  }
+  if (hasWindow) {
     t.emplace_back("WINDOW");
-    t.push_back(std::to_string(sc->linearCtx.window));
+    t.push_back(std::to_string(window));
   }
   if (hasAlias) {
     t.emplace_back("YIELD_SCORE_AS");
@@ -241,6 +247,16 @@ static void verifyParamsClause(const MRCommand *xcmd, const std::vector<const ch
   oi += 2 + (size_t)outCount;
 }
 
+// Fill a caller-owned HybridScoringContext for an RRF wire clause. `sc` must
+// outlive the returned params.
+static HybridCombineWireParams rrfWireParams(HybridScoringContext *sc, double constant,
+                                             size_t window, const char *alias = nullptr) {
+  sc->scoringType = HYBRID_SCORING_RRF;
+  sc->rrfCtx.constant = constant;
+  sc->rrfCtx.window = window;
+  return HybridCombineWireParams{sc, alias};
+}
+
 // Assert every input arg is preserved by position in the output. The
 // coordinator always inserts one reconstructed COMBINE clause after the VSIM
 // block; the oracle spots it in the output (COMBINE followed by a scoring
@@ -279,6 +295,25 @@ static int verifyArgsPreservedWithReconstructedCombine(
     }
   }
   return oi;
+}
+
+// Extract the reconstructed COMBINE clause tokens from a built MR command. The
+// clause is self-delimiting: COMBINE <method> <count> <count args...>. Returns
+// an empty vector if no COMBINE clause is present.
+static std::vector<std::string> extractReconstructedCombineClause(const MRCommand *xcmd) {
+  std::vector<std::string> out;
+  for (int i = 0; i < xcmd->num; i++) {
+    if (xcmd->lens[i] == strlen("COMBINE") &&
+        strncasecmp(xcmd->strs[i], "COMBINE", xcmd->lens[i]) == 0) {
+      int count = (i + 2 < xcmd->num) ? atoi(xcmd->strs[i + 2]) : 0;
+      int end = i + 3 + count;
+      for (int j = i; j < end && j < xcmd->num; j++) {
+        out.emplace_back(xcmd->strs[j], xcmd->lens[j]);
+      }
+      break;
+    }
+  }
+  return out;
 }
 
 class HybridBuildMRCommandTest : public ::testing::Test {
@@ -390,6 +425,8 @@ protected:
         shardWireParams.forwardTimeout = cmd.timeoutSpecified;
         shardWireParams.timeoutMS = cmd.clientTimeoutMS;
 
+        shardWireParams.knn = HybridKnnWireParams_Resolve(cmd.vector);
+
         // Build MR command - now returns kArgIndex instead of calculating effectiveK
         MRCommand xcmd;
         int kArgIndex = -1;
@@ -494,21 +531,39 @@ protected:
         EXPECT_STREQ(xcmd.strs[0], "_FT.HYBRID");
         verifyArgsPreservedWithReconstructedCombine(&xcmd, inputArgs, &shardWireParams.combine);
 
-        for (int i = 0; i < xcmd.num; i++) {
-            if (xcmd.lens[i] == strlen("COMBINE") &&
-                strncasecmp(xcmd.strs[i], "COMBINE", xcmd.lens[i]) == 0) {
-                int count = (i + 2 < xcmd.num) ? atoi(xcmd.strs[i + 2]) : 0;
-                int end = i + 3 + count;
-                for (int j = i; j < end && j < xcmd.num; j++) {
-                    out.emplace_back(xcmd.strs[j], xcmd.lens[j]);
-                }
-                break;
-            }
-        }
+        out = extractReconstructedCombineClause(&xcmd);
 
         MRCommand_Free(&xcmd);
         HybridScoringContext_Free(hybridParams.scoringCtx);
         HybridRequest_Free(hreq);
+        return out;
+    }
+
+    // Build the per-shard MR command from an explicit, caller-provided scoring
+    // context (bypassing the parser) and return the reconstructed COMBINE clause
+    // tokens found in the output.
+    // Use this to pin wire output for a specific *resolved* scoring context
+    // directly. The motivating case is a resolved window of 0 (MAXSEARCHRESULTS=0),
+    // to avoid mutating the global configuration.
+    std::vector<std::string> buildAndExtractCombineClauseDirect(
+        const std::vector<const char*>& inputArgs, const HybridCombineWireParams *cp) {
+        std::vector<const char*> argsWithNull = inputArgs;
+        argsWithNull.push_back(nullptr);
+        RMCK::ArgvList args(ctx, argsWithNull.data(), inputArgs.size());
+
+        MRCommand xcmd;
+        int kArgIndex = -1;
+        HybridShardWireParams shardWireParams = {};
+        if (cp) shardWireParams.combine = *cp;
+        HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr,
+                                     testIndexSpec, &kArgIndex);
+
+        EXPECT_STREQ(xcmd.strs[0], "_FT.HYBRID");
+        verifyArgsPreservedWithReconstructedCombine(&xcmd, inputArgs, cp);
+
+        std::vector<std::string> out = extractReconstructedCombineClause(&xcmd);
+
+        MRCommand_Free(&xcmd);
         return out;
     }
 
@@ -526,6 +581,71 @@ protected:
             }
         }
         return -1;
+    }
+
+    // Result of parseAndBuildMRCommandForK: the built command (caller must
+    // MRCommand_Free it) plus the resolved-K bookkeeping the real coordinator
+    // would have computed for the same input.
+    struct ParsedMRCommand {
+        MRCommand xcmd;
+        int kArgIndex = -1;
+        bool forwardResolvedKnnK = false;
+        size_t resolvedKnnK = 0;
+    };
+
+    // Parse a full FT.HYBRID command and build the per-shard MR command the
+    // same way HybridRequest_prepareForExecution does for KNN K forwarding:
+    // resolve vq->knn.k (post window-cap, post default) from the parsed AST
+    // and pass it through to HybridRequest_buildMRCommand, rather than a
+    // hardcoded value. Returns false on parse failure.
+    bool parseAndBuildMRCommandForK(const std::vector<const char*>& inputArgs,
+                                    ParsedMRCommand *out) {
+        std::vector<const char*> argsWithNull = inputArgs;
+        argsWithNull.push_back(nullptr);
+        RMCK::ArgvList args(ctx, argsWithNull.data(), inputArgs.size());
+
+        RedisSearchCtx *sctx = NewSearchCtxC(ctx, "test_idx", true);
+        EXPECT_NE(sctx, nullptr);
+        if (!sctx) return false;
+        HybridRequest *hreq = MakeDefaultHybridRequest(sctx, args, args.size());
+        EXPECT_NE(hreq, nullptr);
+        if (!hreq) return false;
+
+        HybridPipelineParams hybridParams = {};
+        ParseHybridCommandCtx cmd = {};
+        cmd.search = hreq->requests[0];
+        cmd.vector = hreq->requests[1];
+        cmd.tailPlan = &hreq->tailPipeline->ap;
+        cmd.hybridParams = &hybridParams;
+        cmd.reqConfig = &hreq->base.reqConfig;
+        cmd.timeoutConfig = &hreq->base.timeout.config;
+        cmd.cursorConfig = &hreq->base.cursorConfig;
+        cmd.coordDispatchTime = &hreq->profileClocks.coordDispatchTime;
+
+        ArgsCursor ac = {};
+        HybridRequest_InitArgsCursor(hreq, &ac, args.size());
+        QueryError status = QueryError_Default();
+        int rc = parseHybridCommand(ctx, &ac, sctx, &cmd, &status, false, EXEC_NO_FLAGS);
+        EXPECT_EQ(rc, REDISMODULE_OK) << QueryError_GetDisplayableError(&status, false);
+        if (rc != REDISMODULE_OK) {
+            if (hybridParams.scoringCtx) HybridScoringContext_Free(hybridParams.scoringCtx);
+            HybridRequest_Free(hreq);
+            return false;
+        }
+
+        HybridShardWireParams shardWireParams = {};
+        shardWireParams.combine = HybridCombineWireParams{
+            hybridParams.scoringCtx, hybridParams.aggregationParams.common.scoreAlias};
+        shardWireParams.knn = HybridKnnWireParams_Resolve(cmd.vector);
+        out->forwardResolvedKnnK = shardWireParams.knn.forwardResolvedKnnK;
+        out->resolvedKnnK = shardWireParams.knn.resolvedKnnK;
+
+        HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &out->xcmd, nullptr,
+                                     testIndexSpec, &out->kArgIndex);
+
+        HybridScoringContext_Free(hybridParams.scoringCtx);
+        HybridRequest_Free(hreq);
+        return true;
     }
 
     // Helper function to test command transformation
@@ -929,6 +1049,180 @@ TEST_F(HybridBuildMRCommandTest, testShardKRatioNoModificationWhenRatioIsOne) {
 }
 
 // ============================================================================
+// Resolved-K forwarding (MOD-18306): the coordinator must forward vq->knn.k
+// - already window-capped and default-filled by the parser - instead of copying
+// whatever K token happened to be in argv (or nothing, for a bare VSIM).
+// ============================================================================
+
+// Client K (100) exceeds the fusion WINDOW (2): the wire must carry the
+// capped value, not the client's raw token, so an old shard - which has no
+// cap of its own - never runs KNN with more candidates than the window uses.
+TEST_F(HybridBuildMRCommandTest, testExplicitKAboveWindowForwardsCappedValue) {
+    ParsedMRCommand pmc;
+    ASSERT_TRUE(parseAndBuildMRCommandForK({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello",
+        "VSIM", "@vector_field", "$BLOB",
+        "KNN", "2", "K", "100",
+        "COMBINE", "RRF", "2", "WINDOW", "2",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }, &pmc));
+
+    EXPECT_TRUE(pmc.forwardResolvedKnnK);
+    EXPECT_EQ(pmc.resolvedKnnK, 2u) << "K should be capped to WINDOW";
+
+    long long kValue = -1;
+    int kIndex = findKValue(&pmc.xcmd, &kValue);
+    EXPECT_NE(kIndex, -1) << "K keyword should be present in output command";
+    EXPECT_EQ(kValue, 2) << "Wire K must be the capped value, not the client's raw 100";
+    EXPECT_EQ(pmc.kArgIndex, kIndex + 1);
+
+    MRCommand_Free(&pmc.xcmd);
+}
+
+// A bare VSIM (no KNN/RANGE clause) still defaults to a KNN query with
+// K = HYBRID_DEFAULT_KNN_K (10). With WINDOW below that default, the
+// coordinator must synthesize a full "KNN 2 K <resolvedK>" clause on the
+// wire - there is no existing K token to overwrite - so an old shard's own
+// default of 10 can never exceed the fusion window either.
+TEST_F(HybridBuildMRCommandTest, testBareVsimSynthesizesCappedDefaultK) {
+    ParsedMRCommand pmc;
+    ASSERT_TRUE(parseAndBuildMRCommandForK({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello",
+        "VSIM", "@vector_field", "$BLOB",
+        "COMBINE", "RRF", "2", "WINDOW", "2",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }, &pmc));
+
+    EXPECT_TRUE(pmc.forwardResolvedKnnK);
+    EXPECT_EQ(pmc.resolvedKnnK, 2u) << "Default K (10) should be capped to WINDOW";
+
+    long long kValue = -1;
+    int kIndex = findKValue(&pmc.xcmd, &kValue);
+    ASSERT_NE(kIndex, -1) << "A KNN clause should have been synthesized";
+    EXPECT_EQ(kValue, 2);
+    EXPECT_EQ(pmc.kArgIndex, kIndex + 1);
+
+    // The synthesized clause ("KNN" "2" "K" "<resolvedK>") must sit
+    // immediately after the vector argument - the same position a
+    // client-written clause would occupy.
+    int vsimIdx = -1;
+    for (int i = 0; i < pmc.xcmd.num; i++) {
+        if (pmc.xcmd.lens[i] == strlen("VSIM") &&
+            strncasecmp(pmc.xcmd.strs[i], "VSIM", pmc.xcmd.lens[i]) == 0) {
+            vsimIdx = i;
+            break;
+        }
+    }
+    ASSERT_NE(vsimIdx, -1);
+    ASSERT_EQ(kIndex, vsimIdx + 3 + 2) << "KNN keyword+count should precede K";
+    EXPECT_STREQ(pmc.xcmd.strs[vsimIdx + 3], "KNN");
+    EXPECT_STREQ(pmc.xcmd.strs[vsimIdx + 4], "2");
+
+    MRCommand_Free(&pmc.xcmd);
+}
+
+// RANGE queries never forward a resolved KNN K: forwardResolvedKnnK is false
+// for any non-KNN query type, and the RANGE clause must reach the wire
+// byte-identical to today's (unchanged) behavior, with no K token appended.
+TEST_F(HybridBuildMRCommandTest, testRangeQueryUnaffectedByKForwarding) {
+    ParsedMRCommand pmc;
+    ASSERT_TRUE(parseAndBuildMRCommandForK({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello",
+        "VSIM", "@vector_field", "$BLOB",
+        "RANGE", "2", "RADIUS", "5",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }, &pmc));
+
+    EXPECT_FALSE(pmc.forwardResolvedKnnK);
+    EXPECT_EQ(pmc.kArgIndex, -1);
+
+    long long kValue = -1;
+    EXPECT_EQ(findKValue(&pmc.xcmd, &kValue), -1) << "RANGE queries carry no K token";
+
+    int vsimIdx = -1;
+    for (int i = 0; i < pmc.xcmd.num; i++) {
+        if (pmc.xcmd.lens[i] == strlen("VSIM") &&
+            strncasecmp(pmc.xcmd.strs[i], "VSIM", pmc.xcmd.lens[i]) == 0) {
+            vsimIdx = i;
+            break;
+        }
+    }
+    ASSERT_NE(vsimIdx, -1);
+    EXPECT_STREQ(pmc.xcmd.strs[vsimIdx + 3], "RANGE");
+    EXPECT_STREQ(pmc.xcmd.strs[vsimIdx + 4], "2");
+    EXPECT_STREQ(pmc.xcmd.strs[vsimIdx + 5], "RADIUS");
+    EXPECT_STREQ(pmc.xcmd.strs[vsimIdx + 6], "5");
+
+    MRCommand_Free(&pmc.xcmd);
+}
+
+// ----------------------------------------------------------------------------
+// Zero-window regression coverage (MAXSEARCHRESULTS 0): a resolved K of 0 is
+// never wire-representable (shards reject "K 0" with "Invalid K value"), so
+// it must never be forwarded - not by overwriting an explicit K, and not by
+// synthesizing a clause for a bare VSIM.
+// ----------------------------------------------------------------------------
+
+class HybridBuildMRCommandZeroWindowTest : public HybridBuildMRCommandTest {
+protected:
+    void SetUp() override {
+        HybridBuildMRCommandTest::SetUp();
+        savedMaxSearchResults = RSGlobalConfig.maxSearchResults;
+        RSGlobalConfig.maxSearchResults = 0;
+    }
+
+    void TearDown() override {
+        RSGlobalConfig.maxSearchResults = savedMaxSearchResults;
+        HybridBuildMRCommandTest::TearDown();
+    }
+
+    size_t savedMaxSearchResults = 0;
+};
+
+// Explicit K 100 with a resolved window of 0: the wire must carry the
+// client's raw 100 verbatim, not the capped-to-0 value - forwarding "K 0"
+// would make shards reject a query that succeeds today (with an empty result
+// set, as MAXSEARCHRESULTS 0 implies).
+TEST_F(HybridBuildMRCommandZeroWindowTest, testZeroWindowExplicitKForwardsClientValueVerbatim) {
+    ParsedMRCommand pmc;
+    ASSERT_TRUE(parseAndBuildMRCommandForK({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello",
+        "VSIM", "@vector_field", "$BLOB",
+        "KNN", "2", "K", "100",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }, &pmc));
+
+    EXPECT_FALSE(pmc.forwardResolvedKnnK) << "A resolved K of 0 must never be forwarded";
+
+    long long kValue = -1;
+    int kIndex = findKValue(&pmc.xcmd, &kValue);
+    EXPECT_NE(kIndex, -1);
+    EXPECT_EQ(kValue, 100) << "Wire K must stay the client's raw value, not the capped 0";
+
+    MRCommand_Free(&pmc.xcmd);
+}
+
+// A bare VSIM with a resolved window of 0: no KNN clause must be
+// synthesized, since that would put an unrepresentable "K 0" on the wire.
+TEST_F(HybridBuildMRCommandZeroWindowTest, testZeroWindowBareVsimSynthesizesNoClause) {
+    ParsedMRCommand pmc;
+    ASSERT_TRUE(parseAndBuildMRCommandForK({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello",
+        "VSIM", "@vector_field", "$BLOB",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }, &pmc));
+
+    EXPECT_FALSE(pmc.forwardResolvedKnnK);
+    EXPECT_EQ(pmc.kArgIndex, -1);
+
+    long long kValue = -1;
+    EXPECT_EQ(findKValue(&pmc.xcmd, &kValue), -1)
+        << "No K token (and no KNN clause) should be synthesized for a zero window";
+
+    MRCommand_Free(&pmc.xcmd);
+}
+
+// ============================================================================
 // Old-shard-compatible COMBINE reconstruction
 //
 // The coordinator must never forward the positional YIELD_SCORE_AS form or a
@@ -1050,6 +1344,61 @@ TEST_F(HybridBuildMRCommandTest, testNoCombineForwardsResolvedDefault) {
         "PARAMS", "2", "BLOB", TEST_BLOB_DATA
     });
     std::vector<std::string> expected = {"COMBINE", "RRF", "4", "CONSTANT", "60", "WINDOW", "20"};
+    EXPECT_EQ(clause, expected);
+}
+
+// A resolved window of 0 (MAXSEARCHRESULTS=0) must NOT be serialized: 0 is
+// outside the shard-side WINDOW input range [1, maxWindow] and old/new shards
+// reject it. The reconstructed clause drops WINDOW and shrinks the counted
+// argument count accordingly, so the wire form stays parseable.
+TEST_F(HybridBuildMRCommandTest, testCombineRRFZeroWindowOmitsWindow) {
+    HybridScoringContext sc = {};
+    HybridCombineWireParams cp = rrfWireParams(&sc, /*constant=*/50, /*window=*/0);
+    auto clause = buildAndExtractCombineClauseDirect({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", TEST_BLOB_DATA
+    }, &cp);
+    std::vector<std::string> expected = {"COMBINE", "RRF", "2", "CONSTANT", fmtWireDouble(50)};
+    EXPECT_EQ(clause, expected);
+}
+
+// Same for RRF with an alias: WINDOW is dropped but YIELD_SCORE_AS stays counted.
+TEST_F(HybridBuildMRCommandTest, testCombineRRFZeroWindowWithAliasOmitsWindow) {
+    HybridScoringContext sc = {};
+    HybridCombineWireParams cp = rrfWireParams(&sc, /*constant=*/40, /*window=*/0, "s");
+    auto clause = buildAndExtractCombineClauseDirect({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", TEST_BLOB_DATA
+    }, &cp);
+    std::vector<std::string> expected = {
+        "COMBINE", "RRF", "4", "CONSTANT", fmtWireDouble(40), "YIELD_SCORE_AS", "s"};
+    EXPECT_EQ(clause, expected);
+}
+
+// LINEAR with a resolved window of 0 likewise omits WINDOW.
+TEST_F(HybridBuildMRCommandTest, testCombineLinearZeroWindowOmitsWindow) {
+    HybridScoringContext sc = {};
+    double w[2];
+    HybridCombineWireParams cp = linearWireParams(&sc, w, /*alpha=*/0.4,
+                                                  /*beta=*/0.6, /*window=*/0);
+    auto clause = buildAndExtractCombineClauseDirect({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", TEST_BLOB_DATA
+    }, &cp);
+    std::vector<std::string> expected = {
+        "COMBINE", "LINEAR", "4", "ALPHA", fmtWireDouble(0.4), "BETA", fmtWireDouble(0.6)};
+    EXPECT_EQ(clause, expected);
+}
+
+// LINEAR zero window with an alias: WINDOW dropped, YIELD_SCORE_AS stays counted.
+TEST_F(HybridBuildMRCommandTest, testCombineLinearZeroWindowWithAliasOmitsWindow) {
+    HybridScoringContext sc = {};
+    double w[2];
+    HybridCombineWireParams cp = linearWireParams(&sc, w, /*alpha=*/0.3,
+                                                /*beta=*/0.7, /*window=*/0, "s");
+    auto clause = buildAndExtractCombineClauseDirect({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", TEST_BLOB_DATA
+    }, &cp);
+    std::vector<std::string> expected = {
+        "COMBINE", "LINEAR", "6", "ALPHA", fmtWireDouble(0.3),
+        "BETA", fmtWireDouble(0.7), "YIELD_SCORE_AS", "s"};
     EXPECT_EQ(clause, expected);
 }
 
