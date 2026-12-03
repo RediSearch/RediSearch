@@ -90,7 +90,7 @@ static int tryReadAsDouble(ArgsCursor *ac, long long *ll, int flags) {
   if ((double)(long long)dTmp != dTmp) {
     return AC_ERR_PARSE;
   } else {
-    *ll = dTmp;
+    *ll = (long long)dTmp;
     return AC_OK;
   }
 }
@@ -175,6 +175,9 @@ int AC_GetDouble(ArgsCursor *ac, double *d, int flags) {
     if (*endptr != '\0' || tmpd == HUGE_VAL || tmpd == -HUGE_VAL) {
       return AC_ERR_PARSE;
     }
+  }
+  if (!isfinite(tmpd)) {
+    return AC_ERR_PARSE;
   }
   if ((flags & AC_F_GE0) && tmpd < 0.0) {
     return AC_ERR_ELIMIT;

@@ -1376,6 +1376,15 @@ TEST_F(ParseHybridTest, testKNNZeroKValue) {
   testErrorCode(args, QUERY_ERROR_CODE_SYNTAX, "Invalid K value");
 }
 
+TEST_F(ParseHybridTest, testKNNKExceedsMaxKnnK) {
+  std::string oversizedK = std::to_string(MAX_KNN_K + 1);
+  RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(),
+                      "SEARCH", "hello", "VSIM", "@vector", "$BLOB",
+                      "KNN", "2", "K", oversizedK.c_str(),
+                      "PARAMS", "2", "BLOB", TEST_BLOB_DATA);
+  testErrorCode(args, QUERY_ERROR_CODE_LIMIT, "KNN K parameter is too large");
+}
+
 TEST_F(ParseHybridTest, testVsimKNNDuplicateK) {
   // Test KNN with duplicate K arguments
   RMCK::ArgvList args(ctx, "FT.HYBRID", index_name.c_str(), "SEARCH", "hello", "VSIM", "@vector", "$BLOB", "KNN", "4", "K", "10", "K", "20", "PARAMS", "2", "BLOB", TEST_BLOB_DATA);

@@ -226,7 +226,13 @@ static int parseKNNClause(ArgsCursor *ac, VectorQuery *vq, ParsedVectorData *pvd
         QueryError_SetError(status, QUERY_ERROR_CODE_SYNTAX, "Invalid K value");
         return REDISMODULE_ERR;
       }
-      vq->knn.k = (size_t)kValue;
+      size_t k = (size_t)kValue;
+      if (k > MAX_KNN_K) {
+        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT,
+          VECSIM_KNN_K_TOO_LARGE_ERR_MSG ", max supported K value is %zu", (size_t)MAX_KNN_K);
+        return REDISMODULE_ERR;
+      }
+      vq->knn.k = k;
       pvd->hasExplicitK = true;
 
     } else if (AC_AdvanceIfMatch(ac, "EF_RUNTIME")) {
