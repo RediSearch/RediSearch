@@ -296,7 +296,7 @@ BruteForceIndex<DataType, DistType>::topKQuery(const void *queryBlob, size_t k,
 
     auto rep = new VecSimQueryReply(this->allocator);
     void *stopCtx = queryParams ? queryParams->stopCtx : NULL;
-    this->lastMode.store(STANDARD_KNN, std::memory_order_relaxed);
+    this->lastMode = STANDARD_KNN;
 
     if (0 == k) {
         return rep;
@@ -347,7 +347,7 @@ BruteForceIndex<DataType, DistType>::rangeQuery(const void *queryBlob, double ra
     auto processed_query_ptr = this->preprocessQuery(queryBlob);
     auto rep = new VecSimQueryReply(this->allocator);
     void *stopCtx = queryParams ? queryParams->stopCtx : nullptr;
-    this->lastMode.store(RANGE_QUERY, std::memory_order_relaxed);
+    this->lastMode = RANGE_QUERY;
 
     // Compute scores in every block and save results that are within the range.
     auto res_container =
@@ -495,8 +495,7 @@ bool BruteForceIndex<DataType, DistType>::preferAdHocSearch(size_t subsetSize, s
         }
     }
     // Set the mode - if this isn't the initial check, we switched mode form batches to ad-hoc.
-    this->lastMode.store(res ? (initial_check ? HYBRID_ADHOC_BF : HYBRID_BATCHES_TO_ADHOC_BF)
-                             : HYBRID_BATCHES,
-                         std::memory_order_relaxed);
+    this->lastMode =
+        res ? (initial_check ? HYBRID_ADHOC_BF : HYBRID_BATCHES_TO_ADHOC_BF) : HYBRID_BATCHES;
     return res;
 }

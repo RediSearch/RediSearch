@@ -2314,7 +2314,7 @@ VecSimQueryReply *HNSWIndex<DataType, DistType>::topKQuery(const void *query_dat
                                                            VecSimQueryParams *queryParams) const {
 
     auto rep = new VecSimQueryReply(this->allocator);
-    this->lastMode.store(STANDARD_KNN, std::memory_order_relaxed);
+    this->lastMode = STANDARD_KNN;
 
     if (curElementCount == 0 || k == 0) {
         return rep;
@@ -2429,7 +2429,7 @@ VecSimQueryReply *HNSWIndex<DataType, DistType>::rangeQuery(const void *query_da
                                                             VecSimQueryParams *queryParams) const {
 
     auto rep = new VecSimQueryReply(this->allocator);
-    this->lastMode.store(RANGE_QUERY, std::memory_order_relaxed);
+    this->lastMode = RANGE_QUERY;
 
     if (curElementCount == 0) {
         return rep;
@@ -2677,9 +2677,8 @@ bool HNSWIndex<DataType, DistType>::preferAdHocSearch(size_t subsetSize, size_t 
         }
     }
     // Set the mode - if this isn't the initial check, we switched mode form batches to ad-hoc.
-    this->lastMode.store(res ? (initial_check ? HYBRID_ADHOC_BF : HYBRID_BATCHES_TO_ADHOC_BF)
-                             : HYBRID_BATCHES,
-                         std::memory_order_relaxed);
+    this->lastMode =
+        res ? (initial_check ? HYBRID_ADHOC_BF : HYBRID_BATCHES_TO_ADHOC_BF) : HYBRID_BATCHES;
     return res;
 }
 

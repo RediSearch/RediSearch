@@ -732,7 +732,7 @@ public:
     VecSimQueryReply *topKQuery(const void *queryBlob, size_t k,
                                 VecSimQueryParams *queryParams) const override {
         auto rep = new VecSimQueryReply(this->allocator);
-        this->lastMode.store(STANDARD_KNN, std::memory_order_relaxed);
+        this->lastMode = STANDARD_KNN;
         auto impl = getImpl();
         if (k == 0 || !impl) {
             return rep;
@@ -786,7 +786,7 @@ public:
     VecSimQueryReply *rangeQuery(const void *queryBlob, double radius,
                                  VecSimQueryParams *queryParams) const override {
         auto rep = new VecSimQueryReply(this->allocator);
-        this->lastMode.store(RANGE_QUERY, std::memory_order_relaxed);
+        this->lastMode = RANGE_QUERY;
         auto impl = getImpl();
         if (radius == 0 || !impl || labelCountOf(*impl) == 0) {
             return rep;
@@ -896,9 +896,8 @@ public:
             res = (index_size < smallIndexThreshold);
         }
 
-        this->lastMode.store(res ? (initial_check ? HYBRID_ADHOC_BF : HYBRID_BATCHES_TO_ADHOC_BF)
-                                 : HYBRID_BATCHES,
-                             std::memory_order_relaxed);
+        this->lastMode =
+            res ? (initial_check ? HYBRID_ADHOC_BF : HYBRID_BATCHES_TO_ADHOC_BF) : HYBRID_BATCHES;
         return res;
     }
 
