@@ -78,7 +78,6 @@ static InfoFieldSpec docTableSpecs[] = {
 };
 
 static InfoFieldSpec textResourceSpecs[] = {
-    {.name = "ram_metadata_bytes", .type = InfoField_WholeSum},
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
