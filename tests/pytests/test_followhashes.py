@@ -93,6 +93,30 @@ def testFlushallManyPrefixes(env):
     env.assertEqual(dump_trie['prefixes_count'], 0)
     env.assertEqual(dump_trie['prefixes_trie_nodes'], 0)
 
+@skip(cluster=True)
+def testPrefixesStartingWithEveryByteValue(env):
+    """One single-byte prefix per byte value gives the root of the global
+    prefixes trie a child for each of the 256 possible first bytes. That
+    used to overflow the trie node's child count and crash the server."""
+    conn = getConnectionByEnv(env)
+    prefixes = [bytes([b]) for b in range(256)]
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH',
+               'PREFIX', len(prefixes), *prefixes,
+               'SCHEMA', 'name', 'text').ok()
+
+    dump_trie = to_dict(env.cmd(debug_cmd(), 'DUMP_PREFIX_TRIE'))
+    env.assertEqual(dump_trie['prefixes_count'], 256)
+
+    # The last child is the one whose insertion overflowed the count.
+    conn.execute_command('HSET', b'\xffdoc', 'name', 'foo')
+    env.expect('FT.SEARCH', 'idx', 'foo', 'LIMIT', 0, 0).equal([1])
+
+    # Dropping the index removes every child of the full root again.
+    env.expect('FT.DROPINDEX', 'idx').ok()
+    dump_trie = to_dict(env.cmd(debug_cmd(), 'DUMP_PREFIX_TRIE'))
+    env.assertEqual(dump_trie['prefixes_count'], 0)
+    env.assertEqual(dump_trie['prefixes_trie_nodes'], 0)
+
 def testPrefix3(env):
     conn = getConnectionByEnv(env)
     env.cmd('ft.create', 'stuff',

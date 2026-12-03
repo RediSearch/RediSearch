@@ -59,12 +59,12 @@ export async function checkClaim<X extends object>(o: {
 }): Promise<{ problems: string[]; size: Size }> {
   const { root, vcs, profile, state, stage, base, candidate } = o;
   const { plan } = state.job;
-  const generated = (path: string) => profile.classify(path) === 'generated';
   const files = parseDiff(await vcs.diff(base, candidate));
+  const own = files.filter((f) => profile.classify(f.path) !== 'generated');
   const { paths } = plan.stages[stage];
   // Without rename detection a moved file names both its paths, so neither escapes the scope.
   const stray = filesOutside(
-    files.map((f) => f.path).filter((f) => !generated(f)),
+    own.map((f) => f.path),
     paths,
   );
   if (stray.length)
@@ -75,9 +75,7 @@ export async function checkClaim<X extends object>(o: {
   for (const f of files)
     f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
   const size = measureSize(files, profile);
-  const problems = blankOnlyFiles(files.filter((f) => !generated(f.path))).map(
-    (path) => `${path} changes only blank lines; restore it`,
-  );
+  const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
   const tooBig = sizeClass(size.lines);
   if (tooBig?.label === 'XL') problems.push(`it adds ${size.lines} lines: ${tooBig.note}`);
   // Once reviewed, a stage's code may not grow: a fix pays for itself in deleted code.
@@ -95,8 +93,6 @@ export async function checkClaim<X extends object>(o: {
   problems.push(
     ...(await checkRefs(root, tests)),
     ...(await missingFixes(vcs, state, stage, candidate)),
-  );
-  problems.push(
     ...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []),
   );
   return { problems, size };

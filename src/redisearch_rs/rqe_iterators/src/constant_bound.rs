@@ -10,11 +10,13 @@
 //! [`ConstantBound`]: score bounds for a leaf whose contribution does not depend on the document.
 
 use index_result::RSIndexResult;
-use index_spec::IndexSpecReadGuard;
 use rqe_core::DocId;
 
+use index_spec::IndexSpecReadGuard;
+
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorError, RQEValidateStatus, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
+    ResumeOutcome, SkipToOutcome,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -93,16 +95,6 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
         self.inner.skip_to(doc_id)
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        if self.dropped_rest {
-            return Ok(RQEValidateStatus::Ok);
-        }
-        self.inner.revalidate(spec)
-    }
-
     fn rewind(&mut self) {
         self.dropped_rest = false;
         self.inner.rewind();
@@ -157,6 +149,75 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
 }
 
 impl<I: ProfilePrint> ProfilePrint for ConstantBound<I> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        self.inner.print_profile(map, ctx);
+    }
+}
+
+impl<'index, I: RQEIteratorBoxed<'index>> RQEIteratorBoxed<'index> for ConstantBound<I> {
+    type Suspended = ConstantBoundSuspended<I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let Self {
+            inner,
+            max_score,
+            dropped_rest,
+        } = *self;
+        Box::new(ConstantBoundSuspended {
+            inner: Box::new(inner).suspend(),
+            max_score,
+            dropped_rest,
+        })
+    }
+}
+
+/// Suspended counterpart of [`ConstantBound`]: its bound and whether a thresholded read already
+/// ended it, around the suspended `inner`.
+pub struct ConstantBoundSuspended<S> {
+    inner: Box<S>,
+    max_score: f64,
+    dropped_rest: bool,
+}
+
+impl<'query, S: RQESuspendedIterator<'query>> RQESuspendedIterator<'query>
+    for ConstantBoundSuspended<S>
+{
+    type Resumed<'index>
+        = ConstantBound<S::Resumed<'index>>
+    where
+        'query: 'index;
+
+    fn resume<'index>(
+        self: Box<Self>,
+        guard: &IndexSpecReadGuard<'index>,
+    ) -> Result<ResumeOutcome<Box<Self::Resumed<'index>>>, RQEIteratorError>
+    where
+        'query: 'index,
+    {
+        let Self {
+            inner,
+            max_score,
+            dropped_rest,
+        } = *self;
+        Ok(inner.resume(guard)?.map(|inner| {
+            Box::new(ConstantBound {
+                inner: *inner,
+                max_score,
+                dropped_rest,
+            })
+        }))
+    }
+
+    fn last_doc_id(&self) -> DocId {
+        self.inner.last_doc_id()
+    }
+
+    fn num_estimated(&self) -> usize {
+        self.inner.num_estimated()
+    }
+}
+
+impl<S: ProfilePrint> ProfilePrint for ConstantBoundSuspended<S> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         self.inner.print_profile(map, ctx);
     }

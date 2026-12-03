@@ -494,3 +494,54 @@ fn distinct_heap_duplicates_do_not_consume_capacity() {
     // Both identities survive; v=1 kept rank 9, v=2 kept rank 4 → DESC order.
     assert_eq!(drained_nums(&key, &drained), vec![1.0, 2.0]);
 }
+
+/// The up-front capacity of each storage variant.
+fn capacity(storage: &Storage<()>) -> usize {
+    match storage {
+        Storage::Unranked(UnrankedStorage::Plain { buf, .. }) => buf.capacity(),
+        Storage::Unranked(UnrankedStorage::Distinct { set, .. }) => set.capacity(),
+        Storage::Ranked(RankedStorage::Plain { heap, .. }) => heap.capacity(),
+        Storage::Ranked(RankedStorage::Distinct { pq, .. }) => pq.capacity(),
+    }
+}
+
+/// Every `(sortby, distinct)` combination [`Storage::new`] can build.
+const VARIANTS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+#[test]
+fn storage_grows_past_initial_capacity() {
+    let key = make_key();
+    // Above the initial capacity, which is small because storage is built once per group.
+    let n = 64;
+    let expected: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    for (sortby, distinct) in VARIANTS {
+        // A huge limit must not presize: over many groups that multiplies into gigabytes.
+        let huge = Storage::<()>::new(sortby, distinct, Some((u64::MAX, u64::MAX)), SORT_ASC);
+        assert!(
+            capacity(&huge) < n,
+            "sortby={sortby} distinct={distinct}: capacity {}",
+            capacity(&huge)
+        );
+
+        let mut s = Storage::new(sortby, distinct, Some((0, n as u64)), SORT_ASC);
+        let drained: Vec<_> = if sortby {
+            let h = as_ranked(&mut s);
+            for &v in expected.iter().rev() {
+                let vals = sort_vals(v);
+                h.consider(refs(&vals), (), || projected(&key, v));
+            }
+            h.drain().collect()
+        } else {
+            let a = as_unranked(&mut s);
+            for &v in &expected {
+                a.push(|| projected(&key, v));
+            }
+            a.drain().collect()
+        };
+        assert_eq!(
+            drained_nums(&key, &drained),
+            expected,
+            "sortby={sortby} distinct={distinct}"
+        );
+    }
+}

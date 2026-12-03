@@ -52,89 +52,71 @@ static_assert(sizeof(GeoFilter) == 48, "layout");`;
   ]);
 });
 
+const replaced = { path: 'b/test_geo.cpp', name: 'GeoTest.units', by: plan.contract[0].tests[0] };
+const retired = { c: 'Geo_Free', retired: 'Only tests use it after the swap.' };
+const p: Plan<PortPlan> = {
+  ...plan,
+  module: ['geo.c', 'geo.h'],
+  symbols: [retired],
+  replacedTests: [replaced],
+};
+const vcs = {
+  readFileAt: async (_: string, path: string) =>
+    path === 'geo.h' ? 'void Geo_Free(void);' : 'TEST_F(GeoTest, units) { radius(); }',
+  listFiles: async () => [],
+} as unknown as Vcs;
+const errors = async (field: 'symbols' | 'replacedTests', value: unknown) =>
+  (
+    await checkPortPlan({ ...p, [field]: value } as Plan<PortPlan>, profile.stages, {
+      root: '.',
+      vcs,
+      base: 'base',
+      workspace: 'missing',
+    })
+  ).filter((e) => e.startsWith(field));
+
 test('every declared function needs a replacement or an explicit retirement reason', async () => {
-  const retired = { c: 'Geo_Free', retired: 'Only tests use it after the swap.' };
-  const p: Plan<PortPlan> = {
-    ...plan,
-    module: ['geo.c', 'geo.h'],
-    symbols: [retired],
-    replacedTests: [],
-  };
-  const vcs = {
-    readFileAt: async () => 'void Geo_Free(void);',
-    listFiles: async () => [],
-  } as unknown as Vcs;
-  const errors = async (symbols: unknown) =>
-    (
-      await checkPortPlan({ ...p, symbols } as Plan<PortPlan>, profile.stages, {
-        root: '.',
-        vcs,
-        base: 'base',
-        workspace: 'missing',
-      })
-    ).filter((e) => e.startsWith('symbols'));
-  assert.deepEqual(await errors([retired]), []);
+  assert.deepEqual(await errors('symbols', [retired]), []);
   assert.match(describePortPlan(p, 'b'), /`Geo_Free`: retired — Only tests use it/);
   for (const symbol of [
     { c: 'Geo_Free' },
     { ...retired, retired: ' ' },
     { ...retired, rust: 'geo::free' },
   ])
-    assert.deepEqual(await errors([symbol]), [
+    assert.deepEqual(await errors('symbols', [symbol]), [
       'symbols[0] needs c and exactly one of rust or a retired reason',
     ]);
-  assert.deepEqual(await errors([{ ...retired, c: 'Unknown' }]), [
+  assert.deepEqual(await errors('symbols', [{ ...retired, c: 'Unknown' }]), [
     'symbols leaves out Geo_Free',
     'symbols names undeclared Unknown',
   ]);
 });
 
 test('a replaced C test is on the base branch, in the swap paths, and covered by a cited test', async () => {
-  const replaced = { path: 'b/test_geo.cpp', name: 'GeoTest.units', by: plan.contract[0].tests[0] };
-  const p: Plan<PortPlan> = {
-    ...plan,
-    module: ['geo.c', 'geo.h'],
-    symbols: [{ c: 'Geo_Free', retired: 'Only tests use it.' }],
-    replacedTests: [replaced],
-  };
-  const vcs = {
-    readFileAt: async (_: string, path: string) =>
-      path === 'geo.h' ? 'void Geo_Free(void);' : 'TEST_F(GeoTest, units) { radius(); }',
-    listFiles: async () => [],
-  } as unknown as Vcs;
-  const errors = async (replacedTests: unknown) =>
-    (
-      await checkPortPlan({ ...p, replacedTests } as Plan<PortPlan>, profile.stages, {
-        root: '.',
-        vcs,
-        base: 'base',
-        workspace: 'missing',
-      })
-    ).filter((e) => e.startsWith('replacedTests'));
-  assert.deepEqual(await errors([replaced]), []);
+  assert.deepEqual(await errors('replacedTests', [replaced]), []);
   assert.match(
     describePortPlan(p, 'b'),
     /`b\/test_geo\.cpp::GeoTest\.units`: by `a\/t\.txt::pins`/,
   );
   assert.match(describePortPlan({ ...p, replacedTests: [] }, 'b'), /replaces\n\nNone\.$/);
-  assert.deepEqual(await errors(undefined), ['replacedTests is required, even if empty']);
+  assert.deepEqual(await errors('replacedTests', undefined), [
+    'replacedTests is required, even if empty',
+  ]);
   for (const r of [
     { ...replaced, name: ' ' },
     { ...replaced, by: { path: 'a/t.txt', name: 'uncited' } },
     { path: replaced.path, name: replaced.name },
   ])
-    assert.deepEqual(await errors([r]), [
+    assert.deepEqual(await errors('replacedTests', [r]), [
       'replacedTests[0] needs path, name and by, a test the contract or divergences cite',
     ]);
-  assert.deepEqual(await errors([{ ...replaced, path: 'tests/test_geo.cpp' }]), [
+  assert.deepEqual(await errors('replacedTests', [{ ...replaced, path: 'tests/test_geo.cpp' }]), [
     'replacedTests[0]: b may not change tests/test_geo.cpp; add it to its paths',
   ]);
-  assert.deepEqual(await errors([{ ...replaced, name: 'GeoTest.radius' }]), [
-    'replacedTests names b/test_geo.cpp::GeoTest.radius, which main lacks',
-  ]);
-  assert.deepEqual(await errors([{ ...replaced, name: 'OtherTest.units' }]), [
-    'replacedTests names b/test_geo.cpp::OtherTest.units, which main lacks',
-  ]);
+  for (const name of ['GeoTest.radius', 'OtherTest.units'])
+    assert.deepEqual(await errors('replacedTests', [{ ...replaced, name }]), [
+      `replacedTests names b/test_geo.cpp::${name}, which main lacks`,
+    ]);
 });
 
 test('a C test is its gtest declaration or TESTFUNC registration, not a mention', () => {
