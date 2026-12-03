@@ -3964,6 +3964,32 @@ def test_alias_list(env):
     # Wrong arity - too many arguments
     env.expect('ft.aliaslist', 'idx', 'extra').error().contains('wrong number of arguments')
 
+@skip(cluster=True)
+def test_alias_delete_preserves_case_distinct_alias(env):
+    """Deleting one spelling preserves the other in lookup and persistence."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'Alias', 'idx').ok()
+    env.expect('FT.ALIASADD', 'alias', 'idx').ok()
+    env.expect('FT.ALIASDEL', 'alias').ok()
+
+    for _ in env.reloadingIterator():
+        env.expect('FT.ALIASLIST', 'idx').equal(['Alias'])
+        env.expect('FT.SEARCH', 'Alias', '*').equal([0])
+        env.expect('FT.SEARCH', 'alias', '*').error().contains('Index not found')
+
+
+def test_alias_update_preserves_case_distinct_alias(env):
+    """Moving an alias leaves the other spelling on its original index."""
+    env.expect('FT.CREATE', 'source', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.CREATE', 'target', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'Alias', 'source').ok()
+    env.expect('FT.ALIASADD', 'alias', 'source').ok()
+    env.expect('FT.ALIASUPDATE', 'alias', 'target').ok()
+    for conn in shardsConnections(env):
+        env.assertEqual(conn.execute_command('FT.ALIASLIST', 'source'), ['Alias'])
+        env.assertEqual(conn.execute_command('FT.ALIASLIST', 'target'), ['alias'])
+
+
 def testEmptyDoc(env):
     conn = getConnectionByEnv(env)
     env.expect('FT.CREATE idx SCHEMA t TEXT').ok()
