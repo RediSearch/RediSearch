@@ -13,7 +13,7 @@
  */
 import { sizeClass } from './diff.ts';
 import type { FileRef, Finding, Measurement, Repro } from './job.ts';
-import { describePlan, type Plan } from './plan.ts';
+import { describePlan, type Amendment, type Plan } from './plan.ts';
 import type { Host, Profile, Stage } from './ports.ts';
 
 const ROLE = `You are an independent, read-only reviewer.
@@ -170,7 +170,7 @@ not wording; report each once; return {"findings": []} when the plan holds.`;
  */
 export async function reviewPlan<X extends object>(
   host: Host,
-  o: Run & { plan: Plan<X>; profile: Profile<X>; prior?: Prior },
+  o: Run & { plan: Plan<X>; profile: Profile<X>; prior?: Prior; amendment?: Amendment },
 ): Promise<Review[]> {
   const stages = o.profile.stages.map((s) => s.name);
   const prs = o.profile.stages.map(({ name }) => {
@@ -197,14 +197,15 @@ ${describePlan(o.plan, o.profile)}
     reviewers: o.profile.reviewers.filter((r) => r.plan),
     brief: () => brief,
     role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
-    followUp: `# Plan amended
+    followUp:
+      o.amendment &&
+      `# Plan amended
 
-The author amended the plan; all of it follows. Raise again, worded as before, each of your
-earlier findings it does not address, and drop those it does. Raise new findings only on what
-changed. Reply in the same JSON format.
+${amendmentBrief(o.amendment)}
 
-${brief}`,
-    unrecorded: 'The plan was not recorded; call it again.',
+Raise again any earlier finding this does not settle, worded as before, and drop those it does.
+Raise new findings only on what changed. Reply in the same JSON format.`,
+    unrecorded: 'The plan change was not recorded; call it again.',
   });
 }
 
@@ -219,6 +220,7 @@ export function followUpBrief(o: {
   delta?: string;
   /** What the profile asks reviewers to look at in the whole stage diff. */
   notes?: string;
+  amendments?: Amendment[];
 }) {
   const [previous, candidate] = [o.previous, o.candidate].map((c) => c.slice(0, 10));
   const change = o.delta
@@ -230,13 +232,19 @@ The author answered your review of ${previous} and claims ${candidate}. ${change
 
 Review the change, not the whole stage again:
 - Check that each fix does what it says; raise it again only if it does not, and say why.
-- Raise a new finding only on lines the change touches, unless it crashes, is undefined behavior,
+- Raise a new finding only on lines the change touches${o.amendments?.length ? ' or unchanged implementation affected by the amended plan requirements below' : ''}, unless it crashes, is undefined behavior,
   breaks memory safety or loses data: raise those wherever they are.
 - If a fix draws a new problem in the same hunk, raise it once as a design decision, naming the
   trade-off, rather than a third variation of the same concern.
 ${o.notes ? `\n${o.notes}\n` : ''}
+${o.amendments?.map(amendmentBrief).join('\n') ?? ''}
 Reply in the same JSON format. An empty list is a good outcome.
 `;
+}
+
+/** What changed in the plan since this reviewer last read it. */
+function amendmentBrief(a: Amendment): string {
+  return `Reason: ${a.reason}\nChanged parts: ${a.parts.join(', ')}\n\n\`\`\`diff\n${a.diff}\n\`\`\``;
 }
 
 /**
@@ -351,7 +359,12 @@ async function tryReviewer(host: Host, o: Options, resume?: Options['resume']): 
  */
 export async function reviewStage<X extends object>(
   host: Host,
-  o: StageReview<X> & Run & { delta?: string; prior?: { candidate: string; reviewers: Prior } },
+  o: StageReview<X> &
+    Run & {
+      delta?: string;
+      prior?: { candidate: string; reviewers: Prior };
+      amendments?: Amendment[];
+    },
 ): Promise<Review[]> {
   return runReviewers(host, {
     ...o,
