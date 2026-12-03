@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { performanceVerdict, toFinding } from '../confirm.ts';
-import { followUpBrief, parseProposals, runReviewer } from '../review.ts';
+import { followUpBrief, validateProposals, runReviewer, validateVerdict } from '../review.ts';
 import { fakeHost } from './fakes.ts';
 
 const signal = new AbortController().signal;
@@ -22,15 +22,11 @@ const o = {
   signal,
   timeoutMs: 1000,
 };
+const raised = { location: 'lib.rs:1', scenario: 's', correction: 'c', refs: [{ path: 'lib.rs' }] };
 
-test('a reviewer thread starts under the worker, labelled, briefed, and its proposals parsed', async () => {
-  const reply = {
-    location: 'lib.rs:1',
-    scenario: 's',
-    correction: 'c',
-    refs: [{ path: 'lib.rs' }],
-  };
-  const { host, started, sent } = fakeHost(() => `Done.\n${JSON.stringify({ findings: [reply] })}`);
+test('a reviewer thread starts under the worker, labelled, briefed, and submits proposals', async () => {
+  const reply = JSON.stringify({ findings: [raised] });
+  const { host, started, sent } = fakeHost(() => reply);
   const result = await runReviewer(host, o);
 
   assert.deepEqual(started, [
@@ -38,22 +34,22 @@ test('a reviewer thread starts under the worker, labelled, briefed, and its prop
   ]);
   assert.deepEqual(sent, [{ thread: 'T-1', message: 'the brief' }]);
   assert.equal(result.error, undefined);
-  assert.deepEqual(result.proposals, [{ ...reply, repro: undefined, deletion: undefined }]);
+  assert.deepEqual(result.proposals, [raised]);
   const confirmed = { stage: 'swap', candidate: 'c', blocking: true, verdict: 'reproduced' };
   const finding = toFinding(result, result.proposals[0], { ...confirmed, link: 'l' });
   assert.equal(finding.title, 'swap / Plan adherence · lib.rs:1');
   assert.match(finding.body, /Evidence: reproduced/);
 });
 
-test('an unreadable verdict is a reviewer failure after one fresh retry, not an empty review', async () => {
+test('a missing submission is a reviewer failure, not an empty review or a fresh retry', async () => {
   const { host, started } = fakeHost(() => 'Looks fine to me.');
   const result = await runReviewer(host, o);
   assert.ok(result.error);
   assert.deepEqual(result.proposals, []);
-  assert.equal(started.length, 2);
+  assert.equal(started.length, 1);
 });
 
-test('a resumed reviewer that fails is replaced by a fresh one', async () => {
+test('a resumed reviewer that fails is not replaced by fresh reviewers', async () => {
   const { host, started, sent } = fakeHost((thread) =>
     thread === 'T-old' ? 'garbled' : '{"findings": []}',
   );
@@ -61,16 +57,13 @@ test('a resumed reviewer that fails is replaced by a fresh one', async () => {
     ...o,
     resume: { thread: 'T-old', message: 'the delta' },
   });
-  assert.equal(result.error, undefined);
-  assert.equal(result.thread, 'T-1');
+  assert.ok(result.error);
+  assert.equal(result.thread, 'T-old');
   assert.deepEqual(
-    sent.map((s) => [s.thread, s.message]),
-    [
-      ['T-old', 'the delta'],
-      ['T-1', 'the brief'],
-    ],
+    sent.map((s) => `${s.thread}: ${s.message}`),
+    ['T-old: the delta'],
   );
-  assert.equal(started.length, 1);
+  assert.equal(started.length, 0);
 });
 
 test('a re-review asks about the change since, or the whole diff after a rebase', () => {
@@ -84,18 +77,30 @@ test('a re-review asks about the change since, or the whole diff after a rebase'
   assert.doesNotMatch(followUpBrief(o), /## /);
 });
 
-test('reviewer evidence with non-string fields is dropped, not kept to fail later', () => {
-  const reply = {
-    location: 'lib.rs:1',
-    scenario: 's',
-    correction: 'c',
-    refs: [{ path: 'lib.rs' }],
-    repro: { path: 1, test: 1, patch: 1, command: 1 },
-    deletion: { patch: 2 },
-  };
-  const [parsed] = parseProposals(JSON.stringify({ findings: [reply] }));
-  assert.equal(parsed.repro, undefined);
-  assert.equal(parsed.deletion, undefined);
+test('invalid findings and dispute verdicts throw before accepting any submission', () => {
+  for (const finding of [
+    null,
+    {},
+    { ...raised, refs: {} },
+    { ...raised, refs: [{ path: 'a', line: 0 }] },
+    { ...raised, repro: { path: 1 } },
+    { ...raised, deletion: { patch: 2 } },
+  ])
+    assert.throws(() => validateProposals({ findings: [raised, finding] }));
+  assert.throws(() => validateProposals({ findings: [raised] }, ['swap']), /stage/);
+  assert.deepEqual(validateProposals({ findings: [{ ...raised, stage: 'swap' }] }, ['swap']), [
+    { ...raised, stage: 'swap' },
+  ]);
+  assert.throws(() => validateVerdict({ accept: true }), /reason/);
+  assert.throws(
+    () => validateVerdict({ accept: true, reason: 'ok', exercised: 'yes' }),
+    /exercised/,
+  );
+  assert.deepEqual(validateVerdict({ accept: false, reason: 'Still applies.' }), {
+    accept: false,
+    reason: 'Still applies.',
+    exercised: undefined,
+  });
 });
 
 test('keeping code is faster only when every run with it beats every run without it', () => {

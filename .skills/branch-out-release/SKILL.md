@@ -5,8 +5,6 @@ description: Create a new RediSearch public release branch from master or prepar
 
 # Branch Out Release
 
-Use this for RediSearch OSS release branch creation from `master`.
-
 ## Workflow
 
 1. Resolve current state.
@@ -54,9 +52,9 @@ Use this for RediSearch OSS release branch creation from `master`.
    - Preserve newer master CI infrastructure unless it conflicts with the release-branch gating policy.
 
 6. Register the new line for backports.
-   - Add the new branch to `release_branches` in `.github/release-branches.json` **on `master`** (oldest first; put a `-rse` variant immediately after its base line). This is what `/backport-agent >= <version>` expands over, so a line missing from the file is silently skipped by every "this version and newer" backport request.
+   - On **`master`**, add the branch to `.github/release-branches.json`'s `release_branches`, oldest first, `-rse` immediately after its base. `/backport-agent >= <version>` expands this list.
    - Create the matching backport labels so the label-driven flows can target the line: `backport <target-branch>` (legacy `task-backport_pr.yml` flow) and `backport-<target-branch>-agent` (Codex agent flow). Copy the description/colour convention from the previous line's labels.
-   - Retiring a line is the mirror image: remove it from the file. Leaving a dead branch listed is harmless — the backport agent's per-target `git ls-remote` pre-flight skips it — but keeping the list truthful avoids confusing expansion output.
+   - Remove retired lines from that list; per-target `git ls-remote` skips any dead branches still listed.
 
 7. Validate.
    - Inspect diffs for `8.8`, `master`, and the new branch so release-only CI behavior is intentional.

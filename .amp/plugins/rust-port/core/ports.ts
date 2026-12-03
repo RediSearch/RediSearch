@@ -22,15 +22,18 @@ export interface Host {
   threadUrl(thread: string): string;
   /** The name the worker calls an operation by. */
   toolName(operation: string): string;
-  /** A thread under `parent`: a read-only reviewer when given `role`, a worker otherwise. */
-  startThread(o: { parent: string; labels: string[]; role?: string }): Promise<string>;
+  /** A read-only reviewer thread under the worker `parent`, told it is `role`. */
+  startReviewer(o: { parent: string; labels: string[]; role: string }): Promise<string>;
   sendMessage(thread: string, message: string): Promise<void>;
-  /** Sends `message` and waits for the reply; aborting `signal` cancels the thread's turn. */
-  ask(
+  /**
+   * Sends `message` and waits for a validated tool submission. When it fails, times out or `signal` aborts, the
+   * thread's turn is cancelled, so a retry never runs beside it.
+   */
+  ask<T>(
     thread: string,
     message: string,
-    o: { signal: AbortSignal; timeoutMs: number },
-  ): Promise<string>;
+    o: { signal: AbortSignal; timeoutMs: number; validate: (input: unknown) => T },
+  ): Promise<T>;
 }
 
 export interface PR {
@@ -41,8 +44,11 @@ export interface PR {
 
 /** Where the stage PRs open, for one repository. */
 export interface Forge {
-  /** What keeps the stage PRs from opening from `remote` on `branches`. */
-  checkRemote(o: { remote: string; branches: string[] }): Promise<string[]>;
+  /**
+   * What keeps the stage PRs from opening from `remote` on `branches`. For a `fresh` job that is
+   * also a branch that exists already, since publication never overwrites what it did not push.
+   */
+  checkRemote(o: { remote: string; branches: string[]; fresh: boolean }): Promise<string[]>;
   /** Pushes `candidate` to `branch` and opens the PR from it into `base`, or updates `existing`. */
   publish(o: {
     remote: string;
@@ -109,6 +115,10 @@ export interface Profile<X = {}> {
   name: string;
   /** In order; each kind of check a stage's plan must have, and what it must run. */
   stages: { name: Stage; checks: Record<string, string[]> }[];
+  /** Check kinds grouped from cheapest to most expensive. Bench checks run alone at the end. */
+  checkGroups: string[][];
+  /** Plugin-owned environment for checks and reviewer trials. */
+  checkEnv?: Record<string, string>;
   /** The language ported from and to; the divergence fields are their lowercase names. */
   languages: { from: string; to: string };
   classify(path: string): 'build' | 'rule' | 'generated' | 'test' | 'source';

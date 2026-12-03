@@ -9,6 +9,18 @@ from common import *
 import threading
 import time
 
+@skip(cluster=True)
+def testGcForceInvokeTimeoutArg(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+    # Keep scheduled cycles from competing with the forced cycle under test.
+    env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
+    env.cmd(debug_cmd(), 'GC_WAIT_FOR_JOBS')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000').equal('DONE')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'notanumber').error().contains('Invalid TIMEOUT value')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '-1').error().contains('Invalid TIMEOUT value')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000', '30000').error().contains(
+        'wrong number of arguments')
+
 class TestDebugCommands(object):
 
     def __init__(self):
@@ -30,13 +42,6 @@ class TestDebugCommands(object):
     def testDebugNoIndex(self):
         self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'invalid_idx').error().contains('SEARCH_INDEX_NOT_FOUND')
         self.env.expect(debug_cmd(), 'SET_MONITOR_EXPIRATION', 'invalid_idx').error().contains('SEARCH_INDEX_NOT_FOUND')
-
-    def testGcForceInvokeTimeoutArg(self):
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000').equal('DONE')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'notanumber').error().contains('Invalid TIMEOUT value')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '-1').error().contains('Invalid TIMEOUT value')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000', '30000').error().contains(
-            'wrong number of arguments')
 
     def testGcForceInvokeCompactAllNeedsDiskIndex(self):
         """COMPACT_ALL compacts disk storage, so on a RAM index it is an error."""
@@ -436,6 +441,7 @@ def testDumpHNSW(env):
     env.cmd(*['JSON.SET', '_doc2', '$', '{\"v_HNSW\":[3, 3], \"v_HNSW_multi\":[[3, 3], [4, 4]], \"v_flat\":[3, 3]}'])
     env.cmd(*['JSON.SET', '_doc3', '$', '{\"v_HNSW_multi\":[[5, 5], [6, 6]], \"v_flat\":[5, 5]}'])
     env.expect(index_info(env, 'temp-idx')['num_docs'], 3)
+    drain_workers(env)
 
     # Test error handling
     env.expect(debug_cmd(), 'DUMP_HNSW', 'temp-idx').error() \

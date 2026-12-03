@@ -35,9 +35,8 @@ export interface State<X = {}> {
 }
 
 export interface Job<X = {}> {
+  /** The worker thread, which drives the job from its plan to its retrospective. */
   owner: string;
-  /** Worker threads that owned the job before {@link Job.owner}: one per stage handed on. */
-  former?: string[];
   plan: Plan<X>;
   /** Evidence and admissions hold only under the plan they were gathered under. */
   planHash: string;
@@ -223,10 +222,8 @@ export const previousStage = (job: Job, stage: Stage): Stage | undefined =>
   stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
 
 /** Whether the stage was admitted with nothing to change, as its base. */
-export function unchanged(job: Job, stage: Stage): boolean {
-  const admission = job.admitted[stage];
-  return !!admission && admission.candidate === admission.base;
-}
+export const unchanged = (job: Job, stage: Stage): boolean =>
+  !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 
 /** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
 export function isAdmitted(job: Job, stage: Stage): boolean {
@@ -235,6 +232,10 @@ export function isAdmitted(job: Job, stage: Stage): boolean {
   if (admission?.plan !== job.planHash) return false;
   return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev]!.candidate);
 }
+
+/** The key of an assessment's evidence in {@link State.evidence}. */
+export const evidenceKey = (stage: Stage, o: { candidate: string; base: string; plan: string }) =>
+  `${stage}:${o.candidate}:${o.base}:${o.plan}`;
 
 export const passed = (evidence: Evidence) => evidence.checks.every((c) => !c.problem);
 
@@ -276,13 +277,10 @@ export const repliesOwed = (state: State): boolean =>
   Object.values(state.findings).some((f) => f.closed && f.replies?.length);
 
 /** Every stage admitted, nothing outstanding and every reply posted: the retrospective is next. */
-export function done(state: State): boolean {
-  return (
-    stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
-    !outstanding(state).length &&
-    !repliesOwed(state)
-  );
-}
+export const done = (state: State): boolean =>
+  stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
+  !outstanding(state).length &&
+  !repliesOwed(state);
 
 const seq = (f: Finding) => Number(f.id.slice(1));
 
@@ -296,26 +294,22 @@ function insert(state: State, finding: NewFinding) {
  * its links, and either gains its replies, so a comment on two stacked PRs is answered on both.
  */
 export function addFindings(state: State, findings: NewFinding[]): void {
+  const byKey = (key: string) => Object.values(state.findings).find((f) => f.key === key);
   for (const finding of findings) {
-    const existing = Object.values(state.findings).find((f) => f.key === finding.key);
-    if (!existing) {
-      insert(state, finding);
-      continue;
-    }
+    const existing = byKey(finding.key);
     // The same comment again on a PR it was answered on is new feedback, such as a regression.
-    const again = finding.replies?.find(
-      (r) => existing.closed && existing.answered?.includes(r.pr),
-    );
-    if (again) {
+    const again =
+      existing?.closed && finding.replies?.find((r) => existing.answered?.includes(r.pr));
+    if (!existing) insert(state, finding);
+    else if (again) {
       const key = `${finding.key}:${again.thread ?? again.comment}`;
-      if (!Object.values(state.findings).some((f) => f.key === key))
-        insert(state, { ...finding, key });
-      continue;
+      if (!byKey(key)) insert(state, { ...finding, key });
+    } else {
+      if (!existing.closed) existing.links = [...new Set([...existing.links, ...finding.links])];
+      for (const reply of finding.replies ?? [])
+        if (!existing.replies?.some((r) => r.comment === reply.comment))
+          existing.replies = [...(existing.replies ?? []), reply];
     }
-    if (!existing.closed) existing.links = [...new Set([...existing.links, ...finding.links])];
-    for (const reply of finding.replies ?? [])
-      if (!existing.replies?.some((r) => r.comment === reply.comment))
-        existing.replies = [...(existing.replies ?? []), reply];
   }
 }
 
@@ -330,9 +324,7 @@ export function replaceFindings(
   source: FindingSource,
   failures: NewFinding[],
 ) {
-  const open = Object.values(state.findings).filter(
-    (f) => !f.closed && f.stage === stage && f.source === source,
-  );
+  const open = outstanding(state).filter((f) => f.stage === stage && f.source === source);
   for (const finding of open)
     if (!failures.some((f) => f.key === finding.key)) finding.closed = { resolution: 'passed' };
   for (const failure of failures) {
@@ -381,12 +373,7 @@ export function proposeDismissal(
 }
 
 /** A human's ruling on a disputed finding: `dismiss` closes it, `uphold` leaves it to be fixed. */
-export function settleDispute(
-  state: State,
-  id: string,
-  ruling: 'dismiss' | 'uphold',
-  by: string,
-): Finding {
+export function settleDispute(state: State, id: string, ruling: 'dismiss' | 'uphold', by: string) {
   const finding = state.findings[id];
   if (!finding || !awaitsRuling(finding)) throw new Error(`${id} awaits no ruling`);
   const { reason, evidence } = finding.dispute!;
@@ -395,13 +382,7 @@ export function settleDispute(
   return finding;
 }
 
-function closable(
-  state: State,
-  id: string,
-  resolution: 'fixed' | 'no-change',
-  reason: string | undefined,
-  evidence: FileRef[],
-): Finding {
+function closable(...[state, id, resolution, reason, evidence]: Parameters<typeof closeFinding>) {
   const finding = state.findings[id];
   if (!finding || finding.closed) throw new Error(`${id} is not an outstanding finding`);
   if (finding.source === 'check' || finding.source === 'ci')
@@ -409,10 +390,8 @@ function closable(
   if (!evidence.length) throw new Error('Cite evidence: the files, lines or tests that show it');
   if (resolution === 'no-change' && !reason?.trim())
     throw new Error('A no-change resolution needs the reason it does not apply');
-  if (
-    finding.replies?.length &&
-    !(reason?.trim() && reason.length <= 280 && !reason.includes('\n'))
-  )
+  const oneLine = reason?.trim() && reason.length <= 280 && !reason.includes('\n');
+  if (finding.replies?.length && !oneLine)
     throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
   return finding;
 }
@@ -434,9 +413,7 @@ export function formatFindings(findings: Finding[], closeTool: string): string {
   const items = findings.map((f, i) =>
     [
       `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
-      indent(f.body),
-      indent(dispute(f) || ''),
-      indent(f.links.join(' ')),
+      ...[f.body, dispute(f) || '', f.links.join(' ')].map(indent),
     ]
       .filter((line) => line.trim())
       .join('\n'),
@@ -471,28 +448,23 @@ export function runReport(state: State): string {
     const at = isAdmitted(job, s) ? job.admitted[s]!.candidate.slice(0, 10) : undefined;
     return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
   });
-  const confirmed = findings.filter((f) => f.source === 'review' && f.blocking).length;
-  const reviewed = findings.filter((f) => f.source === 'review').length;
+  const reviewed = findings.filter((f) => f.source === 'review');
   const lines = [
-    '### Run',
-    '',
-    `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants, ${(job.former?.length ?? 0) + 1} worker threads.`,
+    '### Run\n',
+    `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants.`,
     `- ${assessed.join('; ')}.`,
     `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
-      `${confirmed} of ${reviewed} reviewer findings confirmed or citing a rule.`,
+      `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
     `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
   ];
-  const { retro } = job;
-  if (retro)
+  if (job.retro)
     lines.push(
-      '',
-      '### Retrospective',
-      '',
-      ...retro.mistakes.map(
+      '\n### Retrospective\n',
+      ...job.retro.mistakes.map(
         (m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`,
       ),
-      ...retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`),
-      ...retro.improvements.map(
+      ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`),
+      ...job.retro.improvements.map(
         (i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`,
       ),
     );

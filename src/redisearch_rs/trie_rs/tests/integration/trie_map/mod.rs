@@ -529,3 +529,66 @@ proptest::proptest! {
         assert_eq!(triemap.n_unique_keys(), trie_entries.len());
     }
 }
+
+/// Every byte value, as the label of a single-byte key.
+fn every_byte() -> impl DoubleEndedIterator<Item = u8> {
+    u8::MIN..=u8::MAX
+}
+
+#[test]
+fn a_node_can_have_a_child_for_every_byte_value() {
+    let mut trie = TrieMap::new();
+    for byte in every_byte() {
+        trie.insert(&[byte], byte);
+    }
+
+    assert_eq!(trie.n_unique_keys(), 256);
+    for byte in every_byte() {
+        assert_eq!(trie.find(&[byte]), Some(&byte));
+    }
+}
+
+#[test]
+fn a_full_node_supports_inserting_in_the_middle_descending_and_removing() {
+    let mut trie = TrieMap::new();
+    // Descending order puts every new child at the front, so each insertion
+    // shifts all the existing children, the last one going from 255 to 256.
+    for byte in every_byte().rev() {
+        trie.insert(&[byte], byte);
+    }
+    // A key below one child of the full root, past its first byte.
+    trie.insert(b"\x80x", 0);
+
+    let mut expected: Vec<(Vec<u8>, u8)> = every_byte().map(|b| (vec![b], b)).collect();
+    expected.insert(0x81, (b"\x80x".to_vec(), 0));
+    assert_eq!(
+        trie.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(),
+        expected,
+        "iteration must visit every child of the full root in byte order",
+    );
+
+    assert_eq!(trie.remove(b"\x80x"), Some(0));
+    for byte in every_byte() {
+        assert_eq!(trie.remove(&[byte]), Some(byte));
+    }
+    assert_eq!(trie.n_unique_keys(), 0);
+    assert_eq!(trie.n_nodes(), 0);
+}
+
+#[test]
+fn a_full_node_survives_its_label_being_split() {
+    let mut trie = TrieMap::new();
+    // A node labelled "ax" with a child for every byte value.
+    for byte in every_byte() {
+        trie.insert(&[b'a', b'x', byte], byte);
+    }
+    // Splitting "ax" into "a" -> "x" moves the full set of children into the
+    // new "x" node.
+    trie.insert(b"a", 0);
+
+    assert_eq!(trie.n_unique_keys(), 257);
+    assert_eq!(trie.find(b"a"), Some(&0));
+    for byte in every_byte() {
+        assert_eq!(trie.find(&[b'a', b'x', byte]), Some(&byte));
+    }
+}

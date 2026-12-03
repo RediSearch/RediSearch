@@ -15,7 +15,6 @@ import type { PluginAPI, ThreadID } from '@ampcode/plugin';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { gitVcs } from '../core/git.ts';
 import { github } from '../core/github.ts';
 import { engine } from '../core/engine.ts';
@@ -26,6 +25,7 @@ import { ci, profile } from '../redisearch/profile.ts';
 const PLUGIN = '.amp/plugins/rust-port/';
 const POLICY = ['core', 'amp', 'redisearch'].map((layer) => `${PLUGIN}${layer}/policy.md`);
 
+type Handler = Parameters<PluginAPI['registerCommand']>[2];
 const isThread = (id: string): id is ThreadID => id.startsWith('T-');
 
 function threadID(id: string): ThreadID {
@@ -35,21 +35,89 @@ function threadID(id: string): ThreadID {
 
 /** Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`. */
 export function ampHost(
-  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent'>,
+  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'registerTool' | 'on'>,
   name: string,
 ): Host {
+  const pending = new Map<string, { submit(input: unknown): void; end(status: string): boolean }>();
+  amp.registerTool({
+    name: 'submit_review',
+    description:
+      'Submit findings for your pending review, or a verdict for a pending dispute. Invalid input throws so you can correct it and submit again.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        findings: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              stage: { type: 'string' },
+              location: { type: 'string' },
+              scenario: { type: 'string' },
+              correction: { type: 'string' },
+              refs: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    path: { type: 'string' },
+                    line: { type: 'integer', minimum: 1 },
+                    test: { type: 'string' },
+                  },
+                  required: ['path'],
+                },
+              },
+              repro: {
+                type: 'object',
+                properties: Object.fromEntries(
+                  ['path', 'test', 'command', 'patch'].map((key) => [key, { type: 'string' }]),
+                ),
+                required: ['path', 'test', 'command', 'patch'],
+              },
+              deletion: {
+                type: 'object',
+                properties: { patch: { type: 'string' } },
+                required: ['patch'],
+              },
+            },
+            required: ['location', 'scenario', 'correction', 'refs'],
+          },
+        },
+        accept: { type: 'boolean' },
+        exercised: { type: 'boolean' },
+        reason: { type: 'string' },
+      },
+    },
+    execute: async (input, ctx) => {
+      const review = pending.get(ctx.thread.id);
+      if (!review) throw new Error('This thread has no pending review');
+      review.submit(input);
+      return 'Review submitted.';
+    },
+  });
+  amp.on('agent.end', (event) => {
+    const review = pending.get(event.thread.id);
+    if (review?.end(event.status))
+      return {
+        action: 'continue',
+        userMessage:
+          'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
+        maxContinuations: 1,
+      };
+  });
   return {
     threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
     toolName: (operation) => `port_${operation}`,
 
-    async startThread({ parent, labels, role }) {
-      const agent = role
-        ? amp.createAgent({
-            model: 'anthropic/claude-opus-5-5',
-            instructions: role,
-            tools: { include: ['Read', 'Grep', 'glob'], exclude: ['tool_search', 'code_exec'] },
-          })
-        : await amp.threads.get(threadID(parent)).agent();
+    async startReviewer({ parent, labels, role }) {
+      const agent = amp.createAgent({
+        model: 'anthropic/claude-opus-5-5',
+        instructions: role,
+        tools: {
+          include: ['Read', 'Grep', 'glob', 'submit_review'],
+          exclude: ['tool_search', 'code_exec'],
+        },
+      });
       const child = await agent.createThread({ parentThreadID: threadID(parent) });
       // Amp generates thread titles itself; labels are what a plugin can set to name the reviewer.
       await child.addLabels([name, ...labels]).catch(() => {});
@@ -62,18 +130,92 @@ export function ampHost(
         .appendUserMessage({ type: 'user-message', content: message });
     },
 
-    async ask(thread, message, { signal, timeoutMs }) {
+    async ask<T>(
+      thread: string,
+      message: string,
+      {
+        signal,
+        timeoutMs,
+        validate,
+      }: {
+        signal: AbortSignal;
+        timeoutMs: number;
+        validate: (input: unknown) => T;
+      },
+    ) {
+      signal.throwIfAborted();
+      if (pending.has(thread)) throw new Error(`A review is already pending for ${thread}`);
       const child = amp.threads.get(threadID(thread));
-      const cancel = () => void child.cancel().catch(() => {});
+      let reject!: (error: unknown) => void;
+      let timer: ReturnType<typeof setTimeout>;
+      const response = new Promise<T>((resolve, fail) => {
+        reject = fail;
+        function deadline(ms: number, reason: string) {
+          clearTimeout(timer);
+          timer = setTimeout(() => fail(new Error(reason)), ms);
+        }
+        let nudged = false;
+        let submitted: { value: T } | undefined;
+        pending.set(thread, {
+          submit(input) {
+            if (submitted) throw new Error('This review has already been submitted');
+            submitted = { value: validate(input) };
+            deadline(120_000, 'Reviewer submitted but its turn did not end');
+          },
+          end(status) {
+            if (submitted && status === 'done') {
+              resolve(submitted.value);
+              return false;
+            }
+            if (status !== 'done' || nudged) {
+              fail(new Error(`Reviewer ended ${status} without submit_review`));
+              return false;
+            }
+            nudged = true;
+            deadline(120_000, 'Reviewer did not submit after its nudge');
+            return true;
+          },
+        });
+        deadline(timeoutMs, 'Reviewer submission timed out');
+      });
+      const cancel = () => reject(signal.reason);
       signal.addEventListener('abort', cancel, { once: true });
-      // An abort while the thread was being created or looked up fired before the listener.
-      if (signal.aborted) cancel();
-      const response = child.waitForResponse({ timeoutMs });
-      response.catch(() => {}); // Observed below; this keeps an early failure from going unhandled.
-      await child.appendUserMessage({ type: 'user-message', content: message });
-      const reply = await response.finally(() => signal.removeEventListener('abort', cancel));
-      return reply.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      try {
+        void child.appendUserMessage({ type: 'user-message', content: message }).catch(reject);
+        return await response;
+      } catch (error) {
+        await child.cancel().catch(() => {});
+        throw error;
+      } finally {
+        clearTimeout(timer!);
+        pending.delete(thread);
+        signal.removeEventListener('abort', cancel);
+      }
     },
+  };
+}
+
+const digest = async (file: string) =>
+  createHash('sha1')
+    .update(await readFile(file))
+    .digest('hex')
+    .slice(0, 10);
+
+/**
+ * Why the operations must wait, once the checkout's build of the plugin is no longer the one
+ * running, as after the worker checks out a revision with another plugin: the policies the worker
+ * reads would then describe gates the running code does not have.
+ */
+export function pluginDrift(bundle: string, debug: (message: string) => void) {
+  const loaded = digest(bundle).then(
+    (hash) => (debug(`plugin loaded: ${hash}`), hash),
+    () => undefined,
+  );
+  return async (): Promise<string | undefined> => {
+    const running = await loaded;
+    const current = await digest(bundle).catch(() => 'none');
+    if (running && current !== running)
+      return `The plugin build in the checkout (${current}) is not the one running (${running}). Have the plugin reloaded from the checkout, then call again.`;
   };
 }
 
@@ -94,49 +236,38 @@ export default function (amp: PluginAPI) {
     disposed: disposed.signal,
   });
 
-  // Names the running build, so a fix can be confirmed loaded before a retry.
-  readFile(fileURLToPath(import.meta.url))
-    .then((code) =>
-      port.debug(`plugin loaded: ${createHash('sha1').update(code).digest('hex').slice(0, 10)}`),
-    )
-    .catch(() => {});
-
+  const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
   for (const operation of port.operations)
     amp.registerTool({
       name: threads.toolName(operation.name),
       description: operation.description,
       inputSchema: operation.schema,
-      execute: (input, ctx) => operation.run(input, ctx.thread.id, ctx.signal),
+      execute: async (input, ctx) => {
+        const problem = await drift();
+        if (problem) throw new Error(problem);
+        return operation.run(input, ctx.thread.id, ctx.signal);
+      },
     });
 
-  amp.registerCommand(
-    'grant',
-    {
-      title: 'Grant assessments',
-      category: profile.name,
-      description: 'Operator-only budget grant',
-    },
-    async (ctx) => {
-      const summary = await port.summary();
-      if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
-      const amount = Number(
-        await ctx.ui.input({
-          title: 'Grant how many more assessments?',
-          helpText: summary,
-          requireHuman: true,
-        }),
-      );
-      if (amount > 0) await port.grant(amount, amp.system.user?.email ?? 'unknown');
-    },
-  );
+  const command = (id: string, title: string, description: string, run: Handler) =>
+    amp.registerCommand(id, { title, category: profile.name, description }, run);
+  command('grant', 'Grant assessments', 'Operator-only budget grant', async (ctx) => {
+    const summary = await port.summary();
+    if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+    const amount = Number(
+      await ctx.ui.input({
+        title: 'Grant how many more assessments?',
+        helpText: summary,
+        requireHuman: true,
+      }),
+    );
+    if (amount > 0) await port.grant(amount, amp.system.user?.email ?? 'unknown');
+  });
 
-  amp.registerCommand(
+  command(
     'settle',
-    {
-      title: 'Settle a disputed finding',
-      category: profile.name,
-      description: 'Operator-only ruling on a no-change a reviewer rejected or could not judge',
-    },
+    'Settle a disputed finding',
+    'Operator-only ruling on a no-change a reviewer rejected or could not judge',
     async (ctx) => {
       const disputes = await port.disputes();
       if (!disputes.length) return ctx.ui.notify('No finding awaits a ruling');

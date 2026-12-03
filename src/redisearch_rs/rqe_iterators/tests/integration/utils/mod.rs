@@ -7,12 +7,23 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+#![expect(dead_code, reason = "helpers shared by separate test binaries")]
+#![allow(
+    unused_imports,
+    reason = "each test binary uses a different subset of these fixture re-exports"
+)]
+
+redis_mock::mock_or_stub_missing_redis_c_symbols!();
+extern crate redisearch_rs;
+
 pub(crate) mod blocked;
 mod mock_enterprise_iterators;
 mod mock_iterator;
 mod wildcard_helper;
 pub(crate) use mock_enterprise_iterators::{MOCK_DISK_WILDCARD_TOP_ID, init_enterprise_iterators};
-pub(crate) use mock_iterator::{Mock, MockData, MockIteratorError, MockRevalidateResult, MockVec};
+pub(crate) use mock_iterator::{
+    Mock, MockData, MockIteratorError, MockResumeResult, MockVec, ResumeFault,
+};
 pub(crate) use wildcard_helper::WildcardHelper;
 
 use index_result::RSIndexResult;
@@ -83,13 +94,6 @@ impl RQEIterator<'static> for FieldMaskMock {
         } else {
             Ok(Some(SkipToOutcome::NotFound(&mut self.result)))
         }
-    }
-
-    fn revalidate(
-        &mut self,
-        _spec: &index_spec::IndexSpecReadGuard,
-    ) -> Result<rqe_iterators::RQEValidateStatus<'_, 'static>, RQEIteratorError> {
-        Ok(rqe_iterators::RQEValidateStatus::Ok)
     }
 
     fn rewind(&mut self) {
@@ -199,6 +203,15 @@ pub(crate) fn create_union_children(
     num_children: usize,
     base_result_set: &[u64],
 ) -> (Vec<Box<dyn RQEIterator<'static>>>, Vec<DocId>) {
+    // Keep a sparse tail and overlapping multiples, without quadratic rewind/seek
+    // work over long lists under interpretation. The child-count cases stay intact.
+    #[cfg(miri)]
+    let base_result_set = &base_result_set
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i < 3 || i + 1 == base_result_set.len())
+        .map(|(_, &id)| id)
+        .collect::<Vec<_>>();
     let mut expected = BTreeSet::new();
     let children: Vec<Box<dyn RQEIterator<'static>>> = (1..=num_children)
         .map(|i| {
