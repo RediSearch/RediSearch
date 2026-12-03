@@ -10,9 +10,6 @@
 #[path = "integration/utils/mod.rs"]
 mod utils;
 
-#[path = "integration/utils/resume.rs"]
-mod resume;
-
 #[macro_use]
 #[path = "integration/union_common.rs"]
 mod union_common;
