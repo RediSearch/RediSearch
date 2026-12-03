@@ -115,7 +115,14 @@ fn an_expired_request_deadline_stops_a_thresholded_read_through_the_c_api() {
             .into_iter()
             .map(CRQEIterator::from_rust_leaf)
             .collect();
-        let raw = build_union(children, false, 0, QueryNodeType::Union, 1.0);
+        let raw = build_union(
+            children,
+            false,
+            0,
+            QueryNodeType::Union,
+            1.0,
+            rqe_iterators::score_bound::BoundComposition::Conservative,
+        );
         // SAFETY: `build_union` returns a uniquely-owned header with every callback set.
         let root = unsafe { CRQEIterator::new(raw) };
         let root = if profiled { root.into_profiled() } else { root };

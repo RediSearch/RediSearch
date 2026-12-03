@@ -873,8 +873,14 @@ pub unsafe fn build_numeric_filter_iterator(
         .map(CRQEIterator::from_rust_leaf)
         .collect();
 
-    let iter =
-        crate::union_opaque::build_union(children, true, min_union_iter_heap, node_type, 1.0);
+    let iter = crate::union_opaque::build_union(
+        children,
+        true,
+        min_union_iter_heap,
+        node_type,
+        1.0,
+        crate::score_bound::BoundComposition::Conservative,
+    );
     Some(iter)
 }
 

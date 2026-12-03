@@ -11,7 +11,7 @@
 //! [`Blocked`] leaves.
 
 use rqe_iterators::utils::NoTimeoutChecker;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use proptest::prelude::*;
 use query_types::QueryNodeType;
@@ -20,7 +20,7 @@ use rqe_iterators::{
     Empty, Intersection, RQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat, UnionQuickHeap,
     c2rust::CRQEIterator,
     interop::RQEIteratorWrapper,
-    score_bound::{BlockBound, MinCompetitiveScore, can_drop},
+    score_bound::{BlockBound, BoundComposition, MinCompetitiveScore, can_drop},
     union_opaque::build_union,
 };
 
@@ -269,6 +269,7 @@ fn opaque_union(
         min_union_iter_heap,
         QueryNodeType::Union,
         weight,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
     );
     // SAFETY: `build_union` returns a uniquely-owned header with every required callback set.
     Box::new(unsafe { CRQEIterator::new(header) })
@@ -745,7 +746,7 @@ fn intersection_through_the_c_abi_skips_windows() {
 
 /// Thresholds for successive reads, rising like the minimum of a filling heap. The last one holds
 /// for every later read.
-fn thresholds() -> impl Strategy<Value = Vec<MinCompetitiveScore>> {
+pub(crate) fn thresholds() -> impl Strategy<Value = Vec<MinCompetitiveScore>> {
     proptest::collection::vec(1u8..=32, 1..=6).prop_map(|mut steps| {
         steps.sort_unstable();
         steps
@@ -762,9 +763,24 @@ fn check_thresholded_reads(
     tree: &Tree,
     thresholds: &[MinCompetitiveScore],
 ) -> Result<(), TestCaseError> {
-    let scores = tree.scores();
+    check_thresholded_reads_with(
+        tree,
+        &tree.scores(),
+        BoundComposition::Conservative,
+        thresholds,
+    )
+}
+
+/// [`check_thresholded_reads`], with the composites combining bounds as `composition` does and
+/// the documents scoring `scores`.
+pub(crate) fn check_thresholded_reads_with(
+    tree: &Tree,
+    scores: &BTreeMap<DocId, f64>,
+    composition: BoundComposition,
+    thresholds: &[MinCompetitiveScore],
+) -> Result<(), TestCaseError> {
     let mut logs = Vec::new();
-    let mut it = tree.build(&mut logs);
+    let mut it = tree.build_with(&mut logs, composition);
     let is_leaf = matches!(tree, Tree::Leaf(_));
 
     let mut previous: DocId = 0;

@@ -9,6 +9,7 @@
 
 //! Heap variant of the union iterator with O(log n) min-finding.
 
+use crate::score_bound::BoundComposition;
 use crate::utils::TimeoutContext;
 use index_result::{RSIndexResult, RawBorrowedAggregateResult, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
@@ -61,6 +62,8 @@ pub struct RawUnionHeap<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     is_eof: bool,
     /// Reused across calls to avoid allocations.
     result: RawIndexResult<'query, Rf>,
+    /// How this composite combines its children's bounds; see [`BoundComposition`].
+    bound_composition: BoundComposition,
     /// Min-heap of `(doc_id, child_index)`.
     heap: DocIdMinHeap,
     /// Scratch for [`PivotingUnion::visit_live_children_in_order`]: the heap slots next in line,
@@ -96,6 +99,7 @@ const _: () = {
     assert!(offset_of!(A, num_active) == offset_of!(S, num_active));
     assert!(offset_of!(A, is_eof) == offset_of!(S, is_eof));
     assert!(offset_of!(A, result) == offset_of!(S, result));
+    assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
     assert!(offset_of!(A, heap) == offset_of!(S, heap));
     assert!(offset_of!(A, pivot_frontier) == offset_of!(S, pivot_frontier));
     assert!(size_of::<A>() == size_of::<S>());
@@ -180,6 +184,13 @@ impl<'index, I, const QUICK_EXIT: bool> UnionHeap<'index, I, QUICK_EXIT>
 where
     I: RQEIterator<'index>,
 {
+    /// This composite, combining its children's bounds as `composition` does.
+    #[must_use]
+    pub const fn with_bound_composition(mut self, composition: BoundComposition) -> Self {
+        self.bound_composition = composition;
+        self
+    }
+
     /// Creates a new heap union iterator. If `children` is empty, returns an
     /// iterator immediately at EOF.
     #[must_use]
@@ -194,6 +205,7 @@ where
                 num_active: 0,
                 is_eof: true,
                 result: RSIndexResult::build_union(0).build(),
+                bound_composition: BoundComposition::Conservative,
                 heap: DocIdMinHeap::new(),
                 pivot_frontier: None,
             };
@@ -205,6 +217,7 @@ where
             num_active: num_children,
             is_eof: false,
             result: RSIndexResult::build_union(num_children).build(),
+            bound_composition: BoundComposition::Conservative,
             heap: DocIdMinHeap::with_capacity(num_children),
             pivot_frontier: None,
         }
@@ -746,19 +759,23 @@ where
         // child: `union_read_with_threshold` asks once per candidate. A quick-exit union can
         // leave children behind it, below that minimum, and so takes the scan.
         if !QUICK_EXIT && self.heap.peek().is_some_and(|min| min.doc_id == doc_id) {
-            let mut sum = 0.0;
+            let mut fold = crate::composite::BoundFold::new(
+                self.bound_composition,
+                crate::composite::Matching::Every,
+            );
             for_each_contributor(self.heap.as_slice(), doc_id, |child_idx| {
-                sum += self.children[child_idx].current_max_score();
+                fold.add(self.children[child_idx].current_max_score());
             });
-            return crate::composite::scale_by_weight(sum, self.result.weight);
+            return fold.bound(self.result.weight);
         }
-        // A superset of the children in the aggregate result: a quick-exit union keeps only the
-        // first one, and the bound only loosens.
-        crate::composite::summed_max_score(
+        // Every child on the document matches it, so each bounds its score, whichever of them a
+        // quick-exit union keeps in its aggregate result.
+        crate::composite::combined_max_score(
             self.children
                 .iter()
                 .filter(|child| child.last_doc_id() == doc_id),
             self.result.weight,
+            self.bound_composition,
         )
     }
 
@@ -768,9 +785,11 @@ where
         }
         // The same children the pivot reads, so an enclosing window and this union's own pivot
         // agree on which children bound the block.
-        crate::composite::summed_block_bound(
+        crate::composite::combined_block_bound(
             crate::composite::PivotingUnion::live_children(self),
             crate::composite::PivotingUnion::score_weight(self),
+            self.bound_composition,
+            crate::composite::Matching::Some,
         )
     }
 
@@ -799,6 +818,10 @@ where
 
     fn score_weight(&self) -> f64 {
         self.result.weight
+    }
+
+    fn bound_composition(&self) -> BoundComposition {
+        self.bound_composition
     }
 
     /// Walks the heap array best-first, so visiting `k` children costs `O(k log k)` rather than a
@@ -1236,6 +1259,7 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             num_active: self.num_active,
             is_eof: self.is_eof,
             result: self.result,
+            bound_composition: self.bound_composition,
             heap: self.heap,
             pivot_frontier: self.pivot_frontier,
         }

@@ -20,62 +20,132 @@ use rqe_core::{DocId, FieldMask};
 
 use crate::{
     RQEIterator, RQEIteratorError,
-    score_bound::{self, BlockBound, MinCompetitiveScore},
+    score_bound::{self, BlockBound, BoundComposition, MinCompetitiveScore},
     utils::TimeoutContext,
 };
 
-/// Scales `sum`, a sum of children's bounds, into a bound on a composite whose score is `weight`
-/// times the sum of its children's scores. Every composite bound goes through here, so an
-/// enclosing composite's window and a union's own pivot agree.
-///
-/// Scaling by `max(weight, 1)` rather than `weight` keeps the bound valid for scorers that ignore
-/// the query tree (`DOCSCORE`), for which every child's bound is already a bound on the whole
-/// score.
-#[inline(always)]
-pub(crate) fn scale_by_weight(sum: f64, weight: f64) -> f64 {
-    sum * weight.max(1.0)
+/// Which of a composite's children match the documents a bound covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Matching {
+    /// Every child combined matches each of them: an intersection's children, or a union's
+    /// children on the document it stands on.
+    Every,
+    /// Some of them do, unknown which: a union's children ahead of where it stands.
+    Some,
 }
 
-/// [`RQEIterator::current_max_score`] of a composite whose score is `weight` times the sum of
-/// the scores of `children`, scaled by [`scale_by_weight`].
-pub(crate) fn summed_max_score<'index, 'c, I>(
+/// How a [`BoundFold`] combines two bounds, chosen once so the operation and its starting value
+/// cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    Sum,
+    Min,
+    Max,
+}
+
+impl Fold {
+    /// The fold of no child: the operation's identity, given that bounds are never negative.
+    const fn identity(self) -> f64 {
+        match self {
+            Self::Sum | Self::Max => 0.0,
+            Self::Min => f64::INFINITY,
+        }
+    }
+
+    const fn apply(self, folded: f64, bound: f64) -> f64 {
+        match self {
+            Self::Sum => folded + bound,
+            Self::Min => folded.min(bound),
+            Self::Max => folded.max(bound),
+        }
+    }
+}
+
+/// A composite's bound, folded from its children's bounds as its [`BoundComposition`] combines
+/// them. Every composite bound goes through here, so an enclosing composite's window and a
+/// union's own pivot agree.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoundFold {
+    composition: BoundComposition,
+    fold: Fold,
+    folded: f64,
+}
+
+impl BoundFold {
+    /// A fold of no child yet.
+    pub(crate) const fn new(composition: BoundComposition, matching: Matching) -> Self {
+        let fold = match (composition, matching) {
+            // Each matching child bounds the same document score.
+            (BoundComposition::DocumentScore, Matching::Every) => Fold::Min,
+            // The one child that matches may be the loosest.
+            (BoundComposition::DocumentScore, Matching::Some) => Fold::Max,
+            (BoundComposition::WeightedSum, Matching::Every | Matching::Some)
+            | (BoundComposition::Conservative, Matching::Every | Matching::Some) => Fold::Sum,
+        };
+        Self {
+            composition,
+            fold,
+            folded: fold.identity(),
+        }
+    }
+
+    /// Adds a child bounded by `bound`; `+∞` for one with no bound. A NaN bound counts as
+    /// none, so that `max` and `min` cannot discard it.
+    pub(crate) const fn add(&mut self, bound: f64) {
+        let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+        self.folded = self.fold.apply(self.folded, bound);
+    }
+
+    /// The bound on a composite of weight `weight` over the children added.
+    pub(crate) const fn bound(self, weight: f64) -> f64 {
+        match self.composition {
+            BoundComposition::WeightedSum => self.folded * weight,
+            BoundComposition::DocumentScore => self.folded,
+            BoundComposition::Conservative => self.folded * weight.max(1.0),
+        }
+    }
+}
+
+/// [`RQEIterator::current_max_score`] of a composite of weight `weight` on a document every one
+/// of `children` stands on.
+pub(crate) fn combined_max_score<'index, 'c, I>(
     children: impl IntoIterator<Item = &'c I>,
     weight: f64,
+    composition: BoundComposition,
 ) -> f64
 where
     I: RQEIterator<'index> + 'c,
 {
-    let sum: f64 = children
-        .into_iter()
-        .map(|child| child.current_max_score())
-        .sum();
-    scale_by_weight(sum, weight)
+    let mut fold = BoundFold::new(composition, Matching::Every);
+    for child in children {
+        fold.add(child.current_max_score());
+    }
+    fold.bound(weight)
 }
 
-/// [`RQEIterator::current_block_bound`] of a composite whose score is `weight` times the sum of
-/// the scores of `children`, scaled by [`scale_by_weight`]: `None` unless there is a child
-/// and every one reports a block.
-pub(crate) fn summed_block_bound<'index, 'c, I>(
+/// [`RQEIterator::current_block_bound`] of a composite of weight `weight` over the documents of
+/// its children's current blocks, which `matching` of `children` match: `None` unless there is
+/// a child and every one reports a block.
+pub(crate) fn combined_block_bound<'index, 'c, I>(
     children: impl IntoIterator<Item = &'c I>,
     weight: f64,
+    composition: BoundComposition,
+    matching: Matching,
 ) -> Option<BlockBound>
 where
     I: RQEIterator<'index> + 'c,
 {
-    let mut window: Option<BlockBound> = None;
+    let mut fold = BoundFold::new(composition, matching);
+    let mut last_doc_id = None;
     for child in children {
         let block = child.current_block_bound()?;
-        window = Some(match window {
-            None => block,
-            Some(window) => BlockBound {
-                last_doc_id: window.last_doc_id.min(block.last_doc_id),
-                max_score: window.max_score + block.max_score,
-            },
-        });
+        fold.add(block.max_score);
+        last_doc_id =
+            Some(last_doc_id.map_or(block.last_doc_id, |end: DocId| end.min(block.last_doc_id)));
     }
-    window.map(|window| BlockBound {
-        max_score: scale_by_weight(window.max_score, weight),
-        ..window
+    last_doc_id.map(|last_doc_id| BlockBound {
+        last_doc_id,
+        max_score: fold.bound(weight),
     })
 }
 
@@ -89,8 +159,11 @@ pub(crate) trait PivotingUnion<'index>: RQEIterator<'index> {
     where
         Self::Child: 'a;
 
-    /// The weight that scales the union's score, applied by [`scale_by_weight`].
+    /// The weight that scales the union's score, applied by [`BoundFold::bound`].
     fn score_weight(&self) -> f64;
+
+    /// How the union combines its children's bounds.
+    fn bound_composition(&self) -> BoundComposition;
 
     /// Calls `visit` on every [live child](Self::live_children) in order of
     /// [`last_doc_id`](RQEIterator::last_doc_id), ties in any order, until `visit` breaks.
@@ -146,14 +219,15 @@ enum PivotStep {
 /// A child can first match at its `from`: its position, or `start` when it stands earlier (a
 /// quick-exit union returns on the first child that matches, leaving the others behind or not
 /// yet positioned). A document `d` is matched only by children whose `from` is at most `d`, so
-/// its score is bounded by the sum of their block maxima, as long as `d` lies inside every one of
-/// their blocks. A child's block bounds it from `from` only when the block reaches `from`;
+/// its score is bounded by their block maxima, folded as the union's [`BoundComposition`] folds
+/// a bound on documents some of them match ([`BoundFold`]), as long as `d` lies inside every one
+/// of their blocks. A child's block bounds it from `from` only when the block reaches `from`;
 /// otherwise the child is unbounded.
 ///
 /// The walk visits the children's `from`s in increasing order
 /// ([`PivotingUnion::visit_live_children_in_order`]), adding each child once, when its `from` is
-/// reached. The pivot is the first `from` at which the sum reaches the threshold: no document
-/// before it can. The sum only covers documents up to the earliest block end among the children
+/// reached. The pivot is the first `from` at which the fold reaches the threshold: no document
+/// before it can. The fold only covers documents up to the earliest block end among the children
 /// added so far, and a `from` past it ends the walk: past that end the earlier children's next
 /// blocks are unknown, so the skip stops there.
 fn pivot_step<'index, U>(
@@ -166,7 +240,7 @@ where
 {
     let weight = union.score_weight();
     let reaches =
-        |sum: f64| !score_bound::can_drop(scale_by_weight(sum, weight), min_competitive_score);
+        |fold: BoundFold| !score_bound::can_drop(fold.bound(weight), min_competitive_score);
     let pivot_at = |at: DocId| {
         if at > start {
             PivotStep::SkipTo(at)
@@ -174,7 +248,7 @@ where
             PivotStep::Read
         }
     };
-    let mut sum = 0.0;
+    let mut fold = BoundFold::new(union.bound_composition(), Matching::Some);
     let mut window_end = DocId::MAX;
     // The `from` of the children added so far, all of which share it until the walk moves on.
     let mut at = None;
@@ -189,8 +263,8 @@ where
         if let Some(previous) = at
             && from > previous
         {
-            // Every child that can match `previous` is in, so the sum bounds it.
-            if reaches(sum) {
+            // Every child that can match `previous` is in, so the fold bounds it.
+            if reaches(fold) {
                 decided = Some(pivot_at(previous));
                 return ControlFlow::Break(());
             }
@@ -201,10 +275,10 @@ where
         at = Some(from);
         match child.current_block_bound() {
             Some(block) if block.covers(from) => {
-                sum += block.max_score;
+                fold.add(block.max_score);
                 window_end = window_end.min(block.last_doc_id);
             }
-            _ => sum = f64::INFINITY,
+            _ => fold.add(f64::INFINITY),
         }
         ControlFlow::Continue(())
     });
@@ -212,9 +286,9 @@ where
         return step;
     }
     // The walk ran out of children with the last `from` unchecked, or stopped at the window's end
-    // with it already checked, in which case the sum still cannot reach the threshold.
+    // with it already checked, in which case the fold still cannot reach the threshold.
     if let Some(last) = at
-        && reaches(sum)
+        && reaches(fold)
     {
         return pivot_at(last);
     }

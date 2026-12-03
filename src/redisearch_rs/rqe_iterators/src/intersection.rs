@@ -13,14 +13,15 @@
 //! - `max_slop`: Maximum allowed slop between term positions (`None` = no constraint)
 //! - `in_order`: Require terms to appear in order
 
+use crate::score_bound::BoundComposition;
 use crate::utils::TimeoutContext;
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
     ResumeOutcome, SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
     composite::{
-        FreeSuspendedShell, repush_borrowed_entries, scale_by_weight, summed_block_bound,
-        summed_max_score,
+        BoundFold, FreeSuspendedShell, Matching, combined_block_bound, combined_max_score,
+        repush_borrowed_entries,
     },
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{self, BlockBound, MinCompetitiveScore},
@@ -74,6 +75,8 @@ pub struct RawIntersection<'query, Rf: Ref, I> {
     /// when the deadline stopped it: no document before it matches every child, and it is not
     /// decided yet. The next read starts there instead of moving the first child past it.
     resume_target: Option<DocId>,
+    /// How this composite combines its children's bounds; see [`BoundComposition`].
+    bound_composition: BoundComposition,
 }
 
 /// Alias for an [`Active`] [`RawIntersection`] — the only instantiation
@@ -100,6 +103,7 @@ const _: () = {
     assert!(offset_of!(A, in_order) == offset_of!(S, in_order));
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, resume_target) == offset_of!(S, resume_target));
+    assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -173,6 +177,13 @@ impl<'index, I> Intersection<'index, I>
 where
     I: RQEIterator<'index>,
 {
+    /// This composite, combining its children's bounds as `composition` does.
+    #[must_use]
+    pub const fn with_bound_composition(mut self, composition: BoundComposition) -> Self {
+        self.bound_composition = composition;
+        self
+    }
+
     /// Creates a new intersection iterator without proximity constraints.
     ///
     /// Every document matching all children is yielded. Children are sorted by estimated result
@@ -253,6 +264,7 @@ where
                 in_order,
                 result: RSIndexResult::build_intersect(0).weight(weight).build(),
                 resume_target: None,
+                bound_composition: BoundComposition::Conservative,
             };
         };
         let num_children = children.len();
@@ -267,6 +279,7 @@ where
                 .weight(weight)
                 .build(),
             resume_target: None,
+            bound_composition: BoundComposition::Conservative,
         }
     }
 
@@ -410,33 +423,29 @@ where
     /// already hold: a child on `target` contributes its own
     /// [`current_max_score`](RQEIterator::current_max_score), one behind it the maximum of the
     /// block it stands in, provided that block reaches `target`. A child whose block does not
-    /// reach `target`, or that reports none, makes the bound infinite. Scaled by
-    /// [`scale_by_weight`].
+    /// reach `target`, or that reports none, is unbounded. Folded by [`BoundFold`] as a bound on
+    /// a document every child matches.
     ///
     /// `target` must be the furthest any child stands, as in
     /// [`read_above_threshold`](Self::read_above_threshold).
     fn target_bound(&self, target: DocId) -> f64 {
-        let sum: f64 = self
-            .children
-            .iter()
-            .map(|child| {
-                debug_assert!(
-                    child.last_doc_id() <= target,
-                    "no child stands past the alignment target",
-                );
-                if child.last_doc_id() == target {
-                    return child.current_max_score();
-                }
-                if let Some(block) = child.current_block_bound()
-                    && block.covers(target)
-                {
-                    block.max_score
-                } else {
-                    f64::INFINITY
-                }
-            })
-            .sum();
-        scale_by_weight(sum, self.result.weight)
+        let mut fold = BoundFold::new(self.bound_composition, Matching::Every);
+        for child in &self.children {
+            debug_assert!(
+                child.last_doc_id() <= target,
+                "no child stands past the alignment target",
+            );
+            fold.add(if child.last_doc_id() == target {
+                child.current_max_score()
+            } else if let Some(block) = child.current_block_bound()
+                && block.covers(target)
+            {
+                block.max_score
+            } else {
+                f64::INFINITY
+            });
+        }
+        fold.bound(self.result.weight)
     }
 
     /// Reads the next document that can reach `min_competitive_score`, as
@@ -470,12 +479,16 @@ where
             }
             // `target` is the furthest any child stands, so every child's block covers the
             // window that starts there.
-            if let Some(BlockBound { last_doc_id, .. }) =
-                summed_block_bound(&self.children, self.result.weight).filter(|window| {
-                    window.covers(target)
-                        && score_bound::can_drop(window.max_score, min_competitive_score)
-                })
-                && let Some(past_window) = last_doc_id.checked_add(1)
+            if let Some(BlockBound { last_doc_id, .. }) = combined_block_bound(
+                &self.children,
+                self.result.weight,
+                self.bound_composition,
+                Matching::Every,
+            )
+            .filter(|window| {
+                window.covers(target)
+                    && score_bound::can_drop(window.max_score, min_competitive_score)
+            }) && let Some(past_window) = last_doc_id.checked_add(1)
             {
                 match self.children[0].skip_to(past_window)? {
                     Some(SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r)) => {
@@ -508,7 +521,11 @@ where
                 AgreeResult::Ahead(new_target) => target = new_target,
                 AgreeResult::Eof => return Ok(None),
                 AgreeResult::Agreed => {
-                    let bound = summed_max_score(&self.children, self.result.weight);
+                    let bound = combined_max_score(
+                        &self.children,
+                        self.result.weight,
+                        self.bound_composition,
+                    );
                     if !score_bound::can_drop(bound, min_competitive_score) {
                         self.build_aggregate_result(target);
                         if !self.needs_relevancy_check() || self.current_is_relevant() {
@@ -792,14 +809,19 @@ where
         if self.is_eof {
             return f64::INFINITY;
         }
-        summed_max_score(&self.children, self.result.weight)
+        combined_max_score(&self.children, self.result.weight, self.bound_composition)
     }
 
     fn current_block_bound(&self) -> Option<BlockBound> {
         if self.is_eof || self.last_doc_id == 0 {
             return None;
         }
-        summed_block_bound(&self.children, self.result.weight)
+        combined_block_bound(
+            &self.children,
+            self.result.weight,
+            self.bound_composition,
+            Matching::Every,
+        )
     }
 
     fn read_with_threshold(
@@ -1124,6 +1146,7 @@ impl<'index> crate::interop::ProfileChildren<'index>
             in_order: self.in_order,
             result: self.result,
             resume_target: self.resume_target,
+            bound_composition: self.bound_composition,
         }
     }
 }
