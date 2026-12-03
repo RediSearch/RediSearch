@@ -56,11 +56,11 @@ export interface Proposal {
 }
 
 export interface Review {
-  reviewer: Reviewer;
-  label: string;
+  role: string;
+  stage: Stage;
   /** Independent read, with no role history; only reproduced bugs block. */
   fresh?: boolean;
-  thread?: string;
+  thread: string;
   proposals: Proposal[];
 }
 
@@ -116,8 +116,7 @@ export const reviewersOf = (profile: Pick<Profile, 'reviewers'>, stage: Stage) =
   profile.reviewers.filter((r) => !r.stages || r.stages.includes(stage));
 
 /** How findings, logs and thread labels name a reviewer, e.g. `swap / Correctness`. */
-export const reviewerLabel = (stage: Stage, reviewer: Reviewer, fresh = false) =>
-  `${stage} / ${fresh ? 'Fresh ' : ''}${reviewer.name}`;
+export const reviewerLabel = (stage: Stage, role: string) => `${stage} / ${role}`;
 
 /** What the stage's reviewers read first. */
 export function reviewBrief<X extends object>(reviewer: Reviewer, o: StageReview<X>): string {
@@ -126,7 +125,7 @@ export function reviewBrief<X extends object>(reviewer: Reviewer, o: StageReview
   const number = stages.indexOf(o.stage) + 1;
   const big = sizeClass(o.lines);
   const later = stages.slice(number).map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`);
-  return `# ${reviewerLabel(o.stage, reviewer)} review, stage ${number} of ${stages.length}
+  return `# ${reviewerLabel(o.stage, reviewer.name)} review, stage ${number} of ${stages.length}
 
 ## This stage must deliver
 
@@ -357,7 +356,8 @@ async function runReviewers(
   );
   const reviews = await Promise.allSettled(
     runs.map(async ({ reviewer, fresh }): Promise<Review> => {
-      const label = reviewerLabel(stage, reviewer, fresh);
+      const role = `${fresh ? 'Fresh ' : ''}${reviewer.name}`;
+      const label = reviewerLabel(stage, role);
       let thread = fresh ? undefined : o.threads[reviewer.name];
       if (thread && (await host.reviewerTokens(thread).catch(() => Infinity)) >= 200_000) {
         o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
@@ -366,7 +366,7 @@ async function runReviewers(
       const handoff = !fresh
         ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(
             o.findings
-              .filter((f) => f.reviewer?.label.endsWith(` / ${reviewer.name}`))
+              .filter((f) => f.reviewer?.role === reviewer.name)
               .map(({ id, stage, title, body, closed, dispute }) => ({
                 id,
                 stage,
@@ -393,8 +393,12 @@ async function runReviewers(
           if (!fresh) o.threads[reviewer.name] = thread;
         }
         const proposals = parseProposals(await host.ask(thread, message, { signal, timeoutMs }));
+        if (stage === 'plan')
+          for (const p of proposals)
+            if (!o.profile.stages.some((s) => s.name === p.stage))
+              p.stage = reviewer.stages?.[0] ?? o.profile.stages[0].name;
         o.debug(`${label} reviewer ${thread}: ${proposals.length} proposals`);
-        return { reviewer, fresh, label, thread, proposals };
+        return { role, stage, fresh, thread, proposals };
       } catch (error) {
         throw new Error(`${label} reviewer failed (${error})`);
       }

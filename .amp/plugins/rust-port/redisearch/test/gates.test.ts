@@ -78,10 +78,10 @@ test('the gates report every problem of an in-scope claim, and only the scope ot
       'pub fn f() { x.unwrap(); }\npub fn g() {}\npub fn h() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n',
     [`${crate}src/lib.rs`]: lints.replace('    clippy::todo,\n', ''),
   });
-  state.evidence.reviewed = {
+  state.evidence.push({
     ...{ stage: 'rust', candidate: base, base, plan: state.job.planHash, patch: 'p', checks: [] },
-    ...{ reviewers: [{ reviewer: 'R' }], size: { lines: 0, code: 0, files: 0 } },
-  };
+    ...{ reviewers: ['T-R'], size: { lines: 0, code: 0, files: 0 } },
+  });
   const heads = (await claim(stray, candidate)).problems.map((p) => p.split(/[:;]/)[0]);
   assert.deepEqual(heads, [
     'it adds 1 net lines of code (tests aside), its reviewed version 0',

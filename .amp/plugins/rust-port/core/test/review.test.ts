@@ -117,7 +117,7 @@ test('roles rotate at the context boundary with only their own open and closed f
     title: 'Open problem',
     body: 'Its evidence',
     links: [],
-    reviewer: { label: 'a / Reviewer', thread: 'T-old' },
+    reviewer: { role: 'Reviewer', thread: 'T-old' },
   };
   const options = {
     ...o,
@@ -139,7 +139,7 @@ test('roles rotate at the context boundary with only their own open and closed f
         ...finding,
         id: 'F3',
         title: 'Another role only',
-        reviewer: { label: 'b / Other', thread: 'T-other' },
+        reviewer: { role: 'Other', thread: 'T-other' },
       },
     ],
   };
@@ -175,8 +175,8 @@ test('a configured final stage adds a fresh read without replacing its job-long 
       reviews.map((r) => r.fresh),
       [false, true],
     );
-    assert.equal(reviews[1].reviewer, options.profile.reviewers[0]);
-    assert.equal(reviews[1].label, 'b / Fresh Reviewer');
+    assert.equal(reviews[1].role, 'Fresh Reviewer');
+    assert.equal(reviews[1].stage, 'b');
   }
   assert.equal(started.length, 2);
   assert.deepEqual(threads, { Reviewer: 'T-old' });
@@ -233,9 +233,10 @@ test('fresh reads block on reproduced bugs, never rules or passing deletion tria
       rules,
       [
         {
-          reviewer: profile.reviewers[0],
+          role: 'Reviewer',
           fresh,
-          label: 'b / Reviewer',
+          stage: 'b',
+          thread: 'T-reviewer',
           proposals,
         },
       ],

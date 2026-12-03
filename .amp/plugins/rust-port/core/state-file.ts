@@ -40,6 +40,21 @@ export function stateFile<X>(o: {
     const state = JSON.parse(text);
     if (typeof state?.job?.planHash !== 'string')
       throw new Error(`${file} was not written by this version; move it aside to start a job`);
+    if (!Array.isArray(state.evidence)) {
+      state.evidence = Object.values(state.evidence).sort(
+        (a: any, b: any) => (a.checks[0]?.started ?? 0) - (b.checks[0]?.started ?? 0),
+      );
+      for (const e of state.evidence) e.reviewers = e.reviewers.flatMap((r: any) => r.thread ?? []);
+      state.job.planHash = state.job.planReviewed ?? '';
+      delete state.job.planReviewed;
+    }
+    for (const finding of Object.values(state.findings) as any[]) {
+      const reviewer = finding.reviewer;
+      if (reviewer?.label) {
+        const role = reviewer.label.slice(reviewer.label.indexOf(' / ') + 3);
+        finding.reviewer = { role, thread: reviewer.thread };
+      }
+    }
     o.prepare(state);
     return state;
   }

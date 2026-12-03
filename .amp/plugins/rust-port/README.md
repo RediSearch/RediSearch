@@ -74,8 +74,9 @@ A claim under an unreviewed plan, such as one recorded by an older version, is r
    opened or updated, stacked on the one before it, and the same worker goes on to the next
    stage.
 
-Evidence is keyed by stage, candidate, base and plan hash, so passing evidence is reused and an
-amendment invalidates every admission. Everything left to do is a finding; the worker closes
+Evidence is an append-only assessment history. A claim reuses the latest assessment matching its
+stage, candidate, base and plan hash; an amendment invalidates every admission.
+Everything left to do is a finding; the worker closes
 reviewer findings and comments, and failed checks and CI close themselves. A no-change of a
 confirmed reviewer finding goes to the reviewer that raised it; if that reviewer rejects it or
 cannot be asked, the finding blocks until an operator runs **rust-port: Settle a disputed
@@ -97,8 +98,8 @@ end-to-end speedups; comparison-scope caveats belong in the planned PR body.
 ## State and debugging
 
 `.amp/rust-port/state.json` holds the job, evidence and findings; `runs/` the diffs and check
-logs; `debug.log` every step, also sent to Amp's log. A state from an older version is refused:
-move it aside.
+logs; `debug.log` every step, also sent to Amp's log. Existing keyed evidence and reviewer labels
+are converted when loaded. An unrecognized state format is refused: move it aside.
 
 ```sh
 tail -f .amp/rust-port/debug.log
