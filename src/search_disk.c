@@ -398,7 +398,7 @@ RedisSearchDiskIndexSpec *SearchDisk_OpenIndex(RedisModuleCtx *ctx, const Hidden
   SearchDiskField *fields = SearchDisk_DescribeFields(c_index_spec);
   SearchDiskCompactionCallbacks callbacks = SearchDisk_CompactionCallbacks();
   RedisSearchDiskIndexSpec *result = disk->basic.openIndexSpec(
-      ctx, disk_db, indexName, obfuscatedName, strlen(obfuscatedName), type, deleteBeforeOpen,
+      ctx, disk_db, indexName, obfuscatedName, strlen(obfuscatedName), c_index_spec->specId, type, deleteBeforeOpen,
       c_index_spec->flags, fields, c_index_spec->numFields, &callbacks, c_index_spec, status);
   rm_free(fields);
   SearchDisk_CompleteLogicalOpen(result, c_index_spec);
@@ -484,7 +484,7 @@ RedisSearchDiskIndexSpec *SearchDisk_OpenIndexWithRdbState(
   SearchDiskField *fields = SearchDisk_DescribeFields(c_index_spec);
   SearchDiskCompactionCallbacks callbacks = SearchDisk_CompactionCallbacks();
   RedisSearchDiskIndexSpec *result = disk->basic.openIndexSpecWithRdbState(
-      ctx, disk_db, indexName, obfuscatedName, strlen(obfuscatedName), type, rdbState,
+      ctx, disk_db, indexName, obfuscatedName, strlen(obfuscatedName), c_index_spec->specId, type, rdbState,
       c_index_spec->flags, fields, c_index_spec->numFields, &callbacks, c_index_spec);
   rm_free(fields);
   SearchDisk_CompleteLogicalOpen(result, c_index_spec);
@@ -739,7 +739,8 @@ bool SearchDisk_IsEnabledForValidation() {
 }
 
 bool SearchDisk_SupportsMultiValue(FieldType types) {
-  return types == INDEXFLD_T_FULLTEXT || types == INDEXFLD_T_TAG || types == INDEXFLD_T_NUMERIC;
+  return types == INDEXFLD_T_FULLTEXT || types == INDEXFLD_T_TAG ||
+         types == INDEXFLD_T_NUMERIC || types == INDEXFLD_T_GEO;
 }
 
 // Vector API wrappers

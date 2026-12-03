@@ -5,12 +5,12 @@ description: Guidelines for writing Rust documentation. Use this when you want t
 
 # Rust Docs Guidelines
 
-Standards to follow when writing Rust documentation.
+Also load [`docs-guidelines`](../docs-guidelines/SKILL.md).
 
 ## Guidelines
 
-- Key concepts should be explained only once. All other documentation should use an intra-documentation link to the first explanation.
-- Always use an intra-documentation link when mentioning a Rust symbol (type, function, constant, etc.).
+- Link to each concept's canonical explanation rather than repeating it.
+- Intra-doc link every Rust symbol, including constants; never copy a constant's value into another item's docs. Prefer private-item links to duplication; add `#[allow(rustdoc::private_intra_doc_links)]` where needed.
 - In a `# Safety` section, link the word `valid` to std's pointer-validity rules: write it as
   `[valid]` and put this reference definition at the end of the doc block —
   ```text
@@ -29,11 +29,6 @@ Standards to follow when writing Rust documentation.
   ```
   Non-doc `// SAFETY:` comments keep the plain form too: rustdoc does not render them, so the
   brackets would stay literal text.
-- Avoid referring to specific lines or line ranges, as they may change over time.
-  Use line comments if the documentation needs to be attached to a specific code section inside
-  a function/method body.
-- Focus on why, not how.
-  In particular, avoid explaining trivial implementation details in line comments.
 - A `// SAFETY:` comment justifies the operation it precedes; it does not restate the
   precondition. Say why it holds *here*:
   ```rust
@@ -49,5 +44,3 @@ Standards to follow when writing Rust documentation.
   would expect, one sentence saying why is enough.
 - State facts plainly. Do not hedge ("should", "generally", "it is worth noting"), and do not
   list caveats about what the docs do not imply.
-- Refer to constants using intra-documentation links. Don't hard-code their values in the documentation of other items.
-- Intra-documentation links to private items are preferable to duplication. Add `#[allow(rustdoc::private_intra_doc_links)]` where relevant.

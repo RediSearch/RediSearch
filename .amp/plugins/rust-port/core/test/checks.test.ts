@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -17,29 +17,34 @@ import type { Vcs } from '../ports.ts';
 
 async function run(judges: CheckEnv['judges'] = {}): Promise<CheckEnv> {
   const dir = await mkdtemp(join(tmpdir(), 'checks-'));
-  const vcs = {} as Vcs;
   return {
-    root: dir,
-    dir,
-    vcs,
+    ...{ root: dir, dir, vcs: {} as Vcs, plan: {} as Plan, vars: {}, judges, debug: () => {} },
     signal: new AbortController().signal,
-    vars: {},
-    plan: {} as Plan,
-    judges,
-    debug: () => {},
   };
 }
 
-test('checks stop at the first that exits non-zero', async () => {
-  const checks = ['true', 'exit 3', 'true'].map((command) => ({ kind: 'test', command }));
-  const results = await runChecks(await run(), checks);
+test('checks run serially through the failing group and skip later groups', async () => {
+  const checks = [
+    ['echo first >> order'],
+    [
+      'cat order; echo second >> order; exit 3',
+      'cat order; echo third >> order; exit 4',
+      'cat order',
+    ],
+    ['echo never >> order'],
+  ].map((group) => group.map((command) => ({ kind: 'test', command })));
+  const env = await run();
+  const results = await runChecks(env, checks);
   assert.deepEqual(
     results.map((r) => r.exitCode),
-    [0, 3],
+    [0, 3, 4, 0],
   );
+  assert.equal(await readFile(join(env.root, 'order'), 'utf8'), 'first\nsecond\nthird\n');
+  assert.equal(await readFile(results[2].log, 'utf8'), 'first\nsecond\n');
+  assert.equal(new Set(results.map((r) => r.log)).size, 4);
 });
 
-test('a check that exits 0 is judged by its kind from its log, and stops the rest on a problem', async () => {
+test('a judge failure still runs the rest of its group, but not the next', async () => {
   const judges = {
     miri: ({ log }: { log: string }) => ({
       problem: log.includes('0 tests') ? 'ran nothing' : undefined,
@@ -47,15 +52,16 @@ test('a check that exits 0 is judged by its kind from its log, and stops the res
     }),
   };
   const checks = [
-    { kind: 'test', command: 'echo 0 tests' },
-    { kind: 'miri', command: 'echo 0 tests' },
-    { kind: 'lint', command: 'true' },
+    [
+      { kind: 'test', command: 'echo 0 tests' },
+      { kind: 'miri', command: 'echo 0 tests' },
+      { kind: 'lint', command: 'true' },
+    ],
+    [{ kind: 'bench', command: 'true' }],
   ];
   const results = await runChecks(await run(judges), checks);
-  assert.deepEqual(
-    results.map((r) => r.problem),
-    [undefined, 'ran nothing'],
-  );
+  const problems = results.map((r) => r.problem);
+  assert.deepEqual(problems, [undefined, 'ran nothing', undefined]);
   assert.equal(results[1].report, 'No tests were measured.');
 });
 

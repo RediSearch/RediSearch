@@ -70,7 +70,8 @@ jobs:
 
   basic-test:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    if: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # A change confined to .amp/ runs only the Amp plugin tests, unless the label asks for more.
+    if: ${{ (needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' || contains(github.event.pull_request.labels.*.name, 'enforce:test')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -92,7 +93,8 @@ jobs:
 
   coverage:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    if: ${{ vars.ENABLE_CODE_COVERAGE != 'false' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # Skipped as a whole for a change confined to .amp/: it has no C, Rust or Python lines to cover.
+    if: ${{ vars.ENABLE_CODE_COVERAGE != 'false' && needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -114,7 +116,8 @@ jobs:
 
   sanitize:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    if: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # A change confined to .amp/ runs only the Amp plugin tests, unless the label asks for more.
+    if: ${{ (needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' || contains(github.event.pull_request.labels.*.name, 'enforce:sanitize')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -187,16 +190,28 @@ jobs:
       architecture: x86_64
 
   vecsim:
+    needs: check-what-changed
+    if: ${{ needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' }}
     permissions:
       contents: read
       actions: read
       security-events: write
     uses: ./.github/workflows/task-vecsim-checks.yml
 
+  amp-tests:
+    needs: check-what-changed
+    if: ${{ needs.check-what-changed.outputs.AMP_CHANGED == 'true' }}
+    permissions:
+      contents: read # actions/checkout
+    uses: ./.github/workflows/task-amp-tests.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
+
   pr-validation:
     permissions: {} # aggregation gate: inspects needs.* only
     needs:
       - vecsim
+      - amp-tests
       - get-latest-redis-tag
       - check-what-changed
       - spellcheck
@@ -218,5 +233,6 @@ jobs:
           profile: administrator
           profile-region: us-east-1
           async: true
-      - if: needs.vecsim.result != 'success' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      # VecSim must have run and passed, except for a change confined to .amp/, which skips it.
+      - if: (needs.vecsim.result != 'success' && !(needs.vecsim.result == 'skipped' && needs.check-what-changed.outputs.ONLY_AMP_CHANGED == 'true')) || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1

@@ -999,13 +999,12 @@ fn factory_empty_child_or_zero_k_reduces_to_empty() {
 }
 
 #[test]
-fn factory_rejects_k_too_large_for_the_heap() {
+fn factory_accepts_huge_k() {
     let tree = tree_from(&[(1, 5.0), (2, 1.0), (3, 4.0)]);
     let child = Some(CRQEIterator::from_rust_leaf(IdList::<true>::new(vec![
         1u64, 3,
     ])));
     for child in [None, child] {
-        let had_child = child.is_some();
         let built = new_numeric_top_k(
             &tree,
             full_range(false),
@@ -1017,10 +1016,10 @@ fn factory_rejects_k_too_large_for_the_heap() {
             NoTimeoutChecker,
             child,
         );
-        let Err(err) = built else {
-            panic!("expected a heap reservation error");
-        };
-        assert_eq!(err.child.is_some(), had_child);
+        assert!(
+            built.is_ok(),
+            "the heap grows on demand, so K alone cannot fail the build"
+        );
     }
 }
 
@@ -1377,63 +1376,6 @@ fn changed_tree_preserves_buffered_results_but_prevents_recollection() {
     let ResumeOutcome::Ok(mut it) = suspended.resume(&mock_ctx.spec_read()).unwrap() else {
         panic!("buffered results should survive a tree revision change");
     };
-    assert_eq!(drain_top_k(&mut it), vec![(2, 2.0)]);
-    it.rewind();
-    assert!(it.read().unwrap().is_none());
-}
-
-#[test]
-fn legacy_revalidation_refreshes_ranges_without_a_suspend_callback() {
-    let mock_ctx = MockContext::new(0, 0);
-    let owner = UnsafeCell::new(tree_from(&[(1, 1.0), (2, 2.0)]));
-    let mut it = mutable_top_k(&owner, 3);
-
-    // SAFETY: simulates indexing while the C caller has released the spec lock.
-    unsafe {
-        (*owner.get()).add(3, 3.0, false, true, 0);
-        (*owner.get()).add(3, 0.5, false, true, 0);
-    }
-    assert!(matches!(
-        it.revalidate(&mock_ctx.spec_read()).unwrap(),
-        rqe_iterators::RQEValidateStatus::Ok
-    ));
-    assert_eq!(drain_top_k(&mut it), vec![(3, 0.5), (1, 1.0), (2, 2.0)]);
-}
-
-#[test]
-fn legacy_revalidation_aborts_after_range_storage_is_freed() {
-    let mock_ctx = MockContext::new(0, 0);
-    let owner = UnsafeCell::new(tree_from(&[(1, 1.0), (2, 2.0)]));
-    let mut it = mutable_top_k(&owner, 2);
-
-    let mut replacement = tree_from(&[(3, 3.0)]);
-    replacement.increment_revision();
-    // SAFETY: simulates GC during C's unlocked interval, without a Rust suspend
-    // callback. The tree stays initialized at the same address; dropping its old
-    // contents frees the storage behind every cached range reference.
-    unsafe { drop(owner.get().replace(replacement)) };
-    assert!(matches!(
-        it.revalidate(&mock_ctx.spec_read()).unwrap(),
-        rqe_iterators::RQEValidateStatus::Aborted
-    ));
-}
-
-#[test]
-fn legacy_buffered_results_survive_freed_range_storage() {
-    let mock_ctx = MockContext::new(0, 0);
-    let owner = UnsafeCell::new(tree_from(&[(1, 1.0), (2, 2.0)]));
-    let mut it = mutable_top_k(&owner, 2);
-    assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
-
-    let mut replacement = tree_from(&[(3, 3.0)]);
-    replacement.increment_revision();
-    // SAFETY: simulates GC during C's unlocked interval. The cell stays valid
-    // while the old range storage is freed.
-    unsafe { drop(owner.get().replace(replacement)) };
-    assert!(matches!(
-        it.revalidate(&mock_ctx.spec_read()).unwrap(),
-        rqe_iterators::RQEValidateStatus::Ok
-    ));
     assert_eq!(drain_top_k(&mut it), vec![(2, 2.0)]);
     it.rewind();
     assert!(it.read().unwrap().is_none());

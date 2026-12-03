@@ -67,6 +67,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
   // The schema must be complete before the database is opened.
   static inline std::vector<size_t> numFieldsAtOpen;
   static inline std::vector<IndexFlags> flagsAtOpen;
+  static inline std::vector<uint64_t> specIdsAtOpen;
   static inline bool openResult = true;
   // When set, the mock refuses the open and reports this reason through `status`.
   static inline const char *openError = nullptr;
@@ -117,6 +118,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     openCalls.clear();
     numFieldsAtOpen.clear();
     flagsAtOpen.clear();
+    specIdsAtOpen.clear();
     openResult = true;
     openError = nullptr;
     initMissingResult = true;
@@ -127,12 +129,13 @@ class DiskSchemaOpenTest : public ::testing::Test {
     api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
     // The mock uses the C spec as an opaque disk handle.
     api.basic.openIndexSpec = [](RedisModuleCtx *ctx, RedisSearchDisk *, const HiddenString *,
-                                 const char *, size_t, DocumentType, bool, IndexFlags flags,
-                                 const SearchDiskField *fields, size_t n,
+                                 const char *, size_t, uint64_t specId, DocumentType, bool,
+                                 IndexFlags flags, const SearchDiskField *fields, size_t n,
                                  const SearchDiskCompactionCallbacks *callbacks, void *privateData,
                                  QueryError *status) {
       compactionCallbacks = *callbacks;
       events.emplace_back("openIndex");
+      specIdsAtOpen.push_back(specId);
       if (openError) {
         QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION, openError);
         return static_cast<RedisSearchDiskIndexSpec *>(nullptr);
@@ -143,11 +146,12 @@ class DiskSchemaOpenTest : public ::testing::Test {
     };
     api.basic.openIndexSpecWithRdbState =
         [](RedisModuleCtx *ctx, RedisSearchDisk *, const HiddenString *, const char *, size_t,
-           DocumentType, RedisSearchDiskRdbState *state, IndexFlags flags,
+           uint64_t specId, DocumentType, RedisSearchDiskRdbState *state, IndexFlags flags,
            const SearchDiskField *fields, size_t n, const SearchDiskCompactionCallbacks *,
            void *privateData) {
           EXPECT_EQ(state, reinterpret_cast<RedisSearchDiskRdbState *>(&rdbStateToken));
           events.emplace_back("openIndexWithRdbState");
+          specIdsAtOpen.push_back(specId);
           return recordSchema(ctx, privateData, flags, fields, n)
                      ? reinterpret_cast<RedisSearchDiskIndexSpec *>(privateData)
                      : nullptr;
@@ -410,6 +414,7 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     events.clear();
     openCalls.clear();
     flagsAtOpen.clear();
+    specIdsAtOpen.clear();
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
   }
 
@@ -946,7 +951,9 @@ class DiskTagPersistenceTest : public DiskSchemaOpenTest {
 };
 
 TEST_F(DiskTagPersistenceTest, CountsSurviveLoadingAndStorageBinding) {
-  ASSERT_NE(saveSource(), nullptr);
+  auto *source = saveSource();
+  ASSERT_NE(source, nullptr);
+  const auto savedSpecId = source->specId;
   discardSource();
   load(INDEX_CURRENT_VERSION);
   ASSERT_NE(loaded, nullptr);
@@ -959,6 +966,7 @@ TEST_F(DiskTagPersistenceTest, CountsSurviveLoadingAndStorageBinding) {
   EXPECT_EQ(reinterpret_cast<uintptr_t>(TrieMap_Find(idx->values, "", 0)), 1u);
   EXPECT_EQ(TagIndex_NUniqueValues(TagIndex_Open(&loaded->fields[1])), 0u);
   ASSERT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
+  EXPECT_EQ(specIdsAtOpen, (std::vector<uint64_t>{savedSpecId, savedSpecId}));
   EXPECT_EQ(TagIndex_Open(&loaded->fields[0]), idx);
   EXPECT_EQ(idx->diskSpec, loaded->diskSpec);
 }

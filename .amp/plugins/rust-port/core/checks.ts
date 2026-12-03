@@ -59,31 +59,38 @@ export const readLog = async (path: string) =>
   stripVTControlCharacters(await readFile(path, 'utf8').catch(() => ''));
 
 /**
- * Runs checks one at a time, because builds share the cargo lock, and stops at the first failure,
- * which already rejects the candidate. Each result carries its `problem`, if it has one.
+ * Runs each group serially, because builds share the cargo lock. Reports the whole failing group
+ * before stopping, so cheap failures are fixed together before expensive checks run.
  */
-export async function runChecks(run: CheckEnv, checks: Check[]): Promise<CheckResult[]> {
+export async function runChecks(run: CheckEnv, groups: Check[][]): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
-  for (const [index, check] of checks.entries()) {
-    const log = join(run.dir, `check-${index}-${check.kind}.log`);
-    const started = Date.now();
-    const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
-    const result: CheckResult = { ...check, exitCode, started, ms: Date.now() - started, log };
-    const verdict =
-      exitCode === null
-        ? { problem: 'timed out' }
-        : exitCode !== 0
-          ? { problem: `exited ${exitCode}` }
-          : await run.judges[check.kind]?.({
-              check: result,
-              log: await readLog(log),
-              root: run.root,
-              plan: run.plan,
-            });
-    Object.assign(result, verdict);
-    run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
-    results.push(result);
-    if (result.problem) break;
+  const { root, plan } = run;
+  for (const group of groups) {
+    let failed = false;
+    for (const check of group) {
+      const log = join(run.dir, `check-${results.length}-${check.kind}.log`);
+      const started = Date.now();
+      const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
+      const result: CheckResult = { ...check, exitCode, started, ms: Date.now() - started, log };
+      const verdict =
+        exitCode === null
+          ? { problem: 'timed out' }
+          : exitCode !== 0
+            ? { problem: `exited ${exitCode}` }
+            : await run.judges[check.kind]?.({
+                check: result,
+                log: await readLog(log),
+                root,
+                plan,
+              });
+      Object.assign(result, verdict);
+      run.debug(
+        `check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`,
+      );
+      results.push(result);
+      failed ||= !!result.problem;
+    }
+    if (failed) break;
   }
   return results;
 }

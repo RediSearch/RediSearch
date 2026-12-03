@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { git, gitVcs } from '../git.ts';
 import { engine } from '../engine.ts';
-import type { State } from '../job.ts';
+import { evidenceKey, hash, type State } from '../job.ts';
 import type { Host, Profile } from '../ports.ts';
 import { fakeForge, fakeHost, plan, profile } from './fakes.ts';
 
@@ -42,7 +42,7 @@ async function setup(
   await commit({ README: 'r\n' });
   // The work goes on a branch of its own, so `main` stays the base the first stage diffs against.
   await sh(['checkout', '-q', '-b', 'work']);
-  const { forge, published, linked, feedback } = fakeForge();
+  const { forge, published, linked, feedback, remotes } = fakeForge();
   const port = engine({
     ...{ root, dir, profile: { ...profile, judges, reviewers }, host, vcs: gitVcs(root) },
     forge: () => forge,
@@ -50,10 +50,42 @@ async function setup(
   });
   const run = (name: string, input: Record<string, unknown>, thread = WORKER) =>
     port.operations.find((o) => o.name === name)!.run(input, thread, new AbortController().signal);
-  const state = async (): Promise<State> =>
-    JSON.parse(await readFile(join(dir, 'state.json'), 'utf8'));
+  const file = join(dir, 'state.json');
+  const state = async (): Promise<State> => JSON.parse(await readFile(file, 'utf8'));
+  const edit = async (change: (saved: State) => void) => {
+    const saved = await state();
+    change(saved);
+    await writeFile(file, JSON.stringify(saved));
+  };
   await run('plan', { plan: planned });
-  return { port, run, commit, state, published, linked, forge, feedback, dir, root };
+  return { port, run, commit, state, edit, published, linked, forge, feedback, remotes, root };
+}
+
+async function bothClaimed() {
+  const ctx = await setup();
+  const a = await ctx.commit({ 'a/t.txt': 'pins\n' });
+  await ctx.run('claim', { stage: 'a', revision: a });
+  await ctx.port.endTurn(WORKER);
+  const b = await ctx.commit({ 'b/x.txt': 'old\n' });
+  await ctx.run('claim', { stage: 'b', revision: b });
+  return { ...ctx, b };
+}
+
+/** Stage `b` failed CI, and the fix for it is published with its CI still running. */
+async function awaitingReplacementCI() {
+  const ctx = await bothClaimed();
+  const { port, run, commit, feedback, b } = ctx;
+  const failure = {
+    ...{ source: 'ci' as const, key: 'ci:b', stage: 'b', revision: b, blocking: true, links: [] },
+    ...{ title: 'CI failed', body: 'link failed' },
+  };
+  feedback.set(2, { findings: [failure], pending: false });
+  await port.startTurn(WORKER);
+  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
+  const fixed = await commit({ 'b/x.txt': 'fixed\n' });
+  feedback.set(2, { findings: [], pending: true });
+  await run('claim', { stage: 'b', revision: fixed });
+  return { ...ctx, failure, fixed };
 }
 
 test('a stage that changes nothing is skipped for free, and the next opens into the base branch', async () => {
@@ -71,20 +103,18 @@ test('a stage that changes nothing is skipped for free, and the next opens into 
   // Nothing ran: no assessment was charged and no reviewer started.
   assert.equal((await state()).job.used, 0);
   assert.equal(started.length, 0);
-  assert.equal(await port.endTurn(WORKER), undefined);
-  const { owner } = (await state()).job;
-  assert.equal(owner, started.find((s) => !s.role)!.id);
+  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
 
   const b = await commit({ 'b/t.txt': 'pins\n' });
-  assert.match(await run('claim', { stage: 'b', revision: b }, owner), /Stage b admitted/);
+  assert.match(await run('claim', { stage: 'b', revision: b }), /Stage b admitted/);
   assert.deepEqual(
     published.map((p) => [p.branch, p.base]),
     [['p-b', base]],
   );
 });
 
-test('admitting the first stage publishes it and hands the job to a fresh worker', async () => {
-  const { host, started, sent } = fakeHost();
+test('the worker that plans the job claims every stage, each PR stacked on the one before', async () => {
+  const { host, started } = fakeHost();
   const measured = 'First-stage benchmark measurements';
   let report: string | undefined = measured;
   const { port, run, commit, state, published } = await setup(host, {
@@ -92,42 +122,19 @@ test('admitting the first stage publishes it and hands the job to a fresh worker
   });
   const a = await commit({ 'a/t.txt': 'pins\n' });
 
-  const result = await run('claim', { stage: 'a', revision: a });
-  assert.match(result, /Stage a admitted at/);
-  assert.equal((await state()).job.owner, WORKER);
-  assert.deepEqual(
-    started.map((s) => s.id),
-    ['T-1'],
-  );
-  assert.equal(await port.endTurn(WORKER), undefined);
-  assert.equal(await port.endTurn(WORKER), undefined);
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted at/);
+  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
   assert.deepEqual(
     published.map((p) => [p.branch, p.base, p.candidate]),
     [['p-a', 'main', a]],
   );
-  // The reviewer ran under the worker, then the next worker was started under it and briefed.
-  assert.deepEqual(
-    started.map((s) => [s.id, s.parent, s.labels]),
-    [
-      ['T-1', WORKER, ['a', 'reviewer']],
-      ['T-2', WORKER, ['b']],
-    ],
-  );
-  const briefing = sent.find((s) => s.thread === 'T-2')!.message;
-  assert.match(briefing, /You take over a port job at stage `b`/);
-  assert.match(briefing, /Follow `core\.md` and `host\.md`/);
-  assert.match(briefing, /try subscribing to the CI and comments of https:\/\/forge\/pull\/1\./);
-  assert.match(briefing, /If subscriptions are unavailable, follow the host policy's fallback\./);
-  const { job } = await state();
-  assert.deepEqual([job.owner, job.former, job.used], ['T-2', [WORKER], 1]);
-
-  // The former worker owns nothing, and is told so when it wakes.
-  await assert.rejects(run('findings', {}), /does not own a port job/);
-  assert.match((await port.startTurn(WORKER))!, /handed the job to https:\/\/host\/T-2/);
+  // No other thread acts on the job, and none is told of it.
+  await assert.rejects(run('findings', {}, 'T-other'), /does not own a port job/);
+  assert.equal(await port.startTurn('T-other'), undefined);
 
   report = undefined;
   const b = await commit({ 'b/x.txt': 'x\n' });
-  assert.match(await run('claim', { stage: 'b', revision: b }, 'T-2'), /Stage b admitted/);
+  assert.match(await run('claim', { stage: 'b', revision: b }), /Stage b admitted/);
   assert.deepEqual(
     published.map((p) => [p.branch, p.base]),
     [
@@ -135,20 +142,25 @@ test('admitting the first stage publishes it and hands the job to a fresh worker
       ['p-b', 'p-a'],
     ],
   );
-  assert.equal((await state()).job.owner, 'T-2');
-  const finalTurn = await port.endTurn('T-2');
-  assert.ok(finalTurn && 'continue' in finalTurn);
-  assert.equal(started.filter((s) => !s.role).length, 1);
-  const evidence = [{ path: 'a/t.txt', line: 1 }];
-  await run(
-    'retro',
-    {
-      mistakes: [{ what: 'w', cost: 'c', prevention: 'p', evidence }],
-      cuts: [{ what: 'w', lines: '1', evidence }],
-      improvements: [{ problem: 'p', proposal: 'q', target: 'plugin', evidence }],
-    },
-    'T-2',
+  // The only threads started are each stage's reviewer, under the worker.
+  assert.deepEqual(
+    started.map((s) => [s.id, s.parent, s.labels]),
+    [
+      ['T-1', WORKER, ['a', 'reviewer']],
+      ['T-2', WORKER, ['b', 'reviewer']],
+    ],
   );
+  assert.match(
+    ((await port.endTurn(WORKER)) as { continue: string }).continue,
+    /Write the retrospective/,
+  );
+  const evidence = [{ path: 'a/t.txt', line: 1 }];
+  await run('retro', {
+    mistakes: [{ what: 'w', cost: 'c', prevention: 'p', evidence }],
+    cuts: [{ what: 'w', lines: '1', evidence }],
+    improvements: [{ problem: 'p', proposal: 'q', target: 'plugin', evidence }],
+  });
+  assert.equal((await state()).job.owner, WORKER);
   assert.deepEqual(
     published.map((pr) => pr.body.includes(measured)),
     [true, false, true, false],
@@ -165,7 +177,7 @@ test('every publication links all stage PRs, and a failed link holds nothing bac
     throw new Error('stacks are unavailable');
   };
   const b = await commit({ 'b/x.txt': 'x\n' });
-  assert.match(await run('claim', { stage: 'b', revision: b }, 'T-2'), /Stage b admitted/);
+  assert.match(await run('claim', { stage: 'b', revision: b }), /Stage b admitted/);
   assert.equal((await state()).job.prs.b?.url, url(2));
   assert.deepEqual(
     linked.map((l) => [l.base, l.prs.map((p) => p.url)]),
@@ -174,12 +186,11 @@ test('every publication links all stage PRs, and a failed link holds nothing bac
 });
 
 test('a state recorded with its stages out of order is read in the profile order', async () => {
-  const { run, commit, dir } = await setup();
-  const file = join(dir, 'state.json');
-  const saved = JSON.parse(await readFile(file, 'utf8'));
-  const { a, b } = saved.job.plan.stages;
-  saved.job.plan.stages = { b, a };
-  await writeFile(file, JSON.stringify(saved));
+  const { run, commit, edit } = await setup();
+  await edit((saved) => {
+    const { a, b } = saved.job.plan.stages;
+    saved.job.plan.stages = { b, a };
+  });
   const revision = await commit({ 'a/t.txt': 'pins\n' });
   assert.match(await run('claim', { stage: 'a', revision }), /Stage a admitted/);
 });
@@ -194,47 +205,85 @@ test('a claim the gates reject costs no assessment', async () => {
   assert.equal((await state()).job.used, 0);
 });
 
-test('an unpublished admission does not hand off at turn end', async () => {
-  const { host, started } = fakeHost();
-  const { port, run, commit, state, forge } = await setup(host);
-  forge.publish = async () => {
-    throw new Error('publication unavailable');
-  };
-  const a = await commit({ 'a/t.txt': 'pins\n' });
-  await assert.rejects(run('claim', { stage: 'a', revision: a }), /publication unavailable/);
-  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
-  assert.equal((await state()).job.owner, WORKER);
-  assert.equal(started.filter((s) => !s.role).length, 0);
+test('only the plan that starts a job finds existing stage branches foreign', async () => {
+  const { run, remotes } = await setup();
+  await run('plan', { plan: { ...plan, structure: 'amended' } });
+  assert.deepEqual(
+    remotes.map((r) => [r.branches, r.fresh]),
+    [
+      [['p-a', 'p-b'], true],
+      [['p-a', 'p-b'], false],
+    ],
+  );
+  await assert.rejects(run('plan', { plan }, 'T-other'), /Another thread owns the job/);
+  assert.equal(remotes.length, 2);
 });
 
-test('a failed handoff keeps the worker, and passing evidence is reused for free', async () => {
-  const { host } = fakeHost();
-  let fail = true;
-  const failing: Host = {
-    ...host,
-    startThread: (o) =>
-      o.role || !fail ? host.startThread(o) : Promise.reject(new Error('no agent')),
-  };
+test('saved flat plans must be amended before assessment or cached evidence reuse', async () => {
+  for (const cached of [false, true]) {
+    const { run, commit, edit, state, published } = await setup();
+    const a = await commit({ 'a/t.txt': 'pins\n' });
+    if (cached) await run('claim', { stage: 'a', revision: a });
+    await edit((saved) => {
+      for (const stage of Object.values(saved.job.plan.stages))
+        stage.checks = stage.checks.flat() as unknown as typeof stage.checks;
+      saved.job.planHash = saved.job.planReviewed = hash(saved.job.plan);
+      saved.evidence = Object.fromEntries(
+        Object.values(saved.evidence).map((e) => {
+          e.plan = saved.job.planHash;
+          return [evidenceKey(e.stage, e), e];
+        }),
+      );
+    });
+    await assert.rejects(run('claim', { stage: 'a', revision: a }), /amend.*port_plan.*groups/s);
+    assert.equal((await state()).job.used, cached ? 1 : 0);
+    assert.equal(published.length, cached ? 1 : 0);
+    await run('plan', { plan });
+    assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  }
+});
+
+test('a claim reports every failure in its group with log paths and raw tails, not commands', async () => {
+  const failing = structuredClone(plan);
+  failing.stages.a.checks = [
+    [
+      { kind: 'test', command: 'printf "raw first failure\\n" && exit 3' },
+      { kind: 'test', command: 'printf "raw second failure\\n" && exit 4' },
+    ],
+    [{ kind: 'bench', command: 'echo should-not-run' }],
+  ];
+  const { run, commit, state, published } = await setup(fakeHost().host, {}, failing);
+  const a = await commit({ 'a/t.txt': 'pins\n' });
+  const reply = await run('claim', { stage: 'a', revision: a });
+  const saved = await state();
+  const findings = Object.values(saved.findings).filter((f) => f.source === 'check');
+  assert.equal(findings.length, 2);
+  for (const [i, word] of ['first', 'second'].entries()) {
+    assert.match(findings[i].title, new RegExp(`test check exited ${i + 3}`));
+    assert.match(findings[i].body, new RegExp(`Log: .+check-${i}-test.log`));
+    assert.ok(reply.includes(`raw ${word} failure`));
+    assert.ok(!reply.includes(failing.stages.a.checks[0][i].command));
+  }
+  assert.equal(Object.values(saved.evidence)[0].checks.length, 2);
+  assert.equal(published.length, 0);
+});
+
+test('passing evidence is reused for free, and its reports lead the PR body', async () => {
   const report = '### Microbenchmark results\n\n| Scan | 40 ns | 30 ns | -25.00% |';
-  const { port, run, commit, state, published } = await setup(failing, {
+  const { run, commit, state, published } = await setup(fakeHost().host, {
     test: () => ({ report }),
   });
   const a = await commit({ 'a/t.txt': 'pins\n' });
   await run('claim', { stage: 'a', revision: a });
-  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
   assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
   const { job, evidence } = await state();
-  assert.deepEqual([job.owner, job.former, job.used], [WORKER, undefined, 1]);
+  assert.equal(job.used, 1);
   assert.equal(Object.values(evidence)[0].checks[0].report, report);
   assert.equal(published.length, 2);
   for (const pr of published) {
     assert.ok(pr.body.includes(report));
     assert.ok(pr.body.indexOf(report) < pr.body.indexOf('<details>'));
   }
-  fail = false;
-  assert.equal(await port.endTurn(WORKER), undefined);
-  assert.equal((await state()).job.owner, 'T-2');
-  assert.equal((await state()).job.used, 1);
 });
 
 test('the worker continues while it moves the job, and stops when blocked or stuck', async () => {
@@ -250,48 +299,17 @@ test('the worker continues while it moves the job, and stops when blocked or stu
 
 for (const outcome of ['success', 'failure', 'comment'] as const) {
   test(`replacement CI waits without stopping, then handles ${outcome}`, async () => {
-    const { port, run, commit, state, feedback } = await setup();
-    const a = await commit({ 'a/t.txt': 'pins\n' });
-    await run('claim', { stage: 'a', revision: a });
-    await port.endTurn(WORKER);
-    const b = await commit({ 'b/x.txt': 'old\n' });
-    await run('claim', { stage: 'b', revision: b }, 'T-2');
-    const failure = {
-      source: 'ci' as const,
-      key: 'ci:b',
-      stage: 'b',
-      revision: b,
-      blocking: true,
-      title: 'CI failed',
-      body: 'link failed',
-      links: [],
-    };
-    feedback.set(2, { findings: [failure], pending: false });
-    await port.startTurn('T-2');
-    assert.deepEqual(await port.endTurn('T-2'), { continue: 'Continue the port job.' });
-
-    const fixed = await commit({ 'b/x.txt': 'fixed\n' });
-    feedback.set(2, { findings: [], pending: true });
-    await run('claim', { stage: 'b', revision: fixed }, 'T-2');
-    assert.equal(await port.endTurn('T-2'), undefined);
-    assert.equal(await port.endTurn('T-2'), undefined);
+    const { port, state, feedback, failure, fixed } = await awaitingReplacementCI();
+    assert.equal(await port.endTurn(WORKER), undefined);
+    assert.equal(await port.endTurn(WORKER), undefined);
     assert.equal(Object.values((await state()).findings).filter((f) => !f.closed).length, 1);
 
+    const again = outcome === 'comment' ? { source: 'comment' as const, key: 'comment:2' } : {};
     feedback.set(2, {
-      findings:
-        outcome === 'success'
-          ? []
-          : [
-              {
-                ...failure,
-                revision: fixed,
-                source: outcome === 'comment' ? 'comment' : 'ci',
-                key: outcome === 'comment' ? 'comment:2' : 'ci:b',
-              },
-            ],
+      findings: outcome === 'success' ? [] : [{ ...failure, revision: fixed, ...again }],
       pending: outcome !== 'success',
     });
-    const next = await port.endTurn('T-2');
+    const next = await port.endTurn(WORKER);
     assert.ok(next && 'continue' in next);
     assert.match(next.continue, outcome === 'success' ? /retrospective/ : /Continue the port job/);
     const open = Object.values((await state()).findings).filter((f) => !f.closed);
@@ -300,12 +318,7 @@ for (const outcome of ['success', 'failure', 'comment'] as const) {
 }
 
 test('a moved PR head is acted on while another stage waits for CI', async () => {
-  const { port, run, commit, feedback } = await setup();
-  const a = await commit({ 'a/t.txt': 'pins\n' });
-  await run('claim', { stage: 'a', revision: a });
-  await port.endTurn(WORKER);
-  const b = await commit({ 'b/x.txt': 'old\n' });
-  await run('claim', { stage: 'b', revision: b }, 'T-2');
+  const { port, feedback, b } = await bothClaimed();
   feedback.set(1, { findings: [], pending: true });
   feedback.set(2, {
     findings: [
@@ -316,17 +329,12 @@ test('a moved PR head is acted on while another stage waits for CI', async () =>
     ],
     pending: false,
   });
-  await port.startTurn('T-2');
-  assert.deepEqual(await port.endTurn('T-2'), { continue: 'Continue the port job.' });
+  await port.startTurn(WORKER);
+  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
 });
 
 test('a reply that failed to post keeps the worker going while CI is pending', async () => {
-  const { port, run, commit, state, forge, feedback } = await setup();
-  const a = await commit({ 'a/t.txt': 'pins\n' });
-  await run('claim', { stage: 'a', revision: a });
-  await port.endTurn(WORKER);
-  const b = await commit({ 'b/x.txt': 'old\n' });
-  await run('claim', { stage: 'b', revision: b }, 'T-2');
+  const { port, run, state, forge, feedback, b } = await bothClaimed();
   feedback.set(2, {
     findings: [
       {
@@ -337,54 +345,22 @@ test('a reply that failed to post keeps the worker going while CI is pending', a
     ],
     pending: true,
   });
-  await port.startTurn('T-2');
+  await port.startTurn(WORKER);
   const [id] = Object.keys((await state()).findings);
   forge.replyToComment = async () => {
     throw new Error('no permission');
   };
-  await run(
-    'close',
-    {
-      id,
-      resolution: 'no-change',
-      reason: 'The name is fixed by the C API.',
-      evidence: [{ path: 'b/x.txt' }],
-    },
-    'T-2',
-  );
-  assert.deepEqual(await port.endTurn('T-2'), { continue: 'Continue the port job.' });
-});
-
-/** Stage `b` failed CI, and the fix for it is published with its CI still running. */
-async function awaitingReplacementCI() {
-  const ctx = await setup();
-  const { port, run, commit, feedback } = ctx;
-  const a = await commit({ 'a/t.txt': 'pins\n' });
-  await run('claim', { stage: 'a', revision: a });
-  await port.endTurn(WORKER);
-  const b = await commit({ 'b/x.txt': 'old\n' });
-  await run('claim', { stage: 'b', revision: b }, 'T-2');
-  feedback.set(2, {
-    findings: [
-      {
-        ...{ source: 'ci', key: 'ci:b', stage: 'b', revision: b, blocking: true, links: [] },
-        ...{ title: 'CI failed', body: 'link failed' },
-      },
-    ],
-    pending: false,
+  await run('close', {
+    ...{ id, resolution: 'no-change', reason: 'The name is fixed by the C API.' },
+    evidence: [{ path: 'b/x.txt' }],
   });
-  await port.startTurn('T-2');
-  await port.endTurn('T-2');
-  const fixed = await commit({ 'b/x.txt': 'fixed\n' });
-  feedback.set(2, { findings: [], pending: true });
-  await run('claim', { stage: 'b', revision: fixed }, 'T-2');
-  return ctx;
-}
+  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
+});
 
 test('a blocked worker stops rather than wait for replacement CI', async () => {
   const { port, run } = await awaitingReplacementCI();
-  await run('blocked', { reason: 'no push access' }, 'T-2');
-  assert.deepEqual(await port.endTurn('T-2'), { stop: 'blocked: no push access' });
+  await run('blocked', { reason: 'no push access' });
+  assert.deepEqual(await port.endTurn(WORKER), { stop: 'blocked: no push access' });
 });
 
 test('an unreachable forge leaves an unfinished job to the no-progress guard', async () => {
@@ -392,8 +368,8 @@ test('an unreachable forge leaves an unfinished job to the no-progress guard', a
   forge.fetchFeedback = async () => {
     throw new Error('Bad credentials');
   };
-  assert.deepEqual(await port.endTurn('T-2'), { continue: 'Continue the port job.' });
-  assert.deepEqual(await port.endTurn('T-2'), {
+  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
+  assert.deepEqual(await port.endTurn(WORKER), {
     stop: 'the last continued turn made no progress',
   });
 });
@@ -405,15 +381,14 @@ async function withConfirmedFinding(
   o: { judges?: Profile['judges']; plan?: typeof plan; deletion?: string } = {},
 ) {
   const ctx = await setup(host, o.judges, o.plan);
-  const file = join(ctx.dir, 'state.json');
-  const saved: State = JSON.parse(await readFile(file, 'utf8'));
-  saved.findings.F1 = {
-    ...{ id: 'F1', key: 'review:x', source: 'review', stage: 'a', revision: 'r', blocking: true },
-    ...{ title: 'a / Reviewer · a/t.txt:1', links: [], reviewer, deletion: o.deletion },
-    body: 'Problem: the case check is redundant\nFix: delete it\nEvidence: every test check passes without it',
-  };
-  saved.job.created = saved.job.delivered = 1;
-  await writeFile(file, JSON.stringify(saved));
+  await ctx.edit((saved) => {
+    saved.findings.F1 = {
+      ...{ id: 'F1', key: 'review:x', source: 'review', stage: 'a', revision: 'r', blocking: true },
+      ...{ title: 'a / Reviewer · a/t.txt:1', links: [], reviewer, deletion: o.deletion },
+      body: 'Problem: the case check is redundant\nFix: delete it\nEvidence: every test check passes without it',
+    };
+    saved.job.created = saved.job.delivered = 1;
+  });
   return ctx;
 }
 
@@ -496,12 +471,11 @@ test('a reviewer that cannot be asked sends the dispute to a human, never closin
 
 test('suggestions and review comments still close at once, without asking anyone', async () => {
   const { host, sent } = disputing('{"accept": false, "reason": "No."}');
-  const ctx = await withConfirmedFinding(host, reviewer);
-  const file = join(ctx.dir, 'state.json');
-  const saved: State = JSON.parse(await readFile(file, 'utf8'));
-  saved.findings.F1 = { ...saved.findings.F1, blocking: false };
-  await writeFile(file, JSON.stringify(saved));
-  assert.match(await ctx.run('close', proposal), /Closed F1\. 0 outstanding/);
+  const { run, edit } = await withConfirmedFinding(host, reviewer);
+  await edit((saved) => {
+    saved.findings.F1 = { ...saved.findings.F1, blocking: false };
+  });
+  assert.match(await run('close', proposal), /Closed F1\. 0 outstanding/);
   assert.equal(sent.length, 0);
 });
 
@@ -515,8 +489,8 @@ async function measuring(
   another = false,
 ) {
   const benched = structuredClone(plan);
-  benched.stages.a.checks.push({ kind: 'bench', command: 'cat a/code.txt' });
-  if (another) benched.stages.a.checks.push({ kind: 'bench', command: 'cat a/t.txt' });
+  benched.stages.a.checks.push([{ kind: 'bench', command: 'cat a/code.txt' }]);
+  if (another) benched.stages.a.checks.push([{ kind: 'bench', command: 'cat a/t.txt' }]);
   let runs = 0;
   const judges: Profile['judges'] = {
     bench: ({ log }) => ({
@@ -684,7 +658,7 @@ test('a no-change of a plan finding goes to the reviewer that raised it on the p
 test('no stage is claimed under a plan its reviewers have not reviewed', async () => {
   let fail = false;
   const { host, reviewers } = designReview(() => (fail ? 'garbled' : '{"findings": []}'));
-  const { run, commit, state, dir } = await setup(host, {}, plan, reviewers);
+  const { run, commit, state, edit } = await setup(host, {}, plan, reviewers);
   // A plan that failed review is not recorded.
   fail = true;
   await assert.rejects(
@@ -693,10 +667,7 @@ test('no stage is claimed under a plan its reviewers have not reviewed', async (
   );
   assert.equal((await state()).job.plan.structure, plan.structure);
   // A job recorded before plans were reviewed must have its plan reviewed first.
-  const file = join(dir, 'state.json');
-  const saved: State = JSON.parse(await readFile(file, 'utf8'));
-  delete saved.job.planReviewed;
-  await writeFile(file, JSON.stringify(saved));
+  await edit((saved) => delete saved.job.planReviewed);
   const a = await commit({ 'a/t.txt': 'pins\n' });
   await assert.rejects(run('claim', { stage: 'a', revision: a }), /plan has not been reviewed/);
   fail = false;

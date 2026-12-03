@@ -18,8 +18,8 @@ use proptest::prelude::*;
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
 use rqe_iterators::{
     Intersection, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
-    RQESuspendedIterator, RQEValidateStatus, ResumeOutcome, SkipToOutcome, UnionFullFlat,
-    UnionFullHeap, UnionQuickFlat, UnionQuickHeap,
+    RQESuspendedIterator, ResumeOutcome, SkipToOutcome, UnionFullFlat, UnionFullHeap,
+    UnionQuickFlat, UnionQuickHeap,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -267,13 +267,6 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
             }
         }
         Ok(self.land(at).map(|_| &mut self.result))
-    }
-
-    fn revalidate(
-        &mut self,
-        _spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        Ok(RQEValidateStatus::Ok)
     }
 
     fn rewind(&mut self) {
