@@ -634,12 +634,32 @@ def test_long_index_names_do_not_collide(env):
                     {name: {'index': name, 'status': 'ok'} for name in names})
 
 
+def restore_index_named(env, name):
+    """FT.CREATE rejects a name holding a NUL, but older persisted data can still carry one, so
+    restore such an index from the schema of a same-length placeholder on every shard."""
+    placeholder = name.replace('\0', '_')
+    env.expect('FT.CREATE', placeholder, 'SCHEMA', 't', 'TEXT').ok()
+    saved, restored = placeholder.encode() + b'\0', name.encode() + b'\0'
+    payloads = []
+    for shard in range(1, (env.shardsCount if env.isCluster() else 1) + 1):
+        con = env.getConnection(shard)
+        con.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+        dump, encode = con.execute_command(debug_cmd(), 'DUMP_SCHEMA', placeholder,
+                                           NEVER_DECODE=True)
+        env.assertEqual(dump.count(saved), 1)
+        payloads.append((con, encode, dump.replace(saved, restored)))
+    env.expect('FT.DROPINDEX', placeholder).ok()
+    for con, encode, dump in payloads:
+        con.execute_command('_FT._RESTOREIFNX', 'SCHEMA', encode, dump)
+
+
 def check_embedded_nul_index_names(env):
     if env.isCluster():
         shard_node_ids(env)
     names = ['idx', 'idx\0suffix', 'idx\0longer-suffix']
-    for name in names:
-        env.expect('FT.CREATE', name, 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.CREATE', names[0], 'SCHEMA', 't', 'TEXT').ok()
+    for name in names[1:]:
+        restore_index_named(env, name)
     env.assertEqual(cluster_state(env),
                     {name: {'index': name, 'status': 'ok'} for name in names})
     shard_count = env.shardsCount if env.isCluster() else 1
