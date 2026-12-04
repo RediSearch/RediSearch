@@ -169,6 +169,12 @@ const RSDocumentMetadata *DocTable_Borrow(const DocTable *t, t_docId docId);
  * Caller holds the spec read or write lock. */
 bool DocTable_IsVisible(const DocTable *t, t_docId docId);
 
+/* Whether a result for `docId` may still be surfaced at `now`: the document is visible (see
+ * DocTable_IsVisible) and its document-level TTL has not lapsed. For callers that must apply the
+ * result processor's per-document check before a bounded buffer admits the document.
+ * Caller holds the spec read or write lock. */
+bool DocTable_IsLiveAt(const DocTable *t, t_docId docId, const struct timespec *now);
+
 /* Hint that `docId` will be borrowed soon: starts loading the head of its bucket's chain into
  * the cache, so the cache miss overlaps with work on earlier docs. Changes no state, and does
  * nothing for an id outside the table. Caller holds the spec lock, as for DocTable_Borrow. */
@@ -254,7 +260,8 @@ static inline FieldExpirations DocTable_TakeFieldExpirations(FieldExpirations *s
   return result;
 }
 
-bool DocTable_IsDocExpired(DocTable* t, const RSDocumentMetadata* dmd, struct timespec* expirationPoint);
+bool DocTable_IsDocExpired(const DocTable* t, const RSDocumentMetadata* dmd,
+                           const struct timespec* expirationPoint);
 
 // Clear all expiration data from this doc table.
 // Resets `expirationTimeNs` on every DMD and destroys the TTL table.
