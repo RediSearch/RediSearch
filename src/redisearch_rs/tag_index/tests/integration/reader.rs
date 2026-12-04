@@ -17,9 +17,11 @@
 use std::ptr::NonNull;
 
 use field::FieldMaskOrIndex;
-use rqe_iterators::{RQEIterator, RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome};
+use rqe_iterators::{
+    RQEIterator, RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
+};
 use rqe_iterators_test_utils::MockContext;
-use tag_index::{InMemoryMode, TagIndex, TrieLookup};
+use tag_index::{DocIdEncoding, InMemoryMode, TagIndex, TrieLookup};
 
 use crate::util::{as_tag, index_mem};
 
@@ -47,6 +49,20 @@ fn allocate(index: TagIndex<InMemoryMode>) -> (*mut TagIndex<InMemoryMode>, Trie
     (index, lookup)
 }
 
+/// # Safety
+/// 1. `index` and `lookup` are from one [`allocate`] call and stay live until the reader drops.
+/// 2. `mock` outlives the reader.
+/// 3. Only mutate the index while the reader is suspended.
+unsafe fn open<'a>(
+    index: *mut TagIndex<InMemoryMode>,
+    lookup: TrieLookup,
+    mock: &'a MockContext,
+    tag: &[u8],
+) -> Option<TypeErasedRQEIterator<'a>> {
+    // SAFETY: 1. supplies the live index and lookup, 2. the context, and 3. the GC protocol.
+    unsafe { (&*index).open_reader(mock.sctx(), as_tag(tag), 1.0, FIELD_INDEX, lookup) }
+}
+
 /// Read every document id the iterator yields, in order, until it is exhausted.
 fn drain<'i>(mut it: impl RQEIterator<'i>) -> Vec<ffi::t_docId> {
     let mut doc_ids = Vec::new();
@@ -62,7 +78,6 @@ fn drain<'i>(mut it: impl RQEIterator<'i>) -> Vec<ffi::t_docId> {
 #[test]
 fn open_reader_reads_all_ids_in_order() {
     const N: ffi::t_docId = 300;
-
     let mock = MockContext::new(N, N as usize);
     let (tag_index, lookup) = allocate(TagIndex::<InMemoryMode>::new(false));
     let tags: &[&[u8]] = &[b"hello"];
@@ -71,12 +86,8 @@ fn open_reader_reads_all_ids_in_order() {
         index_mem(unsafe { &mut *tag_index }, tags, doc_id);
     }
 
-    // SAFETY: `tag_index` and `mock` outlive the iterator, and `lookup` resolves
-    // `tag_index`.
-    let it = unsafe {
-        (*tag_index).open_reader(mock.sctx(), as_tag(b"hello"), 1.0, FIELD_INDEX, lookup)
-    }
-    .expect("the tag is indexed");
+    // SAFETY: 1–2. `drain` consumes the reader before the pair and mock drop; 3. no writes.
+    let it = unsafe { open(tag_index, lookup, &mock, b"hello") }.unwrap();
 
     let doc_ids = drain(it);
     assert_eq!(doc_ids, (1..=N).collect::<Vec<_>>());
@@ -95,12 +106,8 @@ fn skip_to_past_last_id_yields_eof() {
     // SAFETY: `tag_index` was just allocated and is not yet aliased.
     index_mem(unsafe { &mut *tag_index }, &[b"hello"], doc_id);
 
-    // SAFETY: `tag_index` and `mock` outlive the iterator, and `lookup` resolves
-    // `tag_index`.
-    let mut it = unsafe {
-        (*tag_index).open_reader(mock.sctx(), as_tag(b"hello"), 1.0, FIELD_INDEX, lookup)
-    }
-    .expect("the tag is indexed");
+    // SAFETY: 1–2. the pair and mock outlive `it`; 3. no writes.
+    let mut it = unsafe { open(tag_index, lookup, &mock, b"hello") }.unwrap();
 
     it.read().expect("read must not error");
     assert_eq!(it.last_doc_id(), doc_id);
@@ -111,6 +118,7 @@ fn skip_to_past_last_id_yields_eof() {
         "skip_to past the last id must report EOF"
     );
     assert!(it.last_doc_id() >= doc_id);
+    drop(it);
 
     // SAFETY: `allocate` allocated it; the iterator using it is gone.
     drop(unsafe { Box::from_raw(tag_index) });
@@ -125,12 +133,8 @@ fn open_reader_absent_tag_returns_none() {
     index_mem(unsafe { &mut *tag_index }, &[b"hello"], 1);
 
     let mock = MockContext::new(1, 1);
-    // SAFETY: `tag_index` and `mock` outlive the (never created) iterator, and
-    // `lookup` resolves `tag_index`.
-    let it = unsafe {
-        (*tag_index).open_reader(mock.sctx(), as_tag(b"missing"), 1.0, FIELD_INDEX, lookup)
-    };
-    assert!(it.is_none());
+    // SAFETY: 1–2. the pair and mock outlive the temporary result; 3. no writes.
+    assert!(unsafe { open(tag_index, lookup, &mock, b"missing") }.is_none());
 
     // SAFETY: `allocate` allocated it; no iterator was built from it.
     drop(unsafe { Box::from_raw(tag_index) });
@@ -151,12 +155,8 @@ fn open_reader_returns_none_for_empty_inverted_index() {
     unsafe { &mut *tag_index }.gc_empty_value(b"empty");
 
     let mock = MockContext::new(0, 0);
-    // SAFETY: `tag_index` and `mock` outlive the (never created) iterator, and
-    // `lookup` resolves `tag_index`.
-    let it = unsafe {
-        (*tag_index).open_reader(mock.sctx(), as_tag(b"empty"), 1.0, FIELD_INDEX, lookup)
-    };
-    assert!(it.is_none());
+    // SAFETY: 1–2. the pair and mock outlive the temporary result; 3. no writes.
+    assert!(unsafe { open(tag_index, lookup, &mock, b"empty") }.is_none());
 
     // SAFETY: `allocate` allocated it; no iterator was built from it.
     drop(unsafe { Box::from_raw(tag_index) });
@@ -168,20 +168,16 @@ fn open_reader_omits_expired_field_documents() {
     let (tag_index, lookup) = allocate(TagIndex::<InMemoryMode>::new(false));
     let tags = &[as_tag(b"hello")];
     // SAFETY: `tag_index` was just allocated and is not yet aliased.
-    unsafe { &mut *tag_index }.index(tags, 1, false);
+    unsafe { &mut *tag_index }.index(tags, 1, false, DocIdEncoding::Raw);
     // SAFETY: `tag_index` was just allocated and is not yet aliased.
-    unsafe { &mut *tag_index }.index(tags, 2, true);
+    unsafe { &mut *tag_index }.index(tags, 2, true, DocIdEncoding::Varint);
 
     // The TTL table must exist before the reader is built: `open_reader` snapshots
     // whether expiration checking applies at construction time.
     mock.mark_index_expired(vec![2], FieldMaskOrIndex::Index(FIELD_INDEX));
 
-    // SAFETY: `tag_index` and `mock` outlive the iterator, and `lookup` resolves
-    // `tag_index`.
-    let it = unsafe {
-        (*tag_index).open_reader(mock.sctx(), as_tag(b"hello"), 1.0, FIELD_INDEX, lookup)
-    }
-    .expect("the tag is indexed");
+    // SAFETY: 1–2. `drain` consumes the reader before the pair and mock drop; 3. no writes.
+    let it = unsafe { open(tag_index, lookup, &mock, b"hello") }.unwrap();
 
     assert_eq!(drain(it), vec![1]);
 
@@ -206,19 +202,15 @@ fn resume_after_the_tag_was_collected_aborts() {
         index_mem(unsafe { &mut *tag_index }, &[b"hello"], doc_id);
     }
 
-    // SAFETY: `tag_index` and `mock` outlive the iterator, and `lookup` resolves
-    // `tag_index`.
-    let mut it = unsafe {
-        (*tag_index).open_reader(mock.sctx(), as_tag(b"hello"), 1.0, FIELD_INDEX, lookup)
-    }
-    .expect("the tag is indexed");
+    // SAFETY: 1–2. the pair and mock outlive the reader; 3. GC waits for suspension.
+    let mut it = unsafe { open(tag_index, lookup, &mock, b"hello") }.unwrap();
     it.read().expect("read must not error");
 
     let suspended = Box::new(it).suspend();
 
     // SAFETY: the reader is suspended, so it holds no reference into the index,
     // and `tag_index` is the owning pointer the lookup was minted from.
-    unsafe { &mut *tag_index }.gc_remove_value(b"hello");
+    assert!(unsafe { &mut *tag_index }.remove_value(b"hello"));
 
     let guard = mock.spec_read();
     let outcome = suspended.resume(&guard).expect("resume must not error");
@@ -237,7 +229,6 @@ fn resume_after_the_tag_was_collected_aborts() {
 #[test]
 fn resume_with_the_tag_untouched_reads_on() {
     const N: ffi::t_docId = 3;
-
     let mock = MockContext::new(N, N as usize);
     let (tag_index, lookup) = allocate(TagIndex::<InMemoryMode>::new(false));
     for doc_id in 1..=N {
@@ -245,12 +236,8 @@ fn resume_with_the_tag_untouched_reads_on() {
         index_mem(unsafe { &mut *tag_index }, &[b"hello"], doc_id);
     }
 
-    // SAFETY: `tag_index` and `mock` outlive the iterator, and `lookup` resolves
-    // `tag_index`.
-    let mut it = unsafe {
-        (*tag_index).open_reader(mock.sctx(), as_tag(b"hello"), 1.0, FIELD_INDEX, lookup)
-    }
-    .expect("the tag is indexed");
+    // SAFETY: 1–2. the pair and mock outlive the reader; 3. no writes.
+    let mut it = unsafe { open(tag_index, lookup, &mock, b"hello") }.unwrap();
     it.read().expect("read must not error");
 
     let guard = mock.spec_read();

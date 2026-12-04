@@ -19,7 +19,7 @@
 //! - **Memory mode** keeps the per-tag posting lists (document ids) inline in
 //!   the values trie.
 //! - **Disk mode** keeps the postings on disk behind the
-//!   `RSE` API; the values trie holds only tag *presence* sentinels.
+//!   `RSE` API; the values trie holds a document count for each tag.
 //!
 //! ## Tag bytes
 //!
@@ -127,16 +127,17 @@
 //! ```
 //!
 
-// Temporary
-#![expect(dead_code, reason = "read by methods added in a follow-up change")]
-
+mod disk;
 mod iter;
+mod preprocess;
 mod suffix;
 mod unique_id;
 
+pub use disk::OnDiskMode;
 pub use iter::{
     DiskTagIndexIterator, IterMode, MemTagIndexIterator, SuffixEntryIterator, TagValueReader,
 };
+pub use preprocess::{PreprocessOptions, preprocess};
 
 // Force-link the umbrella `redisearch_rs` crate so its `#[used]` symbol table keeps the
 // Rust FFI functions that the linked C code (`libredisearch_c_bundle`) calls back into, and
@@ -153,17 +154,17 @@ use std::ffi::CStr;
 use std::ptr::NonNull;
 use std::time::Instant;
 
-use ffi::{
-    IndexFlags_Index_DocIdsOnly, RedisSearchCtx, RedisSearchDiskIndexSpec, t_fieldIndex, timespec,
-};
+use ffi::{IndexFlags_Index_DocIdsOnly, RedisSearchCtx, t_fieldIndex, timespec};
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use index_result::RSIndexResult;
-#[cfg(feature = "test-utils")]
-use inverted_index::RepairContext;
-use inverted_index::{DocId, IndexReader, InvertedIndex, doc_ids_only::DocIdsOnly};
+use inverted_index::{
+    DocId, IndexReader, InvertedIndex, doc_ids_only::DocIdsOnly,
+    opaque::InvertedIndex as PostingList, raw_doc_ids_only::RawDocIdsOnly,
+};
+use lending_iterator::LendingIterator as _;
 use query_term::RSQueryTerm;
 use rqe_iterators::{
-    FieldExpirationChecker,
+    FieldExpirationChecker, TypeErasedRQEIterator,
     inverted_index::{Tag as TagIterator, TagLookup},
     utils::duration_from_redis_timespec,
 };
@@ -226,21 +227,19 @@ pub struct InMemoryMode {
     /// Box here is required to address the safety rule of iterator.
     /// If suspended, the iterator requires to have a stable pointer to value.
     /// `Box<_>` has this guaranteed.
-    values: TrieMap<Box<InvertedIndex<DocIdsOnly>>>,
+    values: TrieMap<Box<PostingList>>,
+}
+
+/// Encoding to use when allocating a new posting list.
+pub enum DocIdEncoding {
+    /// Variable-length document IDs.
+    Varint,
+    /// Fixed-width document IDs.
+    Raw,
 }
 
 impl sealed::Sealed for InMemoryMode {}
 impl TagIndexMode for InMemoryMode {}
-
-/// Postings (doc_ids) kept on disk behind the RSE API.
-pub struct OnDiskMode {
-    /// tag value -> (). It is used only to know whether a tag is there
-    values: TrieMap<()>,
-    /// Field id
-    field_id: t_fieldIndex,
-    /// Disk Index spec, valid for as long as this index lives.
-    disk_index_spec: NonNull<RedisSearchDiskIndexSpec>,
-}
 
 impl sealed::Sealed for OnDiskMode {}
 impl TagIndexMode for OnDiskMode {}
@@ -332,6 +331,20 @@ impl<M: TagIndexMode> TagIndex<M> {
         query: SuffixQuery<'a>,
         timeout: Option<timespec>,
     ) -> Box<dyn Iterator<Item = &'a CStr> + 'a> {
+        self.suffix_expand_until(query, timeout, None)
+    }
+
+    /// Like [`Self::suffix_expand`], with an additional stop predicate for trie walks
+    /// and wildcard candidate scans. An exact suffix lookup is not a walk.
+    ///
+    /// # Panics
+    /// Panics if this index was created without `WITHSUFFIXTRIE`.
+    pub fn suffix_expand_until<'a>(
+        &'a self,
+        query: SuffixQuery<'a>,
+        timeout: Option<timespec>,
+        stop: Option<&'a (dyn Fn() -> bool + Sync)>,
+    ) -> Box<dyn Iterator<Item = &'a CStr> + 'a> {
         let suffix = self.suffix.as_ref().expect("suffix trie must exist");
         let deadline = expansion_deadline(timeout);
 
@@ -342,40 +355,48 @@ impl<M: TagIndexMode> TagIndex<M> {
             unsafe { CStr::from_ptr(p.as_ptr().cast()) }
         };
 
-        match query {
-            SuffixQuery::Suffix(tag) => Box::new(
-                // Exact node lookup, so nothing to bound: a single node yields all
-                // its members.
-                suffix
-                    .find(tag.as_bytes())
-                    .into_iter()
-                    .flat_map(move |data| data.members().map(materialize)),
-            ),
-            SuffixQuery::Contains(tag) => {
-                let mut entries = suffix.prefixed_iter(tag.as_bytes());
-                entries.set_timeout(deadline);
-                Box::new(entries.flat_map(move |(_key, data)| data.members().map(materialize)))
+        let (key, mode, wildcard) = match query {
+            SuffixQuery::Suffix(tag) => {
+                return Box::new(
+                    suffix
+                        .find(tag.as_bytes())
+                        .into_iter()
+                        .flat_map(move |data| data.members().map(materialize)),
+                );
             }
+            SuffixQuery::Contains(tag) => (tag.as_bytes(), IterMode::Prefix, None),
             SuffixQuery::Wildcard {
                 pattern,
                 max_prefix_expansions,
-            } => {
-                let full = WildcardPattern::parse(pattern.full);
-                let mut entries = suffix.wildcard_iter(WildcardPattern::parse(&pattern.sub));
-                entries.set_timeout(deadline);
-                Box::new(
-                    entries
-                        .flat_map(move |(_key, data)| data.members().map(materialize))
-                        // The anchor only narrows the walk, so re-check the whole
-                        // pattern against the term itself, terminator excluded.
-                        .filter(move |term| full.matches(term.to_bytes()) == MatchOutcome::Match)
-                        // Cap the *matched* terms, overshooting by one to know whether
-                        // there was at least one more expansion than the allowed maximum.
-                        // See QueryError_SetReachedMaxPrefixExpansionsWarning usage in `query.c`
-                        .take((max_prefix_expansions as usize).saturating_add(1)),
-                )
-            }
+            } => (
+                &pattern.sub[..],
+                IterMode::Wildcard,
+                Some((pattern.full, max_prefix_expansions)),
+            ),
+        };
+        let mut entries = suffix.pattern_iter(key, mode);
+        entries.set_timeout(deadline);
+        if let Some(stop) = stop {
+            entries.set_stop_check(stop);
         }
+        let candidates = std::iter::from_fn(move || entries.next().map(|(_, data)| data))
+            .flat_map(move |data| data.members().map(materialize));
+        let Some((full, cap)) = wildcard else {
+            return Box::new(candidates);
+        };
+        let full = WildcardPattern::parse(full);
+        Box::new(
+            candidates
+                .enumerate()
+                .take_while(move |(i, _)| {
+                    // The trie can't check limits while we drain a single bucket.
+                    !(i + 1).is_multiple_of(ffi::QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT as usize)
+                        || stop.is_none_or(|stop| !stop())
+                })
+                .map(|(_, term)| term)
+                .filter(move |term| full.matches(term.to_bytes()) == MatchOutcome::Match)
+                .take((cap as usize).saturating_add(1)),
+        )
     }
 }
 
@@ -422,11 +443,13 @@ impl TagIndex<InMemoryMode> {
     ///
     /// `doc_id` should be greater than or equal to every `doc_id` already passed to `index` for
     /// this [`TagIndex`]. See [`InvertedIndex::add_record`] for more information.
+    /// `encoding` applies to newly allocated posting lists only.
     pub fn index(
         &mut self,
         tags: &[Tag<'_>],
         doc_id: DocId,
         has_field_expiration: bool,
+        encoding: DocIdEncoding,
     ) -> WritePostingsDelta {
         let mut delta = WritePostingsDelta::default();
 
@@ -435,22 +458,20 @@ impl TagIndex<InMemoryMode> {
             .has_field_expiration(has_field_expiration)
             .build();
         for tag in tags {
-            self.mode.values.insert_with(tag.as_bytes(), |slot| {
+            let key = dictionary_key(tag.as_bytes());
+            self.mode.values.insert_with(key, |slot| {
                 let mut ii = slot.unwrap_or_else(|| {
-                    let ii = InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly);
+                    let flags = IndexFlags_Index_DocIdsOnly;
+                    let ii = match encoding {
+                        DocIdEncoding::Raw => PostingList::RawDocIdsOnly(InvertedIndex::new(flags)),
+                        DocIdEncoding::Varint => PostingList::DocIdsOnly(InvertedIndex::new(flags)),
+                    };
                     delta.size_delta += ii.memory_usage();
                     Box::new(ii)
                 });
 
-                debug_assert!(
-                    ii.last_doc_id().is_none_or(|last| last <= doc_id),
-                    "TagIndex::index called with a doc_id smaller than one already indexed for \
-                    this tag; see its docs for the ordering it requires"
-                );
-
                 let docs_before = ii.unique_docs();
-                let outcome = ii
-                    .add_record(&record)
+                let outcome = inverted_index::ii_dispatch!(ii.as_mut(), add_record, &record)
                     .expect("in-memory tag inverted index write cannot fail");
                 // Count a record only when a new unique document was appended; a
                 // duplicate doc id (e.g. a tag repeated in a multi-value field) is
@@ -481,12 +502,7 @@ impl TagIndex<InMemoryMode> {
     /// Create an iterator over the documents matching `tag`, resolved in the values
     /// trie, or `None` when the tag is absent or holds no documents.
     ///
-    /// `lookup` is the handle the iterator revalidates through, by re-resolving the
-    /// tag in the values trie — that is how it detects that the garbage collector
-    /// removed or replaced the inverted index it reads.
-    ///
     /// # Safety
-    ///
     /// 1. `self` must outlive the returned iterator, and must not be mutated while
     ///    it is in use except under the standard revalidation protocol.
     /// 2. `sctx` and `sctx.spec` must be valid and outlive the returned iterator.
@@ -498,48 +514,63 @@ impl TagIndex<InMemoryMode> {
         weight: f64,
         field_index: t_fieldIndex,
         lookup: TrieLookup,
-    ) -> Option<TagIterator<'_, DocIdsOnly, TrieLookup, FieldExpirationChecker>> {
-        let ii = self.mode.values.find(tag.as_bytes())?;
+    ) -> Option<TypeErasedRQEIterator<'_>> {
+        debug_assert!(std::ptr::eq(lookup.0.as_ptr().cast_const(), self));
+        let ii = self.find_value(tag.as_bytes())?;
         if ii.unique_docs() == 0 {
             return None;
         }
-
         let term = RSQueryTerm::new_bytes(tag.as_bytes(), 0, 0);
-
         let filter_ctx = FieldFilterContext {
             field: FieldMaskOrIndex::Index(field_index),
             predicate: FieldExpirationPredicate::Default,
         };
-        let reader = ii.reader();
-        // SAFETY: contract 2 guarantees sctx/spec validity for the checker's
-        // lifetime.
-        let checker = unsafe { FieldExpirationChecker::new(sctx, filter_ctx, reader.flags()) };
+        macro_rules! open {
+            ($ii:expr) => {{
+                let reader = $ii.reader();
+                let checker =
+                    // SAFETY: 2. keeps the search context valid for the checker.
+                    unsafe { FieldExpirationChecker::new(sctx, filter_ctx, reader.flags()) };
+                // SAFETY: 2. covers the context. By 3., lookup resolves this posting list.
+                let it = unsafe { TagIterator::new(reader, sctx, lookup, term, weight, checker) };
+                Some(TypeErasedRQEIterator::new(Box::new(it)))
+            }};
+        }
+        match ii {
+            PostingList::DocIdsOnly(ii) => open!(ii),
+            PostingList::RawDocIdsOnly(ii) => open!(ii),
+            _ => None,
+        }
+    }
 
-        // Contract 3.
-        debug_assert!(
-            std::ptr::eq(
-                lookup.index_ptr().as_ptr().cast_const(),
-                std::ptr::from_ref(self)
-            ),
-            "lookup must resolve the index this reader reads from"
-        );
+    /// Get the posting list for `tag`, if it exists.
+    pub fn find_value(&self, tag: &[u8]) -> Option<&PostingList> {
+        self.mode.values.find(dictionary_key(tag)).map(Box::as_ref)
+    }
 
-        // SAFETY: `reader` reads the inverted index just resolved for `tag`,
-        // contract 2 guarantees `sctx` and `sctx.spec` are valid, and contract 3
-        // is `TagIterator::new`'s own requirement on `lookup`.
-        Some(unsafe { TagIterator::new(reader, sctx, lookup, term, weight, checker) })
+    /// Borrow a posting list exclusively for GC.
+    pub fn find_value_mut(&mut self, tag: &[u8]) -> Option<&mut PostingList> {
+        self.mode
+            .values
+            .find_mut(dictionary_key(tag))
+            .map(Box::as_mut)
+    }
+
+    /// Drop a collected posting list and its suffix memberships.
+    pub fn remove_value(&mut self, tag: &[u8]) -> bool {
+        if self.mode.values.remove(dictionary_key(tag)).is_none() {
+            return false;
+        }
+        if let Some(suffix) = &mut self.suffix {
+            suffix.remove(tag);
+        }
+        true
     }
 }
 
 // More methods to access internals for test purposes.
 #[cfg(feature = "test-utils")]
 impl TagIndex<InMemoryMode> {
-    /// Get the inverted index holding the postings for `tag`, if the tag is
-    /// currently indexed.
-    pub fn find_value(&self, tag: &[u8]) -> Option<&InvertedIndex<DocIdsOnly>> {
-        self.mode.values.find(tag).map(Box::as_ref)
-    }
-
     /// Simulate GC removing every posting under `tag`, leaving an empty (but
     /// still registered) inverted index behind — the state GC leaves once
     /// every document under a tag has been removed.
@@ -548,26 +579,12 @@ impl TagIndex<InMemoryMode> {
     /// a test can reach the empty-index arm of
     /// [`open_reader`](Self::open_reader).
     pub fn gc_empty_value(&mut self, tag: &[u8]) {
-        let ii = self.mode.values.find_mut(tag).expect("tag was indexed");
+        let ii = self.find_value_mut(tag).expect("tag was indexed");
         let delta = ii
-            .scan_gc(|_| false, None::<fn(&RSIndexResult, &RepairContext<'_>)>)
+            .scan_gc(|_| false)
             .expect("scan_gc must not fail")
             .expect("every document was removed, so a delta is produced");
         ii.apply_gc(delta);
-    }
-
-    /// Simulate GC dropping `tag` altogether: both the trie entry and the
-    /// inverted index it owned are gone, which is what
-    /// [`TrieLookup::find`](TagLookup::find) must report to abort a reader still
-    /// holding the freed posting list.
-    ///
-    /// Same reason as [`gc_empty_value`](Self::gc_empty_value): no production
-    /// path in this crate removes a tag yet.
-    pub fn gc_remove_value(&mut self, tag: &[u8]) {
-        self.mode
-            .values
-            .remove(tag)
-            .expect("tag was indexed, so it has an entry to remove");
     }
 
     /// Whether `key` is registered in the [suffix index](TagSuffixIndex) — as a
@@ -577,33 +594,6 @@ impl TagIndex<InMemoryMode> {
         self.suffix
             .as_ref()
             .is_some_and(|suffix| suffix.find(key).is_some())
-    }
-}
-
-impl TagIndex<OnDiskMode> {
-    /// Create a new, empty index keeping its postings on disk.
-    ///
-    /// `disk_spec` is paired with `field_id`, the field index the disk API
-    /// calls need. `with_suffix` is as in [`TagIndex<InMemoryMode>::new`].
-    ///
-    /// # Safety
-    ///
-    /// `disk_spec` must point to a *valid* [`RedisSearchDiskIndexSpec`] that
-    /// remains valid for the lifetime of the returned [`TagIndex`]: the disk
-    /// paths hand it to the `RSE` API, which dereferences it.
-    pub unsafe fn new(
-        disk_spec: NonNull<RedisSearchDiskIndexSpec>,
-        field_id: t_fieldIndex,
-        with_suffix: bool,
-    ) -> Self {
-        Self::with_mode(
-            with_suffix,
-            OnDiskMode {
-                values: TrieMap::new(),
-                field_id,
-                disk_index_spec: disk_spec,
-            },
-        )
     }
 }
 
@@ -637,23 +627,29 @@ impl TrieLookup {
     pub const unsafe fn new(idx: NonNull<TagIndex<InMemoryMode>>) -> Self {
         Self(idx)
     }
-
-    /// The index this lookup resolves tags in.
-    pub(crate) const fn index_ptr(&self) -> NonNull<TagIndex<InMemoryMode>> {
-        self.0
-    }
 }
 
-impl TagLookup<DocIdsOnly> for TrieLookup {
-    fn find(&self, tag: &[u8]) -> Option<&InvertedIndex<DocIdsOnly>> {
-        // SAFETY: contracts 1 and 2 of [`TrieLookup::new`] justify the reborrow's
-        // address and lifetime. Contract 3 is what makes it sound against a
-        // concurrent GC mutation.
-        let tag_index = unsafe { self.0.as_ref() };
-
-        tag_index.mode.values.find(tag).map(Box::as_ref)
-    }
+// The legacy dictionary takes a 16-bit length. Disk posting I/O still uses the full tag.
+fn dictionary_key(tag: &[u8]) -> &[u8] {
+    &tag[..usize::from(tag.len() as u16)]
 }
+
+macro_rules! impl_lookup {
+    ($encoding:ident) => {
+        impl TagLookup<$encoding> for TrieLookup {
+            fn find(&self, tag: &[u8]) -> Option<&InvertedIndex<$encoding>> {
+                // SAFETY: the owning pointer is live under the revalidation protocol.
+                match unsafe { self.0.as_ref() }.find_value(tag)? {
+                    PostingList::$encoding(ii) => Some(ii),
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+impl_lookup!(DocIdsOnly);
+impl_lookup!(RawDocIdsOnly);
 
 /// A wildcard pattern prepared for a suffix-trie lookup: the most selective
 /// literal token, expanded into the anchor sub-pattern used to walk the trie.
@@ -1077,11 +1073,11 @@ mod mem_usage_tests {
         // Both indexes are indexed *and* committed, so the values trie is non-empty on
         // each side: were it missing from one of the two sums, the delta would not match.
         let mut with_suffix = TagIndex::<InMemoryMode>::new(true);
-        with_suffix.index(&tags, 1, false);
+        with_suffix.index(&tags, 1, false, DocIdEncoding::Varint);
         with_suffix.commit(&tags);
 
         let mut without_suffix = TagIndex::<InMemoryMode>::new(false);
-        without_suffix.index(&tags, 1, false);
+        without_suffix.index(&tags, 1, false, DocIdEncoding::Varint);
         without_suffix.commit(&tags);
 
         let mut suffix_alone = TagSuffixIndex::new();
