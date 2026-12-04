@@ -14,15 +14,17 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use ffi::IndexFlags;
 use index_result::RSIndexResult;
-use inverted_index::{FilterMaskReader, IndexReader};
+use inverted_index::{
+    FilterMaskReader, IndexReader, RefreshOutcome, ResumableReader, SuspendableReader,
+};
 use proptest::prelude::*;
 use rqe_core::{DocId, FieldMask, RS_FIELDMASK_ALL};
 use rqe_iterators::{
-    ExpirationChecker, NoOpChecker, RQEIterator, RQEValidateStatus,
+    ExpirationChecker, NoOpChecker, RQEIterator, ResumeOutcome, TypeErasedRQEIterator,
     inverted_index::InvIndIterator,
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
-use rqe_iterators_test_utils::ContractChecker;
+use rqe_iterators_test_utils::{ContractChecker, revalidate_via_resume};
 
 use crate::utils::{
     blocked::{Block, drain_above},
@@ -53,6 +55,25 @@ struct BlockedReader {
     /// The blocks a GC pass rewrote, taken on the next [`reset`](IndexReader::reset); until
     /// then the reader [needs revalidation](IndexReader::needs_revalidation).
     collected: Rc<RefCell<Option<Vec<Block>>>>,
+}
+
+// SAFETY: `BlockedReader` holds no index references, so it is its own suspended and resumed form.
+unsafe impl SuspendableReader for BlockedReader {
+    type Suspended = BlockedReader;
+}
+
+// SAFETY: as above; the reader is unchanged by a suspend, and `refresh_pointers` reports a GC
+// pass as the position having to be re-found.
+unsafe impl ResumableReader for BlockedReader {
+    type Resumed<'a> = BlockedReader;
+
+    unsafe fn refresh_pointers(&mut self) -> RefreshOutcome {
+        if self.collected.borrow().is_some() {
+            RefreshOutcome::NeedsReseek
+        } else {
+            RefreshOutcome::Ok
+        }
+    }
 }
 
 impl BlockedReader {
@@ -102,8 +123,8 @@ impl BlockedReader {
     }
 }
 
-impl IndexReader<'static> for BlockedReader {
-    fn next_record(&mut self, result: &mut RSIndexResult<'static>) -> std::io::Result<bool> {
+impl<'a> IndexReader<'a> for BlockedReader {
+    fn next_record(&mut self, result: &mut RSIndexResult<'a>) -> std::io::Result<bool> {
         let (block, index) = self.next;
         if block >= self.blocks.len() {
             return Ok(false);
@@ -124,7 +145,7 @@ impl IndexReader<'static> for BlockedReader {
     fn seek_record(
         &mut self,
         doc_id: DocId,
-        result: &mut RSIndexResult<'static>,
+        result: &mut RSIndexResult<'a>,
     ) -> std::io::Result<bool> {
         self.jump_to_block_of(doc_id);
         while self.next_record(result)? {
@@ -186,7 +207,7 @@ impl IndexReader<'static> for BlockedReader {
 
     fn next_record_with_threshold(
         &mut self,
-        result: &mut RSIndexResult<'static>,
+        result: &mut RSIndexResult<'a>,
         min_competitive_score: MinCompetitiveScore,
     ) -> std::io::Result<bool> {
         loop {
@@ -330,12 +351,16 @@ fn hooks_follow_skip_to_and_a_revalidation_that_moves() {
         Block::tight(&[(4, 0.5)]),
         Block::tight(&[(5, 0.3)]),
     ]);
-    let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-    let status = it.revalidate(&mock_ctx.spec_read()).unwrap();
-    assert!(matches!(
-        status,
-        RQEValidateStatus::Moved { current: Some(_) }
-    ));
+    // The iterator is `'static`, so the guard it resumes under must be too.
+    let mock_ctx = Box::leak(Box::new(rqe_iterators_test_utils::MockContext::new(0, 0)));
+    let ResumeOutcome::Moved(mut it) = revalidate_via_resume(
+        TypeErasedRQEIterator::new(Box::new(it)),
+        &mock_ctx.spec_read(),
+    )
+    .unwrap() else {
+        panic!("resuming after GC removed the current document must move");
+    };
+    assert!(it.current().is_some());
     assert_eq!(it.last_doc_id(), 4);
     assert_eq!(it.current_max_score(), 0.5);
     assert_eq!(
