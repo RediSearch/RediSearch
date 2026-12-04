@@ -10,6 +10,7 @@
 #include "rmutil/alloc.h"
 #include "hiredis/alloc.h"
 #include "cluster.h"
+#include "../../cpptests/redismock/redismock.h"
 
 // Exercise private pool state without sockets or exposing test-only production APIs.
 #include "../../../src/coord/rmr/conn.c"
@@ -141,12 +142,48 @@ static void testFailedValidationDoesNotSendOrSelect(void) {
   dictRelease(mgr.map);
 }
 
+static SSL *newTLSClient(void) {
+  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+  if (!ctx) return NULL;
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+  SSL *ssl = SSL_new(ctx);
+  SSL_CTX_free(ctx);
+  return ssl;
+}
+
+static void testUnavailablePeerNamePolicyPreservesVerification(void) {
+  SSL *ssl = newTLSClient();
+  mu_check(ssl != NULL);
+  mu_assert_int_eq(REDIS_OK, MRConn_SetExpectedPeerNames(ssl, NULL));
+  mu_assert_int_eq(SSL_VERIFY_PEER, SSL_get_verify_mode(ssl));
+  mu_check(X509_VERIFY_PARAM_get0_host(SSL_get0_param(ssl), 0) == NULL);
+  SSL_free(ssl);
+}
+
+static void testWhitespaceOnlyPeerNamePolicyIsRejected(void) {
+  SSL *ssl = newTLSClient();
+  mu_check(ssl != NULL);
+  RedisModuleString *names = RedisModule_CreateString(NULL, "   ", 3);
+  mu_assert_int_eq(REDIS_ERR, MRConn_SetExpectedPeerNames(ssl, names));
+  mu_check(X509_VERIFY_PARAM_get0_host(SSL_get0_param(ssl), 0) == NULL);
+  RedisModule_FreeString(NULL, names);
+  SSL_free(ssl);
+}
+
+static int initRedisMock(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  return RedisModule_Init(ctx, "test_conn", 1, REDISMODULE_APIVER_1);
+}
+
 int main(int argc, char **argv) {
   RMUTil_InitAlloc();
   MU_RUN_TEST(testConnectivityDoesNotSelect);
   MU_RUN_TEST(testGetterSkipsDisconnectedSlots);
   MU_RUN_TEST(testValidatedFanoutRotation);
   MU_RUN_TEST(testFailedValidationDoesNotSendOrSelect);
+  RMCK_Bootstrap(initRedisMock, NULL, 0);
+  MU_RUN_TEST(testUnavailablePeerNamePolicyPreservesVerification);
+  MU_RUN_TEST(testWhitespaceOnlyPeerNamePolicyIsRejected);
+  RMCK_Shutdown();
   MU_REPORT();
   return minunit_status;
 }
