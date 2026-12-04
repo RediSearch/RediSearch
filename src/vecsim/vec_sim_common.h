@@ -28,11 +28,11 @@ extern "C" {
 #define VECSIM_POLICY_INVALID  "invalid_policy"
 
 // HNSW default parameters
-#define HNSW_DEFAULT_M          16
-#define HNSW_DISK_DEFAULT_ALPHA 1.0
-#define HNSW_DEFAULT_EF_C       200
-#define HNSW_DEFAULT_EF_RT      10
-#define HNSW_DEFAULT_EPSILON    0.01
+#define HNSW_DEFAULT_M       16
+#define HNSW_DEFAULT_ALPHA   1.0
+#define HNSW_DEFAULT_EF_C    200
+#define HNSW_DEFAULT_EF_RT   10
+#define HNSW_DEFAULT_EPSILON 0.01
 
 #define HNSW_INVALID_LEVEL SIZE_MAX
 #define INVALID_JOB_ID     UINT_MAX

@@ -1381,7 +1381,7 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
     // The rest of diskCtx is filled in when the field's storage is opened.
     fs->vectorOpts.diskCtx.rerank = rerank;
     if (fs->vectorOpts.diskCtx.alpha == 0) {
-      fs->vectorOpts.diskCtx.alpha = HNSW_DISK_DEFAULT_ALPHA;
+      fs->vectorOpts.diskCtx.alpha = HNSW_DEFAULT_ALPHA;
     }
   } else if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_SVS)) {
     // Disk mode does not support SVS algorithm
@@ -3082,7 +3082,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     }
     // RERANK byte was added in INDEX_VECTOR_RERANK_VERSION for every
     // TIERED+HNSWLIB field. Older RDBs and non-HNSW fields default to TRUE.
-    f->vectorOpts.diskCtx.alpha = HNSW_DISK_DEFAULT_ALPHA;
+    f->vectorOpts.diskCtx.alpha = HNSW_DEFAULT_ALPHA;
     if (encver >= INDEX_VECTOR_RERANK_VERSION &&
         f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
         f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo == VecSimAlgo_HNSWLIB) {
