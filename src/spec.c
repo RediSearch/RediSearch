@@ -828,6 +828,22 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
         return 0;
       }
       trainingThresholdSet = true;
+    } else if (AC_AdvanceIfMatch(&subAc, VECSIM_ALPHA)) {
+      if (!isSpecOnDiskForValidation(sp)) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                            "ALPHA is only supported for disk-based HNSW indexes");
+        return 0;
+      }
+      double *alpha = &fs->vectorOpts.diskCtx.alpha;
+      if (*alpha != 0) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "Duplicate ALPHA parameter");
+        return 0;
+      }
+      if (AC_IsAtEnd(&subAc) || AC_GetDouble(&subAc, alpha, 0) != AC_OK ||
+          !isfinite(*alpha) || *alpha <= 0) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "ALPHA must be a finite positive number");
+        return 0;
+      }
     } else if (AC_AdvanceIfMatch(&subAc, VECSIM_RERANK)) {
       if (!isSpecOnDiskForValidation(sp)) {
         QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
@@ -1363,6 +1379,9 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
     result = parseVectorField_hnsw(sp, fs, ac, status, &rerank);
     // The rest of diskCtx is filled in when the field's storage is opened.
     fs->vectorOpts.diskCtx.rerank = rerank;
+    if (fs->vectorOpts.diskCtx.alpha == 0) {
+      fs->vectorOpts.diskCtx.alpha = HNSW_DISK_DEFAULT_ALPHA;
+    }
   } else if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_SVS)) {
     // Disk mode does not support SVS algorithm
     if (isSpecOnDiskForValidation(sp)) {
@@ -2901,6 +2920,7 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     if (f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
         f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo == VecSimAlgo_HNSWLIB) {
       RedisModule_SaveUnsigned(rdb, f->vectorOpts.diskCtx.rerank ? 1 : 0);
+      RedisModule_SaveDouble(rdb, f->vectorOpts.diskCtx.alpha);
     }
     // Disk-backed vector fields ride their in-memory state inline with the field's RDB encoding so the
     // load path can deserialize it directly into an unbound VecSimIndex and
@@ -3061,10 +3081,16 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     }
     // RERANK byte was added in INDEX_VECTOR_RERANK_VERSION for every
     // TIERED+HNSWLIB field. Older RDBs and non-HNSW fields default to TRUE.
+    f->vectorOpts.diskCtx.alpha = HNSW_DISK_DEFAULT_ALPHA;
     if (encver >= INDEX_VECTOR_RERANK_VERSION &&
         f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
         f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo == VecSimAlgo_HNSWLIB) {
       f->vectorOpts.diskCtx.rerank = LoadUnsigned_IOError(rdb, goto fail) != 0;
+      if (encver >= INDEX_VECTOR_ALPHA_VERSION) {
+        double alpha = LoadDouble_IOError(rdb, goto fail);
+        if (!isfinite(alpha) || alpha <= 0) goto fail;
+        f->vectorOpts.diskCtx.alpha = alpha;
+      }
     } else {
       f->vectorOpts.diskCtx.rerank = true;
     }
@@ -3398,18 +3424,11 @@ static void IndexSpec_PopulateVectorDiskParams(IndexSpec *sp, FieldSpec *fs) {
     rm_free((void *)fs->vectorOpts.diskCtx.indexName);
   }
 
-  // Preserve rerank set by parseVectorField or FieldSpec_RdbLoad — runtime
-  // fields below are repopulated from the freshly opened disk handle.
-  const bool rerank = fs->vectorOpts.diskCtx.rerank;
-  fs->vectorOpts.diskCtx = (VecSimDiskContext){
-      .storage = sp->diskSpec,
-      .indexName = rm_strndup(namePtr, nameLen),
-      .indexNameLen = nameLen,
-      // The disk storage layer keys this field's data by the value it finds
-      // here, so it has to stay stable for the life of the index.
-      .userData = fs->index,
-      .rerank = rerank,
-  };
+  fs->vectorOpts.diskCtx.storage = sp->diskSpec;
+  fs->vectorOpts.diskCtx.indexName = rm_strndup(namePtr, nameLen);
+  fs->vectorOpts.diskCtx.indexNameLen = nameLen;
+  // The disk storage layer keys this field's data by its stable field index.
+  fs->vectorOpts.diskCtx.userData = fs->index;
 }
 
 // Point each field's in-memory handle (vector diskCtx, TAG disk index) at the
@@ -4082,6 +4101,7 @@ static void fingerprintField(Sha1Context *hash, const FieldSpec *field, bool isD
         field->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo ==
             VecSimAlgo_HNSWLIB) {
       Sha1_UpdateU64(hash, field->vectorOpts.diskCtx.rerank);
+      Sha1_UpdateDouble(hash, field->vectorOpts.diskCtx.alpha);
     }
   }
   if (FIELD_IS(field, INDEXFLD_T_GEOMETRY) || (field->options & FieldSpec_Dynamic)) {

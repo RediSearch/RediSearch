@@ -381,7 +381,7 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
 
   // Saves a disk index created from `schema` and loads it back without opening its disk index.
   void saveAndLoad(const char *name, std::vector<const char *> schema,
-                   std::vector<const char *> options = {}) {
+                   std::vector<const char *> options = {}, int version = INDEX_CURRENT_VERSION) {
     QueryError err = QueryError_Default();
     IndexSpec *sp = create(name, schema, &err, options);
     ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
@@ -392,7 +392,7 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     created.pop_back();
     io->read_pos = 0;
 
-    loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, false, &err);
+    loaded = IndexSpec_RdbLoad(io, version, false, &err);
     ASSERT_NE(loaded, nullptr) << QueryError_GetUserError(&err);
     events.clear();
     openCalls.clear();
@@ -418,6 +418,22 @@ const std::vector<Desc> kLoadedFields = {
     {1, INDEXFLD_T_TAG},
     {2, INDEXFLD_T_VECTOR},
 };
+
+TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
+  // The previous schema encoding ended the HNSW options immediately after RERANK.
+  constexpr double alpha = 1.125;
+  Restore saveDouble{RedisModule_SaveDouble};
+  RedisModule_SaveDouble = [](RedisModuleIO *io, double value) {
+    if (value != alpha) RMCK_SaveDouble(io, value);
+  };
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad(
+      "legacy_alpha", {"v", "VECTOR", "HNSW", "16", "TYPE", "FLOAT32", "DIM", "4",
+                       "DISTANCE_METRIC", "L2", "M", "16", "EF_CONSTRUCTION", "200",
+                       "EF_RUNTIME", "10", "RERANK", "FALSE", "ALPHA", "1.125"},
+      {}, INDEX_VECTOR_ALPHA_VERSION - 1));
+  EXPECT_DOUBLE_EQ(loaded->fields[0].vectorOpts.diskCtx.alpha, 1.0);
+  EXPECT_FALSE(loaded->fields[0].vectorOpts.diskCtx.rerank);
+}
 
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadOpensAllFieldsOnce) {
   ASSERT_NO_FATAL_FAILURE(saveAndLoad(

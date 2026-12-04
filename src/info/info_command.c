@@ -235,6 +235,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
                 algo_params.tieredParams.specificParams.tieredHnswParams.QuantNormalizationSetSize);
           }
           if (fs->vectorOpts.diskCtx.indexName) {
+            REPLY_KVNUM("alpha", fs->vectorOpts.diskCtx.alpha);
             REPLY_KVSTR("rerank", fs->vectorOpts.diskCtx.rerank ? "true" : "false");
           }
         } else if (primary_params->algo == VecSimAlgo_SVS) {

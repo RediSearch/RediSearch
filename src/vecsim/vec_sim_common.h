@@ -29,6 +29,7 @@ extern "C" {
 
 // HNSW default parameters
 #define HNSW_DEFAULT_M       16
+#define HNSW_DISK_DEFAULT_ALPHA 1.0
 #define HNSW_DEFAULT_EF_C    200
 #define HNSW_DEFAULT_EF_RT   10
 #define HNSW_DEFAULT_EPSILON 0.01
@@ -309,6 +310,7 @@ typedef struct {
     size_t indexNameLen;
     uint32_t userData; // Embedder-defined; forwarded to the storage layer, never read by VecSim.
     bool rerank;       // Whether to enable reranking for disk-based HNSW
+    double alpha; // Disk HNSW pruning multiplier. Zero selects the default.
 } VecSimDiskContext;
 
 typedef struct {

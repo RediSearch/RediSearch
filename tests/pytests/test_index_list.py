@@ -215,7 +215,7 @@ def test_internal_payload_reports_this_shards_schemas(env):
     env.assertEqual([p[0] for p in payloads], node_ids)
 
     # The current fingerprint recipe is shared by every shard.
-    env.assertEqual([p[1] for p in payloads], [2] * env.shardsCount)
+    env.assertEqual([p[1] for p in payloads], [3] * env.shardsCount)
     env.assertEqual(len(set(p[2] for p in payloads)), 1)
 
     fps = [dict(p[3]) for p in payloads]
