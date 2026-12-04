@@ -254,6 +254,23 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
   EXPECT_FALSE(sp->flags & Index_StoreFieldFlags);
 }
 
+// The config at create sets the index's score-skipping flag.
+TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingModeAsAFlag) {
+  Restore scoreSkipping{RSGlobalConfig.diskScoreSkipping};
+  QueryError err = QueryError_Default();
+
+  RSGlobalConfig.diskScoreSkipping = true;
+  IndexSpec *on = create("skipping_on", {"title", "TEXT"}, &err);
+  ASSERT_NE(on, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_EQ(flagsAtOpen.back(), on->flags);
+
+  RSGlobalConfig.diskScoreSkipping = false;
+  IndexSpec *off = create("skipping_off", {"title", "TEXT"}, &err);
+  ASSERT_NE(off, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_FALSE(off->flags & Index_DiskScoreSkipping);
+  EXPECT_TRUE(on->flags & Index_DiskScoreSkipping);
+}
+
 TEST_F(DiskSchemaOpenTest, MemoryIndexDoesNotOpenDiskFieldStorage) {
   isFlex = false;
   QueryError err = QueryError_Default();
@@ -455,6 +472,32 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadForwardsIndexFlags) {
 
   EXPECT_EQ(flagsAtOpen, std::vector<IndexFlags>{loaded->flags});
   EXPECT_FALSE(loaded->flags & Index_StoreTermOffsets);
+}
+
+// A loaded index keeps the mode it was saved with, whatever the config says when it loads.
+TEST_F(DiskSchemaOpenLoadTest, RdbLoadKeepsTheScoreSkippingModeWhateverTheConfig) {
+  Restore scoreSkipping{RSGlobalConfig.diskScoreSkipping};
+  for (bool saved : {true, false}) {
+    RSGlobalConfig.diskScoreSkipping = saved;
+    ASSERT_NO_FATAL_FAILURE(
+        saveAndLoad(saved ? "skipping_saved_on" : "skipping_saved_off", {"title", "TEXT"}));
+    RSGlobalConfig.diskScoreSkipping = !saved;
+
+    QueryError err = QueryError_Default();
+    ASSERT_EQ(IndexSpec_RdbLoadOpenDisk(RSDummyContext, loaded, false, &err), REDISMODULE_OK)
+        << QueryError_GetUserError(&err);
+    EXPECT_EQ(!!(loaded->flags & Index_DiskScoreSkipping), saved);
+    ASSERT_EQ(flagsAtOpen.size(), 1u);
+    EXPECT_EQ(!!(flagsAtOpen.back() & Index_DiskScoreSkipping), saved);
+
+    StrongRef ref = IndexSpec_GetStrongRefUnsafe(loaded);
+    SearchDisk_CloseIndexOnMainThread(RSDummyContext, loaded);
+    SchemaPrefixes_RemoveSpec(ref);
+    StrongRef_Release(ref);
+    loaded = nullptr;
+    RMCK_FreeRdbIO(io);
+    io = nullptr;
+  }
 }
 
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadReportsTheDiskLayersReason) {
