@@ -481,7 +481,10 @@ int IndexObfuscatedInfo(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
   while ((entry = dictNext(iter))) {
     StrongRef ref = dictGetRef(entry);
     IndexSpec *sp = StrongRef_Get(ref);
-    if (sp && (everything || !strcasecmp(sp->obfuscatedName, nameOrAll))) {
+    if (!sp || !ACLUserMayAccessIndex(ctx, sp)) {
+      continue;
+    }
+    if (everything || !strcasecmp(sp->obfuscatedName, nameOrAll)) {
       CurrentThread_SetIndexSpec(sp->own_ref);
       RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, sp);
       fillReplyWithIndexInfo(&sctx, &_reply, true, true);
