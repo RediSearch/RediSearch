@@ -15,12 +15,14 @@
 
 use inverted_index::NumericFilter;
 
-use super::NumericRangeTree;
+use super::RangeTree;
+use crate::NumericRange;
 use crate::arena::{NodeArena, NodeIndex};
+use crate::key::RangeKey;
+use crate::node::RangeNode;
 use crate::window::RangeWindow;
-use crate::{NumericRange, NumericRangeNode};
 
-impl NumericRangeTree {
+impl RangeTree<f64> {
     /// Find all numeric ranges that match the given filter.
     ///
     /// Returns a vector of references to ranges that overlap with the filter's
@@ -74,7 +76,36 @@ impl NumericRangeTree {
 
         found
     }
+}
 
+impl<K: RangeKey> RangeTree<K> {
+    /// The nodes whose ranges hold the keys in `min..=max`, in key order
+    /// (`ascending`) or reverse key order, admitted through `window`.
+    ///
+    /// [`RangeTree::find_windowed_nodes`] is this for a NUMERIC field's filter;
+    /// see it for what the nodes hold and how `window` admits them.
+    pub fn find_key_nodes(
+        &self,
+        min: K,
+        max: K,
+        ascending: bool,
+        window: RangeWindow,
+    ) -> Vec<NodeIndex> {
+        let mut found = Vec::with_capacity(8);
+        let mut cursor = WindowCursor::new(window);
+        let filter = KeyFilter {
+            min,
+            max,
+            ascending,
+        };
+
+        Self::recursive_find_ranges(&mut found, &self.nodes, self.root, &filter, &mut cursor);
+
+        found
+    }
+}
+
+impl<K: RangeKey> RangeTree<K> {
     /// Recursively find ranges that match the filter.
     ///
     /// # Containment vs Overlap
@@ -91,11 +122,11 @@ impl NumericRangeTree {
     ///
     /// Children are visited in ascending or descending order based on `filter.ascending`.
     /// This ensures ranges are returned in the correct order for sorted iteration.
-    fn recursive_find_ranges(
+    fn recursive_find_ranges<F: FindBounds<K>>(
         found: &mut Vec<NodeIndex>,
-        nodes: &NodeArena,
+        nodes: &NodeArena<K>,
         node_idx: NodeIndex,
-        filter: &NumericFilter,
+        filter: &F,
         cursor: &mut WindowCursor,
     ) {
         if cursor.is_covered() {
@@ -103,8 +134,8 @@ impl NumericRangeTree {
         }
 
         let node = &nodes[node_idx];
-        let min = filter.min;
-        let max = filter.max;
+        let min = filter.min();
+        let max = filter.max();
 
         if let Some(range) = node.range() {
             let num_docs = range.num_docs();
@@ -130,8 +161,8 @@ impl NumericRangeTree {
         }
 
         match node {
-            NumericRangeNode::Internal(internal) => {
-                if filter.ascending {
+            RangeNode::Internal(internal) => {
+                if filter.ascending() {
                     // Ascending: left first, then right
                     if min <= internal.value {
                         Self::recursive_find_ranges(
@@ -173,7 +204,7 @@ impl NumericRangeTree {
                     }
                 }
             }
-            NumericRangeNode::Leaf(leaf) => {
+            RangeNode::Leaf(leaf) => {
                 // This range only overlaps the filter, so an unknown number of its
                 // documents sit outside it. Counting them all could cover `limit` on
                 // the very first range, ending the traversal before a single match is
@@ -196,6 +227,51 @@ impl NumericRangeTree {
 ///
 /// Counts the documents passed so far and decides from that which ranges to
 /// keep. An unbounded window keeps every range and counts nothing.
+/// The keys a find descends to: `min..=max`, in the given order.
+struct KeyFilter<K> {
+    min: K,
+    max: K,
+    ascending: bool,
+}
+
+/// What a find reads from its filter. A NUMERIC field's [`NumericFilter`] is read as is,
+/// so its find walks the tree exactly as before the tree was generic.
+trait FindBounds<K> {
+    fn min(&self) -> K;
+    fn max(&self) -> K;
+    fn ascending(&self) -> bool;
+}
+
+impl<K: RangeKey> FindBounds<K> for KeyFilter<K> {
+    #[inline(always)]
+    fn min(&self) -> K {
+        self.min
+    }
+    #[inline(always)]
+    fn max(&self) -> K {
+        self.max
+    }
+    #[inline(always)]
+    fn ascending(&self) -> bool {
+        self.ascending
+    }
+}
+
+impl FindBounds<f64> for NumericFilter {
+    #[inline(always)]
+    fn min(&self) -> f64 {
+        self.min
+    }
+    #[inline(always)]
+    fn max(&self) -> f64 {
+        self.max
+    }
+    #[inline(always)]
+    fn ascending(&self) -> bool {
+        self.ascending
+    }
+}
+
 struct WindowCursor {
     window: RangeWindow,
     /// Documents passed so far.

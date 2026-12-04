@@ -974,7 +974,7 @@ mod variant_resume {
             // pointer is the fixture's own, not one derived from a reference to the
             // tree; tests only write to the tree while those iterators are parked;
             // and `node` holds the range `reader` reads.
-            unsafe { RangeSource::new(self.tree, self.node) }
+            unsafe { RangeSource::numeric(self.tree, self.node) }
         }
 
         /// The fixture's range, to write to while an iterator reading it is parked.
