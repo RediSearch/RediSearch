@@ -570,3 +570,32 @@ TEST_F(AggTest, AvoidingCompleteResultStructOpt) {
 
   RedisModule_FreeThreadSafeContext(ctx);
 }
+
+// WITHCOUNT asks for the total of every match whichever command carries it, so the score sorter
+// must publish no threshold under it. The last of WITHCOUNT and WITHOUTCOUNT wins.
+TEST_F(AggTest, WithCountMarksEveryCommand) {
+  RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(NULL);
+
+  auto hasWithCount = [&](QEFlags command, auto... args) -> bool {
+    QueryError qerr = QueryError_Default();
+    RMCK::ArgvList reqArgs(ctx, "*", args...);
+    AREQ *rr = AREQ_New(reqArgs, reqArgs.size());
+    AREQ_AddRequestFlags(rr, command);
+    int rv = AREQ_Compile(rr, ctx, 0, false, &qerr);
+    EXPECT_EQ(REDISMODULE_OK, rv) << QueryError_GetUserError(&qerr);
+    bool res = AREQ_RequestFlags(rr) & QEXEC_F_HAS_WITHCOUNT;
+    QueryError_ClearError(&qerr);
+    AREQ_Free(rr);
+    return res;
+  };
+
+  for (QEFlags command : {QEXEC_F_IS_SEARCH, QEXEC_F_IS_AGGREGATE}) {
+    EXPECT_FALSE(hasWithCount(command, "LIMIT", "0", "10"));
+    EXPECT_TRUE(hasWithCount(command, "WITHCOUNT"));
+    EXPECT_FALSE(hasWithCount(command, "WITHOUTCOUNT"));
+    EXPECT_FALSE(hasWithCount(command, "WITHCOUNT", "WITHOUTCOUNT"));
+    EXPECT_TRUE(hasWithCount(command, "WITHOUTCOUNT", "WITHCOUNT"));
+  }
+
+  RedisModule_FreeThreadSafeContext(ctx);
+}
