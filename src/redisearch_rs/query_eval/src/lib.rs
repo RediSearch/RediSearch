@@ -38,6 +38,7 @@ pub use query_types::{expanders, scorers};
 use scorers::{BuiltInScorer, RequestedScorer};
 
 mod config;
+mod dense_numeric_knn;
 mod disk;
 mod expansion;
 mod index_load;
