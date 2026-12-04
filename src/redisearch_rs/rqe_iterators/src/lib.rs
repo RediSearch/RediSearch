@@ -484,13 +484,16 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// Iterate over documents matching one tag value at the given field index.
     ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
-    /// estimate. Construction reads no postings from disk.
+    /// estimate. With `total_docs` (the documents in the index) it gives the tag's IDFs, as for an
+    /// in-memory tag reader. Construction reads no postings from disk.
+    #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         token: &ffi::RSToken,
         field_index: FieldIndex,
         weight: f64,
+        total_docs: usize,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
