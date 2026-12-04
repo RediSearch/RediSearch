@@ -839,9 +839,10 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
         QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "Duplicate ALPHA parameter");
         return 0;
       }
-      if (AC_IsAtEnd(&subAc) || AC_GetDouble(&subAc, alpha, 0) != AC_OK ||
-          !isfinite(*alpha) || *alpha <= 0) {
-        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "ALPHA must be a finite positive number");
+      if (AC_IsAtEnd(&subAc) || AC_GetDouble(&subAc, alpha, 0) != AC_OK || !isfinite(*alpha) ||
+          *alpha <= 0) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                            "ALPHA must be a finite positive number");
         return 0;
       }
     } else if (AC_AdvanceIfMatch(&subAc, VECSIM_RERANK)) {
