@@ -28,6 +28,7 @@ use crate::{
     RQESuspendedIterator, ResumeOutcome, SkipToOutcome,
     expiration_checker::ExpirationChecker,
     profile_print::{ProfilePrint, ProfilePrintCtx},
+    score_bound::{BlockBound, MinCompetitiveScore},
 };
 
 use super::core::{InvIndIterator, RawInvIndIterator, ResumeStatus};
@@ -224,6 +225,29 @@ where
 
     fn intersection_sort_weight(&self, _prioritize_union_children: bool) -> f64 {
         1.0
+    }
+
+    #[inline(always)]
+    fn reports_score_bounds(&self) -> bool {
+        self.it.reports_score_bounds()
+    }
+
+    #[inline(always)]
+    fn current_max_score(&self) -> f64 {
+        self.it.current_max_score()
+    }
+
+    #[inline(always)]
+    fn current_block_bound(&self) -> Option<BlockBound> {
+        self.it.current_block_bound()
+    }
+
+    #[inline(always)]
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        self.it.read_with_threshold(min_competitive_score)
     }
 }
 
