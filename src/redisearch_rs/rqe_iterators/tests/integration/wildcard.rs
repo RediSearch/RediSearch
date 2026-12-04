@@ -307,7 +307,7 @@ fn wildcard_upholds_current_contract() {
 /// arm's own. What it adds is the per-arm in-place transition plus a whole-box
 /// reinterpretation between itself and [`OptimizedWildcardSuspended`], so these
 /// tests are about the enum's *layout* surviving the round trip, per variant.
-mod via_resume {
+mod optimized_wildcard_via_resume {
     use ffi::IndexFlags_Index_DocIdsOnly;
     use index_result::RSIndexResult;
     use inverted_index::{
@@ -601,7 +601,7 @@ mod disk_via_resume {
     use rqe_iterators_test_utils::MockContext;
 
     use crate::utils::{
-        MOCK_DISK_WILDCARD_TOP_ID, Mock, MockRevalidateResult, init_enterprise_iterators,
+        MOCK_DISK_WILDCARD_TOP_ID, Mock, MockResumeResult, init_enterprise_iterators,
     };
 
     /// A disk wildcard from the mock enterprise backend.
@@ -639,10 +639,10 @@ mod disk_via_resume {
     /// Built directly rather than through the enterprise backend, which is installed once per
     /// process and so cannot be configured per test.
     pub(super) fn mock_disk_wildcard(
-        outcome: MockRevalidateResult,
+        outcome: MockResumeResult,
     ) -> Box<rqe_iterators::wildcard::DiskWildcardIterator<'static>> {
         let mock = Mock::new(MOCK_DOC_IDS);
-        mock.data().set_revalidate_result(outcome);
+        mock.data().set_resume_result(outcome);
         Box::new(rqe_iterators::wildcard::DiskWildcardIterator::new(
             rqe_iterators::TypeErasedRQEIterator::boxed(mock),
         ))
@@ -696,7 +696,7 @@ mod disk_via_resume {
     #[test]
     fn resume_moved() {
         let ctx = MockContext::new(0, 0);
-        let mut it = mock_disk_wildcard(MockRevalidateResult::Move);
+        let mut it = mock_disk_wildcard(MockResumeResult::Move);
         assert_eq!(it.read().unwrap().unwrap().doc_id, MOCK_DOC_IDS[0]);
 
         let guard = ctx.spec_read();
@@ -716,7 +716,7 @@ mod disk_via_resume {
     #[test]
     fn resume_moved_past_end() {
         let ctx = MockContext::new(0, 0);
-        let mut it = mock_disk_wildcard(MockRevalidateResult::Move);
+        let mut it = mock_disk_wildcard(MockResumeResult::Move);
         for expected in MOCK_DOC_IDS {
             assert_eq!(it.read().unwrap().unwrap().doc_id, expected);
         }
@@ -733,7 +733,7 @@ mod disk_via_resume {
     #[test]
     fn resume_aborted() {
         let ctx = MockContext::new(0, 0);
-        let mut it = mock_disk_wildcard(MockRevalidateResult::Abort);
+        let mut it = mock_disk_wildcard(MockResumeResult::Abort);
         it.read().unwrap();
 
         let guard = ctx.spec_read();
@@ -746,9 +746,9 @@ mod disk_via_resume {
     /// A backend failure during resume is propagated as the same error, not
     /// folded into `Aborted`.
     #[rstest::rstest]
-    #[case::timed_out(MockRevalidateResult::TimedOut)]
-    #[case::io_error(MockRevalidateResult::IoError)]
-    fn resume_error_propagates(#[case] failure: MockRevalidateResult) {
+    #[case::timed_out(MockResumeResult::TimedOut)]
+    #[case::io_error(MockResumeResult::IoError)]
+    fn resume_error_propagates(#[case] failure: MockResumeResult) {
         let ctx = MockContext::new(0, 0);
         let mut it = mock_disk_wildcard(failure);
         it.read().unwrap();
@@ -758,10 +758,10 @@ mod disk_via_resume {
             panic!("expected an error");
         };
         match failure {
-            MockRevalidateResult::TimedOut => {
+            MockResumeResult::TimedOut => {
                 assert!(matches!(err, RQEIteratorError::Stopped))
             }
-            MockRevalidateResult::IoError => {
+            MockResumeResult::IoError => {
                 assert!(matches!(err, RQEIteratorError::IoError(_)))
             }
             _ => unreachable!("only failing outcomes are tested here"),
@@ -772,7 +772,7 @@ mod disk_via_resume {
     #[test]
     fn resume_keeps_eof() {
         let ctx = MockContext::new(0, 0);
-        let mut it = mock_disk_wildcard(MockRevalidateResult::Ok);
+        let mut it = mock_disk_wildcard(MockResumeResult::Ok);
         while it.read().unwrap().is_some() {}
         assert!(it.at_eof());
 
@@ -814,8 +814,8 @@ mod new_wildcard_via_resume {
     use rqe_iterators_test_utils::MockContext;
 
     use super::disk_via_resume::{MOCK_DOC_IDS, disk_wildcard, mock_disk_wildcard};
-    use super::via_resume::{DOC_IDS, ExistingDocs};
-    use crate::utils::{MOCK_DISK_WILDCARD_TOP_ID, MockRevalidateResult};
+    use super::optimized_wildcard_via_resume::{DOC_IDS, ExistingDocs};
+    use crate::utils::{MOCK_DISK_WILDCARD_TOP_ID, MockResumeResult};
 
     /// Round trip through the `NotOptimized` arm: a plain counter wildcard,
     /// which resumes unconditionally because it borrows nothing from the index.
@@ -948,7 +948,7 @@ mod new_wildcard_via_resume {
     fn disk_variant_resume_moved() {
         let ctx = MockContext::new(0, 0);
         let mut it = Box::new(NewWildcardIterator::Disk(*mock_disk_wildcard(
-            MockRevalidateResult::Move,
+            MockResumeResult::Move,
         )));
         assert_eq!(it.read().unwrap().unwrap().doc_id, MOCK_DOC_IDS[0]);
         let box_addr = &*it as *const _ as usize;
@@ -968,7 +968,7 @@ mod new_wildcard_via_resume {
     fn disk_variant_resume_error_tears_down_the_reused_allocation() {
         let ctx = MockContext::new(0, 0);
         let mut it = Box::new(NewWildcardIterator::Disk(*mock_disk_wildcard(
-            MockRevalidateResult::TimedOut,
+            MockResumeResult::TimedOut,
         )));
         it.read().unwrap();
 
@@ -1009,7 +1009,7 @@ mod new_wildcard_via_resume {
         );
 
         let disk = Box::new(NewWildcardIterator::Disk(*mock_disk_wildcard(
-            MockRevalidateResult::Ok,
+            MockResumeResult::Ok,
         )));
         insta::assert_debug_snapshot!(
             rqe_iterators_test_utils::assert_suspended_prints_as_active(disk),
