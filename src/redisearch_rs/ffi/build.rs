@@ -98,6 +98,29 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "deps/phonetics/double_metaphone.h",
+        fns: &["DoubleMetaphone", "DoubleMetaphone_Free"],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "deps/rmutil/args.h",
+        fns: &["AC_GetStringNC"],
+        types: &["ArgsCursor", "ACType"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "deps/snowball/include/libstemmer.h",
+        fns: &[
+            "sb_stemmer_new",
+            "sb_stemmer_delete",
+            "sb_stemmer_stem",
+            "sb_stemmer_length",
+        ],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/aggregate/aggregate.h",
         fns: &[],
         types: &[
@@ -197,7 +220,11 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/iterators/vector_top_k.h",
-        fns: &["RS_VecSimCheckTimeout"],
+        fns: &[
+            "RS_VecSimCheckMemory",
+            "RS_VecSimCheckMemoryEvery",
+            "RS_VecSimCheckTimeout",
+        ],
         types: &[],
         vars: &[],
     },
@@ -205,15 +232,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/iterators/iterator_api.h",
         fns: &[],
         types: &["QueryIterator"],
-        vars: &[],
-    },
-    HeaderAllowlist {
-        path: "src/iterators/optimizer_reader.h",
-        fns: &[
-            "OptimizerIterator_GetChild",
-            "OptimizerIterator_GetOptimizationType",
-        ],
-        types: &[],
         vars: &[],
     },
     HeaderAllowlist {
@@ -257,6 +275,16 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &["QueryEvalCtx"],
         vars: &[],
     },
+    // Vector iterator tests fake memory pressure and trigger a memory stop.
+    HeaderAllowlist {
+        path: "src/query_memory.h",
+        fns: &[
+            "QueryMemory_ResetFakePressure",
+            "QueryMemory_SetForcedRatio",
+        ],
+        types: &[],
+        vars: &["QUERY_MEMORY_RATIO_READ_INTERVAL"],
+    },
     HeaderAllowlist {
         path: "src/query_node.h",
         fns: &[],
@@ -270,6 +298,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "QueryNumericNode",
             "QueryPhraseNode",
             "QueryPrefixNode",
+            "QuerySparseVectorNode",
             "QueryTagNode",
             "QueryTokenNode",
             "QueryVectorNode",
@@ -332,6 +361,13 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &[],
         vars: &[],
     },
+    // RSE: the disk API passes DocIdMeta's "length unknown" marker through to the Rust side.
+    HeaderAllowlist {
+        path: "src/doc_id_meta.h",
+        fns: &[],
+        types: &[],
+        vars: &["DOCID_META_DOCLEN_UNKNOWN"],
+    },
     // RSE: the entire disk API struct family lives in this header and is
     // consumed by `redisearch_disk` to bridge from C into the Rust storage
     // layer. None of these symbols are referenced by RediSearch itself.
@@ -351,13 +387,14 @@ const HEADERS: &[HeaderAllowlist] = &[
             "DiskGCRunResult",
             "DocTableDiskAPI",
             "IndexDiskAPI",
+            "IndexInfoTotals",
             "SlotMigrationAPI",
             "MetricsDiskAPI",
             "RedisSearchDisk",
             "RedisSearchDiskAPI",
             "RedisSearchDiskAsyncReadPool",
             "RedisSearchDiskRdbState",
-            "RedisSearchDiskSnapshot",
+            "RedisSearchDiskQueryView",
             "SearchDiskCompactionCallbacks",
             "SearchDiskWriteBatchHandle",
             "VectorDiskAPI",
@@ -391,12 +428,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["invIdxDictType", "isCrdt", "missingFieldDictType"],
     },
     HeaderAllowlist {
-        path: "src/stopwords.h",
-        fns: &["StopWordList_FreeGlobals"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/suffix.h",
         fns: &[
             "Suffix_IterateContains",
@@ -408,6 +439,12 @@ const HEADERS: &[HeaderAllowlist] = &[
         ],
         types: &["SuffixCtx", "SuffixType"],
         vars: &["SUFFIX_STARRED_ANCHOR_PENALTY"],
+    },
+    HeaderAllowlist {
+        path: "src/util/hash/hash.h",
+        fns: &["Sha1_ComputeValue", "Sha1_UpdateU64", "Sha1_UpdateBuffer"],
+        types: &["Sha1Context"],
+        vars: &[],
     },
     HeaderAllowlist {
         path: "src/tag_index.h",
@@ -559,7 +596,16 @@ const HEADERS: &[HeaderAllowlist] = &[
     // flag rather than a clock deadline and so is invisible to a deadline-driven walk.
     HeaderAllowlist {
         path: "src/query_request.h",
-        fns: &["QueryRequestLimits_IsBlockedClientTimedOut"],
+        fns: &[
+            "QueryRequestLimits_IsBlockedClientTimedOut",
+            "QueryRequestLimits_ShouldStopExact",
+        ],
+        types: &[],
+        vars: &["QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT"],
+    },
+    HeaderAllowlist {
+        path: "src/query_memory.h",
+        fns: &["QueryMemory_CheckpointExtern"],
         types: &[],
         vars: &[],
     },
@@ -591,6 +637,9 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `FieldExpirationPredicate` is taken by value in TTL table function
     // signatures (src/ttl_table.h).
     "field.h",
+    // `SparseMetric` is stored by value in `FieldSpec.sparseVecOpts`
+    // (src/field_spec.h) — the full enum definition is required.
+    "sparse_vector_index.h",
     // `RSOffsetVector` is embedded by value in `RSByteOffsets`
     // (src/byte_offsets.h) — the struct body is required.
     "inverted_index.h",
@@ -600,11 +649,10 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `query_error_ffi.h` only because cheadergen emits the type and the
     // function surface in two files).
     "query_error.h",
-    // `src/stemmer.h` includes `language.h`, which carries the `RSLanguage_*`
-    // declarations and the `RSLanguage` enum.
-    // The enum is embedded by value in `Stemmer`, `Document` and
-    // `RSSearchOptions`, so its full definition is required.
+    // `Document` and `RSSearchOptions` embed the language enum by value.
     "language.h",
+    // `src/redisearch.h` and `src/tokenize.h` include it for `Stemmer` and `STEM_PREFIX`.
+    "stemmer.h",
     // `QEFlags` is included by `src/aggregate/aggregate.h`.
     "query_flags.h",
     // `QueryNodeType` is taken by value in `src/query_node.h`. `src/ext/default.h`
@@ -650,8 +698,9 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "types_ffi.h",
     // TAG GC walks the C TagIndex values trie directly.
     "triemap_ffi.h",
-    // `aggregate.h` includes `value_ffi.h`; reachable via
-    // `optimizer_reader.h` -> `query_optimizer.h` -> `aggregate.h`.
+    // `src/tokenize.h` includes the stopword list declarations.
+    "stopwords.h",
+    // `aggregate.h` includes `value_ffi.h`.
     "value_ffi.h",
     // `src/byte_offsets.h` defines `static inline` functions that call
     // `NewVarintVectorWriter` / `VVW_Free` / `VVW_Write`. The whole file is

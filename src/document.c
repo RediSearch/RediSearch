@@ -17,6 +17,7 @@
 #include "numeric_range_tree.h"
 #include "numeric_range_tree_ffi.h"
 #include "sorting_vector_ffi.h"
+#include "sparse_vector_index_ffi.h"
 #include "spec.h"
 #include "tokenize.h"
 #include "rmalloc.h"
@@ -77,8 +78,6 @@ static void freeDocumentContext(void *p) {
   rm_free(aCtx);
 }
 
-#define DUP_FIELD_ERRSTR "Requested to index field twice"
-
 #define FIELD_IS_VALID(aCtx, ix) ((aCtx)->fspecs[ix].fieldName != NULL)
 #define FIELD_IS_NULL(aCtx, ix) ((aCtx)->fdatas[ix].isNull)
 
@@ -98,8 +97,6 @@ static int AddDocumentCtx_SetDocument(RSAddDocumentCtx *aCtx, IndexSpec *sp) {
 
   // size: uint16_t * SPEC_MAX_FIELDS
   FieldSpecDedupeArray dedupe = {0};
-  int hasTextFields = 0;
-  int hasOtherFields = 0;
 
   for (size_t i = 0; i < doc->numFields; i++) {
     DocumentField *f = doc->fields + i;
@@ -136,23 +133,9 @@ static int AddDocumentCtx_SetDocument(RSAddDocumentCtx *aCtx, IndexSpec *sp) {
       }
     }
 
-    if (FieldSpec_IsIndexable(fs)) {
-      if (f->indexAs & INDEXFLD_T_FULLTEXT) {
-        numTextIndexable++;
-        hasTextFields = 1;
-      }
-
-      if (f->indexAs != INDEXFLD_T_FULLTEXT) {
-        // has non-text but indexable fields
-        hasOtherFields = 1;
-      }
+    if (FieldSpec_IsIndexable(fs) && (f->indexAs & INDEXFLD_T_FULLTEXT)) {
+      numTextIndexable++;
     }
-  }
-
-  if (hasTextFields || hasOtherFields) {
-    aCtx->stateFlags |= ACTX_F_INDEXABLES;
-  } else {
-    aCtx->stateFlags &= ~ACTX_F_INDEXABLES;
   }
 
   if ((aCtx->stateFlags & ACTX_F_SORTABLES) && RSSortingVector_Length(&aCtx->sv) == 0) {
@@ -198,6 +181,7 @@ RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc, QueryError *st
   aCtx->disk.batch = NULL;
   aCtx->oldDocId = 0;
   aCtx->disk.oldDocLen = 0;
+  aCtx->disk.docLen = 0;
   aCtx->disk.openKey = NULL;
   aCtx->fieldChanges = NULL;
   if (aCtx->specFlags & Index_Async) {
@@ -257,61 +241,8 @@ void AddDocumentCtx_Finish(RSAddDocumentCtx *aCtx) {
 // How many bytes in a document to warrant it being tokenized in a separate thread
 #define SELF_EXEC_THRESHOLD 1024
 
-static void AddDocumentCtx_UpdateNoIndex(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx);
-
-static int AddDocumentCtx_ReplaceMerge(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
-  /**
-   * The REPLACE operation contains fields which must be reindexed. This means
-   * that a new document ID needs to be assigned, and as a consequence, all
-   * fields must be reindexed.
-   */
-  RS_ASSERT(!SearchDisk_IsEnabled());
-  int rv = REDISMODULE_ERR;
-  QueryError status = QueryError_Default();
-  Document_Clear(aCtx->doc);
-
-  // Path is not covered and is not relevant
-
-  DocumentType ruleType = sctx->spec->rule->type;
-  if (ruleType == DocumentType_Hash) {
-    rv = Document_LoadSchemaFieldHash(aCtx->doc, sctx, NULL, &status);
-  } else if (ruleType == DocumentType_Json) {
-    rv = Document_LoadSchemaFieldJson(aCtx->doc, sctx, NULL, &status);
-  }
-  if (rv != REDISMODULE_OK) {
-    // Add error to the spec global stats
-    IndexError_AddQueryError(&sctx->spec->stats.indexError, &status, aCtx->doc->docKey);
-    aCtx->donecb(aCtx, sctx->redisCtx, aCtx->donecbData);
-    AddDocumentCtx_Free(aCtx);
-    QueryError_ClearError(&status);
-    return 1;
-  }
-
-  // Keep hold of the new fields.
-  Document_MakeStringsOwner(aCtx->doc);
-  int rc = AddDocumentCtx_SetDocument(aCtx, sctx->spec);
-  RS_LOG_ASSERT(rc == 0, "SetDocument cannot fail on a document reloaded from the schema");
-  return 0;
-}
-
-static int handlePartialUpdate(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
-  // Handle partial update of fields
-  if (aCtx->stateFlags & ACTX_F_INDEXABLES) {
-    return AddDocumentCtx_ReplaceMerge(aCtx, sctx);
-  } else {
-    // No indexable fields are updated, we can just update the metadata.
-    // Quick update just updates the score, payload and sortable fields of the document.
-    // Thus full-reindexing of the document is not required
-    AddDocumentCtx_UpdateNoIndex(aCtx, sctx);
-    return 1;
-  }
-}
-
 void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
   aCtx->options = options;
-  if ((aCtx->options & DOCUMENT_ADD_PARTIAL) && handlePartialUpdate(aCtx, sctx)) {
-    return;
-  }
 
   // We actually modify (!) the strings in the document, so we always require
   // ownership
@@ -327,6 +258,10 @@ void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
       if (FIELD_IS(aCtx->fspecs + ii, INDEXFLD_T_TAG) && aCtx->fdatas[ii].tags) {
         TagIndex_FreePreprocessedData(aCtx->fdatas[ii].tags);
         aCtx->fdatas[ii].tags = NULL;
+      } else if (FIELD_IS(aCtx->fspecs + ii, INDEXFLD_T_SPARSE_VECTOR) &&
+                 aCtx->fdatas[ii].sparseVec) {
+        PreparedSparseVector_Free(aCtx->fdatas[ii].sparseVec);
+        aCtx->fdatas[ii].sparseVec = NULL;
       } else if (FIELD_IS(aCtx->fspecs + ii, INDEXFLD_T_GEO) && aCtx->fdatas[ii].isMulti &&
                  aCtx->fdatas[ii].arrNumeric && !FIELD_IS_NULL(aCtx, ii)) {
         array_free(aCtx->fdatas[ii].arrNumeric);
@@ -640,26 +575,25 @@ FIELD_BULK_INDEXER(geometryIndexer) {
   _NumericRangeTree_Add((t), (docId), (value), (hasFieldExpiration), (isMulti),         \
                         RSGlobalConfig.numericTreeMaxDepthRange)
 
-static int indexNumericOnDiskBatch(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx,
-                                   const FieldSpec *fs, const FieldIndexerData *fdata,
+static int indexNumericOnDiskBatch(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const FieldSpec *fs,
+                                   const FieldIndexerData *fdata, FieldType fieldType,
                                    QueryError *status) {
   const double *values = fdata->isMulti ? fdata->arrNumeric : &fdata->numeric;
-  const uint32_t count = fdata->isMulti ? array_len(fdata->arrNumeric) : 1;
-  for (uint32_t i = 0; i < count; ++i) {
-    if (!SearchDisk_IndexNumeric(ctx->redisCtx, ctx->spec->diskSpec, aCtx->disk.batch,
-                                 aCtx->doc->docId, values[i], fs->index)) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Numeric indexing failed");
-      return -1;
-    }
+  const size_t count = fdata->isMulti ? array_len(fdata->arrNumeric) : 1;
+  if (!SearchDisk_IndexNumerics(ctx->redisCtx, ctx->spec->diskSpec, aCtx->disk.batch, values, count,
+                                aCtx->doc->docId, fs->index, fieldType)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Numeric indexing failed");
+    return -1;
   }
   return 0;
 }
 
-FIELD_BULK_INDEXER(numericIndexer) {
+// Indexes both NUMERIC and GEO fields; `fieldType` says which, since a GEO
+// value is a geohash stored in a numeric range tree.
+static int numericIndexer(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const FieldSpec *fs,
+                          const FieldIndexerData *fdata, FieldType fieldType, QueryError *status) {
   if (aCtx->disk.batch) {
-    // The dispatcher in `IndexerBulkAdd` routes both IXFLDPOS_NUMERIC and
-    // IXFLDPOS_GEO through this indexer.
-    return indexNumericOnDiskBatch(aCtx, ctx, fs, fdata, status);
+    return indexNumericOnDiskBatch(aCtx, ctx, fs, fdata, fieldType, status);
   }
 
   NumericRangeTree *rt = openNumericOrGeoIndex(ctx->spec, &ctx->spec->fields[fs->index], CREATE_INDEX);
@@ -744,6 +678,46 @@ FIELD_BULK_INDEXER(vectorIndexer) {
   return 0;
 }
 
+FIELD_PREPROCESSOR(sparseVectorPreprocessor) {
+  const char *blob;
+  size_t len;
+  if (field->unionType == FLD_VAR_T_RMS) {
+    blob = RedisModule_StringPtrLen(field->text, &len);
+  } else if (field->unionType == FLD_VAR_T_CSTR) {
+    blob = field->strval;
+    len = field->strlen;
+  } else if (field->unionType == FLD_VAR_T_NULL) {
+    fdata->isNull = 1;
+    return 0;
+  } else {
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid sparse vector value");
+    return -1;
+  }
+  char err[128];
+  fdata->sparseVec =
+      PreparedSparseVector_FromBlob((const uint8_t *)blob, len, fs->sparseVecOpts.dim,
+                                    fs->sparseVecOpts.metric, err, sizeof(err));
+  if (!fdata->sparseVec) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Could not add sparse vector",
+                                  ": %s", err);
+    return -1;
+  }
+  return 0;
+}
+
+FIELD_BULK_INDEXER(sparseVectorIndexer) {
+  // Posting lists keep their doc IDs increasing, and an update always gets a new doc ID, so the
+  // whole vector is written again rather than relabeled.
+  SparseVectorIndex *idx = FieldSpec_OpenSparseVectorIndex(&ctx->spec->fields[fs->index], true);
+  SparseVectorAddOutcome rv = SparseVectorIndex_Add(idx, aCtx->doc->docId, fdata->sparseVec);
+  // Kept in step with what GC subtracts when it collects these entries.
+  ctx->spec->stats.invertedSize += rv.bytes;
+  ctx->spec->stats.numRecords += rv.records;
+  IndexStats_BlockCountAdd(&ctx->spec->stats, (int64_t)rv.blocks);
+  FieldsGlobalStats_UpdateFieldDocsIndexed(INDEXFLD_T_SPARSE_VECTOR, 1);
+  return 0;
+}
+
 FIELD_PREPROCESSOR(geoPreprocessor) {
   size_t len;
   double lon, lat;
@@ -782,7 +756,15 @@ FIELD_PREPROCESSOR(geoPreprocessor) {
 
   const char *str = NULL;
   fdata->isMulti = 0;
-  if (str_count == 1) {
+  if (str_count == 0) {
+    RS_ASSERT(field->unionType == FLD_VAR_T_ARRAY);
+    // JSON nulls are dropped before this point, so the array holds no points:
+    // index nothing for the field, as NUMERIC does for an empty array.
+    fdata->isMulti = 1;
+    // AddDocumentCtx_SetDocument zeroes fdata, so a NULL arrNumeric stands for
+    // the empty point set; nothing may have filled it before this preprocessor.
+    RS_ASSERT(fdata->arrNumeric == NULL);
+  } else if (str_count == 1) {
     str = DocumentField_GetValueCStr(field, &len);
     if (parseGeo((const uint8_t *)str, len, &lon, &lat, status) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
@@ -909,10 +891,8 @@ FIELD_BULK_APPLIER(numericApplier) {
 }
 
 FIELD_BULK_APPLIER(geoApplier) {
-  // Per-spec geo stats are bumped by `numericIndexer` in both modes (geo
-  // values are stored as geohash `f64`s in the numeric index, so the same
-  // code path applies). The applier only handles the global field-docs
-  // counter.
+  // Per-spec geo stats are bumped by `numericIndexer` in both modes. The applier
+  // only handles the global field-docs counter.
   (void)aCtx; (void)field; (void)fs; (void)fdata;
   FieldsGlobalStats_UpdateFieldDocsIndexed(INDEXFLD_T_GEO, 1);
 }
@@ -937,7 +917,8 @@ static PreprocessorFunc preprocessorMap[] = {
     [IXFLDPOS_TAG] = tagPreprocessor,
     [IXFLDPOS_VECTOR] = vectorPreprocessor,
     [IXFLDPOS_GEOMETRY] = geometryPreprocessor,
-    };
+    [IXFLDPOS_SPARSE_VECTOR] = sparseVectorPreprocessor,
+};
 
 int IndexerBulkAdd(RSAddDocumentCtx *cur, RedisSearchCtx *sctx,
                    const DocumentField *field, const FieldSpec *fs, FieldIndexerData *fdata,
@@ -951,8 +932,10 @@ int IndexerBulkAdd(RSAddDocumentCtx *cur, RedisSearchCtx *sctx,
           rc = tagIndexer(cur, sctx, field, fs, fdata, status);
           break;
         case IXFLDPOS_NUMERIC:
+          rc = numericIndexer(cur, sctx, fs, fdata, INDEXFLD_T_NUMERIC, status);
+          break;
         case IXFLDPOS_GEO:
-          rc = numericIndexer(cur, sctx, field, fs, fdata, status);
+          rc = numericIndexer(cur, sctx, fs, fdata, INDEXFLD_T_GEO, status);
           break;
         case IXFLDPOS_VECTOR:
           // Disk mode: defer the actual `VecSimIndex_AddVector` to
@@ -966,6 +949,9 @@ int IndexerBulkAdd(RSAddDocumentCtx *cur, RedisSearchCtx *sctx,
           break;
         case IXFLDPOS_GEOMETRY:
           rc = geometryIndexer(cur, sctx, field, fs, fdata, status);
+          break;
+        case IXFLDPOS_SPARSE_VECTOR:
+          rc = sparseVectorIndexer(cur, sctx, field, fs, fdata, status);
           break;
         case IXFLDPOS_FULLTEXT:
           break;
@@ -1113,96 +1099,6 @@ done:
   DMD_Return(dmd);
   IndexSpec_Unlock(sctx->spec);
   return rc;
-}
-
-static void AddDocumentCtx_UpdateNoIndex(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
-  RS_ASSERT(!SearchDisk_IsEnabled());
-#define BAIL(s)                                            \
-  do {                                                     \
-    QueryError_SetError(&aCtx->status, QUERY_ERROR_CODE_GENERIC, s); \
-    goto done;                                             \
-  } while (0)
-
-  RSDocumentMetadata *md = NULL;
-  Document *doc = aCtx->doc;
-  t_docId docId = IndexSpec_GetDocIdByKeyR(sctx->spec, sctx->redisCtx, doc->docKey);
-  if (docId == 0) {
-    BAIL("Couldn't load old document");
-  }
-  // Assumes we are under write lock
-  md = (RSDocumentMetadata *)DocTable_Borrow(&sctx->spec->docs, docId);
-  if (!md) {
-    BAIL("Couldn't load document metadata");
-  }
-  // Update the score
-  md->score = doc->score;
-  // Set the payload if needed
-  if (doc->payload) {
-    DocTable_SetPayload(&sctx->spec->docs, md, doc->payload, doc->payloadSize);
-  }
-
-  if (aCtx->stateFlags & ACTX_F_SORTABLES) {
-    FieldSpecDedupeArray dedupes = {0};
-    // Update sortables if needed
-    for (int i = 0; i < doc->numFields; i++) {
-      DocumentField *f = &doc->fields[i];
-      const FieldSpec *fs = IndexSpec_GetField(sctx->spec, f->docFieldName);
-      if (fs == NULL || !FieldSpec_IsSortable(fs)) {
-        continue;
-      }
-
-      if (dedupes[fs->index]) {
-        BAIL(DUP_FIELD_ERRSTR);
-      }
-
-      dedupes[fs->index] = 1;
-
-      int idx = fs->sortIdx;
-      if (idx < 0) continue;
-
-      if (!RSSortingVector_Length(&md->sortVector)) {
-        md->sortVector = RSSortingVector_New(sctx->spec->numSortableFields);
-      }
-
-      RS_LOG_ASSERT((fs->options & FieldSpec_Dynamic) == 0, "Dynamic field cannot use PARTIAL");
-
-      switch (fs->types) {
-        case INDEXFLD_T_FULLTEXT:
-        case INDEXFLD_T_TAG:
-        case INDEXFLD_T_GEO: {
-          const char* str = RedisModule_StringPtrLen(f->text, NULL);
-          bool is_normalized = (fs->options & FieldSpec_UNF) != 0;
-          if (is_normalized) {
-              RSSortingVector_PutStr(&md->sortVector, idx, str);
-          } else {
-              if (!RSSortingVector_PutStrNormalize(&md->sortVector, idx, str, &aCtx->status)) {
-                BAIL("Invalid UTF8");
-              }
-          }
-
-          break;
-        }
-        case INDEXFLD_T_NUMERIC: {
-          double numval;
-          if (RedisModule_StringToDouble(f->text, &numval) == REDISMODULE_ERR) {
-            BAIL("Could not parse numeric index value");
-          }
-          RSSortingVector_PutNum(&md->sortVector, idx, numval);
-          break;
-        }
-        default:
-          BAIL("Unsupported sortable type");
-          break;
-      }
-    }
-  }
-
-done:
-  DMD_Return(md);
-  if (aCtx->donecb) {
-    aCtx->donecb(aCtx, sctx->redisCtx, aCtx->donecbData);
-  }
-  AddDocumentCtx_Free(aCtx);
 }
 
 DocumentField *Document_GetField(Document *d, const char *fieldName) {

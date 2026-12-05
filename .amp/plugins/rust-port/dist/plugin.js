@@ -1,17 +1,17 @@
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, mkdir, rename, appendFile, readdir, stat } from 'node:fs/promises';
-import path, { join, normalize, isAbsolute } from 'node:path';
+import { readFile, writeFile, mkdir, rename, appendFile, readdir, stat, realpath } from 'node:fs/promises';
+import path, { join, normalize, isAbsolute, relative, resolve } from 'node:path';
+import fs, { openSync, readSync, closeSync, statSync, readFileSync, appendFileSync, writeFileSync, createWriteStream, createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ChildProcess, execFile, spawnSync, spawn } from 'node:child_process';
 import process$2, { platform, hrtime, execPath, execArgv } from 'node:process';
 import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import tty from 'node:tty';
-import { setTimeout, scheduler, setImmediate } from 'node:timers/promises';
-import { constants } from 'node:os';
+import { setTimeout as setTimeout$1, scheduler, setImmediate } from 'node:timers/promises';
+import { constants, availableParallelism } from 'node:os';
 import { once, addAbortListener, EventEmitter, on, setMaxListeners } from 'node:events';
 import { serialize } from 'node:v8';
-import fs, { openSync, readSync, closeSync, statSync, readFileSync, appendFileSync, writeFileSync, createWriteStream, createReadStream } from 'node:fs';
 import { Buffer } from 'node:buffer';
 import { Transform, getDefaultHighWaterMark, Duplex, Writable, Readable, PassThrough } from 'node:stream';
 import { finished } from 'node:stream/promises';
@@ -1760,7 +1760,7 @@ const throwOnTimeout = (kill, timeout, context, controller) => timeout === 0 || 
 	: [killAfterTimeout(kill, timeout, context, controller)];
 
 const killAfterTimeout = async (kill, timeout, context, {signal}) => {
-	await setTimeout(timeout, undefined, {signal});
+	await setTimeout$1(timeout, undefined, {signal});
 	context.terminationReason ??= 'timeout';
 	kill();
 	throw new DiscardedError();
@@ -1846,7 +1846,7 @@ const killOnTimeout = async ({kill, forceKillAfterDelay, context, controllerSign
 	}
 
 	try {
-		await setTimeout(forceKillAfterDelay, undefined, {signal: controllerSignal});
+		await setTimeout$1(forceKillAfterDelay, undefined, {signal: controllerSignal});
 		if (kill('SIGKILL')) {
 			context.isForcefullyTerminated ??= true;
 		}
@@ -9904,29 +9904,35 @@ getIpcExport();
 const ENV = { GIT_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1' };
 const readLog = async (path) => stripVTControlCharacters(await readFile(path, 'utf8').catch(() => ''));
 /**
- * Runs checks one at a time, because builds share the cargo lock, and stops at the first failure,
- * which already rejects the candidate. Each result carries its `problem`, if it has one.
+ * Runs each group serially, because builds share the cargo lock. Reports the whole failing group
+ * before stopping, so cheap failures are fixed together before expensive checks run.
  */
-async function runChecks(run, checks) {
+async function runChecks(run, groups) {
     const results = [];
-    for (const [index, check] of checks.entries()) {
-        const log = join(run.dir, `check-${index}-${check.kind}.log`);
-        const started = Date.now();
-        const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
-        const result = { ...check, exitCode, started, ms: Date.now() - started, log };
-        result.problem =
-            exitCode === null
-                ? 'timed out'
+    const { root, plan } = run;
+    for (const group of groups) {
+        let failed = false;
+        for (const check of group) {
+            const log = join(run.dir, `check-${results.length}-${check.kind}.log`);
+            const started = Date.now();
+            const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
+            const result = { ...check, exitCode, started, ms: Date.now() - started, log };
+            const verdict = exitCode === null
+                ? { problem: 'timed out' }
                 : exitCode !== 0
-                    ? `exited ${exitCode}`
+                    ? { problem: `exited ${exitCode}` }
                     : await run.judges[check.kind]?.({
                         check: result,
                         log: await readLog(log),
-                        root: run.root,
+                        root,
+                        plan,
                     });
-        run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
-        results.push(result);
-        if (result.problem)
+            Object.assign(result, verdict);
+            run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
+            results.push(result);
+            failed ||= !!result.problem;
+        }
+        if (failed)
             break;
     }
     return results;
@@ -9981,6 +9987,18 @@ function testRan(logs, name) {
 async function git(cwd, args, input = '') {
     return (await execa('git', args, { cwd, env: ENV, input })).stdout;
 }
+/**
+ * Tracks `branch@remote` when `root` is also a jj checkout. jj imports a branch pushed by git as
+ * an untracked remote bookmark, and jj's default `immutable_heads()` makes those and all their
+ * ancestors immutable, so the worker could no longer amend or rebase its own stages.
+ */
+async function trackInJj(root, remote, branch) {
+    if (!existsSync(join(root, '.jj')))
+        return;
+    const jj = (args) => execa('jj', args, { cwd: root, env: ENV });
+    await jj(['git', 'import']);
+    await jj(['bookmark', 'track', `${branch}@${remote}`]);
+}
 function gitVcs(root) {
     const sh = (args, input) => git(root, args, input);
     const dirty = async () => !!(await sh(['status', '--porcelain']));
@@ -9991,10 +10009,7 @@ function gitVcs(root) {
             return sh(['rev-parse', 'HEAD']);
         },
         resolveRevision: (revision) => sh(['rev-parse', '--verify', `${revision}^{commit}`]),
-        async fetchBranch(remote, branch) {
-            await sh(['fetch', remote, branch]);
-            return sh(['rev-parse', 'FETCH_HEAD']);
-        },
+        fetchBranch: (remote, branch) => sh(['fetch', remote, branch]).then(() => sh(['rev-parse', 'FETCH_HEAD'])),
         mergeBase: (a, b) => sh(['merge-base', a, b]),
         diff: (from, to, o) => sh([
             ...['diff', '--no-ext-diff', o?.renames ? '--find-renames' : '--no-renames', from, to],
@@ -14419,6 +14434,10 @@ const RETRO = {
     cuts: ['what', 'lines'],
     improvements: ['problem', 'proposal', 'target'],
 };
+/** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */
+const needsApproval = (f) => (f.source === 'review' || f.source === 'plan') && f.blocking;
+/** Whether a finding waits for a human to rule on its dispute. */
+const awaitsRuling = (f) => !f.closed && !!f.dispute?.escalated && !f.dispute.upheld;
 /** A short digest of `parts`, independent of the order of keys in any object among them. */
 function hash(...parts) {
     const sorted = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
@@ -14450,6 +14469,8 @@ function progressMark(state) {
 /** The plan's stages, in the profile's order, which the engine keeps them in. */
 const stageOrder = (job) => Object.keys(job.plan.stages);
 const previousStage = (job, stage) => stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
+/** Whether the stage was admitted with nothing to change, as its base. */
+const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 /** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
 function isAdmitted(job, stage) {
     const admission = job.admitted[stage];
@@ -14458,6 +14479,8 @@ function isAdmitted(job, stage) {
         return false;
     return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev].candidate);
 }
+/** The key of an assessment's evidence in {@link State.evidence}. */
+const evidenceKey = (stage, o) => `${stage}:${o.candidate}:${o.base}:${o.plan}`;
 const passed = (evidence) => evidence.checks.every((c) => !c.problem);
 /** The stage's reviewed evidence under the current plan, oldest first. */
 const reviewedEvidence = (state, stage) => Object.values(state.evidence).filter((e) => e.stage === stage && e.plan === state.job.planHash && e.reviewers.length);
@@ -14486,12 +14509,12 @@ function outstanding(state) {
 }
 /** CI runs only after publication, so its findings cannot hold back the admission that publishes. */
 const blocksAdmission = (f, stage) => f.stage === stage && f.blocking && f.source !== 'ci';
+/** Whether a closed finding still owes a reply, which a fix gets only once it is published. */
+const repliesOwed = (state) => Object.values(state.findings).some((f) => f.closed && f.replies?.length);
 /** Every stage admitted, nothing outstanding and every reply posted: the retrospective is next. */
-function done(state) {
-    return (stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
-        !outstanding(state).length &&
-        !Object.values(state.findings).some((f) => f.closed && f.replies?.length));
-}
+const done = (state) => stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
+    !outstanding(state).length &&
+    !repliesOwed(state);
 const seq = (f) => Number(f.id.slice(1));
 function insert(state, finding) {
     const id = `F${++state.job.created}`;
@@ -14502,25 +14525,25 @@ function insert(state, finding) {
  * its links, and either gains its replies, so a comment on two stacked PRs is answered on both.
  */
 function addFindings(state, findings) {
+    const byKey = (key) => Object.values(state.findings).find((f) => f.key === key);
     for (const finding of findings) {
-        const existing = Object.values(state.findings).find((f) => f.key === finding.key);
-        if (!existing) {
-            insert(state, finding);
-            continue;
-        }
+        const existing = byKey(finding.key);
         // The same comment again on a PR it was answered on is new feedback, such as a regression.
-        const again = finding.replies?.find((r) => existing.closed && existing.answered?.includes(r.pr));
-        if (again) {
+        const again = existing?.closed && finding.replies?.find((r) => existing.answered?.includes(r.pr));
+        if (!existing)
+            insert(state, finding);
+        else if (again) {
             const key = `${finding.key}:${again.thread ?? again.comment}`;
-            if (!Object.values(state.findings).some((f) => f.key === key))
+            if (!byKey(key))
                 insert(state, { ...finding, key });
-            continue;
         }
-        if (!existing.closed)
-            existing.links = [...new Set([...existing.links, ...finding.links])];
-        for (const reply of finding.replies ?? [])
-            if (!existing.replies?.some((r) => r.comment === reply.comment))
-                existing.replies = [...(existing.replies ?? []), reply];
+        else {
+            if (!existing.closed)
+                existing.links = [...new Set([...existing.links, ...finding.links])];
+            for (const reply of finding.replies ?? [])
+                if (!existing.replies?.some((r) => r.comment === reply.comment))
+                    existing.replies = [...(existing.replies ?? []), reply];
+        }
     }
 }
 /**
@@ -14529,7 +14552,7 @@ function addFindings(state, findings) {
  * so the worker hears of it.
  */
 function replaceFindings(state, stage, source, failures) {
-    const open = Object.values(state.findings).filter((f) => !f.closed && f.stage === stage && f.source === source);
+    const open = outstanding(state).filter((f) => f.stage === stage && f.source === source);
     for (const finding of open)
         if (!failures.some((f) => f.key === finding.key))
             finding.closed = { resolution: 'passed' };
@@ -14542,8 +14565,44 @@ function replaceFindings(state, stage, source, failures) {
         insert(state, failure);
     }
 }
-/** Closes a finding the worker may close. On a review thread the reason becomes the reply. */
-function closeFinding(state, id, resolution, reason, evidence) {
+/**
+ * Closes a finding the worker may close. On a review thread the reason becomes the reply. A
+ * no-change of a confirmed reviewer finding closes only once `approvedBy` accepted it.
+ */
+function closeFinding(state, id, resolution, reason, evidence, approvedBy) {
+    const finding = closable(state, id, resolution, reason, evidence);
+    if (resolution === 'no-change' && needsApproval(finding) && !approvedBy)
+        throw new Error(`${id} is a confirmed reviewer finding: its no-change needs approval`);
+    finding.closed = { resolution, reason, evidence, ...(approvedBy && { approvedBy }) };
+    return finding;
+}
+/**
+ * Records the worker's no-change of a confirmed reviewer finding, which stays open until its
+ * reviewer or a human accepts it. Refused once a human must rule, or ruled that it stands.
+ */
+function proposeDismissal(state, id, reason, evidence) {
+    const finding = closable(state, id, 'no-change', reason, evidence);
+    const { upheld, escalated } = finding.dispute ?? {};
+    if (upheld)
+        throw new Error(`${id} stands: ${upheld} ruled it must be fixed`);
+    if (escalated)
+        throw new Error(`${id} awaits a human ruling (${escalated}); fix it or wait`);
+    finding.dispute = { reason: reason, evidence };
+    return finding;
+}
+/** A human's ruling on a disputed finding: `dismiss` closes it, `uphold` leaves it to be fixed. */
+function settleDispute(state, id, ruling, by) {
+    const finding = state.findings[id];
+    if (!finding || !awaitsRuling(finding))
+        throw new Error(`${id} awaits no ruling`);
+    const { reason, evidence } = finding.dispute;
+    if (ruling === 'uphold')
+        finding.dispute.upheld = by;
+    else
+        closeFinding(state, id, 'no-change', reason, evidence, by);
+    return finding;
+}
+function closable(...[state, id, resolution, reason, evidence]) {
     const finding = state.findings[id];
     if (!finding || finding.closed)
         throw new Error(`${id} is not an outstanding finding`);
@@ -14553,10 +14612,9 @@ function closeFinding(state, id, resolution, reason, evidence) {
         throw new Error('Cite evidence: the files, lines or tests that show it');
     if (resolution === 'no-change' && !reason?.trim())
         throw new Error('A no-change resolution needs the reason it does not apply');
-    if (finding.replies?.length &&
-        !(reason?.trim() && reason.length <= 280 && !reason.includes('\n')))
+    const oneLine = reason?.trim() && reason.length <= 280 && !reason.includes('\n');
+    if (finding.replies?.length && !oneLine)
         throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
-    finding.closed = { resolution, reason, evidence };
     return finding;
 }
 /** Outstanding findings the worker has not been shown yet; marks them shown. */
@@ -14570,17 +14628,22 @@ function formatFindings(findings, closeTool) {
     if (!findings.length)
         return '';
     const indent = (text) => text.replace(/^/gm, '   ');
+    const dispute = ({ dispute: d }) => d &&
+        `Your no-change: ${d.reason} ${d.upheld ? `${d.upheld} ruled it stands: fix it.` : d.escalated ? `A human rules on it: ${d.escalated}` : ''}`;
     const items = findings.map((f, i) => [
         `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
-        indent(f.body),
-        indent(f.links.join(' ')),
+        ...[f.body, dispute(f) || '', f.links.join(' ')].map(indent),
     ]
         .filter((line) => line.trim())
         .join('\n'));
     const any = (test) => findings.some(test);
     const how = [
-        any((f) => f.source === 'review' || f.source === 'comment') &&
+        any((f) => f.source === 'review' || f.source === 'plan' || f.source === 'comment') &&
             `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
+        any((f) => f.source === 'plan') &&
+            'A plan finding challenges the design: fix it in the stage, or amend the plan so its reviewer no longer raises it.',
+        any(needsApproval) &&
+            'A no-change of a confirmed reviewer finding goes to its reviewer, which must accept it; if it rejects it, a human rules.',
         any((f) => f.repro) &&
             "Every later claim re-runs a reproduced finding's test; commit it only if it is a regression test that belongs in the suite.",
         any((f) => f.replies?.length) &&
@@ -14601,20 +14664,17 @@ function runReport(state) {
         const at = isAdmitted(job, s) ? job.admitted[s].candidate.slice(0, 10) : undefined;
         return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
     });
-    const confirmed = findings.filter((f) => f.source === 'review' && f.blocking).length;
-    const reviewed = findings.filter((f) => f.source === 'review').length;
+    const reviewed = findings.filter((f) => f.source === 'review');
     const lines = [
-        '### Run',
-        '',
-        `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants, ${(job.former?.length ?? 0) + 1} worker threads.`,
+        '### Run\n',
+        `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants.`,
         `- ${assessed.join('; ')}.`,
-        `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'comment', 'check', 'ci'])}. ` +
-            `${confirmed} of ${reviewed} reviewer findings confirmed or citing a rule.`,
+        `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
+            `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
         `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
     ];
-    const { retro } = job;
-    if (retro)
-        lines.push('', '### Retrospective', '', ...retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
+    if (job.retro)
+        lines.push('\n### Retrospective\n', ...job.retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...job.retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
     return lines.join('\n');
 }
 /** Every list has an item, every item its fields and evidence, every improvement a target. */
@@ -14648,15 +14708,7 @@ function validateRetro(retro) {
  */
 /** The {@link Forge} on GitHub: stage PRs pushed from the checkout, their review threads and CI. */
 // STALE is a check GitHub gave up on: it never passed.
-const FAILED = [
-    'FAILURE',
-    'ERROR',
-    'TIMED_OUT',
-    'CANCELLED',
-    'ACTION_REQUIRED',
-    'STARTUP_FAILURE',
-    'STALE',
-];
+const FAILED = 'FAILURE ERROR TIMED_OUT CANCELLED ACTION_REQUIRED STARTUP_FAILURE STALE'.split(' ');
 /** The start of a GitHub remote URL, before the repository: HTTPS, SSH or scp-style. */
 const REMOTE = /^(https:\/\/([^@/]+@)?github\.com\/|ssh:\/\/([^@/]+@)?github\.com\/|[^@/:]+@github\.com:)/i;
 const FEEDBACK = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
@@ -14686,16 +14738,39 @@ function trimComment(body, max = 1500) {
         .trim();
     return text.length > max ? `${text.slice(0, max)}… (full text at the link)` : text;
 }
-/** Amp configures git's credential helper in Orbs, so this needs nothing beyond git itself. */
-async function githubToken(cwd) {
+/** Selects credentials with repository access before any write can be attempted. */
+async function githubClient(cwd, owner, repo) {
+    const verified = async (auth) => {
+        const client = new Octokit({ auth });
+        await client.rest.repos.get({ owner, repo });
+        return client;
+    };
     const env = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
-    if (env)
-        return env;
-    const fill = await git(cwd, ['credential', 'fill'], 'protocol=https\nhost=github.com\n\n');
-    const password = fill.match(/^password=(.*)$/m)?.[1];
-    if (!password)
-        throw new Error('git has no credentials for github.com');
-    return password;
+    const fill = env
+        ? ''
+        : await git(cwd, ['credential', 'fill'], 'protocol=https\nhost=github.com\n\n').catch(() => '');
+    const token = env || fill.match(/^password=(.*)$/m)?.[1];
+    let denied;
+    if (token)
+        try {
+            return await verified(token);
+        }
+        catch (error) {
+            if (![401, 403, 404].includes(error.status ?? 0))
+                throw error;
+            denied = error;
+        }
+    const auth = await execa('gh', ['auth', 'token', '--hostname', 'github.com'], {
+        cwd,
+        // Environment tokens override gh's stored login, which may have broader repository access.
+        env: { GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_PROMPT_DISABLED: '1' },
+    })
+        .then(({ stdout }) => stdout.trim())
+        .catch(() => '');
+    if (!auth)
+        throw (denied ??
+            new Error('No GitHub credentials available; run gh auth login or connect the GitHub App.'));
+    return verified(auth);
 }
 /**
  * The review comments and the CI verdict of a stage PR, from the {@link FEEDBACK} query; nothing
@@ -14705,17 +14780,19 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
     const pr = data.repository.pullRequest;
     // The plugin posts with the operator's token, so only the IDs it recorded tell its replies apart.
     const ours = (comment) => posted.includes(comment.databaseId);
-    const finding = (source, key, title, body, url) => ({
-        ...{ source, key, title, body, stage, revision: pr.headRefOid },
-        ...{ blocking: true, links: [url] },
-    });
+    const finding = (source, key, title, body, url) => ({ source, key, title, body, stage, revision: pr.headRefOid, blocking: true, links: [url] });
     // A PR closed unmerged, or one whose head moved past what the job published, no longer carries
-    // the assessed candidate, so its CI says nothing about it. Its comments are still heard.
-    const failed = (title, body) => finding('ci', `ci:${stage}`, title, body, pr.url);
+    // the assessed candidate, so its CI says nothing about it. Its comments are still heard. The
+    // finding is raised against the published head: it is about that head, not an older one whose
+    // CI a newer publication has yet to replace.
+    const failed = (title, body, url = pr.url) => ({
+        ...finding('ci', `ci:${stage}`, title, body, url),
+        revision: head ?? pr.headRefOid,
+    });
     const stale = pr.state === 'CLOSED'
         ? failed(`PR #${number} was closed without merging`, 'Reopen it or publish the stage again.')
         : head && pr.headRefOid !== head
-            ? failed(`PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`, 'Something else pushed to its branch; claim the stage again.')
+            ? failed(`PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`, `Something else pushed ${pr.headRefOid.slice(0, 10)} to its branch; claim the stage again.`)
             : undefined;
     const findings = [];
     const keys = new Set();
@@ -14727,31 +14804,32 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
         const body = thread.map((c) => `${c.author?.login}: ${trimComment(c.body)}`).join('\n');
         // Keyed by content, not ID: a stacked PR repeats its ancestors' comments, on other lines. Two
         // threads on one PR with the same text are still two.
-        let key = `comment:${hash(t.path, thread.filter((c) => !ours(c)).map((c) => c.body))}`;
+        const theirs = thread.filter((c) => !ours(c)).map((c) => c.body);
+        let key = `comment:${hash(t.path, theirs)}`;
         if (keys.has(key))
             key = `${key}:${t.id}`;
         keys.add(key);
-        findings.push({
-            ...finding('comment', key, `review comment on PR #${number} · ${t.path}:${t.line}`, body, last.url),
-            // GitHub takes replies only to a thread's first comment.
-            replies: [{ pr: number, comment: t.root.nodes[0].databaseId, thread: t.id }],
-        });
+        const title = `review comment on PR #${number} · ${t.path}:${t.line}`;
+        // GitHub takes replies only to a thread's first comment.
+        const replies = [{ pr: number, comment: t.root.nodes[0].databaseId, thread: t.id }];
+        findings.push({ ...finding('comment', key, title, body, last.url), replies });
     }
     // People are always heard. Bots are heard in review threads only: their review bodies summarize
     // those threads, and their conversation comments are reports CI already covers. The body is part
     // of the key, so an edited comment is a new finding.
     const human = (c) => c.body.trim() && !ours(c) && c.author?.__typename !== 'Bot';
-    for (const [kind, nodes] of [
-        ['review', pr.reviews.nodes],
-        ['comment', pr.comments.nodes],
-    ])
-        for (const c of nodes.filter(human))
-            findings.push(finding('comment', `${kind}:${c.databaseId}:${hash(c.body)}`, `${kind} by ${c.author?.login} on PR #${number}`, trimComment(c.body), c.url));
+    for (const kind of ['review', 'comment'])
+        for (const c of pr[`${kind}s`].nodes.filter(human)) {
+            const key = `${kind}:${c.databaseId}:${hash(c.body)}`;
+            const title = `${kind} by ${c.author?.login} on PR #${number}`;
+            findings.push(finding('comment', key, title, trimComment(c.body), c.url));
+        }
     if (stale)
         return { findings: [...findings, stale], pending: false };
     // The gate reports after the slowest check, so until then a failed check is reported at once
     // under the gate; once it reports, only an explicit success passes.
-    const runs = (pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map((c) => ({
+    const contexts = pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [];
+    const runs = contexts.map((c) => ({
         name: c.name ?? c.context,
         result: c.conclusion ?? c.state,
         url: c.detailsUrl ?? c.targetUrl,
@@ -14759,10 +14837,9 @@ function readFeedback(ci, data, stage, number, posted = [], head) {
     const gate = runs.find((r) => r.name === ci.gate);
     const pending = !gate || gate.result == null || ['PENDING', 'EXPECTED'].includes(gate.result);
     const failures = runs.filter((r) => r !== gate && FAILED.includes(r.result) && !ci.advisory.test(r.name));
-    const failing = pending ? failures.length > 0 : gate.result !== 'SUCCESS';
     const list = failures.map((r) => `- ${r.name}: ${r.url}`).join('\n') || 'No failed check is listed.';
-    if (failing)
-        findings.push(finding('ci', `ci:${stage}`, `CI ${ci.gate} failed on PR #${number}`, `${list}\nRead the run log to find which stage the fix belongs in.`, gate?.url ?? failures[0]?.url ?? pr.url));
+    if (pending ? failures.length > 0 : gate.result !== 'SUCCESS')
+        findings.push(failed(`CI ${ci.gate} failed on PR #${number}`, `${list}\nRead the run log to find which stage the fix belongs in.`, gate?.url ?? failures[0]?.url ?? pr.url));
     return { findings, pending };
 }
 /** The stage PRs of `repository` on GitHub, pushed from the checkout at `root`. */
@@ -14771,10 +14848,10 @@ function github(o) {
     const [owner, repo] = repository.split('/');
     // Made on first use, so inspecting a plan needs no credentials.
     let client;
-    const api = () => (client ??= githubToken(root).then((auth) => new Octokit({ auth })));
+    const api = () => (client ??= githubClient(root, owner, repo));
     const sh = (args) => git(root, args);
     return {
-        async checkRemote({ remote, branches }) {
+        async checkRemote({ remote, branches, fresh }) {
             const problems = [];
             const url = await sh(['remote', 'get-url', remote]).catch(() => '');
             const path = url.replace(REMOTE, '');
@@ -14783,6 +14860,11 @@ function github(o) {
                 problems.push(`remote ${remote} is not github.com/${repository}, where the PRs open`);
             for (const branch of branches)
                 await sh(['check-ref-format', '--branch', branch]).catch(() => problems.push(`${branch} is not a valid branch name`));
+            if (!fresh || problems.length)
+                return problems;
+            const listed = await sh(['ls-remote', remote, ...branches.map((b) => `refs/heads/${b}`)]);
+            for (const ref of listed.split('\n').filter(Boolean))
+                problems.push(`${ref.split('\t')[1].slice('refs/heads/'.length)} already exists on ${remote}: choose another branchPrefix or delete it`);
             return problems;
         },
         async fetchFeedback({ stage, number, posted, head }) {
@@ -14821,27 +14903,42 @@ function github(o) {
                 const lease = `--force-with-lease=${o.branch}:${expected}`;
                 await sh(['push', lease, o.remote, `${o.candidate}:refs/heads/${o.branch}`]);
             }
+            // Outside the push, so a retry after a failed tracking still tracks.
+            await trackInJj(root, o.remote, o.branch);
             const fields = { owner, repo, title: o.title, body: o.body };
+            const head = `${owner}:${o.branch}`;
             // A PR created before the plugin could record it, say by a run that died, is adopted.
-            const open = current ??
-                (await octokit.rest.pulls.list({
-                    owner,
-                    repo,
-                    state: 'open',
-                    head: `${owner}:${o.branch}`,
-                })).data[0];
+            const open = current ?? (await octokit.rest.pulls.list({ owner, repo, state: 'open', head })).data[0];
             const { data: pr } = open
                 ? await octokit.rest.pulls.update({ ...fields, pull_number: open.number })
                 : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
             return { number: pr.number, url: pr.html_url, head: o.candidate };
         },
-        replyToComment: async (pr, comment, body) => (await (await api()).rest.pulls.createReplyForReviewComment({
-            owner,
-            repo,
-            pull_number: pr,
-            comment_id: comment,
-            body,
-        })).data.id,
+        /** Needs `gh stack link`; without it, the PRs open unstacked. */
+        async linkStack({ base, prs }) {
+            if (prs.length < 2)
+                return;
+            if ((await execa('gh', ['stack', 'link', '--help'], { cwd: root, reject: false })).failed)
+                return;
+            const octokit = await api();
+            // A merged or closed PR cannot join a stack, so once a stage merges, the stack stays as it
+            // was registered.
+            for (const pr of prs) {
+                const { data } = await octokit.rest.pulls.get({ owner, repo, pull_number: pr.number });
+                if (data.state !== 'open')
+                    return;
+            }
+            const { token } = (await octokit.auth());
+            // gh picks its repository from GH_REPO or the checkout, which need not be `repository`.
+            await execa('gh', ['stack', 'link', '--base', base, ...prs.map((pr) => pr.url)], {
+                cwd: root,
+                env: { GH_TOKEN: token, GITHUB_TOKEN: token, GH_REPO: repository, GH_PROMPT_DISABLED: '1' },
+            });
+        },
+        async replyToComment(pull_number, comment_id, body) {
+            const reply = { owner, repo, pull_number, comment_id, body };
+            return (await (await api()).rest.pulls.createReplyForReviewComment(reply)).data.id;
+        },
         resolveThread: async (thread) => void (await (await api()).graphql(RESOLVE, { id: thread })),
     };
 }
@@ -14859,6 +14956,11 @@ function github(o) {
  * gates take of them.
  */
 const GIT_FILE = 'diff --git ';
+const SIZE_NOTES = {
+    M: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
+    L: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
+    XL: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
+};
 /**
  * The files a unified diff changes, with the lines it adds and removes in each. A file starts at
  * its `---`/`+++` pair; hunk line counts are ignored, because a model's are often wrong. Where the
@@ -14871,14 +14973,12 @@ function parseDiff(diff) {
     const lines = diff.split('\n');
     const fromGit = lines.some((line) => line.startsWith(GIT_FILE));
     const clean = (path) => path.replace(/^[ab]\//, '');
-    let file;
+    const start = (path) => files.push({ path: clean(path), added: [], removed: [] });
     let inHeader = false;
-    const start = (path) => {
-        file = { path: clean(path), added: [], removed: [] };
-        files.push(file);
-    };
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
+        const file = files.at(-1);
+        const mayBeHeader = !fromGit || inHeader;
         if (fromGit && line.startsWith(GIT_FILE)) {
             // Both sides name the same path, `a/<path> b/<path>`, unless the file was renamed, when a
             // `rename to` or `+++` line below names it.
@@ -14886,12 +14986,10 @@ function parseDiff(diff) {
             start(sides.slice(0, (sides.length - 1) / 2));
             inHeader = true;
         }
-        else if (fromGit && inHeader && line.startsWith('rename to ')) {
+        else if (inHeader && line.startsWith('rename to ')) {
             file.path = line.slice('rename to '.length);
         }
-        else if ((!fromGit || inHeader) &&
-            line.startsWith('--- ') &&
-            lines[i + 1]?.startsWith('+++ ')) {
+        else if (mayBeHeader && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
             const [from, to] = [line, lines[++i]].map((l) => l.slice(4).split('\t')[0].trim());
             const path = to === '/dev/null' ? from : to;
             if (fromGit)
@@ -14920,12 +15018,11 @@ function measureSize(files, profile) {
             continue;
         size.lines += added.length;
         size.files++;
-        const kind = profile.classify(path);
-        if (kind === 'test' || kind === 'generated')
+        if (['test', 'generated'].includes(profile.classify(path)))
             continue;
         const [before, after] = (texts ?? []).map((t) => profile.stripTests?.(path, t ?? ''));
         size.code +=
-            texts && before !== undefined && after !== undefined
+            before !== undefined && after !== undefined
                 ? lines(after) - lines(before)
                 : added.length - removed.length;
     }
@@ -14938,29 +15035,13 @@ function measureSize(files, profile) {
 function sizeClass(lines) {
     if (lines <= 250)
         return;
-    if (lines <= 500)
-        return {
-            label: 'M',
-            note: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
-        };
-    if (lines <= 1000)
-        return {
-            label: 'L',
-            note: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
-        };
-    return {
-        label: 'XL',
-        note: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
-    };
+    const label = lines <= 500 ? 'M' : lines <= 1000 ? 'L' : 'XL';
+    return { label, note: SIZE_NOTES[label] };
 }
 /** Files changed only in blank lines; other whitespace may matter, in a string or in Python. */
 function blankOnlyFiles(files) {
-    return files
-        .filter((f) => {
-        const lines = [...f.added, ...f.removed];
-        return lines.length && lines.every((line) => !line.trim());
-    })
-        .map((f) => f.path);
+    const blank = (lines) => lines.length && lines.every((line) => !line.trim());
+    return files.filter((f) => blank([...f.added, ...f.removed])).map((f) => f.path);
 }
 /** The files that lie outside every one of `paths`, each a file or a directory. */
 function filesOutside(files, paths) {
@@ -14985,38 +15066,29 @@ async function checkRefs(root, refs, findings = {}) {
     if (!Array.isArray(refs))
         return ['evidence must be a list of references'];
     const problems = [];
-    for (const ref of refs) {
-        if (typeof ref !== 'object' || ref === null) {
-            problems.push(`${JSON.stringify(ref)} is not a reference`);
-            continue;
-        }
-        if ('finding' in ref) {
-            if (!findings[ref.finding])
-                problems.push(`there is no finding ${ref.finding}`);
-            continue;
-        }
-        const path = typeof ref?.path === 'string' ? normalize(ref.path) : '';
-        if (!path || isAbsolute(path) || path.startsWith('..')) {
-            problems.push(`${JSON.stringify(ref)} needs a path inside the workspace`);
-            continue;
-        }
-        if (ref.line !== undefined && typeof ref.line !== 'number') {
-            problems.push(`${path}: line must be a number`);
-            continue;
-        }
-        if (ref.test !== undefined && typeof ref.test !== 'string') {
-            problems.push(`${path}: test must be a name`);
-            continue;
-        }
-        const text = await readFile(join(root, path), 'utf8').catch(() => undefined);
-        if (text === undefined)
-            problems.push(`${path} does not exist`);
-        else if (ref.line && !(ref.line >= 1 && ref.line <= text.split('\n').length))
-            problems.push(`${path} has no line ${ref.line}`);
-        else if (ref.test && !definesTest(text, ref.test))
-            problems.push(`${path} defines no ${ref.test}`);
-    }
-    return problems;
+    for (const ref of refs)
+        problems.push(await refProblem(root, ref, findings));
+    return problems.filter((p) => p !== undefined);
+}
+async function refProblem(root, ref, findings) {
+    if (typeof ref !== 'object' || ref === null)
+        return `${JSON.stringify(ref)} is not a reference`;
+    if ('finding' in ref)
+        return findings[ref.finding] ? undefined : `there is no finding ${ref.finding}`;
+    const path = typeof ref?.path === 'string' ? normalize(ref.path) : '';
+    if (!path || isAbsolute(path) || path.startsWith('..'))
+        return `${JSON.stringify(ref)} needs a path inside the workspace`;
+    if (ref.line !== undefined && typeof ref.line !== 'number')
+        return `${path}: line must be a number`;
+    if (ref.test !== undefined && typeof ref.test !== 'string')
+        return `${path}: test must be a name`;
+    const text = await readFile(join(root, path), 'utf8').catch(() => undefined);
+    if (text === undefined)
+        return `${path} does not exist`;
+    if (ref.line && !(ref.line >= 1 && ref.line <= text.split('\n').length))
+        return `${path} has no line ${ref.line}`;
+    if (ref.test && !definesTest(text, ref.test))
+        return `${path} defines no ${ref.test}`;
 }
 /** Whether `text` defines the test `name`: its last path segment, as a whole word. */
 function definesTest(text, name) {
@@ -15042,10 +15114,8 @@ async function resolveLocation(root, location) {
     const kinds = 'fn|struct|enum|union|trait|type|const|static|def|class';
     const definition = new RegExp(`\\b(${kinds})\\s+${name}\\b`);
     const c = new RegExp(`^\\S.*\\b${name}\\s*\\(`);
-    let found = name ? lines.findIndex((l) => definition.test(l)) : -1;
-    if (found < 0 && name)
-        found = lines.findIndex((l) => c.test(l));
-    return found < 0 ? location : `${path}:${found + 1}`;
+    const found = [definition, c].map((re) => lines.findIndex((l) => re.test(l))).find((i) => i >= 0);
+    return name && found !== undefined ? `${path}:${found + 1}` : location;
 }
 
 /*
@@ -15063,11 +15133,9 @@ function citedTests(plan, stage) {
     const stages = Object.keys(plan.stages);
     return [...plan.contract.flatMap((c) => c.tests), ...plan.divergences.map((d) => d.test)].filter((t) => stages.indexOf(t.stage) <= stages.indexOf(stage));
 }
-function testErrors(t, what, stages) {
-    return blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
-        ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
-        : [];
-}
+const testErrors = (t, what, stages) => blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
+    ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
+    : [];
 /** What is malformed in the parts of a plan every project has. */
 function validatePlan(plan, profile) {
     const stages = profile.stages.map((s) => s.name);
@@ -15102,12 +15170,31 @@ function validatePlan(plan, profile) {
             errors.push(`${name} needs the paths it may change`);
         if (blank(s?.title) || blank(s?.body))
             errors.push(`${name} needs a PR title and body`);
+        if (!Array.isArray(s?.checks) ||
+            !s.checks.length ||
+            s.checks.some((g) => !Array.isArray(g) || !g.length)) {
+            errors.push(`${name} checks must be nonempty groups ordered by cost`);
+            continue;
+        }
+        let previous = -1;
+        for (const group of s.checks) {
+            const ranks = group.map((c) => profile.checkGroups.findIndex((g) => g.includes(c.kind)));
+            if (ranks.some((r) => r < 0 || r !== ranks[0] || r < previous))
+                errors.push(`${name} checks must follow cost groups: ${profile.checkGroups.map((g) => g.join(', ')).join(' → ')}`);
+            previous = ranks[0];
+            if (group.some((c) => c.kind === 'bench') && group.length !== 1)
+                errors.push(`${name} bench checks must run alone, after every other check`);
+        }
         // A check passes only if every command in it does.
-        for (const c of s?.checks ?? [])
+        for (const c of s.checks.flat())
             if (/\|\||;|(^|[^&])&(?!&)/.test(c?.command ?? ''))
                 errors.push(`${name} ${c.kind} check chains commands with something other than \`&&\``);
         for (const [kind, runs] of Object.entries(checks)) {
-            const command = s?.checks?.find((c) => c.kind === kind)?.command ?? '';
+            const command = s.checks
+                .flat()
+                .filter((c) => c.kind === kind)
+                .map((c) => c.command)
+                .join(' && ');
             if (blank(command) || runs.some((r) => !command.includes(r)))
                 errors.push(`${name} needs a ${kind} check${runs.map((r) => ` running \`${r}\``).join(' and')}`);
         }
@@ -15120,16 +15207,15 @@ function describeDivergences(plan, languages) {
     if (!plan.divergences.length)
         return `None: the ${to} behaves like the ${from} everywhere.`;
     const [f, t] = sides(languages);
-    return plan.divergences
-        .map((d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`)
-        .join('\n');
+    const item = (d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
+    return plan.divergences.map(item).join('\n');
 }
 /**
  * The stage's PR. Every PR lists the divergences, so whoever reviews it can reject one, then, folded
  * away, the plan it was admitted under, so an amendment that widens a stage or weakens its checks
  * shows, and the `record` of the run.
  */
-function pullRequest(plan, profile, stage, record) {
+function pullRequest(plan, profile, stage, record, reports = '') {
     const { title, body } = plan.stages[stage];
     return {
         title,
@@ -15138,7 +15224,7 @@ function pullRequest(plan, profile, stage, record) {
 #### Behavior changes from ${profile.languages.from}
 
 ${describeDivergences(plan, profile.languages)}
-
+${reports ? `\n${reports}\n` : ''}
 <details><summary>How this port ran</summary>
 
 ${describePlan(plan, profile, false)}
@@ -15152,7 +15238,7 @@ ${record}
 function describePlan(plan, profile, withDivergences = true) {
     const stages = profile.stages.map(({ name }) => {
         const { paths, checks } = plan.stages[name];
-        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((c) => `\`${c.command}\``).join(', ')}.`;
+        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
     });
     const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`);
     const extra = profile.describePlan?.(plan);
@@ -15192,14 +15278,16 @@ and was often drunk or high while working. Their code has broken production befo
 trust any of it: assume every line is wrong until you have checked it yourself. Anything you
 miss ships.
 
-The plugin runs the checks and judges their results; do not review check logs or build output.
+The plugin runs the checks and judges their results; do not review check logs or build output,
+unless a dispute names logs for you to judge.
 Read the diff and the code it touches; follow callers and other modules only as far as a finding
 needs, with Grep before Read, so your context holds the change rather than the codebase.
 You cannot run commands; the plugin runs your reproductions for you.`;
+const at = (r) => `${r.path}${r.line ? `:${r.line}` : ''}`;
 /** The runners a reproduction may use, as the reviewers and the worker read them. */
 const runnerList = (profile) => profile.testRunners.map((r) => `\`${r}\``).join(', ');
 const replyFormat = (profile) => `
-Reply with only a JSON object:
+Call submit_review with:
 {"findings": [{"location": "file:line or symbol",
   "scenario": "the input or state, and the wrong result it produces",
   "correction": "the smallest change that fixes it; prefer deleting code to adding it",
@@ -15212,7 +15300,9 @@ cite deleted code by its line in the diff file. A finding whose refs do not hold
 finding blocks only when the plugin confirms it: its repro patch, touching tests only, applies and
 its command (one of ${runnerList(profile)}) then fails; its deletion patch, touching no test, removes more than
 it adds and every test check still passes; or it cites a rule. Anything else is a suggestion. Report each problem once; return
-{"findings": []} when there is nothing to report.`;
+{"findings": []} when there is nothing to report. Your final message is not a submission.`;
+/** The reviewers of `stage`. */
+const reviewersOf = (profile, stage) => profile.reviewers.filter((r) => !r.stages || r.stages.includes(stage));
 /** How findings, logs and thread labels name a reviewer, e.g. `swap / Correctness`. */
 const reviewerLabel = (stage, reviewer) => `${stage} / ${reviewer.name}`;
 /** What the stage's reviewers read first. */
@@ -15221,6 +15311,7 @@ function reviewBrief(reviewer, o) {
     const stages = o.profile.stages.map((s) => s.name);
     const number = stages.indexOf(o.stage) + 1;
     const big = sizeClass(o.lines);
+    const later = stages.slice(number).map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`);
     return `# ${reviewerLabel(o.stage, reviewer)} review, stage ${number} of ${stages.length}
 
 ## This stage must deliver
@@ -15228,10 +15319,7 @@ function reviewBrief(reviewer, o) {
 ${deliverable}
 
 It may change only ${paths.map((p) => `\`${p}\``).join(', ')}, and adds ${o.lines} lines.${big ? ` ${big.note}` : ''}
-Later stages: ${stages
-        .slice(number)
-        .map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`)
-        .join(' ') || 'none'}
+Later stages: ${later.join(' ') || 'none'}
 
 ## Candidate
 
@@ -15242,14 +15330,76 @@ The full diff is in \`${o.diff}\`.
 ${o.stat}
 \`\`\`
 
-These checks passed: ${checks.map((c) => `\`${c.command}\``).join(', ')}.
-
+These checks passed: ${checks
+        .flat()
+        .map((c) => `\`${c.command}\``)
+        .join(', ')}.
+${o.notes ? `\n${o.notes}\n` : ''}
 Repository rules are in ${o.profile.ruleFiles}.
+
+## The plan
+
+The plan is the author's design, not a specification to accept: a defect it prescribes or defers
+is still a defect, so raise it.
+
+${describePlan(o.plan, o.profile)}
+`;
+}
+const PLAN_ROLE = `You are an independent, read-only reviewer of a design, before any of it is
+built. The author's plan reads well and may still be wrong; anything you let through gets built,
+reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
+the code it will call, as far as a finding needs, with Grep before Read.`;
+const planReplyFormat = (stages) => `
+Call submit_review with:
+{"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
+  "location": "the part of the plan, e.g. structure, interfaces or stages.<name>.body",
+  "scenario": "what goes wrong if the stages are built as planned",
+  "correction": "the smallest change to the plan that avoids it",
+  "refs": [{"path": "file relative to the workspace root", "line": 12}]}]}
+\`refs\` may be empty, but a ref that does not hold discards its finding. Each finding blocks its
+stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
+not wording; report each once; return {"findings": []} when the plan holds.`;
+/**
+ * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
+ * asked about each amendment. A missing submission throws, because then the plan is
+ * unreviewed.
+ */
+async function reviewPlan(host, o) {
+    const stages = o.profile.stages.map((s) => s.name);
+    const prs = o.profile.stages.map(({ name }) => {
+        const { deliverable, title, body } = o.plan.stages[name];
+        return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
+    });
+    // What a plan reviewer reads first: the plan, with every stage's PR as it will be published.
+    const brief = `# Plan review, before any stage is built
+
+Review the design, not whether code will follow it: no code exists yet. Read the code the plan
+ports from the working tree.
+
+## Stages and their PRs
+
+${prs.join('\n\n')}
 
 ## The plan
 
 ${describePlan(o.plan, o.profile)}
 `;
+    return runReviewers(host, {
+        ...o,
+        stage: 'plan',
+        planStages: stages,
+        reviewers: o.profile.reviewers.filter((r) => r.plan),
+        brief: () => brief,
+        role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
+        followUp: `# Plan amended
+
+The author amended the plan; all of it follows. Raise again, worded as before, each of your
+earlier findings it does not address, and drop those it does. Raise new findings only on what
+changed. Call submit_review with your findings.
+
+${brief}`,
+        unrecorded: 'The plan was not recorded; call it again.',
+    });
 }
 /**
  * What a reviewer is asked once the author answered it: the change since, not the stage again, so
@@ -15270,69 +15420,157 @@ Review the change, not the whole stage again:
   breaks memory safety or loses data: raise those wherever they are.
 - If a fix draws a new problem in the same hunk, raise it once as a design decision, naming the
   trade-off, rather than a third variation of the same concern.
-
-Reply in the same JSON format. An empty list is a good outcome.
+${o.notes ? `\n${o.notes}\n` : ''}
+Call submit_review with your findings. An empty list is a good outcome.
 `;
 }
-/** The proposals in a reviewer's reply; throws if it holds no readable verdict. */
-function parseProposals(text) {
-    const json = text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
-    // Malformed proposals are kept for the plugin to drop and log, so one does not fail the rest.
-    return JSON.parse(json).findings.map((f) => {
-        const { path, test, patch, command } = f.repro ?? {};
-        const given = (v) => typeof v === 'string' && v !== '';
-        const repro = [path, test, patch, command].every(given) ? f.repro : undefined;
-        const deletion = given(f.deletion?.patch) ? f.deletion : undefined;
-        return { ...f, refs: Array.isArray(f.refs) ? f.refs : [], repro, deletion };
-    });
+/**
+ * What the reviewer that raised a confirmed finding is asked when the author proposes to leave
+ * it unchanged. It gets one exchange: a rejection goes to a human, not back to the author.
+ */
+function disputeBrief(f) {
+    const { evidence, reason, performance: p } = f.dispute;
+    const cited = evidence.map((r) => `\`${at(r)}\`${r.test ? ` (${r.test})` : ''}`);
+    return `# Dispute: ${f.id}, ${f.title}
+
+You raised this finding, and the plugin confirmed it:
+
+${f.body}
+
+The author proposes to change nothing:
+
+> ${reason}
+
+They cite ${cited.join(', ')}. Read what they cite and check the claim yourself. Accept only if
+the finding does not apply as you raised it; a reason that only asserts a benefit, without
+evidence you can check, is not enough. If you reject it, a human decides; the author does not
+answer again.
+${p ? measurementSection(p) : ''}
+Call submit_review with {"accept": true or false, ${p ? '"exercised": true or false, ' : ''}"reason": "one or two sentences"}
+`;
+}
+function measurementSection(p) {
+    const values = (v) => v.map((x) => x.toPrecision(4)).join(', ');
+    return `
+## Measurement
+
+The author keeps the code for speed. The plugin ran \`${p.benchmark}\` ${p.kept.length} times with
+the code and ${p.removed.length} times with your deletion applied, alternating, reading the statistic
+the benchmark gate judges (lower is faster): with the code ${values(p.kept)}; without it
+${values(p.removed)}. Every run with the code was faster than every run without it.
+
+The author says the input at \`${at(p.input)}\` exercises the code. Trace it: set
+"exercised" to true only if that input reaches the code your deletion removes, on the path the
+author says it speeds up; an input that leaves that path early does not. For this dispute you may
+read the benchmark logs: ${p.logs.map((l) => `\`${l}\``).join(', ')}.
+`;
+}
+/** A reviewer's submission to {@link disputeBrief}; invalid input stays with the reviewer. */
+function validateVerdict(input) {
+    const json = object(input, 'verdict');
+    if (typeof json.accept !== 'boolean')
+        throw new Error('the reply has no accept verdict');
+    requiredText(json.reason, 'reason');
+    if (json.exercised !== undefined && typeof json.exercised !== 'boolean')
+        throw new Error('exercised must be a boolean');
+    const exercised = typeof json.exercised === 'boolean' ? json.exercised : undefined;
+    return { accept: json.accept, exercised, reason: String(json.reason ?? '').trim() };
+}
+function object(input, name) {
+    if (!input || typeof input !== 'object' || Array.isArray(input))
+        throw new Error(`${name} must be an object`);
+    return input;
+}
+function requiredText(input, name) {
+    if (typeof input !== 'string' || !input.trim())
+        throw new Error(`${name} must be nonempty text`);
+}
+/** Validates the entire submission before any finding is accepted. */
+function validateProposals(input, stages) {
+    const { findings } = object(input, 'review');
+    if (!Array.isArray(findings))
+        throw new Error('findings must be an array');
+    for (const [i, input] of findings.entries()) {
+        const f = object(input, `findings[${i}]`);
+        for (const key of ['location', 'scenario', 'correction'])
+            requiredText(f[key], key);
+        if (stages && !stages.includes(f.stage))
+            throw new Error(`stage must be one of ${stages.join(', ')}`);
+        if (!Array.isArray(f.refs))
+            throw new Error('refs must be an array');
+        for (const input of f.refs) {
+            const ref = object(input, 'ref');
+            requiredText(ref.path, 'ref.path');
+            if (ref.line !== undefined && (!Number.isSafeInteger(ref.line) || ref.line < 1))
+                throw new Error('ref.line must be a positive integer');
+            if (ref.test !== undefined)
+                requiredText(ref.test, 'ref.test');
+        }
+        if (f.repro !== undefined) {
+            const repro = object(f.repro, 'repro');
+            for (const key of ['path', 'test', 'patch', 'command'])
+                requiredText(repro[key], `repro.${key}`);
+        }
+        if (f.deletion !== undefined)
+            requiredText(object(f.deletion, 'deletion').patch, 'deletion.patch');
+    }
+    return findings;
 }
 /**
- * Runs a read-only reviewer thread, or resumes its earlier one, and parses what it proposes. A
- * failed thread is retried once with a fresh one, unless the review was cancelled.
+ * Runs a read-only reviewer thread, or resumes its earlier one, awaiting a validated submission.
  */
 async function runReviewer(host, o) {
-    if (o.resume) {
-        const resumed = await tryReviewer(host, o, o.resume);
-        if (!resumed.error || o.signal.aborted)
-            return resumed;
-    }
-    const first = await tryReviewer(host, o);
-    return first.error && !o.signal.aborted ? tryReviewer(host, o) : first;
-}
-async function tryReviewer(host, o, resume) {
     const name = reviewerLabel(o.stage, o.reviewer);
-    let thread = resume?.thread;
+    let thread = o.resume?.thread;
     try {
         const slug = o.reviewer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-        thread ??= await host.startThread({ parent: o.owner, labels: [o.stage, slug], role: o.role });
-        const text = await host.ask(thread, resume?.message ?? o.brief, o);
-        return { label: name, thread, proposals: parseProposals(text) };
+        thread ??= await host.startReviewer({ parent: o.owner, labels: [o.stage, slug], role: o.role });
+        const proposals = await host.ask(thread, o.resume?.message ?? o.brief, {
+            ...o,
+            validate: (input) => validateProposals(input, o.planStages),
+        });
+        return { reviewer: o.reviewer, label: name, thread, proposals };
     }
     catch (error) {
-        return { label: name, thread, error: String(error), proposals: [] };
+        return { reviewer: o.reviewer, label: name, thread, error: String(error), proposals: [] };
     }
 }
 /**
  * The stage's reviews: fresh threads on the first review under the plan, then the same threads
- * asked about the change since `prior`. A reviewer that fails twice throws, because that says
+ * asked about the change since `prior`. A missing submission throws, because that says
  * nothing about the candidate.
  */
 async function reviewStage(host, o) {
-    const { prior, stage, signal, timeoutMs, profile } = o;
-    const message = prior && followUpBrief({ ...o, previous: prior.candidate });
-    const reviews = await Promise.all(profile.reviewers.map(async (reviewer) => {
-        const thread = prior?.reviewers.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
-        const r = await runReviewer(host, {
-            ...{ reviewer, stage, owner: o.owner, signal, timeoutMs, brief: reviewBrief(reviewer, o) },
-            role: `${ROLE}\n\n${reviewer.instructions}\n${replyFormat(profile)}`,
-            resume: thread && message ? { thread, message } : undefined,
+    return runReviewers(host, {
+        ...o,
+        reviewers: reviewersOf(o.profile, o.stage),
+        prior: o.prior?.reviewers,
+        brief: (r) => reviewBrief(r, o),
+        role: (r) => `${ROLE}\n\n${r.instructions}\n${replyFormat(o.profile)}`,
+        followUp: o.prior && followUpBrief({ ...o, previous: o.prior.candidate }),
+        unrecorded: 'Nothing was charged; claim again.',
+    });
+}
+/**
+ * Runs `reviewers` side by side, each on a fresh thread, or on its thread in `prior` asked
+ * `followUp` when there is one. A missing submission throws, with `unrecorded` saying what
+ * the caller left undone, because a missing review says nothing about what it was to review.
+ */
+async function runReviewers(host, o) {
+    const { stage, owner, signal, timeoutMs, followUp } = o;
+    const reviews = await Promise.all(o.reviewers.map(async (reviewer) => {
+        const thread = o.prior?.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
+        const review = await runReviewer(host, {
+            ...{ reviewer, stage, owner, signal, timeoutMs, planStages: o.planStages },
+            ...{ brief: o.brief(reviewer), role: o.role(reviewer) },
+            resume: thread && followUp ? { thread, message: followUp } : undefined,
         });
-        o.debug(`${r.label} reviewer ${r.thread ?? ''} ${r.error ? `failed: ${r.error}` : `${r.proposals.length} proposals`}`);
-        return r;
+        o.debug(`${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`);
+        return review;
     }));
     const failed = reviews.filter((r) => r.error);
     if (failed.length && !signal.aborted)
-        throw new Error(`${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. Nothing was charged; claim again.`);
+        throw new Error(`${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. ${o.unrecorded}`);
     return reviews;
 }
 
@@ -15364,9 +15602,12 @@ function toFinding(r, p, o) {
             .filter(Boolean)
             .join('\n'),
         repro: o.repro,
+        deletion: o.deletion,
+        reviewer: { label: r.label, thread: r.thread },
         links: o.link ? [o.link] : [],
     };
 }
+const no = (outcome) => ({ confirmed: false, outcome });
 /** Applies a patch, runs `checks` with it, and takes it out again; a string if it does not apply. */
 async function withPatch(run, patch, checks) {
     const text = patch.endsWith('\n') ? patch : `${patch}\n`;
@@ -15388,8 +15629,8 @@ async function runReproduction(run, repro, kind) {
     const text = await readFile(join(run.root, repro.path), 'utf8').catch(() => undefined);
     const present = text !== undefined && added.length > 0 && added.every((l) => text.includes(l));
     return present
-        ? (await runChecks(run, check))[0]
-        : withPatch(run, repro.patch, check).then((r) => (typeof r === 'string' ? r : r[0]));
+        ? (await runChecks(run, [check]))[0]
+        : withPatch(run, repro.patch, [check]).then((r) => (typeof r === 'string' ? r : r[0]));
 }
 /**
  * Confirms a finding by its failing test: one test runner whose command passes without the test
@@ -15399,27 +15640,21 @@ async function runReproduction(run, repro, kind) {
 async function confirmReproduction(run, rules, repro, n) {
     const files = parseDiff(repro.patch).map((f) => f.path);
     if (!files.includes(repro.path) || files.some((f) => rules.classify(f) !== 'test'))
-        return {
-            confirmed: false,
-            outcome: `its patch must add ${repro.path} and touch only test sources`,
-        };
+        return no(`its patch must add ${repro.path} and touch only test sources`);
     if (!rules.isTestCommand(repro.command))
-        return { confirmed: false, outcome: `its command must be one of ${runnerList(rules)}` };
-    const [before] = await runChecks(run, [{ kind: `repro-${n}-before`, command: repro.command }]);
+        return no(`its command must be one of ${runnerList(rules)}`);
+    const [before] = await runChecks(run, [[{ kind: `repro-${n}-before`, command: repro.command }]]);
     if (before.exitCode !== 0)
-        return { confirmed: false, outcome: `its command fails without the test (${before.log})` };
+        return no(`its command fails without the test (${before.log})`);
     const after = await runReproduction(run, repro, `repro-${n}`);
     if (typeof after === 'string')
-        return { confirmed: false, outcome: after };
+        return no(after);
     if (after.exitCode === null)
-        return { confirmed: false, outcome: 'its command timed out' };
+        return no('its command timed out');
     if (after.exitCode === 0)
-        return { confirmed: false, outcome: 'its test passes' };
+        return no('its test passes');
     if (!(await readLog(after.log)).includes(repro.test))
-        return {
-            confirmed: false,
-            outcome: `its command fails, but its log never names ${repro.test}`,
-        };
+        return no(`its command fails, but its log never names ${repro.test}`);
     return {
         confirmed: true,
         outcome: `reproduced: \`${repro.command}\` exits ${after.exitCode} (${after.log})`,
@@ -15433,13 +15668,10 @@ async function confirmReproduction(run, rules, repro, n) {
  */
 async function deletesTests(rules, patch, read) {
     for (const f of parseDiff(patch)) {
-        if (rules.classify(f.path) === 'test' ||
-            f.added.some((line) => rules.disabledTestPattern.test(line)))
+        if (rules.classify(f.path) === 'test' || f.added.some((l) => rules.disabledTestPattern.test(l)))
             return true;
         const text = await read(f.path).catch(() => '');
-        const production = rules.stripTests?.(f.path, text);
-        if (production === undefined)
-            continue;
+        const production = rules.stripTests?.(f.path, text) ?? text;
         if (f.removed.some((line) => line.trim() && text.includes(line) && !production.includes(line)))
             return true;
     }
@@ -15450,18 +15682,38 @@ async function confirmDeletion(run, rules, patch, tests, n) {
     const net = parseDiff(patch).reduce((sum, f) => sum + f.removed.length - f.added.length, 0);
     const read = (path) => readFile(join(run.root, path), 'utf8');
     if (net <= 0 || (await deletesTests(rules, patch, read)))
-        return { confirmed: false, outcome: 'its patch must remove more than it adds, outside tests' };
-    const results = await withPatch(run, patch, tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` })));
+        return no('its patch must remove more than it adds, outside tests');
+    const checks = tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` }));
+    const results = await withPatch(run, patch, [checks]);
     if (typeof results === 'string')
-        return { confirmed: false, outcome: results };
+        return no(results);
     const failed = results.find((r) => r.problem);
     if (failed)
-        return { confirmed: false, outcome: `\`${failed.command}\` fails without it` };
+        return no(`\`${failed.command}\` fails without it`);
     return {
         confirmed: true,
         outcome: `every test check passes without it (−${net} lines)`,
         proof: `Deletion:\n${patch}`,
     };
+}
+/**
+ * The proposals of `r` with a location and a scenario whose references hold, and that cite
+ * something unless they may be `uncited`; the rest are dropped.
+ */
+async function heldProposals(root, r, debug, refs) {
+    const held = [];
+    for (const p of r.proposals) {
+        const problems = !(typeof p.location === 'string' && p.location && p.scenario)
+            ? ['it has no location or scenario']
+            : refs === 'cited' && !p.refs.length
+                ? ['it cites nothing']
+                : await checkRefs(root, p.refs);
+        if (problems.length)
+            debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+        else
+            held.push(p);
+    }
+    return held;
 }
 /**
  * Turns proposals into findings. Those whose references do not hold are dropped; the rest block
@@ -15474,16 +15726,7 @@ async function confirmProposals(run, rules, reviews, o) {
     let n = 0;
     let deletions = 0;
     for (const r of reviews)
-        for (const p of r.proposals) {
-            const problems = !(typeof p.location === 'string' && p.location && p.scenario)
-                ? ['it has no location or scenario']
-                : p.refs.length
-                    ? await checkRefs(run.root, p.refs)
-                    : ['it cites nothing'];
-            if (problems.length) {
-                run.debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
-                continue;
-            }
+        for (const p of await heldProposals(run.root, r, run.debug, 'cited')) {
             const id = await resolveLocation(run.root, p.location);
             const earlier = kept.get(id);
             if (earlier !== undefined && findings[earlier].blocking)
@@ -15504,12 +15747,46 @@ async function confirmProposals(run, rules, reviews, o) {
                 ...{ stage: o.stage, candidate: o.candidate, blocking, verdict },
                 proof: result?.confirmed ? result.proof : undefined,
                 repro: result?.confirmed ? p.repro : undefined,
+                deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
                 link: r.thread && o.link(r.thread),
             });
             if (earlier === undefined)
                 kept.set(id, findings.push(finding) - 1);
             else if (blocking)
                 findings[earlier] = finding;
+        }
+    return findings;
+}
+/**
+ * Whether keeping code is faster than deleting it: every measurement with it below every one
+ * without, or the reverse. Overlapping measurements are inconclusive, however their means fall.
+ */
+function performanceVerdict(kept, removed) {
+    if (Math.max(...kept) < Math.min(...removed))
+        return 'faster';
+    if (Math.min(...kept) > Math.max(...removed))
+        return 'slower';
+    return 'inconclusive';
+}
+/**
+ * Turns plan review proposals into findings on the stage each names, or the reviewer's first
+ * stage. They cannot be tried, since nothing is built, so every one with a location and scenario
+ * whose references hold blocks: a stage built to a wrong plan is still wrong.
+ */
+async function planFindings(root, reviews, o) {
+    const findings = [];
+    for (const r of reviews)
+        for (const p of await heldProposals(root, r, o.debug, 'uncited')) {
+            const stage = o.stages.includes(p.stage)
+                ? p.stage
+                : (r.reviewer.stages?.[0] ?? o.stages[0]);
+            const verdict = 'raised on the plan before implementation; an amendment is reviewed again';
+            findings.push({
+                ...toFinding(r, p, { stage, candidate: o.base, blocking: true, verdict }),
+                key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
+                source: 'plan',
+                links: r.thread ? [o.link(r.thread)] : [],
+            });
         }
     return findings;
 }
@@ -15536,11 +15813,11 @@ function ruleViolations(rules, path, before, after) {
 async function checkClaim(o) {
     const { root, vcs, profile, state, stage, base, candidate } = o;
     const { plan } = state.job;
-    const generated = (path) => profile.classify(path) === 'generated';
     const files = parseDiff(await vcs.diff(base, candidate));
+    const own = files.filter((f) => profile.classify(f.path) !== 'generated');
     const { paths } = plan.stages[stage];
     // Without rename detection a moved file names both its paths, so neither escapes the scope.
-    const stray = filesOutside(files.map((f) => f.path).filter((f) => !generated(f)), paths);
+    const stray = filesOutside(own.map((f) => f.path), paths);
     if (stray.length)
         return {
             problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
@@ -15549,7 +15826,7 @@ async function checkClaim(o) {
     for (const f of files)
         f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
     const size = measureSize(files, profile);
-    const problems = blankOnlyFiles(files.filter((f) => !generated(f.path))).map((path) => `${path} changes only blank lines; restore it`);
+    const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
     const tooBig = sizeClass(size.lines);
     if (tooBig?.label === 'XL')
         problems.push(`it adds ${size.lines} lines: ${tooBig.note}`);
@@ -15564,8 +15841,7 @@ async function checkClaim(o) {
             problems.push(...ruleViolations(profile.rules, path, before, after));
     }
     const tests = citedTests(plan, stage).map((t) => ({ path: t.path, test: t.name }));
-    problems.push(...(await checkRefs(root, tests)), ...(await missingFixes(vcs, state, stage, candidate)));
-    problems.push(...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []));
+    problems.push(...(await checkRefs(root, tests)), ...(await missingFixes(vcs, state, stage, candidate)), ...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []));
     return { problems, size };
 }
 /**
@@ -15609,9 +15885,8 @@ function stateFile(o) {
     }
     async function load() {
         const text = await readFile(file, 'utf8').catch((error) => {
-            if (error.code === 'ENOENT')
-                return undefined;
-            throw error;
+            if (error.code !== 'ENOENT')
+                throw error;
         });
         if (text === undefined)
             return;
@@ -15653,10 +15928,7 @@ function stateFile(o) {
         save,
         enqueue,
         /** Hooks must not fail the turn, so an unreadable state means no job. */
-        loadQuietly: () => load().catch((error) => {
-            debug(`ignoring the state: ${error}`);
-            return undefined;
-        }),
+        loadQuietly: () => load().catch((error) => void debug(`ignoring the state: ${error}`)),
         /** Runs `fn` in the queue on the job `thread` owns, and saves it after. */
         withOwnedJob(name, thread, fn) {
             return enqueue(name, async () => {
@@ -15685,17 +15957,23 @@ function stateFile(o) {
  * The worker drives it through the operations: it records a plan, then claims each stage with a
  * committed revision. A claim passes the gates, which cost nothing, then pays for an assessment
  * (checks, then reviewers) unless passing evidence for the same revision exists. A stage nothing
- * holds back is admitted: its PR is published, and the worker that started on it hands the job to
- * a fresh worker for the next stage. Everything left to do is a finding; forge feedback becomes
- * findings at the start of every turn. After each turn the engine decides whether the worker
- * continues on its own. Once every stage is admitted and nothing is outstanding, a retrospective
- * finishes the job.
+ * holds back is admitted and its PR published. One worker thread owns the job from the plan to the
+ * retrospective, so what it learned in one stage stays with it in the next. Everything left to do
+ * is a finding; forge feedback becomes findings at the start of every turn. After each turn the
+ * engine decides whether the worker continues on its own. Once every stage is admitted and nothing
+ * is outstanding, a retrospective finishes the job.
  *
- * The sections below follow that story: operations, turns, claiming, publishing and handing on,
- * feedback, and the messages the worker reads.
+ * The sections below follow that story: operations, turns, claiming, publishing, feedback, and the
+ * messages the worker reads.
  */
 /** How long one assessment's checks and reviewers may take. */
 const ASSESSMENT_MINUTES = 90;
+/** How long a reviewer may take to decide a disputed finding. */
+const DISPUTE_MINUTES = 20;
+/** Runs of a disputed benchmark with the code, and as many with its deletion. */
+const MEASUREMENT_ROUNDS = 3;
+/** A no-change reason that rests on speed, which then needs a measurement. */
+const PERFORMANCE_CLAIM = /\b(perf(ormance)?|fast(er)?|speed(s|up)?|slow(er|down)?|vectori[sz]\w*|simd|hot ?path|benchmark\w*|latency|throughput|cache)\b/i;
 const REF_SCHEMA = {
     type: 'object',
     properties: { path: { type: 'string' }, line: { type: 'number' }, test: { type: 'string' } },
@@ -15711,10 +15989,7 @@ const RETRO_SCHEMA = Object.fromEntries(Object.entries(RETRO).map(([list, fields
         items: {
             type: 'object',
             properties: {
-                ...Object.fromEntries(fields.map((f) => [
-                    f,
-                    f === 'target' ? { type: 'string', enum: TARGETS } : { type: 'string' },
-                ])),
+                ...Object.fromEntries(fields.map((f) => [f, { type: 'string', ...(f === 'target' && { enum: TARGETS }) }])),
                 evidence: EVIDENCE_SCHEMA,
             },
             required: [...fields, 'evidence'],
@@ -15745,37 +16020,42 @@ function engine(o) {
     const operations = [
         {
             name: 'plan',
-            description: `Record or amend the plan ${policy} describe. Amending invalidates every admission and keeps the budget.`,
+            description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
-            run: (input, thread) => enqueue(tool('plan'), async () => {
+            run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
+                const recorded = await load();
+                if (recorded && recorded.job.owner !== thread)
+                    throw new Error('Another thread owns the job');
                 const errors = validatePlan(plan, profile);
+                let base = '';
                 if (!errors.length) {
                     inStageOrder(plan);
                     const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
-                    const forge = o.forge(plan.repository);
-                    errors.push(...(await forge.checkRemote({ remote: plan.remote, branches })));
-                    const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+                    const remote = { remote: plan.remote, branches, fresh: !recorded };
+                    errors.push(...(await o.forge(plan.repository).checkRemote(remote)));
+                    base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
                     errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
                 }
                 if (errors.length)
                     throw new Error(errors.join('\n'));
-                const state = (await load()) ?? newState(thread, plan);
-                if (state.job.owner !== thread)
-                    throw new Error('Another thread owns the job');
+                const state = recorded ?? newState(thread, plan);
                 const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
-                if (Object.keys(state.job.prs).length &&
-                    hash(where(state.job.plan)) !== hash(where(plan)))
+                const moved = hash(where(state.job.plan)) !== hash(where(plan));
+                if (Object.keys(state.job.prs).length && moved)
                     throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
                 state.job.plan = plan;
                 state.job.planHash = hash(plan);
+                // Recording the same plan again only reviews it if it never was, as for an older job.
+                if (state.job.planReviewed !== state.job.planHash)
+                    await reviewDesign(state, base, signal);
                 await save(state);
-                return `${follow}. ${summary(state)}`;
+                return newFindingsMessage(state, `${follow}. ${summary(state)}`);
             }),
         },
         {
             name: 'claim',
-            description: `Claim that a committed, checked-out revision completes a stage. Blocks while checks and ${profile.reviewers.length} reviewers run, opens or updates the stage PR on admission, and returns new findings.`,
+            description: `Claim that a committed, checked-out revision completes a stage. Blocks while checks and the stage's reviewers run, opens or updates the stage PR on admission, and returns new findings.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -15800,7 +16080,7 @@ function engine(o) {
         },
         {
             name: 'close',
-            description: 'Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. Failed checks and CI close themselves.',
+            description: "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
             schema: {
                 type: 'object',
                 properties: {
@@ -15811,14 +16091,35 @@ function engine(o) {
                         description: 'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
                     },
                     evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
+                    performance: {
+                        type: 'object',
+                        description: 'Required when a no-change of a confirmed deletion rests on speed: the plugin benchmarks the code against its deletion. One assessment.',
+                        properties: {
+                            benchmark: {
+                                type: 'string',
+                                description: 'The benchmark of the stage bench check that measures the claim',
+                            },
+                            input: { ...REF_SCHEMA, description: "Where that benchmark's input is defined" },
+                        },
+                        required: ['benchmark', 'input'],
+                    },
                 },
                 required: ['id', 'resolution', 'evidence'],
             },
-            run: (input, thread) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
-                const { id, resolution, reason, evidence } = input;
+            run: (input, thread, signal) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
+                const { id, resolution, reason, evidence, performance } = input;
                 const problems = await checkRefs(root, evidence);
                 if (problems.length)
                     throw new Error(`The evidence does not hold:\n- ${problems.join('\n- ')}`);
+                const open = state.findings[id];
+                if (resolution === 'no-change' && open && !open.closed && needsApproval(open)) {
+                    if (!performance && PERFORMANCE_CLAIM.test(reason ?? ''))
+                        throw new Error(`The reason rests on performance: pass \`performance\` so the plugin measures it, or argue ${id} on other grounds`);
+                    const finding = proposeDismissal(state, id, reason, evidence);
+                    if (performance)
+                        finding.dispute.performance = await measure(state, finding, performance, signal);
+                    return dispute(state, finding, signal);
+                }
                 const finding = closeFinding(state, id, resolution, reason, evidence);
                 // The admitted candidate does not contain the fix, so the stage must be claimed again.
                 if (resolution === 'fixed')
@@ -15860,7 +16161,6 @@ function engine(o) {
             name: 'findings',
             description: 'List every outstanding finding.',
             schema: { type: 'object', properties: {} },
-            // Queued, so a new worker asking while its predecessor's claim saves sees itself the owner.
             run: (_, thread) => withOwnedJob(tool('findings'), thread, async (state) => {
                 const listed = formatFindings(outstanding(state), tool('close'));
                 return `${summary(state)}\n\n${listed || 'No outstanding findings.'}`;
@@ -15871,14 +16171,9 @@ function engine(o) {
     //
     // A turn of the owner starts with what arrived since the last one. A finished turn continues on
     // its own only while the worker can act without a human.
-    /** What a turn of `thread` starts with: the new findings for the worker, a warning for a former one. */
+    /** What a turn of the worker starts with: the job's state and its new findings. */
     async function startTurn(thread) {
-        const peeked = await loadQuietly();
-        // A former worker still wakes for its subscriptions and its user, but must not touch the
-        // checkout its successor works in.
-        if (peeked?.job.former?.includes(thread))
-            return `${prefix} This thread handed the job to ${host.threadUrl(peeked.job.owner)}, which works in this checkout now. Change no files, make no commits and call no ${tool('*')} tools: answer what you were asked, then end your turn.`;
-        if (peeked?.job.owner !== thread)
+        if ((await loadQuietly())?.job.owner !== thread)
             return;
         return enqueue('start', async () => {
             const state = (await load());
@@ -15901,12 +16196,29 @@ function engine(o) {
             const { job } = state;
             if (job.retro)
                 return;
-            // An unreachable forge counts as pending, so the worker sleeps rather than spins.
-            if (done(state) && (await collectFeedback(state).catch(() => true)))
-                return void (await save(state));
+            if (stages.every((s) => isAdmitted(job, s))) {
+                // An unreachable forge counts as pending only for a finished job, which then sleeps rather
+                // than spins. An unfinished one is left to the no-progress guard, so the operator hears.
+                const pending = await collectFeedback(state).catch((e) => {
+                    debug(`forge feedback collection failed: ${e}`);
+                    return done(state);
+                });
+                const actionable = repliesOwed(state) ||
+                    outstanding(state).some((f) => f.source !== 'ci' || f.revision === job.prs[f.stage]?.head);
+                // A blocked or spent job stops rather than wait, unless it is finished: the retrospective
+                // needs no assessment.
+                const quiet = done(state) || !stopReason(job);
+                if (pending && !actionable && quiet)
+                    return void (await save(state));
+            }
             const now = progressMark(state);
+            const disputed = outstanding(state).filter(awaitsRuling);
             const reason = stopReason(job) ??
-                (job.continued === now ? 'the last continued turn made no progress' : '');
+                (disputed.length
+                    ? `${disputed.map((f) => f.id).join(', ')} await a human ruling on a disputed no-change`
+                    : job.continued === now
+                        ? 'the last continued turn made no progress'
+                        : '');
             if (reason) {
                 debug(`stopped: ${reason}`);
                 return { stop: reason };
@@ -15926,31 +16238,34 @@ function engine(o) {
     // assessed, unless passing evidence for it exists, and admitted if nothing holds it back.
     async function claim(state, stage, revision, signal) {
         const { job } = state;
+        const errors = validatePlan(job.plan, profile);
+        if (errors.length)
+            throw new Error(`The saved plan is no longer valid; amend it with ${tool('plan')} before claiming:\n${errors.join('\n')}`);
         delete job.blocked;
+        if (job.planReviewed !== job.planHash)
+            throw new Error(`The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
         const base = await stageBase(state, stage, candidate);
-        const { problems, size } = await checkClaim({
-            root,
-            vcs,
-            profile,
-            state,
-            stage,
-            base,
-            candidate,
-        });
+        const claimed = { root, vcs, profile, state, stage, base, candidate };
+        const { problems, size } = await checkClaim(claimed);
         if (problems.length)
             throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}`);
         // Evidence is bound to stage, candidate, base and plan; changing any misses.
-        const key = `${stage}:${candidate}:${base}:${job.planHash}`;
-        if (state.evidence[key] && passed(state.evidence[key]))
+        const key = evidenceKey(stage, { candidate, base, plan: job.planHash });
+        // A stage that changes nothing has nothing to check or review, and opens no PR.
+        const empty = candidate === base;
+        if (empty)
+            debug(`${stage} changes nothing, so it is skipped`);
+        else if (state.evidence[key] && passed(state.evidence[key]))
             debug('reusing passing evidence');
         else {
             const reason = stopReason(job);
             if (reason)
                 throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-            const { evidence, findings } = await assess(state, stage, candidate, base, size, signal).finally(discardCheckChanges);
+            const assessment = assess(state, stage, candidate, base, size, signal);
+            const { evidence, findings } = await assessment.finally(discardCheckChanges);
             if ((await vcs.currentRevision().catch(() => '')) !== candidate)
                 throw new Error('The checkout changed during assessment; its evidence was discarded');
             job.used++;
@@ -15965,26 +16280,42 @@ function engine(o) {
         }
         await collectFeedback(state);
         const holding = outstanding(state).filter((f) => blocksAdmission(f, stage));
-        const admitted = passed(state.evidence[key]) && !holding.length;
+        const admitted = (empty || passed(state.evidence[key])) && !holding.length;
         debug(`${stage} ${admitted ? 'admitted' : 'not admitted'}, held by [${holding.map((f) => f.id)}]`);
-        let handedTo = '';
         if (admitted) {
             // Recorded first, so the PR's run record shows it; a failed publication throws, and a
             // failed call saves nothing.
             job.admitted[stage] = { candidate, base, plan: job.planHash };
             await publish(state, stage, candidate);
-            const next = stages[stages.indexOf(stage) + 1];
-            // Only the worker of this stage hands on; a later one re-admitting it keeps the job.
-            if (next && stages.indexOf(stage) === (job.former?.length ?? 0))
-                handedTo = await handOff(state, stage, next, candidate);
         }
         const big = sizeClass(size.lines);
-        const result = newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${job.prs[stage]?.url ?? ''}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
+        return newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
             `It adds ${size.lines} lines in ${size.files} files, ${size.code} net lines of code.` +
             (big ? ` ${big.label}: ${big.note}` : ''));
-        return handedTo
-            ? `${result}\n\nThe job continues in a fresh thread, ${handedTo}, which owns this checkout now. Change nothing more and end your turn.`
-            : result;
+    }
+    /**
+     * Has the reviewers that review plans challenge its design before any stage is built, or, after
+     * an amendment, asks the same threads again. Their findings replace the open ones of the last
+     * plan review: one a reviewer no longer raises closes.
+     */
+    async function reviewDesign(state, base, signal) {
+        const { job } = state;
+        const timeoutMs = ASSESSMENT_MINUTES * 60_000;
+        const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
+        const reviews = await reviewPlan(host, {
+            ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+            ...{ signal: stop, timeoutMs, debug },
+        });
+        stop.throwIfAborted();
+        const findings = await planFindings(root, reviews, {
+            ...{ base, stages, link: host.threadUrl, debug },
+        });
+        for (const stage of stages) {
+            const raised = findings.filter((f) => f.stage === stage);
+            replaceFindings(state, stage, 'plan', raised);
+        }
+        job.planReviewers = reviews.map((r) => ({ reviewer: r.label, thread: r.thread }));
+        job.planReviewed = job.planHash;
     }
     /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
     async function stageBase(state, stage, candidate) {
@@ -16019,20 +16350,15 @@ function engine(o) {
         const cancel = AbortSignal.any([signal, o.disposed]);
         const stop = AbortSignal.any([cancel, AbortSignal.timeout(timeoutMs)]);
         const env = {
-            ...{ root, dir, vcs, signal: stop, judges: profile.judges, debug },
-            vars: { CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
+            ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
+            vars: { ...profile.checkEnv, CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
         };
         const planned = job.plan.stages[stage].checks;
         const checks = await runChecks(env, planned);
         cancel.throwIfAborted();
         const fail = (command, problem, exitCode = 0) => checks.push({
-            kind: 'tests',
-            command,
-            exitCode,
-            started: Date.now(),
-            ms: 0,
-            log: '',
-            problem,
+            ...{ kind: 'tests', command, exitCode, started: Date.now() },
+            ...{ ms: 0, log: '', problem },
         });
         // A failed check already rejects the candidate, and the checks after it ran none of their
         // tests, so neither the cited tests nor the fixes' reproductions are looked at.
@@ -16066,18 +16392,10 @@ function engine(o) {
             if (delta)
                 await writeFile(delta, await vcs.diff(prior.candidate, candidate, { renames: true }));
             reviews = await reviewStage(host, {
-                ...{
-                    plan: job.plan,
-                    profile,
-                    stage,
-                    owner: job.owner,
-                    candidate,
-                    base,
-                    diff,
-                    delta,
-                    prior,
-                },
+                ...{ plan: job.plan, profile, stage, owner: job.owner },
+                ...{ candidate, base, diff, delta, prior },
                 ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+                notes: profile.describeChange?.(parseDiff(text)),
                 ...{ signal: stop, timeoutMs, debug },
             });
         }
@@ -16087,7 +16405,7 @@ function engine(o) {
             reviewers: same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
         };
         const findings = await confirmProposals(env, profile, reviews, {
-            ...{ stage, candidate, tests: planned.filter((c) => c.kind === 'test') },
+            ...{ stage, candidate, tests: planned.flat().filter((c) => c.kind === 'test') },
             link: host.threadUrl,
         });
         // Timed-out trials would weaken findings to suggestions, so a timeout discards the assessment.
@@ -16102,9 +16420,11 @@ function engine(o) {
             .map(async (c) => {
             const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
             return {
-                ...{ key: `check:${stage}:${c.command}`, source: 'check', stage },
+                ...{ key: `check:${stage}:${c.kind}:${c.command}`, source: 'check', stage },
                 ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
-                body: [`\`${c.command}\``, c.log && `Log: ${c.log}`, tail].filter(Boolean).join('\n'),
+                body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', tail]
+                    .filter(Boolean)
+                    .join('\n'),
                 links: [],
             };
         }));
@@ -16119,60 +16439,134 @@ function engine(o) {
         debug('restored the files the assessment changed or created');
         throw new Error('The checks changed files, now restored; the evidence was discarded');
     }
-    // ## Publishing and handing on
-    /** Opens or updates the stage's PR, stacked on the stage before it, and answers what it fixed. */
+    // ## Publishing
+    /**
+     * Opens or updates the stage's PR, stacked on the closest stage before it that has one, and
+     * answers what it fixed. A stage that changes nothing has no PR to open.
+     */
     async function publish(state, stage, candidate) {
         const { job } = state;
         const branch = (s) => `${job.plan.branchPrefix}-${s}`;
-        const prev = previousStage(job, stage);
-        job.prs[stage] = await o.forge(job.plan.repository).publish({
-            ...pullRequest(job.plan, profile, stage, runReport(state)),
+        if (unchanged(job, stage))
+            return void debug(`${stage} changes nothing, so it has no PR`);
+        const prev = stages
+            .slice(0, stages.indexOf(stage))
+            .findLast((s) => job.prs[s] && !unchanged(job, s));
+        const evidence = state.evidence[evidenceKey(stage, job.admitted[stage])];
+        const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
+        const forge = o.forge(job.plan.repository);
+        job.prs[stage] = await forge.publish({
+            ...pullRequest(job.plan, profile, stage, runReport(state), reports),
             ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
             base: prev ? branch(prev) : job.plan.baseBranch,
         });
+        // Every stage PR goes in, later ones included, since a stack update may not drop a member. The
+        // stack only helps reviewers, so failing to record it does not hold the job back.
+        await forge
+            .linkStack({ base: job.plan.baseBranch, prs: stages.flatMap((s) => job.prs[s] ?? []) })
+            .catch((e) => debug(`registering the stage PRs as a stack failed: ${e}`));
         await postReplies(state);
     }
-    /**
-     * Hands the job to a fresh worker thread for `next`. Every request re-reads a thread's whole
-     * history, and the plugin holds all a stage needs, so the next stage starts without the earlier
-     * one's.
-     */
-    async function handOff(state, stage, next, candidate) {
-        const { job } = state;
-        const from = job.owner;
-        const { deliverable, paths, checks } = job.plan.stages[next];
-        const prs = stages.flatMap((s) => job.prs[s]?.url ?? []);
-        const briefing = `${prefix} You take over a ${profile.name} job at stage \`${next}\` from ${host.threadUrl(from)}, which got \`${stage}\` admitted at ${candidate}; the checkout is at that revision. ${follow} and read the skills they name. The plugin holds the plan, the evidence and every finding, so you need nothing from earlier threads.
-
-First subscribe to the CI and comments of ${prs.join(' and ')}.
-
-## Stage \`${next}\`
-
-${deliverable}
-
-It may change ${paths.map((p) => `\`${p}\``).join(', ')}, and must pass ${checks.map((c) => `\`${c.command}\``).join(', ')}.
-
-## Outstanding findings
-
-${formatFindings(outstanding(state), tool('close')) || 'None.'}
-
-## The plan
-
-${describePlan(job.plan, profile)}`;
-        // Ownership moves only once the new thread has its briefing. Its first tool calls queue behind
-        // this claim, by when it owns the job; if anything fails, the current worker carries on.
+    // ## Disputed findings
+    //
+    // The worker may not dismiss a confirmed reviewer finding on its own say-so: the reviewer that
+    // raised it gets one exchange, and a rejection or an unreachable reviewer goes to a human.
+    /** Asks the finding's reviewer to accept the worker's proposed no-change, recorded on `f`. */
+    async function dispute(state, f, signal) {
+        const escalate = (why) => {
+            f.dispute.escalated = why;
+            debug(`${f.id} escalated: ${why}`);
+            return `${f.id} stays open and blocking: ${why}. A human rules on it; meanwhile fix it, or work on what it does not block.`;
+        };
+        const p = f.dispute.performance;
+        // Only a speedup is put to the reviewer: an inconclusive measurement is not one.
+        if (p && p.verdict !== 'faster')
+            return escalate(`the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`);
+        const thread = f.reviewer?.thread;
+        if (!thread)
+            return escalate('no reviewer thread is on record for it');
+        let verdict;
         try {
-            const child = await host.startThread({ parent: from, labels: [next] });
-            await host.sendMessage(child, briefing);
-            job.former = [...(job.former ?? []), from];
-            job.owner = child;
-            debug(`handed the job to ${child} for ${next}`);
-            return host.threadUrl(child);
+            const timeoutMs = DISPUTE_MINUTES * 60_000;
+            const cancel = AbortSignal.any([signal, o.disposed]);
+            verdict = await host.ask(thread, disputeBrief(f), {
+                signal: cancel,
+                timeoutMs,
+                validate: validateVerdict,
+            });
+            cancel.throwIfAborted();
         }
         catch (error) {
-            debug(`handing the job on failed, so ${from} keeps it: ${error}`);
-            return '';
+            if (signal.aborted || o.disposed.aborted)
+                throw error;
+            return escalate(`its reviewer could not be asked (${error})`);
         }
+        if (!verdict.accept)
+            return escalate(`its reviewer rejected it: ${verdict.reason}`);
+        if (p && verdict.exercised !== true)
+            return escalate(`its reviewer did not find that the benchmark input exercises the code: ${verdict.reason}`);
+        const { reason, evidence } = f.dispute;
+        closeFinding(state, f.id, 'no-change', reason, evidence, host.threadUrl(thread));
+        return `Closed ${f.id}: its reviewer accepted the no-change (${verdict.reason}). ${outstanding(state).length} outstanding.`;
+    }
+    /**
+     * Measures a performance claim against the finding's confirmed deletion: the stage's bench
+     * check, run alternately with the code and without it, read through the judge the benchmark
+     * gate uses. Costs one assessment.
+     */
+    async function measure(state, f, claim, signal) {
+        const { job } = state;
+        const benchmark = typeof claim?.benchmark === 'string' ? claim.benchmark.trim() : '';
+        if (!benchmark)
+            throw new Error('performance needs the benchmark that measures the claim');
+        const problems = await checkRefs(root, [claim?.input]);
+        if (problems.length)
+            throw new Error(`performance needs the input that exercises the code: ${problems.join('; ')}`);
+        if (!f.deletion)
+            throw new Error(`${f.id} records no deletion to measure, so its no-change cannot rest on speed`);
+        const bench = job.plan.stages[f.stage].checks.filter((g) => g[0].kind === 'bench');
+        if (!bench.length)
+            throw new Error(`${f.stage} has no bench check to measure with`);
+        const stopped = stopReason(job);
+        if (stopped)
+            throw new Error(`Stopped: ${stopped}. Fix ${f.id} or report where the work stands.`);
+        const candidate = await vcs.currentRevision();
+        const timeout = AbortSignal.timeout(ASSESSMENT_MINUTES * 60_000);
+        const stop = AbortSignal.any([signal, o.disposed, timeout]);
+        const base = join(o.dir, 'runs', `${job.used + 1}-${f.id}-performance`);
+        const kept = [];
+        const removed = [];
+        const logs = [];
+        const run = async (side, i) => {
+            const dir = join(base, `${side}-${i}`);
+            await mkdir(dir, { recursive: true });
+            const env = {
+                ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
+                vars: { ...profile.checkEnv, CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
+            };
+            const results = side === 'kept' ? await runChecks(env, bench) : await withPatch(env, f.deletion, bench);
+            stop.throwIfAborted();
+            if (typeof results === 'string')
+                throw new Error(`${f.id}'s deletion: ${results}`);
+            // A stage may have several bench checks; the claim names a benchmark of any of them.
+            const result = results.find((r) => r.measurements?.[benchmark] !== undefined);
+            if (!result) {
+                const problems = results.flatMap((r) => r.problem ? [`${r.kind} (${r.log}): ${r.problem}`] : []);
+                throw new Error(`Bench checks measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`);
+            }
+            logs.push(result.log);
+            return result.measurements[benchmark];
+        };
+        await (async () => {
+            for (let i = 0; i < MEASUREMENT_ROUNDS; i++) {
+                kept.push(await run('kept', i));
+                removed.push(await run('removed', i));
+            }
+        })().finally(discardCheckChanges);
+        job.used++;
+        const verdict = performanceVerdict(kept, removed);
+        debug(`${f.id} ${benchmark}: kept [${kept}], removed [${removed}]: ${verdict}`);
+        return { benchmark, input: claim.input, kept, removed, verdict, logs };
     }
     // ## Forge feedback
     //
@@ -16183,15 +16577,13 @@ ${describePlan(job.plan, profile)}`;
         const forge = o.forge(job.plan.repository);
         let pending = false;
         for (const stage of stages) {
-            const pr = job.prs[stage];
-            if (!pr)
+            if (!job.prs[stage])
                 continue;
-            const feedback = await forge.fetchFeedback({
-                ...{ stage, number: pr.number, posted: job.posted, head: pr.head },
-            });
+            const { number, head } = job.prs[stage];
+            const feedback = await forge.fetchFeedback({ stage, number, posted: job.posted, head });
             const ci = feedback.findings.filter((f) => f.source === 'ci');
             const comments = feedback.findings.filter((f) => f.source !== 'ci');
-            debug(`PR #${pr.number}: ${comments.length} comments, CI ${feedback.pending ? 'pending' : 'reported'}`);
+            debug(`PR #${number}: ${comments.length} comments, CI ${feedback.pending ? 'pending' : 'reported'}`);
             pending ||= feedback.pending;
             addFindings(state, comments);
             // CI still running on a new head has not passed yet, so its finding stays open.
@@ -16253,6 +16645,39 @@ ${describePlan(job.plan, profile)}`;
             const state = await load();
             return state && summary(state);
         },
+        /** The findings waiting for a human's ruling, with what the worker and reviewer said. */
+        async disputes() {
+            const state = await loadQuietly();
+            return (state ? outstanding(state).filter(awaitsRuling) : []).map((f) => ({
+                ...{ id: f.id, title: `${f.id} · ${f.stage} · ${f.title}` },
+                details: [
+                    f.body,
+                    `The worker's no-change: ${f.dispute.reason}`,
+                    f.dispute.performance &&
+                        `Measured ${f.dispute.performance.benchmark} (lower is faster): with the code ${f.dispute.performance.kept.join(', ')}; without ${f.dispute.performance.removed.join(', ')}; ${f.dispute.performance.verdict}.`,
+                    `Why a human rules: ${f.dispute.escalated}`,
+                ]
+                    .filter(Boolean)
+                    .join('\n\n'),
+            }));
+        },
+        /**
+         * A human's ruling on a disputed finding, which the worker hears: `dismiss` closes it as
+         * no-change, `uphold` leaves it open for the worker to fix.
+         */
+        settle: (id, ruling, by) => enqueue(`settle ${id} ${ruling}`, async () => {
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            settleDispute(state, id, ruling, by);
+            await save(state);
+            const message = ruling === 'dismiss'
+                ? `${by} dismissed ${id}: it is closed as no-change.`
+                : `${by} ruled that ${id} stands: fix it.`;
+            await host
+                .sendMessage(state.job.owner, `${prefix} ${message}`)
+                .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
+        }),
         /** Grants an operator's further assessments; false when there is no job. */
         grant: (amount, by) => enqueue(`grant ${amount}`, async () => {
             const state = await load();
@@ -16278,13 +16703,38 @@ ${describePlan(job.plan, profile)}`;
  * checks of commands and paths a plan names.
  */
 const ESTIMATES = /^(.+)[\\/](?:c|rust)[\\/]new[\\/]estimates\.json$/;
+/** Cargo target selection and filtersets, which can leave tests out without nextest skipping any. */
+const NARROWING = /(?:^|\s)(?:-E|--filterset|--filter-expr|--lib|--bins?|--tests?|--examples?|--bench(?:es)?|--all-targets)(?=[=\s'"]|$)/;
 /**
- * Fails a Miri run that ran nothing, such as `true # miri`, or had a test nextest marked slow:
- * CI's runners are slower and time it out.
+ * Requires a nextest summary. An empty suite must be the command's only nextest run, and needs
+ * its explicit opt-in, no
+ * [`NARROWING`] option, and no skipped tests: nextest counts tests that a name filter or `ignore`
+ * left out as skipped. Together these leave a zero meaning the package compiles no tests under
+ * Miri. Slow tests still fail: CI's runners are slower and time them out.
  */
-function judgeMiri(log) {
-    if (!Number(log.match(/Summary \[[^\]]*\] (\d+) tests? run/)?.[1]))
+function judgeMiri(log, command = '') {
+    const summaries = [...log.matchAll(/Summary \[[^\]]*\] (\d+) tests? run:([^\n]*)/g)];
+    if (!summaries.length)
         return 'ran no tests under Miri: nextest reported no summary of tests run';
+    const summary = summaries.find((s) => Number(s[1]) === 0);
+    if (summary) {
+        // The opt-in and options below are read from the whole command, so they only describe the
+        // empty run when it is the only one.
+        if (summaries.length > 1)
+            return (`ran 0 tests under Miri in one of ${summaries.length} nextest runs. Give an empty suite ` +
+                'its own check, with no other nextest run in its command.');
+        if (!/(?:^|\s)--no-tests(?:=|\s+)pass(?:\s|$)/.test(command))
+            return 'ran 0 tests under Miri without opting into an empty suite with `--no-tests=pass`';
+        const narrowing = command.match(NARROWING)?.[0].trim();
+        if (narrowing)
+            return (`ran 0 tests under Miri with \`${narrowing}\`, which can leave tests out unseen. An empty ` +
+                'suite must run every target of its packages, with only `-p` selecting them.');
+        const skipped = Number(summary[2].match(/(\d+) skipped/)?.[1] ?? 0);
+        if (skipped)
+            return (`ran 0 tests under Miri and skipped ${skipped}, so the command selected nothing rather ` +
+                'than the crate having no tests Miri can run. Drop the test filter, or exclude tests ' +
+                'that need foreign C with `cfg(not(miri))` instead of `ignore`.');
+    }
     const slow = new Set([...log.matchAll(/ SLOW \[[^\]]*\] \([^)]*\) (.+)$/gm)].map((m) => m[1].trim()));
     if (slow.size)
         return (`has tests nextest marked slow, which CI's slower runners time out: ${[...slow].join(', ')}. ` +
@@ -16320,46 +16770,71 @@ async function median(file, since) {
     const estimate = await readFile(file, 'utf8')
         .then((text) => JSON.parse(text).median.point_estimate)
         .catch(() => NaN);
-    return estimate > 0 ? estimate : NaN;
+    return Number.isFinite(estimate) && estimate > 0 ? estimate : NaN;
 }
 /**
  * Judges each Criterion group measured since `since` by the ratio of its `rust` and `c` medians,
  * which may exceed 1 by at most `slowdownPercent`. A group with neither side fresh is an earlier
- * run's, left in the shared target directory.
+ * run's, left in the shared target directory. Saves the medians and percentage time differences
+ * before another run can overwrite them, and reports each group's ratio as its measurement.
  */
 async function judgeBenchmarks(dirs, since, slowdownPercent) {
-    const ratios = [];
+    const measurements = [];
     const halves = [];
     for (const dir of dirs) {
         const files = await readdir(dir, { recursive: true }).catch(() => []);
-        const names = new Set(files.map((f) => f.match(ESTIMATES)?.[1]).filter((n) => n !== undefined));
+        const names = new Set(files.flatMap((f) => f.match(ESTIMATES)?.[1] ?? []));
         for (const name of names) {
             const [c, rust] = await Promise.all(['c', 'rust'].map((impl) => median(join(dir, name, impl, 'new', 'estimates.json'), since)));
             if (c !== undefined && rust !== undefined)
-                ratios.push({ name, ratio: rust / c });
+                measurements.push({ name, c, rust, ratio: rust / c });
             else if (c !== undefined || rust !== undefined)
                 halves.push(name);
         }
     }
     if (halves.length)
-        return `measured only one of \`c\` and \`rust\` for: ${halves.sort().join(', ')}`;
-    if (!ratios.length)
-        return `measured no Criterion group with \`c\` and \`rust\` functions in ${dirs.join(' or ')}`;
-    const unreadable = ratios.filter((r) => Number.isNaN(r.ratio)).map((r) => r.name);
+        return { problem: `measured only one of \`c\` and \`rust\` for: ${halves.sort().join(', ')}` };
+    if (!measurements.length)
+        return {
+            problem: `measured no Criterion group with \`c\` and \`rust\` functions in ${dirs.join(' or ')}`,
+        };
+    const unreadable = measurements.filter((r) => !Number.isFinite(r.ratio)).map((r) => r.name);
     if (unreadable.length)
-        return `left unreadable Criterion estimates for: ${unreadable.join(', ')}`;
+        return { problem: `left unreadable Criterion estimates for: ${unreadable.join(', ')}` };
     const limit = 1 + slowdownPercent / 100;
-    const slow = ratios.filter((r) => r.ratio > limit).map((r) => `${r.name} ${r.ratio.toFixed(2)}x`);
-    if (slow.length)
-        return `is slower than C beyond ${limit.toFixed(2)}x: ${slow.join(', ')}`;
+    const slow = measurements
+        .filter((r) => r.ratio > limit)
+        .map((r) => `${r.name} ${r.ratio.toFixed(2)}x`);
+    const rows = measurements
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map(({ name, c, rust, ratio }) => {
+        const delta = Number(((ratio - 1) * 100).toFixed(2));
+        const label = name.replace(/[\\|`*_<>\[\]]/g, '\\$&').replace(/[\r\n]/g, ' ');
+        return `| ${label} | ${c.toPrecision(6)} | ${rust.toPrecision(6)} | ${delta > 0 ? '+' : ''}${delta.toFixed(2)}% |`;
+    });
+    return {
+        measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
+        problem: slow.length
+            ? `is too slow compared with C: ${slow.join(', ')}. Optimize the Rust and claim again.`
+            : undefined,
+        report: `### Microbenchmark results
+
+Criterion median point estimates from this candidate's benchmark check. These are microbenchmarks, not end-to-end speedups.
+
+| Benchmark | C median (ns) | Rust median (ns) | Δ time vs C |
+| --- | ---: | ---: | ---: |
+${rows.join('\n')}
+
+Δ time = 100 × (Rust / C − 1); negative means Rust took less time.`,
+    };
 }
 /**
  * The judges of Miri, mutation and benchmark checks in the workspace at `workspace`, where Rust may
  * be at most `slowdownPercent` slower than C.
  */
 const cargoJudges = (workspace, slowdownPercent) => ({
-    miri: ({ log }) => judgeMiri(log),
-    mutants: ({ log }) => judgeMutants(log),
+    miri: ({ log, check }) => ({ problem: judgeMiri(log, check.command) }),
+    mutants: ({ log }) => ({ problem: judgeMutants(log) }),
     bench: async ({ check, root }) => judgeBenchmarks(await criterionDirs(root, workspace), check.started, slowdownPercent),
 });
 /** What is missing to run and judge the checks: Cargo subcommands, and Cargo's metadata. */
@@ -16375,10 +16850,7 @@ async function missingCargoTools(root, workspace) {
  * passed to Criterion. Benchmarks a run skips leave stale results the judge ignores.
  */
 function benchFilter(command) {
-    const args = command
-        .match(/cargo bench\b([^;&|]*)/)?.[1]
-        .trim()
-        .split(/\s+/) ?? [];
+    const args = (command.match(/cargo bench\b([^;&|]*)/)?.[1] ?? '').trim().split(/\s+/);
     const valued = ['-p', '--package', '--manifest-path', '--features', '-F', '--profile'];
     for (let i = 0; i < args.length; i++) {
         if (args[i] === '--' || args[i] === '--bench' || args[i].startsWith('--bench='))
@@ -16431,9 +16903,106 @@ function isTestCommand(runners, command) {
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+/** Line coverage of the C being ported, read from the lcov tracefile a test run wrote. */
+/** Ranges listed per file before the report elides the rest; the tracefile holds them all. */
+const MAX_RANGES = 30;
+/**
+ * Each source file of an lcov tracefile, as it names it, with its hits per line. A file in several
+ * records, one per test, adds up its hits.
+ */
+function parseLcov(text) {
+    const files = new Map();
+    let current;
+    for (const line of text.split('\n')) {
+        if (line.startsWith('SF:')) {
+            const path = line.slice(3).trim();
+            current = files.get(path) ?? new Map();
+            files.set(path, current);
+        }
+        else if (line.startsWith('DA:') && current) {
+            const [number, hits] = line.slice(3).split(',').map(Number);
+            current.set(number, (current.get(number) ?? 0) + hits);
+        }
+        else if (line.startsWith('end_of_record'))
+            current = undefined;
+    }
+    return files;
+}
+/** `[1, 2, 3, 7]` as `1-3, 7`. */
+function lineRanges(lines) {
+    const ranges = [];
+    for (let i = 0; i < lines.length;) {
+        let j = i;
+        while (j + 1 < lines.length && lines[j + 1] === lines[j] + 1)
+            j++;
+        ranges.push(i === j ? `${lines[i]}` : `${lines[i]}-${lines[j]}`);
+        i = j + 1;
+    }
+    return ranges;
+}
+/**
+ * Judges a test run that wrote the lcov tracefile `info`: it must have written it since `since`,
+ * and covered every one of `sources`. Reports each source's coverage and the lines left uncovered,
+ * which the port then reads as the behavior no test pins.
+ */
+async function judgeCoverage(info, sources, since, root) {
+    const written = await stat(info).catch(() => undefined);
+    if (!written || written.mtimeMs < since)
+        return { problem: `wrote no fresh coverage to ${relative(root, info)}` };
+    // Tracefiles name sources by absolute path, which may run through a symlink the root does not.
+    const top = await realpath(root);
+    const files = new Map();
+    for (const [path, hits] of parseLcov(await readFile(info, 'utf8'))) {
+        const real = await realpath(resolve(root, path)).catch(() => resolve(root, path));
+        const key = relative(top, real);
+        const merged = files.get(key) ?? new Map();
+        files.set(key, merged);
+        for (const [line, n] of hits)
+            merged.set(line, (merged.get(line) ?? 0) + n);
+    }
+    const missing = sources.filter((s) => !files.get(s)?.size);
+    if (missing.length)
+        return { problem: `has no coverage of ${missing.join(', ')}: is it compiled into the module?` };
+    const rows = sources.map((s) => {
+        const lines = [...files.get(s)].sort(([a], [b]) => a - b);
+        const uncovered = lines.filter(([, n]) => n === 0).map(([line]) => line);
+        const covered = lines.length - uncovered.length;
+        const ranges = lineRanges(uncovered);
+        const listed = ranges.slice(0, MAX_RANGES).join(', ');
+        const more = ranges.length > MAX_RANGES ? ` and ${ranges.length - MAX_RANGES} more` : '';
+        return `| \`${s}\` | ${covered}/${lines.length} | ${((100 * covered) / lines.length).toFixed(1)}% | ${listed || 'none'}${more} |`;
+    });
+    return {
+        report: `### Flow test coverage
+
+Lines of the C being ported that the Python flow tests reach, from this candidate's coverage run.
+
+| File | Lines covered | Coverage | Uncovered lines |
+| --- | ---: | ---: | --- |
+${rows.join('\n')}`,
+    };
+}
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
 const TEST_GATE = '#[cfg(test)]';
 // Strings, char literals and comments are skipped whole, so a gate or brace in them does not count.
 const LITERAL = /b?r(#*)"[\s\S]*?"\1|"(\\.|[^"\\])*"|'(\\.|[^'\\])'|\/\/[^\n]*|\/\*[\s\S]*?\*\//y;
+function* code(text, start = 0) {
+    for (let i = start; i < text.length; i++) {
+        LITERAL.lastIndex = i;
+        if (LITERAL.test(text))
+            i = LITERAL.lastIndex - 1;
+        else
+            yield i;
+    }
+}
 /**
  * The code outside `#[cfg(test)]` items. Each gated item ends at its first top-level `;` or at the
  * `}` closing its first `{`; production code may follow it.
@@ -16441,55 +17010,39 @@ const LITERAL = /b?r(#*)"[\s\S]*?"\1|"(\\.|[^"\\])*"|'(\\.|[^'\\])'|\/\/[^\n]*|\
 function withoutTests(text) {
     let kept = '';
     let from = 0;
-    let gate = -1;
+    let gated = false;
     let depth = 0;
-    for (let i = 0; i < text.length; i++) {
-        LITERAL.lastIndex = i;
-        if (LITERAL.test(text)) {
-            i = LITERAL.lastIndex - 1;
-            continue;
-        }
-        if (gate < 0) {
+    for (const i of code(text)) {
+        if (!gated) {
             if (!text.startsWith(TEST_GATE, i))
                 continue;
             kept += text.slice(from, i);
-            gate = i;
-            depth = 0;
-            i += TEST_GATE.length - 1;
+            gated = true;
         }
         else if (text[i] === '{')
             depth++;
         else if ((text[i] === '}' && --depth === 0) || (text[i] === ';' && depth === 0)) {
-            gate = -1;
+            gated = false;
             from = i + 1;
         }
     }
-    return gate < 0 ? kept + text.slice(from) : kept;
+    return gated ? kept : kept + text.slice(from);
 }
 /**
  * The text inside the block each match of `header`, a global pattern ending at its `{`, opens.
  * Literals and comments are skipped, so their braces do not count.
  */
 function blockBodies(text, header) {
-    const found = [];
-    for (const m of text.matchAll(header)) {
+    return [...text.matchAll(header)].flatMap((m) => {
         const start = m.index + m[0].length;
         let depth = 1;
-        for (let i = start; i < text.length; i++) {
-            LITERAL.lastIndex = i;
-            if (LITERAL.test(text)) {
-                i = LITERAL.lastIndex - 1;
-                continue;
-            }
+        for (const i of code(text, start))
             if (text[i] === '{')
                 depth++;
-            else if (text[i] === '}' && --depth === 0) {
-                found.push(text.slice(start, i));
-                break;
-            }
-        }
-    }
-    return found;
+            else if (text[i] === '}' && --depth === 0)
+                return [text.slice(start, i)];
+        return [];
+    });
 }
 const countMatches = (text, pattern) => text.match(pattern)?.length ?? 0;
 /**
@@ -16497,45 +17050,82 @@ const countMatches = (text, pattern) => text.match(pattern)?.length ?? 0;
  * judged by whole words, so `testGeoFilterABI` counts and `capabilities` does not.
  */
 function namedForArtifact(name) {
-    const words = name
+    return name
         .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
         .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
         .toLowerCase()
-        .split('_');
-    return words.some((w) => ['contract', 'boundary', 'abi', 'compat'].includes(w));
+        .split('_')
+        .some((w) => ['contract', 'boundary', 'abi', 'compat'].includes(w));
 }
 /** Tests named for an artifact: Rust test functions, Python flow tests and C++ tests. */
 function artifactNamedTests(text) {
-    const names = [
-        ...text.matchAll(/#\[(\w+::)*(test|rstest)\b[^\]]*\]\s*(#\[[^\]]*\]\s*)*(async\s+)?fn\s+(\w+)/g),
-    ].map((m) => m[5]);
-    for (const m of text.matchAll(/\bdef\s+(test\w*)\s*\(/g))
-        names.push(m[1]);
-    for (const m of text.matchAll(/\bTEST(_F)?\s*\(\s*\w+\s*,\s*(\w+)\s*\)/g))
-        names.push(m[2]);
-    return names.filter(namedForArtifact).length;
+    return [
+        /#\[(\w+::)*(test|rstest)\b[^\]]*\]\s*(#\[[^\]]*\]\s*)*(async\s+)?fn\s+(\w+)/g,
+        /\bdef\s+(test\w*)\s*\(/g,
+        /\bTEST(_F)?\s*\(\s*\w+\s*,\s*(\w+)\s*\)/g,
+    ]
+        .flatMap((pattern) => [...text.matchAll(pattern)].map((m) => m.at(-1)))
+        .filter(namedForArtifact).length;
 }
 /** `debug_assert!`s outside the named assertion helpers that are meant to wrap them. */
 function bareAsserts(text) {
     let helper = false;
-    let count = 0;
-    for (const line of text.split('\n')) {
+    return text.split('\n').filter((line) => {
         const fn = line.match(/\bfn\s+(\w+)/)?.[1];
         if (fn)
             helper = /^(debug_)?assert_/.test(fn);
-        if (/\bdebug_assert(_eq|_ne)?!\s*\(/.test(line) && !helper)
-            count++;
-    }
-    return count;
+        return /\bdebug_assert(_eq|_ne)?!\s*\(/.test(line) && !helper;
+    }).length;
 }
 /** `# Safety` sections whose pre-conditions are not a numbered list. */
 function unnumberedSafetySections(text) {
     const sections = text.split(/^\s*\/\/\/\s*# Safety\s*$/m).slice(1);
     return sections.filter((rest) => {
         const docs = rest.split('\n').filter(Boolean);
-        const body = docs.slice(0, docs.findIndex((l) => !l.trim().startsWith('///')));
-        return !body.some((l) => /^\s*\/\/\/\s*\d+\./.test(l));
+        const end = docs.findIndex((l) => !l.trim().startsWith('///'));
+        return !docs.slice(0, end).some((l) => /^\s*\/\/\/\s*\d+\./.test(l));
     }).length;
+}
+/** A line of code that switches code off, or changes it, under Miri: `cfg` or `cfg_attr` on `miri`. */
+function excludesUnderMiri(line) {
+    const code = line.replace(/\/\/.*$/, '');
+    return /\bcfg(_attr)?!?\s*\(/.test(code) && /\bmiri\b/.test(code);
+}
+/**
+ * Miri exclusions with no comment naming Miri beside them, or directly above them past the
+ * attributes in between: nothing says why Miri cannot check that code.
+ */
+function unexplainedMiriExclusions(text) {
+    const lines = text.split('\n');
+    return lines.filter((line, i) => {
+        if (!excludesUnderMiri(line) || /\/\/.*\bmiri\b/i.test(line))
+            return false;
+        let j = i - 1;
+        while (j >= 0 && /^\s*#!?\[/.test(lines[j]))
+            j--;
+        for (; j >= 0 && /^\s*\/\//.test(lines[j]); j--)
+            if (/\bmiri\b/i.test(lines[j]))
+                return false;
+        return true;
+    }).length;
+}
+/**
+ * The Miri exclusions a change adds to `layout`'s Rust, for reviewers to judge: Miri checks
+ * none of the code they switch off.
+ */
+function miriExclusionNote(layout, files) {
+    const added = files
+        .filter((f) => f.path.startsWith(layout.workspace) && f.path.endsWith('.rs'))
+        .flatMap((f) => f.added.filter(excludesUnderMiri).map((l) => `- \`${f.path}\`: \`${l.trim()}\``));
+    if (!added.length)
+        return;
+    return `## Miri exclusions this stage adds
+
+Miri checks none of the code each one switches off. Check that the comment beside it says why
+Miri cannot run that code and that the reason holds: one that only saves time, where smaller
+inputs under \`cfg(miri)\` would do, or that hides undefined behavior, is a finding.
+
+${added.join('\n')}`;
 }
 /** The house rules of any Rust a port adds, as far as a pattern catches them. */
 function rustHouseRules(layout) {
@@ -16574,6 +17164,12 @@ function rustHouseRules(layout) {
             message: 'adds C ABI items to a pure crate; they belong in its FFI crate',
         },
         {
+            // Tests included: an excluded test is code Miri never checks.
+            applies: rust,
+            count: unexplainedMiriExclusions,
+            message: 'adds a Miri exclusion without a comment beside or above it saying why Miri cannot run that code',
+        },
+        {
             // Declarations only: tests may still define stubs for C symbols they do not exercise.
             applies: (path) => layout.isPure(path) && layout.isTest(path),
             count: (text) => countMatches(text, /\bextern\s+"C"\s*\{/g),
@@ -16592,6 +17188,7 @@ function rustHouseRules(layout) {
  */
 /** What a port of a C module to Rust adds: plan fields, the swap's completeness, its reviewers. */
 const SOURCES = /\.(c|h|cpp|cc|hpp|rs)$/;
+const C_TESTS = /\.(c|cpp|cc)$/;
 /**
  * Functions a C header declares: a name with a return type before it, either type words or a
  * macro call on the same line such as `arrayof(char**)`. Column-zero macro calls such as
@@ -16609,24 +17206,52 @@ function headerFunctions(header) {
     return [...code.matchAll(pattern)].map((m) => m[1]);
 }
 /**
+ * Tests a C or C++ file defines: gtest's `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST` and
+ * `TYPED_TEST_P` as `Suite.name`, and a C test by the function its `TESTFUNC` or minunit's
+ * `MU_RUN_TEST` registers. Mentions of a name in comments or other tests are not definitions.
+ */
+function cTests(text) {
+    const gtest = /^\s*(?:TYPED_TEST(?:_P)?|TEST(?:_[FP])?)\(\s*(\w+)\s*,\s*(\w+)\s*\)/gm;
+    const ctest = /^\s*(?:TESTFUNC|MU_RUN_TEST)\(\s*(\w+)\s*\)/gm;
+    return [
+        ...[...text.matchAll(gtest)].map((m) => `${m[1]}.${m[2]}`),
+        ...[...text.matchAll(ctest)].map((m) => m[1]),
+    ];
+}
+/**
  * What a port's plan gets wrong: a module without sources and headers, symbols missing or
- * invented against the headers on the base branch, tests named for their artifact, filtered
+ * invented against the headers on the base branch, replaced tests the base branch lacks, outside
+ * the swap's paths or covered by no cited test, tests named for their artifact, filtered
  * benchmarks, missing Cargo tools, and paths spanning several crates.
  */
 async function checkPortPlan(plan, stages, o) {
     const errors = [];
+    const nonblank = (v) => typeof v === 'string' && v.trim();
     if (!plan.module?.some((p) => p?.endsWith?.('.c')) || !plan.module.some((p) => p.endsWith('.h')))
         errors.push('module needs the C files being ported: sources and headers');
     if (!plan.symbols?.length)
         errors.push('symbols needs every function the headers declare');
     for (const [i, s] of (plan.symbols ?? []).entries())
-        if (![s?.c, s?.rust].every((v) => typeof v === 'string' && v.trim()))
-            errors.push(`symbols[${i}] needs c and rust`);
-    for (const t of citedTests(plan, stages.at(-1).name))
-        if (namedForArtifact(t.name))
-            errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
+        if (!nonblank(s?.c) ||
+            !nonblank(s?.rust ?? s?.retired) ||
+            (s?.rust !== undefined && s?.retired !== undefined))
+            errors.push(`symbols[${i}] needs c and exactly one of rust or a retired reason`);
+    const swap = stages.at(-1).name;
+    const cited = citedTests(plan, swap);
+    if (!Array.isArray(plan.replacedTests))
+        errors.push('replacedTests is required, even if empty');
+    for (const [i, r] of (plan.replacedTests ?? []).entries()) {
+        if (!nonblank(r?.path) ||
+            !nonblank(r?.name) ||
+            !cited.some((t) => t.path === r?.by?.path && t.name === r?.by?.name))
+            errors.push(`replacedTests[${i}] needs path, name and by, a test the contract or divergences cite`);
+        else if (filesOutside([r.path], plan.stages[swap]?.paths ?? []).length)
+            errors.push(`replacedTests[${i}]: ${swap} may not change ${r.path}; add it to its paths`);
+    }
+    for (const t of cited.filter((t) => namedForArtifact(t.name)))
+        errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
     for (const { name } of stages) {
-        const filter = benchFilter(plan.stages[name].checks.find((c) => c.kind === 'bench')?.command ?? '');
+        const filter = benchFilter(plan.stages[name].checks.flat().find((c) => c.kind === 'bench')?.command ?? '');
         if (filter)
             errors.push(`${name} bench check filters the benchmarks (${filter}); run them all`);
     }
@@ -16649,6 +17274,11 @@ async function checkPortPlan(plan, stages, o) {
         errors.push(`symbols leaves out ${unmapped.join(', ')}`);
     if (unknown.length)
         errors.push(`symbols names undeclared ${unknown.join(', ')}`);
+    for (const r of plan.replacedTests) {
+        const text = await o.vcs.readFileAt(o.base, r.path);
+        if (text === undefined || !cTests(text).includes(r.name))
+            errors.push(`replacedTests names ${r.path}::${r.name}, which ${plan.baseBranch} lacks`);
+    }
     const files = await o.vcs.listFiles(o.base);
     for (const { name } of stages)
         errors.push(...multiCratePaths(plan.stages[name].paths, files));
@@ -16659,10 +17289,15 @@ const describePortPlan = (plan, swap) => `### What replaces each C function
 
 The C being ported, ${plan.module.map((p) => `\`${p}\``).join(', ')}, is in the working tree until \`${swap}\` deletes it.
 
-${plan.symbols.map((s) => `- \`${s.c}\`: \`${s.rust}\``).join('\n')}`;
+${plan.symbols.map((s) => `- \`${s.c}\`: ${s.retired !== undefined ? `retired — ${s.retired}` : `\`${s.rust}\``}`).join('\n')}
+
+### C tests the swap replaces
+
+${(plan.replacedTests ?? []).map((r) => `- \`${r.path}::${r.name}\`: by \`${r.by.path}::${r.by.name}\``).join('\n') || 'None.'}`;
 /**
- * What the swap leaves undone: a Rust replacement or generated export missing, a module file
- * left, an export no production code calls, or Rust outside the FFI crate without a mutants check.
+ * What the swap leaves undone: a Rust replacement or generated export missing, a module file or
+ * replaced test left, a C test deleted that the plan does not replace, an export no production
+ * code calls, or Rust outside the FFI crate without a mutants check.
  * A C definition left elsewhere fails to link against the Rust export of its name. The candidate
  * is the clean checkout at `root`.
  */
@@ -16672,38 +17307,73 @@ async function checkSwap(layout, o) {
     const read = fileReader(o.root);
     // Exports are not mutation candidates, but other Rust the swap adds is.
     const pure = o.files.map((f) => f.path).filter((f) => layout.isPure(f) && !layout.isTest(f));
-    if (pure.length && !o.plan.stages[o.stage].checks.some((c) => c.kind === 'mutants'))
+    if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
         problems.push(`${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`);
     const headers = tracked.filter((f) => f.startsWith(layout.headers));
+    // A retired function counts as exported only where declared, not where a comment names it.
+    const declared = new Set();
+    for (const f of headers)
+        for (const name of headerFunctions(await read(f)))
+            declared.add(name);
     for (const s of o.plan.symbols) {
+        if (s.retired !== undefined) {
+            if (declared.has(s.c))
+                problems.push(`retired function ${s.c} is still exported in a generated header`);
+            continue;
+        }
         if (!(await definesRust(layout, tracked, read, s.rust)))
             problems.push(`${s.rust}, which replaces ${s.c}, is not defined`);
-        if (!(await anyFileMatches(headers, read, wholeWord(s.c))))
+        // A replacement may be kept as a static inline shim or a macro, which declare no function.
+        if (!(await filesMatching(headers, read, wholeWord(s.c))).length)
             problems.push(`no generated header exports ${s.c}`);
     }
     for (const path of o.plan.module)
         if (tracked.includes(path))
             problems.push(`${path} still exists; the swap deletes the module, headers included`);
+    // A plan made before replacedTests existed replaces none.
+    const replaced = o.plan.replacedTests ?? [];
+    for (const r of replaced)
+        if (tracked.includes(r.path) && cTests(await read(r.path)).includes(r.name))
+            problems.push(`${r.path}::${r.name} is still defined; the swap deletes it for ${r.by.path}::${r.by.name}`);
+    for (const t of deletedCTests(layout, o.files))
+        if (!replaced.some((r) => r.path === t.path && r.name === t.name))
+            problems.push(`${t.path}::${t.name} is deleted, but replacedTests does not name the test replacing it`);
     for (const name of await orphanedExports(layout, o.files, tracked, read))
         problems.push(`${name} is exported, but no production code calls it: delete it, and point any test ` +
             'that calls it at the Rust API');
     return problems;
 }
+/**
+ * The C and C++ tests a diff deletes: definitions it removes and does not add back, as a
+ * rewritten one would be. Only the swap may delete them, each listed in `replacedTests`.
+ */
+function deletedCTests(layout, files) {
+    return files
+        .filter((f) => layout.isTest(f.path) && C_TESTS.test(f.path))
+        .flatMap((f) => {
+        const added = new Set(cTests(f.added.join('\n')));
+        return cTests(f.removed.join('\n'))
+            .filter((name) => !added.has(name))
+            .map((name) => ({ path: f.path, name }));
+    });
+}
 /** Reads files of the checkout at `root` once each. */
 function fileReader(root) {
     const texts = new Map();
+    const load = (path) => readFile(join(root, path), 'utf8').catch(() => '');
     return (path) => {
         if (!texts.has(path))
-            texts.set(path, readFile(join(root, path), 'utf8').catch(() => ''));
+            texts.set(path, load(path));
         return texts.get(path);
     };
 }
 const wholeWord = (pattern) => new RegExp(`(?<!\\w)(?:${pattern})(?!\\w)`);
-async function anyFileMatches(paths, read, pattern) {
+async function filesMatching(paths, read, pattern) {
+    const hits = [];
     for (const path of paths)
         if (pattern.test(await read(path)))
-            return true;
-    return false;
+            hits.push(path);
+    return hits;
 }
 /**
  * Whether the crate a Rust path starts with defines each item after it, so `geo::RadiusFilter::new`
@@ -16711,24 +17381,13 @@ async function anyFileMatches(paths, read, pattern) {
  */
 async function definesRust(layout, tracked, read, path) {
     const [crate, ...items] = path.split('::');
-    const named = new RegExp(`^name = "${crate}"`, 'm');
-    let manifest;
-    for (const f of tracked)
-        if (f.startsWith(layout.workspace) && f.endsWith('Cargo.toml') && named.test(await read(f))) {
-            manifest = f;
-            break;
-        }
+    const manifests = tracked.filter((f) => f.startsWith(layout.workspace) && f.endsWith('Cargo.toml'));
+    const [manifest] = await filesMatching(manifests, read, new RegExp(`^name = "${crate}"`, 'm'));
     if (!manifest || !items.length)
         return false;
     const dir = manifest.replace(/Cargo\.toml$/, '');
     const inCrate = tracked.filter((f) => f.startsWith(dir));
-    const files = async (pattern) => {
-        const hits = [];
-        for (const f of inCrate)
-            if (wholeWord(pattern).test(await read(f)))
-                hits.push(f);
-        return hits;
-    };
+    const files = (pattern) => filesMatching(inCrate, read, wholeWord(pattern));
     for (const item of items.slice(0, -1))
         if (!(await files(`(struct|enum|trait|type|mod) ${item}`)).length)
             return false;
@@ -16760,14 +17419,14 @@ async function orphanedExports(layout, files, tracked, read) {
     const exported = new Set();
     for (const path of tracked.filter((f) => f.endsWith('.rs'))) {
         const lines = (await read(path)).split('\n');
-        for (const [i, line] of lines.entries())
-            if (line.includes('#[unsafe(no_mangle)]'))
-                for (const m of lines
-                    .slice(i, i + 5)
-                    .join('\n')
-                    .matchAll(/\bfn\s+(\w+)/g))
-                    if (touched.has(m[1]))
-                        exported.add(m[1]);
+        for (const [i, line] of lines.entries()) {
+            if (!line.includes('#[unsafe(no_mangle)]'))
+                continue;
+            const window = lines.slice(i, i + 5).join('\n');
+            for (const [, fn] of window.matchAll(/\bfn\s+(\w+)/g))
+                if (touched.has(fn))
+                    exported.add(fn);
+        }
     }
     const callers = tracked.filter((f) => SOURCES.test(f) && !f.startsWith(layout.headers) && !layout.isTest(f));
     const result = [];
@@ -16775,15 +17434,10 @@ async function orphanedExports(layout, files, tracked, read) {
         const named = wholeWord(name);
         const call = (line) => named.test(line) && !/^(\/\/|\/?\*)/.test(line.trim()) && !/\bfn\s/.test(line);
         let used = false;
-        for (const path of callers) {
+        for (const path of await filesMatching(callers, read, named)) {
             const text = await read(path);
-            if (!named.test(text))
-                continue;
             // A Rust file's own `#[cfg(test)]` items are tests too.
-            if ((path.endsWith('.rs') ? withoutTests(text) : text).split('\n').some(call)) {
-                used = true;
-                break;
-            }
+            used ||= (path.endsWith('.rs') ? withoutTests(text) : text).split('\n').some(call);
         }
         if (!used)
             result.push(name);
@@ -16791,12 +17445,15 @@ async function orphanedExports(layout, files, tracked, read) {
     return result;
 }
 /**
- * The reviewers of a C-to-Rust port: correctness against the plan, and idiomatic Rust checked
- * against `guides` rule by rule, citing `ruleFiles`.
+ * The reviewers of the `stages` that write Rust: correctness against the plan, and idiomatic Rust
+ * checked against `guides` rule by rule, citing `ruleFiles`. Before any stage is built, each
+ * challenges the plan's ownership boundaries, which a stage review against the plan would
+ * otherwise take as given.
  */
-const portReviewers = (guides, ruleFiles) => [
+const portReviewers = (guides, ruleFiles, stages) => [
     {
         name: 'Correctness',
+        stages,
         instructions: `Review correctness against the plan: its contract, its divergences from C, what
 replaces each C function, the stage's deliverable and the recorded interfaces. C behavior the
 contract does not list may change, provided the plan lists the divergence.
@@ -16814,9 +17471,17 @@ At the FFI boundary, check every pointer for three things separately, because on
 another: initialization (writable memory may be uninitialized, so write through the raw pointer
 instead of making a reference to it), aliasing (no reference may overlap another live one or
 outlive what it points to), and ownership (who frees it, with which allocator, exactly once).`,
+        plan: `Challenge who owns what across the C boundary:
+- Every foreign resource the Rust holds, such as a C allocation or a handle a C library creates
+  and deletes: which Rust type owns it, so that its Drop releases it exactly once on every path,
+  a panic unwinding through the caller included. Creating and deleting it by hand at call sites,
+  or leaving its owner to a later stage while earlier code already holds it, is a finding.
+- Every API that takes or returns C strings or buffers: it exposes the logical length, terminator
+  excluded, so no caller subtracts one. A slice or length that includes the NUL is a finding.`,
     },
     {
         name: 'Idiomatic Rust',
+        stages,
         instructions: `Review only the Rust: idiomatic, small, readable code, documentation and tests.
 Make two passes. First bugs and bloat, which matter most: look hardest for code the stage does
 not need, and give each such finding a deletion patch. Then design and house style: go through
@@ -16825,6 +17490,16 @@ line of the rule a finding breaks, in ${ruleFiles}. Matters of taste cite no rul
 A property test must state an invariant the implementation does not spell out, such as a round
 trip, an ordering, or agreement with a simpler model. One that restates the implementation's
 expression proves nothing: give it a deletion patch.`,
+        plan: `Challenge where the code will live:
+- Benchmarks, tests and production use one reusable, safe implementation. A benchmark or test
+  that sets up the C or a foreign resource by hand, with its own unsafe calls, duplicates what
+  production needs and leaves the production path untested: a finding.
+- Pure logic stays in the pure crate, free of C types; creating, calling and releasing C lives in
+  one safe wrapper at the C boundary. Moving ownership into the pure crate, or a trait with a
+  single implementation standing in for a backend, is a finding: use the concrete type.
+- Every deferral, something a stage leaves to a later one, says why it cannot be done earlier,
+  and the PR body of the stage that defers it names what is deferred and to which stage. An
+  unjustified deferral, or one a PR body hides, is a finding.`,
     },
 ];
 
@@ -16836,6 +17511,7 @@ expression proves nothing: give it a deletion patch.`,
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+/** Everything specific to RediSearch: its layout, checks, CI and house rules. */
 /** The Cargo workspace the Rust lives in. */
 const WORKSPACE = 'src/redisearch_rs/';
 const RULE_FILES = '`.skills/`, CLAUDE.md or AGENTS.md';
@@ -16844,8 +17520,20 @@ const GUIDES = 'the generated-code smells and the house rules in .skills/rust-re
     '.skills/rust-tests-guidelines and .skills/rust-docs-guidelines';
 /** How much slower than C, in percent, Rust may be in any benchmark. */
 const SLOWDOWN_PERCENT = 5;
+/** Where `./build.sh RUN_PYTEST COV=1` writes the flow tests' lcov tracefile. */
+const FLOW_COVERAGE = 'bin/flow_standalone.info';
+/** What makes a flow test run measure coverage. */
+const COVERAGE_RUN = /(^|\s)COV=1(\s|$)/i;
+/** What makes a flow test run cover part of the suite; build.sh reads arguments in any case. */
+const SUBSET_RUN = /(^|\s)(TEST=|QUICK=1(\s|$))/i;
+const FLOW_RUN = /\bRUN_PYTEST\b/i;
+const SELECTED_RUN = /(^|\s)TEST=/i;
+/** Whichever nightly rustup has, which may lack Miri, instead of the one `.rust-nightly` pins. */
+const UNPINNED_NIGHTLY = /\+nightly(?![-\w])/;
+/** Only package selection belongs to the plan; runner parallelism belongs to the plugin. */
+const MIRI_COMMAND = /^cd src\/redisearch_rs\s*&&\s*cargo \+\$\(cat \.\.\/\.\.\/\.rust-nightly\) miri nextest run(?: -p [\w-]+)+$/;
 const RELEASE_NOTES = /^- \[([ x])\] This PR (requires|does not require) release notes/gim;
-// Miri runs in every stage, because nothing tells reliably whether a change reaches `unsafe` code.
+// Miri runs in every stage that writes Rust, because nothing tells reliably whether a change reaches `unsafe` code.
 // cargo mutants skips `unsafe extern` functions, so only a swap that adds other Rust needs it.
 // CI's lint job also checks formatting, which `make lint` does not.
 const LINT = [
@@ -16912,10 +17600,35 @@ const RULES = [
     },
 ];
 const RUNNERS = ['cargo test', 'cargo nextest run', './build.sh RUN_*'];
-/** A port lands as two stacked PRs: the Rust, then the swap that deletes the C. */
+/** Reviews the stage that pins the C's behavior before any Rust is written. */
+const FLOW_TESTS_REVIEWER = {
+    name: 'Flow tests',
+    stages: ['coverage'],
+    instructions: `Review a stage that changes no reachable behavior: it adds Python flow tests
+reaching C the tests left uncovered, and replaces unreachable defensive C with assertions, so the
+port that follows keeps every behavior a test pins. Go through .skills/write-flow-tests and the
+assertion rules of .skills/improve-flow-coverage rule by rule, checking the diff against each.
+A test must assert what the command returns: a reply, an error, the results. A test that only
+executes lines, or repeats an existing test, breaks .skills/write-flow-tests: cite the rule's
+line, since a deletion patch of a test is never confirmed. An assertion must guard a state no
+command can reach. One that an FT.* command, a cluster or coordinator run, a disk-only path or
+the C module API can reach turns an error into a crash, and into undefined behavior in release
+builds, where assertions compile out: its repro is a flow test that reaches it, which crashes the
+debug build. The coverage measures standalone runs only, so code it shows uncovered may still run
+in a cluster. A guard that frees resources, such as after a failed allocation, keeps its cleanup
+under an LCOV exclusion. Any other change to the C is a defect of this stage.`,
+};
+/**
+ * A port lands as three stacked PRs: the flow tests that pin the C, the Rust, then the swap that
+ * deletes the C.
+ */
 const profile = {
     name: 'rust-port',
+    checkGroups: [['fmt', 'lint', 'clippy'], ['test', 'mutants'], ['miri'], ['bench']],
+    checkEnv: { NEXTEST_TEST_THREADS: String(availableParallelism()) },
     stages: [
+        // A coverage run is a debug build, so the assertions the stage adds hold under every flow test.
+        { name: 'coverage', checks: { test: ['RUN_PYTEST', 'COV=1'] } },
         {
             name: 'rust',
             checks: {
@@ -16944,17 +17657,56 @@ const profile = {
     ruleFiles: RULE_FILES,
     testRunners: RUNNERS,
     isTestCommand: (command) => isTestCommand(RUNNERS, command),
-    judges: cargoJudges(WORKSPACE, SLOWDOWN_PERCENT),
-    reviewers: portReviewers(GUIDES, RULE_FILES),
+    judges: {
+        ...cargoJudges(WORKSPACE, SLOWDOWN_PERCENT),
+        // Only the sources still in the checkout: the swap deletes them.
+        test: ({ check, root, plan }) => {
+            const sources = plan.module.filter((p) => p.endsWith('.c') && existsSync(join(root, p)));
+            return COVERAGE_RUN.test(check.command) && sources.length
+                ? judgeCoverage(join(root, FLOW_COVERAGE), sources, check.started, root)
+                : {};
+        },
+    },
+    reviewers: [FLOW_TESTS_REVIEWER, ...portReviewers(GUIDES, RULE_FILES, ['rust', 'swap'])],
     checkPlan: async (plan, o) => [
         ...Object.entries(plan.stages).flatMap(([s, { body }]) => releaseNoteErrors(body).map((e) => `${s} body ${e}`)),
+        // Coverage of a subset of the flow tests reads as gaps the full suite does not have.
+        ...plan.stages.coverage.checks
+            .flat()
+            .filter((c) => c.kind === 'test' && SUBSET_RUN.test(c.command))
+            .map(() => 'coverage test check selects flow tests with TEST= or QUICK=1; run them all'),
+        ...Object.entries(plan.stages).flatMap(([s, { checks }]) => checks
+            .flat()
+            .flatMap((c) => [
+            ...(c.kind === 'miri' && !MIRI_COMMAND.test(c.command)
+                ? [
+                    `${s} miri check must select packages only: cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p <crate>; the plugin sets parallelism`,
+                ]
+                : []),
+            ...(UNPINNED_NIGHTLY.test(c.command)
+                ? [`${s} ${c.kind} check runs +nightly; run the toolchain .rust-nightly pins`]
+                : []),
+            ...(s !== 'coverage' && COVERAGE_RUN.test(c.command)
+                ? [`${s} ${c.kind} check measures coverage with COV=1, which only coverage needs`]
+                : []),
+            ...(s === 'rust' && FLOW_RUN.test(c.command) && !SELECTED_RUN.test(c.command)
+                ? [
+                    `rust ${c.kind} check runs every flow test; select the ones the plan cites with TEST=`,
+                ]
+                : []),
+        ])),
+        // At `coverage` a test runs against the C, so it cannot show the Rust's divergent behavior.
+        ...plan.divergences.flatMap((d, i) => d.test.stage === 'coverage' ? [`divergences[${i}] test must be cited at rust or later`] : []),
         ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE })),
     ],
     checkClaim: async (o) => [
         ...multiCratePaths(o.plan.stages[o.stage].paths, await o.vcs.listFiles(o.candidate)),
-        ...(o.stage === 'swap' ? await checkSwap(layout, o) : []),
+        ...(o.stage === 'swap'
+            ? await checkSwap(layout, o)
+            : deletedCTests(layout, o.files).map((t) => `${t.path}::${t.name} is deleted; only swap deletes C tests, as replacedTests`)),
     ],
     describePlan: (plan) => describePortPlan(plan, 'swap'),
+    describeChange: (files) => miriExclusionNote(layout, files),
 };
 
 /*
@@ -16976,17 +17728,82 @@ function threadID(id) {
 }
 /** Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`. */
 function ampHost(amp, name) {
+    const pending = new Map();
+    amp.registerTool({
+        name: 'submit_review',
+        description: 'Submit findings for your pending review, or a verdict for a pending dispute. Invalid input throws so you can correct it and submit again.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                findings: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            stage: { type: 'string' },
+                            location: { type: 'string' },
+                            scenario: { type: 'string' },
+                            correction: { type: 'string' },
+                            refs: {
+                                type: 'array',
+                                items: {
+                                    type: 'object',
+                                    properties: {
+                                        path: { type: 'string' },
+                                        line: { type: 'integer', minimum: 1 },
+                                        test: { type: 'string' },
+                                    },
+                                    required: ['path'],
+                                },
+                            },
+                            repro: {
+                                type: 'object',
+                                properties: Object.fromEntries(['path', 'test', 'command', 'patch'].map((key) => [key, { type: 'string' }])),
+                                required: ['path', 'test', 'command', 'patch'],
+                            },
+                            deletion: {
+                                type: 'object',
+                                properties: { patch: { type: 'string' } },
+                                required: ['patch'],
+                            },
+                        },
+                        required: ['location', 'scenario', 'correction', 'refs'],
+                    },
+                },
+                accept: { type: 'boolean' },
+                exercised: { type: 'boolean' },
+                reason: { type: 'string' },
+            },
+        },
+        execute: async (input, ctx) => {
+            const review = pending.get(ctx.thread.id);
+            if (!review)
+                throw new Error('This thread has no pending review');
+            review.submit(input);
+            return 'Review submitted.';
+        },
+    });
+    amp.on('agent.end', (event) => {
+        const review = pending.get(event.thread.id);
+        if (review?.end(event.status))
+            return {
+                action: 'continue',
+                userMessage: 'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
+                maxContinuations: 1,
+            };
+    });
     return {
         threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
         toolName: (operation) => `port_${operation}`,
-        async startThread({ parent, labels, role }) {
-            const agent = role
-                ? amp.createAgent({
-                    extends: 'high',
-                    instructions: role,
-                    tools: { include: ['Read', 'Grep', 'glob'], exclude: ['tool_search', 'code_exec'] },
-                })
-                : await amp.threads.get(threadID(parent)).agent();
+        async startReviewer({ parent, labels, role }) {
+            const agent = amp.createAgent({
+                model: 'anthropic/claude-opus-5-5',
+                instructions: role,
+                tools: {
+                    include: ['Read', 'Grep', 'glob', 'submit_review'],
+                    exclude: ['tool_search', 'code_exec'],
+                },
+            });
             const child = await agent.createThread({ parentThreadID: threadID(parent) });
             // Amp generates thread titles itself; labels are what a plugin can set to name the reviewer.
             await child.addLabels([name, ...labels]).catch(() => { });
@@ -16997,19 +17814,78 @@ function ampHost(amp, name) {
                 .get(threadID(thread))
                 .appendUserMessage({ type: 'user-message', content: message });
         },
-        async ask(thread, message, { signal, timeoutMs }) {
+        async ask(thread, message, { signal, timeoutMs, validate, }) {
+            signal.throwIfAborted();
+            if (pending.has(thread))
+                throw new Error(`A review is already pending for ${thread}`);
             const child = amp.threads.get(threadID(thread));
-            const cancel = () => void child.cancel().catch(() => { });
+            let reject;
+            let timer;
+            const response = new Promise((resolve, fail) => {
+                reject = fail;
+                function deadline(ms, reason) {
+                    clearTimeout(timer);
+                    timer = setTimeout(() => fail(new Error(reason)), ms);
+                }
+                let nudged = false;
+                let submitted;
+                pending.set(thread, {
+                    submit(input) {
+                        if (submitted)
+                            throw new Error('This review has already been submitted');
+                        submitted = { value: validate(input) };
+                        deadline(120_000, 'Reviewer submitted but its turn did not end');
+                    },
+                    end(status) {
+                        if (submitted && status === 'done') {
+                            resolve(submitted.value);
+                            return false;
+                        }
+                        if (status !== 'done' || nudged) {
+                            fail(new Error(`Reviewer ended ${status} without submit_review`));
+                            return false;
+                        }
+                        nudged = true;
+                        deadline(120_000, 'Reviewer did not submit after its nudge');
+                        return true;
+                    },
+                });
+                deadline(timeoutMs, 'Reviewer submission timed out');
+            });
+            const cancel = () => reject(signal.reason);
             signal.addEventListener('abort', cancel, { once: true });
-            // An abort while the thread was being created or looked up fired before the listener.
-            if (signal.aborted)
-                cancel();
-            const response = child.waitForResponse({ timeoutMs });
-            response.catch(() => { }); // Observed below; this keeps an early failure from going unhandled.
-            await child.appendUserMessage({ type: 'user-message', content: message });
-            const reply = await response.finally(() => signal.removeEventListener('abort', cancel));
-            return reply.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+            try {
+                void child.appendUserMessage({ type: 'user-message', content: message }).catch(reject);
+                return await response;
+            }
+            catch (error) {
+                await child.cancel().catch(() => { });
+                throw error;
+            }
+            finally {
+                clearTimeout(timer);
+                pending.delete(thread);
+                signal.removeEventListener('abort', cancel);
+            }
         },
+    };
+}
+const digest = async (file) => createHash('sha1')
+    .update(await readFile(file))
+    .digest('hex')
+    .slice(0, 10);
+/**
+ * Why the operations must wait, once the checkout's build of the plugin is no longer the one
+ * running, as after the worker checks out a revision with another plugin: the policies the worker
+ * reads would then describe gates the running code does not have.
+ */
+function pluginDrift(bundle, debug) {
+    const loaded = digest(bundle).then((hash) => (debug(`plugin loaded: ${hash}`), hash), () => undefined);
+    return async () => {
+        const running = await loaded;
+        const current = await digest(bundle).catch(() => 'none');
+        if (running && current !== running)
+            return `The plugin build in the checkout (${current}) is not the one running (${running}). Have the plugin reloaded from the checkout, then call again.`;
     };
 }
 function plugin (amp) {
@@ -17029,22 +17905,21 @@ function plugin (amp) {
         saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
         disposed: disposed.signal,
     });
-    // Names the running build, so a fix can be confirmed loaded before a retry.
-    readFile(fileURLToPath(import.meta.url))
-        .then((code) => port.debug(`plugin loaded: ${createHash('sha1').update(code).digest('hex').slice(0, 10)}`))
-        .catch(() => { });
+    const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
     for (const operation of port.operations)
         amp.registerTool({
             name: threads.toolName(operation.name),
             description: operation.description,
             inputSchema: operation.schema,
-            execute: (input, ctx) => operation.run(input, ctx.thread.id, ctx.signal),
+            execute: async (input, ctx) => {
+                const problem = await drift();
+                if (problem)
+                    throw new Error(problem);
+                return operation.run(input, ctx.thread.id, ctx.signal);
+            },
         });
-    amp.registerCommand('grant', {
-        title: 'Grant assessments',
-        category: profile.name,
-        description: 'Operator-only budget grant',
-    }, async (ctx) => {
+    const command = (id, title, description, run) => amp.registerCommand(id, { title, category: profile.name, description }, run);
+    command('grant', 'Grant assessments', 'Operator-only budget grant', async (ctx) => {
         const summary = await port.summary();
         if (!summary)
             return ctx.ui.notify(`No ${profile.name} job in this checkout`);
@@ -17056,6 +17931,30 @@ function plugin (amp) {
         if (amount > 0)
             await port.grant(amount, amp.system.user?.email ?? 'unknown');
     });
+    command('settle', 'Settle a disputed finding', 'Operator-only ruling on a no-change a reviewer rejected or could not judge', async (ctx) => {
+        const disputes = await port.disputes();
+        if (!disputes.length)
+            return ctx.ui.notify('No finding awaits a ruling');
+        const title = await ctx.ui.select({
+            title: 'Which disputed finding?',
+            options: disputes.map((d) => d.title),
+            requireHuman: true,
+        });
+        const chosen = disputes.find((d) => d.title === title);
+        if (!chosen)
+            return;
+        const DISMISS = 'Dismiss: close it as no-change';
+        const ruling = await ctx.ui.select({
+            title: `Rule on ${chosen.id}`,
+            message: chosen.details,
+            options: [DISMISS, 'Uphold: the worker must fix it'],
+            requireHuman: true,
+        });
+        if (!ruling)
+            return;
+        const by = amp.system.user?.email ?? 'an operator';
+        await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
+    });
     amp.on('agent.start', async (event) => {
         const content = await port.startTurn(event.thread.id);
         return content ? { message: { content, display: true } } : {};
@@ -17064,12 +17963,16 @@ function plugin (amp) {
         if (event.status !== 'done')
             return;
         const next = await port.endTurn(event.thread.id);
-        if (next && 'stop' in next)
-            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}`).catch(() => { });
+        if (next && 'stop' in next) {
+            const settle = (await port.disputes()).length
+                ? ` Rule with ${profile.name}: Settle a disputed finding.`
+                : '';
+            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${settle}`).catch(() => { });
+        }
         // The progress check is the bound; Amp's default cap of 5 would stop a healthy job.
         if (next)
             return { action: 'continue', userMessage: next.continue, maxContinuations: 1000 };
     });
 }
 
-export { ampHost, plugin as default };
+export { ampHost, plugin as default, pluginDrift };

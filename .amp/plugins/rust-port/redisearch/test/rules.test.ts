@@ -15,13 +15,7 @@ import { CRATE_LINTS, profile, RULES } from '../profile.ts';
 const FFI = 'src/redisearch_rs/c_entrypoint/geo_ffi/src/lib.rs';
 const PURE = 'src/redisearch_rs/geo/src/filter.rs';
 const rules = (path: string, before: string | undefined, after: string) =>
-  ruleViolations(RULES, path, before, after).map((v) =>
-    v
-      .slice(path.length + 1)
-      .split(' ')
-      .slice(0, 3)
-      .join(' '),
-  );
+  ruleViolations(RULES, path, before, after).map((v) => v.split(' ', 4).slice(1).join(' '));
 
 test('a rule is a ratchet: only violations the change adds count', () => {
   const old = 'let a = x.unwrap();\n';
@@ -52,28 +46,18 @@ test('a # Safety section numbers its pre-conditions', () => {
 });
 
 test('allocation, errors, allocators, test names and C ABI items follow the house rules', () => {
-  assert.deepEqual(rules(FFI, '', 'unsafe { RedisModule_Alloc.unwrap() }'), [
-    'adds `unwrap()` outside',
-    'calls the Redis',
-  ]);
-  assert.deepEqual(rules(PURE, '', "fn new() -> Result<Self, &'static str> {}"), [
-    "returns a `&'static",
-  ]);
-  assert.deepEqual(rules('src/redisearch_rs/geo/tests/a.rs', '', '#[global_allocator]'), [
-    'adds an allocator;',
-  ]);
-  assert.deepEqual(rules('tests/pytests/test_geo.py', '', 'def testGeoFilterContract(env):'), [
-    'adds a test',
-  ]);
-  assert.deepEqual(rules('tests/cpptests/test_q.cpp', '', 'TEST_F(Q, testGeoFilterABI) {'), [
-    'adds a test',
-  ]);
   const tests = 'src/redisearch_rs/query_eval/tests/integration/geo.rs';
-  assert.deepEqual(rules(tests, '', 'unsafe extern "C" { fn isWithinRadius(); }'), [
-    'declares C functions',
-  ]);
-  assert.deepEqual(rules(PURE, '', 'unsafe extern "C" { fn f(); }'), ['adds C ABI']);
-  assert.deepEqual(rules(FFI.replace('src/lib.rs', 'src/x.rs'), '', '#[unsafe(no_mangle)]'), []);
+  for (const [path, after, expected] of [
+    [FFI, 'unsafe { RedisModule_Alloc.unwrap() }', ['adds `unwrap()` outside', 'calls the Redis']],
+    [PURE, "fn new() -> Result<Self, &'static str> {}", ["returns a `&'static"]],
+    ['src/redisearch_rs/geo/tests/a.rs', '#[global_allocator]', ['adds an allocator;']],
+    ['tests/pytests/test_geo.py', 'def testGeoFilterContract(env):', ['adds a test']],
+    ['tests/cpptests/test_q.cpp', 'TEST_F(Q, testGeoFilterABI) {', ['adds a test']],
+    [tests, 'unsafe extern "C" { fn isWithinRadius(); }', ['declares C functions']],
+    [PURE, 'unsafe extern "C" { fn f(); }', ['adds C ABI']],
+    [FFI.replace('src/lib.rs', 'src/x.rs'), '#[unsafe(no_mangle)]', []],
+  ] as const)
+    assert.deepEqual(rules(path, '', after), expected, after);
 });
 
 test('a new crate opts into the lints the workspace does not enable yet, and none drops one', () => {
@@ -114,4 +98,44 @@ test('a deletion that removes tests proves nothing, wherever the tests live', as
   ] as const;
   for (const [name, diff, expected] of cases)
     assert.equal(await deletesTests(profile, diff, read), expected, name);
+});
+
+test('a new Miri exclusion needs a comment saying why; existing ones are not blamed', () => {
+  const TESTS = 'src/redisearch_rs/stemmer/tests/proptest.rs';
+  const bare = '#[cfg(not(miri))]\nproptest! { fn stems(s in ".*") {} }\n';
+  // The stemmer port's unexplained exclusion of its property tests.
+  assert.deepEqual(rules(TESTS, '', bare), ['adds a Miri']);
+  assert.deepEqual(rules(TESTS, bare, `${bare}fn other() {}\n`), []);
+  assert.deepEqual(rules(TESTS, bare, `${bare}#[cfg_attr(miri, ignore)]\nfn t() {}\n`), [
+    'adds a Miri',
+  ]);
+  for (const explained of [
+    '// Miri runs proptest cases too slowly for CI.\n#[cfg(not(miri))]\nfn t() {}\n',
+    '// Under Miri this would take hours.\n#[test]\n#[cfg_attr(miri, ignore)]\nfn t() {}\n',
+    'let n = if cfg!(miri) { 8 } else { 4096 }; // Miri: fewer iterations\n',
+  ])
+    assert.deepEqual(rules(TESTS, '', explained), [], explained);
+  // A comment that does not speak of Miri does not explain the exclusion.
+  assert.deepEqual(rules(PURE, '', '// Slow.\n#[cfg(not(miri))]\nfn t() {}\n'), ['adds a Miri']);
+  // Other cfgs, and Miri named only in a comment, are no exclusion.
+  assert.deepEqual(rules(PURE, '', '#[cfg(test)]\nmod t {}\n// cfg(not(miri)) elsewhere\n'), []);
+});
+
+test('reviewers see each Miri exclusion a stage adds, and only those', () => {
+  const note = profile.describeChange!([
+    {
+      path: 'src/redisearch_rs/stemmer/tests/proptest.rs',
+      added: ['    #[cfg(not(miri))]', 'fn t() {}'],
+      removed: ['#[cfg_attr(miri, ignore)]'],
+    },
+    { path: 'tests/pytests/test_x.py', added: ['# cfg(miri)'], removed: [] },
+  ])!;
+  assert.match(note, /## Miri exclusions this stage adds/);
+  assert.deepEqual(note.match(/^- .*$/gm), [
+    '- `src/redisearch_rs/stemmer/tests/proptest.rs`: `#[cfg(not(miri))]`',
+  ]);
+  assert.equal(
+    profile.describeChange!([{ path: PURE, added: ['fn f() {}'], removed: [] }]),
+    undefined,
+  );
 });

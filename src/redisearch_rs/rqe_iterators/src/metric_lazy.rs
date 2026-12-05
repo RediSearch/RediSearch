@@ -11,7 +11,7 @@
 
 use crate::{
     IteratorType, Metric, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     deferred::{ProducedResults, Producer},
     metric::{MetricType, RawMetric, SuspendedMetric},
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -188,14 +188,6 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for MetricLazy<'index
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        self.inner.revalidate(spec)
-    }
-
-    #[inline(always)]
     fn type_(&self) -> IteratorType {
         if SORTED_BY_ID {
             IteratorType::MetricLazySortedById
@@ -210,7 +202,9 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for MetricLazy<'index
     }
 }
 
-impl<const SORTED_BY_ID: bool> ProfilePrint for MetricLazy<'_, SORTED_BY_ID> {
+impl<'query, Rf: Ref, const SORTED_BY_ID: bool> ProfilePrint
+    for RawMetricLazy<'query, Rf, SORTED_BY_ID>
+{
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         self.inner.print_profile(map, ctx);
     }

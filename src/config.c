@@ -448,6 +448,11 @@ static int set_default_scorer_config(const char *name, RedisModuleString *val, v
       *err = RedisModule_CreateStringPrintf(NULL, "Invalid default scorer value");
       return REDISMODULE_ERR;
     }
+    if (Extensions_IsAutomaticScorer(newScorerName)) {
+      RS_ASSERT(err);
+      *err = RedisModule_CreateString(NULL, AUTOMATIC_SCORER_ERR, strlen(AUTOMATIC_SCORER_ERR));
+      return REDISMODULE_ERR;
+    }
   }
 
   // Validation passed, now allocate and apply it to RSGlobalConfig
@@ -1017,6 +1022,10 @@ CONFIG_SETTER(setDefaultScorer) {
       ExtScoringFunctionCtx *scoreCtx = Extensions_GetScoringFunction(NULL, scorerName);
       if (scoreCtx == NULL) {
         QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid default scorer value");
+        return REDISMODULE_ERR;
+      }
+      if (Extensions_IsAutomaticScorer(scorerName)) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL, AUTOMATIC_SCORER_ERR);
         return REDISMODULE_ERR;
       }
     }
@@ -2666,7 +2675,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterEnumConfig(
-      ctx, "search-on-oom", OomPolicy_Return,
+      ctx, "search-on-oom", SearchDisk_IsEnabled() ? DEFAULT_OOM_POLICY_FLEX : DEFAULT_OOM_POLICY,
       REDISMODULE_CONFIG_UNPREFIXED,
       on_oom_vals, on_oom_enums, 3,
       get_on_oom, set_on_oom, NULL,
@@ -2884,10 +2893,28 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterBoolConfig(
+      ctx, "search-disk-float64-enabled", 0,
+      REDISMODULE_CONFIG_UNPREFIXED,
+      get_bool_config, set_bool_config, NULL,
+      (void *)&(RSGlobalConfig.diskFloat64Enabled)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterBoolConfig(
       ctx, "search-_disk-statistics", 0,
       REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
       get_bool_config, set_bool_config, NULL,
       (void *)&(RSGlobalConfig.diskStatistics)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterBoolConfig(
+      ctx, "search-_disk-score-skipping-query", 1,
+      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_UNPREFIXED,
+      get_bool_config, set_bool_config, NULL,
+      (void *)&(RSGlobalConfig.requestConfigParams.diskScoreSkippingQuery)
     )
   )
 

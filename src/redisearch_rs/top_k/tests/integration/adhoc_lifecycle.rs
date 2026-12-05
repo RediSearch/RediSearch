@@ -15,7 +15,6 @@
 use std::{marker::PhantomData, num::NonZeroUsize};
 
 use index_result::RSIndexResult;
-use index_spec::IndexSpecReadGuard;
 use rqe_core::DocId;
 use rqe_iterators::{IdList, RQEIterator, RQEIteratorError};
 use rqe_iterators_test_utils::ContractChecker;
@@ -177,7 +176,7 @@ impl<'index> RQEIterator<'index> for ErrOnSecondRead<'index> {
             self.result.doc_id = 1;
             Ok(Some(&mut self.result))
         } else {
-            Err(RQEIteratorError::TimedOut)
+            Err(RQEIteratorError::Stopped)
         }
     }
 
@@ -186,13 +185,6 @@ impl<'index> RQEIterator<'index> for ErrOnSecondRead<'index> {
         _: DocId,
     ) -> Result<Option<rqe_iterators::SkipToOutcome<'_, 'index>>, RQEIteratorError> {
         unimplemented!()
-    }
-
-    fn revalidate(
-        &mut self,
-        _: &IndexSpecReadGuard,
-    ) -> Result<rqe_iterators::RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        Ok(rqe_iterators::RQEValidateStatus::Ok)
     }
 
     fn rewind(&mut self) {
@@ -230,7 +222,7 @@ fn end_adhoc_runs_when_child_errors_midscan() {
         Ascending,
         TopKMode::AdhocBF,
     );
-    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::TimedOut));
+    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::Stopped));
 
     let source = it.source();
     assert_eq!(source.begin_calls, 1);
@@ -277,7 +269,7 @@ fn rerank_skipped_on_timeout() {
         Ascending,
         TopKMode::AdhocBF,
     );
-    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::TimedOut));
+    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::Stopped));
 
     let source = it.source();
     assert_eq!(

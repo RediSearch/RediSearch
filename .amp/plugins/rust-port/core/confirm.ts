@@ -39,6 +39,7 @@ export function toFinding(
     verdict: string;
     proof?: string;
     repro?: Repro;
+    deletion?: string;
     link?: string;
   },
 ): NewFinding {
@@ -54,6 +55,8 @@ export function toFinding(
       .filter(Boolean)
       .join('\n'),
     repro: o.repro,
+    deletion: o.deletion,
+    reviewer: { label: r.label, thread: r.thread },
     links: o.link ? [o.link] : [],
   };
 }
@@ -64,12 +67,13 @@ interface Trial {
   outcome: string;
   proof?: string;
 }
+const no = (outcome: string): Trial => ({ confirmed: false, outcome });
 
 /** Applies a patch, runs `checks` with it, and takes it out again; a string if it does not apply. */
-async function withPatch(
+export async function withPatch(
   run: CheckEnv,
   patch: string,
-  checks: Check[],
+  checks: Check[][],
 ): Promise<CheckResult[] | string> {
   const text = patch.endsWith('\n') ? patch : `${patch}\n`;
   if (!(await run.vcs.applyPatch(text))) return 'its patch does not apply';
@@ -89,8 +93,8 @@ export async function runReproduction(run: CheckEnv, repro: Repro, kind: string)
   const text = await readFile(join(run.root, repro.path), 'utf8').catch(() => undefined);
   const present = text !== undefined && added.length > 0 && added.every((l) => text.includes(l));
   return present
-    ? (await runChecks(run, check))[0]
-    : withPatch(run, repro.patch, check).then((r) => (typeof r === 'string' ? r : r[0]));
+    ? (await runChecks(run, [check]))[0]
+    : withPatch(run, repro.patch, [check]).then((r) => (typeof r === 'string' ? r : r[0]));
 }
 
 /**
@@ -106,24 +110,17 @@ async function confirmReproduction(
 ): Promise<Trial> {
   const files = parseDiff(repro.patch).map((f) => f.path);
   if (!files.includes(repro.path) || files.some((f) => rules.classify(f) !== 'test'))
-    return {
-      confirmed: false,
-      outcome: `its patch must add ${repro.path} and touch only test sources`,
-    };
+    return no(`its patch must add ${repro.path} and touch only test sources`);
   if (!rules.isTestCommand(repro.command))
-    return { confirmed: false, outcome: `its command must be one of ${runnerList(rules)}` };
-  const [before] = await runChecks(run, [{ kind: `repro-${n}-before`, command: repro.command }]);
-  if (before.exitCode !== 0)
-    return { confirmed: false, outcome: `its command fails without the test (${before.log})` };
+    return no(`its command must be one of ${runnerList(rules)}`);
+  const [before] = await runChecks(run, [[{ kind: `repro-${n}-before`, command: repro.command }]]);
+  if (before.exitCode !== 0) return no(`its command fails without the test (${before.log})`);
   const after = await runReproduction(run, repro, `repro-${n}`);
-  if (typeof after === 'string') return { confirmed: false, outcome: after };
-  if (after.exitCode === null) return { confirmed: false, outcome: 'its command timed out' };
-  if (after.exitCode === 0) return { confirmed: false, outcome: 'its test passes' };
+  if (typeof after === 'string') return no(after);
+  if (after.exitCode === null) return no('its command timed out');
+  if (after.exitCode === 0) return no('its test passes');
   if (!(await readLog(after.log)).includes(repro.test))
-    return {
-      confirmed: false,
-      outcome: `its command fails, but its log never names ${repro.test}`,
-    };
+    return no(`its command fails, but its log never names ${repro.test}`);
   return {
     confirmed: true,
     outcome: `reproduced: \`${repro.command}\` exits ${after.exitCode} (${after.log})`,
@@ -142,14 +139,10 @@ export async function deletesTests(
   read: (path: string) => Promise<string>,
 ) {
   for (const f of parseDiff(patch)) {
-    if (
-      rules.classify(f.path) === 'test' ||
-      f.added.some((line) => rules.disabledTestPattern.test(line))
-    )
+    if (rules.classify(f.path) === 'test' || f.added.some((l) => rules.disabledTestPattern.test(l)))
       return true;
     const text = await read(f.path).catch(() => '');
-    const production = rules.stripTests?.(f.path, text);
-    if (production === undefined) continue;
+    const production = rules.stripTests?.(f.path, text) ?? text;
     if (f.removed.some((line) => line.trim() && text.includes(line) && !production.includes(line)))
       return true;
   }
@@ -167,20 +160,40 @@ async function confirmDeletion(
   const net = parseDiff(patch).reduce((sum, f) => sum + f.removed.length - f.added.length, 0);
   const read = (path: string) => readFile(join(run.root, path), 'utf8');
   if (net <= 0 || (await deletesTests(rules, patch, read)))
-    return { confirmed: false, outcome: 'its patch must remove more than it adds, outside tests' };
-  const results = await withPatch(
-    run,
-    patch,
-    tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` })),
-  );
-  if (typeof results === 'string') return { confirmed: false, outcome: results };
+    return no('its patch must remove more than it adds, outside tests');
+  const checks = tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` }));
+  const results = await withPatch(run, patch, [checks]);
+  if (typeof results === 'string') return no(results);
   const failed = results.find((r) => r.problem);
-  if (failed) return { confirmed: false, outcome: `\`${failed.command}\` fails without it` };
+  if (failed) return no(`\`${failed.command}\` fails without it`);
   return {
     confirmed: true,
     outcome: `every test check passes without it (−${net} lines)`,
     proof: `Deletion:\n${patch}`,
   };
+}
+
+/**
+ * The proposals of `r` with a location and a scenario whose references hold, and that cite
+ * something unless they may be `uncited`; the rest are dropped.
+ */
+async function heldProposals(
+  root: string,
+  r: Review,
+  debug: (message: string) => void,
+  refs: 'cited' | 'uncited',
+): Promise<Proposal[]> {
+  const held = [];
+  for (const p of r.proposals) {
+    const problems = !(typeof p.location === 'string' && p.location && p.scenario)
+      ? ['it has no location or scenario']
+      : refs === 'cited' && !p.refs.length
+        ? ['it cites nothing']
+        : await checkRefs(root, p.refs);
+    if (problems.length) debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+    else held.push(p);
+  }
+  return held;
 }
 
 /**
@@ -199,16 +212,7 @@ export async function confirmProposals(
   let n = 0;
   let deletions = 0;
   for (const r of reviews)
-    for (const p of r.proposals) {
-      const problems = !(typeof p.location === 'string' && p.location && p.scenario)
-        ? ['it has no location or scenario']
-        : p.refs.length
-          ? await checkRefs(run.root, p.refs)
-          : ['it cites nothing'];
-      if (problems.length) {
-        run.debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
-        continue;
-      }
+    for (const p of await heldProposals(run.root, r, run.debug, 'cited')) {
       const id = await resolveLocation(run.root, p.location);
       const earlier = kept.get(id);
       if (earlier !== undefined && findings[earlier].blocking) continue;
@@ -227,10 +231,56 @@ export async function confirmProposals(
         ...{ stage: o.stage, candidate: o.candidate, blocking, verdict },
         proof: result?.confirmed ? result.proof : undefined,
         repro: result?.confirmed ? p.repro : undefined,
+        deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
         link: r.thread && o.link(r.thread),
       });
       if (earlier === undefined) kept.set(id, findings.push(finding) - 1);
       else if (blocking) findings[earlier] = finding;
+    }
+  return findings;
+}
+
+/**
+ * Whether keeping code is faster than deleting it: every measurement with it below every one
+ * without, or the reverse. Overlapping measurements are inconclusive, however their means fall.
+ */
+export function performanceVerdict(
+  kept: number[],
+  removed: number[],
+): 'faster' | 'slower' | 'inconclusive' {
+  if (Math.max(...kept) < Math.min(...removed)) return 'faster';
+  if (Math.min(...kept) > Math.max(...removed)) return 'slower';
+  return 'inconclusive';
+}
+
+/**
+ * Turns plan review proposals into findings on the stage each names, or the reviewer's first
+ * stage. They cannot be tried, since nothing is built, so every one with a location and scenario
+ * whose references hold blocks: a stage built to a wrong plan is still wrong.
+ */
+export async function planFindings(
+  root: string,
+  reviews: Review[],
+  o: {
+    base: string;
+    stages: Stage[];
+    link: (thread: string) => string;
+    debug: (m: string) => void;
+  },
+): Promise<NewFinding[]> {
+  const findings: NewFinding[] = [];
+  for (const r of reviews)
+    for (const p of await heldProposals(root, r, o.debug, 'uncited')) {
+      const stage = o.stages.includes(p.stage!)
+        ? p.stage!
+        : (r.reviewer.stages?.[0] ?? o.stages[0]);
+      const verdict = 'raised on the plan before implementation; an amendment is reviewed again';
+      findings.push({
+        ...toFinding(r, p, { stage, candidate: o.base, blocking: true, verdict }),
+        key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
+        source: 'plan',
+        links: r.thread ? [o.link(r.thread)] : [],
+      });
     }
   return findings;
 }

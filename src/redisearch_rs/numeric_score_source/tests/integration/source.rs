@@ -220,8 +220,8 @@ fn batch_exhausts_after_the_maximum_doc_id() {
 
 #[test]
 fn single_valued_ranges_do_not_track_emitted_doc_ids() {
-    for (name, multivalued, accepts_repeat) in
-        [("single-valued", false, true), ("multivalued", true, false)]
+    for (name, multivalued, tracked) in
+        [("single-valued", false, false), ("multivalued", true, true)]
     {
         let mut tree = NumericRangeTree::new(false);
         tree.add(1, 1.0, false, multivalued, 0);
@@ -232,8 +232,11 @@ fn single_valued_ranges_do_not_track_emitted_doc_ids() {
             NumericRangeIterator::new(&tree, &full_range(true), RangeWindow::UNBOUNDED);
         let mut batch = ranges.next_n(8).expect("nonempty tree");
         let (doc_id, _) = batch.next().unwrap().expect("one document");
-        assert!(ranges.first_emission(doc_id), "{name}");
-        assert_eq!(ranges.first_emission(doc_id), accepts_repeat, "{name}");
+        assert!(!ranges.is_retained(doc_id), "{name}");
+        ranges.record_admission(doc_id, None);
+        assert_eq!(ranges.is_retained(doc_id), tracked, "{name}");
+        ranges.record_admission(2, Some(doc_id));
+        assert!(!ranges.is_retained(doc_id), "{name}: evicted");
     }
 }
 
@@ -774,7 +777,7 @@ fn iterator_read_propagates_timeout() {
         NumericScoreSource::unfiltered(&tree, full_range(false)).with_timeout(expired_clock());
     let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(3).unwrap());
 
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 }
 
 #[test]
@@ -799,7 +802,7 @@ fn timeout_mid_batch_serves_the_records_already_read() {
         NumericScoreSource::unfiltered(&tree, full_range(true)).with_timeout(TimeoutOnce::new(5));
     let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(10).unwrap());
 
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
     let mut got = Vec::new();
     while let Some(result) = it.read().unwrap() {
         got.push((result.doc_id, result.as_numeric().expect("numeric result")));
@@ -819,7 +822,7 @@ fn filtered_timeout_mid_batch_serves_only_already_intersected_matches() {
     let child = IdList::<true>::new(vec![2, 6, 9]);
     let mut it = new_numeric_top_k_filtered(source, child, NonZeroUsize::new(3).unwrap());
 
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
     assert_eq!(drain_top_k(&mut it), vec![(2, 2.0)]);
     assert!(it.read().unwrap().is_none());
 }
@@ -880,7 +883,7 @@ impl TimeoutContext for TimeoutOnce {
         }
         if self.succeed_first == 0 {
             self.fired = true;
-            return Err(RQEIteratorError::TimedOut);
+            return Err(RQEIteratorError::Stopped);
         }
         self.succeed_first -= 1;
         Ok(())
@@ -996,13 +999,12 @@ fn factory_empty_child_or_zero_k_reduces_to_empty() {
 }
 
 #[test]
-fn factory_rejects_k_too_large_for_the_heap() {
+fn factory_accepts_huge_k() {
     let tree = tree_from(&[(1, 5.0), (2, 1.0), (3, 4.0)]);
     let child = Some(CRQEIterator::from_rust_leaf(IdList::<true>::new(vec![
         1u64, 3,
     ])));
     for child in [None, child] {
-        let had_child = child.is_some();
         let built = new_numeric_top_k(
             &tree,
             full_range(false),
@@ -1014,10 +1016,10 @@ fn factory_rejects_k_too_large_for_the_heap() {
             NoTimeoutChecker,
             child,
         );
-        let Err(err) = built else {
-            panic!("expected a heap reservation error");
-        };
-        assert_eq!(err.child.is_some(), had_child);
+        assert!(
+            built.is_ok(),
+            "the heap grows on demand, so K alone cannot fail the build"
+        );
     }
 }
 
@@ -1030,7 +1032,7 @@ fn factory_passes_the_query_deadline_to_both_constructions() {
     for child in [None, child] {
         let built = build_top_k(&tree, 2, 3, AllValid, NoOpChecker, expired_clock(), child);
         let mut it = built.expect("non-empty top-k");
-        assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+        assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
     }
 }
 
@@ -1090,7 +1092,7 @@ fn rewind_after_timeout_reproduces_full_results() {
         .with_range_batch_size(1)
         .with_timeout(TimeoutOnce::new(8));
     let mut it = new_numeric_top_k_unfiltered(source, k);
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 
     // Rewind discards the partial heap and re-resolves the ranges from the start;
     // the one-shot deadline has fired, so the second pass runs clean and must
@@ -1111,9 +1113,9 @@ fn rewind_after_persistent_timeout_times_out_again() {
         .with_timeout(expired_clock());
     let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(5).unwrap());
 
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
     it.rewind();
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 }
 
 /// Look up a string-keyed entry in a captured map reply.
@@ -1283,7 +1285,7 @@ fn metrics_retain_batches_read_before_a_timeout() {
         .with_range_batch_size(1)
         .with_timeout(TimeoutOnce::new(20));
     let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(20).unwrap());
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 
     assert!(it.metrics().num_batches > 0, "timeout fired mid-collection");
 }
@@ -1374,63 +1376,6 @@ fn changed_tree_preserves_buffered_results_but_prevents_recollection() {
     let ResumeOutcome::Ok(mut it) = suspended.resume(&mock_ctx.spec_read()).unwrap() else {
         panic!("buffered results should survive a tree revision change");
     };
-    assert_eq!(drain_top_k(&mut it), vec![(2, 2.0)]);
-    it.rewind();
-    assert!(it.read().unwrap().is_none());
-}
-
-#[test]
-fn legacy_revalidation_refreshes_ranges_without_a_suspend_callback() {
-    let mock_ctx = MockContext::new(0, 0);
-    let owner = UnsafeCell::new(tree_from(&[(1, 1.0), (2, 2.0)]));
-    let mut it = mutable_top_k(&owner, 3);
-
-    // SAFETY: simulates indexing while the C caller has released the spec lock.
-    unsafe {
-        (*owner.get()).add(3, 3.0, false, true, 0);
-        (*owner.get()).add(3, 0.5, false, true, 0);
-    }
-    assert!(matches!(
-        it.revalidate(&mock_ctx.spec_read()).unwrap(),
-        rqe_iterators::RQEValidateStatus::Ok
-    ));
-    assert_eq!(drain_top_k(&mut it), vec![(3, 0.5), (1, 1.0), (2, 2.0)]);
-}
-
-#[test]
-fn legacy_revalidation_aborts_after_range_storage_is_freed() {
-    let mock_ctx = MockContext::new(0, 0);
-    let owner = UnsafeCell::new(tree_from(&[(1, 1.0), (2, 2.0)]));
-    let mut it = mutable_top_k(&owner, 2);
-
-    let mut replacement = tree_from(&[(3, 3.0)]);
-    replacement.increment_revision();
-    // SAFETY: simulates GC during C's unlocked interval, without a Rust suspend
-    // callback. The tree stays initialized at the same address; dropping its old
-    // contents frees the storage behind every cached range reference.
-    unsafe { drop(owner.get().replace(replacement)) };
-    assert!(matches!(
-        it.revalidate(&mock_ctx.spec_read()).unwrap(),
-        rqe_iterators::RQEValidateStatus::Aborted
-    ));
-}
-
-#[test]
-fn legacy_buffered_results_survive_freed_range_storage() {
-    let mock_ctx = MockContext::new(0, 0);
-    let owner = UnsafeCell::new(tree_from(&[(1, 1.0), (2, 2.0)]));
-    let mut it = mutable_top_k(&owner, 2);
-    assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
-
-    let mut replacement = tree_from(&[(3, 3.0)]);
-    replacement.increment_revision();
-    // SAFETY: simulates GC during C's unlocked interval. The cell stays valid
-    // while the old range storage is freed.
-    unsafe { drop(owner.get().replace(replacement)) };
-    assert!(matches!(
-        it.revalidate(&mock_ctx.spec_read()).unwrap(),
-        rqe_iterators::RQEValidateStatus::Ok
-    ));
     assert_eq!(drain_top_k(&mut it), vec![(2, 2.0)]);
     it.rewind();
     assert!(it.read().unwrap().is_none());

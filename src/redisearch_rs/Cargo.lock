@@ -1124,6 +1124,7 @@ dependencies = [
  "rqe_core",
  "serde",
  "serde_bytes",
+ "sparse_vector_index",
  "string_utils",
  "thiserror",
  "tracing",
@@ -1743,6 +1744,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "phonetic_manager"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "ffi",
+ "phonetic_manager",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "smallvec",
+ "workspace_hack",
+]
+
+[[package]]
+name = "phonetic_manager_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "phonetic_manager",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "phonetic_manager_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "phonetic_manager",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "pin-project"
 version = "1.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1989,6 +2027,7 @@ dependencies = [
  "rqe_iterators_test_utils",
  "rs_token",
  "search_disk",
+ "sparse_vector_index",
  "string_utils",
  "thiserror",
  "trie_rs",
@@ -2283,6 +2322,7 @@ dependencies = [
  "module_init_ffi",
  "numeric_range_tree_ffi",
  "over_aligned_alloc",
+ "phonetic_manager_ffi",
  "query_error_ffi",
  "query_eval_ffi",
  "query_term_ffi",
@@ -2294,11 +2334,15 @@ dependencies = [
  "search_result_ffi",
  "slots_tracker_ffi",
  "sorting_vector_ffi",
+ "sparse_vector_index_ffi",
  "spellcheck_dictionary_ffi",
+ "stemmer_ffi",
+ "stopwords_ffi",
  "string_utils_ffi",
  "syn 2.0.118",
  "term_dictionary_ffi",
  "term_suffix_index_ffi",
+ "toksep_ffi",
  "toml",
  "trie_rdb_ffi",
  "triemap_ffi",
@@ -2639,9 +2683,11 @@ dependencies = [
  "query_error",
  "redis-module",
  "redis_mock",
+ "redis_reply",
  "rlookup",
  "rqe_core",
  "rqe_iterators",
+ "stopwords_ffi",
  "ttl_table",
  "varint_ffi",
  "workspace_hack",
@@ -2666,6 +2712,7 @@ dependencies = [
  "metrics_ffi",
  "module_init_ffi",
  "numeric_range_tree_ffi",
+ "phonetic_manager_ffi",
  "proptest",
  "query_error_ffi",
  "query_eval_ffi",
@@ -2678,6 +2725,10 @@ dependencies = [
  "search_result_ffi",
  "slots_tracker_ffi",
  "sorting_vector_ffi",
+ "sparse_vector_index_ffi",
+ "stemmer_ffi",
+ "stopwords_ffi",
+ "toksep_ffi",
  "triemap_ffi",
  "ttl_table_ffi",
  "types_ffi",
@@ -3069,6 +3120,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparse_vector_index"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cheadergen",
+ "ffi",
+ "index_result",
+ "index_spec",
+ "inverted_index",
+ "proptest",
+ "redis_mock",
+ "redis_reply",
+ "redisearch_rs",
+ "ref_mode",
+ "rlookup",
+ "rqe_core",
+ "rqe_iterators",
+ "rqe_iterators_test_utils",
+ "rstest",
+ "rustc-hash",
+ "sparse_vector_index",
+ "workspace_hack",
+]
+
+[[package]]
+name = "sparse_vector_index_ffi"
+version = "0.0.1"
+dependencies = [
+ "ffi",
+ "redis_reply",
+ "sparse_vector_index",
+ "workspace_hack",
+]
+
+[[package]]
 name = "spellcheck_dictionary"
 version = "0.0.1"
 dependencies = [
@@ -3095,6 +3181,84 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stemmer"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "ffi",
+ "language",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "stemmer",
+ "thiserror",
+ "workspace_hack",
+]
+
+[[package]]
+name = "stemmer_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "language",
+ "redis_mock",
+ "redisearch_rs",
+ "stemmer",
+ "workspace_hack",
+]
+
+[[package]]
+name = "stemmer_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cheadergen",
+ "language_ffi",
+ "redis_mock",
+ "redisearch_rs",
+ "stemmer",
+ "stemmer_ffi",
+ "workspace_hack",
+]
+
+[[package]]
+name = "stopwords"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rdb_io",
+ "string_utils",
+ "thiserror",
+ "trie_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "stopwords_bencher"
+version = "0.0.1"
+dependencies = [
+ "criterion",
+ "stopwords",
+ "workspace_hack",
+]
+
+[[package]]
+name = "stopwords_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "ffi",
+ "redis-module",
+ "redis_mock",
+ "redis_reply",
+ "redisearch_rs",
+ "stopwords",
+ "stopwords_ffi",
+ "workspace_hack",
+]
 
 [[package]]
 name = "streaming-iterator"
@@ -3377,6 +3541,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "toksep"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "workspace_hack",
+]
+
+[[package]]
+name = "toksep_bencher"
+version = "0.0.1"
+dependencies = [
+ "criterion",
+ "toksep",
+ "workspace_hack",
+]
+
+[[package]]
+name = "toksep_ffi"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "toksep",
+ "workspace_hack",
+]
+
+[[package]]
 name = "toml"
 version = "0.9.12+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3423,6 +3613,7 @@ dependencies = [
  "ffi",
  "index_result",
  "index_spec",
+ "insta",
  "inverted_index",
  "itertools 0.15.0",
  "redis_mock",
@@ -3646,9 +3837,12 @@ version = "0.0.1"
 dependencies = [
  "lending-iterator",
  "libc",
+ "proptest",
+ "rdb_io",
  "redis-module",
  "redis_mock",
  "thin_vec",
+ "trie_rdb",
  "trie_rs",
  "workspace_hack",
 ]
@@ -4193,6 +4387,7 @@ dependencies = [
  "serde_core",
  "serde_derive",
  "serde_json",
+ "smallvec",
  "stable_deref_trait",
  "syn 1.0.109",
  "syn 2.0.118",

@@ -21,6 +21,13 @@ record: never write it to a file or commit it.
   rejects them, so anything the contract does not list may change only if it is listed there.
   An empty list means the new code is indistinguishable from the old.
 
+`plan` blocks while the reviewers challenge the design before any of it is built: who owns each
+resource, where each piece of code lives, and whether each deferral is justified and shown on the
+PRs. Each of their findings blocks the stage it names, as any confirmed reviewer finding does: fix
+it in the stage, or amend the plan, which the same reviewers read again; one they no longer raise
+closes. No stage can be claimed under a plan they have not reviewed. A stage built as the plan
+says is not right because of it: the plan is reviewed as a design, not followed as a spec.
+
 A test is `{ "path", "name", "stage" }`: the file that defines it, its name, and the stage that
 adds it (or the first stage, for an existing test). From that stage on, every claim must contain
 it, and the claim of that stage must run it. Put each test where it will stay.
@@ -31,10 +38,12 @@ admitted under. Amending the plan invalidates every admission, so every stage is
 
 ## Checks
 
-Your checks run before any reviewer, so make them catch what CI would. Each check's command runs
+Your checks are groups ordered by cost, for example `[[fmt, lint], [test, mutants], [miri], [bench]]`.
+Every check in a group runs serially; all its failures are reported together, then later groups
+are skipped. Bench checks run alone, last. Your checks run before any reviewer, so make them
+catch what CI would. Each check's command runs
 from the workspace root with `CLAIM_BASE` and `CLAIM_CANDIDATE` set to the stage's base and
-candidate revisions. The plugin stops at the first check that fails, and a check passes only if
-every command in it does: chain them with `&&`.
+candidate revisions. A check passes only if every command in it does: chain them with `&&`.
 
 ## Write less code
 
@@ -68,7 +77,22 @@ Otherwise the call blocks while the stage's checks run and, if they pass, the re
 edit meanwhile. After the first review the same reviewers review only what changed since, and
 remember what they raised and how you answered; a plan amendment starts fresh ones. A rebase that
 leaves the stage's patch unchanged keeps its reviews. An admitted stage gets its PR opened or
-updated, stacked on the stage before it.
+updated, stacked on the stage before it. A stage with nothing to change is claimed at its base
+revision: it is skipped at no cost, with no checks, no review and no PR, and the next stage stacks
+on the closest stage before it that has a PR.
+
+While you work, run only the narrowest tests that show your change works. Leave the stage's
+checks to the claim, which stops after the first failing group and quotes each failure's log:
+running them yourself first runs every check twice, and a failed claim costs one assessment.
+
+If the workspace root has a `.jj/` directory, it is a jj checkout colocated with git: use `jj`
+for every version-control operation, never `git commit`, `checkout`, `switch`, `rebase`,
+`reset`, `branch` or `stash`, which jj would record as foreign rewrites. Make each stage its own
+change (`jj new`, `jj describe`), amend it in place (`jj edit`, `jj squash`), and rebase later
+stages with `jj rebase`. To claim, leave the working copy an empty change on top of the stage's
+change, so the tree is clean, and claim `jj log -r @- --no-graph -T commit_id`. Never push the
+stage branches yourself (`jj git push`): the plugin pushes each admitted stage and tracks its
+bookmark in jj.
 
 ## Findings
 
@@ -91,6 +115,19 @@ all.
   build, lint or CI configuration problem is not, so leave it out. `no-change` needs the reason
   and cites what shows it does not apply. Verify each finding against the code first; several
   findings may describe one defect.
+- **A no-change of a confirmed reviewer finding is a proposal, not a closure.** The plugin sends
+  the finding, your reason and your evidence to the reviewer that raised it, and closes the
+  finding only if that reviewer accepts. If it rejects, or cannot be asked, the finding keeps
+  blocking until a human rules; there is no second round, so make the one case complete. You
+  may still fix it meanwhile. Suggestions and review comments close at once.
+- **Speed is not a reason without a measurement.** To keep code a confirmed deletion finding
+  calls unneeded because it is faster, pass `performance`: the benchmark of the stage's bench
+  check that measures it, and the line defining that benchmark's input, which must reach the
+  code on the path you say it speeds up. The plugin runs the bench check alternately with the
+  code and with the deletion, and reports a speedup only if every run with the code is faster;
+  anything else goes to a human as inconclusive. Read what the input does to the code before
+  claiming, and never call a timing you did not isolate a speedup. A reason that talks of speed
+  without `performance` is refused.
 - **Review threads get one short reply**, written by the plugin from your reason: one plain
   line of at most 280 characters, stating what changed or why nothing should, e.g. `Now
 rejects NaN radii; covered by radius_nan_rejected.` For a fix, it is posted as `Fixed in

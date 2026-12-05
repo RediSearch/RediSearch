@@ -8,6 +8,7 @@
 */
 
 #include "json.h"
+#include "config.h"
 
 #include <math.h>
 #include <string.h>
@@ -27,6 +28,7 @@
 #include "search_ctx.h"
 #include "search_disk_api.h"
 #include "util/arr/arr.h"
+#include "util/strconv.h"
 
 struct RedisModuleCtx;
 
@@ -132,12 +134,19 @@ int FieldSpec_CheckJsonType(FieldType fieldType, JSONType type, QueryError *stat
     }
     break;
   case JSONType_Object:
-    if (fieldType == INDEXFLD_T_GEOMETRY) {
-      // A GEOSHAPE field can be represented as GEOJSON "geoshape" object
+    if (fieldType == INDEXFLD_T_GEOMETRY || fieldType == INDEXFLD_T_SPARSE_VECTOR) {
+      // A GEOSHAPE field can be represented as GEOJSON "geoshape" object, and a SPARSEVECTOR
+      // field as an {"indices": [...], "values": [...]} or {"<dim_id>": weight, ...} object
       rv = REDISMODULE_OK;
     } else {
-      QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
-                         "Invalid JSON type: Object type can represent only GEOMETRY fields");
+      // The sparse wording only once the feature is enabled: with ENABLE_UNSTABLE_FEATURES off
+      // the error stays as it was (docs/CONTRIBUTING-unstable-features.md, requirement 1).
+      QueryError_SetError(
+          status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+          RSGlobalConfig.enableUnstableFeatures
+              ? "Invalid JSON type: Object type can represent only GEOMETRY or "
+                "SPARSEVECTOR fields"
+              : "Invalid JSON type: Object type can represent only GEOMETRY fields");
     }
     break;
   // null type is not supported
@@ -675,6 +684,234 @@ int JSON_StoreVectorInDocField(FieldSpec *fs, RedisJSON arr, struct DocumentFiel
   }
 }
 
+/* Read a JSON number as a sparse vector weight. Finiteness is checked when the field is indexed,
+ * as for HASH. */
+static int JSON_ReadSparseWeight(RedisJSON value, float *weight) {
+  double d;
+  if (japi->getDouble(value, &d) != REDISMODULE_OK) {
+    long long ll;
+    if (japi->getInt(value, &ll) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
+    d = (double)ll;
+  }
+  *weight = (float)d;
+  return REDISMODULE_OK;
+}
+
+/* Read one of the two arrays of a sparse vector object into the `(u32, f32)` pairs of `blob`,
+ * at `offset` (0 for the dimension ID, 4 for the weight) of each 8-byte pair. Allocates `*blob`
+ * for `len` pairs on first use, and checks every array has the same length. */
+static int JSON_ReadSparseVectorArray(RedisJSON arr, bool isIndices, char **blob, size_t *numPairs,
+                                      QueryError *status) {
+  if (japi->getType(arr) != JSONType_Array) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_JSON_TYPE_BAD,
+                        "Invalid JSON type: sparse vector indices and values must be arrays");
+    return REDISMODULE_ERR;
+  }
+  size_t len;
+  japi->getLen(arr, &len);
+  if (*blob && len != *numPairs) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL,
+                        "Sparse vector indices and values must have the same length");
+    return REDISMODULE_ERR;
+  }
+  if (!*blob) {
+    *numPairs = len;
+    // At least one byte, so an empty vector still has a buffer to mark its array as read.
+    *blob = rm_calloc(1, len * 8 + 1);
+  }
+
+  int rv = REDISMODULE_OK;
+  RedisJSONPtr element = japi->allocJson();
+  for (size_t i = 0; i < len && rv == REDISMODULE_OK; ++i) {
+    char *slot = *blob + i * 8 + (isIndices ? 0 : 4);
+    if (japi->getAt(arr, i, element) != REDISMODULE_OK) {
+      rv = REDISMODULE_ERR;
+    } else if (isIndices) {
+      long long id;
+      if (japi->getType(*element) != JSONType_Int ||
+          japi->getInt(*element, &id) != REDISMODULE_OK || id < 0 || id > UINT32_MAX) {
+        rv = REDISMODULE_ERR;
+      } else {
+        uint32_t v = (uint32_t)id;
+        memcpy(slot, &v, sizeof(v));  // the blob is little-endian, as is every supported target
+      }
+    } else {
+      float f;
+      rv = JSON_ReadSparseWeight(*element, &f);
+      if (rv == REDISMODULE_OK) {
+        memcpy(slot, &f, sizeof(f));
+      }
+    }
+    if (rv != REDISMODULE_OK) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL,
+                                       "Invalid sparse vector %s at index %zu",
+                                       isIndices ? "index" : "value", i);
+    }
+  }
+  japi->freeJson(element);
+  return rv;
+}
+
+/* Read the array form, `{"indices": [...], "values": [...]}`. Any other key is rejected, so an
+ * object is never half one form and half the other. */
+static int JSON_ReadSparseVectorIndicesValues(RedisJSON obj, char **blob, size_t *numPairs,
+                                              QueryError *status) {
+  bool hasIndices = false, hasValues = false;
+  int rv = REDISMODULE_OK;
+
+  JSONKeyValuesIterator iter = japi->getKeyValues(obj);
+  RedisModuleString *keyName;
+  RedisJSONPtr value_ptr = japi->allocJson();
+  while (rv == REDISMODULE_OK && japi->nextKeyValue(iter, &keyName, value_ptr) == REDISMODULE_OK) {
+    size_t klen;
+    const char *key = RedisModule_StringPtrLen(keyName, &klen);
+    if (STR_EQ(key, klen, "indices")) {
+      hasIndices = true;
+      rv = JSON_ReadSparseVectorArray(*value_ptr, true, blob, numPairs, status);
+    } else if (STR_EQ(key, klen, "values")) {
+      hasValues = true;
+      rv = JSON_ReadSparseVectorArray(*value_ptr, false, blob, numPairs, status);
+    } else {
+      QueryError_SetError(
+          status, QUERY_ERROR_CODE_BAD_VAL,
+          "Sparse vector object with `indices` and `values` cannot have other keys");
+      rv = REDISMODULE_ERR;
+    }
+    RedisModule_FreeString(NULL, keyName);
+  }
+  japi->freeJson(value_ptr);
+  japi->freeKeyValuesIter(iter);
+
+  if (rv == REDISMODULE_OK && !(hasIndices && hasValues)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_BAD_VAL,
+                        "Sparse vector object must have `indices` and `values` arrays");
+    rv = REDISMODULE_ERR;
+  }
+  return rv;
+}
+
+/* Parse a map key as a dimension ID. Only the canonical decimal form is accepted (no sign, no
+ * leading zero), so two distinct keys of an object can never name the same dimension. */
+static bool JSON_ParseSparseDimKey(const char *key, size_t len, uint32_t *id) {
+  if (len == 0 || (len > 1 && key[0] == '0')) {
+    return false;
+  }
+  uint64_t v = 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (key[i] < '0' || key[i] > '9') {
+      return false;
+    }
+    v = v * 10 + (uint64_t)(key[i] - '0');
+    if (v > UINT32_MAX) {
+      return false;
+    }
+  }
+  *id = (uint32_t)v;
+  return true;
+}
+
+static int cmpSparsePairByDimId(const void *a, const void *b) {
+  uint32_t x, y;
+  memcpy(&x, a, sizeof(x));
+  memcpy(&y, b, sizeof(y));
+  return (x > y) - (x < y);
+}
+
+/* Read the map form, `{"331": 0.5, "14136": 0.7}`. Key order carries no meaning in a JSON
+ * object, so the pairs are sorted into the strictly increasing order the index requires.
+ *
+ * The shape is only known once a key is read, so this reader is tried first: at an `indices` or
+ * `values` key it stops, frees `*blob`, and sets `*isArraysShape` for the caller to read the
+ * object again as the arrays shape. A map is then walked once, and an arrays object stops at its
+ * first key. */
+static int JSON_ReadSparseVectorMap(RedisJSON obj, size_t numKeys, char **blob, size_t *numPairs,
+                                    bool *isArraysShape, QueryError *status) {
+  // At least one byte, so an empty map still has a buffer.
+  *blob = rm_calloc(1, numKeys * 8 + 1);
+  *isArraysShape = false;
+  size_t n = 0;
+  int rv = REDISMODULE_OK;
+
+  JSONKeyValuesIterator iter = japi->getKeyValues(obj);
+  RedisModuleString *keyName;
+  RedisJSONPtr value_ptr = japi->allocJson();
+  // `numKeys` is the object's own key count, so the bound never stops a read early; it keeps the
+  // buffer write in range without trusting that count and the iterator to agree.
+  while (rv == REDISMODULE_OK && !*isArraysShape && n < numKeys &&
+         japi->nextKeyValue(iter, &keyName, value_ptr) == REDISMODULE_OK) {
+    size_t klen;
+    const char *key = RedisModule_StringPtrLen(keyName, &klen);
+    uint32_t id;
+    float weight;
+    if (!JSON_ParseSparseDimKey(key, klen, &id)) {
+      if (STR_EQ(key, klen, "indices") || STR_EQ(key, klen, "values")) {
+        *isArraysShape = true;
+      } else {
+        rv = REDISMODULE_ERR;
+        // A map weight is never an array, so an array value suggests a misspelled arrays key.
+        const char *msg = japi->getType(*value_ptr) == JSONType_Array
+                              ? "Invalid sparse vector dimension id, or misspelled `indices` or "
+                                "`values` key"
+                              : "Invalid sparse vector dimension id";
+        QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, msg, ": `%.*s`", (int)klen,
+                                      key);
+      }
+    } else if (JSON_ReadSparseWeight(*value_ptr, &weight) != REDISMODULE_OK) {
+      rv = REDISMODULE_ERR;
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_VAL, "Invalid sparse vector value",
+                                    " for dimension id %u", id);
+    } else {
+      char *slot = *blob + n * 8;
+      memcpy(slot, &id, sizeof(id));  // the blob is little-endian, as is every supported target
+      memcpy(slot + 4, &weight, sizeof(weight));
+      ++n;
+    }
+    RedisModule_FreeString(NULL, keyName);
+  }
+  japi->freeJson(value_ptr);
+  japi->freeKeyValuesIter(iter);
+
+  if (rv == REDISMODULE_OK && *isArraysShape) {
+    // The arrays reader allocates its own buffer, and tells its first array by `*blob == NULL`.
+    rm_free(*blob);
+    *blob = NULL;
+  } else if (rv == REDISMODULE_OK) {
+    qsort(*blob, n, 8, cmpSparsePairByDimId);
+    *numPairs = n;
+  }
+  return rv;
+}
+
+/* Store a JSON sparse vector in the HASH value encoding: little-endian `(u32 dim_id, f32 weight)`
+ * pairs. An object with an `indices` or `values` key is the array form; any other object is the
+ * map form, whose keys must all be dimension IDs. The values themselves are checked when the field
+ * is indexed, as for HASH. */
+static int JSON_StoreSparseVectorInDocField(RedisJSON obj, struct DocumentField *df,
+                                            QueryError *status) {
+  size_t numKeys;
+  if (japi->getLen(obj, &numKeys) != REDISMODULE_OK) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Could not read sparse vector object");
+    return REDISMODULE_ERR;
+  }
+  char *blob = NULL;
+  size_t numPairs = 0;
+  bool isArraysShape;
+  int rv = JSON_ReadSparseVectorMap(obj, numKeys, &blob, &numPairs, &isArraysShape, status);
+  if (rv == REDISMODULE_OK && isArraysShape) {
+    rv = JSON_ReadSparseVectorIndicesValues(obj, &blob, &numPairs, status);
+  }
+  if (rv != REDISMODULE_OK) {
+    rm_free(blob);
+    return REDISMODULE_ERR;
+  }
+  df->strval = blob;
+  df->strlen = numPairs * 8;
+  df->unionType = FLD_VAR_T_CSTR;
+  return REDISMODULE_OK;
+}
+
 RedisJSON JSONIterable_Next(JSONIterable *iterable) {
   switch (iterable->type) {
     case ITERABLE_ITER:
@@ -880,8 +1117,12 @@ int JSON_StoreInDocField(RedisJSON json, JSONType jsonType, FieldSpec *fs, struc
       }
       break;
     case JSONType_Object:
-      rv = REDISMODULE_ERR;
-      QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Object type is not supported");
+      if (fs->types == INDEXFLD_T_SPARSE_VECTOR) {
+        rv = JSON_StoreSparseVectorInDocField(json, df, status);
+      } else {
+        rv = REDISMODULE_ERR;
+        QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Object type is not supported");
+      }
       break;
     case JSONType__EOF:
       RS_ABORT("Should not happen");
@@ -1009,6 +1250,8 @@ static RSValue* jsonIterToValueExpanded(RedisModuleCtx *ctx, JSONResultsIterator
 
 // Get the value from an iterator and free the iterator
 // Return REDISMODULE_OK, and set rsv to the value, if value exists
+// Return REDISMODULE_OK, and set rsv to NULL, if the first value is an empty
+// array, which has no element to compare by
 // Return REDISMODULE_ERR otherwise
 //
 // Multi value is supported with apiVersion >= APIVERSION_RETURN_MULTI_CMP_FIRST
@@ -1057,8 +1300,14 @@ int jsonIterToValue(RedisModuleCtx *ctx, JSONResultsIterator iter, unsigned int 
       RSValue *expand = jsonIterToValueExpanded(ctx, iter);
       *rsv = RSValue_NewTrio(val, otherval, expand);
       res = REDISMODULE_OK;
-    } else if (serialized) {
-      RedisModule_FreeString(ctx, serialized);
+    } else {
+      if (serialized) {
+        RedisModule_FreeString(ctx, serialized);
+      }
+      if (type == JSONType_Array) {
+        *rsv = NULL;
+        res = REDISMODULE_OK;
+      }
     }
 
     if (json_alloc) {
@@ -1161,5 +1410,10 @@ bool JSONTest_AcceptsJSONArrayType(VecSimType target, JSONArrayType src) {
 void JSONTest_ConvertFromTypedBuffer(VecSimType target_type, JSONArrayType jtype,
                                      const void *src, size_t n, char *target) {
   VecSim_ConvertFromTypedBuffer(target_type, jtype, src, n, target);
+}
+
+int JSONTest_StoreSparseVectorInDocField(RedisJSON obj, struct DocumentField *df,
+                                         QueryError *status) {
+  return JSON_StoreSparseVectorInDocField(obj, df, status);
 }
 #endif // ENABLE_ASSERT

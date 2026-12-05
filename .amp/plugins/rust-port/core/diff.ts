@@ -15,6 +15,11 @@ import { hash } from './job.ts';
 import type { Profile } from './ports.ts';
 
 const GIT_FILE = 'diff --git ';
+const SIZE_NOTES = {
+  M: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
+  L: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
+  XL: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
+};
 
 export interface FileChange {
   path: string;
@@ -36,27 +41,21 @@ export function parseDiff(diff: string): FileChange[] {
   const lines = diff.split('\n');
   const fromGit = lines.some((line) => line.startsWith(GIT_FILE));
   const clean = (path: string) => path.replace(/^[ab]\//, '');
-  let file: FileChange | undefined;
+  const start = (path: string) => files.push({ path: clean(path), added: [], removed: [] });
   let inHeader = false;
-  const start = (path: string) => {
-    file = { path: clean(path), added: [], removed: [] };
-    files.push(file);
-  };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const file = files.at(-1);
+    const mayBeHeader = !fromGit || inHeader;
     if (fromGit && line.startsWith(GIT_FILE)) {
       // Both sides name the same path, `a/<path> b/<path>`, unless the file was renamed, when a
       // `rename to` or `+++` line below names it.
       const sides = line.slice(GIT_FILE.length);
       start(sides.slice(0, (sides.length - 1) / 2));
       inHeader = true;
-    } else if (fromGit && inHeader && line.startsWith('rename to ')) {
+    } else if (inHeader && line.startsWith('rename to ')) {
       file!.path = line.slice('rename to '.length);
-    } else if (
-      (!fromGit || inHeader) &&
-      line.startsWith('--- ') &&
-      lines[i + 1]?.startsWith('+++ ')
-    ) {
+    } else if (mayBeHeader && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
       const [from, to] = [line, lines[++i]].map((l) => l.slice(4).split('\t')[0].trim());
       const path = to === '/dev/null' ? from : to;
       if (fromGit) file!.path = clean(path);
@@ -98,11 +97,10 @@ export function measureSize(
     if (path.endsWith('.md') || path.endsWith('.gitignore')) continue;
     size.lines += added.length;
     size.files++;
-    const kind = profile.classify(path);
-    if (kind === 'test' || kind === 'generated') continue;
+    if (['test', 'generated'].includes(profile.classify(path))) continue;
     const [before, after] = (texts ?? []).map((t) => profile.stripTests?.(path, t ?? ''));
     size.code +=
-      texts && before !== undefined && after !== undefined
+      before !== undefined && after !== undefined
         ? lines(after) - lines(before)
         : added.length - removed.length;
   }
@@ -115,30 +113,14 @@ export function measureSize(
  */
 export function sizeClass(lines: number): { label: string; note: string } | undefined {
   if (lines <= 250) return;
-  if (lines <= 500)
-    return {
-      label: 'M',
-      note: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
-    };
-  if (lines <= 1000)
-    return {
-      label: 'L',
-      note: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
-    };
-  return {
-    label: 'XL',
-    note: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
-  };
+  const label = lines <= 500 ? 'M' : lines <= 1000 ? 'L' : 'XL';
+  return { label, note: SIZE_NOTES[label] };
 }
 
 /** Files changed only in blank lines; other whitespace may matter, in a string or in Python. */
 export function blankOnlyFiles(files: FileChange[]): string[] {
-  return files
-    .filter((f) => {
-      const lines = [...f.added, ...f.removed];
-      return lines.length && lines.every((line) => !line.trim());
-    })
-    .map((f) => f.path);
+  const blank = (lines: string[]) => lines.length && lines.every((line) => !line.trim());
+  return files.filter((f) => blank([...f.added, ...f.removed])).map((f) => f.path);
 }
 
 /** The files that lie outside every one of `paths`, each a file or a directory. */

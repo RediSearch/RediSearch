@@ -107,13 +107,13 @@ mod optional_reducer_tests {
         use inverted_index::{InvertedIndex, doc_ids_only::DocIdsOnly};
         use rqe_iterators::{IteratorType, inverted_index::Wildcard as InvIdxWildcard};
 
-        const MAX_DOC_ID: DocId = 1000;
+        const MAX_DOC_ID: DocId = if cfg!(miri) { 8 } else { 1000 };
         const INITIAL_WEIGHT: f64 = 1.0;
         const NEW_WEIGHT: f64 = 2.0;
 
         // Build an InvertedIndex with docs 1..999 (matches the C++ test).
         let mut ii = InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly);
-        for doc_id in 1u64..1000 {
+        for doc_id in 1..MAX_DOC_ID {
             let record = RSIndexResult::build_virt().doc_id(doc_id).build();
             ii.add_record(&record).expect("failed to add record");
         }
@@ -200,15 +200,15 @@ mod optional_reducer_tests {
         let mut disk_spec_storage: ffi::RedisSearchDiskIndexSpec = std::ptr::null();
         // `disk_spec_storage` outlives all iterators created below.
         ctx.spec_write().set_disk_spec(&mut disk_spec_storage);
-        // Disk-backed iterators now require a non-null snapshot. The mock
+        // Disk-backed iterators require a non-null view. The mock
         // enterprise iterator never dereferences it, so a sentinel suffices.
-        ctx.set_dummy_disk_snapshot();
+        ctx.set_dummy_disk_query_view();
 
         let child = Mock::new(DOCS);
 
         // SAFETY: `ctx` provides a valid `QueryEvalCtx`; `spec.diskSpec` is
         // non-null so `new_wildcard_iterator_on_disk` is called;
-        // `sctx.diskSnapshot` is set to a non-null sentinel;
+        // `sctx.diskQueryView` is set to a non-null sentinel;
         // `SEARCH_ENTERPRISE_ITERATORS` is initialized above.
         let result = unsafe { new_optional_iterator(child, WEIGHT, ctx.qctx(), MAX_DOC_ID) };
 

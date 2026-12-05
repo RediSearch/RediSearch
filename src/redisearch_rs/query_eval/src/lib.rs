@@ -25,7 +25,8 @@ use std::{marker::PhantomData, ptr::NonNull};
 
 use query_types::{QueryNodeOptions, scorers::slop_forces_offsets};
 use rqe_iterators::{
-    Empty, IteratorType, RQEIteratorPrintable, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
+    Empty, IteratorType, RQEIteratorBoxed, RQEIteratorPrintable, TypeErasedRQEIterator,
+    c2rust::CRQEIterator, interop::RQEIteratorWrapper, profile_print::ProfilePrint,
 };
 
 // The query wrapper types live in the `query` crate (`c_wrappers/query`), and
@@ -39,19 +40,19 @@ use scorers::{BuiltInScorer, RequestedScorer};
 mod config;
 mod disk;
 mod expansion;
+mod index_load;
 mod nodes;
 
 pub use config::Config;
 
 use nodes::{
-    fuzzy, geo, geometry, ids, missing, not, null, numeric, optional, phrase, prefix, tag, token,
-    union, vector, wildcard, wildcard_query,
+    fuzzy, geo, geometry, ids, missing, not, null, numeric, optional, phrase, prefix,
+    sparse_vector, tag, token, union, vector, wildcard, wildcard_query,
 };
 
-/// The return type of [`eval_node`]: a boxed Rust iterator that implements
-/// both [`RQEIterator`](rqe_iterators::RQEIterator) and
-/// [`ProfilePrint`](rqe_iterators::profile_print::ProfilePrint).
-pub type EvalResult<'index> = Box<dyn RQEIteratorPrintable<'index> + 'index>;
+/// The return type of [`eval_node`]: a type-erased Rust iterator, see
+/// [`TypeErasedRQEIterator`].
+pub type EvalResult<'index> = TypeErasedRQEIterator<'index>;
 
 /// The outcome of evaluating a query node.
 ///
@@ -124,6 +125,14 @@ pub enum Evaluated<'index> {
 }
 
 impl<'index> Evaluated<'index> {
+    /// Type-erase a Rust iterator into an [`Evaluated::RustLeaf`].
+    pub(crate) fn rust_leaf<I>(iter: I) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
+        Self::RustLeaf(TypeErasedRQEIterator::boxed(iter))
+    }
+
     /// Consume into an owning C [`QueryIterator`](ffi::QueryIterator) pointer.
     ///
     /// An [`Evaluated::RustLeaf`] iterator is lowered via
@@ -147,10 +156,10 @@ impl<'index> Evaluated<'index> {
             Evaluated::C(it) | Evaluated::RustCompound(it) => {
                 // SAFETY: both handle variants hold a valid, owning `QueryIterator`
                 // with all required callbacks populated — `Evaluated::C` came from
-                // a C iterator constructor, `Evaluated::RustCompound` from
-                // `RQEIteratorWrapper::boxed_new_compound` — exactly the
+                // a C iterator constructor, `Evaluated::RustCompound` from an
+                // `RQEIteratorWrapper` constructor — exactly the
                 // preconditions of `CRQEIterator::new`.
-                Box::new(unsafe { CRQEIterator::new(it) })
+                TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(it) })
             }
         }
     }
@@ -250,8 +259,8 @@ impl<'index> QueryIteratorTree<'index> {
     ///
     /// For as long as the returned tree is alive:
     ///
-    /// 1. The index data reached through the context it was built from must
-    ///    stay valid, as required by the invariants of [`QueryEvalContext::new`].
+    /// 1. The index and request data used by the tree must satisfy the lifetime
+    ///    requirements of [`QueryEvalContext::new`].
     /// 2. No other iterator tree may be built from that context.
     pub unsafe fn erase_lifetime(self) -> QueryIteratorTree<'static> {
         QueryIteratorTree::from_root(self.root, self.coverage)
@@ -335,7 +344,7 @@ fn eval_node_with_offsets<'index>(
         QueryNode::Not => Some(not::eval(ctx, node, config)),
         QueryNode::Phrase { exact } => phrase::eval(ctx, node, exact, config, offsets),
         QueryNode::Union => Some(union::eval(ctx, node, config, offsets)),
-        QueryNode::Numeric { nf } => numeric::eval(ctx, nf, config),
+        QueryNode::Numeric { nf } => numeric::eval(ctx, &node, nf, config),
         QueryNode::Geo { gf } => geo::eval(ctx, gf, config),
         QueryNode::Token { tok } => token::eval(ctx, &node, tok, config, offsets),
         QueryNode::Geometry { geomq } => geometry::eval(ctx, geomq),
@@ -345,6 +354,13 @@ fn eval_node_with_offsets<'index>(
             fuzzy::eval(ctx, &node, tok, max_dist, config, offsets)
         }
         QueryNode::Tag { field_index } => tag::eval(ctx, node, field_index, config),
+        QueryNode::SparseVector { field_index, blob } => {
+            // The blob borrows the request's PARAMS, not the node, so it is
+            // detached from the node borrow before the node is passed on.
+            // SAFETY: see `QueryNode::SparseVector`: the blob outlives the AST.
+            let blob = unsafe { std::slice::from_raw_parts(blob.as_ptr(), blob.len()) };
+            sparse_vector::eval(ctx, node, field_index, blob, config)
+        }
         // A lex range only ever hangs off a tag node, whose evaluator dispatches
         // its own children, so reaching it from here is a bug.
         QueryNode::LexRange { .. } => {

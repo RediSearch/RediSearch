@@ -608,6 +608,10 @@ def test_create_errors():
         .error().contains('Bad arguments for vector similarity SVS-VAMANA index `REDUCE`')
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 10, 'TYPE', 'FLOAT32', 'DIM', 16, 'DISTANCE_METRIC', 'IP', 'COMPRESSION', 'LeanVec4x8', 'REDUCE', '0.5') \
         .error().contains('Bad arguments for vector similarity SVS-VAMANA index `REDUCE`')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 10, 'TYPE', 'FLOAT32', 'DIM', 16, 'DISTANCE_METRIC', 'IP', 'COMPRESSION', 'LeanVec4x8', 'REDUCE', '17') \
+        .error().contains('REDUCE cannot be greater than DIM')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 10, 'TYPE', 'FLOAT32', 'DIM', 4, 'DISTANCE_METRIC', 'L2', 'COMPRESSION', 'LeanVec8x8', 'REDUCE', '1000000') \
+        .error().contains('REDUCE cannot be greater than DIM')
 
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 12, 'TYPE', 'FLOAT32', 'DIM', '1024', 'DISTANCE_METRIC', 'IP', 'GRAPH_MAX_DEGREE', '8', 'CONSTRUCTION_WINDOW_SIZE', '200', 'EPSILON', 'str') \
         .error().contains('Bad arguments for vector similarity SVS-VAMANA index `EPSILON`')
@@ -3007,6 +3011,16 @@ def test_max_knn_k():
                'PARAMS', 2, 'BLOB', create_np_array_typed([0] * dim).tobytes(),
                'RETURN', '1', score_name).error().contains('KNN K parameter is too large')
 
+    # The largest accepted K is not reserved up front: it returns what K equal to the index size does.
+    # Not in a cluster, where the coordinator rejects a K above MAXSEARCHRESULTS.
+    if env.isCluster():
+        return
+    blob = create_np_array_typed([0] * dim).tobytes()
+    def search(k):
+        return env.cmd('FT.SEARCH', 'idx', f'*=>[KNN {k} @{vec_fieldname} $BLOB]',
+                       'PARAMS', 2, 'BLOB', blob, 'NOCONTENT', 'LIMIT', 0, 10)
+    env.assertEqual(search(pow(2, 58)), search(10))
+
 def test_vector_index_ptr_valid(env):
     conn = getConnectionByEnv(env)
     # Scenerio1: Vecsim Index scheme with numeric (or non-vector type) and vector type with invalid parameter
@@ -3093,3 +3107,47 @@ def testVectorDimensionSizeOverflow(env):
     env.expect('FT.CREATE', 'valid', 'SCHEMA', 'v', 'VECTOR', 'FLAT', 6,
                'TYPE', 'FLOAT32', 'DIM', 1, 'DISTANCE_METRIC', 'COSINE').ok()
     env.expect('FT.SEARCH', 'valid', '*').equal([0])
+
+
+# Above the coordinator reducer heaps' initial capacity, so the request below makes them grow.
+KNN_GROW_DOCS = 3000
+KNN_GROW_K = 2000
+
+
+def _knn_grow_ids(res):
+    return [int(doc_id.split(':')[1]) for doc_id in res[1::2]]
+
+
+def _knn_grow_n_values(res):
+    return [int(fields[fields.index('n') + 1]) for fields in res[2::2]]
+
+
+@skip(cluster=False)
+def test_knn_large_k_grows_reducer_heaps(env):
+    """KNN keeps the K nearest in one heap and, when sorting by another field, re-sorts them in the
+    offset+limit heap; with K above the initial capacity both must still hold exactly K results."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE',
+               'v', 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2,
+               'DISTANCE_METRIC', 'L2').ok()
+    conn = getConnectionByEnv(env)
+    for i in range(KNN_GROW_DOCS):
+        # Distance to the origin grows with i; n is a permutation of i, so the two orders differ.
+        conn.execute_command('HSET', f'doc:{i}', 'n', (i * 7919) % KNN_GROW_DOCS,
+                             'v', np.array([i, 0], dtype=np.float32).tobytes())
+    query = f'*=>[KNN {KNN_GROW_K} @v $blob]'
+    blob = np.array([0, 0], dtype=np.float32).tobytes()
+
+    res = env.cmd('FT.SEARCH', 'idx', query, 'PARAMS', 2, 'blob', blob,
+                  'LIMIT', 0, KNN_GROW_K, 'NOCONTENT', 'DIALECT', 2)
+    env.assertEqual(res[0], KNN_GROW_K)
+    # Only membership: the cluster reply order of a NOCONTENT KNN query is not by distance.
+    env.assertEqual(sorted(int(doc_id.split(':')[1]) for doc_id in res[1:]), list(range(KNN_GROW_K)))
+
+    res = env.cmd('FT.SEARCH', 'idx', query, 'PARAMS', 2, 'blob', blob,
+                  'SORTBY', 'n', 'ASC', 'LIMIT', 0, KNN_GROW_K, 'RETURN', 1, 'n', 'DIALECT', 2)
+    env.assertEqual(res[0], KNN_GROW_K)
+    env.assertEqual(len(set(_knn_grow_ids(res))), KNN_GROW_K)
+    n_values = _knn_grow_n_values(res)
+    env.assertEqual(n_values, sorted(n_values))
+    # Not asserted: that these are the K nearest. With SORTBY on another field the coordinator ranks
+    # the KNN heap by the sort key instead of the distance, which predates the heap growth.

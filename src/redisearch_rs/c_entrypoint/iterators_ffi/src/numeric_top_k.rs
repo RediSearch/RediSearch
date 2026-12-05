@@ -10,8 +10,7 @@
 //! Rust implementation of the numeric top-k (optimizer) iterator and its C
 //! accessor functions.
 //!
-//! This module provides [`NewNumericTopKIterator`], the Rust replacement for
-//! the C `NewOptimizerIterator`.
+//! This module provides [`NewNumericTopKIterator`].
 
 use std::ptr::NonNull;
 
@@ -33,8 +32,8 @@ use crate::{TIMEOUT_CHECK_GRANULARITY, without_skip_to};
 /// Construct a numeric top-k iterator and expose it as a C [`QueryIterator`].
 ///
 /// This call can reduce to an `Empty` iterator (`k == 0`, or a child that can
-/// never match). It returns `NULL` when `k` is too large to allocate the top-k
-/// heap for, leaving `child` owned by the caller.
+/// never match). It returns `NULL` when the heap's initial, capped reservation
+/// fails, leaving `child` owned by the caller.
 ///
 /// Pass `child = NULL` for a plain `SORTBY numeric` range scan; pass a valid
 /// owning child iterator for a filtered query, whose selectivity sizes the

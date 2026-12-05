@@ -9,12 +9,12 @@ follows [`core/policy.md`](core/policy.md), [`amp/policy.md`](amp/policy.md) and
 amp  --drives-->  core  --configured by, calls hooks in-->  redisearch  --composes-->  c-to-rust
 ```
 
-| Directory     | What it owns                                                                                                                                                                                                                                                                                                                                                    |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `core/`       | The workflow, independent of agent host, language and project. `ports.ts` declares everything it needs from outside: `Host`, `Forge`, `Vcs` and `Profile`. `engine.ts` runs the job: operations, claims, assessment, publication and handoff. `git.ts` and `github.ts` are the `Vcs` and `Forge` it ships with; the engine reaches them only through the ports. |
-| `c-to-rust/`  | What any port of C to Rust in a Cargo workspace shares: Rust source scanning, Cargo judges, the plan's `module` and `symbols`, the swap gate, and the reviewers.                                                                                                                                                                                                |
-| `redisearch/` | The `Profile`: RediSearch's stages, checks, layout, house rules, CI gate and PR template.                                                                                                                                                                                                                                                                       |
-| `amp/`        | `Host` on Amp threads, and the plugin: tools, the grant command, the turn hooks and the status item.                                                                                                                                                                                                                                                            |
+| Directory     | What it owns                                                                                                                                                                                                                                                                                                                                                  |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core/`       | The workflow, independent of agent host, language and project. `ports.ts` declares everything it needs from outside: `Host`, `Forge`, `Vcs` and `Profile`. `engine.ts` runs the job: operations, turns, claims, assessment and publication. `git.ts` and `github.ts` are the `Vcs` and `Forge` it ships with; the engine reaches them only through the ports. |
+| `c-to-rust/`  | What any port of C to Rust in a Cargo workspace shares: Rust source scanning, Cargo judges, the C's lcov coverage, the plan's `module` and `symbols`, the swap gate, and the reviewers.                                                                                                                                                                       |
+| `redisearch/` | The `Profile`: RediSearch's stages (`coverage`, `rust`, `swap`), checks, layout, house rules, CI gate and PR template.                                                                                                                                                                                                                                        |
+| `amp/`        | `Host` on Amp threads, and the plugin: tools, the grant command, the turn hooks and the status item.                                                                                                                                                                                                                                                          |
 
 Porting another repository means writing another profile; another language, another library
 like `c-to-rust/`; another agent host, another adapter like `amp/`; another forge, another
@@ -28,34 +28,72 @@ npm --prefix .amp/plugins/rust-port run build
 ```
 
 Amp loads `dist/plugin.js`, one bundle of every directory, through `index.js`; rebuild after a
-source change, then run **plugins: reload**. `npm run check` (format, type-check, tests) runs
-before every commit.
+source change, then run **plugins: reload**. Until it is reloaded, every `port_*` operation
+refuses to run once the checkout's `dist/plugin.js` is not the build that is running, as after
+the worker checks out a revision with another plugin, so the policies the worker reads always
+describe the gates that run. `npm run check` (format, type-check, tests) runs before every
+commit.
 
 GitHub calls use `GH_TOKEN`/`GITHUB_TOKEN`, else the token git's credential helper has for
-`github.com`, which in an orb is Amp's. It needs to push, open PRs, reply and resolve threads.
+`github.com`, which in an orb is Amp's. If credentials are missing or lack repository access,
+the plugin falls back to the local `gh` login. It checks repository access before publishing;
+it never retries a write with different credentials. Git pushes still use git's configured
+authentication. The API credentials need to open PRs, reply and resolve threads.
+
+When `gh` is installed and supports `gh stack link`, each publication also registers the
+job's stage PRs as one GitHub stack, using the verified API credentials, without local stack
+tracking or extra branch pushes. Once a stage merges, the stack is left as registered. Without
+stack support, or when registration fails, the PRs stay ordinary PRs chained through their
+bases; a failure is only logged.
+
+Amp GitHub subscriptions are optional when the App cannot access the repository and local
+`gh` works; see the [host policy](amp/policy.md#waiting-for-ci-and-comments) for the manual-resume fallback.
 
 ## How a job runs
 
-The thread that calls `port_plan` owns the job; hooks ignore every other thread. Each
+The thread that calls `port_plan` owns the job. `port_plan` blocks
+while the reviewers that review plans challenge its design, before anything is built: ownership
+of foreign resources, where reusable code lives, and deferrals. Their findings block the stage
+they name; an amendment goes back to the same threads, and a finding they no longer raise closes.
+A claim under an unreviewed plan, such as one recorded by an older version, is refused until
+`port_plan` records it again. Each
 `port_claim` of a committed, checked-out revision:
 
 1. **Gates**, at no cost: the scope, blank-line-only files, the XL size class, the growth floor
    (a reviewed stage's net code may not grow), the house rules, the cited tests, fixes the
    candidate lacks, and the profile's own gates, such as everything the plan's `symbols` promise
    for the swap.
-2. **Checks**, one at a time, stopping at the first failure; then every fixed finding's
-   reproduction.
+2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
+   are reported together, stopping before the next group if any failed. Bench runs alone, last;
+   then every fixed finding's reproduction.
 3. **Reviewers**, if all passed: fresh threads on a stage's first review, then the same threads
    asked about the change since. A finding blocks only if its failing test fails, its deletion
-   keeps the tests passing, or it cites a rule.
+   keeps the tests passing, or it cites a rule. Reviewers call `submit_review`; invalid findings
+   throw for correction in the same turn. A turn ending without a submission gets one nudge,
+   then fails on a second miss or after two minutes. Final messages are not parsed.
 4. **Admission**, if the evidence passed and no blocking finding holds the stage: the stage PR is
-   opened or updated, stacked on the one before it. Admitting the stage a worker started on
-   hands the job to a fresh thread for the next stage, briefed with the plan and the outstanding
-   findings, because every request re-reads its thread's history. Former workers own nothing.
+   opened or updated, stacked on the one before it, and the same worker goes on to the next
+   stage.
 
 Evidence is keyed by stage, candidate, base and plan hash, so passing evidence is reused and an
 amendment invalidates every admission. Everything left to do is a finding; the worker closes
-reviewer findings and comments, and failed checks and CI close themselves.
+reviewer findings and comments, and failed checks and CI close themselves. A no-change of a
+confirmed reviewer finding goes to the reviewer that raised it; if that reviewer rejects it or
+cannot be asked, the finding blocks until an operator runs **rust-port: Settle a disputed
+finding**, which dismisses it or upholds it for the worker to fix. A no-change that keeps code
+for speed is measured first: the stage's bench check runs alternately with the code and with the
+finding's deletion, judged by the same Criterion ratio as the benchmark gate. Only a speedup in
+every run goes to the reviewer, who must also confirm the benchmark's input exercises the code;
+an inconclusive measurement goes straight to the operator.
+
+A `coverage` stage's test check reports each module source's flow test coverage and the lines
+still uncovered on its PR, the same way.
+
+The benchmark check saves each fresh C/Rust pair's Criterion medians and percentage time
+difference with that evidence. The Rust PR shows the table outside the folded run record,
+including when publication is retried or the retrospective updates it. C is the baseline:
+`100 × (Rust / C − 1)`, negative for less time. The table describes microbenchmarks, not
+end-to-end speedups; comparison-scope caveats belong in the planned PR body.
 
 ## State and debugging
 
@@ -76,5 +114,5 @@ until its GitHub subscription wakes it. Otherwise it waits for a human, who can 
 Grant assessments** from the command palette; agents cannot.
 
 To measure a run, use `amp threads usage <id> --details` and `amp threads export <id>` for each
-worker thread (the owner and `job.former`) and each reviewer thread; reviewer thread IDs and
-check times are in the evidence.
+worker thread (`job.owner`) and each reviewer thread; reviewer thread IDs and check times are in
+the evidence.

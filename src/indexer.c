@@ -167,6 +167,12 @@ static bool checkVectorChanged(const RSAddDocumentCtx *aCtx, const FieldSpec *fs
     return false;
   }
 
+  if (fs->vectorOpts.diskCtx.indexName && fs->vectorOpts.vecSimParams.algo == VecSimAlgo_BF) {
+    // Disk FLAT cannot relabel, and comparing stored vectors would read SpeedB on the main thread.
+    aCtx->fieldChanges[fs->index] = ChangedFieldInd_VerifiedYes;
+    return false;
+  }
+
   const FieldIndexerData *fdata = fieldValue(aCtx, fs->index);
   if (fdata &&
       (mark == ChangedFieldInd_VerifiedNo ||
@@ -276,10 +282,11 @@ static int actxDocIdMetaGet(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, uint64_
              : DocIdMeta_Get(ctx->redisCtx, aCtx->doc->docKey, ctx->spec->specId, docId);
 }
 
-static int actxDocIdMetaSet(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, uint64_t docId) {
+static int actxDocIdMetaSet(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, uint64_t docId,
+                            uint32_t docLen) {
   return aCtx->disk.openKey
-             ? DocIdMeta_SetWithOpenKey(aCtx->disk.openKey, ctx->spec->specId, docId)
-             : DocIdMeta_Set(ctx->redisCtx, aCtx->doc->docKey, ctx->spec->specId, docId);
+             ? DocIdMeta_SetWithOpenKey(aCtx->disk.openKey, ctx->spec->specId, docId, docLen)
+             : DocIdMeta_Set(ctx->redisCtx, aCtx->doc->docKey, ctx->spec->specId, docId, docLen);
 }
 
 /** Assigns a document ID to a single document. Handles only the RAM index.
@@ -332,7 +339,7 @@ static RSDocumentMetadata *newDocumentId(RedisSearchCtx *sctx, RSAddDocumentCtx 
     doc->docId = dmd->id;
     // Publish the key -> docId mapping. Crash on failure (matches the disk
     // post-commit policy) rather than leave a DMD with no mapping.
-    int rc = actxDocIdMetaSet(aCtx, sctx, dmd->id);
+    int rc = actxDocIdMetaSet(aCtx, sctx, dmd->id, aCtx->fwIdx->totalFreq);
     RS_LOG_ASSERT_ALWAYS(rc == REDISMODULE_OK,
                          "DocIdMeta_Set failed while indexing in memory mode");
   }

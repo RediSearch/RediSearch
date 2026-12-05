@@ -51,6 +51,7 @@ language_ffi = { path = "../c_entrypoint/language_ffi" }
 metrics_ffi = { path = "../c_entrypoint/metrics_ffi" }
 module_init_ffi = { path = "../c_entrypoint/module_init_ffi" }
 numeric_range_tree_ffi = { path = "../c_entrypoint/numeric_range_tree_ffi" }
+phonetic_manager_ffi = { path = "../c_entrypoint/phonetic_manager_ffi" }
 query_error_ffi = { path = "../c_entrypoint/query_error_ffi" }
 query_eval_ffi = { path = "../c_entrypoint/query_eval_ffi" }
 query_term_ffi = { path = "../c_entrypoint/query_term_ffi" }
@@ -60,6 +61,10 @@ rlookup_ffi = { path = "../c_entrypoint/rlookup_ffi" }
 search_result_ffi = { path = "../c_entrypoint/search_result_ffi" }
 slots_tracker_ffi = { path = "../c_entrypoint/slots_tracker_ffi" }
 sorting_vector_ffi = { path = "../c_entrypoint/sorting_vector_ffi" }
+sparse_vector_index_ffi = { path = "../c_entrypoint/sparse_vector_index_ffi" }
+stemmer_ffi = { path = "../c_entrypoint/stemmer_ffi" }
+stopwords_ffi = { path = "../c_entrypoint/stopwords_ffi" }
+toksep_ffi = { path = "../c_entrypoint/toksep_ffi" }
 triemap_ffi = { path = "../c_entrypoint/triemap_ffi" }
 ttl_table_ffi = { path = "../c_entrypoint/ttl_table_ffi" }
 types_ffi = { path = "../c_entrypoint/types_ffi" }

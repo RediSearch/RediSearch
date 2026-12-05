@@ -6,21 +6,30 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+import type { CreateAgentConfig } from '@ampcode/plugin';
 import assert from 'node:assert/strict';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { ampHost } from '../plugin.ts';
+import { validateProposals, validateVerdict } from '../../core/review.ts';
+import { ampHost, pluginDrift } from '../plugin.ts';
 
-/** An Amp whose threads record what they were sent, and reply with `text`. */
-function amp(text: string) {
-  const seen: { labels?: string[]; messages: string[]; instructions?: string; parent?: string } = {
-    messages: [],
-  };
+/** An Amp whose reviewer submissions and turn endings are driven by the test. */
+function amp() {
+  const seen: {
+    labels?: string[];
+    messages: string[];
+    instructions?: string;
+    parent?: string;
+    cancelled: number;
+    tools?: CreateAgentConfig['tools'];
+  } = { messages: [], cancelled: 0 };
   const thread = {
     id: 'T-r',
     addLabels: async (labels: string[]) => (seen.labels = labels),
     appendUserMessage: async (m: { content: string }) => void seen.messages.push(m.content),
-    waitForResponse: async () => ({ content: [{ type: 'text', text }] }),
-    cancel: async () => {},
+    cancel: async () => void seen.cancelled++,
   };
   const agent = {
     createThread: async (o: { parentThreadID: string }) => (
@@ -28,43 +37,124 @@ function amp(text: string) {
       thread
     ),
   };
+  let submit: any;
+  let end: any;
   const api = {
     system: { ampURL: new URL('https://ampcode.com') },
-    createAgent: (config: { instructions: string }) => (
-      (seen.instructions = config.instructions),
-      agent
-    ),
-    threads: { get: () => ({ ...thread, agent: async () => agent }) },
+    createAgent: (config: CreateAgentConfig) => {
+      assert.equal(config.extends, undefined);
+      assert.match(config.model, /^[^/]+\/[^/]+$/);
+      seen.instructions = config.instructions;
+      seen.tools = config.tools;
+      return agent;
+    },
+    threads: { get: () => thread },
+    registerTool: (tool: any) => {
+      submit = tool.execute;
+    },
+    on: (_event: string, handler: any) => {
+      end = handler;
+    },
   } as any;
-  return { api, seen };
+  return {
+    threads: ampHost(api, 'rust-port'),
+    seen,
+    submit: (input: unknown, id = 'T-r') => submit(input, { thread: { id } }),
+    end: (status = 'done') => end({ thread: { id: 'T-r' }, status }),
+  };
 }
 
+const asked = {
+  signal: new AbortController().signal,
+  timeoutMs: 1000,
+  validate: validateProposals,
+};
+
 test('a reviewer is a labelled read-only thread under the worker that answers what it is asked', async () => {
-  const { api, seen } = amp('{"findings": []}');
-  const threads = ampHost(api, 'rust-port');
-  const id = await threads.startThread({
+  const { threads, seen, submit, end } = amp();
+  const id = await threads.startReviewer({
     parent: 'T-1',
     labels: ['swap', 'correctness'],
     role: 'Review.',
   });
-  const reply = await threads.ask(id, 'the brief', {
-    signal: new AbortController().signal,
-    timeoutMs: 1000,
-  });
+  const response = threads.ask(id, 'the brief', asked);
+  await assert.rejects(submit({ findings: [] }, 'T-worker'), /no pending review/);
+  await assert.rejects(submit({ findings: [{}] }), /location/);
+  await submit({ findings: [] });
+  await assert.rejects(threads.ask(id, 'too soon', asked), /already pending/);
+  await assert.rejects(submit({ findings: [] }), /already been submitted/);
+  assert.equal(end(), undefined);
+  const reply = await response;
   assert.deepEqual(
     [id, seen.parent, seen.labels, seen.instructions],
     ['T-r', 'T-1', ['rust-port', 'swap', 'correctness'], 'Review.'],
   );
-  assert.deepEqual([seen.messages, reply], [['the brief'], '{"findings": []}']);
+  assert.deepEqual([seen.messages, reply, seen.cancelled], [['the brief'], [], 0]);
+  assert.deepEqual(seen.tools, {
+    include: ['Read', 'Grep', 'glob', 'submit_review'],
+    exclude: ['tool_search', 'code_exec'],
+  });
   assert.equal(threads.threadUrl(id), 'https://ampcode.com/threads/T-r');
   assert.equal(threads.toolName('claim'), 'port_claim');
+  await assert.rejects(threads.sendMessage('nope', 'hi'), /not an Amp thread/);
 });
 
-test('a worker thread is started with the parent worker agent, not a reviewer', async () => {
-  const { api, seen } = amp('');
-  const threads = ampHost(api, 'rust-port');
-  await threads.startThread({ parent: 'T-1', labels: ['swap'] });
-  assert.equal(seen.instructions, undefined);
-  assert.deepEqual(seen.labels, ['rust-port', 'swap']);
-  await assert.rejects(threads.sendMessage('nope', 'hi'), /not an Amp thread/);
+test('a reviewer that ends without submission is nudged once, then fails immediately', async () => {
+  const { threads, seen, end, submit } = amp();
+  const response = threads.ask('T-r', 'the brief', asked);
+  assert.equal(end().action, 'continue');
+  assert.equal(end(), undefined);
+  await assert.rejects(response, /without submit_review/);
+  assert.equal(seen.cancelled, 1);
+  await assert.rejects(submit({ findings: [] }), /no pending review/);
+});
+
+test('a nudge can be answered with a validated dispute verdict', async () => {
+  const { threads, end, submit } = amp();
+  const response = threads.ask('T-r', 'dispute', { ...asked, validate: validateVerdict });
+  end();
+  await assert.rejects(submit({ accept: 'yes' }), /verdict/);
+  await submit({ accept: true, reason: 'The cited path cannot reach it.' });
+  assert.equal(end(), undefined);
+  assert.equal((await response).accept, true);
+});
+
+test('a nudged or submitted review must finish within two minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const submitted of [false, true]) {
+    const { threads, end, submit, seen } = amp();
+    const response = threads.ask('T-r', 'brief', { ...asked, timeoutMs: 90 * 60_000 });
+    if (submitted) await submit({ findings: [] });
+    else end();
+    t.mock.timers.tick(120_000);
+    await assert.rejects(response, submitted ? /turn did not end/ : /after its nudge/);
+    assert.equal(seen.cancelled, 1);
+  }
+});
+
+test('aborting or timing out cancels the reviewer and clears its pending submission', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { threads, seen, submit } = amp();
+  const controller = new AbortController();
+  const response = threads.ask('T-r', 'brief', { ...asked, signal: controller.signal });
+  controller.abort(new Error('stopped'));
+  await assert.rejects(response, /stopped/);
+  const again = threads.ask('T-r', 'brief', asked);
+  t.mock.timers.tick(1000);
+  await assert.rejects(again, /timed out/);
+  await assert.rejects(submit({ findings: [] }), /no pending review/);
+  assert.equal(seen.cancelled, 2);
+});
+
+test('operations wait while the checkout holds another build of the plugin than the one running', async () => {
+  const bundle = join(await mkdtemp(join(tmpdir(), 'plugin-')), 'plugin.js');
+  await writeFile(bundle, 'loaded');
+  const logged: string[] = [];
+  const drift = pluginDrift(bundle, (m) => logged.push(m));
+  assert.equal(await drift(), undefined);
+  assert.match(logged[0], /^plugin loaded: [0-9a-f]{10}$/);
+  await writeFile(bundle, 'checked out');
+  assert.match((await drift())!, /is not the one running .*reloaded from the checkout/);
+  await writeFile(bundle, 'loaded');
+  assert.equal(await drift(), undefined);
 });
