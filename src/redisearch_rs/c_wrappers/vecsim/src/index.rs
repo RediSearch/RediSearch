@@ -165,6 +165,18 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.isDisk
     }
 
+    /// Dimension of a single-vector, cosine, in-memory FLOAT32 HNSW index.
+    pub fn ram_hnsw_float32_cosine_dim(&self) -> Option<usize> {
+        // SAFETY: `self.inner` upholds its invariant.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        (!info.isDisk
+            && !info.isMulti
+            && info.algo == VecSimAlgo_VecSimAlgo_HNSWLIB
+            && info.metric == VecSimMetric_VecSimMetric_Cosine
+            && info.type_ == VecSimType_VecSimType_FLOAT32)
+            .then_some(info.dim)
+    }
+
     /// Whether the disk-HNSW query in `params` requests reranking of the
     /// adhoc-BF top-k with exact distances, or `None` if this is not a disk
     /// index.
