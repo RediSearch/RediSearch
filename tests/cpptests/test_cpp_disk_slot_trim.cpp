@@ -30,6 +30,7 @@ extern "C" {
 #include "indexer.h"
 #include "vector_compare/vector_compare.h"
 #include "doc_id_meta.h"
+#include "doc_table.h"
 #include "forward_index.h"
 #include "indexer.h"
 #include "search_disk.h"
@@ -847,6 +848,30 @@ TEST_F(DiskSlotTrimTest, ForcedGcFailureReportsRetryInsteadOfSuccess) {
   EXPECT_EQ(forced.outcome, GC_DISK_FORCED_RUN_RETRY_REQUIRED);
   EXPECT_EQ(pendingDeletes(), 3u);
   EXPECT_EQ(collector()->totalCycles.load(), 1u);
+}
+
+TEST_F(DiskSlotTrimTest, MetadataReadGuardIsReleasedByTheLastResultOwner) {
+  struct Release {
+    size_t calls;
+    t_docId docId;
+  } observed{};
+  api.docTable.releaseMetadataRead = [](void *guard, t_docId docId) {
+    auto *release = static_cast<Release *>(guard);
+    ++release->calls;
+    release->docId = docId;
+  };
+
+  auto *dmd = static_cast<RSDocumentMetadata *>(rm_calloc(1, sizeof(RSDocumentMetadata)));
+  dmd->id = 42;
+  dmd->flags = Document_HasDiskReadGuard;
+  dmd->sortVector = RSSortingVector_Empty();
+  dmd->diskReadGuard = &observed;
+  dmd->ref_count = 2;
+  DMD_Return(dmd);
+  EXPECT_EQ(observed.calls, 0u);
+  DMD_Return(dmd);
+  EXPECT_EQ(observed.calls, 1u);
+  EXPECT_EQ(observed.docId, 42u);
 }
 
 TEST_F(DiskSlotTrimTest, CompactAllRequiresSuccessfulGcAndReportsIncompleteCompaction) {
