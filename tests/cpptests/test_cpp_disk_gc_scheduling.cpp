@@ -189,8 +189,11 @@ TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTrigg
 }
 
 TEST_F(DiskGCSchedulingTest, WritesBelowCountThresholdDoNotTriggerAtFallback) {
-  settings().forkGcRunIntervalSec = 0;
+  settings().forkGcRunIntervalSec = 1;
   callbacks.onWrite(gc);
+  check();
+  ASSERT_GE(gc->policy.dirtySinceMs, 1000u);
+  gc->policy.dirtySinceMs -= 1000;
   check();
   EXPECT_EQ(runs, 0u);
   callbacks.onWrite(gc);
