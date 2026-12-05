@@ -178,6 +178,8 @@ bool GCContext_BeginDrop(GCContext* gc);
 // that discovers the drop and frees the context.
 void GCContext_FinishDrop(GCContext* gc);
 bool GCContext_IsEnabled(const GCContext* gc);
+// On the main thread, a pending pass prevents pausing its storage workers.
+bool GCContext_RunPending(const GCContext* gc);
 // Suspend/resume scheduling for a disk consistency window, leaving `enabled` untouched so a
 // GC stopped by a debug command stays stopped across one. Both require the GIL.
 void GCContext_PauseScheduling(GCContext* gc);

@@ -29,8 +29,8 @@ On the GC worker, after the existing teardown and pause checks:
 
 1. Observe pending notifications and outstanding deleted IDs, including restored
    IDs and deferred deletes. Record the first observation with a monotonic clock.
-2. Wait at least the configured cooldown **and the previous attempt's duration**
-   after that attempt ends. Expensive cycles therefore cannot immediately repeat.
+2. Wait at least the configured cooldown and the previous backend postings
+   cycle's reported duration after the attempt ends.
 3. Run when deleted-ID count reaches the threshold, any GC-owned CF reaches the
    L0 threshold, or outstanding deletions or a legacy-sized batch of changes
    reach the age limit. Aging a small insert-only batch cannot trigger full

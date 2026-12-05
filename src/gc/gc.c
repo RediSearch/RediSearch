@@ -74,7 +74,7 @@ GCContext* GCContext_CreateGC(StrongRef spec_ref, uint32_t gcPolicy) {
 static void timerCallback(RedisModuleCtx* ctx, void* data);
 static void taskCallback(void* data);
 
-static bool GCContext_RunPending(GCContext* gc) {
+bool GCContext_RunPending(const GCContext* gc) {
   return (RS_AtomicUintLoadRelaxed(&gc->schedFlags) & GC_SCHED_RUN_PENDING) != 0;
 }
 
