@@ -463,6 +463,9 @@ void DMD_Free(const RSDocumentMetadata *cmd) {
     md->byteOffsets = NULL;
     md->flags &= ~Document_HasOffsetVector;
   }
+  if (md->flags & Document_HasDiskReadGuard) {
+    SearchDisk_ReleaseMetadataRead(md->diskReadGuard, md->id);
+  }
   sdsfree(md->keyPtr);
   rm_free(md);
 }
