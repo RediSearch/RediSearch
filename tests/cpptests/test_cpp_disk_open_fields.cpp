@@ -431,7 +431,7 @@ TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
                        "DISTANCE_METRIC", "L2", "M", "16", "EF_CONSTRUCTION", "200",
                        "EF_RUNTIME", "10", "RERANK", "FALSE", "ALPHA", "1.125"},
       {}, INDEX_VECTOR_ALPHA_VERSION - 1));
-  EXPECT_DOUBLE_EQ(loaded->fields[0].vectorOpts.diskCtx.alpha, 1.0);
+  EXPECT_DOUBLE_EQ(loaded->fields[0].vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.alpha, 1.0);
   EXPECT_FALSE(loaded->fields[0].vectorOpts.diskCtx.rerank);
 }
 

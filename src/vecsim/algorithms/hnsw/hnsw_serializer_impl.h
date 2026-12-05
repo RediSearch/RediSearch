@@ -19,9 +19,9 @@ HNSWIndex<DataType, DistType>::HNSWIndex(std::ifstream &input, const HNSWParams 
                                          const IndexComponents<DataType, DistType> &components,
                                          HNSWSerializer::EncodingVersion version)
     : VecSimIndexAbstract<DataType, DistType>(abstractInitParams, components),
-      HNSWSerializer(version), epsilon(params->epsilon), graphDataBlocks(this->allocator),
-      elementLocks(this->allocator), idToMetaData(this->allocator),
-      visitedNodesHandlerPool(0, this->allocator) {
+      HNSWSerializer(version), alpha(params->alpha ? params->alpha : HNSW_DEFAULT_ALPHA),
+      epsilon(params->epsilon), graphDataBlocks(this->allocator), elementLocks(this->allocator),
+      idToMetaData(this->allocator), visitedNodesHandlerPool(0, this->allocator) {
 
     this->restoreIndexFields(input);
     this->fieldsValidation();

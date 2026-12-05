@@ -829,12 +829,7 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
       }
       trainingThresholdSet = true;
     } else if (AC_AdvanceIfMatch(&subAc, VECSIM_ALPHA)) {
-      if (!isSpecOnDiskForValidation(sp)) {
-        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                            "ALPHA is only supported for disk-based HNSW indexes");
-        return 0;
-      }
-      double *alpha = &fs->vectorOpts.diskCtx.alpha;
+      double *alpha = &hnswParams->alpha;
       if (*alpha != 0) {
         QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "Duplicate ALPHA parameter");
         return 0;
@@ -1380,8 +1375,8 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
     result = parseVectorField_hnsw(sp, fs, ac, status, &rerank);
     // The rest of diskCtx is filled in when the field's storage is opened.
     fs->vectorOpts.diskCtx.rerank = rerank;
-    if (fs->vectorOpts.diskCtx.alpha == 0) {
-      fs->vectorOpts.diskCtx.alpha = HNSW_DEFAULT_ALPHA;
+    if (params->algoParams.hnswParams.alpha == 0) {
+      params->algoParams.hnswParams.alpha = HNSW_DEFAULT_ALPHA;
     }
   } else if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_SVS)) {
     // Disk mode does not support SVS algorithm
@@ -2921,7 +2916,7 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     if (f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
         f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo == VecSimAlgo_HNSWLIB) {
       RedisModule_SaveUnsigned(rdb, f->vectorOpts.diskCtx.rerank ? 1 : 0);
-      RedisModule_SaveDouble(rdb, f->vectorOpts.diskCtx.alpha);
+      RedisModule_SaveDouble(rdb, f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.alpha);
     }
     // Disk-backed vector fields ride their in-memory state inline with the field's RDB encoding so the
     // load path can deserialize it directly into an unbound VecSimIndex and
@@ -3082,18 +3077,18 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     }
     // RERANK byte was added in INDEX_VECTOR_RERANK_VERSION for every
     // TIERED+HNSWLIB field. Older RDBs and non-HNSW fields default to TRUE.
-    f->vectorOpts.diskCtx.alpha = HNSW_DEFAULT_ALPHA;
-    if (encver >= INDEX_VECTOR_RERANK_VERSION &&
-        f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
+    f->vectorOpts.diskCtx.rerank = true;
+    if (f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
         f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo == VecSimAlgo_HNSWLIB) {
-      f->vectorOpts.diskCtx.rerank = LoadUnsigned_IOError(rdb, goto fail) != 0;
-      if (encver >= INDEX_VECTOR_ALPHA_VERSION) {
-        double alpha = LoadDouble_IOError(rdb, goto fail);
-        if (!isfinite(alpha) || alpha <= 0) goto fail;
-        f->vectorOpts.diskCtx.alpha = alpha;
+      HNSWParams *params = &f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams;
+      params->alpha = HNSW_DEFAULT_ALPHA;
+      if (encver >= INDEX_VECTOR_RERANK_VERSION) {
+        f->vectorOpts.diskCtx.rerank = LoadUnsigned_IOError(rdb, goto fail) != 0;
       }
-    } else {
-      f->vectorOpts.diskCtx.rerank = true;
+      if (encver >= INDEX_VECTOR_ALPHA_VERSION) {
+        params->alpha = LoadDouble_IOError(rdb, goto fail);
+        if (!isfinite(params->alpha) || params->alpha <= 0) goto fail;
+      }
     }
     // Disk-backed vector field's in-memory state rides inline with the
     // field's RDB encoding. We deserialize directly into a freshly-created
@@ -4059,6 +4054,7 @@ static void fingerprintVectorParams(Sha1Context *hash, const VecSimParams *param
       Sha1_UpdateU64(hash, p->metric);
       Sha1_UpdateU64(hash, p->multi);
       Sha1_UpdateU64(hash, p->M);
+      Sha1_UpdateDouble(hash, p->alpha);
       Sha1_UpdateU64(hash, p->efConstruction);
       Sha1_UpdateU64(hash, p->efRuntime);
       Sha1_UpdateDouble(hash, p->epsilon);
@@ -4102,7 +4098,6 @@ static void fingerprintField(Sha1Context *hash, const FieldSpec *field, bool isD
         field->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo ==
             VecSimAlgo_HNSWLIB) {
       Sha1_UpdateU64(hash, field->vectorOpts.diskCtx.rerank);
-      Sha1_UpdateDouble(hash, field->vectorOpts.diskCtx.alpha);
     }
   }
   if (FIELD_IS(field, INDEXFLD_T_GEOMETRY) || (field->options & FieldSpec_Dynamic)) {

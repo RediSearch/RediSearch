@@ -201,6 +201,7 @@ typedef struct {
     // construction.
     // L2 centering keeps queries in FLOAT32, including when the input type is FLOAT16.
     const void *quantParams;
+    double alpha; // Neighbor pruning multiplier. Zero selects HNSW_DEFAULT_ALPHA.
 } HNSWParams;
 
 typedef struct {
@@ -310,7 +311,6 @@ typedef struct {
     size_t indexNameLen;
     uint32_t userData; // Embedder-defined; forwarded to the storage layer, never read by VecSim.
     bool rerank;       // Whether to enable reranking for disk-based HNSW
-    double alpha;      // Disk HNSW pruning multiplier. Zero selects the default.
 } VecSimDiskContext;
 
 typedef struct {

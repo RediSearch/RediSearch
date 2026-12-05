@@ -134,6 +134,7 @@ protected:
     size_t M;
     size_t M0;
     size_t efConstruction;
+    const double alpha;
 
     // Index search parameter
     size_t ef;
@@ -955,13 +956,10 @@ void HNSWIndex<DataType, DistType>::getNeighborsByHeuristic2_internal(
         bool good = true;
         const void *curr_vector = getDataByInternalId(current_pair->second);
 
-        // a candidate is "good" to become a neighbour, unless we find
-        // another item that was already selected to the neighbours set which is closer
-        // to both q and the candidate than the distance between the candidate and q.
         for (size_t i = 0; i < return_list.size(); i++) {
             DistType candidate_to_selected_dist =
                 this->calcDistance(cached_vectors[i], curr_vector);
-            if (candidate_to_selected_dist < candidate_to_query_dist) {
+            if (alpha * candidate_to_selected_dist < candidate_to_query_dist) {
                 if constexpr (record_removed) {
                     removed_candidates->push_back(current_pair->second);
                 }
@@ -1808,7 +1806,8 @@ HNSWIndex<DataType, DistType>::HNSWIndex(const HNSWParams *params,
                                          const IndexComponents<DataType, DistType> &components,
                                          size_t random_seed)
     : VecSimIndexAbstract<DataType, DistType>(abstractInitParams, components),
-      VecSimIndexTombstone(), maxElements(0), graphDataBlocks(this->allocator),
+      VecSimIndexTombstone(), maxElements(0),
+      alpha(params->alpha ? params->alpha : HNSW_DEFAULT_ALPHA), graphDataBlocks(this->allocator),
       elementLocks(this->allocator), idToMetaData(this->allocator),
       visitedNodesHandlerPool(0, this->allocator) {
 
