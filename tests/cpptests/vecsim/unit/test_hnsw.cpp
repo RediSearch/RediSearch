@@ -1333,7 +1333,6 @@ TYPED_TEST(HNSWTest, hnsw_resolve_epsilon_runtime_params) {
                                         QUERY_TYPE_RANGE, nullptr),
               VecSimParamResolverErr_BadValue);
 
-
     rparams[0] = (VecSimRawParam){.name = "wrong_name",
                                   .nameLen = strlen("wrong_name"),
                                   .value = "0.001",
