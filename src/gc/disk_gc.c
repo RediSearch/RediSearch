@@ -123,11 +123,12 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   size_t num_deletes = atomic_load(&gc->deletesFromLastRun);
   size_t num_updates = atomic_load(&gc->updatesFromLastRun);
   const GCSettings settings = schedulingSettings();
+  const bool pressure_enabled = settings.diskGcCheckIntervalSec != 0;
   const bool can_run = !g_diskGcDisabled && sp->diskSpec &&
                        !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec);
   bool eligible = forced != NULL;
   if (can_run && !forced) {
-    if (settings.diskGcCheckIntervalSec == 0) {
+    if (!pressure_enabled) {
       eligible = gc->policy.retryPending ||
                  DiskGC_CountReached(num_writes, num_deletes, num_updates,
                                      settings.forkGcCleanThreshold);
@@ -144,7 +145,9 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
                                  pending_deletes, settings.forkGcCleanThreshold, false);
       if (!eligible && DiskGCPolicy_CooledDown(&gc->policy, now, cooldown_ms) &&
           settings.diskGcL0FileThreshold) {
-        eligible = SearchDisk_GCL0Pressure(sp->diskSpec, settings.diskGcL0FileThreshold);
+        // Background work may have paused while the worker sampled CF metadata.
+        eligible = SearchDisk_GCL0Pressure(sp->diskSpec, settings.diskGcL0FileThreshold) &&
+                   !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec);
       }
     }
   }
@@ -183,7 +186,8 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
       }
     }
 
-    DiskGCPolicy_Completed(&gc->policy, monotonicMs(), result == DISK_GC_RUN_OK);
+    DiskGCPolicy_Completed(&gc->policy, monotonicMs(), result == DISK_GC_RUN_OK,
+                           pressure_enabled);
   } else if (forced && forced->compactAll) {
     forced->outcome = GC_FORCED_RUN_COMPACT_ALL_INCOMPLETE;
   }

@@ -34,6 +34,7 @@ class DiskGCSchedulingTest : public ::testing::Test {
   size_t runs = 0, probes = 0;
   size_t cycleDurationMs = 0;
   bool pressure = false, paused = false, writeDuringRun = false;
+  bool pauseDuringProbe = false;
   DiskGCRunResult outcome = DISK_GC_RUN_OK;
 
   GCSettings& settings() { return RSGlobalConfig.gcConfigParams.gcSettings; }
@@ -57,6 +58,7 @@ class DiskGCSchedulingTest : public ::testing::Test {
     api.index.gcL0Pressure = [](RedisSearchDiskIndexSpec*, uint64_t threshold) {
       EXPECT_EQ(threshold, 4u);
       ++active->probes;
+      if (active->pauseDuringProbe) active->paused = true;
       return active->pressure;
     };
     api.index.runGC = [](RedisSearchDiskIndexSpec*, DiskGCRunStats* stats) {
@@ -135,6 +137,36 @@ TEST_F(DiskGCSchedulingTest, LegacyModeUsesNotificationThresholdAndNeverProbesL0
   EXPECT_EQ(runs, 1u);
   EXPECT_EQ(probes, 0u);
   EXPECT_EQ(callbacks.getIntervalMs(gc), 300000);
+}
+
+TEST_F(DiskGCSchedulingTest, PauseDuringPressureProbePreventsCompaction) {
+  pressure = true;
+  pauseDuringProbe = true;
+  check();
+  EXPECT_EQ(probes, 1u);
+  EXPECT_EQ(runs, 0u);
+  paused = false;
+  pauseDuringProbe = false;
+  check();
+  EXPECT_EQ(runs, 1u);
+}
+
+TEST_F(DiskGCSchedulingTest, CancelledLegacyForceRunKeepsNormalCountGate) {
+  settings().diskGcCheckIntervalSec = 0;
+  outcome = DISK_GC_RUN_RETRY_REQUIRED;
+  GCForcedRun forced{};
+  check(&forced);
+  ASSERT_EQ(forced.outcome, GC_DISK_FORCED_RUN_RETRY_REQUIRED);
+  ASSERT_EQ(runs, 1u);
+  check();
+  EXPECT_EQ(runs, 1u);
+  EXPECT_EQ(probes, 0u);
+}
+
+TEST_F(DiskGCSchedulingTest, PressureCheckIntervalIsCappedAtFallbackInterval) {
+  settings().diskGcCheckIntervalSec = 60;
+  settings().forkGcRunIntervalSec = 5;
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
 }
 
 TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTriggers) {

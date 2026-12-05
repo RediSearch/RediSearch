@@ -49,10 +49,11 @@ static inline bool DiskGCPolicy_Due(const DiskGCPolicyState* state, uint64_t now
          (state->dirty && nowMs >= state->dirtySinceMs && nowMs - state->dirtySinceMs >= maxAgeMs);
 }
 
-static inline void DiskGCPolicy_Completed(DiskGCPolicyState* state, uint64_t nowMs, bool success) {
+static inline void DiskGCPolicy_Completed(DiskGCPolicyState* state, uint64_t nowMs, bool success,
+                                         bool pressureEnabled) {
   state->lastAttemptEndMs = nowMs;
   state->attempted = true;
-  state->retryPending = !success;
+  state->retryPending = !success && (pressureEnabled || state->retryPending);
   if (success) state->dirty = false;
 }
 
