@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+mod all_values;
 mod key;
 mod key_list;
 
