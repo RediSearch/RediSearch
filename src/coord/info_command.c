@@ -71,14 +71,11 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "cleaning", .type = InfoField_WholeSum}};
 
 static InfoFieldSpec docTableSpecs[] = {
-    {.name = "num_docs", .type = InfoField_WholeSum},
-    {.name = "max_doc_id", .type = InfoField_Max},
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec textResourceSpecs[] = {
-    {.name = "ram_metadata_bytes", .type = InfoField_WholeSum},
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
@@ -418,12 +415,6 @@ static void replyIndexAverages(RedisModule_Reply *reply, InfoFields *fields) {
   InfoValue *values = fields->toplevelValues;
   const InfoValue *docs =
       findInfoTypeAndValue(values, toplevelSpecs_g, NUM_FIELDS_SPEC, "num_docs").value;
-  const InfoValue *diskDocs =
-      findInfoTypeAndValue(fields->docTable, docTableSpecs, ARRAY_SIZE(docTableSpecs), "num_docs")
-          .value;
-  if (diskDocs && diskDocs->isSet) {
-    docs = diskDocs;
-  }
   const InfoValue *records =
       findInfoTypeAndValue(values, toplevelSpecs_g, NUM_FIELDS_SPEC, "num_records").value;
   const InfoValue *size =
