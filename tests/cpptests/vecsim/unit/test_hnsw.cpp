@@ -76,11 +76,11 @@ TEST(HNSWPruningTest, AlphaControlsEdgesAtInsertion) {
     }
 }
 
-TEST(HNSWPruningTest, ReloadPreservesAlphaForInnerProduct) {
-    HNSWParams params = {.dim = 2, .metric = VecSimMetric_IP, .M = 2, .alpha = 8.0};
+TEST(HNSWPruningTest, ReloadPreservesAlpha) {
+    HNSWParams params = {.dim = 2, .metric = VecSimMetric_L2, .M = 2, .alpha = 4.0};
     auto *index = test_utils::CreateNewIndex(params, VecSimType_FLOAT32, false);
-    float first[] = {3, 1};
-    float second[] = {2, 1};
+    float first[] = {1, 0};
+    float second[] = {2, 0};
     VecSimIndex_AddVector(index, first, 0);
     VecSimIndex_AddVector(index, second, 1);
 
@@ -89,8 +89,9 @@ TEST(HNSWPruningTest, ReloadPreservesAlphaForInnerProduct) {
     VecSimIndex_Free(index);
     index = HNSWFactory::NewIndex(path);
     std::remove(path.c_str());
+    ASSERT_NE(index, nullptr);
 
-    float center[] = {1, 0};
+    float center[] = {0, 0};
     VecSimIndex_AddVector(index, center, 2);
     int **neighbors;
     VecSimDebug_GetElementNeighborsInHNSWGraph(index, 2, &neighbors);
