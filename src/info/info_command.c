@@ -234,6 +234,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
                 "training_threshold",
                 algo_params.tieredParams.specificParams.tieredHnswParams.QuantNormalizationSetSize);
           }
+          REPLY_KVNUM("alpha", hnsw_params.alpha);
           if (fs->vectorOpts.diskCtx.indexName) {
             REPLY_KVSTR("rerank", fs->vectorOpts.diskCtx.rerank ? "true" : "false");
           }

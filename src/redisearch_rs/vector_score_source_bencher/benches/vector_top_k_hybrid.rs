@@ -64,6 +64,7 @@ unsafe fn make_index(n: usize) -> *mut VecSimIndex {
                 epsilon: 0.01,
                 quantType: VecSimQuantType_VecSimQuant_NONE,
                 quantParams: std::ptr::null(),
+                alpha: 0.0,
             },
         },
         logCtx: std::ptr::null_mut(),
