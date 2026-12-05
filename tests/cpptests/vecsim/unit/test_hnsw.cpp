@@ -76,6 +76,29 @@ TEST(HNSWPruningTest, AlphaControlsEdgesAtInsertion) {
     }
 }
 
+TEST(HNSWPruningTest, ReloadPreservesAlphaForInnerProduct) {
+    HNSWParams params = {.dim = 2, .metric = VecSimMetric_IP, .M = 2, .alpha = 8.0};
+    auto *index = test_utils::CreateNewIndex(params, VecSimType_FLOAT32, false);
+    float first[] = {3, 1};
+    float second[] = {2, 1};
+    VecSimIndex_AddVector(index, first, 0);
+    VecSimIndex_AddVector(index, second, 1);
+
+    const auto path = testing::TempDir() + "hnsw-pruning-alpha-v6.index";
+    static_cast<HNSWIndex<float, float> *>(index)->saveIndex(path);
+    VecSimIndex_Free(index);
+    index = HNSWFactory::NewIndex(path);
+    std::remove(path.c_str());
+
+    float center[] = {1, 0};
+    VecSimIndex_AddVector(index, center, 2);
+    int **neighbors;
+    VecSimDebug_GetElementNeighborsInHNSWGraph(index, 2, &neighbors);
+    EXPECT_EQ(neighbors[0][0], 2);
+    VecSimDebug_ReleaseElementNeighborsInHNSWGraph(neighbors);
+    VecSimIndex_Free(index);
+}
+
 TEST(HNSWDistanceDispatchTest, UsesStoredToQueryDispatch) {
     constexpr size_t dim = 4;
     HNSWParams params = {

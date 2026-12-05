@@ -63,6 +63,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
   std::vector<StrongRef> created;
 
   static inline std::vector<std::string> events;
+  static inline double forwardedAlpha;
   static inline std::vector<std::vector<Desc>> openCalls;
   // The schema must be complete before the database is opened.
   static inline std::vector<size_t> numFieldsAtOpen;
@@ -168,6 +169,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *index,
                                       const VecSimParamsDisk *params) -> void * {
       EXPECT_EQ(params->diskContext->storage, index);
+      forwardedAlpha = params->indexParams->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.alpha;
       events.emplace_back("createVector");
       return VecSimIndex_New(params->indexParams->algoParams.tieredParams.primaryIndexParams);
     };
@@ -511,10 +513,16 @@ TEST_F(DiskSchemaOpenLoadTest, SstOpenForwardsIndexFlags) {
 }
 
 TEST_F(DiskSchemaOpenLoadTest, SstOpenPassesVectorSchemaBeforeCreatingVector) {
-  ASSERT_NO_FATAL_FAILURE(saveAndLoad("schema_sst_vector", withVector({"tags", "TAG"}, "v")));
+  double constexpr alpha = 1.125;
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad(
+      "schema_sst_vector", {"tags", "TAG", "v", "VECTOR", "HNSW", "16", "TYPE", "FLOAT32",
+                            "DIM", "4", "DISTANCE_METRIC", "L2", "M", "16", "EF_CONSTRUCTION",
+                            "200", "EF_RUNTIME", "10", "RERANK", "FALSE", "ALPHA", "1.125"}));
+  forwardedAlpha = 0;
   loaded->pendingDiskRdbState = reinterpret_cast<RedisSearchDiskRdbState *>(&rdbStateToken);
   ASSERT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
   EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState", "createVector"}));
+  EXPECT_DOUBLE_EQ(forwardedAlpha, alpha);
   ASSERT_EQ(openCalls.size(), 1u);
   EXPECT_EQ(openCalls[0], (std::vector<Desc>{{0, INDEXFLD_T_TAG}, {1, INDEXFLD_T_VECTOR}}));
   EXPECT_EQ(loaded->pendingDiskRdbState, nullptr);
