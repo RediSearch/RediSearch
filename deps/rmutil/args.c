@@ -167,17 +167,27 @@ GEN_AC_FUNC(AC_GetSize, size_t, 0, SIZE_MAX, 1)
 
 int AC_GetDouble(ArgsCursor *ac, double *d, int flags) {
   double tmpd = 0;
-  if (ac->type == AC_TYPE_RSTRING) {
-    if (RedisModule_StringToDouble(ac->objs[ac->offset], &tmpd) != REDISMODULE_OK) {
-      return AC_ERR_PARSE;
+  switch (ac->type) {
+    case AC_TYPE_RSTRING:
+      if (RedisModule_StringToDouble(AC_CURRENT(ac), &tmpd) != REDISMODULE_OK) {
+        return AC_ERR_PARSE;
+      }
+      break;
+    case AC_TYPE_CHAR:
+    case AC_TYPE_SDS: {
+      const char *arg = AC_CURRENT(ac);
+      size_t len = ac->type == AC_TYPE_SDS ? sdslen((sds)arg) : strlen(arg);
+      const char *end = arg + len;
+      char *parsed_end;
+      errno = 0;
+      tmpd = fast_float_strtod_n(arg, end, &parsed_end);
+      if (parsed_end != end || errno == ERANGE || tmpd == HUGE_VAL || tmpd == -HUGE_VAL) {
+        return AC_ERR_PARSE;
+      }
+      break;
     }
-  } else {
-    char *endptr = AC_CURRENT(ac);
-    errno = 0;
-    tmpd = fast_float_strtod(AC_CURRENT(ac), &endptr);
-    if (*endptr != '\0' || errno == ERANGE || tmpd == HUGE_VAL || tmpd == -HUGE_VAL) {
+    default:
       return AC_ERR_PARSE;
-    }
   }
   if ((flags & AC_F_GE0) && tmpd < 0.0) {
     return AC_ERR_ELIMIT;
