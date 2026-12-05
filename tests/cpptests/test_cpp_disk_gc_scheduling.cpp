@@ -182,10 +182,21 @@ TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTrigg
   EXPECT_EQ(runs, 1u);
   settings().forkGcCleanThreshold = 100;
   settings().forkGcRunIntervalSec = 0;
-  callbacks.onWrite(gc);
+  callbacks.onDelete(gc);
   check();
   EXPECT_EQ(runs, 2u);
   EXPECT_EQ(probes, 0u);
+}
+
+TEST_F(DiskGCSchedulingTest, WritesBelowCountThresholdDoNotTriggerAtFallback) {
+  settings().forkGcRunIntervalSec = 0;
+  callbacks.onWrite(gc);
+  check();
+  EXPECT_EQ(runs, 0u);
+  callbacks.onWrite(gc);
+  callbacks.onWrite(gc);
+  check();
+  EXPECT_EQ(runs, 1u);
 }
 
 TEST_F(DiskGCSchedulingTest, ExpensiveCycleExtendsCooldownBeyondConfiguredMinimum) {

@@ -14,6 +14,7 @@
 #include <stdbool.h>
 
 #include "config.h"
+#include "module.h"
 #include "spec.h"
 #include "search_disk.h"
 #include "vector_index.h"
@@ -46,6 +47,15 @@
 // nulling sp->diskSpec is not a substitute.
 static pthread_rwlock_t g_diskGcRunLock = PTHREAD_RWLOCK_INITIALIZER;
 static bool g_diskGcDisabled = false;
+
+static const char* const admissionNames[] = {
+    [DISK_GC_RETRY] = "retry",
+    [DISK_GC_DELETION_PRESSURE] = "deletion-pressure",
+    [DISK_GC_FALLBACK] = "fallback",
+    [DISK_GC_L0_PRESSURE] = "l0-pressure",
+    [DISK_GC_LEGACY] = "legacy",
+    [DISK_GC_FORCED] = "forced",
+};
 
 static void recordLogicalDeletes(DiskGC *gc, size_t count) {
   IndexsGlobalStats_IncreaseLogicallyDeleted(count);
@@ -126,12 +136,13 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   const bool pressure_enabled = settings.diskGcCheckIntervalSec != 0;
   const bool can_run = !g_diskGcDisabled && sp->diskSpec &&
                        !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec);
-  bool eligible = forced != NULL;
+  DiskGCAdmission admission = forced ? DISK_GC_FORCED : DISK_GC_WAIT;
   if (can_run && !forced) {
+    const bool change_threshold_reached =
+        DiskGC_CountReached(num_writes, num_deletes, num_updates, settings.forkGcCleanThreshold);
     if (!pressure_enabled) {
-      eligible = gc->policy.retryPending ||
-                 DiskGC_CountReached(num_writes, num_deletes, num_updates,
-                                     settings.forkGcCleanThreshold);
+      if (gc->policy.retryPending) admission = DISK_GC_RETRY;
+      else if (change_threshold_reached) admission = DISK_GC_LEGACY;
     } else {
       const uint64_t now = monotonicMs();
       const size_t pending_deletes = atomic_load(&gc->logicallyDeleted);
@@ -141,17 +152,20 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
       const uint64_t last_duration_ms = atomic_load(&gc->lastRunTimeMs);
       if (last_duration_ms > cooldown_ms) cooldown_ms = last_duration_ms;
       const uint64_t max_age_ms = (uint64_t)GC_IntervalSecToMs(settings.forkGcRunIntervalSec);
-      eligible = DiskGCPolicy_Due(&gc->policy, now, cooldown_ms, max_age_ms,
-                                 pending_deletes, settings.forkGcCleanThreshold, false);
-      if (!eligible && DiskGCPolicy_CooledDown(&gc->policy, now, cooldown_ms) &&
+      admission = DiskGCPolicy_Admission(&gc->policy, now, cooldown_ms, max_age_ms,
+                                         pending_deletes, settings.forkGcCleanThreshold,
+                                         change_threshold_reached);
+      if (admission == DISK_GC_WAIT && DiskGCPolicy_CooledDown(&gc->policy, now, cooldown_ms) &&
           settings.diskGcL0FileThreshold) {
         // Background work may have paused while the worker sampled CF metadata.
-        eligible = SearchDisk_GCL0Pressure(sp->diskSpec, settings.diskGcL0FileThreshold) &&
-                   !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec);
+        if (SearchDisk_GCL0Pressure(sp->diskSpec, settings.diskGcL0FileThreshold) &&
+            !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec)) {
+          admission = DISK_GC_L0_PRESSURE;
+        }
       }
     }
   }
-  if (can_run && eligible) {
+  if (can_run && admission != DISK_GC_WAIT) {
     // Reset counters before running GC
     atomic_fetch_sub(&gc->writesFromLastRun, num_writes);
     atomic_fetch_sub(&gc->deletesFromLastRun, num_deletes);
@@ -193,6 +207,10 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   }
 
   pthread_rwlock_unlock(&g_diskGcRunLock);
+  if (can_run && admission != DISK_GC_WAIT && !RS_IsMock) {
+    RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_VERBOSE,
+                    "disk GC admission=%s", admissionNames[admission]);
+  }
   IndexSpecRef_Release(spec_ref);
   return true;
 }

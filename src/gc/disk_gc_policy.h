@@ -21,6 +21,16 @@ typedef struct {
   bool retryPending;
 } DiskGCPolicyState;
 
+typedef enum {
+  DISK_GC_WAIT,
+  DISK_GC_RETRY,
+  DISK_GC_DELETION_PRESSURE,
+  DISK_GC_FALLBACK,
+  DISK_GC_L0_PRESSURE,
+  DISK_GC_LEGACY,
+  DISK_GC_FORCED,
+} DiskGCAdmission;
+
 static inline bool DiskGC_CountReached(size_t writes, size_t deletes, size_t updates,
                                        size_t threshold) {
   if (writes >= threshold) return true;
@@ -41,12 +51,18 @@ static inline bool DiskGCPolicy_CooledDown(const DiskGCPolicyState* state, uint6
          (nowMs >= state->lastAttemptEndMs && nowMs - state->lastAttemptEndMs >= cooldownMs);
 }
 
-static inline bool DiskGCPolicy_Due(const DiskGCPolicyState* state, uint64_t nowMs,
-                                   uint64_t cooldownMs, uint64_t maxAgeMs, size_t deleted,
-                                   size_t deleteThreshold, bool l0Pressure) {
-  if (!DiskGCPolicy_CooledDown(state, nowMs, cooldownMs)) return false;
-  return state->retryPending || l0Pressure || (deleted && deleted >= deleteThreshold) ||
-         (state->dirty && nowMs >= state->dirtySinceMs && nowMs - state->dirtySinceMs >= maxAgeMs);
+static inline DiskGCAdmission DiskGCPolicy_Admission(const DiskGCPolicyState* state, uint64_t nowMs,
+                                                     uint64_t cooldownMs, uint64_t maxAgeMs,
+                                                     size_t deleted, size_t threshold,
+                                                     bool changeThresholdReached) {
+  if (!DiskGCPolicy_CooledDown(state, nowMs, cooldownMs)) return DISK_GC_WAIT;
+  if (state->retryPending) return DISK_GC_RETRY;
+  if (deleted && deleted >= threshold) return DISK_GC_DELETION_PRESSURE;
+  if (state->dirty && (deleted || changeThresholdReached) &&
+      nowMs >= state->dirtySinceMs && nowMs - state->dirtySinceMs >= maxAgeMs) {
+    return DISK_GC_FALLBACK;
+  }
+  return DISK_GC_WAIT;
 }
 
 static inline void DiskGCPolicy_Completed(DiskGCPolicyState* state, uint64_t nowMs, bool success,
