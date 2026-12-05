@@ -271,6 +271,8 @@ void HNSWIndex<DataType, DistType>::saveIndexFields(std::ofstream &output) const
     // V5 fields: scalar quantization support (between factory params and index build params)
     if (this->isQuantized || alpha != HNSW_DEFAULT_ALPHA) {
         writeBinaryPOD(output, this->quantType);
+    }
+    if (this->quantType != VecSimQuant_NONE) {
         // Write mean vector (dim floats). Empty vector means no mean (zero-mean quantization).
         bool hasMean = !this->serializedMeanVector.empty();
         writeBinaryPOD(output, hasMean);
