@@ -17,7 +17,7 @@ use std::ptr::NonNull;
 
 use crate::{
     IdList, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     deferred::{ProducedResults, Producer},
     id_list::{RawIdList, SuspendedIdList},
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -158,14 +158,6 @@ impl<'index, const SORTED: bool> RQEIterator<'index> for IdListLazy<'index, SORT
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        self.inner.revalidate(spec)
-    }
-
-    #[inline(always)]
     fn type_(&self) -> IteratorType {
         self.inner.type_()
     }
@@ -177,7 +169,7 @@ impl<'index, const SORTED: bool> RQEIterator<'index> for IdListLazy<'index, SORT
     }
 }
 
-impl<const SORTED: bool> ProfilePrint for IdListLazy<'_, SORTED> {
+impl<'query, Rf: Ref, const SORTED: bool> ProfilePrint for RawIdListLazy<'query, Rf, SORTED> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         self.inner.print_profile(map, ctx);
     }

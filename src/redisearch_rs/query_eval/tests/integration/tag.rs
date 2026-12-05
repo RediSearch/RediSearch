@@ -31,9 +31,10 @@ use query_eval::{Config, EvalResult, QueryEvalContext, QueryNodeMut, eval_node};
 use query_flags::{QEFlag, QEFlags};
 use query_types::QueryNodeType;
 use rqe_core::DocId;
-use rqe_iterators::{IteratorsConfig, RQEIterator, RQEValidateStatus};
+use rqe_iterators::{IteratorsConfig, RQEIterator};
 use rqe_iterators_test_utils::{
-    ContractChecker, GlobalGuard, TestContext, assert_current_contract, with_c_globals_locked,
+    ContractChecker, GlobalGuard, ResumeOutcomeExt, TestContext, assert_current_contract,
+    revalidate_via_resume, with_c_globals_locked,
 };
 
 /// A tag value and the documents indexed under it. Owned rather than
@@ -654,6 +655,17 @@ impl TagFixture {
             unsafe {
                 (*context.qctx().as_ptr()).reqFlags |= QEFlags::from(flag).bits();
             }
+            // A hybrid subquery's expansions run the memory checkpoint, which needs the request's
+            // limits; an unarmed timeout attaches them without a deadline.
+            if matches!(opts.timeout, Timeout::NoTimeout) {
+                context.set_search_time(
+                    ffi::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                    true,
+                );
+            }
         }
 
         // SAFETY: `context.qctx()` returns a valid, exclusively-owned
@@ -701,6 +713,15 @@ impl TagFixture {
         // SAFETY: `field_spec` is exclusively ours and was fully initialised
         // in `new`.
         unsafe { self.field_spec.as_ref() }.index
+    }
+
+    fn request_memory_stop(&mut self) {
+        self._context.set_search_time(EXPIRED_DEADLINE, true);
+        // SAFETY: set_search_time installed live, exclusively owned limits with
+        // the timeout unarmed. No evaluator can read the flag during setup.
+        unsafe {
+            (*self._context.sctx.as_mut().limits).memory.stopped = true;
+        }
     }
 
     /// Evaluate the node, wrapping whatever it yields in a contract checker.
@@ -1254,7 +1275,7 @@ fn eval_tag_prefix_expansion_reader_revalidates_against_the_matched_value() {
     // trie-matched value (`apple`), not the query pattern (`ap`): `apple` is
     // the only value in `idx->values`, so a reader bound to the pattern
     // instead would fail to find itself and abort on the very first
-    // revalidate -- no GC-style perturbation needed; draining and rewinding
+    // resume -- no GC-style perturbation needed; draining and rewinding
     // alone (as the other expansion tests do) would never catch it.
     let mut fixture = TagFixture::new(TagOptions {
         values: values(&[(TAG_APPLE, &[1, 2])]),
@@ -1275,14 +1296,12 @@ fn eval_tag_prefix_expansion_reader_revalidates_against_the_matched_value() {
     let node_ref = unsafe { QueryNodeMut::new(fixture.node.as_non_null()) };
     let evaluated =
         eval_node(&mut fixture.ctx, node_ref, Config::default()).expect("apple matches");
-    let mut it = ContractChecker::new(evaluated.into_boxed());
-    let status = it.revalidate(&spec).expect("revalidate must not error");
-    assert_eq!(
-        status,
-        RQEValidateStatus::Ok,
-        "the reader must still find itself under the concrete matched value"
-    );
-    assert_eq!(drain_doc_ids(&mut it), vec![1, 2]);
+    // An `Ok` outcome means the reader still found itself under the concrete
+    // matched value.
+    let it = revalidate_via_resume(evaluated.into_boxed(), &spec)
+        .expect("resume must not error")
+        .expect_ok();
+    assert_eq!(drain_doc_ids(&mut ContractChecker::new(it)), vec![1, 2]);
 }
 
 #[test]
@@ -1644,6 +1663,19 @@ fn eval_tag_wildcard_child_of_a_lone_backslash_matches_the_empty_value() {
         .eval()
         .expect("the backslash is consumed, leaving the empty pattern");
     assert_eq!(drain_doc_ids(&mut it), vec![11]);
+}
+
+#[test]
+fn eval_tag_wildcard_child_does_not_match_empty_tag_for_a_leading_nul() {
+    let mut fixture = TagFixture::new(TagOptions {
+        values: values(&[(TAG_EMPTY, &[11])]),
+        case_sensitive: true,
+        children: vec![Child::WildcardQuery(b"\0ab*")],
+        ..TagOptions::default()
+    });
+
+    let mut it = fixture.eval().expect("the binary pattern yields a union");
+    assert!(drain_doc_ids(&mut it).is_empty());
 }
 
 #[test]
@@ -2388,11 +2420,6 @@ fn eval_tag_suffix_trie_expansion_stops_at_the_deadline() {
 
 #[test]
 fn eval_tag_wildcard_suffix_trie_expansion_stops_at_the_deadline() {
-    // `GetList_SuffixTrieMap_Wildcard` installs its own deadline, independent
-    // of both the plain wildcard brute-force fallback and
-    // `GetList_SuffixTrieMap` (the prefix/suffix-anchored path
-    // `eval_tag_suffix_trie_expansion_stops_at_the_deadline` above already
-    // covers) -- so neither of those pins this path's timeout handling.
     let mut fixture = TagFixture::new(TagOptions {
         values: generated(TIMEOUT_VALUES, 100),
         field: TagField::IndexedWithSuffixTrie,
@@ -2405,6 +2432,42 @@ fn eval_tag_wildcard_suffix_trie_expansion_stops_at_the_deadline() {
     let ids = drain_doc_ids(&mut it);
     assert!(!ids.is_empty());
     assert!((ids.len() as u32) < TIMEOUT_VALUES);
+}
+
+#[test]
+fn eval_tag_exact_suffix_bucket_stops_opening_readers_when_requested() {
+    const TAGS: u32 = 220;
+    let make_fixture = |timeout| {
+        let mut values = generated(TAGS, 100);
+        for (tag, _) in &mut values {
+            tag.extend_from_slice(b"end");
+        }
+        TagFixture::new(TagOptions {
+            values,
+            field: TagField::IndexedWithSuffixTrie,
+            children: vec![Child::Prefix {
+                pattern: b"end",
+                prefix: false,
+                suffix: true,
+            }],
+            max_prefix_expansions: Some(TAGS + 1),
+            timeout,
+            ..TagOptions::default()
+        })
+    };
+
+    let mut active = make_fixture(Timeout::NoTimeout);
+    let baseline = drain_doc_ids(&mut active.eval().unwrap());
+    assert_eq!(baseline.len(), TAGS as usize);
+
+    let mut cancelled = make_fixture(Timeout::BlockedClientCancelled);
+    let mut memory_stopped = make_fixture(Timeout::NoTimeout);
+    memory_stopped.request_memory_stop();
+    for fixture in [&mut cancelled, &mut memory_stopped] {
+        let ids = drain_doc_ids(&mut fixture.eval().unwrap());
+        assert!(!ids.is_empty());
+        assert!(ids.len() < baseline.len());
+    }
 }
 
 #[test]
@@ -2473,6 +2536,98 @@ fn eval_tag_lex_range_walk_stops_when_the_blocked_client_is_cancelled() {
         "the walk opened {} of {TIMEOUT_VALUES} readers",
         ids.len()
     );
+}
+
+#[test]
+fn eval_tag_wildcard_scan_stops_before_a_late_match_when_cancelled() {
+    let mut values = generated(TIMEOUT_VALUES, 100);
+    values.push((b"zz-late".to_vec(), vec![1]));
+    let mut fixture = TagFixture::new(TagOptions {
+        values,
+        children: vec![Child::WildcardQuery(b"*late")],
+        timeout: Timeout::BlockedClientCancelled,
+        ..TagOptions::default()
+    });
+
+    let mut it = fixture.eval().expect("wildcard expansion yields a union");
+    assert!(drain_doc_ids(&mut it).is_empty());
+}
+
+#[test]
+fn eval_tag_does_not_evaluate_short_alternatives_when_cancelled() {
+    let mut fixture = TagFixture::new(TagOptions {
+        children: vec![
+            Child::Prefix {
+                pattern: b"ap",
+                prefix: true,
+                suffix: false,
+            },
+            Child::Prefix {
+                pattern: b"ba",
+                prefix: true,
+                suffix: false,
+            },
+        ],
+        timeout: Timeout::BlockedClientCancelled,
+        ..TagOptions::default()
+    });
+
+    let mut it = fixture.eval().expect("a TAG expression yields a union");
+    assert!(drain_doc_ids(&mut it).is_empty());
+}
+
+#[test]
+fn eval_tag_wildcard_scan_stops_before_a_late_match_on_memory_stop() {
+    let make_fixture = || {
+        let mut values = generated(TIMEOUT_VALUES, 100);
+        values.push((b"zz-late".to_vec(), vec![1]));
+        TagFixture::new(TagOptions {
+            values,
+            children: vec![Child::WildcardQuery(b"*late")],
+            ..TagOptions::default()
+        })
+    };
+
+    let mut active = make_fixture();
+    assert_eq!(drain_doc_ids(&mut active.eval().unwrap()), vec![1]);
+
+    let mut stopped = make_fixture();
+    stopped.request_memory_stop();
+    assert!(drain_doc_ids(&mut stopped.eval().unwrap()).is_empty());
+}
+
+#[test]
+fn eval_tag_lex_range_walk_stops_on_memory_stop() {
+    let mut fixture = TagFixture::new(TagOptions {
+        values: generated(TIMEOUT_VALUES, 100),
+        children: vec![Child::LexRange {
+            begin: None,
+            end: None,
+        }],
+        max_prefix_expansions: Some(TIMEOUT_VALUES + 1),
+        ..TagOptions::default()
+    });
+
+    fixture.request_memory_stop();
+    let ids = drain_doc_ids(&mut fixture.eval().unwrap());
+    assert!(ids.len() < TIMEOUT_VALUES as usize);
+}
+
+#[test]
+fn eval_tag_skips_exact_alternatives_on_memory_stop() {
+    let make_fixture = || {
+        TagFixture::new(TagOptions {
+            children: vec![Child::Token(TAG_APPLE), Child::Token(TAG_BANANA)],
+            ..TagOptions::default()
+        })
+    };
+
+    let mut active = make_fixture();
+    assert_eq!(drain_doc_ids(&mut active.eval().unwrap()), vec![1, 2, 3, 4]);
+
+    let mut stopped = make_fixture();
+    stopped.request_memory_stop();
+    assert!(drain_doc_ids(&mut stopped.eval().unwrap()).is_empty());
 }
 
 #[test]

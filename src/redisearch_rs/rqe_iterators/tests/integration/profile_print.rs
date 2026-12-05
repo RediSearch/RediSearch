@@ -15,7 +15,9 @@ use rqe_iterators::{
     RQEIterator, UnionFullFlat,
     profile::ProfileCounters,
     profile_print::{ProfilePrint, ProfilePrintCtx},
+    union_opaque::UnionVariant,
 };
+use rqe_iterators_test_utils::assert_suspended_prints_as_active;
 
 /// Initialize mock and return a [`Replier`] ready for use.
 fn init() -> Replier {
@@ -151,18 +153,66 @@ fn leaf_with_clock() {
 
 #[test]
 fn metric_sorted_by_id() {
-    let mut replier = init();
     let iter = rqe_iterators::metric::Metric::<true>::new(vec![1u64, 2, 3], vec![0.1, 0.2, 0.3]);
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
 }
 
 #[test]
 fn metric_sorted_by_score() {
-    let mut replier = init();
     let iter = rqe_iterators::metric::Metric::<false>::new(vec![1u64, 2, 3], vec![0.1, 0.2, 0.3]);
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
+}
+
+// ── Lazy (deferred) ─────────────────────────────────────────────
+
+/// A [`Producer`](rqe_iterators::deferred::Producer) yielding `ids` with one metric each.
+fn lazy_producer(ids: Vec<u64>) -> rqe_iterators::deferred::Producer<'static> {
+    let mut ids = Some(ids);
+    Box::new(move || {
+        let ids = ids.take().expect("the producer runs once");
+        let metrics: Vec<f64> = ids.iter().map(|&id| id as f64).collect();
+        Ok(rqe_iterators::deferred::ProducedResults {
+            ids: ids.into(),
+            metrics: Some(metrics.into()),
+        })
+    })
+}
+
+#[test]
+fn id_list_lazy_after_read() {
+    let mut iter = rqe_iterators::id_list_lazy::IdListLazy::<true>::new(
+        lazy_producer(vec![1, 2, 3]),
+        3,
+        index_result::RSIndexResult::build_virt().build(),
+    );
+    assert_eq!(
+        iter.read().expect("read succeeds").map(|r| r.doc_id),
+        Some(1)
+    );
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
+    insta::assert_debug_snapshot!(reply, @r#"{"Type": "ID-LIST-SORTED"}"#);
+}
+
+#[test]
+fn metric_lazy_after_read() {
+    let mut iter = rqe_iterators::metric_lazy::MetricLazySortedById::new(
+        lazy_producer(vec![1, 2, 3]),
+        3,
+        rqe_iterators::metric::MetricType::VectorDistance,
+    );
+    assert_eq!(
+        iter.read().expect("read succeeds").map(|r| r.doc_id),
+        Some(1)
+    );
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
+    insta::assert_debug_snapshot!(reply, @r#"
+    {
+      "Type": "METRIC SORTED BY ID - VECTOR DISTANCE",
+      "Vector search mode": "RANGE_QUERY"
+    }
+    "#);
 }
 
 // ── Profile wrapper ─────────────────────────────────────────────
@@ -190,6 +240,24 @@ fn profile_wrapping_empty_after_reads() {
     let _ = iter.read();
     let reply = print(&mut replier, &iter, false);
     insta::assert_debug_snapshot!("after_two_reads", reply);
+}
+
+/// Every node of an `FT.PROFILE` tree is wrapped in a [`Profile`](rqe_iterators::profile::Profile),
+/// so its counters must survive suspending it.
+#[test]
+fn profile_wrapper_suspended_after_reads() {
+    let child = rqe_iterators::IdList::<true>::new(vec![1u64, 2, 3]);
+    let mut iter = rqe_iterators::profile::Profile::new(child);
+    assert_eq!(
+        iter.read().expect("read succeeds").map(|r| r.doc_id),
+        Some(1)
+    );
+    assert!(iter.skip_to(3).expect("skip_to succeeds").is_some());
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
+    insta::assert_debug_snapshot!(
+        reply,
+        @r#"{"Type": "ID-LIST-SORTED", "Number of reading operations": 2}"#
+    );
 }
 
 // ── Not ─────────────────────────────────────────────────────────
@@ -224,20 +292,18 @@ fn not_optimized_with_child() {
 
 #[test]
 fn optional_with_child() {
-    let mut replier = init();
     let child = rqe_iterators::Empty;
     let iter = rqe_iterators::optional::Optional::new(100, 1.0, child);
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
 }
 
 #[test]
 fn optional_optimized_with_child() {
-    let mut replier = init();
     let wcii = rqe_iterators::Wildcard::new(100, 1.0);
     let child = rqe_iterators::Empty;
     let iter = rqe_iterators::optional_optimized::OptionalOptimized::new(wcii, child, 100, 1.0);
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
 }
 
@@ -257,9 +323,8 @@ fn intersection_two_children() {
 #[test]
 fn union_full_print() {
     use query_types::QueryNodeType;
-    use rqe_iterators::union_opaque::{UnionOpaque, UnionVariant};
+    use rqe_iterators::union_opaque::UnionOpaque;
 
-    let mut replier = init();
     let children = vec![rqe_iterators::Empty, rqe_iterators::Empty];
     let flat = UnionFullFlat::new(children);
     let iter = UnionOpaque {
@@ -267,14 +332,253 @@ fn union_full_print() {
         query_node_type: QueryNodeType::Union,
         query_string: None,
     };
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
+}
+
+/// A suspended union reaches its children through whichever variant it holds, so each variant
+/// must enumerate them as its active form does.
+#[rstest::rstest]
+#[case::flat_quick(|c| UnionVariant::FlatQuick(rqe_iterators::UnionQuickFlat::new(c)))]
+#[case::heap_full(|c| UnionVariant::HeapFull(rqe_iterators::UnionFullHeap::new(c)))]
+#[case::heap_quick(|c| UnionVariant::HeapQuick(rqe_iterators::UnionQuickHeap::new(c)))]
+#[case::trimmed(|c| UnionVariant::Trimmed(rqe_iterators::UnionTrimmed::new(c, 10, true)))]
+fn union_variant_print(
+    #[case] variant: fn(Vec<rqe_iterators::Empty>) -> UnionVariant<'static, rqe_iterators::Empty>,
+) {
+    use query_types::QueryNodeType;
+    use rqe_iterators::union_opaque::UnionOpaque;
+
+    let children = vec![
+        rqe_iterators::Empty,
+        rqe_iterators::Empty,
+        rqe_iterators::Empty,
+    ];
+    let iter = UnionOpaque {
+        variant: variant(children),
+        query_node_type: QueryNodeType::Union,
+        query_string: None,
+    };
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
+    // Every case checks the same inline snapshot, which insta rejects when the cases share a
+    // process, as they do under `cargo test`.
+    insta::allow_duplicates! {
+        insta::assert_debug_snapshot!(reply, @r#"
+        {
+          "Type": "UNION",
+          "Query type": "UNION",
+          "Child iterators": [{"Type": "EMPTY"}, {"Type": "EMPTY"}, {"Type": "EMPTY"}]
+        }
+        "#);
+    }
+}
+
+/// After a resume removes a union's first child, `FT.PROFILE` still lists every
+/// survivor, in insertion order.
+#[test]
+fn union_prints_children_surviving_a_removed_sibling() {
+    use crate::utils::{Mock, MockResumeResult};
+    use query_types::QueryNodeType;
+    use rqe_iterators::union_opaque::UnionOpaque;
+    use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome};
+
+    let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+    let first: Mock<'_, 2> = Mock::new([10, 20]);
+    first
+        .data()
+        .set_profile_label(c"FIRST")
+        .set_resume_result(MockResumeResult::Abort);
+    let second: Mock<'_, 2> = Mock::new([15, 25]);
+    second.data().set_profile_label(c"SECOND");
+    let third: Mock<'_, 2> = Mock::new([17, 27]);
+    third.data().set_profile_label(c"THIRD");
+    let mut union = Box::new(UnionOpaque {
+        variant: UnionVariant::FlatFull(UnionFullFlat::new(vec![first, second, third])),
+        query_node_type: QueryNodeType::Union,
+        query_string: None,
+    });
+    assert_eq!(union.read().unwrap().unwrap().doc_id, 10);
+
+    let guard = mock_ctx.spec_read();
+    let ResumeOutcome::Moved(union) = union.suspend().resume(&guard).unwrap() else {
+        panic!("two children survive, so the union moves to the lowest of them");
+    };
+
+    let mut replier = init();
+    let reply = print(&mut replier, &*union, false);
+    insta::assert_debug_snapshot!(reply, @r#"
+    {
+      "Type": "UNION",
+      "Query type": "UNION",
+      "Child iterators": [{"Type": "SECOND"}, {"Type": "THIRD"}]
+    }
+    "#);
+}
+
+/// A flat union moves a child that runs out to the back of its storage; its
+/// profile still lists the children in insertion order.
+#[test]
+fn union_prints_children_in_insertion_order_after_one_runs_out() {
+    use crate::utils::Mock;
+    use query_types::QueryNodeType;
+    use rqe_iterators::union_opaque::UnionOpaque;
+
+    let first: Mock<'_, 1> = Mock::new([10]);
+    first.data().set_profile_label(c"FIRST");
+    let second: Mock<'_, 1> = Mock::new([20]);
+    second.data().set_profile_label(c"SECOND");
+    let third: Mock<'_, 1> = Mock::new([30]);
+    third.data().set_profile_label(c"THIRD");
+    let mut union = UnionOpaque {
+        variant: UnionVariant::FlatFull(UnionFullFlat::new(vec![first, second, third])),
+        query_node_type: QueryNodeType::Union,
+        query_string: None,
+    };
+    assert_eq!(union.read().unwrap().unwrap().doc_id, 10);
+    assert_eq!(union.read().unwrap().unwrap().doc_id, 20);
+
+    let mut replier = init();
+    let reply = print(&mut replier, &union, false);
+    insta::assert_debug_snapshot!(reply, @r#"
+    {
+      "Type": "UNION",
+      "Query type": "UNION",
+      "Child iterators": [{"Type": "FIRST"}, {"Type": "SECOND"}, {"Type": "THIRD"}]
+    }
+    "#);
+}
+
+/// A union variant printed outside a `UnionOpaque` still lists its children, active or
+/// suspended, rather than posing as a childless leaf.
+#[test]
+fn bare_union_variant_print() {
+    fn profile<I>(it: I) -> ReplyValue
+    where
+        I: rqe_iterators::RQEIteratorBoxed<'static> + ProfilePrint,
+    {
+        assert_suspended_prints_as_active(Box::new(it))
+    }
+    let children = || {
+        vec![
+            rqe_iterators::Empty,
+            rqe_iterators::Empty,
+            rqe_iterators::Empty,
+        ]
+    };
+
+    let flat_full = profile(UnionFullFlat::new(children()));
+    for other in [
+        profile(rqe_iterators::UnionQuickFlat::new(children())),
+        profile(rqe_iterators::UnionFullHeap::new(children())),
+        profile(rqe_iterators::UnionQuickHeap::new(children())),
+        profile(rqe_iterators::UnionTrimmed::new(children(), 10, true)),
+    ] {
+        assert_eq!(other, flat_full);
+    }
+    insta::assert_debug_snapshot!(flat_full, @r#"
+    {
+      "Type": "UNION",
+      "Child iterators": [{"Type": "EMPTY"}, {"Type": "EMPTY"}, {"Type": "EMPTY"}]
+    }
+    "#);
+}
+
+/// Type erasure is invisible to `FT.PROFILE`: an erased iterator prints exactly
+/// what its concrete form prints, counters and children included, active and
+/// suspended alike.
+#[test]
+fn type_erased_iterator_prints_like_its_concrete_form() {
+    use crate::utils::Mock;
+    use query_types::QueryNodeType;
+    use rqe_iterators::TypeErasedRQEIterator;
+    use rqe_iterators::union_opaque::UnionOpaque;
+
+    fn labelled(label: &'static std::ffi::CStr, doc_id: u64) -> Mock<'static, 1> {
+        let mock = Mock::new([doc_id]);
+        mock.data().set_profile_label(label);
+        mock
+    }
+    let union = || UnionOpaque {
+        variant: UnionVariant::FlatFull(UnionFullFlat::new(vec![
+            labelled(c"FIRST", 1),
+            labelled(c"SECOND", 2),
+        ])),
+        query_node_type: QueryNodeType::Union,
+        query_string: None,
+    };
+    let concrete = union();
+    let erased = TypeErasedRQEIterator::boxed(union());
+
+    let mut replier = init();
+    let counters = ProfileCounters {
+        read: 4,
+        skip_to: 1,
+        eof: false,
+    };
+    let concrete_reply = print_with_counters(&mut replier, &concrete, &counters, 0);
+    insta::assert_debug_snapshot!(concrete_reply, @r#"
+    {
+      "Type": "UNION",
+      "Query type": "UNION",
+      "Number of reading operations": 5,
+      "Child iterators": [{"Type": "FIRST"}, {"Type": "SECOND"}]
+    }
+    "#);
+    assert_eq!(
+        print_with_counters(&mut replier, &erased, &counters, 0),
+        concrete_reply
+    );
+
+    let concrete_reply = print(&mut replier, &concrete, false);
+    assert_eq!(
+        assert_suspended_prints_as_active(Box::new(erased)),
+        concrete_reply
+    );
+}
+
+/// A bare union variant prints the counters of the `Profile` wrapping it, and
+/// skips a child a resume removed rather than printing a hole for it.
+#[test]
+fn bare_union_variant_print_with_counters_and_a_removed_child() {
+    use crate::utils::{Mock, MockResumeResult};
+    use rqe_iterators::TypeErasedRQEIterator;
+    use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
+
+    let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+    let aborted: Mock<'_, 2> = Mock::new([10, 20]);
+    aborted.data().set_resume_result(MockResumeResult::Abort);
+    let survivor: Mock<'_, 2> = Mock::new([15, 25]);
+    let mut union = UnionFullFlat::new(vec![
+        TypeErasedRQEIterator::boxed(aborted),
+        TypeErasedRQEIterator::boxed(survivor),
+    ]);
+    assert_eq!(union.read().unwrap().unwrap().doc_id, 10);
+
+    let guard = mock_ctx.spec_read();
+    let union = revalidate_via_resume(TypeErasedRQEIterator::boxed(union), &guard)
+        .expect("resume failed")
+        .expect_moved();
+
+    let mut replier = init();
+    let counters = ProfileCounters {
+        read: 2,
+        skip_to: 1,
+        eof: false,
+    };
+    let reply = print_with_counters(&mut replier, &union, &counters, 0);
+    insta::assert_debug_snapshot!(reply, @r#"
+    {
+      "Type": "UNION",
+      "Number of reading operations": 3,
+      "Child iterators": [{"Type": "MOCK"}]
+    }
+    "#);
 }
 
 #[test]
 fn union_limited_non_union_type() {
     use query_types::QueryNodeType;
-    use rqe_iterators::union_opaque::{UnionOpaque, UnionVariant};
+    use rqe_iterators::union_opaque::UnionOpaque;
 
     let mut replier = init();
     let children = vec![
@@ -299,7 +603,7 @@ fn union_limited_non_union_type() {
 #[test]
 fn union_limited_geo_prints_full() {
     use query_types::QueryNodeType;
-    use rqe_iterators::union_opaque::{UnionOpaque, UnionVariant};
+    use rqe_iterators::union_opaque::UnionOpaque;
 
     let mut replier = init();
     let children = vec![rqe_iterators::Empty, rqe_iterators::Empty];
@@ -320,7 +624,7 @@ fn union_limited_geo_prints_full() {
 #[test]
 fn union_limited_lexrange_collapses() {
     use query_types::QueryNodeType;
-    use rqe_iterators::union_opaque::{UnionOpaque, UnionVariant};
+    use rqe_iterators::union_opaque::UnionOpaque;
 
     let mut replier = init();
     let children = vec![rqe_iterators::Empty];
@@ -341,7 +645,7 @@ fn union_limited_lexrange_collapses() {
 #[test]
 fn union_with_query_string() {
     use query_types::QueryNodeType;
-    use rqe_iterators::union_opaque::{UnionOpaque, UnionVariant};
+    use rqe_iterators::union_opaque::UnionOpaque;
 
     let mut replier = init();
     let children = vec![rqe_iterators::Empty];
@@ -359,7 +663,7 @@ fn union_with_query_string() {
 #[test]
 fn union_lexrange_with_bound() {
     use query_types::QueryNodeType;
-    use rqe_iterators::union_opaque::{UnionOpaque, UnionVariant};
+    use rqe_iterators::union_opaque::UnionOpaque;
 
     let mut replier = init();
     let children = vec![rqe_iterators::Empty];
@@ -385,7 +689,6 @@ fn term_with_query_term() {
     use inverted_index::full::Full;
     use query_term::RSQueryTerm;
 
-    let mut replier = init();
     let flags = IndexFlags_Index_StoreFreqs
         | IndexFlags_Index_StoreTermOffsets
         | IndexFlags_Index_StoreFieldFlags
@@ -416,7 +719,8 @@ fn term_with_query_term() {
     };
     // Read once to populate the current result with the term.
     let _ = iter.read();
-    let reply = print(&mut replier, &iter, false);
+    // The term is read from the result, which suspending converts in place.
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
 }
 
@@ -511,7 +815,6 @@ fn missing_without_field() {
     use ffi::IndexFlags_Index_DocIdsOnly;
     use inverted_index::doc_ids_only::DocIdsOnly;
 
-    let mut replier = init();
     let ii = inverted_index::InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly);
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
     let reader = ii.reader();
@@ -525,7 +828,7 @@ fn missing_without_field() {
             rqe_iterators::NoOpChecker,
         )
     };
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
 }
 
@@ -536,7 +839,6 @@ fn missing_with_field() {
     use rqe_iterators_test_utils::{GlobalGuard, TestContext};
 
     let _guard = GlobalGuard::default();
-    let mut replier = init();
     let ctx = TestContext::missing(1..=3);
     let ii = DocIdsOnly::from_opaque(ctx.missing_inverted_index());
     let field_index = ctx.field_spec().index;
@@ -550,7 +852,7 @@ fn missing_with_field() {
             rqe_iterators::NoOpChecker,
         )
     };
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
 }
 
@@ -589,7 +891,6 @@ fn make_numeric_variant<'a>(
 
 #[test]
 fn numeric_variant_unfiltered() {
-    let mut replier = init();
     let mut idx = numeric_range_tree::NumericIndex::new(false);
     idx.add_record(
         &index_result::RSIndexResult::build_numeric(5.0)
@@ -599,13 +900,12 @@ fn numeric_variant_unfiltered() {
     let ctx = rqe_iterators_test_utils::MockContext::new(1, 1);
     let iter = make_numeric_variant(&idx, &ctx, None, 1.0, 10.0);
 
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
 }
 
 #[test]
 fn numeric_variant_geo() {
-    let mut replier = init();
     let mut idx = numeric_range_tree::NumericIndex::new(false);
     idx.add_record(
         &index_result::RSIndexResult::build_numeric(5.0)
@@ -643,6 +943,24 @@ fn numeric_variant_geo() {
     };
     let iter = make_numeric_variant(&idx, &ctx, Some(&filter), se_score, nw_score);
 
-    let reply = print(&mut replier, &iter, false);
+    let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
+}
+
+/// A disk wildcard is a shell around the enterprise backend's iterator, so its
+/// profile is the backend's, before and after a suspend.
+#[test]
+fn disk_wildcard_prints_its_backend() {
+    use rqe_iterators::RQEIteratorBoxed;
+
+    let mut replier = init();
+    let backend = rqe_iterators::id_list::IdListSorted::new(vec![1, 2, 3]);
+    let expected = print(&mut replier, &backend, false);
+
+    let disk = Box::new(rqe_iterators::wildcard::DiskWildcardIterator::new(
+        rqe_iterators::TypeErasedRQEIterator::boxed(backend),
+    ));
+    assert_eq!(print(&mut replier, &*disk, false), expected);
+    let suspended = disk.suspend();
+    assert_eq!(print(&mut replier, &*suspended, false), expected);
 }

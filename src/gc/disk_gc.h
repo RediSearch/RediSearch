@@ -71,4 +71,3 @@ void DiskGC_Cleanup(void);
 #endif
 
 #endif /* SRC_DISK_GC_H_ */
-

@@ -8,7 +8,7 @@
 */
 #ifndef VECTOR_INDEX_H__
 #define VECTOR_INDEX_H__
-#include "VecSim/vec_sim.h"
+#include "vecsim/vec_sim.h"
 #include "iterators/iterator_api.h"
 #include "query_node.h"
 #include "query_ctx.h"
@@ -181,6 +181,7 @@ typedef VecSimIndexBasicInfo (*VectorIndex_BasicInfoFn)(VecSimIndex *index);
 void VectorIndex_SetBasicInfoFnForTests(VectorIndex_BasicInfoFn fn);
 #endif
 
+// For KNN, vq->knn.vector must remain live and immutable until the iterator is freed.
 QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator *child_it);
 
 int VectorQuery_EvalParams(dict *params, QueryNode *node, unsigned int dialectVersion, QueryError *status);

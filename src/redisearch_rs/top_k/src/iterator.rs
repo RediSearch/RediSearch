@@ -18,8 +18,8 @@ use ref_mode::{Active, Ref, Suspended};
 use rqe_core::DocId;
 use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
-    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, RQEValidateStatus,
-    ResumeOutcome, SkipToOutcome,
+    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{
         ResumeSlotOutcome, assert_layout_compatible, resume_child_slot_in_place,
         suspend_child_slot_in_place,
@@ -28,7 +28,7 @@ use rqe_iterators::{
 };
 
 use crate::{
-    heap::{HeapResult, ScoredResult, TopKHeap},
+    heap::{HeapResult, Offer, ScoredResult, TopKHeap},
     order::{Ascending, ScoreOrdering},
     traits::{BatchStrategy, ScoreBatch, ScoreSource},
 };
@@ -174,10 +174,9 @@ enum Phase {
 ///    re-narrows. `carries_no_index_borrow` states the property in code;
 ///    because neither that trait contract nor the `&mut` handout from
 ///    [`current`](RQEIterator::current) can be enforced statically, it is
-///    *checked* — not assumed — by `buffers_carry_no_index_borrows`, at both boundaries
-///    that hand the records back after a lock release
-///    ([`resume`](RQESuspendedIterator::resume) and the legacy
-///    [`revalidate`](RQEIterator::revalidate)), which abort on violation.
+///    *checked* — not assumed — by `buffers_carry_no_index_borrows`, at the boundary
+///    that hands the records back after a lock release
+///    ([`resume`](RQESuspendedIterator::resume)), which aborts on violation.
 ///
 ///    Keeping the buffers [`Active`]-typed, instead of weakening them to the
 ///    `Rf` mode like the rest of the iterator family, is deliberate: the records
@@ -326,12 +325,12 @@ const _: () = {
     struct ProofSource;
 
     impl ScoreBatch for ProofSource {
-        fn next(&mut self) -> Option<(DocId, f64)> {
-            None
+        fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+            Ok(None)
         }
 
-        fn skip_to(&mut self, _target: DocId) -> Option<(DocId, f64)> {
-            None
+        fn skip_to(&mut self, _target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+            Ok(None)
         }
     }
 
@@ -587,15 +586,49 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             // `self.heap.push` at the same time.  Pass fields explicitly.
             let capture = self.child_capture();
             if let Some(child) = self.child.as_mut() {
-                intersect_batch_with_child(child, &mut batch, &mut self.heap, capture)?;
+                intersect_batch_with_child(
+                    child,
+                    &mut batch,
+                    &mut self.source,
+                    &mut self.heap,
+                    capture,
+                )?;
             } else {
                 // No filter child: every source batch record is a candidate, so feed
                 // the whole batch through the heap, which retains the top k.
-                while let Some((doc_id, score)) = batch.next() {
-                    self.heap.push(doc_id, score);
+                // Keep decoding and heap updates in separate hot loops: fusing them
+                // regresses some numeric top-k benchmarks.
+                let mut chunk = [(0, 0.0); 64];
+                loop {
+                    let mut len = 0;
+                    let mut read_result = Ok(());
+                    while len < chunk.len() {
+                        match batch.next() {
+                            Ok(Some(pair)) => {
+                                chunk[len] = pair;
+                                len += 1;
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                read_result = Err(error);
+                                break;
+                            }
+                        }
+                    }
+                    for &(doc_id, score) in &chunk[..len] {
+                        if self.source.accept_candidate(doc_id, score)? {
+                            offer_accepted(&mut self.heap, &mut self.source, doc_id, score, || {
+                                None
+                            });
+                        }
+                    }
+                    read_result?;
+                    if len < chunk.len() {
+                        break;
+                    }
                 }
             }
-            // Batch consumption is unpolled; check once at the boundary.
+            // A batch need not poll as it is read; check once at the boundary.
             self.source.check_timeout()?;
             match self.source.batch_strategy(self.heap.len(), self.k.get()) {
                 BatchStrategy::Continue => continue,
@@ -663,18 +696,25 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             // Poll before the lookup so an expired deadline skips the expensive
             // VecSim distance lookup.
             scope.0.check_timeout()?;
-            if let Some(score) = scope.0.lookup_score(doc_id) {
+            // Each retained entry holds a captured child record, so memory grows with the scan.
+            scope.0.check_memory()?;
+            if let Some(score) = scope.0.lookup_score(doc_id)
+                && scope.0.accept_candidate(doc_id, score)?
+            {
                 // Capture the child's data only if the heap retains this entry,
                 // before the next `child.read()` reuses its storage, so the yield
                 // phase needn't re-walk the child. A discarded candidate skips the
                 // copy entirely.
-                self.heap
-                    .push_with_record_lazy(doc_id, score, || capture.apply(result));
+                offer_accepted(&mut self.heap, &mut *scope.0, doc_id, score, || {
+                    capture.apply(result)
+                });
             }
         }
 
-        // Reached only on a clean scan exit (EOF or `Stop`); a timed-out scan
-        // propagates earlier.
+        // Reached only on a clean scan exit (EOF or `Stop`); a stopped scan
+        // propagates earlier. Rerank and finalize copy the heap, so read memory
+        // once more before them.
+        scope.0.check_memory_now()?;
         if scope.0.should_rerank() && !self.heap.is_empty() {
             self.heap.rescore(|scored| scope.0.rerank(scored));
         }
@@ -702,7 +742,12 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         &mut self,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         loop {
-            let item = self.direct_batch.as_mut().and_then(S::Batch::next);
+            let item = self
+                .direct_batch
+                .as_mut()
+                .map(S::Batch::next)
+                .transpose()?
+                .flatten();
 
             // Poll once per step, after classifying the entry and before yielding
             // it — gates valid results, EOF, and expired skips alike.
@@ -710,6 +755,9 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
 
             match item {
                 Some((doc_id, score)) => {
+                    if !self.source.accept_candidate(doc_id, score)? {
+                        continue;
+                    }
                     let result = self.source.build_result(doc_id, score);
                     if self.source.is_expired(&result) {
                         continue;
@@ -860,32 +908,6 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        if !self.buffers_carry_no_index_borrows() {
-            return Ok(RQEValidateStatus::Aborted);
-        }
-        // Results come from our own score-ordered buffer, so a moved child does
-        // not move our cursor. Child aborts and errors still propagate.
-        if let Some(child) = self.child.as_mut() {
-            match child.revalidate(spec)? {
-                RQEValidateStatus::Aborted => return Ok(RQEValidateStatus::Aborted),
-                RQEValidateStatus::Ok | RQEValidateStatus::Moved { .. } => {}
-            }
-        }
-        // Legacy callers have no suspend hook. Discard cached handles before
-        // the source is consulted again, but preserve child errors over a source abort.
-        self.source.release_index_handles();
-        if !self.can_resume_collection() {
-            return Ok(RQEValidateStatus::Aborted);
-        }
-        self.source_stale = true;
-        Ok(RQEValidateStatus::Ok)
-    }
-
-    #[inline(always)]
     fn rewind(&mut self) {
         self.results = Vec::new();
         self.heap.clear();
@@ -935,8 +957,12 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     }
 }
 
-impl<'index, S: ScoreSource + 'index, I: RQEIteratorBoxed<'index>, O: ScoreOrdering + 'index>
-    RQEIteratorBoxed<'index> for TopKIterator<'index, S, I, O>
+impl<
+    'index,
+    S: ScoreSource + TopKSourceProfile + 'index,
+    I: RQEIteratorBoxed<'index>,
+    O: ScoreOrdering + 'index,
+> RQEIteratorBoxed<'index> for TopKIterator<'index, S, I, O>
 {
     type Suspended = RawTopK<'index, Suspended, S, I::Suspended, O>;
 
@@ -959,8 +985,7 @@ impl<'index, S: ScoreSource + 'index, I: RQEIteratorBoxed<'index>, O: ScoreOrder
         // Nothing else is touched: the yield position (`phase`, `results`,
         // `yield_pos`, `direct_batch`) is what `resume` must preserve, and the
         // buffered records carry no index-backed payload (invariant 2), so they
-        // survive the lock release untouched — exactly as they do across the
-        // legacy `revalidate`, which also leaves them alone.
+        // survive the lock release untouched.
         // Weakening a borrow is sound whatever the buffers hold, so this is an
         // early warning, not a guard: the release-mode guarantee is the same
         // check at the resume boundary, which is where the borrows are
@@ -997,8 +1022,12 @@ impl<'index, S: ScoreSource + 'index, I: RQEIteratorBoxed<'index>, O: ScoreOrder
     }
 }
 
-impl<'query, S: ScoreSource + 'query, IS: RQESuspendedIterator<'query>, O: ScoreOrdering + 'query>
-    RQESuspendedIterator<'query> for RawTopK<'query, Suspended, S, IS, O>
+impl<
+    'query,
+    S: ScoreSource + TopKSourceProfile + 'query,
+    IS: RQESuspendedIterator<'query>,
+    O: ScoreOrdering + 'query,
+> RQESuspendedIterator<'query> for RawTopK<'query, Suspended, S, IS, O>
 {
     type Resumed<'index>
         = RawTopK<'index, Active<'index>, S, IS::Resumed<'index>, O>
@@ -1071,9 +1100,7 @@ impl<'query, S: ScoreSource + 'query, IS: RQESuspendedIterator<'query>, O: Score
         };
 
         // An aborted child aborts the whole top-k: the filter it applied is
-        // unrecoverable, so the collected set can no longer be trusted. This
-        // mirrors `RQEIterator::revalidate`, which reports `Aborted` for exactly
-        // this case.
+        // unrecoverable, so the collected set can no longer be trusted.
         match step {
             ChildResume::NoChild | ChildResume::Active => {}
             ChildResume::Aborted | ChildResume::Failed(_) => {
@@ -1120,8 +1147,8 @@ impl<'query, S: ScoreSource + 'query, IS: RQESuspendedIterator<'query>, O: Score
 
         // Always `Ok`, never `Moved`: our position is `yield_pos` into our own
         // score-ordered buffer, which the suspension left untouched, so the
-        // document `current()` reports is still the one the caller last read.
-        // `RQEIterator::revalidate` collapses a moved child the same way.
+        // document `current()` reports is still the one the caller last read,
+        // whether or not the child moved.
         active.source_stale = true;
         Ok(ResumeOutcome::Ok(active))
     }
@@ -1221,7 +1248,7 @@ impl ChildCapture {
 /// The copy shares ownership of the terms rather than borrowing them because
 /// the iterators holding them can go away while the copy is still stored: a
 /// composite child may drop an aborted subtree during
-/// [`RQEIterator::revalidate`] and carry on.
+/// [`resume`](RQESuspendedIterator::resume) and carry on.
 fn capture_child_record<'index>(record: &RSIndexResult<'index>) -> RSIndexResult<'index> {
     record.to_owned()
 }
@@ -1242,6 +1269,19 @@ fn capture_child_metrics<'index>(record: &RSIndexResult<'index>) -> RSIndexResul
     owned
 }
 
+#[inline(always)]
+fn offer_accepted<'index, O: ScoreOrdering, S: ScoreSource>(
+    heap: &mut TopKHeap<'index, O>,
+    source: &mut S,
+    doc_id: DocId,
+    score: f64,
+    make_record: impl FnOnce() -> Option<RSIndexResult<'index>>,
+) {
+    if let Offer::Inserted { evicted } = heap.push_with_record_lazy(doc_id, score, make_record) {
+        source.admitted(doc_id, evicted);
+    }
+}
+
 /// Intersect one score-ordered batch with a child filter iterator,
 /// pushing matches into `heap`.
 ///
@@ -1251,13 +1291,14 @@ fn capture_child_metrics<'index>(record: &RSIndexResult<'index>) -> RSIndexResul
 fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: ScoreOrdering>(
     child: &mut C,
     batch: &mut impl ScoreBatch,
+    source: &mut impl ScoreSource,
     heap: &mut TopKHeap<'index, O>,
     capture: ChildCapture,
 ) -> Result<(), RQEIteratorError> {
     child.rewind();
 
     // Prime both iterators.
-    let Some((mut batch_doc, mut batch_score)) = batch.next() else {
+    let Some((mut batch_doc, mut batch_score)) = batch.next()? else {
         return Ok(());
     };
     let Some(first) = child.read()? else {
@@ -1271,14 +1312,18 @@ fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: ScoreOrdering>(
                 // Capture the matching child data only if the heap retains it,
                 // before advancing past it, so the yield phase can return it
                 // without re-reading the child. A discarded match skips the copy.
-                heap.push_with_record_lazy(batch_doc, batch_score, || {
-                    child.current().and_then(|r| capture.apply(r))
-                });
+                if source.accept_candidate(batch_doc, batch_score)? {
+                    offer_accepted(heap, source, batch_doc, batch_score, || {
+                        child.current().and_then(|r| capture.apply(r))
+                    });
+                }
                 // Advance the batch first; only read the child when another
                 // batch doc remains. Reading the child past an exhausted batch
                 // is needless work that inflates its profile counters and could
                 // turn a completed batch into a spurious TimedOut.
-                let Some((d, s)) = batch.next() else { break };
+                let Some((d, s)) = batch.next()? else {
+                    break;
+                };
                 batch_doc = d;
                 batch_score = s;
                 match child.read()?.map(|r| r.doc_id) {
@@ -1288,7 +1333,7 @@ fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: ScoreOrdering>(
             }
             Ordering::Less => {
                 // batch is behind child — skip batch forward to child_doc.
-                match batch.skip_to(child_doc) {
+                match batch.skip_to(child_doc)? {
                     Some((d, s)) => {
                         batch_doc = d;
                         batch_score = s;
@@ -1330,6 +1375,9 @@ impl<S: ScoreSource> Drop for AdhocScope<'_, S> {
 
 /// Source-side profile rendering. The blanket [`ProfilePrint`] impl below
 /// forwards [`TopKIterator`] profile output to the source.
+///
+/// A suspended [`TopKIterator`] must print its profile too, so every source it
+/// is built over needs this.
 pub trait TopKSourceProfile {
     /// Render this source's profile entry.
     ///
@@ -1351,10 +1399,10 @@ pub trait TopKSourceProfile {
     );
 }
 
-impl<'index, S, C, O> ProfilePrint for TopKIterator<'index, S, C, O>
+impl<'query, Rf: Ref, S, I, O> ProfilePrint for RawTopK<'query, Rf, S, I, O>
 where
-    S: ScoreSource + TopKSourceProfile + 'index,
-    C: RQEIterator<'index> + ProfilePrint + 'index,
+    S: ScoreSource + TopKSourceProfile,
+    I: ProfilePrint,
     O: ScoreOrdering,
 {
     fn print_profile(&self, map: &mut MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
@@ -1364,7 +1412,7 @@ where
     }
 }
 
-impl<'index, S: ScoreSource + 'index, O: ScoreOrdering + 'index>
+impl<'index, S: ScoreSource + TopKSourceProfile + 'index, O: ScoreOrdering + 'index>
     rqe_iterators::interop::ProfileChildren<'index>
     for TopKIterator<'index, S, rqe_iterators::c2rust::CRQEIterator, O>
 {
@@ -1395,12 +1443,12 @@ mod tests {
     struct OneDocBatch(Option<(DocId, f64)>);
 
     impl ScoreBatch for OneDocBatch {
-        fn next(&mut self) -> Option<(DocId, f64)> {
-            self.0.take()
+        fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+            Ok(self.0.take())
         }
 
-        fn skip_to(&mut self, target: DocId) -> Option<(DocId, f64)> {
-            self.0.take_if(|(doc_id, _)| *doc_id >= target)
+        fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+            Ok(self.0.take_if(|(doc_id, _)| *doc_id >= target))
         }
     }
 
@@ -1408,6 +1456,19 @@ mod tests {
     /// its record borrows its offsets from [`INDEX_OFFSETS`] instead of owning a
     /// copy, so `carries_no_index_borrow` rejects it.
     struct IndexBorrowingSource;
+
+    impl crate::TopKSourceProfile for IndexBorrowingSource {
+        fn print_profile(
+            &self,
+            _mode: crate::TopKMode,
+            _metrics: &crate::TopKMetrics,
+            map: &mut MapBuilder<'_>,
+            ctx: &mut ProfilePrintCtx<'_>,
+            _child: Option<&dyn ProfilePrint>,
+        ) {
+            ctx.print_leaf(c"TEST SOURCE", map);
+        }
+    }
 
     impl ScoreSource for IndexBorrowingSource {
         fn release_index_handles(&mut self) {
@@ -1475,6 +1536,19 @@ mod tests {
     #[derive(Default)]
     struct HandleTrackingSource {
         released: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl crate::TopKSourceProfile for HandleTrackingSource {
+        fn print_profile(
+            &self,
+            _mode: crate::TopKMode,
+            _metrics: &crate::TopKMetrics,
+            map: &mut MapBuilder<'_>,
+            ctx: &mut ProfilePrintCtx<'_>,
+            _child: Option<&dyn ProfilePrint>,
+        ) {
+            ctx.print_leaf(c"TEST SOURCE", map);
+        }
     }
 
     impl ScoreSource for HandleTrackingSource {
@@ -1669,24 +1743,6 @@ mod tests {
         // An owned aggregate is only as index-free as its children.
         virt_union.push_boxed(Box::new(leaf_term_record()));
         assert!(!carries_no_index_borrow(&virt_union));
-    }
-
-    /// The legacy path hands the parked records back after the same lock
-    /// release, so it applies the same index-borrow check as `resume`.
-    #[test]
-    fn revalidate_aborts_when_a_parked_record_borrows_index_data() {
-        let mock_ctx = MockContext::new(0, 0);
-        let mut it = TopKIterator::<_, Empty>::new_with_mode(
-            IndexBorrowingSource,
-            None,
-            NonZeroUsize::new(1).unwrap(),
-            Ascending,
-            TopKMode::Unfiltered,
-        );
-        assert_eq!(it.read().unwrap().expect("expected a doc").doc_id, 1);
-
-        let status = it.revalidate(&mock_ctx.spec_read()).unwrap();
-        assert_eq!(status, RQEValidateStatus::Aborted);
     }
 
     #[test]

@@ -1422,7 +1422,7 @@ def testTagErrors(env):
 
 @skip(cluster=True)
 def testGeoDeletion(env):
-    env.expect(config_cmd(), 'set', 'FORK_GC_CLEAN_THRESHOLD', 0).ok()
+    set_thread_gc_config(env, clean_threshold=0)
     env.cmd('ft.create', 'idx', 'ON', 'HASH', 'schema',
             'g1', 'geo', 'g2', 'geo', 't1', 'text')
     env.cmd('ft.add', 'idx', 'doc1', 1.0, 'fields',
@@ -3669,7 +3669,7 @@ def testIssue1169(env):
 def testIssue1184(env):
 
     field_types = ['TEXT', 'NUMERIC', 'TAG', 'GEO']
-    env.expect(config_cmd(), 'set', 'FORK_GC_CLEAN_THRESHOLD', 0).ok()
+    set_thread_gc_config(env, clean_threshold=0)
     num_docs = 5
 
     for ft in field_types:
@@ -3963,6 +3963,32 @@ def test_alias_list(env):
 
     # Wrong arity - too many arguments
     env.expect('ft.aliaslist', 'idx', 'extra').error().contains('wrong number of arguments')
+
+@skip(cluster=True)
+def test_alias_delete_preserves_case_distinct_alias(env):
+    """Deleting one spelling preserves the other in lookup and persistence."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'Alias', 'idx').ok()
+    env.expect('FT.ALIASADD', 'alias', 'idx').ok()
+    env.expect('FT.ALIASDEL', 'alias').ok()
+
+    for _ in env.reloadingIterator():
+        env.expect('FT.ALIASLIST', 'idx').equal(['Alias'])
+        env.expect('FT.SEARCH', 'Alias', '*').equal([0])
+        env.expect('FT.SEARCH', 'alias', '*').error().contains('Index not found')
+
+
+def test_alias_update_preserves_case_distinct_alias(env):
+    """Moving an alias leaves the other spelling on its original index."""
+    env.expect('FT.CREATE', 'source', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.CREATE', 'target', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'Alias', 'source').ok()
+    env.expect('FT.ALIASADD', 'alias', 'source').ok()
+    env.expect('FT.ALIASUPDATE', 'alias', 'target').ok()
+    for conn in shardsConnections(env):
+        env.assertEqual(conn.execute_command('FT.ALIASLIST', 'source'), ['Alias'])
+        env.assertEqual(conn.execute_command('FT.ALIASLIST', 'target'), ['alias'])
+
 
 def testEmptyDoc(env):
     conn = getConnectionByEnv(env)
@@ -5066,6 +5092,15 @@ def testLegacyFilters(env: Env):
     expected_error(env.expect('FT.SEARCH', 'idx', '*', 'GEOFILTER', 'not_in_schema', geo_pivot, 0, 5, 'km', 'FILTER', 'n', '10', '20', 'NOCONTENT'))
     expected_error(env.expect('FT.SEARCH', 'idx', '*', 'GEOFILTER', 'g', geo_pivot, 0, 5, 'km', 'FILTER', 'not_in_schema', '10', '20', 'NOCONTENT'))
     expected_error(env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'not_in_schema', '10', '20', 'GEOFILTER', 'g', geo_pivot, 0, 5, 'km', 'NOCONTENT'))
+
+@skip(cluster=True)
+def testLegacyNumericFilterRejectsPositiveOverflow(env):
+    """An overflowing numeric upper bound is not an explicit unbounded endpoint."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
+    getConnectionByEnv(env).execute_command('HSET', 'doc', 'n', 3)
+
+    env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '+inf', 'NOCONTENT').equal([1, 'doc'])
+    env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '1e999', 'NOCONTENT').error().contains('Bad upper range: 1e999')
 
 def _test_MOD9174(env):
     """Tests MOD-9174 - in which we crashed/raised an error since the shard

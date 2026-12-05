@@ -1,67 +1,20 @@
 ---
 name: lint
-description: Check code quality and formatting before committing changes. Use this to verify your changes meet our coding standards.
+description: Check formatting and code quality before committing changes.
 ---
 
-# Lint Skill
+# Lint
 
-Check code quality and formatting before committing changes.
+## C Code
 
-## Usage
-Run this skill to check for lint errors and formatting issues.
+Run `clang-format --dry-run -Werror <modified .c/.h files>`; fix failures with `clang-format -i <files>`. Then `./build.sh` checks compiler warnings promoted to errors (notably pointer types and implicit declarations).
 
-## Instructions
+## VecSim formatting
 
-### C Code
+Preserve scoped four-space `.clang-format` files, including relocated tests/benchmarks. `make vecsim-format` checks; `make vecsim-format FIX=1` fixes. Use **18.1.8** (`CLANG_FORMAT` may point to it), never root Search formatting or a newer formatter.
 
-1. Check C/C++ formatting against `.clang-format`:
-   ```bash
-   clang-format --dry-run -Werror <modified .c and .h files>
-   ```
+## Rust Code
 
-2. If formatting check fails, apply formatting:
-   ```bash
-   clang-format -i <modified .c and .h files>
-   ```
+Run `make lint`, fix Clippy errors/warnings, then `make fmt CHECK=1` (`make fmt` to fix). Add missing licenses with `(cd src/redisearch_rs && cargo license-fix)`; this custom subcommand has no `--manifest-path`. Follow root Rust rules for safety comments/lint suppressions.
 
-3. Verify the project compiles without warnings-as-errors:
-   ```bash
-   ./build.sh
-   ```
-   The CMake build promotes key warnings to errors (`-Werror=incompatible-pointer-types`,
-   `-Werror=implicit-function-declaration`). A successful build confirms these pass.
-
-### Rust Code
-
-1. Run the lint check:
-   ```bash
-   make lint
-   ```
-
-2. If clippy reports warnings or errors, fix them before proceeding
-
-3. Check formatting:
-   ```bash
-   make fmt CHECK=1
-   ```
-
-4. If formatting check fails, apply formatting:
-   ```bash
-   make fmt
-   ```
-
-5. If license headers are missing, add them:
-   ```bash
-   (cd src/redisearch_rs && cargo license-fix)   # subshell: custom subcommand, no --manifest-path
-   ```
-
-### Common Clippy Fixes
-
-- **Document unsafe blocks**: Add `// SAFETY:` comment explaining why the unsafe code is sound
-- **Use `#[expect(...)]`**: Prefer over `#[allow(...)]` for lint suppressions
-
-### Rust-Only Quick Check
-
-```bash
-cargo clippy --manifest-path src/redisearch_rs/Cargo.toml --all-targets --all-features
-```
+Quick Rust-only lint: `cargo clippy --manifest-path src/redisearch_rs/Cargo.toml --all-targets --all-features`.

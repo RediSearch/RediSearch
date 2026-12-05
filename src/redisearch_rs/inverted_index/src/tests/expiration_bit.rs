@@ -14,10 +14,14 @@
 //! are agnostic to how producers derive it; they check that reads (sequential and
 //! seek) and GC re-encoding recover the right bit per entry.
 
+#[cfg(not(miri))]
+use crate::codec::numeric::Numeric;
 use crate::codec::{
-    doc_ids_only::DocIdsOnly, fields_only::FieldsOnly, numeric::Numeric,
-    raw_doc_ids_only::RawDocIdsOnly,
+    doc_ids_only::DocIdsOnly, fields_only::FieldsOnly, raw_doc_ids_only::RawDocIdsOnly,
 };
+// Cross byte boundaries in each bitset, and keep the block count unchanged.
+#[cfg(miri)]
+type Numeric = crate::test_utils::SmallBlocks<crate::codec::numeric::Numeric, 10>;
 use crate::{IndexReader, InvertedIndex, RepairContext, index::ExpirationBits};
 use ffi::{
     IndexFlags_Index_DocIdsOnly, IndexFlags_Index_StoreFieldFlags, IndexFlags_Index_StoreNumeric,
@@ -122,7 +126,7 @@ fn first_expiration_covers_earlier_blocks() {
 
 /// Add records with the given (doc_id, has_expiration) and assert a sequential
 /// read recovers both, for an encoder built from `build`.
-fn assert_sequential_roundtrip<E: crate::Encoder + crate::Decoder>(
+fn assert_sequential_roundtrip<E: crate::Encoder + crate::DecodedBy>(
     flags: ffi::IndexFlags,
     entries: &[(DocId, bool)],
     build: impl Fn(DocId, bool) -> RSIndexResult<'static>,
@@ -401,6 +405,51 @@ fn expiration_bit_survives_a_snapshot_scan() {
     assert!(!reader.next_record(&mut result).unwrap());
 }
 
+/// Compacting a run of under-filled blocks keeps the bit of every entry it merges.
+#[test]
+fn expiration_bit_survives_block_compaction() {
+    // `Dummy`'s small blocks keep the test quick under Miri; the bits live on the index,
+    // not in the encoding, so the codec does not matter here.
+    let mut ii = InvertedIndex::<super::Dummy>::new(IndexFlags_Index_DocIdsOnly);
+    let per_block = DocId::from(<super::Dummy as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
+    let has_exp = |doc_id: DocId| doc_id % per_block == 0;
+    for doc_id in 1..=3 * per_block {
+        let rec = RSIndexResult::build_virt()
+            .doc_id(doc_id)
+            .has_field_expiration(has_exp(doc_id))
+            .build();
+        ii.add_record(&rec).unwrap();
+    }
+    assert_eq!(ii.number_of_blocks(), 3);
+
+    // The first two blocks keep one entry each, which fit one block; the one with the
+    // bit moves to a new ordinal there.
+    let live = |doc_id: DocId| doc_id == 1 || doc_id >= 2 * per_block;
+    // The first cycle removes the dead entries block by block; the next packs the two
+    // blocks it left under-filled.
+    for _ in 0..2 {
+        let delta = ii
+            .scan_gc(live, None::<fn(&RSIndexResult, &RepairContext<'_>)>)
+            .expect("scan_gc ok")
+            .expect("scan_gc found work");
+        ii.apply_gc(delta);
+    }
+    assert_eq!(
+        ii.number_of_blocks(),
+        2,
+        "the first two blocks were compacted"
+    );
+
+    let mut reader = ii.reader();
+    let mut result = RSIndexResult::build_virt().build();
+    for doc_id in (1..=3 * per_block).filter(|&doc_id| live(doc_id)) {
+        assert!(reader.next_record(&mut result).unwrap());
+        assert_eq!(result.doc_id, doc_id);
+        assert_eq!(result.has_field_expiration, has_exp(doc_id), "doc {doc_id}");
+    }
+    assert!(!reader.next_record(&mut result).unwrap());
+}
+
 /// Numeric record for `doc_id` with the given field-expiration bit.
 fn numeric(doc_id: DocId, has_exp: bool) -> RSIndexResult<'static> {
     RSIndexResult::build_numeric(1.5)
@@ -414,8 +463,8 @@ fn numeric(doc_id: DocId, has_exp: bool) -> RSIndexResult<'static> {
 #[test]
 fn numeric_seek_reports_expiration_bit_across_blocks() {
     let mut ii = InvertedIndex::<Numeric>::new(IndexFlags_Index_StoreNumeric);
-    // Six blocks' worth of docs, small enough for miri. Every third doc in the upper half has a
-    // TTL, so the lower three blocks have no bitset and the upper three do.
+    // Every third doc in the upper half has a TTL, so the lower three blocks have no
+    // bitset and the upper three do.
     let per_block = DocId::from(<Numeric as crate::Encoder>::RECOMMENDED_BLOCK_ENTRIES);
     let last = 6 * per_block;
     let has_exp = |doc_id: DocId| doc_id > last / 2 && doc_id.is_multiple_of(3);

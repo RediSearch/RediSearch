@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
 };
 use index_result::RSIndexResult;
@@ -136,7 +136,9 @@ impl<'index, I: RQEIterator<'index>> Profile<'index, I> {
             _marker: std::marker::PhantomData,
         }
     }
+}
 
+impl<Rf: Ref, I> RawProfile<Rf, I> {
     /// Returns a reference to the child iterator.
     #[inline]
     pub const fn child(&self) -> &I {
@@ -213,13 +215,6 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
         self.child.at_eof()
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        self.child.revalidate(spec)
-    }
-
     #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::Profile
@@ -229,13 +224,40 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
         self.child
             .intersection_sort_weight(prioritize_union_children)
     }
+
+    fn reports_score_bounds(&self) -> bool {
+        self.child.reports_score_bounds()
+    }
+
+    fn current_max_score(&self) -> f64 {
+        self.child.current_max_score()
+    }
+
+    fn current_block_bound(&self) -> Option<crate::score_bound::BlockBound> {
+        self.child.current_block_bound()
+    }
+
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        let start = Instant::now();
+        let result = self.child.read_with_threshold(min_competitive_score);
+        self.wall_time += start.elapsed();
+
+        self.counters.read += 1;
+        if matches!(&result, Ok(None)) {
+            self.counters.eof = true;
+        }
+        result
+    }
 }
 
 use crate::profile_print::{ProfilePrint, ProfilePrintCtx};
 
-impl<'index, I> ProfilePrint for Profile<'index, I>
+impl<Rf: Ref, I> ProfilePrint for RawProfile<Rf, I>
 where
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         let counters = self.counters();

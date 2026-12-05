@@ -148,7 +148,8 @@ class InfoSectionsTest : public ::testing::Test {
     api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
       return 7;
     };
-    api.metrics.outputInfoMetrics = [](RedisSearchDisk *, RedisModuleInfoCtx *ctx, uint64_t) {
+    api.metrics.outputInfoMetrics = [](RedisSearchDisk *, RedisModuleInfoCtx *ctx,
+                                       const IndexInfoTotals *) {
       ++diskOutputs;
       EXPECT_EQ(collections + cachedCollections, 1);
       EXPECT_EQ(InfoCapture::get(ctx).sections.back(), "disk");
@@ -322,7 +323,7 @@ TEST_F(InfoSectionsTest, ProductionCreateAndDropPublishCachedUsage) {
   api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
   api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
   api.basic.openIndexSpec = [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *,
-                               const char *, size_t, DocumentType, bool, IndexFlags,
+                               const char *, size_t, uint64_t, DocumentType, bool, IndexFlags,
                                const SearchDiskField *, size_t,
                                const SearchDiskCompactionCallbacks *, void *privateData,
                                QueryError *) {

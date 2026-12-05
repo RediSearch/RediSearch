@@ -79,7 +79,8 @@ pub(crate) fn eval<'index>(
 
     // SAFETY: `ctx` wraps a valid, exclusively-held `QueryEvalCtx`, `vq` is a
     // valid `VectorQuery`, and `child` is either absent (null) or an owning
-    // iterator that `NewVectorIterator` takes over on success.
+    // iterator that `NewVectorIterator` takes over on success. The context's
+    // constructor requires the KNN blob to outlive every iterator that uses it.
     let it = unsafe {
         ffi::NewVectorIterator(
             ctx.as_non_null().as_ptr(),

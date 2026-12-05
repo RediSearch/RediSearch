@@ -55,10 +55,8 @@ int GeoFilter_LegacyParse(LegacyGeoFilter *gf, ArgsCursor *ac, bool *hasEmptyFil
   int rv;
   // Store the field name at the field spec pointer, to validate later
   const char *fieldName = NULL;
-  if ((rv = AC_GetString(ac, &fieldName, NULL, 0)) != AC_OK) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Bad arguments", " for <geo property>: %s", AC_Strerror(rv));
-    return REDISMODULE_ERR;
-  }
+  rv = AC_GetString(ac, &fieldName, NULL, 0);
+  RS_LOG_ASSERT(rv == AC_OK, "GEOFILTER arity was checked before reading the field");
   rv = AC_GetDouble(ac, &gf->base.lon, AC_F_NOADVANCE);
   if (rv != AC_OK && !CoalesceEmptyFilterValue(ac, &gf->base.lon, hasEmptyFilterValue)) {
     QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Bad arguments", " for <lon>: %s", AC_Strerror(rv));
@@ -139,6 +137,7 @@ const char *GeoDistance_ToString(GeoDistance d) {
   }
   X_GEO_DISTANCE(X)
 #undef X
+  RS_ABORT("Cannot format an invalid geo distance unit");
   return "<badunit>";
 }
 
