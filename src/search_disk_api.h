@@ -930,6 +930,12 @@ typedef struct DocTableDiskAPI {
   bool (*isDocIdDeleted)(RedisSearchDiskIndexSpec* handle, t_docId docId);
 
   /**
+   * Releases a guard transferred to an RSDocumentMetadata on a successful read.
+   * The metadata can outlive both its query view and the index handle.
+   */
+  void (*releaseMetadataRead)(void *guard, t_docId docId);
+
+  /**
    * @brief Gets document metadata by document ID
    *
    * @param handle Handle to the document table
