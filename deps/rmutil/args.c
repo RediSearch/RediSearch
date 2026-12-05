@@ -4,6 +4,8 @@
  * the Server Side Public License v1 (SSPLv1).
  */
 
+#include <errno.h>
+#include "fast_float/fast_float_strtod.h"
 #include "args.h"
 #include "redismodule.h"
 #include <float.h>
@@ -106,8 +108,8 @@ int AC_GetLongLong(ArgsCursor *ac, long long *ll, int flags) {
   // to parse it as a double. This will work if the number is in the format of
   // 3.00, OR if the number is in the format of 3.14 *AND* AC_F_COALESCE is set.
   // Here and in AC_GetDouble: RSTRING cursors carry user command argv and use
-  // the strict RedisModule conversions; the char* branches keep C-library
-  // leniency and only ever see internally generated canonical tokens.
+  // the strict RedisModule conversions; the char* branches only see
+  // internally generated canonical tokens.
   if (ac->type == AC_TYPE_RSTRING) {
     if (RedisModule_StringToLongLong(AC_CURRENT(ac), &tmpll) == REDISMODULE_ERR) {
       hasErr = 1;
@@ -171,8 +173,9 @@ int AC_GetDouble(ArgsCursor *ac, double *d, int flags) {
     }
   } else {
     char *endptr = AC_CURRENT(ac);
-    tmpd = strtod(AC_CURRENT(ac), &endptr);
-    if (*endptr != '\0' || tmpd == HUGE_VAL || tmpd == -HUGE_VAL) {
+    errno = 0;
+    tmpd = fast_float_strtod(AC_CURRENT(ac), &endptr);
+    if (*endptr != '\0' || errno == ERANGE || tmpd == HUGE_VAL || tmpd == -HUGE_VAL) {
       return AC_ERR_PARSE;
     }
   }
