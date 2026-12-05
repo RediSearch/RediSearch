@@ -143,6 +143,20 @@ def test_disk_sq8_config_defaults_and_runtime_update():
 
 
 @skip(cluster=True, redis_less_than="8.8")
+def test_disk_sq4_config_defaults_and_runtime_update():
+    env = Env(noDefaultModuleArgs=True)
+    if env.env == 'existing-env':
+        env.skip()
+    env.expect('CONFIG', 'GET', 'search-disk-sq4-enabled').equal(
+        ['search-disk-sq4-enabled', 'no'])
+    for value in ['yes', 'no']:
+        env.expect('CONFIG', 'SET', 'search-disk-sq4-enabled', value).ok()
+        env.expect('CONFIG', 'GET', 'search-disk-sq4-enabled').equal(
+            ['search-disk-sq4-enabled', value])
+    env.stop()
+
+
+@skip(cluster=True, redis_less_than="8.8")
 def test_disk_float64_config_defaults_and_runtime_update():
     env = Env(noDefaultModuleArgs=True)
     if env.env == 'existing-env':
