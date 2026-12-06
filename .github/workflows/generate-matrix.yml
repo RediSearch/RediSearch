@@ -22,6 +22,10 @@ on:
         description: 'Include sanitize job in matrix'
         type: boolean
         default: false
+      include-tsan:
+        description: 'Include ThreadSanitizer job in matrix'
+        type: boolean
+        default: false
       separate-coordinator-job:
         description: "Run coordinator tests in a separate parallel job per platform"
         type: boolean
@@ -71,6 +75,7 @@ jobs:
           architecture_filter = "${{ inputs.architecture }}"
           include_coverage = "${{ inputs.include-coverage }}" == "true"
           include_sanitize = "${{ inputs.include-sanitize }}" == "true"
+          include_tsan = "${{ inputs.include-tsan }}" == "true"
           separate_coordinator = "${{ inputs.separate-coordinator-job }}" == "true"
 
           def add_matrix_entries(items, platform, architecture, job_type):
@@ -118,6 +123,10 @@ jobs:
           # Add sanitize job if requested (only on ubuntu:latest x86_64)
           if include_sanitize:
               add_matrix_entries(matrix_items, 'ubuntu:latest', 'x86_64', 'sanitize')
+
+          # Add ThreadSanitizer job if requested (only on ubuntu:latest x86_64)
+          if include_tsan:
+              add_matrix_entries(matrix_items, 'ubuntu:latest', 'x86_64', 'tsan')
 
           # Check if matrix has any jobs
           has_jobs = len(matrix_items) > 0

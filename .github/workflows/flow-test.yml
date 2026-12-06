@@ -26,7 +26,7 @@ on:
       options:
         type: string
         default: coordinator,standalone,unit-tests,rejson,fail-fast
-        description: 'Comma-separated list of options: coordinator, standalone, unit-tests, rejson, fail-fast, coverage, sanitize'
+        description: 'Comma-separated list of options: coordinator, standalone, unit-tests, rejson, fail-fast, coverage, sanitize, tsan'
       separate-coordinator-job:
         type: boolean
         default: false
@@ -101,9 +101,10 @@ jobs:
       architecture: ${{ inputs.architecture }}
       include-coverage: ${{ contains(inputs.options, 'coverage') }}
       include-sanitize: ${{ contains(inputs.options, 'sanitize') }}
+      include-tsan: ${{ contains(inputs.options, 'tsan') }}
       separate-coordinator-job: ${{ inputs.separate-coordinator-job }}
 
-  # Unified test matrix - includes Linux and macOS platforms, plus optional coverage, sanitize, and intel
+  # Unified test matrix - includes Linux and macOS platforms, plus optional coverage, sanitize, tsan, and intel
   test-matrix:
     name: ${{ matrix.job-type == 'test' && format('{0} ({1})', matrix.platform, matrix.architecture) || format('{0} ({1})', matrix.job-type, matrix.architecture) }}${{ matrix.test-mode == 'standalone' && ' (Standalone)' || (matrix.test-mode == 'coordinator' && ' (Coordinator-only)' || '') }}
     needs: [generate-matrix]
@@ -124,8 +125,8 @@ jobs:
       rejson-branch: ${{ inputs.rejson-branch }}
       coordinator: ${{ (contains(inputs.options, 'coordinator') || inputs.cluster == true) && matrix.test-mode != 'standalone' }}
       standalone: ${{ (contains(inputs.options, 'standalone') || inputs.standalone == true) && matrix.test-mode != 'coordinator' }}
-      unit-tests: ${{ (contains(inputs.options, 'unit-tests') || inputs.unit-tests == true) && matrix.test-mode != 'coordinator' }}
+      unit-tests: ${{ (contains(inputs.options, 'unit-tests') || inputs.unit-tests == true) && matrix.test-mode != 'coordinator' && matrix.job-type != 'tsan' }}
       test-config: ${{ fromJson(inputs.job-test-config || '{}')[matrix.job-type] || inputs.test-config }}
       coverage: ${{ matrix.job-type == 'coverage' }}
-      san: ${{ matrix.job-type == 'sanitize' && 'address' || '' }}
+      san: ${{ matrix.job-type == 'sanitize' && 'address' || (matrix.job-type == 'tsan' && 'thread' || '') }}
       fail-fast: ${{ contains(inputs.options, 'fail-fast') || inputs.fail-fast == true }}
