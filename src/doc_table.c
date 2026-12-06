@@ -99,6 +99,11 @@ bool DocTable_IsVisible(const DocTable *t, t_docId docId) {
   return DocTable_GetVisible(t, docId) != NULL;
 }
 
+bool DocTable_IsLiveAt(const DocTable *t, t_docId docId, const struct timespec *now) {
+  const RSDocumentMetadata *dmd = DocTable_GetVisible(t, docId);
+  return dmd && !DocTable_IsDocExpired(t, dmd, now);
+}
+
 const RSDocumentMetadata *DocTable_Borrow(const DocTable *t, t_docId docId) {
   RSDocumentMetadata *dmd = DocTable_GetVisible(t, docId);
   if (dmd) {
@@ -353,7 +358,8 @@ void DocTable_UpdateFieldExpiration(DocTable *t, RSDocumentMetadata *dmd,
   }
 }
 
-bool DocTable_IsDocExpired(DocTable* t, const RSDocumentMetadata* dmd, struct timespec* expirationPoint) {
+bool DocTable_IsDocExpired(const DocTable* t, const RSDocumentMetadata* dmd,
+                           const struct timespec* expirationPoint) {
   // Relaxed atomic load: pairs with the relaxed store in DocTable_UpdateExpiration
   // so reader/writer concurrency under the spec read lock is well-defined under
   // the C abstract machine. Ordering relative to other index mutations is not

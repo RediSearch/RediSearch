@@ -384,8 +384,9 @@ QueryIterator *NewNumericFilterIterator(const RedisSearchCtx *ctx, const struct 
  * sort direction; it is not retained after this call. `mode` is the
  * [`NumericOptimizerMode`] the query plan chose.
  *
- * Documents the doc table no longer shows (deleted, or hidden by a pending slot
- * deletion) are dropped before they can take a top-k slot.
+ * Documents that can no longer be surfaced (deleted, hidden by a pending slot
+ * deletion, or past their document-level TTL) are dropped before they can take
+ * a top-k slot.
  *
  * # Safety
  *
