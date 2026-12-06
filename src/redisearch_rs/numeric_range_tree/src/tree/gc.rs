@@ -16,14 +16,14 @@
 use std::collections::HashMap;
 
 use index_result::RSIndexResult;
-use inverted_index::numeric::StoredValue;
 use inverted_index::{GcApplyInfo, GcScanDelta};
 use serde::{Deserialize, Serialize};
 
-use super::{NumericRangeTree, TrimEmptyLeavesResult};
-use crate::NumericRangeNode;
+use super::{RangeTree, TrimEmptyLeavesResult};
 use crate::arena::{NodeArena, NodeIndex};
-use crate::range::{Hll, ValueBounds};
+use crate::key::{KeyIndex, RangeKey};
+use crate::node::RangeNode;
+use crate::range::{Hll, KeyBounds, KeyHll};
 
 /// GC delta data for a single node, as computed by the child process.
 ///
@@ -34,7 +34,8 @@ use crate::range::{Hll, ValueBounds};
 /// The registers and bounds come in two versions because the parent drops the
 /// scan's result for the last block if that block changed since the fork.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct NodeGcDelta {
+#[serde(bound = "")]
+pub struct KeyNodeGcDelta<K: RangeKey> {
     /// The inverted index GC scan delta.
     pub delta: GcScanDelta,
     /// HLL registers including the last scanned block's cardinality.
@@ -44,18 +45,21 @@ pub struct NodeGcDelta {
     #[serde(with = "serde_bytes")]
     pub registers_without_last_block: [u8; Hll::size()],
     /// Bounds of the surviving entries, including the last scanned block.
-    pub bounds_with_last_block: ValueBounds,
+    pub bounds_with_last_block: KeyBounds<K>,
     /// Bounds of the surviving entries, excluding the last scanned block.
-    pub bounds_without_last_block: ValueBounds,
+    pub bounds_without_last_block: KeyBounds<K>,
     /// Whether the scanned node was a leaf. One that has split by the apply keeps its
     /// range as an internal node, so its delta is denied; see
-    /// [`NumericRangeTree::apply_gc_to_node_with`].
+    /// [`RangeTree::apply_gc_to_node_with`].
     pub scanned_leaf: bool,
 }
 
+/// The GC delta of a node of a NUMERIC field's tree.
+pub type NodeGcDelta = KeyNodeGcDelta<f64>;
+
 /// Result of applying GC to a single node.
 ///
-/// Returned by [`NumericRangeTree::apply_gc_to_node`].
+/// Returned by [`RangeTree::apply_gc_to_node`].
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct SingleNodeGcResult {
@@ -66,7 +70,7 @@ pub struct SingleNodeGcResult {
     pub became_empty: bool,
 }
 
-/// Returned by [`NumericRangeTree::compact_if_sparse`].
+/// Returned by [`RangeTree::compact_if_sparse`].
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct CompactIfSparseResult {
@@ -82,7 +86,7 @@ pub struct CompactIfSparseResult {
     pub block_count_delta: i32,
 }
 
-impl NumericRangeNode {
+impl<K: RangeKey> RangeNode<K> {
     /// Scan a single node's inverted index for GC work.
     ///
     /// Scan the inverted index associated with its range for deleted
@@ -91,14 +95,22 @@ impl NumericRangeNode {
     /// Returns `Some(NodeGcDelta)` if the node had GC work, `None` otherwise
     /// (the node has no range, no documents were deleted, or the range would not
     /// decode; the next cycle tries again).
-    pub fn scan_gc(&self, doc_exists: impl inverted_index::DocLiveness) -> Option<NodeGcDelta> {
-        scan_range_index_gc(self.range()?.entries(), doc_exists, self.is_leaf())
-            .ok()
-            .flatten()
+    pub fn scan_gc(
+        &self,
+        doc_exists: impl inverted_index::DocLiveness,
+    ) -> Option<KeyNodeGcDelta<K>> {
+        scan_key_index_gc::<K>(
+            self.range()?.entries(),
+            doc_exists,
+            self.is_leaf(),
+            |_, _| {},
+        )
+        .ok()
+        .flatten()
     }
 }
 
-impl NumericRangeTree {
+impl<K: RangeKey> RangeTree<K> {
     /// Apply a GC delta to a single node by index.
     ///
     /// Looks up the node in the arena, applies the delta to its range's
@@ -110,7 +122,7 @@ impl NumericRangeTree {
     pub fn apply_gc_to_node(
         &mut self,
         node_idx: NodeIndex,
-        delta: NodeGcDelta,
+        delta: KeyNodeGcDelta<K>,
     ) -> Option<SingleNodeGcResult> {
         self.apply_gc_to_node_with(node_idx, delta, None)
     }
@@ -130,18 +142,18 @@ impl NumericRangeTree {
     pub fn apply_gc_to_node_with(
         &mut self,
         node_idx: NodeIndex,
-        delta: NodeGcDelta,
+        delta: KeyNodeGcDelta<K>,
         live: Option<&dyn inverted_index::DocLiveness>,
     ) -> Option<SingleNodeGcResult> {
         // The bounds an internal node must keep whatever its delta removes: its
         // children may hold entries that were split into them after the scan.
         let children_bounds = match self.nodes.get(node_idx)? {
-            NumericRangeNode::Internal(internal) => {
+            RangeNode::Internal(internal) => {
                 let mut bounds = self.subtree_bounds(internal.left_index());
                 bounds.merge(self.subtree_bounds(internal.right_index()));
                 Some(bounds)
             }
-            NumericRangeNode::Leaf(_) => None,
+            RangeNode::Leaf(_) => None,
         };
         let node = self.nodes.get_mut(node_idx)?;
         let is_leaf = node.is_leaf();
@@ -163,7 +175,7 @@ impl NumericRangeTree {
         let Some(range) = node.range_mut() else {
             return Some(SingleNodeGcResult::default());
         };
-        let was_empty = range.entries().num_docs() == 0;
+        let was_empty = KeyIndex::num_docs(range.entries()) == 0;
 
         let n_current_blocks = range.entries().num_blocks();
         let last_block_idx_when_forked = delta.delta.last_block_idx();
@@ -205,7 +217,7 @@ impl NumericRangeTree {
         }
 
         // Track empty ranges (only count leaves, and only on transition to empty).
-        let is_now_empty = range.entries().num_docs() == 0;
+        let is_now_empty = KeyIndex::num_docs(range.entries()) == 0;
         let became_empty = !was_empty && is_now_empty;
         if is_leaf && became_empty {
             self.stats.empty_leaves += 1;
@@ -235,19 +247,17 @@ impl NumericRangeTree {
 
     /// Bounds covering every value in the subtree at `node_idx`: a node's own
     /// range covers its subtree, so the walk stops at the first one.
-    fn subtree_bounds(&self, node_idx: NodeIndex) -> ValueBounds {
+    fn subtree_bounds(&self, node_idx: NodeIndex) -> KeyBounds<K> {
         match self.node(node_idx) {
-            NumericRangeNode::Internal(internal) if internal.range.is_none() => {
+            RangeNode::Internal(internal) if internal.range.is_none() => {
                 let mut bounds = self.subtree_bounds(internal.left_index());
                 bounds.merge(self.subtree_bounds(internal.right_index()));
                 bounds
             }
-            node => node
-                .range()
-                .map_or(ValueBounds::EMPTY, |range| ValueBounds {
-                    min: range.min_val(),
-                    max: range.max_val(),
-                }),
+            node => node.range().map_or(KeyBounds::EMPTY, |range| KeyBounds {
+                min: range.min_val(),
+                max: range.max_val(),
+            }),
         }
     }
 
@@ -307,7 +317,7 @@ impl NumericRangeTree {
                 self.root = new_idx;
             }
             for (_, node) in self.nodes.iter_mut() {
-                if let NumericRangeNode::Internal(internal) = node {
+                if let RangeNode::Internal(internal) = node {
                     if let Some(&new_idx) = remap.get(&internal.left) {
                         internal.left = new_idx;
                     }
@@ -376,7 +386,7 @@ impl NumericRangeTree {
     /// Recursively remove empty children from a node.
     /// Returns true if this node is empty, false otherwise.
     fn remove_empty_children(
-        nodes: &mut NodeArena,
+        nodes: &mut NodeArena<K>,
         node_idx: NodeIndex,
         rv: &mut TrimEmptyLeavesResult,
     ) -> bool {
@@ -396,7 +406,7 @@ impl NumericRangeTree {
                 rv.size_delta += br.size_delta;
                 rv.num_ranges_delta += br.num_ranges_delta;
                 rv.block_count_delta += br.block_count_delta;
-                if let NumericRangeNode::Internal(internal) = &mut nodes[node_idx] {
+                if let RangeNode::Internal(internal) = &mut nodes[node_idx] {
                     internal.max_depth = br.new_depth;
                 }
             }
@@ -445,18 +455,18 @@ impl NumericRangeTree {
     }
 
     /// Free an entire subtree, removing all slots from the slab.
-    fn free_subtree(nodes: &mut NodeArena, node_idx: NodeIndex, rv: &mut TrimEmptyLeavesResult) {
+    fn free_subtree(nodes: &mut NodeArena<K>, node_idx: NodeIndex, rv: &mut TrimEmptyLeavesResult) {
         // Read child indices before removing, to avoid borrow issues.
         let children = nodes[node_idx].child_indices();
 
         match &nodes[node_idx] {
-            NumericRangeNode::Leaf(leaf) => {
+            RangeNode::Leaf(leaf) => {
                 rv.num_leaves_delta -= 1;
                 rv.size_delta -= leaf.range.memory_usage() as i64;
                 rv.num_ranges_delta -= 1;
                 rv.block_count_delta -= leaf.range.entries().num_blocks() as i32;
             }
-            NumericRangeNode::Internal(internal) => {
+            RangeNode::Internal(internal) => {
                 if let Some(range) = internal.range.as_ref() {
                     rv.size_delta -= range.memory_usage() as i64;
                     rv.num_ranges_delta -= 1;
@@ -488,6 +498,18 @@ pub fn scan_range_index_gc(
     doc_exists: impl inverted_index::DocLiveness,
     scanned_leaf: bool,
 ) -> std::io::Result<Option<NodeGcDelta>> {
+    scan_key_index_gc::<f64>(entries, doc_exists, scanned_leaf, |_, _| {})
+}
+
+/// [`scan_range_index_gc`] for a range keyed by any `K`, also handing each surviving
+/// entry's key to `on_survivor`, with whether it sits in the last block, for an
+/// owner that keeps its own statistics over the keys.
+pub fn scan_key_index_gc<K: RangeKey>(
+    entries: &K::Index,
+    doc_exists: impl inverted_index::DocLiveness,
+    scanned_leaf: bool,
+    mut on_survivor: impl FnMut(K, bool),
+) -> std::io::Result<Option<KeyNodeGcDelta<K>>> {
     // The logical index of the last block — used inside the repair closure to route
     // each entry's HLL contribution into the correct accumulator. Comparing by
     // logical index instead of pointer equality is robust to future changes that
@@ -498,22 +520,24 @@ pub fn scan_range_index_gc(
     //
     // `majority_hll` accumulates all blocks except the last one.
     // `last_block_hll` accumulates only the last block.
-    let mut majority_hll = Hll::new();
-    let mut last_block_hll = Hll::new();
-    let mut majority_bounds = ValueBounds::EMPTY;
-    let mut last_block_bounds = ValueBounds::EMPTY;
+    let mut majority_hll = KeyHll::<K>::new();
+    let mut last_block_hll = KeyHll::<K>::new();
+    let mut majority_bounds = KeyBounds::<K>::EMPTY;
+    let mut last_block_bounds = KeyBounds::<K>::EMPTY;
 
     let mut repair_fn = |res: &RSIndexResult, ctx: &inverted_index::RepairContext<'_>| {
-        // SAFETY: We know this is a numeric index result. Scanned straight out of
-        // the index, so already in stored form.
-        let value = StoredValue::from_decoded(unsafe { res.as_numeric_unchecked() });
-        let (hll, bounds) = if ctx.block_idx == last_block_idx {
+        // SAFETY: `res` was decoded from `K::Index`. Scanned straight out of the
+        // index, so already in stored form.
+        let value = unsafe { K::from_result(res) };
+        let in_last_block = ctx.block_idx == last_block_idx;
+        let (hll, bounds) = if in_last_block {
             (&mut last_block_hll, &mut last_block_bounds)
         } else {
             (&mut majority_hll, &mut majority_bounds)
         };
-        hll.add(&value.into());
-        bounds.include(value.get());
+        hll.add(&value.hll_item());
+        bounds.include(value);
+        on_survivor(value, in_last_block);
     };
 
     let Some(delta) = entries.scan_gc(doc_exists, Some(&mut repair_fn))? else {
@@ -524,7 +548,7 @@ pub fn scan_range_index_gc(
     last_block_hll.merge(&majority_hll);
     last_block_bounds.merge(majority_bounds);
 
-    Ok(Some(NodeGcDelta {
+    Ok(Some(KeyNodeGcDelta {
         delta,
         registers_with_last_block: *last_block_hll.registers(),
         registers_without_last_block: *majority_hll.registers(),

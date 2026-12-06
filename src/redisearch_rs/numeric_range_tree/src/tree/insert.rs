@@ -13,33 +13,36 @@
 //! descends to the appropriate leaf, inserts the entry, and may trigger
 //! splitting and AVL-like rebalancing on the way back up.
 
-use index_result::RSIndexResult;
 use inverted_index::IndexReader as _;
-use inverted_index::numeric::PreparedValue;
 use rqe_core::DocId;
 
-use super::{AddResult, CheckedCount, NumericRangeTree};
+use super::{
+    AddResult, CARDINALITY_GROWTH_FACTOR, CheckedCount, MAXIMUM_DEPTH_IMBALANCE,
+    MAXIMUM_RANGE_CARDINALITY, MAXIMUM_RANGE_SIZE, MINIMUM_RANGE_CARDINALITY, RangeTree,
+};
 use crate::arena::{NodeArena, NodeIndex};
-use crate::{InternalNode, NumericIndex, NumericRange, NumericRangeNode};
+use crate::key::{KeyIndex, RangeKey};
+use crate::node::{KeyInternalNode, RangeNode};
+use crate::range::KeyRange;
 
-impl NumericRangeTree {
+impl<K: RangeKey> RangeTree<K> {
     /// Last depth level that does NOT use the maximum split cardinality.
     const LAST_DEPTH_WITHOUT_MAXIMUM_CARDINALITY: usize = {
-        let ratio = Self::MAXIMUM_RANGE_CARDINALITY / Self::MINIMUM_RANGE_CARDINALITY;
-        ratio.ilog2() as usize / Self::CARDINALITY_GROWTH_FACTOR.ilog2() as usize
+        let ratio = MAXIMUM_RANGE_CARDINALITY / MINIMUM_RANGE_CARDINALITY;
+        ratio.ilog2() as usize / CARDINALITY_GROWTH_FACTOR.ilog2() as usize
     };
 
     /// Calculate the split cardinality threshold for a given depth.
     ///
-    /// The threshold grows exponentially by a factor of [`Self::CARDINALITY_GROWTH_FACTOR`]
-    /// per depth level until reaching [`Self::MAXIMUM_RANGE_CARDINALITY`]. This allows
+    /// The threshold grows exponentially by a factor of [`CARDINALITY_GROWTH_FACTOR`]
+    /// per depth level until reaching [`MAXIMUM_RANGE_CARDINALITY`]. This allows
     /// shallow nodes to hold fewer distinct values, pushing data down to leaves
     /// for better query selectivity.
     const fn get_split_cardinality(depth: usize) -> usize {
         if depth > Self::LAST_DEPTH_WITHOUT_MAXIMUM_CARDINALITY {
-            Self::MAXIMUM_RANGE_CARDINALITY
+            MAXIMUM_RANGE_CARDINALITY
         } else {
-            Self::MINIMUM_RANGE_CARDINALITY * Self::CARDINALITY_GROWTH_FACTOR.pow(depth as u32)
+            MINIMUM_RANGE_CARDINALITY * CARDINALITY_GROWTH_FACTOR.pow(depth as u32)
         }
     }
 
@@ -60,7 +63,7 @@ impl NumericRangeTree {
     pub fn add(
         &mut self,
         doc_id: DocId,
-        value: f64,
+        value: K,
         has_field_expiration: bool,
         is_multivalued: bool,
         max_depth_range: usize,
@@ -93,7 +96,7 @@ impl NumericRangeTree {
     fn _add(
         &mut self,
         doc_id: DocId,
-        value: f64,
+        value: K,
         has_field_expiration: bool,
         is_multivalued: bool,
         max_depth_range: usize,
@@ -121,7 +124,7 @@ impl NumericRangeTree {
         //
         // Prepared with this tree's own flag, never the global config: the config is
         // settable at runtime, while a tree keeps the flag it was created with.
-        let value = NumericIndex::prepare_for(self.compress_floats, value);
+        let value = K::prepare(self.compress_floats, value);
 
         let rv = Self::node_add(
             &mut self.nodes,
@@ -178,10 +181,10 @@ impl NumericRangeTree {
     /// the cardinality is already tracked by the leaf descendants.
     #[expect(clippy::too_many_arguments)]
     fn node_add(
-        nodes: &mut NodeArena,
+        nodes: &mut NodeArena<K>,
         node_idx: NodeIndex,
         doc_id: DocId,
-        value: PreparedValue,
+        value: K::Prepared,
         has_field_expiration: bool,
         depth: usize,
         max_depth_range: usize,
@@ -189,14 +192,14 @@ impl NumericRangeTree {
         empty_leaves: &mut CheckedCount,
     ) -> AddResult {
         match &nodes[node_idx] {
-            NumericRangeNode::Internal(_) => {
+            RangeNode::Internal(_) => {
                 // Read the split value and child index.
-                let NumericRangeNode::Internal(internal) = &nodes[node_idx] else {
+                let RangeNode::Internal(internal) = &nodes[node_idx] else {
                     unreachable!()
                 };
                 // `internal.value` is a threshold, not a stored value — it can be
                 // `next_up` of one — so the comparison unwraps rather than lifting it.
-                let child_idx = if value.stored_value().get() < internal.value {
+                let child_idx = if K::stored(value) < internal.value {
                     internal.left_index()
                 } else {
                     internal.right_index()
@@ -215,7 +218,7 @@ impl NumericRangeTree {
                 );
 
                 // If this inner node retains a range, add the value without updating cardinality
-                if let NumericRangeNode::Internal(internal) = &mut nodes[node_idx]
+                if let RangeNode::Internal(internal) = &mut nodes[node_idx]
                     && let Some(range) = internal.range.as_mut()
                 {
                     let outcome =
@@ -232,7 +235,7 @@ impl NumericRangeTree {
                     rv.num_records_delta += br.num_records_delta;
                     rv.num_ranges_delta += br.num_ranges_delta;
                     rv.block_count_delta += br.block_count_delta;
-                    if let NumericRangeNode::Internal(internal) = &mut nodes[node_idx] {
+                    if let RangeNode::Internal(internal) = &mut nodes[node_idx] {
                         internal.max_depth = br.new_depth;
                     }
 
@@ -244,9 +247,9 @@ impl NumericRangeTree {
 
                 rv
             }
-            NumericRangeNode::Leaf(_) => {
+            RangeNode::Leaf(_) => {
                 // Leaf node: add and check if we need to split
-                let NumericRangeNode::Leaf(leaf) = &mut nodes[node_idx] else {
+                let RangeNode::Leaf(leaf) = &mut nodes[node_idx] else {
                     unreachable!()
                 };
 
@@ -271,7 +274,7 @@ impl NumericRangeTree {
 
                 // Check if we need to split
                 if card >= Self::get_split_cardinality(depth)
-                    || (num_entries > Self::MAXIMUM_RANGE_SIZE && card > 1)
+                    || (num_entries > MAXIMUM_RANGE_SIZE && card > 1)
                 {
                     Self::split_node(nodes, node_idx, &mut rv, compress_floats, empty_leaves);
 
@@ -286,12 +289,12 @@ impl NumericRangeTree {
         }
     }
 
-    /// Split a leaf node into two children at the median value.
+    /// Split a leaf node into two children at its [split point](RangeKey::split_point).
     ///
     /// # Algorithm
     ///
-    /// 1. Compute the median value from the range's entries.
-    /// 2. If the median equals the minimum value, adjust it to the next
+    /// 1. Compute the split point from the range's entries.
+    /// 2. If the split point equals the minimum value, adjust it to the next
     ///    representable f64 (`nextafter(median, INFINITY)` equivalent) to
     ///    ensure at least one entry goes to the left child.
     /// 3. Create two new leaf children and insert them into the arena.
@@ -313,7 +316,7 @@ impl NumericRangeTree {
     /// The original range is retained in the node (now internal). It may be
     /// removed later by `remove_range` if the node's depth exceeds `max_depth_range`.
     fn split_node(
-        nodes: &mut NodeArena,
+        nodes: &mut NodeArena<K>,
         node_idx: NodeIndex,
         rv: &mut AddResult,
         compress_floats: bool,
@@ -323,10 +326,10 @@ impl NumericRangeTree {
             .take_range()
             .expect("node to split must have a range");
         let split = {
-            let split = Self::compute_median(&parent_range);
+            let split = Self::compute_split_point(&parent_range);
             if split == parent_range.min_val() {
                 // Make sure the split is not the same as the min value
-                // Use next representable f64 greater than split
+                // Use the next key greater than split
                 split.next_up()
             } else {
                 split
@@ -334,8 +337,8 @@ impl NumericRangeTree {
         };
 
         // Create new leaf children and insert into the arena
-        let left_node = NumericRangeNode::leaf(compress_floats);
-        let right_node = NumericRangeNode::leaf(compress_floats);
+        let left_node = RangeNode::<K>::new_leaf(compress_floats);
+        let right_node = RangeNode::<K>::new_leaf(compress_floats);
 
         // Account for initial inverted index sizes
         rv.size_delta += left_node
@@ -351,31 +354,32 @@ impl NumericRangeTree {
         let right_idx = nodes.insert(right_node);
 
         // Redistribute entries to children
-        let mut reader = parent_range.reader();
-        let mut result = index_result::RSIndexResult::build_numeric(0.0).build();
-        while reader.next_record(&mut result).unwrap_or(false) {
-            // SAFETY: We know the result contains numeric data
-            let entry_value = unsafe { result.as_numeric_unchecked() };
-            // Redistributed entries come straight back out of the parent's index, so
-            // they are already in stored form — preparing one is idempotent, and the
-            // child needs the decision to write the entry.
-            let entry_value = NumericIndex::prepare_for(compress_floats, entry_value);
-            let target_idx = if entry_value.stored_value().get() < split {
-                left_idx
-            } else {
-                right_idx
-            };
+        {
+            let mut reader = parent_range.key_reader();
+            let mut result = K::Index::base_result();
+            while reader.next_record(&mut result).unwrap_or(false) {
+                // SAFETY: `result` was decoded by a reader of `K::Index`.
+                let entry_value = unsafe { K::from_result(&result) };
+                // Redistributed entries come straight back out of the parent's index, so
+                // they are already in stored form — preparing one is idempotent, and the
+                // child needs the decision to write the entry.
+                let entry_value = K::prepare(compress_floats, entry_value);
+                let target_idx = if K::stored(entry_value) < split {
+                    left_idx
+                } else {
+                    right_idx
+                };
 
-            if let Some(target_range) = nodes[target_idx].range_mut() {
-                // Preserve the decoded entry's field-expiration bit across the split.
-                let outcome =
-                    target_range.add(result.doc_id, entry_value, result.has_field_expiration);
-                rv.size_delta += outcome.mem_growth as i64;
-                rv.block_count_delta += outcome.blocks_added as i32;
+                if let Some(target_range) = nodes[target_idx].range_mut() {
+                    // Preserve the decoded entry's field-expiration bit across the split.
+                    let outcome =
+                        target_range.add(result.doc_id, entry_value, result.has_field_expiration);
+                    rv.size_delta += outcome.mem_growth as i64;
+                    rv.block_count_delta += outcome.blocks_added as i32;
+                }
+                rv.num_records_delta += 1;
             }
-            rv.num_records_delta += 1;
         }
-        drop(result);
 
         // A split strands an empty child leaf if every entry falls on the same side of
         // `split`, which the guard above and exact leaf bounds should rule out. Count
@@ -393,43 +397,36 @@ impl NumericRangeTree {
         *empty_leaves += newly_empty;
 
         // Replace the old leaf with a new internal node.
-        nodes[node_idx] = NumericRangeNode::internal_indexed(
-            split,
-            left_idx,
-            right_idx,
-            Some(parent_range),
-            nodes,
-        );
+        nodes[node_idx] =
+            RangeNode::internal_indexed(split, left_idx, right_idx, Some(parent_range), nodes);
 
         rv.changed = true;
         rv.num_ranges_delta += 2;
         rv.num_leaves_delta += 1; // Split one leaf into two = +1 leaf
     }
 
-    /// Compute the median value from a range's entries.
-    fn compute_median(range: &NumericRange) -> f64 {
+    /// The split point [`RangeKey::split_point`] picks for a range's entries.
+    fn compute_split_point(range: &KeyRange<K>) -> K {
         let num_entries = range.num_entries();
         if num_entries == 0 {
-            return 0.0;
+            return K::ORIGIN;
         }
 
-        let mut values: Vec<f64> = Vec::with_capacity(num_entries);
-        let mut reader = range.reader();
-        let mut result = RSIndexResult::build_numeric(0.0).build();
+        let mut values: Vec<K> = Vec::with_capacity(num_entries);
+        let mut reader = range.key_reader();
+        let mut result = K::Index::base_result();
 
         // Collect all values
         while reader.next_record(&mut result).unwrap_or(false) {
-            // SAFETY: We know the result contains numeric data
-            values.push(unsafe { result.as_numeric_unchecked() });
+            // SAFETY: `result` was decoded by a reader of `K::Index`.
+            values.push(unsafe { K::from_result(&result) });
         }
 
-        let mid = values.len() / 2;
-        values.select_nth_unstable_by(mid, f64::total_cmp);
-        values[mid]
+        K::split_point(&mut values)
     }
 
     /// Remove the range from a node (for GC or depth trimming).
-    fn remove_range(nodes: &mut NodeArena, node_idx: NodeIndex, rv: &mut AddResult) {
+    fn remove_range(nodes: &mut NodeArena<K>, node_idx: NodeIndex, rv: &mut AddResult) {
         if let Some(range) = nodes[node_idx].take_range() {
             rv.size_delta -= range.memory_usage() as i64;
             rv.num_records_delta -= range.num_entries() as i32;
@@ -441,7 +438,7 @@ impl NumericRangeTree {
     /// Balance a node if one subtree is significantly deeper than the other.
     ///
     /// Uses AVL-like single rotations when the depth imbalance exceeds
-    /// [`Self::MAXIMUM_DEPTH_IMBALANCE`]. Unlike standard AVL trees, we don't perform
+    /// [`MAXIMUM_DEPTH_IMBALANCE`]. Unlike standard AVL trees, we don't perform
     /// double rotations—the simpler approach is sufficient for our use case.
     ///
     /// Returns a [`BalanceResult`] describing the new depth and any changes
@@ -457,8 +454,8 @@ impl NumericRangeTree {
     ///   and the old root becomes the right child of the new root.
     ///   See [`InternalNode::rotate_right`](crate::InternalNode::rotate_right).
     #[must_use]
-    pub(super) fn balance_node(nodes: &mut NodeArena, node_idx: NodeIndex) -> BalanceResult {
-        let NumericRangeNode::Internal(internal) = &nodes[node_idx] else {
+    pub(super) fn balance_node(nodes: &mut NodeArena<K>, node_idx: NodeIndex) -> BalanceResult {
+        let RangeNode::Internal(internal) = &nodes[node_idx] else {
             return BalanceResult {
                 new_depth: nodes[node_idx].max_depth(),
                 ..Default::default()
@@ -467,10 +464,10 @@ impl NumericRangeTree {
         let left_depth = nodes[internal.left_index()].max_depth();
         let right_depth = nodes[internal.right_index()].max_depth();
 
-        let dropped_ranges = if right_depth > left_depth + Self::MAXIMUM_DEPTH_IMBALANCE {
-            InternalNode::rotate_left(nodes, node_idx)
-        } else if left_depth > right_depth + Self::MAXIMUM_DEPTH_IMBALANCE {
-            InternalNode::rotate_right(nodes, node_idx)
+        let dropped_ranges = if right_depth > left_depth + MAXIMUM_DEPTH_IMBALANCE {
+            KeyInternalNode::rotate_left(nodes, node_idx)
+        } else if left_depth > right_depth + MAXIMUM_DEPTH_IMBALANCE {
+            KeyInternalNode::rotate_right(nodes, node_idx)
         } else {
             return BalanceResult {
                 new_depth: left_depth.max(right_depth) + 1,
@@ -500,7 +497,7 @@ impl NumericRangeTree {
     }
 }
 
-/// Result of a [`NumericRangeTree::balance_node`] operation.
+/// Result of a [`RangeTree::balance_node`] operation.
 ///
 /// Captures the new depth and any delta changes caused by a rotation
 /// (e.g. dropped ranges). Callers apply the relevant fields to their
