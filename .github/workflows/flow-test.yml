@@ -116,6 +116,10 @@ on:
         type: boolean
         default: false
         description: "Run coordinator tests in a separate parallel job per platform"
+      tsan:
+        description: 'Include the ThreadSanitizer job (runs test_tsan_hybrid.py)'
+        type: boolean
+        default: false
 
 jobs:
   generate-matrix:
@@ -129,7 +133,7 @@ jobs:
       include-coverage: ${{ contains(inputs.options, 'coverage') }}
       include-sanitize: ${{ contains(inputs.options, 'sanitize') }}
       include-ubsan: ${{ contains(inputs.options, 'ubsan') || inputs.ubsan == true }}
-      include-tsan: ${{ contains(inputs.options, 'tsan') }}
+      include-tsan: ${{ contains(inputs.options, 'tsan') || inputs.tsan == true }}
       separate-coordinator-job: ${{ inputs.separate-coordinator-job }}
 
   # Unified test matrix - includes Linux and macOS platforms, plus optional coverage, sanitize, tsan, and intel
@@ -160,7 +164,7 @@ jobs:
       unit-tests: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'unit-tests') || inputs.unit-tests == true) && matrix.test-mode != 'coordinator' && matrix.job-type != 'tsan' }}
       rust-unit-tests: ${{ matrix.job-type != 'ubsan' }}
       unit-test-filter: ${{ matrix.job-type == 'ubsan' && inputs.ubsan-unit-test-filter || '' }}
-      test-config: ${{ fromJson(inputs.job-test-config || '{}')[matrix.job-type] || inputs.test-config }}
+      test-config: ${{ fromJson(inputs.job-test-config || '{}')[matrix.job-type] || (matrix.job-type == 'tsan' && 'TEST=test_tsan_hybrid.py' || inputs.test-config) }}
       coverage: ${{ matrix.job-type == 'coverage' }}
       san: ${{ matrix.job-type == 'sanitize' && 'address' || matrix.job-type == 'ubsan' && 'alignment' || matrix.job-type == 'tsan' && 'thread' || '' }}
       fail-fast: ${{ contains(inputs.options, 'fail-fast') || inputs.fail-fast == true }}
