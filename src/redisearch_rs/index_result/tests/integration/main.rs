@@ -8,4 +8,5 @@
 */
 
 mod aggregate;
+mod collect_loaded_terms;
 mod to_owned;

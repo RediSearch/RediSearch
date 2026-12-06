@@ -219,7 +219,11 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
                               const ScoringFunctionArgs *fnargs,
                               const RLookupKey *rlk);
 
-ResultProcessor *RPYieldedValuesLoader_New();
+/* Write each hit's yielded values into its row. With `numRequests` > 0, `keys` holds the key of
+ * every yield request by index, and each query term marked `RS_TOKEN_FLAG_LOADS_VALUE` in the hit
+ * tree is also written, copied, under the key of the request its id names; pass 0 when no TAG
+ * clause loads its value. */
+ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, size_t numRequests);
 
 /** Functions abstracting the sortmap. Hides the bitwise logic */
 #define SORTASCMAP_INIT 0xFFFFFFFFFFFFFFFF

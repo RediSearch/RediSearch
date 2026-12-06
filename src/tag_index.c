@@ -341,10 +341,10 @@ bool TagIndex_Index(RedisModuleCtx *ctx, TagIndex *idx, const TagIndexIndexCtx *
   return true;
 }
 
-static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchCtx *sctx, InvertedIndex *iv,
-                                         const char *value, size_t len, double weight, t_fieldIndex fieldIndex) {
-  RSToken tok = {.str = (char *)value, .len = len};
-  RSQueryTerm *t = NewQueryTerm(&tok, 0);
+static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchCtx *sctx,
+                                         InvertedIndex *iv, const RSToken *tok, int termId,
+                                         double weight, t_fieldIndex fieldIndex) {
+  RSQueryTerm *t = NewQueryTerm(tok, termId);
   FieldMaskOrIndex fieldMaskOrIndex = {.index_tag = FieldMaskOrIndex_Index, .index = fieldIndex};
   return NewInvIndIterator_TagQuery(iv, idx, sctx, fieldMaskOrIndex, t, weight);
 }
@@ -352,8 +352,9 @@ static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchC
 /* Open an index reader to iterate a tag index for a specific tag. Used at query evaluation time.
  * Returns NULL if there is no such tag in the index. On a disk-index creation failure, returns
  * NULL and populates `status` (when non-null) with the cause. */
-QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value, size_t len,
-                                   void *trieValue, double weight, t_fieldIndex fieldIndex, QueryError *status) {
+QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value,
+                                   size_t len, void *trieValue, RSTokenFlags termFlags, int termId,
+                                   double weight, t_fieldIndex fieldIndex, QueryError *status) {
   if (!idx) {
     return NULL;
   }
@@ -363,17 +364,18 @@ QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, co
     entry = idx->diskSpec && len > UINT16_MAX ? TRIEMAP_NOTFOUND : TrieMap_Find(idx->values, value, len);
   }
 
+  RSToken tok = {.str = (char *)value, .len = len, .flags = termFlags};
   if (idx->diskSpec) {
     size_t numDocs = entry == TRIEMAP_NOTFOUND ? 0 : (uintptr_t)entry;
-    RSToken tok = {.str = (char *)value, .len = len};
-    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, numDocs, status);
+    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, termId, fieldIndex, weight, numDocs,
+                                     status);
   }
 
   InvertedIndex *iv = entry;
   if (iv == TRIEMAP_NOTFOUND || !iv || InvertedIndex_NumDocs(iv) == 0) {
     return NULL;
   }
-  return TagIndex_GetReader(idx, sctx, iv, value, len, weight, fieldIndex);
+  return TagIndex_GetReader(idx, sctx, iv, &tok, termId, weight, fieldIndex);
 }
 
 /* Open the tag index, returning NULL if it doesn't exist. */

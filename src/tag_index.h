@@ -225,11 +225,14 @@ void TagIndex_Commit(TagIndex *idx, const char **values, size_t n, IndexStats *s
 
 /* Open an index reader to iterate a tag index for a specific tag. Used at query evaluation time.
  * trieValue is an optional payload for this value from the index's TrieMap.
+ * termFlags and termId are the flags and id of the reader's query term, which each hit's term
+ * record carries: 0 and 0, or `RS_TOKEN_FLAG_LOADS_VALUE` and the yield-request index of a `$as`
+ * clause, so the pipeline loads the tag off the hit tree.
  * Returns NULL if there is no such tag in the index. On a disk-index creation failure, returns
  * NULL and populates `status` (when non-null) with the cause. */
-QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value, size_t len,
-                                   void *trieValue, double weight, t_fieldIndex fieldIndex, QueryError *status);
-
+QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value,
+                                   size_t len, void *trieValue, RSTokenFlags termFlags, int termId,
+                                   double weight, t_fieldIndex fieldIndex, QueryError *status);
 
 /* Open the tag index, returning NULL if it doesn't exist.
  * @param spec Field spec for the tag field
