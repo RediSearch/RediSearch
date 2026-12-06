@@ -67,7 +67,10 @@ static ResultProcessor *buildGroupRP(PLN_GroupStep *gstp, RLookup *srclookup,
   for (size_t ii = 0; ii < nproperties; ++ii) {
     const char *fldname = properties[ii] + 1;  // account for the @-
     size_t fldname_len = strlen(fldname);
-    srckeys[ii] = RLookup_GetKey_ReadEx(srclookup, fldname, fldname_len, RLOOKUP_F_NOFLAGS);
+    srckeys[ii] = Aggregate_GetAllValuesKey(srclookup, fldname, loadKeys, reqflags);
+    if (!srckeys[ii]) {
+      srckeys[ii] = RLookup_GetKey_ReadEx(srclookup, fldname, fldname_len, RLOOKUP_F_NOFLAGS);
+    }
     if (!srckeys[ii]) {
       if (loadKeys) {
         // We failed to get the key for reading, so we know getting it for loading will succeed.
