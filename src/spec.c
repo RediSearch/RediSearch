@@ -291,6 +291,11 @@ arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
   return fields;
 }
 
+bool IsReplayedCommand(RedisModuleCtx *ctx) {
+  return (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_REPLICATED) ||
+         (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)));
+}
+
 /* Check if Redis is currently loading from RDB. Our thread starts before RDB loading is finished */
 int isRdbLoading(RedisModuleCtx *ctx) {
   long long isLoading = 0;
@@ -1689,12 +1694,8 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
     return 1;
   }
 
-  if (ctx) {
-    const int flags = RedisModule_GetContextFlags(ctx);
-    if ((flags & REDISMODULE_CTX_FLAGS_REPLICATED) ||
-        (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)))) {
-      return 1;
-    }
+  if (ctx && IsReplayedCommand(ctx)) {
+    return 1;
   }
 
   QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,

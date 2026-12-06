@@ -1082,7 +1082,8 @@ static int aliasAddCommon(RedisModuleCtx *ctx, RedisModuleString **argv, int arg
   size_t length = 0;
   const char *rawAlias = RedisModule_StringPtrLen(argv[1], &length);
   // Alias lookups take the name as a C string, so an alias holding a NUL could never be reached.
-  if (memchr(rawAlias, '\0', length)) {
+  // Older versions accepted such aliases, so a replay of their FT.ALIASADD must still succeed.
+  if (memchr(rawAlias, '\0', length) && !IsReplayedCommand(ctx)) {
     QueryError_SetError(error, QUERY_ERROR_CODE_PARSE_ARGS, "Alias must not contain NUL bytes");
     return REDISMODULE_ERR;
   }

@@ -574,6 +574,11 @@ StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
 
+// True when the command is being replayed from a primary or from the AOF rather than sent by a
+// client. Validation added after a command was first accepted must let such a replay through, or
+// the replica or the restarted server silently loses what the original command created.
+bool IsReplayedCommand(RedisModuleCtx *ctx);
+
 /* Build a new index spec from redis arguments and start its GC. Does NOT add it
  * to the global registry or start the initial scan - the caller-facing
  * Indexes_CreateNewSpec (indexes.h) wraps those registry concerns around this call.

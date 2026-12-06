@@ -108,7 +108,8 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
   size_t rawSpecNameLen = 0;
   const char *rawSpecName = RedisModule_StringPtrLen(argv[1], &rawSpecNameLen);
   // Index lookups take the name as a C string, so a name holding a NUL could never be reached.
-  if (memchr(rawSpecName, '\0', rawSpecNameLen)) {
+  // Older versions accepted such names, so a replay of their FT.CREATE must still succeed.
+  if (memchr(rawSpecName, '\0', rawSpecNameLen) && !IsReplayedCommand(ctx)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
                         "Index name must not contain NUL bytes");
     return NULL;
