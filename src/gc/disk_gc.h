@@ -12,6 +12,7 @@
 
 #include "redismodule.h"
 #include "gc.h"
+#include "disk_gc_policy.h"
 #include "util/references.h"
 
 #ifdef __cplusplus
@@ -26,7 +27,11 @@ extern "C" {
 /* Internal definition of the disk GC context (each disk index has one). */
 typedef struct DiskGC {
   WeakRef index;
-  RS_Atomic(size_t) intervalSec;
+  // Accessed only by the GC worker; per-index runs do not overlap.
+  DiskGCPolicyState policy;
+  // Snapshot taken on the main thread before dispatching each pass.
+  size_t ageIntervalSec;
+  size_t cleanThreshold;
   // Tracks only writes since last GC run (no updates)
   RS_Atomic(size_t) writesFromLastRun;
   // Delete notifications used to decide when another cycle is eligible.
@@ -41,7 +46,7 @@ typedef struct DiskGC {
   // Signed to match `InfoGCStats::totalCollectedBytes` / fork-GC semantics
   // (some compaction strategies may transiently allocate more than they free).
   RS_Atomic(ssize_t) totalCollectedBytes;
-  // Number of GC attempts that returned, including retry outcomes.
+  // Number of GC attempts that returned, including interrupted ones.
   RS_Atomic(size_t) totalCycles;
   // Sum of wall-clock attempt durations in milliseconds.
   RS_Atomic(size_t) totalTimeMs;

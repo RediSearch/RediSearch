@@ -812,12 +812,13 @@ TEST_F(DiskSlotTrimTest, RestoredIdsAndLateTrimKeepExactGlobalAccounting) {
 
 TEST_F(DiskSlotTrimTest, RetryPreservesPartialStatisticsAndPendingChanges) {
   const auto logicallyDeleted = IndexesGlobalStats_GetLogicallyDeletedDocs();
-  auto &threshold = RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold;
+  auto &threshold = RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold;
   const auto savedThreshold = threshold;
   threshold = 3;
   for (size_t i = 0; i < 3; ++i) GCContext_OnDelete(&gc);
   GCContext_OnWrite(&gc);
   GCContext_OnUpdate(&gc);
+  gc.callbacks.prepareRun(gc.gcCtx);
   EXPECT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, nullptr));
   EXPECT_EQ(pendingDeletes(), 3u);
   EXPECT_EQ(collector()->writesFromLastRun.load(), 2u);
@@ -827,6 +828,7 @@ TEST_F(DiskSlotTrimTest, RetryPreservesPartialStatisticsAndPendingChanges) {
   EXPECT_EQ(collector()->totalTimeMs.load(), 7u);
   EXPECT_EQ(collector()->lastRunTimeMs.load(), 7u);
   EXPECT_EQ(IndexesGlobalStats_GetLogicallyDeletedDocs(), logicallyDeleted + 4);
+  collector()->policy.lastAttemptEndMs -= collector()->lastRunTimeMs.load();
   EXPECT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, nullptr));
   EXPECT_EQ(state.gcRuns, 2u);
   EXPECT_EQ(pendingDeletes(), 0u);

@@ -14,6 +14,7 @@
 #include <stdbool.h>
 
 #include "config.h"
+#include "module.h"
 #include "spec.h"
 #include "search_disk.h"
 #include "vector_index.h"
@@ -47,6 +48,13 @@
 static pthread_rwlock_t g_diskGcRunLock = PTHREAD_RWLOCK_INITIALIZER;
 static bool g_diskGcDisabled = false;
 
+static const char* const admissionNames[] = {
+    [DISK_GC_DELETION_PRESSURE] = "deletion-pressure",
+    [DISK_GC_AGE] = "age",
+    [DISK_GC_L0_PRESSURE] = "l0-pressure",
+    [DISK_GC_FORCED] = "forced",
+};
+
 static void recordLogicalDeletes(DiskGC *gc, size_t count) {
   IndexsGlobalStats_IncreaseLogicallyDeleted(count);
   atomic_fetch_add(&gc->logicallyDeleted, count);
@@ -70,7 +78,7 @@ static void takeDeferredDeletes(DiskGC *gc, IndexSpec *spec) {
   }
 }
 
-// Include work from every returned attempt, even when later compaction needs retry.
+// Record work from completed and interrupted attempts.
 // Retire only the document IDs whose markers the backend actually removed.
 static void accumulateCycleStats(DiskGC *gc, const DiskGCRunStats *stats) {
   atomic_fetch_add(&gc->totalCollectedBytes, stats->bytes_collected);
@@ -78,6 +86,12 @@ static void accumulateCycleStats(DiskGC *gc, const DiskGCRunStats *stats) {
   atomic_fetch_add(&gc->totalTimeMs, stats->cycle_time_ms);
   atomic_store(&gc->lastRunTimeMs, stats->cycle_time_ms);
   retireLogicalDeletes(gc, stats->num_cleaned_docs);
+}
+
+static uint64_t monotonicMs(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 static bool periodicCb(void *privdata, GCForcedRun *forced) {
@@ -100,16 +114,33 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   // overlap; it is teardown's write lock that makes this run exclusive with teardown.
   pthread_rwlock_rdlock(&g_diskGcRunLock);
 
-  // Run GC only when teardown has not disabled it, the index is still disk-backed,
-  // background work is not paused, and enough changes accumulated since the last run
-  // (unless forced). The pause check is required:
-  // compaction waits on a memtable flush that only a resume can schedule.
+  // Compaction can wait for a flush that only a resume can schedule.
+  // Keep eligibility checks under the same teardown/pause gates as the run.
   size_t num_writes = atomic_load(&gc->writesFromLastRun);
   size_t num_deletes = atomic_load(&gc->deletesFromLastRun);
   size_t num_updates = atomic_load(&gc->updatesFromLastRun);
-  size_t num_changes = num_writes + num_deletes + num_updates;
-  if (!g_diskGcDisabled && sp->diskSpec && !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec) &&
-      (forced || num_changes >= RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold)) {
+  const bool can_run = !g_diskGcDisabled && sp->diskSpec &&
+                       !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec);
+  DiskGCAdmission admission = forced ? DISK_GC_FORCED : DISK_GC_WAIT;
+  if (can_run && !forced) {
+    const bool change_threshold_reached =
+        DiskGC_CountReached(num_writes, num_deletes, num_updates, gc->cleanThreshold);
+    const uint64_t now = monotonicMs();
+    const size_t pending_deletes = atomic_load(&gc->logicallyDeleted);
+    const bool dirty = num_writes || num_deletes || num_updates || pending_deletes;
+    DiskGCPolicy_Observe(&gc->policy, dirty, now);
+    const uint64_t cooldown_ms = atomic_load(&gc->lastRunTimeMs);
+    const uint64_t max_age_ms = (uint64_t)GC_IntervalSecToMs(gc->ageIntervalSec);
+    admission = DiskGCPolicy_Admission(&gc->policy, now, cooldown_ms, max_age_ms,
+                                       pending_deletes, gc->cleanThreshold, change_threshold_reached);
+    if (admission == DISK_GC_WAIT && DiskGCPolicy_CooledDown(&gc->policy, now, cooldown_ms)) {
+      // Background work may have paused while the worker sampled CF metadata.
+      if (SearchDisk_GCL0Pressure(sp->diskSpec) && !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec)) {
+        admission = DISK_GC_L0_PRESSURE;
+      }
+    }
+  }
+  if (can_run && admission != DISK_GC_WAIT) {
     // Reset counters before running GC
     atomic_fetch_sub(&gc->writesFromLastRun, num_writes);
     atomic_fetch_sub(&gc->deletesFromLastRun, num_deletes);
@@ -144,12 +175,16 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
       }
     }
 
-    gc->intervalSec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
+    DiskGCPolicy_Completed(&gc->policy, monotonicMs(), result == DISK_GC_RUN_OK);
   } else if (forced && forced->compactAll) {
     forced->outcome = GC_FORCED_RUN_COMPACT_ALL_INCOMPLETE;
   }
 
   pthread_rwlock_unlock(&g_diskGcRunLock);
+  if (can_run && admission != DISK_GC_WAIT && !RS_IsMock) {
+    RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_VERBOSE,
+                    "disk GC admission=%s", admissionNames[admission]);
+  }
   IndexSpecRef_Release(spec_ref);
   return true;
 }
@@ -242,9 +277,17 @@ static void getStatsCb(void *gcCtx, InfoGCStats *out) {
   out->lastRunTimeMs = (long long)atomic_load(&gc->lastRunTimeMs);
 }
 
-static long long getIntervalMsCb(void *ctx) {
-  const DiskGC *gc = ctx;
-  return GC_IntervalSecToMs(gc->intervalSec);
+static void prepareRunCb(void *gcCtx) {
+  DiskGC *gc = gcCtx;
+  const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
+  gc->ageIntervalSec = settings->threadGcRunIntervalSec;
+  gc->cleanThreshold = settings->threadGcCleanThreshold;
+}
+
+static long long getIntervalMsCb(void *gcCtx) {
+  (void)gcCtx;
+  const size_t ageIntervalSec = RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec;
+  return GC_IntervalSecToMs(MIN(DISK_GC_CHECK_INTERVAL_SEC, ageIntervalSec));
 }
 
 DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
@@ -265,8 +308,9 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
       .logicallyDeleted = 0,
   };
   recordLogicalDeletes(gc, (size_t)restoredDeletes);
-  gc->intervalSec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
+  prepareRunCb(gc);
 
+  callbacks->prepareRun = prepareRunCb;
   callbacks->onTerm = onTerminateCb;
   callbacks->periodicCallback = periodicCb;
   callbacks->renderStats = statsCb;
