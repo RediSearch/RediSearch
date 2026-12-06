@@ -512,15 +512,15 @@ fn resume_leaves_the_aggregate_agreeing_with_its_entries() {
 /// Metrics survive the rebuild, because they cannot be rebuilt.
 ///
 /// Unlike `freq` and `field_mask`, which are copied from each child,
-/// `RSIndexResult::push_borrowed` **moves** a child's metrics into the
+/// `RSIndexResult::push_borrowed` **moves** a child's yielded values into the
 /// aggregate — so by the time a resume runs, the children hold none and
 /// there is nothing to re-accumulate. The rebuild therefore clears the
-/// records alone and carries `metrics` across; reaching for
+/// records alone and carries `yielded_values` across; reaching for
 /// `reset_aggregate` instead would read as tidier and would discard them for
 /// good, taking `__vector_score` out of a hybrid query's reply on every
 /// suspend/resume cycle.
 #[test]
-fn resume_keeps_the_metrics_the_aggregate_gathered() {
+fn resume_keeps_the_yielded_values_the_aggregate_gathered() {
     use rqe_iterators::metric::MetricSortedById;
 
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
@@ -536,9 +536,9 @@ fn resume_keeps_the_metrics_the_aggregate_gathered() {
     let first = union.read().expect("read failed").expect("doc 100");
     assert_eq!(first.doc_id, 100);
     assert_eq!(
-        first.metrics.len(),
+        first.yielded_values.len(),
         1,
-        "the aggregate gathered the scored child's metric",
+        "the aggregate gathered the scored child's yielded value",
     );
 
     let guard = mock_ctx.spec_read();
@@ -549,14 +549,14 @@ fn resume_keeps_the_metrics_the_aggregate_gathered() {
     let current = union.current().expect("still on doc 100");
     assert_eq!(current.doc_id, 100);
     assert_eq!(
-        current.metrics.len(),
+        current.yielded_values.len(),
         1,
-        "the metric must survive a rebuild of the document it was gathered for",
+        "the yielded value must survive a rebuild of the document it was gathered for",
     );
 }
 
 /// Children whose union stays on doc 100 when the last one aborts: a
-/// scored child carrying a metric, a sibling on the same document, and a
+/// scored child carrying a yielded value, a sibling on the same document, and a
 /// doomed child ahead of the union.
 fn children_settling_back_onto_100<'index>() -> Vec<TypeErasedRQEIterator<'index>> {
     let scored = rqe_iterators::metric::MetricSortedById::new(vec![100u64], vec![0.5]);
@@ -571,20 +571,20 @@ fn children_settling_back_onto_100<'index>() -> Vec<TypeErasedRQEIterator<'index
     ]
 }
 
-/// The same metric, but with a sibling that aborts, so the union goes
+/// The same yielded value, but with a sibling that aborts, so the union goes
 /// through the settle rather than keeping its aggregate. The union stays on
-/// its document, and the metric it gathered there must stay with it.
+/// its document, and the yielded value it gathered there must stay with it.
 #[track_caller]
-fn assert_settling_back_keeps_the_metrics<'index, U>(mut union: Box<U>)
+fn assert_settling_back_keeps_the_yielded_values<'index, U>(mut union: Box<U>)
 where
     U: RQEIteratorBoxed<'index>,
 {
     let first = union.read().expect("read failed").expect("doc 100");
     assert_eq!(first.doc_id, 100);
     assert_eq!(
-        first.metrics.len(),
+        first.yielded_values.len(),
         1,
-        "the aggregate gathered the scored child's metric",
+        "the aggregate gathered the scored child's yielded value",
     );
 
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
@@ -595,22 +595,22 @@ where
     let current = resumed.current().expect("still on doc 100");
     assert_eq!(current.doc_id, 100);
     assert_eq!(
-        current.metrics.len(),
+        current.yielded_values.len(),
         1,
-        "the metric must survive the settle",
+        "the yielded value must survive the settle",
     );
 }
 
 #[test]
-fn settling_back_onto_the_same_document_keeps_the_metrics() {
-    assert_settling_back_keeps_the_metrics(Box::new(UnionFullFlat::new(
+fn settling_back_onto_the_same_document_keeps_the_yielded_values() {
+    assert_settling_back_keeps_the_yielded_values(Box::new(UnionFullFlat::new(
         children_settling_back_onto_100(),
     )));
 }
 
 #[test]
-fn quick_settling_back_onto_the_same_document_keeps_the_metrics() {
-    assert_settling_back_keeps_the_metrics(Box::new(UnionQuickFlat::new(
+fn quick_settling_back_onto_the_same_document_keeps_the_yielded_values() {
+    assert_settling_back_keeps_the_yielded_values(Box::new(UnionQuickFlat::new(
         children_settling_back_onto_100(),
     )));
 }

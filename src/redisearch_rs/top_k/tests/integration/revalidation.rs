@@ -491,7 +491,7 @@ fn resume_keeps_a_top_k_whose_parked_records_hold_query_terms() {
     assert_eq!(drain(&mut active), vec![2, 3]);
 }
 
-/// Trimmed records carry only the child's metrics, never a query term; the
+/// Trimmed records carry only the child's yielded values, never a query term; the
 /// same child leaves a trimmed top-k resumable too.
 #[test]
 fn resume_keeps_a_trimmed_top_k_whose_child_yields_terms() {

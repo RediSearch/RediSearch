@@ -8,12 +8,13 @@
 */
 
 //! Index loading: a decorator that hands the numeric value each hit was
-//! matched on to the result pipeline as a metric, so the pipeline reads it as a
-//! field instead of loading it from the document.
+//! matched on to the result pipeline as a yielded value, so the pipeline reads it
+//! as a field instead of loading it from the document.
 //!
 //! This is the iterator half of the `$as` query attribute, an unstable
 //! feature. The value reaches the row the way a vector range query's distance
-//! does: through the hit's [`metrics`](RSIndexResult::metrics_mut), under the
+//! does: through the hit's
+//! [`yielded_values`](RSIndexResult::yielded_values_mut), under the
 //! [`RLookupKey`] pipeline construction resolved for the alias.
 
 use std::{cell::Cell, mem::offset_of, ptr::NonNull, rc::Rc};
@@ -51,7 +52,7 @@ struct KeyBinding<'query> {
 }
 
 /// A decorator that attaches the numeric value of each hit of its child to the
-/// hit, as a metric under the alias's [`RLookupKey`].
+/// hit, as a yielded value under the alias's [`RLookupKey`].
 ///
 /// One `#[repr(C)]` struct serves both modes: `I` is the active child in an
 /// [`IndexLoad`] and its suspended form otherwise. The decorator's own field
@@ -133,25 +134,25 @@ fn hit_value(result: &RSIndexResult<'_>) -> Option<f64> {
     (0..aggregate.len()).find_map(|i| aggregate.get(i).and_then(hit_value))
 }
 
-/// Replace `result`'s metrics with `(key, value of the hit)`, or leave them
-/// untouched when `key` is null or the hit holds no number.
+/// Replace `result`'s yielded values with `(key, value of the hit)`, or leave
+/// them untouched when `key` is null or the hit holds no number.
 ///
-/// Parents move a child's metrics into their own result, so the metric is
-/// pushed afresh on every positioning.
+/// Parents move a child's yielded values into their own result, so the value
+/// is pushed afresh on every positioning.
 fn attach<'index>(result: &mut RSIndexResult<'index>, key: *mut RLookupKey<'index>) {
     // SAFETY: a non-null `key` was written by pipeline construction and is
     // owned by the pipeline's lookup, which outlives every result the iterator
-    // tree yields. `RLookupKey` starts with the `#[repr(C)]` header the metrics
-    // vector types it as.
+    // tree yields. `RLookupKey` starts with the `#[repr(C)]` header
+    // `YieldedValues` types it as.
     let Some(key) = (unsafe { key.cast::<ffi::RLookupKey>().as_ref() }) else {
         return;
     };
     let Some(value) = hit_value(result) else {
         return;
     };
-    let metrics = result.metrics_mut();
-    metrics.reset();
-    metrics.push_with_key(key, value);
+    let values = result.yielded_values_mut();
+    values.reset();
+    values.push_with_key(key, value);
 }
 
 impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for IndexLoad<'index, I> {

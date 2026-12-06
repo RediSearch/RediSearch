@@ -866,7 +866,7 @@ impl<'query, const N: usize> rqe_iterators::RQESuspendedIterator<'query>
 
 /// The numeric record a [`Mock`] built by [`Mock::new_with_values`] yields.
 /// Point `result` at `(doc_id, value)`, reusing it when it is already numeric
-/// so that whatever a caller left on it, such as metrics, carries over.
+/// so that whatever a caller left on it, such as yielded values, carries over.
 fn set_numeric_result(result: &mut RSIndexResult<'_>, doc_id: DocId, value: f64) {
     match result.as_numeric_mut() {
         Some(number) => *number = value,
