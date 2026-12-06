@@ -134,6 +134,13 @@ jobs:
         id: github-scripts-tests
         continue-on-error: true
         run: python3 -m unittest discover -s .github/scripts/tests -v
+      - name: Review rules
+        id: review-rules
+        continue-on-error: true
+        env:
+          # The advisories base also bounds the added-lines checks; without one they are skipped.
+          BASE_REF: ${{ inputs.compare-advisories-to-base && inputs.advisories-base-ref || '' }}
+        run: python3 .github/scripts/check_review_rules.py --base-ref "$BASE_REF"
       # Cache Rust packages and binaries
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
@@ -217,6 +224,7 @@ jobs:
           steps.lint.outcome == 'failure' ||
           steps.bootstrap-dry-run.outcome == 'failure' ||
           steps.github-scripts-tests.outcome == 'failure' ||
+          steps.review-rules.outcome == 'failure' ||
           steps.git-diff.outcome == 'failure' ||
           steps.license-header.outcome == 'failure' ||
           steps.fmt.outcome == 'failure' ||
@@ -228,6 +236,7 @@ jobs:
           echo "Lint: ${{ steps.lint.outcome }}"
           echo "Bootstrap dry-run: ${{ steps.bootstrap-dry-run.outcome }}"
           echo ".github/scripts tests: ${{ steps.github-scripts-tests.outcome }}"
+          echo "Review rules: ${{ steps.review-rules.outcome }}"
           echo "Generated files: ${{ steps.git-diff.outcome }}"
           echo "License header: ${{ steps.license-header.outcome }}"
           echo "Format check: ${{ steps.fmt.outcome }}"
