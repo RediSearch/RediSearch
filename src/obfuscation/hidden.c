@@ -9,7 +9,6 @@
 
 #include "hidden.h"
 
-#include <ctype.h>
 #include <string.h>
 #include <sys/param.h>
 
@@ -51,11 +50,16 @@ static inline int Compare(const char *left, size_t left_length, const char *righ
   }
 }
 
+// ASCII only, which is what strncasecmp folds in the C locale Redis runs in.
+static inline unsigned char asciiToLower(unsigned char c) {
+  return (unsigned char)(c - 'A') < 26 ? (unsigned char)(c | 0x20) : c;
+}
+
 static inline int CaseInsensitiveCompare(const char *left, size_t left_length, const char *right, size_t right_length) {
   // Not strncasecmp, for the reason Compare does not use strncmp.
   const size_t n = MIN(left_length, right_length);
   for (size_t i = 0; i < n; ++i) {
-    const int diff = tolower((unsigned char)left[i]) - tolower((unsigned char)right[i]);
+    const int diff = asciiToLower((unsigned char)left[i]) - asciiToLower((unsigned char)right[i]);
     if (diff != 0) {
       return diff;
     }
