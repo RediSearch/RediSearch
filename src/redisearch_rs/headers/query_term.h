@@ -27,3 +27,13 @@ typedef struct RSQueryTerm RSQueryTerm;
  * [`RSToken`]: https://github.com/RediSearch/RediSearch
  */
 typedef uint32_t RSTokenFlags;
+
+/**
+ * Marks the query term of a tag reader whose clause loads the matched tag
+ * (`$as`). Such a term's [`id`](RSQueryTerm::id) is not a token id but the
+ * index of the clause's yield request, so the pipeline knows which key to load
+ * the term's string under.
+ *
+ * Reserved for index loading: query expanders must not set it.
+ */
+#define RS_TOKEN_FLAG_LOADS_VALUE 1073741824

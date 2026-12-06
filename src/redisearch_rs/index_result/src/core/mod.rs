@@ -407,6 +407,51 @@ impl<'a> Default for RSIndexResult<'a> {
 }
 
 impl<'a> RSIndexResult<'a> {
+    /// Fill `slots` with the query terms under this result that carry
+    /// [`RS_TOKEN_FLAG_LOADS_VALUE`](query_term::RS_TOKEN_FLAG_LOADS_VALUE):
+    /// each such term goes to the slot its [`id`](RSQueryTerm::id) indexes, if
+    /// that slot is still empty. Terms without the flag, or whose id indexes no
+    /// slot, are skipped.
+    ///
+    /// Records are visited depth-first, each aggregate's children in the order
+    /// it holds them. A union orders its children by its own iteration state,
+    /// not by the query, so when several marked records share a slot (a
+    /// document matching more than one value of `{a|b}`) which one fills it is
+    /// not specified.
+    pub fn collect_loaded_terms<'s>(&'s self, slots: &mut [Option<&'s RSQueryTerm>]) {
+        match &self.data {
+            RawResultData::Term(record) => {
+                let Some(term) = record.query_term() else {
+                    return;
+                };
+                if term.flags() & query_term::RS_TOKEN_FLAG_LOADS_VALUE == 0 {
+                    return;
+                }
+                if let Some(slot @ None) = usize::try_from(term.id())
+                    .ok()
+                    .and_then(|index| slots.get_mut(index))
+                {
+                    *slot = Some(term);
+                }
+            }
+            RawResultData::Union(agg)
+            | RawResultData::Intersection(agg)
+            | RawResultData::HybridMetric(agg) => {
+                for i in 0..agg.len() {
+                    if let Some(child) = agg.get(i) {
+                        child.collect_loaded_terms(slots);
+                    }
+                }
+            }
+            RawResultData::Virtual
+            | RawResultData::Numeric(_)
+            | RawResultData::Metric(_)
+            | RawResultData::SparseScore(_) => {}
+        }
+    }
+}
+
+impl<'a> RSIndexResult<'a> {
     /// Convert this active result into its [`Suspended`] counterpart.
     pub const fn into_suspended(self) -> RawIndexResult<'a, Suspended> {
         // SAFETY: `RawIndexResult<'a, Active<'a>>` and `RawIndexResult<'a, Suspended>`

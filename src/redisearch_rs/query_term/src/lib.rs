@@ -24,6 +24,15 @@ use nul_terminated_bytes::NulTerminatedBytes;
 #[cheadergen::config(export)]
 pub type RSTokenFlags = u32;
 
+/// Marks the query term of a tag reader whose clause loads the matched tag
+/// (`$as`). Such a term's [`id`](RSQueryTerm::id) is not a token id but the
+/// index of the clause's yield request, so the pipeline knows which key to load
+/// the term's string under.
+///
+/// Reserved for index loading: query expanders must not set it.
+#[cheadergen::config(export)]
+pub const RS_TOKEN_FLAG_LOADS_VALUE: RSTokenFlags = 1 << 30;
+
 /// A single term being evaluated at query time.
 ///
 /// Each term carries scoring metadata ([`idf`](RSQueryTerm::idf),
@@ -123,6 +132,11 @@ impl RSQueryTerm {
     /// Each term in the query gets an incremental ID assigned during parsing.
     pub const fn id(&self) -> i32 {
         self.id
+    }
+
+    /// Get the token flags the term was built with.
+    pub const fn flags(&self) -> RSTokenFlags {
+        self.flags
     }
 
     /// Get the term string length in bytes, excluding the trailing NUL.

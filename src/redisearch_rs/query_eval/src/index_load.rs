@@ -7,13 +7,17 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Evaluation of index loading, the `$as` query attribute on a numeric clause.
+//! Evaluation of index loading, the `$as` query attribute on a numeric or tag
+//! clause.
 //!
-//! The parser admits it only on numeric nodes while unstable features are
-//! enabled, marking the node with [`QueryNodeFlags::LoadsValueAs`] and storing
-//! the alias on its [`dist_field`](query_types::QueryNodeOptions::dist_field).
-//! Evaluation reserves a yield request under the alias and wraps the clause's
-//! iterator in an [`IndexLoad`] decorator bound to it.
+//! The parser admits it only on numeric and tag nodes while unstable features
+//! are enabled, marking the node with [`QueryNodeFlags::LoadsValueAs`] and
+//! storing the alias on its
+//! [`dist_field`](query_types::QueryNodeOptions::dist_field). Evaluation
+//! reserves a yield request under the alias. A numeric clause wraps its
+//! iterator in an [`IndexLoad`] decorator bound to it, since its value is
+//! decoded per hit; a tag clause's value is the query term of each of its
+//! readers, so it [marks those terms](load_request_term_id) instead.
 
 use query::YieldRequestId;
 use query_error::QueryErrorCode;
@@ -74,6 +78,16 @@ pub(crate) fn wrap_in_value_loader<'index>(
     // which clears its validity flag when freed, writes it.
     unsafe { decorator.set_handle(Some(handle)) };
     Evaluated::RustCompound(index_load::boxed_new(decorator))
+}
+
+/// Spend `request` on the id a tag clause gives its readers' query terms,
+/// next to [`RS_TOKEN_FLAG_LOADS_VALUE`](query_term::RS_TOKEN_FLAG_LOADS_VALUE):
+/// the request's index, so the pipeline loads each marked term's string under
+/// that request's key.
+///
+/// The request is never bound to an iterator: its value is in the hit tree.
+pub(crate) fn load_request_term_id(request: YieldRequestId) -> i32 {
+    i32::try_from(request.index()).expect("a query reserves far fewer than `i32::MAX` requests")
 }
 
 /// Whether `node` itself loads a value.
