@@ -9,6 +9,12 @@
 
 #include "gtest/gtest.h"
 #include "common.h"
+
+// Give openVectorIndex C linkage before query_test_utils.h includes this header transitively.
+extern "C" {
+#include "vector_index.h"
+}
+
 #include "concurrent_ctx.h"
 #include "query_test_utils.h"
 #include "query_eval_ffi.h"
@@ -19,7 +25,6 @@ extern "C" {
 #include "search_disk.h"
 #include "tag_index.h"
 #include "triemap_ffi.h"
-#include "vector_index.h"
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
 int TagValsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 extern RedisSearchDiskAPI *disk;
