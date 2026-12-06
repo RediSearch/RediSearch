@@ -1,0 +1,23 @@
+[package]
+name = "phonetic_manager_ffi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cheadergen.workspace = true
+phonetic_manager.workspace = true
+workspace_hack.workspace = true
+
+[dev-dependencies]
+phonetic_manager = { workspace = true, features = ["unittest"] }
+redis_mock.workspace = true
+redisearch_rs = { workspace = true, features = ["mock_allocator"] }

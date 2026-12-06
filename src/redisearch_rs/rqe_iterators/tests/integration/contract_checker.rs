@@ -623,3 +623,55 @@ fn catches_threshold_read_yielding_below_the_threshold() {
     let mut it = ContractChecker::new(Misbehaving::new(vec![1, 2], Fault::IgnoresThreshold));
     let _ = it.read_with_threshold(min_score(2.0));
 }
+
+/// The [`FieldMaskMock`](crate::utils::FieldMaskMock) test helper survives a
+/// suspend/resume cycle unchanged.
+mod field_mask_mock {
+    use crate::utils::FieldMaskMock;
+    use rqe_iterators::{
+        RQEIterator, RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
+    };
+    use rqe_iterators_test_utils::{MockContext, ResumeOutcomeExt, revalidate_via_resume};
+
+    #[test]
+    fn resumes_in_place() {
+        let ctx = MockContext::new(0, 0);
+        let guard = ctx.spec_read();
+        let mut mock = Box::new(FieldMaskMock::new(vec![10, 20], 0x4));
+        assert_eq!(mock.read().unwrap().unwrap().doc_id, 10);
+
+        let suspended = mock.suspend();
+        assert_eq!(suspended.last_doc_id(), 10);
+        assert_eq!(suspended.num_estimated(), 2);
+        let ResumeOutcome::Ok(mut mock) = suspended.resume(&guard).expect("resume failed") else {
+            panic!("nothing changed, so the mock must resume in place");
+        };
+
+        let r = mock.read().unwrap().unwrap();
+        assert_eq!((r.doc_id, r.field_mask), (20, 0x4));
+    }
+
+    #[test]
+    fn stays_at_eof_across_resume() {
+        let ctx = MockContext::new(0, 0);
+        let guard = ctx.spec_read();
+        let mut mock = TypeErasedRQEIterator::boxed(FieldMaskMock::new(vec![10], 0x4));
+        assert_eq!(mock.read().unwrap().unwrap().doc_id, 10);
+        assert!(matches!(mock.read(), Ok(None)));
+
+        let mut mock = revalidate_via_resume(mock, &guard)
+            .expect("resume failed")
+            .expect_ok();
+        assert!(mock.at_eof());
+        assert!(matches!(mock.read(), Ok(None)));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn suspended_prints_as_active() {
+        rqe_iterators_test_utils::assert_suspended_prints_as_active(Box::new(FieldMaskMock::new(
+            vec![10],
+            0x1,
+        )));
+    }
+}
