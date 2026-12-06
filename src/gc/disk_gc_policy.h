@@ -13,6 +13,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum { DISK_GC_CHECK_INTERVAL_SEC = 5 };
+
 typedef struct {
   uint64_t dirtySinceMs;
   uint64_t lastAttemptEndMs;
@@ -27,7 +29,6 @@ typedef enum {
   DISK_GC_DELETION_PRESSURE,
   DISK_GC_FALLBACK,
   DISK_GC_L0_PRESSURE,
-  DISK_GC_LEGACY,
   DISK_GC_FORCED,
 } DiskGCAdmission;
 
@@ -65,11 +66,10 @@ static inline DiskGCAdmission DiskGCPolicy_Admission(const DiskGCPolicyState* st
   return DISK_GC_WAIT;
 }
 
-static inline void DiskGCPolicy_Completed(DiskGCPolicyState* state, uint64_t nowMs, bool success,
-                                         bool pressureEnabled) {
+static inline void DiskGCPolicy_Completed(DiskGCPolicyState* state, uint64_t nowMs, bool success) {
   state->lastAttemptEndMs = nowMs;
   state->attempted = true;
-  state->retryPending = !success && (pressureEnabled || state->retryPending);
+  state->retryPending = !success;
   if (success) state->dirty = false;
 }
 

@@ -1801,9 +1801,6 @@ configOnlyNumericConfigs = [
     ('search-gc-clean-ratio-ppm', 1000, 0, 1_000_000, 'GC_CLEAN_RATIO_PPM'),
     ('search-thread-gc-run-interval', 7, 1, LLONG_MAX // 4 // 1000 // 1000, 'THREAD_GC_RUN_INTERVAL'),
     ('search-thread-gc-clean-threshold', 100, 0, LLONG_MAX, 'THREAD_GC_CLEAN_THRESHOLD'),
-    ('search-disk-gc-check-interval', 0, 0, UINT32_MAX, 'DISK_GC_CHECK_INTERVAL'),
-    ('search-disk-gc-min-interval', 30, 0, UINT32_MAX, 'DISK_GC_MIN_INTERVAL'),
-    ('search-disk-gc-l0-file-threshold', 4, 0, UINT32_MAX, 'DISK_GC_L0_FILE_THRESHOLD'),
 ]
 
 @skip(redis_less_than='7.9.227')

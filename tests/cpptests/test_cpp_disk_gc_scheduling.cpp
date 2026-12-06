@@ -55,8 +55,7 @@ class DiskGCSchedulingTest : public ::testing::Test {
     isFlex = true;
     api.docTable.getDeletedIdsCount = [](RedisSearchDiskIndexSpec*) { return uint64_t{0}; };
     api.index.isBackgroundWorkPaused = [](RedisSearchDiskIndexSpec*) { return active->paused; };
-    api.index.gcL0Pressure = [](RedisSearchDiskIndexSpec*, uint64_t threshold) {
-      EXPECT_EQ(threshold, 4u);
+    api.index.gcL0Pressure = [](RedisSearchDiskIndexSpec*) {
       ++active->probes;
       if (active->pauseDuringProbe) active->paused = true;
       return active->pressure;
@@ -67,9 +66,6 @@ class DiskGCSchedulingTest : public ::testing::Test {
       if (active->writeDuringRun) active->callbacks.onWrite(active->gc);
       return active->outcome;
     };
-    settings().diskGcCheckIntervalSec = 1;
-    settings().diskGcMinIntervalSec = 0;
-    settings().diskGcL0FileThreshold = 4;
     settings().forkGcRunIntervalSec = 300;
     settings().forkGcCleanThreshold = 3;
     gc = DiskGC_Create(ref, &callbacks);
@@ -107,8 +103,8 @@ TEST_F(DiskGCSchedulingTest, L0AloneTriggersAndCancellationStaysPendingWithoutL0
   EXPECT_EQ(runs, 2u);
 }
 
-TEST_F(DiskGCSchedulingTest, CooldownAndPauseSuppressChecksButForcedRunBypassesCooldown) {
-  settings().diskGcMinIntervalSec = 3600;
+TEST_F(DiskGCSchedulingTest, PreviousCycleDurationSpreadsOutAutomaticRuns) {
+  cycleDurationMs = 3600000;
   pressure = true;
   check();
   EXPECT_EQ(runs, 1u);
@@ -125,20 +121,6 @@ TEST_F(DiskGCSchedulingTest, CooldownAndPauseSuppressChecksButForcedRunBypassesC
   EXPECT_EQ(runs, 2u);
 }
 
-TEST_F(DiskGCSchedulingTest, LegacyModeUsesNotificationThresholdAndNeverProbesL0) {
-  settings().diskGcCheckIntervalSec = 0;
-  pressure = true;
-  callbacks.onWrite(gc);
-  callbacks.onWrite(gc);
-  check();
-  EXPECT_EQ(runs, 0u);
-  callbacks.onWrite(gc);
-  check();
-  EXPECT_EQ(runs, 1u);
-  EXPECT_EQ(probes, 0u);
-  EXPECT_EQ(callbacks.getIntervalMs(gc), 300000);
-}
-
 TEST_F(DiskGCSchedulingTest, PauseDuringPressureProbePreventsCompaction) {
   pressure = true;
   pauseDuringProbe = true;
@@ -151,22 +133,22 @@ TEST_F(DiskGCSchedulingTest, PauseDuringPressureProbePreventsCompaction) {
   EXPECT_EQ(runs, 1u);
 }
 
-TEST_F(DiskGCSchedulingTest, CancelledLegacyForceRunKeepsNormalCountGate) {
-  settings().diskGcCheckIntervalSec = 0;
+TEST_F(DiskGCSchedulingTest, CancelledForcedRunRetries) {
   outcome = DISK_GC_RUN_RETRY_REQUIRED;
   GCForcedRun forced{};
   check(&forced);
   ASSERT_EQ(forced.outcome, GC_DISK_FORCED_RUN_RETRY_REQUIRED);
   ASSERT_EQ(runs, 1u);
+  outcome = DISK_GC_RUN_OK;
   check();
-  EXPECT_EQ(runs, 1u);
+  EXPECT_EQ(runs, 2u);
   EXPECT_EQ(probes, 0u);
 }
 
 TEST_F(DiskGCSchedulingTest, PressureCheckIntervalIsCappedAtFallbackInterval) {
-  settings().diskGcCheckIntervalSec = 60;
-  settings().forkGcRunIntervalSec = 5;
   EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
+  settings().forkGcRunIntervalSec = 2;
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 2000);
 }
 
 TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTriggers) {
@@ -181,8 +163,11 @@ TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTrigg
   check();
   EXPECT_EQ(runs, 1u);
   settings().forkGcCleanThreshold = 100;
-  settings().forkGcRunIntervalSec = 0;
+  settings().forkGcRunIntervalSec = 1;
   callbacks.onDelete(gc);
+  check();
+  ASSERT_GE(gc->policy.dirtySinceMs, 1000u);
+  gc->policy.dirtySinceMs -= 1000;
   check();
   EXPECT_EQ(runs, 2u);
   EXPECT_EQ(probes, 0u);
@@ -200,35 +185,6 @@ TEST_F(DiskGCSchedulingTest, WritesBelowCountThresholdDoNotTriggerAtFallback) {
   callbacks.onWrite(gc);
   check();
   EXPECT_EQ(runs, 1u);
-}
-
-TEST_F(DiskGCSchedulingTest, ExpensiveCycleExtendsCooldownBeyondConfiguredMinimum) {
-  settings().diskGcMinIntervalSec = 0;
-  pressure = true;
-  cycleDurationMs = 3600000;
-  check();
-  ASSERT_EQ(runs, 1u);
-  const size_t initialProbes = probes;
-  check();
-  EXPECT_EQ(runs, 1u);
-  EXPECT_EQ(probes, initialProbes);
-  GCForcedRun forced{};
-  check(&forced);
-  EXPECT_EQ(runs, 2u);
-}
-
-TEST_F(DiskGCSchedulingTest, DisablingPressureChecksDoesNotForgetAnIncompleteCycle) {
-  pressure = true;
-  outcome = DISK_GC_RUN_RETRY_REQUIRED;
-  check();
-  settings().diskGcCheckIntervalSec = 0;
-  pressure = false;
-  outcome = DISK_GC_RUN_OK;
-  check();
-  EXPECT_EQ(runs, 2u);
-  EXPECT_EQ(probes, 1u);
-  check();
-  EXPECT_EQ(runs, 2u);
 }
 
 TEST_F(DiskGCSchedulingTest, DeletedIdsTriggerBeforeAgeDeadlineAndRetryPreservesNewWrites) {
@@ -249,6 +205,6 @@ TEST_F(DiskGCSchedulingTest, DeletedIdsTriggerBeforeAgeDeadlineAndRetryPreserves
   check();
   EXPECT_EQ(runs, 2u);
   EXPECT_EQ(gc->writesFromLastRun.load(), 0u);
-  EXPECT_EQ(callbacks.getIntervalMs(gc), 1000);
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
 }
 }  // namespace

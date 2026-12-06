@@ -601,9 +601,9 @@ size_t SearchDisk_GetLiveQueryViewCount(void) {
     return atomic_load(&liveQueryViews);
 }
 
-bool SearchDisk_GCL0Pressure(RedisSearchDiskIndexSpec *index, uint64_t fileThreshold) {
+bool SearchDisk_GCL0Pressure(RedisSearchDiskIndexSpec *index) {
     RS_ASSERT(disk && index);
-    return disk->index.gcL0Pressure && disk->index.gcL0Pressure(index, fileThreshold);
+    return disk->index.gcL0Pressure && disk->index.gcL0Pressure(index);
 }
 
 DiskGCRunResult SearchDisk_RunGC(RedisSearchDiskIndexSpec *index, DiskGCRunStats *stats) {

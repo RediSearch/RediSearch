@@ -827,6 +827,7 @@ TEST_F(DiskSlotTrimTest, RetryPreservesPartialStatisticsAndPendingChanges) {
   EXPECT_EQ(collector()->totalTimeMs.load(), 7u);
   EXPECT_EQ(collector()->lastRunTimeMs.load(), 7u);
   EXPECT_EQ(IndexesGlobalStats_GetLogicallyDeletedDocs(), logicallyDeleted + 4);
+  collector()->policy.lastAttemptEndMs -= collector()->lastRunTimeMs.load();
   EXPECT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, nullptr));
   EXPECT_EQ(state.gcRuns, 2u);
   EXPECT_EQ(pendingDeletes(), 0u);
