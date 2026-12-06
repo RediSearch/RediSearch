@@ -574,6 +574,11 @@ StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
 
+// True when the command is being replayed from a primary or from the AOF rather than sent by a
+// client. Validation added after a command was first accepted must let such a replay through, or
+// the replica or the restarted server silently loses what the original command created.
+bool IsReplayedCommand(RedisModuleCtx *ctx);
+
 /* Build a new index spec from redis arguments and start its GC. Does NOT add it
  * to the global registry or start the initial scan - the caller-facing
  * Indexes_CreateNewSpec (indexes.h) wraps those registry concerns around this call.
@@ -786,6 +791,10 @@ typedef enum {
   INDEXSPEC_LOAD_NOTIMERUPDATE = 0x04,
   INDEXSPEC_LOAD_NOCOUNTERINC = 0x08,  // Don't increment either command counter
   INDEXSPEC_LOAD_QUERY = 0x10,         // Increment queryCounter instead of adminCounter
+  // With INDEXSPEC_LOAD_KEY_RSTRING: match all of the name's bytes rather than stopping at a NUL,
+  // so an index or alias restored with a NUL in its name can still be removed. A command that
+  // checks ACLs on the coordinator must look the name up the same way there and on the shard.
+  INDEXSPEC_LOAD_EXACT_NAME = 0x20,
 } IndexLoadOptionsFlags;
 
 typedef struct {

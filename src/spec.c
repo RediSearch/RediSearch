@@ -291,6 +291,11 @@ arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
   return fields;
 }
 
+bool IsReplayedCommand(RedisModuleCtx *ctx) {
+  return (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_REPLICATED) ||
+         (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)));
+}
+
 /* Check if Redis is currently loading from RDB. Our thread starts before RDB loading is finished */
 int isRdbLoading(RedisModuleCtx *ctx) {
   long long isLoading = 0;
@@ -1724,12 +1729,8 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
     return 1;
   }
 
-  if (ctx) {
-    const int flags = RedisModule_GetContextFlags(ctx);
-    if ((flags & REDISMODULE_CTX_FLAGS_REPLICATED) ||
-        (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)))) {
-      return 1;
-    }
+  if (ctx && IsReplayedCommand(ctx)) {
+    return 1;
   }
 
   QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
@@ -3627,6 +3628,16 @@ static void compileLoadedJsonPaths(IndexSpec *sp) {
   }
 }
 
+// Index names and aliases are saved with their terminating NUL, and their length is the saved one
+// minus that NUL: they may hold interior NULs, so strlen would cut them short.
+static bool savedNameLength(const char *buf, size_t *len) {
+  if (*len == 0 || buf[*len - 1] != '\0') {
+    return false;
+  }
+  --*len;
+  return true;
+}
+
 IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryError *status) {
   IndexSpec *sp = NULL;
   StrongRef spec_ref = {0};
@@ -3641,8 +3652,12 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   bool loadDiskSpec = false;
   bool loadTagDictionaries = false;
 
-  rawName = LoadStringBuffer_IOError(rdb, NULL, goto cleanup_no_index);
-  len = strlen(rawName);
+  rawName = LoadStringBuffer_IOError(rdb, &len, goto cleanup_no_index);
+  if (!savedNameLength(rawName, &len)) {
+    RedisModule_Free(rawName);
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index name is not NUL-terminated");
+    goto cleanup_no_index;
+  }
   specName = NewHiddenString(rawName, len, true);
   RedisModule_Free(rawName);
 
@@ -3731,8 +3746,14 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     // Aux data replayed from several source shards loads the same index repeatedly, and each
     // repeat finds its aliases already registered, so this error path is routine.
     QueryError _status = QueryError_Default();
-    char *s = LoadStringBuffer_IOError(rdb, NULL, goto cleanup);
-    HiddenString* alias = NewHiddenString(s, strlen(s), false);
+    size_t aliasLen = 0;
+    char *s = LoadStringBuffer_IOError(rdb, &aliasLen, goto cleanup);
+    if (!savedNameLength(s, &aliasLen)) {
+      RedisModule_Free(s);
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index alias is not NUL-terminated");
+      goto cleanup;
+    }
+    HiddenString* alias = NewHiddenString(s, aliasLen, false);
     int rc = IndexAlias_Add(alias, spec_ref, 0, &_status);
     HiddenString_Free(alias, false);
     RedisModule_Free(s);
