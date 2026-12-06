@@ -165,6 +165,13 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.isDisk
     }
 
+    /// Whether this is a disk FLAT index: vectors on disk, brute-force algorithm.
+    pub fn is_disk_flat(&self) -> bool {
+        // SAFETY: `self.inner` upholds its invariant.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        info.isDisk && info.algo == VecSimAlgo_VecSimAlgo_BF
+    }
+
     /// Whether the disk-HNSW query in `params` requests reranking of the
     /// adhoc-BF top-k with exact distances, or `None` if this is not a disk
     /// index.
@@ -174,6 +181,11 @@ impl<'index> IndexRef<'index> {
     pub fn disk_rerank(&self, params: &VecSimQueryParams) -> Option<bool> {
         if !self.is_disk() {
             return None;
+        }
+        // Disk FLAT scans every vector at full precision, so there is nothing to
+        // rerank, and it has no `hnswDiskRuntimeParams` to read.
+        if self.is_disk_flat() {
+            return Some(false);
         }
         // SAFETY: `is_disk()` holds, so `hnswDiskRuntimeParams` is the live
         // variant of the runtime-params union.
