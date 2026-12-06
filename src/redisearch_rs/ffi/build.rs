@@ -144,7 +144,10 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/config.h",
-        fns: &["RSConfig_RamHnswAutoPolicyEnabled"],
+        fns: &[
+            "RSConfig_RamHnswAutoPolicyEnabled",
+            "RSConfig_RamHnswAutoRefinement",
+        ],
         types: &[],
         vars: &["RM_SCAN_KEY_API_FIX", "RSGlobalConfig"],
     },
