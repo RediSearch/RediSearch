@@ -13,8 +13,8 @@
 //! optionally filtered by a pattern and bounded by a timeout. It is generic over
 //! the trie's payload rather than over the index's storage mode, because that is
 //! all the walk depends on: [`MemTagIndexIterator`] yields each tag together with
-//! its [`InvertedIndex<DocIdsOnly>`], while [`DiskTagIndexIterator`] yields the tag
-//! alone, its postings living on disk.
+//! its [`PostingList`], while [`DiskTagIndexIterator`] yields the tag
+//! and its document count, its postings living on disk.
 //!
 //! [`SuffixEntryIterator`] walks the suffix trie instead, which both modes share
 //! and which holds no postings either way.
@@ -23,23 +23,21 @@
 
 use ffi::timespec;
 use index_result::RSIndexResult;
-use inverted_index::{IndexReader, IndexReaderCore, InvertedIndex, doc_ids_only::DocIdsOnly};
+use inverted_index::{
+    IndexReader, IndexReaderCore, doc_ids_only::DocIdsOnly, raw_doc_ids_only::RawDocIdsOnly,
+};
 use lending_iterator::LendingIterator as _;
 use trie_rs::iter::{LendingIter, PatternLendingIter, filter::VisitAll};
 
-use crate::{InMemoryMode, SuffixData, Tag, TagIndex, TagIndexMode};
+use crate::{InMemoryMode, OnDiskMode, PostingList, SuffixData, Tag, TagIndex, TagIndexMode};
 
-/// Value type stored in the memory-mode values trie. Boxed so the heap
-/// [`InvertedIndex`] address stays stable across trie restructuring — callers hold
-/// it across mutations.
-type BoxedInvertedIndex = Box<InvertedIndex<DocIdsOnly>>;
-
-/// Which subset of tag values a [filtered iterator](TagIndex::value_iter_filtered)
+/// Which subset of tag values a [filtered iterator](TagIndex::<InMemoryMode>::value_iter_filtered)
 /// walks.
 pub use trie_rs::iter::PatternMode as IterMode;
 
 /// An iterator over the values (tags) stored in a [`TagIndex`], returned by
-/// [`TagIndex::value_iter`] and [`TagIndex::value_iter_filtered`].
+/// [`TagIndex::<InMemoryMode>::value_iter`] and [`TagIndex::<InMemoryMode>::value_iter_filtered`]
+/// (or the corresponding methods on [`TagIndex<OnDiskMode>`]).
 ///
 /// `Value` is the payload the index's values trie stores per tag, so the storage mode
 /// picks the instantiation: [`MemTagIndexIterator`] or [`DiskTagIndexIterator`].
@@ -54,11 +52,10 @@ pub struct TagIndexIterator<'ti, Value> {
 
 /// A [`TagIndexIterator`] over a memory-mode index, yielding each tag's postings
 /// alongside it.
-pub type MemTagIndexIterator<'ti> = TagIndexIterator<'ti, BoxedInvertedIndex>;
+pub type MemTagIndexIterator<'ti> = TagIndexIterator<'ti, Box<PostingList>>;
 
-/// A [`TagIndexIterator`] over a disk-mode index, whose values trie records only
-/// that a tag is present.
-pub type DiskTagIndexIterator<'ti> = TagIndexIterator<'ti, ()>;
+/// A [`TagIndexIterator`] over a disk-mode index, with the document count for each tag.
+pub type DiskTagIndexIterator<'ti> = TagIndexIterator<'ti, usize>;
 
 impl<'ti, Value> TagIndexIterator<'ti, Value> {
     /// The tag and trie payload of the next entry, which each mode's `advance`
@@ -77,27 +74,49 @@ impl<'ti, Value> TagIndexIterator<'ti, Value> {
     pub fn set_timeout(&mut self, timeout: Option<timespec>) {
         self.iter.set_timeout(crate::expansion_deadline(timeout));
     }
+
+    /// Poll the supplied limit while walking, including between matches.
+    pub fn set_stop_check(&mut self, stop: &'ti (dyn Fn() -> bool + Sync)) {
+        self.iter.set_stop_check(stop);
+    }
 }
 
 impl MemTagIndexIterator<'_> {
     /// Advance to the next entry and return the tag together with its postings, per
     /// [`TagIndexIterator`]'s iteration semantics.
-    pub fn advance(&mut self) -> Option<(Tag<'_>, &InvertedIndex<DocIdsOnly>)> {
-        // The trie stores a `Box<InvertedIndex>`; callers hold and dereference the
-        // heap `InvertedIndex`, so hand out that stable address.
-        self.next_entry().map(|(k, ii)| (k, &**ii))
+    pub fn advance(&mut self) -> Option<(Tag<'_>, &PostingList)> {
+        self.next_entry().map(|(k, ii)| (k, ii.as_ref()))
     }
 }
 
 impl DiskTagIndexIterator<'_> {
-    /// Advance to the next entry and return the tag, per [`TagIndexIterator`]'s
+    /// Advance to the next tag and count, per [`TagIndexIterator`]'s
     /// iteration semantics.
-    ///
-    /// There is no value to yield: the trie records only that the tag exists, and
-    /// its postings are read from disk by [`open_reader`](TagIndex::open_reader),
-    /// keyed by this tag.
-    pub fn advance(&mut self) -> Option<Tag<'_>> {
-        self.next_entry().map(|(k, ())| k)
+    pub fn advance(&mut self) -> Option<(Tag<'_>, usize)> {
+        self.next_entry().map(|(tag, count)| (tag, *count))
+    }
+}
+
+impl TagIndex<OnDiskMode> {
+    /// Iterate over tag/count pairs in lexicographic order of the tag.
+    pub fn value_iter(&self) -> DiskTagIndexIterator<'_> {
+        TagIndexIterator {
+            iter: self.mode.values.lending_iter().into(),
+        }
+    }
+
+    /// Walk matching tag/count pairs with the same dictionary semantics as memory mode.
+    pub fn value_iter_filtered<'a>(
+        &'a self,
+        pattern: Tag<'a>,
+        iter_mode: IterMode,
+    ) -> DiskTagIndexIterator<'a> {
+        TagIndexIterator {
+            iter: self
+                .mode
+                .values
+                .pattern_lending_iter(crate::dictionary_key(pattern.as_bytes()), iter_mode),
+        }
     }
 }
 
@@ -122,7 +141,7 @@ impl TagIndex<InMemoryMode> {
         let iter = self
             .mode
             .values
-            .pattern_lending_iter(pattern.as_bytes(), iter_mode);
+            .pattern_lending_iter(crate::dictionary_key(pattern.as_bytes()), iter_mode);
 
         TagIndexIterator { iter }
     }
@@ -167,18 +186,22 @@ impl<Mode: TagIndexMode> TagIndex<Mode> {
     }
 }
 
-/// A reader over the postings (document ids) of a single tag value's
-/// [`InvertedIndex<DocIdsOnly>`], driven with [`next_record`](Self::next_record).
-pub struct TagValueReader<'trie> {
-    reader: IndexReaderCore<'trie, DocIdsOnly>,
+/// A reader over a single tag's document IDs, in either supported encoding.
+pub enum TagValueReader<'trie> {
+    /// Variable-length document IDs.
+    Varint(IndexReaderCore<'trie, DocIdsOnly>),
+    /// Fixed-width document IDs.
+    Raw(IndexReaderCore<'trie, RawDocIdsOnly>),
 }
 
 impl<'trie> TagValueReader<'trie> {
-    /// Open a reader over `ii`'s postings.
-    pub fn new(ii: &'trie InvertedIndex<DocIdsOnly>) -> Self {
-        Self {
-            reader: ii.reader(),
-        }
+    /// Open a reader if `ii` stores only document IDs.
+    pub fn new(ii: &'trie PostingList) -> Option<Self> {
+        Some(match ii {
+            PostingList::DocIdsOnly(ii) => Self::Varint(ii.reader()),
+            PostingList::RawDocIdsOnly(ii) => Self::Raw(ii.reader()),
+            _ => return None,
+        })
     }
 
     /// Read the next record into `res`, returning `true` when a record was
@@ -188,6 +211,9 @@ impl<'trie> TagValueReader<'trie> {
     /// would silently drop the tail of a corrupted posting list instead of letting
     /// the caller report it.
     pub fn next_record(&mut self, res: &mut RSIndexResult<'trie>) -> std::io::Result<bool> {
-        self.reader.next_record(res)
+        match self {
+            Self::Varint(reader) => reader.next_record(res),
+            Self::Raw(reader) => reader.next_record(res),
+        }
     }
 }
