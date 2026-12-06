@@ -390,7 +390,7 @@ bool DocIdMeta_Init(RedisModuleCtx *ctx) {
   docIdKeyMetaClassId = RedisModule_CreateKeyMetaClass(
       ctx, DOCID_META_CLASS_NAME, DOCID_META_VERSION, &docIdKeyMetaClassIdConfig);
   if (docIdKeyMetaClassId < 0) {
-    RedisModule_Log(ctx, "error", "Failed to create DocIdMeta class");
+    RedisModule_Log(ctx, "warning", "Failed to create DocIdMeta class");
     return false;
   }
   return true;
