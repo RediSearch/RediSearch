@@ -978,6 +978,21 @@ def testPrefix(env):
         env.expect('ft.search', 'idx', 'const* -term*', 'nocontent').equal([0])
         env.expect('ft.search', 'idx', 'constant term9*', 'nocontent').equal([0])
 
+def testBinaryPrefixScanMatchesNotifications(env):
+    # Keys written after FT.CREATE are routed by keyspace notifications; keys that already exist
+    # are found by the background scan. Both must apply a binary prefix byte-for-byte.
+    conn = getConnectionByEnv(env)
+    keys = ['tenant:\x00:a1', 'tenant:\x00:b', 'tenant:x']
+
+    env.expect('FT.CREATE', 'after', 'PREFIX', 1, 'tenant:\x00:a', 'SCHEMA', 't', 'TEXT').ok()
+    for key in keys:
+        conn.execute_command('HSET', key, 't', 'hello')
+    env.expect('FT.SEARCH', 'after', '*', 'NOCONTENT').equal([1, 'tenant:\x00:a1'])
+
+    env.expect('FT.CREATE', 'before', 'PREFIX', 1, 'tenant:\x00:a', 'SCHEMA', 't', 'TEXT').ok()
+    waitForIndex(env, 'before')
+    env.expect('FT.SEARCH', 'before', '*', 'NOCONTENT').equal([1, 'tenant:\x00:a1'])
+
 def testPrefixNodeCaseSensitive(env):
 
     conn = getConnectionByEnv(env)
