@@ -186,6 +186,8 @@ typedef struct DiskGCRunStats {
   // the disk implementation. Keeping it in this struct lets every per-cycle
   // counter be populated in one place on the disk side.
   size_t cycle_time_ms;
+  // A successful covering doc-table compaction completed in this cycle.
+  bool doc_table_compacted;
 } DiskGCRunStats;
 
 typedef struct SearchDiskResourceConfig {
@@ -740,7 +742,8 @@ typedef struct IndexDiskAPI {
    *         a consistency window). A failed compaction aborts the process, as in
    *         `runGC`.
    */
-  bool (*compactNonGcStorage)(RedisSearchDiskIndexSpec *index);
+  // Skip the doc table only when the preceding GC reported a covering compaction.
+  bool (*compactNonGcStorage)(RedisSearchDiskIndexSpec *index, bool docTableCompacted);
 
   /**
    * @brief Pause background flush and compaction work on the index's database.
@@ -925,6 +928,12 @@ typedef struct DocTableDiskAPI {
    * @return true if deleted, false if not deleted or on error
    */
   bool (*isDocIdDeleted)(RedisSearchDiskIndexSpec* handle, t_docId docId);
+
+  /**
+   * Releases a guard transferred to an RSDocumentMetadata on a successful read.
+   * The metadata can outlive both its query view and the index handle.
+   */
+  void (*releaseMetadataRead)(void *guard, t_docId docId);
 
   /**
    * @brief Gets document metadata by document ID

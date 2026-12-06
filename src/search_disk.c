@@ -621,6 +621,12 @@ bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const Redi
     return disk->docTable.getDocumentMetadata(handle, docId, dmd, &sdsnewlen, current_time, view, failure_reason);
 }
 
+void SearchDisk_ReleaseMetadataRead(void *guard, t_docId docId) {
+  if (disk && disk->docTable.releaseMetadataRead) {
+    disk->docTable.releaseMetadataRead(guard, docId);
+  }
+}
+
 bool SearchDisk_DocIdDeleted(RedisSearchDiskIndexSpec *handle, t_docId docId) {
     RS_ASSERT(disk && handle);
     return disk->docTable.isDocIdDeleted(handle, docId);
@@ -888,9 +894,9 @@ void SearchDisk_FlushNoWait(RedisSearchDiskIndexSpec* index) {
   disk->index.flushNoWait(index);
 }
 
-bool SearchDisk_CompactNonGcStorage(RedisSearchDiskIndexSpec* index) {
+bool SearchDisk_CompactNonGcStorage(RedisSearchDiskIndexSpec* index, bool docTableCompacted) {
   RS_ASSERT(disk && index);
-  return disk->index.compactNonGcStorage(index);
+  return disk->index.compactNonGcStorage(index, docTableCompacted);
 }
 
 void SearchDisk_PauseBackgroundWork(RedisSearchDiskIndexSpec* index) {

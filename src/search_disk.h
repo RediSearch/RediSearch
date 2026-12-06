@@ -510,6 +510,9 @@ bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const Redi
  */
 bool SearchDisk_DocIdDeleted(RedisSearchDiskIndexSpec *handle, t_docId docId);
 
+/** Releases a disk read guard attached to a document metadata allocation. */
+void SearchDisk_ReleaseMetadataRead(void *guard, t_docId docId);
+
 /**
  * @brief Get the maximum document ID of the index (next to be assigned)
  *
@@ -971,7 +974,7 @@ void SearchDisk_FlushNoWait(RedisSearchDiskIndexSpec* index);
 /**
  * @brief Debug only: see `compactNonGcStorage` in search_disk_api.h.
  */
-bool SearchDisk_CompactNonGcStorage(RedisSearchDiskIndexSpec* index);
+bool SearchDisk_CompactNonGcStorage(RedisSearchDiskIndexSpec* index, bool docTableCompacted);
 
 /**
  * @brief Pause background flush and compaction work on the index's database.
