@@ -920,10 +920,16 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
   }
   // Disk-mode validation: enforce mandatory parameters
   if (isSpecOnDiskForValidation(sp)) {
-    // Keep this admission gate out of shared parameter validation, which also runs on RDB load.
-    if (isTq) {
+    if (hnswParams->quantType == VecSimQuant_TQ3) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                          "Disk index does not support COMPRESSION TQ2 or TQ3");
+                          "Disk index does not support COMPRESSION TQ3");
+      return 0;
+    }
+    if (hnswParams->quantType == VecSimQuant_TQ2 &&
+        hnswParams->dim > VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+                                      "Disk COMPRESSION TQ2 DIM cannot exceed %d",
+                                      VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM);
       return 0;
     }
     if (hnswParams->quantType == VecSimQuant_SQ8 && !RSGlobalConfig.diskSq8Enabled) {
@@ -1712,18 +1718,27 @@ static void IndexSpec_TrackIndexMissingField(IndexSpec *sp, const FieldSpec *fs)
   }
 }
 
-static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
-                                        QueryError *status) {
-  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
+static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
+                                       QueryError *status) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
     return 1;
   }
 
   const VecSimParams *primary =
       fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
-  if (primary->algoParams.hnswParams.type != VecSimType_FLOAT64) {
+  const HNSWParams *params = &primary->algoParams.hnswParams;
+  const char *error;
+  if (params->type == VecSimType_FLOAT64 && !RSGlobalConfig.diskFloat64Enabled) {
+    error = "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
+            "only after all receivers support it";
+  } else if (params->quantType == VecSimQuant_TQ2 && !RSGlobalConfig.diskTq2Enabled) {
+    error = "Disk COMPRESSION TQ2 is disabled; enable search-disk-tq2-enabled "
+            "only after all nodes have upgraded";
+  } else {
     return 1;
   }
 
+  // Admission gates apply where the schema originates. Replay must restore accepted schemas.
   if (ctx) {
     const int flags = RedisModule_GetContextFlags(ctx);
     if ((flags & REDISMODULE_CTX_FLAGS_REPLICATED) ||
@@ -1732,9 +1747,7 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
     }
   }
 
-  QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                      "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
-                      "only after all receivers support it");
+  QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, error);
   return 0;
 }
 
@@ -1801,7 +1814,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
 
     if (isSpecOnDiskForValidation(sp))
     {
-      if (!validateDiskFloat64Admission(ctx, fs, status)) {
+      if (!validateDiskVectorAdmission(ctx, fs, status)) {
         goto reset;
       }
       if (!validateDiskJsonPath(sp, fs, status)) {

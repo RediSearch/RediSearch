@@ -272,8 +272,9 @@ typedef struct {
   // Collect storage-engine statistics for disk indexes, reported by FT.DEBUG DISK_STATS.
   // Load-time only: statistics must be attached before each index database opens.
   bool diskStatistics;
-  // Admit new disk SQ8 fields only after every node has upgraded; existing indexes still load.
+  // Gate admission of new compressed disk fields during rolling upgrades.
   bool diskSq8Enabled;
+  bool diskTq2Enabled;
   bool diskFloat64Enabled;
   // Per-DB SpeedB open-file cap, and the per-index cost charged against the process-wide file-descriptor reservation
   // (see SearchDisk_CanCreateIndex). Immutable, so a deployment with few, very large indexes must set this at startup
@@ -567,6 +568,7 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .diskStatistics = false,                                                   \
     .requestConfigParams.diskScoreSkippingQuery = true,                        \
     .diskSq8Enabled = false,                                                   \
+    .diskTq2Enabled = false,                                                   \
     .diskFloat64Enabled = false,                                               \
     .diskMaxOpenFiles = DEFAULT_DISK_MAX_OPEN_FILES,                           \
     .diskAsyncReadPoolSize = DEFAULT_DISK_ASYNC_READ_POOL_SIZE,                \
