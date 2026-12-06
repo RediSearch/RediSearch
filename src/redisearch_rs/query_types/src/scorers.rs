@@ -145,6 +145,23 @@ impl BuiltInScorer {
             BuiltInScorer::TfIdf | BuiltInScorer::TfIdfDocNorm | BuiltInScorer::Bm25 => true,
         }
     }
+
+    /// Whether this scorer applies a term's BM25 IDF rather than its TF-IDF one: the `BM25STD`
+    /// family does, every other scorer does not.
+    pub const fn uses_bm25_idf(self) -> bool {
+        match self {
+            BuiltInScorer::Bm25Std | BuiltInScorer::Bm25StdTanh | BuiltInScorer::Bm25StdNorm => {
+                true
+            }
+            BuiltInScorer::TfIdf
+            | BuiltInScorer::TfIdfDocNorm
+            | BuiltInScorer::Bm25
+            | BuiltInScorer::DisMax
+            | BuiltInScorer::DocScore
+            | BuiltInScorer::Hamming
+            | BuiltInScorer::Sparse => false,
+        }
+    }
 }
 
 /// Whether a node's phrase/slop options force term offsets on their own,

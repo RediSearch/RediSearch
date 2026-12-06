@@ -416,6 +416,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "IndexSpec_DecrementNumTerms",
             "IndexSpec_DecrementTrieTermCount",
             "IndexSpec_GetFieldWithLength",
+            "IndexSpec_GetStats",
             "IndexSpec_LockRead",
             "IndexSpec_ParseC",
             "IndexSpec_ReleaseWriteLock",
