@@ -27,7 +27,7 @@ typedef enum {
   DISK_GC_WAIT,
   DISK_GC_RETRY,
   DISK_GC_DELETION_PRESSURE,
-  DISK_GC_FALLBACK,
+  DISK_GC_AGE,
   DISK_GC_L0_PRESSURE,
   DISK_GC_FORCED,
 } DiskGCAdmission;
@@ -61,7 +61,7 @@ static inline DiskGCAdmission DiskGCPolicy_Admission(const DiskGCPolicyState* st
   if (deleted && deleted >= threshold) return DISK_GC_DELETION_PRESSURE;
   if (state->dirty && (deleted || changeThresholdReached) &&
       nowMs >= state->dirtySinceMs && nowMs - state->dirtySinceMs >= maxAgeMs) {
-    return DISK_GC_FALLBACK;
+    return DISK_GC_AGE;
   }
   return DISK_GC_WAIT;
 }

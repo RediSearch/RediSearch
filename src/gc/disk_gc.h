@@ -29,6 +29,9 @@ typedef struct DiskGC {
   WeakRef index;
   // Accessed only by the GC worker; per-index runs do not overlap.
   DiskGCPolicyState policy;
+  // Snapshot taken on the main thread before dispatching each pass.
+  size_t ageIntervalSec;
+  size_t cleanThreshold;
   // Tracks only writes since last GC run (no updates)
   RS_Atomic(size_t) writesFromLastRun;
   // Delete notifications used to decide when another cycle is eligible.

@@ -85,6 +85,7 @@ class DiskGCSchedulingTest : public ::testing::Test {
   }
 
   void check(GCForcedRun* forced = nullptr) {
+    callbacks.prepareRun(gc);
     ASSERT_TRUE(callbacks.periodicCallback(gc, forced));
   }
 };
@@ -145,10 +146,17 @@ TEST_F(DiskGCSchedulingTest, CancelledForcedRunRetries) {
   EXPECT_EQ(probes, 0u);
 }
 
-TEST_F(DiskGCSchedulingTest, PressureCheckIntervalIsCappedAtFallbackInterval) {
+TEST_F(DiskGCSchedulingTest, SettingsAreCapturedWhenThePassIsQueued) {
   EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
   settings().forkGcRunIntervalSec = 2;
+  settings().forkGcCleanThreshold = 1;
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
+  callbacks.onDelete(gc);
+  ASSERT_TRUE(callbacks.periodicCallback(gc, nullptr));
+  EXPECT_EQ(runs, 0u);
+  check();
   EXPECT_EQ(callbacks.getIntervalMs(gc), 2000);
+  EXPECT_EQ(runs, 1u);
 }
 
 TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTriggers) {
@@ -173,7 +181,7 @@ TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTrigg
   EXPECT_EQ(probes, 0u);
 }
 
-TEST_F(DiskGCSchedulingTest, WritesBelowCountThresholdDoNotTriggerAtFallback) {
+TEST_F(DiskGCSchedulingTest, WritesBelowCountThresholdDoNotTriggerByAge) {
   settings().forkGcRunIntervalSec = 1;
   callbacks.onWrite(gc);
   check();

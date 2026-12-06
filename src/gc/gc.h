@@ -116,6 +116,8 @@ static inline GCForcedRun GCForcedRun_New(long long forkWaitMs, long long retryI
 }
 
 typedef struct GCCallbacks {
+  // Optional. Called on the main thread before a pass is published to the worker.
+  void (*prepareRun)(void* gcCtx);
   // Returns true if the GC should be rescheduled, false if the GC should be stopped.
   // `forced` is non-NULL only for a demanded collection, which must really happen: it skips
   // the clean threshold and may wait on resources a scheduled cycle would skip over.

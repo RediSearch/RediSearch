@@ -51,7 +51,7 @@ static bool g_diskGcDisabled = false;
 static const char* const admissionNames[] = {
     [DISK_GC_RETRY] = "retry",
     [DISK_GC_DELETION_PRESSURE] = "deletion-pressure",
-    [DISK_GC_FALLBACK] = "fallback",
+    [DISK_GC_AGE] = "age",
     [DISK_GC_L0_PRESSURE] = "l0-pressure",
     [DISK_GC_FORCED] = "forced",
 };
@@ -124,19 +124,16 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
                        !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec);
   DiskGCAdmission admission = forced ? DISK_GC_FORCED : DISK_GC_WAIT;
   if (can_run && !forced) {
-    const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-    const size_t threshold = __atomic_load_n(&settings->forkGcCleanThreshold, __ATOMIC_RELAXED);
-    const size_t fallback_sec = __atomic_load_n(&settings->forkGcRunIntervalSec, __ATOMIC_RELAXED);
     const bool change_threshold_reached =
-        DiskGC_CountReached(num_writes, num_deletes, num_updates, threshold);
+        DiskGC_CountReached(num_writes, num_deletes, num_updates, gc->cleanThreshold);
     const uint64_t now = monotonicMs();
     const size_t pending_deletes = atomic_load(&gc->logicallyDeleted);
     const bool dirty = num_writes || num_deletes || num_updates || pending_deletes;
     DiskGCPolicy_Observe(&gc->policy, dirty, now);
     const uint64_t cooldown_ms = atomic_load(&gc->lastRunTimeMs);
-    const uint64_t max_age_ms = (uint64_t)GC_IntervalSecToMs(fallback_sec);
+    const uint64_t max_age_ms = (uint64_t)GC_IntervalSecToMs(gc->ageIntervalSec);
     admission = DiskGCPolicy_Admission(&gc->policy, now, cooldown_ms, max_age_ms,
-                                       pending_deletes, threshold, change_threshold_reached);
+                                       pending_deletes, gc->cleanThreshold, change_threshold_reached);
     if (admission == DISK_GC_WAIT && DiskGCPolicy_CooledDown(&gc->policy, now, cooldown_ms)) {
       // Background work may have paused while the worker sampled CF metadata.
       if (SearchDisk_GCL0Pressure(sp->diskSpec) && !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec)) {
@@ -281,11 +278,16 @@ static void getStatsCb(void *gcCtx, InfoGCStats *out) {
   out->lastRunTimeMs = (long long)atomic_load(&gc->lastRunTimeMs);
 }
 
-static long long getIntervalMsCb(void *ctx) {
-  (void)ctx;
+static void prepareRunCb(void *gcCtx) {
+  DiskGC *gc = gcCtx;
   const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-  const size_t fallback_sec = __atomic_load_n(&settings->forkGcRunIntervalSec, __ATOMIC_RELAXED);
-  return GC_IntervalSecToMs(MIN(DISK_GC_CHECK_INTERVAL_SEC, fallback_sec));
+  gc->ageIntervalSec = settings->forkGcRunIntervalSec;
+  gc->cleanThreshold = settings->forkGcCleanThreshold;
+}
+
+static long long getIntervalMsCb(void *gcCtx) {
+  const DiskGC *gc = gcCtx;
+  return GC_IntervalSecToMs(MIN(DISK_GC_CHECK_INTERVAL_SEC, gc->ageIntervalSec));
 }
 
 DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
@@ -306,7 +308,9 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
       .logicallyDeleted = 0,
   };
   recordLogicalDeletes(gc, (size_t)restoredDeletes);
+  prepareRunCb(gc);
 
+  callbacks->prepareRun = prepareRunCb;
   callbacks->onTerm = onTerminateCb;
   callbacks->periodicCallback = periodicCb;
   callbacks->renderStats = statsCb;

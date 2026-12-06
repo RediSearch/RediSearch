@@ -844,9 +844,8 @@ typedef struct IndexDiskAPI {
   QueryIterator *(*newMissingIterator)(RedisSearchDiskIndexSpec *index, t_fieldIndex fieldIndex,
                                        RedisSearchDiskQueryView *view, QueryError *status);
 
-  /** GC worker only: whether any GC-owned CF has reached the backend L0 file threshold.
-   * Metadata sampling only; false if the backend cannot observe pressure.
-   * This is a scheduling hint, never proof that deleted IDs can be retired.
+  /** GC worker only. Reports whether a column family compacted by runGC has
+   * reached the backend's L0 file threshold.
    */
   bool (*gcL0Pressure)(RedisSearchDiskIndexSpec *index);
 } IndexDiskAPI;

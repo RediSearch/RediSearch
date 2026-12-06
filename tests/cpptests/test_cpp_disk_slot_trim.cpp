@@ -818,6 +818,7 @@ TEST_F(DiskSlotTrimTest, RetryPreservesPartialStatisticsAndPendingChanges) {
   for (size_t i = 0; i < 3; ++i) GCContext_OnDelete(&gc);
   GCContext_OnWrite(&gc);
   GCContext_OnUpdate(&gc);
+  gc.callbacks.prepareRun(gc.gcCtx);
   EXPECT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, nullptr));
   EXPECT_EQ(pendingDeletes(), 3u);
   EXPECT_EQ(collector()->writesFromLastRun.load(), 2u);

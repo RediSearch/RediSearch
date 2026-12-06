@@ -1,56 +1,62 @@
 # Flex disk GC scheduling
 
-Flex schedules disk GC on the existing in-process GC worker when an index is
-created or restored. The worker checks for pressure every five seconds, plus
-jitter. A shorter fallback interval caps the base check interval. Each admitted
-pass uses the full postings cleanup, including TEXT, TAG, INDEXMISSING,
-NUMERIC/GEO and slot postings.
+Flex starts disk GC on the in-process GC worker when an index is created or
+restored. The base check interval is five seconds, capped by the configured age
+interval. Timer jitter spreads checks across indexes and shards. Each admitted
+pass compacts the index's TEXT, TAG, INDEXMISSING, NUMERIC/GEO and slot postings.
 
 ## Configuration
 
 | Setting | Meaning on Flex |
 | --- | --- |
-| `search-fork-gc-run-interval` | Age fallback in seconds (default 300). Starts when the worker first observes pending work. An outstanding deletion or a batch that meets the change-count threshold becomes eligible at this age. |
-| `search-fork-gc-clean-threshold` | Pending deleted IDs required for early cleanup (default 10,000). For the age fallback, the same value is compared with the sum of writes, updates and deletes. |
+| `search-fork-gc-run-interval` | Age interval in seconds (default 300). The clock starts when the worker first observes pending work. |
+| `search-fork-gc-clean-threshold` | Pending deleted IDs required for early cleanup (default 10,000). The age trigger uses the same limit for combined writes, updates and deletes. |
 
-The names are retained for compatibility with existing configuration. For RAM
-indexes using FORK, they still control the periodic fork collector. The
-`search-thread-gc-*` settings apply to the RAM THREAD collector. Flex chooses
+Redis Enterprise's persisted module arguments and existing Flex deployments use
+these setting names. The RAM FORK collector also uses them for its own interval
+and eligibility. The RAM THREAD collector uses `search-thread-gc-*`. Flex chooses
 its disk collector independently of the RAM GC policy.
 
-The check interval, cooldown and L0 threshold are scheduler internals. Runtime
-configuration changes are observed by the next check and do not re-arm a timer
-that is already scheduled. The fallback is an eligibility deadline. Queueing,
-pause windows, cooldown and execution can add time before reclamation.
+The main thread captures the settings when it queues a pass. A runtime update
+applies to the next pass queued and does not re-arm an existing timer. The
+interval determines when work becomes eligible. Queueing, pause windows,
+cooldown and execution can add time before reclamation.
 
-## Admission on the GC worker
+## Triggers
 
-The worker observes notifications and outstanding deleted IDs, including
-restored IDs and deferred deletes. It records the first observation with a
-monotonic clock. There is at most one GC pass pending per index.
+At each check, automatic GC requires a live, enabled index with storage
+background work available and no other pending pass. After a pass ends, GC
+waits for the duration of that pass's postings work before admitting another
+automatic pass. The first matching rule admits the pass.
 
-After a pass ends, automatic GC waits for the duration of that pass's postings
-work before admitting another. The next eligible check admits an interrupted
-pass for retry, pending deleted IDs at the count threshold, work at the age
-fallback, or L0 files at the backend threshold. A small insert-only batch does
-not qualify by age alone. The write fallback still gives postings consolidation
-and numeric maintenance an opportunity when there are few L0 files.
+| Signal | Condition |
+| --- | --- |
+| Retry | The backend reported that the previous postings pass was interrupted. |
+| Deletion pressure | At least one deleted ID is pending, and the count reaches the clean threshold. |
+| Age | Pending work has reached the age interval, and there is a pending deletion or the combined write, update and delete count reaches the clean threshold. |
+| L0 pressure | Any one column family compacted by the GC pass has reached the backend file threshold. |
 
-The SpeedB backend checks for six L0 files in any individual GC-owned column
-family, following the first count-based eligibility of the default hybrid
-compaction picker. The count is sampled even without writes, so reopened indexes
-with existing L0 files are covered. Doc-table and vector storage are managed
-separately. The L0 signal concerns file count. SpeedB's automatic picker also
-considers running compactions, overlap and size pressure when choosing work.
+SpeedB's backend uses twelve L0 files in one column family, matching the
+file-count boundary at which its default hybrid picker considers L0 pressure
+urgent. One full Search GC pass processes the whole index. The worker checks
+file counts even without fresh writes, covering reopened indexes with existing
+L0 files. SpeedB manages automatic compaction for doc-table and vector storage
+separately.
 
-The worker samples storage metadata after releasing schema-map locks. A run
-captures and subtracts change counters, preserving concurrent writes. A retry
-restores the captured counts and preserves the age of outstanding work, even
-when an L0-only pass has no change counters and no longer meets the file
-threshold. Forced requests bypass eligibility and cooldown while respecting
-pause and teardown gates.
+A debug force request bypasses the automatic triggers and cooldown. It still
+requires a live index and available storage background work. With
+`GC_FORCEINVOKE ... COMPACT_ALL`, a successful postings pass is followed by
+compaction of the doc table and vectors.
 
-Each pass uses the existing rules for compaction, collector application,
-consistency windows and retirement of only the deleted IDs the backend has
-processed. Admission reasons are logged at verbose level. The scheduler adds one
-fixed-size policy state per index.
+## Interrupted passes
+
+A consistency window can cancel manual compaction partway through a postings
+pass. Any completed compactions stay committed, and the backend keeps the
+deleted IDs until every required column family has completed. The worker restores
+its captured change counters and schedules the incomplete pass to be retried
+after the window and cooldown. An L0-only pass can lose its original trigger
+when the pressured family finished before the interruption.
+
+Admission reasons are logged at verbose level. The worker samples storage
+metadata outside the schema-map locks. The scheduler adds fixed-size state
+per index.

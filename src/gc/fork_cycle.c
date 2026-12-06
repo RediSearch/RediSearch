@@ -193,9 +193,7 @@ bool ForkCycle_Run(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook, St
   // the child cleans. Updates can still be counted from the reindexing pool, hence one exchange.
   size_t num_docs_to_clean = atomic_exchange(&gc->deletedOrUpdatedDocsFromLastRun, 0);
 
-  const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-  gc->retryIntervalMs = GC_IntervalSecToMs(
-      __atomic_load_n(&settings->forkGcRunIntervalSec, __ATOMIC_RELAXED));
+  gc->retryIntervalMs = GC_IntervalSecToMs(RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec);
 
   GilGate_Unlock(&gcGilGate_g, ctx);
 
@@ -236,8 +234,7 @@ bool ForkCycle_Run(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook, St
     int kill_rv = RedisModule_KillForkChild(cpid);
     GilGate_Unlock(&gcGilGate_g, ctx);
     if (kill_rv != REDISMODULE_OK) {
-      reap_child_blocking(ctx, cpid,
-                          __atomic_load_n(&settings->forkGcRunIntervalSec, __ATOMIC_RELAXED));
+      reap_child_blocking(ctx, cpid, RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec);
     }
 
     if (gcrv) {

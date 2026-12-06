@@ -22,9 +22,9 @@ int main(void) {
   DiskGCPolicy_Observe(&state, true, 1000);
   DiskGCPolicy_Observe(&state, true, 2000);
   CHECK(DiskGCPolicy_Admission(&state, 300999, 30000, 300000, 1, 10000, false) == DISK_GC_WAIT);
-  CHECK(DiskGCPolicy_Admission(&state, 301000, 30000, 300000, 1, 10000, false) == DISK_GC_FALLBACK);
+  CHECK(DiskGCPolicy_Admission(&state, 301000, 30000, 300000, 1, 10000, false) == DISK_GC_AGE);
   CHECK(DiskGCPolicy_Admission(&state, 301000, 30000, 300000, 0, 10000, false) == DISK_GC_WAIT);
-  CHECK(DiskGCPolicy_Admission(&state, 301000, 30000, 300000, 0, 10000, true) == DISK_GC_FALLBACK);
+  CHECK(DiskGCPolicy_Admission(&state, 301000, 30000, 300000, 0, 10000, true) == DISK_GC_AGE);
 
   DiskGCPolicy_Completed(&state, 400000, false);
   CHECK(state.dirtySinceMs == 1000 && state.dirty);
@@ -37,7 +37,7 @@ int main(void) {
   CHECK(DiskGCPolicy_Admission(&state, 900000, 30000, 300000, 0, 10000, false) == DISK_GC_WAIT);
   DiskGCPolicy_Observe(&state, true, 910000);
   CHECK(DiskGCPolicy_Admission(&state, 1209999, 30000, 300000, 0, 10000, true) == DISK_GC_WAIT);
-  CHECK(DiskGCPolicy_Admission(&state, 1210000, 30000, 300000, 0, 10000, true) == DISK_GC_FALLBACK);
+  CHECK(DiskGCPolicy_Admission(&state, 1210000, 30000, 300000, 0, 10000, true) == DISK_GC_AGE);
   DiskGCPolicy_Observe(&state, false, 1210000);
   CHECK(DiskGCPolicy_Admission(&state, UINT64_MAX, 30000, 300000, 0, 10000, true) == DISK_GC_WAIT);
 
