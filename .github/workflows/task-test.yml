@@ -181,10 +181,11 @@ jobs:
     container: ${{
       needs.get-config.outputs.container
         && fromJSON(
-          format('{{"image":"{0}","options":"--user root {1} {2}"}}',
+          format('{{"image":"{0}","options":"--user root {1} {2} {3}"}}',
             needs.build-image.outputs.succeeded == 'true' && needs.build-image.outputs.image || needs.get-config.outputs.container,
             needs.get-config.outputs.container == 'alpine:3.22' && (startsWith(needs.get-config.outputs.env || vars.RUNS_ON || 'ubuntu-24.04', 'ubuntu') && '-v /opt:/opt:rw,rshared -v /opt:/__e/node20:ro,rshared -v /opt:/__e/node24:ro,rshared' || '-v /opt/gha-alpine-node:/opt:rw -v /opt/gha-alpine-node:/__e/node20:ro -v /opt/gha-alpine-node:/__e/node24:ro') || '',
-            startsWith(needs.get-config.outputs.env || vars.RUNS_ON || 'ubuntu-24.04', 'ubuntu') && '-v /usr/share/dotnet:/host/usr/share/dotnet -v /usr/local/lib/android:/host/usr/local/lib/android -v /opt/ghc:/host/opt/ghc -v /opt/hostedtoolcache:/host/opt/hostedtoolcache' || '')
+            startsWith(needs.get-config.outputs.env || vars.RUNS_ON || 'ubuntu-24.04', 'ubuntu') && '-v /usr/share/dotnet:/host/usr/share/dotnet -v /usr/local/lib/android:/host/usr/local/lib/android -v /opt/ghc:/host/opt/ghc -v /opt/hostedtoolcache:/host/opt/hostedtoolcache' || '',
+            inputs.san == 'thread' && '--security-opt seccomp=unconfined' || '')
         )
       || null }}
 
@@ -287,7 +288,7 @@ jobs:
           MODE: ${{ steps.mode.outputs.mode }}
         run: ${{ format(env.SETUP_RETRY_LOOP, '.install/test_deps/install_python_deps.sh $MODE') }}
       - name: Install LLVM for sanitizer
-        if: inputs.san == 'address'
+        if: inputs.san == 'address' || inputs.san == 'thread'
         working-directory: .install
         env:
           MODE: ${{ steps.mode.outputs.mode }}
@@ -319,6 +320,7 @@ jobs:
           ${{ steps.mode.outputs.mode }} make install \
             BUILD_TLS=yes \
             ${{ inputs.coverage && 'REDIS_CFLAGS=-DCOVERAGE_TEST' || '' }} \
+            ${{ inputs.san == 'thread' && 'MALLOC=libc' || '' }} \
             SANITIZER=${{ inputs.san }} "${EXTRA[@]}"
 
       - name: Set Artifact Names
