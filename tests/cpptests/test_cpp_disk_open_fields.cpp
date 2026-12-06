@@ -124,7 +124,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     initMissingResult = true;
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
 
-    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
+    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
     api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
     api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
     // The mock uses the C spec as an opaque disk handle.
@@ -338,6 +338,29 @@ TEST_F(DiskSchemaOpenTest, FailedCreateWithoutReasonReportsGenericError) {
   QueryError_ClearError(&err);
 }
 
+TEST_F(DiskSchemaOpenTest, CreateIsRefusedAboveTheWriteBufferBudget) {
+  Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
+      RSGlobalConfig.diskMaxMemoryPercentage};
+  RSGlobalConfig.diskMaxMemoryPercentage = 50;
+  // The maximum memory is the budget of two indexes.
+  SearchDisk_UpdateMemoryLimit(size_t{4} * DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024);
+
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("open_fields_budget_1", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+  ASSERT_NE(create("open_fields_budget_2", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+
+  EXPECT_EQ(create("open_fields_budget_3", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_DISK_CREATION);
+  std::string message = QueryError_GetUserError(&err);
+  EXPECT_NE(message.find("write-buffer budget exceeds Search disk maximum memory"),
+            std::string::npos)
+      << message;
+  QueryError_ClearError(&err);
+  EXPECT_EQ(openCalls.size(), 2u);
+}
+
 TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
   Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
@@ -358,18 +381,6 @@ TEST_F(DiskSchemaOpenTest, ReplicatedMissingStorageFailureAborts) {
       {
         QueryError err = QueryError_Default();
         create("replicated_missing_fail", {"tags", "TAG", "INDEXMISSING"}, &err);
-      },
-      "");
-}
-
-TEST_F(DiskSchemaOpenTest, ReplicatedResourcePreparationFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
-  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return false; };
-  EXPECT_DEATH(
-      {
-        QueryError err = QueryError_Default();
-        create("replicated_prepare_fail", {"title", "TEXT"}, &err);
       },
       "");
 }
