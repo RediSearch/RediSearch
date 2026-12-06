@@ -82,11 +82,17 @@ def test_hnsw_sq8_create_validation_and_info(env):
     ).error().contains('vector similarity HNSW index `COMPRESSION`').contains(
         'Expected an argument, but none provided')
 
-    invalid_compression = hnsw_params('FLOAT32', 'COMPRESSION', 'SQ4')
+    invalid_compression = hnsw_params('FLOAT32', 'COMPRESSION', 'SQ2')
     env.expect(
         'FT.CREATE', 'invalid_compression',
         'SCHEMA', 'v', 'VECTOR', 'HNSW', len(invalid_compression), *invalid_compression,
     ).error().contains('vector similarity HNSW index `COMPRESSION`')
+
+    sq4_compression = hnsw_params('FLOAT32', 'COMPRESSION', 'SQ4')
+    env.expect(
+        'FT.CREATE', 'ram_sq4',
+        'SCHEMA', 'v', 'VECTOR', 'HNSW', len(sq4_compression), *sq4_compression,
+    ).error().contains('COMPRESSION SQ4 is only supported for disk-based vector indexes')
 
     for data_type in ('FLOAT64', 'BFLOAT16', 'INT8', 'UINT8'):
         params = hnsw_params(data_type, 'COMPRESSION', 'SQ8')
