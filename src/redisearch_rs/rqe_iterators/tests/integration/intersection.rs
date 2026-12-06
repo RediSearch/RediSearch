@@ -1024,7 +1024,7 @@ fn resume_rebuilds_an_aggregate_emptied_after_positioning() {
 /// moved them out of the children, so they cannot be re-gathered. Losing them
 /// would drop `__vector_score` from a hybrid query's reply.
 #[test]
-fn resume_keeps_the_metrics_the_aggregate_gathered() {
+fn resume_keeps_the_yielded_values_the_aggregate_gathered() {
     use rqe_iterators::metric::MetricSortedById;
 
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
@@ -1040,9 +1040,9 @@ fn resume_keeps_the_metrics_the_aggregate_gathered() {
     let first = ii.read().expect("read").expect("doc 100");
     assert_eq!(first.doc_id, 100);
     assert_eq!(
-        first.metrics.len(),
+        first.yielded_values.len(),
         1,
-        "the aggregate gathered the scored child's metric",
+        "the aggregate gathered the scored child's yielded value",
     );
 
     let guard = mock_ctx.spec_read();
@@ -1053,9 +1053,9 @@ fn resume_keeps_the_metrics_the_aggregate_gathered() {
     let current = ii.current().expect("still on doc 100");
     assert_eq!(current.doc_id, 100);
     assert_eq!(
-        current.metrics.len(),
+        current.yielded_values.len(),
         1,
-        "the metric must survive a rebuild of the document it was gathered for",
+        "the yielded value must survive a rebuild of the document it was gathered for",
     );
 }
 

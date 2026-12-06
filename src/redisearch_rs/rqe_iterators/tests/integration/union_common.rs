@@ -1766,7 +1766,7 @@ macro_rules! union_common_tests {
         }
 
         /// Children whose union stays on doc 100 when the last one aborts: a
-        /// scored child carrying a metric, a sibling on the same document, and a
+        /// scored child carrying a yielded value, a sibling on the same document, and a
         /// doomed child ahead of the union.
         fn children_settling_back_onto_100<'index>() -> Vec<TypeErasedRQEIterator<'index>> {
             let scored = rqe_iterators::metric::MetricSortedById::new(vec![100u64], vec![0.5]);
@@ -1778,19 +1778,19 @@ macro_rules! union_common_tests {
             vec![erase(scored), erase(sibling), erase(doomed)]
         }
 
-        /// A union moves its children's metrics into its aggregate when it builds
+        /// A union moves its children's yielded values into its aggregate when it builds
         /// it, so the children hold none afterwards. A resume that settles the
-        /// union back onto the same document must keep the metrics already
+        /// union back onto the same document must keep the yielded values already
         /// gathered there, or a parent that later publishes this result loses
         /// e.g. a vector distance.
         #[track_caller]
-        fn assert_settling_back_keeps_the_metrics<'index>(
+        fn assert_settling_back_keeps_the_yielded_values<'index>(
             mut union: TypeErasedRQEIterator<'index>,
             guard: &index_spec::IndexSpecReadGuard<'index>,
         ) {
             let first = union.read().expect("read failed").expect("doc 100");
             assert_eq!(first.doc_id, 100);
-            assert_eq!(first.metrics.len(), 1, "the aggregate gathered the scored child's metric");
+            assert_eq!(first.yielded_values.len(), 1, "the aggregate gathered the scored child's yielded value");
 
             let mut union =
                 rqe_iterators_test_utils::revalidate_via_resume(union, guard)
@@ -1798,34 +1798,34 @@ macro_rules! union_common_tests {
                     .expect_ok();
             let current = union.current().expect("still on doc 100");
             assert_eq!(current.doc_id, 100);
-            assert_eq!(current.metrics.len(), 1, "the metric must survive the settle");
+            assert_eq!(current.yielded_values.len(), 1, "the yielded value must survive the settle");
         }
 
         #[test]
-        fn resume_settling_back_onto_the_same_document_keeps_the_metrics() {
+        fn resume_settling_back_onto_the_same_document_keeps_the_yielded_values() {
             let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-            assert_settling_back_keeps_the_metrics(
+            assert_settling_back_keeps_the_yielded_values(
                 erase($UnionFull::new(children_settling_back_onto_100())),
                 &mock_ctx.spec_read(),
             );
         }
 
         #[test]
-        fn quick_resume_settling_back_onto_the_same_document_keeps_the_metrics() {
+        fn quick_resume_settling_back_onto_the_same_document_keeps_the_yielded_values() {
             let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-            assert_settling_back_keeps_the_metrics(
+            assert_settling_back_keeps_the_yielded_values(
                 erase($UnionQuick::new(children_settling_back_onto_100())),
                 &mock_ctx.spec_read(),
             );
         }
 
-        /// A quick union reports one child's metrics. Here two scored children sit
+        /// A quick union reports one child's yielded values. Here two scored children sit
         /// on doc 100 and the first read picks one of them; the aborted child's
         /// removal can reorder the survivors so that the re-settle picks the
-        /// other, whose metric is still its own. The union must keep publishing
-        /// the metric it gathered, not both.
+        /// other, whose yielded value is still its own. The union must keep publishing
+        /// the yielded value it gathered, not both.
         #[test]
-        fn quick_resume_settling_back_onto_another_scored_backer_keeps_one_childs_metrics() {
+        fn quick_resume_settling_back_onto_another_scored_backer_keeps_one_childs_yielded_values() {
             let doomed: Mock<'_, 2> = Mock::new([150, 300]);
             doomed
                 .data()
@@ -1842,8 +1842,8 @@ macro_rules! union_common_tests {
 
             let first = union.read().expect("read failed").expect("doc 100");
             assert_eq!(first.doc_id, 100);
-            assert_eq!(first.metrics.len(), 1);
-            let gathered = first.metrics.get(0).expect("one metric").value();
+            assert_eq!(first.yielded_values.len(), 1);
+            let gathered = first.yielded_values.get(0).expect("one yielded value").value();
 
             let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
             let mut union =
@@ -1852,20 +1852,20 @@ macro_rules! union_common_tests {
                     .expect_ok();
             let current = union.current().expect("still on doc 100");
             assert_eq!(current.doc_id, 100);
-            assert_eq!(current.metrics.len(), 1, "a quick union publishes a single child's metrics");
-            assert_eq!(current.metrics.get(0).expect("one metric").value(), gathered);
+            assert_eq!(current.yielded_values.len(), 1, "a quick union publishes a single child's yielded values");
+            assert_eq!(current.yielded_values.get(0).expect("one yielded value").value(), gathered);
         }
 
-        /// The metrics a quick union gathered survive the settle that seeks a
+        /// The yielded values a quick union gathered survive the settle that seeks a
         /// lagging sibling back onto the union's document, not only the one that
         /// finds a child already sitting there.
         ///
         /// The union delivers doc 20 from child0 while child1 is stranded on 15,
         /// then child0 moves off 20; child1 is seeked onto it and backs it from
-        /// there. The metric is placed on the union's result directly: the mock
+        /// there. The yielded value is placed on the union's result directly: the mock
         /// children carry none, and what the settle sets aside is the union's own.
         #[test]
-        fn quick_resume_seeking_a_lagger_back_onto_the_document_keeps_the_metrics() {
+        fn quick_resume_seeking_a_lagger_back_onto_the_document_keeps_the_yielded_values() {
             let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
             let child0: Mock<'_, 3> = Mock::new([10, 20, 40]);
             child0
@@ -1882,7 +1882,7 @@ macro_rules! union_common_tests {
                 15,
                 "child1 must be stranded behind the union for the settle to seek it",
             );
-            union.current().expect("on doc 20").metrics.push_without_key(0.5);
+            union.current().expect("on doc 20").yielded_values.push_without_key(0.5);
 
             let mut resumed =
                 rqe_iterators_test_utils::revalidate_via_resume(erase(union), &mock_ctx.spec_read())
@@ -1890,8 +1890,8 @@ macro_rules! union_common_tests {
                     .expect_ok();
             let current = resumed.current().expect("still on doc 20");
             assert_eq!(current.doc_id, 20);
-            assert_eq!(current.metrics.len(), 1, "the metric must survive the settle");
-            assert_eq!(current.metrics.get(0).expect("one metric").value(), 0.5);
+            assert_eq!(current.yielded_values.len(), 1, "the yielded value must survive the settle");
+            assert_eq!(current.yielded_values.get(0).expect("one yielded value").value(), 0.5);
         }
 
         /// When no child backs a quick union's document any more, it advances

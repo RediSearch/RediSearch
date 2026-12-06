@@ -419,7 +419,7 @@ where
         // that `Optional` cannot re-validate (it owns no backing for this
         // sentinel), so we abort the resume rather than risk UB. `kind() ==
         // Virtual` is the whole condition: `data` is the only `Rf`-parametrized
-        // field, so it is all the reinterpretation touches — `metrics` are
+        // field, so it is all the reinterpretation touches — `yielded_values` are
         // `'query`-scoped and `dmd` is a plain `*const` raw pointer in both modes.
         // Checked here, safely via `&self`, before `Box::into_raw` opens the
         // raw-pointer critical section, so a violation just drops `self` (the
@@ -494,7 +494,7 @@ where
         // SAFETY: layout-identical to the suspended form by invariant 1 on
         // `RawOptional` (const proof above). `result` is a virtual sentinel built
         // via `build_virt()` (its `data` is `RawResultData::Virtual`, `dmd` is
-        // null, `metrics` is empty), so it carries no index pointers and its
+        // null, `yielded_values` is empty), so it carries no index pointers and its
         // `Suspended → Active<'a>` re-typing is unconditionally sound; the child
         // slot's `S`/`S::Resumed` size/alignment match is enforced by
         // `resume_child_slot_in_place`; the remaining fields carry no `Rf`.
