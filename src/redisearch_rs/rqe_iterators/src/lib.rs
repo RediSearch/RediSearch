@@ -36,6 +36,7 @@ pub mod boxed;
 pub mod c2rust;
 mod composite;
 pub mod config;
+pub mod constant_bound;
 pub mod deferred;
 pub mod empty;
 pub mod expiration_checker;
@@ -73,6 +74,7 @@ pub use boxed::{
     TypeErasedRQEIterator, TypeErasedRQESuspendedIterator,
 };
 pub use config::IteratorsConfig;
+pub use constant_bound::ConstantBound;
 pub use empty::Empty;
 pub use expiration_checker::{ExpirationChecker, FieldExpirationChecker, NoOpChecker};
 pub use geo_shape::{GeoShape, MemTracker, NoTracker};
@@ -505,6 +507,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -527,6 +533,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over the entries of the numeric index at the given field index whose value
     /// matches `filter`.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_numeric_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -544,6 +554,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// stores them in `gf.numericFilters` (owned by `*gf`, freed by `GeoFilter_Free`).
     /// The disk path then runs each range through the numeric machinery and
     /// post-filters survivors by true great-circle distance.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_geo_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,

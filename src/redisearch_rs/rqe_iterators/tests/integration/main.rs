@@ -10,6 +10,7 @@
 mod utils;
 
 mod c2rust;
+mod constant_bound;
 mod contract_checker;
 mod deferred;
 mod empty;
