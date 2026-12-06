@@ -305,11 +305,18 @@ jobs:
 
           test_runner = config['env']
           # Rust LTO test builds need more memory per core than the default runner.
+          lto_test_instance_types = {
+              # Alpine's LTO compile alone took ~115 of the 120-minute step
+              # timeout on the default 4-vCPU arm64 runner.
+              'aarch64': ('-u-arm64-medium', 'm6g.2xlarge'),
+              'x86_64': ('-u-x64-medium', 'r7i.xlarge'),
+          }
+          runner_suffix, instance_type = lto_test_instance_types.get(architecture, (None, None))
           if (os.environ['INPUT_RUST_LTO_TESTS'] == 'true'
-                  and architecture == 'x86_64'
+                  and runner_suffix
                   and config['enable_lto'] == '1'
-                  and test_runner.endswith('-u-x64-medium')):
-              test_runner = [test_runner, 'ghr-ec2-instance-type:r7i.xlarge']
+                  and test_runner.endswith(runner_suffix)):
+              test_runner = [test_runner, f'ghr-ec2-instance-type:{instance_type}']
 
           # Output individual configuration values
           print(f"Generated configuration: {config}")
