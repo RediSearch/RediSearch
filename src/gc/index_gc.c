@@ -45,7 +45,9 @@ void IndexGC_TakeDeferredDeletes(IndexGC *gc, IndexSpec *sp) {
 
 static size_t runIntervalSec(void) {
   const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-  return threadPolicyEnabled() ? settings->threadGcRunIntervalSec : settings->forkGcRunIntervalSec;
+  return threadPolicyEnabled()
+             ? settings->threadGcRunIntervalSec
+             : __atomic_load_n(&settings->forkGcRunIntervalSec, __ATOMIC_RELAXED);
 }
 
 // Whether a scheduled cycle should wait for more deletions; under THREAD the wait grows with the
@@ -53,7 +55,7 @@ static size_t runIntervalSec(void) {
 static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
   const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
   if (!threadPolicyEnabled()) {
-    return deleted < settings->forkGcCleanThreshold;
+    return deleted < __atomic_load_n(&settings->forkGcCleanThreshold, __ATOMIC_RELAXED);
   }
   const size_t ppm = settings->gcCleanRatioPpm;
   if (deleted < settings->threadGcCleanThreshold || !ppm) {

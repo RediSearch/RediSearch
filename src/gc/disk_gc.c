@@ -108,8 +108,10 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   size_t num_deletes = atomic_load(&gc->deletesFromLastRun);
   size_t num_updates = atomic_load(&gc->updatesFromLastRun);
   size_t num_changes = num_writes + num_deletes + num_updates;
+  const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
+  const size_t threshold = __atomic_load_n(&settings->forkGcCleanThreshold, __ATOMIC_RELAXED);
   if (!g_diskGcDisabled && sp->diskSpec && !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec) &&
-      (forced || num_changes >= RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold)) {
+      (forced || num_changes >= threshold)) {
     // Reset counters before running GC
     atomic_fetch_sub(&gc->writesFromLastRun, num_writes);
     atomic_fetch_sub(&gc->deletesFromLastRun, num_deletes);
@@ -144,7 +146,7 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
       }
     }
 
-    gc->intervalSec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
+    gc->intervalSec = __atomic_load_n(&settings->forkGcRunIntervalSec, __ATOMIC_RELAXED);
   } else if (forced && forced->compactAll) {
     forced->outcome = GC_FORCED_RUN_COMPACT_ALL_INCOMPLETE;
   }
@@ -265,7 +267,8 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
       .logicallyDeleted = 0,
   };
   recordLogicalDeletes(gc, (size_t)restoredDeletes);
-  gc->intervalSec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
+  const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
+  gc->intervalSec = __atomic_load_n(&settings->forkGcRunIntervalSec, __ATOMIC_RELAXED);
 
   callbacks->onTerm = onTerminateCb;
   callbacks->periodicCallback = periodicCb;
