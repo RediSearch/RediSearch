@@ -150,7 +150,7 @@ TEST_F(DiskGCSchedulingTest, SettingsAreCapturedWhenThePassIsQueued) {
   EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
   settings().forkGcRunIntervalSec = 2;
   settings().forkGcCleanThreshold = 1;
-  EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 2000);
   callbacks.onDelete(gc);
   ASSERT_TRUE(callbacks.periodicCallback(gc, nullptr));
   EXPECT_EQ(runs, 0u);

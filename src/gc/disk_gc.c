@@ -286,8 +286,9 @@ static void prepareRunCb(void *gcCtx) {
 }
 
 static long long getIntervalMsCb(void *gcCtx) {
-  const DiskGC *gc = gcCtx;
-  return GC_IntervalSecToMs(MIN(DISK_GC_CHECK_INTERVAL_SEC, gc->ageIntervalSec));
+  (void)gcCtx;
+  const size_t ageIntervalSec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
+  return GC_IntervalSecToMs(MIN(DISK_GC_CHECK_INTERVAL_SEC, ageIntervalSec));
 }
 
 DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {

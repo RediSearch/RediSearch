@@ -128,6 +128,7 @@ typedef struct GCCallbacks {
   void (*onWrite)(void* ctx);
   void (*onUpdate)(void* ctx);
   void (*onTerm)(void* ctx);
+  // For disk GC, called on the main thread to arm the timer.
   long long (*getIntervalMs)(void* ctx);
   void (*getStats)(void* gcCtx, InfoGCStats* out);
 } GCCallbacks;
@@ -136,8 +137,7 @@ typedef struct GCContext {
   void* gcCtx;
   GCCallbacks callbacks;
   RedisModuleTimerID timerID;  // a live timer, or 0. Never a sentinel. Guarded by the GIL
-  // Captured by the pass that posted the re-arm; a queued GC_FORCEINVOKE can overwrite the
-  // GC's retryIntervalMs before the one-shot drains, so it is not re-read there.
+  // RAM GC publishes its next interval with the worker's re-arm callback.
   long long pendingIntervalMs;
   // Main thread only in the real path; the atomic covers the RS_IsMock fallback, where the GC
   // thread clears it. A bit set so a bit added later can be tested against RUN_PENDING in one

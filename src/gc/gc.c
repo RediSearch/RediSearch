@@ -163,7 +163,8 @@ static void GCDebugTask_Finish(GCDebugTask *task) {
 static void rearmOneShotCb(void* data) {
   GCContext* gc = data;
   RS_AtomicUintFetchAndRelaxed(&gc->schedFlags, ~(unsigned)GC_SCHED_RUN_PENDING);
-  if (GCContext_ArmTimerIn(gc, gc->pendingIntervalMs)) {
+  const long long interval = gc->diskGC ? gc->callbacks.getIntervalMs(gc->gcCtx) : gc->pendingIntervalMs;
+  if (GCContext_ArmTimerIn(gc, interval)) {
     IncrementGCTimerArmFromOneShot();
   }
 }
@@ -197,7 +198,9 @@ static void runPass(GCContext* gc, GCDebugTask *task) {
       }
       return;
     }
-    gc->pendingIntervalMs = gc->callbacks.getIntervalMs(gc->gcCtx);
+    if (!gc->diskGC) {
+      gc->pendingIntervalMs = gc->callbacks.getIntervalMs(gc->gcCtx);
+    }
 
     // Test hook (ENABLE_ASSERT): park with the pass over but the re-arm not yet posted -- the
     // window a drop can overtake, where RUN_PENDING is held by a run that no longer exists.
