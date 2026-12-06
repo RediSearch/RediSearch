@@ -34,7 +34,7 @@ on:
       options:
         type: string
         default: coordinator,standalone,unit-tests,rejson,fail-fast
-        description: 'Comma-separated list of options: coordinator, standalone, unit-tests, rejson, fail-fast, coverage, sanitize, ubsan, skip-tests'
+        description: 'Comma-separated list of options: coordinator, standalone, unit-tests, rejson, fail-fast, coverage, sanitize, ubsan, tsan, skip-tests'
       ubsan:
         description: 'Run selected C/C++ unit tests under alignment UBSan'
         type: boolean
@@ -129,9 +129,10 @@ jobs:
       include-coverage: ${{ contains(inputs.options, 'coverage') }}
       include-sanitize: ${{ contains(inputs.options, 'sanitize') }}
       include-ubsan: ${{ contains(inputs.options, 'ubsan') || inputs.ubsan == true }}
+      include-tsan: ${{ contains(inputs.options, 'tsan') }}
       separate-coordinator-job: ${{ inputs.separate-coordinator-job }}
 
-  # Unified test matrix - includes Linux and macOS platforms, plus optional coverage, sanitize, and intel
+  # Unified test matrix - includes Linux and macOS platforms, plus optional coverage, sanitize, tsan, and intel
   test-matrix:
     name: ${{ matrix.job-type == 'test' && format('{0} ({1})', matrix.platform, matrix.architecture) || format('{0} ({1})', matrix.job-type, matrix.architecture) }}${{ matrix.test-mode == 'standalone' && ' (Standalone)' || (matrix.test-mode == 'coordinator' && ' (Coordinator-only)' || '') }}
     needs: [generate-matrix]
@@ -156,11 +157,11 @@ jobs:
       # even if another test option is present through defaults or manual input.
       coordinator: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'coordinator') || inputs.cluster == true) && (matrix.test-mode == 'coordinator' || matrix.test-mode == 'all') }}
       standalone: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'standalone') || inputs.standalone == true) && (matrix.test-mode == 'standalone' || matrix.test-mode == 'all') }}
-      unit-tests: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'unit-tests') || inputs.unit-tests == true) && matrix.test-mode != 'coordinator' }}
+      unit-tests: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'unit-tests') || inputs.unit-tests == true) && matrix.test-mode != 'coordinator' && matrix.job-type != 'tsan' }}
       rust-unit-tests: ${{ matrix.job-type != 'ubsan' }}
       unit-test-filter: ${{ matrix.job-type == 'ubsan' && inputs.ubsan-unit-test-filter || '' }}
       test-config: ${{ fromJson(inputs.job-test-config || '{}')[matrix.job-type] || inputs.test-config }}
       coverage: ${{ matrix.job-type == 'coverage' }}
-      san: ${{ matrix.job-type == 'sanitize' && 'address' || matrix.job-type == 'ubsan' && 'alignment' || '' }}
+      san: ${{ matrix.job-type == 'sanitize' && 'address' || matrix.job-type == 'ubsan' && 'alignment' || matrix.job-type == 'tsan' && 'thread' || '' }}
       fail-fast: ${{ contains(inputs.options, 'fail-fast') || inputs.fail-fast == true }}
       skip-tests: ${{ contains(inputs.options, 'skip-tests') }}

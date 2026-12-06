@@ -203,6 +203,10 @@ setup_sanitizer() {
 				fi
 			fi
 		fi
+	elif [[ $SAN == thread ]]; then
+		# Reports go to files so sbin/memcheck-summary can fail the run on any unsuppressed race.
+		# exitcode=0 keeps a report from changing redis-server's exit status mid-run.
+		export TSAN_OPTIONS="suppressions=$ROOT/tests/memcheck/tsan.supp:log_path=$HERE/logs/tsan.log:history_size=4:exitcode=0:report_signal_unsafe=0"
 	fi
 }
 

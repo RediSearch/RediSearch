@@ -66,6 +66,18 @@ sanitizer_summary() {
 	# whitelist that goes stale.
 	TYPE="memory errors" sanitizer_check "ERROR: AddressSanitizer"
 	TYPE="signal 11" sanitizer_check "caught signal 11"
+	tsan_check
+}
+
+# ThreadSanitizer writes tsan.log.<pid> (see TSAN_OPTIONS in tests/pytests/runtests.sh).
+tsan_check() {
+	if grep -l "WARNING: ThreadSanitizer" $logdir/tsan.log* &> /dev/null; then
+		echo
+		echo "${LIGHTRED}### Sanitizer: data races detected:${RED}"
+		grep -l "WARNING: ThreadSanitizer" $logdir/tsan.log*
+		echo "${NOCOLOR}"
+		E=1
+	fi
 }
 
 # RLTest has the sanitizer write each process's reports to its own log instead of

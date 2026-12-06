@@ -280,7 +280,7 @@ jobs:
         # We also remove invalid characters from the name.
         id: artifact-names
         env:
-          SAN_LABEL: ${{ inputs.san == 'address' && 'sanitizer' || '' }}
+          SAN_LABEL: ${{ inputs.san == 'address' && 'sanitizer' || inputs.san == 'thread' && 'tsan' || '' }}
           COV_LABEL: ${{ inputs.coverage && 'coverage test' || '' }}
           PLATFORM: ${{ needs.get-config.outputs.container || needs.get-config.outputs.env }}
           ARCH: ${{ runner.arch }}
