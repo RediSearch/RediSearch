@@ -20,11 +20,11 @@ use ref_mode::{Active, Ref, Suspended};
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
 
 use crate::{
-    Empty, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SEARCH_ENTERPRISE_ITERATORS, SkipToOutcome,
+    Empty, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SEARCH_ENTERPRISE_ITERATORS, SkipToOutcome,
     profile_print::{ProfilePrint, ProfilePrintCtx},
 };
-use crate::{IteratorType, QueryError, RQEIteratorPrintable};
+use crate::{IteratorType, QueryError, TypeErasedRQEIterator, TypeErasedRQESuspendedIterator};
 
 /// An iterator that yields all ids within a given range, from 1 to max id
 /// (inclusive) in an index.
@@ -170,13 +170,6 @@ impl<'index> RQEIterator<'index> for Wildcard<'index> {
         self.past_end
     }
 
-    fn revalidate(
-        &mut self,
-        _spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        Ok(RQEValidateStatus::Ok)
-    }
-
     #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::Wildcard
@@ -261,7 +254,7 @@ impl<'index> WildcardIterator<'index> for crate::c2rust::CRQEIterator {}
 
 impl<'index> WildcardIterator<'index> for Box<dyn WildcardIterator<'index> + 'index> {}
 
-/// A [`TypeErasedRQEIterator`](crate::TypeErasedRQEIterator) may wrap a wildcard
+/// A [`TypeErasedRQEIterator`] may wrap a wildcard
 /// iterator, but — as with [`CRQEIterator`](crate::c2rust::CRQEIterator) — that
 /// cannot be verified statically once the concrete type is erased.
 ///
@@ -270,7 +263,7 @@ impl<'index> WildcardIterator<'index> for Box<dyn WildcardIterator<'index> + 'in
 /// [`OptionalOptimized`](crate::optional_optimized::OptionalOptimized)) can hold
 /// a type-erased one, which is what the suspend/resume path needs in order to
 /// dispatch the base's own `suspend`/`resume` through its vtable.
-impl<'index> WildcardIterator<'index> for crate::TypeErasedRQEIterator<'index> {}
+impl<'index> WildcardIterator<'index> for TypeErasedRQEIterator<'index> {}
 
 /// The result of [`new_wildcard_iterator`], representing the different kinds of
 /// wildcard iterators that can be created depending on the index configuration.
@@ -389,13 +382,6 @@ impl<'index> RQEIterator<'index> for OptimizedWildcard<'index> {
         delegate_rqe_iterator!(self, at_eof)
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        delegate_rqe_iterator!(self, revalidate, spec)
-    }
-
     #[inline(always)]
     fn type_(&self) -> IteratorType {
         delegate_rqe_iterator!(self, type_)
@@ -408,7 +394,7 @@ impl<'index> RQEIterator<'index> for OptimizedWildcard<'index> {
 
 impl<'index> WildcardIterator<'index> for OptimizedWildcard<'index> {}
 
-impl crate::profile_print::ProfilePrint for OptimizedWildcard<'_> {
+impl<Rf: Ref> crate::profile_print::ProfilePrint for RawOptimizedWildcard<'_, Rf> {
     fn print_profile(
         &self,
         map: &mut redis_reply::MapBuilder<'_>,
@@ -555,8 +541,7 @@ impl<'query> RQESuspendedIterator<'query> for OptimizedWildcardSuspended<'query>
         // correspondence and per-arm layout identity are invariant 1's const
         // proof above). The arm's own `resume` owns the abort decision — the
         // garbage collector may have nulled out or replaced `existingDocs` — so
-        // it is stated in exactly one place, shared with the arm's legacy
-        // `revalidate`.
+        // it is stated in exactly one place.
         //
         // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
         // initialised, exclusively owned); the `&mut` borrow is confined to the
@@ -653,13 +638,6 @@ impl<'index> RQEIterator<'index> for NewWildcardIterator<'index> {
 
     fn at_eof(&self) -> bool {
         delegate_wildcard_iterator!(self, at_eof)
-    }
-
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        delegate_wildcard_iterator!(self, revalidate, spec)
     }
 
     #[inline(always)]
@@ -936,7 +914,7 @@ pub unsafe fn new_wildcard_iterator_on_disk<'index>(
     // cause; we just fall back to an empty iterator so the query aborts via the
     // existing `QueryError_HasError` check rather than returning empty results.
     match enterprise_iters_api.new_wildcard_on_disk(disk_spec, weight, view, status) {
-        Ok(it) => NewWildcardIterator::Disk(it),
+        Ok(it) => NewWildcardIterator::Disk(DiskWildcardIterator(it)),
         Err(err) => {
             tracing::warn!(
                 "Failed to create a disk wildcard iterator ({err}); falling back to empty iterator."
@@ -1031,16 +1009,92 @@ pub unsafe fn new_wildcard_iterator<'index>(
 
 /// A wildcard iterator backed by an enterprise disk index iterator.
 ///
-/// This is a thin wrapper around a [`Box<dyn RQEIterator>`] provided by
+/// This is a thin wrapper around a [`TypeErasedRQEIterator`] provided by
 /// [`SEARCH_ENTERPRISE_ITERATORS`] that implements [`WildcardIterator`],
 /// allowing disk-based wildcard queries to be used interchangeably with
 /// in-memory ones.
-pub type DiskWildcardIterator<'index> = Box<dyn RQEIteratorPrintable<'index> + 'index>;
+#[repr(transparent)]
+pub struct DiskWildcardIterator<'index>(TypeErasedRQEIterator<'index>);
+
+impl<'index> DiskWildcardIterator<'index> {
+    /// Wrap an iterator from the enterprise backend.
+    pub const fn new(inner: TypeErasedRQEIterator<'index>) -> Self {
+        Self(inner)
+    }
+}
+
+impl<'index> RQEIterator<'index> for DiskWildcardIterator<'index> {
+    fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
+        self.0.current()
+    }
+
+    fn read(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        self.0.read()
+    }
+
+    fn skip_to(
+        &mut self,
+        doc_id: DocId,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        self.0.skip_to(doc_id)
+    }
+
+    fn rewind(&mut self) {
+        self.0.rewind()
+    }
+
+    fn num_estimated(&self) -> usize {
+        self.0.num_estimated()
+    }
+
+    fn last_doc_id(&self) -> DocId {
+        self.0.last_doc_id()
+    }
+
+    fn at_eof(&self) -> bool {
+        self.0.at_eof()
+    }
+
+    #[inline(always)]
+    fn type_(&self) -> IteratorType {
+        self.0.type_()
+    }
+
+    fn intersection_sort_weight(&self, prioritize_union_children: bool) -> f64 {
+        self.0.intersection_sort_weight(prioritize_union_children)
+    }
+
+    fn reports_score_bounds(&self) -> bool {
+        self.0.reports_score_bounds()
+    }
+
+    fn current_max_score(&self) -> f64 {
+        self.0.current_max_score()
+    }
+
+    fn current_block_bound(&self) -> Option<crate::score_bound::BlockBound> {
+        self.0.current_block_bound()
+    }
+
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        self.0.read_with_threshold(min_competitive_score)
+    }
+}
+
+/// Prints the enterprise backend iterator's own profile.
+impl ProfilePrint for DiskWildcardIterator<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        self.0.print_profile(map, ctx);
+    }
+}
 
 /// [`DiskWildcardIterator`] matches all documents on the disk index.
 impl<'index> WildcardIterator<'index> for DiskWildcardIterator<'index> {}
 
-impl ProfilePrint for Wildcard<'_> {
+impl<'query, Rf: Ref> ProfilePrint for RawWildcard<'query, Rf> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         ctx.print_leaf(c"WILDCARD", map);
     }
@@ -1057,27 +1111,26 @@ impl ProfilePrint for NewWildcardIterator<'_> {
     }
 }
 
-/// The [`RQEIteratorBoxed::Suspended`] form of [`DiskWildcardIterator`]: a newtype over the exact
-/// type it aliases, so suspending is a wrap of the same allocation.
+/// The [`RQEIteratorBoxed::Suspended`] form of [`DiskWildcardIterator`]: the
+/// backend iterator's own suspended form, so what the backend may touch while
+/// suspended is governed by the [`RQEIteratorBoxed::Suspended`] invariant,
+/// upheld by the backend's [`RQEIteratorBoxed::suspend`].
 ///
-/// This is the one suspended form that breaks the [`RQEIteratorBoxed::Suspended`] invariant: the
-/// backend is opaque and is not told it is suspended, so any reference it keeps into the disk spec
-/// stays live while the lock is released. Until the backend suspends itself, soundness rests on
-/// the contract of [`new_wildcard_on_disk`](crate::SearchEnterpriseIterators::new_wildcard_on_disk).
-///
-/// That borrow is kept as `'query`. Erasing it to `'static` would let safe code drop the disk spec
-/// while the iterator is suspended, then run the backend's destructor against dangling borrows.
+/// `'query` is the backend's borrow of the disk spec. Erasing it to `'static`
+/// would let safe code drop the disk spec and then the suspended box, running
+/// the backend's destructor against dangling borrows.
 #[repr(transparent)]
-pub struct DiskWildcardSuspended<'query>(pub(crate) Box<dyn RQEIteratorPrintable<'query> + 'query>);
+pub struct DiskWildcardSuspended<'query>(pub(crate) TypeErasedRQESuspendedIterator<'query>);
 
 impl<'index> RQEIteratorBoxed<'index> for DiskWildcardIterator<'index> {
     type Suspended = DiskWildcardSuspended<'index>;
 
     fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `DiskWildcardSuspended<'index>` is `#[repr(transparent)]` over exactly
-        // `DiskWildcardIterator<'index>`.
-        unsafe { Box::from_raw(raw as *mut DiskWildcardSuspended<'index>) }
+        // In place, so a pointer the owner holds into this box stays valid
+        // across the cycle.
+        crate::boxed::transition_in_place(self, |DiskWildcardIterator(inner)| {
+            DiskWildcardSuspended(crate::boxed::RQEDynIterator::suspend(inner.0))
+        })
     }
 }
 
@@ -1094,33 +1147,35 @@ impl<'query> RQESuspendedIterator<'query> for DiskWildcardSuspended<'query> {
     where
         'query: 'a,
     {
-        let raw = Box::into_raw(self);
-        // SAFETY: unwraps the `#[repr(transparent)]` newtype and shortens the trait object's
-        // lifetime from `'query` to `'a`, which variance does not allow because the trait is
-        // invariant in it. `'query: 'a`, so every borrow the iterator holds outlives `'a`.
-        //
-        // This is NOT sound for every `DiskWildcardIterator`: safe code can box any iterator as
-        // one, and an iterator holding a `'query`-typed sink outside the box (e.g. a
-        // `&'query mut Vec<&'query RLookupKey>` it fills on drop) would receive data that only
-        // lives for `'a`, such as a key pushed into `current().metrics`. It holds for the
-        // iterators the disk backend returns, which have no such sink. Known gap, to be closed
-        // by resuming through the backend's own suspended form instead of retyping it.
-        let mut active = unsafe { Box::from_raw(raw as *mut DiskWildcardIterator<'a>) };
-        Ok(match active.revalidate(spec)? {
-            RQEValidateStatus::Ok => ResumeOutcome::Ok(active),
-            RQEValidateStatus::Moved { .. } => ResumeOutcome::Moved(active),
-            RQEValidateStatus::Aborted => ResumeOutcome::Aborted,
+        // In place, as on suspend.
+        crate::boxed::resume_in_place(self, |DiskWildcardSuspended(inner)| {
+            Ok(inner.0.resume(spec)?.map(DiskWildcardIterator))
         })
     }
 
     fn last_doc_id(&self) -> DocId {
-        // Lock released: relies on the cached-state contract of
-        // `SearchEnterpriseIterators::new_wildcard_on_disk`.
-        RQEIterator::last_doc_id(&*self.0)
+        RQESuspendedIterator::last_doc_id(&self.0)
     }
 
     fn num_estimated(&self) -> usize {
-        // See `last_doc_id`.
-        RQEIterator::num_estimated(&*self.0)
+        RQESuspendedIterator::num_estimated(&self.0)
+    }
+}
+
+/// Prints the enterprise backend iterator's own profile.
+impl ProfilePrint for DiskWildcardSuspended<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        self.0.print_profile(map, ctx);
+    }
+}
+
+impl ProfilePrint for NewWildcardSuspended<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        match self {
+            Self::NotOptimized(it) => it.print_profile(map, ctx),
+            Self::Optimized(it) => it.print_profile(map, ctx),
+            Self::Empty(it) => it.print_profile(map, ctx),
+            Self::Disk(it) => it.print_profile(map, ctx),
+        }
     }
 }

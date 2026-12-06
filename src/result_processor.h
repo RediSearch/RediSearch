@@ -67,7 +67,7 @@ typedef enum {
   RP_FILTER,
   RP_PROFILE,
   RP_NETWORK,
-  RP_METRICS,
+  RP_YIELDED_VALUES_LOADER,
   RP_KEY_NAME_LOADER,
   RP_MAX_SCORE_NORMALIZER,
   RP_VECTOR_NORMALIZER,
@@ -91,6 +91,12 @@ struct RLookup;
 // into result_processor_rs.h which is included above.
 
 QueryIterator *QITR_GetRootFilter(QueryProcessingCtx *it);
+/**
+ * Suspend the root query iterator of this pipeline before its spec lock is released. A no-op
+ * when the pipeline has no `RP_INDEX` root (coordinator pipelines), reads a disk spec, or the
+ * next unlock will not release the lock.
+ */
+void QITR_SuspendRootIterator(QueryProcessingCtx *qctx);
 void QITR_PushRP(QueryProcessingCtx *it, struct ResultProcessor *rp);
 void QITR_FreeChain(QueryProcessingCtx *qitr);
 
@@ -213,7 +219,7 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
                               const ScoringFunctionArgs *fnargs,
                               const RLookupKey *rlk);
 
-ResultProcessor *RPMetricsLoader_New();
+ResultProcessor *RPYieldedValuesLoader_New();
 
 /** Functions abstracting the sortmap. Hides the bitwise logic */
 #define SORTASCMAP_INIT 0xFFFFFFFFFFFFFFFF
@@ -385,6 +391,12 @@ void RPDepleter_StartDepletion(ResultProcessor *depleter);
 * @return The depletion time in nanoseconds
 */
 rs_wall_clock_ns_t RPDepleter_GetDepletionTime(const ResultProcessor *depleter);
+
+/**
+ * The upstream's final return code for a depleter (RP_DEPLETER or RP_SAFE_DEPLETER). Valid once
+ * its depletion is over and before its rows are first read.
+ */
+RPStatus RPDepleter_GetReturnCode(const ResultProcessor *depleter);
 
 /**
  * Triggers depletion for all depleters in the array.

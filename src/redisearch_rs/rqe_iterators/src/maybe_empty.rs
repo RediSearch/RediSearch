@@ -17,7 +17,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place},
     empty::Empty,
 };
@@ -49,6 +49,17 @@ const _: () = {
     assert!(align_of::<MaybeEmpty<AChild>>() == align_of::<MaybeEmpty<SChild>>());
 };
 
+impl<I> MaybeEmpty<I> {
+    /// Get a ref to child iterator, if any.
+    #[inline(always)]
+    pub const fn as_ref(&self) -> Option<&I> {
+        match &self.0 {
+            MaybeEmptyOption::None(_) => None,
+            MaybeEmptyOption::Some(it) => Some(it),
+        }
+    }
+}
+
 impl<'index, I> MaybeEmpty<I>
 where
     I: RQEIterator<'index>,
@@ -65,15 +76,6 @@ where
         Self(MaybeEmptyOption::None(Empty))
     }
 
-    /// Get a ref to child iterator, if any.
-    #[inline(always)]
-    pub const fn as_ref(&self) -> Option<&I> {
-        match &self.0 {
-            MaybeEmptyOption::None(_) => None,
-            MaybeEmptyOption::Some(it) => Some(it),
-        }
-    }
-
     /// Transform the inner iterator (if present) into a new type.
     pub fn map<'b, J>(self, f: impl FnOnce(I) -> J) -> MaybeEmpty<J>
     where
@@ -83,14 +85,6 @@ where
             MaybeEmptyOption::None(_) => MaybeEmpty(MaybeEmptyOption::None(Empty)),
             MaybeEmptyOption::Some(it) => MaybeEmpty(MaybeEmptyOption::Some(f(it))),
         }
-    }
-
-    /// Consume the iterator, if there is any, and return if so.
-    pub fn take_iterator(&mut self) -> Option<I> {
-        if let MaybeEmptyOption::Some(iterator) = std::mem::take(&mut self.0) {
-            return Some(iterator);
-        }
-        None
     }
 }
 
@@ -108,12 +102,6 @@ where
 enum MaybeEmptyOption<I> {
     None(Empty),
     Some(I),
-}
-
-impl<I> Default for MaybeEmptyOption<I> {
-    fn default() -> Self {
-        MaybeEmptyOption::None(Empty)
-    }
 }
 
 impl<'index, I> RQEIterator<'index> for MaybeEmpty<I>
@@ -144,17 +132,6 @@ where
         match &mut self.0 {
             MaybeEmptyOption::None(empty) => empty.skip_to(doc_id),
             MaybeEmptyOption::Some(it) => it.skip_to(doc_id),
-        }
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        match &mut self.0 {
-            MaybeEmptyOption::None(empty) => empty.revalidate(spec),
-            MaybeEmptyOption::Some(it) => it.revalidate(spec),
         }
     }
 
@@ -386,10 +363,23 @@ where
 
     fn num_estimated(&self) -> usize {
         match &self.0 {
-            // Empty is its own suspended counterpart; disambiguate against
-            // `RQEIterator::num_estimated`.
-            MaybeEmptyOption::None(empty) => RQESuspendedIterator::num_estimated(empty),
-            MaybeEmptyOption::Some(child) => S::num_estimated(child),
+            MaybeEmptyOption::None(empty) => <Empty as RQESuspendedIterator>::num_estimated(empty),
+            MaybeEmptyOption::Some(child) => <S as RQESuspendedIterator>::num_estimated(child),
+        }
+    }
+}
+
+// `MaybeEmpty` is a transparent child holder: it prints as whichever iterator it
+// holds, so composites enumerating their children report the real child type.
+impl<I: crate::profile_print::ProfilePrint> crate::profile_print::ProfilePrint for MaybeEmpty<I> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.print_profile(map, ctx),
+            MaybeEmptyOption::Some(child) => child.print_profile(map, ctx),
         }
     }
 }

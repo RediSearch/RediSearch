@@ -13,7 +13,7 @@ use std::ptr::NonNull;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     id_list::{IdList, RawIdList, SuspendedIdList},
     interop::RQEIteratorWrapper,
     metric_lazy::{MetricLazySortedById, MetricLazySortedByScore},
@@ -96,24 +96,24 @@ impl<'query, Rf: Ref, const SORTED_BY_ID: bool> RawMetric<'query, Rf, SORTED_BY_
 }
 
 #[inline(always)]
-fn set_result_metrics(result: &mut RSIndexResult, val: f64, key: *mut RLookupKey<'_>) {
+fn set_yielded_value(result: &mut RSIndexResult, val: f64, key: *mut RLookupKey<'_>) {
     if let Some(num) = result.as_numeric_mut() {
         *num = val;
     } else {
         panic!("Result is not numeric");
     }
 
-    let metrics = result.metrics_mut();
-    metrics.reset();
+    let values = result.yielded_values_mut();
+    values.reset();
     if key.is_null() {
-        metrics.push_without_key(val);
+        values.push_without_key(val);
     } else {
-        // The metrics vector types the key the way C sees it: the header
+        // `YieldedValues` types the key the way C sees it: the header
         // `RLookupKey` is exported under, which is this key's first field.
         //
         // SAFETY: `key` is non-null per the check above, and a valid `RLookupKey`
         // pointer that outlives this result (upheld by callers in `read` and `skip_to`).
-        metrics.push_with_key(unsafe { &*key.cast::<ffi::RLookupKey>() }, val);
+        values.push_with_key(unsafe { &*key.cast::<ffi::RLookupKey>() }, val);
     };
 }
 
@@ -181,14 +181,16 @@ impl<'index, const SORTED_BY_ID: bool> Metric<'index, SORTED_BY_ID> {
         unsafe { self.key_handle.set(key_handle) };
     }
 
-    /// Get the metric type used by this iterator.
-    pub const fn metric_type(&self) -> MetricType {
-        self.type_
-    }
-
     /// Return a mutable reference to the key for this metric iterator.
     pub const fn key_mut_ref(&mut self) -> &mut *mut RLookupKey<'index> {
         &mut self.own_key
+    }
+}
+
+impl<'query, Rf: Ref, const SORTED_BY_ID: bool> RawMetric<'query, Rf, SORTED_BY_ID> {
+    /// Get the metric type used by this iterator.
+    pub const fn metric_type(&self) -> MetricType {
+        self.type_
     }
 }
 
@@ -207,7 +209,7 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
         };
         let val = self.metric_data[offset - 1];
 
-        set_result_metrics(result, val, self.own_key);
+        set_yielded_value(result, val, self.own_key);
         Ok(Some(result))
     }
 
@@ -223,7 +225,7 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
             .base
             .current()
             .expect("The underlying ID list skipped successfully, so it shouldn't be at EOF");
-        set_result_metrics(current, val, self.own_key);
+        set_yielded_value(current, val, self.own_key);
         let outcome = if found {
             SkipToOutcome::Found(current)
         } else {
@@ -254,14 +256,6 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        self.base.revalidate(spec)
-    }
-
-    #[inline(always)]
     fn type_(&self) -> IteratorType {
         if SORTED_BY_ID {
             IteratorType::MetricSortedById
@@ -275,7 +269,9 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
     }
 }
 
-impl<const SORTED_BY_ID: bool> ProfilePrint for Metric<'_, SORTED_BY_ID> {
+impl<'query, Rf: Ref, const SORTED_BY_ID: bool> ProfilePrint
+    for RawMetric<'query, Rf, SORTED_BY_ID>
+{
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         let metric_type = self.metric_type();
 
@@ -446,7 +442,7 @@ impl<'query, const SORTED_BY_ID: bool> RQESuspendedIterator<'query>
     }
 
     fn num_estimated(&self) -> usize {
-        self._num_estimated()
+        self.base.num_estimated()
     }
 }
 
@@ -500,31 +496,31 @@ pub unsafe fn own_key_ref<'index>(
 
     match iterator_type {
         IteratorType::MetricSortedById => {
-            // SAFETY: safe thanks to 1 + 2.
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
             let wrapper =
                 unsafe { RQEIteratorWrapper::<MetricSortedById>::mut_ref_from_header_ptr(header) };
-            NonNull::from(wrapper.inner.key_mut_ref())
+            NonNull::from(wrapper.inner_mut().key_mut_ref())
         }
         IteratorType::MetricSortedByScore => {
-            // SAFETY: safe thanks to 1 + 2.
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
             let wrapper = unsafe {
                 RQEIteratorWrapper::<MetricSortedByScore>::mut_ref_from_header_ptr(header)
             };
-            NonNull::from(wrapper.inner.key_mut_ref())
+            NonNull::from(wrapper.inner_mut().key_mut_ref())
         }
         IteratorType::MetricLazySortedById => {
-            // SAFETY: safe thanks to 1 + 2.
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
             let wrapper = unsafe {
                 RQEIteratorWrapper::<MetricLazySortedById>::mut_ref_from_header_ptr(header)
             };
-            NonNull::from(wrapper.inner.key_mut_ref())
+            NonNull::from(wrapper.inner_mut().key_mut_ref())
         }
         IteratorType::MetricLazySortedByScore => {
-            // SAFETY: safe thanks to 1 + 2.
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
             let wrapper = unsafe {
                 RQEIteratorWrapper::<MetricLazySortedByScore>::mut_ref_from_header_ptr(header)
             };
-            NonNull::from(wrapper.inner.key_mut_ref())
+            NonNull::from(wrapper.inner_mut().key_mut_ref())
         }
         _ => unreachable!(
             "expected a metric iterator, either sorted by ID or Score (metric value): unexpected type: {iterator_type}"
@@ -559,35 +555,39 @@ pub unsafe fn set_key_handle(
 
     match iterator_type {
         IteratorType::MetricSortedById => {
-            // SAFETY: safe thanks to 1 + 2.
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
+            // borrow ends within this call, while 1 keeps the iterator alive.
             let wrapper =
                 unsafe { RQEIteratorWrapper::<MetricSortedById>::mut_ref_from_header_ptr(header) };
             // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
-            unsafe { wrapper.inner.set_handle(handle) };
+            unsafe { wrapper.inner_mut().set_handle(handle) };
         }
         IteratorType::MetricSortedByScore => {
-            // SAFETY: safe thanks to 1 + 2.
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
+            // borrow ends within this call, while 1 keeps the iterator alive.
             let wrapper = unsafe {
                 RQEIteratorWrapper::<MetricSortedByScore>::mut_ref_from_header_ptr(header)
             };
             // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
-            unsafe { wrapper.inner.set_handle(handle) };
+            unsafe { wrapper.inner_mut().set_handle(handle) };
         }
         IteratorType::MetricLazySortedById => {
-            // SAFETY: safe thanks to 1 + 2.
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
+            // borrow ends within this call, while 1 keeps the iterator alive.
             let wrapper = unsafe {
                 RQEIteratorWrapper::<MetricLazySortedById>::mut_ref_from_header_ptr(header)
             };
             // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
-            unsafe { wrapper.inner.set_handle(handle) };
+            unsafe { wrapper.inner_mut().set_handle(handle) };
         }
         IteratorType::MetricLazySortedByScore => {
-            // SAFETY: safe thanks to 1 + 2.
+            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
+            // borrow ends within this call, while 1 keeps the iterator alive.
             let wrapper = unsafe {
                 RQEIteratorWrapper::<MetricLazySortedByScore>::mut_ref_from_header_ptr(header)
             };
             // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
-            unsafe { wrapper.inner.set_handle(handle) };
+            unsafe { wrapper.inner_mut().set_handle(handle) };
         }
         _ => unreachable!(
             "expected a metric iterator, either sorted by ID or Score (metric value): unexpected type: {iterator_type}"

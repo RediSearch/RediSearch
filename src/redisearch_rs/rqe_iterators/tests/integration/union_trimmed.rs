@@ -19,7 +19,7 @@ use rqe_iterators_test_utils::MockContext;
 
 /// Helper: create a vec of boxed MockVec children from doc_id slices.
 /// Each child's `num_estimated` equals the length of its slice.
-fn make_children(slices: &[&[u64]]) -> Vec<Box<dyn RQEIterator<'static>>> {
+fn make_children(slices: &[&[u64]]) -> Vec<TypeErasedRQEIterator<'static>> {
     slices
         .iter()
         .map(|ids| MockVec::new_boxed(ids.to_vec()))
@@ -33,7 +33,7 @@ fn make_children(slices: &[&[u64]]) -> Vec<Box<dyn RQEIterator<'static>>> {
 #[test]
 #[should_panic(expected = "UnionTrimmed requires at least 3 children, got 0")]
 fn new_panics_on_empty() {
-    UnionTrimmed::<Box<dyn RQEIterator<'static>>>::new(vec![], usize::MAX, true);
+    UnionTrimmed::<TypeErasedRQEIterator<'static>>::new(vec![], usize::MAX, true);
 }
 
 #[test]
@@ -276,21 +276,6 @@ fn current_none_after_exhaustion() {
 }
 
 // =============================================================================
-// revalidate()
-// =============================================================================
-
-/// `revalidate` panics.
-#[test]
-#[should_panic(expected = "revalidate is not supported on UnionTrimmed")]
-fn revalidate_panics() {
-    let (children, _data) = create_mock_3([1], [2], [3]);
-    let mut union = ContractChecker::new_unordered(UnionTrimmed::new(children, usize::MAX, true));
-
-    let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-    let _ = union.revalidate(&*mock_ctx.spec_read());
-}
-
-// =============================================================================
 // type_()
 // =============================================================================
 
@@ -521,7 +506,12 @@ fn suspend_covers_children_outside_the_window() {
 
     drop(Box::new(union).suspend());
     for (i, data) in data.iter().enumerate() {
-        assert_eq!(data.drop_count(), 0, "child {i} was dropped while active");
+        assert_eq!(data.drop_count(), 1, "child {i} was not freed exactly once");
+        assert_eq!(
+            data.suspended_drop_count(),
+            1,
+            "child {i} was dropped while active"
+        );
     }
 }
 

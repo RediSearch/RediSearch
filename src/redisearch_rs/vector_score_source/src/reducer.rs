@@ -40,14 +40,13 @@ pub enum NewVectorTopK<'index, E: ExpirationChecker> {
 /// # Safety
 ///
 /// 1. `index` must be valid for `'index`, which outlives the returned iterator.
-/// 2. `query_vector` must satisfy the [`VectorScoreSource`] query-vector length
-///    invariant for `index`.
+/// 2. `query_vector` must satisfy the query-vector requirements of [`VectorScoreSource::new`].
 /// 3. `timeout` must be non-null, remain valid for the returned iterator's lifetime, and satisfy
 ///    the [`VectorScoreSource`] source-transition and serialization contract.
 #[expect(clippy::too_many_arguments)]
 pub unsafe fn new_vector_top_k<'index, E>(
     index: NonNull<VecSimIndex>,
-    query_vector: Vec<u8>,
+    query_vector: &'index [u8],
     query_params: VecSimQueryParams,
     k: usize,
     timeout: *mut QueryRequestLimits,

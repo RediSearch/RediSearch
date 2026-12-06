@@ -19,9 +19,8 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     interop::RQEIteratorWrapper,
-    intersection::Intersection,
     profile_print,
     profile_print::ProfilePrint,
     score_bound::{BlockBound, MinCompetitiveScore},
@@ -66,13 +65,15 @@ pub struct CRQEIterator {
     /// 2. [`Self::header`] is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo` and `ProfileChildren`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren` and
+    ///    `IntersectionSortWeight`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     header: NonNull<QueryIterator>,
-    /// The estimate taken by [`RQEIteratorBoxed::suspend`] and served by
-    /// [`CRQESuspendedIterator`]: once the read lock is released, the C `NumEstimated` callback
-    /// may read index memory that GC has freed.
+    /// The estimate taken by [`CRQEIterator::new`] and served by [`CRQESuspendedIterator`]: once
+    /// the read lock is released, the C `NumEstimated` callback may read index memory that has
+    /// been freed. Taken at construction rather than in [`RQEIteratorBoxed::suspend`], which may
+    /// itself run after the lock was released, mirroring the inverted-index leaves.
     ///
     /// Unused while active; it lives here because both forms must have the same size.
     num_estimated_snapshot: usize,
@@ -149,12 +150,13 @@ impl CRQEIterator {
     /// 2. `header` is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo` and `ProfileChildren`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren` and
+    ///    `IntersectionSortWeight`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     pub unsafe fn new(header: NonNull<QueryIterator>) -> Self {
         // SAFETY: the caller is required to uphold `Self::header` field invariants.
-        let self_ = Self {
+        let mut self_ = Self {
             header,
             num_estimated_snapshot: 0,
         };
@@ -171,6 +173,10 @@ impl CRQEIterator {
             "The `Revalidate` callback is a NULL function pointer"
         );
         debug_assert!(
+            self_.Suspend.is_some(),
+            "The `Suspend` callback is a NULL function pointer"
+        );
+        debug_assert!(
             self_.NumEstimated.is_some(),
             "The `NumEstimated` callback is a NULL function pointer"
         );
@@ -178,6 +184,8 @@ impl CRQEIterator {
             self_.Rewind.is_some(),
             "The `Rewind` callback is a NULL function pointer"
         );
+        // Iterators are built under the read lock, see the field.
+        self_.num_estimated_snapshot = <Self as RQEIterator<'_>>::num_estimated(&self_);
         self_
     }
 
@@ -189,7 +197,8 @@ impl CRQEIterator {
     /// the callback that recurses into their children during profiling.
     pub fn from_rust_leaf<'index, I>(inner: I) -> Self
     where
-        I: RQEIterator<'index> + ProfilePrint + 'index,
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+        I::Suspended: crate::RQESuspendedIterator<'index, Resumed<'index> = I>,
     {
         let ptr = RQEIteratorWrapper::boxed_new(inner);
         // SAFETY: `ptr` is a valid, uniquely-owned `QueryIterator` with all
@@ -314,35 +323,6 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         unsafe { callback(self.header.as_ptr()) };
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<crate::RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // SAFETY: Safe thanks to invariant 3. of [`CRQEIterator::header`].
-        let callback = unsafe { self.Revalidate.unwrap_unchecked() };
-        // SAFETY:
-        // - We have a unique handle over this iterator.
-        // - The C code must guarantee, by constructor, that callbacks
-        //   can be called on types that implement its C iterator API.
-        // - spec.as_mut_ptr() is valid for the duration of this call.
-        let status = unsafe { callback(self.header.as_ptr(), spec.as_mut_ptr()) };
-        #[expect(non_upper_case_globals)]
-        let status = match status {
-            // A timed-out child is reported the same way as one that timed out during a read or a
-            // skip: as an error, which a Rust parent propagates to the root of the tree.
-            ValidateStatus_VALIDATE_TIMEOUT => return Err(RQEIteratorError::Stopped),
-            ValidateStatus_VALIDATE_ABORTED => RQEValidateStatus::Aborted,
-            ValidateStatus_VALIDATE_MOVED => RQEValidateStatus::Moved {
-                current: self.current(),
-            },
-            ValidateStatus_VALIDATE_OK => RQEValidateStatus::Ok,
-            _ => {
-                unreachable!("`Validate` returned an unexpected status, {status}")
-            }
-        };
-        Ok(status)
-    }
-
     fn num_estimated(&self) -> usize {
         // SAFETY: Safe thanks to invariant 3. of [`CRQEIterator::header`].
         let callback = unsafe { self.NumEstimated.unwrap_unchecked() };
@@ -378,80 +358,12 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         self.type_
     }
 
-    fn as_c_iterator(&self) -> Option<&CRQEIterator> {
-        Some(self)
-    }
-
     fn intersection_sort_weight(&self, prioritize_union_children: bool) -> f64 {
-        match self.type_ {
-            IteratorType::Intersect => {
-                // SAFETY:
-                // - `type_ == INTERSECT_ITERATOR` guarantees `self` was produced by
-                //   `RQEIteratorWrapper::boxed_new` with `Intersection<CRQEIterator>` as the
-                //   inner type (`NewIntersectionIterator` is the sole constructor of a C
-                //   wrapped intersection).
-                // - `ref_from_header_ptr` uses the compiler-computed field offset for `inner`
-                //   rather than manual `size_of` arithmetic, making it immune to alignment
-                //   padding between `header` and `inner` in `RQEIteratorWrapper`.
-                // - `as_raw` returns the owning pointer, whose provenance spans the whole
-                //   wrapper; a pointer derived from `&QueryIterator` would cover only the
-                //   header and make the read of `inner` UB.
-                let n = unsafe {
-                    RQEIteratorWrapper::<Intersection<'_, CRQEIterator>>::ref_from_header_ptr(
-                        self.as_raw(),
-                    )
-                    .inner
-                    .num_children()
-                };
-                1.0 / n.max(1) as f64
-            }
-            IteratorType::Union if prioritize_union_children => {
-                // SAFETY:
-                // - `type_ == Union` guarantees `self` was produced by
-                //   `RQEIteratorWrapper::boxed_new_inner` with
-                //   `UnionOpaque<CRQEIterator>` as the inner type
-                //   (`NewUnionIterator` is the sole constructor of a C wrapped union).
-                // - `ref_from_header_ptr` uses the compiler-computed field offset for `inner`
-                //   rather than manual `size_of` arithmetic, making it immune to alignment
-                //   padding between `header` and `inner` in `RQEIteratorWrapper`.
-                // - `as_raw` returns the owning pointer, whose provenance spans the whole
-                //   wrapper; a pointer derived from `&QueryIterator` would cover only the
-                //   header and make the read of `inner` UB.
-                let n = unsafe {
-                    RQEIteratorWrapper::<super::UnionOpaque<'_, CRQEIterator>>::ref_from_header_ptr(
-                        self.as_raw(),
-                    )
-                    .inner
-                    .num_children_active()
-                };
-                n.max(1) as f64
-            }
-            IteratorType::InvIdxNumeric => 1.0,
-            IteratorType::InvIdxTerm => 1.0,
-            IteratorType::InvIdxWildcard => 1.0,
-            IteratorType::InvIdxMissing => 1.0,
-            IteratorType::InvIdxTag => 1.0,
-            IteratorType::Hybrid => 1.0,
-            IteratorType::Union => 1.0,
-            IteratorType::Not => 1.0,
-            IteratorType::NotOptimized => 1.0,
-            IteratorType::Optional => 1.0,
-            IteratorType::OptionalOptimized => 1.0,
-            IteratorType::Wildcard => 1.0,
-            IteratorType::Empty => 1.0,
-            IteratorType::IdListSorted => 1.0,
-            IteratorType::IdListUnsorted => 1.0,
-            IteratorType::MetricSortedById => 1.0,
-            IteratorType::MetricSortedByScore => 1.0,
-            IteratorType::MetricLazySortedById => 1.0,
-            IteratorType::MetricLazySortedByScore => 1.0,
-            IteratorType::Profile => 1.0,
-            IteratorType::Optimus => 1.0,
-            IteratorType::GeoShape => 1.0,
-            IteratorType::Mock => 1.0,
-            IteratorType::SparseVector => 1.0,
-            IteratorType::Max => 1.0,
-        }
+        let Some(callback) = self.IntersectionSortWeight else {
+            return 1.0;
+        };
+        // SAFETY: As in `reports_score_bounds`.
+        unsafe { callback(self.header.as_ptr(), prioritize_union_children) }
     }
 
     fn reports_score_bounds(&self) -> bool {
@@ -599,9 +511,17 @@ impl profile_print::ProfilePrint for CRQEIterator {
 impl<'index> RQEIteratorBoxed<'index> for CRQEIterator {
     type Suspended = CRQESuspendedIterator;
 
-    fn suspend(mut self: Box<Self>) -> Box<Self::Suspended> {
-        // Snapshot while the read lock is still held, see the field.
-        self.num_estimated_snapshot = <Self as RQEIterator<'index>>::num_estimated(&self);
+    /// Forward the suspension to the wrapped iterator's `Suspend` callback, the only way a Rust
+    /// iterator lowered under a [`CRQEIterator`] leaves its active state.
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        // Not `unwrap_unchecked`: iterators built outside this crate are only trusted to install
+        // `Suspend`.
+        let callback = self
+            .Suspend
+            .expect("The `Suspend` callback is a NULL function pointer");
+        // SAFETY: the handle is unique (consumed by value into `self`), and the callback can be
+        // called per invariant 4. of [`CRQEIterator::header`].
+        unsafe { callback(self.header.as_ptr()) };
         // SAFETY: `CRQESuspendedIterator` is `#[repr(transparent)]` over `CRQEIterator`.
         unsafe { Box::from_raw(Box::into_raw(self).cast::<CRQESuspendedIterator>()) }
     }
@@ -609,7 +529,8 @@ impl<'index> RQEIteratorBoxed<'index> for CRQEIterator {
 
 /// The suspended form of a [`CRQEIterator`].
 ///
-/// Exposes only the [`RQESuspendedIterator`] API, as every [`RQEIterator`] method calls into C
+/// Exposes only the [`RQESuspendedIterator`] API and
+/// [`ProfilePrint`], as every [`RQEIterator`] method calls into C
 /// callbacks that may read index memory.
 #[repr(transparent)]
 pub struct CRQESuspendedIterator(CRQEIterator);
@@ -649,7 +570,7 @@ impl<'query> RQESuspendedIterator<'query> for CRQESuspendedIterator {
         // `Free` once.
         #[expect(non_upper_case_globals)]
         Ok(match status {
-            // An error, as in `revalidate`, so the query reports a partial result set.
+            // An error rather than an abort, so the query reports a partial result set.
             ValidateStatus_VALIDATE_TIMEOUT => return Err(RQEIteratorError::Stopped),
             ValidateStatus_VALIDATE_ABORTED => ResumeOutcome::Aborted,
             ValidateStatus_VALIDATE_MOVED => ResumeOutcome::Moved(it),
@@ -666,5 +587,19 @@ impl<'query> RQESuspendedIterator<'query> for CRQESuspendedIterator {
     fn num_estimated(&self) -> usize {
         // Not a call into C: see the field.
         self.0.num_estimated_snapshot
+    }
+}
+
+/// Printing goes through the iterator's `PrintProfile` callback, as the active form does. That
+/// is sound on a suspended iterator because every such callback reads only query-owned data: a
+/// Rust-wrapped iterator prints whichever form it holds, and C iterators print their own fields
+/// and recurse into their children.
+impl profile_print::ProfilePrint for CRQESuspendedIterator {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut profile_print::ProfilePrintCtx<'_>,
+    ) {
+        self.0.print_profile(map, ctx);
     }
 }

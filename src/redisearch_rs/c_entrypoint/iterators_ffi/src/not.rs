@@ -94,17 +94,6 @@ impl<'index> RQEIterator<'index> for NotIteratorEnum<'index> {
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &index_spec::IndexSpecReadGuard,
-    ) -> Result<rqe_iterators::RQEValidateStatus<'_, 'index>, rqe_iterators::RQEIteratorError> {
-        match self {
-            Self::Not(it) => it.revalidate(spec),
-            Self::NotOptimized(it) => it.revalidate(spec),
-        }
-    }
-
-    #[inline(always)]
     fn rewind(&mut self) {
         match self {
             Self::Not(it) => it.rewind(),
@@ -339,6 +328,19 @@ pub unsafe extern "C" fn NewNotIterator(
         }
         NewNotIterator::NotOptimized(iter) => {
             RQEIteratorWrapper::boxed_new_compound(NotIteratorEnum::NotOptimized(iter)).as_ptr()
+        }
+    }
+}
+
+impl rqe_iterators::profile_print::ProfilePrint for NotIteratorEnumSuspended<'_> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        match self {
+            Self::Not(it) => it.print_profile(map, ctx),
+            Self::NotOptimized(it) => it.print_profile(map, ctx),
         }
     }
 }

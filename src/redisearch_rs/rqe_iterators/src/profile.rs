@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
 };
 use index_result::RSIndexResult;
@@ -136,7 +136,9 @@ impl<'index, I: RQEIterator<'index>> Profile<'index, I> {
             _marker: std::marker::PhantomData,
         }
     }
+}
 
+impl<Rf: Ref, I> RawProfile<Rf, I> {
     /// Returns a reference to the child iterator.
     #[inline]
     pub const fn child(&self) -> &I {
@@ -213,13 +215,6 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
         self.child.at_eof()
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        self.child.revalidate(spec)
-    }
-
     #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::Profile
@@ -260,9 +255,9 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
 
 use crate::profile_print::{ProfilePrint, ProfilePrintCtx};
 
-impl<'index, I> ProfilePrint for Profile<'index, I>
+impl<Rf: Ref, I> ProfilePrint for RawProfile<Rf, I>
 where
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         let counters = self.counters();

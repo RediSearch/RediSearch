@@ -324,6 +324,7 @@ static void rpnetCreateIterator(RPNet *nc) {
     .cbPrivateData = iterCtx,
     .cbPrivateDataDestructor = aggregateIteratorContext_Free,
     .commandModifier = cmdModifier,
+    .memoryCheckpoint = true,
   });
   nc->cmd = replyShape;
 
@@ -348,8 +349,9 @@ static int rpnetNext_Start(ResultProcessor *rp, SearchResult *r) {
   SyncPoint_WaitUntil(SYNC_POINT_BEFORE_RPNET_START, areq_timed_out, nc->areq);
 #endif
 
-  // Check if the request timed out before starting the iterator
-  if (QueryRequestLimits_IsBlockedClientTimedOut(&nc->areq->base.limits)) {
+  // Check if the request timed out or was stopped before starting the iterator
+  if (QueryRequestLimits_IsMemoryStopped(&nc->areq->base.limits) ||
+      QueryRequestLimits_IsBlockedClientTimedOut(&nc->areq->base.limits)) {
     return RS_RESULT_STOPPED;
   }
 
@@ -407,6 +409,15 @@ static void executeAggregateDeferred(void *arg) {
     // into qctx so the result emitter picks it up.
     if (nc->withCount) {
       qctx->totalResults = totalResults;
+    }
+
+    // The plan may never read the iterator (LIMIT 0 0), so publish its memory stop here.
+    RPNet_MemoryShouldStop(nc);
+    // Such a plan ends EOF, which ApplyOomStop leaves as is, so a requested OOM stop puts its
+    // warning on the reply here. Under ON_OOM FAIL the buffering pipeline sees the stop and fails.
+    if (QueryRequestLimits_IsMemoryStopped(&r->base.limits) &&
+        r->base.reqConfig.oomPolicy != OomPolicy_Fail) {
+      QueryError_SetQueryOOMWarning(qctx->err);
     }
 
     if (AREQ_RequestFlags(r) & QEXEC_F_IS_CURSOR) {
@@ -709,6 +720,12 @@ static void buildDistRPChain(AREQ *r, MRCommand *xcmd, AREQDIST_UpstreamInfo *us
 
 void PrintShardProfile(RedisModule_Reply *reply, void *ctx);
 
+static bool profileShouldStopCollectingReplies(AREQ *req) {
+  // A cancelled FAIL reply is discarded, so there is no need to collect more shard profiles.
+  return req->base.limits.timeout.config.timeoutPolicy == TimeoutPolicy_Fail &&
+         QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits);
+}
+
 void printAggProfile(RedisModule_Reply *reply, void *ctx) {
   // profileRP replace netRP as end PR
   AREQ *req = ctx;
@@ -723,7 +740,7 @@ void printAggProfile(RedisModule_Reply *reply, void *ctx) {
     const rs_wall_clock_ns_t waitTime = rpnet->breakdown.waitTime;
     const rs_wall_clock_ns_t convertTime = rpnet->breakdown.convertTime;
     const rs_wall_clock_ns_t freeTime = rpnet->breakdown.freeTime;
-    do {
+    while (!profileShouldStopCollectingReplies(req)) {
       MRReply_Free(rpnet->current.root);
       RPNet_resetCurrent(rpnet);
       // A memory stop, possibly requested mid-drain, aborts the pop on an empty channel with
@@ -731,7 +748,10 @@ void printAggProfile(RedisModule_Reply *reply, void *ctx) {
       if (QueryRequestLimits_IsMemoryStopped(&req->base.limits)) {
         rpnet->drainOnly = true;
       }
-    } while (getNextReply(rpnet) != RS_RESULT_EOF);
+      if (getNextReply(rpnet) == RS_RESULT_EOF) {
+        break;
+      }
+    }
     rpnet->breakdown.waitTime = waitTime;
     rpnet->breakdown.convertTime = convertTime;
     rpnet->breakdown.freeTime = freeTime;
@@ -1058,6 +1078,9 @@ int DistAggregateTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString **ar
   // Record the per-stage breakdown at the stage the deadline caught the request.
   recordCoordAREQTimeoutStage(req, /*isError=*/true);
 
+  // Wake a worker already blocked on a shard reply so it observes the timeout.
+  QueryRequestAsyncState_WakeAbortChannel(&req->base.async);
+
   // Reply with timeout error
   QueryErrorsGlobalStats_UpdateError(QUERY_ERROR_CODE_TIMED_OUT, 1, COORD_ERR_WARN);
   RedisModule_ReplyWithError(ctx, QueryError_Strerror(QUERY_ERROR_CODE_TIMED_OUT));
@@ -1130,7 +1153,7 @@ int DistAggregateTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModuleStr
   return REDISMODULE_OK;
 }
 
-// Main-thread reply callback for coord AREQ (FAIL / RETURN-STRICT). Reads results
+// Main-thread reply callback for coord AREQ (RETURN_STRICT). Reads results
 // stored by the BG thread in req->base.reply. NOT called if timeout fired
 int DistAggregateReplyCallback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   UNUSED(argv);
@@ -1158,9 +1181,7 @@ int DistAggregateReplyCallback(RedisModuleCtx *ctx, RedisModuleString **argv, in
   // QEXEC_S_SHARD_TIMED_OUT_WARNING flag. The only RETURN-STRICT path that
   // still produces rc=TIMEDOUT is the coord's own deadline firing, which
   // routes through DistAggregateTimeoutReturnStrictCallback -- not this
-  // callback. Under FAIL, a shard timeout still bails the coord pipeline
-  // early; the BG thread stores the resulting error in base.reply.err
-  // and the early-error branch above replies with it.
+  // callback.
   AREQ_ReplyWithStoredResults(ctx, req);
 
   return REDISMODULE_OK;

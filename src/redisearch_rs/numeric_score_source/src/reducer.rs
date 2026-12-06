@@ -23,8 +23,8 @@ use crate::{
     source::estimate_limit,
 };
 
-/// Error of [`new_numeric_top_k`]: the heap for `k` results could not be
-/// reserved.
+/// Error of [`new_numeric_top_k`]: the heap's initial, capped reservation
+/// failed.
 pub struct HeapReserveError {
     /// Why the reservation failed.
     pub error: TryReserveError,
@@ -54,8 +54,8 @@ impl std::fmt::Debug for HeapReserveError {
 ///
 /// # Errors
 ///
-/// Returns [`HeapReserveError`] when the heap for `k` results cannot be
-/// reserved.
+/// Returns [`HeapReserveError`] when the heap's initial, capped reservation
+/// fails; `k` alone does not cause it, as the heap grows towards `k` on demand.
 #[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
 pub fn new_numeric_top_k<'index, V, E, T>(
     tree: impl Into<NumericTreeRef<'index>>,

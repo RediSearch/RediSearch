@@ -43,8 +43,10 @@ use crate::without_skip_to;
 /// # Safety
 ///
 /// 1. `index` is non-null and [valid], and outlives the returned iterator.
-/// 2. `query_vector` is [valid] for `vector_byte_len` bytes, and
-///    `vector_byte_len` equals the index's expected query-vector size.
+/// 2. `query_vector` is a non-null pointer to the raw query blob for `index`, and
+///    `vector_byte_len` is its validated length. The bytes must remain [valid]
+///    for reads and unmodified at the same address until the returned iterator
+///    is freed, including across cursor reads.
 /// 3. `query_params` is non-null and [valid] for a [`VecSimQueryParams`].
 /// 4. `child`, when non-null, is a [valid], owning `QueryIterator *` with every
 ///    callback populated.
@@ -72,7 +74,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
 ) -> *mut QueryIterator {
     // SAFETY: guaranteed by 2.
     let query_vector =
-        unsafe { std::slice::from_raw_parts(query_vector as *const u8, vector_byte_len).to_vec() };
+        unsafe { std::slice::from_raw_parts(query_vector.cast::<u8>(), vector_byte_len) };
     // SAFETY: guaranteed by 3.
     let query_params = unsafe { *query_params };
 

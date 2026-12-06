@@ -138,9 +138,18 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec);
 /**
  * @brief Close an index, **Important** must be called once and only once for every index
  *
+ * Safe to call from any thread, including after the disk context was closed at shutdown: the last
+ * reference of a dropped index can be released by a worker that outlives it. In that case the index
+ * is not closed and, if it was marked for deletion, its files are not destroyed. The leftover is
+ * reclaimed by the startup cleanup of the storage (or, after a hot restart, as an unclaimed
+ * database), not by this call.
+ *
  * @param index Pointer to the index to close
+ * @return true if the index was closed; false if the disk context was already closed, in which
+ *         case the index handle is leaked and everything it may reference, such as the owning
+ *         IndexSpec, must stay allocated
  */
-void SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index);
+bool SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index);
 
 /**
  * @brief Save the disk-related data of the index to the rdb file
@@ -281,27 +290,16 @@ QueryIterator *SearchDisk_NewMissingIterator(RedisSearchDiskIndexSpec *index,
                                              QueryError *status);
 
 /**
- * @brief Stage a numeric value for a document on a write batch.
+ * @brief Stage every numeric value of a document's field on a write batch.
  *
- * Called once per `(doc, value)`. Multi-value numeric fields loop in the
- * OSS bulk indexer. The write is not durable until `batch` is committed via
- * `SearchDisk_CommitWriteBatch`.
- *
- * The CF is created and registered with Redis BigModule via `ctx` on the
- * first call per field, mirroring `SearchDisk_IndexTags`.
- *
- * @param ctx Redis module context for BigModule APIs (used to register new CFs)
- * @param index Pointer to the index
- * @param batch Open write batch the numeric write is staged into
- * @param docId Document ID to index
- * @param value Numeric value to associate with the document
- * @param fieldIndex Field index for the numeric or GEO field
- * @param fieldType `INDEXFLD_T_NUMERIC` or `INDEXFLD_T_GEO`; see `IndexDiskAPI.indexNumeric`
- * @return true if successful, false otherwise
+ * The contract, including what a `false` return leaves staged, is
+ * `IndexDiskAPI.indexNumerics`. The writes are not durable until `batch` is
+ * committed via `SearchDisk_CommitWriteBatch`.
  */
-bool SearchDisk_IndexNumeric(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
-                             SearchDiskWriteBatchHandle *batch, t_docId docId, double value,
-                             t_fieldIndex fieldIndex, FieldType fieldType);
+bool SearchDisk_IndexNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                              SearchDiskWriteBatchHandle *batch, const double *values,
+                              size_t numValues, t_docId docId, t_fieldIndex fieldIndex,
+                              FieldType fieldType);
 
 /**
  * @brief Open a new write batch bound to the given disk index.
@@ -429,7 +427,7 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
  * @param status QueryError to populate with the cause when creation fails (may be NULL)
  * @return Pointer to the IndexIterator, or NULL on error
  */
-QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, t_fieldIndex fieldIndex, double weight, QueryError *status);
+QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status);
 
 /**
  * @brief Open a per-query read view of this index.
@@ -636,6 +634,16 @@ void SearchDisk_FreeAsyncReadPool(RedisSearchDiskAsyncReadPool pool);
  * @return true if the disk backend supports async I/O operations, false otherwise
  */
 bool SearchDisk_IsAsyncIOSupported();
+
+/**
+ * @brief Reads the backend's async I/O support into the copy SearchDisk_IsAsyncIOSupported returns.
+ *
+ * Done once when the disk context opens (SearchDisk_Initialize), since the backend fixes the
+ * answer then, and workers must not pass the context to the backend while shutdown may free it.
+ * Tests that install their own context and backend call it after doing so, and again after
+ * removing them.
+ */
+void SearchDisk_CacheAsyncIOSupport();
 
 /**
  * @brief Enable or disable async I/O globally
@@ -867,7 +875,7 @@ uint64_t SearchDisk_GetInvertedIndexTotalBlocks(RedisSearchDiskIndexSpec* index)
  *
  * @param ctx Redis module info context
  */
-void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx* ctx, uint64_t textRamMetadataBytes);
+void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx *ctx, const IndexInfoTotals *totals);
 
 /**
  * @brief Get per-field disk metrics for a TEXT field.

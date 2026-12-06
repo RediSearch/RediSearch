@@ -98,6 +98,29 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "deps/phonetics/double_metaphone.h",
+        fns: &["DoubleMetaphone", "DoubleMetaphone_Free"],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "deps/rmutil/args.h",
+        fns: &["AC_GetStringNC"],
+        types: &["ArgsCursor", "ACType"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "deps/snowball/include/libstemmer.h",
+        fns: &[
+            "sb_stemmer_new",
+            "sb_stemmer_delete",
+            "sb_stemmer_stem",
+            "sb_stemmer_length",
+        ],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/aggregate/aggregate.h",
         fns: &[],
         types: &[
@@ -366,6 +389,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "DiskGCRunResult",
             "DocTableDiskAPI",
             "IndexDiskAPI",
+            "IndexInfoTotals",
             "SlotMigrationAPI",
             "MetricsDiskAPI",
             "RedisSearchDisk",
@@ -406,12 +430,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["invIdxDictType", "isCrdt", "missingFieldDictType"],
     },
     HeaderAllowlist {
-        path: "src/stopwords.h",
-        fns: &["StopWordList_FreeGlobals"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/suffix.h",
         fns: &[
             "Suffix_IterateContains",
@@ -423,6 +441,12 @@ const HEADERS: &[HeaderAllowlist] = &[
         ],
         types: &["SuffixCtx", "SuffixType"],
         vars: &["SUFFIX_STARRED_ANCHOR_PENALTY"],
+    },
+    HeaderAllowlist {
+        path: "src/util/hash/hash.h",
+        fns: &["Sha1_ComputeValue", "Sha1_UpdateU64", "Sha1_UpdateBuffer"],
+        types: &["Sha1Context"],
+        vars: &[],
     },
     HeaderAllowlist {
         path: "src/tag_index.h",
@@ -574,9 +598,12 @@ const HEADERS: &[HeaderAllowlist] = &[
     // flag rather than a clock deadline and so is invisible to a deadline-driven walk.
     HeaderAllowlist {
         path: "src/query_request.h",
-        fns: &["QueryRequestLimits_IsBlockedClientTimedOut"],
+        fns: &[
+            "QueryRequestLimits_IsBlockedClientTimedOut",
+            "QueryRequestLimits_ShouldStopExact",
+        ],
         types: &[],
-        vars: &[],
+        vars: &["QUERY_REQUEST_TIMEOUT_COUNTER_LIMIT"],
     },
     HeaderAllowlist {
         path: "src/query_memory.h",
@@ -624,11 +651,10 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `query_error_ffi.h` only because cheadergen emits the type and the
     // function surface in two files).
     "query_error.h",
-    // `src/stemmer.h` includes `language.h`, which carries the `RSLanguage_*`
-    // declarations and the `RSLanguage` enum.
-    // The enum is embedded by value in `Stemmer`, `Document` and
-    // `RSSearchOptions`, so its full definition is required.
+    // `Document` and `RSSearchOptions` embed the language enum by value.
     "language.h",
+    // `src/redisearch.h` and `src/tokenize.h` include it for `Stemmer` and `STEM_PREFIX`.
+    "stemmer.h",
     // `QEFlags` is included by `src/aggregate/aggregate.h`.
     "query_flags.h",
     // `QueryNodeType` is taken by value in `src/query_node.h`. `src/ext/default.h`
@@ -674,6 +700,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "types_ffi.h",
     // TAG GC walks the C TagIndex values trie directly.
     "triemap_ffi.h",
+    // `src/tokenize.h` includes the stopword list declarations.
+    "stopwords.h",
     // `aggregate.h` includes `value_ffi.h`.
     "value_ffi.h",
     // `src/byte_offsets.h` defines `static inline` functions that call

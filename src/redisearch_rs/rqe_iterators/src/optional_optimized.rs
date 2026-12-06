@@ -20,8 +20,8 @@ use index_result::{RSIndexResult, RSResultKind, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
 
 use crate::{
-    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, RQEValidateStatus,
-    ResumeOutcome, SkipToOutcome,
+    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::suspend_child_slot_in_place,
     maybe_empty::MaybeEmpty,
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -63,7 +63,7 @@ pub struct RawOptionalOptimized<'query, Rf: Ref, W, I> {
     wcii: W,
     /// Query child — provides real hits at positions where it has a match.
     /// Wrapped in [`MaybeEmpty`] so it can be replaced with an empty iterator
-    /// when it is aborted during [`RQEIterator::revalidate`].
+    /// when it is aborted during [`RQESuspendedIterator::resume`].
     child: MaybeEmpty<I>,
     /// Virtual result returned when `wcii` has a doc but `child` does not.
     virt: RawIndexResult<'query, Rf>,
@@ -88,6 +88,13 @@ pub struct RawOptionalOptimized<'query, Rf: Ref, W, I> {
 /// Alias for an [`Active`] [`RawOptionalOptimized`] — the only instantiation
 /// with an [`RQEIterator`] impl today.
 pub type OptionalOptimized<'index, W, I> = RawOptionalOptimized<'index, Active<'index>, W, I>;
+
+impl<'query, Rf: Ref, W, I> RawOptionalOptimized<'query, Rf, W, I> {
+    /// Returns a reference to the child iterator, if any.
+    pub const fn child(&self) -> Option<&I> {
+        self.child.as_ref()
+    }
+}
 
 // Compile-time proof of invariant 1 on `RawOptionalOptimized`: for representative
 // concrete `wcii`/`child` types, the `Active` and `Suspended` instantiations are
@@ -118,11 +125,6 @@ where
     W: WildcardIterator<'index>,
     I: RQEIterator<'index>,
 {
-    /// Returns a reference to the child iterator, if any.
-    pub const fn child(&self) -> Option<&I> {
-        self.child.as_ref()
-    }
-
     /// Sets the child iterator.
     pub fn set_child(&mut self, child: I) {
         self.child = MaybeEmpty::new(child);
@@ -205,9 +207,8 @@ where
     /// [`Self::weight`] applied when it has one at `doc_id`, otherwise the
     /// virtual sentinel.
     ///
-    /// Shared by `read`, `skip_to`, `revalidate` and the resume path so this
-    /// bookkeeping — in particular applying the optional weight — exists once
-    /// rather than in four copies that can drift apart.
+    /// Shared by `read`, `skip_to` and the resume path, so applying the optional
+    /// weight lives in one place.
     ///
     /// `doc_id` must already be within `max_doc_id`; every caller bound-checks
     /// before settling.
@@ -348,86 +349,6 @@ where
         } else {
             SkipToOutcome::NotFound(result)
         }))
-    }
-
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // Simple enum to avoid holding a borrow through the match.
-        enum ValidateOutcome {
-            Ok,
-            Moved,
-        }
-
-        // Step 1: Revalidate wcii. If it aborts or is at EOF, we can return immediately.
-        let wcii_outcome = match self.wcii.revalidate(spec)? {
-            RQEValidateStatus::Ok => ValidateOutcome::Ok,
-            RQEValidateStatus::Moved { current: Some(_) } => ValidateOutcome::Moved,
-            RQEValidateStatus::Moved { current: None } => {
-                self.past_end = true;
-                return Ok(RQEValidateStatus::Moved { current: None });
-            }
-            RQEValidateStatus::Aborted => return Ok(RQEValidateStatus::Aborted),
-        };
-        // A wildcard that has run past its end means we have too. Monotonic on
-        // purpose: an iterator that already returned `None` must not be revived by
-        // a wildcard that still has documents beyond `max_doc_id` — `rewind` is
-        // the way to restart one.
-        self.past_end |= self.wcii.at_eof();
-
-        // `last_doc_id` is `None` in the initial/rewound state, which is always
-        // virtual.
-        let current_was_virtual =
-            self.last_doc_id == 0 || self.child.last_doc_id() != self.last_doc_id;
-
-        // Step 2: Revalidate child. If it aborts, replace with an empty iterator.
-        // Abort is treated as Moved: child's state changed, so we must re-evaluate.
-        let child_outcome = match self.child.revalidate(spec)? {
-            RQEValidateStatus::Ok => ValidateOutcome::Ok,
-            RQEValidateStatus::Moved { .. } => ValidateOutcome::Moved,
-            RQEValidateStatus::Aborted => {
-                let _ = self.child.take_iterator(); // replace with Empty
-                ValidateOutcome::Moved
-            }
-        };
-
-        // Step 3: Determine the outcome based on wcii's and child's status.
-        match wcii_outcome {
-            ValidateOutcome::Ok => {
-                if matches!(child_outcome, ValidateOutcome::Ok) || current_was_virtual {
-                    // Child is still valid, or the current result was virtual — no change.
-                    return Ok(RQEValidateStatus::Ok);
-                }
-                // Child moved or aborted while current was a real result.
-                // Advance to the next valid state.
-                let current = self.read()?;
-                Ok(RQEValidateStatus::Moved { current })
-            }
-            ValidateOutcome::Moved => {
-                // A wildcard that moved onto a live document does not revive an
-                // iterator that has already run past its own end — `rewind` is the
-                // way to restart one. Report that, so the status agrees with what
-                // `current()` and `at_eof()` say.
-                if self.past_end {
-                    return Ok(RQEValidateStatus::Moved { current: None });
-                }
-
-                // wcii moved to a new valid position; update child accordingly.
-                let wcii_doc_id = self.wcii.last_doc_id();
-
-                // wcii may have moved past max_doc_id.
-                if wcii_doc_id > self.max_doc_id {
-                    self.past_end = true;
-                    return Ok(RQEValidateStatus::Moved { current: None });
-                }
-
-                let is_real = self.settle_at(wcii_doc_id)?;
-                Ok(RQEValidateStatus::Moved {
-                    current: Some(self.settled_result(is_real)),
-                })
-            }
-        }
     }
 
     #[inline(always)]
@@ -674,7 +595,7 @@ where
         // `current()`/`read()`/`skip_to`, and on resume its `Suspended → Active`
         // reinterpretation would assert index borrows we cannot re-validate. Only
         // `data` is `Rf`-parametrized, so `kind() == Virtual` is the whole
-        // condition (`dmd`/`metrics` are not touched by the reinterpretation).
+        // condition (`dmd`/`yielded_values` are not touched by the reinterpretation).
         // Checked safely via `&self`, before `Box::into_raw`, so a violation just
         // drops `self`; we abort the resume rather than risk UB.
         if self.virt.kind() != RSResultKind::Virtual {
@@ -682,9 +603,8 @@ where
         }
 
         // Capture the child's pre-resume position: `current_was_virtual` below
-        // has to be judged against where the child was *before* it resumed, the
-        // way `revalidate` snapshots it before revalidating the child. The read
-        // happens before `self` is consumed by `Box::into_raw`.
+        // has to be judged against where the child was *before* it resumed. The
+        // read happens before `self` is consumed by `Box::into_raw`.
         //
         // No such snapshot is needed for `wcii`: its resumed `current()` answers
         // "did the move land anywhere" directly.
@@ -701,8 +621,8 @@ where
             ResumeOutcome::Moved(w) => (w, true),
         };
 
-        // An aborted query child is replaced by `Empty` (mirroring `revalidate`'s
-        // `take_iterator`) and treated as "moved".
+        // An aborted query child is replaced by `Empty` and treated as "moved":
+        // its documents are gone, so every later position is virtual.
         let child_out = Box::new(child).resume(guard);
         let (child, child_moved_or_aborted) = match child_out? {
             ResumeOutcome::Aborted => (Box::new(MaybeEmpty::new_empty()), true),
@@ -730,7 +650,7 @@ where
         // A wildcard that has run past its end means we have too. OR-ed, not assigned:
         // `past_end` rode along in the whole-box cast, and an iterator that had already
         // run past its own end must not be revived by a wildcard that still has
-        // documents — `rewind` is the way to restart one. This mirrors `revalidate`.
+        // documents — `rewind` is the way to restart one.
         active.past_end |= active.wcii.at_eof();
 
         let current_was_virtual =
@@ -750,9 +670,8 @@ where
 
         // A wildcard that moved onto a live document does not revive an iterator
         // that has already run past its own end — `rewind` is the way to restart
-        // one. Report the move without settling, exactly as `revalidate` does:
-        // settling would drag `last_doc_id` and the child forward on a finished
-        // iterator that `revalidate` leaves untouched.
+        // one. Report the move without settling, which would drag `last_doc_id`
+        // and the child forward on a finished iterator.
         if active.past_end {
             return Ok(ResumeOutcome::Moved(active));
         }
@@ -780,9 +699,10 @@ where
         self.wcii.num_estimated()
     }
 }
-
-impl<'index, W: WildcardIterator<'index> + 'index> crate::interop::ProfileChildren<'index>
+impl<'index, W> crate::interop::ProfileChildren<'index>
     for OptionalOptimized<'index, W, crate::c2rust::CRQEIterator>
+where
+    W: crate::RQEIteratorBoxed<'index> + 'index,
 {
     fn profile_children(self) -> Self {
         OptionalOptimized {
@@ -797,10 +717,9 @@ impl<'index, W: WildcardIterator<'index> + 'index> crate::interop::ProfileChildr
     }
 }
 
-impl<'index, W, I> ProfilePrint for OptionalOptimized<'index, W, I>
+impl<'query, Rf: Ref, W, I> ProfilePrint for RawOptionalOptimized<'query, Rf, W, I>
 where
-    W: crate::WildcardIterator<'index>,
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         ctx.print_single_child(c"OPTIONAL", self.child(), map);

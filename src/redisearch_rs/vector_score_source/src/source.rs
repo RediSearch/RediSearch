@@ -10,6 +10,7 @@
 //! [`VectorScoreSource`] — [`ScoreSource`] implementation backed by VecSim.
 
 use std::{
+    borrow::Cow,
     ffi::c_void,
     num::NonZeroUsize,
     ptr::{self, NonNull},
@@ -62,8 +63,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// caller keeps the index alive for at least `'index`, which outlives this
     /// struct.
     index: IndexRef<'index>,
-    /// Query vector, length-checked against [`index`](Self::index) at
-    /// construction. Owned by `self` and reused by every query path.
+    /// Query vector reused by every query path.
     query_vector: QueryVector<'index>,
     query_params: VecSimQueryParams,
     k: usize,
@@ -122,7 +122,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// [`with_max_doc_id`](Self::with_max_doc_id).
     max_doc_id: DocId,
 
-    /// Score key for this iterator's metric output. The metrics loader writes
+    /// Score key for this iterator's yielded value. The yielded values loader writes
     /// through the address returned by [`interop::own_key_ref`]. Boxed so that
     /// address stays stable across iterator moves (e.g. the rebox performed
     /// during `FT.PROFILE`), keeping the key handle valid. Holds a null pointer
@@ -141,7 +141,8 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
 // SAFETY: VectorScoreSource is used from a single thread (the query execution
 // thread). The `index`, `timeout`, `own_key` and `key_handle` pointers are non-owning; the
 // constructor contract requires the first two to outlive the source, and the caller keeps the
-// key pointers valid for as long. Everything else is owned and managed by the struct itself.
+// key pointers valid for as long. The query vector is owned or immutably borrowed for the
+// source's lifetime.
 unsafe impl<E: ExpirationChecker + Send> Send for VectorScoreSource<'_, E> {}
 
 impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
@@ -155,9 +156,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     ///
     /// 1. `index` must remain valid for `'index`, which outlives the returned
     ///    `VectorScoreSource<'index>`.
-    /// 2. `query_vector` must satisfy the [`QueryVector`] length invariant for
-    ///    `index`, which VecSim reads in full on every query path (a shorter
-    ///    blob is read out of bounds).
+    /// 2. `query_vector` must satisfy the requirements of [`QueryVector::new`] for `index`.
     /// 3. `timeout` must remain valid for the returned source's lifetime. Its active source may
     ///    change only while no operation on the returned source is running. Operations on one
     ///    source must remain serialized because clock checks mutate the request-owned counter;
@@ -166,7 +165,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     #[expect(clippy::too_many_arguments)]
     pub unsafe fn new(
         index: NonNull<VecSimIndex>,
-        query_vector: Vec<u8>,
+        query_vector: impl Into<Cow<'index, [u8]>>,
         query_params: VecSimQueryParams,
         k: usize,
         timeout: NonNull<QueryRequestLimits>,
@@ -176,8 +175,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     ) -> Self {
         // SAFETY: caller-upheld: `index` is valid for the struct's lifetime.
         let index = unsafe { IndexRef::from_raw(index) };
-        // SAFETY: caller-upheld: `query_vector` satisfies the `QueryVector`
-        // length invariant for `index`, the layout VecSim reads on every query path.
+        // SAFETY: 2 guarantees the input length and layout.
         let query_vector = unsafe { QueryVector::new(index, query_vector) };
         let is_disk = index.is_disk();
         let should_rerank = index.disk_rerank(&query_params) == Some(true);
@@ -390,10 +388,9 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
                     "begin_adhoc called twice without end_adhoc"
                 );
                 // SAFETY: discharges `acquire_shared_locks`' conditions for the
-                // guard's lifetime, which `begin_adhoc`/`end_adhoc` bound:
-                // `query_vector` is owned by `self`, so its heap buffer stays
-                // allocated (1) at a stable address across moves (2), and it is
-                // never mutated while the guard is held (3).
+                // guard's lifetime, which `begin_adhoc`/`end_adhoc` bound. The
+                // blob is either immutably borrowed or owned in a heap allocation,
+                // and we neither replace nor mutate it while the guard is held.
                 *guard = Some(unsafe { self.index.acquire_shared_locks(&self.query_vector) });
             }
             AdhocPathState::Disk { ctx } => {
@@ -494,38 +491,38 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             // set up before reading any results and keeps alive for at least `'r`. The cast
             // is valid because `RLookupKey<'idx>` starts with a `#[repr(C)]` `ffi::RLookupKey`.
             let key: &'r ffi::RLookupKey = unsafe { &*(*self.own_key as *const ffi::RLookupKey) };
-            result.metrics.push_with_key(key, score);
+            result.yielded_values.push_with_key(key, score);
         }
         result
     }
 
-    fn attach_score_metric<'r>(&self, result: &mut RSIndexResult<'r>, score: f64)
+    fn attach_yielded_score<'r>(&self, result: &mut RSIndexResult<'r>, score: f64)
     where
         Self: 'r,
     {
         if (*self.own_key).is_null() {
             return;
         }
-        // SAFETY: `own_key` is set by `getAdditionalMetricsRP` in pipeline_construction.c
+        // SAFETY: `own_key` is set by `getYieldedValuesLoaderRP` in pipeline_construction.c
         // before any reads occur, and the key lives in the query's RLookup structure for
         // at least `'index` (the query lifetime).
         let key: &'r ffi::RLookupKey = unsafe { &*(*self.own_key as *const ffi::RLookupKey) };
 
         // The child reuses one storage slot across yields, so an entry from a
         // previous yield may already exist for our key. Update in place when
-        // present; push otherwise. Any non-matching metrics from the child's
+        // present; push otherwise. Any non-matching yielded values from the child's
         // own subtree are left untouched.
-        if let Some(entry) = result.metrics.find_by_key_mut(key) {
+        if let Some(entry) = result.yielded_values.find_by_key_mut(key) {
             entry.set_value(score);
         } else {
-            result.metrics.push_with_key(key, score);
+            result.yielded_values.push_with_key(key, score);
         }
     }
 
     fn yields_child_record(&self) -> bool {
         // A hybrid query scores relevance from the child's term records, so the
         // child's result is what must reach the scorer; the vector distance
-        // rides along as a metric entry.
+        // rides along as a yielded value.
         true
     }
 

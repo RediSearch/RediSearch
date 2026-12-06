@@ -9,9 +9,8 @@
 
 //! `Box<Self>`-based suspend/resume trait scaffolding.
 //!
-//! This module introduces the suspend/resume trait hierarchy that will
-//! supersede the legacy
-//! [`RQEIterator::revalidate`] design:
+//! This module defines the suspend/resume trait hierarchy that revalidates
+//! iterators across a spec lock release:
 //!
 //! | Concept              | Concrete (type-state preserved)   | Dyn-safe sibling                    |
 //! |----------------------|-----------------------------------|-------------------------------------|
@@ -48,7 +47,7 @@
 //! against the legacy trait on the dyn-erased side.
 //!
 //! In the second phase of the revalidation work, the legacy [`RQEIterator`] trait will be
-//! deleted entirely; its method signatures (sans `revalidate`) will be folded
+//! deleted entirely; its method signatures will be folded
 //! directly into [`RQEIteratorBoxed`] / [`RQEDynIterator`], and
 //! [`RQEIteratorBoxed`] will be renamed back to `RQEIterator`.
 
@@ -60,8 +59,8 @@ use index_spec::IndexSpecReadGuard;
 use ref_mode::{Active, Suspended};
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorError, RQEValidateStatus, ResumeOutcome, SkipToOutcome,
-    c2rust,
+    IteratorType, RQEIterator, RQEIteratorError, ResumeOutcome, SkipToOutcome,
+    profile_print::{ProfilePrint, ProfilePrintCtx},
 };
 
 /// Concrete-typed active iterator trait — the new shape of
@@ -89,7 +88,7 @@ pub trait RQEIteratorBoxed<'index>: RQEIterator<'index> + 'index {
     /// Transition to the suspended state.
     ///
     /// Must be called while the spec read lock is still held: an implementation may still read
-    /// index memory, as [`CRQEIterator`](c2rust::CRQEIterator) does to snapshot its estimate.
+    /// index memory, as [`CRQEIterator`](crate::c2rust::CRQEIterator) does to snapshot its estimate.
     fn suspend(self: Box<Self>) -> Box<Self::Suspended>;
 }
 
@@ -108,14 +107,18 @@ pub trait RQEIteratorBoxed<'index>: RQEIterator<'index> + 'index {
 /// That is why this trait carries `'query` instead of a `'static` bound: a
 /// suspended iterator holds no live *index* references, but may still borrow
 /// query-pipeline data for `'query`.
-pub trait RQESuspendedIterator<'query> {
+///
+/// It is also [`ProfilePrint`]: `FT.PROFILE`
+/// prints the iterator tree after the query has suspended it, and must not
+/// resume it to do so.
+pub trait RQESuspendedIterator<'query>: ProfilePrint {
     /// The active counterpart this iterator resumes into, parameterised by
     /// the lifetime of the freshly re-acquired read guard.
     ///
     /// `'query: 'index` is required because the retained query-pipeline
     /// borrows must outlive the (shorter) guard window the iterator is
     /// resumed into.
-    type Resumed<'index>: RQEIteratorBoxed<'index>
+    type Resumed<'index>: RQEIteratorBoxed<'index> + ProfilePrint
     where
         'query: 'index;
 
@@ -123,8 +126,7 @@ pub trait RQESuspendedIterator<'query> {
     /// index and re-validating the iterator's state against any changes
     /// that happened while the iterator was suspended.
     ///
-    /// Returns a [`ResumeOutcome`], mirroring the legacy
-    /// [`RQEIterator::revalidate`]'s [`RQEValidateStatus`]:
+    /// Returns a [`ResumeOutcome`]:
     ///
     /// - [`Ok`](ResumeOutcome::Ok) — resumed at the same position.
     /// - [`Moved`](ResumeOutcome::Moved) — resumed but the position moved
@@ -146,8 +148,7 @@ pub trait RQESuspendedIterator<'query> {
     /// Exhaustion must also survive the cycle: an iterator suspended at
     /// [`at_eof`](RQEIterator::at_eof) must resume at it.
     ///
-    /// Resume re-reads/seeks the index to restore position (mirroring
-    /// [`RQEIterator::revalidate`]), so it can fail with an
+    /// Resume re-reads/seeks the index to restore position, so it can fail with an
     /// [`RQEIteratorError`] (e.g. [`IoError`](RQEIteratorError::IoError) or
     /// [`Stopped`](RQEIteratorError::Stopped)) — distinct from `Aborted`. On
     /// `Err` the suspended iterator is consumed and dropped.
@@ -167,19 +168,16 @@ pub trait RQESuspendedIterator<'query> {
     /// resuming. Used by FFI introspection (`FT.PROFILE` printing) which
     /// is called after the iterator has been suspended at the unlock site.
     ///
-    /// The value is an estimate, so returning a snapshot from construction
-    /// is acceptable — the underlying invariant is that the FFI consumer
-    /// uses it for display only. Default returns 0 for iterators that do
-    /// not maintain a cached estimate.
+    /// The value is an estimate, so returning one cached before the suspend is
+    /// acceptable — the FFI consumer uses it for display only.
     fn num_estimated(&self) -> usize;
 }
 
 /// Dyn-safe sibling of [`RQEIteratorBoxed`].
 ///
-/// You shouldn't implement this trait by hand; the blanket
-/// `impl<T: RQEIteratorBoxed<'index> + 'index> RQEDynIterator<'index> for T` below
-/// produces it for every concrete iterator.
-pub trait RQEDynIterator<'index>: RQEIterator<'index> + 'index {
+/// You shouldn't implement this trait by hand; the blanket impl below produces
+/// it for every concrete [`RQEIteratorBoxed`] that is also [`ProfilePrint`].
+pub trait RQEDynIterator<'index>: RQEIterator<'index> + ProfilePrint + 'index {
     /// Type-erased counterpart of [`RQEIteratorBoxed::suspend`].
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index>;
 }
@@ -189,7 +187,7 @@ pub trait RQEDynIterator<'index>: RQEIterator<'index> + 'index {
 /// As with [`RQEDynIterator`], implementers don't write this directly — the
 /// blanket bridge below produces it from any
 /// `T: RQESuspendedIterator`.
-pub trait RQEDynSuspendedIterator<'query> {
+pub trait RQEDynSuspendedIterator<'query>: ProfilePrint {
     /// Type-erased counterpart of [`RQESuspendedIterator::resume`].
     fn resume<'index>(
         self: Box<Self>,
@@ -224,8 +222,19 @@ pub struct TypeErasedRQESuspendedIterator<'query>(
 
 impl<'index> TypeErasedRQEIterator<'index> {
     /// Wrap a concrete iterator into the type-erased wrapper.
-    pub fn new<I: RQEIteratorBoxed<'index> + 'index>(iter: Box<I>) -> Self {
+    pub fn new<I>(iter: Box<I>) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
         Self(iter as Box<dyn RQEDynIterator<'index> + 'index>)
+    }
+
+    /// Box `iter` and wrap it, as [`TypeErasedRQEIterator::new`].
+    pub fn boxed<I>(iter: I) -> Self
+    where
+        I: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+    {
+        Self::new(Box::new(iter))
     }
 }
 
@@ -592,6 +601,31 @@ impl<S> UninitBox<S> {
         }
     }
 
+    /// Move the value out of `this`, keeping its allocation.
+    fn take(this: Box<S>) -> (Self, S) {
+        let raw = Box::into_raw(this);
+        // SAFETY: 1. `raw` was just produced by `Box::into_raw`, and no
+        // reference into it exists.
+        let allocation = unsafe { Self::new(raw) };
+        // SAFETY: `raw` points to an initialized `S`. The allocation never drops
+        // its contents, so the value is not dropped twice.
+        let value = unsafe { raw.read() };
+        (allocation, value)
+    }
+
+    /// Store `value` in the allocation and hand it back as a `Box<A>`.
+    ///
+    /// The previous contents must already be moved out: they are overwritten
+    /// without being dropped.
+    fn write<A>(self, value: A) -> Box<A> {
+        const { assert_layout_compatible::<S, A>() };
+        // SAFETY: the allocation is exclusively owned (`new`'s 1) and laid out
+        // for `A` (checked above); writing does not drop the old contents.
+        unsafe { self.raw.cast::<A>().write(value) };
+        // SAFETY: 1. The allocation now holds a valid `A`.
+        unsafe { self.relabel() }
+    }
+
     /// Hand the allocation back as a `Box<A>`, without freeing it.
     ///
     /// # Safety
@@ -621,6 +655,41 @@ impl<S> Drop for UninitBox<S> {
     }
 }
 
+/// Assert that `what`, suspended at `suspended_at`, resumed at `resumed`:
+/// pointers into it survive the cycle only if it stayed put.
+#[track_caller]
+pub(crate) fn debug_assert_resumed_in_place<S: ?Sized, R: ?Sized>(
+    suspended_at: *const S,
+    resumed: *const R,
+    what: &str,
+) {
+    debug_assert!(
+        std::ptr::addr_eq(suspended_at, resumed),
+        "{what} resumed into a new allocation, leaving pointers into it dangling"
+    );
+}
+
+/// Replace the value in `this` with `f(value)`, reusing `this`'s allocation for
+/// the result, so a pointer the owner holds to the box stays valid.
+///
+/// A panic in `f` frees the allocation without dropping the moved-out value
+/// twice.
+pub(crate) fn transition_in_place<A, B>(this: Box<A>, f: impl FnOnce(A) -> B) -> Box<B> {
+    let (allocation, value) = UninitBox::take(this);
+    allocation.write(f(value))
+}
+
+/// Resume the value in `this` with `resume`, reusing `this`'s allocation for the
+/// resumed iterator as [`transition_in_place`] does. On
+/// [`Aborted`](ResumeOutcome::Aborted) or [`Err`] the allocation is freed.
+pub(crate) fn resume_in_place<S, A>(
+    this: Box<S>,
+    resume: impl FnOnce(S) -> Result<ResumeOutcome<A>, RQEIteratorError>,
+) -> Result<ResumeOutcome<Box<A>>, RQEIteratorError> {
+    let (allocation, value) = UninitBox::take(this);
+    Ok(resume(value)?.map(|it| allocation.write(it)))
+}
+
 // --- Blanket bridges: concrete → dyn-safe -----------------------------------
 
 /// Bridge concrete active iterators into the dyn-safe sibling.
@@ -628,7 +697,10 @@ impl<S> Drop for UninitBox<S> {
 /// Only `suspend` is bridged here — the read/skip surface is inherited from
 /// the legacy [`RQEIterator`] supertrait, which the
 /// concrete iterator already implements.
-impl<'index, T: RQEIteratorBoxed<'index> + 'index> RQEDynIterator<'index> for T {
+impl<'index, T> RQEDynIterator<'index> for T
+where
+    T: RQEIteratorBoxed<'index> + ProfilePrint + 'index,
+{
     #[inline(always)]
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index> {
         let suspended = <T as RQEIteratorBoxed<'index>>::suspend(self);
@@ -650,16 +722,9 @@ impl<'query, S: RQESuspendedIterator<'query> + 'query> RQEDynSuspendedIterator<'
     {
         // This bridge is the *only* place the resumed iterator is type-erased:
         // the concrete impl hands back its `Box<Self::Resumed>`, which we wrap
-        // into a `TypeErasedRQEIterator`. `Aborted` carries nothing, so it maps
-        // straight through. (The already-erased forwarding impl on
-        // `TypeErasedRQESuspendedIterator` deliberately double-boxes; see there.)
-        Ok(
-            match <S as RQESuspendedIterator<'query>>::resume(self, guard)? {
-                ResumeOutcome::Ok(it) => ResumeOutcome::Ok(TypeErasedRQEIterator::new(it)),
-                ResumeOutcome::Moved(it) => ResumeOutcome::Moved(TypeErasedRQEIterator::new(it)),
-                ResumeOutcome::Aborted => ResumeOutcome::Aborted,
-            },
-        )
+        // into a `TypeErasedRQEIterator`.
+        Ok(<S as RQESuspendedIterator<'query>>::resume(self, guard)?
+            .map(TypeErasedRQEIterator::new))
     }
 
     #[inline(always)]
@@ -698,14 +763,6 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        self.0.revalidate(spec)
-    }
-
-    #[inline(always)]
     fn rewind(&mut self) {
         self.0.rewind()
     }
@@ -728,11 +785,6 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     #[inline(always)]
     fn type_(&self) -> IteratorType {
         self.0.type_()
-    }
-
-    #[inline(always)]
-    fn as_c_iterator(&self) -> Option<&c2rust::CRQEIterator> {
-        self.0.as_c_iterator()
     }
 
     #[inline(always)]
@@ -761,6 +813,20 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     }
 }
 
+/// Forwarding [`ProfilePrint`] impl, so a
+/// [`TypeErasedRQEIterator`] meets the same
+/// [`ProfilePrint`] bound as the concrete
+/// iterators it erases, and can be erased again, nested as a composite's child,
+/// or lowered to C.
+///
+/// Delegates to the erased iterator, so `FT.PROFILE` prints the same tree
+/// whether or not a node was type-erased on its way into it.
+impl ProfilePrint for TypeErasedRQEIterator<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        self.0.print_profile(map, ctx);
+    }
+}
+
 /// Forwarding [`RQEIteratorBoxed`] impl so [`TypeErasedRQEIterator`] also
 /// participates in the new suspend/resume surface (its `Suspended`
 /// counterpart is [`TypeErasedRQESuspendedIterator`]).
@@ -769,8 +835,11 @@ impl<'index> RQEIteratorBoxed<'index> for TypeErasedRQEIterator<'index> {
 
     #[inline(always)]
     fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let TypeErasedRQEIterator(inner) = *self;
-        Box::new(<dyn RQEDynIterator<'index> as RQEDynIterator<'index>>::suspend(inner))
+        // Reuse this box for the suspended form: lowered to C, it is the box
+        // `RQEIteratorWrapper` must find again on resume.
+        transition_in_place(self, |TypeErasedRQEIterator(inner)| {
+            <dyn RQEDynIterator<'index> as RQEDynIterator<'index>>::suspend(inner)
+        })
     }
 }
 
@@ -790,16 +859,18 @@ impl<'query> RQESuspendedIterator<'query> for TypeErasedRQESuspendedIterator<'qu
     where
         'query: 'index,
     {
-        let TypeErasedRQESuspendedIterator(inner) = *self;
-        // `Self::Resumed` is the already-erased `TypeErasedRQEIterator`, so the
-        // concrete `ResumeOutcome<Box<Self::Resumed>>` shape forces a
-        // (deliberate) double box here. This is a transient allocation only on
-        // the resume path for an erased composite child; the hot path resumes
-        // the concrete inner via the blanket bridge (single box).
-        Ok(match inner.resume(guard)? {
-            ResumeOutcome::Ok(it) => ResumeOutcome::Ok(Box::new(it)),
-            ResumeOutcome::Moved(it) => ResumeOutcome::Moved(Box::new(it)),
-            ResumeOutcome::Aborted => ResumeOutcome::Aborted,
+        // Resume into this box, mirroring `suspend`.
+        resume_in_place(self, |TypeErasedRQESuspendedIterator(inner)| {
+            let inner_at: *const () = (&raw const *inner).cast();
+            let outcome = inner.resume(guard)?;
+            // Reusing the outer box is not enough: pointers into the iterator
+            // lead into this inner allocation. Under a composite, the child
+            // resume runs inside an abort-on-unwind guard, so a failure here
+            // aborts the process rather than failing one test.
+            if let ResumeOutcome::Ok(it) | ResumeOutcome::Moved(it) = &outcome {
+                debug_assert_resumed_in_place(inner_at, &*it.0, "the erased iterator");
+            }
+            Ok(outcome)
         })
     }
 
@@ -811,5 +882,47 @@ impl<'query> RQESuspendedIterator<'query> for TypeErasedRQESuspendedIterator<'qu
     #[inline(always)]
     fn num_estimated(&self) -> usize {
         self.0.num_estimated()
+    }
+}
+
+/// Prints as the erased iterator, so type erasure does not hide it from `FT.PROFILE`.
+impl ProfilePrint for TypeErasedRQESuspendedIterator<'_> {
+    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
+        self.0.print_profile(map, ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::transition_in_place;
+
+    /// Counts its drops into a shared cell.
+    struct DropCounter<'a>(&'a Cell<usize>);
+
+    impl Drop for DropCounter<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    /// The moved-out value is dropped once, by the unwinding closure, and the
+    /// allocation is freed rather than leaked; Miri checks the latter.
+    #[test]
+    fn transition_in_place_panic_drops_the_value_once() {
+        let drops = Cell::new(0);
+        let this = Box::new(DropCounter(&drops));
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            transition_in_place(this, |value| -> DropCounter<'_> {
+                let _value = value;
+                panic!("transition failed");
+            })
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(drops.get(), 1);
     }
 }

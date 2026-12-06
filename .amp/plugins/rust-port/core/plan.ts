@@ -43,7 +43,7 @@ export type Plan<X = {}> = X & {
   interfaces: string;
   stages: Record<
     Stage,
-    { deliverable: string; paths: string[]; checks: Check[]; title: string; body: string }
+    { deliverable: string; paths: string[]; checks: Check[][]; title: string; body: string }
   >;
 };
 
@@ -60,14 +60,16 @@ export function citedTests(plan: Plan, stage: Stage): Test[] {
   );
 }
 
-function testErrors(t: Test | undefined, what: string, stages: readonly Stage[]): string[] {
-  return blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
+const testErrors = (t: Test | undefined, what: string, stages: readonly Stage[]): string[] =>
+  blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
     ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
     : [];
-}
 
 /** What is malformed in the parts of a plan every project has. */
-export function validatePlan(plan: Plan, profile: Pick<Profile, 'stages' | 'languages'>): string[] {
+export function validatePlan(
+  plan: Plan,
+  profile: Pick<Profile, 'stages' | 'languages' | 'checkGroups'>,
+): string[] {
   const stages = profile.stages.map((s) => s.name);
   const errors = (['remote', 'baseBranch', 'branchPrefix', 'structure', 'interfaces'] as const)
     .filter((field) => blank(plan?.[field]))
@@ -92,12 +94,35 @@ export function validatePlan(plan: Plan, profile: Pick<Profile, 'stages' | 'lang
     if (!s?.paths?.length || s.paths.some(blank))
       errors.push(`${name} needs the paths it may change`);
     if (blank(s?.title) || blank(s?.body)) errors.push(`${name} needs a PR title and body`);
+    if (
+      !Array.isArray(s?.checks) ||
+      !s.checks.length ||
+      s.checks.some((g) => !Array.isArray(g) || !g.length)
+    ) {
+      errors.push(`${name} checks must be nonempty groups ordered by cost`);
+      continue;
+    }
+    let previous = -1;
+    for (const group of s.checks) {
+      const ranks = group.map((c) => profile.checkGroups.findIndex((g) => g.includes(c.kind)));
+      if (ranks.some((r) => r < 0 || r !== ranks[0] || r < previous))
+        errors.push(
+          `${name} checks must follow cost groups: ${profile.checkGroups.map((g) => g.join(', ')).join(' → ')}`,
+        );
+      previous = ranks[0];
+      if (group.some((c) => c.kind === 'bench') && group.length !== 1)
+        errors.push(`${name} bench checks must run alone, after every other check`);
+    }
     // A check passes only if every command in it does.
-    for (const c of s?.checks ?? [])
+    for (const c of s.checks.flat())
       if (/\|\||;|(^|[^&])&(?!&)/.test(c?.command ?? ''))
         errors.push(`${name} ${c.kind} check chains commands with something other than \`&&\``);
     for (const [kind, runs] of Object.entries(checks)) {
-      const command = s?.checks?.find((c) => c.kind === kind)?.command ?? '';
+      const command = s.checks
+        .flat()
+        .filter((c) => c.kind === kind)
+        .map((c) => c.command)
+        .join(' && ');
       if (blank(command) || runs.some((r) => !command.includes(r)))
         errors.push(
           `${name} needs a ${kind} check${runs.map((r) => ` running \`${r}\``).join(' and')}`,
@@ -113,12 +138,9 @@ export function describeDivergences(plan: Plan, languages: Languages): string {
   const { from, to } = languages;
   if (!plan.divergences.length) return `None: the ${to} behaves like the ${from} everywhere.`;
   const [f, t] = sides(languages);
-  return plan.divergences
-    .map(
-      (d) =>
-        `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`,
-    )
-    .join('\n');
+  const item = (d: Divergence) =>
+    `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
+  return plan.divergences.map(item).join('\n');
 }
 
 /**
@@ -131,6 +153,7 @@ export function pullRequest<X extends object>(
   profile: Profile<X>,
   stage: Stage,
   record: string,
+  reports = '',
 ) {
   const { title, body } = plan.stages[stage];
   return {
@@ -140,7 +163,7 @@ export function pullRequest<X extends object>(
 #### Behavior changes from ${profile.languages.from}
 
 ${describeDivergences(plan, profile.languages)}
-
+${reports ? `\n${reports}\n` : ''}
 <details><summary>How this port ran</summary>
 
 ${describePlan(plan, profile, false)}
@@ -159,7 +182,7 @@ export function describePlan<X extends object>(
 ): string {
   const stages = profile.stages.map(({ name }) => {
     const { paths, checks } = plan.stages[name];
-    return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((c) => `\`${c.command}\``).join(', ')}.`;
+    return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
   });
   const contract = plan.contract.map(
     (c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`,

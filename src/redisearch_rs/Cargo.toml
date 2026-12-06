@@ -19,6 +19,8 @@ members = [
     "nul_terminated_bytes",
     "over_aligned_alloc",
     "numeric_range_tree",
+    "phonetic_manager",
+    "phonetic_manager_bencher",
     "sparse_vector_index",
     "thin_vec",
     "qint",
@@ -43,11 +45,17 @@ members = [
     "slots_tracker",
     "sorting_vector",
     "spellcheck_dictionary",
+    "stemmer",
+    "stemmer_bencher",
+    "stopwords",
+    "stopwords_bencher",
     "string_utils",
     "tag_index",
     "term_dictionary",
     "term_suffix_index",
     "timeout",
+    "toksep",
+    "toksep_bencher",
     "tools/license_header_linter",
     "tools/ffi_geiger",
     "tools/safety_report",
@@ -147,6 +155,7 @@ nul_terminated_bytes = { path = "./nul_terminated_bytes" }
 over_aligned_alloc = { path = "./over_aligned_alloc" }
 numeric_range_tree = { path = "./numeric_range_tree" }
 numeric_score_source = { path = "./numeric_score_source" }
+phonetic_manager = { path = "./phonetic_manager" }
 sparse_vector_index = { path = "./sparse_vector_index" }
 redis_reply = { path = "./redis_reply" }
 qint = { path = "./qint" }
@@ -175,12 +184,15 @@ search_result = { path = "./search_result" }
 slots_tracker = { path = "./slots_tracker" }
 sorting_vector = { path = "./sorting_vector" }
 spellcheck_dictionary = { path = "./spellcheck_dictionary" }
+stemmer = { path = "./stemmer" }
+stopwords = { path = "./stopwords" }
 string_utils = { path = "./string_utils" }
 tag_index = { path = "./tag_index" }
 term_dictionary = { path = "./term_dictionary" }
 term_suffix_index = { path = "./term_suffix_index" }
 thin_vec = { path = "./thin_vec" }
 timeout = { path = "timeout" }
+toksep = { path = "./toksep" }
 top_k = { path = "./top_k" }
 tracing_assert = { path = "./tracing_assert" }
 vecsim = { path = "./c_wrappers/vecsim" }

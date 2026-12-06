@@ -35,9 +35,8 @@ export interface State<X = {}> {
 }
 
 export interface Job<X = {}> {
+  /** The worker thread, which drives the job from its plan to its retrospective. */
   owner: string;
-  /** Worker threads that owned the job before {@link Job.owner}: one per stage handed on. */
-  former?: string[];
   plan: Plan<X>;
   /** Evidence and admissions hold only under the plan they were gathered under. */
   planHash: string;
@@ -54,6 +53,10 @@ export interface Job<X = {}> {
   posted: number[];
   /** A blocker the worker reported; its next claim clears it. */
   blocked?: string;
+  /** The {@link Job.planHash} the reviewers last reviewed; no stage is claimed before it is current. */
+  planReviewed?: string;
+  /** The threads that reviewed the plan, asked again about each amendment. */
+  planReviewers?: { reviewer: string; thread?: string }[];
   /** {@link progressMark} at the last automatic continuation. */
   continued?: string;
   retro?: Retro;
@@ -90,10 +93,11 @@ export interface Repro {
 }
 
 /**
- * Who closes a finding: the worker closes reviewer findings and review comments; failed checks and
- * CI close themselves once they pass.
+ * Who closes a finding: the worker closes reviewer findings, plan review findings and review
+ * comments; failed checks and CI close themselves once they pass. A plan finding also closes once
+ * the plan is amended and its reviewer no longer raises it.
  */
-export type FindingSource = 'review' | 'comment' | 'check' | 'ci';
+export type FindingSource = 'review' | 'plan' | 'comment' | 'check' | 'ci';
 
 export interface Finding {
   readonly id: string;
@@ -108,6 +112,12 @@ export interface Finding {
   readonly body: string;
   /** The failing test that reproduced it, which every later claim re-runs. */
   readonly repro?: Repro;
+  /** The deletion patch that confirmed it: every test check passed without the code. */
+  readonly deletion?: string;
+  /** The reviewer that raised it, whose thread decides a no-change of a confirmed finding. */
+  readonly reviewer?: { label: string; thread?: string };
+  /** The worker's no-change for a confirmed reviewer finding, until it is closed. */
+  dispute?: Dispute;
   links: string[];
   /** The forge comments to answer and threads to resolve; each is dropped once done. */
   replies?: { pr: number; comment?: number; thread?: string }[];
@@ -118,9 +128,48 @@ export interface Finding {
     resolution: 'fixed' | 'no-change' | 'passed' | 'superseded';
     reason?: string;
     evidence?: FileRef[];
+    /** Who accepted the no-change of a confirmed reviewer finding: its reviewer or a human. */
+    approvedBy?: string;
   };
 }
 export type NewFinding = Omit<Finding, 'id'>;
+
+/**
+ * A no-change the worker proposed for a confirmed reviewer finding. Its reviewer gets one
+ * exchange; when it rejects or cannot answer, a human rules, and the finding blocks until then.
+ */
+export interface Dispute {
+  reason: string;
+  evidence: FileRef[];
+  /** The plugin's measurement, when the reason is performance. */
+  performance?: Measurement;
+  /** Why a human must rule: the reviewer's rejection, or why it could not be asked. */
+  escalated?: string;
+  /** The human who ruled that the finding stands, so it must be fixed. */
+  upheld?: string;
+}
+
+/**
+ * A benchmark run alternately with the disputed code and with its confirmed deletion applied,
+ * each value the statistic the benchmark gate judges, lower meaning faster.
+ */
+export interface Measurement {
+  benchmark: string;
+  /** Where the benchmark's input is, which the author says reaches the disputed code. */
+  input: FileRef;
+  kept: number[];
+  removed: number[];
+  verdict: 'faster' | 'slower' | 'inconclusive';
+  logs: string[];
+}
+
+/** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */
+export const needsApproval = (f: Finding) =>
+  (f.source === 'review' || f.source === 'plan') && f.blocking;
+
+/** Whether a finding waits for a human to rule on its dispute. */
+export const awaitsRuling = (f: Finding) =>
+  !f.closed && !!f.dispute?.escalated && !f.dispute.upheld;
 
 /** A postmortem about the next iteration: what went wrong, what to cut, what to change. */
 export interface Retro {
@@ -172,6 +221,10 @@ export const stageOrder = (job: Job): Stage[] => Object.keys(job.plan.stages);
 export const previousStage = (job: Job, stage: Stage): Stage | undefined =>
   stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
 
+/** Whether the stage was admitted with nothing to change, as its base. */
+export const unchanged = (job: Job, stage: Stage): boolean =>
+  !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
+
 /** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
 export function isAdmitted(job: Job, stage: Stage): boolean {
   const admission = job.admitted[stage];
@@ -179,6 +232,10 @@ export function isAdmitted(job: Job, stage: Stage): boolean {
   if (admission?.plan !== job.planHash) return false;
   return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev]!.candidate);
 }
+
+/** The key of an assessment's evidence in {@link State.evidence}. */
+export const evidenceKey = (stage: Stage, o: { candidate: string; base: string; plan: string }) =>
+  `${stage}:${o.candidate}:${o.base}:${o.plan}`;
 
 export const passed = (evidence: Evidence) => evidence.checks.every((c) => !c.problem);
 
@@ -215,14 +272,15 @@ export function outstanding(state: State): Finding[] {
 export const blocksAdmission = (f: Finding, stage: Stage) =>
   f.stage === stage && f.blocking && f.source !== 'ci';
 
+/** Whether a closed finding still owes a reply, which a fix gets only once it is published. */
+export const repliesOwed = (state: State): boolean =>
+  Object.values(state.findings).some((f) => f.closed && f.replies?.length);
+
 /** Every stage admitted, nothing outstanding and every reply posted: the retrospective is next. */
-export function done(state: State): boolean {
-  return (
-    stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
-    !outstanding(state).length &&
-    !Object.values(state.findings).some((f) => f.closed && f.replies?.length)
-  );
-}
+export const done = (state: State): boolean =>
+  stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
+  !outstanding(state).length &&
+  !repliesOwed(state);
 
 const seq = (f: Finding) => Number(f.id.slice(1));
 
@@ -236,26 +294,22 @@ function insert(state: State, finding: NewFinding) {
  * its links, and either gains its replies, so a comment on two stacked PRs is answered on both.
  */
 export function addFindings(state: State, findings: NewFinding[]): void {
+  const byKey = (key: string) => Object.values(state.findings).find((f) => f.key === key);
   for (const finding of findings) {
-    const existing = Object.values(state.findings).find((f) => f.key === finding.key);
-    if (!existing) {
-      insert(state, finding);
-      continue;
-    }
+    const existing = byKey(finding.key);
     // The same comment again on a PR it was answered on is new feedback, such as a regression.
-    const again = finding.replies?.find(
-      (r) => existing.closed && existing.answered?.includes(r.pr),
-    );
-    if (again) {
+    const again =
+      existing?.closed && finding.replies?.find((r) => existing.answered?.includes(r.pr));
+    if (!existing) insert(state, finding);
+    else if (again) {
       const key = `${finding.key}:${again.thread ?? again.comment}`;
-      if (!Object.values(state.findings).some((f) => f.key === key))
-        insert(state, { ...finding, key });
-      continue;
+      if (!byKey(key)) insert(state, { ...finding, key });
+    } else {
+      if (!existing.closed) existing.links = [...new Set([...existing.links, ...finding.links])];
+      for (const reply of finding.replies ?? [])
+        if (!existing.replies?.some((r) => r.comment === reply.comment))
+          existing.replies = [...(existing.replies ?? []), reply];
     }
-    if (!existing.closed) existing.links = [...new Set([...existing.links, ...finding.links])];
-    for (const reply of finding.replies ?? [])
-      if (!existing.replies?.some((r) => r.comment === reply.comment))
-        existing.replies = [...(existing.replies ?? []), reply];
   }
 }
 
@@ -270,9 +324,7 @@ export function replaceFindings(
   source: FindingSource,
   failures: NewFinding[],
 ) {
-  const open = Object.values(state.findings).filter(
-    (f) => !f.closed && f.stage === stage && f.source === source,
-  );
+  const open = outstanding(state).filter((f) => f.stage === stage && f.source === source);
   for (const finding of open)
     if (!failures.some((f) => f.key === finding.key)) finding.closed = { resolution: 'passed' };
   for (const failure of failures) {
@@ -283,14 +335,54 @@ export function replaceFindings(
   }
 }
 
-/** Closes a finding the worker may close. On a review thread the reason becomes the reply. */
+/**
+ * Closes a finding the worker may close. On a review thread the reason becomes the reply. A
+ * no-change of a confirmed reviewer finding closes only once `approvedBy` accepted it.
+ */
 export function closeFinding(
   state: State,
   id: string,
   resolution: 'fixed' | 'no-change',
   reason: string | undefined,
   evidence: FileRef[],
+  approvedBy?: string,
 ): Finding {
+  const finding = closable(state, id, resolution, reason, evidence);
+  if (resolution === 'no-change' && needsApproval(finding) && !approvedBy)
+    throw new Error(`${id} is a confirmed reviewer finding: its no-change needs approval`);
+  finding.closed = { resolution, reason, evidence, ...(approvedBy && { approvedBy }) };
+  return finding;
+}
+
+/**
+ * Records the worker's no-change of a confirmed reviewer finding, which stays open until its
+ * reviewer or a human accepts it. Refused once a human must rule, or ruled that it stands.
+ */
+export function proposeDismissal(
+  state: State,
+  id: string,
+  reason: string | undefined,
+  evidence: FileRef[],
+): Finding {
+  const finding = closable(state, id, 'no-change', reason, evidence);
+  const { upheld, escalated } = finding.dispute ?? {};
+  if (upheld) throw new Error(`${id} stands: ${upheld} ruled it must be fixed`);
+  if (escalated) throw new Error(`${id} awaits a human ruling (${escalated}); fix it or wait`);
+  finding.dispute = { reason: reason!, evidence };
+  return finding;
+}
+
+/** A human's ruling on a disputed finding: `dismiss` closes it, `uphold` leaves it to be fixed. */
+export function settleDispute(state: State, id: string, ruling: 'dismiss' | 'uphold', by: string) {
+  const finding = state.findings[id];
+  if (!finding || !awaitsRuling(finding)) throw new Error(`${id} awaits no ruling`);
+  const { reason, evidence } = finding.dispute!;
+  if (ruling === 'uphold') finding.dispute!.upheld = by;
+  else closeFinding(state, id, 'no-change', reason, evidence, by);
+  return finding;
+}
+
+function closable(...[state, id, resolution, reason, evidence]: Parameters<typeof closeFinding>) {
   const finding = state.findings[id];
   if (!finding || finding.closed) throw new Error(`${id} is not an outstanding finding`);
   if (finding.source === 'check' || finding.source === 'ci')
@@ -298,12 +390,9 @@ export function closeFinding(
   if (!evidence.length) throw new Error('Cite evidence: the files, lines or tests that show it');
   if (resolution === 'no-change' && !reason?.trim())
     throw new Error('A no-change resolution needs the reason it does not apply');
-  if (
-    finding.replies?.length &&
-    !(reason?.trim() && reason.length <= 280 && !reason.includes('\n'))
-  )
+  const oneLine = reason?.trim() && reason.length <= 280 && !reason.includes('\n');
+  if (finding.replies?.length && !oneLine)
     throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
-  finding.closed = { resolution, reason, evidence };
   return finding;
 }
 
@@ -318,19 +407,25 @@ export function takeNewFindings(state: State): Finding[] {
 export function formatFindings(findings: Finding[], closeTool: string): string {
   if (!findings.length) return '';
   const indent = (text: string) => text.replace(/^/gm, '   ');
+  const dispute = ({ dispute: d }: Finding) =>
+    d &&
+    `Your no-change: ${d.reason} ${d.upheld ? `${d.upheld} ruled it stands: fix it.` : d.escalated ? `A human rules on it: ${d.escalated}` : ''}`;
   const items = findings.map((f, i) =>
     [
       `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
-      indent(f.body),
-      indent(f.links.join(' ')),
+      ...[f.body, dispute(f) || '', f.links.join(' ')].map(indent),
     ]
       .filter((line) => line.trim())
       .join('\n'),
   );
   const any = (test: (f: Finding) => unknown) => findings.some(test);
   const how = [
-    any((f) => f.source === 'review' || f.source === 'comment') &&
+    any((f) => f.source === 'review' || f.source === 'plan' || f.source === 'comment') &&
       `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
+    any((f) => f.source === 'plan') &&
+      'A plan finding challenges the design: fix it in the stage, or amend the plan so its reviewer no longer raises it.',
+    any(needsApproval) &&
+      'A no-change of a confirmed reviewer finding goes to its reviewer, which must accept it; if it rejects it, a human rules.',
     any((f) => f.repro) &&
       "Every later claim re-runs a reproduced finding's test; commit it only if it is a regression test that belongs in the suite.",
     any((f) => f.replies?.length) &&
@@ -353,28 +448,23 @@ export function runReport(state: State): string {
     const at = isAdmitted(job, s) ? job.admitted[s]!.candidate.slice(0, 10) : undefined;
     return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
   });
-  const confirmed = findings.filter((f) => f.source === 'review' && f.blocking).length;
-  const reviewed = findings.filter((f) => f.source === 'review').length;
+  const reviewed = findings.filter((f) => f.source === 'review');
   const lines = [
-    '### Run',
-    '',
-    `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants, ${(job.former?.length ?? 0) + 1} worker threads.`,
+    '### Run\n',
+    `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants.`,
     `- ${assessed.join('; ')}.`,
-    `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'comment', 'check', 'ci'])}. ` +
-      `${confirmed} of ${reviewed} reviewer findings confirmed or citing a rule.`,
+    `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
+      `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
     `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
   ];
-  const { retro } = job;
-  if (retro)
+  if (job.retro)
     lines.push(
-      '',
-      '### Retrospective',
-      '',
-      ...retro.mistakes.map(
+      '\n### Retrospective\n',
+      ...job.retro.mistakes.map(
         (m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`,
       ),
-      ...retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`),
-      ...retro.improvements.map(
+      ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`),
+      ...job.retro.improvements.map(
         (i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`,
       ),
     );

@@ -41,8 +41,8 @@
 //! # Ownership
 //!
 //! All children — including those outside the active window — are kept
-//! alive in the `Vec`. Profile display queries children dynamically
-//! via [`UnionTrimmed::child_at`], so trimmed-away children must remain
+//! alive in the `Vec`. Profile display lists them through
+//! [`UnionTrimmed::children`], so trimmed-away children must remain
 //! accessible even though they are inactive.
 
 use index_result::{RSIndexResult, RawIndexResult};
@@ -51,7 +51,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
 };
 use index_spec::IndexSpecReadGuard;
 
@@ -72,7 +72,6 @@ use index_spec::IndexSpecReadGuard;
 /// - [`skip_to`](RQEIterator::skip_to): children are drained sequentially
 ///   (not in doc-id order), so skipping to a specific doc-id has no
 ///   meaningful semantics.
-/// - [`revalidate`](RQEIterator::revalidate): see *Suspend and resume*.
 ///
 /// # Suspend and resume
 ///
@@ -85,7 +84,6 @@ use index_spec::IndexSpecReadGuard;
 /// [`Aborted`](ResumeOutcome::Aborted), as a panic would abort the server across
 /// the C ABI. Aborting an undrained union would silently truncate the results,
 /// so a resume debug-asserts that the union is at EOF.
-/// [`revalidate`](RQEIterator::revalidate) still panics.
 ///
 /// # Type Parameters
 ///
@@ -137,6 +135,33 @@ const _: () = {
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
+
+impl<'query, Rf: Ref, I> RawUnionTrimmed<'query, Rf, I> {
+    /// Returns the total number of children (including trimmed and exhausted ones).
+    pub const fn num_children_total(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Returns the number of currently active (non-exhausted, non-trimmed) children.
+    pub const fn num_children_active(&self) -> usize {
+        if self.is_eof {
+            0
+        } else {
+            self.cursor - self.trim_start + 1
+        }
+    }
+
+    /// Returns a shared reference to the child at `idx` (across all children).
+    /// Returns `None` if the index is out of range.
+    pub fn child_at(&self, idx: usize) -> Option<&I> {
+        self.children.get(idx)
+    }
+
+    /// Returns every child still held, in storage order.
+    pub fn children(&self) -> Vec<&I> {
+        self.children.iter().collect()
+    }
+}
 
 impl<'index, I> UnionTrimmed<'index, I>
 where
@@ -223,26 +248,6 @@ where
         }
     }
 
-    /// Returns the total number of children (including trimmed and exhausted ones).
-    pub const fn num_children_total(&self) -> usize {
-        self.children.len()
-    }
-
-    /// Returns the number of currently active (non-exhausted, non-trimmed) children.
-    pub const fn num_children_active(&self) -> usize {
-        if self.is_eof {
-            0
-        } else {
-            self.cursor - self.trim_start + 1
-        }
-    }
-
-    /// Returns a shared reference to the child at `idx` (across all children).
-    /// Returns `None` if the index is out of range.
-    pub fn child_at(&self, idx: usize) -> Option<&I> {
-        self.children.get(idx)
-    }
-
     /// Returns a mutable iterator over all children (including trimmed and exhausted ones).
     pub fn children_mut(&mut self) -> impl Iterator<Item = &mut I> {
         self.children.iter_mut()
@@ -274,12 +279,12 @@ where
             match child.read()? {
                 Some(child_result) => {
                     self.result.doc_id = child_result.doc_id;
-                    let drained_metrics = std::mem::take(&mut child_result.metrics);
+                    let drained_yielded_values = std::mem::take(&mut child_result.yielded_values);
                     let child_ptr: *const RSIndexResult<'index> = child_result;
                     // SAFETY: child_result and self.result are disjoint fields — no aliasing.
                     // The child is owned by self, so the 'index data remains valid.
                     let child_ref = unsafe { &*child_ptr };
-                    self.result.push_borrowed(child_ref, drained_metrics);
+                    self.result.push_borrowed(child_ref, drained_yielded_values);
                     return Ok(Some(&mut self.result));
                 }
                 None => {
@@ -304,28 +309,6 @@ where
         // immediately rather than silently returning wrong results.
         unreachable!(
             "skip_to is not supported on UnionTrimmed — documents are not yielded in doc-id order"
-        );
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        _spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // Revalidation is unreachable for trimmed unions in practice:
-        //
-        // `TrimUnionIterator` is only called for `Q_OPT_PARTIAL_RANGE`, which
-        // requires SORTBY on a numeric field. SORTBY always inserts an
-        // `RPSorter` into the result-processor pipeline, and `RPSorter` is an
-        // accumulator — it drains *all* upstream results (via `rpQueryItNext`)
-        // before emitting any rows. That drain happens entirely within the
-        // first `sendChunk` call while the spec read-lock is held
-        // (`IndexSpec_IsLocked(sctx->spec)`), so `handleSpecLockAndRevalidate`
-        // short-circuits and never calls `Revalidate`. Subsequent cursor reads
-        // only pull from the sorter's buffer; `rpQueryItNext` is not called
-        // again.
-        unreachable!(
-            "revalidate is not supported on UnionTrimmed — trimmed unions are not subject to GC"
         );
     }
 
@@ -434,5 +417,19 @@ where
 
     fn num_estimated(&self) -> usize {
         self.num_estimated
+    }
+}
+
+// `UnionOpaque` adds the query type when it wraps a variant. A bare variant,
+// such as the sparse vector union holds, prints its children itself.
+impl<Rf: Ref, I: crate::profile_print::ProfilePrint> crate::profile_print::ProfilePrint
+    for RawUnionTrimmed<'_, Rf, I>
+{
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut crate::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        crate::union_opaque::print_union_variant(map, ctx, self.children());
     }
 }

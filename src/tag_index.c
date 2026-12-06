@@ -22,7 +22,7 @@
 #include "rmutil/rm_assert.h"
 #include "iterators_ffi.h"
 #include "inverted_index_ffi.h"
-#include "metrics_ffi.h"
+#include "yielded_values_ffi.h"
 #include "query_term_ffi.h"
 #include "search_disk.h"
 #include "spec.h"
@@ -158,14 +158,54 @@ static int tokenizeTagString(const char *str, const FieldSpec *fs, char ***resAr
 
   // If the field indexes empty fields, index the case of an empty field, or a
   // field that ends with a separator as well.
-  if (indexEmpty) {
-    if (p == pp || last_is_sep)
-    tok = rm_strdup("");
-    array_append(*resArray, tok);
+  if (indexEmpty && (p == pp || last_is_sep)) {
+    array_append(*resArray, rm_strdup(""));
   }
 
   rm_free(pp);
   return REDISMODULE_OK;
+}
+
+static int cmpTagSlots(const void *a, const void *b) {
+  char *const *sa = *(char *const *const *)a;
+  char *const *sb = *(char *const *const *)b;
+  int c = strcmp(*sa, *sb);
+  if (c) return c;
+  // Equal values: order by position so the first occurrence sorts first.
+  return (sa > sb) - (sa < sb);
+}
+
+/* Keep only the first occurrence of each value, preserving order, and free the
+ * dropped tokens. A document counts once per distinct value: disk indexes keep
+ * a per-value document count in the values trie, which a repeat would inflate
+ * with no matching decrement when the `(value, doc)` entry is later removed. */
+static arrayof(char *) dedupTags(arrayof(char *) tags) {
+  uint32_t n = array_len(tags);
+  if (n < 2) return tags;
+
+  char ***slots = rm_malloc(n * sizeof(*slots));
+  for (uint32_t i = 0; i < n; i++) {
+    RS_LOG_ASSERT(tags[i], "tokenizeTagString never produces NULL tags");
+    slots[i] = &tags[i];
+  }
+  qsort(slots, n, sizeof(*slots), cmpTagSlots);
+  // `kept` is the first occurrence of the current run, so it is never freed.
+  char **kept = slots[0];
+  for (uint32_t i = 1; i < n; i++) {
+    if (strcmp(*slots[i], *kept)) {
+      kept = slots[i];
+    } else {
+      rm_free(*slots[i]);
+      *slots[i] = NULL;
+    }
+  }
+  rm_free(slots);
+
+  uint32_t len = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    if (tags[i]) tags[len++] = tags[i];
+  }
+  return array_trimm(tags, len);
 }
 
 int TagIndex_Preprocess(const FieldSpec *fs, const DocumentField *data, FieldIndexerData *fdata) {
@@ -196,7 +236,9 @@ int TagIndex_Preprocess(const FieldSpec *fs, const DocumentField *data, FieldInd
     RS_ABORT("nope")
     break;
   }
-  fdata->tags = arr;
+  // Only disk indexes need this: memory mode already drops a repeat when it writes the
+  // postings (see `tagIndex_Put`), so it keeps the tokenized list untouched.
+  fdata->tags = SearchDisk_IsEnabled() ? dedupTags(arr) : arr;
   return ret;
 }
 
@@ -220,7 +262,7 @@ static inline size_t tagIndex_Put(TagIndex *idx, const char *value, size_t len, 
                                   bool hasFieldExpiration, IndexStats *stats, size_t *numRecords) {
   size_t sz;
   RSIndexResult rec = {.data.tag = RSResultData_Virtual, .docId = docId, .freq = 0,
-                       .hasFieldExpiration = hasFieldExpiration, .metrics = MetricsVec_New()};
+                       .hasFieldExpiration = hasFieldExpiration, .yieldedValues = YieldedValues_New()};
   InvertedIndex *iv = TagIndex_OpenIndex(idx, value, len, CREATE_INDEX, &sz);
   uint32_t numDocs = InvertedIndex_NumDocs(iv);
   AddRecordOutcome r = InvertedIndex_WriteEntryGeneric(iv, &rec);
@@ -311,19 +353,23 @@ static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchC
  * Returns NULL if there is no such tag in the index. On a disk-index creation failure, returns
  * NULL and populates `status` (when non-null) with the cause. */
 QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value, size_t len,
-                                   double weight, t_fieldIndex fieldIndex, QueryError *status) {
+                                   void *trieValue, double weight, t_fieldIndex fieldIndex, QueryError *status) {
   if (!idx) {
     return NULL;
   }
 
-  if (idx->diskSpec) {
-    // DISK MODE: Direct disk API call
-    RSToken tok = {.str = (char *)value, .len = len};
-    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, status);
+  void *entry = trieValue;
+  if (!entry) {
+    entry = idx->diskSpec && len > UINT16_MAX ? TRIEMAP_NOTFOUND : TrieMap_Find(idx->values, value, len);
   }
 
-  // MEMORY MODE: Look up in TrieMap
-  InvertedIndex *iv = TrieMap_Find(idx->values, (char *)value, len);
+  if (idx->diskSpec) {
+    size_t numDocs = entry == TRIEMAP_NOTFOUND ? 0 : (uintptr_t)entry;
+    RSToken tok = {.str = (char *)value, .len = len};
+    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, numDocs, status);
+  }
+
+  InvertedIndex *iv = entry;
   if (iv == TRIEMAP_NOTFOUND || !iv || InvertedIndex_NumDocs(iv) == 0) {
     return NULL;
   }
@@ -402,14 +448,14 @@ TrieMapIterator *TagIndex_IterateSuffix(const TagIndex *idx) {
 /* Return a list of list of terms which match the suffix or contains term or NULL */
 arrayof(char **)
     TagIndex_GetSuffixMatches(const TagIndex *idx, const char *str, uint32_t len, bool prefix,
-                           struct timespec timeout, bool skipTimeoutChecks) {
-  return idx->suffix ? GetList_SuffixTrieMap(idx->suffix, str, len, prefix, timeout, skipTimeoutChecks) : NULL;
+                              const QueryRequestLimits *limits) {
+  return idx->suffix ? GetList_SuffixTrieMap(idx->suffix, str, len, prefix, limits) : NULL;
 }
 
 arrayof(char *)
     TagIndex_GetSuffixWildcardMatches(const TagIndex *idx, const char *pattern, uint32_t len,
-                                               struct timespec timeout, long long maxPrefixExpansions, bool skipTimeoutChecks) {
-  return idx->suffix ? GetList_SuffixTrieMap_Wildcard(idx->suffix, pattern, len, timeout, maxPrefixExpansions, skipTimeoutChecks) : NULL;
+                                      long long maxPrefixExpansions, const QueryRequestLimits *limits) {
+  return idx->suffix ? GetList_SuffixTrieMap_Wildcard(idx->suffix, pattern, len, maxPrefixExpansions, limits) : NULL;
 }
 
 /* Serialize all the tags in the index to the redis client */

@@ -43,6 +43,11 @@ protected:
 
     MockUpstream(int max_docs = 3, int final_result = RS_RESULT_EOF, int sleep_ms = 0, int doc_id_offset = 0) {
       memset(this, 0, sizeof(*this));
+      // RP_INDEX has discriminant 0, so memset would mark this mock as an
+      // RP_INDEX. QITR_SuspendRootIterator (called before lock release) then
+      // tries to cast the mock to RPQueryIterator and read its `iterator`
+      // field, which crashes since this mock does not have that field.
+      this->type = RP_LOADER;
       this->Next = NextFn;
       this->max_docs = max_docs;
       this->final_result = final_result;
@@ -178,6 +183,36 @@ TEST_F(RPSafeDepleterTest, RPSafeDepleter_Timeout) {
 
   // The last return code should be RS_RESULT_STOPPED, as the upstream last returned.
   ASSERT_EQ(runDepleterToCompletion(&mockUpstream, n_docs), RS_RESULT_STOPPED);
+}
+
+TEST_F(RPSafeDepleterTest, RPSafeDepleter_BlockedClientTimeoutEndsTheDrain) {
+  // A blocked-client timeout raised mid-drain ends the drain at the next row boundary: a filled
+  // sorter yields its heap without checking it, and the timeout callback waits for the drain.
+  struct TimingOutUpstream : public MockUpstream {
+    QueryRequestLimits *limits;
+    int timeoutAt;
+
+    TimingOutUpstream(int max_docs, QueryRequestLimits *limits, int timeoutAt)
+        : MockUpstream(max_docs, RS_RESULT_EOF), limits(limits), timeoutAt(timeoutAt) {
+      this->Next = NextFn;
+    }
+
+    static int NextFn(ResultProcessor *rp, SearchResult *res) {
+      auto *self = static_cast<TimingOutUpstream *>(rp);
+      int rc = MockUpstream::NextFn(rp, res);
+      if (rc == RS_RESULT_OK && self->count == self->timeoutAt) {
+        QueryRequestLimits_MarkTimedOut(self->limits);
+      }
+      return rc;
+    }
+  };
+
+  QueryRequestLimits_BeginCycle(timeouts[0], QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT);
+  const int timeoutAt = 3;
+  TimingOutUpstream upstream(100, timeouts[0], timeoutAt);
+
+  ASSERT_EQ(runDepleterToCompletion(&upstream, timeoutAt), RS_RESULT_STOPPED);
+  ASSERT_EQ(upstream.count, timeoutAt);
 }
 
 TEST_F(RPSafeDepleterTest, RPSafeDepleter_CrossWakeup) {
@@ -326,7 +361,9 @@ TEST_F(RPSafeDepleterTest, SharedContextOwnership) {
 
     GatedUpstream(std::shared_future<void> gate, IndexSpec *spec)
         : ResultProcessor{}, gate(gate), spec(spec) {
-      Next = [](ResultProcessor *base, SearchResult *result) -> int {
+      // Not an index source: see MockUpstream.
+      type = RP_LOADER;
+      Next =[](ResultProcessor *base, SearchResult *result) -> int {
         auto *self = static_cast<GatedUpstream *>(base);
         if (!IndexSpec_IsLocked(self->spec)) {
           IndexSpec_LockRead(self->spec);

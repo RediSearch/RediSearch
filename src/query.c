@@ -36,6 +36,7 @@
 #include "util/strconv.h"
 #include "rmutil/rm_assert.h"
 #include "query_internal.h"
+#include "index_loading.h"
 #include "aggregate/aggregate.h"
 #include "suffix.h"
 #include "search_disk.h"
@@ -669,17 +670,17 @@ void QAST_Destroy(QueryAST *q) {
   QueryNode_Free(q->root);
   q->root = NULL;
 
-  // Free the key handles in metric requests
-  if (q->metricRequests) {
-    for (size_t i = 0; i < array_len(q->metricRequests); i++) {
-      if (q->metricRequests[i].key_handle) {
-        rm_free(q->metricRequests[i].key_handle);
+  // Free the key handles in yield requests
+  if (q->yieldRequests) {
+    for (size_t i = 0; i < array_len(q->yieldRequests); i++) {
+      if (q->yieldRequests[i].key_handle) {
+        rm_free(q->yieldRequests[i].key_handle);
       }
     }
   }
 
-  array_free(q->metricRequests);
-  q->metricRequests = NULL;
+  array_free(q->yieldRequests);
+  q->yieldRequests = NULL;
   q->numTokens = 0;
   q->numParams = 0;
   rm_free(q->query);
@@ -808,30 +809,6 @@ static inline bool QueryNode_ValidateToken(QueryNode *n, IndexSpec *spec, RSSear
   return true;
 }
 
-static int validateDiskTagMultiTermQuery(QueryNodeType queryType, QueryError *status) {
-  if (!SearchDisk_IsEnabledForValidation()) {
-    return REDISMODULE_OK;
-  }
-  const char *queryTypeName;
-  switch (queryType) {
-    case QN_PREFIX:
-      queryTypeName = "TAG prefix/suffix/infix";
-      break;
-    case QN_WILDCARD_QUERY:
-      queryTypeName = "TAG wildcard";
-      break;
-    case QN_LEXRANGE:
-      queryTypeName = "TAG lexrange";
-      break;
-    default:
-      return REDISMODULE_OK;
-  }
-  // TODO(MOD-20990): Enable multi-term TAG queries on Flex indexes.
-  QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_QUERY,
-                                   "%s queries are not supported on Flex indexes", queryTypeName);
-  return REDISMODULE_ERR;
-}
-
 static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions *opts,
   QueryError *status, QASTValidationFlagsSet validationFlags) {
   // Check if this is the main vector node in a hybrid vector subquery
@@ -871,12 +848,6 @@ static int QueryNode_CheckIsValid(QueryNode *n, IndexSpec *spec, RSSearchOptions
         const FieldSpec *fs = spec->fields + n->tag.fieldIndex;
         if (FieldSpec_IndexesEmpty(fs)) {
           opts->flags |= QueryNode_IndexesEmpty;
-        }
-        for (size_t ii = 0; ii < QueryNode_NumChildren(n); ++ii) {
-          QueryNode *child = n->children[ii];
-          if (validateDiskTagMultiTermQuery(child->type, status) != REDISMODULE_OK) {
-            return REDISMODULE_ERR;
-          }
         }
       }
       break;
@@ -1104,6 +1075,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       const FieldSpec *nfFs = spec->fields + f->fieldIndex;
       s = sdscatprintf(s, "NUMERIC {%f %s @%s %s %f}", f->min, f->minInclusive ? "<=" : "<",
                        HiddenString_GetUnsafe(nfFs->fieldName, NULL), f->maxInclusive ? "<=" : "<", f->max);
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
     } break;
     case QN_UNION:
       s = sdscat(s, "UNION {\n");
@@ -1349,14 +1323,13 @@ static int QueryNode_ApplyAttribute(QueryNode *qn, QueryAttribute *attr, QueryEr
     return res;
   }
 
-  // Apply slop: [-1 ... INF]
   if (STR_EQCASE(attr->name, attr->namelen, SLOP_ATTR)) {
     long long n;
-    if (!ParseInteger(attr->value, &n) || n < -1) {
+    if (!ParseInteger(attr->value, &n) || n < -1 || n > INT32_MAX) {
       MK_INVALID_VALUE();
       return res;
     }
-    qn->opts.maxSlop = n;
+    qn->opts.maxSlop = (int32_t)n;
     res = 1;
 
   } else if (STR_EQCASE(attr->name, attr->namelen, INORDER_ATTR)) {
@@ -1412,6 +1385,10 @@ static int QueryNode_ApplyAttribute(QueryNode *qn, QueryAttribute *attr, QueryEr
     qn->opts.distField = (char *)attr->value;
     attr->value = NULL;
     res = 1;
+
+  } else if (STR_EQCASE(attr->name, attr->namelen, AS_ATTR)) {
+    // Reports its own error, more specific than an unknown attribute.
+    return IndexLoading_ApplyAlias(qn, attr, status);
 
   } else if (qn->type == QN_VECTOR) {
     res = QueryVectorNode_ApplyAttribute(qn->vn.vq, attr, status);

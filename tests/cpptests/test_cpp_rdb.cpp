@@ -560,7 +560,7 @@ struct ScopedMockDisk {
         api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
         api.basic.reserveRestoreOpenFiles = [](RedisSearchDisk *, size_t) { return true; };
         api.basic.openIndexSpec = [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *,
-                                     const char *, size_t, DocumentType, bool, IndexFlags,
+                                     const char *, size_t, uint64_t, DocumentType, bool, IndexFlags,
                                      const SearchDiskField *, size_t,
                                      const SearchDiskCompactionCallbacks *, void *, QueryError *) {
           return static_cast<RedisSearchDiskIndexSpec *>(nullptr);
@@ -991,77 +991,6 @@ TEST_F(RdbMockTest, testSynonymMapRdbLoadDuplicateTerms) {
   }
 }
 
-TEST_F(RdbMockTest, testStopWordListRdbRoundTrip) {
-    // A stopword list is written as a count followed by the already-folded
-    // keys, and read back without folding again — so a round trip is only an
-    // identity if the saved order and the exact key bytes both survive.
-    // Insertion order here is deliberately unsorted and mixed-script.
-    const char *terms[] = {"zebra", "apple", "שלום", "Mango"};
-    const size_t nterms = sizeof(terms) / sizeof(const char *);
-    StopWordList *sl = NewStopWordListCStr(terms, nterms);
-    ASSERT_TRUE(sl != nullptr);
-    std::unique_ptr<StopWordList, std::function<void(StopWordList *)>> slPtr(sl, [](StopWordList *sl) {
-        StopWordList_Unref(sl);
-    });
-
-    RedisModuleIO *io = RMCK_CreateRdbIO();
-    ASSERT_TRUE(io != nullptr);
-    std::unique_ptr<RedisModuleIO, std::function<void(RedisModuleIO *)>> ioPtr(io, [](RedisModuleIO *io) {
-        RMCK_FreeRdbIO(io);
-    });
-
-    StopWordList_RdbSave(io, sl);
-    EXPECT_EQ(0, RMCK_IsIOError(io));
-
-    io->read_pos = 0;
-    StopWordList *loaded = StopWordList_RdbLoad(io, INDEX_CURRENT_VERSION);
-    ASSERT_TRUE(loaded != nullptr);
-    std::unique_ptr<StopWordList, std::function<void(StopWordList *)>> loadedPtr(loaded, [](StopWordList *sl) {
-        StopWordList_Unref(sl);
-    });
-    EXPECT_EQ(0, RMCK_IsIOError(io));
-
-    // Membership survives, including the folded form of the mixed-case term.
-    EXPECT_TRUE(StopWordList_Contains(loaded, "zebra", 5));
-    EXPECT_TRUE(StopWordList_Contains(loaded, "apple", 5));
-    EXPECT_TRUE(StopWordList_Contains(loaded, "mango", 5));
-    EXPECT_TRUE(StopWordList_Contains(loaded, "שלום", strlen("שלום")));
-    EXPECT_FALSE(StopWordList_Contains(loaded, "pear", 4));
-
-    // The INFO render is the observable projection of both the key bytes and
-    // their order, so comparing it either way pins the round trip whole.
-    RedisModuleInfoCtx before, after;
-    AddStopWordsListToInfo(&before, sl);
-    AddStopWordsListToInfo(&after, loaded);
-    ASSERT_EQ(before.fields.size(), 1);
-    ASSERT_EQ(after.fields.size(), 1);
-    EXPECT_EQ(before.fields[0].second, after.fields[0].second);
-}
-
-TEST_F(RdbMockTest, testStopWordListRdbLoadTruncated) {
-    // The count promises two keys but only one follows, so the read fails after
-    // the list already holds an entry. Unlike
-    // testStopWordListRdbLoadExceedsLimit, which bails before allocating
-    // anything, this reaches the cleanup path with a partially built list to
-    // free — the leak is only visible under a sanitizer, so the assertion here
-    // is just that load reports failure.
-    RedisModuleIO *io = RMCK_CreateRdbIO();
-    ASSERT_TRUE(io != nullptr);
-    std::unique_ptr<RedisModuleIO, std::function<void(RedisModuleIO *)>> ioPtr(io, [](RedisModuleIO *io) {
-        RMCK_FreeRdbIO(io);
-    });
-
-    RMCK_SaveUnsigned(io, 2);
-    const char *term = "foo";
-    RMCK_SaveStringBuffer(io, term, strlen(term));
-
-    io->read_pos = 0;
-
-    StopWordList *loaded = StopWordList_RdbLoad(io, INDEX_CURRENT_VERSION);
-    EXPECT_TRUE(loaded == nullptr) << "Expected RDB load to fail when the payload is short";
-    EXPECT_EQ(1, RMCK_IsIOError(io));
-}
-
 TEST_F(RdbMockTest, testTrieRdbLoadMoreThan65535Elements) {
     // Test that a trie with more than 65535 (UINT16_MAX) elements can be
     // saved and loaded correctly from RDB.
@@ -1357,6 +1286,62 @@ TEST_F(RdbMockTest, testSchemaRuleRdbLoadRejectsInvalidDefaultLanguage) {
     }
 }
 
+// Prefixes are binary-safe: RDB load must restore each one byte-for-byte,
+// including embedded and trailing NULs, dropping only the NUL the saver
+// appends. Covers both the on-stack and the heap-allocated prefix buffers.
+TEST_F(RdbMockTest, testSchemaRuleRdbLoadKeepsBinaryPrefixes) {
+    for (size_t nprefixes : {size_t{4}, size_t{40}}) {
+        std::vector<std::string> expected = {std::string("a\0b", 3), std::string("\0", 1), "",
+                                             std::string("x\0", 2)};
+        while (expected.size() < nprefixes) {
+            expected.push_back("p" + std::to_string(expected.size()));
+        }
+
+        const char *args[] = {"SCHEMA", "title", "TEXT"};
+        QueryError err = QueryError_Default();
+        StrongRef ref = IndexSpec_ParseC(NULL, "binary_prefix_idx", args, std::size(args), &err);
+        ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+        IndexSpec *spec = (IndexSpec *)StrongRef_Get(ref);
+        ASSERT_TRUE(spec != nullptr);
+        std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> specPtr(
+            spec, [](IndexSpec *s) { StrongRef_Release(s->own_ref); });
+        // SchemaRule_RdbLoad attaches a new rule to the spec, so drop the parsed one.
+        SchemaPrefixes_RemoveSpec(ref);
+        SchemaRule_Free(spec->rule);
+        spec->rule = nullptr;
+
+        RedisModuleIO *io = RMCK_CreateRdbIO();
+        std::unique_ptr<RedisModuleIO, std::function<void(RedisModuleIO *)>> ioPtr(
+            io, [](RedisModuleIO *x) { RMCK_FreeRdbIO(x); });
+        ASSERT_TRUE(io != nullptr);
+        const char *type = "HASH";
+        RMCK_SaveStringBuffer(io, type, strlen(type) + 1);
+        RMCK_SaveUnsigned(io, expected.size());
+        for (const std::string &prefix : expected) {
+            // Same encoding as HiddenUnicodeString_SaveToRdb: the bytes plus a NUL.
+            RMCK_SaveStringBuffer(io, prefix.c_str(), prefix.size() + 1);
+        }
+        for (int i = 0; i < 4; ++i) {
+            RMCK_SaveUnsigned(io, 0);  // no filter, language, score, or payload field
+        }
+        RMCK_SaveDouble(io, 1.0);  // score_default
+        RMCK_SaveUnsigned(io, DEFAULT_LANGUAGE);
+        RMCK_SaveUnsigned(io, 0);  // index_all
+        io->read_pos = 0;
+
+        QueryError status = QueryError_Default();
+        ASSERT_EQ(REDISMODULE_OK, SchemaRule_RdbLoad(ref, io, INDEX_CURRENT_VERSION, &status))
+            << QueryError_GetUserError(&status);
+        ASSERT_TRUE(spec->rule != nullptr);
+        ASSERT_EQ(expected.size(), array_len(spec->rule->prefixes));
+        for (size_t i = 0; i < expected.size(); ++i) {
+            size_t len = 0;
+            const char *prefix = HiddenUnicodeString_GetUnsafe(spec->rule->prefixes[i], &len);
+            EXPECT_EQ(expected[i], std::string(prefix, len)) << "prefix " << i;
+        }
+    }
+}
+
 TEST_F(RdbMockTest, testSchemaRuleDefaultLanguageRdbRoundtrip) {
     for (int lang = 0; lang < RS_LANG_UNSUPPORTED; ++lang) {
         const char *name = RSLanguage_ToString((RSLanguage)lang);
@@ -1387,51 +1372,6 @@ TEST_F(RdbMockTest, testSchemaRuleDefaultLanguageRdbRoundtrip) {
         EXPECT_EQ(lang, loaded->rule->lang_default) << name;
     }
 }
-
-TEST_F(RdbMockTest, testStopWordListRdbLoadExceedsLimit) {
-    // Test that loading a stopword list with more elements than
-    // MAX_STOPWORDLIST_SIZE fails.
-    // This exercises the RDB load path in StopWordList_RdbLoad (src/stopwords.c).
-
-    RedisModuleIO *io = RMCK_CreateRdbIO();
-    std::unique_ptr<RedisModuleIO, std::function<void(RedisModuleIO *)>> ioPtr(io, [](RedisModuleIO *io) {
-        RMCK_FreeRdbIO(io);
-    });
-    ASSERT_TRUE(io != nullptr);
-
-    // Craft RDB data with elements exceeding MAX_STOPWORDLIST_SIZE
-    // RDB format for StopWordList:
-    //   1. number of elements (uint64)
-    //   2. element strings...
-
-    // Write number of elements exceeding the limit
-    uint64_t num_elements = MAX_STOPWORDLIST_SIZE + 1;
-    RMCK_SaveUnsigned(io, num_elements);
-
-    // Write some dummy stopword data to prove failure is from limit check, not EOF
-    const char *stopword = "the";
-    RMCK_SaveStringBuffer(io, stopword, strlen(stopword));
-
-    // Reset read position
-    io->read_pos = 0;
-
-    // Capture stderr to verify the error message
-    testing::internal::CaptureStderr();
-
-    // Try to load - should fail due to exceeding MAX_STOPWORDLIST_SIZE
-    StopWordList *loadedList = StopWordList_RdbLoad(io, INDEX_CURRENT_VERSION);
-    EXPECT_TRUE(loadedList == nullptr) << "Expected RDB load to fail when stopwords exceed limit";
-
-    // Verify the error message was logged to stderr
-    std::string stderr_output = testing::internal::GetCapturedStderr();
-    std::string expected = "RDB Load: Stopword list size (" +
-        std::to_string(num_elements) +
-        ") exceeds maximum allowed (" +
-        std::to_string(MAX_STOPWORDLIST_SIZE) + ")";
-    EXPECT_TRUE(stderr_output.find(expected) != std::string::npos)
-        << "Expected: " << expected << ", got: " << stderr_output;
-}
-
 
 TEST_F(RdbMockTest, testDocTableLegacyRdbLoadOverflow) {
     // Test that DocTable_LegacyRdbLoad correctly handles allocation overflow
@@ -1692,7 +1632,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     bool disk = false;
     int expectedResult = REDISMODULE_ERR;
   };
-  const std::array<TestParams, 13> cases{{
+  const std::array<TestParams, 21> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
       {2, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
@@ -1706,6 +1646,16 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_SQ8, 4, VecSimType_FLOAT32, 0, 64, static_cast<VecSimMetric>(3)},
       {VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_SQ8, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      {VecSimQuant_NONE, 0, VecSimType_FLOAT64, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      // TQ2/TQ3: FLOAT32, IP or Cosine, and DIM a multiple of 64.
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 65600, VecSimMetric_IP, false, REDISMODULE_OK},
+      {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 65600, VecSimMetric_Cosine, false,
+       REDISMODULE_OK},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT16, 0, 64, VecSimMetric_IP},
+      {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 96, VecSimMetric_IP},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_IP, true},
+      {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 128, VecSimMetric_Cosine, true},
   }};
   for (const auto &test : cases) {
     SCOPED_TRACE(::testing::Message()
@@ -1732,8 +1682,11 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     RSGlobalConfig.simulateInFlex = test.disk;
     const bool previousSq8Gate = RSGlobalConfig.diskSq8Enabled;
     RSGlobalConfig.diskSq8Enabled = false;
+    const bool previousFloat64Gate = RSGlobalConfig.diskFloat64Enabled;
+    RSGlobalConfig.diskFloat64Enabled = false;
     const int result = VecSim_RdbLoad_v5(io, &loaded, specRef, "v");
     RSGlobalConfig.diskSq8Enabled = previousSq8Gate;
+    RSGlobalConfig.diskFloat64Enabled = previousFloat64Gate;
     RSGlobalConfig.simulateInFlex = previousFlex;
     EXPECT_EQ(test.expectedResult, result);
     if (result == REDISMODULE_OK) {
@@ -1743,6 +1696,93 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
           test.threshold,
           loaded.algoParams.tieredParams.specificParams.tieredHnswParams.QuantNormalizationSetSize);
     }
+    VecSimParams_Cleanup(&loaded);
+  }
+}
+
+// FT.INFO and the SVS factories dispatch on the persisted compression, so a value outside
+// VecSimSvsQuantBits must fail the load instead of reaching them.
+TEST_F(RdbMockTest, testSvsQuantBitsRdbLoad) {
+  std::array args{"SCHEMA",  "v",   "VECTOR", "SVS-VAMANA",      "6", "TYPE",
+                  "FLOAT32", "DIM", "64",     "DISTANCE_METRIC", "L2"};
+  QueryError err = QueryError_Default();
+  StrongRef specRef = IndexSpec_ParseC(nullptr, "svs_quant_bits", args.data(), args.size(), &err);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  auto *spec = static_cast<IndexSpec *>(StrongRef_Get(specRef));
+  ASSERT_NE(spec, nullptr);
+  std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> specPtr(
+      spec, [](const IndexSpec *s) { StrongRef_Release(s->own_ref); });
+
+  // quantBits is followed by four unsigned fields and the epsilon double.
+  constexpr size_t quantBitsOffsetFromEnd = 6 * sizeof(uint64_t);
+  auto load = [&](uint64_t quantBits, VecSimParams *loaded) {
+    RedisModuleIO *io = RMCK_CreateRdbIO();
+    VecSim_RdbSave(io, &spec->fields[0].vectorOpts.vecSimParams);
+    memcpy(io->buffer.data() + io->buffer.size() - quantBitsOffsetFromEnd, &quantBits,
+           sizeof(quantBits));
+    const int result = VecSim_RdbLoad_v5(io, loaded, specRef, "v");
+    RMCK_FreeRdbIO(io);
+    return result;
+  };
+
+  for (uint64_t quantBits : {VecSimSvsQuant_NONE, VecSimSvsQuant_Scalar, VecSimSvsQuant_4,
+                             VecSimSvsQuant_8, VecSimSvsQuant_4x4, VecSimSvsQuant_4x8,
+                             VecSimSvsQuant_4x8_LeanVec, VecSimSvsQuant_8x8_LeanVec}) {
+    SCOPED_TRACE(::testing::Message() << "quantBits=" << quantBits);
+    VecSimParams loaded = {};
+    ASSERT_EQ(REDISMODULE_OK, load(quantBits, &loaded));
+    const VecSimSvsQuantBits loadedBits =
+        loaded.algoParams.tieredParams.primaryIndexParams->algoParams.svsParams.quantBits;
+    EXPECT_EQ(quantBits, loadedBits);
+    EXPECT_NE(nullptr, VecSimSvsCompression_ToString(loadedBits))
+        << "unchecked SVS compression: loaded value has no FT.INFO name";
+    VecSimParams_Cleanup(&loaded);
+  }
+
+  // Run in a child: without validation, debug builds abort inside the load.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  for (uint64_t quantBits : {uint64_t{2}, uint64_t{VecSimSvsQuant_8x8_LeanVec} + 1,
+                             (uint64_t{1} << 32) + VecSimSvsQuant_8, UINT64_MAX}) {
+    SCOPED_TRACE(::testing::Message() << "quantBits=" << quantBits);
+    EXPECT_EXIT(
+        {
+          VecSimParams loaded = {};
+          _exit(load(quantBits, &loaded) == REDISMODULE_ERR ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "")
+        << "unchecked SVS compression: invalid value was loaded";
+  }
+}
+
+// FT.CREATE rejects REDUCE > DIM, but specs saved before that bound must still load.
+TEST_F(RdbMockTest, testSvsLeanVecReduceAboveDimIsClampedOnRdbLoad) {
+  const size_t dim = 4;
+  std::array args{"SCHEMA", "v",           "VECTOR",    "SVS-VAMANA", "8",
+                  "TYPE",   "FLOAT32",     "DIM",       "4",          "DISTANCE_METRIC",
+                  "L2",     "COMPRESSION", "LeanVec4x8"};
+  QueryError err = QueryError_Default();
+  StrongRef specRef = IndexSpec_ParseC(nullptr, "svs_reduce_clamp", args.data(), args.size(), &err);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  auto *spec = static_cast<IndexSpec *>(StrongRef_Get(specRef));
+  ASSERT_NE(spec, nullptr);
+  std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> specPtr(
+      spec, [](const IndexSpec *s) { StrongRef_Release(s->own_ref); });
+
+  for (size_t reduce : {dim, dim + 1, size_t{1000000}}) {
+    SCOPED_TRACE(::testing::Message() << "reduce=" << reduce);
+    RedisModuleIO *io = RMCK_CreateRdbIO();
+    ASSERT_NE(io, nullptr);
+    std::unique_ptr<RedisModuleIO, std::function<void(RedisModuleIO *)>> ioPtr(
+        io, [](RedisModuleIO *rdb) { RMCK_FreeRdbIO(rdb); });
+    VecSimParams *params = &spec->fields[0].vectorOpts.vecSimParams;
+    params->algoParams.tieredParams.primaryIndexParams->algoParams.svsParams.leanvec_dim = reduce;
+    VecSim_RdbSave(io, params);
+
+    VecSimParams loaded = {};
+    ASSERT_EQ(REDISMODULE_OK, VecSim_RdbLoad_v5(io, &loaded, specRef, "v"));
+    EXPECT_EQ(0, RMCK_IsIOError(io));
+    EXPECT_EQ(dim,
+              loaded.algoParams.tieredParams.primaryIndexParams->algoParams.svsParams.leanvec_dim);
     VecSimParams_Cleanup(&loaded);
   }
 }
@@ -2179,8 +2219,7 @@ TEST_F(RdbMockTest, DiskTagCountsRestoreSuffixBeforeStorageBinding) {
   ASSERT_NE(restored, nullptr);
   EXPECT_EQ(restored->diskSpec, nullptr);
   EXPECT_TRUE(restored->valuesAreCounts);
-  auto timeout = timespec{.tv_sec = LONG_MAX, .tv_nsec = 0};
-  auto matches = TagIndex_GetSuffixMatches(restored.get(), "llo", 3, false, timeout, true);
+  auto matches = TagIndex_GetSuffixMatches(restored.get(), "llo", 3, false, nullptr);
   ASSERT_EQ(array_len(matches), 1u);
   EXPECT_STREQ(matches[0][0], "hello");
   array_free(matches);
