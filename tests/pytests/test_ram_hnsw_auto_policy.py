@@ -15,7 +15,9 @@ def test_ram_hnsw_auto_policy_toggle():
     env = Env(protocol=3)
     conn = env.getConnection()
     option = 'search-_ram-hnsw-auto-policy'
+    refinement = 'search-_ram-hnsw-auto-refinement'
     env.expect('CONFIG', 'GET', option).equal({option: 'no'})
+    env.expect('CONFIG', 'GET', refinement).equal({refinement: 'off'})
     env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'tag', 'TAG', 'vec',
                'VECTOR', 'HNSW', 6, 'TYPE', 'FLOAT32', 'DIM', 128,
                'DISTANCE_METRIC', 'COSINE').ok()
@@ -48,7 +50,12 @@ def test_ram_hnsw_auto_policy_toggle():
         explicit = vector_profile('@tag:{sparse}', ' HYBRID_POLICY BATCHES')
         env.assertEqual(explicit['Vector search mode'], 'HYBRID_BATCHES')
         env.assertFalse(marker in explicit)
+        env.expect('CONFIG', 'SET', refinement, 'probe').ok()
+        sparse = vector_profile('@tag:{sparse}')
+        env.assertEqual(sparse[marker], 'ADHOC_BF', message=sparse)
+        env.assertFalse('RAM upfront probe candidates' in sparse, message=sparse)
     finally:
+        env.expect('CONFIG', 'SET', refinement, 'off').ok()
         env.expect('CONFIG', 'SET', option, 'no').ok()
     reverted = vector_profile('@tag:{broad}')
     env.assertFalse(marker in reverted)

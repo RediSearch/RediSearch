@@ -177,6 +177,9 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
                 c"RAM tree estimated matches",
                 policy.estimated_matches as i64,
             );
+            if let Some(size) = policy.cost.as_ref().and_then(|cost| cost.probe_candidates) {
+                map.kv_long_long(c"RAM upfront probe candidates", size.get() as i64);
+            }
             if let Some((batch_ms, bf_ms)) =
                 policy.cost.as_ref().and_then(|cost| cost.last_estimate_ms)
             {

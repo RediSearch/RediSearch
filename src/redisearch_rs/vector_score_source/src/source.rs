@@ -29,7 +29,7 @@ use vecsim::{
     AdhocBfCtx, BatchIterator, IndexRef, QueryError, QueryVector, ReplyOrder, SharedLockGuard,
 };
 
-use crate::ram_switch::{BatchCost, FilterKind, RamAutoPolicy, Start};
+use crate::ram_switch::{BatchCost, FilterKind, RamAutoPolicy, Refinement, Start};
 use crate::score_batch::VecSimScoreBatch;
 
 /// Adhoc-BF path selection and the scan-scoped state owned by each path.
@@ -270,7 +270,9 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         if !matches!(dim, 128 | 256 | 512 | 1024) || !(1_000..=50_000_000).contains(&n) {
             return None;
         }
-        let policy = RamAutoPolicy::new(kind, n, dim, estimate.min(n), self.k);
+        // SAFETY: the accessor atomically reads the runtime configuration.
+        let refinement = Refinement::from_config(unsafe { ffi::RSConfig_RamHnswAutoRefinement() });
+        let policy = RamAutoPolicy::new(kind, n, dim, estimate.min(n), self.k, refinement);
         let start = policy.start;
         self.ram_policy = Some(Box::new(policy));
         Some(start)
@@ -284,6 +286,14 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     fn compute_next_batch_size(&self) -> NonZeroUsize {
         if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {
             return fixed;
+        }
+        if let Some(probe) = self
+            .ram_policy
+            .as_deref()
+            .and_then(|policy| policy.cost.as_ref())
+            .and_then(BatchCost::initial_probe_size)
+        {
+            return probe;
         }
         let index_size = self.index_size();
         // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form

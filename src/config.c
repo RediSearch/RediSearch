@@ -339,6 +339,9 @@ static int set_bool_config(const char *name, int val, void *privdata,
 }
 
 static bool ramHnswAutoPolicyEnabled;
+static int ramHnswAutoRefinement;
+static const char *ram_hnsw_refinement_names[] = {"off", "probe"};
+static const int ram_hnsw_refinement_values[] = {0, 1};
 
 bool RSConfig_RamHnswAutoPolicyEnabled(void) {
   return __atomic_load_n(&ramHnswAutoPolicyEnabled, __ATOMIC_RELAXED);
@@ -356,6 +359,25 @@ static int set_ram_hnsw_auto_policy(const char *name, int val, void *privdata,
   REDISMODULE_NOT_USED(privdata);
   REDISMODULE_NOT_USED(err);
   __atomic_store_n(&ramHnswAutoPolicyEnabled, val != 0, __ATOMIC_RELAXED);
+  return REDISMODULE_OK;
+}
+
+int RSConfig_RamHnswAutoRefinement(void) {
+  return __atomic_load_n(&ramHnswAutoRefinement, __ATOMIC_RELAXED);
+}
+
+static int get_ram_hnsw_auto_refinement(const char *name, void *privdata) {
+  REDISMODULE_NOT_USED(name);
+  REDISMODULE_NOT_USED(privdata);
+  return RSConfig_RamHnswAutoRefinement();
+}
+
+static int set_ram_hnsw_auto_refinement(const char *name, int val, void *privdata,
+                                       RedisModuleString **err) {
+  REDISMODULE_NOT_USED(name);
+  REDISMODULE_NOT_USED(privdata);
+  REDISMODULE_NOT_USED(err);
+  __atomic_store_n(&ramHnswAutoRefinement, val, __ATOMIC_RELAXED);
   return REDISMODULE_OK;
 }
 
@@ -2795,6 +2817,12 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       ctx, "search-_ram-hnsw-auto-policy", 0,
       REDISMODULE_CONFIG_UNPREFIXED | REDISMODULE_CONFIG_HIDDEN,
       get_ram_hnsw_auto_policy, set_ram_hnsw_auto_policy, NULL, NULL))
+
+  RM_TRY(RedisModule_RegisterEnumConfig(
+      ctx, "search-_ram-hnsw-auto-refinement", 0,
+      REDISMODULE_CONFIG_UNPREFIXED | REDISMODULE_CONFIG_HIDDEN,
+      ram_hnsw_refinement_names, ram_hnsw_refinement_values, 2,
+      get_ram_hnsw_auto_refinement, set_ram_hnsw_auto_refinement, NULL, NULL))
 
   RM_TRY(
     RedisModule_RegisterBoolConfig(

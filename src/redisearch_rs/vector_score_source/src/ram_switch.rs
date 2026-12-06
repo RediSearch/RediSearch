@@ -12,7 +12,28 @@
 #[path = "ram_switch/calibration.rs"]
 mod calibration;
 
-use std::time::Instant;
+use std::{num::NonZeroUsize, time::Instant};
+
+const PROBE_MIN_BRUTE_FORCE_MS: f64 = 8.0;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Refinement {
+    Off,
+    Probe,
+}
+
+impl Refinement {
+    pub(crate) fn from_config(value: i32) -> Self {
+        match value {
+            1 => Self::Probe,
+            _ => Self::Off,
+        }
+    }
+
+    fn probe(self) -> bool {
+        matches!(self, Self::Probe)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Start {
@@ -41,10 +62,21 @@ impl RamAutoPolicy {
         dim: usize,
         estimated_matches: usize,
         k: usize,
+        refinement: Refinement,
     ) -> Self {
-        let start = calibration::initial(n, estimated_matches);
-        let cost =
-            (start == Start::Batches).then(|| BatchCost::new(kind, n, dim, estimated_matches, k));
+        let mut start = calibration::initial(n, estimated_matches);
+        let mut cost = (start == Start::Batches || refinement.probe())
+            .then(|| BatchCost::new(kind, n, dim, estimated_matches, k));
+        if start == Start::BruteForce {
+            if let Some(probe) = cost.as_mut().filter(|cost| {
+                cost.brute_force_ms(cost.estimated_fraction) >= PROBE_MIN_BRUTE_FORCE_MS
+            }) {
+                start = Start::Batches;
+                probe.probe_candidates = NonZeroUsize::new(k.clamp(32, 100));
+            } else {
+                cost = None;
+            }
+        }
         Self {
             start,
             cost,
@@ -70,6 +102,7 @@ pub(crate) struct BatchCost {
     log_bf_base: f64,
     bf_fraction_coefficient: f64,
     observed: Observed,
+    pub(crate) probe_candidates: Option<NonZeroUsize>,
     pub(crate) last_estimate_ms: Option<(f64, f64)>,
 }
 
@@ -87,6 +120,7 @@ impl BatchCost {
                 + count * (k as f64).ln(),
             bf_fraction_coefficient: fraction,
             observed: Observed::default(),
+            probe_candidates: None,
             last_estimate_ms: None,
         }
     }
@@ -117,6 +151,18 @@ impl BatchCost {
         self.last_estimate_ms = None;
     }
 
+    pub(crate) fn initial_probe_size(&self) -> Option<NonZeroUsize> {
+        if self.observed.batches == 0 {
+            self.probe_candidates
+        } else {
+            None
+        }
+    }
+
+    fn brute_force_ms(&self, fraction: f64) -> f64 {
+        (self.log_bf_base + self.bf_fraction_coefficient * fraction.max(0.001).ln()).exp()
+    }
+
     fn observe(&mut self, candidates: usize, accepted: usize, remaining: usize, ms: f64) -> bool {
         let observed = &mut self.observed;
         observed.candidates = observed.candidates.saturating_add(candidates);
@@ -124,12 +170,14 @@ impl BatchCost {
         observed.batches += 1;
         observed.elapsed_ms += ms;
         let unreturned = self.index_size.saturating_sub(observed.candidates);
-        if remaining == 0
-            || unreturned == 0
-            || candidates == 0
-            || observed.batches < 2
-            || (observed.candidates < 32 && observed.batches < 4)
-        {
+        if remaining == 0 || unreturned == 0 || candidates == 0 {
+            return false;
+        }
+        // An empty probe provides no evidence to depart from the tree's brute-force route.
+        if observed.batches == 1 && self.probe_candidates.is_some() && accepted == 0 {
+            return true;
+        }
+        if observed.batches < 2 || (observed.candidates < 32 && observed.batches < 4) {
             return false;
         }
 
@@ -151,8 +199,7 @@ impl BatchCost {
             self.estimated_fraction
                 .min((4.0 * yield_rate).max(self.estimated_fraction * 0.02))
         };
-        let bf_ms =
-            (self.log_bf_base + self.bf_fraction_coefficient * bf_fraction.max(0.001).ln()).exp();
+        let bf_ms = self.brute_force_ms(bf_fraction);
         self.last_estimate_ms = Some((batch_ms, bf_ms));
         batch_ms > bf_ms * 1.35 + 0.10
     }
@@ -181,12 +228,42 @@ mod tests {
 
     #[test]
     fn initial_tree_uses_the_planner_estimate() {
-        let sparse = RamAutoPolicy::new(FilterKind::Tag, 1_000_000, 128, 10_000, 10);
+        let sparse =
+            RamAutoPolicy::new(FilterKind::Tag, 1_000_000, 128, 10_000, 10, Refinement::Off);
         assert_eq!(sparse.start, Start::BruteForce);
         assert!(sparse.cost.is_none());
-        let broad = RamAutoPolicy::new(FilterKind::Tag, 1_000_000, 128, 900_000, 10);
+        let broad = RamAutoPolicy::new(
+            FilterKind::Tag,
+            1_000_000,
+            128,
+            900_000,
+            10,
+            Refinement::Off,
+        );
         assert_eq!(broad.start, Start::Batches);
         assert!(broad.cost.is_some());
+    }
+
+    #[test]
+    fn probe_keeps_cheap_scans_and_falls_back_after_an_empty_prefix() {
+        let cheap =
+            RamAutoPolicy::new(FilterKind::Tag, 1_000_000, 128, 1_000, 1, Refinement::Probe);
+        assert_eq!(cheap.start, Start::BruteForce);
+        let expensive = RamAutoPolicy::new(
+            FilterKind::Tag,
+            1_000_000,
+            128,
+            100_000,
+            1,
+            Refinement::Probe,
+        );
+        assert_eq!(expensive.start, Start::Batches);
+        let mut probe = expensive.cost.unwrap();
+        assert_eq!(probe.initial_probe_size().unwrap().get(), 32);
+        assert!(probe.observe(32, 0, 1, 0.5));
+        assert!(probe.initial_probe_size().is_none());
+        probe.reset();
+        assert_eq!(probe.initial_probe_size().unwrap().get(), 32);
     }
 
     #[test]
