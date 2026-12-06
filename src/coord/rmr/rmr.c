@@ -619,8 +619,10 @@ static inline int8_t MRIterator_IncreaseRefCount(MRIterator *it) {
   return  __atomic_add_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQUIRE);
 }
 
+// The release half orders this thread's last accesses to the iterator before the decrement, so the
+// thread that drops the count to zero and frees the iterator sees them as done.
 static inline int8_t MRIterator_DecreaseRefCount(MRIterator *it) {
-  return  __atomic_sub_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQUIRE);
+  return  __atomic_sub_fetch(&it->ctx.itRefCount, 1, __ATOMIC_ACQ_REL);
 }
 
 void MRIteratorCallback_Done(MRIteratorCallbackCtx *ctx, int error) {
