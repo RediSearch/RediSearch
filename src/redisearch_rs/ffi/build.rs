@@ -242,7 +242,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/numeric_filter.h",
-        fns: &["NewNumericFilter", "NumericFilter_Free"],
+        fns: &["NewNumericFilter", "NumericFilter_Free", "parseDoubleRange"],
         types: &[],
         vars: &[],
     },
