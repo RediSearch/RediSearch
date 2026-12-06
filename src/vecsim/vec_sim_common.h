@@ -33,6 +33,9 @@ extern "C" {
 #define HNSW_DEFAULT_EF_RT   10
 #define HNSW_DEFAULT_EPSILON 0.01
 
+// Upper bound for dimensions of persisted disk quantization means.
+#define VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM 1000000
+
 #define HNSW_INVALID_LEVEL SIZE_MAX
 #define INVALID_JOB_ID     UINT_MAX
 #define INVALID_INFO       UINT_MAX
