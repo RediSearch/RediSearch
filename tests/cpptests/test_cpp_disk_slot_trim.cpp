@@ -812,7 +812,7 @@ TEST_F(DiskSlotTrimTest, RestoredIdsAndLateTrimKeepExactGlobalAccounting) {
 
 TEST_F(DiskSlotTrimTest, RetryPreservesPartialStatisticsAndPendingChanges) {
   const auto logicallyDeleted = IndexesGlobalStats_GetLogicallyDeletedDocs();
-  auto &threshold = RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold;
+  auto &threshold = RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold;
   const auto savedThreshold = threshold;
   threshold = 3;
   for (size_t i = 0; i < 3; ++i) GCContext_OnDelete(&gc);

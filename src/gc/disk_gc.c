@@ -49,7 +49,6 @@ static pthread_rwlock_t g_diskGcRunLock = PTHREAD_RWLOCK_INITIALIZER;
 static bool g_diskGcDisabled = false;
 
 static const char* const admissionNames[] = {
-    [DISK_GC_RETRY] = "retry",
     [DISK_GC_DELETION_PRESSURE] = "deletion-pressure",
     [DISK_GC_AGE] = "age",
     [DISK_GC_L0_PRESSURE] = "l0-pressure",
@@ -79,7 +78,7 @@ static void takeDeferredDeletes(DiskGC *gc, IndexSpec *spec) {
   }
 }
 
-// Include work from every returned attempt, even when later compaction needs retry.
+// Record work from completed and interrupted attempts.
 // Retire only the document IDs whose markers the backend actually removed.
 static void accumulateCycleStats(DiskGC *gc, const DiskGCRunStats *stats) {
   atomic_fetch_add(&gc->totalCollectedBytes, stats->bytes_collected);
@@ -281,13 +280,13 @@ static void getStatsCb(void *gcCtx, InfoGCStats *out) {
 static void prepareRunCb(void *gcCtx) {
   DiskGC *gc = gcCtx;
   const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-  gc->ageIntervalSec = settings->forkGcRunIntervalSec;
-  gc->cleanThreshold = settings->forkGcCleanThreshold;
+  gc->ageIntervalSec = settings->threadGcRunIntervalSec;
+  gc->cleanThreshold = settings->threadGcCleanThreshold;
 }
 
 static long long getIntervalMsCb(void *gcCtx) {
   (void)gcCtx;
-  const size_t ageIntervalSec = RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec;
+  const size_t ageIntervalSec = RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec;
   return GC_IntervalSecToMs(MIN(DISK_GC_CHECK_INTERVAL_SEC, ageIntervalSec));
 }
 

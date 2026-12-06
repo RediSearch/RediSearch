@@ -46,7 +46,7 @@ typedef struct DiskGC {
   // Signed to match `InfoGCStats::totalCollectedBytes` / fork-GC semantics
   // (some compaction strategies may transiently allocate more than they free).
   RS_Atomic(ssize_t) totalCollectedBytes;
-  // Number of GC attempts that returned, including retry outcomes.
+  // Number of GC attempts that returned, including interrupted ones.
   RS_Atomic(size_t) totalCycles;
   // Sum of wall-clock attempt durations in milliseconds.
   RS_Atomic(size_t) totalTimeMs;

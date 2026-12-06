@@ -9,13 +9,19 @@ pass compacts the index's TEXT, TAG, INDEXMISSING, NUMERIC/GEO and slot postings
 
 | Setting | Meaning on Flex |
 | --- | --- |
-| `search-fork-gc-run-interval` | Age interval in seconds (default 300). The clock starts when the worker first observes pending work. |
-| `search-fork-gc-clean-threshold` | Pending deleted IDs required for early cleanup (default 10,000). The age trigger uses the same limit for combined writes, updates and deletes. |
+| `search-thread-gc-run-interval` | Age interval in seconds (default 300). The clock starts when the worker first observes pending work. |
+| `search-thread-gc-clean-threshold` | Pending deleted IDs required for early cleanup (default 10,000). The age trigger uses the same limit for combined writes, updates and deletes. |
 
-Redis Enterprise's persisted module arguments and existing Flex deployments use
-these setting names. The RAM FORK collector also uses them for its own interval
-and eligibility. The RAM THREAD collector uses `search-thread-gc-*`. Flex chooses
-its disk collector independently of the RAM GC policy.
+Flex shares the interval and threshold setting names with the RAM THREAD
+collector and uses its own defaults and admission rules. The
+`search-gc-clean-ratio-ppm` setting applies to RAM THREAD GC. Flex chooses its
+disk collector independently of the RAM GC policy.
+
+Migrate any Flex overrides of `search-fork-gc-run-interval` and
+`search-fork-gc-clean-threshold` to the corresponding THREAD settings. On
+Redis Enterprise, the BDB model currently omits the RAM defaults of seven
+seconds and 100 deleted IDs when writing `redis.conf`. At those values, a Flex
+shard can take its own defaults after a restart.
 
 The main thread captures the settings when it queues a pass. A runtime update
 applies to the next pass queued and does not re-arm an existing timer. The
@@ -31,7 +37,6 @@ automatic pass. The first matching rule admits the pass.
 
 | Signal | Condition |
 | --- | --- |
-| Retry | The backend reported that the previous postings pass was interrupted. |
 | Deletion pressure | At least one deleted ID is pending, and the count reaches the clean threshold. |
 | Age | Pending work has reached the age interval, and there is a pending deletion or the combined write, update and delete count reaches the clean threshold. |
 | L0 pressure | Any one column family compacted by the GC pass has reached the backend file threshold. |
@@ -53,9 +58,8 @@ compaction of the doc table and vectors.
 A consistency window can cancel manual compaction partway through a postings
 pass. Any completed compactions stay committed, and the backend keeps the
 deleted IDs until every required column family has completed. The worker restores
-its captured change counters and schedules the incomplete pass to be retried
-after the window and cooldown. An L0-only pass can lose its original trigger
-when the pressured family finished before the interruption.
+its captured change counters. The next automatic pass requires deletion
+pressure, age, or L0 pressure.
 
 Admission reasons are logged at verbose level. The worker samples storage
 metadata outside the schema-map locks. The scheduler adds fixed-size state

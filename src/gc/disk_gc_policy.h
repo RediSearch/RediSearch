@@ -20,12 +20,10 @@ typedef struct {
   uint64_t lastAttemptEndMs;
   bool dirty;
   bool attempted;
-  bool retryPending;
 } DiskGCPolicyState;
 
 typedef enum {
   DISK_GC_WAIT,
-  DISK_GC_RETRY,
   DISK_GC_DELETION_PRESSURE,
   DISK_GC_AGE,
   DISK_GC_L0_PRESSURE,
@@ -41,7 +39,6 @@ static inline bool DiskGC_CountReached(size_t writes, size_t deletes, size_t upd
 }
 
 static inline void DiskGCPolicy_Observe(DiskGCPolicyState* state, bool dirty, uint64_t nowMs) {
-  dirty = dirty || state->retryPending;
   if (dirty && !state->dirty) state->dirtySinceMs = nowMs;
   state->dirty = dirty;
 }
@@ -57,7 +54,6 @@ static inline DiskGCAdmission DiskGCPolicy_Admission(const DiskGCPolicyState* st
                                                      size_t deleted, size_t threshold,
                                                      bool changeThresholdReached) {
   if (!DiskGCPolicy_CooledDown(state, nowMs, cooldownMs)) return DISK_GC_WAIT;
-  if (state->retryPending) return DISK_GC_RETRY;
   if (deleted && deleted >= threshold) return DISK_GC_DELETION_PRESSURE;
   if (state->dirty && (deleted || changeThresholdReached) &&
       nowMs >= state->dirtySinceMs && nowMs - state->dirtySinceMs >= maxAgeMs) {
@@ -69,7 +65,6 @@ static inline DiskGCAdmission DiskGCPolicy_Admission(const DiskGCPolicyState* st
 static inline void DiskGCPolicy_Completed(DiskGCPolicyState* state, uint64_t nowMs, bool success) {
   state->lastAttemptEndMs = nowMs;
   state->attempted = true;
-  state->retryPending = !success;
   if (success) state->dirty = false;
 }
 

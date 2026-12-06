@@ -29,7 +29,9 @@ int main(void) {
   DiskGCPolicy_Completed(&state, 400000, false);
   CHECK(state.dirtySinceMs == 1000 && state.dirty);
   CHECK(DiskGCPolicy_Admission(&state, 429999, 30000, 300000, 10000, 10000, true) == DISK_GC_WAIT);
-  CHECK(DiskGCPolicy_Admission(&state, 430000, 30000, 300000, 0, 10000, false) == DISK_GC_RETRY);
+  CHECK(DiskGCPolicy_Admission(&state, 430000, 30000, 300000, 0, 10000, false) == DISK_GC_WAIT);
+  CHECK(DiskGCPolicy_Admission(&state, 430000, 30000, 300000, 10000, 10000, true) ==
+        DISK_GC_DELETION_PRESSURE);
   CHECK(!DiskGCPolicy_CooledDown(&state, 399999, 0));
 
   DiskGCPolicy_Completed(&state, 500000, true);
@@ -46,12 +48,12 @@ int main(void) {
   CHECK(DiskGC_CountReached(0, 0, 0, 0));
   CHECK(DiskGC_CountReached(SIZE_MAX - 2, 2, 1, SIZE_MAX));
   CHECK(!DiskGC_CountReached(SIZE_MAX - 2, 0, 1, SIZE_MAX));
-  // A restored L0-only pass can lose its pressure signal before a later CF cancels.
+  // An interrupted pass without pending changes does not become eligible by age.
   state = (DiskGCPolicyState){0};
   DiskGCPolicy_Completed(&state, 2000, false);
   DiskGCPolicy_Observe(&state, false, 3000);
   CHECK(DiskGCPolicy_Admission(&state, 31999, 30000, 300000, 0, 10000, false) == DISK_GC_WAIT);
-  CHECK(DiskGCPolicy_Admission(&state, 32000, 30000, 300000, 0, 10000, false) == DISK_GC_RETRY);
+  CHECK(DiskGCPolicy_Admission(&state, 32000, 30000, 300000, 0, 10000, false) == DISK_GC_WAIT);
   DiskGCPolicy_Completed(&state, 40000, true);
   DiskGCPolicy_Observe(&state, false, 80000);
   CHECK(DiskGCPolicy_Admission(&state, 80000, 30000, 300000, 0, 10000, false) == DISK_GC_WAIT);
