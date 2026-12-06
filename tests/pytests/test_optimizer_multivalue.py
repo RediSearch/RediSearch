@@ -323,3 +323,112 @@ def testScalarJsonMultiKeySortUsesOptimizerUntilMultivalued(env):
         'APPLY', '1', 'AS', 'x', 'SORTBY', '2', '@x', 'ASC', 'MAX', '3',
     )
     env.assertEqual(opt_apply[1:], plain_apply[1:])
+
+
+@skip(no_json=True, cluster=True)
+def testNullLeadingJsonArrayFallsBackInMultiKeySort(env):
+    """JSON arrays with a leading null (`[null, 10]` or `[null]`) emit at most one numeric posting
+    because nulls are skipped in the numeric tree, while the sorting vector compares the array's
+    first element (null). Multi-key SORTBY must disable the optimizer on such indexes so
+    WITHOUTCOUNT matches WITHCOUNT, whereas scalar JSON with scalar `null` stays optimized."""
+    conn = getConnectionByEnv(env)
+
+    # Leading null + one number under both direct (`$.n`) and wildcard (`$.n[*]`) paths.
+    # For `$.n[*]`, a 1-element array `[5]` yields a scalar Number while `[null, 10]` yields a Trio
+    # (comparing Trio vs scalar raises "Error converting string" in the plain sorter), so test both
+    # comparable Trio-vs-Trio arrays and mixed Trio-vs-scalar parity.
+    for idx, path, prefix, doc_b in (
+        ('rj_nl_direct', '$.n', 'nld:', '{"n":[5],"m":0}'),
+        ('rj_nl_wild', '$.n[*]', 'nlw:', '{"n":[5,20],"m":0}'),
+    ):
+        env.expect(
+            'FT.CREATE', idx, 'ON', 'JSON', 'PREFIX', '1', prefix,
+            'SCHEMA', path, 'AS', 'n', 'NUMERIC', 'SORTABLE',
+            '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+        ).ok()
+        conn.execute_command('JSON.SET', f'{prefix}a', '$', '{"n":[null,10],"m":0}')
+        conn.execute_command('JSON.SET', f'{prefix}b', '$', doc_b)
+
+        for dialect in ('3', '4'):
+            for direction in ('ASC', 'DESC'):
+                for q in ('*', '@n:[(8 +inf] | (@n:[8 8] @m:[0 0])'):
+                    plain = env.cmd(
+                        'FT.AGGREGATE', idx, q, 'WITHCOUNT', 'DIALECT', dialect,
+                        'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '1',
+                        'LOAD', '1', '@__key',
+                    )
+                    opt = env.cmd(
+                        'FT.AGGREGATE', idx, q, 'WITHOUTCOUNT', 'DIALECT', dialect,
+                        'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '1',
+                        'LOAD', '1', '@__key',
+                    )
+                    env.assertEqual(opt[1:], plain[1:], message=f'{idx} D{dialect} {direction} {q}')
+        prof = env.cmd(
+            'FT.PROFILE', idx, 'AGGREGATE', 'QUERY', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+            'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '1',
+        )
+        env.assertNotIn('OPTIMIZER', str(prof[1]), message=f'{idx}: {prof}')
+
+    # Wildcard path where `[null, 10]` (only 1 numeric posting!) coexists with scalar `[5]`:
+    # the guard disables the optimizer so WITHOUTCOUNT raises the same type-comparison error as
+    # plain WITHCOUNT instead of silently picking `b`.
+    env.expect(
+        'FT.CREATE', 'rj_nl_wild_mix', 'ON', 'JSON', 'PREFIX', '1', 'nlwm:',
+        'SCHEMA', '$.n[*]', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    conn.execute_command('JSON.SET', 'nlwm:a', '$', '{"n":[null,10],"m":0}')
+    conn.execute_command('JSON.SET', 'nlwm:b', '$', '{"n":[5],"m":0}')
+    for mode in ('WITHCOUNT', 'WITHOUTCOUNT'):
+        env.expect(
+            'FT.AGGREGATE', 'rj_nl_wild_mix', '*', mode, 'DIALECT', '3',
+            'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '1', 'LOAD', '1', '@__key',
+        ).raiseError()
+
+    # Null-only array (`[null]`) emits zero numeric postings while storing Trio(null) in the SV.
+    env.expect(
+        'FT.CREATE', 'rj_null_only', 'ON', 'JSON', 'PREFIX', '1', 'nlo:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    conn.execute_command('JSON.SET', 'nlo:a', '$', '{"n":[null],"m":0}')
+    conn.execute_command('JSON.SET', 'nlo:b', '$', '{"n":[5],"m":0}')
+    for direction in ('ASC', 'DESC'):
+        plain = env.cmd(
+            'FT.AGGREGATE', 'rj_null_only', '*', 'WITHCOUNT', 'DIALECT', '3',
+            'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '1',
+            'LOAD', '1', '@__key',
+        )
+        opt = env.cmd(
+            'FT.AGGREGATE', 'rj_null_only', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+            'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '1',
+            'LOAD', '1', '@__key',
+        )
+        env.assertEqual(opt[1:], plain[1:], message=f'null_only {direction}')
+
+    # Scalar JSON containing scalar `null` still uses the optimizer and matches plain WITHCOUNT.
+    env.expect(
+        'FT.CREATE', 'rj_scalar_null', 'ON', 'JSON', 'PREFIX', '1', 'scn:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    conn.execute_command('JSON.SET', 'scn:a', '$', '{"n":null,"m":0}')
+    conn.execute_command('JSON.SET', 'scn:b', '$', '{"n":5,"m":0}')
+    conn.execute_command('JSON.SET', 'scn:c', '$', '{"n":10,"m":0}')
+    prof_scalar = env.cmd(
+        'FT.PROFILE', 'rj_scalar_null', 'AGGREGATE', 'QUERY', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+        'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '1',
+    )
+    env.assertIn('OPTIMIZER', str(prof_scalar[1]), message=prof_scalar)
+    for direction in ('ASC', 'DESC'):
+        plain = env.cmd(
+            'FT.AGGREGATE', 'rj_scalar_null', '*', 'WITHCOUNT', 'DIALECT', '3',
+            'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '3',
+            'LOAD', '1', '@__key',
+        )
+        opt = env.cmd(
+            'FT.AGGREGATE', 'rj_scalar_null', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+            'SORTBY', '4', '@n', direction, '@m', 'ASC', 'MAX', '3',
+            'LOAD', '1', '@__key',
+        )
+        env.assertEqual(opt[1:], plain[1:], message=f'scalar_null {direction}')

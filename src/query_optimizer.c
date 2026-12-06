@@ -156,14 +156,19 @@ static bool stepsBeforeCanReshapeRows(const AGGPlan *pln, const IndexSpec *spec,
   return false;
 }
 
-/* Whether any indexed document holds multiple numeric values for `field`.
- * On HASH indexes every numeric field holds at most one value. On JSON indexes any path
- * (including `$.n`) can select an array for some doc, so we check the field's numeric range tree
- * directly: `NumericRangeTree_HasMultivaluedDocs` is set whenever any doc was indexed under more
- * than one value, keeping scalar JSON indexes optimized while avoiding multi-value mismatches. */
+/* Whether any indexed document holds array or multi-value numeric entries for `field`.
+ * On HASH indexes every numeric field holds at most one scalar value. On JSON indexes any path
+ * (including `$.n`) can select an array or multi-match result for some doc, including arrays that
+ * emit only one or zero numeric postings (such as `[null, 10]` or `[null]`, where nulls are skipped
+ * in the numeric tree while the sorting vector compares the first element). Checking both
+ * `field->hasNonScalarValues` and `NumericRangeTree_HasMultivaluedDocs` keeps scalar JSON indexes
+ * optimized while guarding every non-scalar array/multi-value shape. */
 static bool fieldMayHoldManyValues(const IndexSpec *spec, const FieldSpec *field) {
   if (!isSpecJson(spec) || !field || field->types != INDEXFLD_T_NUMERIC) {
     return false;
+  }
+  if (field->hasNonScalarValues) {
+    return true;
   }
   const NumericRangeTree *tree =
       openNumericOrGeoIndex((IndexSpec *)spec, (FieldSpec *)field, DONT_CREATE_INDEX);
