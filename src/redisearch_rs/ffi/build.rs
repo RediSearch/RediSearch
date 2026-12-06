@@ -28,6 +28,12 @@ struct HeaderAllowlist {
 /// Bindgen inputs. Each entry both feeds clang and constrains which symbols
 /// bindgen emits. Sorted alphabetically by `path` for easy scanning.
 const HEADERS: &[HeaderAllowlist] = &[
+    HeaderAllowlist {
+        path: "src/tokenize.h",
+        fns: &["NewSimpleTokenizer"],
+        types: &["Token", "RSTokenizer"],
+        vars: &[],
+    },
     // `c_wrappers/vecsim`: query replies and their iterators.
     HeaderAllowlist {
         path: "src/vecsim/query_results.h",
