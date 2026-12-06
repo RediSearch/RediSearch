@@ -23,12 +23,13 @@ use ffi::{
 use index_result::RSIndexResult;
 use rlookup::{KeyHandleSlot, RLookupKey};
 use rqe_core::DocId;
-use rqe_iterators::{ExpirationChecker, RQEIteratorError};
+use rqe_iterators::{ExpirationChecker, IteratorType, RQEIteratorError};
 use top_k::{BatchStrategy, ScoreSource, ScoredResult};
 use vecsim::{
     AdhocBfCtx, BatchIterator, IndexRef, QueryError, QueryVector, ReplyOrder, SharedLockGuard,
 };
 
+use crate::ram_switch::{BatchCost, FilterKind, RamAutoPolicy, Start};
 use crate::score_batch::VecSimScoreBatch;
 
 /// Adhoc-BF path selection and the scan-scoped state owned by each path.
@@ -82,6 +83,7 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// Fixed batch size; `0` means compute dynamically per batch. Immutable
     /// after construction.
     fixed_batch_size: usize,
+    pub(crate) ram_policy: Option<Box<RamAutoPolicy>>,
     /// Seed for [`child_num_estimated`](Self::child_num_estimated); restored
     /// on rewind. Immutable after construction.
     initial_child_num_estimated: usize,
@@ -197,6 +199,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             should_rerank,
             batch_iter: None,
             fixed_batch_size,
+            ram_policy: None,
             num_iterations: 0,
             max_batch_size: 0,
             max_batch_iteration: 0,
@@ -241,6 +244,40 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     /// [`VecSearchMode_EMPTY_MODE`]: ffi::VecSearchMode_EMPTY_MODE
     pub fn requested_search_mode(&self) -> VecSearchMode {
         self.query_params.searchMode
+    }
+
+    pub(crate) fn ram_auto_start(
+        &mut self,
+        filter: IteratorType,
+        estimate: usize,
+    ) -> Option<Start> {
+        // SAFETY: the accessor atomically reads the process-wide flag.
+        if !unsafe { ffi::RSConfig_RamHnswAutoPolicyEnabled() }
+            || self.fixed_batch_size != 0
+            || self.k > 100
+        {
+            return None;
+        }
+        let kind = match filter {
+            IteratorType::InvIdxTag => FilterKind::Tag,
+            IteratorType::Not | IteratorType::NotOptimized => FilterKind::Not,
+            IteratorType::Intersect => FilterKind::Intersect,
+            IteratorType::Union => FilterKind::Union,
+            _ => return None,
+        };
+        let dim = self.index.ram_hnsw_float32_cosine_dim()?;
+        let n = self.index_size();
+        if !matches!(dim, 128 | 256 | 512 | 1024) || !(1_000..=50_000_000).contains(&n) {
+            return None;
+        }
+        let policy = RamAutoPolicy::new(kind, n, dim, estimate.min(n), self.k);
+        let start = policy.start;
+        self.ram_policy = Some(Box::new(policy));
+        Some(start)
+    }
+
+    fn ram_batch_cost(&mut self) -> Option<&mut BatchCost> {
+        self.ram_policy.as_deref_mut()?.cost.as_mut()
     }
 
     /// Returns the estimated size of the next batch.
@@ -289,6 +326,9 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     }
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
+        if let Some(cost) = self.ram_batch_cost() {
+            cost.start_batch();
+        }
         // The stop context is propagated via self.query_params.stopCtx. VecSim checks it
         // internally and returns VecSim_QueryReply_Stopped from Next/New.
 
@@ -355,6 +395,9 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         let reply = batch_iter
             .next(batch_size, ReplyOrder::ById)
             .map_err(|QueryError::Stopped| RQEIteratorError::Stopped)?;
+        if let Some(cost) = self.ram_batch_cost() {
+            cost.set_candidate_count(reply.as_ref().map_or(0, |batch| batch.len()));
+        }
         Ok(reply
             .and_then(|r| r.into_results())
             .map(VecSimScoreBatch::new))
@@ -479,6 +522,9 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         self.k_remaining = self.k;
         self.child_num_estimated = self.initial_child_num_estimated;
         self.unfiltered_consumed = false;
+        if let Some(cost) = self.ram_batch_cost() {
+            cost.reset();
+        }
     }
 
     fn build_result<'r>(&self, doc_id: DocId, score: f64) -> RSIndexResult<'r>
@@ -591,6 +637,15 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         );
         if self.requested_search_mode() == VecSearchMode_HYBRID_BATCHES {
             return BatchStrategy::Continue;
+        }
+
+        let remaining = self.k_remaining;
+        if let Some(cost) = self.ram_batch_cost() {
+            return if cost.finish_batch(new_results_cur_batch, remaining) {
+                BatchStrategy::SwitchToAdhoc
+            } else {
+                BatchStrategy::Continue
+            };
         }
 
         let prefer_adhoc = self.index.prefer_adhoc(self.child_num_estimated, k, false);

@@ -338,6 +338,27 @@ static int set_bool_config(const char *name, int val, void *privdata,
   return REDISMODULE_OK;
 }
 
+static bool ramHnswAutoPolicyEnabled;
+
+bool RSConfig_RamHnswAutoPolicyEnabled(void) {
+  return __atomic_load_n(&ramHnswAutoPolicyEnabled, __ATOMIC_RELAXED);
+}
+
+static int get_ram_hnsw_auto_policy(const char *name, void *privdata) {
+  REDISMODULE_NOT_USED(name);
+  REDISMODULE_NOT_USED(privdata);
+  return RSConfig_RamHnswAutoPolicyEnabled();
+}
+
+static int set_ram_hnsw_auto_policy(const char *name, int val, void *privdata,
+                                   RedisModuleString **err) {
+  REDISMODULE_NOT_USED(name);
+  REDISMODULE_NOT_USED(privdata);
+  REDISMODULE_NOT_USED(err);
+  __atomic_store_n(&ramHnswAutoPolicyEnabled, val != 0, __ATOMIC_RELAXED);
+  return REDISMODULE_OK;
+}
+
 static void warnPartialIndexedDocsDeprecated(void) {
   RedisModule_Log(RSDummyContext, "warning",
                   "PARTIAL_INDEXED_DOCS is deprecated and has no effect. Hash field-change "
@@ -2769,6 +2790,11 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       (void *)&(RSGlobalConfig.enableUnstableFeatures)
     )
   )
+
+  RM_TRY(RedisModule_RegisterBoolConfig(
+      ctx, "search-_ram-hnsw-auto-policy", 0,
+      REDISMODULE_CONFIG_UNPREFIXED | REDISMODULE_CONFIG_HIDDEN,
+      get_ram_hnsw_auto_policy, set_ram_hnsw_auto_policy, NULL, NULL))
 
   RM_TRY(
     RedisModule_RegisterBoolConfig(

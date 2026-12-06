@@ -25,6 +25,7 @@ extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
 pub mod interop;
+mod ram_switch;
 pub mod reducer;
 pub mod score_batch;
 pub mod source;
@@ -116,7 +117,7 @@ pub fn new_vector_top_k_unfiltered<'index, E: ExpirationChecker + 'index>(
 /// [`VecSimIndex_PreferAdHocSearch`]: ffi::VecSimIndex_PreferAdHocSearch
 /// [`BatchStrategy::SwitchToAdhoc`]: top_k::BatchStrategy::SwitchToAdhoc
 pub fn new_vector_top_k_filtered<'index, E, C>(
-    source: VectorScoreSource<'index, E>,
+    mut source: VectorScoreSource<'index, E>,
     child: C,
     k: NonZeroUsize,
     can_trim_deep_results: bool,
@@ -137,10 +138,11 @@ where
         TopKMode::ForcedBatches
     } else {
         let child_est = child.num_estimated().min(source.index_size());
-        if source.prefer_adhoc(child_est, k.get(), true) {
-            TopKMode::AdhocBF
-        } else {
-            TopKMode::Batches
+        match source.ram_auto_start(child.type_(), child_est) {
+            Some(ram_switch::Start::BruteForce) => TopKMode::AdhocBF,
+            Some(ram_switch::Start::Batches) => TopKMode::Batches,
+            None if source.prefer_adhoc(child_est, k.get(), true) => TopKMode::AdhocBF,
+            None => TopKMode::Batches,
         }
     };
     TopKIterator::new_with_mode(source, Some(child), k, asc(), mode)
@@ -165,6 +167,26 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
         // of which VecSimSearchMode_ToString maps to a non-null static C string.
         let mode_cstr: &CStr = unsafe { CStr::from_ptr(VecSimSearchMode_ToString(mode_enum)) };
         map.kv_simple_string(c"Vector search mode", mode_cstr);
+        if let Some(policy) = &self.ram_policy {
+            let initial = match policy.start {
+                ram_switch::Start::BruteForce => c"ADHOC_BF",
+                ram_switch::Start::Batches => c"BATCHES",
+            };
+            map.kv_simple_string(c"RAM tree initial policy", initial);
+            map.kv_long_long(
+                c"RAM tree estimated matches",
+                policy.estimated_matches as i64,
+            );
+            if let Some((batch_ms, bf_ms)) =
+                policy.cost.as_ref().and_then(|cost| cost.last_estimate_ms)
+            {
+                map.kv_long_long(
+                    c"RAM estimated batches remaining us",
+                    (batch_ms * 1000.0) as i64,
+                );
+                map.kv_long_long(c"RAM estimated brute force us", (bf_ms * 1000.0) as i64);
+            }
+        }
 
         let is_batch_mode = matches!(mode, TopKMode::Batches | TopKMode::ForcedBatches)
             || (matches!(mode, TopKMode::AdhocBF) && switches > 0);
