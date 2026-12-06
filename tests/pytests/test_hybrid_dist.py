@@ -20,9 +20,12 @@ def _setup_hybrid_index(env, dim=2):
 
 @skip(cluster=False)
 @require_enable_assert
-def test_dist_hybrid_index_drop_after_sctx_allocation(env):
-    """MOD-14135: SearchCtx must be freed when index is dropped between
-    sctx allocation and IndexSpecRef_Promote in RSExecDistHybrid.
+def test_dist_hybrid_index_drop_before_promote(env):
+    """MOD-14135, MOD-21388: dropping the index after FT.HYBRID is dispatched to
+    the coordinator thread but before RSExecDistHybrid promotes its weak ref must
+    fail cleanly with a "dropped" error. The search context is built only after a
+    successful promote, so nothing is allocated (or leaked) on this path, and the
+    thread never looks the index up by name without holding the GIL.
     Leak detection relies on valgrind/sanitizers in CI."""
     conn, query_vec, doc_vec = _setup_hybrid_index(env)
     conn.execute_command('HSET', 'doc1', 'name', 'hello', 'embedding', doc_vec)
