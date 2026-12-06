@@ -571,8 +571,8 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
 }
 
 QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status) {
-    RS_ASSERT(disk && index && sctx && sctx->diskQueryView && tok);
-    return disk->index.newTagIterator(index, tok, fieldIndex, weight, numDocs, sctx->diskQueryView, status);
+    RS_ASSERT(disk && index && sctx && sctx->spec && sctx->diskQueryView && tok);
+    return disk->index.newTagIterator(index, tok, fieldIndex, weight, sctx->spec->stats.scoring.numDocuments, numDocs, sctx->diskQueryView, status);
 }
 
 // Read views pin storage resources until freed, so tests need to see whether any outlived their query.
