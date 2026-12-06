@@ -21,6 +21,7 @@ def test_vecsim_info():
     # (HNSW_DEFAULT_EF_RT). FLAT has no EF_RUNTIME.
     if alg == "HNSW":
       info_expected["ef_runtime"] = 10
+      info_expected["alpha"] = 1
     # for each data type
     for type in ["FLOAT32", "FLOAT64"]:
       info_expected["data_type"] = type
@@ -44,13 +45,14 @@ def test_vecsim_info():
   # A non-default EF_RUNTIME set at creation must be surfaced in FT.INFO. This is the incident
   # scenario (MOD-16147): a CRDB member's index was recreated with a different ef_runtime than its
   # peer, causing a latency mismatch that was invisible because FT.INFO did not expose the value.
-  env.expect('FT.CREATE', 'idx_efr', 'SCHEMA', 'vec', 'VECTOR', 'HNSW', 8,
-             'TYPE', 'FLOAT32', 'DIM', dim, 'DISTANCE_METRIC', 'L2', 'EF_RUNTIME', 200).ok()
+  env.expect('FT.CREATE', 'idx_efr', 'SCHEMA', 'vec', 'VECTOR', 'HNSW', 10,
+             'TYPE', 'FLOAT32', 'DIM', dim, 'DISTANCE_METRIC', 'L2', 'EF_RUNTIME', 200, 'ALPHA', 1.15).ok()
   # The non-default value must also survive an RDB save/reload (serialization round-trip), so it
   # stays visible after a restart/replica load - the exact context of the CRDB incident.
   for _ in env.reloadingIterator():
     info = env.executeCommand('ft.info', 'idx_efr')
     env.assertEqual(info["attributes"][0]["ef_runtime"], 200)
+    env.assertEqual(info["attributes"][0]["alpha"], 1.15)
   env.expect('FT.DROPINDEX', 'idx_efr').ok()
 
 def test_numeric_info(env):

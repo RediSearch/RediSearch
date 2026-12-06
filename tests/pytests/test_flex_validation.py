@@ -620,6 +620,17 @@ def test_flex_disk_hnsw_float16(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(False)
+def test_ram_hnsw_alpha_validation(env):
+    args = ['TYPE', 'FLOAT32', 'DIM', 4, 'DISTANCE_METRIC', 'L2']
+    for value in ('0', '-1', 'nan', 'inf', 'abc'):
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', 8,
+                   *args, 'ALPHA', value).error().contains('ALPHA must be a finite positive number')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', 10,
+               *args, 'ALPHA', 0.5, 'ALPHA', 2).error().contains('Duplicate ALPHA parameter')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(False)
 def test_ram_hnsw_rerank_rejected(env):
     # In RAM mode RERANK is a disk-only option and must be rejected outright,
     # including the otherwise-valid RERANK TRUE form (MOD-16015). The disk guard
