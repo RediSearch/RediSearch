@@ -377,7 +377,7 @@ fn union_variant_print(
 /// survivor, in insertion order.
 #[test]
 fn union_prints_children_surviving_a_removed_sibling() {
-    use crate::utils::{Mock, MockRevalidateResult};
+    use crate::utils::{Mock, MockResumeResult};
     use query_types::QueryNodeType;
     use rqe_iterators::union_opaque::UnionOpaque;
     use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome};
@@ -387,7 +387,7 @@ fn union_prints_children_surviving_a_removed_sibling() {
     first
         .data()
         .set_profile_label(c"FIRST")
-        .set_revalidate_result(MockRevalidateResult::Abort);
+        .set_resume_result(MockResumeResult::Abort);
     let second: Mock<'_, 2> = Mock::new([15, 25]);
     second.data().set_profile_label(c"SECOND");
     let third: Mock<'_, 2> = Mock::new([17, 27]);
@@ -540,15 +540,13 @@ fn type_erased_iterator_prints_like_its_concrete_form() {
 /// skips a child a resume removed rather than printing a hole for it.
 #[test]
 fn bare_union_variant_print_with_counters_and_a_removed_child() {
-    use crate::utils::{Mock, MockRevalidateResult};
+    use crate::utils::{Mock, MockResumeResult};
     use rqe_iterators::TypeErasedRQEIterator;
     use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
 
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
     let aborted: Mock<'_, 2> = Mock::new([10, 20]);
-    aborted
-        .data()
-        .set_revalidate_result(MockRevalidateResult::Abort);
+    aborted.data().set_resume_result(MockResumeResult::Abort);
     let survivor: Mock<'_, 2> = Mock::new([15, 25]);
     let mut union = UnionFullFlat::new(vec![
         TypeErasedRQEIterator::boxed(aborted),

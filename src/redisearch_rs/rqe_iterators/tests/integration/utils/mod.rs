@@ -21,7 +21,9 @@ mod mock_enterprise_iterators;
 mod mock_iterator;
 mod wildcard_helper;
 pub(crate) use mock_enterprise_iterators::{MOCK_DISK_WILDCARD_TOP_ID, init_enterprise_iterators};
-pub(crate) use mock_iterator::{Mock, MockData, MockIteratorError, MockRevalidateResult, MockVec};
+pub(crate) use mock_iterator::{
+    Mock, MockData, MockIteratorError, MockResumeResult, MockVec, ResumeFault,
+};
 pub(crate) use wildcard_helper::WildcardHelper;
 
 use index_result::RSIndexResult;
@@ -92,13 +94,6 @@ impl RQEIterator<'static> for FieldMaskMock {
         } else {
             Ok(Some(SkipToOutcome::NotFound(&mut self.result)))
         }
-    }
-
-    fn revalidate(
-        &mut self,
-        _spec: &index_spec::IndexSpecReadGuard,
-    ) -> Result<rqe_iterators::RQEValidateStatus<'_, 'static>, RQEIteratorError> {
-        Ok(rqe_iterators::RQEValidateStatus::Ok)
     }
 
     fn rewind(&mut self) {

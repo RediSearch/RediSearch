@@ -2633,9 +2633,9 @@ int RSCursorReadCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
     // the blocked-client timer with reply/timeout callbacks.
     AREQ *req = Cursor_AREQ(cursor);
     RS_ASSERT(req != NULL);
+    // FAIL reads serialize on the worker while the blocked-client deadline remains active.
     req->encodeReplyInBackground = cursor->queryTimeoutPolicy == TimeoutPolicy_Fail &&
-                                   !CURSOR_IS_COORD(cursor->id) && !IsCoordinator(req) &&
-                                   !IsHybrid(req);
+                                   !CURSOR_IS_COORD(cursor->id) && !IsCoordinator(req);
     RedisModuleCmdFunc replyCallback = NULL;
     RedisModuleCmdFunc timeoutCallback = NULL;
     rs_wall_clock_ms_t timeoutMS = 0;
