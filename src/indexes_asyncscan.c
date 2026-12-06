@@ -205,12 +205,10 @@ static RedisModuleAsyncScanFilter *Indexes_AsyncScanBuildFilter(const IndexSpec 
     ctx->filter.num_types = 1;
   }
 
-  // Prefix set: copy the index prefixes unless the index matches every key — its sole
-  // prefix is the empty string, the default when FT.CREATE omits PREFIX. For a
-  // match-all index the engine's no-filter fast path beats a per-key empty-prefix
-  // comparison, so we leave the prefix set empty. The engine's byte-prefix match has
-  // the same semantics as ShouldIndex's strncmp (neither is glob), so this never drops
-  // a key ShouldIndex would have indexed.
+  // Copy the prefixes, unless the index matches every key (its sole prefix is the empty string,
+  // the FT.CREATE default): for match-all the engine's no-filter path beats an empty-prefix
+  // compare. The engine reads each prefix as a C string, so a prefix with an embedded NUL is cut
+  // short there; that only widens the filter, so this never drops a key ShouldIndex would index.
   HiddenUnicodeString **prefixes = sp->rule->prefixes;
   size_t nprefixes = array_len(prefixes);
   bool match_all = false;
