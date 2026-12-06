@@ -304,7 +304,12 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         // Saturating cast clamps an oversized estimate into `usize`; `+ 1`
         // guarantees a non-zero size.
         let estimate = (estimate as usize).saturating_add(1);
-        NonZeroUsize::new(estimate).unwrap()
+        let batch_size = NonZeroUsize::new(estimate).unwrap();
+        self.ram_policy
+            .as_deref()
+            .and_then(|policy| policy.cost.as_ref())
+            .and_then(BatchCost::continuation_cap)
+            .map_or(batch_size, |cap| batch_size.min(cap))
     }
 }
 

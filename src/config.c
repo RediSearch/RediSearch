@@ -340,8 +340,8 @@ static int set_bool_config(const char *name, int val, void *privdata,
 
 static bool ramHnswAutoPolicyEnabled;
 static int ramHnswAutoRefinement;
-static const char *ram_hnsw_refinement_names[] = {"off", "probe"};
-static const int ram_hnsw_refinement_values[] = {0, 1};
+static const char *ram_hnsw_refinement_names[] = {"off", "probe", "switch-guard", "both"};
+static const int ram_hnsw_refinement_values[] = {0, 1, 2, 3};
 
 bool RSConfig_RamHnswAutoPolicyEnabled(void) {
   return __atomic_load_n(&ramHnswAutoPolicyEnabled, __ATOMIC_RELAXED);
@@ -2821,7 +2821,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(RedisModule_RegisterEnumConfig(
       ctx, "search-_ram-hnsw-auto-refinement", 0,
       REDISMODULE_CONFIG_UNPREFIXED | REDISMODULE_CONFIG_HIDDEN,
-      ram_hnsw_refinement_names, ram_hnsw_refinement_values, 2,
+      ram_hnsw_refinement_names, ram_hnsw_refinement_values, 4,
       get_ram_hnsw_auto_refinement, set_ram_hnsw_auto_refinement, NULL, NULL))
 
   RM_TRY(

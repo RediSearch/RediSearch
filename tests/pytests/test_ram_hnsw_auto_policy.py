@@ -54,6 +54,11 @@ def test_ram_hnsw_auto_policy_toggle():
         sparse = vector_profile('@tag:{sparse}')
         env.assertEqual(sparse[marker], 'ADHOC_BF', message=sparse)
         env.assertFalse('RAM upfront probe candidates' in sparse, message=sparse)
+        for value in ('switch-guard', 'both'):
+            env.expect('CONFIG', 'SET', refinement, value).ok()
+            env.expect('CONFIG', 'GET', refinement).equal({refinement: value})
+            explicit = vector_profile('@tag:{sparse}', ' HYBRID_POLICY BATCHES')
+            env.assertFalse(marker in explicit, message=explicit)
     finally:
         env.expect('CONFIG', 'SET', refinement, 'off').ok()
         env.expect('CONFIG', 'SET', option, 'no').ok()

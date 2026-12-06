@@ -15,23 +15,34 @@ mod calibration;
 use std::{num::NonZeroUsize, time::Instant};
 
 const PROBE_MIN_BRUTE_FORCE_MS: f64 = 8.0;
+const SHORT_CONTINUATION_MS: f64 = 32.0;
+const RESTART_COST_MULTIPLIER: f64 = 1.5;
+const RESTART_MARGIN_MS: f64 = 8.0;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Refinement {
     Off,
     Probe,
+    SwitchGuard,
+    Both,
 }
 
 impl Refinement {
     pub(crate) fn from_config(value: i32) -> Self {
         match value {
             1 => Self::Probe,
+            2 => Self::SwitchGuard,
+            3 => Self::Both,
             _ => Self::Off,
         }
     }
 
     fn probe(self) -> bool {
-        matches!(self, Self::Probe)
+        matches!(self, Self::Probe | Self::Both)
+    }
+
+    fn guard(self) -> bool {
+        matches!(self, Self::SwitchGuard | Self::Both)
     }
 }
 
@@ -67,6 +78,9 @@ impl RamAutoPolicy {
         let mut start = calibration::initial(n, estimated_matches);
         let mut cost = (start == Start::Batches || refinement.probe())
             .then(|| BatchCost::new(kind, n, dim, estimated_matches, k));
+        if let Some(cost) = cost.as_mut() {
+            cost.guard_short_switches = refinement.guard();
+        }
         if start == Start::BruteForce {
             if let Some(probe) = cost.as_mut().filter(|cost| {
                 cost.brute_force_ms(cost.estimated_fraction) >= PROBE_MIN_BRUTE_FORCE_MS
@@ -93,6 +107,9 @@ struct Observed {
     accepted: usize,
     batches: usize,
     elapsed_ms: f64,
+    confirmed_once: bool,
+    continuation_cap: Option<NonZeroUsize>,
+    switch_deferrals: usize,
 }
 
 pub(crate) struct BatchCost {
@@ -103,6 +120,7 @@ pub(crate) struct BatchCost {
     bf_fraction_coefficient: f64,
     observed: Observed,
     pub(crate) probe_candidates: Option<NonZeroUsize>,
+    guard_short_switches: bool,
     pub(crate) last_estimate_ms: Option<(f64, f64)>,
 }
 
@@ -121,6 +139,7 @@ impl BatchCost {
             bf_fraction_coefficient: fraction,
             observed: Observed::default(),
             probe_candidates: None,
+            guard_short_switches: false,
             last_estimate_ms: None,
         }
     }
@@ -159,6 +178,14 @@ impl BatchCost {
         }
     }
 
+    pub(crate) fn continuation_cap(&self) -> Option<NonZeroUsize> {
+        self.observed.continuation_cap
+    }
+
+    pub(crate) fn switch_deferrals(&self) -> usize {
+        self.observed.switch_deferrals
+    }
+
     fn brute_force_ms(&self, fraction: f64) -> f64 {
         (self.log_bf_base + self.bf_fraction_coefficient * fraction.max(0.001).ln()).exp()
     }
@@ -169,6 +196,7 @@ impl BatchCost {
         observed.accepted = observed.accepted.saturating_add(accepted);
         observed.batches += 1;
         observed.elapsed_ms += ms;
+        observed.continuation_cap = None;
         let unreturned = self.index_size.saturating_sub(observed.candidates);
         if remaining == 0 || unreturned == 0 || candidates == 0 {
             return false;
@@ -201,7 +229,27 @@ impl BatchCost {
         };
         let bf_ms = self.brute_force_ms(bf_fraction);
         self.last_estimate_ms = Some((batch_ms, bf_ms));
-        batch_ms > bf_ms * 1.35 + 0.10
+        self.should_switch(batch_ms, bf_ms, candidates)
+    }
+
+    fn should_switch(&mut self, batch_ms: f64, bf_ms: f64, candidates: usize) -> bool {
+        let switch = batch_ms > bf_ms * 1.35 + 0.10;
+        if !self.guard_short_switches || !switch || batch_ms > SHORT_CONTINUATION_MS {
+            self.observed.confirmed_once = false;
+            return switch;
+        }
+
+        // For short projected tails, require repeatable savings over a conservative restart cost.
+        // Large projected tails keep the existing trigger to preserve the costly far-filter wins.
+        let strong = batch_ms > bf_ms * RESTART_COST_MULTIPLIER + RESTART_MARGIN_MS;
+        let confirmed = strong && self.observed.confirmed_once;
+        self.observed.confirmed_once = strong;
+        if !confirmed {
+            self.observed.continuation_cap =
+                NonZeroUsize::new(candidates.saturating_mul(2).max(32));
+            self.observed.switch_deferrals += 1;
+        }
+        confirmed
     }
 }
 
@@ -264,6 +312,29 @@ mod tests {
         assert!(probe.initial_probe_size().is_none());
         probe.reset();
         assert_eq!(probe.initial_probe_size().unwrap().get(), 32);
+    }
+
+    #[test]
+    fn short_switches_need_repeatable_savings_and_continue_with_a_cap() {
+        let mut cost = BatchCost::new(FilterKind::Intersect, 1_000_000, 128, 374_915, 1);
+        assert!(cost.should_switch(15.0, 7.31, 16));
+        cost.guard_short_switches = true;
+        assert!(!cost.should_switch(15.0, 7.31, 16));
+        assert_eq!(cost.continuation_cap().unwrap().get(), 32);
+        assert!(!cost.should_switch(25.0, 7.31, 32));
+        assert!(cost.should_switch(25.0, 7.31, 64));
+        assert_eq!(cost.switch_deferrals(), 2);
+        cost.reset();
+        assert!(cost.continuation_cap().is_none());
+        assert!(!cost.should_switch(25.0, 7.31, 32));
+    }
+
+    #[test]
+    fn large_projected_tails_keep_the_existing_trigger() {
+        let mut cost = BatchCost::new(FilterKind::Union, 10_000_000, 1024, 10_000_000, 5);
+        cost.guard_short_switches = true;
+        assert!(cost.should_switch(688.373, 497.377, 100));
+        assert_eq!(cost.switch_deferrals(), 0);
     }
 
     #[test]
