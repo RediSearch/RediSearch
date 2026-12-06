@@ -899,9 +899,8 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
     return 0;
   }
   if (hnswParams->quantType != VecSimQuant_NONE && !trainingThresholdSet) {
-    // SQ4 is centered only on request: without TRAINING_THRESHOLD it keeps the plain full range.
     tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize =
-        hnswParams->quantType == VecSimQuant_SQ4 ? 0 : HNSW_QUANT_DEFAULT_TRAINING_THRESHOLD;
+        HNSW_QUANT_DEFAULT_TRAINING_THRESHOLD;
   }
   // Disk-mode validation: enforce mandatory parameters
   if (isSpecOnDiskForValidation(sp)) {

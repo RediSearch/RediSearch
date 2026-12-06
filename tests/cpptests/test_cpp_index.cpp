@@ -1851,7 +1851,7 @@ TEST_F(IndexTest, testDiskHnswSq4AdmissionAndTrainingThreshold) {
   struct {
     const char *threshold;
     size_t expectedThreshold;
-  } cases[] = {{nullptr, 0}, {"0", 0}, {"32", 32}};
+  } cases[] = {{nullptr, HNSW_QUANT_DEFAULT_TRAINING_THRESHOLD}, {"0", 0}, {"32", 32}};
   for (const auto &testCase : cases) {
     SCOPED_TRACE(::testing::Message()
                  << "threshold=" << (testCase.threshold ? testCase.threshold : "omitted"));
