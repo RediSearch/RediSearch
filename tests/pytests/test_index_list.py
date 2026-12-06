@@ -688,6 +688,18 @@ def test_single_shard_embedded_nul_index_names(env):
 
 @skip(cluster=False)
 @env_spec(shardsCount=3)
+def test_cluster_dropindex_removes_exact_nul_name(env):
+    """FT.DROPINDEX through the coordinator removes the index named by all of the argument's bytes
+    on every shard, not the index whose name is the part before the NUL."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    restore_index_named(env, 'idx\0A')
+    env.expect('FT.DROPINDEX', 'idx\0A').ok()
+    for shard in range(1, env.shardsCount + 1):
+        env.assertEqual(sorted(dict(internal_payload(env, shard)[3])), ['idx'], message=shard)
+
+
+@skip(cluster=False)
+@env_spec(shardsCount=3)
 def test_schema_agreement_groups(env):
     """Two matching nodes are grouped separately from the node with another schema."""
     node_ids = shard_node_ids(env)
