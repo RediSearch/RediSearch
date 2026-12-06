@@ -117,18 +117,12 @@ const INITIAL_CAPACITY_CAP: usize = 1024;
 /// Internally a max-heap whose root is the *worst* of the retained elements,
 /// making insertion and eviction O(log k).
 ///
-/// # Comparator convention
+/// # Score ordering
 ///
-/// `compare(a, b)` must return:
-/// - [`Ordering::Less`]    if score `a` is **better** than score `b`
-/// - [`Ordering::Greater`] if score `a` is **worse**  than score `b`
-/// - [`Ordering::Equal`]   if the scores are equally good
-///
-/// For ascending order (lower score = better, e.g. vector distance):
-/// `compare = |a, b| a.partial_cmp(&b).unwrap_or(Ordering::Equal)`
-///
-/// For descending order (higher score = better, e.g. numeric SORTBY):
-/// `compare = |a, b| b.partial_cmp(&a).unwrap_or(Ordering::Equal)`
+/// `O` decides which score is better: [`Ascending`] keeps the lowest scores
+/// (e.g. vector distance) and [`Descending`](crate::order::Descending) the
+/// highest (e.g. numeric SORTBY).
+/// See [`ScoreOrdering::compare`] for the contract.
 pub struct TopKHeap<'index, O: ScoreOrdering = Ascending> {
     inner: BinaryHeap<HeapEntry<'index, O>>,
     capacity: NonZeroUsize,
