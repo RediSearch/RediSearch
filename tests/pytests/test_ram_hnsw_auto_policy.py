@@ -7,6 +7,8 @@
 
 import struct
 
+import numpy as np
+
 from common import *
 
 
@@ -65,3 +67,60 @@ def test_ram_hnsw_auto_policy_toggle():
     reverted = vector_profile('@tag:{broad}')
     env.assertFalse(marker in reverted)
     env.assertEqual(reverted['Vector search mode'], broad['Vector search mode'])
+
+
+@skip(cluster=True)
+def test_ram_hnsw_upfront_probe_uses_filter_yield():
+    """A matching prefix finishes in BATCHES, and a prefix with no matches falls back."""
+    env = Env(protocol=3)
+    conn = env.getConnection()
+    policy = 'search-_ram-hnsw-auto-policy'
+    refinement = 'search-_ram-hnsw-auto-refinement'
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'PREFIX', 1, 'doc:',
+               'SCHEMA', 'tag', 'TAG', 'v', 'VECTOR', 'HNSW', 10,
+               'TYPE', 'FLOAT32', 'DIM', 1024, 'DISTANCE_METRIC', 'COSINE',
+               'M', 4, 'EF_CONSTRUCTION', 8).ok()
+
+    # Two disjoint 20% unions trigger the expensive upfront BF decision.
+    # Vectors in one union align with the query and those in the other point away.
+    rng = np.random.default_rng(87666)
+    query = np.zeros(1024, dtype=np.float32)
+    query[0] = 1.0
+    tags = ('near_a', 'near_b', 'far_a', 'far_b') + ('other',) * 6
+    for start in range(0, 48_000, 1_000):
+        vectors = rng.standard_normal((1_000, 1024), dtype=np.float32)
+        vectors[0::10, 0] += 24
+        vectors[1::10, 0] += 24
+        vectors[2::10, 0] -= 24
+        vectors[3::10, 0] -= 24
+        pipe = conn.pipeline(transaction=False)
+        for offset, vector in enumerate(vectors):
+            pipe.hset(f'doc:{start + offset}', mapping={'tag': tags[offset % 10], 'v': vector.tobytes()})
+        pipe.execute()
+    waitForIndex(env, 'idx')
+
+    def profile(tag):
+        reply = env.cmd('FT.PROFILE', 'idx', 'SEARCH', 'QUERY',
+                        f'(@tag:{{{tag}_a}} | @tag:{{{tag}_b}})=>[KNN 5 @v $q EF_RUNTIME 64]',
+                        'PARAMS', 2, 'q', query.tobytes(), 'NOCONTENT', 'DIALECT', 2, 'TIMEOUT', 30000)
+        shard, = reply['Profile']['Shards']
+        env.assertEqual(len(reply['Results']['results']), 5, message=reply['Results'])
+        return shard['Iterators profile']
+
+    try:
+        env.expect('CONFIG', 'SET', policy, 'yes').ok()
+        for tag in ('near', 'far'):
+            baseline = profile(tag)
+            env.assertEqual(baseline['Vector search mode'], 'HYBRID_ADHOC_BF', message=baseline)
+            env.assertFalse('RAM upfront probe candidates' in baseline, message=baseline)
+
+        for variant in ('probe', 'both'):
+            env.expect('CONFIG', 'SET', refinement, variant).ok()
+            for tag, expected in (('near', 'HYBRID_BATCHES'), ('far', 'HYBRID_BATCHES_TO_ADHOC_BF')):
+                result = profile(tag)
+                env.assertEqual(result['RAM upfront probe candidates'], 32, message=result)
+                env.assertEqual(result['Batches number'], 1, message=result)
+                env.assertEqual(result['Vector search mode'], expected, message=result)
+    finally:
+        env.expect('CONFIG', 'SET', refinement, 'off').ok()
+        env.expect('CONFIG', 'SET', policy, 'no').ok()
