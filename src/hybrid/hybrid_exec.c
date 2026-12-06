@@ -1558,6 +1558,12 @@ int hybridCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
     return QueryError_ReplyAndClear(ctx, &status);
   }
 
+  if ((debugParams || (profileOptions & EXEC_DEBUG)) &&
+      !ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Free(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
+
   StrongRef spec_ref = IndexSpec_GetStrongRefUnsafe(sctx->spec);
   CurrentThread_SetIndexSpec(spec_ref);
 

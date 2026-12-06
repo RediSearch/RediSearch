@@ -117,6 +117,9 @@ void Indexes_ForEachSpec(IndexesSpecVisitor visit, void *ud);
 
 void Indexes_List(RedisModule_Reply* reply, bool obfuscate);
 
+// Lists only indexes accessible to the reply context's current user.
+void Indexes_List_Authorized(RedisModule_Reply *reply, bool obfuscate);
+
 // Replies with this shard's internal _FT._LIST WITHCLUSTERSTATE payload. node_id may be NULL when
 // unknown. Fingerprints are compared only within matching recipe/version groups.
 void Indexes_ReplyWithClusterStatePayload(RedisModule_Reply *reply, const char *node_id);

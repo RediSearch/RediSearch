@@ -1606,6 +1606,12 @@ static int buildRequest(RedisModuleCtx *ctx, int type, QueryError *status, AREQ 
     goto done;
   }
 
+  if (IsDebug(*r) && !ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, NOPERM_ERR);
+    SearchCtx_Free(sctx);
+    goto done;
+  }
+
   CurrentThread_SetIndexSpec(sctx->spec->own_ref);
 
   rc = AREQ_ApplyContext(*r, sctx, status);

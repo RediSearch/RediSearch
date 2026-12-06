@@ -99,8 +99,9 @@ static inline bool IS_SST_RDB_LOADING(RedisModuleCtx *ctx) {
          (flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_ASYNC_LOADING));
 }
 
-// Forward declaration of searchReducerCtx
+// Forward declarations
 struct searchReducerCtx;
+struct IndexSpec;
 
 typedef struct {
   QueryRequest base;
@@ -170,6 +171,8 @@ static inline searchRequestCtx *QueryRequest_GetSearch(QueryRequest *request) {
 }
 
 void searchRequestCtx_Free(searchRequestCtx *r);
+
+bool ACLUserMayAccessIndex(RedisModuleCtx *ctx, struct IndexSpec *sp);
 
 bool debugCommandsEnabled(RedisModuleCtx *ctx);
 

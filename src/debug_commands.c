@@ -587,6 +587,10 @@ DEBUG_COMMAND(DumpTerms) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   rune *rstr = NULL;
   t_len slen = 0;
@@ -638,6 +642,10 @@ DEBUG_COMMAND(InvertedIndexSummary) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   invIdxName = RedisModule_StringPtrLen(argv[3], &len);
   invidx = Redis_OpenInvertedIndex(sctx->spec, invIdxName, len, 0, NULL);
   if (!invidx) {
@@ -690,6 +698,10 @@ DEBUG_COMMAND(DumpInvertedIndex) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   invIdxName = RedisModule_StringPtrLen(argv[3], &len);
   invidx = Redis_OpenInvertedIndex(sctx->spec, invIdxName, len, 0, NULL);
   if (!invidx) {
@@ -720,6 +732,10 @@ DEBUG_COMMAND(NumericIndexSummary) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_NUMERIC | INDEXFLD_T_GEO);
   if (!fs) {
     RedisModule_ReplyWithError(sctx->redisCtx, "Could not find given field in index spec");
@@ -745,6 +761,10 @@ DEBUG_COMMAND(DumpNumericIndex) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_NUMERIC | INDEXFLD_T_GEO);
   if (!fs) {
     RedisModule_ReplyWithError(sctx->redisCtx, "Could not find given field in index spec");
@@ -773,6 +793,10 @@ DEBUG_COMMAND(DumpGeometryIndex) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_GEOMETRY);
   if (!fs) {
@@ -824,6 +848,10 @@ DEBUG_COMMAND(DumpNumericIndexTree) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_NUMERIC | INDEXFLD_T_GEO);
   if (!fs) {
     RedisModule_ReplyWithError(sctx->redisCtx, "Could not find given field in index spec");
@@ -846,6 +874,10 @@ DEBUG_COMMAND(SpecInvertedIndexesInfo) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   START_POSTPONED_LEN_ARRAY(specInvertedIndexesInfo);
   REPLY_WITH_LONG_LONG("inverted_indexes_dict_size", dictSize(sctx->spec->keysDict), ARRAY_LEN_VAR(specInvertedIndexesInfo));
   REPLY_WITH_LONG_LONG("inverted_indexes_memory", sctx->spec->stats.invertedSize, ARRAY_LEN_VAR(specInvertedIndexesInfo));
@@ -871,6 +903,10 @@ DEBUG_COMMAND(DumpTagIndex) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_TAG);
   if (!fs) {
     RedisModule_ReplyWithError(sctx->redisCtx, "Could not find given field in index spec");
@@ -918,6 +954,10 @@ DEBUG_COMMAND(DumpSuffix) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2]);
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   if (argc == 3) { // suffix trie of global text field
     Trie *suffix = sctx->spec->suffix;
     if (!suffix) {
@@ -1003,6 +1043,10 @@ DEBUG_COMMAND(IdToDocId) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   if (RedisModule_StringToLongLong(argv[3], &id) != REDISMODULE_OK) {
     RedisModule_ReplyWithError(sctx->redisCtx, "bad id given");
     goto end;
@@ -1027,6 +1071,10 @@ DEBUG_COMMAND(DocIdToId) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   t_docId docId = getDocIdFromKey(sctx->redisCtx, sctx->spec, argv[3]);
   SearchCtx_Release(sctx);
 
@@ -1168,6 +1216,9 @@ DEBUG_COMMAND(GCForceInvoke) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (rejectForcedGCWhileBgWorkPaused(ctx, sp)) {
     return REDISMODULE_OK;
@@ -1232,6 +1283,9 @@ DEBUG_COMMAND(DiskFlush) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (!sp->diskSpec) {
     return RedisModule_ReplyWithError(ctx, "Index is not a disk index");
@@ -1279,6 +1333,9 @@ DEBUG_COMMAND(DiskFlushNoWait) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (!sp->diskSpec) {
     return RedisModule_ReplyWithError(ctx, "Index is not a disk index");
@@ -1306,6 +1363,9 @@ DEBUG_COMMAND(DiskPauseBackgroundWork) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (!sp->diskSpec) {
     return RedisModule_ReplyWithError(ctx, "Index is not a disk index");
@@ -1330,6 +1390,9 @@ DEBUG_COMMAND(DiskResumeBackgroundWork) {
   if (!sp) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
   if (!sp->diskSpec) {
@@ -1374,6 +1437,9 @@ DEBUG_COMMAND(GCForceBGInvoke) {
   if (!sp) {
     return REDISMODULE_OK;
   }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   if (rejectForcedGCWhileBgWorkPaused(ctx, sp)) {
     return REDISMODULE_OK;
   }
@@ -1401,6 +1467,9 @@ DEBUG_COMMAND(GCStopFutureRuns) {
   if (!sp) {
     return REDISMODULE_OK;
   }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   GCContext_StopFutureRuns(sp->gc);
   RedisModule_Log(ctx, "verbose", "Stopped GC %p periodic run for index %s", sp->gc, IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
@@ -1416,6 +1485,9 @@ DEBUG_COMMAND(GCContinueFutureRuns) {
   IndexSpec *sp = debugSpecWithGC(ctx, argv);
   if (!sp) {
     return REDISMODULE_OK;
+  }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
   if (GCContext_IsEnabled(sp->gc)) {
     return RedisModule_ReplyWithError(ctx, "GC is already running periodically");
@@ -1457,6 +1529,10 @@ DEBUG_COMMAND(GCCleanNumeric) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX_WRITE(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_NUMERIC | INDEXFLD_T_GEO);
   if (!fs) {
     RedisModule_ReplyWithError(sctx->redisCtx, "Could not find given field in index spec");
@@ -1492,6 +1568,9 @@ DEBUG_COMMAND(ttl) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (!(sp->flags & Index_Temporary)) {
     return RedisModule_ReplyWithError(ctx, "Index is not temporary");
@@ -1522,6 +1601,9 @@ DEBUG_COMMAND(ttlPause) {
   if (!sp) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
   if (!(sp->flags & Index_Temporary)) {
@@ -1559,6 +1641,9 @@ DEBUG_COMMAND(ttlExpire) {
   if (!sp) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
   if (!(sp->flags & Index_Temporary)) {
@@ -1599,6 +1684,9 @@ DEBUG_COMMAND(setMonitorExpiration) {
   if (!sp) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
   MonitorExpirationOptions options = {0};
@@ -1699,6 +1787,10 @@ DEBUG_COMMAND(InfoSparseVectorIndex) {
     }
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   FieldSpec *fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_SPARSE_VECTOR);
   if (!fs) {
     RedisModule_ReplyWithError(sctx->redisCtx, "Could not find given field in index spec");
@@ -1727,6 +1819,10 @@ DEBUG_COMMAND(DumpSparseVectorIndex) {
     return RedisModule_ReplyWithError(ctx, "Invalid dimension ID");
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   FieldSpec *fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_SPARSE_VECTOR);
   if (!fs) {
     RedisModule_ReplyWithError(sctx->redisCtx, "Could not find given field in index spec");
@@ -1773,6 +1869,10 @@ DEBUG_COMMAND(InfoTagIndex) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2]);
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
   ArgsCursor_InitRString(&ac, argv + 4, argc - 4);
   rv = AC_ParseArgSpec(&ac, argspecs, &errSpec);
   if (rv != AC_OK) {
@@ -1928,6 +2028,10 @@ DEBUG_COMMAND(DocInfo) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2]);
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   const RSDocumentMetadata *dmd = NULL;
   if (SearchDisk_IsEnabled()) {
@@ -2016,6 +2120,10 @@ DEBUG_COMMAND(VecsimInfo) {
   }
   // Write-locked: opening the vector index may create it, and a THREAD GC cycle reads it.
   GET_SEARCH_CTX_WRITE(argv[2]);
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   FieldSpec *fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_VECTOR);
   if (!fs) {
@@ -2052,6 +2160,10 @@ DEBUG_COMMAND(VecsimRelabelSupported) {
   }
   // Write-locked: opening the vector index may create it, and a THREAD GC cycle reads it.
   GET_SEARCH_CTX_WRITE(argv[2]);
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   FieldSpec *fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_VECTOR);
   if (!fs) {
@@ -2147,6 +2259,10 @@ DEBUG_COMMAND(dumpHNSWData) {
   }
   // Write-locked: opening the vector index may create it, and a THREAD GC cycle reads it.
   GET_SEARCH_CTX_WRITE(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   fs = getFieldByNameAndType(sctx->spec, argv[3], INDEXFLD_T_VECTOR);
   if (!fs) {
@@ -2498,6 +2614,9 @@ DEBUG_COMMAND(getDebugScannerStatus) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
   }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (!sp->scanner) {
     return RedisModule_ReplyWithError(ctx, "Scanner is not initialized");
@@ -2682,6 +2801,9 @@ DEBUG_COMMAND(debugScannerUpdateConfig) {
   if (!sp) {
     const char *idx = RedisModule_StringPtrLen(argv[2], NULL);
     return RedisModule_ReplyWithErrorFormat(ctx, "%s: %s", QueryError_Strerror(QUERY_ERROR_CODE_NO_INDEX), idx);
+  }
+  if (!ACLUserMayAccessIndex(ctx, sp)) {
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
   }
 
   if (!sp->scanner) {
@@ -2879,12 +3001,13 @@ DEBUG_COMMAND(bgScanController) {
   return RedisModule_ReplyWithError(ctx, "Invalid command for 'BG_SCAN_CONTROLLER'");
 
 }
+
 DEBUG_COMMAND(ListIndexesSwitch) {
   if (!debugCommandsEnabled(ctx)) {
     return RedisModule_ReplyWithError(ctx, NODEBUG_ERR);
   }
   RedisModule_Reply _reply = RedisModule_NewReply(ctx);
-  Indexes_List(&_reply, true);
+  Indexes_List_Authorized(&_reply, true);
   return REDISMODULE_OK;
 }
 
@@ -3773,6 +3896,10 @@ DEBUG_COMMAND(DumpSchema) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2]);
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   RedisModuleString *schemaStr = IndexSpec_Serialize(sctx->spec);
   SearchCtx_Release(sctx);
@@ -4019,6 +4146,10 @@ DEBUG_COMMAND(GetMaxDocId) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   t_docId maxDocId;
   if (sctx->spec->diskSpec) {
@@ -4045,6 +4176,10 @@ DEBUG_COMMAND(DumpDeletedIds) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (sctx->spec->diskSpec) {
     // Disk-based index
@@ -4104,6 +4239,10 @@ DEBUG_COMMAND(NumericBucketMap) {
     return RedisModule_WrongArity(ctx);
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (!sctx->spec->diskSpec) {
     RedisModule_ReplyWithError(sctx->redisCtx, "NUMERIC_BUCKET_MAP is only supported on disk indexes");
@@ -4146,6 +4285,10 @@ DEBUG_COMMAND(DiskStats) {
     withStatistics = true;
   }
   GET_SEARCH_CTX(argv[2])
+  if (!ACLUserMayAccessIndex(ctx, sctx->spec)) {
+    SearchCtx_Release(sctx);
+    return RedisModule_ReplyWithError(ctx, NOPERM_ERR);
+  }
 
   if (!sctx->spec->diskSpec) {
     RedisModule_ReplyWithError(sctx->redisCtx, "DISK_STATS is only supported on disk indexes");
