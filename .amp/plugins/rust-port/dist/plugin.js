@@ -14622,11 +14622,11 @@ function hash(...parts) {
 }
 function newState(owner, plan) {
     const job = {
-        ...{ owner, plan, planHash: hash(plan), started: new Date().toISOString() },
+        ...{ owner, plan, planHash: '', started: new Date().toISOString() },
         sourceTokens: 0,
         ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
     };
-    return { job, evidence: {}, findings: {} };
+    return { job, evidence: [], findings: {} };
 }
 const budget = (job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
 /** Why the job may not go on without a human, if it may not. */
@@ -14662,11 +14662,11 @@ function isAdmitted(job, stage) {
         return false;
     return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev].candidate);
 }
-/** The key of an assessment's evidence in {@link State.evidence}. */
-const evidenceKey = (stage, o) => `${stage}:${o.candidate}:${o.base}:${o.plan}`;
+/** The latest assessment of exactly this stage, candidate, base and plan. */
+const evidenceFor = (state, stage, o) => state.evidence.findLast((e) => e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan);
 const passed = (evidence) => evidence.checks.every((c) => !c.problem);
 /** The stage's reviewed evidence, including before amendments, oldest first. */
-const reviewedEvidence = (state, stage) => Object.values(state.evidence).filter((e) => e.stage === stage && e.reviewers.length);
+const reviewedEvidence = (state, stage) => state.evidence.filter((e) => e.stage === stage && e.reviewers.length);
 /**
  * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
  * past the revision the finding was raised on, quoting the head that carries it.
@@ -14843,7 +14843,7 @@ function runReport(state) {
     const findings = Object.values(state.findings);
     const tally = (key, keys) => keys.map((k) => `${findings.filter((f) => key(f) === k).length} ${k}`).join(', ');
     const assessed = stageOrder(job).map((s) => {
-        const claims = Object.values(state.evidence).filter((e) => e.stage === s).length;
+        const claims = state.evidence.filter((e) => e.stage === s).length;
         const at = isAdmitted(job, s) ? job.admitted[s].candidate.slice(0, 10) : undefined;
         return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
     });
@@ -15296,7 +15296,7 @@ You cannot run commands; the plugin runs your reproductions for you.`;
 const at = (r) => `${r.path}${r.line ? `:${r.line}` : ''}`;
 /** The runners a reproduction may use, as the reviewers and the worker read them. */
 const runnerList = (profile) => profile.testRunners.map((r) => `\`${r}\``).join(', ');
-const replyFormat = (profile) => `
+const replyFormat = (profile, fresh = false) => `
 Call submit_review with:
 {"findings": [{"location": "file:line or symbol",
   "scenario": "the input or state, and the wrong result it produces",
@@ -15308,20 +15308,21 @@ Call submit_review with:
 \`refs\` cites where the defect is and, for a broken rule, the rule's line in ${profile.ruleFiles};
 cite deleted code by its line in the diff file. A finding whose refs do not hold is discarded. A
 finding blocks only when the plugin confirms it: its repro patch, touching tests only, applies and
-its command (one of ${runnerList(profile)}) then fails; its deletion patch, touching no test, removes more than
-it adds and every test check still passes; or it cites a rule. Anything else is a suggestion. Report each problem once; return
+its command (one of ${runnerList(profile)}) then fails.${fresh
+    ? ' Rule citations, deletions and other concerns are suggestions.'
+    : ' Its deletion patch also confirms it when, touching no test, it removes more than it adds and every test check still passes; or it cites a rule. Anything else is a suggestion.'} Report each problem once; return
 {"findings": []} when there is nothing to report. Your final message is not a submission.`;
 /** The reviewers of `stage`. */
 const reviewersOf = (profile, stage) => profile.reviewers.filter((r) => !r.stages || r.stages.includes(stage));
 /** How findings, logs and thread labels name a reviewer, e.g. `swap / Correctness`. */
-const reviewerLabel = (stage, reviewer) => `${stage} / ${reviewer.name}`;
+const reviewerLabel = (stage, role) => `${stage} / ${role}`;
 /** What the stage's reviewers read first. */
 function reviewBrief(reviewer, o) {
     const { deliverable, paths, checks } = o.plan.stages[o.stage];
     const stages = o.profile.stages.map((s) => s.name);
     const number = stages.indexOf(o.stage) + 1;
     const later = stages.slice(number).map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`);
-    return `# ${reviewerLabel(o.stage, reviewer)} review, stage ${number} of ${stages.length}
+    return `# ${reviewerLabel(o.stage, reviewer.name)} review, stage ${number} of ${stages.length}
 
 ## This stage must deliver
 
@@ -15354,10 +15355,6 @@ is still a defect, so raise it.
 ${describePlan(o.plan, o.profile)}
 `;
 }
-const PLAN_ROLE = `You are an independent, read-only reviewer of a design, before any of it is
-built. The author's plan reads well and may still be wrong; anything you let through gets built,
-reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
-the code it will call, as far as a finding needs, with Grep before Read.`;
 const planReplyFormat = (stages) => `
 Call submit_review with:
 {"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
@@ -15368,13 +15365,15 @@ Call submit_review with:
 \`refs\` may be empty, but a ref that does not hold discards its finding. Each finding blocks its
 stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
 not wording; report each once; return {"findings": []} when the plan holds.`;
+/** A role can review both the design and code without changing agents between stages. */
+function reviewerRole(reviewer, profile, fresh) {
+    return `${ROLE}\n\n## Code reviews\n\n${reviewer.instructions}\n${replyFormat(profile, fresh)}${reviewer.plan && !fresh ? `\n## Plan reviews\n\n${reviewer.plan}\n${planReplyFormat(profile.stages.map((s) => s.name))}` : ''}`;
+}
 /**
- * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
- * asked about each amendment. A missing submission throws, because then the plan is
- * unreviewed.
+ * The plan reviews use the job's role threads, also used for code reviews, asked about each
+ * amendment. A missing submission throws, because then the plan is unreviewed.
  */
 async function reviewPlan(host, o) {
-    const stages = o.profile.stages.map((s) => s.name);
     const prs = o.profile.stages.map(({ name }) => {
         const { deliverable, title, body } = o.plan.stages[name];
         return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
@@ -15393,13 +15392,13 @@ ${prs.join('\n\n')}
 
 ${describePlan(o.plan, o.profile)}
 `;
+    const stages = o.profile.stages.map((s) => s.name);
     return runReviewers(host, {
         ...o,
         stage: 'plan',
         planStages: stages,
         reviewers: o.profile.reviewers.filter((r) => r.plan),
         brief: () => brief,
-        role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
         followUp: o.amendment &&
             `# Plan amended
 
@@ -15531,61 +15530,78 @@ function validateProposals(input, stages) {
     return findings;
 }
 /**
- * Runs a read-only reviewer thread, or resumes its earlier one, awaiting a validated submission.
- */
-async function runReviewer(host, o) {
-    const name = reviewerLabel(o.stage, o.reviewer);
-    let thread = o.resume?.thread;
-    try {
-        const slug = o.reviewer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-        thread ??= await host.startReviewer({ parent: o.owner, labels: [o.stage, slug], role: o.role });
-        const proposals = await host.ask(thread, o.resume?.message ?? o.brief, {
-            ...o,
-            validate: (input) => validateProposals(input, o.planStages),
-        });
-        return { reviewer: o.reviewer, label: name, thread, proposals };
-    }
-    catch (error) {
-        return { reviewer: o.reviewer, label: name, thread, error: String(error), proposals: [] };
-    }
-}
-/**
- * The stage's reviews: fresh threads on the first review under the plan, then the same threads
- * asked about the change since `prior`. A missing submission throws, because that says
- * nothing about the candidate.
+ * The stage's reviews use the job's role threads; configured stages also get a fresh read. A
+ * missing submission throws, because that says nothing about the candidate.
  */
 async function reviewStage(host, o) {
     return runReviewers(host, {
         ...o,
         reviewers: reviewersOf(o.profile, o.stage),
-        prior: o.prior?.reviewers,
         brief: (r) => reviewBrief(r, o),
-        role: (r) => `${ROLE}\n\n${r.instructions}\n${replyFormat(o.profile)}`,
         followUp: o.prior && followUpBrief({ ...o, previous: o.prior.candidate }),
         unrecorded: 'Nothing was charged; claim again.',
     });
 }
 /**
- * Runs `reviewers` side by side, each on a fresh thread, or on its thread in `prior` asked
- * `followUp` when there is one. A missing submission throws, with `unrecorded` saying what
- * the caller left undone, because a missing review says nothing about what it was to review.
+ * Runs the job's role threads side by side, rotating large contexts with their finding history.
+ * A missing submission fails the assessment rather than admitting an unreviewed candidate.
  */
 async function runReviewers(host, o) {
     const { stage, owner, signal, timeoutMs, followUp } = o;
-    const reviews = await Promise.all(o.reviewers.map(async (reviewer) => {
-        const thread = o.prior?.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
-        const review = await runReviewer(host, {
-            ...{ reviewer, stage, owner, signal, timeoutMs, planStages: o.planStages },
-            ...{ brief: o.brief(reviewer), role: o.role(reviewer) },
-            resume: thread && followUp ? { thread, message: followUp } : undefined,
-        });
-        o.debug(`${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`);
-        return review;
+    const runs = o.reviewers.flatMap((reviewer) => (reviewer.fresh?.includes(stage) ? [false, true] : [false]).map((fresh) => ({
+        reviewer,
+        fresh,
+    })));
+    const reviews = await Promise.allSettled(runs.map(async ({ reviewer, fresh }) => {
+        const role = `${fresh ? 'Fresh ' : ''}${reviewer.name}`;
+        const label = reviewerLabel(stage, role);
+        let thread = fresh ? undefined : o.threads[reviewer.name];
+        if (thread && (await host.reviewerTokens(thread).catch(() => Infinity)) >= 200_000) {
+            o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
+            thread = undefined;
+        }
+        const handoff = !fresh
+            ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(o.findings
+                .filter((f) => f.reviewer?.role === reviewer.name)
+                .map(({ id, stage, title, body, closed, dispute }) => ({
+                id,
+                stage,
+                title,
+                body,
+                closed,
+                dispute,
+            })), null, 2)}`
+            : '';
+        const message = thread ? (followUp ?? o.brief(reviewer)) : o.brief(reviewer) + handoff;
+        try {
+            if (!thread) {
+                const slug = `${fresh ? 'fresh-' : ''}${reviewer.name}`
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, '-');
+                thread = await host.startReviewer({
+                    parent: owner,
+                    labels: [stage, slug],
+                    role: reviewerRole(reviewer, o.profile, fresh),
+                });
+                if (!fresh)
+                    o.threads[reviewer.name] = thread;
+            }
+            const proposals = await host.ask(thread, message, {
+                ...{ signal, timeoutMs },
+                validate: (input) => validateProposals(input, o.planStages),
+            });
+            o.debug(`${label} reviewer ${thread}: ${proposals.length} proposals`);
+            return { role, stage, fresh, thread, proposals };
+        }
+        catch (error) {
+            throw new Error(`${label} reviewer failed (${error})`);
+        }
     }));
-    const failed = reviews.filter((r) => r.error);
-    if (failed.length && !signal.aborted)
-        throw new Error(`${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. ${o.unrecorded}`);
-    return reviews;
+    signal.throwIfAborted();
+    const failed = reviews.filter((r) => r.status === 'rejected');
+    if (failed.length)
+        throw new Error(`${failed.map((r) => r.reason).join('; ')}. ${o.unrecorded}`);
+    return reviews.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
 }
 
 /*
@@ -15611,13 +15627,13 @@ function toFinding(r, p, o) {
         stage: o.stage,
         revision: o.candidate,
         blocking: o.blocking,
-        title: `${r.label} · ${p.location}`,
+        title: `${reviewerLabel(r.stage, r.role)} · ${p.location}`,
         body: [`Problem: ${p.scenario}`, `Fix: ${p.correction}`, `Evidence: ${o.verdict}`, o.proof]
             .filter(Boolean)
             .join('\n'),
         repro: o.repro,
         deletion: o.deletion,
-        reviewer: { label: r.label, thread: r.thread },
+        reviewer: { role: r.role, thread: r.thread },
         links: o.link ? [o.link] : [],
     };
 }
@@ -15723,7 +15739,7 @@ async function heldProposals(root, r, debug, refs) {
                 ? ['it cites nothing']
                 : await checkRefs(root, p.refs);
         if (problems.length)
-            debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+            debug(`${reviewerLabel(r.stage, r.role)}: dropped ${p.location}: ${problems.join('; ')}`);
         else
             held.push(p);
     }
@@ -15748,9 +15764,9 @@ async function confirmProposals(run, rules, reviews, o) {
             let result;
             if (p.repro)
                 result = await confirmReproduction(run, rules, p.repro, ++n);
-            else if (p.deletion && deletions++ < MAX_DELETIONS)
+            else if (!r.fresh && p.deletion && deletions++ < MAX_DELETIONS)
                 result = await confirmDeletion(run, rules, p.deletion.patch, o.tests, ++n);
-            const rule = p.refs.find((ref) => rules.classify(ref.path) === 'rule');
+            const rule = !r.fresh && p.refs.find((ref) => rules.classify(ref.path) === 'rule');
             const blocking = !!result?.confirmed || !!rule;
             const verdict = result?.confirmed
                 ? result.outcome
@@ -15762,7 +15778,7 @@ async function confirmProposals(run, rules, reviews, o) {
                 proof: result?.confirmed ? result.proof : undefined,
                 repro: result?.confirmed ? p.repro : undefined,
                 deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
-                link: r.thread && o.link(r.thread),
+                link: o.link(r.thread),
             });
             if (earlier === undefined)
                 kept.set(id, findings.push(finding) - 1);
@@ -15783,23 +15799,20 @@ function performanceVerdict(kept, removed) {
     return 'inconclusive';
 }
 /**
- * Turns plan review proposals into findings on the stage each names, or the reviewer's first
- * stage. They cannot be tried, since nothing is built, so every one with a location and scenario
- * whose references hold blocks: a stage built to a wrong plan is still wrong.
+ * Plan findings name their stage when read. They cannot be tried, since nothing is built,
+ * so every one whose references hold blocks: a stage built to a wrong plan is still wrong.
  */
 async function planFindings(root, reviews, o) {
     const findings = [];
     for (const r of reviews)
         for (const p of await heldProposals(root, r, o.debug, 'uncited')) {
-            const stage = o.stages.includes(p.stage)
-                ? p.stage
-                : (r.reviewer.stages?.[0] ?? o.stages[0]);
+            const stage = p.stage;
             const verdict = 'raised on the plan before implementation; an amendment is reviewed again';
             findings.push({
                 ...toFinding(r, p, { stage, candidate: o.base, blocking: true, verdict }),
                 key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
                 source: 'plan',
-                links: r.thread ? [o.link(r.thread)] : [],
+                links: [o.link(r.thread)],
             });
         }
     return findings;
@@ -20048,8 +20061,22 @@ function stateFile(o) {
         const state = JSON.parse(text);
         if (typeof state?.job?.planHash !== 'string' ||
             typeof state.job?.sourceTokens !== 'number' ||
-            Object.values(state.evidence).some((e) => typeof e.tokens !== 'number'))
+            Object.values(state.evidence ?? {}).some((e) => typeof e.tokens !== 'number'))
             throw new Error(`${file} was not written by this version; move it aside to start a job`);
+        if (!Array.isArray(state.evidence)) {
+            state.evidence = Object.values(state.evidence).sort((a, b) => (a.checks[0]?.started ?? 0) - (b.checks[0]?.started ?? 0));
+            for (const e of state.evidence)
+                e.reviewers = e.reviewers.flatMap((r) => r.thread ?? []);
+            state.job.planHash = state.job.planReviewed ?? '';
+            delete state.job.planReviewed;
+        }
+        for (const finding of Object.values(state.findings)) {
+            const reviewer = finding.reviewer;
+            if (reviewer?.label) {
+                const role = reviewer.label.slice(reviewer.label.indexOf(' / ') + 3);
+                finding.reviewer = { role, thread: reviewer.thread };
+            }
+        }
         o.prepare(state);
         return state;
     }
@@ -20086,17 +20113,6 @@ function stateFile(o) {
         enqueue,
         /** Hooks must not fail the turn, so an unreadable state means no job. */
         loadQuietly: () => load().catch((error) => void debug(`ignoring the state: ${error}`)),
-        /** Runs `fn` in the queue on the job `thread` owns, and saves it after. */
-        withOwnedJob(name, thread, fn) {
-            return enqueue(name, async () => {
-                const state = await load();
-                if (state?.job.owner !== thread)
-                    throw new Error(`This thread does not own a ${o.name} job`);
-                const result = await fn(state);
-                await save(state);
-                return result;
-            });
-        },
     };
 }
 
@@ -20166,8 +20182,8 @@ function engine(o) {
     const inStageOrder = (plan) => {
         plan.stages = Object.fromEntries(stages.map((s) => [s, plan.stages[s]]));
     };
-    const { debug, load, loadQuietly, save, enqueue, withOwnedJob } = stateFile({
-        ...{ dir: o.dir, name: profile.name, log: o.log },
+    const { debug, load, loadQuietly, save, enqueue } = stateFile({
+        ...{ dir: o.dir, log: o.log },
         prepare: (state) => {
             inStageOrder(state.job.plan);
             // Whole-plan evidence from a running job also proves each prefix of that same plan.
@@ -20176,16 +20192,9 @@ function engine(o) {
                 if (admission?.plan === state.job.planHash)
                     admission.plan = stagePlanHash(state.job, stage);
             }
-            for (const [key, evidence] of Object.entries(state.evidence)) {
-                if (evidence.plan !== state.job.planHash)
-                    continue;
-                const old = evidenceKey(evidence.stage, evidence);
-                evidence.plan = stagePlanHash(state.job, evidence.stage);
-                if (key === old) {
-                    delete state.evidence[key];
-                    state.evidence[evidenceKey(evidence.stage, evidence)] = evidence;
-                }
-            }
+            for (const evidence of state.evidence)
+                if (evidence.plan === state.job.planHash)
+                    evidence.plan = stagePlanHash(state.job, evidence.stage);
         },
         saved: (state) => o.saved?.(summary(state)),
     });
@@ -20205,6 +20214,30 @@ function engine(o) {
         if (errors.length)
             throw new Error(errors.join('\n'));
         return base;
+    }
+    /** Failed operations retain role threads, but never an unreviewed plan or evidence. */
+    async function withState(state, fn) {
+        try {
+            const result = await fn();
+            await save(state);
+            return result;
+        }
+        catch (error) {
+            const recorded = await load();
+            if (recorded && hash(recorded.job.reviewers) !== hash(state.job.reviewers)) {
+                recorded.job.reviewers = state.job.reviewers;
+                await save(recorded);
+            }
+            throw error;
+        }
+    }
+    function withOwnedJob(name, thread, fn) {
+        return enqueue(name, async () => {
+            const state = await load();
+            if (state?.job.owner !== thread)
+                throw new Error(`This thread does not own a ${profile.name} job`);
+            return withState(state, () => fn(state));
+        });
     }
     // ## The worker's operations
     //
@@ -20272,7 +20305,6 @@ function engine(o) {
                 if (!amendment.parts.length)
                     throw new Error('No plan parts changed');
                 job.plan = plan;
-                job.planHash = hash(plan);
                 job.amendments = [...(job.amendments ?? []), amendment];
                 await reviewDesign(state, base, signal, amendment);
                 // Newly raised plan findings can require an otherwise-kept stage to be claimed again.
@@ -20475,7 +20507,7 @@ function engine(o) {
         if (errors.length)
             throw new Error(`The saved plan is no longer valid; amend it with ${tool('amend')} before claiming:\n${errors.join('\n')}`);
         delete job.blocked;
-        if (job.planReviewed !== job.planHash)
+        if (job.planHash !== hash(job.plan))
             throw new Error(`The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
@@ -20500,40 +20532,38 @@ function engine(o) {
         await save(state);
         if (problems.length)
             throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${pressure ? `\n\n${pressure}` : ''}`);
-        // Evidence is bound to stage, candidate, base and plan; changing any misses.
-        const key = evidenceKey(stage, { candidate, base, plan: stagePlanHash(job, stage) });
+        const admission = { candidate, base, plan: stagePlanHash(job, stage) };
+        let evidence = evidenceFor(state, stage, admission);
         // A stage that changes nothing has nothing to check or review, and opens no PR.
         const empty = candidate === base;
         if (empty)
             debug(`${stage} changes nothing, so it is skipped`);
-        else if (state.evidence[key] && passed(state.evidence[key]))
+        else if (evidence && passed(evidence))
             debug('reusing passing evidence');
         else {
             const reason = stopReason(job);
             if (reason)
                 throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
             const assessment = assess(state, stage, candidate, base, tokens, signal);
-            const { evidence, findings } = await assessment.finally(discardCheckChanges);
+            const result = await assessment.finally(discardCheckChanges);
             if ((await vcs.currentRevision().catch(() => '')) !== candidate)
                 throw new Error('The checkout changed during assessment; its evidence was discarded');
             job.used++;
-            // Only failed evidence is assessed again; keeping it lets the run record count every attempt.
-            if (state.evidence[key])
-                state.evidence[`${key}#${job.used}`] = state.evidence[key];
-            state.evidence[key] = evidence;
+            evidence = result.evidence;
+            state.evidence.push(evidence);
             replaceFindings(state, stage, 'check', await checkFailures(evidence));
-            addFindings(state, findings);
+            addFindings(state, result.findings);
             // Saved before the forge is asked, so a forge failure cannot lose the evidence.
             await save(state);
         }
         await collectFeedback(state);
         const holding = outstanding(state).filter((f) => blocksAdmission(f, stage));
-        const admitted = (empty || passed(state.evidence[key])) && !holding.length;
+        const admitted = (empty || passed(evidence)) && !holding.length;
         debug(`${stage} ${admitted ? 'admitted' : 'not admitted'}, held by [${holding.map((f) => f.id)}]`);
         if (admitted) {
             // Recorded first, so the PR's run record shows it; a failed publication throws, and a
             // failed call saves nothing.
-            job.admitted[stage] = { candidate, base, plan: stagePlanHash(job, stage) };
+            job.admitted[stage] = admission;
             await publish(state, stage, candidate);
         }
         return newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
@@ -20549,20 +20579,21 @@ function engine(o) {
         const timeoutMs = ASSESSMENT_MINUTES * 60_000;
         const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
         const reviews = await reviewPlan(host, {
-            ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+            ...{ plan: job.plan, profile, owner: job.owner },
+            threads: (job.reviewers ??= {}),
+            findings: Object.values(state.findings),
             amendment,
             ...{ signal: stop, timeoutMs, debug },
         });
         stop.throwIfAborted();
         const findings = await planFindings(root, reviews, {
-            ...{ base, stages, link: host.threadUrl, debug },
+            ...{ base, link: host.threadUrl, debug },
         });
         for (const stage of stages) {
             const raised = findings.filter((f) => f.stage === stage);
             replaceFindings(state, stage, 'plan', raised);
         }
-        job.planReviewers = reviews.map((r) => ({ reviewer: r.label, thread: r.thread }));
-        job.planReviewed = job.planHash;
+        job.planHash = hash(job.plan);
     }
     /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
     async function stageBase(state, stage, candidate, portBase) {
@@ -20579,10 +20610,9 @@ function engine(o) {
     }
     /**
      * Runs the stage's checks, re-runs the reproductions of its fixed findings, and, if all pass,
-     * the reviewers: fresh ones on the first review under the plan, then the same threads asked
-     * about the change since. A rebase that leaves the patch unchanged keeps its reviews. A reviewer
-     * that fails twice, or a cancelled claim, throws and records nothing, because that says nothing
-     * about the candidate.
+     * the job's reviewers, asked about the change since their previous review. A rebase that leaves
+     * the patch unchanged keeps its reviews. A failed reviewer or cancelled claim records no
+     * evidence, because that says nothing about the candidate.
      */
     async function assess(state, stage, candidate, base, tokens, signal) {
         const { job } = state;
@@ -20642,6 +20672,8 @@ function engine(o) {
                 await writeFile(delta, await vcs.diff(prior.candidate, candidate, { renames: true }));
             reviews = await reviewStage(host, {
                 ...{ plan: job.plan, profile, stage, owner: job.owner },
+                threads: (job.reviewers ??= {}),
+                findings: Object.values(state.findings),
                 ...{ candidate, base, diff, delta, prior },
                 amendments: job.amendments?.slice(prior?.amendments ?? 0),
                 stat: diffStat(parseDiff(text)),
@@ -20653,7 +20685,7 @@ function engine(o) {
         const evidence = {
             ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks, tokens },
             amendments: job.amendments?.length,
-            reviewers: same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
+            reviewers: same?.reviewers ?? reviews.map((r) => r.thread),
         };
         const findings = await confirmProposals(env, profile, reviews, {
             ...{ stage, candidate, tests: planned.flat().filter((c) => c.kind === 'test') },
@@ -20704,7 +20736,7 @@ function engine(o) {
             .slice(0, stages.indexOf(stage))
             .findLast((s) => job.prs[s] && !unchanged(job, s));
         const admission = job.admitted[stage];
-        const evidence = admission && state.evidence[evidenceKey(stage, admission)];
+        const evidence = admission && evidenceFor(state, stage, admission);
         const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
         const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
         const forge = o.forge(job.plan.repository);
@@ -20737,7 +20769,8 @@ function engine(o) {
         // Only a speedup is put to the reviewer: an inconclusive measurement is not one.
         if (p && p.verdict !== 'faster')
             return escalate(`the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`);
-        const thread = f.reviewer?.thread;
+        const reviewer = f.reviewer;
+        const thread = reviewer && (state.job.reviewers?.[reviewer.role] ?? reviewer.thread);
         if (!thread)
             return escalate('no reviewer thread is on record for it');
         let verdict;
@@ -21709,6 +21742,7 @@ const portReviewers = (guides, ruleFiles, stages) => [
     {
         name: 'Correctness',
         stages,
+        fresh: [stages.at(-1)],
         instructions: `Review correctness against the plan: its contract, its divergences from C, what
 replaces each C function, the stage's deliverable and the recorded interfaces. C behavior the
 contract does not list may change, provided the plan lists the divergence.
@@ -22074,6 +22108,19 @@ function ampHost(amp, name) {
             await amp.threads
                 .get(threadID(thread))
                 .appendUserMessage({ type: 'user-message', content: message });
+        },
+        async reviewerTokens(thread) {
+            const messages = await amp.threads
+                .get(threadID(thread))
+                .messages({ from: 'end', limit: 20, roles: ['assistant'] });
+            const latest = messages.findLast((m) => m.role === 'assistant' && m.usage);
+            if (latest?.role !== 'assistant' || !latest.usage)
+                return 0;
+            const u = latest.usage;
+            return (u.inputTokens +
+                (u.cacheCreationInputTokens ?? 0) +
+                (u.cacheReadInputTokens ?? 0) +
+                u.outputTokens);
         },
         async ask(thread, message, { signal, timeoutMs, validate, }) {
             signal.throwIfAborted();

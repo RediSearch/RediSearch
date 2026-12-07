@@ -26,6 +26,8 @@ export interface Host {
   toolName(operation: string): string;
   /** A read-only reviewer thread under the worker `parent`, told it is `role`. */
   startReviewer(o: { parent: string; labels: string[]; role: string }): Promise<string>;
+  /** Latest reviewer input context estimate, including cached tokens. */
+  reviewerTokens(thread: string): Promise<number>;
   sendMessage(thread: string, message: string): Promise<void>;
   /**
    * Sends `message` and waits for a validated tool submission. When it fails, times out or `signal` aborts, the

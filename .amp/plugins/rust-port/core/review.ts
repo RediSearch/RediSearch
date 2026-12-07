@@ -38,6 +38,8 @@ export interface Reviewer {
   plan?: string;
   /** The stages it reviews; every stage when absent. */
   stages?: Stage[];
+  /** Stages that also get an independent, fresh read of this role. */
+  fresh?: Stage[];
 }
 
 /** A finding as a reviewer reported it, before the plugin checks its evidence. */
@@ -53,15 +55,22 @@ export interface Proposal {
 }
 
 export interface Review {
-  reviewer: Reviewer;
-  label: string;
-  thread?: string;
-  error?: string;
+  role: string;
+  stage: Stage;
+  /** Independent read, with no role history; only reproduced bugs block. */
+  fresh?: boolean;
+  thread: string;
   proposals: Proposal[];
 }
 
-type Prior = { reviewer: string; thread?: string }[];
-type Run = Pick<Options, 'owner' | 'signal' | 'timeoutMs'> & { debug: (message: string) => void };
+interface Run {
+  owner: string;
+  signal: AbortSignal;
+  timeoutMs: number;
+  threads: Record<string, string>;
+  findings: Finding[];
+  debug: (message: string) => void;
+}
 
 interface StageReview<X extends object> {
   plan: Plan<X>;
@@ -81,7 +90,7 @@ const at = (r: { path: string; line?: number }) => `${r.path}${r.line ? `:${r.li
 export const runnerList = (profile: Pick<Profile, 'testRunners'>) =>
   profile.testRunners.map((r) => `\`${r}\``).join(', ');
 
-const replyFormat = (profile: Pick<Profile, 'testRunners' | 'ruleFiles'>) => `
+const replyFormat = (profile: Pick<Profile, 'testRunners' | 'ruleFiles'>, fresh = false) => `
 Call submit_review with:
 {"findings": [{"location": "file:line or symbol",
   "scenario": "the input or state, and the wrong result it produces",
@@ -93,8 +102,11 @@ Call submit_review with:
 \`refs\` cites where the defect is and, for a broken rule, the rule's line in ${profile.ruleFiles};
 cite deleted code by its line in the diff file. A finding whose refs do not hold is discarded. A
 finding blocks only when the plugin confirms it: its repro patch, touching tests only, applies and
-its command (one of ${runnerList(profile)}) then fails; its deletion patch, touching no test, removes more than
-it adds and every test check still passes; or it cites a rule. Anything else is a suggestion. Report each problem once; return
+its command (one of ${runnerList(profile)}) then fails.${
+  fresh
+    ? ' Rule citations, deletions and other concerns are suggestions.'
+    : ' Its deletion patch also confirms it when, touching no test, it removes more than it adds and every test check still passes; or it cites a rule. Anything else is a suggestion.'
+} Report each problem once; return
 {"findings": []} when there is nothing to report. Your final message is not a submission.`;
 
 /** The reviewers of `stage`. */
@@ -102,7 +114,7 @@ export const reviewersOf = (profile: Pick<Profile, 'reviewers'>, stage: Stage) =
   profile.reviewers.filter((r) => !r.stages || r.stages.includes(stage));
 
 /** How findings, logs and thread labels name a reviewer, e.g. `swap / Correctness`. */
-export const reviewerLabel = (stage: Stage, reviewer: Reviewer) => `${stage} / ${reviewer.name}`;
+export const reviewerLabel = (stage: Stage, role: string) => `${stage} / ${role}`;
 
 /** What the stage's reviewers read first. */
 export function reviewBrief<X extends object>(reviewer: Reviewer, o: StageReview<X>): string {
@@ -110,7 +122,7 @@ export function reviewBrief<X extends object>(reviewer: Reviewer, o: StageReview
   const stages = o.profile.stages.map((s) => s.name);
   const number = stages.indexOf(o.stage) + 1;
   const later = stages.slice(number).map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`);
-  return `# ${reviewerLabel(o.stage, reviewer)} review, stage ${number} of ${stages.length}
+  return `# ${reviewerLabel(o.stage, reviewer.name)} review, stage ${number} of ${stages.length}
 
 ## This stage must deliver
 
@@ -144,11 +156,6 @@ ${describePlan(o.plan, o.profile)}
 `;
 }
 
-const PLAN_ROLE = `You are an independent, read-only reviewer of a design, before any of it is
-built. The author's plan reads well and may still be wrong; anything you let through gets built,
-reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
-the code it will call, as far as a finding needs, with Grep before Read.`;
-
 const planReplyFormat = (stages: Stage[]) => `
 Call submit_review with:
 {"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
@@ -160,16 +167,23 @@ Call submit_review with:
 stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
 not wording; report each once; return {"findings": []} when the plan holds.`;
 
+/** A role can review both the design and code without changing agents between stages. */
+function reviewerRole(
+  reviewer: Reviewer,
+  profile: Pick<Profile, 'stages' | 'testRunners' | 'ruleFiles'>,
+  fresh: boolean,
+) {
+  return `${ROLE}\n\n## Code reviews\n\n${reviewer.instructions}\n${replyFormat(profile, fresh)}${reviewer.plan && !fresh ? `\n## Plan reviews\n\n${reviewer.plan}\n${planReplyFormat(profile.stages.map((s) => s.name))}` : ''}`;
+}
+
 /**
- * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
- * asked about each amendment. A missing submission throws, because then the plan is
- * unreviewed.
+ * The plan reviews use the job's role threads, also used for code reviews, asked about each
+ * amendment. A missing submission throws, because then the plan is unreviewed.
  */
 export async function reviewPlan<X extends object>(
   host: Host,
-  o: Run & { plan: Plan<X>; profile: Profile<X>; prior?: Prior; amendment?: Amendment },
+  o: Run & { plan: Plan<X>; profile: Profile<X>; amendment?: Amendment },
 ): Promise<Review[]> {
-  const stages = o.profile.stages.map((s) => s.name);
   const prs = o.profile.stages.map(({ name }) => {
     const { deliverable, title, body } = o.plan.stages[name];
     return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
@@ -188,13 +202,13 @@ ${prs.join('\n\n')}
 
 ${describePlan(o.plan, o.profile)}
 `;
+  const stages = o.profile.stages.map((s) => s.name);
   return runReviewers(host, {
     ...o,
     stage: 'plan',
     planStages: stages,
     reviewers: o.profile.reviewers.filter((r) => r.plan),
     brief: () => brief,
-    role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
     followUp:
       o.amendment &&
       `# Plan amended
@@ -341,101 +355,98 @@ export function validateProposals(input: unknown, stages?: Stage[]): Proposal[] 
   return findings;
 }
 
-interface Options {
-  reviewer: Reviewer;
-  /** What the reviewer's thread is told it is. */
-  role: string;
-  stage: Stage;
-  owner: string;
-  brief: string;
-  /** The reviewer's earlier thread and what to ask it, to review the change since. */
-  resume?: { thread: string; message: string };
-  signal: AbortSignal;
-  timeoutMs: number;
-  planStages?: Stage[];
-}
-
 /**
- * Runs a read-only reviewer thread, or resumes its earlier one, awaiting a validated submission.
- */
-export async function runReviewer(host: Host, o: Options): Promise<Review> {
-  const name = reviewerLabel(o.stage, o.reviewer);
-  let thread = o.resume?.thread;
-  try {
-    const slug = o.reviewer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    thread ??= await host.startReviewer({ parent: o.owner, labels: [o.stage, slug], role: o.role });
-    const proposals = await host.ask(thread, o.resume?.message ?? o.brief, {
-      ...o,
-      validate: (input) => validateProposals(input, o.planStages),
-    });
-    return { reviewer: o.reviewer, label: name, thread, proposals };
-  } catch (error) {
-    return { reviewer: o.reviewer, label: name, thread, error: String(error), proposals: [] };
-  }
-}
-
-/**
- * The stage's reviews: fresh threads on the first review under the plan, then the same threads
- * asked about the change since `prior`. A missing submission throws, because that says
- * nothing about the candidate.
+ * The stage's reviews use the job's role threads; configured stages also get a fresh read. A
+ * missing submission throws, because that says nothing about the candidate.
  */
 export async function reviewStage<X extends object>(
   host: Host,
   o: StageReview<X> &
-    Run & {
-      delta?: string;
-      prior?: { candidate: string; reviewers: Prior };
-      amendments?: Amendment[];
-    },
+    Run & { delta?: string; prior?: { candidate: string }; amendments?: Amendment[] },
 ): Promise<Review[]> {
   return runReviewers(host, {
     ...o,
     reviewers: reviewersOf(o.profile, o.stage),
-    prior: o.prior?.reviewers,
-    brief: (r) => reviewBrief(r, o),
-    role: (r) => `${ROLE}\n\n${r.instructions}\n${replyFormat(o.profile)}`,
+    brief: (r: Reviewer) => reviewBrief(r, o),
     followUp: o.prior && followUpBrief({ ...o, previous: o.prior.candidate }),
     unrecorded: 'Nothing was charged; claim again.',
   });
 }
 
 /**
- * Runs `reviewers` side by side, each on a fresh thread, or on its thread in `prior` asked
- * `followUp` when there is one. A missing submission throws, with `unrecorded` saying what
- * the caller left undone, because a missing review says nothing about what it was to review.
+ * Runs the job's role threads side by side, rotating large contexts with their finding history.
+ * A missing submission fails the assessment rather than admitting an unreviewed candidate.
  */
 async function runReviewers(
   host: Host,
   o: Run & {
+    profile: Pick<Profile, 'stages' | 'testRunners' | 'ruleFiles'>;
     reviewers: Reviewer[];
     stage: Stage;
-    prior?: Prior;
     brief: (reviewer: Reviewer) => string;
-    role: (reviewer: Reviewer) => string;
     followUp?: string;
     unrecorded: string;
     planStages?: Stage[];
   },
 ): Promise<Review[]> {
   const { stage, owner, signal, timeoutMs, followUp } = o;
-  const reviews = await Promise.all(
-    o.reviewers.map(async (reviewer) => {
-      const thread = o.prior?.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
-      const review = await runReviewer(host, {
-        ...{ reviewer, stage, owner, signal, timeoutMs, planStages: o.planStages },
-        ...{ brief: o.brief(reviewer), role: o.role(reviewer) },
-        resume: thread && followUp ? { thread, message: followUp } : undefined,
-      });
-      o.debug(
-        `${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`,
-      );
-      return review;
+  const runs = o.reviewers.flatMap((reviewer) =>
+    (reviewer.fresh?.includes(stage) ? [false, true] : [false]).map((fresh) => ({
+      reviewer,
+      fresh,
+    })),
+  );
+  const reviews = await Promise.allSettled(
+    runs.map(async ({ reviewer, fresh }): Promise<Review> => {
+      const role = `${fresh ? 'Fresh ' : ''}${reviewer.name}`;
+      const label = reviewerLabel(stage, role);
+      let thread = fresh ? undefined : o.threads[reviewer.name];
+      if (thread && (await host.reviewerTokens(thread).catch(() => Infinity)) >= 200_000) {
+        o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
+        thread = undefined;
+      }
+      const handoff = !fresh
+        ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(
+            o.findings
+              .filter((f) => f.reviewer?.role === reviewer.name)
+              .map(({ id, stage, title, body, closed, dispute }) => ({
+                id,
+                stage,
+                title,
+                body,
+                closed,
+                dispute,
+              })),
+            null,
+            2,
+          )}`
+        : '';
+      const message = thread ? (followUp ?? o.brief(reviewer)) : o.brief(reviewer) + handoff;
+      try {
+        if (!thread) {
+          const slug = `${fresh ? 'fresh-' : ''}${reviewer.name}`
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-');
+          thread = await host.startReviewer({
+            parent: owner,
+            labels: [stage, slug],
+            role: reviewerRole(reviewer, o.profile, fresh),
+          });
+          if (!fresh) o.threads[reviewer.name] = thread;
+        }
+        const proposals = await host.ask(thread, message, {
+          ...{ signal, timeoutMs },
+          validate: (input) => validateProposals(input, o.planStages),
+        });
+        o.debug(`${label} reviewer ${thread}: ${proposals.length} proposals`);
+        return { role, stage, fresh, thread, proposals };
+      } catch (error) {
+        throw new Error(`${label} reviewer failed (${error})`);
+      }
     }),
   );
-  const failed = reviews.filter((r) => r.error);
-  if (failed.length && !signal.aborted)
-    throw new Error(
-      `${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. ${o.unrecorded}`,
-    );
-  return reviews;
+  signal.throwIfAborted();
+  const failed = reviews.filter((r) => r.status === 'rejected');
+  if (failed.length) throw new Error(`${failed.map((r) => r.reason).join('; ')}. ${o.unrecorded}`);
+  return reviews.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
 }

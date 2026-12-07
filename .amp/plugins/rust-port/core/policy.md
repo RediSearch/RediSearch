@@ -75,7 +75,8 @@ closed out of the candidate, or fails a gate of the project's.
 
 Otherwise the call blocks while the stage's checks run and, if they pass, the reviewers; do not
 edit meanwhile. After the first review the same reviewers review only what changed since, and
-remember what they raised and how you answered, including across plan amendments. A rebase that
+remember what they raised and how you answered across stages and plan amendments. The final swap
+also gets a fresh Correctness review, blocking only on reproduced bugs. A rebase that
 leaves the stage's patch unchanged keeps its reviews. An admitted stage gets its PR opened or
 updated, stacked on the stage before it. A stage with nothing to change is claimed at its base
 revision: it is skipped at no cost, with no checks, no review and no PR, and the next stage stacks

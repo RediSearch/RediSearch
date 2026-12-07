@@ -67,18 +67,21 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
 2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
    are reported together, stopping before the next group if any failed. Bench runs alone, last;
    then every fixed finding's reproduction.
-3. **Reviewers**, if all passed: fresh threads on a stage's first review, then the same threads
-   asked about the change since. A finding blocks only if its failing test fails, its deletion
-   keeps the tests passing, or it cites a rule. Reviewers call `submit_review`; invalid findings
-   throw for correction in the same turn. A turn ending without a submission gets one nudge,
-   then fails on a second miss or after two minutes. Final messages are not parsed.
+3. **Reviewers**, if all passed: one thread per role for the whole job, including the plan and
+   its amendments. Threads rotate near 200k context tokens with their role's open and closed
+   findings. A finding blocks only if its failing test fails, its deletion keeps the tests
+   passing, or it cites a rule. The final swap also gets a fresh Correctness read, which blocks
+   only on reproduced bugs. Reviewers call `submit_review`; invalid findings throw for correction
+   in the same turn. A turn ending without a submission gets one nudge, then fails on a second
+   miss or after two minutes. Final messages are not parsed.
 4. **Admission**, if the evidence passed and no blocking finding holds the stage: the stage PR is
    opened or updated, stacked on the one before it, and the same worker goes on to the next
    stage.
 
-Evidence is keyed by stage, candidate, base and the hash of the header plus every stage up to that
-one. Amending a part invalidates it and every later admission, preserving earlier evidence and
-reviewer threads. Every PR records the reason and diff. Everything left to do is a finding; the worker closes
+Evidence is an append-only assessment history. A claim reuses the latest assessment matching its
+stage, candidate, base and the hash of the header plus every stage up to that one. Amending a part
+invalidates it and every later admission, preserving earlier evidence and reviewer threads. Every
+PR records the reason and diff. Everything left to do is a finding; the worker closes
 reviewer findings and comments, and failed checks and CI close themselves. A no-change of a
 confirmed reviewer finding goes to the reviewer that raised it; if that reviewer rejects it or
 cannot be asked, the finding blocks until an operator runs **rust-port: Settle a disputed
@@ -108,8 +111,8 @@ end-to-end speedups; comparison-scope caveats belong in the planned PR body.
 ## State and debugging
 
 `.amp/rust-port/state.json` holds the job, evidence and findings; `runs/` the diffs and check
-logs; `debug.log` every step, also sent to Amp's log. A state from an older version is refused:
-move it aside.
+logs; `debug.log` every step, also sent to Amp's log. Existing keyed evidence and reviewer labels
+are converted when loaded. An unrecognized state format is refused: move it aside.
 
 ```sh
 tail -f .amp/rust-port/debug.log
