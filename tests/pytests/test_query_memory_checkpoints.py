@@ -167,6 +167,42 @@ def test_build_checkpoint_stop_ends_the_cursor(env):
     env.assertEqual(to_dict(to_dict(env.cmd('FT.INFO', 'idx'))['cursor_stats'])['index_total'], 0)
 
 
+TANH = ('SCORER', 'BM25STD.TANH', 'BM25STD_TANH_FACTOR', 4)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_per_query_tanh_factor_keeps_the_oom_policy(env):
+    """A query's BM25STD_TANH_FACTOR is a request setting like ON_OOM, and setting it must not
+    change the policy: under ON_OOM FAIL the stop is still the OOM error, not a cut reply."""
+    create_index(env)
+    scored_aggregate = ('FT.AGGREGATE', 'idx', '*', 'ADDSCORES', *TANH, 'LOAD', 1, '@n')
+    with oom_policy(env, 'fail'):
+        for at_call in (1, BUILD_CHECKPOINTS + 1):
+            expect_oom_error_at_call(env, at_call, *SEARCH, *TANH)
+            expect_oom_error_at_call(env, at_call, *scored_aggregate)
+    res = run_at_call(env, BUILD_CHECKPOINTS + 1, *SEARCH, *TANH)
+    env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+
+
+@skip(cluster=False)
+@env_spec(protocol=3)
+def test_per_query_tanh_factor_keeps_the_oom_policy_on_the_coordinator(env):
+    """The coordinator parses the factor too: under ON_OOM FAIL a shard stop with the factor set
+    still fails the query with the OOM error. Only the shards without the coordinator are armed,
+    since the coordinator reads memory in the same process."""
+    create_index(env)
+    remote_shards = [env.getConnection(i) for i in range(2, env.shardsCount + 1)]
+    with oom_policy(env, 'fail'):
+        for query in ((*SEARCH, *TANH), ('FT.AGGREGATE', 'idx', '*', 'ADDSCORES', *TANH, 'LOAD', 1, '@n')):
+            for conn in remote_shards:
+                conn.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 1)
+            try:
+                env.expect(*query).error().contains(OOM_QUERY_ERROR)
+            finally:
+                run_command_on_all_shards(env, debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+
+
 @skip(cluster=True)
 def test_explain_does_not_read_memory(env):
     """FT.EXPLAIN builds a plan it never runs, so pressure neither fails it nor counts as a
