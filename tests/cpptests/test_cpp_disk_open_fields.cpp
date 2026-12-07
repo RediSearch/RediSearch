@@ -659,11 +659,14 @@ TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
   };
   api.index.freeQueryView = [](RedisSearchDiskQueryView *) {};
   static std::vector<size_t> estimates;
+  static std::vector<int> loadRequests;
   estimates.clear();
-  api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *, int, t_fieldIndex,
-                                double, size_t numDocs, RedisSearchDiskQueryView *,
+  loadRequests.clear();
+  api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *, int loadRequest,
+                                t_fieldIndex, double, size_t numDocs, RedisSearchDiskQueryView *,
                                 QueryError *) -> QueryIterator * {
     estimates.push_back(numDocs);
+    loadRequests.push_back(loadRequest);
     return nullptr;
   };
 
@@ -674,7 +677,7 @@ TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
   if (viewStatus == REDISMODULE_OK) {
     TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, nullptr, -1, 1.0, sp->fields[0].index, &err);
     void *entry = TrieMap_Find(tagIndex->values, "hello", 5);
-    TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, entry, -1, 1.0, sp->fields[0].index, &err);
+    TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, entry, 3, 1.0, sp->fields[0].index, &err);
     TagIndex_OpenReader(tagIndex, &sctx, "missing", 7, nullptr, -1, 1.0, sp->fields[0].index, &err);
     TagIndex_OpenReader(tagIndex, &sctx, oversized.data(), oversized.size(), nullptr, -1, 1.0,
                         sp->fields[0].index, &err);
@@ -684,6 +687,7 @@ TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
 
   ASSERT_EQ(viewStatus, REDISMODULE_OK) << QueryError_GetUserError(&err);
   EXPECT_EQ(estimates, (std::vector<size_t>{2, 2, 0, 0}));
+  EXPECT_EQ(loadRequests, (std::vector<int>{-1, 3, -1, -1}));
   QueryError_ClearError(&err);
 }
 
@@ -704,8 +708,8 @@ TEST_F(DiskSchemaOpenTest, TagWildcardOpensOnlyMatchingDiskReaders) {
   };
   api.index.freeQueryView = [](RedisSearchDiskQueryView *) {};
   static std::vector<std::string> opened;
-  api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *tok, int, t_fieldIndex,
-                                double, size_t numDocs, RedisSearchDiskQueryView *,
+  api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *tok, int,
+                                t_fieldIndex, double, size_t numDocs, RedisSearchDiskQueryView *,
                                 QueryError *) -> QueryIterator * {
     EXPECT_EQ(numDocs, 1u);
     opened.emplace_back(tok->str, tok->len);
