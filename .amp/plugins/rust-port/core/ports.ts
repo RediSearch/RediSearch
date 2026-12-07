@@ -141,8 +141,15 @@ export interface Profile<X = {}> {
   isTestCommand(command: string): boolean;
   judges: Record<string, Judge<X>>;
   reviewers: Reviewer[];
-  /** What the plan gets wrong about the repository at `base`, once it is well formed. */
-  checkPlan?(plan: Plan<X>, o: { root: string; vcs: Vcs; base: string }): Promise<string[]>;
+  /**
+   * What the plan gets wrong about the repository at `base`, once it is well formed. `recorded` is
+   * the plan an amendment replaces, absent for a new plan, so rules added after a job was planned
+   * can spare what the amendment leaves unchanged.
+   */
+  checkPlan?(
+    plan: Plan<X>,
+    o: { root: string; vcs: Vcs; base: string; recorded?: Plan<X> },
+  ): Promise<string[]>;
   /** What else rejects a claim before anything runs. */
   checkClaim?(o: {
     root: string;

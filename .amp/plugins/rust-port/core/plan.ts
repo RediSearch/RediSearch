@@ -22,6 +22,18 @@ export interface Test {
   stage: Stage;
 }
 
+/** Behavior callers rely on, and the tests that pin it. */
+export interface ContractItem {
+  behavior: string;
+  tests: Test[];
+  /**
+   * Set, with the reason, when only the boundary between the two languages can observe the
+   * behavior, such as a memory layout, a callback or who frees an allocation. The profile may
+   * then accept tests of the boundary layer alone.
+   */
+  boundary?: string;
+}
+
 /** Where the new code behaves differently from the old; each language names one side. */
 export interface Divergence {
   behavior: string;
@@ -37,7 +49,7 @@ export type Plan<X = {}> = X & {
   /** Stage branches are `<branchPrefix>-<stage>`. */
   branchPrefix: string;
   /** Behavior callers rely on, and the tests that pin it. */
-  contract: { behavior: string; tests: Test[] }[];
+  contract: ContractItem[];
   /** For a human to accept on the PRs. */
   divergences: Divergence[];
   structure: string;
@@ -228,7 +240,9 @@ export function describePlan<X extends object>(
     return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
   });
   const contract = plan.contract.map(
-    (c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`,
+    (c) =>
+      `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}` +
+      (c.boundary === undefined ? '' : ` Boundary only: ${c.boundary}`),
   );
   const extra = profile.describePlan?.(plan);
   return `### Contract
