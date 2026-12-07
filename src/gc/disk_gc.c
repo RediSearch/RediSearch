@@ -282,15 +282,25 @@ static void prepareRunCb(void *gcCtx) {
   gc->runIntervalSec = settings->threadGcRunIntervalSec;
   gc->cleanThreshold = settings->threadGcCleanThreshold;
   gc->cleanRatioPpm = settings->gcCleanRatioPpm;
+  const uint64_t lastRunEndMs = atomic_load_explicit(&gc->lastRunEndMs, memory_order_relaxed);
+  const uint64_t elapsedMs = monotonicMs() - lastRunEndMs;
+  gc->overdueCheckForRunEndMs =
+      elapsedMs >= (uint64_t)GC_IntervalSecToMs(gc->runIntervalSec) ? lastRunEndMs : UINT64_MAX;
 }
 
 static long long getIntervalMsCb(void *gcCtx) {
+  const DiskGC *gc = gcCtx;
   const uint64_t intervalMs =
       GC_IntervalSecToMs(RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec);
-  const uint64_t elapsedMs = elapsedSinceRunMs(gcCtx);
+  const uint64_t lastRunEndMs = atomic_load_explicit(&gc->lastRunEndMs, memory_order_relaxed);
+  const uint64_t elapsedMs = monotonicMs() - lastRunEndMs;
   const long long checkMs = GC_JitterIntervalMs(DISK_GC_CHECK_INTERVAL_MS);
-  // A paused backend may already be overdue. Poll at the ordinary cadence in that case.
-  if (elapsedMs >= intervalMs) return checkMs;
+  if (elapsedMs >= intervalMs) {
+    // Catch deadlines crossed before re-arming without polling a paused backend in a loop.
+    const bool avoidsReplicaTraffic =
+        RedisModule_AvoidReplicaTraffic && RedisModule_AvoidReplicaTraffic();
+    return gc->overdueCheckForRunEndMs == lastRunEndMs || avoidsReplicaTraffic ? checkMs : 1;
+  }
   return (long long)MIN((uint64_t)checkMs, intervalMs - elapsedMs);
 }
 
@@ -307,6 +317,7 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   *gc = (DiskGC){
       .index = StrongRef_Demote(spec_ref),
       .lastRunEndMs = monotonicMs(),
+      .overdueCheckForRunEndMs = UINT64_MAX,
       .logicallyDeleted = 0,
   };
   recordLogicalDeletes(gc, (size_t)restoredDeletes);

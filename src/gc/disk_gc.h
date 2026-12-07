@@ -28,6 +28,8 @@ typedef struct DiskGC {
   WeakRef index;
   // Starts at construction and advances after the worker finishes each compaction attempt.
   RS_Atomic(uint64_t) lastRunEndMs;
+  // Main-thread timer state. Allows one quick check for an overdue run.
+  uint64_t overdueCheckForRunEndMs;
   // Configuration captured on the main thread before dispatch.
   size_t runIntervalSec;
   size_t cleanThreshold;

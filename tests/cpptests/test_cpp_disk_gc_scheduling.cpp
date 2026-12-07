@@ -179,6 +179,15 @@ TEST_F(DiskGCSchedulingTest, TimerSpreadsChecksAndCapsTheDelayAtTheInterval) {
   EXPECT_GT(callbacks.getIntervalMs(gc), 0);
   EXPECT_LE(callbacks.getIntervalMs(gc), 3000);
   advanceSinceRun(3000);
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 1);
+  // Disarming that timer does not consume the overdue check.
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 1);
+  auto savedAvoidReplicaTraffic = RedisModule_AvoidReplicaTraffic;
+  RedisModule_AvoidReplicaTraffic = [] { return 1; };
+  EXPECT_GE(callbacks.getIntervalMs(gc), 10000);
+  RedisModule_AvoidReplicaTraffic = savedAvoidReplicaTraffic;
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 1);
+  callbacks.prepareRun(gc);
   EXPECT_GE(callbacks.getIntervalMs(gc), 10000);
 }
 

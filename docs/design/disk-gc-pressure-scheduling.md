@@ -5,6 +5,8 @@ restored. Pressure checks use a ten-second base interval with jitter to spread
 them across indexes and shards. The timer caps the next scheduled check at the
 compaction deadline while that deadline is still ahead. Each admitted pass
 compacts the index's TEXT, TAG, INDEXMISSING, NUMERIC/GEO and slot postings.
+An interval-triggered pass can rewrite already-compacted postings on an idle
+index.
 
 ## Configuration
 
