@@ -74,6 +74,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
   static inline bool initMissingResult = true;
   static inline int closeOnMainThreadCalls = 0;
   static inline int closeIndexSpecCalls = 0;
+  static inline int markToBeDeletedCalls = 0;
   static inline int rdbStateToken = 0;
   static inline SearchDiskCompactionCallbacks compactionCallbacks{};
 
@@ -122,7 +123,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     openResult = true;
     openError = nullptr;
     initMissingResult = true;
-    closeOnMainThreadCalls = closeIndexSpecCalls = 0;
+    closeOnMainThreadCalls = closeIndexSpecCalls = markToBeDeletedCalls = 0;
 
     api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
     api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
@@ -163,7 +164,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
       ++closeIndexSpecCalls;
     };
     api.basic.close = [](RedisModuleCtx *, RedisSearchDisk *) {};
-    api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) {};
+    api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) { ++markToBeDeletedCalls; };
 
     api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *index,
                                       const VecSimParamsDisk *params) -> void * {
@@ -290,6 +291,36 @@ TEST_F(DiskSchemaOpenTest, CreateWithWideSchemaPassesEveryField) {
     expected.emplace_back(i, i % 2 ? INDEXFLD_T_TAG : INDEXFLD_T_NUMERIC);
   }
   EXPECT_EQ(openCalls[0], expected);
+}
+
+// A non-SST load rebuilds each index under a new specId, so nothing reopens the old storage.
+TEST_F(DiskSchemaOpenTest, NonSstLoadStartDeletesEveryIndexStorage) {
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("load_start_a", {"title", "TEXT"}, &err), nullptr);
+  ASSERT_NE(create("load_start_b", {"tags", "TAG"}, &err), nullptr);
+
+  Indexes_StartRDBLoadingEvent(RSDummyContext, false);
+  Indexes_EndLoading();
+  created.clear();
+
+  EXPECT_EQ(dictSize(specDict_g), 0u);
+  EXPECT_EQ(closeOnMainThreadCalls, 2);
+  EXPECT_EQ(markToBeDeletedCalls, 2);
+}
+
+// An SST load reopens the indexes on the files it ships.
+TEST_F(DiskSchemaOpenTest, SstLoadStartKeepsIndexStorage) {
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("load_start_a", {"title", "TEXT"}, &err), nullptr);
+  ASSERT_NE(create("load_start_b", {"tags", "TAG"}, &err), nullptr);
+
+  Indexes_StartRDBLoadingEvent(RSDummyContext, true);
+  Indexes_EndLoading();
+  created.clear();
+
+  EXPECT_EQ(dictSize(specDict_g), 0u);
+  EXPECT_EQ(closeOnMainThreadCalls, 2);
+  EXPECT_EQ(markToBeDeletedCalls, 0);
 }
 
 TEST_F(DiskSchemaOpenTest, FailedMissingStorageInitFailsCreate) {

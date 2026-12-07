@@ -1332,8 +1332,11 @@ void Indexes_ReplyWithClusterStatePayload(RedisModule_Reply *reply, const char *
   RedisModule_EndReply(reply);
 }
 
-void Indexes_StartRDBLoadingEvent(RedisModuleCtx* ctx) {
-  Indexes_Free(ctx, specDict_g, false);
+void Indexes_StartRDBLoadingEvent(RedisModuleCtx *ctx, bool useSst) {
+  // An SST load reopens the indexes on the files it ships, so they must survive. Any other load
+  // rebuilds every index from the keyspace under a fresh specId, so nothing reopens the storage
+  // path of an index freed here and its files would be left on disk.
+  Indexes_Free(ctx, specDict_g, !useSst);
   if (!SearchDisk_IsEnabled()) {
     if (legacySpecDict) {
       dictEmpty(legacySpecDict, NULL);

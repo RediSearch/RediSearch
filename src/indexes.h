@@ -141,8 +141,9 @@ int Indexes_RdbLoad(RedisModuleIO *rdb, int encver, int when);
 // IndexSpec core (e.g. IndexSpec_RdbLoad / IndexSpec_Deserialize) and pass it here.
 int Indexes_StoreSpecAfterRdbLoad(IndexSpec *sp);
 
-// This function is called in case the server starts RDB loading.
-void Indexes_StartRDBLoadingEvent(RedisModuleCtx *ctx);
+// This function is called in case the server starts RDB loading. `useSst` is whether the load
+// reuses the on-disk index files (IS_SST_RDB_IN_PROCESS); otherwise they are deleted.
+void Indexes_StartRDBLoadingEvent(RedisModuleCtx *ctx, bool useSst);
 
 // This function is called in case the server ends RDB loading.
 void Indexes_EndRDBLoadingEvent(RedisModuleCtx *ctx);
