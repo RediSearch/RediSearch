@@ -981,56 +981,13 @@ def test_loader_drains_a_held_sorter_prefix_across_cursor_reads(env):
             env.assertEqual(warnings[-1], [COORD_OOM_WARNING], message=(workers, warnings))
 
 
-@skip(cluster=True)
-@env_spec(protocol=3)
-def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
-    """Same as above, but the pressure stays on through the cursor reads, so memory is still over
-    the limit when the loader loads the rows the sorter holds: the loader cuts them rather than
-    loading wide fields past the limit, and without workers the next read ends before its first
-    row. The reply is the held rows of the first read, a prefix of them, the last read carries the
-    warning and the cursor ends. It holds under every ON_TIMEOUT policy."""
-    for _ in timeout_policies(env):
-        env.flush()
-        create_index(env)
-        k = 4
-        query = ('FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@n', 'DESC', 'MAX', N_DOCS,
-                 'LOAD', 1, '@t', 'WITHCURSOR', 'COUNT', 1)
-        for workers in worker_counts(env):
-            memory_pressure(env, 'AT_CALL', BUILD_CHECKPOINTS + k)
-            try:
-                res, cursor = env.cmd(*query)
-            finally:
-                memory_pressure(env, 'RESET')
-            rows, warnings = list(res['results']), [res['warning']]
-            first_read_rows = len(rows)
-            # Armed after the cursor exists, so only the reads see it.
-            memory_pressure(env, 'READ_INTERVAL', 1)
-            memory_pressure(env, 'RATIO', '1.5')
-            try:
-                while cursor:
-                    res, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)
-                    rows += res['results']
-                    warnings.append(res['warning'])
-            finally:
-                memory_pressure(env, 'RESET')
-            held = [f'hello{i}' for i in reversed(range(k))]
-            got = [r['extra_attributes']['t'] for r in rows]
-            # Each read ends on its first check, before its row, whether or not workers buffer it.
-            env.assertEqual(got, held[:first_read_rows], message=(workers, rows))
-            env.assertEqual(warnings[-1], [COORD_OOM_WARNING], message=(workers, warnings))
-
-
-@skip(cluster=True)
-@env_spec(protocol=3)
-def test_loader_load_phase_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
-    """Same as above, but each read buffers several held rows, so the request-wide checkpoint
-    counter, due on every call here, also falls inside the loader's load loop. Memory is still over
-    the limit there, so with workers the load ends at the first held row of each read, and without
-    them the read ends before its first row: the reply is a prefix of the held rows."""
-    create_index(env)
-    k = 7
+def check_held_prefix_cut_under_pressure(env, k, count):
+    """A sorter holding `k` rows is read `count` rows at a time with memory over the limit from the
+    first read, which the query that made the cursor never saw. With or without workers each read
+    ends before its first row, so the reply is a prefix of the held rows (those of the first read),
+    the last read carries the warning and the cursor ends."""
     query = ('FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@n', 'DESC', 'MAX', N_DOCS,
-             'LOAD', 1, '@t', 'WITHCURSOR', 'COUNT', 3)
+             'LOAD', 1, '@t', 'WITHCURSOR', 'COUNT', count)
     for workers in worker_counts(env):
         memory_pressure(env, 'AT_CALL', BUILD_CHECKPOINTS + k)
         try:
@@ -1052,6 +1009,29 @@ def test_loader_load_phase_cuts_a_held_sorter_prefix_under_sustained_pressure(en
         got = [r['extra_attributes']['t'] for r in rows]
         env.assertEqual(got, held[:first_read_rows], message=(workers, rows))
         env.assertEqual(warnings[-1], [COORD_OOM_WARNING], message=(workers, warnings))
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
+    """Same as above, but the pressure stays on through the cursor reads, so memory is still over
+    the limit when the loader loads the rows the sorter holds: the loader cuts them rather than
+    loading wide fields past the limit. It holds under every ON_TIMEOUT policy."""
+    for _ in timeout_policies(env):
+        env.flush()
+        create_index(env)
+        check_held_prefix_cut_under_pressure(env, k=4, count=1)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_loader_load_phase_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
+    """Same as above, but each read buffers several held rows, so the request-wide checkpoint
+    counter, due on every call here, also falls inside the loader's load loop. Memory is still over
+    the limit there, so with workers the load ends at the first held row of each read, and without
+    them the read ends before its first row."""
+    create_index(env)
+    check_held_prefix_cut_under_pressure(env, k=7, count=3)
 
 
 N_PREFIX_TERMS = 400
