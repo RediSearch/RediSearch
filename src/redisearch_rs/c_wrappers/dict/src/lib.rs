@@ -39,7 +39,8 @@ pub unsafe trait DictKeys {
     ///
     /// # Safety
     ///
-    /// `ptr` must point to a stored key that remains live for the returned borrow.
+    /// `ptr` must be a non-null key from a dictionary created with [`Self::as_ptr`].
+    /// The key must remain live during conversion and throughout any returned borrow.
     unsafe fn key_from_ptr<'a>(ptr: *mut c_void) -> Self::K<'a>;
 }
 

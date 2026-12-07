@@ -634,18 +634,53 @@ fn to_list_adds_each_element_of_an_array() {
     assert_eq!(result, ["[1]", "[2]", "[3]"]);
 }
 
-/// Equal-by-first-element arrays can hash differently. Repeated groups must
-/// retain the same representatives in the same dictionary order.
+/// The original reducer returns the keys retained by the C dictionary in traversal order.
+/// Arrays with the same first element exercise keys whose equality and hash disagree.
 #[test]
 #[cfg_attr(miri, ignore = "uses the native C dictionary")]
-fn to_list_repeats_dictionary_membership_and_order() {
-    let rows = [array((0..128).map(|n| {
-        SharedValue::new_array([
-            SharedValue::new_num(1.0),
-            SharedValue::new_num(f64::from(n)),
-        ])
-    }))];
-    assert_eq!(to_list(&rows), to_list(&rows));
+fn to_list_matches_c_dictionary_membership_and_order() {
+    use dict::{OwnedDict, value_set::ValueSetType};
+
+    let keys: Vec<_> = (0..128)
+        .map(|n| {
+            SharedValue::new_array([
+                SharedValue::new_num(1.0),
+                SharedValue::new_num(f64::from(n)),
+            ])
+        })
+        .collect();
+    let reference = OwnedDict::<ValueSetType>::create();
+    for key in &keys {
+        // SAFETY: The C descriptor retains the borrowed key on insertion and ignores the payload.
+        unsafe {
+            ffi::RS_dictAdd(
+                reference.as_mut_ptr(),
+                key.as_ptr().cast_mut().cast(),
+                std::ptr::null_mut(),
+            )
+        };
+    }
+
+    let field = key();
+    let result = reduce_rows(ToList::new(&field), [&field], &[[array(keys)]]);
+    let Value::Array(actual) = &*result else {
+        panic!("expected an array")
+    };
+    let mut expected = Vec::new();
+    // SAFETY: reference remains live and unmodified for the traversal.
+    let iter = unsafe { ffi::RS_dictGetSafeIterator(reference.as_mut_ptr()) };
+    loop {
+        // SAFETY: iter has not been released.
+        let entry = unsafe { ffi::RS_dictNext(iter) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: This entry is live and holds a retained value key.
+        expected.push(unsafe { (*entry).key }.cast_const().cast::<Value>());
+    }
+    // SAFETY: The iterator was allocated above and is released once.
+    unsafe { ffi::RS_dictReleaseIterator(iter) };
+    assert!(actual.iter().map(SharedValue::as_ptr).eq(expected));
 }
 
 /// An array behind a reference is one value, not flattened.
