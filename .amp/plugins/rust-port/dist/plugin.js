@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { readFile, writeFile, mkdir, rename, appendFile, readdir, stat, realpath } from 'node:fs/promises';
-import path, { join, normalize, isAbsolute, relative, resolve } from 'node:path';
+import path, { join, normalize, isAbsolute, extname, relative, resolve } from 'node:path';
 import fs, { openSync, readSync, closeSync, statSync, readFileSync, appendFileSync, writeFileSync, createWriteStream, createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ChildProcess, execFile, spawnSync, spawn } from 'node:child_process';
 import process$2, { platform, hrtime, execPath, execArgv } from 'node:process';
-import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted } from 'node:util';
+import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted, isDeepStrictEqual } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import tty from 'node:tty';
 import { setTimeout as setTimeout$1, scheduler, setImmediate } from 'node:timers/promises';
@@ -14421,6 +14421,181 @@ const Octokit = Octokit$1.plugin(requestLog, legacyRestEndpointMethods, paginate
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+/** The whole header and the ordered stage parts; every non-stage field belongs to the header. */
+function planParts(plan) {
+    const { stages, ...header } = plan;
+    return { header, ...stages };
+}
+/** Only changed parts, with unchanged leading and trailing lines omitted from each diff. */
+function planChange(before, after, reason) {
+    const old = planParts(before);
+    const next = planParts(after);
+    const parts = Object.keys(next).filter((part) => !isDeepStrictEqual(old[part], next[part]));
+    const diff = parts
+        .map((part) => {
+        const a = JSON.stringify(old[part], null, 2).split('\n');
+        const b = JSON.stringify(next[part], null, 2).split('\n');
+        let start = 0;
+        while (start < a.length && start < b.length && a[start] === b[start])
+            start++;
+        let endA = a.length;
+        let endB = b.length;
+        while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+            endA--;
+            endB--;
+        }
+        return [
+            `--- ${part}`,
+            `+++ ${part}`,
+            `@@ -${start + 1},${endA - start} +${start + 1},${endB - start} @@`,
+            ...a.slice(start, endA).map((line) => `-${line}`),
+            ...b.slice(start, endB).map((line) => `+${line}`),
+        ].join('\n');
+    })
+        .join('\n\n');
+    return { reason, parts, diff };
+}
+const blank = (text) => typeof text !== 'string' || !text.trim();
+const sides = (languages) => [languages.from, languages.to].map((l) => l.toLowerCase());
+/** The tests the plan cites up to `stage`: a stage's candidate must contain them and run them. */
+function citedTests(plan, stage) {
+    const stages = Object.keys(plan.stages);
+    return [...plan.contract.flatMap((c) => c.tests), ...plan.divergences.map((d) => d.test)].filter((t) => stages.indexOf(t.stage) <= stages.indexOf(stage));
+}
+const testErrors = (t, what, stages) => blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
+    ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
+    : [];
+/** What is malformed in the parts of a plan every project has. */
+function validatePlan(plan, profile) {
+    const stages = profile.stages.map((s) => s.name);
+    const errors = ['remote', 'baseBranch', 'branchPrefix', 'structure', 'interfaces']
+        .filter((field) => blank(plan?.[field]))
+        .map((field) => `${field} is required`);
+    if (!/^[\w.-]+\/[\w.-]+$/.test(plan?.repository))
+        errors.push('repository must be owner/name');
+    if (!plan.contract?.length)
+        errors.push('contract needs at least one item');
+    for (const [i, c] of (plan.contract ?? []).entries()) {
+        if (blank(c?.behavior))
+            errors.push(`contract[${i}] needs a behavior`);
+        if (!c?.tests?.length)
+            errors.push(`contract[${i}] needs the tests that pin it`);
+        for (const t of c?.tests ?? [])
+            errors.push(...testErrors(t, `contract[${i}]`, stages));
+    }
+    if (!Array.isArray(plan.divergences))
+        errors.push('divergences is required, even if empty');
+    const [from, to] = sides(profile.languages);
+    for (const [i, d] of (plan.divergences ?? []).entries()) {
+        if ([d?.behavior, d?.[from], d?.[to], d?.why].some(blank))
+            errors.push(`divergences[${i}] needs behavior, ${from}, ${to} and why`);
+        errors.push(...testErrors(d?.test, `divergences[${i}]`, stages));
+    }
+    for (const { name, checks } of profile.stages) {
+        const s = plan.stages?.[name];
+        if (blank(s?.deliverable))
+            errors.push(`${name} needs a deliverable`);
+        if (!s?.paths?.length || s.paths.some(blank))
+            errors.push(`${name} needs the paths it may change`);
+        if (blank(s?.title) || blank(s?.body))
+            errors.push(`${name} needs a PR title and body`);
+        if (!Array.isArray(s?.checks) ||
+            !s.checks.length ||
+            s.checks.some((g) => !Array.isArray(g) || !g.length)) {
+            errors.push(`${name} checks must be nonempty groups ordered by cost`);
+            continue;
+        }
+        let previous = -1;
+        for (const group of s.checks) {
+            const ranks = group.map((c) => profile.checkGroups.findIndex((g) => g.includes(c.kind)));
+            if (ranks.some((r) => r < 0 || r !== ranks[0] || r < previous))
+                errors.push(`${name} checks must follow cost groups: ${profile.checkGroups.map((g) => g.join(', ')).join(' → ')}`);
+            previous = ranks[0];
+            if (group.some((c) => c.kind === 'bench') && group.length !== 1)
+                errors.push(`${name} bench checks must run alone, after every other check`);
+        }
+        // A check passes only if every command in it does.
+        for (const c of s.checks.flat())
+            if (/\|\||;|(^|[^&])&(?!&)/.test(c?.command ?? ''))
+                errors.push(`${name} ${c.kind} check chains commands with something other than \`&&\``);
+        for (const [kind, runs] of Object.entries(checks)) {
+            const command = s.checks
+                .flat()
+                .filter((c) => c.kind === kind)
+                .map((c) => c.command)
+                .join(' && ');
+            if (blank(command) || runs.some((r) => !command.includes(r)))
+                errors.push(`${name} needs a ${kind} check${runs.map((r) => ` running \`${r}\``).join(' and')}`);
+        }
+    }
+    return errors;
+}
+const testName = (t) => `\`${t.path}::${t.name}\``;
+function describeDivergences(plan, languages) {
+    const { from, to } = languages;
+    if (!plan.divergences.length)
+        return `None: the ${to} behaves like the ${from} everywhere.`;
+    const [f, t] = sides(languages);
+    const item = (d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
+    return plan.divergences.map(item).join('\n');
+}
+/**
+ * The stage's PR. Every PR lists the divergences, so whoever reviews it can reject one, then, folded
+ * away, the plan it was admitted under, so an amendment that widens a stage or weakens its checks
+ * shows, and the `record` of the run.
+ */
+function pullRequest(plan, profile, stage, record, reports = '') {
+    const { title, body } = plan.stages[stage];
+    return {
+        title,
+        body: `${body}
+
+#### Behavior changes from ${profile.languages.from}
+
+${describeDivergences(plan, profile.languages)}
+${reports ? `\n${reports}\n` : ''}
+<details><summary>How this port ran</summary>
+
+${describePlan(plan, profile, false)}
+
+${record}
+</details>
+`,
+    };
+}
+/** The plan as reviewers read it; a PR shows the divergences on their own. */
+function describePlan(plan, profile, withDivergences = true) {
+    const stages = profile.stages.map(({ name }) => {
+        const { paths, checks } = plan.stages[name];
+        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
+    });
+    const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`);
+    const extra = profile.describePlan?.(plan);
+    return `### Contract
+
+${contract.join('\n')}
+${withDivergences ? `\n### Divergences from ${profile.languages.from}\n\n${describeDivergences(plan, profile.languages)}\n` : ''}
+### Stages
+
+${stages.join('\n')}
+${extra ? `\n${extra}\n` : ''}
+### Structure, dependencies and handoffs
+
+${plan.structure}
+
+### Interfaces later stages rely on
+
+${plan.interfaces}`;
+}
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
 /**
  * The job and everything it remembers: the plan, the evidence of each assessment, and the
  * findings, which are everything left to do. Functions here only read and change that state.
@@ -14447,10 +14622,11 @@ function hash(...parts) {
 }
 function newState(owner, plan) {
     const job = {
-        ...{ owner, plan, planHash: hash(plan), started: new Date().toISOString() },
+        ...{ owner, plan, planHash: '', started: new Date().toISOString() },
+        sourceTokens: 0,
         ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
     };
-    return { job, evidence: {}, findings: {} };
+    return { job, evidence: [], findings: {} };
 }
 const budget = (job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
 /** Why the job may not go on without a human, if it may not. */
@@ -14469,21 +14645,28 @@ function progressMark(state) {
 /** The plan's stages, in the profile's order, which the engine keeps them in. */
 const stageOrder = (job) => Object.keys(job.plan.stages);
 const previousStage = (job, stage) => stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
+/** Admission depends on the header and the stage's prefix, never on a later part. */
+const stagePlanHash = (job, stage) => {
+    const parts = planParts(job.plan);
+    return hash(parts.header, ...stageOrder(job)
+        .slice(0, stageOrder(job).indexOf(stage) + 1)
+        .map((s) => parts[s]));
+};
 /** Whether the stage was admitted with nothing to change, as its base. */
 const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 /** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
 function isAdmitted(job, stage) {
     const admission = job.admitted[stage];
     const prev = previousStage(job, stage);
-    if (admission?.plan !== job.planHash)
+    if (admission?.plan !== stagePlanHash(job, stage))
         return false;
     return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev].candidate);
 }
-/** The key of an assessment's evidence in {@link State.evidence}. */
-const evidenceKey = (stage, o) => `${stage}:${o.candidate}:${o.base}:${o.plan}`;
+/** The latest assessment of exactly this stage, candidate, base and plan. */
+const evidenceFor = (state, stage, o) => state.evidence.findLast((e) => e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan);
 const passed = (evidence) => evidence.checks.every((c) => !c.problem);
-/** The stage's reviewed evidence under the current plan, oldest first. */
-const reviewedEvidence = (state, stage) => Object.values(state.evidence).filter((e) => e.stage === stage && e.plan === state.job.planHash && e.reviewers.length);
+/** The stage's reviewed evidence, including before amendments, oldest first. */
+const reviewedEvidence = (state, stage) => state.evidence.filter((e) => e.stage === stage && e.reviewers.length);
 /**
  * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
  * past the revision the finding was raised on, quoting the head that carries it.
@@ -14660,7 +14843,7 @@ function runReport(state) {
     const findings = Object.values(state.findings);
     const tally = (key, keys) => keys.map((k) => `${findings.filter((f) => key(f) === k).length} ${k}`).join(', ');
     const assessed = stageOrder(job).map((s) => {
-        const claims = Object.values(state.evidence).filter((e) => e.stage === s).length;
+        const claims = state.evidence.filter((e) => e.stage === s).length;
         const at = isAdmitted(job, s) ? job.admitted[s].candidate.slice(0, 10) : undefined;
         return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
     });
@@ -14675,6 +14858,8 @@ function runReport(state) {
     ];
     if (job.retro)
         lines.push('\n### Retrospective\n', ...job.retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...job.retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
+    if (job.amendments?.length)
+        lines.push('\n### Plan amendments\n', ...job.amendments.map((a) => `- ${a.reason} (${a.parts.join(', ')})\n\n\`\`\`diff\n${a.diff}\n\`\`\``));
     return lines.join('\n');
 }
 /** Every list has an item, every item its fields and evidence, every improvement a target. */
@@ -14956,11 +15141,6 @@ function github(o) {
  * gates take of them.
  */
 const GIT_FILE = 'diff --git ';
-const SIZE_NOTES = {
-    M: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
-    L: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
-    XL: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
-};
 /**
  * The files a unified diff changes, with the lines it adds and removes in each. A file starts at
  * its `---`/`+++` pair; hunk line counts are ignored, because a model's are often wrong. Where the
@@ -14986,6 +15166,9 @@ function parseDiff(diff) {
             start(sides.slice(0, (sides.length - 1) / 2));
             inHeader = true;
         }
+        else if (inHeader && line.startsWith('rename from ')) {
+            file.oldPath = line.slice('rename from '.length);
+        }
         else if (inHeader && line.startsWith('rename to ')) {
             file.path = line.slice('rename to '.length);
         }
@@ -15010,34 +15193,6 @@ function parseDiff(diff) {
 const patchId = (diff) => hash(diff.split('\n').filter((line) => !/^(index |@@)/.test(line)));
 /** Lines added and removed per file, as reviewers skim a change. */
 const diffStat = (files) => files.map((f) => `${f.path} | +${f.added.length} -${f.removed.length}`).join('\n');
-function measureSize(files, profile) {
-    const size = { lines: 0, code: 0, files: 0 };
-    const lines = (text) => text.split('\n').filter((line) => line.trim()).length;
-    for (const { path, added, removed, texts } of files) {
-        if (path.endsWith('.md') || path.endsWith('.gitignore'))
-            continue;
-        size.lines += added.length;
-        size.files++;
-        if (['test', 'generated'].includes(profile.classify(path)))
-            continue;
-        const [before, after] = (texts ?? []).map((t) => profile.stripTests?.(path, t ?? ''));
-        size.code +=
-            before !== undefined && after !== undefined
-                ? lines(after) - lines(before)
-                : added.length - removed.length;
-    }
-    return size;
-}
-/**
- * Pushback by lines added, which grows with them; nothing up to 250. The classes end where the PR
- * size label's do, and XL blocks. Deletions do not count: the classes counter bloat.
- */
-function sizeClass(lines) {
-    if (lines <= 250)
-        return;
-    const label = lines <= 500 ? 'M' : lines <= 1000 ? 'L' : 'XL';
-    return { label, note: SIZE_NOTES[label] };
-}
 /** Files changed only in blank lines; other whitespace may matter, in a string or in Python. */
 function blankOnlyFiles(files) {
     const blank = (lines) => lines.length && lines.every((line) => !line.trim());
@@ -15126,151 +15281,6 @@ async function resolveLocation(root, location) {
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-const blank = (text) => typeof text !== 'string' || !text.trim();
-const sides = (languages) => [languages.from, languages.to].map((l) => l.toLowerCase());
-/** The tests the plan cites up to `stage`: a stage's candidate must contain them and run them. */
-function citedTests(plan, stage) {
-    const stages = Object.keys(plan.stages);
-    return [...plan.contract.flatMap((c) => c.tests), ...plan.divergences.map((d) => d.test)].filter((t) => stages.indexOf(t.stage) <= stages.indexOf(stage));
-}
-const testErrors = (t, what, stages) => blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
-    ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
-    : [];
-/** What is malformed in the parts of a plan every project has. */
-function validatePlan(plan, profile) {
-    const stages = profile.stages.map((s) => s.name);
-    const errors = ['remote', 'baseBranch', 'branchPrefix', 'structure', 'interfaces']
-        .filter((field) => blank(plan?.[field]))
-        .map((field) => `${field} is required`);
-    if (!/^[\w.-]+\/[\w.-]+$/.test(plan?.repository))
-        errors.push('repository must be owner/name');
-    if (!plan.contract?.length)
-        errors.push('contract needs at least one item');
-    for (const [i, c] of (plan.contract ?? []).entries()) {
-        if (blank(c?.behavior))
-            errors.push(`contract[${i}] needs a behavior`);
-        if (!c?.tests?.length)
-            errors.push(`contract[${i}] needs the tests that pin it`);
-        for (const t of c?.tests ?? [])
-            errors.push(...testErrors(t, `contract[${i}]`, stages));
-    }
-    if (!Array.isArray(plan.divergences))
-        errors.push('divergences is required, even if empty');
-    const [from, to] = sides(profile.languages);
-    for (const [i, d] of (plan.divergences ?? []).entries()) {
-        if ([d?.behavior, d?.[from], d?.[to], d?.why].some(blank))
-            errors.push(`divergences[${i}] needs behavior, ${from}, ${to} and why`);
-        errors.push(...testErrors(d?.test, `divergences[${i}]`, stages));
-    }
-    for (const { name, checks } of profile.stages) {
-        const s = plan.stages?.[name];
-        if (blank(s?.deliverable))
-            errors.push(`${name} needs a deliverable`);
-        if (!s?.paths?.length || s.paths.some(blank))
-            errors.push(`${name} needs the paths it may change`);
-        if (blank(s?.title) || blank(s?.body))
-            errors.push(`${name} needs a PR title and body`);
-        if (!Array.isArray(s?.checks) ||
-            !s.checks.length ||
-            s.checks.some((g) => !Array.isArray(g) || !g.length)) {
-            errors.push(`${name} checks must be nonempty groups ordered by cost`);
-            continue;
-        }
-        let previous = -1;
-        for (const group of s.checks) {
-            const ranks = group.map((c) => profile.checkGroups.findIndex((g) => g.includes(c.kind)));
-            if (ranks.some((r) => r < 0 || r !== ranks[0] || r < previous))
-                errors.push(`${name} checks must follow cost groups: ${profile.checkGroups.map((g) => g.join(', ')).join(' → ')}`);
-            previous = ranks[0];
-            if (group.some((c) => c.kind === 'bench') && group.length !== 1)
-                errors.push(`${name} bench checks must run alone, after every other check`);
-        }
-        // A check passes only if every command in it does.
-        for (const c of s.checks.flat())
-            if (/\|\||;|(^|[^&])&(?!&)/.test(c?.command ?? ''))
-                errors.push(`${name} ${c.kind} check chains commands with something other than \`&&\``);
-        for (const [kind, runs] of Object.entries(checks)) {
-            const command = s.checks
-                .flat()
-                .filter((c) => c.kind === kind)
-                .map((c) => c.command)
-                .join(' && ');
-            if (blank(command) || runs.some((r) => !command.includes(r)))
-                errors.push(`${name} needs a ${kind} check${runs.map((r) => ` running \`${r}\``).join(' and')}`);
-        }
-    }
-    return errors;
-}
-const testName = (t) => `\`${t.path}::${t.name}\``;
-function describeDivergences(plan, languages) {
-    const { from, to } = languages;
-    if (!plan.divergences.length)
-        return `None: the ${to} behaves like the ${from} everywhere.`;
-    const [f, t] = sides(languages);
-    const item = (d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
-    return plan.divergences.map(item).join('\n');
-}
-/**
- * The stage's PR. Every PR lists the divergences, so whoever reviews it can reject one, then, folded
- * away, the plan it was admitted under, so an amendment that widens a stage or weakens its checks
- * shows, and the `record` of the run.
- */
-function pullRequest(plan, profile, stage, record, reports = '') {
-    const { title, body } = plan.stages[stage];
-    return {
-        title,
-        body: `${body}
-
-#### Behavior changes from ${profile.languages.from}
-
-${describeDivergences(plan, profile.languages)}
-${reports ? `\n${reports}\n` : ''}
-<details><summary>How this port ran</summary>
-
-${describePlan(plan, profile, false)}
-
-${record}
-</details>
-`,
-    };
-}
-/** The plan as reviewers read it; a PR shows the divergences on their own. */
-function describePlan(plan, profile, withDivergences = true) {
-    const stages = profile.stages.map(({ name }) => {
-        const { paths, checks } = plan.stages[name];
-        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
-    });
-    const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`);
-    const extra = profile.describePlan?.(plan);
-    return `### Contract
-
-${contract.join('\n')}
-${withDivergences ? `\n### Divergences from ${profile.languages.from}\n\n${describeDivergences(plan, profile.languages)}\n` : ''}
-### Stages
-
-${stages.join('\n')}
-${extra ? `\n${extra}\n` : ''}
-### Structure, dependencies and handoffs
-
-${plan.structure}
-
-### Interfaces later stages rely on
-
-${plan.interfaces}`;
-}
-
-/*
- * Copyright (c) 2006-Present, Redis Ltd.
- * All rights reserved.
- *
- * Licensed under your choice of the Redis Source Available License 2.0
- * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
- * GNU Affero General Public License v3 (AGPLv3).
- */
-/**
- * Reviewer threads: what they are told, how a stage's reviewers run, and the proposals they reply
- * with, which {@link confirmProposals} then tries.
- */
 const ROLE = `You are an independent, read-only reviewer.
 
 Please review these changes carefully. They were written by my intern, who is a bad programmer
@@ -15286,7 +15296,7 @@ You cannot run commands; the plugin runs your reproductions for you.`;
 const at = (r) => `${r.path}${r.line ? `:${r.line}` : ''}`;
 /** The runners a reproduction may use, as the reviewers and the worker read them. */
 const runnerList = (profile) => profile.testRunners.map((r) => `\`${r}\``).join(', ');
-const replyFormat = (profile) => `
+const replyFormat = (profile, fresh = false) => `
 Call submit_review with:
 {"findings": [{"location": "file:line or symbol",
   "scenario": "the input or state, and the wrong result it produces",
@@ -15298,27 +15308,27 @@ Call submit_review with:
 \`refs\` cites where the defect is and, for a broken rule, the rule's line in ${profile.ruleFiles};
 cite deleted code by its line in the diff file. A finding whose refs do not hold is discarded. A
 finding blocks only when the plugin confirms it: its repro patch, touching tests only, applies and
-its command (one of ${runnerList(profile)}) then fails; its deletion patch, touching no test, removes more than
-it adds and every test check still passes; or it cites a rule. Anything else is a suggestion. Report each problem once; return
+its command (one of ${runnerList(profile)}) then fails.${fresh
+    ? ' Rule citations, deletions and other concerns are suggestions.'
+    : ' Its deletion patch also confirms it when, touching no test, it removes more than it adds and every test check still passes; or it cites a rule. Anything else is a suggestion.'} Report each problem once; return
 {"findings": []} when there is nothing to report. Your final message is not a submission.`;
 /** The reviewers of `stage`. */
 const reviewersOf = (profile, stage) => profile.reviewers.filter((r) => !r.stages || r.stages.includes(stage));
 /** How findings, logs and thread labels name a reviewer, e.g. `swap / Correctness`. */
-const reviewerLabel = (stage, reviewer) => `${stage} / ${reviewer.name}`;
+const reviewerLabel = (stage, role) => `${stage} / ${role}`;
 /** What the stage's reviewers read first. */
 function reviewBrief(reviewer, o) {
     const { deliverable, paths, checks } = o.plan.stages[o.stage];
     const stages = o.profile.stages.map((s) => s.name);
     const number = stages.indexOf(o.stage) + 1;
-    const big = sizeClass(o.lines);
     const later = stages.slice(number).map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`);
-    return `# ${reviewerLabel(o.stage, reviewer)} review, stage ${number} of ${stages.length}
+    return `# ${reviewerLabel(o.stage, reviewer.name)} review, stage ${number} of ${stages.length}
 
 ## This stage must deliver
 
 ${deliverable}
 
-It may change only ${paths.map((p) => `\`${p}\``).join(', ')}, and adds ${o.lines} lines.${big ? ` ${big.note}` : ''}
+It may change only ${paths.map((p) => `\`${p}\``).join(', ')}.
 Later stages: ${later.join(' ') || 'none'}
 
 ## Candidate
@@ -15345,10 +15355,6 @@ is still a defect, so raise it.
 ${describePlan(o.plan, o.profile)}
 `;
 }
-const PLAN_ROLE = `You are an independent, read-only reviewer of a design, before any of it is
-built. The author's plan reads well and may still be wrong; anything you let through gets built,
-reviewed against this plan and shipped. You cannot run commands. Read the code the plan ports, and
-the code it will call, as far as a finding needs, with Grep before Read.`;
 const planReplyFormat = (stages) => `
 Call submit_review with:
 {"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
@@ -15359,13 +15365,15 @@ Call submit_review with:
 \`refs\` may be empty, but a ref that does not hold discards its finding. Each finding blocks its
 stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
 not wording; report each once; return {"findings": []} when the plan holds.`;
+/** A role can review both the design and code without changing agents between stages. */
+function reviewerRole(reviewer, profile, fresh) {
+    return `${ROLE}\n\n## Code reviews\n\n${reviewer.instructions}\n${replyFormat(profile, fresh)}${reviewer.plan && !fresh ? `\n## Plan reviews\n\n${reviewer.plan}\n${planReplyFormat(profile.stages.map((s) => s.name))}` : ''}`;
+}
 /**
- * The stage-independent plan reviews: fresh threads for the first plan, then the same threads
- * asked about each amendment. A missing submission throws, because then the plan is
- * unreviewed.
+ * The plan reviews use the job's role threads, also used for code reviews, asked about each
+ * amendment. A missing submission throws, because then the plan is unreviewed.
  */
 async function reviewPlan(host, o) {
-    const stages = o.profile.stages.map((s) => s.name);
     const prs = o.profile.stages.map(({ name }) => {
         const { deliverable, title, body } = o.plan.stages[name];
         return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
@@ -15384,21 +15392,21 @@ ${prs.join('\n\n')}
 
 ${describePlan(o.plan, o.profile)}
 `;
+    const stages = o.profile.stages.map((s) => s.name);
     return runReviewers(host, {
         ...o,
         stage: 'plan',
         planStages: stages,
         reviewers: o.profile.reviewers.filter((r) => r.plan),
         brief: () => brief,
-        role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
-        followUp: `# Plan amended
+        followUp: o.amendment &&
+            `# Plan amended
 
-The author amended the plan; all of it follows. Raise again, worded as before, each of your
-earlier findings it does not address, and drop those it does. Raise new findings only on what
-changed. Call submit_review with your findings.
+${amendmentBrief(o.amendment)}
 
-${brief}`,
-        unrecorded: 'The plan was not recorded; call it again.',
+Raise again any earlier finding this does not settle, worded as before, and drop those it does.
+Raise new findings only on what changed. Call submit_review with your findings.`,
+        unrecorded: 'The plan change was not recorded; call it again.',
     });
 }
 /**
@@ -15416,13 +15424,18 @@ The author answered your review of ${previous} and claims ${candidate}. ${change
 
 Review the change, not the whole stage again:
 - Check that each fix does what it says; raise it again only if it does not, and say why.
-- Raise a new finding only on lines the change touches, unless it crashes, is undefined behavior,
+- Raise a new finding only on lines the change touches${o.amendments?.length ? ' or unchanged implementation affected by the amended plan requirements below' : ''}, unless it crashes, is undefined behavior,
   breaks memory safety or loses data: raise those wherever they are.
 - If a fix draws a new problem in the same hunk, raise it once as a design decision, naming the
   trade-off, rather than a third variation of the same concern.
 ${o.notes ? `\n${o.notes}\n` : ''}
+${o.amendments?.map(amendmentBrief).join('\n') ?? ''}
 Call submit_review with your findings. An empty list is a good outcome.
 `;
+}
+/** What changed in the plan since this reviewer last read it. */
+function amendmentBrief(a) {
+    return `Reason: ${a.reason}\nChanged parts: ${a.parts.join(', ')}\n\n\`\`\`diff\n${a.diff}\n\`\`\``;
 }
 /**
  * What the reviewer that raised a confirmed finding is asked when the author proposes to leave
@@ -15517,61 +15530,78 @@ function validateProposals(input, stages) {
     return findings;
 }
 /**
- * Runs a read-only reviewer thread, or resumes its earlier one, awaiting a validated submission.
- */
-async function runReviewer(host, o) {
-    const name = reviewerLabel(o.stage, o.reviewer);
-    let thread = o.resume?.thread;
-    try {
-        const slug = o.reviewer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-        thread ??= await host.startReviewer({ parent: o.owner, labels: [o.stage, slug], role: o.role });
-        const proposals = await host.ask(thread, o.resume?.message ?? o.brief, {
-            ...o,
-            validate: (input) => validateProposals(input, o.planStages),
-        });
-        return { reviewer: o.reviewer, label: name, thread, proposals };
-    }
-    catch (error) {
-        return { reviewer: o.reviewer, label: name, thread, error: String(error), proposals: [] };
-    }
-}
-/**
- * The stage's reviews: fresh threads on the first review under the plan, then the same threads
- * asked about the change since `prior`. A missing submission throws, because that says
- * nothing about the candidate.
+ * The stage's reviews use the job's role threads; configured stages also get a fresh read. A
+ * missing submission throws, because that says nothing about the candidate.
  */
 async function reviewStage(host, o) {
     return runReviewers(host, {
         ...o,
         reviewers: reviewersOf(o.profile, o.stage),
-        prior: o.prior?.reviewers,
         brief: (r) => reviewBrief(r, o),
-        role: (r) => `${ROLE}\n\n${r.instructions}\n${replyFormat(o.profile)}`,
         followUp: o.prior && followUpBrief({ ...o, previous: o.prior.candidate }),
         unrecorded: 'Nothing was charged; claim again.',
     });
 }
 /**
- * Runs `reviewers` side by side, each on a fresh thread, or on its thread in `prior` asked
- * `followUp` when there is one. A missing submission throws, with `unrecorded` saying what
- * the caller left undone, because a missing review says nothing about what it was to review.
+ * Runs the job's role threads side by side, rotating large contexts with their finding history.
+ * A missing submission fails the assessment rather than admitting an unreviewed candidate.
  */
 async function runReviewers(host, o) {
     const { stage, owner, signal, timeoutMs, followUp } = o;
-    const reviews = await Promise.all(o.reviewers.map(async (reviewer) => {
-        const thread = o.prior?.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
-        const review = await runReviewer(host, {
-            ...{ reviewer, stage, owner, signal, timeoutMs, planStages: o.planStages },
-            ...{ brief: o.brief(reviewer), role: o.role(reviewer) },
-            resume: thread && followUp ? { thread, message: followUp } : undefined,
-        });
-        o.debug(`${review.label} reviewer ${review.thread ?? ''} ${review.error ? `failed: ${review.error}` : `${review.proposals.length} proposals`}`);
-        return review;
+    const runs = o.reviewers.flatMap((reviewer) => (reviewer.fresh?.includes(stage) ? [false, true] : [false]).map((fresh) => ({
+        reviewer,
+        fresh,
+    })));
+    const reviews = await Promise.allSettled(runs.map(async ({ reviewer, fresh }) => {
+        const role = `${fresh ? 'Fresh ' : ''}${reviewer.name}`;
+        const label = reviewerLabel(stage, role);
+        let thread = fresh ? undefined : o.threads[reviewer.name];
+        if (thread && (await host.reviewerTokens(thread).catch(() => Infinity)) >= 200_000) {
+            o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
+            thread = undefined;
+        }
+        const handoff = !fresh
+            ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(o.findings
+                .filter((f) => f.reviewer?.role === reviewer.name)
+                .map(({ id, stage, title, body, closed, dispute }) => ({
+                id,
+                stage,
+                title,
+                body,
+                closed,
+                dispute,
+            })), null, 2)}`
+            : '';
+        const message = thread ? (followUp ?? o.brief(reviewer)) : o.brief(reviewer) + handoff;
+        try {
+            if (!thread) {
+                const slug = `${fresh ? 'fresh-' : ''}${reviewer.name}`
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, '-');
+                thread = await host.startReviewer({
+                    parent: owner,
+                    labels: [stage, slug],
+                    role: reviewerRole(reviewer, o.profile, fresh),
+                });
+                if (!fresh)
+                    o.threads[reviewer.name] = thread;
+            }
+            const proposals = await host.ask(thread, message, {
+                ...{ signal, timeoutMs },
+                validate: (input) => validateProposals(input, o.planStages),
+            });
+            o.debug(`${label} reviewer ${thread}: ${proposals.length} proposals`);
+            return { role, stage, fresh, thread, proposals };
+        }
+        catch (error) {
+            throw new Error(`${label} reviewer failed (${error})`);
+        }
     }));
-    const failed = reviews.filter((r) => r.error);
-    if (failed.length && !signal.aborted)
-        throw new Error(`${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. ${o.unrecorded}`);
-    return reviews;
+    signal.throwIfAborted();
+    const failed = reviews.filter((r) => r.status === 'rejected');
+    if (failed.length)
+        throw new Error(`${failed.map((r) => r.reason).join('; ')}. ${o.unrecorded}`);
+    return reviews.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
 }
 
 /*
@@ -15597,13 +15627,13 @@ function toFinding(r, p, o) {
         stage: o.stage,
         revision: o.candidate,
         blocking: o.blocking,
-        title: `${r.label} · ${p.location}`,
+        title: `${reviewerLabel(r.stage, r.role)} · ${p.location}`,
         body: [`Problem: ${p.scenario}`, `Fix: ${p.correction}`, `Evidence: ${o.verdict}`, o.proof]
             .filter(Boolean)
             .join('\n'),
         repro: o.repro,
         deletion: o.deletion,
-        reviewer: { label: r.label, thread: r.thread },
+        reviewer: { role: r.role, thread: r.thread },
         links: o.link ? [o.link] : [],
     };
 }
@@ -15709,7 +15739,7 @@ async function heldProposals(root, r, debug, refs) {
                 ? ['it cites nothing']
                 : await checkRefs(root, p.refs);
         if (problems.length)
-            debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+            debug(`${reviewerLabel(r.stage, r.role)}: dropped ${p.location}: ${problems.join('; ')}`);
         else
             held.push(p);
     }
@@ -15734,9 +15764,9 @@ async function confirmProposals(run, rules, reviews, o) {
             let result;
             if (p.repro)
                 result = await confirmReproduction(run, rules, p.repro, ++n);
-            else if (p.deletion && deletions++ < MAX_DELETIONS)
+            else if (!r.fresh && p.deletion && deletions++ < MAX_DELETIONS)
                 result = await confirmDeletion(run, rules, p.deletion.patch, o.tests, ++n);
-            const rule = p.refs.find((ref) => rules.classify(ref.path) === 'rule');
+            const rule = !r.fresh && p.refs.find((ref) => rules.classify(ref.path) === 'rule');
             const blocking = !!result?.confirmed || !!rule;
             const verdict = result?.confirmed
                 ? result.outcome
@@ -15748,7 +15778,7 @@ async function confirmProposals(run, rules, reviews, o) {
                 proof: result?.confirmed ? result.proof : undefined,
                 repro: result?.confirmed ? p.repro : undefined,
                 deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
-                link: r.thread && o.link(r.thread),
+                link: o.link(r.thread),
             });
             if (earlier === undefined)
                 kept.set(id, findings.push(finding) - 1);
@@ -15769,26 +15799,4180 @@ function performanceVerdict(kept, removed) {
     return 'inconclusive';
 }
 /**
- * Turns plan review proposals into findings on the stage each names, or the reviewer's first
- * stage. They cannot be tried, since nothing is built, so every one with a location and scenario
- * whose references hold blocks: a stage built to a wrong plan is still wrong.
+ * Plan findings name their stage when read. They cannot be tried, since nothing is built,
+ * so every one whose references hold blocks: a stage built to a wrong plan is still wrong.
  */
 async function planFindings(root, reviews, o) {
     const findings = [];
     for (const r of reviews)
         for (const p of await heldProposals(root, r, o.debug, 'uncited')) {
-            const stage = o.stages.includes(p.stage)
-                ? p.stage
-                : (r.reviewer.stages?.[0] ?? o.stages[0]);
+            const stage = p.stage;
             const verdict = 'raised on the plan before implementation; an amendment is reviewed again';
             findings.push({
                 ...toFinding(r, p, { stage, candidate: o.base, blocking: true, verdict }),
                 key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
                 source: 'plan',
-                links: r.thread ? [o.link(r.thread)] : [],
+                links: [o.link(r.thread)],
             });
         }
     return findings;
+}
+
+var __defProp = Object.defineProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+
+// src/edit.ts
+(class {
+  static {
+    __name(this, "Edit");
+  }
+  /** The start position of the change. */
+  startPosition;
+  /** The end position of the change before the edit. */
+  oldEndPosition;
+  /** The end position of the change after the edit. */
+  newEndPosition;
+  /** The start index of the change. */
+  startIndex;
+  /** The end index of the change before the edit. */
+  oldEndIndex;
+  /** The end index of the change after the edit. */
+  newEndIndex;
+  constructor({
+    startIndex,
+    oldEndIndex,
+    newEndIndex,
+    startPosition,
+    oldEndPosition,
+    newEndPosition
+  }) {
+    this.startIndex = startIndex >>> 0;
+    this.oldEndIndex = oldEndIndex >>> 0;
+    this.newEndIndex = newEndIndex >>> 0;
+    this.startPosition = startPosition;
+    this.oldEndPosition = oldEndPosition;
+    this.newEndPosition = newEndPosition;
+  }
+  /**
+   * Edit a point and index to keep it in-sync with source code that has been edited.
+   *
+   * This function updates a single point's byte offset and row/column position
+   * based on an edit operation. This is useful for editing points without
+   * requiring a tree or node instance.
+   */
+  editPoint(point, index) {
+    let newIndex = index;
+    const newPoint = { ...point };
+    if (index >= this.oldEndIndex) {
+      newIndex = this.newEndIndex + (index - this.oldEndIndex);
+      const originalRow = point.row;
+      newPoint.row = this.newEndPosition.row + (point.row - this.oldEndPosition.row);
+      newPoint.column = originalRow === this.oldEndPosition.row ? this.newEndPosition.column + (point.column - this.oldEndPosition.column) : point.column;
+    } else if (index > this.startIndex) {
+      newIndex = this.newEndIndex;
+      newPoint.row = this.newEndPosition.row;
+      newPoint.column = this.newEndPosition.column;
+    }
+    return { point: newPoint, index: newIndex };
+  }
+  /**
+   * Edit a range to keep it in-sync with source code that has been edited.
+   *
+   * This function updates a range's start and end positions based on an edit
+   * operation. This is useful for editing ranges without requiring a tree
+   * or node instance.
+   */
+  editRange(range) {
+    const newRange = {
+      startIndex: range.startIndex,
+      startPosition: { ...range.startPosition },
+      endIndex: range.endIndex,
+      endPosition: { ...range.endPosition }
+    };
+    if (range.endIndex >= this.oldEndIndex) {
+      if (range.endIndex !== Number.MAX_SAFE_INTEGER) {
+        newRange.endIndex = this.newEndIndex + (range.endIndex - this.oldEndIndex);
+        newRange.endPosition = {
+          row: this.newEndPosition.row + (range.endPosition.row - this.oldEndPosition.row),
+          column: range.endPosition.row === this.oldEndPosition.row ? this.newEndPosition.column + (range.endPosition.column - this.oldEndPosition.column) : range.endPosition.column
+        };
+        if (newRange.endIndex < this.newEndIndex) {
+          newRange.endIndex = Number.MAX_SAFE_INTEGER;
+          newRange.endPosition = { row: Number.MAX_SAFE_INTEGER, column: Number.MAX_SAFE_INTEGER };
+        }
+      }
+    } else if (range.endIndex > this.startIndex) {
+      newRange.endIndex = this.startIndex;
+      newRange.endPosition = { ...this.startPosition };
+    }
+    if (range.startIndex >= this.oldEndIndex) {
+      newRange.startIndex = this.newEndIndex + (range.startIndex - this.oldEndIndex);
+      newRange.startPosition = {
+        row: this.newEndPosition.row + (range.startPosition.row - this.oldEndPosition.row),
+        column: range.startPosition.row === this.oldEndPosition.row ? this.newEndPosition.column + (range.startPosition.column - this.oldEndPosition.column) : range.startPosition.column
+      };
+      if (newRange.startIndex < this.newEndIndex) {
+        newRange.startIndex = Number.MAX_SAFE_INTEGER;
+        newRange.startPosition = { row: Number.MAX_SAFE_INTEGER, column: Number.MAX_SAFE_INTEGER };
+      }
+    } else if (range.startIndex > this.startIndex) {
+      newRange.startIndex = this.startIndex;
+      newRange.startPosition = { ...this.startPosition };
+    }
+    return newRange;
+  }
+});
+
+// src/constants.ts
+var SIZE_OF_SHORT = 2;
+var SIZE_OF_INT = 4;
+var SIZE_OF_CURSOR = 4 * SIZE_OF_INT;
+var SIZE_OF_NODE = 5 * SIZE_OF_INT;
+var SIZE_OF_POINT = 2 * SIZE_OF_INT;
+var SIZE_OF_RANGE = 2 * SIZE_OF_INT + 2 * SIZE_OF_POINT;
+var ZERO_POINT = { row: 0, column: 0 };
+var INTERNAL = /* @__PURE__ */ Symbol("INTERNAL");
+function assertInternal(x) {
+  if (x !== INTERNAL) throw new Error("Illegal constructor");
+}
+__name(assertInternal, "assertInternal");
+function isPoint(point) {
+  return !!point && typeof point.row === "number" && typeof point.column === "number";
+}
+__name(isPoint, "isPoint");
+function setModule(module2) {
+  C = module2;
+}
+__name(setModule, "setModule");
+var C;
+
+// src/finalization_registry.ts
+function newFinalizer(handler) {
+  try {
+    return new FinalizationRegistry(handler);
+  } catch (e) {
+    console.error("Unsupported FinalizationRegistry:", e);
+    return;
+  }
+}
+__name(newFinalizer, "newFinalizer");
+
+// src/lookahead_iterator.ts
+var finalizer = newFinalizer((address) => {
+  C._ts_lookahead_iterator_delete(address);
+});
+var LookaheadIterator = class {
+  static {
+    __name(this, "LookaheadIterator");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  language;
+  /** @internal */
+  positioned = false;
+  /** @internal */
+  constructor(internal, address, language) {
+    assertInternal(internal);
+    this[0] = address;
+    this.language = language;
+    finalizer?.register(this, address, this);
+  }
+  /**
+   * Get the current symbol of the lookahead iterator.
+   *
+   * Returns `null` if the iterator is not positioned on a symbol:
+   *
+   * - Before the first iteration step
+   * - After the iterator is exhausted
+   * - After a {@link reset} or {@link resetState} call
+   */
+  get currentTypeId() {
+    return this.positioned ? C._ts_lookahead_iterator_current_symbol(this[0]) : null;
+  }
+  /**
+   * Get the current symbol name of the lookahead iterator.
+   *
+   * Returns `null` if the iterator is not positioned on a symbol.
+   */
+  get currentType() {
+    const id = this.currentTypeId;
+    if (id === null) return null;
+    return this.language.types[id] ?? C.UTF8ToString(C._ts_language_symbol_name(this.language[0], id));
+  }
+  /** Delete the lookahead iterator, freeing its resources. */
+  delete() {
+    finalizer?.unregister(this);
+    C._ts_lookahead_iterator_delete(this[0]);
+    this[0] = 0;
+  }
+  /**
+   * Reset the lookahead iterator.
+   *
+   * This returns `true` if the language was set successfully and `false`
+   * otherwise.
+   */
+  reset(language, stateId) {
+    if (C._ts_lookahead_iterator_reset(this[0], language[0], stateId)) {
+      this.language = language;
+      this.positioned = false;
+      return true;
+    }
+    return false;
+  }
+  /**
+   * Reset the lookahead iterator to another state.
+   *
+   * This returns `true` if the iterator was reset to the given state and
+   * `false` otherwise.
+   */
+  resetState(stateId) {
+    if (!C._ts_lookahead_iterator_reset_state(this[0], stateId)) return false;
+    this.positioned = false;
+    return true;
+  }
+  /**
+   * Returns an iterator that iterates over the symbols of the lookahead iterator.
+   *
+   * The iterator will yield the current symbol name as a string for each step
+   * until there are no more symbols to iterate over.
+   */
+  [Symbol.iterator]() {
+    return {
+      next: /* @__PURE__ */ __name(() => {
+        this.positioned = Boolean(C._ts_lookahead_iterator_next(this[0]));
+        const value = this.currentType;
+        return value === null ? { done: true, value: "" } : { done: false, value };
+      }, "next")
+    };
+  }
+};
+
+// src/tree.ts
+function getText(tree, startIndex, endIndex, startPosition) {
+  const length = endIndex - startIndex;
+  let result = tree.textCallback(startIndex, startPosition);
+  if (result) {
+    startIndex += result.length;
+    while (startIndex < endIndex) {
+      const string = tree.textCallback(startIndex, startPosition);
+      if (string && string.length > 0) {
+        startIndex += string.length;
+        result += string;
+      } else {
+        break;
+      }
+    }
+    if (startIndex > endIndex) {
+      result = result.slice(0, length);
+    }
+  }
+  return result ?? "";
+}
+__name(getText, "getText");
+var finalizer2 = newFinalizer((address) => {
+  C._ts_tree_delete(address);
+});
+var Tree = class _Tree {
+  static {
+    __name(this, "Tree");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  textCallback;
+  /** The language that was used to parse the syntax tree. */
+  language;
+  /** @internal */
+  constructor(internal, address, language, textCallback) {
+    assertInternal(internal);
+    this[0] = address;
+    this.language = language;
+    this.textCallback = textCallback;
+    finalizer2?.register(this, address, this);
+  }
+  /** Create a shallow copy of the syntax tree. This is very fast. */
+  copy() {
+    const address = C._ts_tree_copy(this[0]);
+    return new _Tree(INTERNAL, address, this.language, this.textCallback);
+  }
+  /** Delete the syntax tree, freeing its resources. */
+  delete() {
+    finalizer2?.unregister(this);
+    C._ts_tree_delete(this[0]);
+    this[0] = 0;
+  }
+  /** Get the root node of the syntax tree. */
+  get rootNode() {
+    C._ts_tree_root_node_wasm(this[0]);
+    return unmarshalNode(this);
+  }
+  /**
+   * Get the root node of the syntax tree, but with its position shifted
+   * forward by the given offset.
+   */
+  rootNodeWithOffset(offsetBytes, offsetExtent) {
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, offsetBytes, "i32");
+    marshalPoint(address + SIZE_OF_INT, offsetExtent);
+    C._ts_tree_root_node_with_offset_wasm(this[0]);
+    return unmarshalNode(this);
+  }
+  /**
+   * Edit the syntax tree to keep it in sync with source code that has been
+   * edited.
+   *
+   * You must describe the edit both in terms of byte offsets and in terms of
+   * row/column coordinates.
+   */
+  edit(edit) {
+    marshalEdit(edit);
+    C._ts_tree_edit_wasm(this[0]);
+  }
+  /** Create a new {@link TreeCursor} starting from the root of the tree. */
+  walk() {
+    return this.rootNode.walk();
+  }
+  /**
+   * Compare this old edited syntax tree to a new syntax tree representing
+   * the same document, returning a sequence of ranges whose syntactic
+   * structure has changed.
+   *
+   * For this to work correctly, this syntax tree must have been edited such
+   * that its ranges match up to the new tree. Generally, you'll want to
+   * call this method right after calling one of the [`Parser::parse`]
+   * functions. Call it on the old tree that was passed to parse, and
+   * pass the new tree that was returned from `parse`.
+   */
+  getChangedRanges(other) {
+    if (!(other instanceof _Tree)) {
+      throw new TypeError("Argument must be a Tree");
+    }
+    C._ts_tree_get_changed_ranges_wasm(this[0], other[0]);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = unmarshalRange(address);
+        address += SIZE_OF_RANGE;
+      }
+      C._free(buffer);
+    }
+    return result;
+  }
+  /** Get the included ranges that were used to parse the syntax tree. */
+  getIncludedRanges() {
+    C._ts_tree_included_ranges_wasm(this[0]);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = unmarshalRange(address);
+        address += SIZE_OF_RANGE;
+      }
+      C._free(buffer);
+    }
+    return result;
+  }
+};
+
+// src/tree_cursor.ts
+var finalizer3 = newFinalizer((handles) => {
+  marshalTreeCursor({ handles });
+  C._ts_tree_cursor_delete_wasm(0);
+});
+var TreeCursor = class _TreeCursor {
+  static {
+    __name(this, "TreeCursor");
+  }
+  /** @internal */
+  handles = [0, 0, 0, 0];
+  // Internal handles for Wasm, shared with the finalizer.
+  /** @internal */
+  tree;
+  /** @internal */
+  constructor(internal, tree) {
+    assertInternal(internal);
+    this.tree = tree;
+    unmarshalTreeCursor(this);
+    finalizer3?.register(this, this.handles, this);
+  }
+  /** Creates a deep copy of the tree cursor. This allocates new memory. */
+  copy() {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_copy_wasm(this.tree[0]);
+    return new _TreeCursor(INTERNAL, this.tree);
+  }
+  /** Delete the tree cursor, freeing its resources. */
+  delete() {
+    finalizer3?.unregister(this);
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_delete_wasm(this.tree[0]);
+    this.handles.fill(0);
+  }
+  /** Get the tree cursor's current {@link Node}. */
+  get currentNode() {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_current_node_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get the numerical field id of this tree cursor's current node.
+   *
+   * See also {@link TreeCursor#currentFieldName}.
+   */
+  get currentFieldId() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_field_id_wasm(this.tree[0]);
+  }
+  /** Get the field name of this tree cursor's current node. */
+  get currentFieldName() {
+    return this.tree.language.fields[this.currentFieldId];
+  }
+  /**
+   * Get the depth of the cursor's current node relative to the original
+   * node that the cursor was constructed with.
+   */
+  get currentDepth() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_depth_wasm(this.tree[0]);
+  }
+  /**
+   * Get the index of the cursor's current node out of all of the
+   * descendants of the original node that the cursor was constructed with.
+   */
+  get currentDescendantIndex() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_descendant_index_wasm(this.tree[0]);
+  }
+  /** Get the type of the cursor's current node. */
+  get nodeType() {
+    return this.tree.language.types[this.nodeTypeId] || "ERROR";
+  }
+  /** Get the type id of the cursor's current node. */
+  get nodeTypeId() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_type_id_wasm(this.tree[0]);
+  }
+  /** Get the state id of the cursor's current node. */
+  get nodeStateId() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_state_id_wasm(this.tree[0]);
+  }
+  /** Get the id of the cursor's current node. */
+  get nodeId() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_id_wasm(this.tree[0]);
+  }
+  /**
+   * Check if the cursor's current node is *named*.
+   *
+   * Named nodes correspond to named rules in the grammar, whereas
+   * *anonymous* nodes correspond to string literals in the grammar.
+   */
+  get nodeIsNamed() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_is_named_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if the cursor's current node is *missing*.
+   *
+   * Missing nodes are inserted by the parser in order to recover from
+   * certain kinds of syntax errors.
+   */
+  get nodeIsMissing() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_is_missing_wasm(this.tree[0]) === 1;
+  }
+  /** Get the string content of the cursor's current node. */
+  get nodeText() {
+    marshalTreeCursor(this);
+    const startIndex = C._ts_tree_cursor_start_index_wasm(this.tree[0]);
+    const endIndex = C._ts_tree_cursor_end_index_wasm(this.tree[0]);
+    C._ts_tree_cursor_start_position_wasm(this.tree[0]);
+    const startPosition = unmarshalPoint(TRANSFER_BUFFER);
+    return getText(this.tree, startIndex, endIndex, startPosition);
+  }
+  /** Get the start position of the cursor's current node. */
+  get startPosition() {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_start_position_wasm(this.tree[0]);
+    return unmarshalPoint(TRANSFER_BUFFER);
+  }
+  /** Get the end position of the cursor's current node. */
+  get endPosition() {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_end_position_wasm(this.tree[0]);
+    return unmarshalPoint(TRANSFER_BUFFER);
+  }
+  /** Get the start index of the cursor's current node. */
+  get startIndex() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_start_index_wasm(this.tree[0]);
+  }
+  /** Get the end index of the cursor's current node. */
+  get endIndex() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_end_index_wasm(this.tree[0]);
+  }
+  /**
+   * Move this cursor to the first child of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there were no children.
+   */
+  gotoFirstChild() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_first_child_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the last child of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there were no children.
+   *
+   * Note that this function may be slower than
+   * {@link TreeCursor#gotoFirstChild} because it needs to
+   * iterate through all the children to compute the child's position.
+   */
+  gotoLastChild() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_last_child_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the parent of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there was no parent node (the cursor was already on the
+   * root node).
+   *
+   * Note that the node the cursor was constructed with is considered the root
+   * of the cursor, and the cursor cannot walk outside this node.
+   */
+  gotoParent() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_parent_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the next sibling of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there was no next sibling node.
+   *
+   * Note that the node the cursor was constructed with is considered the root
+   * of the cursor, and the cursor cannot walk outside this node.
+   */
+  gotoNextSibling() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_next_sibling_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the previous sibling of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there was no previous sibling node.
+   *
+   * Note that this function may be slower than
+   * {@link TreeCursor#gotoNextSibling} due to how node
+   * positions are stored. In the worst case, this will need to iterate
+   * through all the children up to the previous sibling node to recalculate
+   * its position. Also note that the node the cursor was constructed with is
+   * considered the root of the cursor, and the cursor cannot walk outside this node.
+   */
+  gotoPreviousSibling() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_previous_sibling_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move the cursor to the node that is the nth descendant of
+   * the original node that the cursor was constructed with, where
+   * zero represents the original node itself.
+   */
+  gotoDescendant(goalDescendantIndex) {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_goto_descendant_wasm(this.tree[0], goalDescendantIndex);
+    unmarshalTreeCursor(this);
+  }
+  /**
+   * Move this cursor to the first child of its current node that contains or
+   * starts after the given byte offset.
+   *
+   * This returns `true` if the cursor successfully moved to a child node, and returns
+   * `false` if no such child was found.
+   */
+  gotoFirstChildForIndex(goalIndex) {
+    marshalTreeCursor(this);
+    C.setValue(TRANSFER_BUFFER + SIZE_OF_CURSOR, goalIndex, "i32");
+    const result = C._ts_tree_cursor_goto_first_child_for_index_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the first child of its current node that contains or
+   * starts after the given position.
+   *
+   * This returns `true` if the cursor successfully moved to a child node, and returns
+   * `false` if no such child was found.
+   */
+  gotoFirstChildForPosition(goalPosition) {
+    marshalTreeCursor(this);
+    marshalPoint(TRANSFER_BUFFER + SIZE_OF_CURSOR, goalPosition);
+    const result = C._ts_tree_cursor_goto_first_child_for_position_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Re-initialize this tree cursor to start at the original node that the
+   * cursor was constructed with.
+   */
+  reset(node) {
+    marshalNode(node);
+    marshalTreeCursor(this, TRANSFER_BUFFER + SIZE_OF_NODE);
+    C._ts_tree_cursor_reset_wasm(node.tree[0]);
+    unmarshalTreeCursor(this);
+    this.tree = node.tree;
+  }
+  /**
+   * Re-initialize a tree cursor to the same position as another cursor.
+   *
+   * Unlike {@link TreeCursor#reset}, this will not lose parent
+   * information and allows reusing already created cursors.
+   */
+  resetTo(cursor) {
+    marshalTreeCursor(this, TRANSFER_BUFFER);
+    marshalTreeCursor(cursor, TRANSFER_BUFFER + SIZE_OF_CURSOR);
+    C._ts_tree_cursor_reset_to_wasm(this.tree[0], cursor.tree[0]);
+    unmarshalTreeCursor(this);
+    this.tree = cursor.tree;
+  }
+};
+
+// src/node.ts
+var Node = class {
+  static {
+    __name(this, "Node");
+  }
+  /** @internal */
+  // @ts-expect-error: never read
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  _children;
+  /** @internal */
+  _namedChildren;
+  /** @internal */
+  constructor(internal, {
+    id,
+    tree,
+    startIndex,
+    startPosition,
+    other
+  }) {
+    assertInternal(internal);
+    this[0] = other;
+    this.id = id;
+    this.tree = tree;
+    this.startIndex = startIndex;
+    this.startPosition = startPosition;
+  }
+  /**
+   * The numeric id for this node that is unique.
+   *
+   * Within a given syntax tree, no two nodes have the same id. However:
+   *
+   * * If a new tree is created based on an older tree, and a node from the old tree is reused in
+   *   the process, then that node will have the same id in both trees.
+   *
+   * * A node not marked as having changes does not guarantee it was reused.
+   *
+   * * If a node is marked as having changed in the old tree, it will not be reused.
+   */
+  id;
+  /** The byte index where this node starts. */
+  startIndex;
+  /** The position where this node starts. */
+  startPosition;
+  /** The tree that this node belongs to. */
+  tree;
+  /** Get this node's type as a numerical id. */
+  get typeId() {
+    marshalNode(this);
+    return C._ts_node_symbol_wasm(this.tree[0]);
+  }
+  /**
+   * Get the node's type as a numerical id as it appears in the grammar,
+   * ignoring aliases.
+   */
+  get grammarId() {
+    marshalNode(this);
+    return C._ts_node_grammar_symbol_wasm(this.tree[0]);
+  }
+  /** Get this node's type as a string. */
+  get type() {
+    return this.tree.language.types[this.typeId] || "ERROR";
+  }
+  /**
+   * Get this node's symbol name as it appears in the grammar, ignoring
+   * aliases as a string.
+   */
+  get grammarType() {
+    return this.tree.language.types[this.grammarId] || "ERROR";
+  }
+  /**
+   * Check if this node is *named*.
+   *
+   * Named nodes correspond to named rules in the grammar, whereas
+   * *anonymous* nodes correspond to string literals in the grammar.
+   */
+  get isNamed() {
+    marshalNode(this);
+    return C._ts_node_is_named_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if this node is *extra*.
+   *
+   * Extra nodes represent things like comments, which are not required
+   * by the grammar, but can appear anywhere.
+   */
+  get isExtra() {
+    marshalNode(this);
+    return C._ts_node_is_extra_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if this node represents a syntax error.
+   *
+   * Syntax errors represent parts of the code that could not be incorporated
+   * into a valid syntax tree.
+   */
+  get isError() {
+    marshalNode(this);
+    return C._ts_node_is_error_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if this node is *missing*.
+   *
+   * Missing nodes are inserted by the parser in order to recover from
+   * certain kinds of syntax errors.
+   */
+  get isMissing() {
+    marshalNode(this);
+    return C._ts_node_is_missing_wasm(this.tree[0]) === 1;
+  }
+  /** Check if this node has been edited. */
+  get hasChanges() {
+    marshalNode(this);
+    return C._ts_node_has_changes_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if this node represents a syntax error or contains any syntax
+   * errors anywhere within it.
+   */
+  get hasError() {
+    marshalNode(this);
+    return C._ts_node_has_error_wasm(this.tree[0]) === 1;
+  }
+  /** Get the byte index where this node ends. */
+  get endIndex() {
+    marshalNode(this);
+    return C._ts_node_end_index_wasm(this.tree[0]);
+  }
+  /** Get the position where this node ends. */
+  get endPosition() {
+    marshalNode(this);
+    C._ts_node_end_point_wasm(this.tree[0]);
+    return unmarshalPoint(TRANSFER_BUFFER);
+  }
+  /** Get the string content of this node. */
+  get text() {
+    return getText(this.tree, this.startIndex, this.endIndex, this.startPosition);
+  }
+  /** Get this node's parse state. */
+  get parseState() {
+    marshalNode(this);
+    return C._ts_node_parse_state_wasm(this.tree[0]);
+  }
+  /** Get the parse state after this node. */
+  get nextParseState() {
+    marshalNode(this);
+    return C._ts_node_next_parse_state_wasm(this.tree[0]);
+  }
+  /** Check if this node is equal to another node. */
+  equals(other) {
+    return this.tree === other.tree && this.id === other.id;
+  }
+  /**
+   * Get the node's child at the given index, where zero represents the first child.
+   *
+   * This method is fairly fast, but its cost is technically log(n), so if
+   * you might be iterating over a long list of children, you should use
+   * {@link Node#children} instead.
+   */
+  child(index) {
+    marshalNode(this);
+    C._ts_node_child_wasm(this.tree[0], index);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get this node's *named* child at the given index.
+   *
+   * See also {@link Node#isNamed}.
+   * This method is fairly fast, but its cost is technically log(n), so if
+   * you might be iterating over a long list of children, you should use
+   * {@link Node#namedChildren} instead.
+   */
+  namedChild(index) {
+    marshalNode(this);
+    C._ts_node_named_child_wasm(this.tree[0], index);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get this node's child with the given numerical field id.
+   *
+   * See also {@link Node#childForFieldName}. You can
+   * convert a field name to an id using {@link Language#fieldIdForName}.
+   */
+  childForFieldId(fieldId) {
+    marshalNode(this);
+    C._ts_node_child_by_field_id_wasm(this.tree[0], fieldId);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get the first child with the given field name.
+   *
+   * If multiple children may have the same field name, access them using
+   * {@link Node#childrenForFieldName}.
+   */
+  childForFieldName(fieldName) {
+    const fieldId = this.tree.language.fields.indexOf(fieldName);
+    if (fieldId !== -1) return this.childForFieldId(fieldId);
+    return null;
+  }
+  /** Get the field name of this node's child at the given index. */
+  fieldNameForChild(index) {
+    marshalNode(this);
+    const address = C._ts_node_field_name_for_child_wasm(this.tree[0], index);
+    if (!address) return null;
+    return C.AsciiToString(address);
+  }
+  /** Get the field name of this node's named child at the given index. */
+  fieldNameForNamedChild(index) {
+    marshalNode(this);
+    const address = C._ts_node_field_name_for_named_child_wasm(this.tree[0], index);
+    if (!address) return null;
+    return C.AsciiToString(address);
+  }
+  /**
+   * Get an array of this node's children with a given field name.
+   *
+   * See also {@link Node#children}.
+   */
+  childrenForFieldName(fieldName) {
+    const fieldId = this.tree.language.fields.indexOf(fieldName);
+    if (fieldId !== -1 && fieldId !== 0) return this.childrenForFieldId(fieldId);
+    return [];
+  }
+  /**
+    * Get an array of this node's children with a given field id.
+    *
+    * See also {@link Node#childrenForFieldName}.
+    */
+  childrenForFieldId(fieldId) {
+    marshalNode(this);
+    C._ts_node_children_by_field_id_wasm(this.tree[0], fieldId);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = unmarshalNode(this.tree, address);
+        address += SIZE_OF_NODE;
+      }
+      C._free(buffer);
+    }
+    return result;
+  }
+  /** Get the node's first child that contains or starts after the given byte offset. */
+  firstChildForIndex(index) {
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, index, "i32");
+    C._ts_node_first_child_for_byte_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the node's first named child that contains or starts after the given byte offset. */
+  firstNamedChildForIndex(index) {
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, index, "i32");
+    C._ts_node_first_named_child_for_byte_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get this node's number of children. */
+  get childCount() {
+    marshalNode(this);
+    return C._ts_node_child_count_wasm(this.tree[0]);
+  }
+  /**
+   * Get this node's number of *named* children.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get namedChildCount() {
+    marshalNode(this);
+    return C._ts_node_named_child_count_wasm(this.tree[0]);
+  }
+  /** Get this node's first child. */
+  get firstChild() {
+    return this.child(0);
+  }
+  /**
+   * Get this node's first named child.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get firstNamedChild() {
+    return this.namedChild(0);
+  }
+  /** Get this node's last child. */
+  get lastChild() {
+    return this.child(this.childCount - 1);
+  }
+  /**
+   * Get this node's last named child.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get lastNamedChild() {
+    return this.namedChild(this.namedChildCount - 1);
+  }
+  /**
+   * Iterate over this node's children.
+   *
+   * If you're walking the tree recursively, you may want to use the
+   * {@link TreeCursor} APIs directly instead.
+   */
+  get children() {
+    if (!this._children) {
+      marshalNode(this);
+      C._ts_node_children_wasm(this.tree[0]);
+      const count = C.getValue(TRANSFER_BUFFER, "i32");
+      const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+      this._children = new Array(count);
+      if (count > 0) {
+        let address = buffer;
+        for (let i2 = 0; i2 < count; i2++) {
+          this._children[i2] = unmarshalNode(this.tree, address);
+          address += SIZE_OF_NODE;
+        }
+        C._free(buffer);
+      }
+    }
+    return this._children;
+  }
+  /**
+   * Iterate over this node's named children.
+   *
+   * See also {@link Node#children}.
+   */
+  get namedChildren() {
+    if (!this._namedChildren) {
+      marshalNode(this);
+      C._ts_node_named_children_wasm(this.tree[0]);
+      const count = C.getValue(TRANSFER_BUFFER, "i32");
+      const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+      this._namedChildren = new Array(count);
+      if (count > 0) {
+        let address = buffer;
+        for (let i2 = 0; i2 < count; i2++) {
+          this._namedChildren[i2] = unmarshalNode(this.tree, address);
+          address += SIZE_OF_NODE;
+        }
+        C._free(buffer);
+      }
+    }
+    return this._namedChildren;
+  }
+  /**
+   * Get the descendants of this node that are the given type, or in the given types array.
+   *
+   * The types array should contain node type strings, which can be retrieved from {@link Language#types}.
+   *
+   * Additionally, a `startPosition` and `endPosition` can be passed in to restrict the search to a byte range.
+   */
+  descendantsOfType(types, startPosition = ZERO_POINT, endPosition = ZERO_POINT) {
+    if (!Array.isArray(types)) types = [types];
+    const symbols = [];
+    const typesBySymbol = this.tree.language.types;
+    for (let i2 = 0, n = typesBySymbol.length; i2 < n; i2++) {
+      if (types.includes(typesBySymbol[i2])) {
+        symbols.push(i2);
+      }
+    }
+    if (types.includes("ERROR")) {
+      symbols.push(65535);
+    }
+    const symbolsAddress = C._malloc(SIZE_OF_INT * symbols.length);
+    for (let i2 = 0, n = symbols.length; i2 < n; i2++) {
+      C.setValue(symbolsAddress + i2 * SIZE_OF_INT, symbols[i2], "i32");
+    }
+    marshalNode(this);
+    C._ts_node_descendants_of_type_wasm(
+      this.tree[0],
+      symbolsAddress,
+      symbols.length,
+      startPosition.row,
+      startPosition.column,
+      endPosition.row,
+      endPosition.column
+    );
+    const descendantCount = C.getValue(TRANSFER_BUFFER, "i32");
+    const descendantAddress = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(descendantCount);
+    if (descendantCount > 0) {
+      let address = descendantAddress;
+      for (let i2 = 0; i2 < descendantCount; i2++) {
+        result[i2] = unmarshalNode(this.tree, address);
+        address += SIZE_OF_NODE;
+      }
+    }
+    C._free(descendantAddress);
+    C._free(symbolsAddress);
+    return result;
+  }
+  /** Get this node's next sibling. */
+  get nextSibling() {
+    marshalNode(this);
+    C._ts_node_next_sibling_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get this node's previous sibling. */
+  get previousSibling() {
+    marshalNode(this);
+    C._ts_node_prev_sibling_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get this node's next *named* sibling.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get nextNamedSibling() {
+    marshalNode(this);
+    C._ts_node_next_named_sibling_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get this node's previous *named* sibling.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get previousNamedSibling() {
+    marshalNode(this);
+    C._ts_node_prev_named_sibling_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the node's number of descendants, including one for the node itself. */
+  get descendantCount() {
+    marshalNode(this);
+    return C._ts_node_descendant_count_wasm(this.tree[0]);
+  }
+  /**
+   * Get this node's immediate parent.
+   * Prefer {@link Node#childWithDescendant} for iterating over this node's ancestors.
+   */
+  get parent() {
+    marshalNode(this);
+    C._ts_node_parent_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get the node that contains `descendant`.
+   *
+   * Note that this can return `descendant` itself.
+   */
+  childWithDescendant(descendant) {
+    marshalNode(this);
+    marshalNode(descendant, 1);
+    C._ts_node_child_with_descendant_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the smallest node within this node that spans the given byte range. */
+  descendantForIndex(start2, end = start2) {
+    if (typeof start2 !== "number" || typeof end !== "number") {
+      throw new Error("Arguments must be numbers");
+    }
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, start2, "i32");
+    C.setValue(address + SIZE_OF_INT, end, "i32");
+    C._ts_node_descendant_for_index_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the smallest named node within this node that spans the given byte range. */
+  namedDescendantForIndex(start2, end = start2) {
+    if (typeof start2 !== "number" || typeof end !== "number") {
+      throw new Error("Arguments must be numbers");
+    }
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, start2, "i32");
+    C.setValue(address + SIZE_OF_INT, end, "i32");
+    C._ts_node_named_descendant_for_index_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the smallest node within this node that spans the given point range. */
+  descendantForPosition(start2, end = start2) {
+    if (!isPoint(start2) || !isPoint(end)) {
+      throw new Error("Arguments must be {row, column} objects");
+    }
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    marshalPoint(address, start2);
+    marshalPoint(address + SIZE_OF_POINT, end);
+    C._ts_node_descendant_for_position_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the smallest named node within this node that spans the given point range. */
+  namedDescendantForPosition(start2, end = start2) {
+    if (!isPoint(start2) || !isPoint(end)) {
+      throw new Error("Arguments must be {row, column} objects");
+    }
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    marshalPoint(address, start2);
+    marshalPoint(address + SIZE_OF_POINT, end);
+    C._ts_node_named_descendant_for_position_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Create a new {@link TreeCursor} starting from this node.
+   *
+   * Note that the given node is considered the root of the cursor,
+   * and the cursor cannot walk outside this node.
+   */
+  walk() {
+    marshalNode(this);
+    C._ts_tree_cursor_new_wasm(this.tree[0]);
+    return new TreeCursor(INTERNAL, this.tree);
+  }
+  /**
+   * Edit this node to keep it in-sync with source code that has been edited.
+   *
+   * This function is only rarely needed. When you edit a syntax tree with
+   * the {@link Tree#edit} method, all of the nodes that you retrieve from
+   * the tree afterward will already reflect the edit. You only need to
+   * use {@link Node#edit} when you have a specific {@link Node} instance that
+   * you want to keep and continue to use after an edit.
+   */
+  edit(edit) {
+    const { point, index } = edit.editPoint(this.startPosition, this.startIndex);
+    this.startPosition = point;
+    this.startIndex = index;
+  }
+  /** Get the S-expression representation of this node. */
+  toString() {
+    marshalNode(this);
+    const address = C._ts_node_to_string_wasm(this.tree[0]);
+    const result = C.AsciiToString(address);
+    C._free(address);
+    return result;
+  }
+};
+
+// src/marshal.ts
+function unmarshalCaptures(query, tree, address, patternIndex, result) {
+  for (let i2 = 0, n = result.length; i2 < n; i2++) {
+    const captureIndex = C.getValue(address, "i32");
+    address += SIZE_OF_INT;
+    const node = unmarshalNode(tree, address);
+    address += SIZE_OF_NODE;
+    result[i2] = { patternIndex, name: query.captureNames[captureIndex], node };
+  }
+  return address;
+}
+__name(unmarshalCaptures, "unmarshalCaptures");
+function marshalNode(node, index = 0) {
+  let address = TRANSFER_BUFFER + index * SIZE_OF_NODE;
+  C.setValue(address, node.id, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, node.startIndex, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, node.startPosition.row, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, node.startPosition.column, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, node[0], "i32");
+}
+__name(marshalNode, "marshalNode");
+function unmarshalNode(tree, address = TRANSFER_BUFFER) {
+  const id = C.getValue(address, "i32");
+  address += SIZE_OF_INT;
+  if (id === 0) return null;
+  const index = C.getValue(address, "i32");
+  address += SIZE_OF_INT;
+  const row = C.getValue(address, "i32");
+  address += SIZE_OF_INT;
+  const column = C.getValue(address, "i32");
+  address += SIZE_OF_INT;
+  const other = C.getValue(address, "i32");
+  const result = new Node(INTERNAL, {
+    id,
+    tree,
+    startIndex: index,
+    startPosition: { row, column },
+    other
+  });
+  return result;
+}
+__name(unmarshalNode, "unmarshalNode");
+function marshalTreeCursor({ handles }, address = TRANSFER_BUFFER) {
+  C.setValue(address + 0 * SIZE_OF_INT, handles[0], "i32");
+  C.setValue(address + 1 * SIZE_OF_INT, handles[1], "i32");
+  C.setValue(address + 2 * SIZE_OF_INT, handles[2], "i32");
+  C.setValue(address + 3 * SIZE_OF_INT, handles[3], "i32");
+}
+__name(marshalTreeCursor, "marshalTreeCursor");
+function unmarshalTreeCursor({ handles }) {
+  handles[0] = C.getValue(TRANSFER_BUFFER + 0 * SIZE_OF_INT, "i32");
+  handles[1] = C.getValue(TRANSFER_BUFFER + 1 * SIZE_OF_INT, "i32");
+  handles[2] = C.getValue(TRANSFER_BUFFER + 2 * SIZE_OF_INT, "i32");
+  handles[3] = C.getValue(TRANSFER_BUFFER + 3 * SIZE_OF_INT, "i32");
+}
+__name(unmarshalTreeCursor, "unmarshalTreeCursor");
+function marshalPoint(address, point) {
+  C.setValue(address, point.row, "i32");
+  C.setValue(address + SIZE_OF_INT, point.column, "i32");
+}
+__name(marshalPoint, "marshalPoint");
+function unmarshalPoint(address) {
+  const result = {
+    row: C.getValue(address, "i32") >>> 0,
+    column: C.getValue(address + SIZE_OF_INT, "i32") >>> 0
+  };
+  return result;
+}
+__name(unmarshalPoint, "unmarshalPoint");
+function marshalRange(address, range) {
+  marshalPoint(address, range.startPosition);
+  address += SIZE_OF_POINT;
+  marshalPoint(address, range.endPosition);
+  address += SIZE_OF_POINT;
+  C.setValue(address, range.startIndex, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, range.endIndex, "i32");
+  address += SIZE_OF_INT;
+}
+__name(marshalRange, "marshalRange");
+function unmarshalRange(address) {
+  const result = {};
+  result.startPosition = unmarshalPoint(address);
+  address += SIZE_OF_POINT;
+  result.endPosition = unmarshalPoint(address);
+  address += SIZE_OF_POINT;
+  result.startIndex = C.getValue(address, "i32") >>> 0;
+  address += SIZE_OF_INT;
+  result.endIndex = C.getValue(address, "i32") >>> 0;
+  return result;
+}
+__name(unmarshalRange, "unmarshalRange");
+function marshalEdit(edit, address = TRANSFER_BUFFER) {
+  marshalPoint(address, edit.startPosition);
+  address += SIZE_OF_POINT;
+  marshalPoint(address, edit.oldEndPosition);
+  address += SIZE_OF_POINT;
+  marshalPoint(address, edit.newEndPosition);
+  address += SIZE_OF_POINT;
+  C.setValue(address, edit.startIndex, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, edit.oldEndIndex, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, edit.newEndIndex, "i32");
+  address += SIZE_OF_INT;
+}
+__name(marshalEdit, "marshalEdit");
+function unmarshalLanguageMetadata(address) {
+  const major_version = C.getValue(address, "i32");
+  const minor_version = C.getValue(address += SIZE_OF_INT, "i32");
+  const patch_version = C.getValue(address += SIZE_OF_INT, "i32");
+  return { major_version, minor_version, patch_version };
+}
+__name(unmarshalLanguageMetadata, "unmarshalLanguageMetadata");
+
+// src/language.ts
+var LANGUAGE_FUNCTION_REGEX = /^tree_sitter_\w+$/;
+var Language = class _Language {
+  static {
+    __name(this, "Language");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /**
+   * A list of all node types in the language. The index of each type in this
+   * array is its node type id.
+   */
+  types;
+  /**
+   * A list of all field names in the language. The index of each field name in
+   * this array is its field id.
+   */
+  fields;
+  /** @internal */
+  constructor(internal, address) {
+    assertInternal(internal);
+    this[0] = address;
+    this.types = new Array(C._ts_language_symbol_count(this[0]));
+    for (let i2 = 0, n = this.types.length; i2 < n; i2++) {
+      if (C._ts_language_symbol_type(this[0], i2) < 2) {
+        this.types[i2] = C.UTF8ToString(C._ts_language_symbol_name(this[0], i2));
+      }
+    }
+    this.fields = new Array(C._ts_language_field_count(this[0]) + 1);
+    for (let i2 = 0, n = this.fields.length; i2 < n; i2++) {
+      const fieldName = C._ts_language_field_name_for_id(this[0], i2);
+      if (fieldName !== 0) {
+        this.fields[i2] = C.UTF8ToString(fieldName);
+      } else {
+        this.fields[i2] = null;
+      }
+    }
+  }
+  /**
+   * Gets the name of the language.
+   */
+  get name() {
+    const ptr = C._ts_language_name(this[0]);
+    if (ptr === 0) return null;
+    return C.UTF8ToString(ptr);
+  }
+  /**
+   * Gets the ABI version of the language.
+   */
+  get abiVersion() {
+    return C._ts_language_abi_version(this[0]);
+  }
+  /**
+  * Get the metadata for this language. This information is generated by the
+  * CLI, and relies on the language author providing the correct metadata in
+  * the language's `tree-sitter.json` file.
+  */
+  get metadata() {
+    C._ts_language_metadata_wasm(this[0]);
+    const length = C.getValue(TRANSFER_BUFFER, "i32");
+    if (length === 0) return null;
+    return unmarshalLanguageMetadata(TRANSFER_BUFFER + SIZE_OF_INT);
+  }
+  /**
+   * Gets the number of fields in the language.
+   */
+  get fieldCount() {
+    return this.fields.length - 1;
+  }
+  /**
+   * Gets the number of states in the language.
+   */
+  get stateCount() {
+    return C._ts_language_state_count(this[0]);
+  }
+  /**
+   * Get the field id for a field name.
+   */
+  fieldIdForName(fieldName) {
+    const result = this.fields.indexOf(fieldName);
+    return result !== -1 ? result : null;
+  }
+  /**
+   * Get the field name for a field id.
+   */
+  fieldNameForId(fieldId) {
+    return this.fields[fieldId] ?? null;
+  }
+  /**
+   * Get the node type id for a node type name.
+   */
+  idForNodeType(type, named) {
+    const typeLength = C.lengthBytesUTF8(type);
+    const typeAddress = C._malloc(typeLength + 1);
+    C.stringToUTF8(type, typeAddress, typeLength + 1);
+    const result = C._ts_language_symbol_for_name(this[0], typeAddress, typeLength, named ? 1 : 0);
+    C._free(typeAddress);
+    return result || null;
+  }
+  /**
+   * Gets the number of node types in the language.
+   */
+  get nodeTypeCount() {
+    return C._ts_language_symbol_count(this[0]);
+  }
+  /**
+   * Get the node type name for a node type id.
+   */
+  nodeTypeForId(typeId) {
+    const name2 = C._ts_language_symbol_name(this[0], typeId);
+    return name2 ? C.UTF8ToString(name2) : null;
+  }
+  /**
+   * Check if a node type is named.
+   *
+   * @see {@link https://tree-sitter.github.io/tree-sitter/using-parsers/2-basic-parsing.html#named-vs-anonymous-nodes}
+   */
+  nodeTypeIsNamed(typeId) {
+    return C._ts_language_type_is_named_wasm(this[0], typeId) ? true : false;
+  }
+  /**
+   * Check if a node type is visible.
+   */
+  nodeTypeIsVisible(typeId) {
+    return C._ts_language_type_is_visible_wasm(this[0], typeId) ? true : false;
+  }
+  /**
+   * Get the supertypes ids of this language.
+   *
+   * @see {@link https://tree-sitter.github.io/tree-sitter/using-parsers/6-static-node-types.html?highlight=supertype#supertype-nodes}
+   */
+  get supertypes() {
+    C._ts_language_supertypes_wasm(this[0]);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = C.getValue(address, "i16");
+        address += SIZE_OF_SHORT;
+      }
+    }
+    return result;
+  }
+  /**
+   * Get the subtype ids for a given supertype node id.
+   */
+  subtypes(supertype) {
+    C._ts_language_subtypes_wasm(this[0], supertype);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = C.getValue(address, "i16");
+        address += SIZE_OF_SHORT;
+      }
+    }
+    return result;
+  }
+  /**
+   * Get the next state id for a given state id and node type id.
+   */
+  nextState(stateId, typeId) {
+    return C._ts_language_next_state(this[0], stateId, typeId);
+  }
+  /**
+   * Create a new lookahead iterator for this language and parse state.
+   *
+   * This returns `null` if state is invalid for this language.
+   *
+   * Iterating {@link LookaheadIterator} will yield valid symbols in the given
+   * parse state. A newly created iterator is not positioned on a symbol, so
+   * {@link LookaheadIterator#currentType} returns `null` until the first
+   * iteration step.
+   *
+   * Lookahead iterators can be useful for generating suggestions and improving
+   * syntax error diagnostics. To get symbols valid in an `ERROR` node, use the
+   * lookahead iterator on its first leaf node state. For `MISSING` nodes, a
+   * lookahead iterator created on the previous non-extra leaf node may be
+   * appropriate.
+   */
+  lookaheadIterator(stateId) {
+    const address = C._ts_lookahead_iterator_new(this[0], stateId);
+    if (address) return new LookaheadIterator(INTERNAL, address, this);
+    return null;
+  }
+  /**
+   * Load a language from a WebAssembly module.
+   * The module can be provided as a path to a file, a `URL` to a file, or as a
+   * buffer.
+   */
+  static async load(input) {
+    let binary2;
+    if (input instanceof Uint8Array) {
+      binary2 = input;
+    } else if (globalThis.process?.versions.node) {
+      const fs2 = await import('fs/promises');
+      binary2 = await fs2.readFile(input);
+    } else {
+      const response = await fetch(input);
+      if (!response.ok) {
+        const body2 = await response.text();
+        throw new Error(`Language.load failed with status ${response.status}.
+
+${body2}`);
+      }
+      const retryResp = response.clone();
+      try {
+        binary2 = await WebAssembly.compileStreaming(response);
+      } catch (reason) {
+        console.error("wasm streaming compile failed:", reason);
+        console.error("falling back to ArrayBuffer instantiation");
+        binary2 = new Uint8Array(await retryResp.arrayBuffer());
+      }
+    }
+    const mod = await C.loadWebAssemblyModule(binary2, { loadAsync: true });
+    return _Language.loadFromWasmExports(mod, { sync: false });
+  }
+  static loadFromWasmExports(mod, { sync }) {
+    const symbolNames = Object.keys(mod);
+    const functionName = symbolNames.find((key) => LANGUAGE_FUNCTION_REGEX.test(key) && !key.includes("external_scanner_"));
+    if (!functionName) {
+      console.log(`Couldn't find language function in Wasm file. Symbols:
+${JSON.stringify(symbolNames, null, 2)}`);
+      throw new Error(`Language.${sync ? "loadSync" : "load"} failed: no language function found in Wasm file`);
+    }
+    const languageAddress = mod[functionName]();
+    return new _Language(INTERNAL, languageAddress);
+  }
+  /**
+   * Load a language synchronously from a pre-compiled WebAssembly module.
+   * Use this when the host environment provides a `WebAssembly.Module` directly.
+   */
+  static loadSync(wasmModule) {
+    const mod = C.loadWebAssemblyModule(wasmModule, { loadAsync: false });
+    return _Language.loadFromWasmExports(mod, { sync: true });
+  }
+};
+
+// lib/web-tree-sitter.mjs
+async function Module2(moduleArg = {}) {
+  var moduleRtn;
+  var Module = moduleArg;
+  var ENVIRONMENT_IS_WEB = typeof window == "object";
+  var ENVIRONMENT_IS_WORKER = typeof WorkerGlobalScope != "undefined";
+  var ENVIRONMENT_IS_NODE = typeof process == "object" && process.versions?.node && process.type != "renderer";
+  if (ENVIRONMENT_IS_NODE) {
+    const { createRequire } = await import('module');
+    var require = createRequire(import.meta.url);
+  }
+  Module.currentQueryProgressCallback = null;
+  Module.currentProgressCallback = null;
+  Module.currentLogCallback = null;
+  Module.currentParseCallback = null;
+  var arguments_ = [];
+  var thisProgram = "./this.program";
+  var quit_ = /* @__PURE__ */ __name((status, toThrow) => {
+    throw toThrow;
+  }, "quit_");
+  var _scriptName = import.meta.url;
+  var scriptDirectory = "";
+  function locateFile(path) {
+    if (Module["locateFile"]) {
+      return Module["locateFile"](path, scriptDirectory);
+    }
+    return scriptDirectory + path;
+  }
+  __name(locateFile, "locateFile");
+  var readAsync, readBinary;
+  if (ENVIRONMENT_IS_NODE) {
+    var fs = require("fs");
+    if (_scriptName.startsWith("file:")) {
+      scriptDirectory = require("path").dirname(require("url").fileURLToPath(_scriptName)) + "/";
+    }
+    readBinary = /* @__PURE__ */ __name((filename) => {
+      filename = isFileURI(filename) ? new URL(filename) : filename;
+      var ret = fs.readFileSync(filename);
+      return ret;
+    }, "readBinary");
+    readAsync = /* @__PURE__ */ __name(async (filename, binary2 = true) => {
+      filename = isFileURI(filename) ? new URL(filename) : filename;
+      var ret = fs.readFileSync(filename, binary2 ? void 0 : "utf8");
+      return ret;
+    }, "readAsync");
+    if (process.argv.length > 1) {
+      thisProgram = process.argv[1].replace(/\\/g, "/");
+    }
+    arguments_ = process.argv.slice(2);
+    quit_ = /* @__PURE__ */ __name((status, toThrow) => {
+      process.exitCode = status;
+      throw toThrow;
+    }, "quit_");
+  } else if (ENVIRONMENT_IS_WEB || ENVIRONMENT_IS_WORKER) {
+    try {
+      scriptDirectory = new URL(".", _scriptName).href;
+    } catch {
+    }
+    {
+      if (ENVIRONMENT_IS_WORKER) {
+        readBinary = /* @__PURE__ */ __name((url) => {
+          var xhr = new XMLHttpRequest();
+          xhr.open("GET", url, false);
+          xhr.responseType = "arraybuffer";
+          xhr.send(null);
+          return new Uint8Array(
+            /** @type{!ArrayBuffer} */
+            xhr.response
+          );
+        }, "readBinary");
+      }
+      readAsync = /* @__PURE__ */ __name(async (url) => {
+        if (isFileURI(url)) {
+          return new Promise((resolve, reject) => {
+            var xhr = new XMLHttpRequest();
+            xhr.open("GET", url, true);
+            xhr.responseType = "arraybuffer";
+            xhr.onload = () => {
+              if (xhr.status == 200 || xhr.status == 0 && xhr.response) {
+                resolve(xhr.response);
+                return;
+              }
+              reject(xhr.status);
+            };
+            xhr.onerror = reject;
+            xhr.send(null);
+          });
+        }
+        var response = await fetch(url, {
+          credentials: "same-origin"
+        });
+        if (response.ok) {
+          return response.arrayBuffer();
+        }
+        throw new Error(response.status + " : " + response.url);
+      }, "readAsync");
+    }
+  } else ;
+  var out = console.log.bind(console);
+  var err = console.error.bind(console);
+  var dynamicLibraries = [];
+  var wasmBinary;
+  var ABORT = false;
+  var EXITSTATUS;
+  var isFileURI = /* @__PURE__ */ __name((filename) => filename.startsWith("file://"), "isFileURI");
+  var readyPromiseResolve, readyPromiseReject;
+  var wasmMemory;
+  var HEAP8, HEAPU8, HEAPU16, HEAPU32;
+  var HEAP_DATA_VIEW;
+  var runtimeInitialized = false;
+  function updateMemoryViews() {
+    var b = wasmMemory.buffer;
+    Module["HEAP8"] = HEAP8 = new Int8Array(b);
+    Module["HEAP16"] = new Int16Array(b);
+    Module["HEAPU8"] = HEAPU8 = new Uint8Array(b);
+    Module["HEAPU16"] = HEAPU16 = new Uint16Array(b);
+    Module["HEAP32"] = new Int32Array(b);
+    Module["HEAPU32"] = HEAPU32 = new Uint32Array(b);
+    Module["HEAPF32"] = new Float32Array(b);
+    Module["HEAPF64"] = new Float64Array(b);
+    Module["HEAP64"] = new BigInt64Array(b);
+    Module["HEAPU64"] = new BigUint64Array(b);
+    Module["HEAP_DATA_VIEW"] = HEAP_DATA_VIEW = new DataView(b);
+    LE_HEAP_UPDATE();
+  }
+  __name(updateMemoryViews, "updateMemoryViews");
+  function initMemory() {
+    if (Module["wasmMemory"]) {
+      wasmMemory = Module["wasmMemory"];
+    } else {
+      var INITIAL_MEMORY = Module["INITIAL_MEMORY"] || 33554432;
+      wasmMemory = new WebAssembly.Memory({
+        "initial": INITIAL_MEMORY / 65536,
+        // In theory we should not need to emit the maximum if we want "unlimited"
+        // or 4GB of memory, but VMs error on that atm, see
+        // https://github.com/emscripten-core/emscripten/issues/14130
+        // And in the pthreads case we definitely need to emit a maximum. So
+        // always emit one.
+        "maximum": 32768
+      });
+    }
+    updateMemoryViews();
+  }
+  __name(initMemory, "initMemory");
+  var __RELOC_FUNCS__ = [];
+  function preRun() {
+    if (Module["preRun"]) {
+      if (typeof Module["preRun"] == "function") Module["preRun"] = [Module["preRun"]];
+      while (Module["preRun"].length) {
+        addOnPreRun(Module["preRun"].shift());
+      }
+    }
+    callRuntimeCallbacks(onPreRuns);
+  }
+  __name(preRun, "preRun");
+  function initRuntime() {
+    runtimeInitialized = true;
+    callRuntimeCallbacks(__RELOC_FUNCS__);
+    wasmExports["__wasm_call_ctors"]();
+    callRuntimeCallbacks(onPostCtors);
+  }
+  __name(initRuntime, "initRuntime");
+  function preMain() {
+  }
+  __name(preMain, "preMain");
+  function postRun() {
+    if (Module["postRun"]) {
+      if (typeof Module["postRun"] == "function") Module["postRun"] = [Module["postRun"]];
+      while (Module["postRun"].length) {
+        addOnPostRun(Module["postRun"].shift());
+      }
+    }
+    callRuntimeCallbacks(onPostRuns);
+  }
+  __name(postRun, "postRun");
+  function abort(what) {
+    Module["onAbort"]?.(what);
+    what = "Aborted(" + what + ")";
+    err(what);
+    ABORT = true;
+    what += ". Build with -sASSERTIONS for more info.";
+    var e = new WebAssembly.RuntimeError(what);
+    readyPromiseReject?.(e);
+    throw e;
+  }
+  __name(abort, "abort");
+  var wasmBinaryFile;
+  function findWasmBinary() {
+    if (Module["locateFile"]) {
+      return locateFile("web-tree-sitter.wasm");
+    }
+    return new URL("web-tree-sitter.wasm", import.meta.url).href;
+  }
+  __name(findWasmBinary, "findWasmBinary");
+  function getBinarySync(file) {
+    if (file == wasmBinaryFile && wasmBinary) {
+      return new Uint8Array(wasmBinary);
+    }
+    if (readBinary) {
+      return readBinary(file);
+    }
+    throw "both async and sync fetching of the wasm failed";
+  }
+  __name(getBinarySync, "getBinarySync");
+  async function getWasmBinary(binaryFile) {
+    if (!wasmBinary) {
+      try {
+        var response = await readAsync(binaryFile);
+        return new Uint8Array(response);
+      } catch {
+      }
+    }
+    return getBinarySync(binaryFile);
+  }
+  __name(getWasmBinary, "getWasmBinary");
+  async function instantiateArrayBuffer(binaryFile, imports) {
+    try {
+      var binary2 = await getWasmBinary(binaryFile);
+      var instance2 = await WebAssembly.instantiate(binary2, imports);
+      return instance2;
+    } catch (reason) {
+      err(`failed to asynchronously prepare wasm: ${reason}`);
+      abort(reason);
+    }
+  }
+  __name(instantiateArrayBuffer, "instantiateArrayBuffer");
+  async function instantiateAsync(binary2, binaryFile, imports) {
+    if (!binary2 && !isFileURI(binaryFile) && !ENVIRONMENT_IS_NODE) {
+      try {
+        var response = fetch(binaryFile, {
+          credentials: "same-origin"
+        });
+        var instantiationResult = await WebAssembly.instantiateStreaming(response, imports);
+        return instantiationResult;
+      } catch (reason) {
+        err(`wasm streaming compile failed: ${reason}`);
+        err("falling back to ArrayBuffer instantiation");
+      }
+    }
+    return instantiateArrayBuffer(binaryFile, imports);
+  }
+  __name(instantiateAsync, "instantiateAsync");
+  function getWasmImports() {
+    return {
+      "env": wasmImports,
+      "wasi_snapshot_preview1": wasmImports,
+      "GOT.mem": new Proxy(wasmImports, GOTHandler),
+      "GOT.func": new Proxy(wasmImports, GOTHandler)
+    };
+  }
+  __name(getWasmImports, "getWasmImports");
+  async function createWasm() {
+    function receiveInstance(instance2, module2) {
+      wasmExports = instance2.exports;
+      wasmExports = relocateExports(wasmExports, 1024);
+      var metadata2 = getDylinkMetadata(module2);
+      if (metadata2.neededDynlibs) {
+        dynamicLibraries = metadata2.neededDynlibs.concat(dynamicLibraries);
+      }
+      mergeLibSymbols(wasmExports, "main");
+      LDSO.init();
+      loadDylibs();
+      __RELOC_FUNCS__.push(wasmExports["__wasm_apply_data_relocs"]);
+      assignWasmExports(wasmExports);
+      return wasmExports;
+    }
+    __name(receiveInstance, "receiveInstance");
+    function receiveInstantiationResult(result2) {
+      return receiveInstance(result2["instance"], result2["module"]);
+    }
+    __name(receiveInstantiationResult, "receiveInstantiationResult");
+    var info2 = getWasmImports();
+    if (Module["instantiateWasm"]) {
+      return new Promise((resolve, reject) => {
+        Module["instantiateWasm"](info2, (mod, inst) => {
+          resolve(receiveInstance(mod, inst));
+        });
+      });
+    }
+    wasmBinaryFile ??= findWasmBinary();
+    var result = await instantiateAsync(wasmBinary, wasmBinaryFile, info2);
+    var exports = receiveInstantiationResult(result);
+    return exports;
+  }
+  __name(createWasm, "createWasm");
+  class ExitStatus {
+    static {
+      __name(this, "ExitStatus");
+    }
+    name = "ExitStatus";
+    constructor(status) {
+      this.message = `Program terminated with exit(${status})`;
+      this.status = status;
+    }
+  }
+  var GOT = {};
+  var currentModuleWeakSymbols = /* @__PURE__ */ new Set([]);
+  var GOTHandler = {
+    get(obj, symName) {
+      var rtn = GOT[symName];
+      if (!rtn) {
+        rtn = GOT[symName] = new WebAssembly.Global({
+          "value": "i32",
+          "mutable": true
+        });
+      }
+      if (!currentModuleWeakSymbols.has(symName)) {
+        rtn.required = true;
+      }
+      return rtn;
+    }
+  };
+  var LE_HEAP_LOAD_F32 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getFloat32(byteOffset, true), "LE_HEAP_LOAD_F32");
+  var LE_HEAP_LOAD_F64 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getFloat64(byteOffset, true), "LE_HEAP_LOAD_F64");
+  var LE_HEAP_LOAD_I16 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getInt16(byteOffset, true), "LE_HEAP_LOAD_I16");
+  var LE_HEAP_LOAD_I32 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getInt32(byteOffset, true), "LE_HEAP_LOAD_I32");
+  var LE_HEAP_LOAD_I64 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getBigInt64(byteOffset, true), "LE_HEAP_LOAD_I64");
+  var LE_HEAP_LOAD_U32 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getUint32(byteOffset, true), "LE_HEAP_LOAD_U32");
+  var LE_HEAP_STORE_F32 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setFloat32(byteOffset, value, true), "LE_HEAP_STORE_F32");
+  var LE_HEAP_STORE_F64 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setFloat64(byteOffset, value, true), "LE_HEAP_STORE_F64");
+  var LE_HEAP_STORE_I16 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setInt16(byteOffset, value, true), "LE_HEAP_STORE_I16");
+  var LE_HEAP_STORE_I32 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setInt32(byteOffset, value, true), "LE_HEAP_STORE_I32");
+  var LE_HEAP_STORE_I64 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setBigInt64(byteOffset, value, true), "LE_HEAP_STORE_I64");
+  var LE_HEAP_STORE_U32 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setUint32(byteOffset, value, true), "LE_HEAP_STORE_U32");
+  var callRuntimeCallbacks = /* @__PURE__ */ __name((callbacks) => {
+    while (callbacks.length > 0) {
+      callbacks.shift()(Module);
+    }
+  }, "callRuntimeCallbacks");
+  var onPostRuns = [];
+  var addOnPostRun = /* @__PURE__ */ __name((cb) => onPostRuns.push(cb), "addOnPostRun");
+  var onPreRuns = [];
+  var addOnPreRun = /* @__PURE__ */ __name((cb) => onPreRuns.push(cb), "addOnPreRun");
+  var UTF8Decoder = typeof TextDecoder != "undefined" ? new TextDecoder() : void 0;
+  var findStringEnd = /* @__PURE__ */ __name((heapOrArray, idx, maxBytesToRead, ignoreNul) => {
+    var maxIdx = idx + maxBytesToRead;
+    if (ignoreNul) return maxIdx;
+    while (heapOrArray[idx] && !(idx >= maxIdx)) ++idx;
+    return idx;
+  }, "findStringEnd");
+  var UTF8ArrayToString = /* @__PURE__ */ __name((heapOrArray, idx = 0, maxBytesToRead, ignoreNul) => {
+    var endPtr = findStringEnd(heapOrArray, idx, maxBytesToRead, ignoreNul);
+    if (endPtr - idx > 16 && heapOrArray.buffer && UTF8Decoder) {
+      return UTF8Decoder.decode(heapOrArray.subarray(idx, endPtr));
+    }
+    var str = "";
+    while (idx < endPtr) {
+      var u0 = heapOrArray[idx++];
+      if (!(u0 & 128)) {
+        str += String.fromCharCode(u0);
+        continue;
+      }
+      var u1 = heapOrArray[idx++] & 63;
+      if ((u0 & 224) == 192) {
+        str += String.fromCharCode((u0 & 31) << 6 | u1);
+        continue;
+      }
+      var u2 = heapOrArray[idx++] & 63;
+      if ((u0 & 240) == 224) {
+        u0 = (u0 & 15) << 12 | u1 << 6 | u2;
+      } else {
+        u0 = (u0 & 7) << 18 | u1 << 12 | u2 << 6 | heapOrArray[idx++] & 63;
+      }
+      if (u0 < 65536) {
+        str += String.fromCharCode(u0);
+      } else {
+        var ch = u0 - 65536;
+        str += String.fromCharCode(55296 | ch >> 10, 56320 | ch & 1023);
+      }
+    }
+    return str;
+  }, "UTF8ArrayToString");
+  var getDylinkMetadata = /* @__PURE__ */ __name((binary2) => {
+    var offset = 0;
+    var end = 0;
+    function getU8() {
+      return binary2[offset++];
+    }
+    __name(getU8, "getU8");
+    function getLEB() {
+      var ret = 0;
+      var mul = 1;
+      while (1) {
+        var byte = binary2[offset++];
+        ret += (byte & 127) * mul;
+        mul *= 128;
+        if (!(byte & 128)) break;
+      }
+      return ret;
+    }
+    __name(getLEB, "getLEB");
+    function getString() {
+      var len = getLEB();
+      offset += len;
+      return UTF8ArrayToString(binary2, offset - len, len);
+    }
+    __name(getString, "getString");
+    function getStringList() {
+      var count2 = getLEB();
+      var rtn = [];
+      while (count2--) rtn.push(getString());
+      return rtn;
+    }
+    __name(getStringList, "getStringList");
+    function failIf(condition, message) {
+      if (condition) throw new Error(message);
+    }
+    __name(failIf, "failIf");
+    if (binary2 instanceof WebAssembly.Module) {
+      var dylinkSection = WebAssembly.Module.customSections(binary2, "dylink.0");
+      failIf(dylinkSection.length === 0, "need dylink section");
+      binary2 = new Uint8Array(dylinkSection[0]);
+      end = binary2.length;
+    } else {
+      var int32View = new Uint32Array(new Uint8Array(binary2.subarray(0, 24)).buffer);
+      var magicNumberFound = int32View[0] == 1836278016 || int32View[0] == 6386541;
+      failIf(!magicNumberFound, "need to see wasm magic number");
+      failIf(binary2[8] !== 0, "need the dylink section to be first");
+      offset = 9;
+      var section_size = getLEB();
+      end = offset + section_size;
+      var name2 = getString();
+      failIf(name2 !== "dylink.0");
+    }
+    var customSection = {
+      neededDynlibs: [],
+      tlsExports: /* @__PURE__ */ new Set(),
+      weakImports: /* @__PURE__ */ new Set(),
+      runtimePaths: []
+    };
+    var WASM_DYLINK_MEM_INFO = 1;
+    var WASM_DYLINK_NEEDED = 2;
+    var WASM_DYLINK_EXPORT_INFO = 3;
+    var WASM_DYLINK_IMPORT_INFO = 4;
+    var WASM_DYLINK_RUNTIME_PATH = 5;
+    var WASM_SYMBOL_TLS = 256;
+    var WASM_SYMBOL_BINDING_MASK = 3;
+    var WASM_SYMBOL_BINDING_WEAK = 1;
+    while (offset < end) {
+      var subsectionType = getU8();
+      var subsectionSize = getLEB();
+      if (subsectionType === WASM_DYLINK_MEM_INFO) {
+        customSection.memorySize = getLEB();
+        customSection.memoryAlign = getLEB();
+        customSection.tableSize = getLEB();
+        customSection.tableAlign = getLEB();
+      } else if (subsectionType === WASM_DYLINK_NEEDED) {
+        customSection.neededDynlibs = getStringList();
+      } else if (subsectionType === WASM_DYLINK_EXPORT_INFO) {
+        var count = getLEB();
+        while (count--) {
+          var symname = getString();
+          var flags2 = getLEB();
+          if (flags2 & WASM_SYMBOL_TLS) {
+            customSection.tlsExports.add(symname);
+          }
+        }
+      } else if (subsectionType === WASM_DYLINK_IMPORT_INFO) {
+        var count = getLEB();
+        while (count--) {
+          getString();
+          var symname = getString();
+          var flags2 = getLEB();
+          if ((flags2 & WASM_SYMBOL_BINDING_MASK) == WASM_SYMBOL_BINDING_WEAK) {
+            customSection.weakImports.add(symname);
+          }
+        }
+      } else if (subsectionType === WASM_DYLINK_RUNTIME_PATH) {
+        customSection.runtimePaths = getStringList();
+      } else {
+        offset += subsectionSize;
+      }
+    }
+    return customSection;
+  }, "getDylinkMetadata");
+  function getValue(ptr, type = "i8") {
+    if (type.endsWith("*")) type = "*";
+    switch (type) {
+      case "i1":
+        return HEAP8[ptr];
+      case "i8":
+        return HEAP8[ptr];
+      case "i16":
+        return LE_HEAP_LOAD_I16((ptr >> 1) * 2);
+      case "i32":
+        return LE_HEAP_LOAD_I32((ptr >> 2) * 4);
+      case "i64":
+        return LE_HEAP_LOAD_I64((ptr >> 3) * 8);
+      case "float":
+        return LE_HEAP_LOAD_F32((ptr >> 2) * 4);
+      case "double":
+        return LE_HEAP_LOAD_F64((ptr >> 3) * 8);
+      case "*":
+        return LE_HEAP_LOAD_U32((ptr >> 2) * 4);
+      default:
+        abort(`invalid type for getValue: ${type}`);
+    }
+  }
+  __name(getValue, "getValue");
+  var newDSO = /* @__PURE__ */ __name((name2, handle2, syms) => {
+    var dso = {
+      refcount: Infinity,
+      name: name2,
+      exports: syms,
+      global: true
+    };
+    LDSO.loadedLibsByName[name2] = dso;
+    if (handle2 != void 0) {
+      LDSO.loadedLibsByHandle[handle2] = dso;
+    }
+    return dso;
+  }, "newDSO");
+  var LDSO = {
+    loadedLibsByName: {},
+    loadedLibsByHandle: {},
+    init() {
+      newDSO("__main__", 0, wasmImports);
+    }
+  };
+  var ___heap_base = 82240;
+  var alignMemory = /* @__PURE__ */ __name((size, alignment) => Math.ceil(size / alignment) * alignment, "alignMemory");
+  var getMemory = /* @__PURE__ */ __name((size) => {
+    if (runtimeInitialized) {
+      return _calloc(size, 1);
+    }
+    var ret = ___heap_base;
+    var end = ret + alignMemory(size, 16);
+    ___heap_base = end;
+    GOT["__heap_base"].value = end;
+    return ret;
+  }, "getMemory");
+  var isInternalSym = /* @__PURE__ */ __name((symName) => ["__cpp_exception", "__c_longjmp", "__wasm_apply_data_relocs", "__dso_handle", "__tls_size", "__tls_align", "__set_stack_limits", "_emscripten_tls_init", "__wasm_init_tls", "__wasm_call_ctors", "__start_em_asm", "__stop_em_asm", "__start_em_js", "__stop_em_js"].includes(symName) || symName.startsWith("__em_js__"), "isInternalSym");
+  var uleb128EncodeWithLen = /* @__PURE__ */ __name((arr) => {
+    const n = arr.length;
+    return [n % 128 | 128, n >> 7, ...arr];
+  }, "uleb128EncodeWithLen");
+  var wasmTypeCodes = {
+    "i": 127,
+    // i32
+    "p": 127,
+    // i32
+    "j": 126,
+    // i64
+    "f": 125,
+    // f32
+    "d": 124,
+    // f64
+    "e": 111
+  };
+  var generateTypePack = /* @__PURE__ */ __name((types) => uleb128EncodeWithLen(Array.from(types, (type) => {
+    var code = wasmTypeCodes[type];
+    return code;
+  })), "generateTypePack");
+  var convertJsFunctionToWasm = /* @__PURE__ */ __name((func2, sig) => {
+    var bytes = Uint8Array.of(
+      0,
+      97,
+      115,
+      109,
+      // magic ("\0asm")
+      1,
+      0,
+      0,
+      0,
+      // version: 1
+      1,
+      ...uleb128EncodeWithLen([
+        1,
+        // count: 1
+        96,
+        // param types
+        ...generateTypePack(sig.slice(1)),
+        // return types (for now only supporting [] if `void` and single [T] otherwise)
+        ...generateTypePack(sig[0] === "v" ? "" : sig[0])
+      ]),
+      // The rest of the module is static
+      2,
+      7,
+      // import section
+      // (import "e" "f" (func 0 (type 0)))
+      1,
+      1,
+      101,
+      1,
+      102,
+      0,
+      0,
+      7,
+      5,
+      // export section
+      // (export "f" (func 0 (type 0)))
+      1,
+      1,
+      102,
+      0,
+      0
+    );
+    var module2 = new WebAssembly.Module(bytes);
+    var instance2 = new WebAssembly.Instance(module2, {
+      "e": {
+        "f": func2
+      }
+    });
+    var wrappedFunc = instance2.exports["f"];
+    return wrappedFunc;
+  }, "convertJsFunctionToWasm");
+  var wasmTableMirror = [];
+  var wasmTable = new WebAssembly.Table({
+    "initial": 31,
+    "element": "anyfunc"
+  });
+  var getWasmTableEntry = /* @__PURE__ */ __name((funcPtr) => {
+    var func2 = wasmTableMirror[funcPtr];
+    if (!func2) {
+      wasmTableMirror[funcPtr] = func2 = wasmTable.get(funcPtr);
+    }
+    return func2;
+  }, "getWasmTableEntry");
+  var updateTableMap = /* @__PURE__ */ __name((offset, count) => {
+    if (functionsInTableMap) {
+      for (var i2 = offset; i2 < offset + count; i2++) {
+        var item = getWasmTableEntry(i2);
+        if (item) {
+          functionsInTableMap.set(item, i2);
+        }
+      }
+    }
+  }, "updateTableMap");
+  var functionsInTableMap;
+  var getFunctionAddress = /* @__PURE__ */ __name((func2) => {
+    if (!functionsInTableMap) {
+      functionsInTableMap = /* @__PURE__ */ new WeakMap();
+      updateTableMap(0, wasmTable.length);
+    }
+    return functionsInTableMap.get(func2) || 0;
+  }, "getFunctionAddress");
+  var freeTableIndexes = [];
+  var getEmptyTableSlot = /* @__PURE__ */ __name(() => {
+    if (freeTableIndexes.length) {
+      return freeTableIndexes.pop();
+    }
+    return wasmTable["grow"](1);
+  }, "getEmptyTableSlot");
+  var setWasmTableEntry = /* @__PURE__ */ __name((idx, func2) => {
+    wasmTable.set(idx, func2);
+    wasmTableMirror[idx] = wasmTable.get(idx);
+  }, "setWasmTableEntry");
+  var addFunction = /* @__PURE__ */ __name((func2, sig) => {
+    var rtn = getFunctionAddress(func2);
+    if (rtn) {
+      return rtn;
+    }
+    var ret = getEmptyTableSlot();
+    try {
+      setWasmTableEntry(ret, func2);
+    } catch (err2) {
+      if (!(err2 instanceof TypeError)) {
+        throw err2;
+      }
+      var wrapped = convertJsFunctionToWasm(func2, sig);
+      setWasmTableEntry(ret, wrapped);
+    }
+    functionsInTableMap.set(func2, ret);
+    return ret;
+  }, "addFunction");
+  var updateGOT = /* @__PURE__ */ __name((exports, replace) => {
+    for (var symName in exports) {
+      if (isInternalSym(symName)) {
+        continue;
+      }
+      var value = exports[symName];
+      GOT[symName] ||= new WebAssembly.Global({
+        "value": "i32",
+        "mutable": true
+      });
+      if (replace || GOT[symName].value == 0) {
+        if (typeof value == "function") {
+          GOT[symName].value = addFunction(value);
+        } else if (typeof value == "number") {
+          GOT[symName].value = value;
+        } else {
+          err(`unhandled export type for '${symName}': ${typeof value}`);
+        }
+      }
+    }
+  }, "updateGOT");
+  var relocateExports = /* @__PURE__ */ __name((exports, memoryBase2, replace) => {
+    var relocated = {};
+    for (var e in exports) {
+      var value = exports[e];
+      if (typeof value == "object") {
+        value = value.value;
+      }
+      if (typeof value == "number") {
+        value += memoryBase2;
+      }
+      relocated[e] = value;
+    }
+    updateGOT(relocated, replace);
+    return relocated;
+  }, "relocateExports");
+  var isSymbolDefined = /* @__PURE__ */ __name((symName) => {
+    var existing = wasmImports[symName];
+    if (!existing || existing.stub) {
+      return false;
+    }
+    return true;
+  }, "isSymbolDefined");
+  var dynCall = /* @__PURE__ */ __name((sig, ptr, args2 = [], promising = false) => {
+    var func2 = getWasmTableEntry(ptr);
+    var rtn = func2(...args2);
+    function convert(rtn2) {
+      return rtn2;
+    }
+    __name(convert, "convert");
+    return convert(rtn);
+  }, "dynCall");
+  var stackSave = /* @__PURE__ */ __name(() => _emscripten_stack_get_current(), "stackSave");
+  var stackRestore = /* @__PURE__ */ __name((val) => __emscripten_stack_restore(val), "stackRestore");
+  var createInvokeFunction = /* @__PURE__ */ __name((sig) => (ptr, ...args2) => {
+    var sp = stackSave();
+    try {
+      return dynCall(sig, ptr, args2);
+    } catch (e) {
+      stackRestore(sp);
+      if (e !== e + 0) throw e;
+      _setThrew(1, 0);
+      if (sig[0] == "j") return 0n;
+    }
+  }, "createInvokeFunction");
+  var resolveGlobalSymbol = /* @__PURE__ */ __name((symName, direct = false) => {
+    var sym;
+    if (isSymbolDefined(symName)) {
+      sym = wasmImports[symName];
+    } else if (symName.startsWith("invoke_")) {
+      sym = wasmImports[symName] = createInvokeFunction(symName.split("_")[1]);
+    }
+    return {
+      sym,
+      name: symName
+    };
+  }, "resolveGlobalSymbol");
+  var onPostCtors = [];
+  var addOnPostCtor = /* @__PURE__ */ __name((cb) => onPostCtors.push(cb), "addOnPostCtor");
+  var UTF8ToString = /* @__PURE__ */ __name((ptr, maxBytesToRead, ignoreNul) => ptr ? UTF8ArrayToString(HEAPU8, ptr, maxBytesToRead, ignoreNul) : "", "UTF8ToString");
+  var loadWebAssemblyModule = /* @__PURE__ */ __name((binary, flags, libName, localScope, handle) => {
+    var metadata = getDylinkMetadata(binary);
+    function loadModule() {
+      var memAlign = Math.pow(2, metadata.memoryAlign);
+      var memoryBase = metadata.memorySize ? alignMemory(getMemory(metadata.memorySize + memAlign), memAlign) : 0;
+      var tableBase = metadata.tableSize ? wasmTable.length : 0;
+      if (handle) {
+        HEAP8[handle + 8] = 1;
+        LE_HEAP_STORE_U32((handle + 12 >> 2) * 4, memoryBase);
+        LE_HEAP_STORE_I32((handle + 16 >> 2) * 4, metadata.memorySize);
+        LE_HEAP_STORE_U32((handle + 20 >> 2) * 4, tableBase);
+        LE_HEAP_STORE_I32((handle + 24 >> 2) * 4, metadata.tableSize);
+      }
+      if (metadata.tableSize) {
+        wasmTable.grow(metadata.tableSize);
+      }
+      var moduleExports;
+      function resolveSymbol(sym) {
+        var resolved = resolveGlobalSymbol(sym).sym;
+        if (!resolved && localScope) {
+          resolved = localScope[sym];
+        }
+        if (!resolved) {
+          resolved = moduleExports[sym];
+        }
+        return resolved;
+      }
+      __name(resolveSymbol, "resolveSymbol");
+      var proxyHandler = {
+        get(stubs, prop) {
+          switch (prop) {
+            case "__memory_base":
+              return memoryBase;
+            case "__table_base":
+              return tableBase;
+          }
+          if (prop in wasmImports && !wasmImports[prop].stub) {
+            var res = wasmImports[prop];
+            return res;
+          }
+          if (!(prop in stubs)) {
+            var resolved;
+            stubs[prop] = (...args2) => {
+              resolved ||= resolveSymbol(prop);
+              return resolved(...args2);
+            };
+          }
+          return stubs[prop];
+        }
+      };
+      var proxy = new Proxy({}, proxyHandler);
+      currentModuleWeakSymbols = metadata.weakImports;
+      var info = {
+        "GOT.mem": new Proxy({}, GOTHandler),
+        "GOT.func": new Proxy({}, GOTHandler),
+        "env": proxy,
+        "wasi_snapshot_preview1": proxy
+      };
+      function postInstantiation(module, instance) {
+        updateTableMap(tableBase, metadata.tableSize);
+        moduleExports = relocateExports(instance.exports, memoryBase);
+        if (!flags.allowUndefined) {
+          reportUndefinedSymbols();
+        }
+        function addEmAsm(addr, body) {
+          var args = [];
+          var arity = 0;
+          for (; arity < 16; arity++) {
+            if (body.indexOf("$" + arity) != -1) {
+              args.push("$" + arity);
+            } else {
+              break;
+            }
+          }
+          args = args.join(",");
+          var func = `(${args}) => { ${body} };`;
+          eval(func);
+        }
+        __name(addEmAsm, "addEmAsm");
+        if ("__start_em_asm" in moduleExports) {
+          var start = moduleExports["__start_em_asm"];
+          var stop = moduleExports["__stop_em_asm"];
+          while (start < stop) {
+            var jsString = UTF8ToString(start);
+            addEmAsm(start, jsString);
+            start = HEAPU8.indexOf(0, start) + 1;
+          }
+        }
+        function addEmJs(name, cSig, body) {
+          var jsArgs = [];
+          cSig = cSig.slice(1, -1);
+          if (cSig != "void") {
+            cSig = cSig.split(",");
+            for (var i in cSig) {
+              var jsArg = cSig[i].split(" ").pop();
+              jsArgs.push(jsArg.replace("*", ""));
+            }
+          }
+          var func = `(${jsArgs}) => ${body};`;
+          moduleExports[name] = eval(func);
+        }
+        __name(addEmJs, "addEmJs");
+        for (var name in moduleExports) {
+          if (name.startsWith("__em_js__")) {
+            var start = moduleExports[name];
+            var jsString = UTF8ToString(start);
+            var parts = jsString.split("<::>");
+            addEmJs(name.replace("__em_js__", ""), parts[0], parts[1]);
+            delete moduleExports[name];
+          }
+        }
+        var applyRelocs = moduleExports["__wasm_apply_data_relocs"];
+        if (applyRelocs) {
+          if (runtimeInitialized) {
+            applyRelocs();
+          } else {
+            __RELOC_FUNCS__.push(applyRelocs);
+          }
+        }
+        var init = moduleExports["__wasm_call_ctors"];
+        if (init) {
+          if (runtimeInitialized) {
+            init();
+          } else {
+            addOnPostCtor(init);
+          }
+        }
+        return moduleExports;
+      }
+      __name(postInstantiation, "postInstantiation");
+      if (flags.loadAsync) {
+        return (async () => {
+          var instance2;
+          if (binary instanceof WebAssembly.Module) {
+            instance2 = new WebAssembly.Instance(binary, info);
+          } else {
+            ({ module: binary, instance: instance2 } = await WebAssembly.instantiate(binary, info));
+          }
+          return postInstantiation(binary, instance2);
+        })();
+      }
+      var module = binary instanceof WebAssembly.Module ? binary : new WebAssembly.Module(binary);
+      var instance = new WebAssembly.Instance(module, info);
+      return postInstantiation(module, instance);
+    }
+    __name(loadModule, "loadModule");
+    flags = {
+      ...flags,
+      rpath: {
+        parentLibPath: libName,
+        paths: metadata.runtimePaths
+      }
+    };
+    if (flags.loadAsync) {
+      return metadata.neededDynlibs.reduce((chain, dynNeeded) => chain.then(() => loadDynamicLibrary(dynNeeded, flags, localScope)), Promise.resolve()).then(loadModule);
+    }
+    metadata.neededDynlibs.forEach((needed) => loadDynamicLibrary(needed, flags, localScope));
+    return loadModule();
+  }, "loadWebAssemblyModule");
+  var mergeLibSymbols = /* @__PURE__ */ __name((exports, libName2) => {
+    for (var [sym, exp] of Object.entries(exports)) {
+      const setImport = /* @__PURE__ */ __name((target) => {
+        if (!isSymbolDefined(target)) {
+          wasmImports[target] = exp;
+        }
+      }, "setImport");
+      setImport(sym);
+      const main_alias = "__main_argc_argv";
+      if (sym == "main") {
+        setImport(main_alias);
+      }
+      if (sym == main_alias) {
+        setImport("main");
+      }
+    }
+  }, "mergeLibSymbols");
+  var asyncLoad = /* @__PURE__ */ __name(async (url) => {
+    var arrayBuffer = await readAsync(url);
+    return new Uint8Array(arrayBuffer);
+  }, "asyncLoad");
+  function loadDynamicLibrary(libName2, flags2 = {
+    global: true,
+    nodelete: true
+  }, localScope2, handle2) {
+    var dso = LDSO.loadedLibsByName[libName2];
+    if (dso) {
+      if (!flags2.global) {
+        if (localScope2) {
+          Object.assign(localScope2, dso.exports);
+        }
+      } else if (!dso.global) {
+        dso.global = true;
+        mergeLibSymbols(dso.exports, libName2);
+      }
+      if (flags2.nodelete && dso.refcount !== Infinity) {
+        dso.refcount = Infinity;
+      }
+      dso.refcount++;
+      if (handle2) {
+        LDSO.loadedLibsByHandle[handle2] = dso;
+      }
+      return flags2.loadAsync ? Promise.resolve(true) : true;
+    }
+    dso = newDSO(libName2, handle2, "loading");
+    dso.refcount = flags2.nodelete ? Infinity : 1;
+    dso.global = flags2.global;
+    function loadLibData() {
+      if (handle2) {
+        var data = LE_HEAP_LOAD_U32((handle2 + 28 >> 2) * 4);
+        var dataSize = LE_HEAP_LOAD_U32((handle2 + 32 >> 2) * 4);
+        if (data && dataSize) {
+          var libData = HEAP8.slice(data, data + dataSize);
+          return flags2.loadAsync ? Promise.resolve(libData) : libData;
+        }
+      }
+      var libFile = locateFile(libName2);
+      if (flags2.loadAsync) {
+        return asyncLoad(libFile);
+      }
+      if (!readBinary) {
+        throw new Error(`${libFile}: file not found, and synchronous loading of external files is not available`);
+      }
+      return readBinary(libFile);
+    }
+    __name(loadLibData, "loadLibData");
+    function getExports() {
+      if (flags2.loadAsync) {
+        return loadLibData().then((libData) => loadWebAssemblyModule(libData, flags2, libName2, localScope2, handle2));
+      }
+      return loadWebAssemblyModule(loadLibData(), flags2, libName2, localScope2, handle2);
+    }
+    __name(getExports, "getExports");
+    function moduleLoaded(exports) {
+      if (dso.global) {
+        mergeLibSymbols(exports, libName2);
+      } else if (localScope2) {
+        Object.assign(localScope2, exports);
+      }
+      dso.exports = exports;
+    }
+    __name(moduleLoaded, "moduleLoaded");
+    if (flags2.loadAsync) {
+      return getExports().then((exports) => {
+        moduleLoaded(exports);
+        return true;
+      });
+    }
+    moduleLoaded(getExports());
+    return true;
+  }
+  __name(loadDynamicLibrary, "loadDynamicLibrary");
+  var reportUndefinedSymbols = /* @__PURE__ */ __name(() => {
+    for (var [symName, entry] of Object.entries(GOT)) {
+      if (entry.value == 0) {
+        var value = resolveGlobalSymbol(symName, true).sym;
+        if (!value && !entry.required) {
+          continue;
+        }
+        if (typeof value == "function") {
+          entry.value = addFunction(value, value.sig);
+        } else if (typeof value == "number") {
+          entry.value = value;
+        } else {
+          throw new Error(`bad export type for '${symName}': ${typeof value}`);
+        }
+      }
+    }
+  }, "reportUndefinedSymbols");
+  var runDependencies = 0;
+  var dependenciesFulfilled = null;
+  var removeRunDependency = /* @__PURE__ */ __name((id) => {
+    runDependencies--;
+    Module["monitorRunDependencies"]?.(runDependencies);
+    if (runDependencies == 0) {
+      if (dependenciesFulfilled) {
+        var callback = dependenciesFulfilled;
+        dependenciesFulfilled = null;
+        callback();
+      }
+    }
+  }, "removeRunDependency");
+  var addRunDependency = /* @__PURE__ */ __name((id) => {
+    runDependencies++;
+    Module["monitorRunDependencies"]?.(runDependencies);
+  }, "addRunDependency");
+  var loadDylibs = /* @__PURE__ */ __name(async () => {
+    if (!dynamicLibraries.length) {
+      reportUndefinedSymbols();
+      return;
+    }
+    addRunDependency("loadDylibs");
+    for (var lib of dynamicLibraries) {
+      await loadDynamicLibrary(lib, {
+        loadAsync: true,
+        global: true,
+        nodelete: true,
+        allowUndefined: true
+      });
+    }
+    reportUndefinedSymbols();
+    removeRunDependency("loadDylibs");
+  }, "loadDylibs");
+  var noExitRuntime = true;
+  function setValue(ptr, value, type = "i8") {
+    if (type.endsWith("*")) type = "*";
+    switch (type) {
+      case "i1":
+        HEAP8[ptr] = value;
+        break;
+      case "i8":
+        HEAP8[ptr] = value;
+        break;
+      case "i16":
+        LE_HEAP_STORE_I16((ptr >> 1) * 2, value);
+        break;
+      case "i32":
+        LE_HEAP_STORE_I32((ptr >> 2) * 4, value);
+        break;
+      case "i64":
+        LE_HEAP_STORE_I64((ptr >> 3) * 8, BigInt(value));
+        break;
+      case "float":
+        LE_HEAP_STORE_F32((ptr >> 2) * 4, value);
+        break;
+      case "double":
+        LE_HEAP_STORE_F64((ptr >> 3) * 8, value);
+        break;
+      case "*":
+        LE_HEAP_STORE_U32((ptr >> 2) * 4, value);
+        break;
+      default:
+        abort(`invalid type for setValue: ${type}`);
+    }
+  }
+  __name(setValue, "setValue");
+  var ___memory_base = new WebAssembly.Global({
+    "value": "i32",
+    "mutable": false
+  }, 1024);
+  var ___stack_high = 82240;
+  var ___stack_low = 16704;
+  var ___stack_pointer = new WebAssembly.Global({
+    "value": "i32",
+    "mutable": true
+  }, 82240);
+  var ___table_base = new WebAssembly.Global({
+    "value": "i32",
+    "mutable": false
+  }, 1);
+  var __abort_js = /* @__PURE__ */ __name(() => abort(""), "__abort_js");
+  __abort_js.sig = "v";
+  var getHeapMax = /* @__PURE__ */ __name(() => (
+    // Stay one Wasm page short of 4GB: while e.g. Chrome is able to allocate
+    // full 4GB Wasm memories, the size will wrap back to 0 bytes in Wasm side
+    // for any code that deals with heap sizes, which would require special
+    // casing all heap size related code to treat 0 specially.
+    2147483648
+  ), "getHeapMax");
+  var growMemory = /* @__PURE__ */ __name((size) => {
+    var oldHeapSize = wasmMemory.buffer.byteLength;
+    var pages = (size - oldHeapSize + 65535) / 65536 | 0;
+    try {
+      wasmMemory.grow(pages);
+      updateMemoryViews();
+      return 1;
+    } catch (e) {
+    }
+  }, "growMemory");
+  var _emscripten_resize_heap = /* @__PURE__ */ __name((requestedSize) => {
+    var oldSize = HEAPU8.length;
+    requestedSize >>>= 0;
+    var maxHeapSize = getHeapMax();
+    if (requestedSize > maxHeapSize) {
+      return false;
+    }
+    for (var cutDown = 1; cutDown <= 4; cutDown *= 2) {
+      var overGrownHeapSize = oldSize * (1 + 0.2 / cutDown);
+      overGrownHeapSize = Math.min(overGrownHeapSize, requestedSize + 100663296);
+      var newSize = Math.min(maxHeapSize, alignMemory(Math.max(requestedSize, overGrownHeapSize), 65536));
+      var replacement = growMemory(newSize);
+      if (replacement) {
+        return true;
+      }
+    }
+    return false;
+  }, "_emscripten_resize_heap");
+  _emscripten_resize_heap.sig = "ip";
+  var _fd_close = /* @__PURE__ */ __name((fd) => 52, "_fd_close");
+  _fd_close.sig = "ii";
+  var INT53_MAX = 9007199254740992;
+  var INT53_MIN = -9007199254740992;
+  var bigintToI53Checked = /* @__PURE__ */ __name((num) => num < INT53_MIN || num > INT53_MAX ? NaN : Number(num), "bigintToI53Checked");
+  function _fd_seek(fd, offset, whence, newOffset) {
+    offset = bigintToI53Checked(offset);
+    return 70;
+  }
+  __name(_fd_seek, "_fd_seek");
+  _fd_seek.sig = "iijip";
+  var printCharBuffers = [null, [], []];
+  var printChar = /* @__PURE__ */ __name((stream, curr) => {
+    var buffer = printCharBuffers[stream];
+    if (curr === 0 || curr === 10) {
+      (stream === 1 ? out : err)(UTF8ArrayToString(buffer));
+      buffer.length = 0;
+    } else {
+      buffer.push(curr);
+    }
+  }, "printChar");
+  var _fd_write = /* @__PURE__ */ __name((fd, iov, iovcnt, pnum) => {
+    var num = 0;
+    for (var i2 = 0; i2 < iovcnt; i2++) {
+      var ptr = LE_HEAP_LOAD_U32((iov >> 2) * 4);
+      var len = LE_HEAP_LOAD_U32((iov + 4 >> 2) * 4);
+      iov += 8;
+      for (var j = 0; j < len; j++) {
+        printChar(fd, HEAPU8[ptr + j]);
+      }
+      num += len;
+    }
+    LE_HEAP_STORE_U32((pnum >> 2) * 4, num);
+    return 0;
+  }, "_fd_write");
+  _fd_write.sig = "iippp";
+  function _tree_sitter_log_callback(isLexMessage, messageAddress) {
+    if (Module.currentLogCallback) {
+      const message = UTF8ToString(messageAddress);
+      Module.currentLogCallback(message, isLexMessage !== 0);
+    }
+  }
+  __name(_tree_sitter_log_callback, "_tree_sitter_log_callback");
+  function _tree_sitter_parse_callback(inputBufferAddress, index, row, column, lengthAddress) {
+    const INPUT_BUFFER_SIZE = 10 * 1024;
+    const string = Module.currentParseCallback(index, {
+      row,
+      column
+    });
+    if (typeof string === "string") {
+      setValue(lengthAddress, string.length, "i32");
+      stringToUTF16(string, inputBufferAddress, INPUT_BUFFER_SIZE);
+    } else {
+      setValue(lengthAddress, 0, "i32");
+    }
+  }
+  __name(_tree_sitter_parse_callback, "_tree_sitter_parse_callback");
+  function _tree_sitter_progress_callback(currentOffset, hasError) {
+    if (Module.currentProgressCallback) {
+      return Module.currentProgressCallback({
+        currentOffset,
+        hasError
+      });
+    }
+    return false;
+  }
+  __name(_tree_sitter_progress_callback, "_tree_sitter_progress_callback");
+  function _tree_sitter_query_progress_callback(currentOffset) {
+    if (Module.currentQueryProgressCallback) {
+      return Module.currentQueryProgressCallback({
+        currentOffset
+      });
+    }
+    return false;
+  }
+  __name(_tree_sitter_query_progress_callback, "_tree_sitter_query_progress_callback");
+  var runtimeKeepaliveCounter = 0;
+  var keepRuntimeAlive = /* @__PURE__ */ __name(() => noExitRuntime || runtimeKeepaliveCounter > 0, "keepRuntimeAlive");
+  var _proc_exit = /* @__PURE__ */ __name((code) => {
+    EXITSTATUS = code;
+    if (!keepRuntimeAlive()) {
+      Module["onExit"]?.(code);
+      ABORT = true;
+    }
+    quit_(code, new ExitStatus(code));
+  }, "_proc_exit");
+  _proc_exit.sig = "vi";
+  var exitJS = /* @__PURE__ */ __name((status, implicit) => {
+    EXITSTATUS = status;
+    _proc_exit(status);
+  }, "exitJS");
+  var handleException = /* @__PURE__ */ __name((e) => {
+    if (e instanceof ExitStatus || e == "unwind") {
+      return EXITSTATUS;
+    }
+    quit_(1, e);
+  }, "handleException");
+  var lengthBytesUTF8 = /* @__PURE__ */ __name((str) => {
+    var len = 0;
+    for (var i2 = 0; i2 < str.length; ++i2) {
+      var c = str.charCodeAt(i2);
+      if (c <= 127) {
+        len++;
+      } else if (c <= 2047) {
+        len += 2;
+      } else if (c >= 55296 && c <= 57343) {
+        len += 4;
+        ++i2;
+      } else {
+        len += 3;
+      }
+    }
+    return len;
+  }, "lengthBytesUTF8");
+  var stringToUTF8Array = /* @__PURE__ */ __name((str, heap, outIdx, maxBytesToWrite) => {
+    if (!(maxBytesToWrite > 0)) return 0;
+    var startIdx = outIdx;
+    var endIdx = outIdx + maxBytesToWrite - 1;
+    for (var i2 = 0; i2 < str.length; ++i2) {
+      var u = str.codePointAt(i2);
+      if (u <= 127) {
+        if (outIdx >= endIdx) break;
+        heap[outIdx++] = u;
+      } else if (u <= 2047) {
+        if (outIdx + 1 >= endIdx) break;
+        heap[outIdx++] = 192 | u >> 6;
+        heap[outIdx++] = 128 | u & 63;
+      } else if (u <= 65535) {
+        if (outIdx + 2 >= endIdx) break;
+        heap[outIdx++] = 224 | u >> 12;
+        heap[outIdx++] = 128 | u >> 6 & 63;
+        heap[outIdx++] = 128 | u & 63;
+      } else {
+        if (outIdx + 3 >= endIdx) break;
+        heap[outIdx++] = 240 | u >> 18;
+        heap[outIdx++] = 128 | u >> 12 & 63;
+        heap[outIdx++] = 128 | u >> 6 & 63;
+        heap[outIdx++] = 128 | u & 63;
+        i2++;
+      }
+    }
+    heap[outIdx] = 0;
+    return outIdx - startIdx;
+  }, "stringToUTF8Array");
+  var stringToUTF8 = /* @__PURE__ */ __name((str, outPtr, maxBytesToWrite) => stringToUTF8Array(str, HEAPU8, outPtr, maxBytesToWrite), "stringToUTF8");
+  var stackAlloc = /* @__PURE__ */ __name((sz) => __emscripten_stack_alloc(sz), "stackAlloc");
+  var stringToUTF8OnStack = /* @__PURE__ */ __name((str) => {
+    var size = lengthBytesUTF8(str) + 1;
+    var ret = stackAlloc(size);
+    stringToUTF8(str, ret, size);
+    return ret;
+  }, "stringToUTF8OnStack");
+  var AsciiToString = /* @__PURE__ */ __name((ptr) => {
+    var str = "";
+    while (1) {
+      var ch = HEAPU8[ptr++];
+      if (!ch) return str;
+      str += String.fromCharCode(ch);
+    }
+  }, "AsciiToString");
+  var stringToUTF16 = /* @__PURE__ */ __name((str, outPtr, maxBytesToWrite) => {
+    maxBytesToWrite ??= 2147483647;
+    if (maxBytesToWrite < 2) return 0;
+    maxBytesToWrite -= 2;
+    var startPtr = outPtr;
+    var numCharsToWrite = maxBytesToWrite < str.length * 2 ? maxBytesToWrite / 2 : str.length;
+    for (var i2 = 0; i2 < numCharsToWrite; ++i2) {
+      var codeUnit = str.charCodeAt(i2);
+      LE_HEAP_STORE_I16((outPtr >> 1) * 2, codeUnit);
+      outPtr += 2;
+    }
+    LE_HEAP_STORE_I16((outPtr >> 1) * 2, 0);
+    return outPtr - startPtr;
+  }, "stringToUTF16");
+  new Int8Array(new Int16Array([1]).buffer)[0] === 1 ? [
+    /* little endian */
+    ((x) => x),
+    ((x) => x),
+    void 0,
+    ((x) => x)
+  ] : [
+    /* big endian */
+    ((x) => x),
+    ((x) => ((x & 65280) << 8 | (x & 255) << 24) >> 16),
+    void 0,
+    ((x) => x >> 24 & 255 | x >> 8 & 65280 | (x & 65280) << 8 | (x & 255) << 24)
+  ];
+  function LE_HEAP_UPDATE() {
+    HEAPU16.unsigned = ((x) => x & 65535);
+    HEAPU32.unsigned = ((x) => x >>> 0);
+  }
+  __name(LE_HEAP_UPDATE, "LE_HEAP_UPDATE");
+  {
+    initMemory();
+    if (Module["noExitRuntime"]) noExitRuntime = Module["noExitRuntime"];
+    if (Module["print"]) out = Module["print"];
+    if (Module["printErr"]) err = Module["printErr"];
+    if (Module["dynamicLibraries"]) dynamicLibraries = Module["dynamicLibraries"];
+    if (Module["wasmBinary"]) wasmBinary = Module["wasmBinary"];
+    if (Module["arguments"]) arguments_ = Module["arguments"];
+    if (Module["thisProgram"]) thisProgram = Module["thisProgram"];
+    if (Module["preInit"]) {
+      if (typeof Module["preInit"] == "function") Module["preInit"] = [Module["preInit"]];
+      while (Module["preInit"].length > 0) {
+        Module["preInit"].shift()();
+      }
+    }
+  }
+  Module["setValue"] = setValue;
+  Module["getValue"] = getValue;
+  Module["UTF8ToString"] = UTF8ToString;
+  Module["stringToUTF8"] = stringToUTF8;
+  Module["lengthBytesUTF8"] = lengthBytesUTF8;
+  Module["AsciiToString"] = AsciiToString;
+  Module["stringToUTF16"] = stringToUTF16;
+  Module["loadWebAssemblyModule"] = loadWebAssemblyModule;
+  Module["LE_HEAP_STORE_I64"] = LE_HEAP_STORE_I64;
+  var _calloc, _setThrew, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current;
+  function assignWasmExports(wasmExports2) {
+    Module["_malloc"] = wasmExports2["malloc"];
+    Module["_calloc"] = _calloc = wasmExports2["calloc"];
+    Module["_realloc"] = wasmExports2["realloc"];
+    Module["_free"] = wasmExports2["free"];
+    Module["_ts_range_edit"] = wasmExports2["ts_range_edit"];
+    Module["_memcmp"] = wasmExports2["memcmp"];
+    Module["_ts_language_symbol_count"] = wasmExports2["ts_language_symbol_count"];
+    Module["_ts_language_state_count"] = wasmExports2["ts_language_state_count"];
+    Module["_ts_language_abi_version"] = wasmExports2["ts_language_abi_version"];
+    Module["_ts_language_name"] = wasmExports2["ts_language_name"];
+    Module["_ts_language_field_count"] = wasmExports2["ts_language_field_count"];
+    Module["_ts_language_next_state"] = wasmExports2["ts_language_next_state"];
+    Module["_ts_language_symbol_name"] = wasmExports2["ts_language_symbol_name"];
+    Module["_ts_language_symbol_for_name"] = wasmExports2["ts_language_symbol_for_name"];
+    Module["_strncmp"] = wasmExports2["strncmp"];
+    Module["_strlen"] = wasmExports2["strlen"];
+    Module["_ts_language_symbol_type"] = wasmExports2["ts_language_symbol_type"];
+    Module["_ts_language_field_name_for_id"] = wasmExports2["ts_language_field_name_for_id"];
+    Module["_ts_lookahead_iterator_new"] = wasmExports2["ts_lookahead_iterator_new"];
+    Module["_ts_lookahead_iterator_delete"] = wasmExports2["ts_lookahead_iterator_delete"];
+    Module["_ts_lookahead_iterator_reset_state"] = wasmExports2["ts_lookahead_iterator_reset_state"];
+    Module["_ts_lookahead_iterator_reset"] = wasmExports2["ts_lookahead_iterator_reset"];
+    Module["_ts_lookahead_iterator_next"] = wasmExports2["ts_lookahead_iterator_next"];
+    Module["_ts_lookahead_iterator_current_symbol"] = wasmExports2["ts_lookahead_iterator_current_symbol"];
+    Module["_ts_point_edit"] = wasmExports2["ts_point_edit"];
+    Module["_ts_parser_delete"] = wasmExports2["ts_parser_delete"];
+    Module["_ts_parser_reset"] = wasmExports2["ts_parser_reset"];
+    Module["_ts_parser_set_language"] = wasmExports2["ts_parser_set_language"];
+    Module["_ts_parser_set_included_ranges"] = wasmExports2["ts_parser_set_included_ranges"];
+    Module["_ts_query_new"] = wasmExports2["ts_query_new"];
+    Module["_ts_query_delete"] = wasmExports2["ts_query_delete"];
+    Module["_iswspace"] = wasmExports2["iswspace"];
+    Module["_iswalnum"] = wasmExports2["iswalnum"];
+    Module["_ts_query_copy"] = wasmExports2["ts_query_copy"];
+    Module["_ts_query_pattern_count"] = wasmExports2["ts_query_pattern_count"];
+    Module["_ts_query_capture_count"] = wasmExports2["ts_query_capture_count"];
+    Module["_ts_query_string_count"] = wasmExports2["ts_query_string_count"];
+    Module["_ts_query_capture_name_for_id"] = wasmExports2["ts_query_capture_name_for_id"];
+    Module["_ts_query_capture_quantifier_for_id"] = wasmExports2["ts_query_capture_quantifier_for_id"];
+    Module["_ts_query_string_value_for_id"] = wasmExports2["ts_query_string_value_for_id"];
+    Module["_ts_query_predicates_for_pattern"] = wasmExports2["ts_query_predicates_for_pattern"];
+    Module["_ts_query_start_byte_for_pattern"] = wasmExports2["ts_query_start_byte_for_pattern"];
+    Module["_ts_query_end_byte_for_pattern"] = wasmExports2["ts_query_end_byte_for_pattern"];
+    Module["_ts_query_is_pattern_rooted"] = wasmExports2["ts_query_is_pattern_rooted"];
+    Module["_ts_query_is_pattern_non_local"] = wasmExports2["ts_query_is_pattern_non_local"];
+    Module["_ts_query_is_pattern_guaranteed_at_step"] = wasmExports2["ts_query_is_pattern_guaranteed_at_step"];
+    Module["_ts_query_disable_capture"] = wasmExports2["ts_query_disable_capture"];
+    Module["_ts_query_disable_pattern"] = wasmExports2["ts_query_disable_pattern"];
+    Module["_ts_tree_copy"] = wasmExports2["ts_tree_copy"];
+    Module["_ts_tree_delete"] = wasmExports2["ts_tree_delete"];
+    Module["_ts_init"] = wasmExports2["ts_init"];
+    Module["_ts_parser_new_wasm"] = wasmExports2["ts_parser_new_wasm"];
+    Module["_ts_parser_enable_logger_wasm"] = wasmExports2["ts_parser_enable_logger_wasm"];
+    Module["_ts_parser_parse_wasm"] = wasmExports2["ts_parser_parse_wasm"];
+    Module["_ts_parser_included_ranges_wasm"] = wasmExports2["ts_parser_included_ranges_wasm"];
+    Module["_ts_language_type_is_named_wasm"] = wasmExports2["ts_language_type_is_named_wasm"];
+    Module["_ts_language_type_is_visible_wasm"] = wasmExports2["ts_language_type_is_visible_wasm"];
+    Module["_ts_language_metadata_wasm"] = wasmExports2["ts_language_metadata_wasm"];
+    Module["_ts_language_supertypes_wasm"] = wasmExports2["ts_language_supertypes_wasm"];
+    Module["_ts_language_subtypes_wasm"] = wasmExports2["ts_language_subtypes_wasm"];
+    Module["_ts_tree_root_node_wasm"] = wasmExports2["ts_tree_root_node_wasm"];
+    Module["_ts_tree_root_node_with_offset_wasm"] = wasmExports2["ts_tree_root_node_with_offset_wasm"];
+    Module["_ts_tree_edit_wasm"] = wasmExports2["ts_tree_edit_wasm"];
+    Module["_ts_tree_included_ranges_wasm"] = wasmExports2["ts_tree_included_ranges_wasm"];
+    Module["_ts_tree_get_changed_ranges_wasm"] = wasmExports2["ts_tree_get_changed_ranges_wasm"];
+    Module["_ts_tree_cursor_new_wasm"] = wasmExports2["ts_tree_cursor_new_wasm"];
+    Module["_ts_tree_cursor_copy_wasm"] = wasmExports2["ts_tree_cursor_copy_wasm"];
+    Module["_ts_tree_cursor_delete_wasm"] = wasmExports2["ts_tree_cursor_delete_wasm"];
+    Module["_ts_tree_cursor_reset_wasm"] = wasmExports2["ts_tree_cursor_reset_wasm"];
+    Module["_ts_tree_cursor_reset_to_wasm"] = wasmExports2["ts_tree_cursor_reset_to_wasm"];
+    Module["_ts_tree_cursor_goto_first_child_wasm"] = wasmExports2["ts_tree_cursor_goto_first_child_wasm"];
+    Module["_ts_tree_cursor_goto_last_child_wasm"] = wasmExports2["ts_tree_cursor_goto_last_child_wasm"];
+    Module["_ts_tree_cursor_goto_first_child_for_index_wasm"] = wasmExports2["ts_tree_cursor_goto_first_child_for_index_wasm"];
+    Module["_ts_tree_cursor_goto_first_child_for_position_wasm"] = wasmExports2["ts_tree_cursor_goto_first_child_for_position_wasm"];
+    Module["_ts_tree_cursor_goto_next_sibling_wasm"] = wasmExports2["ts_tree_cursor_goto_next_sibling_wasm"];
+    Module["_ts_tree_cursor_goto_previous_sibling_wasm"] = wasmExports2["ts_tree_cursor_goto_previous_sibling_wasm"];
+    Module["_ts_tree_cursor_goto_descendant_wasm"] = wasmExports2["ts_tree_cursor_goto_descendant_wasm"];
+    Module["_ts_tree_cursor_goto_parent_wasm"] = wasmExports2["ts_tree_cursor_goto_parent_wasm"];
+    Module["_ts_tree_cursor_current_node_type_id_wasm"] = wasmExports2["ts_tree_cursor_current_node_type_id_wasm"];
+    Module["_ts_tree_cursor_current_node_state_id_wasm"] = wasmExports2["ts_tree_cursor_current_node_state_id_wasm"];
+    Module["_ts_tree_cursor_current_node_is_named_wasm"] = wasmExports2["ts_tree_cursor_current_node_is_named_wasm"];
+    Module["_ts_tree_cursor_current_node_is_missing_wasm"] = wasmExports2["ts_tree_cursor_current_node_is_missing_wasm"];
+    Module["_ts_tree_cursor_current_node_id_wasm"] = wasmExports2["ts_tree_cursor_current_node_id_wasm"];
+    Module["_ts_tree_cursor_start_position_wasm"] = wasmExports2["ts_tree_cursor_start_position_wasm"];
+    Module["_ts_tree_cursor_end_position_wasm"] = wasmExports2["ts_tree_cursor_end_position_wasm"];
+    Module["_ts_tree_cursor_start_index_wasm"] = wasmExports2["ts_tree_cursor_start_index_wasm"];
+    Module["_ts_tree_cursor_end_index_wasm"] = wasmExports2["ts_tree_cursor_end_index_wasm"];
+    Module["_ts_tree_cursor_current_field_id_wasm"] = wasmExports2["ts_tree_cursor_current_field_id_wasm"];
+    Module["_ts_tree_cursor_current_depth_wasm"] = wasmExports2["ts_tree_cursor_current_depth_wasm"];
+    Module["_ts_tree_cursor_current_descendant_index_wasm"] = wasmExports2["ts_tree_cursor_current_descendant_index_wasm"];
+    Module["_ts_tree_cursor_current_node_wasm"] = wasmExports2["ts_tree_cursor_current_node_wasm"];
+    Module["_ts_node_symbol_wasm"] = wasmExports2["ts_node_symbol_wasm"];
+    Module["_ts_node_field_name_for_child_wasm"] = wasmExports2["ts_node_field_name_for_child_wasm"];
+    Module["_ts_node_field_name_for_named_child_wasm"] = wasmExports2["ts_node_field_name_for_named_child_wasm"];
+    Module["_ts_node_children_by_field_id_wasm"] = wasmExports2["ts_node_children_by_field_id_wasm"];
+    Module["_ts_node_first_child_for_byte_wasm"] = wasmExports2["ts_node_first_child_for_byte_wasm"];
+    Module["_ts_node_first_named_child_for_byte_wasm"] = wasmExports2["ts_node_first_named_child_for_byte_wasm"];
+    Module["_ts_node_grammar_symbol_wasm"] = wasmExports2["ts_node_grammar_symbol_wasm"];
+    Module["_ts_node_child_count_wasm"] = wasmExports2["ts_node_child_count_wasm"];
+    Module["_ts_node_named_child_count_wasm"] = wasmExports2["ts_node_named_child_count_wasm"];
+    Module["_ts_node_child_wasm"] = wasmExports2["ts_node_child_wasm"];
+    Module["_ts_node_named_child_wasm"] = wasmExports2["ts_node_named_child_wasm"];
+    Module["_ts_node_child_by_field_id_wasm"] = wasmExports2["ts_node_child_by_field_id_wasm"];
+    Module["_ts_node_next_sibling_wasm"] = wasmExports2["ts_node_next_sibling_wasm"];
+    Module["_ts_node_prev_sibling_wasm"] = wasmExports2["ts_node_prev_sibling_wasm"];
+    Module["_ts_node_next_named_sibling_wasm"] = wasmExports2["ts_node_next_named_sibling_wasm"];
+    Module["_ts_node_prev_named_sibling_wasm"] = wasmExports2["ts_node_prev_named_sibling_wasm"];
+    Module["_ts_node_descendant_count_wasm"] = wasmExports2["ts_node_descendant_count_wasm"];
+    Module["_ts_node_parent_wasm"] = wasmExports2["ts_node_parent_wasm"];
+    Module["_ts_node_child_with_descendant_wasm"] = wasmExports2["ts_node_child_with_descendant_wasm"];
+    Module["_ts_node_descendant_for_index_wasm"] = wasmExports2["ts_node_descendant_for_index_wasm"];
+    Module["_ts_node_named_descendant_for_index_wasm"] = wasmExports2["ts_node_named_descendant_for_index_wasm"];
+    Module["_ts_node_descendant_for_position_wasm"] = wasmExports2["ts_node_descendant_for_position_wasm"];
+    Module["_ts_node_named_descendant_for_position_wasm"] = wasmExports2["ts_node_named_descendant_for_position_wasm"];
+    Module["_ts_node_start_point_wasm"] = wasmExports2["ts_node_start_point_wasm"];
+    Module["_ts_node_end_point_wasm"] = wasmExports2["ts_node_end_point_wasm"];
+    Module["_ts_node_start_index_wasm"] = wasmExports2["ts_node_start_index_wasm"];
+    Module["_ts_node_end_index_wasm"] = wasmExports2["ts_node_end_index_wasm"];
+    Module["_ts_node_to_string_wasm"] = wasmExports2["ts_node_to_string_wasm"];
+    Module["_ts_node_children_wasm"] = wasmExports2["ts_node_children_wasm"];
+    Module["_ts_node_named_children_wasm"] = wasmExports2["ts_node_named_children_wasm"];
+    Module["_ts_node_descendants_of_type_wasm"] = wasmExports2["ts_node_descendants_of_type_wasm"];
+    Module["_ts_node_is_named_wasm"] = wasmExports2["ts_node_is_named_wasm"];
+    Module["_ts_node_has_changes_wasm"] = wasmExports2["ts_node_has_changes_wasm"];
+    Module["_ts_node_has_error_wasm"] = wasmExports2["ts_node_has_error_wasm"];
+    Module["_ts_node_is_error_wasm"] = wasmExports2["ts_node_is_error_wasm"];
+    Module["_ts_node_is_missing_wasm"] = wasmExports2["ts_node_is_missing_wasm"];
+    Module["_ts_node_is_extra_wasm"] = wasmExports2["ts_node_is_extra_wasm"];
+    Module["_ts_node_parse_state_wasm"] = wasmExports2["ts_node_parse_state_wasm"];
+    Module["_ts_node_next_parse_state_wasm"] = wasmExports2["ts_node_next_parse_state_wasm"];
+    Module["_ts_query_matches_wasm"] = wasmExports2["ts_query_matches_wasm"];
+    Module["_ts_query_captures_wasm"] = wasmExports2["ts_query_captures_wasm"];
+    Module["_memset"] = wasmExports2["memset"];
+    Module["_memcpy"] = wasmExports2["memcpy"];
+    Module["_memmove"] = wasmExports2["memmove"];
+    Module["_iswalpha"] = wasmExports2["iswalpha"];
+    Module["_iswblank"] = wasmExports2["iswblank"];
+    Module["_iswdigit"] = wasmExports2["iswdigit"];
+    Module["_iswlower"] = wasmExports2["iswlower"];
+    Module["_iswpunct"] = wasmExports2["iswpunct"];
+    Module["_iswupper"] = wasmExports2["iswupper"];
+    Module["_iswxdigit"] = wasmExports2["iswxdigit"];
+    Module["_memchr"] = wasmExports2["memchr"];
+    Module["_strcmp"] = wasmExports2["strcmp"];
+    Module["_strncat"] = wasmExports2["strncat"];
+    Module["_strncpy"] = wasmExports2["strncpy"];
+    Module["_towlower"] = wasmExports2["towlower"];
+    Module["_towupper"] = wasmExports2["towupper"];
+    _setThrew = wasmExports2["setThrew"];
+    __emscripten_stack_restore = wasmExports2["_emscripten_stack_restore"];
+    __emscripten_stack_alloc = wasmExports2["_emscripten_stack_alloc"];
+    _emscripten_stack_get_current = wasmExports2["emscripten_stack_get_current"];
+    wasmExports2["__wasm_apply_data_relocs"];
+  }
+  __name(assignWasmExports, "assignWasmExports");
+  var wasmImports = {
+    /** @export */
+    __heap_base: ___heap_base,
+    /** @export */
+    __indirect_function_table: wasmTable,
+    /** @export */
+    __memory_base: ___memory_base,
+    /** @export */
+    __stack_high: ___stack_high,
+    /** @export */
+    __stack_low: ___stack_low,
+    /** @export */
+    __stack_pointer: ___stack_pointer,
+    /** @export */
+    __table_base: ___table_base,
+    /** @export */
+    _abort_js: __abort_js,
+    /** @export */
+    emscripten_resize_heap: _emscripten_resize_heap,
+    /** @export */
+    fd_close: _fd_close,
+    /** @export */
+    fd_seek: _fd_seek,
+    /** @export */
+    fd_write: _fd_write,
+    /** @export */
+    memory: wasmMemory,
+    /** @export */
+    tree_sitter_log_callback: _tree_sitter_log_callback,
+    /** @export */
+    tree_sitter_parse_callback: _tree_sitter_parse_callback,
+    /** @export */
+    tree_sitter_progress_callback: _tree_sitter_progress_callback,
+    /** @export */
+    tree_sitter_query_progress_callback: _tree_sitter_query_progress_callback
+  };
+  function callMain(args2 = []) {
+    var entryFunction = resolveGlobalSymbol("main").sym;
+    if (!entryFunction) return;
+    args2.unshift(thisProgram);
+    var argc = args2.length;
+    var argv = stackAlloc((argc + 1) * 4);
+    var argv_ptr = argv;
+    args2.forEach((arg) => {
+      LE_HEAP_STORE_U32((argv_ptr >> 2) * 4, stringToUTF8OnStack(arg));
+      argv_ptr += 4;
+    });
+    LE_HEAP_STORE_U32((argv_ptr >> 2) * 4, 0);
+    try {
+      var ret = entryFunction(argc, argv);
+      exitJS(
+        ret,
+        /* implicit = */
+        true
+      );
+      return ret;
+    } catch (e) {
+      return handleException(e);
+    }
+  }
+  __name(callMain, "callMain");
+  function run(args2 = arguments_) {
+    if (runDependencies > 0) {
+      dependenciesFulfilled = run;
+      return;
+    }
+    preRun();
+    if (runDependencies > 0) {
+      dependenciesFulfilled = run;
+      return;
+    }
+    function doRun() {
+      Module["calledRun"] = true;
+      if (ABORT) return;
+      initRuntime();
+      readyPromiseResolve?.(Module);
+      Module["onRuntimeInitialized"]?.();
+      var noInitialRun = Module["noInitialRun"] || false;
+      if (!noInitialRun) callMain(args2);
+      postRun();
+    }
+    __name(doRun, "doRun");
+    if (Module["setStatus"]) {
+      Module["setStatus"]("Running...");
+      setTimeout(() => {
+        setTimeout(() => Module["setStatus"](""), 1);
+        doRun();
+      }, 1);
+    } else {
+      doRun();
+    }
+  }
+  __name(run, "run");
+  var wasmExports;
+  wasmExports = await createWasm();
+  run();
+  if (runtimeInitialized) {
+    moduleRtn = Module;
+  } else {
+    moduleRtn = new Promise((resolve, reject) => {
+      readyPromiseResolve = resolve;
+      readyPromiseReject = reject;
+    });
+  }
+  return moduleRtn;
+}
+__name(Module2, "Module");
+var web_tree_sitter_default = Module2;
+
+// src/bindings.ts
+var Module3 = null;
+async function initializeBinding(moduleOptions) {
+  return Module3 ??= await web_tree_sitter_default(moduleOptions);
+}
+__name(initializeBinding, "initializeBinding");
+function checkModule() {
+  return !!Module3;
+}
+__name(checkModule, "checkModule");
+
+// src/parser.ts
+var TRANSFER_BUFFER;
+var LANGUAGE_VERSION;
+var MIN_COMPATIBLE_VERSION;
+var finalizer4 = newFinalizer((addresses) => {
+  C._ts_parser_delete(addresses[0]);
+  C._free(addresses[1]);
+});
+var Parser = class {
+  static {
+    __name(this, "Parser");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  [1] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  logCallback = null;
+  /** The parser's current language. */
+  language = null;
+  /**
+   * This must always be called before creating a Parser.
+   *
+   * You can optionally pass in options to configure the Wasm module, the most common
+   * one being `locateFile` to help the module find the `.wasm` file.
+   */
+  static async init(moduleOptions) {
+    setModule(await initializeBinding(moduleOptions));
+    TRANSFER_BUFFER = C._ts_init();
+    LANGUAGE_VERSION = C.getValue(TRANSFER_BUFFER, "i32");
+    MIN_COMPATIBLE_VERSION = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+  }
+  /**
+   * Create a new parser.
+   */
+  constructor() {
+    this.initialize();
+    finalizer4?.register(this, [this[0], this[1]], this);
+  }
+  /** @internal */
+  initialize() {
+    if (!checkModule()) {
+      throw new Error("cannot construct a Parser before calling `init()`");
+    }
+    C._ts_parser_new_wasm();
+    this[0] = C.getValue(TRANSFER_BUFFER, "i32");
+    this[1] = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+  }
+  /** Delete the parser, freeing its resources. */
+  delete() {
+    finalizer4?.unregister(this);
+    C._ts_parser_delete(this[0]);
+    C._free(this[1]);
+    this[0] = 0;
+    this[1] = 0;
+  }
+  /**
+   * Set the language that the parser should use for parsing.
+   *
+   * If the language was not successfully assigned, an error will be thrown.
+   * This happens if the language was generated with an incompatible
+   * version of the Tree-sitter CLI. Check the language's version using
+   * {@link Language#version} and compare it to this library's
+   * {@link LANGUAGE_VERSION} and {@link MIN_COMPATIBLE_VERSION} constants.
+   */
+  setLanguage(language) {
+    let address;
+    if (!language) {
+      address = 0;
+      this.language = null;
+    } else if (language.constructor === Language) {
+      address = language[0];
+      const version = C._ts_language_abi_version(address);
+      if (version < MIN_COMPATIBLE_VERSION || LANGUAGE_VERSION < version) {
+        throw new Error(
+          `Incompatible language version ${version}. Compatibility range ${MIN_COMPATIBLE_VERSION} through ${LANGUAGE_VERSION}.`
+        );
+      }
+      this.language = language;
+    } else {
+      throw new Error("Argument must be a Language");
+    }
+    C._ts_parser_set_language(this[0], address);
+    return this;
+  }
+  /**
+   * Parse a slice of UTF8 text.
+   *
+   * @param {string | ParseCallback} callback - The UTF8-encoded text to parse or a callback function.
+   *
+   * @param {Tree | null} [oldTree] - A previous syntax tree parsed from the same document. If the text of the
+   *   document has changed since `oldTree` was created, then you must edit `oldTree` to match
+   *   the new text using {@link Tree#edit}.
+   *
+   * @param {ParseOptions} [options] - Options for parsing the text.
+   *  This can be used to set the included ranges, or a progress callback.
+   *
+   * @returns {Tree | null} A {@link Tree} if parsing succeeded, or `null` if:
+   *  - The parser has not yet had a language assigned with {@link Parser#setLanguage}.
+   *  - The progress callback returned true.
+   */
+  parse(callback, oldTree, options) {
+    if (typeof callback === "string") {
+      C.currentParseCallback = (index) => callback.slice(index);
+    } else if (typeof callback === "function") {
+      C.currentParseCallback = callback;
+    } else {
+      throw new Error("Argument must be a string or a function");
+    }
+    if (options?.progressCallback) {
+      C.currentProgressCallback = options.progressCallback;
+    } else {
+      C.currentProgressCallback = null;
+    }
+    if (this.logCallback) {
+      C.currentLogCallback = this.logCallback;
+      C._ts_parser_enable_logger_wasm(this[0], 1);
+    } else {
+      C.currentLogCallback = null;
+      C._ts_parser_enable_logger_wasm(this[0], 0);
+    }
+    let rangeCount = 0;
+    let rangeAddress = 0;
+    if (options?.includedRanges) {
+      rangeCount = options.includedRanges.length;
+      rangeAddress = C._calloc(rangeCount, SIZE_OF_RANGE);
+      let address = rangeAddress;
+      for (let i2 = 0; i2 < rangeCount; i2++) {
+        marshalRange(address, options.includedRanges[i2]);
+        address += SIZE_OF_RANGE;
+      }
+    }
+    const treeAddress = C._ts_parser_parse_wasm(
+      this[0],
+      this[1],
+      oldTree ? oldTree[0] : 0,
+      rangeAddress,
+      rangeCount
+    );
+    if (!treeAddress) {
+      C.currentParseCallback = null;
+      C.currentLogCallback = null;
+      C.currentProgressCallback = null;
+      return null;
+    }
+    if (!this.language) {
+      throw new Error("Parser must have a language to parse");
+    }
+    const result = new Tree(INTERNAL, treeAddress, this.language, C.currentParseCallback);
+    C.currentParseCallback = null;
+    C.currentLogCallback = null;
+    C.currentProgressCallback = null;
+    return result;
+  }
+  /**
+   * Instruct the parser to start the next parse from the beginning.
+   *
+   * If the parser previously failed because of a callback, 
+   * then by default, it will resume where it left off on the
+   * next call to {@link Parser#parse} or other parsing functions.
+   * If you don't want to resume, and instead intend to use this parser to
+   * parse some other document, you must call `reset` first.
+   */
+  reset() {
+    C._ts_parser_reset(this[0]);
+  }
+  /** Get the ranges of text that the parser will include when parsing. */
+  getIncludedRanges() {
+    C._ts_parser_included_ranges_wasm(this[0]);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = unmarshalRange(address);
+        address += SIZE_OF_RANGE;
+      }
+      C._free(buffer);
+    }
+    return result;
+  }
+  /** Set the logging callback that a parser should use during parsing. */
+  setLogger(callback) {
+    if (!callback) {
+      this.logCallback = null;
+    } else if (typeof callback !== "function") {
+      throw new Error("Logger callback must be a function");
+    } else {
+      this.logCallback = callback;
+    }
+    return this;
+  }
+  /** Get the parser's current logger. */
+  getLogger() {
+    return this.logCallback;
+  }
+};
+
+// src/query.ts
+var PREDICATE_STEP_TYPE_CAPTURE = 1;
+var PREDICATE_STEP_TYPE_STRING = 2;
+var QUERY_WORD_REGEX = /[\w-]+/g;
+var isCaptureStep = /* @__PURE__ */ __name((step) => step.type === "capture", "isCaptureStep");
+var isStringStep = /* @__PURE__ */ __name((step) => step.type === "string", "isStringStep");
+var QueryErrorKind = {
+  Syntax: 1,
+  NodeName: 2,
+  FieldName: 3,
+  CaptureName: 4,
+  PatternStructure: 5
+};
+var QueryError = class _QueryError extends Error {
+  constructor(kind, info2, index, length) {
+    super(_QueryError.formatMessage(kind, info2));
+    this.kind = kind;
+    this.info = info2;
+    this.index = index;
+    this.length = length;
+    this.name = "QueryError";
+  }
+  kind;
+  info;
+  index;
+  length;
+  static {
+    __name(this, "QueryError");
+  }
+  /** Formats an error message based on the error kind and info */
+  static formatMessage(kind, info2) {
+    switch (kind) {
+      case QueryErrorKind.NodeName:
+        return `Bad node name '${info2.word}'`;
+      case QueryErrorKind.FieldName:
+        return `Bad field name '${info2.word}'`;
+      case QueryErrorKind.CaptureName:
+        return `Bad capture name @${info2.word}`;
+      case QueryErrorKind.PatternStructure:
+        return `Bad pattern structure at offset ${info2.suffix}`;
+      case QueryErrorKind.Syntax:
+        return `Bad syntax at offset ${info2.suffix}`;
+    }
+  }
+};
+function parseAnyPredicate(steps, index, operator, textPredicates) {
+  if (steps.length !== 3) {
+    throw new Error(
+      `Wrong number of arguments to \`#${operator}\` predicate. Expected 2, got ${steps.length - 1}`
+    );
+  }
+  if (!isCaptureStep(steps[1])) {
+    throw new Error(
+      `First argument of \`#${operator}\` predicate must be a capture. Got "${steps[1].value}"`
+    );
+  }
+  const isPositive = operator === "eq?" || operator === "any-eq?";
+  const matchAll = !operator.startsWith("any-");
+  if (isCaptureStep(steps[2])) {
+    const captureName1 = steps[1].name;
+    const captureName2 = steps[2].name;
+    textPredicates[index].push((captures) => {
+      const nodes1 = [];
+      const nodes2 = [];
+      for (const c of captures) {
+        if (c.name === captureName1) nodes1.push(c.node);
+        if (c.name === captureName2) nodes2.push(c.node);
+      }
+      const compare = /* @__PURE__ */ __name((n1, n2, positive) => {
+        return positive ? n1.text === n2.text : n1.text !== n2.text;
+      }, "compare");
+      return matchAll ? nodes1.every((n1) => nodes2.some((n2) => compare(n1, n2, isPositive))) : nodes1.some((n1) => nodes2.some((n2) => compare(n1, n2, isPositive)));
+    });
+  } else {
+    const captureName = steps[1].name;
+    const stringValue = steps[2].value;
+    const matches = /* @__PURE__ */ __name((n) => n.text === stringValue, "matches");
+    const doesNotMatch = /* @__PURE__ */ __name((n) => n.text !== stringValue, "doesNotMatch");
+    textPredicates[index].push((captures) => {
+      const nodes = [];
+      for (const c of captures) {
+        if (c.name === captureName) nodes.push(c.node);
+      }
+      const test = isPositive ? matches : doesNotMatch;
+      return matchAll ? nodes.every(test) : nodes.some(test);
+    });
+  }
+}
+__name(parseAnyPredicate, "parseAnyPredicate");
+function parseMatchPredicate(steps, index, operator, textPredicates) {
+  if (steps.length !== 3) {
+    throw new Error(
+      `Wrong number of arguments to \`#${operator}\` predicate. Expected 2, got ${steps.length - 1}.`
+    );
+  }
+  if (steps[1].type !== "capture") {
+    throw new Error(
+      `First argument of \`#${operator}\` predicate must be a capture. Got "${steps[1].value}".`
+    );
+  }
+  if (steps[2].type !== "string") {
+    throw new Error(
+      `Second argument of \`#${operator}\` predicate must be a string. Got @${steps[2].name}.`
+    );
+  }
+  const isPositive = operator === "match?" || operator === "any-match?";
+  const matchAll = !operator.startsWith("any-");
+  const captureName = steps[1].name;
+  const regex = new RegExp(steps[2].value);
+  textPredicates[index].push((captures) => {
+    const nodes = [];
+    for (const c of captures) {
+      if (c.name === captureName) nodes.push(c.node.text);
+    }
+    const test = /* @__PURE__ */ __name((text, positive) => {
+      return positive ? regex.test(text) : !regex.test(text);
+    }, "test");
+    if (nodes.length === 0) return !isPositive;
+    return matchAll ? nodes.every((text) => test(text, isPositive)) : nodes.some((text) => test(text, isPositive));
+  });
+}
+__name(parseMatchPredicate, "parseMatchPredicate");
+function parseAnyOfPredicate(steps, index, operator, textPredicates) {
+  if (steps.length < 2) {
+    throw new Error(
+      `Wrong number of arguments to \`#${operator}\` predicate. Expected at least 1. Got ${steps.length - 1}.`
+    );
+  }
+  if (steps[1].type !== "capture") {
+    throw new Error(
+      `First argument of \`#${operator}\` predicate must be a capture. Got "${steps[1].value}".`
+    );
+  }
+  const isPositive = operator === "any-of?";
+  const captureName = steps[1].name;
+  const stringSteps = steps.slice(2);
+  if (!stringSteps.every(isStringStep)) {
+    throw new Error(
+      `Arguments to \`#${operator}\` predicate must be strings.".`
+    );
+  }
+  const values = stringSteps.map((s) => s.value);
+  textPredicates[index].push((captures) => {
+    const nodes = [];
+    for (const c of captures) {
+      if (c.name === captureName) nodes.push(c.node.text);
+    }
+    if (nodes.length === 0) return !isPositive;
+    return nodes.every((text) => values.includes(text)) === isPositive;
+  });
+}
+__name(parseAnyOfPredicate, "parseAnyOfPredicate");
+function parseIsPredicate(steps, index, operator, assertedProperties, refutedProperties) {
+  if (steps.length < 2 || steps.length > 3) {
+    throw new Error(
+      `Wrong number of arguments to \`#${operator}\` predicate. Expected 1 or 2. Got ${steps.length - 1}.`
+    );
+  }
+  if (!steps.every(isStringStep)) {
+    throw new Error(
+      `Arguments to \`#${operator}\` predicate must be strings.".`
+    );
+  }
+  const properties = operator === "is?" ? assertedProperties : refutedProperties;
+  if (!properties[index]) properties[index] = {};
+  properties[index][steps[1].value] = steps[2]?.value ?? null;
+}
+__name(parseIsPredicate, "parseIsPredicate");
+function parseSetDirective(steps, index, setProperties) {
+  if (steps.length < 2 || steps.length > 3) {
+    throw new Error(`Wrong number of arguments to \`#set!\` predicate. Expected 1 or 2. Got ${steps.length - 1}.`);
+  }
+  if (!steps.every(isStringStep)) {
+    throw new Error(`Arguments to \`#set!\` predicate must be strings.".`);
+  }
+  if (!setProperties[index]) setProperties[index] = {};
+  setProperties[index][steps[1].value] = steps[2]?.value ?? null;
+}
+__name(parseSetDirective, "parseSetDirective");
+function parsePattern(index, stepType, stepValueId, captureNames, stringValues, steps, textPredicates, predicates, setProperties, assertedProperties, refutedProperties) {
+  if (stepType === PREDICATE_STEP_TYPE_CAPTURE) {
+    const name2 = captureNames[stepValueId];
+    steps.push({ type: "capture", name: name2 });
+  } else if (stepType === PREDICATE_STEP_TYPE_STRING) {
+    steps.push({ type: "string", value: stringValues[stepValueId] });
+  } else if (steps.length > 0) {
+    if (steps[0].type !== "string") {
+      throw new Error("Predicates must begin with a literal value");
+    }
+    const operator = steps[0].value;
+    switch (operator) {
+      case "any-not-eq?":
+      case "not-eq?":
+      case "any-eq?":
+      case "eq?":
+        parseAnyPredicate(steps, index, operator, textPredicates);
+        break;
+      case "any-not-match?":
+      case "not-match?":
+      case "any-match?":
+      case "match?":
+        parseMatchPredicate(steps, index, operator, textPredicates);
+        break;
+      case "not-any-of?":
+      case "any-of?":
+        parseAnyOfPredicate(steps, index, operator, textPredicates);
+        break;
+      case "is?":
+      case "is-not?":
+        parseIsPredicate(steps, index, operator, assertedProperties, refutedProperties);
+        break;
+      case "set!":
+        parseSetDirective(steps, index, setProperties);
+        break;
+      default:
+        predicates[index].push({ operator, operands: steps.slice(1) });
+    }
+    steps.length = 0;
+  }
+}
+__name(parsePattern, "parsePattern");
+function indexForByteOffset(source, byteOffset) {
+  return new TextEncoder().encodeInto(source, new Uint8Array(byteOffset)).read;
+}
+__name(indexForByteOffset, "indexForByteOffset");
+var finalizer5 = newFinalizer((address) => {
+  C._ts_query_delete(address);
+});
+(class {
+  static {
+    __name(this, "Query");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  exceededMatchLimit;
+  /** @internal */
+  textPredicates;
+  /** @internal */
+  source;
+  /** The names of the captures used in the query. */
+  captureNames;
+  /** The quantifiers of the captures used in the query. */
+  captureQuantifiers;
+  /**
+   * The other user-defined predicates associated with the given index.
+   *
+   * This includes predicates with operators other than:
+   * - `match?`
+   * - `eq?` and `not-eq?`
+   * - `any-of?` and `not-any-of?`
+   * - `is?` and `is-not?`
+   * - `set!`
+   */
+  predicates;
+  /** The properties for predicates with the operator `set!`. */
+  setProperties;
+  /** The properties for predicates with the operator `is?`. */
+  assertedProperties;
+  /** The properties for predicates with the operator `is-not?`. */
+  refutedProperties;
+  /** The maximum number of in-progress matches for this cursor. */
+  matchLimit;
+  /**
+   * Create a new query from a string containing one or more S-expression
+   * patterns.
+   *
+   * The query is associated with a particular language, and can only be run
+   * on syntax nodes parsed with that language. References to Queries can be
+   * shared between multiple threads.
+   *
+   * @link {@see https://tree-sitter.github.io/tree-sitter/using-parsers/queries}
+   */
+  constructor(language, source) {
+    const sourceLength = C.lengthBytesUTF8(source);
+    const sourceAddress = C._malloc(sourceLength + 1);
+    C.stringToUTF8(source, sourceAddress, sourceLength + 1);
+    const address = C._ts_query_new(
+      language[0],
+      sourceAddress,
+      sourceLength,
+      TRANSFER_BUFFER,
+      TRANSFER_BUFFER + SIZE_OF_INT
+    );
+    if (!address) {
+      const errorId = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+      const errorByte = C.getValue(TRANSFER_BUFFER, "i32");
+      const errorIndex = C.UTF8ToString(sourceAddress, errorByte).length;
+      const suffix = source.slice(errorIndex, errorIndex + 100).split("\n")[0];
+      const word = suffix.match(QUERY_WORD_REGEX)?.[0] ?? "";
+      C._free(sourceAddress);
+      switch (errorId) {
+        case QueryErrorKind.Syntax:
+          throw new QueryError(QueryErrorKind.Syntax, { suffix: `${errorIndex}: '${suffix}'...` }, errorIndex, 0);
+        case QueryErrorKind.NodeName:
+          throw new QueryError(errorId, { word }, errorIndex, word.length);
+        case QueryErrorKind.FieldName:
+          throw new QueryError(errorId, { word }, errorIndex, word.length);
+        case QueryErrorKind.CaptureName:
+          throw new QueryError(errorId, { word }, errorIndex, word.length);
+        case QueryErrorKind.PatternStructure:
+          throw new QueryError(errorId, { suffix: `${errorIndex}: '${suffix}'...` }, errorIndex, 0);
+      }
+    }
+    const stringCount = C._ts_query_string_count(address);
+    const captureCount = C._ts_query_capture_count(address);
+    const patternCount = C._ts_query_pattern_count(address);
+    const captureNames = new Array(captureCount);
+    const captureQuantifiers = new Array(patternCount);
+    const stringValues = new Array(stringCount);
+    for (let i2 = 0; i2 < captureCount; i2++) {
+      const nameAddress = C._ts_query_capture_name_for_id(
+        address,
+        i2,
+        TRANSFER_BUFFER
+      );
+      const nameLength = C.getValue(TRANSFER_BUFFER, "i32");
+      captureNames[i2] = C.UTF8ToString(nameAddress, nameLength);
+    }
+    for (let i2 = 0; i2 < patternCount; i2++) {
+      const captureQuantifiersArray = new Array(captureCount);
+      for (let j = 0; j < captureCount; j++) {
+        const quantifier = C._ts_query_capture_quantifier_for_id(address, i2, j);
+        captureQuantifiersArray[j] = quantifier;
+      }
+      captureQuantifiers[i2] = captureQuantifiersArray;
+    }
+    for (let i2 = 0; i2 < stringCount; i2++) {
+      const valueAddress = C._ts_query_string_value_for_id(
+        address,
+        i2,
+        TRANSFER_BUFFER
+      );
+      const nameLength = C.getValue(TRANSFER_BUFFER, "i32");
+      stringValues[i2] = C.UTF8ToString(valueAddress, nameLength);
+    }
+    const setProperties = new Array(patternCount);
+    const assertedProperties = new Array(patternCount);
+    const refutedProperties = new Array(patternCount);
+    const predicates = new Array(patternCount);
+    const textPredicates = new Array(patternCount);
+    for (let i2 = 0; i2 < patternCount; i2++) {
+      const predicatesAddress = C._ts_query_predicates_for_pattern(address, i2, TRANSFER_BUFFER);
+      const stepCount = C.getValue(TRANSFER_BUFFER, "i32");
+      predicates[i2] = [];
+      textPredicates[i2] = [];
+      const steps = new Array();
+      let stepAddress = predicatesAddress;
+      for (let j = 0; j < stepCount; j++) {
+        const stepType = C.getValue(stepAddress, "i32");
+        stepAddress += SIZE_OF_INT;
+        const stepValueId = C.getValue(stepAddress, "i32");
+        stepAddress += SIZE_OF_INT;
+        parsePattern(
+          i2,
+          stepType,
+          stepValueId,
+          captureNames,
+          stringValues,
+          steps,
+          textPredicates,
+          predicates,
+          setProperties,
+          assertedProperties,
+          refutedProperties
+        );
+      }
+      Object.freeze(textPredicates[i2]);
+      Object.freeze(predicates[i2]);
+      Object.freeze(setProperties[i2]);
+      Object.freeze(assertedProperties[i2]);
+      Object.freeze(refutedProperties[i2]);
+    }
+    C._free(sourceAddress);
+    this[0] = address;
+    this.captureNames = captureNames;
+    this.captureQuantifiers = captureQuantifiers;
+    this.textPredicates = textPredicates;
+    this.source = source;
+    this.predicates = predicates;
+    this.setProperties = setProperties;
+    this.assertedProperties = assertedProperties;
+    this.refutedProperties = refutedProperties;
+    this.exceededMatchLimit = false;
+    finalizer5?.register(this, address, this);
+  }
+  /** Delete the query, freeing its resources. */
+  delete() {
+    finalizer5?.unregister(this);
+    C._ts_query_delete(this[0]);
+    this[0] = 0;
+  }
+  /**
+   * Iterate over all of the matches in the order that they were found.
+   *
+   * Each match contains the index of the pattern that matched, and a list of
+   * captures. Because multiple patterns can match the same set of nodes,
+   * one match may contain captures that appear *before* some of the
+   * captures from a previous match.
+   *
+   * @param {Node} node - The node to execute the query on.
+   *
+   * @param {QueryOptions} options - Options for query execution.
+   */
+  matches(node, options = {}) {
+    const startPosition = options.startPosition ?? ZERO_POINT;
+    const endPosition = options.endPosition ?? ZERO_POINT;
+    const startIndex = options.startIndex ?? 0;
+    const endIndex = options.endIndex ?? 0;
+    const startContainingPosition = options.startContainingPosition ?? ZERO_POINT;
+    const endContainingPosition = options.endContainingPosition ?? ZERO_POINT;
+    const startContainingIndex = options.startContainingIndex ?? 0;
+    const endContainingIndex = options.endContainingIndex ?? 0;
+    const matchLimit = options.matchLimit ?? 4294967295;
+    const maxStartDepth = options.maxStartDepth ?? 4294967295;
+    const progressCallback = options.progressCallback;
+    if (typeof matchLimit !== "number") {
+      throw new Error("Arguments must be numbers");
+    }
+    this.matchLimit = matchLimit;
+    if (endIndex !== 0 && startIndex > endIndex) {
+      throw new Error("`startIndex` cannot be greater than `endIndex`");
+    }
+    if (endPosition !== ZERO_POINT && (startPosition.row > endPosition.row || startPosition.row === endPosition.row && startPosition.column > endPosition.column)) {
+      throw new Error("`startPosition` cannot be greater than `endPosition`");
+    }
+    if (endContainingIndex !== 0 && startContainingIndex > endContainingIndex) {
+      throw new Error("`startContainingIndex` cannot be greater than `endContainingIndex`");
+    }
+    if (endContainingPosition !== ZERO_POINT && (startContainingPosition.row > endContainingPosition.row || startContainingPosition.row === endContainingPosition.row && startContainingPosition.column > endContainingPosition.column)) {
+      throw new Error("`startContainingPosition` cannot be greater than `endContainingPosition`");
+    }
+    if (progressCallback) {
+      C.currentQueryProgressCallback = progressCallback;
+    }
+    marshalNode(node);
+    C._ts_query_matches_wasm(
+      this[0],
+      node.tree[0],
+      startPosition.row,
+      startPosition.column,
+      endPosition.row,
+      endPosition.column,
+      startIndex,
+      endIndex,
+      startContainingPosition.row,
+      startContainingPosition.column,
+      endContainingPosition.row,
+      endContainingPosition.column,
+      startContainingIndex,
+      endContainingIndex,
+      matchLimit,
+      maxStartDepth
+    );
+    const rawCount = C.getValue(TRANSFER_BUFFER, "i32");
+    const startAddress = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const didExceedMatchLimit = C.getValue(TRANSFER_BUFFER + 2 * SIZE_OF_INT, "i32");
+    const result = new Array(rawCount);
+    this.exceededMatchLimit = Boolean(didExceedMatchLimit);
+    let filteredCount = 0;
+    let address = startAddress;
+    for (let i2 = 0; i2 < rawCount; i2++) {
+      const patternIndex = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      const captureCount = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      const captures = new Array(captureCount);
+      address = unmarshalCaptures(this, node.tree, address, patternIndex, captures);
+      if (this.textPredicates[patternIndex].every((p) => p(captures))) {
+        result[filteredCount] = { patternIndex, captures };
+        const setProperties = this.setProperties[patternIndex];
+        result[filteredCount].setProperties = setProperties;
+        const assertedProperties = this.assertedProperties[patternIndex];
+        result[filteredCount].assertedProperties = assertedProperties;
+        const refutedProperties = this.refutedProperties[patternIndex];
+        result[filteredCount].refutedProperties = refutedProperties;
+        filteredCount++;
+      }
+    }
+    result.length = filteredCount;
+    C._free(startAddress);
+    C.currentQueryProgressCallback = null;
+    return result;
+  }
+  /**
+   * Iterate over all of the individual captures in the order that they
+   * appear.
+   *
+   * This is useful if you don't care about which pattern matched, and just
+   * want a single, ordered sequence of captures.
+   *
+   * @param {Node} node - The node to execute the query on.
+   *
+   * @param {QueryOptions} options - Options for query execution.
+   */
+  captures(node, options = {}) {
+    const startPosition = options.startPosition ?? ZERO_POINT;
+    const endPosition = options.endPosition ?? ZERO_POINT;
+    const startIndex = options.startIndex ?? 0;
+    const endIndex = options.endIndex ?? 0;
+    const startContainingPosition = options.startContainingPosition ?? ZERO_POINT;
+    const endContainingPosition = options.endContainingPosition ?? ZERO_POINT;
+    const startContainingIndex = options.startContainingIndex ?? 0;
+    const endContainingIndex = options.endContainingIndex ?? 0;
+    const matchLimit = options.matchLimit ?? 4294967295;
+    const maxStartDepth = options.maxStartDepth ?? 4294967295;
+    const progressCallback = options.progressCallback;
+    if (typeof matchLimit !== "number") {
+      throw new Error("Arguments must be numbers");
+    }
+    this.matchLimit = matchLimit;
+    if (endIndex !== 0 && startIndex > endIndex) {
+      throw new Error("`startIndex` cannot be greater than `endIndex`");
+    }
+    if (endPosition !== ZERO_POINT && (startPosition.row > endPosition.row || startPosition.row === endPosition.row && startPosition.column > endPosition.column)) {
+      throw new Error("`startPosition` cannot be greater than `endPosition`");
+    }
+    if (endContainingIndex !== 0 && startContainingIndex > endContainingIndex) {
+      throw new Error("`startContainingIndex` cannot be greater than `endContainingIndex`");
+    }
+    if (endContainingPosition !== ZERO_POINT && (startContainingPosition.row > endContainingPosition.row || startContainingPosition.row === endContainingPosition.row && startContainingPosition.column > endContainingPosition.column)) {
+      throw new Error("`startContainingPosition` cannot be greater than `endContainingPosition`");
+    }
+    if (progressCallback) {
+      C.currentQueryProgressCallback = progressCallback;
+    }
+    marshalNode(node);
+    C._ts_query_captures_wasm(
+      this[0],
+      node.tree[0],
+      startPosition.row,
+      startPosition.column,
+      endPosition.row,
+      endPosition.column,
+      startIndex,
+      endIndex,
+      startContainingPosition.row,
+      startContainingPosition.column,
+      endContainingPosition.row,
+      endContainingPosition.column,
+      startContainingIndex,
+      endContainingIndex,
+      matchLimit,
+      maxStartDepth
+    );
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const startAddress = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const didExceedMatchLimit = C.getValue(TRANSFER_BUFFER + 2 * SIZE_OF_INT, "i32");
+    const result = new Array();
+    this.exceededMatchLimit = Boolean(didExceedMatchLimit);
+    const captures = new Array();
+    let address = startAddress;
+    for (let i2 = 0; i2 < count; i2++) {
+      const patternIndex = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      const captureCount = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      const captureIndex = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      captures.length = captureCount;
+      address = unmarshalCaptures(this, node.tree, address, patternIndex, captures);
+      if (this.textPredicates[patternIndex].every((p) => p(captures))) {
+        const capture = captures[captureIndex];
+        const setProperties = this.setProperties[patternIndex];
+        capture.setProperties = setProperties;
+        const assertedProperties = this.assertedProperties[patternIndex];
+        capture.assertedProperties = assertedProperties;
+        const refutedProperties = this.refutedProperties[patternIndex];
+        capture.refutedProperties = refutedProperties;
+        result.push(capture);
+      }
+    }
+    C._free(startAddress);
+    C.currentQueryProgressCallback = null;
+    return result;
+  }
+  /** Get the predicates for a given pattern. */
+  predicatesForPattern(patternIndex) {
+    return this.predicates[patternIndex];
+  }
+  /**
+   * Disable a certain capture within a query.
+   *
+   * This prevents the capture from being returned in matches, and also
+   * avoids any resource usage associated with recording the capture.
+   */
+  disableCapture(captureName) {
+    const captureNameLength = C.lengthBytesUTF8(captureName);
+    const captureNameAddress = C._malloc(captureNameLength + 1);
+    C.stringToUTF8(captureName, captureNameAddress, captureNameLength + 1);
+    C._ts_query_disable_capture(this[0], captureNameAddress, captureNameLength);
+    C._free(captureNameAddress);
+  }
+  /**
+   * Disable a certain pattern within a query.
+   *
+   * This prevents the pattern from matching, and also avoids any resource
+   * usage associated with the pattern. This throws an error if the pattern
+   * index is out of bounds.
+   */
+  disablePattern(patternIndex) {
+    if (patternIndex >= this.predicates.length) {
+      throw new Error(
+        `Pattern index is ${patternIndex} but the pattern count is ${this.predicates.length}`
+      );
+    }
+    C._ts_query_disable_pattern(this[0], patternIndex);
+  }
+  /**
+   * Check if, on its last execution, this cursor exceeded its maximum number
+   * of in-progress matches.
+   */
+  didExceedMatchLimit() {
+    return this.exceededMatchLimit;
+  }
+  /** Get the index where the given pattern starts in the query's source. */
+  startIndexForPattern(patternIndex) {
+    if (patternIndex >= this.predicates.length) {
+      throw new Error(
+        `Pattern index is ${patternIndex} but the pattern count is ${this.predicates.length}`
+      );
+    }
+    const byteOffset = C._ts_query_start_byte_for_pattern(this[0], patternIndex);
+    return indexForByteOffset(this.source, byteOffset);
+  }
+  /** Get the index where the given pattern ends in the query's source. */
+  endIndexForPattern(patternIndex) {
+    if (patternIndex >= this.predicates.length) {
+      throw new Error(
+        `Pattern index is ${patternIndex} but the pattern count is ${this.predicates.length}`
+      );
+    }
+    const byteOffset = C._ts_query_end_byte_for_pattern(this[0], patternIndex);
+    return indexForByteOffset(this.source, byteOffset);
+  }
+  /** Get the number of patterns in the query. */
+  patternCount() {
+    return C._ts_query_pattern_count(this[0]);
+  }
+  /** Get the index for a given capture name. */
+  captureIndexForName(captureName) {
+    return this.captureNames.indexOf(captureName);
+  }
+  /** Check if a given pattern within a query has a single root node. */
+  isPatternRooted(patternIndex) {
+    return C._ts_query_is_pattern_rooted(this[0], patternIndex) === 1;
+  }
+  /** Check if a given pattern within a query has a single root node. */
+  isPatternNonLocal(patternIndex) {
+    return C._ts_query_is_pattern_non_local(this[0], patternIndex) === 1;
+  }
+  /**
+   * Check if the step at the given index in the query's source is 'definite'.
+   *
+   * A query step is 'definite' if its parent pattern will be guaranteed to
+   * match successfully once it reaches the step.
+   */
+  isPatternGuaranteedAtStep(index) {
+    const byteOffset = C.lengthBytesUTF8(this.source.slice(0, index));
+    return C._ts_query_is_pattern_guaranteed_at_step(this[0], byteOffset) === 1;
+  }
+});
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
+/** Private size evidence; none of its measurements belong in a model's brief or result. */
+// IDF, query term and empty iterator each needed roughly this much Rust including validation.
+const FIXED_BASE = 1000;
+const parsers = {};
+let initialized;
+const languages = {
+    '.rs': 'rust',
+    '.c': 'c',
+    '.h': 'c',
+    '.py': 'python',
+    '.cpp': 'cpp',
+    '.cc': 'cpp',
+    '.cxx': 'cpp',
+    '.hpp': 'cpp',
+    '.hh': 'cpp',
+};
+/** Concrete leaves, with comments excluded and valid literals atomic, as in the calibration. */
+async function countTokens(source, path) {
+    if (!source || source.includes('\0'))
+        return 0;
+    const language = languages[extname(path).toLowerCase()];
+    if (!language) {
+        // Unsupported text only. Quoted values are atomic; whitespace and comments are free.
+        const tokens = source.match(/\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\b\d[\w.]*|[\p{L}_][\p{L}\p{N}_]*|[^\s]/gu) ?? [];
+        return tokens.filter((t) => !/^(\s|\/\/|\/\*|#)/.test(t)).length;
+    }
+    await (initialized ??= Parser.init());
+    const parser = await (parsers[language] ??= Language.load(fileURLToPath(new URL(`../syntax/tree-sitter-${language}.wasm`, import.meta.url))).then((grammar) => new Parser().setLanguage(grammar)));
+    const tree = parser.parse(source);
+    let count = 0;
+    const pending = [tree.rootNode];
+    try {
+        while (pending.length) {
+            const node = pending.pop();
+            if (/comment/.test(node.type))
+                continue;
+            if (node.isMissing)
+                count++;
+            else if ((!node.hasError &&
+                (/(?:^|_)(?:string|char|integer|float|boolean)_literal$/.test(node.type) ||
+                    ['string', 'char_literal', 'true', 'false', 'none'].includes(node.type))) ||
+                !node.childCount) {
+                if (node.endIndex > node.startIndex && node.text.trim())
+                    count++;
+            }
+            else
+                for (const child of node.children)
+                    pending.push(child);
+        }
+        return count;
+    }
+    finally {
+        tree.delete();
+    }
+}
+/** Positive per-file growth, with renames matched before clipping. */
+async function measureSize(vcs, profile, base, candidate) {
+    const excluded = (path) => profile.classify(path) === 'generated' || /\.(md|markdown)$/i.test(path);
+    const files = [];
+    for (const { path, oldPath = path } of parseDiff(await vcs.diff(base, candidate, { renames: true }))) {
+        const after = excluded(path)
+            ? 0
+            : await countTokens((await vcs.readFileAt(candidate, path)) ?? '', path);
+        if (!after)
+            continue;
+        const before = excluded(oldPath)
+            ? 0
+            : await countTokens((await vcs.readFileAt(base, oldPath)) ?? '', oldPath);
+        const tokens = Math.max(0, after - before);
+        if (tokens)
+            files.push({ path, tokens });
+    }
+    files.sort((a, b) => b.tokens - a.tokens || a.path.localeCompare(b.path));
+    return {
+        tokens: files.reduce((sum, f) => sum + f.tokens, 0),
+        largest: files.slice(0, 3).map((f) => f.path),
+    };
+}
+/** Accepted-port quartiles, tightened one step, with boilerplate room for tiny modules. */
+function sizeBand(tokens, sourceTokens) {
+    if (tokens <= FIXED_BASE + 3.48 * sourceTokens)
+        return 'quiet';
+    if (tokens <= FIXED_BASE + 5.55 * sourceTokens)
+        return 'large';
+    if (tokens <= FIXED_BASE + 8.22 * sourceTokens)
+        return 'over';
+    return 'far';
+}
+/** Maintainer-editable wording, increasingly sharp on consecutive claims in the same band. */
+const PRESSURE = {
+    large: [
+        "this is getting pretty big for what the c does. look at $files before adding anything else, i'm sure a good chunk can go",
+        "this is basically the same size as last time. shaving a little off $files doesn't change anything, cut whole pieces",
+        'this keeps coming back the same size. stop polishing $files and take something out',
+        "we're still here. simplify $files before writing any more code",
+    ],
+    over: [
+        "look, this is way too much code for what the c does. please simplify and minimize $files, i'm sure there are cuts you can make",
+        "this is still too much code. trimming $files around the edges is not in the spirit of this, remove the layers it doesn't need",
+        "we've been through this. stop moving code around in $files and cut whole types, helpers and tests the port doesn't need",
+        "i'm not asking for another tidy-up of $files. rethink it, what would this look like with half the code?",
+    ],
+    far: [
+        'okay this is a problem. nobody is going to review this much code. stop trimming $files and rethink it. a human needs to look at this',
+        'look, $files is still nowhere near reviewable. stop treating this as room to fill and remove whole pieces. a human needs to decide',
+        "this keeps coming back and it's not getting simpler. start again with what $files actually needs to do. this needs a human decision",
+        'enough polishing $files. the design is too big, not the formatting. bring a smaller design or leave this for a human',
+    ],
+};
+/** Quiet claims say nothing; repeated pressure saturates rather than becoming mild again. */
+function sizePressure(paths, band, repeats) {
+    if (band === 'quiet')
+        return '';
+    const files = paths.map((path) => `\`${path}\``).join(', ');
+    const variants = PRESSURE[band];
+    return variants[Math.min(repeats, variants.length - 1)].replaceAll('$files', () => files);
 }
 
 /*
@@ -15806,10 +19990,7 @@ function ruleViolations(rules, path, before, after) {
         .filter((r) => r.applies(path) && r.count(after) > (before === undefined ? 0 : r.count(before)))
         .map((r) => `${path} ${r.message}`);
 }
-/**
- * Why the candidate cannot be the stage, and its size: everything that rejects a claim before
- * anything runs, so a rejection costs no assessment.
- */
+/** Why the candidate cannot be the stage, before spending an assessment. */
 async function checkClaim(o) {
     const { root, vcs, profile, state, stage, base, candidate } = o;
     const { plan } = state.job;
@@ -15819,30 +20000,17 @@ async function checkClaim(o) {
     // Without rename detection a moved file names both its paths, so neither escapes the scope.
     const stray = filesOutside(own.map((f) => f.path), paths);
     if (stray.length)
-        return {
-            problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
-            size: { lines: 0, code: 0, files: 0 },
-        };
-    for (const f of files)
-        f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
-    const size = measureSize(files, profile);
+        return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
     const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
-    const tooBig = sizeClass(size.lines);
-    if (tooBig?.label === 'XL')
-        problems.push(`it adds ${size.lines} lines: ${tooBig.note}`);
-    // Once reviewed, a stage's code may not grow: a fix pays for itself in deleted code.
-    const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.code));
-    if (size.code > floor)
-        problems.push(`it adds ${size.code} net lines of code (tests aside), its reviewed version ${floor}: ` +
-            'a fix must delete as much code as it adds');
-    for (const { path, texts } of files) {
-        const [before, after] = texts;
+    for (const { path } of files) {
+        const before = await vcs.readFileAt(base, path);
+        const after = await vcs.readFileAt(candidate, path);
         if (after !== undefined)
             problems.push(...ruleViolations(profile.rules, path, before, after));
     }
     const tests = citedTests(plan, stage).map((t) => ({ path: t.path, test: t.name }));
     problems.push(...(await checkRefs(root, tests)), ...(await missingFixes(vcs, state, stage, candidate)), ...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []));
-    return { problems, size };
+    return problems;
 }
 /**
  * The stage's findings closed as fixed whose fix the candidate lacks: it changes none of the files
@@ -15891,8 +20059,24 @@ function stateFile(o) {
         if (text === undefined)
             return;
         const state = JSON.parse(text);
-        if (typeof state?.job?.planHash !== 'string')
+        if (typeof state?.job?.planHash !== 'string' ||
+            typeof state.job?.sourceTokens !== 'number' ||
+            Object.values(state.evidence ?? {}).some((e) => typeof e.tokens !== 'number'))
             throw new Error(`${file} was not written by this version; move it aside to start a job`);
+        if (!Array.isArray(state.evidence)) {
+            state.evidence = Object.values(state.evidence).sort((a, b) => (a.checks[0]?.started ?? 0) - (b.checks[0]?.started ?? 0));
+            for (const e of state.evidence)
+                e.reviewers = e.reviewers.flatMap((r) => r.thread ?? []);
+            state.job.planHash = state.job.planReviewed ?? '';
+            delete state.job.planReviewed;
+        }
+        for (const finding of Object.values(state.findings)) {
+            const reviewer = finding.reviewer;
+            if (reviewer?.label) {
+                const role = reviewer.label.slice(reviewer.label.indexOf(' / ') + 3);
+                finding.reviewer = { role, thread: reviewer.thread };
+            }
+        }
         o.prepare(state);
         return state;
     }
@@ -15929,17 +20113,6 @@ function stateFile(o) {
         enqueue,
         /** Hooks must not fail the turn, so an unreadable state means no job. */
         loadQuietly: () => load().catch((error) => void debug(`ignoring the state: ${error}`)),
-        /** Runs `fn` in the queue on the job `thread` owns, and saves it after. */
-        withOwnedJob(name, thread, fn) {
-            return enqueue(name, async () => {
-                const state = await load();
-                if (state?.job.owner !== thread)
-                    throw new Error(`This thread does not own a ${o.name} job`);
-                const result = await fn(state);
-                await save(state);
-                return result;
-            });
-        },
     };
 }
 
@@ -16001,61 +20174,151 @@ function engine(o) {
     const stages = profile.stages.map((s) => s.name);
     const { toolName: tool } = host;
     const prefix = `[${profile.name}]`;
-    const quoted = o.policy.map((p) => `\`${p}\``);
-    const policy = quoted.length > 1 ? `${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}` : quoted[0];
-    const follow = `Follow ${policy}`;
+    const guidance = (skill) => `Load ${profile.name}:${skill}.`;
     // The job's stage order is the profile's: every plan is recorded in it, and a state written
     // before that rule is brought into it when loaded.
     const inStageOrder = (plan) => {
         plan.stages = Object.fromEntries(stages.map((s) => [s, plan.stages[s]]));
     };
-    const { debug, load, loadQuietly, save, enqueue, withOwnedJob } = stateFile({
-        ...{ dir: o.dir, name: profile.name, log: o.log },
-        prepare: (state) => inStageOrder(state.job.plan),
+    const { debug, load, loadQuietly, save, enqueue } = stateFile({
+        ...{ dir: o.dir, log: o.log },
+        prepare: (state) => {
+            inStageOrder(state.job.plan);
+            // Whole-plan evidence from a running job also proves each prefix of that same plan.
+            for (const stage of stages) {
+                const admission = state.job.admitted[stage];
+                if (admission?.plan === state.job.planHash)
+                    admission.plan = stagePlanHash(state.job, stage);
+            }
+            for (const evidence of state.evidence)
+                if (evidence.plan === state.job.planHash)
+                    evidence.plan = stagePlanHash(state.job, evidence.stage);
+        },
         saved: (state) => o.saved?.(summary(state)),
     });
+    /** Initial plans and amendments pass the same local, remote and project checks. */
+    async function checkPlan(plan, fresh) {
+        const errors = validatePlan(plan, profile);
+        if (errors.length)
+            throw new Error(errors.join('\n'));
+        inStageOrder(plan);
+        errors.push(...(await o.forge(plan.repository).checkRemote({
+            remote: plan.remote,
+            branches: stages.map((s) => `${plan.branchPrefix}-${s}`),
+            fresh,
+        })));
+        const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+        errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+        if (errors.length)
+            throw new Error(errors.join('\n'));
+        return base;
+    }
+    /** Failed operations retain role threads, but never an unreviewed plan or evidence. */
+    async function withState(state, fn) {
+        try {
+            const result = await fn();
+            await save(state);
+            return result;
+        }
+        catch (error) {
+            const recorded = await load();
+            if (recorded && hash(recorded.job.reviewers) !== hash(state.job.reviewers)) {
+                recorded.job.reviewers = state.job.reviewers;
+                await save(recorded);
+            }
+            throw error;
+        }
+    }
+    function withOwnedJob(name, thread, fn) {
+        return enqueue(name, async () => {
+            const state = await load();
+            if (state?.job.owner !== thread)
+                throw new Error(`This thread does not own a ${profile.name} job`);
+            return withState(state, () => fn(state));
+        });
+    }
     // ## The worker's operations
     //
     // Every operation but `plan` acts on the job the calling thread owns, in the queue.
     const operations = [
         {
             name: 'plan',
-            description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
+            description: `${guidance('planning')} Record the plan once. Blocks for design review and returns findings. Use amend for later changes.`,
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
             run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
                 const recorded = await load();
                 if (recorded && recorded.job.owner !== thread)
                     throw new Error('Another thread owns the job');
-                const errors = validatePlan(plan, profile);
-                let base = '';
-                if (!errors.length) {
-                    inStageOrder(plan);
-                    const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
-                    const remote = { remote: plan.remote, branches, fresh: !recorded };
-                    errors.push(...(await o.forge(plan.repository).checkRemote(remote)));
-                    base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-                    errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+                if (recorded)
+                    throw new Error('A plan is recorded; amend it.');
+                const base = await checkPlan(plan, true);
+                const state = newState(thread, plan);
+                for (const path of new Set(profile.sizeSources(plan))) {
+                    const text = await vcs.readFileAt(base, path);
+                    if (text === undefined)
+                        throw new Error(`The module source ${path} is missing`);
+                    state.job.sourceTokens += await countTokens(text, path);
                 }
-                if (errors.length)
-                    throw new Error(errors.join('\n'));
-                const state = recorded ?? newState(thread, plan);
-                const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
-                const moved = hash(where(state.job.plan)) !== hash(where(plan));
-                if (Object.keys(state.job.prs).length && moved)
-                    throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
-                state.job.plan = plan;
-                state.job.planHash = hash(plan);
-                // Recording the same plan again only reviews it if it never was, as for an older job.
-                if (state.job.planReviewed !== state.job.planHash)
-                    await reviewDesign(state, base, signal);
+                await reviewDesign(state, base, signal);
                 await save(state);
-                return newFindingsMessage(state, `${follow}. ${summary(state)}`);
+                return newFindingsMessage(state, `${summary(state)} ${guidance('claiming')}`);
+            }),
+        },
+        {
+            name: 'amend',
+            description: `${guidance('planning')} Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.`,
+            schema: {
+                type: 'object',
+                properties: {
+                    reason: { type: 'string' },
+                    header: { type: 'object' },
+                    stages: {
+                        type: 'object',
+                        properties: Object.fromEntries(stages.map((s) => [s, { type: 'object' }])),
+                        additionalProperties: false,
+                    },
+                },
+                required: ['reason'],
+            },
+            run: (input, thread, signal) => withOwnedJob(tool('amend'), thread, async (state) => {
+                const { job } = state;
+                const { reason, header, stages: replacements, } = input;
+                if (typeof reason !== 'string' || !reason.trim() || /[\r\n]/.test(reason))
+                    throw new Error('Give a one-line amendment reason');
+                if (replacements && Object.keys(replacements).some((s) => !stages.includes(s)))
+                    throw new Error(`stages must name only ${stages.join(', ')}`);
+                if (header && 'stages' in header)
+                    throw new Error('header excludes stages');
+                const { stages: oldStages, ...oldHeader } = job.plan;
+                const plan = {
+                    ...(header ?? oldHeader),
+                    stages: { ...oldStages, ...replacements },
+                };
+                const base = await checkPlan(plan, false);
+                const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
+                if (Object.keys(job.prs).length && hash(where(job.plan)) !== hash(where(plan)))
+                    throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
+                const amendment = planChange(job.plan, plan, reason.trim());
+                if (!amendment.parts.length)
+                    throw new Error('No plan parts changed');
+                job.plan = plan;
+                job.amendments = [...(job.amendments ?? []), amendment];
+                await reviewDesign(state, base, signal, amendment);
+                // Newly raised plan findings can require an otherwise-kept stage to be claimed again.
+                for (const f of outstanding(state).filter((f) => f.source === 'plan' && f.blocking))
+                    delete job.admitted[f.stage];
+                // A forge outage must not lose an already-reviewed amendment.
+                await save(state);
+                for (const stage of stages.filter((s) => job.prs[s]))
+                    await publish(state, stage, job.prs[stage].head);
+                const surviving = stages.filter((s) => isAdmitted(job, s));
+                return newFindingsMessage(state, `Amended ${amendment.parts.join(', ')} (${reason.trim()}). Kept: ${surviving.join(', ') || 'none'}. Claim again: ${stages.filter((s) => !isAdmitted(job, s)).join(', ') || 'none'}. ${summary(state)}`);
             }),
         },
         {
             name: 'claim',
-            description: `Claim that a committed, checked-out revision completes a stage. Blocks while checks and the stage's reviewers run, opens or updates the stage PR on admission, and returns new findings.`,
+            description: `${guidance('claiming')} Claim a committed, checked-out stage revision. Blocks for checks and review; publishes on admission and returns findings.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -16080,7 +20343,7 @@ function engine(o) {
         },
         {
             name: 'close',
-            description: "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
+            description: `${guidance('resolving-findings')} Close a reviewer finding or comment with evidence. A confirmed finding's no-change needs reviewer acceptance or a human ruling. Checks and CI close themselves.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -16088,7 +20351,7 @@ function engine(o) {
                     resolution: { type: 'string', enum: ['fixed', 'no-change'] },
                     reason: {
                         type: 'string',
-                        description: 'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
+                        description: 'Required for no-change and review threads: a short plain-line reply.',
                     },
                     evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
                     performance: {
@@ -16132,7 +20395,7 @@ function engine(o) {
         },
         {
             name: 'retro',
-            description: `Once every stage is admitted, nothing is outstanding and CI is green, record the postmortem ${policy} describe, each item citing evidence. It finishes the job.`,
+            description: `${guidance('retrospecting')} Record an evidence-backed postmortem after all stages are admitted, findings closed and CI green. Finishes the job.`,
             schema: { type: 'object', properties: RETRO_SCHEMA, required: Object.keys(RETRO) },
             run: (input, thread) => withOwnedJob(tool('retro'), thread, async (state) => {
                 const pending = await collectFeedback(state);
@@ -16159,11 +20422,11 @@ function engine(o) {
         },
         {
             name: 'findings',
-            description: 'List every outstanding finding.',
+            description: `${guidance('resolving-findings')} List every outstanding finding.`,
             schema: { type: 'object', properties: {} },
             run: (_, thread) => withOwnedJob(tool('findings'), thread, async (state) => {
                 const listed = formatFindings(outstanding(state), tool('close'));
-                return `${summary(state)}\n\n${listed || 'No outstanding findings.'}`;
+                return `${summary(state)}\n\n${listed ? `${guidance('resolving-findings')}\n${listed}` : 'No outstanding findings.'}`;
             }),
         },
     ];
@@ -16178,7 +20441,7 @@ function engine(o) {
         return enqueue('start', async () => {
             const state = (await load());
             await collectFeedback(state).catch((e) => debug(`forge feedback collection failed: ${e}`));
-            const content = newFindingsMessage(state, `${prefix} ${follow}. ${summary(state)}`);
+            const content = newFindingsMessage(state, `${prefix} ${summary(state)}`);
             await save(state);
             return content;
         });
@@ -16227,7 +20490,7 @@ function engine(o) {
             await save(state);
             return {
                 continue: done(state)
-                    ? `Every stage is admitted, nothing is outstanding and CI is green. Write the retrospective with ${tool('retro')} as ${policy} describe: a self-critical postmortem about the next iteration, not a recap.`
+                    ? `Every stage is admitted, findings closed and CI green. ${guidance('retrospecting')} Write the retrospective with ${tool('retro')}.`
                     : `Continue the ${profile.name} job.`,
             };
         });
@@ -16240,89 +20503,102 @@ function engine(o) {
         const { job } = state;
         const errors = validatePlan(job.plan, profile);
         if (errors.length)
-            throw new Error(`The saved plan is no longer valid; amend it with ${tool('plan')} before claiming:\n${errors.join('\n')}`);
+            throw new Error(`The saved plan is no longer valid; amend it with ${tool('amend')} before claiming:\n${errors.join('\n')}`);
         delete job.blocked;
-        if (job.planReviewed !== job.planHash)
-            throw new Error(`The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`);
+        if (job.planHash !== hash(job.plan))
+            throw new Error(`The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
-        const base = await stageBase(state, stage, candidate);
+        const portBase = await vcs.mergeBase(candidate, await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch));
+        const base = await stageBase(state, stage, candidate, portBase);
         const claimed = { root, vcs, profile, state, stage, base, candidate };
-        const { problems, size } = await checkClaim(claimed);
+        const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+        const problems = await checkClaim(claimed);
+        if (tokens > Math.min(...reviewedEvidence(state, stage).map((e) => e.tokens)))
+            problems.push('this fix adds code to a reviewed stage. pay for it by deleting as much as you add');
+        const band = sizeBand(tokens, job.sourceTokens);
+        const prior = job.pressure;
+        const repeats = prior?.band === band ? prior.repeats + 1 : 0;
+        job.pressure = { band, repeats };
+        const pressure = sizePressure(largest, band, repeats);
+        debug(`size ${stage} ${candidate}: ${JSON.stringify({ tokens, largest, source: job.sourceTokens, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`);
+        if (band === 'far' && prior?.band !== 'far')
+            await host
+                .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
+                .catch((e) => debug(`size notification failed: ${e}`));
+        await save(state);
         if (problems.length)
-            throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}`);
-        // Evidence is bound to stage, candidate, base and plan; changing any misses.
-        const key = evidenceKey(stage, { candidate, base, plan: job.planHash });
+            throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${pressure ? `\n\n${pressure}` : ''}`);
+        const admission = { candidate, base, plan: stagePlanHash(job, stage) };
+        let evidence = evidenceFor(state, stage, admission);
         // A stage that changes nothing has nothing to check or review, and opens no PR.
         const empty = candidate === base;
         if (empty)
             debug(`${stage} changes nothing, so it is skipped`);
-        else if (state.evidence[key] && passed(state.evidence[key]))
+        else if (evidence && passed(evidence))
             debug('reusing passing evidence');
         else {
             const reason = stopReason(job);
             if (reason)
                 throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-            const assessment = assess(state, stage, candidate, base, size, signal);
-            const { evidence, findings } = await assessment.finally(discardCheckChanges);
+            const assessment = assess(state, stage, candidate, base, tokens, signal);
+            const result = await assessment.finally(discardCheckChanges);
             if ((await vcs.currentRevision().catch(() => '')) !== candidate)
                 throw new Error('The checkout changed during assessment; its evidence was discarded');
             job.used++;
-            // Only failed evidence is assessed again; keeping it lets the run record count every attempt.
-            if (state.evidence[key])
-                state.evidence[`${key}#${job.used}`] = state.evidence[key];
-            state.evidence[key] = evidence;
+            evidence = result.evidence;
+            state.evidence.push(evidence);
             replaceFindings(state, stage, 'check', await checkFailures(evidence));
-            addFindings(state, findings);
+            addFindings(state, result.findings);
             // Saved before the forge is asked, so a forge failure cannot lose the evidence.
             await save(state);
         }
         await collectFeedback(state);
         const holding = outstanding(state).filter((f) => blocksAdmission(f, stage));
-        const admitted = (empty || passed(state.evidence[key])) && !holding.length;
+        const admitted = (empty || passed(evidence)) && !holding.length;
         debug(`${stage} ${admitted ? 'admitted' : 'not admitted'}, held by [${holding.map((f) => f.id)}]`);
         if (admitted) {
             // Recorded first, so the PR's run record shows it; a failed publication throws, and a
             // failed call saves nothing.
-            job.admitted[stage] = { candidate, base, plan: job.planHash };
+            job.admitted[stage] = admission;
             await publish(state, stage, candidate);
         }
-        const big = sizeClass(size.lines);
         return newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
-            `It adds ${size.lines} lines in ${size.files} files, ${size.code} net lines of code.` +
-            (big ? ` ${big.label}: ${big.note}` : ''));
+            pressure);
     }
     /**
      * Has the reviewers that review plans challenge its design before any stage is built, or, after
      * an amendment, asks the same threads again. Their findings replace the open ones of the last
      * plan review: one a reviewer no longer raises closes.
      */
-    async function reviewDesign(state, base, signal) {
+    async function reviewDesign(state, base, signal, amendment) {
         const { job } = state;
         const timeoutMs = ASSESSMENT_MINUTES * 60_000;
         const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
         const reviews = await reviewPlan(host, {
-            ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+            ...{ plan: job.plan, profile, owner: job.owner },
+            threads: (job.reviewers ??= {}),
+            findings: Object.values(state.findings),
+            amendment,
             ...{ signal: stop, timeoutMs, debug },
         });
         stop.throwIfAborted();
         const findings = await planFindings(root, reviews, {
-            ...{ base, stages, link: host.threadUrl, debug },
+            ...{ base, link: host.threadUrl, debug },
         });
         for (const stage of stages) {
             const raised = findings.filter((f) => f.stage === stage);
             replaceFindings(state, stage, 'plan', raised);
         }
-        job.planReviewers = reviews.map((r) => ({ reviewer: r.label, thread: r.thread }));
-        job.planReviewed = job.planHash;
+        job.planHash = hash(job.plan);
     }
     /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
-    async function stageBase(state, stage, candidate) {
-        const { plan, admitted } = state.job;
+    async function stageBase(state, stage, candidate, portBase) {
+        const { admitted } = state.job;
         const prev = previousStage(state.job, stage);
         if (!prev)
-            return vcs.mergeBase(candidate, await vcs.fetchBranch(plan.remote, plan.baseBranch));
+            return portBase;
         if (!isAdmitted(state.job, prev))
             throw new Error(`Get ${prev} admitted before ${stage}`);
         const base = admitted[prev].candidate;
@@ -16332,12 +20608,11 @@ function engine(o) {
     }
     /**
      * Runs the stage's checks, re-runs the reproductions of its fixed findings, and, if all pass,
-     * the reviewers: fresh ones on the first review under the plan, then the same threads asked
-     * about the change since. A rebase that leaves the patch unchanged keeps its reviews. A reviewer
-     * that fails twice, or a cancelled claim, throws and records nothing, because that says nothing
-     * about the candidate.
+     * the job's reviewers, asked about the change since their previous review. A rebase that leaves
+     * the patch unchanged keeps its reviews. A failed reviewer or cancelled claim records no
+     * evidence, because that says nothing about the candidate.
      */
-    async function assess(state, stage, candidate, base, size, signal) {
+    async function assess(state, stage, candidate, base, tokens, signal) {
         const { job } = state;
         const dir = join(o.dir, 'runs', `${job.used + 1}-${stage}`);
         await mkdir(dir, { recursive: true });
@@ -16381,7 +20656,9 @@ function engine(o) {
         }
         const earlier = reviewedEvidence(state, stage);
         const failing = checks.some((c) => c.problem);
-        const same = failing ? undefined : earlier.find((e) => e.patch === patch);
+        const same = failing
+            ? undefined
+            : earlier.find((e) => e.patch === patch && e.plan === stagePlanHash(job, stage));
         const prior = earlier.at(-1);
         let reviews = [];
         if (same)
@@ -16393,16 +20670,20 @@ function engine(o) {
                 await writeFile(delta, await vcs.diff(prior.candidate, candidate, { renames: true }));
             reviews = await reviewStage(host, {
                 ...{ plan: job.plan, profile, stage, owner: job.owner },
+                threads: (job.reviewers ??= {}),
+                findings: Object.values(state.findings),
                 ...{ candidate, base, diff, delta, prior },
-                ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+                amendments: job.amendments?.slice(prior?.amendments ?? 0),
+                stat: diffStat(parseDiff(text)),
                 notes: profile.describeChange?.(parseDiff(text)),
                 ...{ signal: stop, timeoutMs, debug },
             });
         }
         cancel.throwIfAborted();
         const evidence = {
-            ...{ stage, candidate, base, plan: job.planHash, patch, checks, size },
-            reviewers: same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
+            ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks, tokens },
+            amendments: job.amendments?.length,
+            reviewers: same?.reviewers ?? reviews.map((r) => r.thread),
         };
         const findings = await confirmProposals(env, profile, reviews, {
             ...{ stage, candidate, tests: planned.flat().filter((c) => c.kind === 'test') },
@@ -16452,11 +20733,15 @@ function engine(o) {
         const prev = stages
             .slice(0, stages.indexOf(stage))
             .findLast((s) => job.prs[s] && !unchanged(job, s));
-        const evidence = state.evidence[evidenceKey(stage, job.admitted[stage])];
+        const admission = job.admitted[stage];
+        const evidence = admission && evidenceFor(state, stage, admission);
         const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
+        const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
         const forge = o.forge(job.plan.repository);
+        const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
         job.prs[stage] = await forge.publish({
-            ...pullRequest(job.plan, profile, stage, runReport(state), reports),
+            ...pr,
+            body: overBudget ? `**Over budget — human size review required.**\n\n${pr.body}` : pr.body,
             ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
             base: prev ? branch(prev) : job.plan.baseBranch,
         });
@@ -16482,7 +20767,8 @@ function engine(o) {
         // Only a speedup is put to the reviewer: an inconclusive measurement is not one.
         if (p && p.verdict !== 'faster')
             return escalate(`the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`);
-        const thread = f.reviewer?.thread;
+        const reviewer = f.reviewer;
+        const thread = reviewer && (state.job.reviewers?.[reviewer.role] ?? reviewer.thread);
         if (!thread)
             return escalate('no reviewer thread is on record for it');
         let verdict;
@@ -16623,7 +20909,7 @@ function engine(o) {
     function summary(state) {
         const { job } = state;
         const reason = stopReason(job);
-        const listed = stages.map((s) => `${s} ${isAdmitted(job, s) ? 'admitted' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim());
+        const listed = stages.map((s) => `${s} ${isAdmitted(job, s) ? 'admitted' : job.admitted[s] && job.admitted[s].plan !== stagePlanHash(job, s) ? 'pending (plan amended)' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim());
         return `${reason ? `stopped: ${reason}. ` : ''}${listed.join('; ')}. ${job.used}/${budget(job)} assessments.`;
     }
     /** The new findings as a numbered list, after a one-line headline. */
@@ -16632,7 +20918,11 @@ function engine(o) {
         const total = outstanding(state).length;
         debug(`delivering [${fresh.map((f) => f.id)}], ${total} outstanding`);
         const findings = `Findings: ${fresh.length} new, ${total} outstanding (${tool('findings')} lists all).`;
-        return [`${headline} ${findings}`, formatFindings(fresh, tool('close'))]
+        return [
+            `${headline} ${findings}`,
+            fresh.length ? guidance('resolving-findings') : '',
+            formatFindings(fresh, tool('close')),
+        ]
             .filter(Boolean)
             .join('\n\n');
     }
@@ -17454,6 +21744,7 @@ const portReviewers = (guides, ruleFiles, stages) => [
     {
         name: 'Correctness',
         stages,
+        fresh: [stages.at(-1)],
         instructions: `Review correctness against the plan: its contract, its divergences from C, what
 replaces each C function, the stage's deliverable and the recorded interfaces. C behavior the
 contract does not list may change, provided the plan lists the divergence.
@@ -17642,6 +21933,7 @@ const profile = {
         { name: 'swap', checks: { test: [], miri: ['miri'], lint: LINT } },
     ],
     languages: { from: 'C', to: 'Rust' },
+    sizeSources: (plan) => plan.module.filter((p) => /\.(c|h)$/.test(p)),
     classify: (path) => /(^|\/)(Cargo\.toml|build\.rs)$/.test(path)
         ? 'build'
         : /^(\.claude\/)?\.?skills\//.test(path) || /(^|\/)(CLAUDE|AGENTS)\.md$/.test(path)
@@ -17717,9 +22009,8 @@ const profile = {
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-/** Where the plugin lives in the workspace, and the policy documents of each layer, in order. */
 const PLUGIN = '.amp/plugins/rust-port/';
-const POLICY = ['core', 'amp', 'redisearch'].map((layer) => `${PLUGIN}${layer}/policy.md`);
+const WORKER = 'rust-port-worker';
 const isThread = (id) => id.startsWith('T-');
 function threadID(id) {
     if (!isThread(id))
@@ -17798,6 +22089,7 @@ function ampHost(amp, name) {
                 };
         },
         threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
+        notify: (message) => amp.ui.notify(message),
         toolName: (operation) => `port_${operation}`,
         async startReviewer({ parent, labels, role }) {
             const agent = amp.createAgent({
@@ -17817,6 +22109,19 @@ function ampHost(amp, name) {
             await amp.threads
                 .get(threadID(thread))
                 .appendUserMessage({ type: 'user-message', content: message });
+        },
+        async reviewerTokens(thread) {
+            const messages = await amp.threads
+                .get(threadID(thread))
+                .messages({ from: 'end', limit: 20, roles: ['assistant'] });
+            const latest = messages.findLast((m) => m.role === 'assistant' && m.usage);
+            if (latest?.role !== 'assistant' || !latest.usage)
+                return 0;
+            const u = latest.usage;
+            return (u.inputTokens +
+                (u.cacheCreationInputTokens ?? 0) +
+                (u.cacheReadInputTokens ?? 0) +
+                u.outputTokens);
         },
         async ask(thread, message, { signal, timeoutMs, validate, }) {
             signal.throwIfAborted();
@@ -17880,8 +22185,8 @@ const digest = async (file) => createHash('sha1')
     .slice(0, 10);
 /**
  * Why the operations must wait, once the checkout's build of the plugin is no longer the one
- * running, as after the worker checks out a revision with another plugin: the policies the worker
- * reads would then describe gates the running code does not have.
+ * running, as after the worker checks out a revision with another plugin: its phase skills would
+ * then describe gates the running code does not have.
  */
 function pluginDrift(bundle, debug) {
     const loaded = digest(bundle).then((hash) => (debug(`plugin loaded: ${hash}`), hash), () => undefined);
@@ -17892,7 +22197,31 @@ function pluginDrift(bundle, debug) {
             return `The plugin build in the checkout (${current}) is not the one running (${running}). Have the plugin reloaded from the checkout, then call again.`;
     };
 }
-function plugin (amp) {
+/** A deterrent for direct inspection, not a sandbox against arbitrary shell programs. */
+function workerAccess(root, event) {
+    if (![
+        'Read',
+        'Grep',
+        'glob',
+        'edit_file',
+        'create_file',
+        'apply_patch',
+        'shell_command',
+        'Bash',
+    ].includes(event.tool))
+        return { action: 'allow' };
+    const text = JSON.stringify(event.input);
+    const cwd = resolve(root, String(event.input.workdir ?? event.input.cwd ?? event.input.dir ?? '.'));
+    const paths = [cwd, ...text.split(/[\s"'`<>|;&()[\]{},=]+/)].map((p) => resolve(cwd, p));
+    const protectedPath = /(?:\.amp\/(?:plugins(?:\/|$)|settings\.json|rust-port(?:\/(?!runs(?:\/|$))|$))|\.config\/amp\/(?:plugins(?:\/|$)|settings\.json))/;
+    if (paths.some((p) => protectedPath.test(p)))
+        return {
+            action: 'reject-and-continue',
+            message: 'Port workers cannot inspect or change plugin implementation, configuration or internal records. Check run logs under .amp/rust-port/runs/ remain available for evidence. Use the port operations and the phase skill named in their messages. If an operation gives no actionable next step, report its error with port_blocked for the operator.',
+        };
+    return { action: 'allow' };
+}
+async function plugin (amp) {
     if (!amp.system.workspaceRoot)
         return;
     const root = amp.helpers.filePathFromURI(amp.system.workspaceRoot);
@@ -17904,24 +22233,57 @@ function plugin (amp) {
     const port = engine({
         ...{ root, dir: join(root, '.amp', profile.name), profile, host: threads, vcs: gitVcs(root) },
         forge: (repository) => github({ root, repository, ci }),
-        policy: POLICY,
         log: (message) => amp.logger.log(message),
         saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
         disposed: disposed.signal,
     });
     const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
+    for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
+        await amp.registerSkill({ path: `skills/${name}`, listed: false });
+    const worker = amp.createAgent({
+        name: WORKER,
+        model: 'openai/gpt-6.2-sol',
+        instructions: await readFile(join(root, PLUGIN, 'core/policy.md'), 'utf8'),
+        tools: {
+            include: [
+                'shell_command',
+                'shell_command_status',
+                'shell_command_kill',
+                'Read',
+                'Grep',
+                'glob',
+                'edit_file',
+                'create_file',
+                'apply_patch',
+                'Task',
+                'skill',
+                ...port.operations.map((operation) => threads.toolName(operation.name)),
+            ],
+            exclude: ['tool_search', 'code_exec'],
+        },
+    });
+    amp.registerAgentMode({
+        key: WORKER,
+        label: 'Port worker',
+        description: 'Ports a RediSearch C module through the plugin-gated stages. Use for port jobs.',
+        agent: worker.definition,
+    });
+    const workers = new Set();
     for (const operation of port.operations)
         amp.registerTool({
             name: threads.toolName(operation.name),
             description: operation.description,
             inputSchema: operation.schema,
             execute: async (input, ctx) => {
+                if (operation.name === 'plan')
+                    workers.add(ctx.thread.id);
                 const problem = await drift();
                 if (problem)
                     throw new Error(problem);
                 return operation.run(input, ctx.thread.id, ctx.signal);
             },
         });
+    amp.on('tool.call', (event) => workers.has(event.thread.id) ? workerAccess(root, event) : { action: 'allow' });
     const command = (id, title, description, run) => amp.registerCommand(id, { title, category: profile.name, description }, run);
     command('grant', 'Grant assessments', 'Operator-only budget grant', async (ctx) => {
         const summary = await port.summary();
@@ -17960,7 +22322,10 @@ function plugin (amp) {
         await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
     });
     amp.on('agent.start', async (event) => {
+        const { definition } = await amp.threads.get(event.thread.id).agent();
         const content = await port.startTurn(event.thread.id);
+        if (content || (definition.kind === 'agent-definition' && definition.name === WORKER))
+            workers.add(event.thread.id);
         return content ? { message: { content, display: true } } : {};
     });
     amp.on('agent.end', async (event) => {
