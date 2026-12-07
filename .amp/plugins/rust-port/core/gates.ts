@@ -8,15 +8,8 @@
  */
 
 /** What rejects a claim before anything runs, so a rejection costs no assessment. */
-import {
-  blankOnlyFiles,
-  measureSize,
-  filesOutside,
-  parseDiff,
-  sizeClass,
-  type Size,
-} from './diff.ts';
-import { reviewedEvidence, type State } from './job.ts';
+import { blankOnlyFiles, filesOutside, parseDiff } from './diff.ts';
+import type { State } from './job.ts';
 import { citedTests } from './plan.ts';
 import type { Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
@@ -44,10 +37,7 @@ export function ruleViolations(
     .map((r) => `${path} ${r.message}`);
 }
 
-/**
- * Why the candidate cannot be the stage, and its size: everything that rejects a claim before
- * anything runs, so a rejection costs no assessment.
- */
+/** Why the candidate cannot be the stage, before spending an assessment. */
 export async function checkClaim<X extends object>(o: {
   root: string;
   vcs: Vcs;
@@ -56,7 +46,7 @@ export async function checkClaim<X extends object>(o: {
   stage: Stage;
   base: string;
   candidate: string;
-}): Promise<{ problems: string[]; size: Size }> {
+}): Promise<string[]> {
   const { root, vcs, profile, state, stage, base, candidate } = o;
   const { plan } = state.job;
   const files = parseDiff(await vcs.diff(base, candidate));
@@ -68,25 +58,11 @@ export async function checkClaim<X extends object>(o: {
     paths,
   );
   if (stray.length)
-    return {
-      problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
-      size: { lines: 0, code: 0, files: 0 },
-    };
-  for (const f of files)
-    f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
-  const size = measureSize(files, profile);
+    return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
   const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
-  const tooBig = sizeClass(size.lines);
-  if (tooBig?.label === 'XL') problems.push(`it adds ${size.lines} lines: ${tooBig.note}`);
-  // Once reviewed, a stage's code may not grow: a fix pays for itself in deleted code.
-  const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.code));
-  if (size.code > floor)
-    problems.push(
-      `it adds ${size.code} net lines of code (tests aside), its reviewed version ${floor}: ` +
-        'a fix must delete as much code as it adds',
-    );
-  for (const { path, texts } of files) {
-    const [before, after] = texts!;
+  for (const { path } of files) {
+    const before = await vcs.readFileAt(base, path);
+    const after = await vcs.readFileAt(candidate, path);
     if (after !== undefined) problems.push(...ruleViolations(profile.rules, path, before, after));
   }
   const tests = citedTests(plan, stage).map((t) => ({ path: t.path, test: t.name }));
@@ -95,7 +71,7 @@ export async function checkClaim<X extends object>(o: {
     ...(await missingFixes(vcs, state, stage, candidate)),
     ...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []),
   );
-  return { problems, size };
+  return problems;
 }
 
 /**

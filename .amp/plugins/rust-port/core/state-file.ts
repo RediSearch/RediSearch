@@ -17,8 +17,6 @@ import type { State } from './job.ts';
 
 export function stateFile<X>(o: {
   dir: string;
-  /** Names the job in the error a thread that does not own it gets. */
-  name: string;
   log: (message: string) => void;
   /** Brings a loaded state up to what the engine expects of it. */
   prepare: (state: State<X>) => void;
@@ -40,8 +38,27 @@ export function stateFile<X>(o: {
     });
     if (text === undefined) return;
     const state = JSON.parse(text);
-    if (typeof state?.job?.planHash !== 'string')
+    if (
+      typeof state?.job?.planHash !== 'string' ||
+      typeof state.job?.sourceTokens !== 'number' ||
+      Object.values(state.evidence ?? {}).some((e: any) => typeof e.tokens !== 'number')
+    )
       throw new Error(`${file} was not written by this version; move it aside to start a job`);
+    if (!Array.isArray(state.evidence)) {
+      state.evidence = Object.values(state.evidence).sort(
+        (a: any, b: any) => (a.checks[0]?.started ?? 0) - (b.checks[0]?.started ?? 0),
+      );
+      for (const e of state.evidence) e.reviewers = e.reviewers.flatMap((r: any) => r.thread ?? []);
+      state.job.planHash = state.job.planReviewed ?? '';
+      delete state.job.planReviewed;
+    }
+    for (const finding of Object.values(state.findings) as any[]) {
+      const reviewer = finding.reviewer;
+      if (reviewer?.label) {
+        const role = reviewer.label.slice(reviewer.label.indexOf(' / ') + 3);
+        finding.reviewer = { role, thread: reviewer.thread };
+      }
+    }
     o.prepare(state);
     return state;
   }
@@ -81,17 +98,5 @@ export function stateFile<X>(o: {
 
     /** Hooks must not fail the turn, so an unreadable state means no job. */
     loadQuietly: () => load().catch((error) => void debug(`ignoring the state: ${error}`)),
-
-    /** Runs `fn` in the queue on the job `thread` owns, and saves it after. */
-    withOwnedJob<T>(name: string, thread: string, fn: (state: State<X>) => Promise<T>) {
-      return enqueue(name, async () => {
-        const state = await load();
-        if (state?.job.owner !== thread)
-          throw new Error(`This thread does not own a ${o.name} job`);
-        const result = await fn(state);
-        await save(state);
-        return result;
-      });
-    },
   };
 }
