@@ -2734,10 +2734,13 @@ fn assert_one_unbound_request(fixture: &TagFixture) {
     assert!(requests[0].key_handle.is_null(), "no iterator binds a key");
 }
 
-/// The yield target of the clause's reader `value`, under the query's first
+/// The yield target of the clause's reader `tag_term_value_idx`, under the query's first
 /// (and only) yield request.
-const fn target(value: u32) -> Option<YieldTarget> {
-    Some(YieldTarget { request: 0, value })
+const fn target(tag_term_value_idx: u32) -> Option<YieldTarget> {
+    Some(YieldTarget {
+        yield_request_idx: 0,
+        tag_term_value_idx,
+    })
 }
 
 /// The yield target each tag's records carry across `hits`, checking a tag
@@ -2799,7 +2802,7 @@ fn eval_tag_prefix_with_alias_gives_every_expansion_its_own_value() {
     let targets = targets_by_tag(&hits);
     let values: BTreeSet<_> = targets
         .values()
-        .map(|mark| mark.expect("every expansion is marked").value)
+        .map(|mark| mark.expect("every expansion is marked").tag_term_value_idx)
         .collect();
     assert_eq!(
         targets.keys().map(Vec::as_slice).collect::<Vec<_>>(),
@@ -2809,7 +2812,7 @@ fn eval_tag_prefix_with_alias_gives_every_expansion_its_own_value() {
     assert!(
         targets
             .values()
-            .all(|mark| mark.is_some_and(|t| t.request == 0))
+            .all(|mark| mark.is_some_and(|t| t.yield_request_idx == 0))
     );
 
     let tags: Vec<_> = hits.into_iter().map(|(_, _, tag)| tag).collect();

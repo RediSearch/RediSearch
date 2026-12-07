@@ -409,7 +409,8 @@ impl<'a> Default for RSIndexResult<'a> {
 impl<'a> RSIndexResult<'a> {
     /// Fill `terms` with the query terms under this result that carry a
     /// [`yield_target`](RSQueryTerm::yield_target): each such term goes to the
-    /// entry of `terms` at its [`request`](query_term::YieldTarget::request),
+    /// entry of `terms` at its
+    /// [`yield_request_idx`](query_term::YieldTarget::yield_request_idx),
     /// if the entry is still empty. Terms without one, or whose request is past
     /// the end of `terms`, are skipped.
     ///
@@ -426,7 +427,7 @@ impl<'a> RSIndexResult<'a> {
                 };
                 if let Some(entry @ None) = term
                     .yield_target()
-                    .and_then(|target| terms.get_mut(target.request as usize))
+                    .and_then(|target| terms.get_mut(target.yield_request_idx as usize))
                 {
                     *entry = Some(term);
                 }

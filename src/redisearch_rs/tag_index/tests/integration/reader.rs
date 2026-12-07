@@ -100,8 +100,8 @@ fn open_reader_sets_the_yield_target_on_every_hit() {
     let mock = MockContext::new(2, 2);
     for yield_target in [
         Some(YieldTarget {
-            request: 3,
-            value: 5,
+            yield_request_idx: 3,
+            tag_term_value_idx: 5,
         }),
         None,
     ] {

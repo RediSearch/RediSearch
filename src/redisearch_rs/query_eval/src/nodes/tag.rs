@@ -775,13 +775,14 @@ fn open_reader(
     weight: f64,
     field_index: ffi::t_fieldIndex,
 ) -> Option<NonNull<ffi::QueryIterator>> {
-    let (yield_request_idx, yield_value_idx) =
-        index
-            .next_yield_target()
-            .map_or((-1, 0), |YieldTarget { request, value }| {
-                let as_int = |n: u32| c_int::try_from(n).expect("yield indices fit a C `int`");
-                (as_int(request), as_int(value))
-            });
+    let (yield_request_idx, yield_tag_term_value_idx) =
+        index.next_yield_target().map_or((-1, 0), |target| {
+            let as_int = |n: u32| c_int::try_from(n).expect("yield indices fit a C `int`");
+            (
+                as_int(target.yield_request_idx),
+                as_int(target.tag_term_value_idx),
+            )
+        });
     // SAFETY: `index` is live by its type invariant, `ctx` supplies a live
     // search context and status, and `value` is length-delimited and readable
     // for the call. A non-null `trie_value` comes from the live entry for `value`.
@@ -793,7 +794,7 @@ fn open_reader(
             value.len(),
             trie_value,
             yield_request_idx,
-            yield_value_idx,
+            yield_tag_term_value_idx,
             weight,
             field_index,
             ctx.status_ptr(),
@@ -818,27 +819,27 @@ fn open_reader_child(
 }
 
 /// The yield targets of a loading clause's readers: its yield request, and the
-/// position of the next reader it opens.
+/// tag term value index of the next reader it opens.
 struct ClauseYield {
-    request: u32,
-    next_value: Cell<u32>,
+    yield_request_idx: u32,
+    next_tag_term_value_idx: Cell<u32>,
 }
 
 impl ClauseYield {
-    const fn new(request: u32) -> Self {
+    const fn new(yield_request_idx: u32) -> Self {
         Self {
-            request,
-            next_value: Cell::new(0),
+            yield_request_idx,
+            next_tag_term_value_idx: Cell::new(0),
         }
     }
 
     /// The target of the next reader the clause opens.
     fn next(&self) -> YieldTarget {
-        let value = self.next_value.get();
-        self.next_value.set(value + 1);
+        let tag_term_value_idx = self.next_tag_term_value_idx.get();
+        self.next_tag_term_value_idx.set(tag_term_value_idx + 1);
         YieldTarget {
-            request: self.request,
-            value,
+            yield_request_idx: self.yield_request_idx,
+            tag_term_value_idx,
         }
     }
 }

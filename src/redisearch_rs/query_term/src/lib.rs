@@ -30,11 +30,11 @@ pub type RSTokenFlags = u32;
 pub struct YieldTarget {
     /// The index of the clause's yield request: the key the string is loaded
     /// under.
-    pub request: u32,
+    pub yield_request_idx: u32,
     /// The reader's position among the readers the clause tried to open,
     /// counted from 0 in that order. Every attempt takes one, so a tag
     /// without postings leaves a gap and `{a|a}` takes two.
-    pub value: u32,
+    pub tag_term_value_idx: u32,
 }
 
 /// A single term being evaluated at query time.
@@ -226,8 +226,8 @@ mod tests {
     fn only_the_yield_target_constructor_marks_a_term() {
         assert_eq!(RSQueryTerm::new("blue", 0, 0).yield_target(), None);
         let target = YieldTarget {
-            request: 2,
-            value: 5,
+            yield_request_idx: 2,
+            tag_term_value_idx: 5,
         };
         let term = RSQueryTerm::new_bytes_with_yield_target(b"blue", 0, 0, Some(target));
         assert_eq!(term.yield_target(), Some(target));

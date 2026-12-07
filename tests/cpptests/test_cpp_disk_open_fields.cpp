@@ -663,10 +663,10 @@ TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
   estimates.clear();
   yieldTargets.clear();
   api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *, int yieldRequestIdx,
-                                int yieldValueIdx, t_fieldIndex, double, size_t numDocs,
+                                int yieldTagTermValueIdx, t_fieldIndex, double, size_t numDocs,
                                 RedisSearchDiskQueryView *, QueryError *) -> QueryIterator * {
     estimates.push_back(numDocs);
-    yieldTargets.emplace_back(yieldRequestIdx, yieldValueIdx);
+    yieldTargets.emplace_back(yieldRequestIdx, yieldTagTermValueIdx);
     return nullptr;
   };
 

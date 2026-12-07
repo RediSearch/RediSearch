@@ -444,7 +444,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over documents matching one tag value at the given field index.
     ///
-    /// `yield_target` follows the contract of `yieldRequestIdx` / `yieldValueIdx` on
+    /// `yield_target` follows the contract of `yieldRequestIdx` / `yieldTagTermValueIdx` on
     /// `IndexDiskAPI`'s `newTagIterator` (`search_disk_api.h`): with one, every hit is a term
     /// record carrying a query term built from `token` with it, by
     /// [`RSQueryTerm::new_bytes_with_yield_target`].

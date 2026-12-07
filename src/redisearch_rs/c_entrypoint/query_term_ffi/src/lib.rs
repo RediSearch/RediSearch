@@ -38,30 +38,33 @@ pub unsafe extern "C" fn NewQueryTerm(tok: *const ffi::RSToken, id: c_int) -> *m
 }
 
 /// Like [`NewQueryTerm`], for the query term of a tag reader whose clause
-/// loads the tag it matched (`$as`): `yield_request_idx` and `yield_value_idx`
-/// are the [`YieldTarget`]'s `request` and `value`, and a negative
+/// loads the tag it matched (`$as`): `yield_request_idx` and `yield_tag_term_value_idx`
+/// are the [`YieldTarget`]'s fields of the same names, and a negative
 /// `yield_request_idx` means none. See [`RSQueryTerm::yield_target`].
 ///
 /// # Safety
 ///
 /// As for [`NewQueryTerm`]. A term with a yield target must have a string:
 /// `tok->str` must not be NULL when `yield_request_idx` is non-negative, and
-/// `yield_value_idx` must then be non-negative too.
+/// `yield_tag_term_value_idx` must then be non-negative too.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NewQueryTermWithYieldTarget(
     tok: *const ffi::RSToken,
     id: c_int,
     yield_request_idx: c_int,
-    yield_value_idx: c_int,
+    yield_tag_term_value_idx: c_int,
 ) -> *mut RSQueryTerm {
     debug_assert!(!tok.is_null(), "tok cannot be NULL");
 
     // SAFETY: caller guarantees `tok` is a valid, non-null `RSToken`.
     let tok = unsafe { &*tok };
-    let yield_target = u32::try_from(yield_request_idx).ok().map(|request| {
-        let value = u32::try_from(yield_value_idx).expect("a yield value index is non-negative");
-        YieldTarget { request, value }
-    });
+    let yield_target = u32::try_from(yield_request_idx)
+        .ok()
+        .map(|yield_request_idx| YieldTarget {
+            yield_request_idx,
+            tag_term_value_idx: u32::try_from(yield_tag_term_value_idx)
+                .expect("a tag term value index is non-negative"),
+        });
 
     let tok_str = tok.str_;
     let tok_len = tok.len;
@@ -85,7 +88,7 @@ pub unsafe extern "C" fn NewQueryTermWithYieldTarget(
     ))
 }
 
-/// Get the [`YieldTarget::value`] of a query term, or -1 when it has no
+/// Get the [`YieldTarget::tag_term_value_idx`] of a query term, or -1 when it has no
 /// [yield target](RSQueryTerm::yield_target).
 ///
 /// # Safety
@@ -93,12 +96,12 @@ pub unsafe extern "C" fn NewQueryTermWithYieldTarget(
 /// `term` must be a valid, non-null pointer to an [`RSQueryTerm`] previously
 /// allocated by [`NewQueryTerm`] or [`NewQueryTermWithYieldTarget`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn QueryTerm_GetYieldValueIdx(term: *const RSQueryTerm) -> c_int {
+pub unsafe extern "C" fn QueryTerm_GetYieldTagTermValueIdx(term: *const RSQueryTerm) -> c_int {
     debug_assert!(!term.is_null(), "term cannot be NULL");
     // SAFETY: caller guarantees `term` is valid and non-null.
     let target = unsafe { (*term).yield_target() };
     target.map_or(-1, |target| {
-        c_int::try_from(target.value).expect("a reader index fits a C `int`")
+        c_int::try_from(target.tag_term_value_idx).expect("a tag term value index fits a C `int`")
     })
 }
 

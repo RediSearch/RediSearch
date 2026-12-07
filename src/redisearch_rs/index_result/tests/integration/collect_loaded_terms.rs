@@ -19,7 +19,10 @@ fn marked(term: &str, request: u32) -> RSIndexResult<'static> {
         term.as_bytes(),
         0,
         0,
-        Some(YieldTarget { request, value: 0 }),
+        Some(YieldTarget {
+            yield_request_idx: request,
+            tag_term_value_idx: 0,
+        }),
     ))
 }
 

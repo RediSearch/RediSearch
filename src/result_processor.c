@@ -913,54 +913,59 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
  * `RSQueryTerm::yield_target`.
  *******************************************************************************************************************/
 
-// The values a TAG clause loads, one per reader it tried to open, indexed by `YieldTarget::value`.
-// Built the first time a row carries that reader's term and shared by every later row, so the
-// copies are bounded by the clause's readers (all opened at evaluation, a pattern's capped by
-// MAXPREFIXEXPANSIONS), not by the rows. Grown only to the highest index seen, so readers that
-// never match, and the gaps a tag without postings leaves, cost nothing.
+// The values a TAG clause loads, one per reader it tried to open, indexed by
+// `YieldTarget::tag_term_value_idx`. Built the first time a row carries that reader's term and
+// shared by every later row, so the copies are bounded by the clause's readers (all opened at
+// evaluation, a pattern's capped by MAXPREFIXEXPANSIONS), not by the rows. Grown only to the
+// highest index seen, so readers that never match, and the gaps a tag without postings leaves, cost
+// nothing.
 typedef struct {
   RSValue **values;
   size_t len;
-} LoadedTagValues;
+} TagTermValues;
 
 typedef struct {
   ResultProcessor base;
-  // The key of every yielded value, by yield request index; empty when no TAG clause loads its
-  // value.
+  // The key of every yield request's value, by yield request index.
   const RLookupKey **keys;
-  // Scratch for the marked terms of the current row, by the same index.
-  const RSQueryTerm **terms;
-  // The values loaded so far, by the same index.
-  LoadedTagValues *loaded;
+  // Scratch for the marked terms of the current row, by yield request index; cleared every row.
+  const RSQueryTerm **rowTerms;
+  // The values of each TAG clause's terms, by yield request index.
+  TagTermValues *tagTermValues;
+  // The number of the query's yield requests, every one counted (NUMERIC `$as` and vector
+  // distances included); the entries of those that are not TAG clauses stay empty in `rowTerms`
+  // and `tagTermValues`. 0 when no TAG clause loads its value.
   size_t numYielded;
 } RPYieldedValuesLoader;
 
 /* The value of `term`, which carries a yield target, built on first use. */
-static RSValue *loadedTagValue(LoadedTagValues *loaded, const RSQueryTerm *term) {
-  const int valueIdx = QueryTerm_GetYieldValueIdx(term);
-  RS_ASSERT(valueIdx >= 0);
-  const size_t idx = (size_t)valueIdx;
-  if (idx >= loaded->len) {
-    loaded->values = rm_realloc(loaded->values, (idx + 1) * sizeof(*loaded->values));
-    memset(loaded->values + loaded->len, 0, (idx + 1 - loaded->len) * sizeof(*loaded->values));
-    loaded->len = idx + 1;
+static RSValue *TagTermValues_Get(TagTermValues *tagTermValues, const RSQueryTerm *term) {
+  const int tagTermValueIdx = QueryTerm_GetYieldTagTermValueIdx(term);
+  RS_ASSERT(tagTermValueIdx >= 0);
+  const size_t idx = (size_t)tagTermValueIdx;
+  if (idx >= tagTermValues->len) {
+    tagTermValues->values =
+        rm_realloc(tagTermValues->values, (idx + 1) * sizeof(*tagTermValues->values));
+    memset(tagTermValues->values + tagTermValues->len, 0,
+           (idx + 1 - tagTermValues->len) * sizeof(*tagTermValues->values));
+    tagTermValues->len = idx + 1;
   }
-  if (!loaded->values[idx]) {
+  if (!tagTermValues->values[idx]) {
     size_t len;
     const char *str = QueryTerm_GetStrAndLen(term, &len);
-    loaded->values[idx] = RSValue_NewCopiedString(str, len);
+    tagTermValues->values[idx] = RSValue_NewCopiedString(str, len);
   } else {
 #ifdef ENABLE_ASSERT
     // A reader that breaks the yield-target contract (e.g. a disk iterator giving every term the
     // same index) would silently load another reader's tag.
     size_t len, cachedLen;
     const char *str = QueryTerm_GetStrAndLen(term, &len);
-    const char *cached = RSValue_StringPtrLen(loaded->values[idx], &cachedLen);
+    const char *cached = RSValue_StringPtrLen(tagTermValues->values[idx], &cachedLen);
     RS_LOG_ASSERT(cachedLen == len && !memcmp(cached, str, len),
                   "a yield target names one tag for the whole query");
 #endif
   }
-  return loaded->values[idx];
+  return tagTermValues->values[idx];
 }
 
 static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
@@ -979,14 +984,14 @@ static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
 
   RPYieldedValuesLoader *self = (RPYieldedValuesLoader *)base;
   if (self->numYielded) {
-    memset(self->terms, 0, self->numYielded * sizeof(*self->terms));
-    IndexResult_CollectLoadedTerms(SearchResult_GetIndexResult(res), self->terms,
+    memset(self->rowTerms, 0, self->numYielded * sizeof(*self->rowTerms));
+    IndexResult_CollectLoadedTerms(SearchResult_GetIndexResult(res), self->rowTerms,
                                    self->numYielded);
     for (size_t i = 0; i < self->numYielded; i++) {
-      if (!self->terms[i]) {
+      if (!self->rowTerms[i]) {
         continue;
       }
-      RSValue *value = loadedTagValue(&self->loaded[i], self->terms[i]);
+      RSValue *value = TagTermValues_Get(&self->tagTermValues[i], self->rowTerms[i]);
       // The row takes the reference it is given; the loader keeps its own.
       RLookup_WriteOwnKey(self->keys[i], SearchResult_GetRowDataMut(res), RSValue_IncrRef(value));
     }
@@ -999,16 +1004,16 @@ static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
 static void rpYieldedValuesLoaderFree(ResultProcessor *rp) {
   RPYieldedValuesLoader *self = (RPYieldedValuesLoader *)rp;
   for (size_t i = 0; i < self->numYielded; i++) {
-    for (size_t j = 0; j < self->loaded[i].len; j++) {
-      if (self->loaded[i].values[j]) {
-        RSValue_DecrRef(self->loaded[i].values[j]);
+    for (size_t j = 0; j < self->tagTermValues[i].len; j++) {
+      if (self->tagTermValues[i].values[j]) {
+        RSValue_DecrRef(self->tagTermValues[i].values[j]);
       }
     }
-    rm_free(self->loaded[i].values);
+    rm_free(self->tagTermValues[i].values);
   }
   rm_free(self->keys);
-  rm_free(self->terms);
-  rm_free(self->loaded);
+  rm_free(self->rowTerms);
+  rm_free(self->tagTermValues);
   rm_free(self);
 }
 
@@ -1017,8 +1022,8 @@ ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, size_t numYi
   if (numYielded) {
     ret->keys = rm_malloc(numYielded * sizeof(*keys));
     memcpy(ret->keys, keys, numYielded * sizeof(*keys));
-    ret->terms = rm_calloc(numYielded, sizeof(*ret->terms));
-    ret->loaded = rm_calloc(numYielded, sizeof(*ret->loaded));
+    ret->rowTerms = rm_calloc(numYielded, sizeof(*ret->rowTerms));
+    ret->tagTermValues = rm_calloc(numYielded, sizeof(*ret->tagTermValues));
     ret->numYielded = numYielded;
   }
   ret->base.Next = rpYieldedValuesLoaderNext;
