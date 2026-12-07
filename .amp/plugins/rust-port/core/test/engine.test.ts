@@ -50,7 +50,8 @@ async function setup(
   const port = engine({
     ...{ root, dir, profile: { ...profile, stages, judges, reviewers }, host, vcs: gitVcs(root) },
     forge: () => forge,
-    ...{ policy: ['core.md', 'host.md'], log: () => {}, disposed: new AbortController().signal },
+    log: () => {},
+    disposed: new AbortController().signal,
   });
   const run = (name: string, input: Record<string, unknown>, thread = WORKER) =>
     port.operations.find((o) => o.name === name)!.run(input, thread, new AbortController().signal);

@@ -141,8 +141,6 @@ export interface EngineOptions<X> {
   host: Host;
   vcs: Vcs;
   forge: (repository: string) => Forge;
-  /** The documents the worker follows, in order. */
-  policy: string[];
   log: (message: string) => void;
   /** Called with the job's summary whenever its state is saved. */
   saved?: (summary: string) => void;
@@ -155,10 +153,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const stages = profile.stages.map((s) => s.name);
   const { toolName: tool } = host;
   const prefix = `[${profile.name}]`;
-  const quoted = o.policy.map((p) => `\`${p}\``);
-  const policy =
-    quoted.length > 1 ? `${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}` : quoted[0];
-  const follow = `Follow ${policy}`;
+  const guidance = (skill: string) => `Load ${profile.name}:${skill}.`;
   // The job's stage order is the profile's: every plan is recorded in it, and a state written
   // before that rule is brought into it when loaded.
   const inStageOrder = (plan: Plan<X>) => {
@@ -231,7 +226,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const operations: Operation[] = [
     {
       name: 'plan',
-      description: `Record the plan ${policy} describe once. Blocks while reviewers challenge its design, whose findings it returns. Use amend for later changes.`,
+      description: `${guidance('planning')} Record the plan once. Blocks for design review and returns findings. Use amend for later changes.`,
       schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
       run: (input, thread, signal) =>
         enqueue(tool('plan'), async () => {
@@ -249,13 +244,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           }
           await reviewDesign(state, base, signal);
           await save(state);
-          return newFindingsMessage(state, `${follow}. ${summary(state)}`);
+          return newFindingsMessage(state, `${summary(state)} ${guidance('claiming')}`);
         }),
     },
     {
       name: 'amend',
-      description:
-        'Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.',
+      description: `${guidance('planning')} Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.`,
       schema: {
         type: 'object',
         properties: {
@@ -318,7 +312,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'claim',
-      description: `Claim that a committed, checked-out revision completes a stage. Blocks while checks and the stage's reviewers run, opens or updates the stage PR on admission, and returns new findings.`,
+      description: `${guidance('claiming')} Claim a committed, checked-out stage revision. Blocks for checks and review; publishes on admission and returns findings.`,
       schema: {
         type: 'object',
         properties: {
@@ -348,8 +342,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'close',
-      description:
-        "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
+      description: `${guidance('resolving-findings')} Close a reviewer finding or comment with evidence. A confirmed finding's no-change needs reviewer acceptance or a human ruling. Checks and CI close themselves.`,
       schema: {
         type: 'object',
         properties: {
@@ -357,8 +350,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           resolution: { type: 'string', enum: ['fixed', 'no-change'] },
           reason: {
             type: 'string',
-            description:
-              'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
+            description: 'Required for no-change and review threads: a short plain-line reply.',
           },
           evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
           performance: {
@@ -404,7 +396,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'retro',
-      description: `Once every stage is admitted, nothing is outstanding and CI is green, record the postmortem ${policy} describe, each item citing evidence. It finishes the job.`,
+      description: `${guidance('retrospecting')} Record an evidence-backed postmortem after all stages are admitted, findings closed and CI green. Finishes the job.`,
       schema: { type: 'object', properties: RETRO_SCHEMA, required: Object.keys(RETRO) },
       run: (input, thread) =>
         withOwnedJob(tool('retro'), thread, async (state) => {
@@ -429,12 +421,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'findings',
-      description: 'List every outstanding finding.',
+      description: `${guidance('resolving-findings')} List every outstanding finding.`,
       schema: { type: 'object', properties: {} },
       run: (_, thread) =>
         withOwnedJob(tool('findings'), thread, async (state) => {
           const listed = formatFindings(outstanding(state), tool('close'));
-          return `${summary(state)}\n\n${listed || 'No outstanding findings.'}`;
+          return `${summary(state)}\n\n${listed ? `${guidance('resolving-findings')}\n${listed}` : 'No outstanding findings.'}`;
         }),
     },
   ];
@@ -450,7 +442,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     return enqueue('start', async () => {
       const state = (await load())!;
       await collectFeedback(state).catch((e) => debug(`forge feedback collection failed: ${e}`));
-      const content = newFindingsMessage(state, `${prefix} ${follow}. ${summary(state)}`);
+      const content = newFindingsMessage(state, `${prefix} ${summary(state)}`);
       await save(state);
       return content;
     });
@@ -503,7 +495,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       await save(state);
       return {
         continue: done(state)
-          ? `Every stage is admitted, nothing is outstanding and CI is green. Write the retrospective with ${tool('retro')} as ${policy} describe: a self-critical postmortem about the next iteration, not a recap.`
+          ? `Every stage is admitted, findings closed and CI green. ${guidance('retrospecting')} Write the retrospective with ${tool('retro')}.`
           : `Continue the ${profile.name} job.`,
       };
     });
@@ -995,7 +987,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const total = outstanding(state).length;
     debug(`delivering [${fresh.map((f) => f.id)}], ${total} outstanding`);
     const findings = `Findings: ${fresh.length} new, ${total} outstanding (${tool('findings')} lists all).`;
-    return [`${headline} ${findings}`, formatFindings(fresh, tool('close'))]
+    return [
+      `${headline} ${findings}`,
+      fresh.length ? guidance('resolving-findings') : '',
+      formatFindings(fresh, tool('close')),
+    ]
       .filter(Boolean)
       .join('\n\n');
   }

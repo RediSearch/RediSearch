@@ -11,19 +11,24 @@
  * The Amp plugin: the {@link Host} on Amp threads, and the engine's operations and turn hooks
  * registered with Amp.
  */
-import type { AgentEndResult, PluginAPI, ThreadID } from '@ampcode/plugin';
+import type {
+  AgentEndResult,
+  PluginAPI,
+  ThreadID,
+  ToolCallEvent,
+  ToolCallResult,
+} from '@ampcode/plugin';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { gitVcs } from '../core/git.ts';
 import { github } from '../core/github.ts';
 import { engine } from '../core/engine.ts';
 import type { Host } from '../core/ports.ts';
 import { ci, profile } from '../redisearch/profile.ts';
 
-/** Where the plugin lives in the workspace, and the policy documents of each layer, in order. */
 const PLUGIN = '.amp/plugins/rust-port/';
-const POLICY = ['core', 'amp', 'redisearch'].map((layer) => `${PLUGIN}${layer}/policy.md`);
+const WORKER = 'rust-port-worker';
 
 type Handler = Parameters<PluginAPI['registerCommand']>[2];
 const isThread = (id: string): id is ThreadID => id.startsWith('T-');
@@ -223,8 +228,8 @@ const digest = async (file: string) =>
 
 /**
  * Why the operations must wait, once the checkout's build of the plugin is no longer the one
- * running, as after the worker checks out a revision with another plugin: the policies the worker
- * reads would then describe gates the running code does not have.
+ * running, as after the worker checks out a revision with another plugin: its phase skills would
+ * then describe gates the running code does not have.
  */
 export function pluginDrift(bundle: string, debug: (message: string) => void) {
   const loaded = digest(bundle).then(
@@ -239,7 +244,39 @@ export function pluginDrift(bundle: string, debug: (message: string) => void) {
   };
 }
 
-export default function (amp: PluginAPI) {
+/** A deterrent for direct inspection, not a sandbox against arbitrary shell programs. */
+function workerAccess(root: string, event: ToolCallEvent): ToolCallResult {
+  if (
+    ![
+      'Read',
+      'Grep',
+      'glob',
+      'edit_file',
+      'create_file',
+      'apply_patch',
+      'shell_command',
+      'Bash',
+    ].includes(event.tool)
+  )
+    return { action: 'allow' };
+  const text = JSON.stringify(event.input);
+  const cwd = resolve(
+    root,
+    String(event.input.workdir ?? event.input.cwd ?? event.input.dir ?? '.'),
+  );
+  const paths = [cwd, ...text.split(/[\s"'`<>|;&()[\]{},=]+/)].map((p) => resolve(cwd, p));
+  const protectedPath =
+    /(?:\.amp\/(?:plugins(?:\/|$)|settings\.json|rust-port(?:\/(?!runs(?:\/|$))|$))|\.config\/amp\/(?:plugins(?:\/|$)|settings\.json))/;
+  if (paths.some((p) => protectedPath.test(p)))
+    return {
+      action: 'reject-and-continue',
+      message:
+        'Port workers cannot inspect or change plugin implementation, configuration or internal records. Check run logs under .amp/rust-port/runs/ remain available for evidence. Use the port operations and the phase skill named in their messages. If an operation gives no actionable next step, report its error with port_blocked for the operator.',
+    };
+  return { action: 'allow' };
+}
+
+export default async function (amp: PluginAPI) {
   if (!amp.system.workspaceRoot) return;
   const root = amp.helpers.filePathFromURI(amp.system.workspaceRoot);
   const disposed = new AbortController();
@@ -250,24 +287,59 @@ export default function (amp: PluginAPI) {
   const port = engine({
     ...{ root, dir: join(root, '.amp', profile.name), profile, host: threads, vcs: gitVcs(root) },
     forge: (repository) => github({ root, repository, ci }),
-    policy: POLICY,
     log: (message) => amp.logger.log(message),
     saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
     disposed: disposed.signal,
   });
 
   const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
+  for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
+    await amp.registerSkill({ path: `skills/${name}`, listed: false });
+  const worker = amp.createAgent({
+    name: WORKER,
+    model: 'openai/gpt-6.2-sol',
+    instructions: await readFile(join(root, PLUGIN, 'core/policy.md'), 'utf8'),
+    tools: {
+      include: [
+        'shell_command',
+        'shell_command_status',
+        'shell_command_kill',
+        'Read',
+        'Grep',
+        'glob',
+        'edit_file',
+        'create_file',
+        'apply_patch',
+        'Task',
+        'skill',
+        ...port.operations.map((operation) => threads.toolName(operation.name)),
+      ],
+      exclude: ['tool_search', 'code_exec'],
+    },
+  });
+  amp.registerAgentMode({
+    key: WORKER,
+    label: 'Port worker',
+    description: 'Ports a RediSearch C module through the plugin-gated stages. Use for port jobs.',
+    agent: worker.definition,
+  });
+  const workers = new Set<string>();
   for (const operation of port.operations)
     amp.registerTool({
       name: threads.toolName(operation.name),
       description: operation.description,
       inputSchema: operation.schema,
       execute: async (input, ctx) => {
+        if (operation.name === 'plan') workers.add(ctx.thread.id);
         const problem = await drift();
         if (problem) throw new Error(problem);
         return operation.run(input, ctx.thread.id, ctx.signal);
       },
     });
+
+  amp.on('tool.call', (event) =>
+    workers.has(event.thread.id) ? workerAccess(root, event) : { action: 'allow' },
+  );
 
   const command = (id: string, title: string, description: string, run: Handler) =>
     amp.registerCommand(id, { title, category: profile.name, description }, run);
@@ -312,7 +384,10 @@ export default function (amp: PluginAPI) {
   );
 
   amp.on('agent.start', async (event) => {
+    const { definition } = await amp.threads.get(event.thread.id).agent();
     const content = await port.startTurn(event.thread.id);
+    if (content || (definition.kind === 'agent-definition' && definition.name === WORKER))
+      workers.add(event.thread.id);
     return content ? { message: { content, display: true } } : {};
   });
 

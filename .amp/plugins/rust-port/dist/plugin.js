@@ -20174,9 +20174,7 @@ function engine(o) {
     const stages = profile.stages.map((s) => s.name);
     const { toolName: tool } = host;
     const prefix = `[${profile.name}]`;
-    const quoted = o.policy.map((p) => `\`${p}\``);
-    const policy = quoted.length > 1 ? `${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}` : quoted[0];
-    const follow = `Follow ${policy}`;
+    const guidance = (skill) => `Load ${profile.name}:${skill}.`;
     // The job's stage order is the profile's: every plan is recorded in it, and a state written
     // before that rule is brought into it when loaded.
     const inStageOrder = (plan) => {
@@ -20245,7 +20243,7 @@ function engine(o) {
     const operations = [
         {
             name: 'plan',
-            description: `Record the plan ${policy} describe once. Blocks while reviewers challenge its design, whose findings it returns. Use amend for later changes.`,
+            description: `${guidance('planning')} Record the plan once. Blocks for design review and returns findings. Use amend for later changes.`,
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
             run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
@@ -20264,12 +20262,12 @@ function engine(o) {
                 }
                 await reviewDesign(state, base, signal);
                 await save(state);
-                return newFindingsMessage(state, `${follow}. ${summary(state)}`);
+                return newFindingsMessage(state, `${summary(state)} ${guidance('claiming')}`);
             }),
         },
         {
             name: 'amend',
-            description: 'Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.',
+            description: `${guidance('planning')} Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -20320,7 +20318,7 @@ function engine(o) {
         },
         {
             name: 'claim',
-            description: `Claim that a committed, checked-out revision completes a stage. Blocks while checks and the stage's reviewers run, opens or updates the stage PR on admission, and returns new findings.`,
+            description: `${guidance('claiming')} Claim a committed, checked-out stage revision. Blocks for checks and review; publishes on admission and returns findings.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -20345,7 +20343,7 @@ function engine(o) {
         },
         {
             name: 'close',
-            description: "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
+            description: `${guidance('resolving-findings')} Close a reviewer finding or comment with evidence. A confirmed finding's no-change needs reviewer acceptance or a human ruling. Checks and CI close themselves.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -20353,7 +20351,7 @@ function engine(o) {
                     resolution: { type: 'string', enum: ['fixed', 'no-change'] },
                     reason: {
                         type: 'string',
-                        description: 'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
+                        description: 'Required for no-change and review threads: a short plain-line reply.',
                     },
                     evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
                     performance: {
@@ -20397,7 +20395,7 @@ function engine(o) {
         },
         {
             name: 'retro',
-            description: `Once every stage is admitted, nothing is outstanding and CI is green, record the postmortem ${policy} describe, each item citing evidence. It finishes the job.`,
+            description: `${guidance('retrospecting')} Record an evidence-backed postmortem after all stages are admitted, findings closed and CI green. Finishes the job.`,
             schema: { type: 'object', properties: RETRO_SCHEMA, required: Object.keys(RETRO) },
             run: (input, thread) => withOwnedJob(tool('retro'), thread, async (state) => {
                 const pending = await collectFeedback(state);
@@ -20424,11 +20422,11 @@ function engine(o) {
         },
         {
             name: 'findings',
-            description: 'List every outstanding finding.',
+            description: `${guidance('resolving-findings')} List every outstanding finding.`,
             schema: { type: 'object', properties: {} },
             run: (_, thread) => withOwnedJob(tool('findings'), thread, async (state) => {
                 const listed = formatFindings(outstanding(state), tool('close'));
-                return `${summary(state)}\n\n${listed || 'No outstanding findings.'}`;
+                return `${summary(state)}\n\n${listed ? `${guidance('resolving-findings')}\n${listed}` : 'No outstanding findings.'}`;
             }),
         },
     ];
@@ -20443,7 +20441,7 @@ function engine(o) {
         return enqueue('start', async () => {
             const state = (await load());
             await collectFeedback(state).catch((e) => debug(`forge feedback collection failed: ${e}`));
-            const content = newFindingsMessage(state, `${prefix} ${follow}. ${summary(state)}`);
+            const content = newFindingsMessage(state, `${prefix} ${summary(state)}`);
             await save(state);
             return content;
         });
@@ -20492,7 +20490,7 @@ function engine(o) {
             await save(state);
             return {
                 continue: done(state)
-                    ? `Every stage is admitted, nothing is outstanding and CI is green. Write the retrospective with ${tool('retro')} as ${policy} describe: a self-critical postmortem about the next iteration, not a recap.`
+                    ? `Every stage is admitted, findings closed and CI green. ${guidance('retrospecting')} Write the retrospective with ${tool('retro')}.`
                     : `Continue the ${profile.name} job.`,
             };
         });
@@ -20920,7 +20918,11 @@ function engine(o) {
         const total = outstanding(state).length;
         debug(`delivering [${fresh.map((f) => f.id)}], ${total} outstanding`);
         const findings = `Findings: ${fresh.length} new, ${total} outstanding (${tool('findings')} lists all).`;
-        return [`${headline} ${findings}`, formatFindings(fresh, tool('close'))]
+        return [
+            `${headline} ${findings}`,
+            fresh.length ? guidance('resolving-findings') : '',
+            formatFindings(fresh, tool('close')),
+        ]
             .filter(Boolean)
             .join('\n\n');
     }
@@ -22007,9 +22009,8 @@ const profile = {
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-/** Where the plugin lives in the workspace, and the policy documents of each layer, in order. */
 const PLUGIN = '.amp/plugins/rust-port/';
-const POLICY = ['core', 'amp', 'redisearch'].map((layer) => `${PLUGIN}${layer}/policy.md`);
+const WORKER = 'rust-port-worker';
 const isThread = (id) => id.startsWith('T-');
 function threadID(id) {
     if (!isThread(id))
@@ -22184,8 +22185,8 @@ const digest = async (file) => createHash('sha1')
     .slice(0, 10);
 /**
  * Why the operations must wait, once the checkout's build of the plugin is no longer the one
- * running, as after the worker checks out a revision with another plugin: the policies the worker
- * reads would then describe gates the running code does not have.
+ * running, as after the worker checks out a revision with another plugin: its phase skills would
+ * then describe gates the running code does not have.
  */
 function pluginDrift(bundle, debug) {
     const loaded = digest(bundle).then((hash) => (debug(`plugin loaded: ${hash}`), hash), () => undefined);
@@ -22196,7 +22197,31 @@ function pluginDrift(bundle, debug) {
             return `The plugin build in the checkout (${current}) is not the one running (${running}). Have the plugin reloaded from the checkout, then call again.`;
     };
 }
-function plugin (amp) {
+/** A deterrent for direct inspection, not a sandbox against arbitrary shell programs. */
+function workerAccess(root, event) {
+    if (![
+        'Read',
+        'Grep',
+        'glob',
+        'edit_file',
+        'create_file',
+        'apply_patch',
+        'shell_command',
+        'Bash',
+    ].includes(event.tool))
+        return { action: 'allow' };
+    const text = JSON.stringify(event.input);
+    const cwd = resolve(root, String(event.input.workdir ?? event.input.cwd ?? event.input.dir ?? '.'));
+    const paths = [cwd, ...text.split(/[\s"'`<>|;&()[\]{},=]+/)].map((p) => resolve(cwd, p));
+    const protectedPath = /(?:\.amp\/(?:plugins(?:\/|$)|settings\.json|rust-port(?:\/(?!runs(?:\/|$))|$))|\.config\/amp\/(?:plugins(?:\/|$)|settings\.json))/;
+    if (paths.some((p) => protectedPath.test(p)))
+        return {
+            action: 'reject-and-continue',
+            message: 'Port workers cannot inspect or change plugin implementation, configuration or internal records. Check run logs under .amp/rust-port/runs/ remain available for evidence. Use the port operations and the phase skill named in their messages. If an operation gives no actionable next step, report its error with port_blocked for the operator.',
+        };
+    return { action: 'allow' };
+}
+async function plugin (amp) {
     if (!amp.system.workspaceRoot)
         return;
     const root = amp.helpers.filePathFromURI(amp.system.workspaceRoot);
@@ -22208,24 +22233,57 @@ function plugin (amp) {
     const port = engine({
         ...{ root, dir: join(root, '.amp', profile.name), profile, host: threads, vcs: gitVcs(root) },
         forge: (repository) => github({ root, repository, ci }),
-        policy: POLICY,
         log: (message) => amp.logger.log(message),
         saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
         disposed: disposed.signal,
     });
     const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
+    for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
+        await amp.registerSkill({ path: `skills/${name}`, listed: false });
+    const worker = amp.createAgent({
+        name: WORKER,
+        model: 'openai/gpt-6.2-sol',
+        instructions: await readFile(join(root, PLUGIN, 'core/policy.md'), 'utf8'),
+        tools: {
+            include: [
+                'shell_command',
+                'shell_command_status',
+                'shell_command_kill',
+                'Read',
+                'Grep',
+                'glob',
+                'edit_file',
+                'create_file',
+                'apply_patch',
+                'Task',
+                'skill',
+                ...port.operations.map((operation) => threads.toolName(operation.name)),
+            ],
+            exclude: ['tool_search', 'code_exec'],
+        },
+    });
+    amp.registerAgentMode({
+        key: WORKER,
+        label: 'Port worker',
+        description: 'Ports a RediSearch C module through the plugin-gated stages. Use for port jobs.',
+        agent: worker.definition,
+    });
+    const workers = new Set();
     for (const operation of port.operations)
         amp.registerTool({
             name: threads.toolName(operation.name),
             description: operation.description,
             inputSchema: operation.schema,
             execute: async (input, ctx) => {
+                if (operation.name === 'plan')
+                    workers.add(ctx.thread.id);
                 const problem = await drift();
                 if (problem)
                     throw new Error(problem);
                 return operation.run(input, ctx.thread.id, ctx.signal);
             },
         });
+    amp.on('tool.call', (event) => workers.has(event.thread.id) ? workerAccess(root, event) : { action: 'allow' });
     const command = (id, title, description, run) => amp.registerCommand(id, { title, category: profile.name, description }, run);
     command('grant', 'Grant assessments', 'Operator-only budget grant', async (ctx) => {
         const summary = await port.summary();
@@ -22264,7 +22322,10 @@ function plugin (amp) {
         await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
     });
     amp.on('agent.start', async (event) => {
+        const { definition } = await amp.threads.get(event.thread.id).agent();
         const content = await port.startTurn(event.thread.id);
+        if (content || (definition.kind === 'agent-definition' && definition.name === WORKER))
+            workers.add(event.thread.id);
         return content ? { message: { content, display: true } } : {};
     });
     amp.on('agent.end', async (event) => {
