@@ -18,6 +18,7 @@
 #include <fstream>
 #include <random>
 #include <vector>
+#include <unistd.h>
 #if HAVE_SVS
 #include <sstream>
 #include "spdlog/sinks/ostream_sink.h"
