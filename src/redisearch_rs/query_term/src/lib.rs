@@ -45,6 +45,9 @@ pub struct RSQueryTerm {
     flags: RSTokenFlags,
     /// Inverse document frequency for BM25 scoring.
     bm25_idf: f64,
+    /// The index of the yield request this term's string is loaded under, for
+    /// the term of a tag reader whose clause loads the matched tag (`$as`).
+    load_request: Option<u32>,
 }
 
 impl RSQueryTerm {
@@ -70,6 +73,7 @@ impl RSQueryTerm {
             id,
             flags,
             bm25_idf: 0.0,
+            load_request: None,
         })
     }
 
@@ -83,6 +87,7 @@ impl RSQueryTerm {
             id,
             flags,
             bm25_idf: 0.0,
+            load_request: None,
         })
     }
 
@@ -123,6 +128,18 @@ impl RSQueryTerm {
     /// Each term in the query gets an incremental ID assigned during parsing.
     pub const fn id(&self) -> i32 {
         self.id
+    }
+
+    /// The index of the yield request the pipeline loads this term's string
+    /// under, or [`None`] for a term whose string is not loaded.
+    pub const fn load_request(&self) -> Option<u32> {
+        self.load_request
+    }
+
+    /// Set the [`load_request`](Self::load_request) of this term: the index of
+    /// the yield request of the tag clause (`$as`) whose reader holds it.
+    pub const fn set_load_request(&mut self, request: Option<u32>) {
+        self.load_request = request;
     }
 
     /// Get the term string length in bytes, excluding the trailing NUL.
@@ -184,6 +201,14 @@ mod tests {
         let a = RSQueryTerm::new("hello", 1, 0);
         let b = RSQueryTerm::new("hello", 2, 0);
         assert_ne!(*a, *b);
+    }
+
+    #[test]
+    fn a_new_term_loads_nothing_until_set() {
+        let mut term = RSQueryTerm::new("blue", 0, 0);
+        assert_eq!(term.load_request(), None);
+        term.set_load_request(Some(2));
+        assert_eq!(term.load_request(), Some(2));
     }
 
     #[test]

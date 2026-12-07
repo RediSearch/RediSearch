@@ -106,6 +106,18 @@ const char *QueryTerm_GetStrAndLen(const struct RSQueryTerm *term, size_t *out_l
  */
 void QueryTerm_SetIDFs(struct RSQueryTerm *term, double idf, double bm25_idf);
 
+/**
+ * Set the index of the yield request the pipeline loads `term`'s string
+ * under, or clear it with a negative `load_request`. See
+ * [`RSQueryTerm::load_request`].
+ *
+ * # Safety
+ *
+ * `term` must be a valid, non-null pointer to an [`RSQueryTerm`] previously
+ * allocated by [`NewQueryTerm`], not yet shared with another record.
+ */
+void QueryTerm_SetLoadRequest(struct RSQueryTerm *term, int load_request);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

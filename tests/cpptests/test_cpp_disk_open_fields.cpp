@@ -672,11 +672,11 @@ TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
   IndexSpec_LockRead(sp);
   const int viewStatus = SearchCtx_OpenDiskQueryView(&sctx, &err);
   if (viewStatus == REDISMODULE_OK) {
-    TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, nullptr, 1.0, sp->fields[0].index, &err);
+    TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, nullptr, -1, 1.0, sp->fields[0].index, &err);
     void *entry = TrieMap_Find(tagIndex->values, "hello", 5);
-    TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, entry, 1.0, sp->fields[0].index, &err);
-    TagIndex_OpenReader(tagIndex, &sctx, "missing", 7, nullptr, 1.0, sp->fields[0].index, &err);
-    TagIndex_OpenReader(tagIndex, &sctx, oversized.data(), oversized.size(), nullptr, 1.0,
+    TagIndex_OpenReader(tagIndex, &sctx, "hello", 5, entry, -1, 1.0, sp->fields[0].index, &err);
+    TagIndex_OpenReader(tagIndex, &sctx, "missing", 7, nullptr, -1, 1.0, sp->fields[0].index, &err);
+    TagIndex_OpenReader(tagIndex, &sctx, oversized.data(), oversized.size(), nullptr, -1, 1.0,
                         sp->fields[0].index, &err);
   }
   IndexSpec_Unlock(sp);
