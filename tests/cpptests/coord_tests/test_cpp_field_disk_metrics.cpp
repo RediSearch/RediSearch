@@ -337,7 +337,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsStorageColumnFamilyResources) {
-  for (const char *group : {"missing", "numeric"}) {
+  for (const char *group : {"missing", "numeric", "geo"}) {
     SCOPED_TRACE(group);
     auto shardReply = [group](long long memtable, long long storage) {
       Resp r;

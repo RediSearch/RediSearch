@@ -155,6 +155,7 @@ typedef struct {
   InfoValue tagResources[ARRAY_SIZE(tagResourceSpecs)];
   InfoValue missingResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue numericResources[ARRAY_SIZE(storageResourceSpecs)];
+  InfoValue geoResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue docTable[ARRAY_SIZE(docTableSpecs)];
 } InfoFields;
 
@@ -339,6 +340,9 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
         } else if (group && !strcmp(group, "missing")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->missingResources,
                          storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
+        } else if (group && !strcmp(group, "geo")) {
+          processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->geoResources,
+                         storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "numeric")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->numericResources,
                          storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
@@ -483,7 +487,7 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
   replyIndexAverages(reply, fields);
   if (fields->textResources[0].isSet || fields->docTable[0].isSet ||
       fields->missingResources[0].isSet || fields->tagResources[0].isSet ||
-      fields->numericResources[0].isSet) {
+      fields->numericResources[0].isSet || fields->geoResources[0].isSet) {
     RedisModule_ReplyKV_Map(reply, "column_families");
     if (fields->docTable[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "doc_table");
@@ -511,6 +515,12 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     if (fields->numericResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "numeric");
       replyKvArray(reply, fields, fields->numericResources, storageResourceSpecs,
+                   ARRAY_SIZE(storageResourceSpecs));
+      RedisModule_Reply_MapEnd(reply);
+    }
+    if (fields->geoResources[0].isSet) {
+      RedisModule_ReplyKV_Map(reply, "geo");
+      replyKvArray(reply, fields, fields->geoResources, storageResourceSpecs,
                    ARRAY_SIZE(storageResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
