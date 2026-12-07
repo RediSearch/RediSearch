@@ -99,8 +99,9 @@ Run every check below on the changed C code. For each violation found, record:
 - `ConcurrentSearchCtx` / `ConcurrentCTX` is used correctly for thread handoff.
 - No TOCTOU (time-of-check-time-of-use) races on index state.
 - `GIL` (Global Interpreter Lock) assumptions are documented when relevant.
-- Atomic operations are used for lock-free counters where appropriate. Every `__atomic`
-  order stronger than RELAXED is justified.
+- Atomic operations are used for lock-free counters where appropriate. A RELAXED `__atomic`
+  on a value that guards or publishes other data is justified (a flag, pointer, or count
+  another thread acts on); stronger orders on hot paths are a cost question only.
 - `FT.ALTER` reallocates `spec->fields`: a `FieldSpec*` (or any pointer into a spec array)
   must not be carried from parse time to execution across a lock release. Store the field
   index and re-resolve under the execution-time lock. Spec-less coordinator parsing must not
@@ -141,12 +142,15 @@ Run every check below on the changed C code. For each violation found, record:
   `OK`/`DONE`.
 - `RS_LOG_ASSERT`/`RS_ASSERT` conditions have no side effects and are not the only guard
   against a runtime-reachable failure: release builds do not evaluate them.
-- Conversely, a state the code cannot reach gets an assertion, not a defensive runtime branch.
+- Conversely, a state the code cannot reach is an invariant: an `RS_ASSERT` plus a release
+  path that keeps the structure consistent, not a status return that leaves it half-updated.
+  Use `RS_ASSERT_ALWAYS` only where continuing would corrupt memory.
   Before agreeing a guard is unreachable, find every real caller (the coordinator parses
   without a spec; removing a "dead" guard has reopened a heap overflow).
 - The user sees the real cause: admission checks take a `QueryError*`; the failing shard's or
   subquery's error is propagated, not replaced by a generic one.
-- Startup failures log at `"warning"`; `"error"` is not a module log level and is dropped.
+- Startup failures log at `"warning"`. `"error"` is not a module log level: Redis logs it at
+  verbose, which the default loglevel hides.
 
 When reviewing VecSim query-parameter errors, also follow
 [/vecsim-error-messages](../vecsim-error-messages/SKILL.md) for message lifetime
@@ -220,11 +224,14 @@ behavior that affects accepted input or observable output.
 Internal commands count. A command being `_FT.*`, `FT._*`, proxy-filtered,
 or not documented for users does not make incompatible changes safe. The exception is
 `FT.DEBUG`/`_FT.DEBUG` subcommands and their reply text: they are test primitives, not a
-compatibility surface.
+compatibility surface. The coordinator's `_FT.DEBUG`-wrapped search, aggregate, and hybrid
+fan-out (`src/coord/dist_aggregate.c`, `src/module.c`) is not exempt: production reducers read
+those replies, so it stays under the coordinator-to-shard rules.
 
-Mixed-version rules apply to surfaces that already existed. A brand-new command, option, or
-policy needs no version gating, and creating an index on a cluster whose shards run different
-versions is not supported.
+Mixed-version rules apply to surfaces that already existed. A brand-new user-facing command,
+option, or policy needs no version gating, and creating an index on a cluster whose shards run
+different versions is not supported (#12108). New coordinator-to-shard arguments and reply
+elements are not exempt: they stay under the producer rule below.
 
 Review mixed-version compatibility on every changed interface. New code must stay
 compatible with older supported versions in both roles:
@@ -346,11 +353,11 @@ its intended release and upgrade impact.
 
 #### 2p. Tests and harnesses
 
-- Request a test when a changed branch is reachable in this PR, existing tests would pass with
-  the change reverted, and the path can be driven deterministically here. Name the uncovered
+- Request a test for new or changed behavior, as `AGENTS.md` describes. Request one for a path
+  beyond the changed behavior only when it is reachable in this PR, existing tests would pass
+  with the change reverted, and it can be driven deterministically here. Name the uncovered
   variant: non-default type or backend, a later field in an ALTER, RESP3, the spill past
-  inline capacity, the score-mode twin of a lex-mode test. Do not ask for tests of paths only
-  the Enterprise backend reaches.
+  inline capacity, the score-mode twin of a lex-mode test.
 - A change that registers a command, changes a reply shape, adds a Redis API call, or changes
   a default updates what depends on it: exact-match tests (HELP lists, profile dicts), the C++
   redis mock's API registration (unregistered pointers are NULL and segfault), the Rust

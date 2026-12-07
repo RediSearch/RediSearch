@@ -32,7 +32,6 @@ Use RLTest in `tests/pytests/`; index creation and assertions follow the section
 - State the reason for a cluster skip when the test would otherwise run unchanged on a cluster.
 - When the change touches coordinator or local-vs-cluster dispatch, add a `shardsCount=1` cluster test: a single-shard cluster is a path neither standalone nor 3-shard runs take.
 - `_FT.DEBUG` subcommands such as `WORKERS` and `_FT.CONFIG SET` are shard-local: apply them on every shard or skip the cluster. Public `FT.INFO` fans out; `_FT.INFO` does not.
-- Do not request disk/Flex backend coverage here: `_SIMULATE_IN_FLEX` only enables validation, and backend tests live in RediSearchEnterprise.
 
 ## Index creation
 

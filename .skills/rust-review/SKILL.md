@@ -418,11 +418,12 @@ At the end, provide a short summary:
   and the wiring it leaves to the swap
 - Whether the change is **ready to merge** or **needs revision**
 
-Blocking violations: any issue in 3a, 3b, 3i, 3l, 4a, 4b, or 4c, plus any 3e issue that
+Blocking violations: any issue in 3a, 3b, 3i, 4a, 4b, or 4c, plus any 3l issue that can
+leave a dangling reference, apply a stale delta, or return wrong results, plus any 3e issue that
 can cause memory unsoundness, crashes, data exposure, unauthorized access, or
 denial of service, plus the first two 3g violations (behavior with no test, and
 uncovered code paths), plus any 3j smell that adds more than about ten lines.
 Suggestions: issues in 3c (debug-assert pre-conditions), 3d (intra-doc links),
 3f (reaching Rust-native types/functions through `ffi` instead of their owning
-crate), 3h (avoidable `unsafe`), smaller 3j smells, low-risk robustness improvements in 3e,
+crate), 3l new-vs-legacy mismatches that only affect metrics, 3h (avoidable `unsafe`), smaller 3j smells, low-risk robustness improvements in 3e,
 and tests that exist but are misplaced or otherwise deviate from the guidelines (3g).
