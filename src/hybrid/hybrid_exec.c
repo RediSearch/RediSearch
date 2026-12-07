@@ -891,6 +891,10 @@ static inline void replyWithCursors(RedisModuleCtx *replyCtx, HybridRequest *hre
     if (HybridRequest_HasMemoryStoppedSubquery(hreq)) {
       QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1,
                                              SHARD_ERR_WARN);
+      // The cursor reads must not count this stop again.
+      for (size_t i = 0; i < hreq->nrequests; i++) {
+        hreq->requests[i]->stateflags |= QEXEC_S_OOM_WARNING_COUNTED;
+      }
       RedisModule_Reply_SimpleString(reply, QUERY_WOOM_SHARD);
     }
     for (size_t i = 0; i < hreq->nrequests; i++) {

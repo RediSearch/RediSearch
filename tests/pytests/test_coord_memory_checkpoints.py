@@ -1563,6 +1563,51 @@ def test_hybrid_oom_counters_by_role():
 
 
 @skip(cluster=False)
+def test_hybrid_oom_counted_when_the_stop_happens_in_a_cursor_read():
+    """A shard of an FT.HYBRID that first meets memory pressure while the coordinator reads its
+    subquery cursors, after its cursor mapping was replied without a stop, counts that stop once in
+    its shard section. ON_TIMEOUT RETURN-STRICT with workers replays the buffered rows at reply
+    time, where a cursor read checks memory per row."""
+    env = Env(protocol=3)
+    skipIfNoEnableAssert(env)
+    env.expect('FT.CREATE', 'hidx', 'SCHEMA', 'name', 'TEXT',
+               'v', 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    conn = getConnectionByEnv(env)
+    for i in range(HYBRID_DOCS):
+        conn.execute_command('HSET', f'h{i}', 'name', 'hello',
+                             'v', np.array([i, 0], dtype=np.float32).tobytes())
+    coord = env.getConnection(1)
+    stopper = env.getConnection(2)
+    set_workers(env, 2)
+    set_policies(env, 'RETURN-STRICT', 'return')
+    before = shard_oom_counters(stopper)
+    pause = (debug_cmd(), 'QUERY_CONTROLLER')
+    stopper.execute_command(*pause, 'SET_PAUSE_AFTER_HYBRID_STORE_CURSORS', 'true')
+    try:
+        thread, result = run_in_thread(coord, HYBRID_LARGE_WINDOW)
+        wait_for_condition(
+            lambda: (stopper.execute_command(*pause, 'GET_IS_HYBRID_STORE_CURSORS_PAUSED') == 1, {}),
+            'Timeout waiting for the stopper to publish its cursors')
+        # The stopper has published its cursors without a stop. Its reads buffer each chunk (a
+        # checkpoint per row) and then replay it (another per row), so this call falls in a replay.
+        stopper.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 3000)
+        stopper.execute_command(*pause, 'SET_HYBRID_STORE_CURSORS_RESUME')
+        thread.join(timeout=30)
+        env.assertFalse(thread.is_alive())
+    finally:
+        stopper.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+        stopper.execute_command(*pause, 'SET_PAUSE_AFTER_HYBRID_STORE_CURSORS', 'false')
+        set_workers(env, 0)
+        reset_policies(env)
+    env.assertFalse(isinstance(result[0], Exception), message=result)
+    deadline = time.time() + 10
+    while shard_oom_counters(stopper) == before and time.time() < deadline:
+        time.sleep(0.05)
+    env.assertEqual(shard_oom_counters(stopper), (before[0], before[1] + 1), message=result)
+    expect_clean_end(env, coord)
+
+
+@skip(cluster=False)
 def test_high_cardinality_groupby_stops_for_memory():
     """A high-cardinality coordinator GROUPBY, whose groups pile up on the coordinator, stops at
     the memory limit once a shard reply's groups were merged: the OOM error under ON_OOM FAIL, the
