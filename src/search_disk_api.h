@@ -651,11 +651,13 @@ typedef struct IndexDiskAPI {
    * @param index Pointer to the index
    * @param tok Pointer to the token (contains tag string and length)
    * @param yieldRequestIdx Index of the yield request of a `$as` clause, or -1 when it loads
-   *                        nothing. When it is set, every hit must be a term record carrying a
-   *                        query term built from `tok` with this yield request index
+   *                        nothing. When it is set, every hit must be a term record carrying the
+   *                        same query term, built once from `tok` with this yield request index
    *                        (`NewQueryTermWithYieldRequestIdx`, or
-   *                        `RSQueryTerm::new_bytes_with_yield_request_idx`), so the pipeline reads
-   *                        the tag off the hit tree. Otherwise hits need not carry a term.
+   *                        `RSQueryTerm::new_bytes_with_yield_request_idx`) when the iterator is
+   *                        created and kept until it is freed: the pipeline reads the tag off the
+   *                        hit tree and identifies it by the term's address. Otherwise hits need
+   *                        not carry a term.
    * @param fieldIndex Field index for the tag field
    * @param weight Weight for the iterator (used in scoring)
    * @param numDocs The tag's document count from the TAG trie, reported as the iterator's estimate

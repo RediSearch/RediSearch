@@ -922,10 +922,11 @@ typedef struct {
   const RSQueryTerm **terms;
   // The last term loaded at each index, and the value built from it, which holds its own
   // reference. Consecutive rows from one tag reader carry the same term, so they share one value
-  // instead of each copying the tag. `lastTerms` is only compared, never dereferenced: every query
-  // term is built when the query is evaluated, before the first row, and copies of a hit tree
-  // share its terms, so one address names one term for the whole query. A row's reference keeps
-  // the value alive when the cache moves on.
+  // instead of each copying the tag. `lastTerms` is only compared, never dereferenced. One address
+  // names one tag for the whole query: every tag reader is created at evaluation, before the first
+  // row, and keeps one term until it is freed (the `yieldRequestIdx` contract of
+  // `IndexDiskAPI.newTagIterator`, which `TagIndex_GetReader` meets in memory), and copies of a
+  // hit tree share their terms. A row's reference keeps the value alive when the cache moves on.
   const RSQueryTerm **lastTerms;
   RSValue **lastValues;
   size_t numYielded;

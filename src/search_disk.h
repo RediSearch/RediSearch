@@ -422,8 +422,8 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
  * @param sctx Search context whose `diskQueryView` field carries the query's read view. The
  *             `diskQueryView` field is required to be non-NULL.
  * @param tok Pointer to the token (contains tag value string)
- * @param yieldRequestIdx Yield request index set on the query term each hit carries, or -1 (see
- *                        `TagIndex_OpenReader`)
+ * @param yieldRequestIdx Yield request index of a `$as` clause, or -1 (see `yieldRequestIdx` on
+ *                        `IndexDiskAPI.newTagIterator` for what the iterator must do with it)
  * @param fieldIndex Field index for the tag field
  * @param weight Weight for the term (used in scoring)
  * @param status QueryError to populate with the cause when creation fails (may be NULL)

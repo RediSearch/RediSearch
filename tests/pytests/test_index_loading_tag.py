@@ -99,6 +99,25 @@ def testTagValueIsRightOnEveryRowOfManyRows(env):
 
 @skip(cluster=True)
 @with_unstable_features
+def testTwoTagAliasesKeepTheirOwnValues(env):
+    """Two loading TAG clauses whose values switch at different rates each keep their own value
+    on every row, all held until the sorter has seen them."""
+    env.flush()
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'a', 'TAG', 'b', 'TAG', 'id', 'NUMERIC',
+               'SORTABLE').ok()
+    # `a` switches every 10 documents, `b` on every document.
+    expected = {i: ('x' if (i // 10) % 2 else 'y', 'p' if i % 2 else 'q') for i in range(1, 101)}
+    for i, (a, b) in expected.items():
+        conn.execute_command('HSET', f'doc:{i}', 'a', a, 'b', b, 'id', str(i))
+
+    rows = aggregate_rows(env, '@a:{x|y} => {$as: ca} @b:{p|q} => {$as: cb}', 'LOAD', '1', '@id',
+                          'SORTBY', '2', '@id', 'ASC', 'MAX', '1000')
+    env.assertEqual({int(row['id']): (row['ca'], row['cb']) for row in rows}, expected)
+
+
+@skip(cluster=True)
+@with_unstable_features
 def testTagLoadsTheIndexedValue(env):
     """The loaded value is the tag as the index holds it: case-folded without CASESENSITIVE, and
     the piece of a separated value that matched."""

@@ -483,10 +483,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over documents matching one tag value at the given field index.
     ///
-    /// With a `yield_request_idx`, every hit must be a term record carrying one query term built
-    /// from `token` with it as its [`yield_request_idx`](RSQueryTerm::yield_request_idx), so the
-    /// pipeline can read a `$as` clause's tag off the hit tree. Without one, hits need not carry a
-    /// term.
+    /// `yield_request_idx` follows the contract of `yieldRequestIdx` on `IndexDiskAPI`'s
+    /// `newTagIterator` (`search_disk_api.h`): with one, every hit carries the same query term,
+    /// built once from `token` by
+    /// [`RSQueryTerm::new_bytes_with_yield_request_idx`] and kept for the iterator's life.
     ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
