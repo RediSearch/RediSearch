@@ -280,7 +280,7 @@ Check every row:
 | An immediately-invoked closure used to get `?` inside a function | A named helper returning `Result` |
 | Checks for states the types or callers already rule out | Delete them |
 | A new helper or constructor whose body already exists (`has_allocated`, `has_data`), two walks differing by one predicate, or two constructors differing by an `Option` | Call the existing one; one walk taking the predicate; one constructor taking `Option` |
-| Two fields that must not both be set, or a `usize` where a newtype exists (`FieldIndex`) | An enum; the newtype |
+| Two fields that must not both be set, or a raw integer where a newtype exists | An enum; the newtype |
 | Undo-on-exit done after `f(self)` returns, or a `T: Copy` bound that dodges running `Drop` | A drop guard with a consuming `discharge()`; run element drops |
 | Complexity justified by speed (chunking, gates, `#[inline(always)]`, a stable sort) with no isolated measurement against the simpler alternative | Benchmark it, or remove it |
 | Unrelated churn: reformatted licence headers, reworded comments, renames outside the change | Revert it |
@@ -352,8 +352,9 @@ bound"; C reply types (`size_t` count vs double); length caps C applied to user 
 encodings (`serde_bytes` for `&[u8]`, batched pipe I/O); C-compatible hashes where shards of
 different versions merge.
 
-Matching C is not proof of correctness: when review shows the C is wrong, fix both, the C fix
-in its own PR with a flow test.
+Matching C is not proof of correctness. When review shows the C is wrong, the port may keep
+the behavior and track the fix (C and Rust together, the C fix in its own PR with a flow test)
+as a follow-up, unless the bug is a crash, data corruption, memory-safety or security defect.
 
 Incidental C behavior — the state of output arguments after an error, handling of
 out-of-range enum values or sentinels, a crash that becomes an error — should be ported

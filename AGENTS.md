@@ -114,7 +114,7 @@ Paths below are under `src/` unless stated otherwise:
 
 ### Before reporting
 
-Maintainers most often reject findings that fail one of these checks:
+Maintainers most often reject findings that fail one of these checks. None of them downgrades a crash, data corruption, memory-safety or security defect, including an unsound safe API whose callers land later: raise those regardless.
 
 - **Reachable at this commit.** In a stack, wiring, consumers, or tests often land in a later PR (read the description). Name the production path; a hazard that needs a component to break its own contract, or input already clamped upstream, is not one.
 - **Introduced here.** Code picked up by a rebase, or behavior that predates the PR, is out of scope unless the diff makes it worse or newly reachable.
@@ -122,7 +122,7 @@ Maintainers most often reject findings that fail one of these checks:
 - **Mode gating.** Check command registration before flagging a mode-specific path: e.g. `FT.ALTER` is disabled on disk. RAM indexes save their schema and metadata in the RDB but rebuild postings and the doc table from the keyspace on load, so a claim that index contents "survive reload" does not apply to them.
 - **Repository boundary.** Disk/Flex backend behavior and its tests live in RediSearchEnterprise; this repo cannot exercise them (`_SIMULATE_IN_FLEX` only enables validation).
 - **Direction and magnitude.** For a race or estimate, state which way the error goes; an error only in the safe direction is not a bug. Quantify resource claims with the real types (u64 doc IDs, the actual k).
-- **Intent.** Behavior that matches C or the sibling construct, or that the PR description declares, is a follow-up at most. This does not apply to crashes, data corruption, memory-safety, or security defects: raise those regardless.
+- **Intent.** Behavior that matches C or the sibling construct, or that the PR description declares, is a follow-up at most.
 - **One root cause.** Once the author answers a finding, do not re-raise variations of it as new evidence. When proposing "abort on suspicious state", check that no legitimate state looks the same.
 
 ### First-pass thoroughness

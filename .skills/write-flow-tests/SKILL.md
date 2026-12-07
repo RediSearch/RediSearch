@@ -29,7 +29,7 @@ Use RLTest in `tests/pytests/`; index creation and assertions follow the section
 
 - Add `@skip(cluster=True)` to tests that don't exercise cluster-specific behavior. This avoids redundant test runs.
 - If a test does need to run in cluster mode, use `{hash_tag}` key prefixes (e.g., `{doc}:1`) to ensure keys land on the same shard.
-- State the reason for a cluster skip when the test would otherwise run unchanged on a cluster.
+- State the reason for a cluster skip when the test's name and body do not make it obvious.
 - When the change touches coordinator or local-vs-cluster dispatch, add a `shardsCount=1` cluster test: a single-shard cluster is a path neither standalone nor 3-shard runs take.
 - `_FT.DEBUG` subcommands such as `WORKERS` and `_FT.CONFIG SET` are shard-local: apply them on every shard or skip the cluster. Public `FT.INFO` fans out; `_FT.INFO` does not.
 
@@ -91,7 +91,7 @@ and check the one you pick reaches the code path under test.
 - Name the test for that behavior (`testQuantileIgnoresNaN`), never for the artifact it belongs
   to (`testQuantileContract`).
 - Keep tests focused — one test per code path or behavior.
-- Restore global config changes (e.g., `MAXPREFIXEXPANSIONS`) at the end of the test — tests in a file share one server. Use `try/finally` only when a raising call (`env.cmd`, `.error()`) sits between the change and the reset; RLTest `env.assert*` records a failure without raising.
+- Restore global config changes (e.g., `MAXPREFIXEXPANSIONS`) at the end of the test — tests in a file share one server. Use `try/finally` only when a raising call (`env.cmd`, a direct connection call) sits between the change and the reset; RLTest `env.assert*` records a failure without raising.
 - Set explicitly the module defaults a test depends on (`Env(moduleArgs='DEFAULT_DIALECT 2 MINPREFIX 2')`): a changed default, or an earlier test, otherwise alters it.
 - Move setup shared by several tests into a helper (in the file or `common.py`); delete helpers with no caller; batch bulk writes through a non-transactional pipeline.
 - Keep docstrings and comments short and about the behavior under test, not how it is dispatched internally.

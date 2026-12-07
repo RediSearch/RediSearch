@@ -112,7 +112,7 @@ Run every check below on the changed C code. For each violation found, record:
 - A CAS-based "do once" publishes its flag before the losing caller returns.
 - Additions to `IndexSpec_AddToInfo` or the crash report honour `skip_unsafe_ops`: the crash
   may have interrupted a mutation of the hash table, roaring set, or Rust map being walked.
-- `RSDummyContext` is for logging only, never replies; `UnblockClient` is called from one place.
+- `RSDummyContext` is for logging only, never replies; `UnblockClient` is called once per blocked client.
 
 #### 2c. Redis Module API usage
 
@@ -225,13 +225,15 @@ Internal commands count. A command being `_FT.*`, `FT._*`, proxy-filtered,
 or not documented for users does not make incompatible changes safe. The exception is
 `FT.DEBUG`/`_FT.DEBUG` subcommands and their reply text: they are test primitives, not a
 compatibility surface. The coordinator's `_FT.DEBUG`-wrapped search, aggregate, and hybrid
-fan-out (`src/coord/dist_aggregate.c`, `src/module.c`) is not exempt: production reducers read
+fan-out (`src/coord/dist_aggregate.c`, `src/coord/hybrid/dist_hybrid.c`, `src/module.c`) is not exempt: production reducers read
 those replies, so it stays under the coordinator-to-shard rules.
 
 Mixed-version rules apply to surfaces that already existed. A brand-new user-facing command,
-option, or policy needs no version gating, and creating an index on a cluster whose shards run
-different versions is not supported (#12108). New coordinator-to-shard arguments and reply
-elements are not exempt: they stay under the producer rule below.
+option, or policy needs no version gating, even when the coordinator forwards it to shards: an
+old shard rejects only the requests that use it, which never worked there. Creating an index
+on a cluster whose shards run different versions is not supported (#12108). An argument or
+reply element the coordinator adds to requests that do not use the new surface is not exempt:
+it stays under the producer rule below (#11823).
 
 Review mixed-version compatibility on every changed interface. New code must stay
 compatible with older supported versions in both roles:
