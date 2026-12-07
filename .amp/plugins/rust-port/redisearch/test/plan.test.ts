@@ -48,7 +48,13 @@ const plan: Plan<PortPlan> = {
   branchPrefix: 'p',
   module: ['src/geo_index.c', 'src/geo_index.h'],
   contract: [
-    { behavior: 'An unknown unit fails with "Unknown distance unit".', tests: [unitsTest] },
+    {
+      behavior: 'An unknown unit fails with "Unknown distance unit".',
+      tests: [
+        unitsTest,
+        { path: 'src/redisearch_rs/geo/tests/units.rs', name: 'unknown_unit', stage: 'rust' },
+      ],
+    },
   ],
   divergences: [
     {

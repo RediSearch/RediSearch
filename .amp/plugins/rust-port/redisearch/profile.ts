@@ -239,7 +239,7 @@ export const profile: Profile<PortPlan> = {
     ...plan.divergences.flatMap((d, i) =>
       d.test.stage === 'coverage' ? [`divergences[${i}] test must be cited at rust or later`] : [],
     ),
-    ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE })),
+    ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE, layout })),
   ],
   checkClaim: async (o) => [
     ...multiCratePaths(o.plan.stages[o.stage].paths, await o.vcs.listFiles(o.candidate)),

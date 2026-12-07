@@ -65,13 +65,16 @@ const vcs = {
     path === 'geo.h' ? 'void Geo_Free(void);' : 'TEST_F(GeoTest, units) { radius(); }',
   listFiles: async () => [],
 } as unknown as Vcs;
-const errors = async (field: 'symbols' | 'replacedTests', value: unknown) =>
+/** The fake plan's stages are `a`, writing the Rust, then `b`, the swap; `a/` is pure. */
+const layout = { isPure: (path: string) => path.startsWith('a/') };
+const errors = async (field: 'symbols' | 'replacedTests' | 'contract', value: unknown) =>
   (
     await checkPortPlan({ ...p, [field]: value } as Plan<PortPlan>, profile.stages, {
       root: '.',
       vcs,
       base: 'base',
       workspace: 'missing',
+      layout,
     })
   ).filter((e) => e.startsWith(field));
 
@@ -89,6 +92,30 @@ test('every declared function needs a replacement or an explicit retirement reas
   assert.deepEqual(await errors('symbols', [{ ...retired, c: 'Unknown' }]), [
     'symbols leaves out Geo_Free',
     'symbols names undeclared Unknown',
+  ]);
+});
+
+test('contract behavior is tested in the pure crate before the swap unless only the ABI shows it', async () => {
+  const pure = { path: 'a/t.txt', name: 'pins', stage: 'a' };
+  const missing = [
+    'contract[0] needs a test of the pure crate cited at a or earlier: the pure crate ' +
+      'implements every behavior and the FFI crate only converts, owns and forwards; set ' +
+      'boundary, with the reason, only when the C ABI alone can observe it',
+  ];
+  assert.deepEqual(await errors('contract', [{ behavior: 'b', tests: [pure] }]), []);
+  for (const tests of [[{ ...pure, stage: 'b' }], [{ ...pure, path: 'b/ffi.rs' }]])
+    assert.deepEqual(
+      await errors('contract', [{ behavior: 'b', tests }]),
+      missing,
+      JSON.stringify(tests),
+    );
+  const ffi = [{ path: 'b/ffi.rs', name: 'frees', stage: 'b' }];
+  assert.deepEqual(
+    await errors('contract', [{ behavior: 'b', tests: ffi, boundary: 'C frees the token.' }]),
+    [],
+  );
+  assert.deepEqual(await errors('contract', [{ behavior: 'b', tests: ffi, boundary: ' ' }]), [
+    'contract[0] boundary needs the reason only the C ABI can observe it',
   ]);
 });
 

@@ -67,13 +67,14 @@ export function cTests(text: string): string[] {
 /**
  * What a port's plan gets wrong: a module without sources and headers, symbols missing or
  * invented against the headers on the base branch, replaced tests the base branch lacks, outside
- * the swap's paths or covered by no cited test, tests named for their artifact, filtered
- * benchmarks, missing Cargo tools, and paths spanning several crates.
+ * the swap's paths or covered by no cited test, contract behavior the pure crate does not
+ * implement by the Rust stage, tests named for their artifact, filtered benchmarks, missing
+ * Cargo tools, and paths spanning several crates.
  */
 export async function checkPortPlan(
   plan: Plan<PortPlan>,
   stages: Profile<PortPlan>['stages'],
-  o: { root: string; vcs: Vcs; base: string; workspace: string },
+  o: { root: string; vcs: Vcs; base: string; workspace: string; layout: Pick<Layout, 'isPure'> },
 ): Promise<string[]> {
   const errors: string[] = [];
   const nonblank = (v: unknown) => typeof v === 'string' && v.trim();
@@ -101,6 +102,23 @@ export async function checkPortPlan(
       );
     else if (filesOutside([r.path], plan.stages[swap]?.paths ?? []).length)
       errors.push(`replacedTests[${i}]: ${swap} may not change ${r.path}; add it to its paths`);
+  }
+  // The stage before the swap writes the Rust; the swap only exports it. A behavior is therefore
+  // implemented, and tested, in the pure crate by then, unless only the C ABI can observe it.
+  const rust = stages.at(-2)!.name;
+  const beforeSwap = stages.slice(0, -1).map((s) => s.name);
+  for (const [i, c] of (plan.contract ?? []).entries()) {
+    if (c?.boundary !== undefined) {
+      if (!nonblank(c.boundary))
+        errors.push(`contract[${i}] boundary needs the reason only the C ABI can observe it`);
+      continue;
+    }
+    if (!c?.tests?.some((t) => o.layout.isPure(t?.path ?? '') && beforeSwap.includes(t.stage)))
+      errors.push(
+        `contract[${i}] needs a test of the pure crate cited at ${rust} or earlier: the pure ` +
+          'crate implements every behavior and the FFI crate only converts, owns and forwards; ' +
+          'set boundary, with the reason, only when the C ABI alone can observe it',
+      );
   }
   for (const t of cited.filter((t) => namedForArtifact(t.name)))
     errors.push(

@@ -21511,8 +21511,9 @@ function cTests(text) {
 /**
  * What a port's plan gets wrong: a module without sources and headers, symbols missing or
  * invented against the headers on the base branch, replaced tests the base branch lacks, outside
- * the swap's paths or covered by no cited test, tests named for their artifact, filtered
- * benchmarks, missing Cargo tools, and paths spanning several crates.
+ * the swap's paths or covered by no cited test, contract behavior the pure crate does not
+ * implement by the Rust stage, tests named for their artifact, filtered benchmarks, missing
+ * Cargo tools, and paths spanning several crates.
  */
 async function checkPortPlan(plan, stages, o) {
     const errors = [];
@@ -21537,6 +21538,21 @@ async function checkPortPlan(plan, stages, o) {
             errors.push(`replacedTests[${i}] needs path, name and by, a test the contract or divergences cite`);
         else if (filesOutside([r.path], plan.stages[swap]?.paths ?? []).length)
             errors.push(`replacedTests[${i}]: ${swap} may not change ${r.path}; add it to its paths`);
+    }
+    // The stage before the swap writes the Rust; the swap only exports it. A behavior is therefore
+    // implemented, and tested, in the pure crate by then, unless only the C ABI can observe it.
+    const rust = stages.at(-2).name;
+    const beforeSwap = stages.slice(0, -1).map((s) => s.name);
+    for (const [i, c] of (plan.contract ?? []).entries()) {
+        if (c?.boundary !== undefined) {
+            if (!nonblank(c.boundary))
+                errors.push(`contract[${i}] boundary needs the reason only the C ABI can observe it`);
+            continue;
+        }
+        if (!c?.tests?.some((t) => o.layout.isPure(t?.path ?? '') && beforeSwap.includes(t.stage)))
+            errors.push(`contract[${i}] needs a test of the pure crate cited at ${rust} or earlier: the pure ` +
+                'crate implements every behavior and the FFI crate only converts, owns and forwards; ' +
+                'set boundary, with the reason, only when the C ABI alone can observe it');
     }
     for (const t of cited.filter((t) => namedForArtifact(t.name)))
         errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
@@ -21989,7 +22005,7 @@ const profile = {
         ])),
         // At `coverage` a test runs against the C, so it cannot show the Rust's divergent behavior.
         ...plan.divergences.flatMap((d, i) => d.test.stage === 'coverage' ? [`divergences[${i}] test must be cited at rust or later`] : []),
-        ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE })),
+        ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE, layout })),
     ],
     checkClaim: async (o) => [
         ...multiCratePaths(o.plan.stages[o.stage].paths, await o.vcs.listFiles(o.candidate)),
