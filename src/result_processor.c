@@ -920,6 +920,14 @@ typedef struct {
   const RLookupKey **keys;
   // Scratch for the marked terms of the current row, by the same index.
   const RSQueryTerm **terms;
+  // The last term loaded at each index, and the value built from it, which holds its own
+  // reference. Consecutive rows from one tag reader carry the same term, so they share one value
+  // instead of each copying the tag. `lastTerms` is only compared, never dereferenced: every query
+  // term is built when the query is evaluated, before the first row, and copies of a hit tree
+  // share its terms, so one address names one term for the whole query. A row's reference keeps
+  // the value alive when the cache moves on.
+  const RSQueryTerm **lastTerms;
+  RSValue **lastValues;
   size_t numYielded;
 } RPYieldedValuesLoader;
 
@@ -943,13 +951,22 @@ static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
     IndexResult_CollectLoadedTerms(SearchResult_GetIndexResult(res), self->terms,
                                    self->numYielded);
     for (size_t i = 0; i < self->numYielded; i++) {
-      if (!self->terms[i]) {
+      const RSQueryTerm *term = self->terms[i];
+      if (!term) {
         continue;
       }
-      size_t len;
-      const char *str = QueryTerm_GetStrAndLen(self->terms[i], &len);
+      if (term != self->lastTerms[i]) {
+        size_t len;
+        const char *str = QueryTerm_GetStrAndLen(term, &len);
+        if (self->lastValues[i]) {
+          RSValue_DecrRef(self->lastValues[i]);
+        }
+        self->lastValues[i] = RSValue_NewCopiedString(str, len);
+        self->lastTerms[i] = term;
+      }
+      // The row takes the reference it is given; the cache keeps its own.
       RLookup_WriteOwnKey(self->keys[i], SearchResult_GetRowDataMut(res),
-                          RSValue_NewCopiedString(str, len));
+                          RSValue_IncrRef(self->lastValues[i]));
     }
   }
 
@@ -959,8 +976,15 @@ static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
 /* Free implementation for RPYieldedValuesLoader */
 static void rpYieldedValuesLoaderFree(ResultProcessor *rp) {
   RPYieldedValuesLoader *self = (RPYieldedValuesLoader *)rp;
+  for (size_t i = 0; i < self->numYielded; i++) {
+    if (self->lastValues[i]) {
+      RSValue_DecrRef(self->lastValues[i]);
+    }
+  }
   rm_free(self->keys);
   rm_free(self->terms);
+  rm_free(self->lastTerms);
+  rm_free(self->lastValues);
   rm_free(self);
 }
 
@@ -970,6 +994,8 @@ ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, size_t numYi
     ret->keys = rm_malloc(numYielded * sizeof(*keys));
     memcpy(ret->keys, keys, numYielded * sizeof(*keys));
     ret->terms = rm_calloc(numYielded, sizeof(*ret->terms));
+    ret->lastTerms = rm_calloc(numYielded, sizeof(*ret->lastTerms));
+    ret->lastValues = rm_calloc(numYielded, sizeof(*ret->lastValues));
     ret->numYielded = numYielded;
   }
   ret->base.Next = rpYieldedValuesLoaderNext;

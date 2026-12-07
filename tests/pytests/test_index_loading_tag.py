@@ -79,6 +79,26 @@ def testTagLoadsTheValueThatMatched(env):
 
 @skip(cluster=True)
 @with_unstable_features
+def testTagValueIsRightOnEveryRowOfManyRows(env):
+    """Rows that come from one reader in a row share the loaded value, and the value switches with
+    the reader: a run of one tag, then tags alternating per document, all sorted by the alias, so
+    every row is kept until the sorter has seen them all."""
+    env.flush()
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG', 'id', 'NUMERIC', 'SORTABLE').ok()
+    expected = {i: 'red' if i <= 100 or i % 2 else 'blue' for i in range(1, 201)}
+    for i, t in expected.items():
+        conn.execute_command('HSET', f'doc:{i}', 't', t, 'id', str(i))
+
+    rows = aggregate_rows(env, '@t:{red|blue} => {$as: c}', 'LOAD', '1', '@id',
+                          'SORTBY', '4', '@c', 'ASC', '@id', 'ASC', 'MAX', '1000')
+    env.assertEqual(len(rows), len(expected))
+    env.assertEqual({int(row['id']): row['c'] for row in rows}, expected)
+    env.assertEqual([row['c'] for row in rows], sorted(expected.values()))
+
+
+@skip(cluster=True)
+@with_unstable_features
 def testTagLoadsTheIndexedValue(env):
     """The loaded value is the tag as the index holds it: case-folded without CASESENSITIVE, and
     the piece of a separated value that matched."""
