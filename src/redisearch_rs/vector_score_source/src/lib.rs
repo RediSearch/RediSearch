@@ -25,6 +25,7 @@ extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
 pub mod interop;
+mod ram_auto_policy;
 pub mod reducer;
 pub mod score_batch;
 pub mod source;
@@ -116,7 +117,7 @@ pub fn new_vector_top_k_unfiltered<'index, E: ExpirationChecker + 'index>(
 /// [`VecSimIndex_PreferAdHocSearch`]: ffi::VecSimIndex_PreferAdHocSearch
 /// [`BatchStrategy::SwitchToAdhoc`]: top_k::BatchStrategy::SwitchToAdhoc
 pub fn new_vector_top_k_filtered<'index, E, C>(
-    source: VectorScoreSource<'index, E>,
+    mut source: VectorScoreSource<'index, E>,
     child: C,
     k: NonZeroUsize,
     can_trim_deep_results: bool,
@@ -136,14 +137,7 @@ where
     } else if requested == VecSearchMode_HYBRID_BATCHES {
         TopKMode::ForcedBatches
     } else {
-        let index_size = source.index_size();
-        let child_est = child.num_estimated().min(index_size);
-        let stock_prefers_adhoc = source.prefer_adhoc(child_est, k.get(), true);
-        let try_union_batch = stock_prefers_adhoc
-            && k.get() == 50
-            && child.type_() == rqe_iterators::IteratorType::Union
-            && source.try_union_batch_first(child_est, index_size);
-        if stock_prefers_adhoc && !try_union_batch {
+        if source.prefer_initial_adhoc(child.num_estimated(), k.get(), child.type_()) {
             TopKMode::AdhocBF
         } else {
             TopKMode::Batches

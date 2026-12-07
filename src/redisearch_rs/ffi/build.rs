@@ -69,6 +69,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "VecSimIndex_New",
             "VecSimIndex_PreferAdHocSearch",
             "VecSimIndex_RangeQuery",
+            "VecSimIndex_SetLastSearchMode",
             "VecSimIndex_TopKQuery",
             "VecSimParams_GetQueryBlobSize",
             "VecSimTieredIndex_AcquireSharedLocks",

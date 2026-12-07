@@ -23,13 +23,14 @@ use ffi::{
 use index_result::RSIndexResult;
 use rlookup::{KeyHandleSlot, RLookupKey};
 use rqe_core::DocId;
-use rqe_iterators::{ExpirationChecker, RQEIteratorError};
+use rqe_iterators::{ExpirationChecker, IteratorType, RQEIteratorError};
 use top_k::{BatchStrategy, ScoreSource, ScoredResult};
 use vecsim::{
-    AdhocBfCtx, BatchIterator, IndexRef, QueryError, QueryVector, ReplyOrder, SharedLockGuard,
+    AdhocBfCtx, BatchIterator, HybridSearchMode, IndexRef, QueryError, QueryVector, ReplyOrder,
+    SharedLockGuard,
 };
 
-use crate::score_batch::VecSimScoreBatch;
+use crate::{ram_auto_policy, score_batch::VecSimScoreBatch};
 
 /// Adhoc-BF path selection and the scan-scoped state owned by each path.
 ///
@@ -95,6 +96,12 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     batch_iter: Option<BatchIterator<'index, 'index>>,
     /// Number of batches consumed over the whole evaluation.
     pub num_iterations: usize,
+    /// Evaluation-scoped batch count when the current scan began.
+    batches_at_rewind: usize,
+    /// Absolute batch count at which a deferred stock switch takes effect.
+    defer_switch_until: Option<usize>,
+    /// Query features in the fitted policy's input domain.
+    ram_policy: Option<ram_auto_policy::QueryFeatures>,
     /// Largest batch size used over the whole evaluation; only ever grows. Read
     /// by the profile printer.
     pub max_batch_size: usize,
@@ -198,6 +205,9 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             batch_iter: None,
             fixed_batch_size,
             num_iterations: 0,
+            batches_at_rewind: 0,
+            defer_switch_until: None,
+            ram_policy: None,
             max_batch_size: 0,
             max_batch_iteration: 0,
             child_num_estimated,
@@ -234,16 +244,30 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.index.prefer_adhoc(subset_size, k, initial_check)
     }
 
-    fn use_tuned_ram_policy(&self, index_size: usize) -> bool {
-        self.fixed_batch_size == 0
-            && (750_001..=1_250_000).contains(&index_size)
-            && self.index.is_small_ram_hnsw_policy_shape()
-    }
-
-    /// A moderate-size union can try BATCHES while retaining AUTO's fallback.
-    pub(crate) fn try_union_batch_first(&self, subset_size: usize, index_size: usize) -> bool {
-        (0.08..=0.12).contains(&(subset_size as f32 / index_size as f32))
-            && self.use_tuned_ram_policy(index_size)
+    pub(crate) fn prefer_initial_adhoc(
+        &mut self,
+        child_estimate: usize,
+        k: usize,
+        filter: IteratorType,
+    ) -> bool {
+        let size = self.index_size();
+        let child_estimate = child_estimate.min(size);
+        if self.prefer_adhoc(child_estimate, k, true) {
+            return true;
+        }
+        if self.fixed_batch_size == 0 && ram_auto_policy::supports(size, k, filter) {
+            self.ram_policy = self
+                .index
+                .ram_hnsw_policy_features(&self.query_params)
+                .and_then(|(dim, ef)| {
+                    ram_auto_policy::QueryFeatures::new(size, dim, k, ef, child_estimate, filter)
+                });
+        }
+        let prefer_adhoc = self.ram_policy.is_some_and(ram_auto_policy::prefer_adhoc);
+        if prefer_adhoc {
+            self.index.set_last_search_mode(HybridSearchMode::AdhocBf);
+        }
+        prefer_adhoc
     }
 
     /// The hybrid search policy the user pinned explicitly via the
@@ -488,6 +512,8 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     /// the batches that scan consumed.
     fn rewind(&mut self) {
         self.batch_iter = None;
+        self.batches_at_rewind = self.num_iterations;
+        self.defer_switch_until = None;
         self.k_remaining = self.k;
         self.child_num_estimated = self.initial_child_num_estimated;
         self.unfiltered_consumed = false;
@@ -604,20 +630,44 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         if self.requested_search_mode() == VecSearchMode_HYBRID_BATCHES {
             return BatchStrategy::Continue;
         }
-
-        let prefer_adhoc = self.index.prefer_adhoc(self.child_num_estimated, k, false);
-        // Switch sooner only for an initially broad filter whose live estimate has fallen sharply.
-        let switch_earlier = !prefer_adhoc && k == 100 && {
-            let size = self.index_size();
-            self.use_tuned_ram_policy(size)
-                && (0.70..=0.80).contains(&(self.initial_child_num_estimated as f32 / size as f32))
-                && self.child_num_estimated as f32 / size as f32 <= 0.20
-        };
-        if prefer_adhoc || switch_earlier {
-            BatchStrategy::SwitchToAdhoc
-        } else {
-            BatchStrategy::Continue
+        if let Some(limit) = self.defer_switch_until {
+            if self.num_iterations < limit
+                && self
+                    .batch_iter
+                    .as_ref()
+                    .is_some_and(BatchIterator::has_next)
+            {
+                return BatchStrategy::Continue;
+            }
+            self.index
+                .set_last_search_mode(HybridSearchMode::BatchesToAdhocBf);
+            return BatchStrategy::SwitchToAdhoc;
         }
+
+        if !self.index.prefer_adhoc(self.child_num_estimated, k, false) {
+            return BatchStrategy::Continue;
+        }
+
+        let defer_switch = self.ram_policy.is_some_and(|features| {
+            ram_auto_policy::keep_batches(
+                features,
+                self.num_iterations.saturating_sub(self.batches_at_rewind),
+            )
+        });
+        if defer_switch
+            && self
+                .batch_iter
+                .as_ref()
+                .is_some_and(BatchIterator::has_next)
+        {
+            self.defer_switch_until = Some(
+                self.num_iterations
+                    .saturating_add(ram_auto_policy::MAX_EXTRA_BATCHES),
+            );
+            self.index.set_last_search_mode(HybridSearchMode::Batches);
+            return BatchStrategy::Continue;
+        }
+        BatchStrategy::SwitchToAdhoc
     }
     fn can_collect_after_lock_release(&self) -> bool {
         // `release_index_handles` dropped the batch iterator, which the next
@@ -668,16 +718,66 @@ fn refine_child_estimated(
 
 #[cfg(test)]
 mod tests {
-    use rqe_iterators::NoOpChecker;
-    use top_k::ScoreSource;
+    use rqe_iterators::{IteratorType, NoOpChecker};
+    use top_k::{BatchStrategy, ScoreSource};
 
     use ffi::QueryRequestLimits;
 
     use super::refine_child_estimated;
     use crate::{
-        VectorScoreSource,
+        VectorScoreSource, ram_auto_policy,
         test_utils::{TestIndex, uniform_blob},
     };
+
+    #[test]
+    fn fitted_initial_policy_uses_query_shape() {
+        let features = |size, k, estimate| {
+            ram_auto_policy::QueryFeatures::new(size, 128, k, 32, estimate, IteratorType::Union)
+                .unwrap()
+        };
+        assert!(ram_auto_policy::prefer_adhoc(features(
+            10_000_000, 5, 10_000
+        )));
+        assert!(!ram_auto_policy::prefer_adhoc(features(
+            10_000_000, 1, 10_000
+        )));
+        assert!(!ram_auto_policy::prefer_adhoc(features(
+            25_000_000, 5, 25_000
+        )));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn fitted_batch_delay_is_bounded_and_resets_on_rewind() {
+        let index = TestIndex::hnsw(128, 128);
+        let mut source = index.source(uniform_blob(1.0, 128), 32, 5, 128);
+        // Inject fitted features to test switch lifecycle on a small graph.
+        source.ram_policy = ram_auto_policy::QueryFeatures::new(
+            10_000_000,
+            128,
+            5,
+            32,
+            10_000,
+            IteratorType::Union,
+        );
+        source.next_batch().unwrap().unwrap();
+        source.num_iterations = 7;
+        assert_eq!(source.batch_strategy(0, 5), BatchStrategy::Continue);
+
+        source.num_iterations = 10;
+        assert_eq!(source.batch_strategy(0, 5), BatchStrategy::Continue);
+        source.num_iterations = 11;
+        assert_eq!(source.batch_strategy(0, 5), BatchStrategy::SwitchToAdhoc);
+
+        source.rewind();
+        source.next_batch().unwrap().unwrap();
+        source.num_iterations += 6;
+        assert_eq!(source.batch_strategy(0, 5), BatchStrategy::Continue);
+
+        while source.next_batch().unwrap().is_some() {}
+        source.num_iterations = source.defer_switch_until.unwrap() - 1;
+        assert_eq!(source.batch_strategy(0, 5), BatchStrategy::SwitchToAdhoc);
+    }
 
     #[test]
     fn never_increases_above_previous() {

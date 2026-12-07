@@ -15,19 +15,30 @@ use std::{borrow::Cow, ffi::c_void, marker::PhantomData, ptr::NonNull};
 
 use crate::{BatchIterator, QueryError, QueryReply, ReplyOrder};
 use ffi::{
-    VecSim_Normalize, VecSimAdhocBfCtx, VecSimAlgo_VecSimAlgo_BF, VecSimAlgo_VecSimAlgo_HNSWLIB,
-    VecSimBool_VecSimBool_TRUE, VecSimIndex, VecSimIndex_AdhocBfCtx_Free,
-    VecSimIndex_AdhocBfCtx_GetDistanceFrom, VecSimIndex_AdhocBfCtx_GetExactDistances,
-    VecSimIndex_AdhocBfCtx_New, VecSimIndex_BasicInfo, VecSimIndex_GetDistanceFrom_Unsafe,
-    VecSimIndex_IndexSize, VecSimIndex_PreferAdHocSearch, VecSimIndex_RangeQuery,
-    VecSimIndex_TopKQuery, VecSimIndexBasicInfo, VecSimMetric_VecSimMetric_Cosine,
-    VecSimParams_GetQueryBlobSize, VecSimQueryParams, VecSimTieredIndex_AcquireSharedLocks,
-    VecSimTieredIndex_ReleaseSharedLocks, VecSimType_VecSimType_BFLOAT16,
-    VecSimType_VecSimType_FLOAT16, VecSimType_VecSimType_FLOAT32, VecSimType_VecSimType_FLOAT64,
-    VecSimType_VecSimType_INT8, VecSimType_VecSimType_INT32, VecSimType_VecSimType_INT64,
-    VecSimType_VecSimType_UINT8,
+    VecSearchMode_HYBRID_ADHOC_BF, VecSearchMode_HYBRID_BATCHES,
+    VecSearchMode_HYBRID_BATCHES_TO_ADHOC_BF, VecSim_Normalize, VecSimAdhocBfCtx,
+    VecSimAlgo_VecSimAlgo_BF, VecSimAlgo_VecSimAlgo_HNSWLIB, VecSimBool_VecSimBool_TRUE,
+    VecSimIndex, VecSimIndex_AdhocBfCtx_Free, VecSimIndex_AdhocBfCtx_GetDistanceFrom,
+    VecSimIndex_AdhocBfCtx_GetExactDistances, VecSimIndex_AdhocBfCtx_New, VecSimIndex_BasicInfo,
+    VecSimIndex_GetDistanceFrom_Unsafe, VecSimIndex_IndexSize, VecSimIndex_PreferAdHocSearch,
+    VecSimIndex_RangeQuery, VecSimIndex_SetLastSearchMode, VecSimIndex_TopKQuery,
+    VecSimIndexBasicInfo, VecSimMetric_VecSimMetric_Cosine, VecSimParams_GetQueryBlobSize,
+    VecSimQueryParams, VecSimTieredIndex_AcquireSharedLocks, VecSimTieredIndex_ReleaseSharedLocks,
+    VecSimType_VecSimType_BFLOAT16, VecSimType_VecSimType_FLOAT16, VecSimType_VecSimType_FLOAT32,
+    VecSimType_VecSimType_FLOAT64, VecSimType_VecSimType_INT8, VecSimType_VecSimType_INT32,
+    VecSimType_VecSimType_INT64, VecSimType_VecSimType_UINT8,
 };
 use rqe_core::DocId;
+
+/// Effective hybrid query mode reported by VecSim diagnostics.
+pub enum HybridSearchMode {
+    /// Start with an adhoc brute-force scan.
+    AdhocBf,
+    /// Consume vector batches.
+    Batches,
+    /// Switch from batches to an adhoc brute-force scan.
+    BatchesToAdhocBf,
+}
 
 /// A non-owning reference to a `VecSimIndex`.
 ///
@@ -165,16 +176,21 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.isDisk
     }
 
-    /// Whether this is a single-vector FLOAT32 RAM cosine HNSW index of dimension 128.
-    pub fn is_small_ram_hnsw_policy_shape(&self) -> bool {
+    /// Return the dimension and query EF for single-vector FLOAT32 RAM cosine HNSW.
+    pub fn ram_hnsw_policy_features(&self, params: &VecSimQueryParams) -> Option<(usize, usize)> {
         // SAFETY: `self.inner` upholds the pointer invariant.
         let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
-        !info.isDisk
-            && !info.isMulti
-            && info.algo == ffi::VecSimAlgo_VecSimAlgo_HNSWLIB
-            && info.metric == VecSimMetric_VecSimMetric_Cosine
-            && info.type_ == VecSimType_VecSimType_FLOAT32
-            && info.dim == 128
+        if info.isDisk
+            || info.isMulti
+            || info.algo != VecSimAlgo_VecSimAlgo_HNSWLIB
+            || info.metric != VecSimMetric_VecSimMetric_Cosine
+            || info.type_ != VecSimType_VecSimType_FLOAT32
+        {
+            return None;
+        }
+        // SAFETY: a RAM HNSW query uses the `hnswRuntimeParams` union member.
+        let ef = unsafe { params.__bindgen_anon_1.hnswRuntimeParams.efRuntime };
+        Some((info.dim, ef))
     }
 
     /// Whether the disk-HNSW query in `params` requests reranking of the
@@ -198,6 +214,17 @@ impl<'index> IndexRef<'index> {
     pub fn prefer_adhoc(&self, subset_size: usize, k: usize, initial_check: bool) -> bool {
         // SAFETY: `self.inner` upholds its invariant.
         unsafe { VecSimIndex_PreferAdHocSearch(self.inner.as_ptr(), subset_size, k, initial_check) }
+    }
+
+    /// Record the effective mode for VecSim's search diagnostics.
+    pub fn set_last_search_mode(&self, mode: HybridSearchMode) {
+        let mode = match mode {
+            HybridSearchMode::AdhocBf => VecSearchMode_HYBRID_ADHOC_BF,
+            HybridSearchMode::Batches => VecSearchMode_HYBRID_BATCHES,
+            HybridSearchMode::BatchesToAdhocBf => VecSearchMode_HYBRID_BATCHES_TO_ADHOC_BF,
+        };
+        // SAFETY: `self.inner` upholds the pointer invariant.
+        unsafe { VecSimIndex_SetLastSearchMode(self.inner.as_ptr(), mode) };
     }
 
     /// Run a single-shot top-`k` query.
