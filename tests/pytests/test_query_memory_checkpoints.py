@@ -167,11 +167,12 @@ def test_build_checkpoint_stop_ends_the_cursor(env):
     env.assertEqual(to_dict(to_dict(env.cmd('FT.INFO', 'idx'))['cursor_stats'])['index_total'], 0)
 
 
-def run_parked_at_safe_loader(env, query, at_call, ratio_while_parked=None):
+def run_parked_at_safe_loader(env, query, at_call, ratio_while_parked=None,
+                              sync_point='BeforeSafeLoaderGILLock'):
     """Runs `query` with workers so that a safe loader buffers rows, with the `at_call`-th checkpoint
     call reporting pressure while it buffers. Once the loader has buffered, and before it loads the
-    rows, memory is forced to `ratio_while_parked` (still under pressure) when given."""
-    sync_point = 'BeforeSafeLoaderGILLock'
+    rows, memory is forced to `ratio_while_parked` (still under pressure) when given. `sync_point`
+    moves the park, e.g. to 'BeforeSafeLoaderExitGIL', after the load."""
     env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
     env.cmd(debug_cmd(), 'SYNC_POINT', 'ARM', sync_point)
     memory_pressure(env, 'AT_CALL', at_call)
@@ -985,10 +986,9 @@ def test_loader_drains_a_held_sorter_prefix_across_cursor_reads(env):
 def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
     """Same as above, but the pressure stays on through the cursor reads, so memory is still over
     the limit when the loader loads the rows the sorter holds: the loader cuts them rather than
-    loading wide fields past the limit. With workers the reply is the held rows of the first read,
-    a prefix of them, the last read carries the warning and the cursor ends; without workers the
-    plain loader has no buffer to cut and replies them all. It holds under every ON_TIMEOUT
-    policy."""
+    loading wide fields past the limit, and without workers the next read ends before its first
+    row. The reply is the held rows of the first read, a prefix of them, the last read carries the
+    warning and the cursor ends. It holds under every ON_TIMEOUT policy."""
     for _ in timeout_policies(env):
         env.flush()
         create_index(env)
@@ -1015,9 +1015,8 @@ def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
                 memory_pressure(env, 'RESET')
             held = [f'hello{i}' for i in reversed(range(k))]
             got = [r['extra_attributes']['t'] for r in rows]
-            # Without workers the plain loader loads each row as it streams it, with no buffer to cut.
-            env.assertEqual(got, held if workers == 0 else held[:first_read_rows],
-                            message=(workers, rows))
+            # Each read ends on its first check, before its row, whether or not workers buffer it.
+            env.assertEqual(got, held[:first_read_rows], message=(workers, rows))
             env.assertEqual(warnings[-1], [COORD_OOM_WARNING], message=(workers, warnings))
 
 
@@ -1026,8 +1025,8 @@ def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
 def test_loader_load_phase_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
     """Same as above, but each read buffers several held rows, so the request-wide checkpoint
     counter, due on every call here, also falls inside the loader's load loop. Memory is still over
-    the limit there, so with workers the load ends at the first held row of each read: the reply is
-    a prefix of the held rows and the stream ends when the sorter drains."""
+    the limit there, so with workers the load ends at the first held row of each read, and without
+    them the read ends before its first row: the reply is a prefix of the held rows."""
     create_index(env)
     k = 7
     query = ('FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@n', 'DESC', 'MAX', N_DOCS,
@@ -1051,8 +1050,7 @@ def test_loader_load_phase_cuts_a_held_sorter_prefix_under_sustained_pressure(en
             memory_pressure(env, 'RESET')
         held = [f'hello{i}' for i in reversed(range(k))]
         got = [r['extra_attributes']['t'] for r in rows]
-        env.assertEqual(got, held if workers == 0 else held[:first_read_rows],
-                        message=(workers, rows))
+        env.assertEqual(got, held[:first_read_rows], message=(workers, rows))
         env.assertEqual(warnings[-1], [COORD_OOM_WARNING], message=(workers, warnings))
 
 
@@ -1433,5 +1431,27 @@ def test_reply_loop_stop_cuts_ft_search_rows_a_safe_loader_holds(env):
         res = run_at_call(env, BUILD_CHECKPOINTS + 3 * N_DOCS + k, *LOADED_SEARCH)
         env.assertEqual(len(res['results']), k, message=res)
         env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_cuts_the_rows_a_safe_loader_holds_while_memory_stays_over(env):
+    """A stop taken in the safe loader's load leaves its loaded rows held for the reply. While memory
+    is still over the limit after the load, the reply ends after the first row with the OOM
+    warning, as the stop's own cut does; once memory has recovered every held row comes, with the
+    warning."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        loaded = 6
+        # The buffer checkpoints once per row, then the load once per row: the next call stops it.
+        at_call = BUILD_CHECKPOINTS + N_DOCS + loaded + 1
+        for ratio, rows in (('1.5', 1), (None, loaded)):
+            res = run_parked_at_safe_loader(env, LOADED_AGGREGATE, at_call, ratio,
+                                            sync_point='BeforeSafeLoaderExitGIL')
+            env.assertEqual(loaded_values(res), hellos(range(rows)), message=(ratio, res))
+            env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=(ratio, res))
     finally:
         set_workers(env, 0)
