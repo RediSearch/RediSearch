@@ -2415,6 +2415,10 @@ def test_flex_disk_resource_configs(env):
     configs = {
         'search-disk-cache-limit-percentage': '30',
         'search-disk-sst-reader-pool-size': '50000',
+        'search-disk-memory-limit-percentage': '60',
+        'search-disk-write-buffer-min-percentage': '20',
+        'search-disk-write-buffer-per-index-mb': '3',
+        'search-disk-max-open-files': '200',
     }
     wildcard_result = env.cmd('CONFIG', 'GET', 'search-disk-*')
     for name, default in configs.items():
@@ -2471,6 +2475,37 @@ def test_flex_disk_resource_config_startup_boundaries():
                 env.expect('CONFIG', 'GET', name).equal([name, value])
         finally:
             env.stop()
+
+
+@skip(cluster=True, redis_less_than='7.9.227', asan=True, enterprise=False,
+      missing_redis_command='bigstore')
+def test_flex_ignored_disk_resource_configs_at_startup():
+    ignored = {
+        'search-disk-memory-limit-percentage': '80',
+        'search-disk-write-buffer-min-percentage': '90',
+        'search-disk-write-buffer-per-index-mb': '5',
+        'search-disk-max-open-files': '1000',
+    }
+    log_dir, config_path = _disk_resource_startup_config(ignored.items())
+    env = Env(
+        noDefaultModuleArgs=True,
+        redisConfigFile=config_path,
+        logDir=log_dir,
+        freshEnv=True,
+    )
+    try:
+        env.assertTrue(env.isUp())
+        env.expect('CONFIG', 'GET', 'search-disk-cache-limit-percentage').equal(
+            ['search-disk-cache-limit-percentage', '30']
+        )
+        env.expect('CONFIG', 'GET', 'search-disk-sst-reader-pool-size').equal(
+            ['search-disk-sst-reader-pool-size', '50000']
+        )
+    finally:
+        env.stop()
+    startup_log = _disk_resource_startup_log(log_dir)
+    for name in ignored:
+        assert f'{name} is deprecated and has no effect' in startup_log
 
 
 def _assert_disk_resource_startup_rejected(directives, diagnostic, config_issue=None):

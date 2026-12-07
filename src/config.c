@@ -285,6 +285,35 @@ static long long get_int_numeric_config(const char *name, void *privdata) {
   return (long long)(*(int *)privdata);
 }
 
+// Disk configs that no longer have an effect. They stay registered because the server
+// does not start when its config file sets a name that no module registers.
+static struct {
+  const char *name;
+  long long value;  // Starts at the last default.
+  long long min, max;
+} ignoredDiskConfigs[] = {
+  {"search-disk-memory-limit-percentage", 60, 1, 100},
+  {"search-disk-write-buffer-min-percentage", 20, 1, 100},
+  {"search-disk-write-buffer-per-index-mb", 3, 1, SIZE_MAX / (1024 * 1024)},
+  {"search-disk-max-open-files", 200, 138, INT_MAX},
+};
+
+static long long get_ignored_disk_config(const char *name, void *privdata) {
+  REDISMODULE_NOT_USED(name);
+  return *(long long *)privdata;
+}
+
+static int set_ignored_disk_config(const char *name, long long val, void *privdata,
+                                   RedisModuleString **err) {
+  REDISMODULE_NOT_USED(err);
+  long long *value = privdata;
+  if (val != *value) {
+    RedisModule_Log(RSDummyContext, "warning", "%s is deprecated and has no effect", name);
+  }
+  *value = val;
+  return REDISMODULE_OK;
+}
+
 // Custom setter for _MIN_TRIM_DELAY with validation
 static int set_min_trim_delay_numeric_config(const char *name, long long val,
                                      void *privdata, RedisModuleString **err) {
@@ -2825,6 +2854,17 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       (void *)&(RSGlobalConfig.diskSstReaderPoolSize)
     )
   )
+
+  for (size_t i = 0; i < sizeof(ignoredDiskConfigs) / sizeof(*ignoredDiskConfigs); i++) {
+    RM_TRY(
+      RedisModule_RegisterNumericConfig(
+        ctx, ignoredDiskConfigs[i].name, ignoredDiskConfigs[i].value,
+        REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
+        ignoredDiskConfigs[i].min, ignoredDiskConfigs[i].max, get_ignored_disk_config,
+        set_ignored_disk_config, NULL, (void *)&ignoredDiskConfigs[i].value
+      )
+    )
+  }
 
   RM_TRY(
     RedisModule_RegisterNumericConfig(
