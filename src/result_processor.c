@@ -1676,20 +1676,28 @@ static void rpSafeLoader_TruncateBuffer(RPSafeLoader *self, size_t end) {
   self->buffer_results_count = end;
 }
 
+// Whether the load ends before the next buffered row. Once a stop is requested the checkpoint is
+// true on every call, so memory is re-read instead: rows load while it is under the limit and the
+// rest are cut, since wide fields can multiply what stopped the query. This holds for rows an
+// upstream stage held past the stop too: the cut rows are a suffix, so the reply stays a prefix.
+static bool rpSafeLoader_ShouldCut(QueryRequestLimits *limits) {
+  if (!limits) {
+    return false;
+  }
+  return QueryRequestLimits_IsMemoryStopped(limits) ? QueryMemory_IsOverLimit()
+                                                    : QueryMemory_Checkpoint(limits);
+}
+
 static void rpSafeLoader_Load(RPSafeLoader *self) {
   SearchResult *curr_res;
   // The pipeline's request limits, NULL for a pipeline built without a request.
   QueryRequestLimits *limits = self->base_loader.base.parent->limits;
-  // A stop requested while buffering already chose to load the whole buffer (RETURN), and an
-  // upstream hold ends the stream when that stage drains, so only memory found short while loading,
-  // with nothing held upstream, cuts the load.
-  const bool checkMemory = limits && !QueryRequestLimits_IsMemoryStopped(limits);
 
   // iterate the buffer.
   // TODO: implement `GetNextResult` that gets the current block to save calculation time.
   while ((curr_res = GetNextResult(self))) {
     // A timeout never cuts the load: its callback waits for this worker.
-    if (checkMemory && QueryMemory_Checkpoint(limits)) {
+    if (rpSafeLoader_ShouldCut(limits)) {
       // Rows load in order, so the loaded prefix ends here: the yield phase hands it out, then
       // ends on the stop. The rest still matched the query, so they are not counted as skipped.
       self->last_buffered_rc = RS_RESULT_STOPPED;
