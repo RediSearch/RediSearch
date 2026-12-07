@@ -238,6 +238,13 @@ test('every PR lists the divergences, then folds away the plan and the run recor
   assert.match(none, /None: the Rust behaves like the C everywhere\./);
   const folded = body.slice(body.indexOf('<details>'));
   assert.match(folded, /Tests: `tests\/pytests\/test_geo\.py::testUnits`/);
+  assert.doesNotMatch(folded, /Boundary only/);
+  const exempt = structuredClone(plan);
+  exempt.contract[0].boundary = 'C frees the filter.';
+  assert.match(
+    pullRequest(exempt, profile, 'swap', '').body,
+    /testUnits`, `src\/redisearch_rs\/geo\/tests\/units\.rs::unknown_unit` Boundary only: C frees the filter\./,
+  );
   assert.match(folded, /`swap` may change `src\/redisearch_rs\/geo\/` and must pass \[`make lint/);
   assert.match(folded, /- `GeoFilter_Validate`: `geo::RadiusFilter::new`/);
   assert.match(folded, /### Run\n<\/details>/);
@@ -245,8 +252,11 @@ test('every PR lists the divergences, then folds away the plan and the run recor
 });
 
 test('the brief renders the stage, its limits and the plan as prose, not JSON', () => {
+  const briefed = structuredClone(plan);
+  briefed.contract[0].boundary = 'C frees the filter.';
   const text = reviewBrief(reviewersOf(profile, 'rust')[0], {
-    ...{ plan, profile, stage: 'rust', candidate: 'c1', base: 'b1', diff: '/runs/1/diff.patch' },
+    ...{ plan: briefed, profile, stage: 'rust', candidate: 'c1', base: 'b1' },
+    diff: '/runs/1/diff.patch',
     ...{ stat: 'src/lib.rs | +3 -0', notes: '## Miri exclusions this stage adds' },
   });
   for (const expected of [
@@ -257,6 +267,7 @@ test('the brief renders the stage, its limits and the plan as prose, not JSON', 
     'src/lib.rs | +3 -0',
     '`cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p geo`',
     'Tests: `tests/pytests/test_geo.py::testUnits`',
+    'Boundary only: C frees the filter.',
     '**Parse failure output.**',
     'The C being ported, `src/geo_index.c`, `src/geo_index.h`, is in the working tree until `swap` deletes it.',
     '- `GeoFilter_Validate`: `geo::RadiusFilter::new`',

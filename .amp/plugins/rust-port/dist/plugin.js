@@ -14569,7 +14569,8 @@ function describePlan(plan, profile, withDivergences = true) {
         const { paths, checks } = plan.stages[name];
         return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
     });
-    const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`);
+    const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}` +
+        (c.boundary === undefined ? '' : ` Boundary only: ${c.boundary}`));
     const extra = profile.describePlan?.(plan);
     return `### Contract
 
