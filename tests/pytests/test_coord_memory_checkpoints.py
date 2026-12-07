@@ -15,6 +15,9 @@ import threading
 
 from common import *
 from redis import ResponseError
+from test_info_modules import (
+    OOM_ERROR_SHARD_METRIC, OOM_WARNING_SHARD_METRIC, WARN_ERR_SECTION, info_modules_to_dict,
+)
 from test_query_memory_checkpoints import coord_oom_counters
 from test_query_oom import COORD_OOM_WARNING, OOM_QUERY_ERROR, SHARD_OOM_WARNING
 
@@ -1492,6 +1495,74 @@ def test_hybrid_subquery_stream_stop():
                                'Timeout waiting for the shard cursors to be deleted')
             expect_clean_end(env, coord)
     finally:
+        allShards_change_oom_policy(env, 'return')
+
+
+def shard_oom_counters(conn):
+    section = info_modules_to_dict(conn)[WARN_ERR_SECTION]
+    return int(section[OOM_ERROR_SHARD_METRIC]), int(section[OOM_WARNING_SHARD_METRIC])
+
+
+@skip(cluster=False)
+def test_hybrid_oom_counters_by_role():
+    """A clustered FT.HYBRID stopped for memory on two of the three shards counts the stop once in
+    the coordinator section, on the coordinator's process only, and in the shard section of
+    each process whose shard stopped: the internal request a shard runs for the coordinator is
+    never a coordinator-side stop. Without and with workers, under ON_OOM FAIL and RETURN."""
+    env = Env(protocol=3)
+    skipIfNoEnableAssert(env)
+    env.expect('FT.CREATE', 'hidx', 'SCHEMA', 'name', 'TEXT',
+               'v', 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    conn = getConnectionByEnv(env)
+    for i in range(300):
+        conn.execute_command('HSET', f'h{i}', 'name', 'hello',
+                             'v', np.array([i, 0], dtype=np.float32).tobytes())
+    query = ('FT.HYBRID', 'hidx', 'SEARCH', 'hello', 'VSIM', '@v', '$b', 'KNN', 2, 'K', 50,
+             'COMBINE', 'RRF', 2, 'WINDOW', 50, 'PARAMS', 2, 'b',
+             np.zeros(2, dtype=np.float32).tobytes())
+    coord = env.getConnection(1)
+    stoppers = [env.getConnection(i) for i in range(2, env.shardsCount + 1)]
+    try:
+        for workers, oom_policy in itertools.product((0, 2), ('fail', 'return')):
+            set_workers(env, workers)
+            allShards_change_oom_policy(env, oom_policy)
+            case = (workers, oom_policy)
+            before = [(coord_oom_counters(c), shard_oom_counters(c)) for c in [coord] + stoppers]
+            for c in stoppers:
+                c.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 5)
+            try:
+                res = coord.execute_command(*query)
+            except ResponseError as e:
+                res = e
+            finally:
+                for c in stoppers:
+                    c.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+            is_fail = oom_policy == 'fail'
+            env.assertEqual(isinstance(res, ResponseError), is_fail, message=(case, res))
+            if is_fail:
+                env.assertContains(OOM_QUERY_ERROR, str(res), message=case)
+            else:
+                env.assertContains(COORD_OOM_WARNING, res['warnings'], message=(case, res))
+            moved = (1, 0) if is_fail else (0, 1)
+            env.assertEqual(coord_oom_counters(coord),
+                            tuple(a + b for a, b in zip(before[0][0], moved)), message=case)
+            env.assertEqual(shard_oom_counters(coord), before[0][1], message=case)
+            for c, (coord_before, shard_before) in zip(stoppers, before[1:]):
+                # A shard may count its stop after the coordinator replied; a counter that never
+                # moves ends the wait and fails the comparison below.
+                deadline = time.time() + 10
+                while shard_oom_counters(c) == shard_before and time.time() < deadline:
+                    time.sleep(0.05)
+                env.assertEqual(coord_oom_counters(c), coord_before, message=case)
+                errors, warnings = shard_oom_counters(c)
+                env.assertEqual(errors, shard_before[0] + moved[0], message=case)
+                if is_fail:
+                    env.assertEqual(warnings, shard_before[1], message=case)
+                else:
+                    env.assertGreater(warnings, shard_before[1], message=case)
+            expect_clean_end(env, coord)
+    finally:
+        set_workers(env, 0)
         allShards_change_oom_policy(env, 'return')
 
 
