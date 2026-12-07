@@ -108,8 +108,8 @@ pub unsafe extern "C" fn QueryTerm_GetID(term: *const RSQueryTerm) -> c_int {
 }
 
 /// Set the index of the yield request the pipeline loads `term`'s string
-/// under, or clear it with a negative `load_request`. See
-/// [`RSQueryTerm::load_request`].
+/// under, or clear it with a negative `yield_request_idx`. See
+/// [`RSQueryTerm::yield_request_idx`].
 ///
 /// # Safety
 ///
@@ -117,12 +117,15 @@ pub unsafe extern "C" fn QueryTerm_GetID(term: *const RSQueryTerm) -> c_int {
 /// allocated by [`NewQueryTerm`] and not yet handed to an iterator or any
 /// other owner; no other reference to it may exist during the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn QueryTerm_SetLoadRequest(term: *mut RSQueryTerm, load_request: c_int) {
+pub unsafe extern "C" fn QueryTerm_SetYieldRequestIdx(
+    term: *mut RSQueryTerm,
+    yield_request_idx: c_int,
+) {
     debug_assert!(!term.is_null(), "term cannot be NULL");
     // SAFETY: caller guarantees `term` is valid, non-null, still owned by the
     // caller and referenced nowhere else during the call.
     let term = unsafe { &mut *term };
-    term.set_load_request(u32::try_from(load_request).ok());
+    term.set_yield_request_idx(u32::try_from(yield_request_idx).ok());
 }
 
 /// Get the term string length in bytes.

@@ -659,14 +659,14 @@ TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
   };
   api.index.freeQueryView = [](RedisSearchDiskQueryView *) {};
   static std::vector<size_t> estimates;
-  static std::vector<int> loadRequests;
+  static std::vector<int> yieldRequestIdxs;
   estimates.clear();
-  loadRequests.clear();
-  api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *, int loadRequest,
+  yieldRequestIdxs.clear();
+  api.index.newTagIterator = [](RedisSearchDiskIndexSpec *, const RSToken *, int yieldRequestIdx,
                                 t_fieldIndex, double, size_t numDocs, RedisSearchDiskQueryView *,
                                 QueryError *) -> QueryIterator * {
     estimates.push_back(numDocs);
-    loadRequests.push_back(loadRequest);
+    yieldRequestIdxs.push_back(yieldRequestIdx);
     return nullptr;
   };
 
@@ -687,7 +687,7 @@ TEST_F(DiskSchemaOpenTest, TagReaderPassesTrieCountToDisk) {
 
   ASSERT_EQ(viewStatus, REDISMODULE_OK) << QueryError_GetUserError(&err);
   EXPECT_EQ(estimates, (std::vector<size_t>{2, 2, 0, 0}));
-  EXPECT_EQ(loadRequests, (std::vector<int>{-1, 3, -1, -1}));
+  EXPECT_EQ(yieldRequestIdxs, (std::vector<int>{-1, 3, -1, -1}));
   QueryError_ClearError(&err);
 }
 

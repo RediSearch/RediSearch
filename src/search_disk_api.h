@@ -650,11 +650,12 @@ typedef struct IndexDiskAPI {
    *
    * @param index Pointer to the index
    * @param tok Pointer to the token (contains tag string and length)
-   * @param loadRequest Index of the yield request of a `$as` clause, or -1 when it loads nothing.
-   *                    When it is set, every hit must be a term record carrying a query term
-   *                    built from `tok` with this load request set (`QueryTerm_SetLoadRequest`,
-   *                    or `RSQueryTerm::set_load_request`), so the pipeline reads the tag off the
-   *                    hit tree. Otherwise hits need not carry a term.
+   * @param yieldRequestIdx Index of the yield request of a `$as` clause, or -1 when it loads
+   *                        nothing. When it is set, every hit must be a term record carrying a
+   *                        query term built from `tok` with this yield request index
+   *                        (`QueryTerm_SetYieldRequestIdx`, or `RSQueryTerm::set_yield_request_idx`),
+   *                        so the pipeline reads the tag off the hit tree. Otherwise hits need not
+   *                        carry a term.
    * @param fieldIndex Field index for the tag field
    * @param weight Weight for the iterator (used in scoring)
    * @param numDocs The tag's document count from the TAG trie, reported as the iterator's estimate
@@ -663,7 +664,7 @@ typedef struct IndexDiskAPI {
    * @param status QueryError to populate with the cause when creation fails (may be NULL)
    * @return Pointer to the created iterator, or NULL if creation failed
    */
-  QueryIterator *(*newTagIterator)(RedisSearchDiskIndexSpec* index, const RSToken* tok, int loadRequest, t_fieldIndex fieldIndex, double weight, size_t numDocs, RedisSearchDiskQueryView *view, QueryError* status);
+  QueryIterator *(*newTagIterator)(RedisSearchDiskIndexSpec* index, const RSToken* tok, int yieldRequestIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, RedisSearchDiskQueryView *view, QueryError* status);
 
   /**
    * @brief Open a per-query read view of this index.

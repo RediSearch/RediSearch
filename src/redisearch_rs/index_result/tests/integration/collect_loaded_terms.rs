@@ -15,7 +15,7 @@ use index_result::{RSIndexResult, RSOffsetSlice, RSQueryTerm, YieldedValues};
 /// A term leaf as a tag reader of a `$as` clause produces it, its term loading under `request`.
 fn marked(term: &str, request: u32) -> RSIndexResult<'static> {
     let mut query_term = RSQueryTerm::new(term, 0, 0);
-    query_term.set_load_request(Some(request));
+    query_term.set_yield_request_idx(Some(request));
     leaf(query_term)
 }
 
@@ -31,11 +31,11 @@ fn leaf(query_term: Box<RSQueryTerm>) -> RSIndexResult<'static> {
         .build()
 }
 
-/// The strings `result` collects into `N` slots.
+/// The strings `result` collects into `N` entries.
 fn collected<const N: usize>(result: &RSIndexResult<'_>) -> [Option<Vec<u8>>; N] {
-    let mut slots = [None; N];
-    result.collect_loaded_terms(&mut slots);
-    slots.map(|slot| slot.map(|term| term.as_bytes().expect("a tag has a string").to_vec()))
+    let mut terms = [None; N];
+    result.collect_loaded_terms(&mut terms);
+    terms.map(|entry| entry.map(|term| term.as_bytes().expect("a tag has a string").to_vec()))
 }
 
 fn bytes(s: &str) -> Option<Vec<u8>> {
@@ -51,17 +51,17 @@ fn push<'a>(parent: &mut RSIndexResult<'a>, child: &RSIndexResult<'a>) {
 }
 
 #[test]
-fn a_marked_term_fills_the_slot_its_load_request_names() {
+fn a_marked_term_fills_the_entry_at_its_yield_request_idx() {
     assert_eq!(collected::<2>(&marked("blue", 1)), [None, bytes("blue")]);
 }
 
 #[test]
-fn a_term_without_a_load_request_fills_nothing() {
+fn a_term_without_a_yield_request_idx_fills_nothing() {
     assert_eq!(collected::<2>(&unmarked("blue", 1)), [None, None]);
 }
 
 #[test]
-fn a_marked_term_past_the_slots_is_skipped() {
+fn a_marked_term_past_the_end_is_skipped() {
     assert_eq!(collected::<1>(&marked("blue", 1)), [None]);
 }
 
@@ -87,9 +87,9 @@ fn non_term_leaves_fill_nothing() {
 }
 
 /// A text term met first in tree order, with the id the marked tag's request index happens to
-/// equal, leaves the slot to the tag.
+/// equal, leaves the tag its entry.
 #[test]
-fn a_text_term_ahead_of_a_marked_tag_leaves_it_the_slot() {
+fn a_text_term_ahead_of_a_marked_tag_leaves_it_the_entry() {
     let text = unmarked("hello", 0);
     let tag = marked("red", 0);
     let mut intersection = RSIndexResult::build_intersect(2).build();
@@ -100,7 +100,7 @@ fn a_text_term_ahead_of_a_marked_tag_leaves_it_the_slot() {
 }
 
 #[test]
-fn a_union_child_fills_its_slot_past_unmarked_siblings() {
+fn a_union_child_fills_its_entry_past_unmarked_siblings() {
     let plain = unmarked("red", 0);
     let loaded = marked("blue", 0);
     let mut union = RSIndexResult::build_union(2).build();
@@ -111,7 +111,7 @@ fn a_union_child_fills_its_slot_past_unmarked_siblings() {
 }
 
 #[test]
-fn two_clauses_fill_their_own_slots() {
+fn two_clauses_fill_their_own_entries() {
     // intersection(numeric, `@a:{x} => {$as: a}`, `@b:{y} => {$as: b}`), requests 1 and 2.
     let numeric = RSIndexResult::build_numeric(3.0).build();
     let a = marked("x", 1);
@@ -144,18 +144,18 @@ fn the_first_marked_record_depth_first_wins() {
 }
 
 #[test]
-fn a_filled_slot_is_left_alone() {
+fn a_filled_entry_is_left_alone() {
     let already = RSQueryTerm::new("kept", 0, 0);
     let leaf = marked("blue", 0);
-    let mut slots = [Some(&*already)];
-    leaf.collect_loaded_terms(&mut slots);
-    assert_eq!(slots[0].and_then(RSQueryTerm::as_bytes), Some(&b"kept"[..]));
+    let mut terms = [Some(&*already)];
+    leaf.collect_loaded_terms(&mut terms);
+    assert_eq!(terms[0].and_then(RSQueryTerm::as_bytes), Some(&b"kept"[..]));
 }
 
 /// The pipeline searches a deep copy of the tree when IO is asynchronous; the copy shares the
 /// terms, marks included.
 #[test]
-fn an_owned_copy_still_fills_the_slot() {
+fn an_owned_copy_still_fills_the_entry() {
     let plain = unmarked("red", 0);
     let loaded = marked("blue", 0);
     let mut union = RSIndexResult::build_union(2).build();

@@ -108,8 +108,8 @@ void QueryTerm_SetIDFs(struct RSQueryTerm *term, double idf, double bm25_idf);
 
 /**
  * Set the index of the yield request the pipeline loads `term`'s string
- * under, or clear it with a negative `load_request`. See
- * [`RSQueryTerm::load_request`].
+ * under, or clear it with a negative `yield_request_idx`. See
+ * [`RSQueryTerm::yield_request_idx`].
  *
  * # Safety
  *
@@ -117,7 +117,7 @@ void QueryTerm_SetIDFs(struct RSQueryTerm *term, double idf, double bm25_idf);
  * allocated by [`NewQueryTerm`] and not yet handed to an iterator or any
  * other owner; no other reference to it may exist during the call.
  */
-void QueryTerm_SetLoadRequest(struct RSQueryTerm *term, int load_request);
+void QueryTerm_SetYieldRequestIdx(struct RSQueryTerm *term, int yield_request_idx);
 
 #ifdef __cplusplus
 }  // extern "C"

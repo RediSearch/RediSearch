@@ -407,27 +407,28 @@ impl<'a> Default for RSIndexResult<'a> {
 }
 
 impl<'a> RSIndexResult<'a> {
-    /// Fill `slots` with the query terms under this result that carry a
-    /// [`load_request`](RSQueryTerm::load_request): each such term goes to the
-    /// slot its load request indexes, if that slot is still empty. Terms
-    /// without one, or whose load request indexes no slot, are skipped.
+    /// Fill `terms` with the query terms under this result that carry a
+    /// [`yield_request_idx`](RSQueryTerm::yield_request_idx): each such term
+    /// goes to the entry of `terms` at that index, if the entry is still empty.
+    /// Terms without one, or whose index is past the end of `terms`, are
+    /// skipped.
     ///
     /// Records are visited depth-first, each aggregate's children in the order
     /// it holds them. A union orders its children by its own iteration state,
-    /// not by the query, so when several marked records share a slot (a
+    /// not by the query, so when several marked records share an index (a
     /// document matching more than one value of `{a|b}`) which one fills it is
     /// not specified.
-    pub fn collect_loaded_terms<'s>(&'s self, slots: &mut [Option<&'s RSQueryTerm>]) {
+    pub fn collect_loaded_terms<'s>(&'s self, terms: &mut [Option<&'s RSQueryTerm>]) {
         match &self.data {
             RawResultData::Term(record) => {
                 let Some(term) = record.query_term() else {
                     return;
                 };
-                if let Some(slot @ None) = term
-                    .load_request()
-                    .and_then(|index| slots.get_mut(index as usize))
+                if let Some(entry @ None) = term
+                    .yield_request_idx()
+                    .and_then(|index| terms.get_mut(index as usize))
                 {
-                    *slot = Some(term);
+                    *entry = Some(term);
                 }
             }
             RawResultData::Union(agg)
@@ -435,7 +436,7 @@ impl<'a> RSIndexResult<'a> {
             | RawResultData::HybridMetric(agg) => {
                 for i in 0..agg.len() {
                     if let Some(child) = agg.get(i) {
-                        child.collect_loaded_terms(slots);
+                        child.collect_loaded_terms(terms);
                     }
                 }
             }

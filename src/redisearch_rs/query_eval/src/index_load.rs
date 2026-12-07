@@ -17,7 +17,7 @@
 //! reserves a yield request under the alias. A numeric clause wraps its
 //! iterator in an [`IndexLoad`] decorator bound to it, since its value is
 //! decoded per hit; a tag clause's value is the query term of each of its
-//! readers, so it [marks those terms](load_request) instead.
+//! readers, so it [marks those terms](yield_request_idx) instead.
 
 use query::YieldRequestId;
 use query_error::QueryErrorCode;
@@ -80,12 +80,12 @@ pub(crate) fn wrap_in_value_loader<'index>(
     Evaluated::RustCompound(index_load::boxed_new(decorator))
 }
 
-/// Spend `request` on the [load request](query_term::RSQueryTerm::load_request)
+/// Spend `request` on the [yield request index](query_term::RSQueryTerm::yield_request_idx)
 /// a tag clause sets on its readers' query terms: the request's index, so the
 /// pipeline loads each marked term's string under that request's key.
 ///
 /// The request is never bound to an iterator: its value is in the hit tree.
-pub(crate) fn load_request(request: YieldRequestId) -> u32 {
+pub(crate) fn yield_request_idx(request: YieldRequestId) -> u32 {
     u32::try_from(request.index()).expect("a query reserves far fewer than `u32::MAX` requests")
 }
 

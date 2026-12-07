@@ -92,12 +92,12 @@ fn open_reader_reads_all_ids_in_order() {
     drop(unsafe { Box::from_raw(tag_index) });
 }
 
-/// A reader opened with a load request sets it on its query term, so every hit
+/// A reader opened with a yield request index sets it on its query term, so every hit
 /// carries it to the pipeline; one opened without leaves it unset.
 #[test]
-fn open_reader_sets_the_load_request_on_every_hit() {
+fn open_reader_sets_the_yield_request_idx_on_every_hit() {
     let mock = MockContext::new(2, 2);
-    for load_request in [Some(3), None] {
+    for yield_request_idx in [Some(3), None] {
         let (tag_index, lookup) = allocate(TagIndex::<InMemoryMode>::new(false));
         for doc_id in 1..=2 {
             // SAFETY: `tag_index` was just allocated and is not yet aliased.
@@ -110,7 +110,7 @@ fn open_reader_sets_the_load_request_on_every_hit() {
             (*tag_index).open_reader(
                 mock.sctx(),
                 as_tag(b"hello"),
-                load_request,
+                yield_request_idx,
                 1.0,
                 FIELD_INDEX,
                 lookup,
@@ -125,10 +125,10 @@ fn open_reader_sets_the_load_request_on_every_hit() {
                 .and_then(|record| record.query_term())
                 .expect("a tag hit is a term record carrying its reader's term");
             assert_eq!(term.as_bytes(), Some(&b"hello"[..]));
-            assert_eq!(term.load_request(), load_request);
+            assert_eq!(term.yield_request_idx(), yield_request_idx);
             hits += 1;
         }
-        assert_eq!(hits, 2, "{load_request:?}");
+        assert_eq!(hits, 2, "{yield_request_idx:?}");
         drop(it);
 
         // SAFETY: `allocate` allocated it; the iterator using it is gone.

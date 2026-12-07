@@ -245,39 +245,39 @@ pub unsafe extern "C" fn IndexResult_QueryTermRef<'index>(
         .map_or(ptr::null(), ptr::from_ref)
 }
 
-/// Fill the `num_slots` entries of `slots` with the query terms under `result` that a `$as` clause
-/// marked, each at the index its load request names, leaving non-null entries alone. See
+/// Fill the `num_terms` entries of `terms` with the query terms under `result` that a `$as` clause
+/// marked, each at its yield request index, leaving non-null entries alone. See
 /// [`RSIndexResult::collect_loaded_terms`].
 ///
 /// # Safety
 ///
 /// The following invariants must be upheld when calling this function:
 /// - `result` must point to a valid `RSIndexResult` and cannot be NULL.
-/// - `slots` must point to `num_slots` initialised, writable pointers, each NULL or pointing to a
-///   valid `RSQueryTerm`; it may be NULL only when `num_slots` is 0.
-/// - The terms written into `slots` are borrowed from `result`'s records, so they must not be
+/// - `terms` must point to `num_terms` initialised, writable pointers, each NULL or pointing to a
+///   valid `RSQueryTerm`; it may be NULL only when `num_terms` is 0.
+/// - The terms written into `terms` are borrowed from `result`'s records, so they must not be
 ///   used after those records are freed or overwritten.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn IndexResult_CollectLoadedTerms<'index>(
     result: *const RSIndexResult<'index>,
-    slots: *mut *const RSQueryTerm,
-    num_slots: usize,
+    terms: *mut *const RSQueryTerm,
+    num_terms: usize,
 ) {
     debug_assert!(!result.is_null(), "result must not be null");
-    if num_slots == 0 {
+    if num_terms == 0 {
         return;
     }
-    debug_assert!(!slots.is_null(), "slots must not be null");
+    debug_assert!(!terms.is_null(), "terms must not be null");
 
     // SAFETY: Caller is to ensure that the pointer `result` is a valid, non-null pointer to
     // an `RSIndexResult`.
     let result = unsafe { &*result };
     // SAFETY: `Option<&RSQueryTerm>` has the layout of a nullable `*const RSQueryTerm`, and the
-    // caller guarantees `slots` holds `num_slots` initialised, writable entries, each NULL or a
+    // caller guarantees `terms` holds `num_terms` initialised, writable entries, each NULL or a
     // valid term, that nothing else accesses during the call.
-    let slots =
-        unsafe { std::slice::from_raw_parts_mut(slots.cast::<Option<&RSQueryTerm>>(), num_slots) };
-    result.collect_loaded_terms(slots);
+    let terms =
+        unsafe { std::slice::from_raw_parts_mut(terms.cast::<Option<&RSQueryTerm>>(), num_terms) };
+    result.collect_loaded_terms(terms);
 }
 
 /// Get the term offsets from a result if it is a term result. If the result is not a term, then

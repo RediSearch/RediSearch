@@ -910,16 +910,17 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
  * It takes results from upstream (should be Index iterator or close; before any RP that need these field),
  * and writes the values their iterators yielded into the row, under each value's key. A TAG
  * clause's value is its reader's query term instead, read off the hit tree: see
- * `RSQueryTerm::load_request`.
+ * `RSQueryTerm::yield_request_idx`.
  *******************************************************************************************************************/
 
 typedef struct {
   ResultProcessor base;
-  // One entry per yield request, by index; empty when no TAG clause loads its value.
+  // The key of every yielded value, by yield request index; empty when no TAG clause loads its
+  // value.
   const RLookupKey **keys;
-  // Scratch for the marked terms of the current row, one per request.
+  // Scratch for the marked terms of the current row, by the same index.
   const RSQueryTerm **terms;
-  size_t numRequests;
+  size_t numYielded;
 } RPYieldedValuesLoader;
 
 static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
@@ -937,11 +938,11 @@ static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
   }
 
   RPYieldedValuesLoader *self = (RPYieldedValuesLoader *)base;
-  if (self->numRequests) {
-    memset(self->terms, 0, self->numRequests * sizeof(*self->terms));
+  if (self->numYielded) {
+    memset(self->terms, 0, self->numYielded * sizeof(*self->terms));
     IndexResult_CollectLoadedTerms(SearchResult_GetIndexResult(res), self->terms,
-                                   self->numRequests);
-    for (size_t i = 0; i < self->numRequests; i++) {
+                                   self->numYielded);
+    for (size_t i = 0; i < self->numYielded; i++) {
       if (!self->terms[i]) {
         continue;
       }
@@ -963,13 +964,13 @@ static void rpYieldedValuesLoaderFree(ResultProcessor *rp) {
   rm_free(self);
 }
 
-ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, size_t numRequests) {
+ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, size_t numYielded) {
   RPYieldedValuesLoader *ret = rm_calloc(1, sizeof(*ret));
-  if (numRequests) {
-    ret->keys = rm_malloc(numRequests * sizeof(*keys));
-    memcpy(ret->keys, keys, numRequests * sizeof(*keys));
-    ret->terms = rm_calloc(numRequests, sizeof(*ret->terms));
-    ret->numRequests = numRequests;
+  if (numYielded) {
+    ret->keys = rm_malloc(numYielded * sizeof(*keys));
+    memcpy(ret->keys, keys, numYielded * sizeof(*keys));
+    ret->terms = rm_calloc(numYielded, sizeof(*ret->terms));
+    ret->numYielded = numYielded;
   }
   ret->base.Next = rpYieldedValuesLoaderNext;
   ret->base.Free = rpYieldedValuesLoaderFree;

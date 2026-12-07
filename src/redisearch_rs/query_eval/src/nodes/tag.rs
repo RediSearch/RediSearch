@@ -79,7 +79,7 @@ fn suffix_reader_should_stop(ctx: &mut QueryEvalContext, remaining: &mut u32) ->
 /// field's own index.
 ///
 /// On a node with a `$as` alias, every tag reader's query term carries the
-/// clause's [`index_load::load_request`]; see
+/// clause's [`index_load::yield_request_idx`]; see
 /// [`index_load::reserve_alias_request`] for when the alias is rejected
 /// instead.
 pub(crate) fn eval<'index>(
@@ -108,13 +108,13 @@ pub(crate) fn eval<'index>(
     );
 
     let load = index_load::reserve_alias_request(ctx, &node)?;
-    let load_request = load.map(index_load::load_request);
+    let yield_request_idx = load.map(index_load::yield_request_idx);
 
     // SAFETY: the field is a tag field (asserted above), so `tagOpts` is the active union member.
     let index = NonNull::new(unsafe { field.__bindgen_anon_1.tagOpts.tagIndex })?;
     // SAFETY: the tag index belongs to the field; the query's spec read lock keeps
     // it alive and excludes writers, so it is not restructured during evaluation.
-    let index = unsafe { TagIndexRef::new(index, load_request) };
+    let index = unsafe { TagIndexRef::new(index, yield_request_idx) };
 
     let weight = node.opts().weight;
     let min_term_prefix = ctx.config().min_term_prefix as usize;
@@ -779,7 +779,7 @@ fn open_reader(
             value.as_ptr().cast(),
             value.len(),
             trie_value,
-            index.load_request_arg(),
+            index.yield_request_idx_arg(),
             weight,
             field_index,
             ctx.status_ptr(),
@@ -808,21 +808,21 @@ fn open_reader_child(
 #[derive(Clone, Copy)]
 struct TagIndexRef {
     index: NonNull<ffi::TagIndex>,
-    load_request: Option<u32>,
+    yield_request_idx: Option<u32>,
 }
 
 impl TagIndexRef {
     /// Wrap a tag index pointer, for a clause whose readers' query terms carry
-    /// `load_request`, if any.
+    /// `yield_request_idx`, if any.
     ///
     /// # Safety
     ///
     /// `index` must point to a tag index that stays alive and is not
     /// restructured for as long as the query is being evaluated.
-    const unsafe fn new(index: NonNull<ffi::TagIndex>, load_request: Option<u32>) -> Self {
+    const unsafe fn new(index: NonNull<ffi::TagIndex>, yield_request_idx: Option<u32>) -> Self {
         Self {
             index,
-            load_request,
+            yield_request_idx,
         }
     }
 
@@ -831,10 +831,10 @@ impl TagIndexRef {
         self.index.as_ptr()
     }
 
-    /// The clause's load request as `TagIndex_OpenReader` takes it, `-1` for
+    /// The clause's yield request index as `TagIndex_OpenReader` takes it, `-1` for
     /// none.
-    fn load_request_arg(self) -> c_int {
-        self.load_request.map_or(-1, |request| {
+    fn yield_request_idx_arg(self) -> c_int {
+        self.yield_request_idx.map_or(-1, |request| {
             c_int::try_from(request).expect("a query reserves far fewer than `c_int::MAX` requests")
         })
     }

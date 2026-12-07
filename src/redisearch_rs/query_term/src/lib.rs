@@ -47,7 +47,7 @@ pub struct RSQueryTerm {
     bm25_idf: f64,
     /// The index of the yield request this term's string is loaded under, for
     /// the term of a tag reader whose clause loads the matched tag (`$as`).
-    load_request: Option<u32>,
+    yield_request_idx: Option<u32>,
 }
 
 impl RSQueryTerm {
@@ -73,7 +73,7 @@ impl RSQueryTerm {
             id,
             flags,
             bm25_idf: 0.0,
-            load_request: None,
+            yield_request_idx: None,
         })
     }
 
@@ -87,7 +87,7 @@ impl RSQueryTerm {
             id,
             flags,
             bm25_idf: 0.0,
-            load_request: None,
+            yield_request_idx: None,
         })
     }
 
@@ -132,14 +132,14 @@ impl RSQueryTerm {
 
     /// The index of the yield request the pipeline loads this term's string
     /// under, or [`None`] for a term whose string is not loaded.
-    pub const fn load_request(&self) -> Option<u32> {
-        self.load_request
+    pub const fn yield_request_idx(&self) -> Option<u32> {
+        self.yield_request_idx
     }
 
-    /// Set the [`load_request`](Self::load_request) of this term: the index of
+    /// Set the [`yield_request_idx`](Self::yield_request_idx) of this term: the index of
     /// the yield request of the tag clause (`$as`) whose reader holds it.
-    pub const fn set_load_request(&mut self, request: Option<u32>) {
-        self.load_request = request;
+    pub const fn set_yield_request_idx(&mut self, request: Option<u32>) {
+        self.yield_request_idx = request;
     }
 
     /// Get the term string length in bytes, excluding the trailing NUL.
@@ -206,9 +206,9 @@ mod tests {
     #[test]
     fn a_new_term_loads_nothing_until_set() {
         let mut term = RSQueryTerm::new("blue", 0, 0);
-        assert_eq!(term.load_request(), None);
-        term.set_load_request(Some(2));
-        assert_eq!(term.load_request(), Some(2));
+        assert_eq!(term.yield_request_idx(), None);
+        term.set_yield_request_idx(Some(2));
+        assert_eq!(term.yield_request_idx(), Some(2));
     }
 
     #[test]

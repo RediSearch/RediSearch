@@ -2689,23 +2689,23 @@ fn eval_tag_reader_filters_an_expired_field() {
 // Index loading (`$as`)
 // ---------------------------------------------------------------------------
 
-/// The load request of the query term of every term record under `result`.
-fn load_requests(result: &RSIndexResult<'_>) -> Vec<Option<u32>> {
+/// The yield request index of the query term of every term record under `result`.
+fn yield_request_idxs(result: &RSIndexResult<'_>) -> Vec<Option<u32>> {
     if let Some(record) = result.as_term() {
         let term = record
             .query_term()
             .expect("a tag hit carries its reader's term");
-        return vec![term.load_request()];
+        return vec![term.yield_request_idx()];
     }
     let Some(aggregate) = result.as_aggregate() else {
         return Vec::new();
     };
     (0..aggregate.len())
-        .flat_map(|i| load_requests(aggregate.get(i).expect("in bounds")))
+        .flat_map(|i| yield_request_idxs(aggregate.get(i).expect("in bounds")))
         .collect()
 }
 
-/// A hit's doc id, the load requests of its term records, and the tag the
+/// A hit's doc id, the yield request indices of its term records, and the tag the
 /// pipeline would load for the query's one yield request.
 type Load = (DocId, Vec<Option<u32>>, Option<Vec<u8>>);
 
@@ -2715,10 +2715,10 @@ fn drain_loads(it: &mut ContractChecker<EvalResult<'_>>) -> Vec<Load> {
     it.rewind();
     let mut hits = Vec::new();
     while let Some(result) = it.read().expect("read must not fail while draining") {
-        let mut slots = [None];
-        result.collect_loaded_terms(&mut slots);
-        let tag = slots[0].map(|term| term.as_bytes().expect("a tag has a string").to_vec());
-        hits.push((result.doc_id, load_requests(result), tag));
+        let mut terms = [None];
+        result.collect_loaded_terms(&mut terms);
+        let tag = terms[0].map(|term| term.as_bytes().expect("a tag has a string").to_vec());
+        hits.push((result.doc_id, yield_request_idxs(result), tag));
     }
     hits
 }
@@ -2731,7 +2731,7 @@ fn assert_one_unbound_request(fixture: &TagFixture) {
     assert!(requests[0].key_handle.is_null(), "no iterator binds a key");
 }
 
-/// The load request of a tag term of the query's first (and only) request.
+/// The yield request index of a tag term of the query's first (and only) request.
 const MARKED: Option<u32> = Some(0);
 
 #[test]
