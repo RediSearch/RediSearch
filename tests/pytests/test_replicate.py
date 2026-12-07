@@ -575,6 +575,10 @@ def testReplicationReceiversMatchRegisteredCommands():
   env.assertEqual(replica.execute_command('FT._LIST'), [])
 
 
+THREAD_RI = 'search-thread-gc-run-interval'
+THREAD_CT = 'search-thread-gc-clean-threshold'
+
+
 def _gc_timer(conn, idx):
   """FT.DEBUG GC_TIMER_INFO as a dict."""
   reply = conn.execute_command(debug_cmd(), 'GC_TIMER_INFO', idx)
@@ -588,20 +592,20 @@ def _wait_for_armed_interval(env, conn, idx, seconds, message):
 
 
 def testGCAlterReplicates():
-  """FT.ALTER ... GC replicates as _FT._ALTERIFNX, and the replica arms with what it gets."""
+  """FT.ALTER ... CONFIG SET replicates as _FT._ALTERIFNX, and the replica arms with what it gets."""
   env = initEnv()
   replica = env.getSlaveConnection()
   env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
-  env.expect('FT.ALTER', 'idx', 'GC', 'SET', 'RUN_INTERVAL', 77, 'CLEAN_THRESHOLD', 0).ok()
+  env.expect('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 77, THREAD_CT, 0).ok()
   env.expect('WAIT', 1, 10000).equal(1)
-  _wait_for_armed_interval(env, replica, 'idx', 77, 'the replica never got the override')
+  _wait_for_armed_interval(env, replica, 'idx', 77, 'the replica never got the value')
 
-  env.expect('FT.ALTER', 'idx', 'GC', 'SET', 'RUN_INTERVAL', 'DEFAULT').ok()
+  env.expect('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 'DEFAULT').ok()
   env.expect('WAIT', 1, 10000).equal(1)
   primary_interval = _gc_timer(env.getConnection(), 'idx')['interval_ms']
   env.assertNotEqual(primary_interval, 77000)
   _wait_for_armed_interval(env, replica, 'idx', primary_interval // 1000,
-                           'the replica never cleared the override')
+                           'the replica never cleared the value')
 
 
 def _free_port():
@@ -618,9 +622,9 @@ def _wait_for_link_up(env, conn, message):
 
 @skip(cluster=True)
 def testGCOverrideCrossesASearchNoGCNode():
-  """A node started with search-no-gc stores the overrides it receives and passes them on.
+  """A node started with search-no-gc stores the values it receives and passes them on.
   The GC node full-syncs to it, the two swap roles with REPLICAOF and the GC node full-syncs
-  back, and the GC node then arms with the override. An override set on the search-no-gc node
+  back, and the GC node then arms with the index's value. A value set on the search-no-gc node
   while it is the primary reaches the GC node too."""
   env = Env(forceTcp=True)
   if env.env == 'existing-env':
@@ -631,7 +635,7 @@ def testGCOverrideCrossesASearchNoGCNode():
   gc_node = env.getConnection()
   gc_port = gc_node.connection_pool.connection_kwargs['port']
   env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
-  env.expect('FT.ALTER', 'idx', 'GC', 'SET', 'RUN_INTERVAL', 77).ok()
+  env.expect('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 77).ok()
 
   port = _free_port()
   with tempfile.TemporaryDirectory() as directory:
@@ -648,21 +652,57 @@ def testGCOverrideCrossesASearchNoGCNode():
       env.assertEqual(no_gc.execute_command('FT._LIST'), ['idx'])
 
       # Swap the roles. The GC node's own write after the split rules out a partial resync, so
-      # it drops its data, override 55 included, and loads the search-no-gc node's.
+      # it drops its data, the value 55 included, and loads the search-no-gc node's.
       no_gc.execute_command('REPLICAOF', 'NO', 'ONE')
-      env.expect('FT.ALTER', 'idx', 'GC', 'SET', 'RUN_INTERVAL', 55).ok()
+      env.expect('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 55).ok()
       gc_node.execute_command('REPLICAOF', '127.0.0.1', port)
       _wait_for_link_up(env, gc_node, 'the GC node never synced from the search-no-gc node')
       env.assertGreaterEqual(int(no_gc.info('stats')['sync_full']), 1)
       _wait_for_armed_interval(env, gc_node, 'idx', 77,
-                               'the GC node lost the override on the way back')
+                               'the GC node lost the value on the way back')
 
-      env.assertEqual(no_gc.execute_command('FT.ALTER', 'idx', 'GC', 'SET', 'RUN_INTERVAL', 88),
+      env.assertEqual(no_gc.execute_command('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 88),
                       'OK')
       _wait_for_armed_interval(env, gc_node, 'idx', 88,
-                               'an override set on the search-no-gc primary never arrived')
+                               'a value set on the search-no-gc primary never arrived')
     finally:
       gc_node.execute_command('REPLICAOF', 'NO', 'ONE')
+      server.terminate()
+      server.wait()
+
+
+@skip(cluster=True)
+def testGCValueForTheOtherPolicyIsKept():
+  """A FORK primary keeps a value for search-thread-gc-run-interval without reading it, and
+  passes it on: a THREAD replica arms with it."""
+  env = Env(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 1000', forceTcp=True)
+  if env.env == 'existing-env':
+    env.skip()
+  import subprocess
+  import tempfile
+  import redis as redis_py
+  primary = env.getConnection()
+  primary_port = primary.connection_pool.connection_kwargs['port']
+  env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+  env.expect('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 66).ok()
+  env.assertEqual(_gc_timer(primary, 'idx').get('interval_ms'), 1000 * 1000)
+
+  port = _free_port()
+  with tempfile.TemporaryDirectory() as directory:
+    server = subprocess.Popen(
+      [Defaults.binary, '--port', str(port), '--dir', directory, '--save', '',
+       '--appendonly', 'no', '--enable-debug-command', 'yes',
+       '--loadmodule', env.module[0], 'GC_POLICY', 'THREAD'],
+      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+      replica = redis_py.Redis(port=port, decode_responses=True)
+      wait_for_condition(lambda: (_ping(replica), {}), 'the THREAD node never started',
+                         timeout=30)
+      replica.execute_command('REPLICAOF', '127.0.0.1', primary_port)
+      _wait_for_link_up(env, replica, 'the THREAD node never synced')
+      _wait_for_armed_interval(env, replica, 'idx', 66,
+                               "the THREAD replica did not arm with the FORK primary's value")
+    finally:
       server.terminate()
       server.wait()
 

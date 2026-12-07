@@ -1323,13 +1323,14 @@ def test_tracking_client_trim_removes_trimmed_docs():
 
 @skip(cluster=False, min_shards=2)
 def test_add_shard_and_migrate_keeps_gc_overrides():
-    """An index reaches a new shard by slot migration as _FT._RESTOREIFNX, overrides included."""
+    """An index reaches a new shard by slot migration as _FT._RESTOREIFNX, its GC values included."""
     env = Env(clusterNodeTimeout=cluster_node_timeout)
     initial_shards_count = env.shardsCount
     create_and_populate_index(env, 'idx', 100)
     with env.getClusterConnectionIfNeeded() as conn:
-        env.assertEqual(conn.execute_command('FT.ALTER', 'idx', 'GC', 'SET', 'RUN_INTERVAL', 77,
-                                             'CLEAN_THRESHOLD', 0), 'OK')
+        env.assertEqual(conn.execute_command('FT.ALTER', 'idx', 'CONFIG', 'SET',
+                                             'search-thread-gc-run-interval', 77,
+                                             'search-thread-gc-clean-threshold', 0), 'OK')
     shard1 = env.getConnection(1)
 
     env.addShardToClusterIfExists()

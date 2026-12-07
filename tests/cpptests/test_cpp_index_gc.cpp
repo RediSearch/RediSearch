@@ -1783,10 +1783,10 @@ TEST(IndexGCSettingsHelpers, testValueRanges) {
   }
 }
 
-// Runs `GC SET`'s parser over `args` (the words after SET) on `s`, returning the error text, or
-// "" on success.
-static std::string parseGCSet(IndexGCSettings &s, std::vector<const char *> args,
-                              bool *setsRunInterval = nullptr) {
+// Runs `CONFIG SET`'s parser over `args` (the words after SET) on `s`, returning the error text,
+// or "" on success.
+static std::string parseConfigSet(IndexGCSettings &s, std::vector<const char *> args,
+                                  bool *setsRunInterval = nullptr) {
   ArgsCursor ac;
   ArgsCursor_InitCString(&ac, args.data(), (int)args.size());
   QueryError status = QueryError_Default();
@@ -1805,89 +1805,125 @@ static std::string parseGCSet(IndexGCSettings &s, std::vector<const char *> args
   return err;
 }
 
+static const IndexGCOverride &overrideOf(const IndexGCSettings &s, IndexGCSettingKey key) {
+  return s.overrides[key];
+}
+
 TEST(IndexGCSettingsParse, testSetsAndClears) {
   IndexGCSettings s;
   IndexGCSettings_Init(&s);
   bool setsRunInterval = false;
-  EXPECT_EQ(parseGCSet(s, {"CLEAN_THRESHOLD", "500", "run_interval", "100"}, &setsRunInterval), "");
+  EXPECT_EQ(parseConfigSet(
+                s, {"search-fork-gc-clean-threshold", "500", "SEARCH-FORK-GC-RUN-INTERVAL", "100"},
+                &setsRunInterval),
+            "");
   EXPECT_TRUE(setsRunInterval);
-  EXPECT_TRUE(s.runIntervalSec.isSet);
-  EXPECT_EQ(s.runIntervalSec.value, 100);
-  EXPECT_TRUE(s.cleanThreshold.isSet);
-  EXPECT_EQ(s.cleanThreshold.value, 500);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_FORK_RUN_INTERVAL).isSet);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_RUN_INTERVAL).value, 100);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).isSet);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).value, 500);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_THREAD_RUN_INTERVAL).isSet);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).isSet);
 
-  // One setting keeps the other.
-  EXPECT_EQ(parseGCSet(s, {"CLEAN_THRESHOLD", "0"}, &setsRunInterval), "");
+  // One name keeps the others, and a threshold alone does not touch the timer.
+  EXPECT_EQ(parseConfigSet(s, {"search-thread-gc-clean-threshold", "0"}, &setsRunInterval), "");
   EXPECT_FALSE(setsRunInterval);
-  EXPECT_EQ(s.runIntervalSec.value, 100);
-  EXPECT_TRUE(s.cleanThreshold.isSet);
-  EXPECT_EQ(s.cleanThreshold.value, 0);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_RUN_INTERVAL).value, 100);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).value, 500);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).isSet);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).value, 0);
 
-  EXPECT_EQ(parseGCSet(s, {"RUN_INTERVAL", "default"}, &setsRunInterval), "");
+  // Either policy's run interval counts, whichever policy is active.
+  EXPECT_EQ(parseConfigSet(s, {"search-thread-gc-run-interval", "7"}, &setsRunInterval), "");
   EXPECT_TRUE(setsRunInterval);
-  EXPECT_FALSE(s.runIntervalSec.isSet);
-  EXPECT_TRUE(s.cleanThreshold.isSet);
-  // DEFAULT on an unset override leaves it unset.
-  EXPECT_EQ(parseGCSet(s, {"RUN_INTERVAL", "DEFAULT", "CLEAN_THRESHOLD", "DEFAULT"}), "");
+  EXPECT_EQ(overrideOf(s, INDEX_GC_THREAD_RUN_INTERVAL).value, 7);
+
+  EXPECT_EQ(parseConfigSet(s, {"search-fork-gc-run-interval", "default"}, &setsRunInterval), "");
+  EXPECT_TRUE(setsRunInterval);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_FORK_RUN_INTERVAL).isSet);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).isSet);
+  // DEFAULT on an unset value leaves it unset.
+  EXPECT_EQ(
+      parseConfigSet(s, {"search-fork-gc-run-interval", "DEFAULT", "search-fork-gc-clean-threshold",
+                         "DEFAULT", "search-thread-gc-run-interval", "Default",
+                         "search-thread-gc-clean-threshold", "DEFAULT"}),
+      "");
   IndexGCSettings unset;
   IndexGCSettings_Init(&unset);
   EXPECT_EQ(memcmp(&s, &unset, sizeof(s)), 0);
 }
 
+// The parser takes each name's range from its allowlist row.
 TEST(IndexGCSettingsParse, testBounds) {
   IndexGCSettings s;
   IndexGCSettings_Init(&s);
-  const std::string maxInterval = std::to_string(GC_MAX_INTERVAL_SEC);
-  const std::string overInterval = std::to_string(GC_MAX_INTERVAL_SEC + 1);
-  const std::string maxThreshold = std::to_string(LLONG_MAX);
-  const std::string overThreshold = std::to_string((unsigned long long)LLONG_MAX + 1);
-  EXPECT_EQ(parseGCSet(s, {"RUN_INTERVAL", "1"}), "");
-  EXPECT_EQ(parseGCSet(s, {"RUN_INTERVAL", maxInterval.c_str()}), "");
-  EXPECT_EQ(s.runIntervalSec.value, GC_MAX_INTERVAL_SEC);
-  EXPECT_EQ(parseGCSet(s, {"CLEAN_THRESHOLD", maxThreshold.c_str()}), "");
-  EXPECT_EQ(s.cleanThreshold.value, (size_t)LLONG_MAX);
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    const IndexGCSettingKey key = (IndexGCSettingKey)i;
+    const IndexGCSettingDef *def = IndexGCSettings_Def(key);
+    const std::string min = std::to_string(def->min);
+    const std::string max = std::to_string(def->max);
+    const std::string over = std::to_string((unsigned long long)def->max + 1);
+    EXPECT_EQ(parseConfigSet(s, {def->name, min.c_str()}), "") << def->name;
+    EXPECT_EQ(overrideOf(s, key).value, def->min);
+    EXPECT_EQ(parseConfigSet(s, {def->name, max.c_str()}), "") << def->name;
+    EXPECT_EQ(overrideOf(s, key).value, def->max);
 
-  const IndexGCSettings before = s;
-  for (const char *bad : {"0", overInterval.c_str(), "-1", "1.5", "1e3", "+5", " 5", "", "abc",
-                          "99999999999999999999999"}) {
-    EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL", bad}), "") << bad;
+    const IndexGCSettings before = s;
+    std::vector<std::string> bad = {over, "-1", "1.5", "1e3", "+5",
+                                    " 5", "5 ", "",    "abc", "99999999999999999999999"};
+    if (def->min > 0) {
+      bad.push_back(std::to_string(def->min - 1));
+    }
+    for (const std::string &value : bad) {
+      EXPECT_NE(parseConfigSet(s, {def->name, value.c_str()}), "") << def->name << " " << value;
+    }
+    EXPECT_EQ(memcmp(&s, &before, sizeof(s)), 0) << def->name;
   }
-  for (const char *bad : {overThreshold.c_str(), "-1", "0.0", "x"}) {
-    EXPECT_NE(parseGCSet(s, {"CLEAN_THRESHOLD", bad}), "") << bad;
-  }
-  EXPECT_EQ(memcmp(&s, &before, sizeof(s)), 0);
 }
 
-// Every value is checked before any is applied, so a bad command changes nothing.
+// Every pair is checked before any is applied, so a bad command changes nothing.
 TEST(IndexGCSettingsParse, testErrorsChangeNothing) {
   IndexGCSettings s;
   IndexGCSettings_Init(&s);
-  ASSERT_EQ(parseGCSet(s, {"RUN_INTERVAL", "30", "CLEAN_THRESHOLD", "40"}), "");
+  ASSERT_EQ(parseConfigSet(
+                s, {"search-fork-gc-run-interval", "30", "search-fork-gc-clean-threshold", "40"}),
+            "");
   const IndexGCSettings before = s;
-  bool setsRunInterval = false;
+  const char *ri = "search-fork-gc-run-interval";
+  const char *ct = "search-fork-gc-clean-threshold";
 
-  EXPECT_NE(parseGCSet(s, {}), "");
-  EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL", "100", "CLEAN_THRESHOLD", "-1"}), "");
-  EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL", "100", "RUN_INTERVAL", "100"}), "");
-  EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL", "100", "RUN_INTERVAL", "DEFAULT"}), "");
-  EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL", "100", "CLEAN_THRESHOLD"}), "");
-  EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL"}), "");
-  EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL", "100", "CLEAN_RATIO", "5"}), "");
-  EXPECT_NE(parseGCSet(s, {"DEFAULT", "RUN_INTERVAL", "100"}), "");
-  EXPECT_NE(parseGCSet(s, {"CLEAN_THRESHOLD", "1", "RUN_INTERVAL", "0"}, &setsRunInterval), "");
+  EXPECT_NE(parseConfigSet(s, {}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", ct, "-1"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", ri, "100"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", "SEARCH-FORK-GC-RUN-INTERVAL", "DEFAULT"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", ct}), "");
+  EXPECT_NE(parseConfigSet(s, {ri}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", "search-gc-clean-ratio-ppm", "5"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", "FORK_GC_RUN_INTERVAL", "5"}), "");
+  EXPECT_NE(parseConfigSet(s, {"DEFAULT", ri, "100"}), "");
+  EXPECT_NE(parseConfigSet(s, {ct, "1", ri, "0"}), "");
   EXPECT_EQ(memcmp(&s, &before, sizeof(s)), 0);
 }
 
 TEST(IndexGCSettingsParse, testErrorText) {
   IndexGCSettings s;
   IndexGCSettings_Init(&s);
-  EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL", "0"}).find("RUN_INTERVAL"), std::string::npos);
-  EXPECT_NE(parseGCSet(s, {"RUN_INTERVAL", "0"}).find(std::to_string(GC_MAX_INTERVAL_SEC)),
+  const std::string range = parseConfigSet(s, {"Search-Thread-GC-Run-Interval", "0"});
+  // The canonical name, not the spelling given, and the row's range.
+  EXPECT_NE(range.find("search-thread-gc-run-interval"), std::string::npos) << range;
+  EXPECT_NE(range.find(std::to_string(MAX_THREAD_GC_RUN_INTERVAL)), std::string::npos) << range;
+  EXPECT_NE(range.find("DEFAULT"), std::string::npos) << range;
+  EXPECT_NE(parseConfigSet(
+                s, {"search-fork-gc-clean-threshold", "1", "search-fork-gc-clean-threshold", "1"})
+                .find("more than once"),
             std::string::npos);
-  EXPECT_NE(parseGCSet(s, {"CLEAN_THRESHOLD", "1", "CLEAN_THRESHOLD", "1"}).find("more than once"),
+  for (const char *name : {"FOO", "FORK_GC_RUN_INTERVAL", "search-gc-clean-ratio-ppm"}) {
+    const std::string err = parseConfigSet(s, {name, "1"});
+    EXPECT_NE(err.find("can't be set per index"), std::string::npos) << err;
+    EXPECT_NE(err.find(name), std::string::npos) << err;
+  }
+  EXPECT_NE(parseConfigSet(s, {"search-fork-gc-clean-threshold"}).find("Missing value"),
             std::string::npos);
-  EXPECT_NE(parseGCSet(s, {"FOO", "1"}).find("Unknown GC setting"), std::string::npos);
-  EXPECT_NE(parseGCSet(s, {"CLEAN_THRESHOLD"}).find("Missing value"), std::string::npos);
 }
 
 // In-memory THREAD cycles fork nothing, so their timers fire on the interval; FORK and disk

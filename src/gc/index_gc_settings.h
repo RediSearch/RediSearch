@@ -16,10 +16,13 @@
 
 #include "config.h"
 #include "redismodule.h"
+#include "rmutil/args.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+struct QueryError;
 
 // The global GC configs an index may hold its own value of, the allowlist. Each key indexes the
 // table in index_gc_settings.c and IndexGCSettings.overrides; the order is not persisted.
@@ -74,6 +77,17 @@ bool IndexGCSettings_FindByName(const char *name, size_t len, IndexGCSettingKey 
 // Whether `value` is in the range of `key`'s row, so a value is valid per index exactly when it
 // is valid globally.
 bool IndexGCSettings_IsValid(IndexGCSettingKey key, size_t value);
+
+// The value word that clears an index's value, so the setting inherits the global again.
+#define INDEX_GC_SETTING_DEFAULT_STR "DEFAULT"
+
+// Parses the pairs that follow `CONFIG SET`, `<name> <value|DEFAULT>` to the end of `ac`, and
+// applies them to `settings`. All or nothing: on an error `settings` is left as it was. It takes
+// at least one pair, each name at most once, in any order, and leaves the names it is not given
+// as they are. `*setsRunInterval` tells whether a run-interval name was given, with a value or
+// DEFAULT, since only those affect a waiting timer.
+int IndexGCSettings_ParseSet(ArgsCursor *ac, IndexGCSettings *settings, bool *setsRunInterval,
+                             struct QueryError *status);
 
 // The index's value of `key` if set, otherwise the global's current value.
 size_t IndexGCSettings_Effective(const IndexGCSettings *settings, IndexGCSettingKey key);
