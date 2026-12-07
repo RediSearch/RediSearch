@@ -11,14 +11,15 @@
 //! `$as` clauses marked off a hit tree.
 
 use index_result::{RSIndexResult, RSOffsetSlice, RSQueryTerm, YieldedValues};
+use query_term::YieldTarget;
 
 /// A term leaf as a tag reader of a `$as` clause produces it, its term loading under `request`.
 fn marked(term: &str, request: u32) -> RSIndexResult<'static> {
-    leaf(RSQueryTerm::new_bytes_with_yield_request_idx(
+    leaf(RSQueryTerm::new_bytes_with_yield_target(
         term.as_bytes(),
         0,
         0,
-        Some(request),
+        Some(YieldTarget { request, value: 0 }),
     ))
 }
 
@@ -54,12 +55,12 @@ fn push<'a>(parent: &mut RSIndexResult<'a>, child: &RSIndexResult<'a>) {
 }
 
 #[test]
-fn a_marked_term_fills_the_entry_at_its_yield_request_idx() {
+fn a_marked_term_fills_the_entry_at_its_yield_request() {
     assert_eq!(collected::<2>(&marked("blue", 1)), [None, bytes("blue")]);
 }
 
 #[test]
-fn a_term_without_a_yield_request_idx_fills_nothing() {
+fn a_term_without_a_yield_target_fills_nothing() {
     assert_eq!(collected::<2>(&unmarked("blue", 1)), [None, None]);
 }
 

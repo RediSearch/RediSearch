@@ -80,7 +80,7 @@ pub(crate) fn wrap_in_value_loader<'index>(
     Evaluated::RustCompound(index_load::boxed_new(decorator))
 }
 
-/// Spend `request` on the [yield request index](query_term::RSQueryTerm::yield_request_idx)
+/// Spend `request` on the [yield request index](query_term::YieldTarget::request)
 /// a tag clause sets on its readers' query terms: the request's index, so the
 /// pipeline loads each marked term's string under that request's key.
 ///

@@ -24,6 +24,18 @@ use nul_terminated_bytes::NulTerminatedBytes;
 #[cheadergen::config(export)]
 pub type RSTokenFlags = u32;
 
+/// Where the pipeline loads the string of a tag reader's query term, for a
+/// tag clause that loads the tag it matched (`$as`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldTarget {
+    /// The index of the clause's yield request: the key the string is loaded
+    /// under.
+    pub request: u32,
+    /// The reader's position among the readers the clause opened, counted
+    /// from 0 in the order it opened them: one per tag the clause can match.
+    pub value: u32,
+}
+
 /// A single term being evaluated at query time.
 ///
 /// Each term carries scoring metadata ([`idf`](RSQueryTerm::idf),
@@ -45,9 +57,9 @@ pub struct RSQueryTerm {
     flags: RSTokenFlags,
     /// Inverse document frequency for BM25 scoring.
     bm25_idf: f64,
-    /// The index of the yield request this term's string is loaded under, for
-    /// the term of a tag reader whose clause loads the matched tag (`$as`).
-    yield_request_idx: Option<u32>,
+    /// Where the pipeline loads this term's string, for the term of a tag
+    /// reader whose clause loads the matched tag (`$as`).
+    yield_target: Option<YieldTarget>,
 }
 
 impl RSQueryTerm {
@@ -67,18 +79,17 @@ impl RSQueryTerm {
     /// byte sequences that are not valid UTF-8 (e.g. after case-folding
     /// applied to some Unicode codepoints).
     pub fn new_bytes(s: &[u8], id: i32, flags: RSTokenFlags) -> Box<Self> {
-        Self::new_bytes_with_yield_request_idx(s, id, flags, None)
+        Self::new_bytes_with_yield_target(s, id, flags, None)
     }
 
-    /// Like [`new_bytes`](Self::new_bytes), for the query term of a tag reader:
-    /// `yield_request_idx` is the index of the yield request of the tag clause
-    /// (`$as`) whose matched tag the pipeline loads, if any. See
-    /// [`yield_request_idx`](Self::yield_request_idx).
-    pub fn new_bytes_with_yield_request_idx(
+    /// Like [`new_bytes`](Self::new_bytes), for the query term of a tag reader
+    /// whose clause loads the tag it matched (`$as`): see
+    /// [`yield_target`](Self::yield_target).
+    pub fn new_bytes_with_yield_target(
         s: &[u8],
         id: i32,
         flags: RSTokenFlags,
-        yield_request_idx: Option<u32>,
+        yield_target: Option<YieldTarget>,
     ) -> Box<Self> {
         Box::new(Self {
             string: Some(NulTerminatedBytes::from(s)),
@@ -86,7 +97,7 @@ impl RSQueryTerm {
             id,
             flags,
             bm25_idf: 0.0,
-            yield_request_idx,
+            yield_target,
         })
     }
 
@@ -100,7 +111,7 @@ impl RSQueryTerm {
             id,
             flags,
             bm25_idf: 0.0,
-            yield_request_idx: None,
+            yield_target: None,
         })
     }
 
@@ -143,10 +154,10 @@ impl RSQueryTerm {
         self.id
     }
 
-    /// The index of the yield request the pipeline loads this term's string
-    /// under, or [`None`] for a term whose string is not loaded.
-    pub const fn yield_request_idx(&self) -> Option<u32> {
-        self.yield_request_idx
+    /// Where the pipeline loads this term's string, or [`None`] for a term
+    /// whose string is not loaded.
+    pub const fn yield_target(&self) -> Option<YieldTarget> {
+        self.yield_target
     }
 
     /// Get the term string length in bytes, excluding the trailing NUL.
@@ -211,10 +222,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_yield_request_idx_constructor_marks_a_term() {
-        assert_eq!(RSQueryTerm::new("blue", 0, 0).yield_request_idx(), None);
-        let term = RSQueryTerm::new_bytes_with_yield_request_idx(b"blue", 0, 0, Some(2));
-        assert_eq!(term.yield_request_idx(), Some(2));
+    fn only_the_yield_target_constructor_marks_a_term() {
+        assert_eq!(RSQueryTerm::new("blue", 0, 0).yield_target(), None);
+        let target = YieldTarget {
+            request: 2,
+            value: 5,
+        };
+        let term = RSQueryTerm::new_bytes_with_yield_target(b"blue", 0, 0, Some(target));
+        assert_eq!(term.yield_target(), Some(target));
         assert_eq!(term.as_bytes(), Some(&b"blue"[..]));
     }
 

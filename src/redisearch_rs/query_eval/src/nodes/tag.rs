@@ -10,6 +10,7 @@
 //! Evaluation of `QN_TAG` query nodes.
 
 use std::{
+    cell::Cell,
     ffi::{CStr, c_int, c_void},
     ops::Bound,
     ptr::NonNull,
@@ -19,6 +20,7 @@ use fat_array::{FatArray, FatArrayRef};
 use lending_iterator::LendingIterator as _;
 use query::{QueryNode, WildcardMode};
 use query_flags::QEFlag;
+use query_term::YieldTarget;
 use query_types::QueryNodeType;
 use rqe_core::FieldIndex;
 use rqe_iterators::{
@@ -78,8 +80,9 @@ fn suffix_reader_should_stop(ctx: &mut QueryEvalContext, remaining: &mut u32) ->
 /// `QN_TAG` — evaluate exact values and tag-specific expansions against a tag
 /// field's own index.
 ///
-/// On a node with a `$as` alias, every tag reader's query term carries the
-/// clause's [`index_load::yield_request_idx`]; see
+/// On a node with a `$as` alias, every tag reader's query term carries a
+/// [`YieldTarget`]: the clause's [`index_load::yield_request_idx`] and the
+/// reader's position among the readers the clause opens; see
 /// [`index_load::reserve_alias_request`] for when the alias is rejected
 /// instead.
 pub(crate) fn eval<'index>(
@@ -108,13 +111,13 @@ pub(crate) fn eval<'index>(
     );
 
     let load = index_load::reserve_alias_request(ctx, &node)?;
-    let yield_request_idx = load.map(index_load::yield_request_idx);
+    let clause_yield = load.map(|request| ClauseYield::new(index_load::yield_request_idx(request)));
 
     // SAFETY: the field is a tag field (asserted above), so `tagOpts` is the active union member.
     let index = NonNull::new(unsafe { field.__bindgen_anon_1.tagOpts.tagIndex })?;
     // SAFETY: the tag index belongs to the field; the query's spec read lock keeps
     // it alive and excludes writers, so it is not restructured during evaluation.
-    let index = unsafe { TagIndexRef::new(index, yield_request_idx) };
+    let index = unsafe { TagIndexRef::new(index, clause_yield.as_ref()) };
 
     let weight = node.opts().weight;
     let min_term_prefix = ctx.config().min_term_prefix as usize;
@@ -174,7 +177,7 @@ pub(crate) fn eval<'index>(
 #[expect(clippy::too_many_arguments)]
 fn eval_child<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     child: QueryNodeMut<'_>,
     weight: f64,
     field: &ffi::FieldSpec,
@@ -240,7 +243,7 @@ fn eval_child<'index>(
 /// Evaluate a `@tag:{value}` child: a single exact-value lookup.
 fn eval_token<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     mut child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -270,7 +273,7 @@ fn eval_token<'index>(
 /// Evaluate a `@tag:{multi word}` child as one exact value, its words joined by a space.
 fn eval_phrase<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     mut child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -316,7 +319,7 @@ fn eval_phrase<'index>(
 #[expect(clippy::too_many_arguments)]
 fn eval_prefix<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     mut child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -386,7 +389,7 @@ fn eval_prefix<'index>(
 #[expect(clippy::too_many_arguments)]
 fn eval_lex_range<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -482,7 +485,7 @@ fn range_boundary(bound: &Bound<Vec<u8>>) -> Option<RangeBoundary<'_>> {
 /// Open one reader per matching value, subject to the request limits and expansion cap.
 fn collect_range_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     filter: RangeFilter<'_>,
     field_index: ffi::t_fieldIndex,
     max_prefix_expansions: usize,
@@ -516,7 +519,7 @@ fn collect_range_readers(
 #[expect(clippy::too_many_arguments)]
 fn eval_wildcard<'index>(
     ctx: &'index mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     mut child: QueryNodeMut<'_>,
     effective_weight: f64,
     field: &ffi::FieldSpec,
@@ -622,7 +625,7 @@ fn eval_wildcard<'index>(
 /// Open a reader for each matching value, subject to the request limits and expansion cap.
 fn collect_filtered_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     values: PatternLendingIter<'_, '_, *mut c_void>,
     field_index: ffi::t_fieldIndex,
     max_prefix_expansions: usize,
@@ -658,7 +661,7 @@ fn collect_filtered_readers(
 /// via the suffix trie.
 fn collect_suffix_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     pattern: &[u8],
     contains: bool,
     field_index: ffi::t_fieldIndex,
@@ -710,7 +713,7 @@ fn collect_suffix_readers(
 /// Open a reader for each tag value the suffix trie matched against a wildcard pattern.
 fn collect_wildcard_suffix_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     matches: &[*mut std::ffi::c_char],
     field_index: ffi::t_fieldIndex,
     max_prefix_expansions: usize,
@@ -732,7 +735,7 @@ fn collect_wildcard_suffix_readers(
 /// Open readers from one suffix match bucket. Return false once expansion must stop.
 fn extend_suffix_readers(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     matches: &[*mut std::ffi::c_char],
     field_index: ffi::t_fieldIndex,
     max_prefix_expansions: usize,
@@ -766,12 +769,19 @@ fn extend_suffix_readers(
 /// Open a reader over one tag value, or `None` when the value has no index.
 fn open_reader(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     value: &[u8],
     trie_value: *mut c_void,
     weight: f64,
     field_index: ffi::t_fieldIndex,
 ) -> Option<NonNull<ffi::QueryIterator>> {
+    let (yield_request_idx, yield_value_idx) =
+        index
+            .next_yield_target()
+            .map_or((-1, 0), |YieldTarget { request, value }| {
+                let as_int = |n: u32| c_int::try_from(n).expect("yield indices fit a C `int`");
+                (as_int(request), as_int(value))
+            });
     // SAFETY: `index` is live by its type invariant, `ctx` supplies a live
     // search context and status, and `value` is length-delimited and readable
     // for the call. A non-null `trie_value` comes from the live entry for `value`.
@@ -782,7 +792,8 @@ fn open_reader(
             value.as_ptr().cast(),
             value.len(),
             trie_value,
-            index.yield_request_idx_arg(),
+            yield_request_idx,
+            yield_value_idx,
             weight,
             field_index,
             ctx.status_ptr(),
@@ -795,7 +806,7 @@ fn open_reader(
 /// Expansion readers carry unit weight: the enclosing union applies the node's.
 fn open_reader_child(
     ctx: &mut QueryEvalContext,
-    index: TagIndexRef,
+    index: TagIndexRef<'_>,
     value: &[u8],
     trie_value: *mut c_void,
     field_index: ffi::t_fieldIndex,
@@ -806,26 +817,55 @@ fn open_reader_child(
     Some(unsafe { CRQEIterator::new(reader) })
 }
 
+/// The yield targets of a loading clause's readers: its yield request, and the
+/// position of the next reader it opens.
+struct ClauseYield {
+    request: u32,
+    next_value: Cell<u32>,
+}
+
+impl ClauseYield {
+    const fn new(request: u32) -> Self {
+        Self {
+            request,
+            next_value: Cell::new(0),
+        }
+    }
+
+    /// The target of the next reader the clause opens.
+    fn next(&self) -> YieldTarget {
+        let value = self.next_value.get();
+        self.next_value.set(value + 1);
+        YieldTarget {
+            request: self.request,
+            value,
+        }
+    }
+}
+
 /// A tag index that stays alive for the whole query evaluation, as one clause
 /// reads it.
 #[derive(Clone, Copy)]
-struct TagIndexRef {
+struct TagIndexRef<'c> {
     index: NonNull<ffi::TagIndex>,
-    yield_request_idx: Option<u32>,
+    clause_yield: Option<&'c ClauseYield>,
 }
 
-impl TagIndexRef {
+impl<'c> TagIndexRef<'c> {
     /// Wrap a tag index pointer, for a clause whose readers' query terms carry
-    /// `yield_request_idx`, if any.
+    /// the targets `clause_yield` hands out, if any.
     ///
     /// # Safety
     ///
     /// `index` must point to a tag index that stays alive and is not
     /// restructured for as long as the query is being evaluated.
-    const unsafe fn new(index: NonNull<ffi::TagIndex>, yield_request_idx: Option<u32>) -> Self {
+    const unsafe fn new(
+        index: NonNull<ffi::TagIndex>,
+        clause_yield: Option<&'c ClauseYield>,
+    ) -> Self {
         Self {
             index,
-            yield_request_idx,
+            clause_yield,
         }
     }
 
@@ -834,12 +874,9 @@ impl TagIndexRef {
         self.index.as_ptr()
     }
 
-    /// The clause's yield request index as `TagIndex_OpenReader` takes it, `-1` for
-    /// none.
-    fn yield_request_idx_arg(self) -> c_int {
-        self.yield_request_idx.map_or(-1, |request| {
-            c_int::try_from(request).expect("a query reserves far fewer than `c_int::MAX` requests")
-        })
+    /// The yield target of the next reader the clause opens, if it loads.
+    fn next_yield_target(self) -> Option<YieldTarget> {
+        self.clause_yield.map(ClauseYield::next)
     }
 
     /// The index's values trie, mapping each tag value to its postings.

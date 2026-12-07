@@ -23,6 +23,7 @@
 #![cfg(not(miri))]
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString},
     ptr,
 };
@@ -32,6 +33,7 @@ use index_result::{RSIndexResult, RawAggregateResult};
 use query::mock::{MockQueryNode, TokenNodeType};
 use query_eval::{Config, EvalResult, QueryEvalContext, QueryNodeMut, eval_node};
 use query_flags::{QEFlag, QEFlags};
+use query_term::YieldTarget;
 use query_types::{QueryNodeFlags, QueryNodeType};
 use rqe_core::DocId;
 use rqe_iterators::{IteratorsConfig, RQEIterator};
@@ -2689,25 +2691,26 @@ fn eval_tag_reader_filters_an_expired_field() {
 // Index loading (`$as`)
 // ---------------------------------------------------------------------------
 
-/// The yield request index of the query term of every term record under `result`.
-fn yield_request_idxs(result: &RSIndexResult<'_>) -> Vec<Option<u32>> {
+/// The tag and yield target of the query term of every term record under `result`.
+fn marks(result: &RSIndexResult<'_>) -> Vec<(Vec<u8>, Option<YieldTarget>)> {
     if let Some(record) = result.as_term() {
         let term = record
             .query_term()
             .expect("a tag hit carries its reader's term");
-        return vec![term.yield_request_idx()];
+        let tag = term.as_bytes().expect("a tag has a string").to_vec();
+        return vec![(tag, term.yield_target())];
     }
     let Some(aggregate) = result.as_aggregate() else {
         return Vec::new();
     };
     (0..aggregate.len())
-        .flat_map(|i| yield_request_idxs(aggregate.get(i).expect("in bounds")))
+        .flat_map(|i| marks(aggregate.get(i).expect("in bounds")))
         .collect()
 }
 
-/// A hit's doc id, the yield request indices of its term records, and the tag the
-/// pipeline would load for the query's one yield request.
-type Load = (DocId, Vec<Option<u32>>, Option<Vec<u8>>);
+/// A hit's doc id, the tags and yield targets of its term records, and the tag
+/// the pipeline would load for the query's one yield request.
+type Load = (DocId, Vec<(Vec<u8>, Option<YieldTarget>)>, Option<Vec<u8>>);
 
 /// The [`Load`] of every hit of `it`.
 fn drain_loads(it: &mut ContractChecker<EvalResult<'_>>) -> Vec<Load> {
@@ -2718,7 +2721,7 @@ fn drain_loads(it: &mut ContractChecker<EvalResult<'_>>) -> Vec<Load> {
         let mut terms = [None];
         result.collect_loaded_terms(&mut terms);
         let tag = terms[0].map(|term| term.as_bytes().expect("a tag has a string").to_vec());
-        hits.push((result.doc_id, yield_request_idxs(result), tag));
+        hits.push((result.doc_id, marks(result), tag));
     }
     hits
 }
@@ -2731,11 +2734,27 @@ fn assert_one_unbound_request(fixture: &TagFixture) {
     assert!(requests[0].key_handle.is_null(), "no iterator binds a key");
 }
 
-/// The yield request index of a tag term of the query's first (and only) request.
-const MARKED: Option<u32> = Some(0);
+/// The yield target of the clause's reader `value`, under the query's first
+/// (and only) yield request.
+const fn target(value: u32) -> Option<YieldTarget> {
+    Some(YieldTarget { request: 0, value })
+}
+
+/// The yield target each tag's records carry across `hits`, checking a tag
+/// always carries the same one.
+fn targets_by_tag(hits: &[Load]) -> BTreeMap<Vec<u8>, Option<YieldTarget>> {
+    let mut targets = BTreeMap::new();
+    for (doc, marks, _) in hits {
+        for (tag, mark) in marks {
+            let seen = *targets.entry(tag.clone()).or_insert(*mark);
+            assert_eq!(seen, *mark, "doc {doc}: {tag:?} carries one target");
+        }
+    }
+    targets
+}
 
 #[test]
-fn eval_tag_with_alias_marks_each_readers_term_with_its_request() {
+fn eval_tag_with_alias_marks_each_reader_with_its_own_value() {
     let mut fixture = TagFixture::new(TagOptions {
         children: vec![Child::Token(TAG_APPLE), Child::Token(TAG_BANANA)],
         alias: Some(c"v"),
@@ -2746,19 +2765,21 @@ fn eval_tag_with_alias_marks_each_readers_term_with_its_request() {
     drop(it);
 
     assert_one_unbound_request(&fixture);
+    let apple = (TAG_APPLE.to_vec(), target(0));
+    let banana = (TAG_BANANA.to_vec(), target(1));
     assert_eq!(
         hits,
         vec![
-            (1, vec![MARKED], Some(TAG_APPLE.to_vec())),
-            (2, vec![MARKED], Some(TAG_APPLE.to_vec())),
-            (3, vec![MARKED], Some(TAG_BANANA.to_vec())),
-            (4, vec![MARKED], Some(TAG_BANANA.to_vec())),
+            (1, vec![apple.clone()], Some(TAG_APPLE.to_vec())),
+            (2, vec![apple], Some(TAG_APPLE.to_vec())),
+            (3, vec![banana.clone()], Some(TAG_BANANA.to_vec())),
+            (4, vec![banana], Some(TAG_BANANA.to_vec())),
         ]
     );
 }
 
 #[test]
-fn eval_tag_prefix_with_alias_marks_every_expansion() {
+fn eval_tag_prefix_with_alias_gives_every_expansion_its_own_value() {
     let mut fixture = TagFixture::new(TagOptions {
         children: vec![Child::Prefix {
             pattern: b"ap",
@@ -2775,13 +2796,22 @@ fn eval_tag_prefix_with_alias_marks_every_expansion() {
     assert_one_unbound_request(&fixture);
     let docs: Vec<_> = hits.iter().map(|(doc, ..)| *doc).collect();
     assert_eq!(docs, vec![1, 2, 3]);
-    for (doc, terms, _) in &hits {
-        assert!(!terms.is_empty(), "doc {doc} has a tag record");
-        assert!(
-            terms.iter().all(|term| *term == MARKED),
-            "doc {doc}: {terms:?}"
-        );
-    }
+    let targets = targets_by_tag(&hits);
+    let values: BTreeSet<_> = targets
+        .values()
+        .map(|mark| mark.expect("every expansion is marked").value)
+        .collect();
+    assert_eq!(
+        targets.keys().map(Vec::as_slice).collect::<Vec<_>>(),
+        vec![TAG_APPLE, TAG_APRICOT]
+    );
+    assert_eq!(values, BTreeSet::from([0, 1]), "{targets:?}");
+    assert!(
+        targets
+            .values()
+            .all(|mark| mark.is_some_and(|t| t.request == 0))
+    );
+
     let tags: Vec<_> = hits.into_iter().map(|(_, _, tag)| tag).collect();
     assert_eq!(tags[0].as_deref(), Some(TAG_APPLE));
     // Doc 2 holds both values; which record the walk meets first is the union's.
@@ -2804,10 +2834,10 @@ fn eval_tag_without_alias_leaves_its_terms_unmarked() {
         hits.iter().map(|(doc, ..)| *doc).collect::<Vec<_>>(),
         vec![1, 2, 3, 4]
     );
-    for (doc, requests, tag) in &hits {
+    for (doc, marks, tag) in &hits {
         assert!(
-            requests.iter().all(Option::is_none),
-            "doc {doc}: {requests:?}"
+            marks.iter().all(|(_, mark)| mark.is_none()),
+            "doc {doc}: {marks:?}"
         );
         assert_eq!(tag, &None, "doc {doc}");
     }

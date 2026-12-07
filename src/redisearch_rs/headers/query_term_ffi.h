@@ -41,18 +41,18 @@ extern "C" {
 struct RSQueryTerm *NewQueryTerm(const RSToken *tok, int id);
 
 /**
- * Like [`NewQueryTerm`], for the query term of a tag reader:
- * `yield_request_idx` is the index of the yield request of the tag clause
- * (`$as`) whose matched tag the pipeline loads, or negative for none. See
- * [`RSQueryTerm::yield_request_idx`].
+ * Like [`NewQueryTerm`], for the query term of a tag reader whose clause
+ * loads the tag it matched (`$as`): `yield_request_idx` and `yield_value_idx`
+ * are the [`YieldTarget`]'s `request` and `value`, and a negative
+ * `yield_request_idx` means none. See [`RSQueryTerm::yield_target`].
  *
  * # Safety
  *
- * As for [`NewQueryTerm`]. A term with a yield request index must have a
- * string: `tok->str` must not be NULL when `yield_request_idx` is
- * non-negative.
+ * As for [`NewQueryTerm`]. A term with a yield target must have a string:
+ * `tok->str` must not be NULL when `yield_request_idx` is non-negative, and
+ * `yield_value_idx` must then be non-negative too.
  */
-struct RSQueryTerm *NewQueryTermWithYieldRequestIdx(const RSToken *tok, int id, int yield_request_idx);
+struct RSQueryTerm *NewQueryTermWithYieldTarget(const RSToken *tok, int id, int yield_request_idx, int yield_value_idx);
 
 /**
  * Get the BM25 IDF value from a query term.
@@ -107,6 +107,17 @@ size_t QueryTerm_GetLen(const struct RSQueryTerm *term);
  * - `out_len` must be a valid pointer to write the length to
  */
 const char *QueryTerm_GetStrAndLen(const struct RSQueryTerm *term, size_t *out_len);
+
+/**
+ * Get the [`YieldTarget::value`] of a query term, or -1 when it has no
+ * [yield target](RSQueryTerm::yield_target).
+ *
+ * # Safety
+ *
+ * `term` must be a valid, non-null pointer to an [`RSQueryTerm`] previously
+ * allocated by [`NewQueryTerm`] or [`NewQueryTermWithYieldTarget`].
+ */
+int QueryTerm_GetYieldValueIdx(const struct RSQueryTerm *term);
 
 /**
  * Set both IDF values (TF-IDF and BM25) on a query term.

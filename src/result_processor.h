@@ -221,8 +221,8 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
 
 /* Write each hit's yielded values into its row. With `numYielded` > 0, `keys` holds the key of
  * every yielded value by yield request index, and the string of each query term in the hit tree
- * with a yield request index (see `RSQueryTerm::yield_request_idx`) is also written under the key
- * at that index; pass 0 when no TAG clause loads its value. */
+ * with a yield target (see `RSQueryTerm::yield_target`) is also written under the key at its
+ * request; pass 0 when no TAG clause loads its value. */
 ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, size_t numYielded);
 
 /** Functions abstracting the sortmap. Hides the bitwise logic */

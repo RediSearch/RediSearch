@@ -408,10 +408,10 @@ impl<'a> Default for RSIndexResult<'a> {
 
 impl<'a> RSIndexResult<'a> {
     /// Fill `terms` with the query terms under this result that carry a
-    /// [`yield_request_idx`](RSQueryTerm::yield_request_idx): each such term
-    /// goes to the entry of `terms` at that index, if the entry is still empty.
-    /// Terms without one, or whose index is past the end of `terms`, are
-    /// skipped.
+    /// [`yield_target`](RSQueryTerm::yield_target): each such term goes to the
+    /// entry of `terms` at its [`request`](query_term::YieldTarget::request),
+    /// if the entry is still empty. Terms without one, or whose request is past
+    /// the end of `terms`, are skipped.
     ///
     /// Records are visited depth-first, each aggregate's children in the order
     /// it holds them. A union orders its children by its own iteration state,
@@ -425,8 +425,8 @@ impl<'a> RSIndexResult<'a> {
                     return;
                 };
                 if let Some(entry @ None) = term
-                    .yield_request_idx()
-                    .and_then(|index| terms.get_mut(index as usize))
+                    .yield_target()
+                    .and_then(|target| terms.get_mut(target.request as usize))
                 {
                     *entry = Some(term);
                 }
