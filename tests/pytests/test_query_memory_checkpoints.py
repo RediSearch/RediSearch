@@ -217,6 +217,103 @@ def test_hybrid_build_checkpoint_fails_before_execution(env):
     env.assertEqual(res[res.index('warnings') + 1], [COORD_OOM_WARNING], message=res)
 
 
+def hybrid_field(res, key):
+    return res[res.index(key) + 1]
+
+
+def hybrid_calls(env, *query):
+    """The checkpoint calls of one run of `query`."""
+    memory_pressure(env, 'AT_CALL', 1 << 40)
+    try:
+        env.cmd(*query)
+        return checkpoint_calls(env)
+    finally:
+        memory_pressure(env, 'RESET')
+
+
+def expect_consistent_hybrid_cut(env, res, full, message):
+    """A cut reply carries an OOM warning (a shard's, in a cluster, or the coordinator's); one with
+    no rows counts none."""
+    rows = hybrid_result_count(res)
+    if rows < full:
+        warnings = hybrid_field(res, 'warnings')
+        env.assertTrue(warnings and set(warnings) <= {COORD_OOM_WARNING, SHARD_OOM_WARNING},
+                       message=message)
+    if rows == 0:
+        env.assertEqual(hybrid_field(res, 'total_results'), 0, message=message)
+
+
+def scan_hybrid_stops(env, query, workers):
+    """Replies of `query` with each checkpoint call of a run in turn reporting pressure. With
+    workers the call order differs between runs, so the scan only checks what holds at every call."""
+    full = hybrid_result_count(env.cmd(*query))
+    set_workers(env, workers)
+    try:
+        replies = [run_at_call(env, at_call, *query)
+                   for at_call in range(1, hybrid_calls(env, *query) + 1)]
+        for at_call, res in enumerate(replies, 1):
+            expect_consistent_hybrid_cut(env, res, full, (workers, at_call, res))
+        with oom_policy(env, 'fail'):
+            for at_call in range(1, len(replies) + 1):
+                expect_oom_error_at_call(env, at_call, *query)
+    finally:
+        set_workers(env, 0)
+    return replies
+
+
+@skip(cluster=True)
+def test_hybrid_merger_reads_memory_per_merged_row(env):
+    """The merger holds one entry per document of both subqueries before it yields a row, so it
+    reads memory per row it merges: a stop at one of those calls ends the merge, and ON_OOM RETURN
+    replies no rows, a total of 0 and the OOM warning (part of the window fused is not a prefix of
+    the result), ON_OOM FAIL the OOM error. Without workers the calls of a query come in the same
+    order every time, so exactly the calls of the two subqueries' merged rows stop the merge."""
+    create_hybrid_index(env)
+    replies = scan_hybrid_stops(env, HYBRID, workers=0)
+    empty = [at_call for at_call, res in enumerate(replies, 1) if hybrid_result_count(res) == 0]
+    env.assertEqual(len(empty), 2 * N_DOCS, message=empty)
+
+    errors, warnings = coord_oom_counters(env)
+    run_at_call(env, empty[0], *HYBRID)
+    env.assertEqual(coord_oom_counters(env), (errors, warnings + 1))
+    with oom_policy(env, 'fail'):
+        expect_oom_error_at_call(env, empty[0], *HYBRID)
+    env.assertEqual(coord_oom_counters(env), (errors + 1, warnings + 1))
+
+
+@skip(cluster=True)
+def test_hybrid_merger_stop_with_workers(env):
+    """With workers the subqueries deplete on threads and the merger reads their rows once they are
+    done. A stop at any call keeps the reply rules, and the calls that land in the merger reply no
+    rows."""
+    create_hybrid_index(env)
+    replies = scan_hybrid_stops(env, HYBRID, workers=2)
+    env.assertTrue(any(hybrid_result_count(res) == 0 for res in replies), message=replies)
+
+
+@skip(cluster=True)
+def test_hybrid_merger_stop_in_profile(env):
+    """FT.PROFILE of an FT.HYBRID whose merge ends on a stop still replies: ON_OOM RETURN with the
+    profile, ON_OOM FAIL with the OOM error."""
+    create_hybrid_index(env)
+    profile = ('FT.PROFILE', 'idx', 'HYBRID', 'QUERY') + HYBRID[2:]
+    calls = hybrid_calls(env, *profile)
+    for at_call in range(1, calls + 1):
+        env.assertTrue(run_at_call(env, at_call, *profile), message=at_call)
+    with oom_policy(env, 'fail'):
+        for at_call in range(1, calls + 1):
+            expect_oom_error_at_call(env, at_call, *profile)
+
+
+@skip(cluster=False)
+def test_hybrid_coordinator_merger_stop(env):
+    """The coordinator merges the shards' streams with the same merger: the calls of its process
+    keep the reply rules under both policies, and some of them stop the merge before any row."""
+    create_hybrid_index(env)
+    replies = scan_hybrid_stops(env, HYBRID, workers=0)
+    env.assertTrue(any(hybrid_result_count(res) == 0 for res in replies), message=replies)
+
+
 @skip(cluster=False)
 @env_spec(protocol=3)
 def test_build_checkpoint_stop_on_shards_reaches_the_coordinator(env):
