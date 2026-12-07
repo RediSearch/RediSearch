@@ -21796,14 +21796,25 @@ ${guides}, checking the diff against each rule rather than waiting for one to st
 line of the rule a finding breaks, in ${ruleFiles}. Matters of taste cite no rule.
 A property test must state an invariant the implementation does not spell out, such as a round
 trip, an ordering, or agreement with a simpler model. One that restates the implementation's
-expression proves nothing: give it a deletion patch.`,
+expression proves nothing: give it a deletion patch.
+In the FFI crate, every branch, loop or computed value that does more than convert types, check a
+pointer, own or free a resource, or write an output is behavior in the wrong crate: name the
+pure-crate function it belongs in. FFI tests that assert such behavior through the C callbacks
+move with it.`,
         plan: `Challenge where the code will live:
 - Benchmarks, tests and production use one reusable, safe implementation. A benchmark or test
   that sets up the C or a foreign resource by hand, with its own unsafe calls, duplicates what
   production needs and leaves the production path untested: a finding.
-- Pure logic stays in the pure crate, free of C types; creating, calling and releasing C lives in
-  one safe wrapper at the C boundary. Moving ownership into the pure crate, or a trait with a
-  single implementation standing in for a backend, is a finding: use the concrete type.
+- Behavior lives in the pure crate. For each contract item, name the pure-crate function that
+  implements it. The FFI crate may only convert between C and Rust types, read globals and
+  configuration to pass them as arguments, own and free resources, and write outputs. A plan that
+  gives the FFI crate a decision on options, thresholds or data, state such as counters or
+  cursors beyond holding a pure-crate value between callbacks, or calls into another crate's
+  logic, is a finding, even when \`structure\` or \`interfaces\` assigns it there. So is a
+  \`boundary\` contract item whose behavior a pure-crate test could observe.
+- Creating, calling and releasing C lives in one safe wrapper at the C boundary. Moving ownership
+  into the pure crate, or a trait with a single implementation standing in for a backend, is a
+  finding: use the concrete type.
 - Every deferral, something a stage leaves to a later one, says why it cannot be done earlier,
   and the PR body of the stage that defers it names what is deferred and to which stage. An
   unjustified deferral, or one a PR body hides, is a finding.`,
