@@ -6,6 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+#include <algorithm>
 #include "gtest/gtest.h"
 #include "common.h"
 #include "gc/disk_gc.h"
@@ -33,7 +34,7 @@ class DiskGCSchedulingTest : public ::testing::Test {
   DiskGC* gc = nullptr;
   size_t runs = 0, probes = 0;
   size_t cycleDurationMs = 0;
-  bool pressure = false, paused = false, writeDuringRun = false;
+  bool pressure = false, paused = false, updateDuringRun = false;
   bool pauseDuringProbe = false;
   DiskGCRunResult outcome = DISK_GC_RUN_OK;
 
@@ -63,11 +64,12 @@ class DiskGCSchedulingTest : public ::testing::Test {
     api.index.runGC = [](RedisSearchDiskIndexSpec*, DiskGCRunStats* stats) {
       ++active->runs;
       stats->cycle_time_ms = active->cycleDurationMs;
-      if (active->writeDuringRun) active->callbacks.onWrite(active->gc);
+      if (active->updateDuringRun) active->callbacks.onUpdate(active->gc);
       return active->outcome;
     };
     settings().threadGcRunIntervalSec = 300;
     settings().threadGcCleanThreshold = 3;
+    settings().gcCleanRatioPpm = 1000;
     gc = DiskGC_Create(ref, &callbacks);
   }
 
@@ -88,6 +90,11 @@ class DiskGCSchedulingTest : public ::testing::Test {
     callbacks.prepareRun(gc);
     ASSERT_TRUE(callbacks.periodicCallback(gc, forced));
   }
+
+  void advanceSinceRun(uint64_t ms) {
+    ASSERT_GE(gc->lastRunEndMs.load(), ms);
+    gc->lastRunEndMs.fetch_sub(ms);
+  }
 };
 
 TEST_F(DiskGCSchedulingTest, CancelledL0PassWaitsForPressureToReturn) {
@@ -95,7 +102,7 @@ TEST_F(DiskGCSchedulingTest, CancelledL0PassWaitsForPressureToReturn) {
   outcome = DISK_GC_RUN_RETRY_REQUIRED;
   check();
   EXPECT_EQ(runs, 1u);
-  EXPECT_EQ(gc->writesFromLastRun.load(), 0u);
+  EXPECT_EQ(gc->logicallyDeleted.load(), 0u);
   pressure = false;
   outcome = DISK_GC_RUN_OK;
   check();
@@ -148,19 +155,43 @@ TEST_F(DiskGCSchedulingTest, CancelledForcedRunDoesNotAdmitAnotherPass) {
 }
 
 TEST_F(DiskGCSchedulingTest, SettingsAreCapturedWhenThePassIsQueued) {
-  EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
-  settings().threadGcRunIntervalSec = 2;
   settings().threadGcCleanThreshold = 1;
-  EXPECT_EQ(callbacks.getIntervalMs(gc), 2000);
   callbacks.onDelete(gc);
   ASSERT_TRUE(callbacks.periodicCallback(gc, nullptr));
   EXPECT_EQ(runs, 0u);
   check();
-  EXPECT_EQ(callbacks.getIntervalMs(gc), 2000);
   EXPECT_EQ(runs, 1u);
 }
 
-TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTriggers) {
+TEST_F(DiskGCSchedulingTest, TimerSpreadsChecksAndCapsTheDelayAtTheInterval) {
+  long long minDelay = LLONG_MAX, maxDelay = 0;
+  for (size_t i = 0; i < 100; ++i) {
+    const long long delay = callbacks.getIntervalMs(gc);
+    minDelay = std::min(minDelay, delay);
+    maxDelay = std::max(maxDelay, delay);
+  }
+  EXPECT_GE(minDelay, 10000);
+  EXPECT_LT(maxDelay, 20000);
+  EXPECT_GT(maxDelay, minDelay);
+
+  settings().threadGcRunIntervalSec = 4;
+  advanceSinceRun(1000);
+  EXPECT_GT(callbacks.getIntervalMs(gc), 0);
+  EXPECT_LE(callbacks.getIntervalMs(gc), 3000);
+  advanceSinceRun(3000);
+  EXPECT_GE(callbacks.getIntervalMs(gc), 10000);
+}
+
+TEST_F(DiskGCSchedulingTest, IntervalIsCapturedWhenThePassIsQueued) {
+  settings().threadGcRunIntervalSec = 1;
+  advanceSinceRun(1000);
+  ASSERT_TRUE(callbacks.periodicCallback(gc, nullptr));
+  EXPECT_EQ(runs, 0u);
+  check();
+  EXPECT_EQ(runs, 1u);
+}
+
+TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndIntervalTriggers) {
   api.index.gcL0Pressure = nullptr;
   check();
   EXPECT_EQ(runs, 0u);
@@ -174,46 +205,69 @@ TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndAgeTrigg
   settings().threadGcCleanThreshold = 100;
   settings().threadGcRunIntervalSec = 1;
   callbacks.onDelete(gc);
-  check();
-  ASSERT_GE(gc->policy.dirtySinceMs, 1000u);
-  gc->policy.dirtySinceMs -= 1000;
+  advanceSinceRun(1000);
   check();
   EXPECT_EQ(runs, 2u);
   EXPECT_EQ(probes, 0u);
 }
 
-TEST_F(DiskGCSchedulingTest, WritesBelowCountThresholdDoNotTriggerByAge) {
+TEST_F(DiskGCSchedulingTest, IntervalAdmitsAnIdleIndexAndRestartsAfterThePass) {
   settings().threadGcRunIntervalSec = 1;
-  callbacks.onWrite(gc);
-  check();
-  ASSERT_GE(gc->policy.dirtySinceMs, 1000u);
-  gc->policy.dirtySinceMs -= 1000;
+  cycleDurationMs = 60000;
   check();
   EXPECT_EQ(runs, 0u);
-  callbacks.onWrite(gc);
-  callbacks.onWrite(gc);
+  advanceSinceRun(1000);
+  paused = true;
+  check();
+  EXPECT_EQ(runs, 0u);
+  paused = false;
+  check();
+  EXPECT_EQ(runs, 1u);
+  check();
+  EXPECT_EQ(runs, 1u);
+  advanceSinceRun(1000);
+  check();
+  EXPECT_EQ(runs, 2u);
+}
+
+TEST_F(DiskGCSchedulingTest, EarlyDeletionPressureRequiresTheCountAndRatio) {
+  spec->stats.scoring.numDocuments = 4000;
+  for (size_t i = 0; i < 3; ++i) callbacks.onUpdate(gc);
+  check();
+  EXPECT_EQ(runs, 0u);
+  callbacks.onUpdate(gc);
+  settings().threadGcCleanThreshold = 5;
+  check();
+  EXPECT_EQ(runs, 0u);
+  callbacks.onDelete(gc);
   check();
   EXPECT_EQ(runs, 1u);
 }
 
-TEST_F(DiskGCSchedulingTest, CancelledDeletionPressurePassPreservesNewWrites) {
+TEST_F(DiskGCSchedulingTest, RatioIsCapturedWhenThePassIsQueuedAndZeroDisablesIt) {
+  spec->stats.scoring.numDocuments = 4000;
+  for (size_t i = 0; i < 3; ++i) callbacks.onUpdate(gc);
+  settings().gcCleanRatioPpm = 0;
+  ASSERT_TRUE(callbacks.periodicCallback(gc, nullptr));
+  EXPECT_EQ(runs, 0u);
+  check();
+  EXPECT_EQ(runs, 1u);
+}
+
+TEST_F(DiskGCSchedulingTest, CancelledDeletionPressurePassPreservesConcurrentUpdates) {
   callbacks.onDelete(gc);
   callbacks.onUpdate(gc);
   check();
   EXPECT_EQ(runs, 0u);
   callbacks.onDelete(gc);
-  writeDuringRun = true;
+  updateDuringRun = true;
   outcome = DISK_GC_RUN_RETRY_REQUIRED;
   check();
   EXPECT_EQ(runs, 1u);
-  EXPECT_EQ(gc->deletesFromLastRun.load(), 2u);
-  EXPECT_EQ(gc->updatesFromLastRun.load(), 1u);
-  EXPECT_EQ(gc->writesFromLastRun.load(), 1u);
-  writeDuringRun = false;
+  EXPECT_EQ(gc->logicallyDeleted.load(), 4u);
+  updateDuringRun = false;
   outcome = DISK_GC_RUN_OK;
   check();
   EXPECT_EQ(runs, 2u);
-  EXPECT_EQ(gc->writesFromLastRun.load(), 0u);
-  EXPECT_EQ(callbacks.getIntervalMs(gc), 5000);
 }
 }  // namespace

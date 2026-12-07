@@ -969,9 +969,7 @@ TEST_F(ThreadGCTest, testRunScannersReportsADroppedSpec) {
   ASSERT_EQ(0, pruned);
 }
 
-// In-memory THREAD cycles fork nothing, so their timers fire on the interval; FORK and disk
-// contexts keep the spread that stops indexes and shards from starting together.
-TEST(GCTimerPeriod, OnlyInMemoryThreadContextsArmWithoutJitter) {
+TEST(GCTimerPeriod, OnlyForkAddsJitterToTheSuppliedDelay) {
   const GCPolicy savedPolicy = RSGlobalConfig.gcConfigParams.gcPolicy;
   const long long intervalMs = 5000;
   GCContext inMemory{}, disk{};
@@ -988,10 +986,7 @@ TEST(GCTimerPeriod, OnlyInMemoryThreadContextsArmWithoutJitter) {
 
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
   EXPECT_EQ(range(inMemory), std::make_pair(intervalMs, intervalMs));
-  auto [diskLo, diskHi] = range(disk);
-  EXPECT_GE(diskLo, intervalMs);
-  EXPECT_LT(diskHi, 2 * intervalMs);
-  EXPECT_GT(diskHi, diskLo);  // 1000 draws over 5 seconds all landing on one is no spread
+  EXPECT_EQ(range(disk), std::make_pair(intervalMs, intervalMs));
 
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Fork;
   auto [forkLo, forkHi] = range(inMemory);

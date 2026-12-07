@@ -62,9 +62,7 @@ static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
   IndexSpec_LockRead(sp);
   const size_t docs = sp->stats.scoring.numDocuments;
   IndexSpec_Unlock(sp);
-  // Split so the product cannot overflow.
-  const size_t scale = GC_CLEAN_RATIO_PPM_SCALE;
-  return deleted < docs / scale * ppm + docs % scale * ppm / scale;
+  return deleted < GC_CleanRatioThreshold(docs, ppm);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {
@@ -176,7 +174,6 @@ IndexGC *IndexGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   callbacks->renderStatsForInfo = statsForInfoCb;
   callbacks->getIntervalMs = getIntervalMsCb;
   callbacks->onDelete = deleteOrUpdateCb;
-  callbacks->onWrite = NULL; // writes are not tracked for forkGC
   callbacks->onUpdate = deleteOrUpdateCb;
   callbacks->getStats = getStatsCb;
 

@@ -57,7 +57,7 @@ typedef enum {
   GC_FORCED_RUN_OK = 0,
   // No child process could be created, so nothing was collected.
   GC_FORCED_RUN_NO_FORK,
-  // The disk cycle failed recoverably; pending changes remain eligible for retry.
+  // The disk cycle was interrupted; uncollected IDs remain pending.
   GC_DISK_FORCED_RUN_RETRY_REQUIRED,
   // `compactAll` was asked for but did not complete: the cycle was skipped (e.g. background
   // work was paused before it started), the index disappeared, or compaction was cancelled.
@@ -125,7 +125,6 @@ typedef struct GCCallbacks {
   void (*renderStats)(RedisModule_Reply* reply, void* gc);
   void (*renderStatsForInfo)(RedisModuleInfoCtx* ctx, void* gc);
   void (*onDelete)(void* ctx);
-  void (*onWrite)(void* ctx);
   void (*onUpdate)(void* ctx);
   void (*onTerm)(void* ctx);
   // For disk GC, called on the main thread to arm the timer.
@@ -157,7 +156,6 @@ void GCContext_StopMock(GCContext* gc);
 void GCContext_RenderStats(GCContext* gc, RedisModule_Reply* ctx);
 void GCContext_RenderStatsForInfo(GCContext* gc, RedisModuleInfoCtx* ctx);
 void GCContext_OnDelete(GCContext* gc);
-void GCContext_OnWrite(GCContext* gc);
 void GCContext_OnUpdate(GCContext* gc);
 // Queue a demanded collection, built with GCForcedRun_New. `forced` is copied, so the caller
 // keeps no ownership. With a blocked client, the outcome reaches its reply as unblock privdata,
@@ -193,6 +191,10 @@ static inline void InfoGCStats_Add(InfoGCStats* dst, const InfoGCStats* src) {
   dst->totalTime += src->totalTime;
 }
 
+// A delay between one and two base periods.
+long long GC_JitterIntervalMs(long long intervalMs);
+// The configured fraction of the live documents, rounded down.
+size_t GC_CleanRatioThreshold(size_t liveDocs, size_t ppm);
 // The delay, in ms, before the timer `gc` arms for `intervalMs` fires.
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs);
 

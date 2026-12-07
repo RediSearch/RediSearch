@@ -82,11 +82,20 @@ static bool GCContext_IsSchedulingPaused(GCContext* gc) {
   return (RS_AtomicUintLoadRelaxed(&gc->schedFlags) & GC_SCHED_PAUSED) != 0;
 }
 
+long long GC_JitterIntervalMs(long long intervalMs) {
+  return intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
+}
+
+size_t GC_CleanRatioThreshold(size_t liveDocs, size_t ppm) {
+  const size_t scale = GC_CLEAN_RATIO_PPM_SCALE;
+  // Split the product to keep the result in range at the maximum document count and ratio.
+  return liveDocs / scale * ppm + (uint64_t)(liveDocs % scale) * ppm / scale;
+}
+
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs) {
-  // Spread forks and disk compactions of indexes and shards that would otherwise start together.
-  // In-memory thread cycles fork nothing, and the pool already bounds how many run at once.
-  bool inMemoryThread = !gc->diskGC && RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread;
-  return !inMemoryThread && intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
+  // Disk GC applies jitter in its own callback so it can cap the delay at its deadline.
+  if (gc->diskGC || RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread) return intervalMs;
+  return GC_JitterIntervalMs(intervalMs);
 }
 
 static RedisModuleTimerID scheduleNextIn(GCContext* gc, long long intervalMs) {
@@ -346,12 +355,6 @@ void GCContext_RenderStatsForInfo(GCContext* gc, RedisModuleInfoCtx* ctx) {
 void GCContext_OnDelete(GCContext* gc) {
   if (gc->callbacks.onDelete) {
     gc->callbacks.onDelete(gc->gcCtx);
-  }
-}
-
-void GCContext_OnWrite(GCContext* gc) {
-  if (gc->callbacks.onWrite) {
-    gc->callbacks.onWrite(gc->gcCtx);
   }
 }
 
