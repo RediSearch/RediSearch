@@ -10,6 +10,13 @@
 #include "vecsim/spaces/spaces.h"
 
 namespace spaces {
+
+struct TurboQuantKernels {
+    tq_packed_dot_t query;
+    tq_packed_pair_dot_t pair;
+};
+
+TurboQuantKernels GetTurboQuantKernels(unsigned bits, const void *arch_opt = nullptr);
 // Packed SQ4 storage has no alignment requirement, including its metadata.
 dist_func_t<float> IP_SQ4_FP32_GetDistFunc(size_t dim, unsigned char *alignment = nullptr,
                                            const void *arch_opt = nullptr);

@@ -692,7 +692,7 @@ void StemmerExpanderFree(void *p) {
 int PhoneticExpand(RSQueryExpanderCtx *ctx, RSToken *token) {
   char *primary = NULL;
 
-  PhoneticManager_ExpandPhonetics(NULL, token->str, token->len, &primary, NULL);
+  PhoneticManager_ExpandPhonetics(token->str, token->len, &primary, NULL);
 
   if (primary) {
     ctx->ExpandToken(ctx, primary, strlen(primary), 0x0);

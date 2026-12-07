@@ -308,12 +308,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
-        path: "src/phonetic_manager.h",
-        fns: &["PhoneticManager_ExpandPhonetics"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/redis_index.h",
         fns: &["Redis_OpenInvertedIndex", "Redis_OpenReaderIndex"],
         types: &[],

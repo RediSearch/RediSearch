@@ -36,9 +36,8 @@ static int readRecord(ReaderCtx *ctx) {
   // Read the flags
   char c;
   size_t nr = Buffer_ReadByte(rdr, &c);
-  if (!nr) {
-    return 0;
-  }
+  // The caller only reads a record while bytes remain.
+  RS_ASSERT(nr);
 
   uint32_t lexType = c & LEXTYPE_MASK;
 
@@ -95,12 +94,9 @@ int ChineseDictLoad(friso_dic_t d) {
   mz_ulong dstLen = ChineseDictFullLength;
   int rv = mz_uncompress((unsigned char *)expanded, &dstLen, (const unsigned char *)inbuf,
                          ChineseDictCompressedLength);
-  if (rv != MZ_OK) {
-    printf("Failed to decompress: %s. Full Len=%lu. DestLen=%lu\n", mz_error(rv), dstLen,
-           ChineseDictCompressedLength);
-    printf("SrcLen|DstLen: 0%lx\n", dstLen | ChineseDictCompressedLength);
-    abort();
-  }
+  // The dictionary is compiled in, so it always decompresses.
+  RS_LOG_ASSERT_FMT_ALWAYS(rv == MZ_OK, "Failed to decompress the Chinese dictionary: %s",
+                           mz_error(rv));
 
   // Now, let's see if we can read the records...
   Buffer tmpBuf;
