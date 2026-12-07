@@ -28,7 +28,8 @@ use crate::{QueryEvalContext, scorers::BuiltInScorer};
 /// that count; the iterator reports it as its estimate.
 /// `needs_offsets` selects the offset-carrying iterator variant. `scorer` is
 /// the query's built-in scorer, passed on in the iterator's
-/// [`TermScoringContext`].
+/// [`TermScoringContext`] when the index has score skipping on; otherwise the
+/// context carries only `weight`.
 ///
 /// Returns `None` — after recording a
 /// [`DiskIteratorCreation`](QueryErrorCode::DiskIteratorCreation) error, so the
@@ -47,7 +48,11 @@ pub(crate) fn new_term_iterator<'index>(
 ) -> Option<crate::EvalResult<'index>> {
     let view = NonNull::new(ctx.sctx().diskQueryView)
         .expect("query.sctx.diskQueryView is null for a disk-backed query");
-    let scoring = scoring_context(&term, scorer, weight, avg_doc_len(ctx.spec()));
+    let scoring = if ctx.spec().flags & ffi::IndexFlags_Index_DiskScoreSkipping != 0 {
+        scoring_context(&term, scorer, weight, avg_doc_len(ctx.spec()))
+    } else {
+        TermScoringContext::weight_only(weight)
+    };
     // SAFETY: `disk` wraps the spec's disk index, valid for `'index`
     // (`QueryEvalContext` invariants 1/2), and single-threaded query evaluation
     // gives us the only live reference to it; the enterprise iterators are
