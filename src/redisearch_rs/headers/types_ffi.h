@@ -242,7 +242,8 @@ void IndexResult_AggregateReset(RSIndexResult *result);
  * The following invariants must be upheld when calling this function:
  * - `result` must point to a valid `RSIndexResult` and cannot be NULL.
  * - `terms` must point to `num_terms` initialised, writable pointers, each NULL or pointing to a
- *   valid `RSQueryTerm`; it may be NULL only when `num_terms` is 0.
+ *   valid `RSQueryTerm`, that nothing else reads or writes during the call and that do not
+ *   overlap any storage `result` reaches; it may be NULL only when `num_terms` is 0.
  * - The terms written into `terms` are borrowed from `result`'s records, so they must not be
  *   used after those records are freed or overwritten.
  */

@@ -137,6 +137,9 @@ pub(crate) fn eval<'index>(
     // We want results from every matching child (`quick_exit == false`) unless
     // either (1) we are inside a `NOT` subtree, where only the id set matters,
     // or (2) the node's weight is zero, so its subtree is irrelevant to scoring.
+    // Unlike the `union` node, a loading clause keeps the weight-0 quick exit:
+    // every child's terms carry the clause's one yield request index, so the
+    // single child reported still loads a value the document matched.
     let quick_exit = ctx.in_not_sub_tree() || weight == 0.0;
     let children = (0..num_children)
         .map_while(|i| {
