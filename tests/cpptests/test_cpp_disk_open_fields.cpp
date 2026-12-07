@@ -211,12 +211,13 @@ class DiskSchemaOpenTest : public ::testing::Test {
   void stubInfoMetrics() {
     api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
     api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-    api.metrics.getInvertedIndexTotalBlocks =
-        [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+      return 0;
+    };
     api.metrics.getInvertedIndexTotalMemory =
         [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-    api.metrics.collectIndexMetrics =
-        [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.collectIndexMetrics = [](RedisSearchDisk *,
+                                         RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
     api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
       return CachedIndexMetrics{};
     };
