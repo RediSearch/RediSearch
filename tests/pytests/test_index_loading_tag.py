@@ -9,6 +9,8 @@
 each result as `alias`, read from the index rather than the document. An unstable feature; the
 NUMERIC side is in test_index_loading.py."""
 
+import random
+
 from common import *
 from index_loading_utils import (aggregate_rows, iterators_profile, set_unstable_features,
                                  with_unstable_features)
@@ -114,6 +116,26 @@ def testTwoTagAliasesKeepTheirOwnValues(env):
     rows = aggregate_rows(env, '@a:{x|y} => {$as: ca} @b:{p|q} => {$as: cb}', 'LOAD', '1', '@id',
                           'SORTBY', '2', '@id', 'ASC', 'MAX', '1000')
     env.assertEqual({int(row['id']): (row['ca'], row['cb']) for row in rows}, expected)
+
+
+@skip(cluster=True)
+@with_unstable_features
+def testTagPatternLoadsEachTagOnRandomlyInterleavedRows(env):
+    """A prefix expanding to many tags spread over the documents in random order loads, on every
+    row, the tag its document holds, with all rows held until the sorter has seen them."""
+    env.flush()
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG', 'id', 'NUMERIC', 'SORTABLE').ok()
+    rng = random.Random(7)
+    tags = [f'pre{i:02}' for i in range(40)]
+    expected = {i: rng.choice(tags) for i in range(1, 401)}
+    for i, t in expected.items():
+        conn.execute_command('HSET', f'doc:{i}', 't', t, 'id', str(i))
+
+    rows = aggregate_rows(env, '@t:{pre*} => {$as: c}', 'LOAD', '1', '@id',
+                          'SORTBY', '4', '@c', 'ASC', '@id', 'ASC', 'MAX', '1000')
+    env.assertEqual({int(row['id']): row['c'] for row in rows}, expected)
+    env.assertEqual([row['c'] for row in rows], sorted(expected.values()))
 
 
 @skip(cluster=True)
