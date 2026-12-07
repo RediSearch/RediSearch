@@ -67,39 +67,55 @@ Existing defects that T1 fixes, because per-index settings make them worse:
 3. The run's tail copies the interval into `pendingIntervalMs` on the GC thread before
    it posts the re-arm, so a change between that copy and the one-shot misses that arm.
 
-## Data model (T2)
+## Settings: per-index values of global configs (T2)
 
-- `IndexSpec.gcSettings` (`IndexGCSettings`, `index_gc_settings.h`) holds two optional
-  overrides, `runIntervalSec` and `cleanThreshold`. Each is an `IndexGCOverride` with an
-  explicit `isSet` flag, since 0 is a valid threshold; a zeroed override is unset. T5
-  adds a third, `cleanRatioPpm`.
-- One helper per setting returns the override if set, otherwise the active policy's
-  global value as it is when read:
+An index holds its own value of a global GC config. The setting is named by that
+config's `CONFIG SET` name, and it replaces that global wherever GC reads the global for
+the index. One table in `index_gc_settings.c` lists the names an index may hold, the
+allowlist. The parser, the RDB block, the effective-value lookup and FT.INFO all read
+it, so a later per-index setting is one more row:
 
-  | Setting | THREAD global | FORK global |
-  | --- | --- | --- |
-  | `RUN_INTERVAL` | `search-thread-gc-run-interval` | `search-fork-gc-run-interval` |
-  | `CLEAN_THRESHOLD` | `search-thread-gc-clean-threshold` | `search-fork-gc-clean-threshold` |
-  | `CLEAN_RATIO_PPM` (T5) | `search-gc-clean-ratio-ppm` | `search-fork-gc-clean-ratio-ppm` (new) |
+| Name | Read by | Range | RDB id |
+| --- | --- | --- | --- |
+| `search-fork-gc-run-interval` | FORK; disk (task 6) | 1 to 2^63−1 s | 1 |
+| `search-fork-gc-clean-threshold` | FORK; disk (task 6) | 0 to 2^63−1 | 2 |
+| `search-thread-gc-run-interval` | THREAD | 1 to `GC_MAX_INTERVAL_SEC` s | 3 |
+| `search-thread-gc-clean-threshold` | THREAD | 0 to 2^63−1 | 4 |
+| `search-gc-clean-ratio-ppm` (T5) | THREAD | 0 to 1,000,000 | 5 |
+| `search-fork-gc-clean-ratio-ppm` (T5) | FORK | 0 to 1,000,000 | 6 |
 
+- Each range is the one `CONFIG SET` accepts for the name, so a value is valid per index
+  exactly when it is valid globally.
+- `IndexSpec.gcSettings` (`IndexGCSettings`) holds one `IndexGCOverride` per row, each
+  with an explicit `isSet` flag, since 0 is a valid threshold; a zeroed override is
+  unset.
+- A value for a name the node's GC doesn't read is accepted, stored and saved, and has no
+  effect on that node. Every node of a shard then holds the same values whatever its
+  policy, and an index keeps them when it is loaded on a node with the other policy.
+  Policies are set per node at load, so a replica can differ from its master.
+- One lookup returns the index's value of a name if set, otherwise the global's current
+  value. GC reads the names it reads today: under THREAD,
+  `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` and
+  `search-gc-clean-ratio-ppm`; under FORK, `search-fork-gc-run-interval`,
+  `search-fork-gc-clean-threshold` and (T5) `search-fork-gc-clean-ratio-ppm`.
 - Under THREAD, the clean ratio applies on top of the clean threshold, whether that is
-  the index's or the global one. A per-index `CLEAN_THRESHOLD` replaces only the
-  absolute threshold, so on a large index it can't lower the bar below the ratio:
-  with the default 1000 ppm, a 1,000,000-document index with `CLEAN_THRESHOLD 10` still
-  waits for 1,000 deletes. Until T5 the ratio can't be set per index; T5 adds that.
+  the index's or the global one. An index's `search-thread-gc-clean-threshold` replaces
+  only the absolute threshold, so on a large index it can't lower the bar below the
+  ratio: with the default 1000 ppm, a 1,000,000-document index with a threshold of 10
+  still waits for 1,000 deletes. Until T5 the ratio can't be set per index; T5 adds that.
 - Every read of the run interval used for scheduling, and of the clean threshold, goes
-  through the helpers under both policies: the timer plan (`IndexGC_RunIntervalSec`,
+  through the lookup under both policies: the timer plan (`IndexGC_RunIntervalSec`,
   read when arming) and the queue-time threshold copy. `ThreadCycle_Run` and
   `ForkCycle_Run` read neither. The other settings stay global and are read as today:
   the retry interval, `forkGCCleanNumericEmptyNodes`, `forkGcSleepBeforeExit`, the run
   interval that `reap_child_blocking` takes as its timeout (see Out of scope), and,
   until T5, the clean ratio.
-- The helpers reach the index through `IndexGC`'s weak reference. When the promote fails
-  because the index was unlinked, `IndexGC_RunIntervalSec` returns the global value: it
-  never declines to arm. A drop that overtakes a finished run while its re-arm one-shot
-  is still pending relies on the timer that one-shot arms to find the drop and free the
-  context (`GCContext_BeginDrop`); not arming would leak the context and its logically
-  deleted count.
+- The lookup reaches the index through `IndexGC`'s weak reference. When the promote
+  fails because the index was unlinked, `IndexGC_RunIntervalSec` returns the global
+  value: it never declines to arm. A drop that overtakes a finished run while its re-arm
+  one-shot is still pending relies on the timer that one-shot arms to find the drop and
+  free the context (`GCContext_BeginDrop`); not arming would leak the context and its
+  logically deleted count.
 - Disk GC keeps reading the globals it reads today and ignores the clean ratio.
   `FT.ALTER` is disabled on disk nodes (`DiskDisabledCmd`, on shards and the
   coordinator), so its indexes never have overrides. Disk GC has its own scheduling and
@@ -121,11 +137,11 @@ Existing defects that T1 fixes, because per-index settings make them worse:
   after the conditional disk block, and is written for every index. The load side
   reads it at the same position, after its own disk-block condition.
 - The block is a count followed by one `(setting id, value)` pair per override that is
-  set. The id is an unsigned number; the value is a string buffer. Numeric settings
-  hold an 8-byte little-endian unsigned number, written byte by byte so the encoding
-  doesn't depend on the host. Unset settings are not written, so an index without
-  overrides costs one number. Setting ids are fixed and never reused: 1 is
-  `RUN_INTERVAL`, 2 is `CLEAN_THRESHOLD`, and T5 adds 3 for `CLEAN_RATIO_PPM`.
+  set. The id is an unsigned number, the row's RDB id above; names are not saved, so the
+  block doesn't depend on how the command spells them. The value is a string buffer.
+  Numeric settings hold an 8-byte little-endian unsigned number, written byte by byte so
+  the encoding doesn't depend on the host. Unset settings are not written, so an index
+  without overrides costs one number. Ids are fixed and never reused.
 - A loader skips an id it doesn't know, whatever the size of its value, and counts it.
   `IndexGCSettings_ReportSkipped` logs one notice when a whole RDB load or a single
   serialized spec load ends, however many indexes it holds. That lets a later setting
@@ -134,8 +150,7 @@ Existing defects that T1 fixes, because per-index settings make them worse:
   garbage is collected, never what a query returns. The cost: if that binary saves the
   RDB, the unknown setting is dropped.
 - The load fails as corrupt when the block is truncated, or a known id has a value that
-  is not 8 bytes, has a value out of range (`RUN_INTERVAL` 0 or above
-  `GC_MAX_INTERVAL_SEC`, `CLEAN_THRESHOLD` above 2^63−1), or appears twice.
+  is not 8 bytes, has a value outside its row's range, or appears twice.
 - Encodings below 32 load with every override unset.
 - Specs are module aux data, and Redis does not reject an aux encoding version above the
   module's own. An older binary fails to load a version-32 RDB; T2 confirmed this on the
@@ -147,74 +162,13 @@ Existing defects that T1 fixes, because per-index settings make them worse:
   overrides, silently (confirmed on the bench VM). That is a mixed-version cluster,
   which is not supported for this command (see Edge cases).
 
-## Backports
+## Release lines
 
-The GC block is version 32 on every line that carries it, with master's layout. No line
-gives it another number, so an RDB at 32 means the same bytes everywhere.
-
-- **The next release from master** carries it natively. A line cut again from master
-  after T1–T5 merge gets versions 30, 31 and 32 together, with no backport.
-- **8.12, 8.10 and 8.8, FORK only** (task 9), in that order, after T1–T5 merge on master.
-  Each line gets the same user surface: `FT.ALTER ... GC SET` with `RUN_INTERVAL`,
-  `CLEAN_THRESHOLD` and `CLEAN_RATIO_PPM`, `search-fork-gc-clean-ratio-ppm`, and FT.INFO
-  `gc_settings`. A line that has shipped one of them ships it on every newer line too.
-- **Port, not cherry-pick.** These lines run the FORK GC in `src/gc.c` and
-  `src/fork_gc/`; master's `src/gc/` layout, the `index_gc` crate and the THREAD policy
-  came with a GC rewrite after 8.12 was cut
-  ([#12110](https://github.com/RediSearch/RediSearch/pull/12110),
-  [#12034](https://github.com/RediSearch/RediSearch/pull/12034),
-  [#12035](https://github.com/RediSearch/RediSearch/pull/12035) and others), and
-  [#12199](https://github.com/RediSearch/RediSearch/pull/12199) made THREAD the default.
-  None of that is backported. The per-index settings touch only the two points every
-  line's FORK GC already has: the interval read when the timer is armed, and the
-  threshold check before a fork. What a cycle collects, the scanners, stays as each line
-  has it: C on 8.8, the Rust `fork_gc` crate on 8.10 and 8.12. Porting master's scanners
-  instead would replace how every index on those lines collects deletions, for a
-  feature that doesn't need it, and still would not match master.
-- **What each port carries:** T1's arm-time interval read, timer restart and forced-run
-  fix; the MOD-21060 timer cap; T2's overrides and RDB block; T3's command; T4's FT.INFO
-  section; T5's ratio rule under FORK, with its global. The THREAD-only parts are left
-  out.
-- **8.10 and 8.8 first need the main-thread timer fix**
-  ([#10728](https://github.com/RediSearch/RediSearch/pull/10728),
-  [#10747](https://github.com/RediSearch/RediSearch/pull/10747), MOD-17309), as a bug-fix
-  backport of its own. On those lines the GC thread re-arms its own timer, so a timer
-  restart from `FT.ALTER` on the main thread would race it. 8.12 already has it. It also
-  brings the `GC_TIMER_ARMS` debug command and the GC sync points the tests use.
-- **RDB on RAM nodes.** A RAM node registers the index type at 32. Versions 30 and 31 add
-  no bytes to a RAM index: the TAG dictionaries (30) are written only for a disk index in
-  an SST RDB (`sp->diskSpec` and `REDISMODULE_CTX_FLAGS_SST_RDB`), and the sparse vector
-  attributes (31) only for `INDEXFLD_T_SPARSE_VECTOR` fields, a type these lines don't
-  have. Versions 27 and 28 do add bytes to a RAM index, for every tiered HNSW vector
-  field, so a line below 28 writes them with the only values it can hold:
-
-  | Line | Version today | Also written at 32, per tiered HNSW field |
-  | --- | --- | --- |
-  | 8.12 | 29 | nothing |
-  | 8.10 | 27 | the quantization type, none (0), and the training threshold, 0 (28) |
-  | 8.8 | 26 | the RERANK value, 1 (27), then the same two values (28) |
-
-  Its loader reads them back and refuses any other value, which only a newer line's
-  quantized index would hold. So a file a line saves at 32 holds what master writes for
-  the same index, and master loads it.
-- **Flex nodes** keep registering at the line's current version. Their SST saves carry
-  no TAG dictionaries, and master reads one per TAG field of a disk index in an SST RDB
-  at 30 or above. Flex mode is known before the type is registered: `isFlex` is set from
-  `bigredis-enabled` at the start of `RediSearch_InitModuleInternal`, before
-  `Indexes_RegisterType`. Nothing is lost, because `FT.ALTER` is rejected on Flex until
-  task 6. A Flex node that loads a file saved by a RAM node, with overrides, keeps them in
-  memory, where they have no effect, and logs one notice that its next save drops them.
-  Flex moves to 32 once the line has the disk TAG dictionaries
-  ([#12385](https://github.com/RediSearch/RediSearch/pull/12385),
-  [#12410](https://github.com/RediSearch/RediSearch/pull/12410)), by backport or by
-  cutting the line again.
-- **Both modes** load files up to 32 and read the GC block from 32. They refuse an SST
-  file at 30 or above, which only master's Flex writes, and a field type bit the line
-  doesn't know, because its field loader doesn't check the bits and would misread
-  master's sparse vector attributes. Both refusals happen only on a downgrade.
-- **Older lines** (8.6 at 26, 8.4 and 8.2 at 25) are not planned.
-- Version 31 needs no disk condition. Its guard is the field type, and sparse vector
-  fields exist on RAM indexes too.
+Not backported. A release line cut from master after T1–T5 merge carries the feature
+at version 32, with versions 30 and 31, like any other master change. No existing
+release line gets it as a patch: that would need an index encoding version change
+within a patch release, and a line that skipped to 32 would hold an RDB history no
+other line has. Lines 8.8 and older don't get it.
 
 ## Scheduler (T1)
 
@@ -237,37 +191,43 @@ Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
   defect 3 and removes `pendingIntervalMs`.
 - `GCContext_NextPeriodMs` keeps today's jitter rules, drawn on each arm: FORK and disk
   from the interval to almost twice the interval, in-memory THREAD none.
-- Delays saturate instead of overflowing, at `LLONG_MAX` ms. Redis serves every module
-  timer from one event, `moduleTimerHandler`, which returns the time to the earliest
-  module timer as an `int`, so one timer waits at most `INT_MAX` ms. A longer delay is
-  armed in steps of at most `RS_MAX_TIMER_DELAY_MS` toward its deadline. Each step's
-  callback arms the next step instead of queuing a run, so long intervals keep their
-  full value and jitter. A step re-arms afresh from now when the effective interval
-  changed since the arm, so a lowered interval takes effect within one step. This fixes
-  defect 2.
+- Delays saturate instead of overflowing, and GC arms no timer for longer than `INT_MAX`
+  ms. Redis serves every module timer from one event, `moduleTimerHandler`, which
+  returns the time to the earliest module timer as an `int`, so one timer waits at most
+  `INT_MAX` ms. A longer interval, global or per index, is armed for `INT_MAX` ms, so
+  GC runs at least about every 24.86 days. Under FORK and on disk the jittered delay is
+  capped the same way, so an interval above about 12.4 days loses part of its jitter.
+  This fixes defect 2. Only TEMPORARY index expiry keeps re-arming in steps toward its
+  real deadline (#12236), because its deadline is the index's lifetime, not a schedule.
 - `GCContext` records the plan each timer was armed with (`armedPlan`), with the
-  interval before jitter. For a stepped timer it also keeps the deadline
-  (`stepDeadlineMs`, monotonic), and nothing else about when the timer was armed.
+  interval before jitter and before the cap, and nothing else about when it was armed.
 - A main-thread entry point, `GCContext_OnIntervalChanged`, acts only on a waiting
-  run-interval timer, including one waiting between steps, and only when the effective
-  interval differs from the one that timer was armed with: `GCContext_DisarmTimer`, then
-  `GCContext_ArmTimer`, so the timer restarts from the command with the new interval
-  and, where the policy draws one, new jitter. It never queues a run. It does nothing
-  when there is no waiting run-interval timer: a run queued or running, GC stopped,
-  scheduling paused, or the waiting timer is a fork retry. The next run-interval arm
-  then uses the latest effective interval. `GCContext_OnIntervalChanged(NULL)` is a
-  no-op, so T3 can call it for an index without a `GCContext`.
+  run-interval timer, and only when the effective interval differs from the one that
+  timer was armed with: `GCContext_DisarmTimer`, then `GCContext_ArmTimer`, so the timer
+  restarts from the command with the new interval and, where the policy draws one, new
+  jitter. It never queues a run. It does nothing when there is no waiting run-interval
+  timer: a run queued or running, GC stopped, scheduling paused, or the waiting timer is
+  a fork retry. The next run-interval arm then uses the latest effective interval.
+  `GCContext_OnIntervalChanged(NULL)` is a no-op, so T3 can call it for an index without
+  a `GCContext`.
+- The restart is required. Without it, lowering a long interval would first wait out
+  the old one: under FORK, with jitter, up to almost twice the old interval, capped at
+  about 24.86 days. A user who lowers an index from a day to ten seconds expects GC
+  within seconds, not tomorrow.
 - The comparison with the armed interval is required, not an optimization. It keeps
   repeated commands from postponing GC. It also covers a `CONFIG SET` that changed an
   inheriting index's effective interval after its timer was armed: with a timer armed
   for 1000 s, `CONFIG SET search-thread-gc-run-interval 10` followed by
-  `FT.ALTER idx GC SET RUN_INTERVAL 10` restarts the timer, although the effective value
-  is 10 both before and after the command.
+  `FT.ALTER idx CONFIG SET search-thread-gc-run-interval 10` restarts the timer,
+  although the effective value is 10 both before and after the command.
 - Global `CONFIG SET` keeps today's behavior: it changes no waiting timer, and inheriting
-  indexes use the new value at their next arm. A timer waiting between steps picks up
-  the new value at its next step.
-- Disk GC shares this code, so it gets the same arming, jitter and stepping with the
-  global interval. Its cycle logic is unchanged, including where it refreshes its own
+  indexes use the new value at their next arm. The two differ on purpose: `FT.ALTER`
+  changes one index, so restarting its timer costs one disarm and one arm, while
+  restarting on `CONFIG SET` would walk every index on the node and change existing
+  behavior. Until an inheriting index's next arm, it waits out its current timer, at
+  most about 24.86 days.
+- Disk GC shares this code, so it gets the same arming, jitter and cap with the global
+  interval. Its cycle logic is unchanged, including where it refreshes its own
   `intervalSec`, until task 6 (Phase 2). The existing disk GC tests must keep passing.
 
 ## Threshold check (T2)
@@ -302,20 +262,25 @@ Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
 Implemented in [#12620](https://github.com/RediSearch/RediSearch/pull/12620)
 ([MOD-20691](https://redislabs.atlassian.net/browse/MOD-20691)), on top of
 [#12526](https://github.com/RediSearch/RediSearch/pull/12526) (T3). There the queue-time
-copy is `IndexGCCleanBar` (threshold and ratio), replacing `IndexGC.cleanThreshold`, and
-the per-index settings are rows of one table that the parser and the RDB block both read.
+copy is `IndexGCCleanBar` (threshold and ratio), replacing `IndexGC.cleanThreshold`.
 
-Replaces the earlier percentage design (`CLEAN_THRESHOLD_PERCENT`, combined with
-`CLEAN_THRESHOLD` by OR, over a sampled peak of live documents). Master's THREAD policy
+Replaces the earlier percentage design (`CLEAN_THRESHOLD_PERCENT`, combined with the
+clean threshold by OR, over a sampled peak of live documents). Master's THREAD policy
 already has a size-relative threshold, `search-gc-clean-ratio-ppm`, so a per-index
-override of it, under both policies, is simpler and keeps the two policies consistent.
+value of it, and the same rule under FORK, is simpler and keeps the two policies
+consistent.
 
 - New global module config `search-fork-gc-clean-ratio-ppm`, 0 to 1,000,000 parts per
   million of the live documents, default 0, changeable at runtime, read only under
   FORK. Like `search-gc-clean-ratio-ppm`, it has no `FT.CONFIG` alias. The default turns
   the ratio off, so FORK behaves as today.
-- New per-index override `CLEAN_RATIO_PPM`, 0 to 1,000,000, under both policies. Unset,
-  it inherits the active policy's ratio (see Data model).
+- FORK gets its own global instead of reading `search-gc-clean-ratio-ppm`, although that
+  name carries no policy. Its default is 1000, so sharing it would start gating every
+  FORK index on 0.1% of its documents after an upgrade, a behavior change for every
+  node that runs FORK. A FORK default of 0 changes nothing until someone sets it.
+- Per index, the ratio is the name its policy reads: `search-gc-clean-ratio-ppm` under
+  THREAD, `search-fork-gc-clean-ratio-ppm` under FORK. An index without one follows that
+  global.
 - With `N` the effective clean threshold and `r` the effective ratio, a scheduled cycle
   runs only when the index's counted deletes and updates reach `N` and, when `r` is not
   0, also `r × live / 1,000,000`. This is master's THREAD rule, now under FORK as well.
@@ -327,53 +292,62 @@ override of it, under both policies, is simpler and keeps the two policies consi
 - The queue-time copy holds the effective ratio next to the threshold, and the check
   reads only the copy, so a ratio change applies to runs queued after it, like a
   threshold change.
-- New setting id 3 in the RDB block, with no version bump, since older loaders skip it.
-  A stored ratio above 1,000,000 fails the load.
-- `clean_ratio_ppm` in FT.INFO `gc_settings`. Disk GC ignores the ratio, so a disk
-  index's FT.INFO leaves it out.
+- RDB ids 5 and 6, with no version bump, since older loaders skip them. A stored ratio
+  above 1,000,000 fails the load.
+- The ratio names appear in FT.INFO `gc_settings`. Disk GC ignores the ratio, so a disk
+  index's FT.INFO leaves them out.
 
 ## Command (T3)
 
-- `AlterIndexInternalCommand` branches on `GC` before the `SCHEMA`-specific code,
-  including the `_FT._ALTERIFNX` field probe. The word after `GC` must be `SET`; any
-  other word gets an error that names `SET`.
+```
+FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
+```
+
+- `AlterIndexInternalCommand` branches on `CONFIG` before the `SCHEMA`-specific code,
+  including the `_FT._ALTERIFNX` field probe. The word after `CONFIG` must be `SET`;
+  any other word gets an error that names `SET`. `SET` leaves room for a later read
+  form.
 - `FT.ALTER` keeps its declared arity of `-6`. `SET` makes the shortest command,
-  `FT.ALTER idx GC SET RUN_INTERVAL 10`, six words long, so a shorter form gets the arity
-  error from Redis before the handler runs. The handler's own `argc < 5` check stays.
-  Clients and tools that check the declared arity keep working, so the minimum stays
-  at six words.
-- The index name resolves aliases, as every `FT.ALTER` does today. `FT.ALTER <alias> GC`
-  changes the index the alias points to at that moment.
-- `SKIPINITIALSCAN` followed by `GC` is an error. `SKIPINITIALSCAN` only applies to
-  `SCHEMA ADD`, where it skips indexing existing documents into the new field. `GC` adds
-  no field and starts no scan, so the combination is rejected rather than silently
+  `FT.ALTER idx CONFIG SET <name> <value>`, six words long, so a shorter form gets the
+  arity error from Redis before the handler runs. The handler's own `argc < 5` check
+  stays. Clients and tools that check the declared arity keep working, so the minimum
+  stays at six words.
+- Names are `CONFIG SET` names and match without regard to case, as `CONFIG SET` does.
+  A name not in the allowlist table is an error that names it and says it can't be set
+  per index. Legacy `FT.CONFIG` names (`FORK_GC_RUN_INTERVAL`) are not in the table, so
+  they are rejected the same way.
+- The index name resolves aliases, as every `FT.ALTER` does today. `FT.ALTER <alias>
+  CONFIG` changes the index the alias points to at that moment.
+- `SKIPINITIALSCAN` followed by `CONFIG` is an error. `SKIPINITIALSCAN` only applies to
+  `SCHEMA ADD`, where it skips indexing existing documents into the new field. `CONFIG`
+  adds no field and starts no scan, so the combination is rejected rather than silently
   ignored.
-- Parse and validate every setting before applying any, with
-  `IndexGCSettings_IsValid`. Reject duplicates, unknown words, out-of-range values and a
-  missing value. `RUN_INTERVAL` above `GC_MAX_INTERVAL_SEC` is out of range, so no
-  accepted value is silently capped. `CLEAN_RATIO_PPM` (T5) takes 0 to 1,000,000; T3
-  leaves room for it in the parser and T5 adds it.
+- Parse and validate every pair before applying any, with `IndexGCSettings_IsValid`.
+  Reject a repeated name, an unknown name, a missing value, a non-integer, and a value
+  outside the name's range. `DEFAULT` clears the index's value.
 - TEMPORARY index: reject. Any other index, with or without a `GCContext`: store, and
-  call `GCContext_OnIntervalChanged` when the command sets or clears `RUN_INTERVAL`. It
-  restarts the timer only when the effective interval differs from the armed one (see
-  Scheduler). The next queued run picks up the threshold.
+  call `GCContext_OnIntervalChanged` when the command sets or clears a run interval.
+  It restarts the timer only when the effective interval differs from the armed one
+  (see Scheduler), so a run interval the node's policy doesn't read never restarts it.
+  The next queued run picks up the threshold.
 - Replicate with the existing `_FT._ALTERIFNX` call. Applying the same command twice
   leaves the same state.
-- The error for an unknown action becomes one that names both `SCHEMA` and `GC`. No
+- The error for an unknown action becomes one that names both `SCHEMA` and `CONFIG`. No
   pytest matches on the old text.
 - `commands.json`: `FT.ALTER` gets a `oneof` between a `SCHEMA` branch
-  (`[SKIPINITIALSCAN] SCHEMA ADD ...`) and a `GC SET` branch, so the published syntax
-  doesn't allow `SKIPINITIALSCAN GC`. The generator takes the shortest branch, which
-  with optional settings is below six words, so `FT.ALTER` is pinned at `-6` in
+  (`[SKIPINITIALSCAN] SCHEMA ADD ...`) and a `CONFIG SET` branch with a repeated
+  `name value` block, so the published syntax doesn't allow `SKIPINITIALSCAN CONFIG`.
+  The generator takes the shortest branch, so `FT.ALTER` is pinned at `-6` in
   `COMMAND_ARITY_OVERRIDES` in `srcutil/gen_command_info.py`. The summary, today "Adds a
   new field to the index", covers both actions, and the complexity says `O(N)` applies
-  to `SCHEMA ADD` and `GC` is `O(1)`. `src/command_info/command_info.c` is regenerated
-  with `srcutil/gen_command_info.py`, and `COMMAND DOCS` is checked.
+  to `SCHEMA ADD` and `CONFIG SET` is `O(N)` in the number of pairs.
+  `src/command_info/command_info.c` is regenerated with `srcutil/gen_command_info.py`,
+  and `COMMAND DOCS` is checked.
 - An `FT.DEBUG` subcommand reports the time left on an index's GC timer and whether it
   is a run-interval or retry timer, so flow tests can check timing without sleeping
   for the jitter.
 - Command flags stay `write deny-oom`, as agreed in engineering, and the docs say so.
-  Command flags apply to all of `FT.ALTER`, so dropping it for `GC` would also let
+  Command flags apply to all of `FT.ALTER`, so dropping it for `CONFIG` would also let
   `SCHEMA ADD` run under memory pressure. In a cluster, shards that are out of memory
   reject the command while the others apply it, with no rollback, as with any
   `FT.ALTER` today. Re-running fixes it.
@@ -384,37 +358,41 @@ override of it, under both policies, is simpler and keeps the two policies consi
 
 - Required, not optional: an override doesn't follow later `CONFIG SET` changes, so
   users need to see which value each index uses.
-- New top-level `gc_settings` map with `run_interval` and `clean_threshold`, each a map
-  of `override` and `effective`. T5 adds `clean_ratio_ppm` in the same shape. Values
-  are integers; `run_interval` is in seconds, like the command and the global settings.
-  `override` is null when inherited: RESP3 null, RESP2 nil bulk string.
-  `effective` is the override, or the active policy's global. A later setting, such as
-  `policy`, is one more key, so clients that read the map by key are unaffected.
-- A global can exceed the range an override accepts (`search-fork-gc-run-interval`
-  takes any integer, and a load-time threshold can pass `LLONG_MAX`). `effective`
-  reports such a value as the range's maximum: GC arms the timer at that interval, and
-  no index reaches a threshold that high. Under THREAD, `clean_threshold.effective` is
-  the absolute threshold alone; the global ratio applies on top, and T5 reports it as
-  `clean_ratio_ppm`.
-- The setting keys are the `GC SET` keywords in lowercase. `override` rather than
-  `configured`, which reads as the `CONFIG SET` global, the value an override replaces.
-  The interval key has no `_sec` suffix, so it keeps matching the keyword; the docs
-  state the unit. A flat form (`run_interval`, `run_interval_override`) was rejected:
-  two keys per setting, and clients already read nested maps such as `gc_stats`.
+- New top-level `gc_settings` map keyed by config name, the same names the command
+  takes. Each entry is a map of `override` and `effective`. Values are integers;
+  intervals are in seconds, like the configs. `override` is null when the index follows
+  the global: RESP3 null, RESP2 nil bulk string. `effective` is the value GC uses: the
+  override, or the global.
+- The map holds every name the index's GC reads on this node: under THREAD,
+  `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` and (T5)
+  `search-gc-clean-ratio-ppm`; under FORK, `search-fork-gc-run-interval`,
+  `search-fork-gc-clean-threshold` and (T5) `search-fork-gc-clean-ratio-ppm`. It also
+  holds every other allowlisted name the index has a value for, with a null
+  `effective`, so a stored value is never hidden. On a `search-no-gc` node the names are
+  those of its `search-gc-policy`. A later setting is one more key, so clients that read
+  the map by key are unaffected.
+- `effective` reports the value as set, even above the `INT_MAX` ms cap the timer
+  applies; the docs state the cap. Under THREAD, the threshold's `effective` is the
+  absolute threshold alone; the ratio applies on top, and its own entry reports it.
+- Each entry keeps `override` rather than `configured`, which reads as the `CONFIG SET`
+  global, the value an override replaces. A flat form (`name`, `name-override`) was
+  rejected: two keys per setting, and clients already read nested maps such as
+  `gc_stats`.
 - Present for every index except TEMPORARY indexes, whether or not the node runs GC.
-  FT.INFO of a TEMPORARY index is unchanged. On a disk index `effective` is the global
-  value disk GC reads, and `clean_ratio_ppm` (T5) is left out, because disk GC ignores
-  the ratio; task 6 adds it if disk adopts the ratio.
+  FT.INFO of a TEMPORARY index is unchanged. On a disk index the names are disk GC's,
+  `search-fork-gc-run-interval` and `search-fork-gc-clean-threshold`, with `effective`
+  the global value disk GC reads; the ratio is left out, because disk GC ignores it, and
+  task 6 adds it if disk adopts the ratio.
 - It can't go in `index_options` (a flat list of flags) or `gc_stats` (missing without a
   `GCContext`, and summed by the coordinator).
 - The coordinator drops top-level keys it doesn't know, so T4 adds `gc_settings` to its
   merge. It copies the section of whichever shard replies first, as it does for
-  `index_definition`, and tolerates shard replies without one
-  (older shards during an upgrade). `override` is the same on every shard once a
-  fan-out has succeeded everywhere. `effective` can differ if the global settings
-  differ between shards, since `CONFIG SET` is per node. A shard that rejected the
-  command (partial upgrade, out of memory) shows its own values only in its own
-  FT.INFO, not through the coordinator. The docs say so.
+  `index_definition`, and tolerates shard replies without one (older shards during an
+  upgrade). `override` is the same on every shard once a fan-out has succeeded
+  everywhere. `effective` can differ if the global settings differ between shards, since
+  `CONFIG SET` is per node. A shard that rejected the command (partial upgrade, out of
+  memory) shows its own values only in its own FT.INFO, not through the coordinator.
+  The docs say so.
 
 ## Edge cases
 
@@ -422,13 +400,15 @@ override of it, under both policies, is simpler and keeps the two policies consi
   effect there. Rejecting would make nodes diverge: a replica without GC would fail the
   replicated command, and the override would be lost when a GC node later full-syncs
   from it.
+- **The other policy's names:** accepted and stored for the same reason, so a replica
+  whose policy differs from its master's still applies the replicated command.
 - **Drop and recreate:** overrides belong to the index and go with it. The rebuild and
-  alias-swap pattern must re-run `FT.ALTER ... GC` on the new index, by name or through
-  the alias after the swap.
+  alias-swap pattern must re-run `FT.ALTER ... CONFIG` on the new index, by name or
+  through the alias after the swap.
 - **Mixed versions:** use the command only once every node is upgraded. Old nodes
-  reject `GC` with an error and don't crash: a build without this change expects an
-  optional `SKIPINITIALSCAN` and then `SCHEMA`, so `GC` gets "ALTER must be followed by
-  SCHEMA". An old replica fails the replicated command and follows
+  reject `CONFIG` with an error and don't crash: a build without this change expects an
+  optional `SKIPINITIALSCAN` and then `SCHEMA`, so `CONFIG` gets "ALTER must be followed
+  by SCHEMA". An old replica fails the replicated command and follows
   `propagation-error-behavior`: under the default, `ignore`, it logs the error and lacks
   the override; under `panic` the replica stops. In a partly upgraded cluster the
   coordinator returns an error, and upgraded shards keep the change. An older shard
@@ -437,20 +417,20 @@ override of it, under both policies, is simpler and keeps the two policies consi
   only GC timing differs between shards; queries are unaffected. Re-running after the
   upgrade makes all shards agree. Known gap: the coordinator's FT.INFO shows the first
   shard's values, so a mismatch shows only in each shard's own FT.INFO.
-- **Very large intervals:** the longest accepted, `GC_MAX_INTERVAL_SEC`, means
-  "practically never". A timer past `INT_MAX` ms is armed in steps.
+- **Very large intervals:** an interval above about 24.86 days, global or per index, is
+  armed for `INT_MAX` ms, so GC still runs about every 24.86 days.
 - **Threshold 0 under THREAD:** the ratio still applies, so a large index still waits
-  for its share. `CLEAN_RATIO_PPM 0` (T5) makes threshold 0 clean every interval, as
-  under FORK.
+  for its share. A per-index `search-gc-clean-ratio-ppm` of 0 (T5) makes threshold 0
+  clean every interval, as under FORK.
 
 ## Out of scope
 
 Existing behavior that per-index settings do not depend on, left as it is:
 
-- A dropped index keeps its `GCContext` until its timer fires. With a stepped timer,
-  the next step finds the drop and queues the run that frees the context.
+- A dropped index keeps its `GCContext` until its timer fires, at most about 24.86 days
+  later.
 - `reap_child_blocking` truncates its timeout to `int`. Its call keeps passing the global
-  run interval, not the per-index helper: it is a timeout for reaping a child, not a
+  run interval, not the per-index lookup: it is a timeout for reaping a child, not a
   scheduling read, and changing it would change kill-failure handling, which this
   design leaves alone.
 - No upper-bound check on the index encoding version at load. It would only protect a
@@ -463,61 +443,72 @@ Existing behavior that per-index settings do not depend on, left as it is:
 | Ship behind `ENABLE_UNSTABLE_FEATURES` | The gate forbids persisted or replicated state (`docs/CONTRIBUTING-unstable-features.md`, Requirement 3). |
 | Keep overrides in memory only | Lost on restart, failover and full sync. |
 | A module config listing overrides by index name | Keyed by name, so it breaks the rebuild and alias-swap pattern. Depends on the control plane to apply it. |
+| `FT.ALTER <index> GC SET` with its own keywords (`RUN_INTERVAL`, `CLEAN_THRESHOLD`, `CLEAN_RATIO_PPM`), the earlier syntax | A second vocabulary for values that already have names, and one keyword would mean a different global under each policy. `CONFIG SET` names say exactly which global the value replaces, and the next per-index setting needs no new keyword. |
+| Accept any config name | Most configs are node-wide by nature (threads, memory, dialect), so the command would suggest per-index values that GC or the query path never reads. The allowlist keeps the surface to what is implemented. |
+| Legacy `FT.CONFIG` names (`FORK_GC_RUN_INTERVAL`) | Deprecated in favor of the `search-*` names, and some configs, such as `search-gc-clean-ratio-ppm`, have none. One spelling per setting. |
+| One policy-neutral setting per concept, settable by either policy's name | Two names would write one value, and FT.INFO would have to pick a name. A value per name keeps the meaning of each name the same as `CONFIG SET`'s. |
+| Reject a name the node's policy doesn't read | A replica whose policy differs from its master's would fail the replicated command, and nodes would diverge. |
 | Reject the command where GC is off | Nodes diverge, as above. |
+| One clean ratio global for both policies (`search-gc-clean-ratio-ppm`) | Its default of 1000 would start gating every FORK index on 0.1% after an upgrade. A separate FORK global defaulting to 0 changes nothing until set. |
 | Abort a running cycle when the threshold is raised | Throws away work and adds exits to the riskiest GC code. Belongs to MOD-19577. |
 | Re-check the threshold just before the fork | Costs a second check under the GIL, its own exit path and a sync-point test, for a window of milliseconds. |
 | Protect the values with the index lock | `FT.ALTER` would wait behind queries, and GC would wait for the lock while holding the GIL, stalling Redis. |
+| Apply a new interval from the next arm, like a threshold and like `CONFIG SET` | A lowered long interval would first wait out the old one, under FORK up to almost twice it. The restart costs one disarm and one arm for the one index the command names. |
 | Compare the effective interval before and after the command | Misses a `CONFIG SET` that changed an inheriting index's effective interval after its timer was armed. The timer keeps the old interval, or a repeat of the old value restarts it. |
 | Keep the original arm time and jitter, run at once if the new deadline passed | Needs stored state per index, deadline math, and a run-now path that repeats `timerCallback`. The restart is simpler, and repeats still can't postpone GC. Cost: a lowered long interval runs one to two new intervals after the command instead of at once. |
-| Leave the waiting timer alone | A lowered long interval first waits out the old one. |
 | Also restart timers on `CONFIG SET` | Changes existing behavior and walks every index. Not needed. |
-| `GC` with no verb (`FT.ALTER idx GC RUN_INTERVAL 10`) | Five words, below `FT.ALTER`'s arity of `-6`, so it would need an arity change. |
-| `SET` and `RESET` verbs instead of `DEFAULT` | `GC RESET RUN_INTERVAL` is five words, so it hits the same limit. `DEFAULT` also lets one command set one setting and clear another. |
+| Arm GC intervals past `INT_MAX` ms in steps toward their deadline | Keeps intervals of months exact, which no GC schedule needs, at the cost of a step state and a deadline per index. The cap bounds GC at about 24.86 days. TEMPORARY expiry keeps the steps, because its deadline is the index's lifetime. |
+| `CONFIG` with no verb (`FT.ALTER idx CONFIG <name> <value>`) | Five words, below `FT.ALTER`'s arity of `-6`, so it would need an arity change, and it leaves no room for a read form. |
+| `SET` and `RESET` verbs instead of `DEFAULT` | `CONFIG RESET <name>` is five words, so it hits the same limit. `DEFAULT` also lets one command set one value and clear another. |
 | A fixed RDB layout per setting | Every new GC setting would need another version bump. |
+| Setting names in the RDB block | Ties the format to the spelling; a fixed id per row is shorter and survives a rename. |
 | Setting values as fixed 64-bit numbers in the RDB block | A loader could skip an unknown id only if its value had that size. A string buffer lets a later setting hold any value. |
-| Accept `RUN_INTERVAL` up to 2^63−1, as `search-fork-gc-run-interval` does | Values above `GC_MAX_INTERVAL_SEC` would be capped silently when armed. Rejecting them matches `search-thread-gc-run-interval`. |
+| Backport to release lines, with or without persistence | With persistence, a patch release would change the index encoding version and give that line an RDB history no other line has. Without it, behind the unstable gate, the values would be lost on restart and failover, which defeats the feature. Lines cut from master carry it instead. |
 | GC options in `FT.CREATE` in phase 1 | Not needed to keep the first API change small. Task 7 adds them as parsing into the same stored fields (Phase 2). Until then, `FT.ALTER` right after `FT.CREATE` covers rebuild and alias swap, since the new index has no deletes yet. |
-| A per-index `POLICY` now (`FORK`, `NONE`) | The policy is fixed at load for the whole node, and a doc table keeps the THREAD GC's deleted-ID set only when the node runs THREAD. `NONE` also stops tiered vector GC, which runs inside the cycle. Postponed; it can be added later as one more setting with no version bump. |
-| Under THREAD, a per-index `CLEAN_THRESHOLD` also turns the ratio off | One setting would silently change two rules, and the override would mean different things under the two policies. T5's `CLEAN_RATIO_PPM` sets the ratio on its own. |
-| A percentage OR-combined with `CLEAN_THRESHOLD`, over a sampled peak of live documents (the earlier T5) | Master's THREAD ratio already makes the threshold relative to size, with an AND rule over live documents. A second rule would make the policies disagree, and the peak added state that forced runs and slot-cleanup deletes had to keep consistent. |
+| A per-index GC policy now | The policy is fixed at load for the whole node, and a doc table keeps the THREAD GC's deleted-ID set only when the node runs THREAD. A policy of none also stops tiered vector GC, which runs inside the cycle. Postponed; it can be added later as one more allowlist entry with no version bump. |
+| Under THREAD, a per-index clean threshold also turns the ratio off | One setting would silently change two rules. T5's per-index ratio sets the ratio on its own. |
+| A percentage OR-combined with the clean threshold, over a sampled peak of live documents (the earlier T5) | Master's THREAD ratio already makes the threshold relative to size, with an AND rule over live documents. A second rule would make the policies disagree, and the peak added state that forced runs and slot-cleanup deletes had to keep consistent. |
 
 ## Open questions (recommendation first)
 
 The spec delta describes the recommended answer to each.
 
-1. **FT.INFO field names (settled).** The names in FT.INFO (T4) above, with no per-node
-   GC flag. Whether GC runs on a node is already visible through
-   `CONFIG GET search-no-gc`.
+1. **FT.INFO field names (settled).** `gc_settings` keyed by config name, each with
+   `override` and `effective`, and no per-node GC flag. Whether GC runs on a node is
+   already visible through `CONFIG GET search-no-gc`.
 2. **Schema fingerprint (settled).** Leave the overrides out of `schemaFingerprint`. They are
    operational tuning, not schema. Fingerprints are compared only between nodes on the
    same encoding version, so mixed versions are not the concern. Cost:
    `FT._LIST WITHCLUSTERSTATE` won't flag a shard that missed the change in a partial
    fan-out. The comment above `IndexSpec_RdbSave` asks for schema-defining members to
    be mirrored in the fingerprint; a line next to the new block says it is not one.
-3. **Backports (settled).** Version 32 everywhere, with master's layout; see Backports.
+3. **Release lines (settled).** Not backported; see Release lines.
+4. **Syntax (settled).** `CONFIG SET` with `search-*` names and an allowlist, replacing
+   `GC SET` keywords.
 
 ## Testing strategy
 
-- C++ unit tests for T1: saturation, a stepped timer reaching its deadline, a step
-  re-arming afresh after the interval changed, a step finding a dropped index, a
-  restart between steps, restart when the effective interval differs from the armed
-  one and no restart when it doesn't, the restart as a no-op in every no-timer state,
-  on a retry timer and for a NULL context, a forced run leaving the scheduling state
-  alone, a scheduled THREAD cycle and a cycle skipped by the threshold after a failed
-  fork arming with the run interval.
-- C++ unit tests for T2: the threshold check with a per-index threshold under both
-  policies, including 0, an unset value following a changed global of the active
-  policy, the ratio still applying on top of a per-index threshold under THREAD; the
-  queue-time copy (including a dropped index with an armed timer,
-  `GCContext_FinishDrop`, and `QueueRun` returning early while a run holds the
-  context); the interval helper returning the global value for an unlinked index; RDB
-  round trip at version 32 and loads of versions 29, 30 and 31; a block with an unknown
-  setting id of any value size loading with that setting skipped and one notice; and
-  each load failure: a truncated block, a known id with a value of the wrong size, out
-  of range (`RUN_INTERVAL` 0 or above `GC_MAX_INTERVAL_SEC`), or given twice.
-- C++ unit tests for T5: the ratio rule under both policies, inheritance of each
-  policy's ratio, `CLEAN_RATIO_PPM 0` leaving the threshold alone, an empty index,
-  `CLEAN_THRESHOLD 0` with a ratio, values near the overflow limit, the queue-time copy
+- C++ unit tests for T1: saturation, the `INT_MAX` ms cap with and without jitter,
+  restart when the effective interval differs from the armed one and no restart when it
+  doesn't, the restart as a no-op in every no-timer state, on a retry timer and for a
+  NULL context, a forced run leaving the scheduling state alone, a scheduled THREAD
+  cycle and a cycle skipped by the threshold after a failed fork arming with the run
+  interval.
+- C++ unit tests for T2: the allowlist table (each row's name, range and id; lookup
+  without regard to case; an unknown name); the threshold check with a per-index
+  threshold under both policies, including 0, an unset value following a changed
+  global, the other policy's names having no effect, the ratio still applying on top of
+  a per-index threshold under THREAD; the queue-time copy (including a dropped index
+  with an armed timer, `GCContext_FinishDrop`, and `QueueRun` returning early while a
+  run holds the context); the interval lookup returning the global value for an
+  unlinked index; RDB round trip at version 32 with values for both policies' names,
+  and loads of versions 29, 30 and 31; a block with an unknown setting id of any value
+  size loading with that setting skipped and one notice; and each load failure: a
+  truncated block, a known id with a value of the wrong size, outside its range, or
+  given twice.
+- C++ unit tests for T5: the ratio rule under both policies, each policy reading only
+  its own ratio name, a per-index ratio of 0 leaving the threshold alone, an empty
+  index, threshold 0 with a ratio, values near the overflow limit, the queue-time copy
   of the ratio, RDB round trip with the ratio set and cleared, and a stored ratio above
   1,000,000 failing the load.
 - Flow tests for T5: the scenarios in the spec delta under both policies, inheritance
@@ -526,16 +517,17 @@ The spec delta describes the recommended answer to each.
   within one old period; a change in the capture-to-drain window
   (`SYNC_POINT_GC_BEFORE_REARM_POST`) takes effect on the next arm; a forced fork that
   fails leaves the run-interval timer; fork-failure retry still uses
-  `search-fork-gc-retry-interval`; the existing `test_gc.py` and `test_gc_thread.py`
-  scheduling tests pass unchanged.
+  `search-fork-gc-retry-interval`; an interval above the cap arms for `INT_MAX` ms; the
+  existing `test_gc.py` and `test_gc_thread.py` scheduling tests pass unchanged.
 - Flow tests, standalone and cluster, under both policies: two indexes making progress
-  with different settings, syntax, arity and validation errors, all-or-nothing,
-  aliases, ACL, unknown index, inheritance and `DEFAULT`, `CONFIG SET` leaving timers
-  alone, threshold 0, timer restart timing and the `DEFAULT` cases through the
-  `FT.DEBUG` hook, repeated commands leaving the timer alone, `CONFIG SET` followed by
-  `FT.ALTER` with the new value restarting the timer, updates while GC is queued,
-  running, retrying or stopped, TEMPORARY rejection, `search-no-gc` nodes as master and
-  as replica, FT.INFO in RESP2 and RESP3.
+  with different values, syntax, arity and validation errors, names outside the
+  allowlist and legacy names, case, all-or-nothing, aliases, ACL, unknown index,
+  inheritance and `DEFAULT`, the other policy's names stored with no effect,
+  `CONFIG SET` leaving timers alone, threshold 0, timer restart timing and the `DEFAULT`
+  cases through the `FT.DEBUG` hook, repeated commands leaving the timer alone,
+  `CONFIG SET` followed by `FT.ALTER` with the new value restarting the timer, updates
+  while GC is queued, running, retrying or stopped, TEMPORARY rejection, `search-no-gc`
+  nodes as master and as replica, FT.INFO in RESP2 and RESP3.
 - Queued run keeps its threshold (T2): with `ENABLE_ASSERT`, park a run at
   `SYNC_POINT_GC_TASK_START`, change the threshold, and check that the parked run uses
   the old value and the next queued run uses the new one.
@@ -546,25 +538,26 @@ The spec delta describes the recommended answer to each.
 ## Phase 2: Flex and FT.CREATE (tasks 6 and 7)
 
 Designed with the rest so nothing is missed, and shipped after tasks 0–5. A per-index
-`POLICY` and the self-service guardrail on the Confluence page stay unscheduled.
+GC policy and the self-service guardrail on the Confluence page stay unscheduled.
 
-### Flex: `FT.ALTER ... GC` on disk indexes (task 6)
+### Flex: `FT.ALTER ... CONFIG` on disk indexes (task 6)
 
-- Users see the same syntax, ranges, inheritance, `DEFAULT` and FT.INFO as on RAM
-  indexes. `SCHEMA ADD` stays rejected on Flex.
+- Users see the same command, names, ranges, inheritance, `DEFAULT` and FT.INFO as on
+  RAM indexes. Disk GC reads `search-fork-gc-run-interval` and
+  `search-fork-gc-clean-threshold`, so an index's values of those apply. `SCHEMA ADD`
+  stays rejected on Flex.
 - Disk GC compacts in-process on the shard's single GC thread instead of forking, so
   the fork-slot warning doesn't apply; an index that compacts often delays GC for the
   other indexes on the shard. Its threshold counts writes, deletes and updates, as the
   global setting does on disk today, and threshold 0 compacts every interval even when
   nothing changed.
 - Command: remove `DiskDisabledCmd` from `FT.ALTER` and `_FT._ALTERIFNX`, both on the
-  shards and on the coordinator. On Flex, the handler rejects every action except `GC`,
-  and the coordinator rejects before fan-out in both commands, with "FT.ALTER SCHEMA
-  ADD is not supported in Redis Flex".
+  shards and on the coordinator. On Flex, the handler rejects every action except
+  `CONFIG`, and the coordinator rejects before fan-out in both commands, with "FT.ALTER
+  SCHEMA ADD is not supported in Redis Flex".
 - Interval: `disk_gc.c` drops its cached `intervalSec`, and its timer plan uses the
-  effective-value helper, read on the main thread when the timer is armed (T1). Disk
-  then picks up a changed interval at its next arm, not only after a run that passed
-  the threshold.
+  lookup, read on the main thread when the timer is armed (T1). Disk then picks up a
+  changed interval at its next arm, not only after a run that passed the threshold.
 - Threshold: disk GC sets the queue-time copy callback, and `periodicCb` checks only
   that copy, which removes its unsynchronized read of the global on the GC thread.
 - `GCContext_OnIntervalChanged` already does nothing while `GC_SCHED_PAUSED`; resuming
@@ -572,9 +565,10 @@ Designed with the rest so nothing is missed, and shipped after tasks 0–5. A pe
 - Persistence: none. The override block is written for every index after the disk
   block, so Flex indexes already carry it. Tests cover loading with and without
   `REDISMODULE_CTX_FLAGS_SST_RDB`.
-- Clean ratio (if T5 ships): the same rule, with disk's change count (writes included)
-  and its document count, read under the spec read lock. Open for the disk team; if a
-  share of changes isn't a useful compaction trigger, disk ignores the ratio.
+- Clean ratio (if T5 ships): the same rule with `search-fork-gc-clean-ratio-ppm`, disk's
+  change count (writes included) and its document count, read under the spec read
+  lock. Open for the disk team; if a share of changes isn't a useful compaction
+  trigger, disk ignores the ratio.
 - Tests: the existing disk GC tests, unit tests for the disk callbacks, and Flex flow
   tests for the command and the `SCHEMA ADD` rejection on shards and the coordinator,
   inheritance, timer restart, threshold counting, FT.INFO, RDB round trip and
@@ -582,10 +576,10 @@ Designed with the rest so nothing is missed, and shipped after tasks 0–5. A pe
 
 ### GC options in `FT.CREATE` (task 7)
 
-- `FT.CREATE <index> ... [GC SET <settings>] SCHEMA ...`, parsed by the same code as
-  `FT.ALTER ... GC SET` into the same stored fields. `DEFAULT` is rejected at create
-  time, since there is nothing to clear.
+- `FT.CREATE <index> ... [CONFIG SET <name> <value> ...] SCHEMA ...`, parsed by the same
+  code as `FT.ALTER ... CONFIG SET` into the same stored fields. `SCHEMA` ends the pairs.
+  `DEFAULT` is rejected at create time, since there is nothing to clear.
 - RDB, replication and FT.INFO are unchanged. It works on RAM indexes, and on Flex once
-  task 6 routes disk GC through the helpers. Until then Flex rejects the clause, so it
+  task 6 routes disk GC through the lookup. Until then Flex rejects the clause, so it
   never stores settings that disk GC ignores.
 - `commands.json` gains the clause; regenerate `src/command_info/command_info.c`.
