@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { git, gitVcs } from '../git.ts';
 import { engine } from '../engine.ts';
-import { evidenceKey, hash, type State } from '../job.ts';
+import { evidenceKey, hash, isAdmitted, type State } from '../job.ts';
 import { measureSize } from '../size.ts';
 import type { Host, Profile } from '../ports.ts';
 import { fakeForge, fakeHost, plan, profile } from './fakes.ts';
@@ -26,6 +26,7 @@ async function setup(
   judges: Profile['judges'] = {},
   planned: typeof plan = plan,
   reviewers: Profile['reviewers'] = profile.reviewers,
+  stages = profile.stages,
 ) {
   const root = await mkdtemp(join(tmpdir(), 'engine-'));
   const dir = await mkdtemp(join(tmpdir(), 'engine-state-'));
@@ -47,7 +48,7 @@ async function setup(
   await sh(['checkout', '-q', '-b', 'work']);
   const { forge, published, linked, feedback, remotes } = fakeForge();
   const port = engine({
-    ...{ root, dir, profile: { ...profile, judges, reviewers }, host, vcs: gitVcs(root) },
+    ...{ root, dir, profile: { ...profile, stages, judges, reviewers }, host, vcs: gitVcs(root) },
     forge: () => forge,
     ...{ policy: ['core.md', 'host.md'], log: () => {}, disposed: new AbortController().signal },
   });
@@ -83,7 +84,11 @@ test('size spans stages, cannot be reset by amendments, and never prevents admis
   const second = await run('claim', { stage: 'b', revision: b });
   assert.match(second, /this is still too much/);
   assert.equal((await state()).job.used, 2);
-  await run('plan', { plan: { ...plan, structure: 'amended' } });
+  const { stages: _, ...header } = plan;
+  await run('amend', {
+    reason: 'Amend the structure',
+    header: { ...header, structure: 'amended' },
+  });
   assert.equal((await state()).job.sourceTokens, original);
   // A fresh port can be admitted even far beyond its allowance.
   const separate = await setup(host);
@@ -317,7 +322,9 @@ test('a claim the gates reject costs no assessment', async () => {
 
 test('only the plan that starts a job finds existing stage branches foreign', async () => {
   const { run, remotes } = await setup();
-  await run('plan', { plan: { ...plan, structure: 'amended' } });
+  const { stages: _, ...header } = plan;
+  await assert.rejects(run('plan', { plan }), /A plan is recorded; amend it/);
+  await run('amend', { reason: 'Own the resource', header: { ...header, structure: 'amended' } });
   assert.deepEqual(
     remotes.map((r) => [r.branches, r.fresh]),
     [
@@ -327,6 +334,134 @@ test('only the plan that starts a job finds existing stage branches foreign', as
   );
   await assert.rejects(run('plan', { plan }, 'T-other'), /Another thread owns the job/);
   assert.equal(remotes.length, 2);
+});
+
+for (const [part, survives] of [
+  ['header', [false, false, false]],
+  ['coverage', [false, false, false]],
+  ['rust', [true, false, false]],
+  ['swap', [true, true, false]],
+] as const) {
+  test(`amending ${part} preserves only earlier admissions and their evidence`, async () => {
+    const names = ['coverage', 'rust', 'swap'];
+    const planned = structuredClone(plan);
+    planned.stages = Object.fromEntries(
+      names.map((s) => [s, { ...plan.stages.a, paths: [`${s}/`] }]),
+    );
+    planned.contract[0].tests[0] = { path: 'coverage/t.txt', name: 'pins', stage: 'coverage' };
+    const { host, started, sent, reviewers } = designReview(() => '{"findings": []}');
+    const { run, commit, state, port, published } = await setup(
+      host,
+      {},
+      planned,
+      reviewers,
+      names.map((name) => ({ name, checks: { test: [] } })),
+    );
+    for (const stage of names) {
+      const revision = await commit({ [`${stage}/t.txt`]: 'pins\n' });
+      assert.match(await run('claim', { stage, revision }), /admitted/);
+    }
+    const before = await state();
+    const { stages: _, ...header } = planned;
+    const input =
+      part === 'header'
+        ? { header: { ...header, structure: 'The owner is explicit.' } }
+        : {
+            stages: {
+              [part]: { ...planned.stages[part], deliverable: `Amended ${part} deliverable` },
+            },
+          };
+    await run('amend', { reason: `Clarify ${part}`, ...input });
+    const after = await state();
+    assert.deepEqual(
+      names.map((s) => isAdmitted(after.job, s)),
+      survives,
+    );
+    assert.deepEqual(after.evidence, before.evidence);
+    assert.deepEqual(after.job.admitted, before.job.admitted);
+    assert.equal(after.job.used, before.job.used);
+    assert.equal(started.length, 4);
+    assert.match(sent.at(-1)!.message, new RegExp(`Reason: Clarify ${part}`));
+    assert.doesNotMatch(sent.at(-1)!.message, /## The plan|## Stages and their PRs/);
+    assert.ok(published.slice(-3).every((pr) => pr.body.includes(`Clarify ${part}`)));
+    assert.match((await port.startTurn(WORKER))!, /pending \(plan amended\)/);
+    if (part === 'swap') {
+      const revision = after.job.admitted.swap!.candidate;
+      await run('claim', { stage: 'swap', revision });
+      assert.equal(started.length, 4);
+      assert.match(sent.at(-1)!.message, /Reason: Clarify swap/);
+      assert.match(sent.at(-1)!.message, /changed since/);
+      assert.match(
+        sent.at(-1)!.message,
+        /unchanged implementation affected by the amended plan requirements/,
+      );
+      assert.equal((await state()).job.used, before.job.used + 1);
+    }
+  });
+}
+
+test('amend replaces whole parts, rejects malformed changes, and fixes publication identity', async () => {
+  const { run, commit, state } = await setup();
+  const before = await state();
+  for (const input of [
+    { reason: 'Partial header', header: { structure: 'new' } },
+    { reason: 'Partial stage', stages: { b: { paths: ['b/', 'c/'] } } },
+    { reason: 'Unknown stage', stages: { c: plan.stages.b } },
+    { reason: 'Two\nlines', stages: { b: plan.stages.b } },
+    { reason: 'Unchanged', stages: { b: plan.stages.b } },
+  ])
+    await assert.rejects(run('amend', input));
+  assert.deepEqual(await state(), before);
+  const revision = await commit({ 'a/t.txt': 'pins\n' });
+  await run('claim', { stage: 'a', revision });
+  const { stages: _, ...header } = plan;
+  await assert.rejects(
+    run('amend', { reason: 'Move the PRs', header: { ...header, branchPrefix: 'other' } }),
+    /PRs are open/,
+  );
+});
+
+test('an existing whole-plan admission keeps its earlier evidence after an amendment', async () => {
+  const { run, edit, state } = await bothClaimed();
+  await edit(({ job, evidence }) => {
+    for (const admission of Object.values(job.admitted)) admission!.plan = job.planHash;
+    for (const [key, e] of Object.entries(evidence)) {
+      delete evidence[key];
+      e.plan = job.planHash;
+      evidence[evidenceKey(e.stage, e)] = e;
+    }
+  });
+  await run('amend', {
+    reason: 'Clarify last part',
+    stages: { b: { ...plan.stages.b, deliverable: 'Clearer' } },
+  });
+  const saved = await state();
+  assert.deepEqual(
+    ['a', 'b'].map((s) => isAdmitted(saved.job, s)),
+    [true, false],
+  );
+  assert.ok(saved.evidence[evidenceKey('a', saved.job.admitted.a!)]);
+  assert.equal(saved.job.used, 2);
+});
+
+test('a plan finding on a kept stage invalidates it and its descendants', async () => {
+  let reply = '{"findings": []}';
+  const { host, reviewers } = designReview(() => reply);
+  const { run, commit, state } = await setup(host, {}, plan, reviewers);
+  for (const stage of ['a', 'b']) {
+    const revision = await commit({ [`${stage}/t.txt`]: 'pins\n' });
+    await run('claim', { stage, revision });
+  }
+  reply = designFinding.replace('"stage":"b"', '"stage":"a"');
+  await run('amend', {
+    reason: 'Clarify later stage',
+    stages: { b: { ...plan.stages.b, deliverable: 'Clearer' } },
+  });
+  const { job } = await state();
+  assert.deepEqual(
+    ['a', 'b'].map((s) => isAdmitted(job, s)),
+    [false, false],
+  );
 });
 
 test('saved flat plans must be amended before assessment or cached evidence reuse', async () => {
@@ -345,10 +480,10 @@ test('saved flat plans must be amended before assessment or cached evidence reus
         }),
       );
     });
-    await assert.rejects(run('claim', { stage: 'a', revision: a }), /amend.*port_plan.*groups/s);
+    await assert.rejects(run('claim', { stage: 'a', revision: a }), /amend.*port_amend.*groups/s);
     assert.equal((await state()).job.used, cached ? 1 : 0);
     assert.equal(published.length, cached ? 1 : 0);
-    await run('plan', { plan });
+    await run('amend', { reason: 'Group stage checks', stages: plan.stages });
     assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
   }
 });
@@ -748,11 +883,22 @@ test('the plan is reviewed before any claim, and its findings block the stage th
 
   // An amendment goes to the same thread, and a finding it no longer raises closes.
   reply = '{"findings": []}';
-  const amended = { ...plan, structure: 'One Stemmer type owns the handle; benches use it.' };
-  await run('plan', { plan: amended }, owner);
+  const { stages: _, ...header } = plan;
+  await run(
+    'amend',
+    {
+      reason: 'Own the handle',
+      header: { ...header, structure: 'One Stemmer type owns the handle; benches use it.' },
+    },
+    owner,
+  );
   const asked = sent.filter((s) => s.thread === 'T-1').map((s) => s.message.split('\n')[0]);
   assert.deepEqual(asked, ['# Plan review, before any stage is built', '# Plan amended']);
   assert.equal(started.filter((s) => s.labels[0] === 'plan').length, 1);
+  assert.doesNotMatch(
+    sent.filter((s) => s.thread === 'T-1').at(-1)!.message,
+    /## Stages and their PRs|### `a`/,
+  );
   assert.equal((await state()).findings.F1.closed?.resolution, 'passed');
 });
 
@@ -771,9 +917,10 @@ test('no stage is claimed under a plan its reviewers have not reviewed', async (
   const { run, commit, state, edit } = await setup(host, {}, plan, reviewers);
   // A plan that failed review is not recorded.
   fail = true;
+  const { stages: _, ...header } = plan;
   await assert.rejects(
-    run('plan', { plan: { ...plan, structure: 'other' } }),
-    /reviewer failed .*The plan was not recorded/,
+    run('amend', { reason: 'Different ownership', header: { ...header, structure: 'other' } }),
+    /reviewer failed .*The plan change was not recorded/,
   );
   assert.equal((await state()).job.plan.structure, plan.structure);
   // A job recorded before plans were reviewed must have its plan reviewed first.
@@ -781,6 +928,9 @@ test('no stage is claimed under a plan its reviewers have not reviewed', async (
   const a = await commit({ 'a/t.txt': 'pins\n' });
   await assert.rejects(run('claim', { stage: 'a', revision: a }), /plan has not been reviewed/);
   fail = false;
-  await run('plan', { plan });
+  await run('amend', {
+    reason: 'Review ownership',
+    header: { ...header, structure: 'Ownership is explicit.' },
+  });
   assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
 });

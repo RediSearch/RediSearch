@@ -55,8 +55,9 @@ The thread that calls `port_plan` owns the job. `port_plan` blocks
 while the reviewers that review plans challenge its design, before anything is built: ownership
 of foreign resources, where reusable code lives, and deferrals. Their findings block the stage
 they name; an amendment goes back to the same threads, and a finding they no longer raise closes.
-A claim under an unreviewed plan, such as one recorded by an older version, is refused until
-`port_plan` records it again. Each
+A plan is recorded once; `port_amend` takes a one-line reason and whole replacement parts.
+The header is every non-stage field; each stage is its own part. Reviewers receive only the reason
+and changed-part diff. A claim under an unreviewed plan is refused. Each
 `port_claim` of a committed, checked-out revision:
 
 1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor
@@ -75,8 +76,9 @@ A claim under an unreviewed plan, such as one recorded by an older version, is r
    opened or updated, stacked on the one before it, and the same worker goes on to the next
    stage.
 
-Evidence is keyed by stage, candidate, base and plan hash, so passing evidence is reused and an
-amendment invalidates every admission. Everything left to do is a finding; the worker closes
+Evidence is keyed by stage, candidate, base and the hash of the header plus every stage up to that
+one. Amending a part invalidates it and every later admission, preserving earlier evidence and
+reviewer threads. Every PR records the reason and diff. Everything left to do is a finding; the worker closes
 reviewer findings and comments, and failed checks and CI close themselves. A no-change of a
 confirmed reviewer finding goes to the reviewer that raised it; if that reviewer rejects it or
 cannot be asked, the finding blocks until an operator runs **rust-port: Settle a disputed

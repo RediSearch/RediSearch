@@ -5,7 +5,7 @@ import fs, { openSync, readSync, closeSync, statSync, readFileSync, appendFileSy
 import { fileURLToPath } from 'node:url';
 import { ChildProcess, execFile, spawnSync, spawn } from 'node:child_process';
 import process$2, { platform, hrtime, execPath, execArgv } from 'node:process';
-import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted } from 'node:util';
+import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted, isDeepStrictEqual } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import tty from 'node:tty';
 import { setTimeout as setTimeout$1, scheduler, setImmediate } from 'node:timers/promises';
@@ -14421,6 +14421,181 @@ const Octokit = Octokit$1.plugin(requestLog, legacyRestEndpointMethods, paginate
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+/** The whole header and the ordered stage parts; every non-stage field belongs to the header. */
+function planParts(plan) {
+    const { stages, ...header } = plan;
+    return { header, ...stages };
+}
+/** Only changed parts, with unchanged leading and trailing lines omitted from each diff. */
+function planChange(before, after, reason) {
+    const old = planParts(before);
+    const next = planParts(after);
+    const parts = Object.keys(next).filter((part) => !isDeepStrictEqual(old[part], next[part]));
+    const diff = parts
+        .map((part) => {
+        const a = JSON.stringify(old[part], null, 2).split('\n');
+        const b = JSON.stringify(next[part], null, 2).split('\n');
+        let start = 0;
+        while (start < a.length && start < b.length && a[start] === b[start])
+            start++;
+        let endA = a.length;
+        let endB = b.length;
+        while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+            endA--;
+            endB--;
+        }
+        return [
+            `--- ${part}`,
+            `+++ ${part}`,
+            `@@ -${start + 1},${endA - start} +${start + 1},${endB - start} @@`,
+            ...a.slice(start, endA).map((line) => `-${line}`),
+            ...b.slice(start, endB).map((line) => `+${line}`),
+        ].join('\n');
+    })
+        .join('\n\n');
+    return { reason, parts, diff };
+}
+const blank = (text) => typeof text !== 'string' || !text.trim();
+const sides = (languages) => [languages.from, languages.to].map((l) => l.toLowerCase());
+/** The tests the plan cites up to `stage`: a stage's candidate must contain them and run them. */
+function citedTests(plan, stage) {
+    const stages = Object.keys(plan.stages);
+    return [...plan.contract.flatMap((c) => c.tests), ...plan.divergences.map((d) => d.test)].filter((t) => stages.indexOf(t.stage) <= stages.indexOf(stage));
+}
+const testErrors = (t, what, stages) => blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
+    ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
+    : [];
+/** What is malformed in the parts of a plan every project has. */
+function validatePlan(plan, profile) {
+    const stages = profile.stages.map((s) => s.name);
+    const errors = ['remote', 'baseBranch', 'branchPrefix', 'structure', 'interfaces']
+        .filter((field) => blank(plan?.[field]))
+        .map((field) => `${field} is required`);
+    if (!/^[\w.-]+\/[\w.-]+$/.test(plan?.repository))
+        errors.push('repository must be owner/name');
+    if (!plan.contract?.length)
+        errors.push('contract needs at least one item');
+    for (const [i, c] of (plan.contract ?? []).entries()) {
+        if (blank(c?.behavior))
+            errors.push(`contract[${i}] needs a behavior`);
+        if (!c?.tests?.length)
+            errors.push(`contract[${i}] needs the tests that pin it`);
+        for (const t of c?.tests ?? [])
+            errors.push(...testErrors(t, `contract[${i}]`, stages));
+    }
+    if (!Array.isArray(plan.divergences))
+        errors.push('divergences is required, even if empty');
+    const [from, to] = sides(profile.languages);
+    for (const [i, d] of (plan.divergences ?? []).entries()) {
+        if ([d?.behavior, d?.[from], d?.[to], d?.why].some(blank))
+            errors.push(`divergences[${i}] needs behavior, ${from}, ${to} and why`);
+        errors.push(...testErrors(d?.test, `divergences[${i}]`, stages));
+    }
+    for (const { name, checks } of profile.stages) {
+        const s = plan.stages?.[name];
+        if (blank(s?.deliverable))
+            errors.push(`${name} needs a deliverable`);
+        if (!s?.paths?.length || s.paths.some(blank))
+            errors.push(`${name} needs the paths it may change`);
+        if (blank(s?.title) || blank(s?.body))
+            errors.push(`${name} needs a PR title and body`);
+        if (!Array.isArray(s?.checks) ||
+            !s.checks.length ||
+            s.checks.some((g) => !Array.isArray(g) || !g.length)) {
+            errors.push(`${name} checks must be nonempty groups ordered by cost`);
+            continue;
+        }
+        let previous = -1;
+        for (const group of s.checks) {
+            const ranks = group.map((c) => profile.checkGroups.findIndex((g) => g.includes(c.kind)));
+            if (ranks.some((r) => r < 0 || r !== ranks[0] || r < previous))
+                errors.push(`${name} checks must follow cost groups: ${profile.checkGroups.map((g) => g.join(', ')).join(' → ')}`);
+            previous = ranks[0];
+            if (group.some((c) => c.kind === 'bench') && group.length !== 1)
+                errors.push(`${name} bench checks must run alone, after every other check`);
+        }
+        // A check passes only if every command in it does.
+        for (const c of s.checks.flat())
+            if (/\|\||;|(^|[^&])&(?!&)/.test(c?.command ?? ''))
+                errors.push(`${name} ${c.kind} check chains commands with something other than \`&&\``);
+        for (const [kind, runs] of Object.entries(checks)) {
+            const command = s.checks
+                .flat()
+                .filter((c) => c.kind === kind)
+                .map((c) => c.command)
+                .join(' && ');
+            if (blank(command) || runs.some((r) => !command.includes(r)))
+                errors.push(`${name} needs a ${kind} check${runs.map((r) => ` running \`${r}\``).join(' and')}`);
+        }
+    }
+    return errors;
+}
+const testName = (t) => `\`${t.path}::${t.name}\``;
+function describeDivergences(plan, languages) {
+    const { from, to } = languages;
+    if (!plan.divergences.length)
+        return `None: the ${to} behaves like the ${from} everywhere.`;
+    const [f, t] = sides(languages);
+    const item = (d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
+    return plan.divergences.map(item).join('\n');
+}
+/**
+ * The stage's PR. Every PR lists the divergences, so whoever reviews it can reject one, then, folded
+ * away, the plan it was admitted under, so an amendment that widens a stage or weakens its checks
+ * shows, and the `record` of the run.
+ */
+function pullRequest(plan, profile, stage, record, reports = '') {
+    const { title, body } = plan.stages[stage];
+    return {
+        title,
+        body: `${body}
+
+#### Behavior changes from ${profile.languages.from}
+
+${describeDivergences(plan, profile.languages)}
+${reports ? `\n${reports}\n` : ''}
+<details><summary>How this port ran</summary>
+
+${describePlan(plan, profile, false)}
+
+${record}
+</details>
+`,
+    };
+}
+/** The plan as reviewers read it; a PR shows the divergences on their own. */
+function describePlan(plan, profile, withDivergences = true) {
+    const stages = profile.stages.map(({ name }) => {
+        const { paths, checks } = plan.stages[name];
+        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
+    });
+    const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`);
+    const extra = profile.describePlan?.(plan);
+    return `### Contract
+
+${contract.join('\n')}
+${withDivergences ? `\n### Divergences from ${profile.languages.from}\n\n${describeDivergences(plan, profile.languages)}\n` : ''}
+### Stages
+
+${stages.join('\n')}
+${extra ? `\n${extra}\n` : ''}
+### Structure, dependencies and handoffs
+
+${plan.structure}
+
+### Interfaces later stages rely on
+
+${plan.interfaces}`;
+}
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
 /**
  * The job and everything it remembers: the plan, the evidence of each assessment, and the
  * findings, which are everything left to do. Functions here only read and change that state.
@@ -14470,21 +14645,28 @@ function progressMark(state) {
 /** The plan's stages, in the profile's order, which the engine keeps them in. */
 const stageOrder = (job) => Object.keys(job.plan.stages);
 const previousStage = (job, stage) => stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
+/** Admission depends on the header and the stage's prefix, never on a later part. */
+const stagePlanHash = (job, stage) => {
+    const parts = planParts(job.plan);
+    return hash(parts.header, ...stageOrder(job)
+        .slice(0, stageOrder(job).indexOf(stage) + 1)
+        .map((s) => parts[s]));
+};
 /** Whether the stage was admitted with nothing to change, as its base. */
 const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 /** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
 function isAdmitted(job, stage) {
     const admission = job.admitted[stage];
     const prev = previousStage(job, stage);
-    if (admission?.plan !== job.planHash)
+    if (admission?.plan !== stagePlanHash(job, stage))
         return false;
     return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev].candidate);
 }
 /** The key of an assessment's evidence in {@link State.evidence}. */
 const evidenceKey = (stage, o) => `${stage}:${o.candidate}:${o.base}:${o.plan}`;
 const passed = (evidence) => evidence.checks.every((c) => !c.problem);
-/** The stage's reviewed evidence under the current plan, oldest first. */
-const reviewedEvidence = (state, stage) => Object.values(state.evidence).filter((e) => e.stage === stage && e.plan === state.job.planHash && e.reviewers.length);
+/** The stage's reviewed evidence, including before amendments, oldest first. */
+const reviewedEvidence = (state, stage) => Object.values(state.evidence).filter((e) => e.stage === stage && e.reviewers.length);
 /**
  * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
  * past the revision the finding was raised on, quoting the head that carries it.
@@ -14676,6 +14858,8 @@ function runReport(state) {
     ];
     if (job.retro)
         lines.push('\n### Retrospective\n', ...job.retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...job.retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
+    if (job.amendments?.length)
+        lines.push('\n### Plan amendments\n', ...job.amendments.map((a) => `- ${a.reason} (${a.parts.join(', ')})\n\n\`\`\`diff\n${a.diff}\n\`\`\``));
     return lines.join('\n');
 }
 /** Every list has an item, every item its fields and evidence, every improvement a target. */
@@ -15097,147 +15281,6 @@ async function resolveLocation(root, location) {
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-const blank = (text) => typeof text !== 'string' || !text.trim();
-const sides = (languages) => [languages.from, languages.to].map((l) => l.toLowerCase());
-/** The tests the plan cites up to `stage`: a stage's candidate must contain them and run them. */
-function citedTests(plan, stage) {
-    const stages = Object.keys(plan.stages);
-    return [...plan.contract.flatMap((c) => c.tests), ...plan.divergences.map((d) => d.test)].filter((t) => stages.indexOf(t.stage) <= stages.indexOf(stage));
-}
-const testErrors = (t, what, stages) => blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
-    ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
-    : [];
-/** What is malformed in the parts of a plan every project has. */
-function validatePlan(plan, profile) {
-    const stages = profile.stages.map((s) => s.name);
-    const errors = ['remote', 'baseBranch', 'branchPrefix', 'structure', 'interfaces']
-        .filter((field) => blank(plan?.[field]))
-        .map((field) => `${field} is required`);
-    if (!/^[\w.-]+\/[\w.-]+$/.test(plan?.repository))
-        errors.push('repository must be owner/name');
-    if (!plan.contract?.length)
-        errors.push('contract needs at least one item');
-    for (const [i, c] of (plan.contract ?? []).entries()) {
-        if (blank(c?.behavior))
-            errors.push(`contract[${i}] needs a behavior`);
-        if (!c?.tests?.length)
-            errors.push(`contract[${i}] needs the tests that pin it`);
-        for (const t of c?.tests ?? [])
-            errors.push(...testErrors(t, `contract[${i}]`, stages));
-    }
-    if (!Array.isArray(plan.divergences))
-        errors.push('divergences is required, even if empty');
-    const [from, to] = sides(profile.languages);
-    for (const [i, d] of (plan.divergences ?? []).entries()) {
-        if ([d?.behavior, d?.[from], d?.[to], d?.why].some(blank))
-            errors.push(`divergences[${i}] needs behavior, ${from}, ${to} and why`);
-        errors.push(...testErrors(d?.test, `divergences[${i}]`, stages));
-    }
-    for (const { name, checks } of profile.stages) {
-        const s = plan.stages?.[name];
-        if (blank(s?.deliverable))
-            errors.push(`${name} needs a deliverable`);
-        if (!s?.paths?.length || s.paths.some(blank))
-            errors.push(`${name} needs the paths it may change`);
-        if (blank(s?.title) || blank(s?.body))
-            errors.push(`${name} needs a PR title and body`);
-        if (!Array.isArray(s?.checks) ||
-            !s.checks.length ||
-            s.checks.some((g) => !Array.isArray(g) || !g.length)) {
-            errors.push(`${name} checks must be nonempty groups ordered by cost`);
-            continue;
-        }
-        let previous = -1;
-        for (const group of s.checks) {
-            const ranks = group.map((c) => profile.checkGroups.findIndex((g) => g.includes(c.kind)));
-            if (ranks.some((r) => r < 0 || r !== ranks[0] || r < previous))
-                errors.push(`${name} checks must follow cost groups: ${profile.checkGroups.map((g) => g.join(', ')).join(' → ')}`);
-            previous = ranks[0];
-            if (group.some((c) => c.kind === 'bench') && group.length !== 1)
-                errors.push(`${name} bench checks must run alone, after every other check`);
-        }
-        // A check passes only if every command in it does.
-        for (const c of s.checks.flat())
-            if (/\|\||;|(^|[^&])&(?!&)/.test(c?.command ?? ''))
-                errors.push(`${name} ${c.kind} check chains commands with something other than \`&&\``);
-        for (const [kind, runs] of Object.entries(checks)) {
-            const command = s.checks
-                .flat()
-                .filter((c) => c.kind === kind)
-                .map((c) => c.command)
-                .join(' && ');
-            if (blank(command) || runs.some((r) => !command.includes(r)))
-                errors.push(`${name} needs a ${kind} check${runs.map((r) => ` running \`${r}\``).join(' and')}`);
-        }
-    }
-    return errors;
-}
-const testName = (t) => `\`${t.path}::${t.name}\``;
-function describeDivergences(plan, languages) {
-    const { from, to } = languages;
-    if (!plan.divergences.length)
-        return `None: the ${to} behaves like the ${from} everywhere.`;
-    const [f, t] = sides(languages);
-    const item = (d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
-    return plan.divergences.map(item).join('\n');
-}
-/**
- * The stage's PR. Every PR lists the divergences, so whoever reviews it can reject one, then, folded
- * away, the plan it was admitted under, so an amendment that widens a stage or weakens its checks
- * shows, and the `record` of the run.
- */
-function pullRequest(plan, profile, stage, record, reports = '') {
-    const { title, body } = plan.stages[stage];
-    return {
-        title,
-        body: `${body}
-
-#### Behavior changes from ${profile.languages.from}
-
-${describeDivergences(plan, profile.languages)}
-${reports ? `\n${reports}\n` : ''}
-<details><summary>How this port ran</summary>
-
-${describePlan(plan, profile, false)}
-
-${record}
-</details>
-`,
-    };
-}
-/** The plan as reviewers read it; a PR shows the divergences on their own. */
-function describePlan(plan, profile, withDivergences = true) {
-    const stages = profile.stages.map(({ name }) => {
-        const { paths, checks } = plan.stages[name];
-        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
-    });
-    const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`);
-    const extra = profile.describePlan?.(plan);
-    return `### Contract
-
-${contract.join('\n')}
-${withDivergences ? `\n### Divergences from ${profile.languages.from}\n\n${describeDivergences(plan, profile.languages)}\n` : ''}
-### Stages
-
-${stages.join('\n')}
-${extra ? `\n${extra}\n` : ''}
-### Structure, dependencies and handoffs
-
-${plan.structure}
-
-### Interfaces later stages rely on
-
-${plan.interfaces}`;
-}
-
-/*
- * Copyright (c) 2006-Present, Redis Ltd.
- * All rights reserved.
- *
- * Licensed under your choice of the Redis Source Available License 2.0
- * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
- * GNU Affero General Public License v3 (AGPLv3).
- */
 const ROLE = `You are an independent, read-only reviewer.
 
 Please review these changes carefully. They were written by my intern, who is a bad programmer
@@ -15357,14 +15400,14 @@ ${describePlan(o.plan, o.profile)}
         reviewers: o.profile.reviewers.filter((r) => r.plan),
         brief: () => brief,
         role: (r) => `${PLAN_ROLE}\n\n${r.plan}\n${planReplyFormat(stages)}`,
-        followUp: `# Plan amended
+        followUp: o.amendment &&
+            `# Plan amended
 
-The author amended the plan; all of it follows. Raise again, worded as before, each of your
-earlier findings it does not address, and drop those it does. Raise new findings only on what
-changed. Call submit_review with your findings.
+${amendmentBrief(o.amendment)}
 
-${brief}`,
-        unrecorded: 'The plan was not recorded; call it again.',
+Raise again any earlier finding this does not settle, worded as before, and drop those it does.
+Raise new findings only on what changed. Call submit_review with your findings.`,
+        unrecorded: 'The plan change was not recorded; call it again.',
     });
 }
 /**
@@ -15382,13 +15425,18 @@ The author answered your review of ${previous} and claims ${candidate}. ${change
 
 Review the change, not the whole stage again:
 - Check that each fix does what it says; raise it again only if it does not, and say why.
-- Raise a new finding only on lines the change touches, unless it crashes, is undefined behavior,
+- Raise a new finding only on lines the change touches${o.amendments?.length ? ' or unchanged implementation affected by the amended plan requirements below' : ''}, unless it crashes, is undefined behavior,
   breaks memory safety or loses data: raise those wherever they are.
 - If a fix draws a new problem in the same hunk, raise it once as a design decision, naming the
   trade-off, rather than a third variation of the same concern.
 ${o.notes ? `\n${o.notes}\n` : ''}
+${o.amendments?.map(amendmentBrief).join('\n') ?? ''}
 Call submit_review with your findings. An empty list is a good outcome.
 `;
+}
+/** What changed in the plan since this reviewer last read it. */
+function amendmentBrief(a) {
+    return `Reason: ${a.reason}\nChanged parts: ${a.parts.join(', ')}\n\n\`\`\`diff\n${a.diff}\n\`\`\``;
 }
 /**
  * What the reviewer that raised a confirmed finding is asked when the author proposes to leave
@@ -20120,54 +20168,122 @@ function engine(o) {
     };
     const { debug, load, loadQuietly, save, enqueue, withOwnedJob } = stateFile({
         ...{ dir: o.dir, name: profile.name, log: o.log },
-        prepare: (state) => inStageOrder(state.job.plan),
+        prepare: (state) => {
+            inStageOrder(state.job.plan);
+            // Whole-plan evidence from a running job also proves each prefix of that same plan.
+            for (const stage of stages) {
+                const admission = state.job.admitted[stage];
+                if (admission?.plan === state.job.planHash)
+                    admission.plan = stagePlanHash(state.job, stage);
+            }
+            for (const [key, evidence] of Object.entries(state.evidence)) {
+                if (evidence.plan !== state.job.planHash)
+                    continue;
+                const old = evidenceKey(evidence.stage, evidence);
+                evidence.plan = stagePlanHash(state.job, evidence.stage);
+                if (key === old) {
+                    delete state.evidence[key];
+                    state.evidence[evidenceKey(evidence.stage, evidence)] = evidence;
+                }
+            }
+        },
         saved: (state) => o.saved?.(summary(state)),
     });
+    /** Initial plans and amendments pass the same local, remote and project checks. */
+    async function checkPlan(plan, fresh) {
+        const errors = validatePlan(plan, profile);
+        if (errors.length)
+            throw new Error(errors.join('\n'));
+        inStageOrder(plan);
+        errors.push(...(await o.forge(plan.repository).checkRemote({
+            remote: plan.remote,
+            branches: stages.map((s) => `${plan.branchPrefix}-${s}`),
+            fresh,
+        })));
+        const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+        errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+        if (errors.length)
+            throw new Error(errors.join('\n'));
+        return base;
+    }
     // ## The worker's operations
     //
     // Every operation but `plan` acts on the job the calling thread owns, in the queue.
     const operations = [
         {
             name: 'plan',
-            description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
+            description: `Record the plan ${policy} describe once. Blocks while reviewers challenge its design, whose findings it returns. Use amend for later changes.`,
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
             run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
                 const recorded = await load();
                 if (recorded && recorded.job.owner !== thread)
                     throw new Error('Another thread owns the job');
-                const errors = validatePlan(plan, profile);
-                let base = '';
-                if (!errors.length) {
-                    inStageOrder(plan);
-                    const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
-                    const remote = { remote: plan.remote, branches, fresh: !recorded };
-                    errors.push(...(await o.forge(plan.repository).checkRemote(remote)));
-                    base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-                    errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+                if (recorded)
+                    throw new Error('A plan is recorded; amend it.');
+                const base = await checkPlan(plan, true);
+                const state = newState(thread, plan);
+                for (const path of new Set(profile.sizeSources(plan))) {
+                    const text = await vcs.readFileAt(base, path);
+                    if (text === undefined)
+                        throw new Error(`The module source ${path} is missing`);
+                    state.job.sourceTokens += await countTokens(text, path);
                 }
-                if (errors.length)
-                    throw new Error(errors.join('\n'));
-                const state = recorded ?? newState(thread, plan);
-                const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
-                const moved = hash(where(state.job.plan)) !== hash(where(plan));
-                if (Object.keys(state.job.prs).length && moved)
-                    throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
-                state.job.plan = plan;
-                state.job.planHash = hash(plan);
-                if (!recorded) {
-                    for (const path of new Set(profile.sizeSources(plan))) {
-                        const text = await vcs.readFileAt(base, path);
-                        if (text === undefined)
-                            throw new Error(`The module source ${path} is missing`);
-                        state.job.sourceTokens += await countTokens(text, path);
-                    }
-                }
-                // Recording the same plan again only reviews it if it never was, as for an older job.
-                if (state.job.planReviewed !== state.job.planHash)
-                    await reviewDesign(state, base, signal);
+                await reviewDesign(state, base, signal);
                 await save(state);
                 return newFindingsMessage(state, `${follow}. ${summary(state)}`);
+            }),
+        },
+        {
+            name: 'amend',
+            description: 'Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.',
+            schema: {
+                type: 'object',
+                properties: {
+                    reason: { type: 'string' },
+                    header: { type: 'object' },
+                    stages: {
+                        type: 'object',
+                        properties: Object.fromEntries(stages.map((s) => [s, { type: 'object' }])),
+                        additionalProperties: false,
+                    },
+                },
+                required: ['reason'],
+            },
+            run: (input, thread, signal) => withOwnedJob(tool('amend'), thread, async (state) => {
+                const { job } = state;
+                const { reason, header, stages: replacements, } = input;
+                if (typeof reason !== 'string' || !reason.trim() || /[\r\n]/.test(reason))
+                    throw new Error('Give a one-line amendment reason');
+                if (replacements && Object.keys(replacements).some((s) => !stages.includes(s)))
+                    throw new Error(`stages must name only ${stages.join(', ')}`);
+                if (header && 'stages' in header)
+                    throw new Error('header excludes stages');
+                const { stages: oldStages, ...oldHeader } = job.plan;
+                const plan = {
+                    ...(header ?? oldHeader),
+                    stages: { ...oldStages, ...replacements },
+                };
+                const base = await checkPlan(plan, false);
+                const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
+                if (Object.keys(job.prs).length && hash(where(job.plan)) !== hash(where(plan)))
+                    throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
+                const amendment = planChange(job.plan, plan, reason.trim());
+                if (!amendment.parts.length)
+                    throw new Error('No plan parts changed');
+                job.plan = plan;
+                job.planHash = hash(plan);
+                job.amendments = [...(job.amendments ?? []), amendment];
+                await reviewDesign(state, base, signal, amendment);
+                // Newly raised plan findings can require an otherwise-kept stage to be claimed again.
+                for (const f of outstanding(state).filter((f) => f.source === 'plan' && f.blocking))
+                    delete job.admitted[f.stage];
+                // A forge outage must not lose an already-reviewed amendment.
+                await save(state);
+                for (const stage of stages.filter((s) => job.prs[s]))
+                    await publish(state, stage, job.prs[stage].head);
+                const surviving = stages.filter((s) => isAdmitted(job, s));
+                return newFindingsMessage(state, `Amended ${amendment.parts.join(', ')} (${reason.trim()}). Kept: ${surviving.join(', ') || 'none'}. Claim again: ${stages.filter((s) => !isAdmitted(job, s)).join(', ') || 'none'}. ${summary(state)}`);
             }),
         },
         {
@@ -20357,10 +20473,10 @@ function engine(o) {
         const { job } = state;
         const errors = validatePlan(job.plan, profile);
         if (errors.length)
-            throw new Error(`The saved plan is no longer valid; amend it with ${tool('plan')} before claiming:\n${errors.join('\n')}`);
+            throw new Error(`The saved plan is no longer valid; amend it with ${tool('amend')} before claiming:\n${errors.join('\n')}`);
         delete job.blocked;
         if (job.planReviewed !== job.planHash)
-            throw new Error(`The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`);
+            throw new Error(`The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
@@ -20385,7 +20501,7 @@ function engine(o) {
         if (problems.length)
             throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${pressure ? `\n\n${pressure}` : ''}`);
         // Evidence is bound to stage, candidate, base and plan; changing any misses.
-        const key = evidenceKey(stage, { candidate, base, plan: job.planHash });
+        const key = evidenceKey(stage, { candidate, base, plan: stagePlanHash(job, stage) });
         // A stage that changes nothing has nothing to check or review, and opens no PR.
         const empty = candidate === base;
         if (empty)
@@ -20417,7 +20533,7 @@ function engine(o) {
         if (admitted) {
             // Recorded first, so the PR's run record shows it; a failed publication throws, and a
             // failed call saves nothing.
-            job.admitted[stage] = { candidate, base, plan: job.planHash };
+            job.admitted[stage] = { candidate, base, plan: stagePlanHash(job, stage) };
             await publish(state, stage, candidate);
         }
         return newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
@@ -20428,12 +20544,13 @@ function engine(o) {
      * an amendment, asks the same threads again. Their findings replace the open ones of the last
      * plan review: one a reviewer no longer raises closes.
      */
-    async function reviewDesign(state, base, signal) {
+    async function reviewDesign(state, base, signal, amendment) {
         const { job } = state;
         const timeoutMs = ASSESSMENT_MINUTES * 60_000;
         const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
         const reviews = await reviewPlan(host, {
             ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+            amendment,
             ...{ signal: stop, timeoutMs, debug },
         });
         stop.throwIfAborted();
@@ -20511,7 +20628,9 @@ function engine(o) {
         }
         const earlier = reviewedEvidence(state, stage);
         const failing = checks.some((c) => c.problem);
-        const same = failing ? undefined : earlier.find((e) => e.patch === patch);
+        const same = failing
+            ? undefined
+            : earlier.find((e) => e.patch === patch && e.plan === stagePlanHash(job, stage));
         const prior = earlier.at(-1);
         let reviews = [];
         if (same)
@@ -20524,6 +20643,7 @@ function engine(o) {
             reviews = await reviewStage(host, {
                 ...{ plan: job.plan, profile, stage, owner: job.owner },
                 ...{ candidate, base, diff, delta, prior },
+                amendments: job.amendments?.slice(prior?.amendments ?? 0),
                 stat: diffStat(parseDiff(text)),
                 notes: profile.describeChange?.(parseDiff(text)),
                 ...{ signal: stop, timeoutMs, debug },
@@ -20531,7 +20651,8 @@ function engine(o) {
         }
         cancel.throwIfAborted();
         const evidence = {
-            ...{ stage, candidate, base, plan: job.planHash, patch, checks, tokens },
+            ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks, tokens },
+            amendments: job.amendments?.length,
             reviewers: same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
         };
         const findings = await confirmProposals(env, profile, reviews, {
@@ -20582,7 +20703,8 @@ function engine(o) {
         const prev = stages
             .slice(0, stages.indexOf(stage))
             .findLast((s) => job.prs[s] && !unchanged(job, s));
-        const evidence = state.evidence[evidenceKey(stage, job.admitted[stage])];
+        const admission = job.admitted[stage];
+        const evidence = admission && state.evidence[evidenceKey(stage, admission)];
         const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
         const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
         const forge = o.forge(job.plan.repository);
@@ -20756,7 +20878,7 @@ function engine(o) {
     function summary(state) {
         const { job } = state;
         const reason = stopReason(job);
-        const listed = stages.map((s) => `${s} ${isAdmitted(job, s) ? 'admitted' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim());
+        const listed = stages.map((s) => `${s} ${isAdmitted(job, s) ? 'admitted' : job.admitted[s] && job.admitted[s].plan !== stagePlanHash(job, s) ? 'pending (plan amended)' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim());
         return `${reason ? `stopped: ${reason}. ` : ''}${listed.join('; ')}. ${job.used}/${budget(job)} assessments.`;
     }
     /** The new findings as a numbered list, after a one-line headline. */
