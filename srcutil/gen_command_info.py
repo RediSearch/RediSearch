@@ -60,8 +60,8 @@ COMMANDS_WITH_MINIMUM_ARITY = {
 COMMAND_ARITY_OVERRIDES = {
     # FT.CONFIG SET accepts SET <name> for deprecated flag-style configs.
     'FT.CONFIG SET': -3,
-    # The GC SET branch is shorter with its settings optional, but the handler needs one, and the
-    # Redis Software proxy hard-codes -6 for FT.ALTER.
+    # The generator takes the shortest branch of the oneof, and the Redis Software proxy
+    # hard-codes -6 for FT.ALTER, so a branch change must not move it.
     'FT.ALTER': -6,
 }
 

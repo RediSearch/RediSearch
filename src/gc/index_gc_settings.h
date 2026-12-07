@@ -12,7 +12,9 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
+#include "config.h"
 #include "redismodule.h"
 #include "rmutil/args.h"
 
@@ -22,66 +24,95 @@ extern "C" {
 
 struct QueryError;
 
-// A per-index override of a global GC setting. An unset override inherits the global value as
-// it is when read, so a later CONFIG SET reaches the index. 0 is a valid value for some
-// settings, which is why unset is a flag of its own. A zeroed override is unset.
+// The global GC configs an index may hold its own value of, the allowlist. Each key indexes the
+// table in index_gc_settings.c and IndexGCSettings.overrides; the order is not persisted.
+typedef enum {
+  INDEX_GC_FORK_RUN_INTERVAL,       // search-fork-gc-run-interval
+  INDEX_GC_FORK_CLEAN_THRESHOLD,    // search-fork-gc-clean-threshold
+  INDEX_GC_THREAD_RUN_INTERVAL,     // search-thread-gc-run-interval
+  INDEX_GC_THREAD_CLEAN_THRESHOLD,  // search-thread-gc-clean-threshold
+  INDEX_GC_THREAD_CLEAN_RATIO,      // search-gc-clean-ratio-ppm
+  INDEX_GC_FORK_CLEAN_RATIO,        // search-fork-gc-clean-ratio-ppm
+  INDEX_GC_SETTINGS_COUNT,
+} IndexGCSettingKey;
+
+// What a setting tunes. Each policy reads at most one setting of each role.
+typedef enum {
+  INDEX_GC_ROLE_RUN_INTERVAL,
+  INDEX_GC_ROLE_CLEAN_THRESHOLD,
+  INDEX_GC_ROLE_CLEAN_RATIO,
+} IndexGCSettingRole;
+
+// One row of the allowlist.
+typedef struct {
+  const char *name;  // the CONFIG SET name, which the index's value replaces
+  GCPolicy policy;   // the policy whose GC reads it; under the other, a value is kept but unused
+  IndexGCSettingRole role;
+  size_t min, max;       // the range CONFIG SET accepts for `name`
+  uint64_t rdbId;        // fixed: never renumber or reuse one (see IndexGCSettings_RdbSave)
+  const size_t *global;  // the value an unset override inherits
+} IndexGCSettingDef;
+
+// An index's value of one setting. An unset override inherits the global value as it is when
+// read, so a later CONFIG SET reaches the index. 0 is a valid value for some settings, which is
+// why unset is a flag of its own. A zeroed override is unset.
 typedef struct {
   bool isSet;
   size_t value;
 } IndexGCOverride;
 
-// The GC settings an index may override. Written only on the main thread under the GIL. The
-// interval is read only there; the threshold and the ratio reach the GC thread only through the
-// copy the GC takes when it queues a run, so none needs a lock.
+// Written only on the main thread under the GIL. The interval is read only there; the threshold
+// and the ratio reach the GC thread only through the copy the GC takes when it queues a run, so
+// none needs a lock.
 typedef struct {
-  IndexGCOverride runIntervalSec;  // overrides the active policy's run interval
-  IndexGCOverride cleanThreshold;  // overrides the active policy's absolute clean threshold
-  IndexGCOverride cleanRatioPpm;   // overrides the active policy's clean ratio
+  IndexGCOverride overrides[INDEX_GC_SETTINGS_COUNT];
 } IndexGCSettings;
-
-// Ids of the settings in the RDB override block. Fixed: never renumber or reuse one, since an
-// older binary skips ids it does not know and a newer one must not misread an older RDB.
-typedef enum {
-  INDEX_GC_SETTING_RUN_INTERVAL = 1,
-  INDEX_GC_SETTING_CLEAN_THRESHOLD = 2,
-  INDEX_GC_SETTING_CLEAN_RATIO_PPM = 3,
-} IndexGCSettingId;
 
 // Leaves every setting unset.
 void IndexGCSettings_Init(IndexGCSettings *settings);
 
-// Whether `value` is in range for `id`. A run interval goes up to GC_MAX_INTERVAL_SEC, the longest
-// a timer arms, so no accepted value is silently capped; a clean threshold and a clean ratio take
-// the range of their global configs. False for an id this binary does not know.
-bool IndexGCSettings_IsValid(IndexGCSettingId id, size_t value);
+const IndexGCSettingDef *IndexGCSettings_Def(IndexGCSettingKey key);
 
-// The value word that clears an override, so the setting inherits the global value again.
+// Finds the allowlisted setting named `name`, matched without regard to case as CONFIG SET does.
+// False for any other name, including the legacy FT.CONFIG names.
+bool IndexGCSettings_FindByName(const char *name, size_t len, IndexGCSettingKey *key);
+
+// Whether `value` is in the range of `key`'s row, so a value is valid per index exactly when it
+// is valid globally.
+bool IndexGCSettings_IsValid(IndexGCSettingKey key, size_t value);
+
+// The value word that clears an index's value, so the setting inherits the global again.
 #define INDEX_GC_SETTING_DEFAULT_STR "DEFAULT"
 
-// Parses the settings that follow `GC SET`, `<name> <value|DEFAULT>` pairs to the end of `ac`,
-// and applies them to `settings`. All or nothing: on an error `settings` is left as it was. It
-// takes at least one setting, each at most once, in any order, and leaves the settings it is
-// not given as they are. `*setsRunInterval` tells whether RUN_INTERVAL was given, with a value
-// or DEFAULT, since only that setting affects a waiting timer.
+// Parses the pairs that follow `CONFIG SET`, `<name> <value|DEFAULT>` to the end of `ac`, and
+// applies them to `settings`. All or nothing: on an error `settings` is left as it was. It takes
+// at least one pair, each name at most once, in any order, and leaves the names it is not given
+// as they are. `*setsRunInterval` tells whether a run-interval name was given, with a value or
+// DEFAULT, since only those affect a waiting timer.
 int IndexGCSettings_ParseSet(ArgsCursor *ac, IndexGCSettings *settings, bool *setsRunInterval,
                              struct QueryError *status);
 
-// The global value an unset override inherits: the search-thread-gc-* config under the THREAD
-// policy, the search-fork-gc-* one otherwise. The THREAD policy's clean ratio is
-// search-gc-clean-ratio-ppm, which predates the per-policy names.
+// The index's value of `key` if set, otherwise the global's current value.
+size_t IndexGCSettings_Effective(const IndexGCSettings *settings, IndexGCSettingKey key);
+
+// The setting the active GC policy reads for `role`: search-thread-gc-* under THREAD,
+// search-fork-gc-* otherwise. THREAD's clean ratio is search-gc-clean-ratio-ppm, which predates
+// the per-policy names.
+IndexGCSettingKey IndexGCSettings_ActiveKey(IndexGCSettingRole role);
+
+// The global values the active policy reads, for an index that is gone.
 size_t IndexGCSettings_GlobalRunIntervalSec(void);
 size_t IndexGCSettings_GlobalCleanThreshold(void);
-size_t IndexGCSettings_GlobalCleanRatioPpm(void);
 
-// The value the index uses: its override if set, otherwise the global value above.
+// IndexGCSettings_Effective of the active policy's setting.
 size_t IndexGCSettings_RunIntervalSec(const IndexGCSettings *settings);
 size_t IndexGCSettings_CleanThreshold(const IndexGCSettings *settings);
 size_t IndexGCSettings_CleanRatioPpm(const IndexGCSettings *settings);
 
-// The override block: a count, then one (setting id, value) pair per set override, the value
-// saved as a string buffer of any length. Load skips ids it does not know, whatever their
-// value, so a later setting needs no encoding version bump; it fails on a known id whose value
-// is malformed, out of range or given twice. Skipped ids are counted until the next
+// The override block: a count, then one (rdbId, value) pair per set override, the value saved as
+// a string buffer of any length. Load skips ids it does not know, whatever their value, so a
+// later setting needs no encoding version bump; it fails on a known id whose value is malformed,
+// out of range or given twice. Skipped ids are counted until the next
 // IndexGCSettings_ReportSkipped.
 void IndexGCSettings_RdbSave(RedisModuleIO *rdb, const IndexGCSettings *settings);
 int IndexGCSettings_RdbLoad(RedisModuleIO *rdb, IndexGCSettings *settings);

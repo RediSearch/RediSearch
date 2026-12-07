@@ -1000,7 +1000,7 @@ def testGCQueuedRunKeepsItsCleanThresholdThread():
 def testGCQueuedRunKeepsItsCleanRatioFork():
     env = Env(moduleArgs='GC_POLICY FORK FORK_GC_RUN_INTERVAL 1 FORK_GC_CLEAN_THRESHOLD 0')
     queuedRunKeepsItsCleanThreshold(
-        env, lambda: alterGC(env, 'idx', 'CLEAN_RATIO_PPM', 1_000_000).ok(), live_docs=5)
+        env, lambda: alterConfig(env, 'idx', FORK_CR, 1_000_000).ok(), live_docs=5)
 
 
 @skip(cluster=True)
@@ -1008,7 +1008,7 @@ def testGCQueuedRunKeepsItsCleanRatioThread():
     env = Env(moduleArgs='GC_POLICY THREAD',
               redisConfigFile=thread_gc_conf(run_interval=1, clean_threshold=0))
     queuedRunKeepsItsCleanThreshold(
-        env, lambda: alterGC(env, 'idx', 'CLEAN_RATIO_PPM', 1_000_000).ok(), live_docs=5)
+        env, lambda: alterConfig(env, 'idx', THREAD_CR, 1_000_000).ok(), live_docs=5)
 
 
 @skip(cluster=True)
@@ -1386,10 +1386,13 @@ def testLongGCIntervalKeepsTheEventLoopIdle(env):
 GC_MAX_INTERVAL_SEC = (2**63 - 1) // 4 // 1000 // 1000  # src/gc/gc.h
 
 GC_GLOBAL_CONFIGS = {
-    'FORK': ('search-fork-gc-run-interval', 'search-fork-gc-clean-threshold',
-             'search-fork-gc-clean-ratio-ppm'),
-    'THREAD': ('search-thread-gc-run-interval', 'search-thread-gc-clean-threshold',
-               'search-gc-clean-ratio-ppm'),
+    'FORK': ('search-fork-gc-run-interval', 'search-fork-gc-clean-threshold'),
+    'THREAD': ('search-thread-gc-run-interval', 'search-thread-gc-clean-threshold'),
+}
+# THREAD's clean ratio predates the per-policy names.
+GC_RATIO_CONFIGS = {
+    'FORK': 'search-fork-gc-clean-ratio-ppm',
+    'THREAD': 'search-gc-clean-ratio-ppm',
 }
 
 
@@ -1403,8 +1406,9 @@ def gcPolicyEnv(policy, run_interval=1000, clean_threshold=1000, **kwargs):
 
 
 def setGlobalGC(env, policy, run_interval=None, clean_threshold=None, clean_ratio_ppm=None):
-    names = GC_GLOBAL_CONFIGS[policy]
-    for name, value in zip(names, (run_interval, clean_threshold, clean_ratio_ppm)):
+    interval_name, threshold_name = GC_GLOBAL_CONFIGS[policy]
+    for name, value in ((interval_name, run_interval), (threshold_name, clean_threshold),
+                        (GC_RATIO_CONFIGS[policy], clean_ratio_ppm)):
         if value is not None:
             verify_command_OK_on_all_shards(env, 'CONFIG', 'SET', name, value)
 
@@ -1454,8 +1458,15 @@ def runScheduledCycle(env, idx):
     waitForRearm(env, idx, f'the scheduled run of {idx} never re-armed')
 
 
-def alterGC(env, idx, *settings):
-    return env.expect('FT.ALTER', idx, 'GC', 'SET', *settings)
+FORK_RI, FORK_CT = GC_GLOBAL_CONFIGS['FORK']
+THREAD_RI, THREAD_CT = GC_GLOBAL_CONFIGS['THREAD']
+FORK_CR, THREAD_CR = GC_RATIO_CONFIGS['FORK'], GC_RATIO_CONFIGS['THREAD']
+LLONG_MAX = 2**63 - 1
+RS_MAX_TIMER_DELAY_MS = 2**31 - 1  # src/util/module_timer.h
+
+
+def alterConfig(env, idx, *pairs):
+    return env.expect('FT.ALTER', idx, 'CONFIG', 'SET', *pairs)
 
 
 @skip(cluster=True)
@@ -1463,102 +1474,150 @@ def testGCAlterSyntax():
     env = gcPolicyEnv('FORK')
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
 
-    # Any order and case, and the six-word form.
-    alterGC(env, 'idx', 'RUN_INTERVAL', 10).ok()
-    alterGC(env, 'idx', 'clean_threshold', 5, 'run_interval', 20).ok()
+    # Any order, names in any case, and the six-word form.
+    alterConfig(env, 'idx', FORK_RI, 10).ok()
+    alterConfig(env, 'idx', FORK_CT.upper(), 5, 'Search-Fork-GC-Run-Interval', 20).ok()
     assertArmedWith(env, 'idx', 20)
-    alterGC(env, 'idx', 'RUN_INTERVAL', 'default', 'CLEAN_THRESHOLD', 'DEFAULT').ok()
+    alterConfig(env, 'idx', FORK_RI, 'default', FORK_CT, 'DEFAULT').ok()
     assertArmedWith(env, 'idx', 1000)
-    env.expect('ft.alter', 'idx', 'gc', 'set', 'RUN_INTERVAL', 30).ok()
+    env.expect('ft.alter', 'idx', 'config', 'set', FORK_RI, 30).ok()
     assertArmedWith(env, 'idx', 30)
 
-    # The longest interval a timer can be armed with, which it reaches in steps.
-    alterGC(env, 'idx', 'RUN_INTERVAL', GC_MAX_INTERVAL_SEC).ok()
+    # The largest value CONFIG SET takes for the name. The timer caps it at the longest a
+    # module timer can wait.
+    alterConfig(env, 'idx', FORK_RI, LLONG_MAX).ok()
     timer = gcTimer(env, 'idx')
     env.assertEqual(timer['interval_ms'], GC_MAX_INTERVAL_SEC * 1000)
-    env.assertGreaterEqual(timer['remaining_ms'], GC_MAX_INTERVAL_SEC * 1000 - 60000)
-    alterGC(env, 'idx', 'RUN_INTERVAL', 30, 'CLEAN_THRESHOLD', 5).ok()
-    for ratio in (0, 1_000_000, 'default'):
-        alterGC(env, 'idx', 'clean_ratio_ppm', ratio).ok()
+    env.assertLessEqual(timer['remaining_ms'], RS_MAX_TIMER_DELAY_MS)
+    env.assertGreaterEqual(timer['remaining_ms'], RS_MAX_TIMER_DELAY_MS - 60000)
+    alterConfig(env, 'idx', FORK_RI, 30, FORK_CT, 5).ok()
+    # Both policies' ratios take 0 to 1,000,000, and DEFAULT.
+    for name in (FORK_CR, THREAD_CR.upper()):
+        for ratio in (0, 1_000_000, 'default'):
+            alterConfig(env, 'idx', name, ratio).ok()
 
     # Shorter than six words: Redis's arity check, before the handler.
-    for short in (['GC', 'SET'], ['GC', 'SET', 'RUN_INTERVAL'], ['GC', 'RUN_INTERVAL', 10]):
+    for short in (['CONFIG', 'SET'], ['CONFIG', 'SET', FORK_RI], ['CONFIG', FORK_RI, 10]):
         env.expect('FT.ALTER', 'idx', *short).error().contains('wrong number of arguments')
 
+    def notPerIndex(name):
+        return f"can't be set per index: `{name}`"
+
     rejected = [
-        (['GC', 'RUN_INTERVAL', 10, 'CLEAN_THRESHOLD'], 'GC must be followed by SET'),
-        (['GC', 'RESET', 'RUN_INTERVAL', 10], 'GC must be followed by SET'),
-        (['GC', 'SET', 'RUN_INTERVAL', 10, 'RUN_INTERVAL', 20], 'more than once'),
-        (['GC', 'SET', 'RUN_INTERVAL', 10, 'RUN_INTERVAL', 'DEFAULT'], 'more than once'),
-        (['GC', 'SET', 'RUN_INTERVAL', 10, 'CLEAN_THRESHOLD'], 'Missing value'),
-        (['GC', 'SET', 'RUN_INTERVAL', 10, 'FOO', 1], 'Unknown GC setting'),
-        (['GC', 'SET', 'CLEAN_RATIO', 10], 'Unknown GC setting'),
-        (['GC', 'SET', 'RUN_INTERVAL', 0], 'RUN_INTERVAL'),
-        (['GC', 'SET', 'RUN_INTERVAL', GC_MAX_INTERVAL_SEC + 1], str(GC_MAX_INTERVAL_SEC)),
-        (['GC', 'SET', 'RUN_INTERVAL', -1], 'RUN_INTERVAL'),
-        (['GC', 'SET', 'RUN_INTERVAL', '1.5'], 'RUN_INTERVAL'),
-        (['GC', 'SET', 'RUN_INTERVAL', 'ten'], 'RUN_INTERVAL'),
-        (['GC', 'SET', 'CLEAN_THRESHOLD', -1], 'CLEAN_THRESHOLD'),
-        (['GC', 'SET', 'CLEAN_THRESHOLD', 2**63], 'CLEAN_THRESHOLD'),
-        (['GC', 'SET', 'CLEAN_THRESHOLD', '1e3'], 'CLEAN_THRESHOLD'),
-        (['GC', 'SET', 'CLEAN_RATIO_PPM', 1_000_001], 'from 0 to 1000000'),
-        (['GC', 'SET', 'CLEAN_RATIO_PPM', -1], 'CLEAN_RATIO_PPM'),
-        (['GC', 'SET', 'CLEAN_RATIO_PPM', '0.5'], 'CLEAN_RATIO_PPM'),
-        (['GC', 'SET', 'CLEAN_RATIO_PPM', 5, 'CLEAN_RATIO_PPM', 'DEFAULT'], 'more than once'),
-        # Every value is checked before any is applied, so the valid ones are not applied.
-        (['GC', 'SET', 'RUN_INTERVAL', 100, 'CLEAN_THRESHOLD', -1], 'CLEAN_THRESHOLD'),
-        (['GC', 'SET', 'CLEAN_THRESHOLD', 0, 'RUN_INTERVAL', 0], 'RUN_INTERVAL'),
-        (['GC', 'SET', 'CLEAN_THRESHOLD', 0, 'CLEAN_RATIO_PPM', 1_000_001], 'CLEAN_RATIO_PPM'),
-        (['SKIPINITIALSCAN', 'GC', 'SET', 'RUN_INTERVAL', 100], 'SKIPINITIALSCAN does not apply'),
-        (['FOO', 'a', 'b', 'c'], 'ALTER must be followed by SCHEMA or GC'),
+        (['CONFIG', FORK_RI, 10, FORK_CT], 'CONFIG must be followed by SET'),
+        (['CONFIG', 'GET', FORK_RI, 10], 'CONFIG must be followed by SET'),
+        (['CONFIG', 'SET', FORK_RI, 10, FORK_RI, 20], f'{FORK_RI} given more than once'),
+        (['CONFIG', 'SET', FORK_RI, 10, FORK_RI.upper(), 'DEFAULT'], 'more than once'),
+        (['CONFIG', 'SET', FORK_RI, 10, FORK_CT], f'Missing value for config {FORK_CT}'),
+        (['CONFIG', 'SET', FORK_RI, 10, 'FOO', 1], notPerIndex('FOO')),
+        # Legacy FT.CONFIG names, and GC configs outside the allowlist.
+        (['CONFIG', 'SET', 'FORK_GC_RUN_INTERVAL', 10], notPerIndex('FORK_GC_RUN_INTERVAL')),
+        (['CONFIG', 'SET', 'FORK_GC_CLEAN_THRESHOLD', 10], notPerIndex('FORK_GC_CLEAN_THRESHOLD')),
+        (['CONFIG', 'SET', 'search-fork-gc-retry-interval', 10],
+         notPerIndex('search-fork-gc-retry-interval')),
+        (['CONFIG', 'SET', 'search-fork-gc-sleep-before-exit', 10],
+         notPerIndex('search-fork-gc-sleep-before-exit')),
+        (['CONFIG', 'SET', 'GC_CLEAN_RATIO_PPM', 10], notPerIndex('GC_CLEAN_RATIO_PPM')),
+        # Each name's range is the one CONFIG SET takes for it; the error names it as listed.
+        (['CONFIG', 'SET', FORK_RI.upper(), 0], f'Invalid value for config {FORK_RI}'),
+        (['CONFIG', 'SET', FORK_RI, LLONG_MAX + 1], str(LLONG_MAX)),
+        (['CONFIG', 'SET', THREAD_RI, GC_MAX_INTERVAL_SEC + 1], str(GC_MAX_INTERVAL_SEC)),
+        (['CONFIG', 'SET', FORK_RI, -1], FORK_RI),
+        (['CONFIG', 'SET', FORK_RI, '1.5'], FORK_RI),
+        (['CONFIG', 'SET', FORK_RI, 'ten'], FORK_RI),
+        (['CONFIG', 'SET', FORK_CT, -1], FORK_CT),
+        (['CONFIG', 'SET', FORK_CT, 2**63], FORK_CT),
+        (['CONFIG', 'SET', THREAD_CT, '1e3'], THREAD_CT),
+        (['CONFIG', 'SET', FORK_CR, 1_000_001], f'{FORK_CR}: expected an integer from 0 to 1000000'),
+        (['CONFIG', 'SET', THREAD_CR, 1_000_001],
+         f'{THREAD_CR}: expected an integer from 0 to 1000000'),
+        (['CONFIG', 'SET', FORK_CR, -1], FORK_CR),
+        (['CONFIG', 'SET', THREAD_CR, '0.5'], THREAD_CR),
+        (['CONFIG', 'SET', FORK_CR, 5, FORK_CR, 'DEFAULT'], f'{FORK_CR} given more than once'),
+        # Every pair is checked before any is applied, so the valid ones are not applied.
+        (['CONFIG', 'SET', FORK_RI, 100, FORK_CT, -1], FORK_CT),
+        (['CONFIG', 'SET', FORK_CT, 0, FORK_RI, 0], FORK_RI),
+        (['CONFIG', 'SET', FORK_CT, 0, FORK_CR, 1_000_001], FORK_CR),
+        (['CONFIG', 'SET', FORK_RI, 100, 'FOO', 1], notPerIndex('FOO')),
+        (['SKIPINITIALSCAN', 'CONFIG', 'SET', FORK_RI, 100],
+         'SKIPINITIALSCAN does not apply to CONFIG'),
+        (['FOO', 'a', 'b', 'c'], 'ALTER must be followed by SCHEMA or CONFIG'),
+        (['GC', 'SET', 'RUN_INTERVAL', 10], 'ALTER must be followed by SCHEMA or CONFIG'),
+        # A keyword is matched by its whole length: a NUL byte does not end it early.
+        (['CONFIG\x00junk', 'SET', FORK_RI, 40], 'ALTER must be followed by SCHEMA or CONFIG'),
+        (['CONFIG', 'SET\x00junk', FORK_RI, 50], 'CONFIG must be followed by SET'),
+        (['CONFIG', 'SET', FORK_RI + '\x00junk', 60], "can't be set per index"),
     ]
     arms = timerArms(env)
     for args, error in rejected:
         env.expect('FT.ALTER', 'idx', *args).error().contains(error)
     env.assertEqual(timerArms(env), arms, message='a rejected command restarted the timer')
     assertArmedWith(env, 'idx', 30, message='a rejected interval applied')
-    # CLEAN_THRESHOLD 5 is still set: a scheduled run with nothing deleted does not collect.
+    # The threshold of 5 is still set: a scheduled run with nothing deleted does not collect.
     runScheduledCycle(env, 'idx')
     env.assertEqual(gcCycles(env, 'idx'), 0, message='a rejected threshold applied')
 
-    # A keyword is matched by its whole length: a NUL byte does not end it early.
-    arms = timerArms(env)
-    for args, error in ((['GC\x00junk', 'SET', 'RUN_INTERVAL', 40], 'ALTER must be followed by SCHEMA or GC'),
-                        (['GC', 'SET\x00junk', 'RUN_INTERVAL', 50], 'GC must be followed by SET')):
-        env.expect('FT.ALTER', 'idx', *args).error().contains(error)
-    env.assertEqual(timerArms(env), arms, message='a keyword with a NUL byte restarted the timer')
-    assertArmedWith(env, 'idx', 30, message='a keyword with a NUL byte applied its interval')
-
-    env.expect('FT.ALTER', 'missing', 'GC', 'SET', 'RUN_INTERVAL', 10).error().contains('Index not found')
+    env.expect('FT.ALTER', 'missing', 'CONFIG', 'SET', FORK_RI, 10).error().contains('Index not found')
     env.expect('FT.CREATE', 'tmp', 'TEMPORARY', 1000, 'SCHEMA', 't', 'TEXT').ok()
-    alterGC(env, 'tmp', 'RUN_INTERVAL', 10).error().contains('TEMPORARY')
+    alterConfig(env, 'tmp', FORK_RI, 10).error().contains('TEMPORARY')
     # SCHEMA ADD is unaffected.
     env.expect('FT.ALTER', 'idx', 'SCHEMA', 'ADD', 'n', 'NUMERIC').ok()
     env.expect('FT.ALTER', 'idx', 'SKIPINITIALSCAN', 'SCHEMA', 'ADD', 'm', 'NUMERIC').ok()
 
 
+def otherPolicysNamesHaveNoEffect(policy):
+    """Values for the other policy's names are accepted and kept, but the index's GC never reads
+    them (test_replicate.py shows they are kept). The other policy's ranges still apply."""
+    env = gcPolicyEnv(policy)
+    other_ri, other_ct = GC_GLOBAL_CONFIGS[otherPolicy(policy)]
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    assertArmedWith(env, 'idx', 1000)
+    arms = timerArms(env)
+    alterConfig(env, 'idx', other_ri, 5, other_ct, 0).ok()
+    env.assertEqual(timerArms(env), arms, message="the other policy's interval restarted the timer")
+    assertArmedWith(env, 'idx', 1000)
+    runScheduledCycle(env, 'idx')
+    env.assertEqual(gcCycles(env, 'idx'), 0, message="the other policy's threshold applied")
+    assertArmedWith(env, 'idx', 1000, message="the other policy's interval applied at the re-arm")
+    alterConfig(env, 'idx', other_ri, 'DEFAULT', other_ct, 'DEFAULT').ok()
+    alterConfig(env, 'idx', THREAD_RI, GC_MAX_INTERVAL_SEC + 1).error().contains(THREAD_RI)
+
+
+@skip(cluster=True)
+def testGCOtherPolicysNamesHaveNoEffectFork():
+    otherPolicysNamesHaveNoEffect('FORK')
+
+
+@skip(cluster=True)
+def testGCOtherPolicysNamesHaveNoEffectThread():
+    otherPolicysNamesHaveNoEffect('THREAD')
+
+
 def alterRestartsTheTimer(policy):
+    ri, ct = GC_GLOBAL_CONFIGS[policy]
     env = gcPolicyEnv(policy)
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
     assertArmedWith(env, 'idx', 1000)
 
     def expectRestart(restarts, seconds, *settings):
         arms = timerArms(env)
-        alterGC(env, 'idx', *settings).ok()
+        alterConfig(env, 'idx', *settings).ok()
         env.assertEqual(timerArms(env), arms + int(restarts), message=str(settings))
         assertArmedWith(env, 'idx', seconds, message=str(settings))
 
     # Lowering a long interval restarts the waiting timer from the command.
-    expectRestart(True, 10, 'RUN_INTERVAL', 10)
+    expectRestart(True, 10, ri, 10)
     # The armed value again, however often, leaves it alone, so it cannot postpone GC.
     for _ in range(3):
-        expectRestart(False, 10, 'RUN_INTERVAL', 10)
-    # A threshold change never touches the timer.
-    expectRestart(False, 10, 'CLEAN_THRESHOLD', 5)
+        expectRestart(False, 10, ri, 10)
+    # A threshold or ratio change never touches the timer, whichever policy's name it is.
+    expectRestart(False, 10, ct, 5)
+    expectRestart(False, 10, GC_RATIO_CONFIGS[policy], 5)
+    expectRestart(False, 10, GC_RATIO_CONFIGS[otherPolicy(policy)], 'DEFAULT')
     # DEFAULT restarts only when the global value differs from the armed one.
-    expectRestart(True, 1000, 'RUN_INTERVAL', 'DEFAULT')
-    expectRestart(False, 1000, 'RUN_INTERVAL', 1000)
-    expectRestart(False, 1000, 'RUN_INTERVAL', 'DEFAULT')
+    expectRestart(True, 1000, ri, 'DEFAULT')
+    expectRestart(False, 1000, ri, 1000)
+    expectRestart(False, 1000, ri, 'DEFAULT')
 
     # A CONFIG SET leaves the waiting timer alone; FT.ALTER to the same new value then restarts
     # it, because the timer was armed with the old global value.
@@ -1566,7 +1625,7 @@ def alterRestartsTheTimer(policy):
     setGlobalGC(env, policy, run_interval=10)
     env.assertEqual(timerArms(env), arms)
     assertArmedWith(env, 'idx', 1000)
-    expectRestart(True, 10, 'RUN_INTERVAL', 10)
+    expectRestart(True, 10, ri, 10)
 
 
 @skip(cluster=True)
@@ -1582,12 +1641,13 @@ def testGCAlterRestartsTheTimerThread():
 def overridesAndInheritance(policy):
     """Unset and DEFAULT values follow the active policy's global values, read when a timer is
     armed and when a run is queued; the other policy's values never reach the index."""
+    ri, ct = GC_GLOBAL_CONFIGS[policy]
     env = gcPolicyEnv(policy)
     for idx in ('inherit', 'reset', 'override'):
         env.expect('FT.CREATE', idx, 'PREFIX', 1, f'{idx}:', 'SCHEMA', 't', 'TEXT').ok()
-    alterGC(env, 'reset', 'RUN_INTERVAL', 7, 'CLEAN_THRESHOLD', 0).ok()
-    alterGC(env, 'reset', 'RUN_INTERVAL', 'DEFAULT', 'CLEAN_THRESHOLD', 'DEFAULT').ok()
-    alterGC(env, 'override', 'RUN_INTERVAL', 7, 'CLEAN_THRESHOLD', 1000).ok()
+    alterConfig(env, 'reset', ri, 7, ct, 0).ok()
+    alterConfig(env, 'reset', ri, 'DEFAULT', ct, 'DEFAULT').ok()
+    alterConfig(env, 'override', ri, 7, ct, 1000).ok()
 
     setGlobalGC(env, policy, run_interval=20, clean_threshold=0)
     setGlobalGC(env, otherPolicy(policy), run_interval=30, clean_threshold=1000)
@@ -1611,21 +1671,22 @@ def testGCOverridesAndInheritanceThread():
 
 def indexesProgressAsConfigured(policy):
     """Real timers, no forced runs: each index collects on its own interval and threshold."""
+    ri, ct = GC_GLOBAL_CONFIGS[policy]
     env = gcPolicyEnv(policy)
     for idx in ('fast', 'waits', 'slow'):
         env.expect('FT.CREATE', idx, 'PREFIX', 1, f'{idx}:', 'SCHEMA', 't', 'TEXT').ok()
     env.cmd('HSET', 'waits:1', 't', 'hello')
     env.expect('DEL', 'waits:1').equal(1)
-    alterGC(env, 'fast', 'RUN_INTERVAL', 1, 'CLEAN_THRESHOLD', 0).ok()
-    alterGC(env, 'waits', 'RUN_INTERVAL', 1).ok()  # keeps the global threshold of 1000
-    alterGC(env, 'slow', 'CLEAN_THRESHOLD', 0).ok()  # keeps the global interval of 1000
+    alterConfig(env, 'fast', ri, 1, ct, 0).ok()
+    alterConfig(env, 'waits', ri, 1).ok()  # keeps the global threshold of 1000
+    alterConfig(env, 'slow', ct, 0).ok()  # keeps the global interval of 1000
 
     waitForGCCycles(env, 'fast', 0, 3, timeout=30)
     env.assertEqual(gcCycles(env, 'waits'), 0, message='collected below its threshold')
     env.assertEqual(gcCycles(env, 'slow'), 0, message='ran before its interval')
     assertArmedWith(env, 'slow', 1000)
 
-    alterGC(env, 'waits', 'CLEAN_THRESHOLD', 1).ok()
+    alterConfig(env, 'waits', ct, 1).ok()
     waitForGCCycles(env, 'waits', 0, timeout=30)
 
 
@@ -1647,7 +1708,7 @@ def testGCCleanThresholdZeroFork():
     for idx in ('zero', 'global'):
         env.expect('FT.CREATE', idx, 'PREFIX', 1, f'{idx}:', 'SCHEMA', 't', 'TEXT').ok()
         env.cmd('HSET', f'{idx}:1', 't', 'hello')
-    alterGC(env, 'zero', 'CLEAN_THRESHOLD', 0).ok()
+    alterConfig(env, 'zero', FORK_CT, 0).ok()
     for _ in range(2):
         for idx, collects in (('zero', True), ('global', False)):
             before = gcCycles(env, idx)
@@ -1664,7 +1725,7 @@ def testGCThreadRatioAppliesOverTheIndexThreshold():
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
     for i in range(10):
         env.cmd('HSET', f'doc{i}', 't', 'hello')
-    alterGC(env, 'idx', 'CLEAN_THRESHOLD', 1).ok()
+    alterConfig(env, 'idx', THREAD_CT, 1).ok()
 
     for i in range(2):
         env.expect('DEL', f'doc{i}').equal(1)
@@ -1698,23 +1759,27 @@ def assertScheduledCycleCollects(env, idx, collects, message=''):
 
 def ratioOverridesAndInheritance(policy):
     """With 2 of 10 documents deleted, 8 remain: a ratio of half waits for 4 deletions, one of a
-    fifth for 1. The active policy's global ratio reaches an index without an override, the
-    other policy's never does, and a later CONFIG SET reaches the next queued run."""
+    fifth for 1. The active policy's ratio, the index's or else the global one, applies on top
+    of the threshold; the other policy's never does, and a later CONFIG SET reaches the next
+    queued run."""
     env = gcPolicyEnv(policy, clean_threshold=1)
+    ratio, other_ratio = GC_RATIO_CONFIGS[policy], GC_RATIO_CONFIGS[otherPolicy(policy)]
     setGlobalGC(env, policy, clean_ratio_ppm=500_000)
     setGlobalGC(env, otherPolicy(policy), clean_ratio_ppm=0)
-    for idx in ('inherit', 'lower', 'zero', 'reset'):
+    for idx in ('inherit', 'lower', 'zero', 'reset', 'other'):
         indexWithDeletes(env, idx)
-    alterGC(env, 'lower', 'CLEAN_RATIO_PPM', 200_000).ok()
-    alterGC(env, 'zero', 'CLEAN_RATIO_PPM', 0).ok()  # the threshold of 1 alone decides
-    alterGC(env, 'reset', 'CLEAN_RATIO_PPM', 0).ok()
-    alterGC(env, 'reset', 'CLEAN_RATIO_PPM', 'DEFAULT').ok()
+    alterConfig(env, 'lower', ratio, 200_000).ok()
+    alterConfig(env, 'zero', ratio, 0).ok()  # the threshold of 1 alone decides
+    alterConfig(env, 'reset', ratio, 0).ok()
+    alterConfig(env, 'reset', ratio, 'DEFAULT').ok()
+    alterConfig(env, 'other', ratio, 0, other_ratio, 1_000_000).ok()
 
-    for idx, collects in (('inherit', False), ('lower', True), ('zero', True), ('reset', False)):
+    for idx, collects in (('inherit', False), ('lower', True), ('zero', True), ('reset', False),
+                          ('other', True)):
         assertScheduledCycleCollects(env, idx, collects)
 
     # An override of the threshold leaves the ratio on top of it.
-    alterGC(env, 'inherit', 'CLEAN_THRESHOLD', 0).ok()
+    alterConfig(env, 'inherit', GC_GLOBAL_CONFIGS[policy][1], 0).ok()
     assertScheduledCycleCollects(env, 'inherit', False, 'a threshold override dropped the ratio')
 
     setGlobalGC(env, policy, clean_ratio_ppm=0)
@@ -1741,9 +1806,9 @@ def testGCRatioSurvivesDebugReload():
     env = gcPolicyEnv('FORK', clean_threshold=1)
     for idx in ('kept', 'cleared'):
         indexWithDeletes(env, idx, deleted=0)
-        alterGC(env, idx, 'CLEAN_RATIO_PPM', 1_000_000).ok()
+        alterConfig(env, idx, FORK_CR, 1_000_000).ok()
     env.expect('DEBUG', 'RELOAD').ok()
-    alterGC(env, 'cleared', 'CLEAN_RATIO_PPM', 'DEFAULT').ok()
+    alterConfig(env, 'cleared', FORK_CR, 'DEFAULT').ok()
     env.expect('DEBUG', 'RELOAD').ok()
     for idx in ('kept', 'cleared'):
         waitForIndex(env, idx)
@@ -1757,6 +1822,7 @@ def testGCRatioSurvivesDebugReload():
 def alterWhileARunIsInFlight(policy, point):
     """A run queued or running holds the context with no timer armed. FT.ALTER arms nothing
     then, and the run's re-arm picks the new interval up."""
+    ri, ct = GC_GLOBAL_CONFIGS[policy]
     env = gcPolicyEnv(policy, clean_threshold=0)
     skipIfNoEnableAssert(env)
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
@@ -1767,7 +1833,7 @@ def alterWhileARunIsInFlight(policy, point):
     waitForSyncPoint(env, point, f'the GC run never parked at {point}')
 
     arms = timerArms(env)
-    alterGC(env, 'idx', 'RUN_INTERVAL', 5, 'CLEAN_THRESHOLD', 7).ok()
+    alterConfig(env, 'idx', ri, 5, ct, 7).ok()
     env.assertEqual(gcTimer(env, 'idx'), {'type': 'none'})
     env.assertEqual(timerArms(env), arms)
 
@@ -1797,10 +1863,11 @@ def testGCAlterWhileARunAwaitsItsRearmThread():
 
 
 def alterWhileStopped(policy):
+    ri, ct = GC_GLOBAL_CONFIGS[policy]
     env = gcPolicyEnv(policy)
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
     env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
-    alterGC(env, 'idx', 'RUN_INTERVAL', 5).ok()
+    alterConfig(env, 'idx', ri, 5).ok()
     env.assertEqual(gcTimer(env, 'idx'), {'type': 'none'}, message='FT.ALTER restarted a stopped GC')
     env.expect(debug_cmd(), 'GC_CONTINUE_SCHEDULE', 'idx').ok()
     waitForRearm(env, 'idx', 'the resumed GC never re-armed')
@@ -1839,7 +1906,7 @@ def testGCAlterWhileWaitingToRetryAFork():
         env.assertEqual(gcCycles(env, 'idx'), base)
 
         arms = timerArms(env)
-        alterGC(env, 'idx', 'RUN_INTERVAL', 5).ok()
+        alterConfig(env, 'idx', FORK_RI, 5).ok()
         env.assertEqual(timerArms(env), arms, message='FT.ALTER restarted a retry timer')
         timer = gcTimer(env, 'idx')
         env.assertEqual((timer['type'], timer['interval_ms']), ('retry', 1000 * 1000))
@@ -1861,7 +1928,7 @@ def testGCTeardownWhenDropOvertakesPendingRearmWithAnOverride():
     env = Env(redisConfigFile=thread_gc_conf(run_interval=1, clean_threshold=0))
     skipIfNoEnableAssert(env)
     env.expect('FT.CREATE', 'idx', 'PREFIX', 1, 'doc:', 'SCHEMA', 't', 'TEXT').ok()
-    alterGC(env, 'idx', 'RUN_INTERVAL', 100000).ok()
+    alterConfig(env, 'idx', THREAD_RI, 100000).ok()
     # Queue a run now rather than wait out the override.
     env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
     env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
@@ -1892,7 +1959,7 @@ def testGCAlterThroughAnAlias():
     for idx in ('first', 'second'):
         env.expect('FT.CREATE', idx, 'PREFIX', 1, f'{idx}:', 'SCHEMA', 't', 'TEXT').ok()
     env.expect('FT.ALIASADD', 'alias', 'first').ok()
-    alterGC(env, 'alias', 'RUN_INTERVAL', 10).ok()
+    alterConfig(env, 'alias', FORK_RI, 10).ok()
     assertArmedWith(env, 'first', 10)
     env.expect('FT.ALIASUPDATE', 'alias', 'second').ok()
     runScheduledCycle(env, 'second')
@@ -1905,7 +1972,7 @@ def testGCRecreatedIndexStartsWithoutOverrides():
     env = gcPolicyEnv('FORK')
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
     env.cmd('HSET', 'doc1', 't', 'hello')
-    alterGC(env, 'idx', 'RUN_INTERVAL', 10, 'CLEAN_THRESHOLD', 0).ok()
+    alterConfig(env, 'idx', FORK_RI, 10, FORK_CT, 0).ok()
     env.expect('FT.DROPINDEX', 'idx').ok()
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
     assertArmedWith(env, 'idx', 1000)
@@ -1919,16 +1986,16 @@ def testGCAlterWithoutGC():
     collects to use once the index reaches it (test_replicate.py follows it there)."""
     env = Env(moduleArgs='NOGC')
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
-    alterGC(env, 'idx', 'RUN_INTERVAL', 10, 'CLEAN_THRESHOLD', 0).ok()
-    alterGC(env, 'idx', 'RUN_INTERVAL', 'DEFAULT').ok()
+    alterConfig(env, 'idx', THREAD_RI, 10, THREAD_CT, 0).ok()
+    alterConfig(env, 'idx', THREAD_RI, 'DEFAULT').ok()
     env.expect(debug_cmd(), 'GC_TIMER_INFO', 'idx').error().contains('GC is not available')
     env.expect('DEBUG', 'RELOAD').ok()
     env.expect('FT._LIST').equal(['idx'])
 
 
 def overridesKept(env, idx, interval, message):
-    """`idx` arms with `interval` and collects with nothing deleted, as a CLEAN_THRESHOLD 0
-    override over a global threshold of 1000 makes it."""
+    """`idx` arms with `interval` and collects with nothing deleted, as an index threshold of 0
+    over a global threshold of 1000 makes it."""
     assertArmedWith(env, idx, interval, message=message)
     before = gcCycles(env, idx)
     runScheduledCycle(env, idx)
@@ -1936,8 +2003,8 @@ def overridesKept(env, idx, interval, message):
 
 
 def ratioKept(env, idx, message):
-    """`idx`, with documents, CLEAN_THRESHOLD 0 and CLEAN_RATIO_PPM 1000000, does not collect
-    with nothing deleted; without its ratio, the threshold of 0 alone would let it."""
+    """`idx`, with documents, a threshold of 0 and a ratio of 1000000, does not collect with
+    nothing deleted; without its ratio, the threshold of 0 alone would let it."""
     waitForIndex(env, idx)
     assertScheduledCycleCollects(env, idx, False, f'{message}: ratio lost')
 
@@ -1947,7 +2014,7 @@ def testGCOverridesSurviveDebugReload():
     env = gcPolicyEnv('FORK')
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
     env.expect('FT.CREATE', 'plain', 'PREFIX', 1, 'plain:', 'SCHEMA', 't', 'TEXT').ok()
-    alterGC(env, 'idx', 'RUN_INTERVAL', 77, 'CLEAN_THRESHOLD', 0).ok()
+    alterConfig(env, 'idx', FORK_RI, 77, FORK_CT, 0).ok()
     env.expect('DEBUG', 'RELOAD').ok()
     overridesKept(env, 'idx', 77, 'DEBUG RELOAD')
     assertArmedWith(env, 'plain', 1000, message='an index without overrides gained one')
@@ -1972,13 +2039,13 @@ def testGCOverridesSurviveAofReplay():
     env.cmd('BGREWRITEAOF')
     waitForAofRewrite(env)
 
-    alterGC(env, 'idx', 'RUN_INTERVAL', 77, 'CLEAN_THRESHOLD', 0).ok()
-    alterGC(env, 'ratio', 'CLEAN_THRESHOLD', 0, 'CLEAN_RATIO_PPM', 1_000_000).ok()
+    alterConfig(env, 'idx', FORK_RI, 77, FORK_CT, 0).ok()
+    alterConfig(env, 'ratio', FORK_CT, 0, FORK_CR, 1_000_000).ok()
     env.expect('DEBUG', 'LOADAOF').ok()
     overridesKept(env, 'idx', 77, 'AOF replay')
     ratioKept(env, 'ratio', 'AOF replay')
 
-    alterGC(env, 'idx', 'RUN_INTERVAL', 88).ok()
+    alterConfig(env, 'idx', FORK_RI, 88).ok()
     env.cmd('BGREWRITEAOF')
     waitForAofRewrite(env)
     env.restartAndReload()
@@ -1991,20 +2058,20 @@ def testGCAlterFansOutToEveryShard(env):
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
     shards = env.getOSSMasterNodesConnectionList()
     with env.getClusterConnectionIfNeeded() as conn:
-        env.assertEqual(conn.execute_command('FT.ALTER', 'idx', 'GC', 'SET', 'RUN_INTERVAL', 77), 'OK')
+        env.assertEqual(conn.execute_command('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 77), 'OK')
         for i, shard in enumerate(shards):
             assertArmedWith(env, 'idx', 77, conn=shard, message=f'shard {i}')
         try:
-            conn.execute_command('FT.ALTER', 'idx', 'GC', 'SET', 'RUN_INTERVAL', 0)
+            conn.execute_command('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_RI, 0)
             env.assertTrue(False, message='an out-of-range value was accepted')
         except redis_exceptions.ResponseError as e:
-            env.assertContains('RUN_INTERVAL', str(e))
+            env.assertContains(THREAD_RI, str(e))
         for i, shard in enumerate(shards):
             assertArmedWith(env, 'idx', 77, conn=shard, message=f'shard {i} after a rejected value')
         env.assertEqual(
-            conn.execute_command('FT.ALTER', 'idx', 'GC', 'SET', 'CLEAN_RATIO_PPM', 1_000_000), 'OK')
+            conn.execute_command('FT.ALTER', 'idx', 'CONFIG', 'SET', THREAD_CR, 1_000_000), 'OK')
         try:
-            conn.execute_command('FT.ALTER', 'idx', 'GC', 'SET', 'CLEAN_RATIO_PPM', 1_000_001)
+            conn.execute_command('FT.ALTER', 'idx', 'CONFIG', 'SET', FORK_CR, 1_000_001)
             env.assertTrue(False, message='an out-of-range ratio was accepted')
         except redis_exceptions.ResponseError as e:
-            env.assertContains('CLEAN_RATIO_PPM', str(e))
+            env.assertContains(FORK_CR, str(e))

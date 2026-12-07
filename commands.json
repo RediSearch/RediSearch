@@ -372,8 +372,8 @@
     ]
   },
   "FT.ALTER": {
-    "summary": "Adds a new field to the index, or sets the index's garbage collection settings",
-    "complexity": "SCHEMA ADD: O(N) where N is the number of keys in the keyspace. GC SET: O(1)",
+    "summary": "Adds a new field to the index, or sets the index's own values of garbage collection configs",
+    "complexity": "SCHEMA ADD: O(N) where N is the number of keys in the keyspace. CONFIG SET: O(N) where N is the number of name and value pairs",
     "arguments": [
       {
         "name": "index",
@@ -418,14 +418,14 @@
             ]
           },
           {
-            "name": "gc-set",
+            "name": "config-set",
             "type": "block",
-            "summary": "Sets or clears the index's overrides of the global garbage collection settings. Takes at least one setting.",
+            "summary": "Sets or clears the index's own values of global garbage collection configs. Takes at least one name and value pair, each name at most once. A value for the other GC policy's name is kept but has no effect.",
             "arguments": [
               {
-                "name": "gc",
+                "name": "config",
                 "type": "pure-token",
-                "token": "GC"
+                "token": "CONFIG"
               },
               {
                 "name": "set",
@@ -433,56 +433,19 @@
                 "token": "SET"
               },
               {
-                "name": "run_interval",
-                "type": "oneof",
-                "token": "RUN_INTERVAL",
-                "optional": true,
-                "summary": "Seconds between garbage collection runs of the index. `DEFAULT` inherits the active GC policy's global run interval.",
+                "name": "setting",
+                "type": "block",
+                "multiple": true,
                 "arguments": [
                   {
-                    "name": "seconds",
-                    "type": "integer"
+                    "name": "name",
+                    "type": "string",
+                    "summary": "A `CONFIG SET` name, matched without regard to case: `search-fork-gc-run-interval`, `search-fork-gc-clean-threshold`, `search-fork-gc-clean-ratio-ppm`, `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` or `search-gc-clean-ratio-ppm`."
                   },
                   {
-                    "name": "default",
-                    "type": "pure-token",
-                    "token": "DEFAULT"
-                  }
-                ]
-              },
-              {
-                "name": "clean_threshold",
-                "type": "oneof",
-                "token": "CLEAN_THRESHOLD",
-                "optional": true,
-                "summary": "Deleted or updated documents the index needs before a garbage collection run cleans it. `DEFAULT` inherits the active GC policy's global clean threshold.",
-                "arguments": [
-                  {
-                    "name": "count",
-                    "type": "integer"
-                  },
-                  {
-                    "name": "default",
-                    "type": "pure-token",
-                    "token": "DEFAULT"
-                  }
-                ]
-              },
-              {
-                "name": "clean_ratio_ppm",
-                "type": "oneof",
-                "token": "CLEAN_RATIO_PPM",
-                "optional": true,
-                "summary": "Deleted or updated documents per million live documents the index also needs before a garbage collection run cleans it; 0 leaves only the clean threshold. `DEFAULT` inherits the active GC policy's global clean ratio.",
-                "arguments": [
-                  {
-                    "name": "ppm",
-                    "type": "integer"
-                  },
-                  {
-                    "name": "default",
-                    "type": "pure-token",
-                    "token": "DEFAULT"
+                    "name": "value",
+                    "type": "string",
+                    "summary": "An integer in the range `CONFIG SET` accepts for the name, or `DEFAULT` to inherit the global value again."
                   }
                 ]
               }

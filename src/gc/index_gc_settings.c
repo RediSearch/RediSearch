@@ -9,106 +9,148 @@
 
 #include "index_gc_settings.h"
 
-#include <assert.h>
 #include <limits.h>
-#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#include <strings.h>
 
 #include "config.h"
-#include "gc.h"
+#include "gc.h"  // MAX_THREAD_GC_RUN_INTERVAL
 #include "module.h"
 #include "query_error_ffi.h"
 #include "rdb.h"
+#include "rmutil/rm_assert.h"
 #include "util/strconv.h"
+
+// The allowlist. A new setting is one more row and key; its rdbId is the next unused number.
+static const IndexGCSettingDef settingDefs_g[] = {
+    [INDEX_GC_FORK_RUN_INTERVAL] =
+        {
+            .name = "search-fork-gc-run-interval",
+            .policy = GCPolicy_Fork,
+            .role = INDEX_GC_ROLE_RUN_INTERVAL,
+            .min = 1,
+            .max = LLONG_MAX,
+            .rdbId = 1,
+            .global = &RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec,
+        },
+    [INDEX_GC_FORK_CLEAN_THRESHOLD] =
+        {
+            .name = "search-fork-gc-clean-threshold",
+            .policy = GCPolicy_Fork,
+            .role = INDEX_GC_ROLE_CLEAN_THRESHOLD,
+            .min = 0,
+            .max = LLONG_MAX,
+            .rdbId = 2,
+            .global = &RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold,
+        },
+    [INDEX_GC_THREAD_RUN_INTERVAL] =
+        {
+            .name = "search-thread-gc-run-interval",
+            .policy = GCPolicy_Thread,
+            .role = INDEX_GC_ROLE_RUN_INTERVAL,
+            .min = 1,
+            .max = MAX_THREAD_GC_RUN_INTERVAL,
+            .rdbId = 3,
+            .global = &RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec,
+        },
+    [INDEX_GC_THREAD_CLEAN_THRESHOLD] =
+        {
+            .name = "search-thread-gc-clean-threshold",
+            .policy = GCPolicy_Thread,
+            .role = INDEX_GC_ROLE_CLEAN_THRESHOLD,
+            .min = 0,
+            .max = LLONG_MAX,
+            .rdbId = 4,
+            .global = &RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold,
+        },
+    [INDEX_GC_THREAD_CLEAN_RATIO] =
+        {
+            .name = "search-gc-clean-ratio-ppm",
+            .policy = GCPolicy_Thread,
+            .role = INDEX_GC_ROLE_CLEAN_RATIO,
+            .min = 0,
+            .max = MAX_GC_CLEAN_RATIO_PPM,
+            .rdbId = 5,
+            .global = &RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm,
+        },
+    [INDEX_GC_FORK_CLEAN_RATIO] =
+        {
+            .name = "search-fork-gc-clean-ratio-ppm",
+            .policy = GCPolicy_Fork,
+            .role = INDEX_GC_ROLE_CLEAN_RATIO,
+            .min = 0,
+            .max = MAX_GC_CLEAN_RATIO_PPM,
+            .rdbId = 6,
+            .global = &RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanRatioPpm,
+        },
+};
+_Static_assert(sizeof(settingDefs_g) / sizeof(settingDefs_g[0]) == INDEX_GC_SETTINGS_COUNT,
+               "every IndexGCSettingKey needs a row");
 
 void IndexGCSettings_Init(IndexGCSettings *settings) {
   *settings = (IndexGCSettings){0};
 }
 
-// Every setting an index may override, in the order the RDB block saves them. Parsing and
-// persistence read only this table, so a new setting is a row here, an IndexGCSettingId and an
-// override field.
-typedef struct {
-  IndexGCSettingId id;
-  const char *name;  // the keyword GC SET takes
-  size_t min;
-  size_t max;
-  size_t offset;  // of its IndexGCOverride in IndexGCSettings
-} SettingDesc;
+const IndexGCSettingDef *IndexGCSettings_Def(IndexGCSettingKey key) {
+  RS_LOG_ASSERT(key < INDEX_GC_SETTINGS_COUNT, "unknown GC setting key");
+  return &settingDefs_g[key];
+}
 
-static const SettingDesc settingDescs[] = {
-    {INDEX_GC_SETTING_RUN_INTERVAL, "RUN_INTERVAL", 1, GC_MAX_INTERVAL_SEC,
-     offsetof(IndexGCSettings, runIntervalSec)},
-    {INDEX_GC_SETTING_CLEAN_THRESHOLD, "CLEAN_THRESHOLD", 0, LLONG_MAX,
-     offsetof(IndexGCSettings, cleanThreshold)},
-    {INDEX_GC_SETTING_CLEAN_RATIO_PPM, "CLEAN_RATIO_PPM", 0, MAX_GC_CLEAN_RATIO_PPM,
-     offsetof(IndexGCSettings, cleanRatioPpm)},
-};
-#define NUM_SETTINGS (sizeof(settingDescs) / sizeof(settingDescs[0]))
-static_assert(sizeof(IndexGCSettings) == NUM_SETTINGS * sizeof(IndexGCOverride),
-              "every IndexGCSettings field needs a row in settingDescs");
-
-// The descriptor of `id`, or NULL for an id this binary does not know.
-static const SettingDesc *descFor(uint64_t id) {
-  for (size_t i = 0; i < NUM_SETTINGS; ++i) {
-    if ((uint64_t)settingDescs[i].id == id) {
-      return &settingDescs[i];
+bool IndexGCSettings_FindByName(const char *name, size_t len, IndexGCSettingKey *key) {
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    const char *candidate = settingDefs_g[i].name;
+    if (strlen(candidate) == len && !strncasecmp(candidate, name, len)) {
+      *key = (IndexGCSettingKey)i;
+      return true;
     }
   }
-  return NULL;
+  return false;
 }
 
-static IndexGCOverride *overrideOf(IndexGCSettings *settings, const SettingDesc *desc) {
-  return (IndexGCOverride *)((char *)settings + desc->offset);
+bool IndexGCSettings_IsValid(IndexGCSettingKey key, size_t value) {
+  const IndexGCSettingDef *def = IndexGCSettings_Def(key);
+  return value >= def->min && value <= def->max;
 }
 
-static const IndexGCOverride *constOverrideOf(const IndexGCSettings *settings,
-                                              const SettingDesc *desc) {
-  return (const IndexGCOverride *)((const char *)settings + desc->offset);
+size_t IndexGCSettings_Effective(const IndexGCSettings *settings, IndexGCSettingKey key) {
+  const IndexGCOverride *override = &settings->overrides[key];
+  return override->isSet ? override->value : *IndexGCSettings_Def(key)->global;
 }
 
-static bool inRange(const SettingDesc *desc, size_t value) {
-  return value >= desc->min && value <= desc->max;
-}
-
-bool IndexGCSettings_IsValid(IndexGCSettingId id, size_t value) {
-  const SettingDesc *desc = descFor(id);
-  return desc && inRange(desc, value);
-}
-
-static size_t effective(const IndexGCOverride *override, size_t global) {
-  return override->isSet ? override->value : global;
-}
-
-static bool threadPolicy(void) {
-  return RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread;
+// Disk GC reads its globals itself, so any policy but THREAD maps to the fork settings.
+IndexGCSettingKey IndexGCSettings_ActiveKey(IndexGCSettingRole role) {
+  const GCPolicy policy =
+      RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread ? GCPolicy_Thread : GCPolicy_Fork;
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    if (settingDefs_g[i].policy == policy && settingDefs_g[i].role == role) {
+      return (IndexGCSettingKey)i;
+    }
+  }
+  // A missing row is a bug in the table, and IndexGCSettingsTest checks every pair has one.
+  RS_ABORT_ALWAYS("no GC setting for this policy and role");
+  return INDEX_GC_SETTINGS_COUNT;
 }
 
 size_t IndexGCSettings_GlobalRunIntervalSec(void) {
-  const GCSettings *global = &RSGlobalConfig.gcConfigParams.gcSettings;
-  return threadPolicy() ? global->threadGcRunIntervalSec : global->forkGcRunIntervalSec;
+  return *IndexGCSettings_Def(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_RUN_INTERVAL))->global;
 }
 
 size_t IndexGCSettings_GlobalCleanThreshold(void) {
-  const GCSettings *global = &RSGlobalConfig.gcConfigParams.gcSettings;
-  return threadPolicy() ? global->threadGcCleanThreshold : global->forkGcCleanThreshold;
-}
-
-size_t IndexGCSettings_GlobalCleanRatioPpm(void) {
-  const GCSettings *global = &RSGlobalConfig.gcConfigParams.gcSettings;
-  return threadPolicy() ? global->gcCleanRatioPpm : global->forkGcCleanRatioPpm;
+  return *IndexGCSettings_Def(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_THRESHOLD))->global;
 }
 
 size_t IndexGCSettings_RunIntervalSec(const IndexGCSettings *settings) {
-  return effective(&settings->runIntervalSec, IndexGCSettings_GlobalRunIntervalSec());
+  return IndexGCSettings_Effective(settings, IndexGCSettings_ActiveKey(INDEX_GC_ROLE_RUN_INTERVAL));
 }
 
 size_t IndexGCSettings_CleanThreshold(const IndexGCSettings *settings) {
-  return effective(&settings->cleanThreshold, IndexGCSettings_GlobalCleanThreshold());
+  return IndexGCSettings_Effective(settings,
+                                   IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_THRESHOLD));
 }
 
 size_t IndexGCSettings_CleanRatioPpm(const IndexGCSettings *settings) {
-  return effective(&settings->cleanRatioPpm, IndexGCSettings_GlobalCleanRatioPpm());
+  return IndexGCSettings_Effective(settings, IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_RATIO));
 }
 
 // A non-negative decimal integer, digits only: no sign, fraction or exponent, so "-1" and "1.5"
@@ -136,63 +178,70 @@ int IndexGCSettings_ParseSet(ArgsCursor *ac, IndexGCSettings *settings, bool *se
                              QueryError *status) {
   if (AC_IsAtEnd(ac)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
-                        "GC SET requires at least one setting");
+                        "CONFIG SET requires at least one config name and value");
     return REDISMODULE_ERR;
   }
   IndexGCSettings updated = *settings;
-  bool given[NUM_SETTINGS] = {0};
+  bool given[INDEX_GC_SETTINGS_COUNT] = {0};
   while (!AC_IsAtEnd(ac)) {
     const char *name;
     size_t nameLen;
     AC_GetString(ac, &name, &nameLen, 0);
-    size_t i = 0;
-    while (i < NUM_SETTINGS && !STR_EQCASE(name, nameLen, settingDescs[i].name)) {
-      ++i;
-    }
-    if (i == NUM_SETTINGS) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS, "Unknown GC setting",
-                                    " `%.*s`", (int)nameLen, name);
+    IndexGCSettingKey key;
+    if (!IndexGCSettings_FindByName(name, nameLen, &key)) {
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                    "Config can't be set per index", ": `%.*s`", (int)nameLen,
+                                    name);
       return REDISMODULE_ERR;
     }
-    const SettingDesc *desc = &settingDescs[i];
-    const char *settingName = desc->name;
-    if (given[i]) {
+    const IndexGCSettingDef *def = IndexGCSettings_Def(key);
+    if (given[key]) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
-                                       "GC setting %s given more than once", settingName);
+                                       "Config %s given more than once", def->name);
       return REDISMODULE_ERR;
     }
-    given[i] = true;
+    given[key] = true;
 
     const char *value;
     size_t valueLen;
     if (AC_GetString(ac, &value, &valueLen, 0) != AC_OK) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
-                                       "Missing value for GC setting %s", settingName);
+                                       "Missing value for config %s", def->name);
       return REDISMODULE_ERR;
     }
-    IndexGCOverride *override = overrideOf(&updated, desc);
     if (STR_EQCASE(value, valueLen, INDEX_GC_SETTING_DEFAULT_STR)) {
-      *override = (IndexGCOverride){0};
+      updated.overrides[key] = (IndexGCOverride){false, 0};
       continue;
     }
     size_t parsed = 0;
-    if (!parseUnsigned(value, valueLen, &parsed) || !inRange(desc, parsed)) {
+    if (!parseUnsigned(value, valueLen, &parsed) || !IndexGCSettings_IsValid(key, parsed)) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
-                                       "Invalid value for GC setting %s: expected an integer from "
+                                       "Invalid value for config %s: expected an integer from "
                                        "%zu to %zu, or " INDEX_GC_SETTING_DEFAULT_STR,
-                                       settingName, desc->min, desc->max);
+                                       def->name, def->min, def->max);
       return REDISMODULE_ERR;
     }
-    *override = (IndexGCOverride){.isSet = true, .value = parsed};
+    updated.overrides[key] = (IndexGCOverride){true, parsed};
   }
   *settings = updated;
   *setsRunInterval = false;
-  for (size_t i = 0; i < NUM_SETTINGS; ++i) {
-    if (given[i] && settingDescs[i].id == INDEX_GC_SETTING_RUN_INTERVAL) {
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    if (given[i] && settingDefs_g[i].role == INDEX_GC_ROLE_RUN_INTERVAL) {
       *setsRunInterval = true;
     }
   }
   return REDISMODULE_OK;
+}
+
+// The key whose row has `rdbId`, or false for an id this binary does not know.
+static bool keyForRdbId(uint64_t rdbId, IndexGCSettingKey *key) {
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    if (settingDefs_g[i].rdbId == rdbId) {
+      *key = (IndexGCSettingKey)i;
+      return true;
+    }
+  }
+  return false;
 }
 
 // Each value is saved as a string buffer, so a loader can skip a setting it does not know
@@ -221,17 +270,14 @@ static bool decodeNumericValue(const char *buf, size_t len, uint64_t *value) {
 
 void IndexGCSettings_RdbSave(RedisModuleIO *rdb, const IndexGCSettings *settings) {
   uint64_t count = 0;
-  for (size_t i = 0; i < NUM_SETTINGS; ++i) {
-    if (constOverrideOf(settings, &settingDescs[i])->isSet) {
-      ++count;
-    }
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    count += settings->overrides[i].isSet;
   }
   RedisModule_SaveUnsigned(rdb, count);
-  for (size_t i = 0; i < NUM_SETTINGS; ++i) {
-    const IndexGCOverride *override = constOverrideOf(settings, &settingDescs[i]);
-    if (override->isSet) {
-      RedisModule_SaveUnsigned(rdb, settingDescs[i].id);
-      saveNumericValue(rdb, override->value);
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    if (settings->overrides[i].isSet) {
+      RedisModule_SaveUnsigned(rdb, settingDefs_g[i].rdbId);
+      saveNumericValue(rdb, settings->overrides[i].value);
     }
   }
 }
@@ -245,19 +291,19 @@ int IndexGCSettings_RdbLoad(RedisModuleIO *rdb, IndexGCSettings *settings) {
     const uint64_t id = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
     size_t len = 0;
     char *buf = LoadStringBuffer_IOError(rdb, &len, return REDISMODULE_ERR);
-    const SettingDesc *desc = descFor(id);
-    if (!desc) {
+    IndexGCSettingKey key;
+    if (!keyForRdbId(id, &key)) {
       // Written by a newer binary. Every GC setting only tunes when garbage is collected, never
       // what a query returns, so loading without it is safe.
       RedisModule_Free(buf);
       ++skippedSinceReport_g;
       continue;
     }
+    IndexGCOverride *override = &settings->overrides[key];
     uint64_t value = 0;
     const bool decoded = decodeNumericValue(buf, len, &value);
     RedisModule_Free(buf);
-    IndexGCOverride *override = overrideOf(settings, desc);
-    if (!decoded || override->isSet || !inRange(desc, value)) {
+    if (!decoded || override->isSet || !IndexGCSettings_IsValid(key, value)) {
       RedisModule_LogIOError(rdb, "warning", "RDB Load: invalid GC setting %llu",
                              (unsigned long long)id);
       return REDISMODULE_ERR;
