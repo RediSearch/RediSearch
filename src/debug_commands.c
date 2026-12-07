@@ -1046,7 +1046,7 @@ DEBUG_COMMAND(DumpPhoneticHash) {
   char *primary = NULL;
   char *secondary = NULL;
 
-  PhoneticManager_ExpandPhonetics(NULL, term_c, len, &primary, &secondary);
+  PhoneticManager_ExpandPhonetics(term_c, len, &primary, &secondary);
 
   // A term with no phonetic code (digits, for one) leaves the code NULL.
   RedisModule_ReplyWithArray(ctx, 2);

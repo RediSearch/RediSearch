@@ -1763,7 +1763,17 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "criterion",
- "ffi",
+ "phonetic_manager",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "phonetic_manager_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
  "phonetic_manager",
  "redis_mock",
  "redisearch_rs",
@@ -2312,6 +2322,7 @@ dependencies = [
  "module_init_ffi",
  "numeric_range_tree_ffi",
  "over_aligned_alloc",
+ "phonetic_manager_ffi",
  "query_error_ffi",
  "query_eval_ffi",
  "query_term_ffi",
@@ -2701,6 +2712,7 @@ dependencies = [
  "metrics_ffi",
  "module_init_ffi",
  "numeric_range_tree_ffi",
+ "phonetic_manager_ffi",
  "proptest",
  "query_error_ffi",
  "query_eval_ffi",

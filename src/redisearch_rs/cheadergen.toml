@@ -47,6 +47,9 @@ header_name = "stopwords"
 [package.stemmer_ffi]
 header_name = "stemmer"
 
+[package.phonetic_manager_ffi]
+header_name = "phonetic_manager"
+
 [c]
 cpp_compat = true
 
