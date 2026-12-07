@@ -22,7 +22,6 @@ unsafe extern "C" fn QueryIterator_IsBlockedClientTimedOut(
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
-use index_spec::IndexSpecReadGuard;
 use ref_mode::{Active, Ref};
 use rqe_core::{DocId, FieldIndex};
 use thiserror::Error;
@@ -141,26 +140,12 @@ pub enum RQEIteratorError {
     IoError(#[from] std::io::Error),
 }
 
-#[derive(Debug, PartialEq)]
-/// The status of the iterator after a call to [`revalidate`](RQEIterator::revalidate)
-pub enum RQEValidateStatus<'iterator, 'index> {
-    /// The iterator is still valid and at the same position.
-    Ok,
-    /// The iterator is still valid but its internal state has changed.
-    Moved {
-        /// The new current document the iterator is at, or `None` if the iterator is at EOF.
-        current: Option<&'iterator mut RSIndexResult<'index>>,
-    },
-    /// The iterator is no longer valid, and should not be used or rewound. Should be dropped.
-    Aborted,
-}
-
 /// Trait providing the iterators API.
 pub trait RQEIterator<'index> {
     /// Return the current [`RSIndexResult`] stored within this [`RQEIterator`].
     ///
-    /// Calls to [`read`](Self::read), [`skip_to`](Self::skip_to) and
-    /// [`revalidate`](Self::revalidate) (moved case) also return this reference.
+    /// Calls to [`read`](Self::read) and [`skip_to`](Self::skip_to) also return
+    /// this reference.
     /// Sometimes however, especially in the case of wrapper iterators, you might
     /// not have an immediate use for the actual result, and would instead want to keep it aside
     /// for later in time. The child iterator already has that result anyway,
@@ -219,56 +204,6 @@ pub trait RQEIterator<'index> {
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError>;
 
-    /// Called when the iterator is being revalidated after a concurrent index change.
-    ///
-    /// The iterator should check if it is still valid by comparing its stored state
-    /// against the current index state.
-    ///
-    /// # Exhaustion is terminal
-    ///
-    /// An implementation that was at [`at_eof`](Self::at_eof) on entry must still be at
-    /// it on return, and [`Moved`](RQEValidateStatus::Moved)`{ current: Some(_) }` out
-    /// of the exhausted state is forbidden outright — see [`at_eof`](Self::at_eof),
-    /// which owns the rule and why callers cannot undo acting on it.
-    ///
-    /// # Errors
-    ///
-    /// Revalidation re-reads and seeks the index to restore the position, so it can fail with an
-    /// [`RQEIteratorError`] — [`Stopped`](RQEIteratorError::Stopped) or
-    /// [`IoError`](RQEIteratorError::IoError) — which is distinct from
-    /// [`Aborted`](RQEValidateStatus::Aborted). On `Err` the fix-up is left half-applied: children
-    /// may have been repositioned or dropped while the state derived from them was never re-synced.
-    /// The iterator is therefore in an indeterminate state, and the caller must drop it rather than
-    /// read from it or revalidate it again. This mirrors [`RQESuspendedIterator::resume`], which
-    /// consumes the iterator and drops it on the same failure.
-    ///
-    /// At the FFI boundary the two errors are reported apart: `Stopped` becomes
-    /// `VALIDATE_TIMEOUT`, which tells the C caller the result set is incomplete, while `IoError`
-    /// becomes `VALIDATE_ABORTED`, a dead subtree in a query that still has time left.
-    ///
-    /// # Locking
-    ///
-    /// The caller must hold the spec read lock, represented by [`IndexSpecReadGuard`].
-    /// The lock ensures the spec remains valid and unchanged during this call.
-    ///
-    /// # Errors
-    ///
-    /// An error is terminal. It interrupts a fix-up that is already half applied —
-    /// children repositioned or dropped, the state derived from them never re-synced —
-    /// so [`current`](Self::current), [`at_eof`](Self::at_eof) and
-    /// [`last_doc_id`](Self::last_doc_id) stop describing anything, and there is no
-    /// earlier state to roll back to either: the position they would be restored to
-    /// belongs to an index the iterator no longer sits in.
-    ///
-    /// Calling any of them afterwards is therefore meaningless rather than merely
-    /// stale, and so is [`rewind`](Self::rewind). Drop the iterator instead. Composites
-    /// propagate the error rather than handling it, and the C boundary reports
-    /// `VALIDATE_ABORTED`, on which the result processor frees the whole tree.
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError>;
-
     /// Rewind the iterator to the beginning and reset its properties.
     fn rewind(&mut self);
 
@@ -303,11 +238,10 @@ pub trait RQEIterator<'index> {
     /// # Exhaustion is terminal
     ///
     /// Once this is `true` it stays `true` until [`rewind`](Self::rewind), across
-    /// [`revalidate`](Self::revalidate) and [`resume`](RQESuspendedIterator::resume)
-    /// included. Callers act on exhaustion irreversibly: a composite drops the children
-    /// that report it, so one that comes back alive re-enters a parent that has already
-    /// moved on without it, replaying documents from behind the position that parent
-    /// now holds.
+    /// [`resume`](RQESuspendedIterator::resume) included. Callers act on exhaustion
+    /// irreversibly: a composite drops the children that report it, so one that comes
+    /// back alive re-enters a parent that has already moved on without it, replaying
+    /// documents from behind the position that parent now holds.
     fn at_eof(&self) -> bool;
 
     /// Returns the [`IteratorType`] of this iterator.
@@ -355,6 +289,10 @@ pub trait RQEIterator<'index> {
     /// the value is exact.
     ///
     /// Only meaningful while the iterator is positioned on a result.
+    ///
+    /// Composites build theirs from their children's: [`Intersection`] sums all of them,
+    /// [`Union`] sums those positioned on the current document, both scaled by
+    /// `max(weight, 1)`.
     fn current_max_score(&self) -> f64 {
         f64::INFINITY
     }
@@ -363,8 +301,15 @@ pub trait RQEIterator<'index> {
     /// to the end of the storage block that holds it, or `None` when it has no block to report.
     ///
     /// Computed, like [`current_max_score`](Self::current_max_score), without I/O, and only
-    /// meaningful while the iterator is positioned on a result: an implementation must return
-    /// `None` rather than a guess when it is not positioned.
+    /// meaningful while the iterator is positioned on a result. Composites skip whole windows of
+    /// documents with it inside [`read_with_threshold`](Self::read_with_threshold), so an
+    /// implementation must return `None` rather than a guess when it is not positioned.
+    ///
+    /// Composites build theirs from their children's, and only when every child they consult
+    /// reports one: the block ends at the earliest
+    /// [`last_doc_id`](score_bound::BlockBound::last_doc_id) among them and its
+    /// [`max_score`](score_bound::BlockBound::max_score) is the sum of theirs, scaled as in
+    /// [`current_max_score`](Self::current_max_score).
     fn current_block_bound(&self) -> Option<score_bound::BlockBound> {
         None
     }
@@ -380,7 +325,11 @@ pub trait RQEIterator<'index> {
     /// does must override this.
     ///
     /// The caller passes the threshold its own score is measured against, so a composite must not
-    /// hand it to its children, whose scores are only part of its own.
+    /// hand it to its children, whose scores are only part of its own: [`Intersection`] and
+    /// [`Union`] read their children with plain [`read`](Self::read) and
+    /// [`skip_to`](Self::skip_to), and skip documents their children's
+    /// [`current_block_bound`](Self::current_block_bound)s show cannot reach the threshold: the
+    /// intersection whole windows, the union up to a Block-Max WAND pivot.
     /// [`skip_to`](Self::skip_to) has no thresholded form.
     fn read_with_threshold(
         &mut self,
@@ -407,13 +356,6 @@ impl<'index, I: RQEIterator<'index> + ?Sized + 'index> RQEIterator<'index> for B
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
         (**self).skip_to(doc_id)
-    }
-
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        (**self).revalidate(spec)
     }
 
     fn rewind(&mut self) {

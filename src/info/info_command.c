@@ -298,13 +298,9 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   RedisModule_Reply_ArrayEnd(reply);  // >attributes
 
   const bool isDisk = sp->diskSpec != NULL;
-  if (!isDisk) {
-    REPLY_KVINT("num_docs", sp->stats.scoring.numDocuments);
-  }
-  t_docId maxDocId = sp->diskSpec ? SearchDisk_GetMaxDocId(sp->diskSpec) : sp->docs.maxDocId;
-  if (!isDisk) {
-    REPLY_KVINT("max_doc_id", maxDocId);
-  }
+  REPLY_KVINT("num_docs", sp->stats.scoring.numDocuments);
+  t_docId maxDocId = isDisk ? SearchDisk_GetMaxDocId(sp->diskSpec) : sp->docs.maxDocId;
+  REPLY_KVINT("max_doc_id", maxDocId);
   REPLY_KVINT("num_terms", sp->stats.scoring.numTerms);
 
   size_t num_records = isDisk ? SearchDisk_GetNumRecords(sp->diskSpec) : sp->stats.numRecords;
@@ -318,7 +314,11 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   // counter across all specs in `IndexesInfo_TotalInfo`.
   size_t total_ii_blocks = IndexSpec_TotalBlockCount(sp);
   size_t offset_vecs_size = isDisk ? 0 : sp->stats.offsetVecsSize;
+  // Legacy disk size fields are compatibility placeholders. The doc_table map
+  // reports the actual memtable and storage usage separately.
+  size_t doc_table_size = isDisk ? 0 : sp->docs.memsize + DocTable_DeletedDocsMemoryUsage(&sp->docs);
   size_t sortables_size = isDisk ? 0 : sp->docs.sortablesSize;
+  size_t key_table_size = isDisk ? 0 : DocTable_KeyMapMemoryUsage(&sp->docs);
   size_t tags_overhead = IndexSpec_collect_tags_overhead(sp);
   size_t text_overhead = IndexSpec_collect_text_overhead(sp);
   size_t total_memory = IndexSpec_TotalMemUsage(specForOpeningIndexes, tags_overhead, text_overhead,
@@ -340,35 +340,32 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   }
   REPLY_KVINT("total_inverted_index_blocks", total_ii_blocks);
   REPLY_KVNUM("offset_vectors_sz_mb", offset_vecs_size / (float)0x100000);
-  if (!isDisk) {
-    REPLY_KVNUM("doc_table_size_mb",
-                (sp->docs.memsize + DocTable_DeletedDocsMemoryUsage(&sp->docs)) / (float)0x100000);
-    REPLY_KVNUM("sortable_values_size_mb", sortables_size / (float)0x100000);
-    REPLY_KVNUM("key_table_size_mb", DocTable_KeyMapMemoryUsage(&sp->docs) / (float)0x100000);
-  }
+  REPLY_KVNUM("doc_table_size_mb", doc_table_size / (float)0x100000);
+  REPLY_KVNUM("sortable_values_size_mb", sortables_size / (float)0x100000);
+  REPLY_KVNUM("key_table_size_mb", key_table_size / (float)0x100000);
   REPLY_KVNUM("tag_overhead_sz_mb", tags_overhead / (float)0x100000);
+  REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
   if (isDisk) {
     CachedIndexMetrics resources = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
     TextResourceMetrics text = resources.text;
     REPLY_KVMAP("column_families");
     REPLY_KVMAP("doc_table");
-    REPLY_KVINT("num_docs", sp->stats.scoring.numDocuments);
-    REPLY_KVINT("max_doc_id", maxDocId);
     REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("text");
-    REPLY_KVINT("ram_metadata_bytes", text_overhead);
     REPLY_KVINT("memtable_bytes", text.memtable_bytes);
     REPLY_KVINT("storage_bytes", text.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("tag");
+    REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
     REPLY_MAP_END;
     REPLY_KVMAP("missing");
     REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
     REPLY_MAP_END;
     REPLY_MAP_END;
-  } else {
-    REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
   }
   REPLY_KVNUM("total_index_memory_sz_mb", total_memory / (float)0x100000);
   REPLY_KVNUM("geoshapes_sz_mb", geoshapes_size / (float)0x100000);

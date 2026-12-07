@@ -20,7 +20,7 @@ Load the matching `.skills/<name>/SKILL.md` when its task applies; procedures li
 - C-to-Rust ports: `port-c-module`; Rust docs review: `review-rust-docs`; coverage: `check-flow-coverage`, `improve-flow-coverage`, `check-rust-coverage`.
 - Benchmarks: `run-macro-benchmarks` for real-server YAML benchmarks; `run-rust-benchmarks` for Rust microbenchmarks. VecSim C++ microbenchmarks/datasets: `docs/vecsim/benchmarks.md`, `make vecsim-benchmarks`.
 - Git/jj revisions: `commit-guidelines` whenever dirty or committing/splitting/rewriting; `jj-fix-conflicts` for conflicts; `jj-split-changeset` for splitting; `jj-workspace` for a second jj checkout.
-- PRs: `open-pr`, `close-pr`, `pr-backport` as applicable. Flaky tests: `report-flaky-test` to report/triage, `investigate-flaky-test` to establish a cause/fix. Product bugs: `report-bug`.
+- PRs: `open-pr`, `close-pr`, `pr-backport` as applicable; `review-tier` for a PR's `risk:T0`–`risk:T3` tier under the Search code review procedure. Flaky tests: `report-flaky-test` to report/triage, `investigate-flaky-test` to establish a cause/fix. Product bugs: `report-bug`.
 
 ### Commands
 

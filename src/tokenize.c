@@ -145,7 +145,7 @@ uint32_t simpleTokenizer_Next(RSTokenizer *base, Token *t) {
         rm_free(t->phoneticsPrimary);
         t->phoneticsPrimary = NULL;
       }
-      PhoneticManager_ExpandPhonetics(NULL, tok, normLen, &t->phoneticsPrimary, NULL);
+      PhoneticManager_ExpandPhonetics(tok, normLen, &t->phoneticsPrimary, NULL);
     }
 
     return ctx->lastOffset;
