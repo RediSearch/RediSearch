@@ -21,9 +21,6 @@
 // so every kernel works on whole blocks of 8 codes.
 namespace vecsim::quantization::turboquant_detail {
 
-using PackedDot = float (*)(const unsigned char *, const unsigned char *, const float *, size_t);
-using PackedPairDot = PackedDot;
-
 inline float loadFloat(const unsigned char *bytes) {
     float value;
     std::memcpy(&value, bytes, sizeof(value));

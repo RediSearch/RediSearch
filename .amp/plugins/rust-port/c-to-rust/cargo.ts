@@ -19,13 +19,45 @@ import type { Judge } from '../core/ports.ts';
 
 const ESTIMATES = /^(.+)[\\/](?:c|rust)[\\/]new[\\/]estimates\.json$/;
 
+/** Cargo target selection and filtersets, which can leave tests out without nextest skipping any. */
+const NARROWING =
+  /(?:^|\s)(?:-E|--filterset|--filter-expr|--lib|--bins?|--tests?|--examples?|--bench(?:es)?|--all-targets)(?=[=\s'"]|$)/;
+
 /**
- * Fails a Miri run that ran nothing, such as `true # miri`, or had a test nextest marked slow:
- * CI's runners are slower and time it out.
+ * Requires a nextest summary. An empty suite must be the command's only nextest run, and needs
+ * its explicit opt-in, no
+ * [`NARROWING`] option, and no skipped tests: nextest counts tests that a name filter or `ignore`
+ * left out as skipped. Together these leave a zero meaning the package compiles no tests under
+ * Miri. Slow tests still fail: CI's runners are slower and time them out.
  */
-export function judgeMiri(log: string): string | undefined {
-  if (!Number(log.match(/Summary \[[^\]]*\] (\d+) tests? run/)?.[1]))
-    return 'ran no tests under Miri: nextest reported no summary of tests run';
+export function judgeMiri(log: string, command = ''): string | undefined {
+  const summaries = [...log.matchAll(/Summary \[[^\]]*\] (\d+) tests? run:([^\n]*)/g)];
+  if (!summaries.length) return 'ran no tests under Miri: nextest reported no summary of tests run';
+  const summary = summaries.find((s) => Number(s[1]) === 0);
+  if (summary) {
+    // The opt-in and options below are read from the whole command, so they only describe the
+    // empty run when it is the only one.
+    if (summaries.length > 1)
+      return (
+        `ran 0 tests under Miri in one of ${summaries.length} nextest runs. Give an empty suite ` +
+        'its own check, with no other nextest run in its command.'
+      );
+    if (!/(?:^|\s)--no-tests(?:=|\s+)pass(?:\s|$)/.test(command))
+      return 'ran 0 tests under Miri without opting into an empty suite with `--no-tests=pass`';
+    const narrowing = command.match(NARROWING)?.[0].trim();
+    if (narrowing)
+      return (
+        `ran 0 tests under Miri with \`${narrowing}\`, which can leave tests out unseen. An empty ` +
+        'suite must run every target of its packages, with only `-p` selecting them.'
+      );
+    const skipped = Number(summary[2].match(/(\d+) skipped/)?.[1] ?? 0);
+    if (skipped)
+      return (
+        `ran 0 tests under Miri and skipped ${skipped}, so the command selected nothing rather ` +
+        'than the crate having no tests Miri can run. Drop the test filter, or exclude tests ' +
+        'that need foreign C with `cfg(not(miri))` instead of `ignore`.'
+      );
+  }
   const slow = new Set(
     [...log.matchAll(/ SLOW \[[^\]]*\] \([^)]*\) (.+)$/gm)].map((m) => m[1].trim()),
   );
@@ -120,7 +152,7 @@ export async function judgeBenchmarks(
   return {
     measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
     problem: slow.length
-      ? `is slower than C beyond ${limit.toFixed(2)}x: ${slow.join(', ')}`
+      ? `is too slow compared with C: ${slow.join(', ')}. Optimize the Rust and claim again.`
       : undefined,
     report: `### Microbenchmark results
 
@@ -139,7 +171,7 @@ ${rows.join('\n')}
  * be at most `slowdownPercent` slower than C.
  */
 export const cargoJudges = (workspace: string, slowdownPercent: number): Record<string, Judge> => ({
-  miri: ({ log }) => ({ problem: judgeMiri(log) }),
+  miri: ({ log, check }) => ({ problem: judgeMiri(log, check.command) }),
   mutants: ({ log }) => ({ problem: judgeMutants(log) }),
   bench: async ({ check, root }) =>
     judgeBenchmarks(await criterionDirs(root, workspace), check.started, slowdownPercent),

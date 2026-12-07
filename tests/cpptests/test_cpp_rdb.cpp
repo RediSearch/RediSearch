@@ -560,7 +560,7 @@ struct ScopedMockDisk {
         api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
         api.basic.reserveRestoreOpenFiles = [](RedisSearchDisk *, size_t) { return true; };
         api.basic.openIndexSpec = [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *,
-                                     const char *, size_t, DocumentType, bool, IndexFlags,
+                                     const char *, size_t, uint64_t, DocumentType, bool, IndexFlags,
                                      const SearchDiskField *, size_t,
                                      const SearchDiskCompactionCallbacks *, void *, QueryError *) {
           return static_cast<RedisSearchDiskIndexSpec *>(nullptr);
@@ -1286,6 +1286,62 @@ TEST_F(RdbMockTest, testSchemaRuleRdbLoadRejectsInvalidDefaultLanguage) {
     }
 }
 
+// Prefixes are binary-safe: RDB load must restore each one byte-for-byte,
+// including embedded and trailing NULs, dropping only the NUL the saver
+// appends. Covers both the on-stack and the heap-allocated prefix buffers.
+TEST_F(RdbMockTest, testSchemaRuleRdbLoadKeepsBinaryPrefixes) {
+    for (size_t nprefixes : {size_t{4}, size_t{40}}) {
+        std::vector<std::string> expected = {std::string("a\0b", 3), std::string("\0", 1), "",
+                                             std::string("x\0", 2)};
+        while (expected.size() < nprefixes) {
+            expected.push_back("p" + std::to_string(expected.size()));
+        }
+
+        const char *args[] = {"SCHEMA", "title", "TEXT"};
+        QueryError err = QueryError_Default();
+        StrongRef ref = IndexSpec_ParseC(NULL, "binary_prefix_idx", args, std::size(args), &err);
+        ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+        IndexSpec *spec = (IndexSpec *)StrongRef_Get(ref);
+        ASSERT_TRUE(spec != nullptr);
+        std::unique_ptr<IndexSpec, std::function<void(IndexSpec *)>> specPtr(
+            spec, [](IndexSpec *s) { StrongRef_Release(s->own_ref); });
+        // SchemaRule_RdbLoad attaches a new rule to the spec, so drop the parsed one.
+        SchemaPrefixes_RemoveSpec(ref);
+        SchemaRule_Free(spec->rule);
+        spec->rule = nullptr;
+
+        RedisModuleIO *io = RMCK_CreateRdbIO();
+        std::unique_ptr<RedisModuleIO, std::function<void(RedisModuleIO *)>> ioPtr(
+            io, [](RedisModuleIO *x) { RMCK_FreeRdbIO(x); });
+        ASSERT_TRUE(io != nullptr);
+        const char *type = "HASH";
+        RMCK_SaveStringBuffer(io, type, strlen(type) + 1);
+        RMCK_SaveUnsigned(io, expected.size());
+        for (const std::string &prefix : expected) {
+            // Same encoding as HiddenUnicodeString_SaveToRdb: the bytes plus a NUL.
+            RMCK_SaveStringBuffer(io, prefix.c_str(), prefix.size() + 1);
+        }
+        for (int i = 0; i < 4; ++i) {
+            RMCK_SaveUnsigned(io, 0);  // no filter, language, score, or payload field
+        }
+        RMCK_SaveDouble(io, 1.0);  // score_default
+        RMCK_SaveUnsigned(io, DEFAULT_LANGUAGE);
+        RMCK_SaveUnsigned(io, 0);  // index_all
+        io->read_pos = 0;
+
+        QueryError status = QueryError_Default();
+        ASSERT_EQ(REDISMODULE_OK, SchemaRule_RdbLoad(ref, io, INDEX_CURRENT_VERSION, &status))
+            << QueryError_GetUserError(&status);
+        ASSERT_TRUE(spec->rule != nullptr);
+        ASSERT_EQ(expected.size(), array_len(spec->rule->prefixes));
+        for (size_t i = 0; i < expected.size(); ++i) {
+            size_t len = 0;
+            const char *prefix = HiddenUnicodeString_GetUnsafe(spec->rule->prefixes[i], &len);
+            EXPECT_EQ(expected[i], std::string(prefix, len)) << "prefix " << i;
+        }
+    }
+}
+
 TEST_F(RdbMockTest, testSchemaRuleDefaultLanguageRdbRoundtrip) {
     for (int lang = 0; lang < RS_LANG_UNSUPPORTED; ++lang) {
         const char *name = RSLanguage_ToString((RSLanguage)lang);
@@ -1576,7 +1632,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     bool disk = false;
     int expectedResult = REDISMODULE_ERR;
   };
-  const std::array<TestParams, 14> cases{{
+  const std::array<TestParams, 21> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
       {2, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
@@ -1591,6 +1647,15 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_SQ8, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
       {VecSimQuant_NONE, 0, VecSimType_FLOAT64, 0, 64, VecSimMetric_L2, true, REDISMODULE_OK},
+      // TQ2/TQ3: FLOAT32, IP or Cosine, and DIM a multiple of 64.
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 65600, VecSimMetric_IP, false, REDISMODULE_OK},
+      {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 65600, VecSimMetric_Cosine, false,
+       REDISMODULE_OK},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT16, 0, 64, VecSimMetric_IP},
+      {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 96, VecSimMetric_IP},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_IP, true},
+      {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 128, VecSimMetric_Cosine, true},
   }};
   for (const auto &test : cases) {
     SCOPED_TRACE(::testing::Message()

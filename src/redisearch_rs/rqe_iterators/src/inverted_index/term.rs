@@ -24,8 +24,8 @@ use ref_mode::{Active, Ref, Suspended};
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
 
 use crate::{
-    FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
-    RQESuspendedIterator, RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator,
+    ResumeOutcome, SkipToOutcome,
     expiration_checker::ExpirationChecker,
     profile_print::{ProfilePrint, ProfilePrintCtx},
 };
@@ -111,7 +111,7 @@ where
     R: PointsToOpaqueIndex,
 {
     /// The term's inverted index, freshly looked up via `spec.keysDict`, or `None`
-    /// when the iterator must [abort](RQEValidateStatus::Aborted) — the garbage
+    /// when the iterator must [abort](ResumeOutcome::Aborted) — the garbage
     /// collector removed the term's index, or replaced it with a new allocation.
     ///
     /// Hands back the resolution so the caller can
@@ -168,7 +168,7 @@ impl<'index, Enc: inverted_index::DecodedBy, E>
 {
     /// Swap the underlying inverted index of the reader.
     ///
-    /// Used by tests to trigger [revalidation](RQEIterator::revalidate).
+    /// Used by tests to make a resume find the index gone.
     pub const fn swap_index(&mut self, index: &mut &'index inverted_index::InvertedIndex<Enc>) {
         self.it.reader.swap_index(index);
     }
@@ -176,9 +176,27 @@ impl<'index, Enc: inverted_index::DecodedBy, E>
 
 impl<'index, R, E> RQEIterator<'index> for Term<'index, R, E>
 where
-    R: TermReader<'index>,
-    E: ExpirationChecker,
+    R: TermReader<'index> + SuspendableReader + 'index,
+    E: ExpirationChecker + 'static,
+    R::Suspended:
+        ResumableReader + PointsToOpaqueIndex + ReseatIndex<inverted_index::opaque::InvertedIndex>,
+    for<'a> <R::Suspended as ResumableReader>::Resumed<'a>: TermReader<'a>,
 {
+    // Reader weakens `R -> R::Suspended`; the frozen `RA` slot stays `R` (the
+    // active reader) so the inner iterator's dispatch pointers are unchanged.
+    type Suspended = RawTerm<'index, Suspended, R::Suspended, E, R>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `RawTerm` is a `#[repr(C)]` newtype over the inner
+        // `RawInvIndIterator`, layout-identical across modes by invariant 1 on
+        // [`RawInvIndIterator`] (const proof there): `reader` weakens `R ->
+        // R::Suspended` (given the reader's own layout invariant) while the
+        // frozen `RA = R` slot keeps the dispatch pointers unchanged.
+        // `Box::from_raw` reuses the same heap allocation.
+        unsafe { Box::from_raw(raw as *mut RawTerm<'index, Suspended, R::Suspended, E, R>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.it.current()
@@ -215,26 +233,6 @@ where
     #[inline(always)]
     fn at_eof(&self) -> bool {
         self.it.at_eof()
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        let Some(ii) = self.resolve_live_index(spec) else {
-            return Ok(RQEValidateStatus::Aborted);
-        };
-
-        // `revalidate` reads the index's GC marker through the reader's pointer,
-        // which may not have survived a write to the index.
-        // SAFETY: 1. `points_to_the_same_opaque_index` held. 2. `ii` was looked up
-        // just now, under the read lock `spec` witnesses. 3. The revalidation
-        // protocol only lets the index be written while the reader is parked
-        // across a lock release.
-        unsafe { self.it.reader.reseat(ii) };
-
-        self.it.revalidate(spec)
     }
 
     #[inline(always)]
@@ -441,10 +439,10 @@ unsafe impl ResumableReader for RawTermIndexReader<Suspended> {
 ///
 /// # Safety
 ///
-/// 1. `idx` must be a valid pointer to a term [`InvertedIndex`],
-///    remaining valid — and stable between [`revalidate`](RQEIterator::revalidate)
-///    calls — for `'index`. (Revalidation detects a GC replacement by comparing
-///    the index pointer looked up via `Redis_OpenInvertedIndex`.)
+/// 1. `idx` must be a valid pointer to a term [`InvertedIndex`], remaining valid
+///    while the iterator is not suspended. While suspended, the index may be freed
+///    or replaced; resume detects that by comparing `Redis_OpenInvertedIndex`'s
+///    result against `idx`, without dereferencing it.
 /// 2. `sctx` and `sctx.spec` must be valid and remain valid for `'index`.
 /// 3. `term` is a heap-allocated [`RSQueryTerm`] whose ownership is transferred
 ///    to the returned iterator.
@@ -503,30 +501,6 @@ pub unsafe fn build_term_iterator<'index>(
     // SAFETY: `reader` was just built from the valid `idx`; preconditions (2)/(3)
     // uphold the remaining `Term::new` requirements (valid `sctx`, owned `term`).
     unsafe { Term::new(reader, sctx, term, weight, expiration_checker) }
-}
-
-impl<'index, R, E> RQEIteratorBoxed<'index> for Term<'index, R, E>
-where
-    R: TermReader<'index> + SuspendableReader + 'index,
-    R::Suspended:
-        ResumableReader + PointsToOpaqueIndex + ReseatIndex<inverted_index::opaque::InvertedIndex>,
-    for<'a> <R::Suspended as ResumableReader>::Resumed<'a>: TermReader<'a>,
-    E: ExpirationChecker + 'static,
-{
-    // Reader weakens `R -> R::Suspended`; the frozen `RA` slot stays `R` (the
-    // active reader) so the inner iterator's dispatch pointers are unchanged.
-    type Suspended = RawTerm<'index, Suspended, R::Suspended, E, R>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `RawTerm` is a `#[repr(C)]` newtype over the inner
-        // `RawInvIndIterator`, layout-identical across modes by invariant 1 on
-        // [`RawInvIndIterator`] (const proof there): `reader` weakens `R ->
-        // R::Suspended` (given the reader's own layout invariant) while the
-        // frozen `RA = R` slot keeps the dispatch pointers unchanged.
-        // `Box::from_raw` reuses the same heap allocation.
-        unsafe { Box::from_raw(raw as *mut RawTerm<'index, Suspended, R::Suspended, E, R>) }
-    }
 }
 
 impl<'query, RS, E, RA> RQESuspendedIterator<'query> for RawTerm<'query, Suspended, RS, E, RA>

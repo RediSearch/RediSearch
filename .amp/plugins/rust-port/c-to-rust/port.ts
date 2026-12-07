@@ -108,7 +108,7 @@ export async function checkPortPlan(
     );
   for (const { name } of stages) {
     const filter = benchFilter(
-      plan.stages[name].checks.find((c) => c.kind === 'bench')?.command ?? '',
+      plan.stages[name].checks.flat().find((c) => c.kind === 'bench')?.command ?? '',
     );
     if (filter) errors.push(`${name} bench check filters the benchmarks (${filter}); run them all`);
   }
@@ -173,7 +173,7 @@ export async function checkSwap(
   const read = fileReader(o.root);
   // Exports are not mutation candidates, but other Rust the swap adds is.
   const pure = o.files.map((f) => f.path).filter((f) => layout.isPure(f) && !layout.isTest(f));
-  if (pure.length && !o.plan.stages[o.stage].checks.some((c) => c.kind === 'mutants'))
+  if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
     problems.push(
       `${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`,
     );

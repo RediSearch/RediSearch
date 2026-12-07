@@ -324,6 +324,7 @@ static void rpnetCreateIterator(RPNet *nc) {
     .cbPrivateData = iterCtx,
     .cbPrivateDataDestructor = aggregateIteratorContext_Free,
     .commandModifier = cmdModifier,
+    .memoryCheckpoint = true,
   });
   nc->cmd = replyShape;
 
@@ -348,8 +349,9 @@ static int rpnetNext_Start(ResultProcessor *rp, SearchResult *r) {
   SyncPoint_WaitUntil(SYNC_POINT_BEFORE_RPNET_START, areq_timed_out, nc->areq);
 #endif
 
-  // Check if the request timed out before starting the iterator
-  if (QueryRequestLimits_IsBlockedClientTimedOut(&nc->areq->base.limits)) {
+  // Check if the request timed out or was stopped before starting the iterator
+  if (QueryRequestLimits_IsMemoryStopped(&nc->areq->base.limits) ||
+      QueryRequestLimits_IsBlockedClientTimedOut(&nc->areq->base.limits)) {
     return RS_RESULT_STOPPED;
   }
 
@@ -407,6 +409,15 @@ static void executeAggregateDeferred(void *arg) {
     // into qctx so the result emitter picks it up.
     if (nc->withCount) {
       qctx->totalResults = totalResults;
+    }
+
+    // The plan may never read the iterator (LIMIT 0 0), so publish its memory stop here.
+    RPNet_MemoryShouldStop(nc);
+    // Such a plan ends EOF, which ApplyOomStop leaves as is, so a requested OOM stop puts its
+    // warning on the reply here. Under ON_OOM FAIL the buffering pipeline sees the stop and fails.
+    if (QueryRequestLimits_IsMemoryStopped(&r->base.limits) &&
+        r->base.reqConfig.oomPolicy != OomPolicy_Fail) {
+      QueryError_SetQueryOOMWarning(qctx->err);
     }
 
     if (AREQ_RequestFlags(r) & QEXEC_F_IS_CURSOR) {

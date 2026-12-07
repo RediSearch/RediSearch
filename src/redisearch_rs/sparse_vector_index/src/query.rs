@@ -26,9 +26,8 @@ use ref_mode::Ref;
 use rlookup::{KeyHandleSlot, RLookupKey, RLookupKeyHandle};
 use rqe_core::DocId;
 use rqe_iterators::{
-    IteratorType, NoOpChecker, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
-    RQESuspendedIterator, RQEValidateStatus, ResumeOutcome, SkipToOutcome, UnionFullFlat,
-    UnionFullHeap,
+    IteratorType, NoOpChecker, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome, UnionFullFlat, UnionFullHeap,
     boxed::{
         ResumeSlotOutcome, finish_resume_in_place, resume_child_slot_in_place,
         suspend_child_slot_in_place,
@@ -43,7 +42,7 @@ type PostingListIterator<'index> =
     InvIndIterator<'index, IndexReaderCore<'index, NumericFloatCompression>, NoOpChecker>;
 
 type SuspendedPostingListIterator<'query> =
-    <PostingListIterator<'query> as RQEIteratorBoxed<'query>>::Suspended;
+    <PostingListIterator<'query> as RQEIterator<'query>>::Suspended;
 
 /// A [`DimensionIterator`] in either mode: `P` is the posting-list iterator's
 /// active or suspended form.
@@ -70,9 +69,8 @@ pub struct RawDimensionIterator<P> {
 /// with the query weight `q_i` as its result weight.
 ///
 /// GC frees the posting list of a dimension it empties, so
-/// [`revalidate`](RQEIterator::revalidate) and
-/// [`resume`](RQESuspendedIterator::resume) look the dimension up again and
-/// abort when its list is gone or replaced. The union then drops this child,
+/// [`resume`](RQESuspendedIterator::resume) looks the dimension up again and
+/// aborts when its list is gone or replaced. The union then drops this child,
 /// which contributed nothing to any score.
 pub type DimensionIterator<'index> = RawDimensionIterator<PostingListIterator<'index>>;
 
@@ -106,9 +104,6 @@ impl<'query, Rf: Ref, RRf: Ref, RA>
     /// Look the dimension up again and reseat the reader on its posting list.
     /// Returns `false`, leaving the reader untouched, when GC removed or
     /// replaced the list.
-    ///
-    /// Shared by [`revalidate`](RQEIterator::revalidate) and
-    /// [`resume`](RQESuspendedIterator::resume) so both make the same decision.
     ///
     /// # Safety
     ///
@@ -167,6 +162,29 @@ impl<'index> DimensionIterator<'index> {
 }
 
 impl<'index> RQEIterator<'index> for DimensionIterator<'index> {
+    type Suspended = SuspendedDimensionIterator<'index>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw`, so the projection is in bounds.
+        let slot = unsafe { &raw mut (*raw).it };
+        // SAFETY: `slot` is an initialized field of the exclusively owned
+        // allocation, rewritten below; a panic in between leaks the allocation,
+        // as only `raw` owns it, rather than dropping the moved-from slot.
+        let it = unsafe { slot.read() };
+        let suspended = it.suspend();
+        // SAFETY: `slot` is aligned and in bounds, and `Box` is pointer-sized
+        // whatever its pointee, so the suspended box fits it.
+        unsafe {
+            slot.cast::<Box<SuspendedPostingListIterator<'index>>>()
+                .write(suspended)
+        };
+        // SAFETY: `it` now holds its suspended form, and `index` and `dim_id`
+        // carry no mode: by invariant 1 on `RawDimensionIterator` the
+        // allocation is a valid `SuspendedDimensionIterator`.
+        unsafe { Box::from_raw(raw.cast::<SuspendedDimensionIterator<'index>>()) }
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.it.current()
     }
@@ -180,19 +198,6 @@ impl<'index> RQEIterator<'index> for DimensionIterator<'index> {
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
         self.it.skip_to(doc_id)
-    }
-
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // SAFETY: 1. `index` came from `SparseVectorIterator::new`, whose
-        // caller keeps it alive. 2. `spec` witnesses the read lock, which the
-        // caller holds until the iterator is parked again.
-        if !unsafe { self.reseat_on_live_list() } {
-            return Ok(RQEValidateStatus::Aborted);
-        }
-        self.it.revalidate(spec)
     }
 
     fn rewind(&mut self) {
@@ -217,31 +222,6 @@ impl<'index> RQEIterator<'index> for DimensionIterator<'index> {
 
     fn intersection_sort_weight(&self, prioritize_union_children: bool) -> f64 {
         self.it.intersection_sort_weight(prioritize_union_children)
-    }
-}
-
-impl<'index> RQEIteratorBoxed<'index> for DimensionIterator<'index> {
-    type Suspended = SuspendedDimensionIterator<'index>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `raw` came from `Box::into_raw`, so the projection is in bounds.
-        let slot = unsafe { &raw mut (*raw).it };
-        // SAFETY: `slot` is an initialized field of the exclusively owned
-        // allocation, rewritten below; a panic in between leaks the allocation,
-        // as only `raw` owns it, rather than dropping the moved-from slot.
-        let it = unsafe { slot.read() };
-        let suspended = it.suspend();
-        // SAFETY: `slot` is aligned and in bounds, and `Box` is pointer-sized
-        // whatever its pointee, so the suspended box fits it.
-        unsafe {
-            slot.cast::<Box<SuspendedPostingListIterator<'index>>>()
-                .write(suspended)
-        };
-        // SAFETY: `it` now holds its suspended form, and `index` and `dim_id`
-        // carry no mode: by invariant 1 on `RawDimensionIterator` the
-        // allocation is a valid `SuspendedDimensionIterator`.
-        unsafe { Box::from_raw(raw.cast::<SuspendedDimensionIterator<'index>>()) }
     }
 }
 
@@ -317,9 +297,9 @@ pub enum DimensionUnion<'index> {
 #[repr(C, u8)]
 pub enum SuspendedDimensionUnion<'query> {
     /// The suspended [`Flat`](DimensionUnion::Flat) union.
-    Flat(<UnionFullFlat<'query, DimensionIterator<'query>> as RQEIteratorBoxed<'query>>::Suspended),
+    Flat(<UnionFullFlat<'query, DimensionIterator<'query>> as RQEIterator<'query>>::Suspended),
     /// The suspended [`Heap`](DimensionUnion::Heap) union.
-    Heap(<UnionFullHeap<'query, DimensionIterator<'query>> as RQEIteratorBoxed<'query>>::Suspended),
+    Heap(<UnionFullHeap<'query, DimensionIterator<'query>> as RQEIterator<'query>>::Suspended),
 }
 
 macro_rules! dispatch {
@@ -418,7 +398,6 @@ impl<'index> SparseVectorIterator<'index> {
     ///    iterator (`'index`).
     /// 2. The index is written to only while the iterator is parked, that is
     ///    held across a read-lock release, and
-    ///    [`revalidate`](RQEIterator::revalidate) or
     ///    [`resume`](RQESuspendedIterator::resume) is called under the read lock
     ///    before the iterator is used again.
     /// 3. `index` was not derived from a shared reference that such a write
@@ -504,22 +483,48 @@ impl<'index> SparseVectorIterator<'index> {
         *result
             .as_numeric_mut()
             .expect("the sparse result is built as a sparse score") = value;
-        let metrics = result.metrics_mut();
-        metrics.reset();
+        let values = result.yielded_values_mut();
+        values.reset();
         if !key.is_null() {
-            // The metrics vector types the key the way C sees it: the header
+            // `YieldedValues` types the key the way C sees it: the header
             // `RLookupKey` is exported under, which is this key's first field.
             //
             // SAFETY: `key` is non-null per the check above. It is the lookup
             // key the pipeline resolved for this node, which lives in the
             // query's `RLookup` and so outlives every result this iterator
             // yields.
-            metrics.push_with_key(unsafe { &*key.cast::<ffi::RLookupKey>() }, value);
+            values.push_with_key(unsafe { &*key.cast::<ffi::RLookupKey>() }, value);
         }
     }
 }
 
 impl<'index> RQEIterator<'index> for SparseVectorIterator<'index> {
+    type Suspended = SuspendedSparseVectorIterator<'index>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw`; the borrow ends with the match.
+        match unsafe { &mut (*raw).union } {
+            // SAFETY: the payload is valid and exclusively owned, and is read as
+            // its suspended form from here on.
+            DimensionUnion::Flat(u) => unsafe { suspend_child_slot_in_place(NonNull::from(u)) },
+            // SAFETY: as above.
+            DimensionUnion::Heap(u) => unsafe { suspend_child_slot_in_place(NonNull::from(u)) },
+        }
+        // SAFETY: `raw` came from `Box::into_raw`, so the projection is in bounds.
+        let result = NonNull::new(unsafe { &raw mut (*raw).result })
+            .expect("a field of a non-null allocation is non-null");
+        // SAFETY: 1. `result` is aligned and points to an initialized field.
+        // 2. It is unaliased: `raw` exclusively owns the allocation, and no
+        // reference into it is live.
+        unsafe { RSIndexResult::into_suspended_in_place(result) };
+        // SAFETY: the union payload and the result now hold their suspended forms,
+        // the union tag encodes the same arm in both enums, and the other fields
+        // carry no index borrows: by invariant 1 on `RawSparseVectorIterator`
+        // the allocation is a valid `SuspendedSparseVectorIterator`.
+        unsafe { Box::from_raw(raw.cast::<SuspendedSparseVectorIterator<'index>>()) }
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.at_eof() {
             None
@@ -559,26 +564,6 @@ impl<'index> RQEIterator<'index> for SparseVectorIterator<'index> {
         }))
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        let key = self.own_key;
-        let moved = dispatch!(&mut self.union, u => match u.revalidate(spec)? {
-            RQEValidateStatus::Ok => return Ok(RQEValidateStatus::Ok),
-            RQEValidateStatus::Aborted => return Ok(RQEValidateStatus::Aborted),
-            RQEValidateStatus::Moved { current } => current.map(|r| &*r),
-        });
-        let current = match moved {
-            Some(from) => {
-                Self::load(&mut self.result, from, key);
-                Some(&mut self.result)
-            }
-            None => None,
-        };
-        Ok(RQEValidateStatus::Moved { current })
-    }
-
     fn rewind(&mut self) {
         dispatch!(&mut self.union, u => u.rewind());
         self.result.doc_id = 0;
@@ -605,34 +590,6 @@ impl<'index> RQEIterator<'index> for SparseVectorIterator<'index> {
     }
 }
 
-impl<'index> RQEIteratorBoxed<'index> for SparseVectorIterator<'index> {
-    type Suspended = SuspendedSparseVectorIterator<'index>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `raw` came from `Box::into_raw`; the borrow ends with the match.
-        match unsafe { &mut (*raw).union } {
-            // SAFETY: the payload is valid and exclusively owned, and is read as
-            // its suspended form from here on.
-            DimensionUnion::Flat(u) => unsafe { suspend_child_slot_in_place(NonNull::from(u)) },
-            // SAFETY: as above.
-            DimensionUnion::Heap(u) => unsafe { suspend_child_slot_in_place(NonNull::from(u)) },
-        }
-        // SAFETY: `raw` came from `Box::into_raw`, so the projection is in bounds.
-        let result = NonNull::new(unsafe { &raw mut (*raw).result })
-            .expect("a field of a non-null allocation is non-null");
-        // SAFETY: 1. `result` is aligned and points to an initialized field.
-        // 2. It is unaliased: `raw` exclusively owns the allocation, and no
-        // reference into it is live.
-        unsafe { RSIndexResult::into_suspended_in_place(result) };
-        // SAFETY: the union payload and the result now hold their suspended forms,
-        // the union tag encodes the same arm in both enums, and the other fields
-        // carry no index borrows: by invariant 1 on `RawSparseVectorIterator`
-        // the allocation is a valid `SuspendedSparseVectorIterator`.
-        unsafe { Box::from_raw(raw.cast::<SuspendedSparseVectorIterator<'index>>()) }
-    }
-}
-
 impl<'query> RQESuspendedIterator<'query> for SuspendedSparseVectorIterator<'query> {
     type Resumed<'a>
         = SparseVectorIterator<'a>
@@ -648,7 +605,7 @@ impl<'query> RQESuspendedIterator<'query> for SuspendedSparseVectorIterator<'que
     {
         // `current()` hands the result out mutably, so a consumer could have
         // swapped in a result that borrows the index, which this iterator cannot
-        // revalidate. Refuse before reinterpreting anything.
+        // resume. Refuse before reinterpreting anything.
         if self.result.kind() != RSResultKind::SparseScore {
             return Ok(ResumeOutcome::Aborted);
         }
@@ -695,7 +652,7 @@ impl<'query> RQESuspendedIterator<'query> for SuspendedSparseVectorIterator<'que
         if !moved {
             return Ok(ResumeOutcome::Ok(active));
         }
-        // As in `revalidate`: reduce the union's new position into the result.
+        // Reduce the union's new position into the result.
         let it = &mut *active;
         let key = it.own_key;
         if let Some(from) = dispatch!(&mut it.union, u => u.current().map(|r| &*r)) {

@@ -75,7 +75,7 @@ import {
 import { citedTests, pullRequest, validatePlan, type Plan } from './plan.ts';
 import type { Forge, Host, Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
-import { disputeBrief, parseVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
+import { disputeBrief, validateVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
 import { stateFile } from './state-file.ts';
 
 /** How long one assessment's checks and reviewers may take. */
@@ -403,6 +403,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
 
   async function claim(state: State<X>, stage: Stage, revision: string, signal: AbortSignal) {
     const { job } = state;
+    const errors = validatePlan(job.plan, profile);
+    if (errors.length)
+      throw new Error(
+        `The saved plan is no longer valid; amend it with ${tool('plan')} before claiming:\n${errors.join('\n')}`,
+      );
     delete job.blocked;
     if (job.planReviewed !== job.planHash)
       throw new Error(
@@ -527,7 +532,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const stop = AbortSignal.any([cancel, AbortSignal.timeout(timeoutMs)]);
     const env: CheckEnv = {
       ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
-      vars: { CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
+      vars: { ...profile.checkEnv, CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
     };
     const planned = job.plan.stages[stage].checks;
     const checks: CheckResult[] = await runChecks(env, planned);
@@ -585,7 +590,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
     };
     const findings = await confirmProposals(env, profile, reviews, {
-      ...{ stage, candidate, tests: planned.filter((c) => c.kind === 'test') },
+      ...{ stage, candidate, tests: planned.flat().filter((c) => c.kind === 'test') },
       link: host.threadUrl,
     });
     // Timed-out trials would weaken findings to suggestions, so a timeout discards the assessment.
@@ -602,9 +607,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         .map(async (c) => {
           const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
           return {
-            ...{ key: `check:${stage}:${c.command}`, source: 'check' as const, stage },
+            ...{ key: `check:${stage}:${c.kind}:${c.command}`, source: 'check' as const, stage },
             ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
-            body: [`\`${c.command}\``, c.log && `Log: ${c.log}`, tail].filter(Boolean).join('\n'),
+            body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', tail]
+              .filter(Boolean)
+              .join('\n'),
             links: [],
           };
         }),
@@ -674,9 +681,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     try {
       const timeoutMs = DISPUTE_MINUTES * 60_000;
       const cancel = AbortSignal.any([signal, o.disposed]);
-      const reply = await host.ask(thread, disputeBrief(f), { signal: cancel, timeoutMs });
+      verdict = await host.ask(thread, disputeBrief(f), {
+        signal: cancel,
+        timeoutMs,
+        validate: validateVerdict,
+      });
       cancel.throwIfAborted();
-      verdict = parseVerdict(reply);
     } catch (error) {
       if (signal.aborted || o.disposed.aborted) throw error;
       return escalate(`its reviewer could not be asked (${error})`);
@@ -714,7 +724,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       throw new Error(
         `${f.id} records no deletion to measure, so its no-change cannot rest on speed`,
       );
-    const bench = job.plan.stages[f.stage].checks.filter((c) => c.kind === 'bench');
+    const bench = job.plan.stages[f.stage].checks.filter((g) => g[0].kind === 'bench');
     if (!bench.length) throw new Error(`${f.stage} has no bench check to measure with`);
     const stopped = stopReason(job);
     if (stopped)
@@ -731,7 +741,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       await mkdir(dir, { recursive: true });
       const env: CheckEnv = {
         ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
-        vars: { CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
+        vars: { ...profile.checkEnv, CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
       };
       const results =
         side === 'kept' ? await runChecks(env, bench) : await withPatch(env, f.deletion!, bench);
@@ -741,10 +751,10 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const result = results.find((r) => r.measurements?.[benchmark] !== undefined);
       if (!result) {
         const problems = results.flatMap((r) =>
-          r.problem ? [`\`${r.command}\` ${r.problem}`] : [],
+          r.problem ? [`${r.kind} (${r.log}): ${r.problem}`] : [],
         );
         throw new Error(
-          `${bench.map((c) => `\`${c.command}\``).join(', ')} measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`,
+          `Bench checks measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`,
         );
       }
       logs.push(result.log);

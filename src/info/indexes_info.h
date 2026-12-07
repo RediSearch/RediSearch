@@ -33,6 +33,7 @@ typedef struct {
   size_t min_mem;    // Memory used by the smallest (local) index
   size_t max_mem;    // Memory used by the largest (local) index
   uint64_t text_ram_metadata_bytes;
+  uint64_t tag_ram_metadata_bytes;
   VecSimMemoryBreakdown disk_vector_ram;
   bool has_disk_indexes;
 

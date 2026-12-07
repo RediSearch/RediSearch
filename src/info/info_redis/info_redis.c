@@ -154,6 +154,7 @@ void RS_moduleInfoFunc(RedisModuleInfoCtx *ctx, int for_crash_report) {
     RS_ASSERT(SearchDisk_IsInitialized());
     const IndexInfoTotals totals = {
         .text_ram_metadata_bytes = total_info.text_ram_metadata_bytes,
+        .tag_ram_metadata_bytes = total_info.tag_ram_metadata_bytes,
         .num_docs = total_info.total_num_docs_in_indexes,
         .vector_ram = total_info.disk_vector_ram,
         .has_disk_indexes = total_info.has_disk_indexes,
@@ -311,10 +312,8 @@ void AddToInfo_Indexes(RedisModuleInfoCtx *ctx, TotalIndexesInfo *total_info) {
                                     total_info->total_active_write_threads);
   RedisModule_InfoAddFieldDouble(ctx, "total_indexing_time",
                                  rs_wall_clock_convert_ns_to_ms_d(total_info->indexing_time));
-  if (!SearchDisk_IsEnabled()) {
-    RedisModule_InfoAddFieldULongLong(ctx, "total_num_docs_in_indexes",
-                                      total_info->total_num_docs_in_indexes);
-  }
+  RedisModule_InfoAddFieldULongLong(ctx, "total_num_docs_in_indexes",
+                                    total_info->total_num_docs_in_indexes);
   RedisModule_InfoAddFieldULongLong(ctx, "total_inverted_index_blocks",
                                     total_info->total_inverted_index_blocks);
 }
@@ -327,9 +326,7 @@ static inline void AddToInfo_IndexesEmpty(RedisModuleInfoCtx *ctx) {
   RedisModule_InfoAddFieldULongLong(ctx, "number_of_active_indexes_indexing", 0);
   RedisModule_InfoAddFieldULongLong(ctx, "total_active_write_threads", 0);
   RedisModule_InfoAddFieldDouble(ctx, "total_indexing_time", 0);
-  if (!SearchDisk_IsEnabled()) {
-    RedisModule_InfoAddFieldULongLong(ctx, "total_num_docs_in_indexes", 0);
-  }
+  RedisModule_InfoAddFieldULongLong(ctx, "total_num_docs_in_indexes", 0);
   RedisModule_InfoAddFieldULongLong(ctx, "total_inverted_index_blocks", 0);
 }
 

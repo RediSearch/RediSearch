@@ -17,8 +17,8 @@ use rqe_core::DocId;
 use std::ptr::NonNull;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     expiration_checker::NoOpChecker,
     profile_print::{ProfilePrint, ProfilePrintCtx},
 };
@@ -64,7 +64,7 @@ where
     <E as DecodedBy>::Decoder: DocIdsDecoder,
 {
     /// The `existingDocs` inverted index, freshly resolved from `spec`, or `None`
-    /// when the iterator must [abort](RQEValidateStatus::Aborted) — the garbage
+    /// when the iterator must [abort](ResumeOutcome::Aborted) — the garbage
     /// collector nulled it out after collecting all documents, or replaced it with
     /// a new allocation.
     ///
@@ -121,9 +121,20 @@ where
 
 impl<'index, E> RQEIterator<'index> for Wildcard<'index, E>
 where
-    E: DecodedBy + OpaqueEncoding<Storage = inverted_index::InvertedIndex<E>> + 'index,
+    E: DecodedBy + OpaqueEncoding<Storage = inverted_index::InvertedIndex<E>> + 'static,
     <E as DecodedBy>::Decoder: DocIdsDecoder,
 {
+    type Suspended = RawWildcard<'index, Suspended, E>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `RawWildcard` is a `#[repr(C)]` newtype whose only
+        // `Rf`-dependent field is the inner `RawInvIndIterator`, layout-identical
+        // across modes by invariant 1 on [`RawInvIndIterator`] (const proof
+        // there). `Box::from_raw` reuses the same heap allocation.
+        unsafe { Box::from_raw(raw as *mut RawWildcard<'index, Suspended, E>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.it.current()
@@ -163,27 +174,6 @@ where
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // The existingDocs encoding match is a structural invariant: the
-        // encoding is determined at index creation and cannot change.
-        let Some(ii) = self.resolve_live_index(spec) else {
-            return Ok(RQEValidateStatus::Aborted);
-        };
-
-        // `revalidate` reads the index's GC marker through the reader's pointer,
-        // which may not have survived a write to the index.
-        // SAFETY: 1. `points_to_ii` held. 2. `ii` was resolved just now, under the
-        // read lock `spec` witnesses. 3. The revalidation protocol only lets the
-        // index be written while the reader is parked across a lock release.
-        unsafe { self.it.reader.reseat_index(ii) };
-
-        self.it.revalidate(spec)
-    }
-
-    #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::InvIdxWildcard
     }
@@ -196,23 +186,6 @@ where
 impl<'query, Rf: Ref, E: DecodedBy + 'static, RA> ProfilePrint for RawWildcard<'query, Rf, E, RA> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         ctx.print_leaf(c"WILDCARD", map);
-    }
-}
-
-impl<'index, E> RQEIteratorBoxed<'index> for Wildcard<'index, E>
-where
-    E: DecodedBy + OpaqueEncoding<Storage = inverted_index::InvertedIndex<E>> + 'static,
-    <E as DecodedBy>::Decoder: DocIdsDecoder,
-{
-    type Suspended = RawWildcard<'index, Suspended, E>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `RawWildcard` is a `#[repr(C)]` newtype whose only
-        // `Rf`-dependent field is the inner `RawInvIndIterator`, layout-identical
-        // across modes by invariant 1 on [`RawInvIndIterator`] (const proof
-        // there). `Box::from_raw` reuses the same heap allocation.
-        unsafe { Box::from_raw(raw as *mut RawWildcard<'index, Suspended, E>) }
     }
 }
 
