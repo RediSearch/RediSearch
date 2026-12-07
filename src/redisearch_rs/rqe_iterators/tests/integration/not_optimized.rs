@@ -611,9 +611,6 @@ fn read_timeout_via_timeout_ctx() {
 
 /// Suspend/resume over a real wildcard inverted index, so a GC can move the
 /// wildcard; mock-only coverage is in `resume_over_mocks`.
-///
-/// `ContractChecker` does not implement suspend/resume, so the iterator is
-/// unwrapped across the cycle and re-wrapped to check the reads after it.
 #[cfg(not(miri))] // TestContext relies on ffi calls
 mod revalidate {
     use super::*;
@@ -767,14 +764,9 @@ mod revalidate {
         let original = it.last_doc_id();
 
         let guard = context.spec_read();
-        let mut it = ContractChecker::new(
-            revalidate_via_resume(
-                TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                &guard,
-            )
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
             .expect("resume failed")
-            .expect_ok(),
-        );
+            .expect_ok();
         assert_eq!(child_data.resume_count(), 1);
         assert_eq!(it.last_doc_id(), original);
         it.read().unwrap().unwrap();
@@ -790,14 +782,9 @@ mod revalidate {
         let original = it.last_doc_id();
 
         let guard = context.spec_read();
-        let mut it = ContractChecker::new(
-            revalidate_via_resume(
-                TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                &guard,
-            )
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
             .expect("resume failed")
-            .expect_ok(),
-        );
+            .expect_ok();
         assert_eq!(it.last_doc_id(), original);
         it.read().unwrap().unwrap();
     }
@@ -812,14 +799,9 @@ mod revalidate {
         let original = it.last_doc_id();
 
         let guard = context.spec_read();
-        let mut it = ContractChecker::new(
-            revalidate_via_resume(
-                TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                &guard,
-            )
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
             .expect("resume failed")
-            .expect_ok(),
-        );
+            .expect_ok();
         assert_eq!(child_data.resume_count(), 1);
         assert_eq!(it.last_doc_id(), original);
         it.read().unwrap().unwrap();
@@ -839,11 +821,8 @@ mod revalidate {
         context.spec_write().set_existing_docs_ptr(new_ii.cast());
 
         let guard = context.spec_read();
-        let outcome = revalidate_via_resume(
-            TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-            &guard,
-        )
-        .expect("resume failed");
+        let outcome =
+            revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard).expect("resume failed");
         assert!(matches!(outcome, ResumeOutcome::Aborted));
 
         context
@@ -868,14 +847,9 @@ mod revalidate {
         gc_document(&context, 1);
 
         let guard = context.spec_read();
-        let it = ContractChecker::new(
-            revalidate_via_resume(
-                TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                &guard,
-            )
+        let it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
             .expect("resume failed")
-            .expect_moved(),
-        );
+            .expect_moved();
         assert!(it.last_doc_id() > original);
     }
 
@@ -892,14 +866,9 @@ mod revalidate {
         gc_document(&context, 1);
 
         let guard = context.spec_read();
-        let it = ContractChecker::new(
-            revalidate_via_resume(
-                TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                &guard,
-            )
+        let it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
             .expect("resume failed")
-            .expect_moved(),
-        );
+            .expect_moved();
         assert!(it.last_doc_id() > original);
     }
 
@@ -916,14 +885,9 @@ mod revalidate {
         gc_document(&context, 1);
 
         let guard = context.spec_read();
-        let mut it = ContractChecker::new(
-            revalidate_via_resume(
-                TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                &guard,
-            )
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
             .expect("resume failed")
-            .expect_moved(),
-        );
+            .expect_moved();
         assert!(it.last_doc_id() > original);
         it.read().unwrap().unwrap();
     }
@@ -941,14 +905,9 @@ mod revalidate {
         gc_document(&context, 5);
 
         let guard = context.spec_read();
-        let mut it = ContractChecker::new(
-            revalidate_via_resume(
-                TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                &guard,
-            )
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
             .expect("resume failed")
-            .expect_moved(),
-        );
+            .expect_moved();
         assert!(!it.at_eof());
         assert_eq!(it.last_doc_id(), 15);
         it.read().unwrap().unwrap();
@@ -965,7 +924,8 @@ mod revalidate {
         let child = Mock::<1>::new([100]);
         let mut child_data = child.data();
         child_data.set_resume_result(MockResumeResult::Ok);
-        let mut it = NotOptimized::new(wcii, child, 200, 1.0, NoTimeoutChecker);
+        let mut it =
+            ContractChecker::new(NotOptimized::new(wcii, child, 200, 1.0, NoTimeoutChecker));
 
         let doc = it.read().unwrap().unwrap();
         assert_eq!(doc.doc_id, 1);
@@ -973,11 +933,9 @@ mod revalidate {
         gc_document(&context, 1);
 
         let guard = context.spec_read();
-        let it = ContractChecker::new(
-            revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
-                .expect("resume failed")
-                .expect_moved(),
-        );
+        let it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_moved();
         assert!(it.at_eof());
     }
 }
@@ -991,9 +949,7 @@ mod revalidate {
 mod resume_over_mocks {
     use super::*;
     use crate::utils::MockResumeResult;
-    use rqe_iterators::{
-        RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
-    };
+    use rqe_iterators::{RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator};
 
     /// The lock guard every test here resumes under.
     fn mock_context() -> rqe_iterators_test_utils::MockContext {
@@ -1272,8 +1228,8 @@ mod resume_over_mocks {
         it: Box<NotOptimized<'index, W, I, NoTimeoutChecker>>,
     ) -> Resumed
     where
-        W: RQEIteratorBoxed<'index>,
-        I: RQEIteratorBoxed<'index>,
+        W: RQEIterator<'index>,
+        I: RQEIterator<'index>,
     {
         let (outcome, active) = match it.suspend().resume(guard) {
             Ok(ResumeOutcome::Ok(active)) => (Outcome::Ok, active),
@@ -1281,7 +1237,7 @@ mod resume_over_mocks {
             Ok(ResumeOutcome::Aborted) => return Resumed::gone(Outcome::Aborted),
             Err(_) => return Resumed::gone(Outcome::Failed),
         };
-        let mut active = ContractChecker::new(active);
+        let mut active = ContractChecker::new(*active);
         let current = active.current().map(|r| r.doc_id);
         let mut tail = Vec::new();
         while let Some(doc) = active.read().expect("read failed") {

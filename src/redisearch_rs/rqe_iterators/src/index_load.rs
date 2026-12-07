@@ -26,8 +26,8 @@ use rlookup::{KeyHandleSlot, RLookupKey, RLookupKeyHandle};
 use rqe_core::DocId;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{
         ResumeSlotOutcome, assert_layout_compatible, finish_resume_in_place,
         resume_child_slot_in_place, suspend_child_slot_in_place,
@@ -156,6 +156,24 @@ fn attach<'index>(result: &mut RSIndexResult<'index>, key: *mut RLookupKey<'inde
 }
 
 impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for IndexLoad<'index, I> {
+    type Suspended = RawIndexLoad<'index, I::Suspended>;
+
+    /// Suspends the child in place and relabels the allocation, which must not
+    /// move: the C wrapper resumes into the allocation it suspended.
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        const { assert_layout_compatible::<Self, Self::Suspended>() };
+        let raw = Box::into_raw(self);
+        let child = raw.wrapping_byte_add(offset_of!(Self, child)).cast::<I>();
+        // SAFETY: `child` is the child field of the live allocation `raw`
+        // exclusively owns, which holds a valid `I`.
+        unsafe { suspend_child_slot_in_place(NonNull::new(child).expect("non-null field")) };
+        // SAFETY: `raw` came from `Box::into_raw`. With the child field holding
+        // an `I::Suspended` the allocation is a valid `Self::Suspended`: the
+        // other field does not depend on the mode, and the layout check above
+        // with `#[repr(C)]` puts both fields at the same offsets.
+        unsafe { Box::from_raw(raw.cast::<Self::Suspended>()) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.child.current()
@@ -253,26 +271,6 @@ impl<'index> ProfileChildren<'index> for IndexLoad<'index, CRQEIterator> {
             child: self.child.profile_children(),
             binding: self.binding,
         }
-    }
-}
-
-impl<'index, I: RQEIteratorBoxed<'index>> RQEIteratorBoxed<'index> for IndexLoad<'index, I> {
-    type Suspended = RawIndexLoad<'index, I::Suspended>;
-
-    /// Suspends the child in place and relabels the allocation, which must not
-    /// move: the C wrapper resumes into the allocation it suspended.
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        const { assert_layout_compatible::<Self, Self::Suspended>() };
-        let raw = Box::into_raw(self);
-        let child = raw.wrapping_byte_add(offset_of!(Self, child)).cast::<I>();
-        // SAFETY: `child` is the child field of the live allocation `raw`
-        // exclusively owns, which holds a valid `I`.
-        unsafe { suspend_child_slot_in_place(NonNull::new(child).expect("non-null field")) };
-        // SAFETY: `raw` came from `Box::into_raw`. With the child field holding
-        // an `I::Suspended` the allocation is a valid `Self::Suspended`: the
-        // other field does not depend on the mode, and the layout check above
-        // with `#[repr(C)]` puts both fields at the same offsets.
-        unsafe { Box::from_raw(raw.cast::<Self::Suspended>()) }
     }
 }
 

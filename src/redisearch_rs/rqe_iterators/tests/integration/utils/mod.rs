@@ -61,6 +61,16 @@ impl FieldMaskMock<'_> {
 }
 
 impl<'index> RQEIterator<'index> for FieldMaskMock<'index> {
+    type Suspended = FieldMaskMockSuspended<'index>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `FieldMaskMock<'index>` and `FieldMaskMockSuspended<'index>`
+        // have identical layout (proven below [`FieldMaskMockSuspended`]) and
+        // the same lifetime, and `Box::from_raw` reuses the same heap allocation.
+        unsafe { Box::from_raw(raw as *mut FieldMaskMockSuspended<'index>) }
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.next == past_end_cursor(self.doc_ids.len()) {
             return None;
@@ -155,18 +165,6 @@ const _: () = {
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
-
-impl<'index> rqe_iterators::RQEIteratorBoxed<'index> for FieldMaskMock<'index> {
-    type Suspended = FieldMaskMockSuspended<'index>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `FieldMaskMock<'index>` and `FieldMaskMockSuspended<'index>`
-        // have identical layout (proven above) and the same lifetime, and
-        // `Box::from_raw` reuses the same heap allocation.
-        unsafe { Box::from_raw(raw as *mut FieldMaskMockSuspended<'index>) }
-    }
-}
 
 impl<'query> rqe_iterators::RQESuspendedIterator<'query> for FieldMaskMockSuspended<'query> {
     type Resumed<'a>
