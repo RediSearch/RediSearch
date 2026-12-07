@@ -976,7 +976,7 @@ int SynDumpCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 }
 
 // AC_AdvanceIfMatch with the argument's length checked: strcasecmp stops at a NUL byte, which
-// would let "GC\0junk" through as GC.
+// would let "CONFIG\0junk" through as CONFIG.
 static bool advanceIfKeyword(ArgsCursor *ac, const char *keyword) {
   const char *arg;
   size_t len;
@@ -987,29 +987,29 @@ static bool advanceIfKeyword(ArgsCursor *ac, const char *keyword) {
   return true;
 }
 
-// FT.ALTER <index> GC SET <settings>, with `ac` past GC. Replicated as _FT._ALTERIFNX like
-// SCHEMA ADD; applying it again, or DEFAULT again, leaves the same overrides, so it needs no
-// IFNX probe.
-static int alterIndexGCSettings(RedisModuleCtx *ctx, RedisModuleString **argv, int argc,
-                                ArgsCursor *ac, IndexSpec *sp) {
+// FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> ..., with `ac` past CONFIG. Replicated as
+// _FT._ALTERIFNX like SCHEMA ADD; applying it again, or DEFAULT again, leaves the same values,
+// so it needs no IFNX probe.
+static int alterIndexConfig(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, ArgsCursor *ac,
+                            IndexSpec *sp) {
   if (!advanceIfKeyword(ac, "SET")) {
-    return RedisModule_ReplyWithError(ctx, "GC must be followed by SET");
+    return RedisModule_ReplyWithError(ctx, "CONFIG must be followed by SET");
   }
   if (sp->flags & Index_Temporary) {
-    return RedisModule_ReplyWithError(ctx, "GC settings are not supported on TEMPORARY indexes");
+    return RedisModule_ReplyWithError(ctx, "CONFIG SET is not supported on TEMPORARY indexes");
   }
   QueryError status = QueryError_Default();
   bool setsRunInterval = false;
   if (IndexGCSettings_ParseSet(ac, &sp->gcSettings, &setsRunInterval, &status) != REDISMODULE_OK) {
     return QueryError_ReplyAndClear(ctx, &status);
   }
-  // A node started with search-no-gc has no GC context; it keeps the override for when the
-  // index reaches a node that collects.
+  // A node started with search-no-gc has no GC context; it keeps the value for when the index
+  // reaches a node that collects.
   if (setsRunInterval) {
     GCContext_OnIntervalChanged(sp->gc);
   }
 
-  RedisModule_Log(ctx, "notice", "Successfully altered GC settings of index %s",
+  RedisModule_Log(ctx, "notice", "Successfully altered the config of index %s",
                   IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
   RedisModule_Replicate(ctx, CMD_FOR_COORDINATOR(RS_ALTER_IF_NX_CMD), "v", argv + 1,
                         (size_t)argc - 1);
@@ -1047,15 +1047,15 @@ static int AlterIndexInternalCommand(RedisModuleCtx *ctx, RedisModuleString **ar
   }
 
   // Before the IFNX probe below, which reads the next word as a field name.
-  if (advanceIfKeyword(&ac, "GC")) {
+  if (advanceIfKeyword(&ac, "CONFIG")) {
     if (!initialScan) {
-      return RedisModule_ReplyWithError(ctx, SPEC_SKIPINITIALSCAN_STR " does not apply to GC");
+      return RedisModule_ReplyWithError(ctx, SPEC_SKIPINITIALSCAN_STR " does not apply to CONFIG");
     }
-    return alterIndexGCSettings(ctx, argv, argc, &ac, sp);
+    return alterIndexConfig(ctx, argv, argc, &ac, sp);
   }
 
   if (!AC_AdvanceIfMatch(&ac, "SCHEMA")) {
-    return RedisModule_ReplyWithError(ctx, "ALTER must be followed by SCHEMA or GC");
+    return RedisModule_ReplyWithError(ctx, "ALTER must be followed by SCHEMA or CONFIG");
   }
 
   if (!AC_AdvanceIfMatch(&ac, "ADD")) {

@@ -247,16 +247,6 @@ static GCTimerPlan nextTimerCb(void *ctx) {
   return (GCTimerPlan){.kind = GC_TIMER_RUN_INTERVAL, .intervalMs = GC_IntervalSecToMs(sec)};
 }
 
-static bool indexExistsCb(void *ctx) {
-  const DiskGC *gc = ctx;
-  StrongRef ref = WeakRef_Promote(gc->index);
-  if (!StrongRef_Get(ref)) {
-    return false;
-  }
-  StrongRef_Release(ref);
-  return true;
-}
-
 DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   RS_LOG_ASSERT(SearchDisk_IsEnabled(), "Disk GC is not enabled");
   RS_LOG_ASSERT(SearchDisk_IsInitialized(), "Search Disk is not initialized");
@@ -281,7 +271,6 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   callbacks->renderStats = statsCb;
   callbacks->renderStatsForInfo = statsForInfoCb;
   callbacks->nextTimer = nextTimerCb;
-  callbacks->indexExists = indexExistsCb;
   callbacks->onDelete = deleteCb;
   callbacks->onWrite = writeCb;
   callbacks->onUpdate = updateCb;
