@@ -139,6 +139,15 @@ test('an amendment is held to the pure-crate rule only for the contract items it
     check(plan, before).then((e) => e.filter((x) => x.startsWith('contract')));
   assert.deepEqual(await contract(recorded, recorded), []);
   assert.equal((await contract(recorded)).length, 1);
+  // Moving the crate the Rust stage writes re-checks kept items: their tests may be outside it.
+  const pure = { behavior: 'pure', tests: [{ path: 'a/t.txt', name: 'pins', stage: 'a' }] };
+  const before = { ...p, contract: [pure] };
+  const moved = { ...before, stages: { ...p.stages, a: { ...p.stages.a, paths: ['a/new/'] } } };
+  assert.deepEqual(await contract(moved, before), [
+    'contract[0] needs a test cited at a in the pure crate it writes: the pure crate implements ' +
+      `every behavior and the FFI crate may only ${FFI_DUTIES}; set boundary, with the reason, ` +
+      'only when the C ABI alone can observe it',
+  ]);
   const changed = { ...kept, behavior: 'changed' };
   assert.deepEqual(
     (await contract({ ...p, contract: [kept, changed] }, recorded)).map((e) => e.split(':')[0]),

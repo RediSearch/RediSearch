@@ -21546,11 +21546,13 @@ async function checkPortPlan(plan, stages, o) {
     }
     // The stage before the swap writes the Rust; the swap only exports it. A behavior is therefore
     // implemented, and tested, in the pure crate that stage writes, unless only the C ABI can
-    // observe it. Items an amendment leaves unchanged were admitted under the rules of their time.
+    // observe it. Items an amendment leaves unchanged were admitted under the rules of their time,
+    // unless it moves the crate the Rust stage writes, which their tests may no longer be in.
     const rust = stages.at(-2)?.name;
     const rustPaths = (rust && plan.stages[rust]?.paths) || [];
+    const sameCrate = rust !== undefined && isDeepStrictEqual(o.recorded?.stages?.[rust]?.paths, rustPaths);
     for (const [i, c] of (plan.contract ?? []).entries()) {
-        if (!rust || o.recorded?.contract?.some((r) => isDeepStrictEqual(r, c)))
+        if (!rust || (sameCrate && o.recorded?.contract?.some((r) => isDeepStrictEqual(r, c))))
             continue;
         if (c?.boundary !== undefined) {
             if (!nonblank(c.boundary))
