@@ -177,7 +177,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   });
 
   /** Initial plans and amendments pass the same local, remote and project checks. */
-  async function checkPlan(plan: Plan<X>, fresh: boolean): Promise<string> {
+  async function checkPlan(plan: Plan<X>, fresh: boolean, recorded?: Plan<X>): Promise<string> {
     const errors = validatePlan(plan, profile);
     if (errors.length) throw new Error(errors.join('\n'));
     inStageOrder(plan);
@@ -189,7 +189,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       })),
     );
     const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-    errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+    errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base, recorded })) ?? []));
     if (errors.length) throw new Error(errors.join('\n'));
     return base;
   }
@@ -285,7 +285,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             ...(header ?? oldHeader),
             stages: { ...oldStages, ...replacements },
           } as Plan<X>;
-          const base = await checkPlan(plan, false);
+          const base = await checkPlan(plan, false, job.plan);
           const where = (p: Plan) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
           if (Object.keys(job.prs).length && hash(where(job.plan)) !== hash(where(plan)))
             throw new Error(

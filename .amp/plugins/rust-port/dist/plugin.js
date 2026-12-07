@@ -20197,7 +20197,7 @@ function engine(o) {
         saved: (state) => o.saved?.(summary(state)),
     });
     /** Initial plans and amendments pass the same local, remote and project checks. */
-    async function checkPlan(plan, fresh) {
+    async function checkPlan(plan, fresh, recorded) {
         const errors = validatePlan(plan, profile);
         if (errors.length)
             throw new Error(errors.join('\n'));
@@ -20208,7 +20208,7 @@ function engine(o) {
             fresh,
         })));
         const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-        errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+        errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base, recorded })) ?? []));
         if (errors.length)
             throw new Error(errors.join('\n'));
         return base;
@@ -20295,7 +20295,7 @@ function engine(o) {
                     ...(header ?? oldHeader),
                     stages: { ...oldStages, ...replacements },
                 };
-                const base = await checkPlan(plan, false);
+                const base = await checkPlan(plan, false, job.plan);
                 const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
                 if (Object.keys(job.prs).length && hash(where(job.plan)) !== hash(where(plan)))
                     throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
@@ -21479,6 +21479,10 @@ function rustHouseRules(layout) {
 /** What a port of a C module to Rust adds: plan fields, the swap's completeness, its reviewers. */
 const SOURCES = /\.(c|h|cpp|cc|hpp|rs)$/;
 const C_TESTS = /\.(c|cpp|cc)$/;
+/** What a port's FFI crate may do; anything else is behavior, which belongs in the pure crate. */
+const FFI_DUTIES = 'convert between C and Rust types, errors and status codes included, check pointers, read ' +
+    'globals and configuration to pass them as arguments, own and free resources, hold a ' +
+    'pure-crate value between callbacks, and write outputs';
 /**
  * Functions a C header declares: a name with a return type before it, either type words or a
  * macro call on the same line such as `arrayof(char**)`. Column-zero macro calls such as
@@ -21540,19 +21544,25 @@ async function checkPortPlan(plan, stages, o) {
             errors.push(`replacedTests[${i}]: ${swap} may not change ${r.path}; add it to its paths`);
     }
     // The stage before the swap writes the Rust; the swap only exports it. A behavior is therefore
-    // implemented, and tested, in the pure crate by then, unless only the C ABI can observe it.
-    const rust = stages.at(-2).name;
-    const beforeSwap = stages.slice(0, -1).map((s) => s.name);
+    // implemented, and tested, in the pure crate that stage writes, unless only the C ABI can
+    // observe it. Items an amendment leaves unchanged were admitted under the rules of their time.
+    const rust = stages.at(-2)?.name;
+    const rustPaths = (rust && plan.stages[rust]?.paths) || [];
     for (const [i, c] of (plan.contract ?? []).entries()) {
+        if (!rust || o.recorded?.contract?.some((r) => isDeepStrictEqual(r, c)))
+            continue;
         if (c?.boundary !== undefined) {
             if (!nonblank(c.boundary))
                 errors.push(`contract[${i}] boundary needs the reason only the C ABI can observe it`);
             continue;
         }
-        if (!c?.tests?.some((t) => o.layout.isPure(t?.path ?? '') && beforeSwap.includes(t.stage)))
-            errors.push(`contract[${i}] needs a test of the pure crate cited at ${rust} or earlier: the pure ` +
-                'crate implements every behavior and the FFI crate only converts, owns and forwards; ' +
-                'set boundary, with the reason, only when the C ABI alone can observe it');
+        const inPureCrate = (t) => t?.stage === rust &&
+            o.layout.isPure(t.path ?? '') &&
+            !filesOutside([t.path], rustPaths).length;
+        if (!c?.tests?.some(inPureCrate))
+            errors.push(`contract[${i}] needs a test cited at ${rust} in the pure crate it writes: the pure ` +
+                `crate implements every behavior and the FFI crate may only ${FFI_DUTIES}; set ` +
+                'boundary, with the reason, only when the C ABI alone can observe it');
     }
     for (const t of cited.filter((t) => namedForArtifact(t.name)))
         errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
@@ -21797,20 +21807,17 @@ line of the rule a finding breaks, in ${ruleFiles}. Matters of taste cite no rul
 A property test must state an invariant the implementation does not spell out, such as a round
 trip, an ordering, or agreement with a simpler model. One that restates the implementation's
 expression proves nothing: give it a deletion patch.
-In the FFI crate, every branch, loop or computed value that does more than convert types, check a
-pointer, own or free a resource, or write an output is behavior in the wrong crate: name the
-pure-crate function it belongs in. FFI tests that assert such behavior through the C callbacks
-move with it.`,
+The FFI crate may only ${FFI_DUTIES}. Any other branch, loop or computed value there is behavior
+in the wrong crate: name the pure-crate function it belongs in. FFI tests that assert such
+behavior through the C callbacks move with it.`,
         plan: `Challenge where the code will live:
 - Benchmarks, tests and production use one reusable, safe implementation. A benchmark or test
   that sets up the C or a foreign resource by hand, with its own unsafe calls, duplicates what
   production needs and leaves the production path untested: a finding.
 - Behavior lives in the pure crate. For each contract item, name the pure-crate function that
-  implements it. The FFI crate may only convert between C and Rust types, read globals and
-  configuration to pass them as arguments, own and free resources, and write outputs. A plan that
-  gives the FFI crate a decision on options, thresholds or data, state such as counters or
-  cursors beyond holding a pure-crate value between callbacks, or calls into another crate's
-  logic, is a finding, even when \`structure\` or \`interfaces\` assigns it there. So is a
+  implements it. The FFI crate may only ${FFI_DUTIES}. A plan that gives the FFI crate a decision
+  on options, thresholds or data, other state such as counters or cursors, or calls into another
+  crate's logic, is a finding, even when \`structure\` or \`interfaces\` assigns it there. So is a
   \`boundary\` contract item whose behavior a pure-crate test could observe.
 - Creating, calling and releasing C lives in one safe wrapper at the C boundary. Moving ownership
   into the pure crate, or a trait with a single implementation standing in for a backend, is a

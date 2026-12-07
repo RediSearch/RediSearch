@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import {
   checkPortPlan,
   cTests,
+  FFI_DUTIES,
   describePortPlan,
   headerFunctions,
   type PortPlan,
@@ -65,18 +66,19 @@ const vcs = {
     path === 'geo.h' ? 'void Geo_Free(void);' : 'TEST_F(GeoTest, units) { radius(); }',
   listFiles: async () => [],
 } as unknown as Vcs;
-/** The fake plan's stages are `a`, writing the Rust, then `b`, the swap; `a/` is pure. */
-const layout = { isPure: (path: string) => path.startsWith('a/') };
+/** The fake plan's stages are `a`, writing the Rust in `a/`, then `b`, the swap in `b/`. */
+const layout = { isPure: (path: string) => !path.startsWith('b/') };
+const check = (plan: Plan<PortPlan>, recorded?: Plan<PortPlan>) =>
+  checkPortPlan(plan, profile.stages, {
+    root: '.',
+    vcs,
+    base: 'base',
+    workspace: 'missing',
+    layout,
+    recorded,
+  });
 const errors = async (field: 'symbols' | 'replacedTests' | 'contract', value: unknown) =>
-  (
-    await checkPortPlan({ ...p, [field]: value } as Plan<PortPlan>, profile.stages, {
-      root: '.',
-      vcs,
-      base: 'base',
-      workspace: 'missing',
-      layout,
-    })
-  ).filter((e) => e.startsWith(field));
+  (await check({ ...p, [field]: value } as Plan<PortPlan>)).filter((e) => e.startsWith(field));
 
 test('every declared function needs a replacement or an explicit retirement reason', async () => {
   assert.deepEqual(await errors('symbols', [retired]), []);
@@ -95,15 +97,25 @@ test('every declared function needs a replacement or an explicit retirement reas
   ]);
 });
 
-test('contract behavior is tested in the pure crate before the swap unless only the ABI shows it', async () => {
+test('contract behavior is tested in the pure crate the Rust stage writes, unless only the ABI shows it', async () => {
   const pure = { path: 'a/t.txt', name: 'pins', stage: 'a' };
   const missing = [
-    'contract[0] needs a test of the pure crate cited at a or earlier: the pure crate ' +
-      'implements every behavior and the FFI crate only converts, owns and forwards; set ' +
-      'boundary, with the reason, only when the C ABI alone can observe it',
+    'contract[0] needs a test cited at a in the pure crate it writes: the pure crate implements ' +
+      `every behavior and the FFI crate may only ${FFI_DUTIES}; set boundary, with the reason, ` +
+      'only when the C ABI alone can observe it',
   ];
-  assert.deepEqual(await errors('contract', [{ behavior: 'b', tests: [pure] }]), []);
-  for (const tests of [[{ ...pure, stage: 'b' }], [{ ...pure, path: 'b/ffi.rs' }]])
+  for (const tests of [[pure], [{ ...pure, path: 'b/ffi.rs', stage: 'b' }, pure]])
+    assert.deepEqual(
+      await errors('contract', [{ behavior: 'b', tests }]),
+      [],
+      JSON.stringify(tests),
+    );
+  for (const tests of [
+    [{ ...pure, stage: 'b' }],
+    [{ ...pure, path: 'b/ffi.rs' }],
+    // Pure, but another crate than the one the Rust stage writes.
+    [{ ...pure, path: 'c/other.rs' }],
+  ])
     assert.deepEqual(
       await errors('contract', [{ behavior: 'b', tests }]),
       missing,
@@ -114,9 +126,24 @@ test('contract behavior is tested in the pure crate before the swap unless only 
     await errors('contract', [{ behavior: 'b', tests: ffi, boundary: 'C frees the token.' }]),
     [],
   );
-  assert.deepEqual(await errors('contract', [{ behavior: 'b', tests: ffi, boundary: ' ' }]), [
-    'contract[0] boundary needs the reason only the C ABI can observe it',
-  ]);
+  for (const boundary of [' ', null, true])
+    assert.deepEqual(await errors('contract', [{ behavior: 'b', tests: ffi, boundary }]), [
+      'contract[0] boundary needs the reason only the C ABI can observe it',
+    ]);
+});
+
+test('an amendment is held to the pure-crate rule only for the contract items it changes', async () => {
+  const kept = { behavior: 'kept', tests: [{ path: 'b/ffi.rs', name: 'frees', stage: 'b' }] };
+  const recorded = { ...p, contract: [kept] };
+  const contract = (plan: Plan<PortPlan>, before?: Plan<PortPlan>) =>
+    check(plan, before).then((e) => e.filter((x) => x.startsWith('contract')));
+  assert.deepEqual(await contract(recorded, recorded), []);
+  assert.equal((await contract(recorded)).length, 1);
+  const changed = { ...kept, behavior: 'changed' };
+  assert.deepEqual(
+    (await contract({ ...p, contract: [kept, changed] }, recorded)).map((e) => e.split(':')[0]),
+    ['contract[1] needs a test cited at a in the pure crate it writes'],
+  );
 });
 
 test('a replaced C test is on the base branch, in the swap paths, and covered by a cited test', async () => {

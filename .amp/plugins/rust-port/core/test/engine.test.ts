@@ -16,6 +16,7 @@ import { engine } from '../engine.ts';
 import { evidenceFor, hash, isAdmitted, type State } from '../job.ts';
 import { measureSize } from '../size.ts';
 import type { Host, Profile } from '../ports.ts';
+import type { Plan } from '../plan.ts';
 import { fakeForge, fakeHost, plan, profile } from './fakes.ts';
 
 const WORKER = 'T-worker';
@@ -27,6 +28,7 @@ async function setup(
   planned: typeof plan = plan,
   reviewers: Profile['reviewers'] = profile.reviewers,
   stages = profile.stages,
+  checkPlan?: Profile['checkPlan'],
 ) {
   const root = await mkdtemp(join(tmpdir(), 'engine-'));
   const dir = await mkdtemp(join(tmpdir(), 'engine-state-'));
@@ -48,7 +50,13 @@ async function setup(
   await sh(['checkout', '-q', '-b', 'work']);
   const { forge, published, linked, feedback, remotes } = fakeForge();
   const port = engine({
-    ...{ root, dir, profile: { ...profile, stages, judges, reviewers }, host, vcs: gitVcs(root) },
+    ...{
+      root,
+      dir,
+      profile: { ...profile, stages, judges, reviewers, checkPlan },
+      host,
+      vcs: gitVcs(root),
+    },
     forge: () => forge,
     log: () => {},
     disposed: new AbortController().signal,
@@ -397,6 +405,24 @@ for (const [part, survives] of [
     }
   });
 }
+
+test('the profile checks a new plan alone and an amendment against the plan it replaces', async () => {
+  const seen: (Plan | undefined)[] = [];
+  const { run } = await setup(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_, o) => {
+      seen.push(o.recorded);
+      return [];
+    },
+  );
+  const { stages: _, ...header } = plan;
+  await run('amend', { reason: 'Clarify', header: { ...header, structure: 'amended' } });
+  assert.deepEqual(seen, [undefined, plan]);
+});
 
 test('amend replaces whole parts, rejects malformed changes, and fixes publication identity', async () => {
   const { run, commit, state } = await setup();
