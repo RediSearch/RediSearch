@@ -234,6 +234,18 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.index.prefer_adhoc(subset_size, k, initial_check)
     }
 
+    fn use_tuned_ram_policy(&self, index_size: usize) -> bool {
+        self.fixed_batch_size == 0
+            && (750_001..=1_250_000).contains(&index_size)
+            && self.index.is_small_ram_hnsw_policy_shape()
+    }
+
+    /// A moderate-size union can try BATCHES while retaining AUTO's fallback.
+    pub(crate) fn try_union_batch_first(&self, subset_size: usize, index_size: usize) -> bool {
+        (0.08..=0.12).contains(&(subset_size as f32 / index_size as f32))
+            && self.use_tuned_ram_policy(index_size)
+    }
+
     /// The hybrid search policy the user pinned explicitly via the
     /// `HYBRID_POLICY` query attribute, or [`VecSearchMode_EMPTY_MODE`] when no
     /// policy was given and the mode is left to the cost heuristic.
@@ -594,7 +606,14 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         }
 
         let prefer_adhoc = self.index.prefer_adhoc(self.child_num_estimated, k, false);
-        if prefer_adhoc {
+        // Switch sooner only for an initially broad filter whose live estimate has fallen sharply.
+        let switch_earlier = !prefer_adhoc && k == 100 && {
+            let size = self.index_size();
+            self.use_tuned_ram_policy(size)
+                && (0.70..=0.80).contains(&(self.initial_child_num_estimated as f32 / size as f32))
+                && self.child_num_estimated as f32 / size as f32 <= 0.20
+        };
+        if prefer_adhoc || switch_earlier {
             BatchStrategy::SwitchToAdhoc
         } else {
             BatchStrategy::Continue

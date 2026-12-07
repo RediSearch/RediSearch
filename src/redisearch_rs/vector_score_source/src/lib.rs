@@ -136,8 +136,14 @@ where
     } else if requested == VecSearchMode_HYBRID_BATCHES {
         TopKMode::ForcedBatches
     } else {
-        let child_est = child.num_estimated().min(source.index_size());
-        if source.prefer_adhoc(child_est, k.get(), true) {
+        let index_size = source.index_size();
+        let child_est = child.num_estimated().min(index_size);
+        let stock_prefers_adhoc = source.prefer_adhoc(child_est, k.get(), true);
+        let try_union_batch = stock_prefers_adhoc
+            && k.get() == 50
+            && child.type_() == rqe_iterators::IteratorType::Union
+            && source.try_union_batch_first(child_est, index_size);
+        if stock_prefers_adhoc && !try_union_batch {
             TopKMode::AdhocBF
         } else {
             TopKMode::Batches

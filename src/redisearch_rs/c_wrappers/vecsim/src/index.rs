@@ -165,6 +165,18 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.isDisk
     }
 
+    /// Whether this is a single-vector FLOAT32 RAM cosine HNSW index of dimension 128.
+    pub fn is_small_ram_hnsw_policy_shape(&self) -> bool {
+        // SAFETY: `self.inner` upholds the pointer invariant.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        !info.isDisk
+            && !info.isMulti
+            && info.algo == ffi::VecSimAlgo_VecSimAlgo_HNSWLIB
+            && info.metric == VecSimMetric_VecSimMetric_Cosine
+            && info.type_ == VecSimType_VecSimType_FLOAT32
+            && info.dim == 128
+    }
+
     /// Whether the disk-HNSW query in `params` requests reranking of the
     /// adhoc-BF top-k with exact distances, or `None` if this is not a disk
     /// index.
