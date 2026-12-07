@@ -393,6 +393,19 @@ pub struct TermScoringContext {
     pub avg_doc_len: f64,
 }
 
+impl TermScoringContext {
+    /// The context for an index without score skipping, whose term iterators read only the
+    /// weight, so the scoring inputs are left unset.
+    pub const fn weight_only(weight: f64) -> Self {
+        Self {
+            scorer: None,
+            idf: 0.0,
+            weight,
+            avg_doc_len: 0.0,
+        }
+    }
+}
+
 /// Global holder for APIs to get iterators for SearchEnterprise. This allows `rqe_iterators`
 /// to get access to iterators it does not know about.
 pub static SEARCH_ENTERPRISE_ITERATORS: OnceLock<Box<dyn SearchEnterpriseIterators>> =
