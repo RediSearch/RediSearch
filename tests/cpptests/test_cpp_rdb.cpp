@@ -2144,8 +2144,9 @@ GCSpecPtr loadGCSpec(RedisModuleIO *io, int encver = INDEX_CURRENT_VERSION) {
 }
 
 void expectUnset(const IndexGCSettings &s) {
-  EXPECT_FALSE(s.runIntervalSec.isSet);
-  EXPECT_FALSE(s.cleanThreshold.isSet);
+  for (size_t key = 0; key < INDEX_GC_SETTINGS_COUNT; ++key) {
+    EXPECT_FALSE(s.overrides[key].isSet) << IndexGCSettings_Def((IndexGCSettingKey)key)->name;
+  }
 }
 
 void expectSame(const IndexGCOverride &expected, const IndexGCOverride &actual) {
@@ -2153,47 +2154,68 @@ void expectSame(const IndexGCOverride &expected, const IndexGCOverride &actual) 
   if (expected.isSet) EXPECT_EQ(expected.value, actual.value);
 }
 
+void expectSame(const IndexGCSettings &expected, const IndexGCSettings &actual) {
+  for (size_t key = 0; key < INDEX_GC_SETTINGS_COUNT; ++key) {
+    SCOPED_TRACE(IndexGCSettings_Def((IndexGCSettingKey)key)->name);
+    expectSame(expected.overrides[key], actual.overrides[key]);
+  }
+}
+
+// Settings with only `values` set, as {key, value} pairs.
+IndexGCSettings gcSettingsWith(std::initializer_list<std::pair<IndexGCSettingKey, size_t>> values) {
+  IndexGCSettings s;
+  IndexGCSettings_Init(&s);
+  for (const auto &[key, value] : values) {
+    s.overrides[key] = {true, value};
+  }
+  return s;
+}
+
 }  // namespace
 
 TEST_F(RdbMockTest, testGCSettingsRoundTrip) {
-  const IndexGCOverride unset = {false, 0};
-  const struct {
-    const char *what;
-    IndexGCOverride interval, threshold;
-  } cases[] = {
-      {"none", unset, unset},
-      {"interval", {true, 100}, unset},
-      {"threshold", unset, {true, 500}},
-      {"both", {true, 100}, {true, 500}},
-      {"threshold 0", unset, {true, 0}},
-      {"largest values", {true, (size_t)GC_MAX_INTERVAL_SEC}, {true, (size_t)LLONG_MAX}},
+  struct Case {
+    std::string what;
+    IndexGCSettings settings;
   };
+  std::vector<Case> cases = {
+      {"none", gcSettingsWith({})},
+      {"threshold 0", gcSettingsWith({{INDEX_GC_THREAD_CLEAN_THRESHOLD, 0}})},
+      {"both policies' names", gcSettingsWith({{INDEX_GC_FORK_RUN_INTERVAL, 100},
+                                               {INDEX_GC_FORK_CLEAN_THRESHOLD, 500},
+                                               {INDEX_GC_THREAD_RUN_INTERVAL, 3},
+                                               {INDEX_GC_THREAD_CLEAN_THRESHOLD, 0}})},
+  };
+  for (size_t key = 0; key < INDEX_GC_SETTINGS_COUNT; ++key) {
+    const IndexGCSettingDef *def = IndexGCSettings_Def((IndexGCSettingKey)key);
+    cases.push_back(
+        {std::string(def->name) + " alone", gcSettingsWith({{(IndexGCSettingKey)key, 7}})});
+    cases.push_back({std::string(def->name) + " at its largest",
+                     gcSettingsWith({{(IndexGCSettingKey)key, def->max}})});
+  }
   for (const auto &c : cases) {
     SCOPED_TRACE(c.what);
     GCSpecPtr sp = parseGCSpec("gc_settings_round_trip");
-    sp->gcSettings.runIntervalSec = c.interval;
-    sp->gcSettings.cleanThreshold = c.threshold;
+    sp->gcSettings = c.settings;
     GCIOPtr io = saveGCSpec(sp.get());
 
     GCSpecPtr loaded = loadGCSpec(io.get());
     ASSERT_NE(loaded, nullptr);
     EXPECT_EQ(io->read_pos, io->buffer.size());
-    expectSame(c.interval, loaded->gcSettings.runIntervalSec);
-    expectSame(c.threshold, loaded->gcSettings.cleanThreshold);
+    expectSame(c.settings, loaded->gcSettings);
   }
 }
 
 TEST_F(RdbMockTest, testGCSettingsRoundTripWithoutGCContext) {
   GCSpecPtr sp = parseGCSpec("gc_settings_no_gc");
   ASSERT_EQ(sp->gc, nullptr);  // the parser builds the spec only; nothing started its GC
-  sp->gcSettings.runIntervalSec = {true, 7};
-  sp->gcSettings.cleanThreshold = {true, 0};
+  sp->gcSettings =
+      gcSettingsWith({{INDEX_GC_FORK_RUN_INTERVAL, 7}, {INDEX_GC_THREAD_CLEAN_THRESHOLD, 0}});
   GCIOPtr io = saveGCSpec(sp.get());
 
   GCSpecPtr loaded = loadGCSpec(io.get());
   ASSERT_NE(loaded, nullptr);
-  expectSame({true, 7}, loaded->gcSettings.runIntervalSec);
-  expectSame({true, 0}, loaded->gcSettings.cleanThreshold);
+  expectSame(sp->gcSettings, loaded->gcSettings);
 }
 
 TEST_F(RdbMockTest, testGCSettingsAbsentBeforeTheirEncoding) {
@@ -2229,12 +2251,42 @@ std::string numericGCValue(uint64_t value) {
 
 }  // namespace
 
+// The ids are the persisted format, so they are spelled out rather than read from the table.
+TEST_F(RdbMockTest, testGCSettingsLoadEachId) {
+  const struct {
+    uint64_t id;
+    IndexGCSettingKey key;
+  } ids[] = {
+      {1, INDEX_GC_FORK_RUN_INTERVAL},
+      {2, INDEX_GC_FORK_CLEAN_THRESHOLD},
+      {3, INDEX_GC_THREAD_RUN_INTERVAL},
+      {4, INDEX_GC_THREAD_CLEAN_THRESHOLD},
+  };
+  for (const auto &[id, key] : ids) {
+    SCOPED_TRACE(id);
+    GCIOPtr io = saveGCSpecWithoutBlock("gc_settings_each_id");
+    RMCK_SaveUnsigned(io.get(), 1);
+    saveRawGCSetting(io.get(), id, numericGCValue(11));
+    GCSpecPtr loaded = loadGCSpec(io.get());
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(io->read_pos, io->buffer.size());
+    expectSame(gcSettingsWith({{key, 11}}), loaded->gcSettings);
+
+    // And a save writes the same id back.
+    GCIOPtr block(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+    IndexGCSettings_RdbSave(block.get(), &loaded->gcSettings);
+    block->read_pos = 0;
+    EXPECT_EQ(RMCK_LoadUnsigned(block.get()), 1u);  // the count
+    EXPECT_EQ(RMCK_LoadUnsigned(block.get()), id);
+  }
+}
+
 TEST_F(RdbMockTest, testGCSettingsUnknownIdIsSkipped) {
   GCIOPtr io = saveGCSpecWithoutBlock("gc_settings_unknown_id");
   RMCK_SaveUnsigned(io.get(), 4);
   // Settings from a later version, whose values are not one unsigned number.
   saveRawGCSetting(io.get(), 99, "FORK");
-  saveRawGCSetting(io.get(), INDEX_GC_SETTING_RUN_INTERVAL, numericGCValue(50));
+  saveRawGCSetting(io.get(), 3, numericGCValue(50));       // search-thread-gc-run-interval
   saveRawGCSetting(io.get(), 0, std::string(20, '\x7f'));  // 0 is never assigned either
   saveRawGCSetting(io.get(), 100, "");
 
@@ -2242,8 +2294,7 @@ TEST_F(RdbMockTest, testGCSettingsUnknownIdIsSkipped) {
   IndexGCSettings_ReportSkipped();
   ASSERT_NE(loaded, nullptr);
   EXPECT_EQ(io->read_pos, io->buffer.size());
-  expectSame({true, 50}, loaded->gcSettings.runIntervalSec);
-  EXPECT_FALSE(loaded->gcSettings.cleanThreshold.isSet);
+  expectSame(gcSettingsWith({{INDEX_GC_THREAD_RUN_INTERVAL, 50}}), loaded->gcSettings);
 }
 
 TEST_F(RdbMockTest, testGCSettingsUnknownIdsAreReportedOncePerLoad) {
@@ -2281,32 +2332,28 @@ TEST_F(RdbMockTest, testGCSettingsUnknownIdsAreReportedOncePerLoad) {
 TEST_F(RdbMockTest, testGCSettingsBlockValidation) {
   const uint64_t tooLarge = (uint64_t)LLONG_MAX + 1;
   const std::string runInterval5 = numericGCValue(5);
+  // Persisted ids: 1 and 2 are the fork run interval and threshold, 3 and 4 THREAD's.
   const struct {
     const char *what;
     std::vector<std::pair<uint64_t, std::string>> pairs;
     bool loads;
   } cases[] = {
-      {"run interval 1", {{INDEX_GC_SETTING_RUN_INTERVAL, numericGCValue(1)}}, true},
-      {"run interval 0", {{INDEX_GC_SETTING_RUN_INTERVAL, numericGCValue(0)}}, false},
-      {"run interval above GC_MAX_INTERVAL_SEC",
-       {{INDEX_GC_SETTING_RUN_INTERVAL, numericGCValue(GC_MAX_INTERVAL_SEC + 1)}},
+      {"run intervals of 1", {{1, numericGCValue(1)}, {3, numericGCValue(1)}}, true},
+      {"fork run interval 0", {{1, numericGCValue(0)}}, false},
+      {"thread run interval 0", {{3, numericGCValue(0)}}, false},
+      {"fork run interval above GC_MAX_INTERVAL_SEC",
+       {{1, numericGCValue(GC_MAX_INTERVAL_SEC + 1)}},
+       true},
+      {"thread run interval above its maximum",
+       {{3, numericGCValue(MAX_THREAD_GC_RUN_INTERVAL + 1)}},
        false},
-      {"run interval above 2^63-1",
-       {{INDEX_GC_SETTING_RUN_INTERVAL, numericGCValue(tooLarge)}},
-       false},
-      {"threshold above 2^63-1",
-       {{INDEX_GC_SETTING_CLEAN_THRESHOLD, numericGCValue(tooLarge)}},
-       false},
-      {"a setting given twice",
-       {{INDEX_GC_SETTING_CLEAN_THRESHOLD, numericGCValue(5)},
-        {INDEX_GC_SETTING_CLEAN_THRESHOLD, numericGCValue(6)}},
-       false},
-      {"a numeric value that is too short",
-       {{INDEX_GC_SETTING_RUN_INTERVAL, runInterval5.substr(0, 4)}},
-       false},
-      {"a numeric value that is too long",
-       {{INDEX_GC_SETTING_RUN_INTERVAL, runInterval5 + '\0'}},
-       false},
+      {"fork run interval above 2^63-1", {{1, numericGCValue(tooLarge)}}, false},
+      {"fork threshold above 2^63-1", {{2, numericGCValue(tooLarge)}}, false},
+      {"thread threshold above 2^63-1", {{4, numericGCValue(tooLarge)}}, false},
+      {"thresholds of 0", {{2, numericGCValue(0)}, {4, numericGCValue(0)}}, true},
+      {"a setting given twice", {{4, numericGCValue(5)}, {4, numericGCValue(6)}}, false},
+      {"a numeric value that is too short", {{1, runInterval5.substr(0, 4)}}, false},
+      {"a numeric value that is too long", {{3, runInterval5 + '\0'}}, false},
   };
   for (const auto &c : cases) {
     SCOPED_TRACE(c.what);
@@ -2324,7 +2371,7 @@ TEST_F(RdbMockTest, testGCSettingsTruncatedBlockFailsTheLoad) {
   {
     GCIOPtr io = saveGCSpecWithoutBlock("gc_settings_truncated");
     RMCK_SaveUnsigned(io.get(), 1);
-    RMCK_SaveUnsigned(io.get(), INDEX_GC_SETTING_RUN_INTERVAL);  // no value follows
+    RMCK_SaveUnsigned(io.get(), 1);  // search-fork-gc-run-interval, with no value following
     EXPECT_EQ(loadGCSpec(io.get()), nullptr);
   }
   {
@@ -2353,8 +2400,8 @@ TEST_F(RdbMockTest, testGCSettingsSurviveSerialization) {
     const char *name = "gc_settings_serialize";
     GCSpecPtr sp = parseGCSpec(name);
     if (withOverrides) {
-      sp->gcSettings.runIntervalSec = {true, 30};
-      sp->gcSettings.cleanThreshold = {true, 0};
+      sp->gcSettings =
+          gcSettingsWith({{INDEX_GC_THREAD_RUN_INTERVAL, 30}, {INDEX_GC_FORK_CLEAN_THRESHOLD, 0}});
     }
     RedisModuleString *serialized = IndexSpec_Serialize(sp.get());
     ASSERT_NE(serialized, nullptr);
@@ -2368,8 +2415,9 @@ TEST_F(RdbMockTest, testGCSettingsSurviveSerialization) {
     const IndexSpec *loaded = static_cast<IndexSpec *>(StrongRef_Get(ref));
     ASSERT_NE(loaded, nullptr);
     if (withOverrides) {
-      expectSame({true, 30}, loaded->gcSettings.runIntervalSec);
-      expectSame({true, 0}, loaded->gcSettings.cleanThreshold);
+      expectSame(
+          gcSettingsWith({{INDEX_GC_THREAD_RUN_INTERVAL, 30}, {INDEX_GC_FORK_CLEAN_THRESHOLD, 0}}),
+          loaded->gcSettings);
     } else {
       expectUnset(loaded->gcSettings);
     }
