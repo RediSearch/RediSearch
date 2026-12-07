@@ -24,7 +24,7 @@
 #include "redisearch.h"
 #include "result_processor.h"
 #include "debug_commands.h"
-#include "rs_wall_clock.h"
+#include "util/module_timer.h"
 
 static redisearch_thpool_t *gcThreadpool_g = NULL;
 GilGate gcGilGate_g = GIL_GATE_INIT;
@@ -87,32 +87,19 @@ long long GC_TimerDelayMs(long long intervalMs, unsigned long draw) {
   if (intervalMs <= 0) {
     return 0;
   }
-  const long long maxIntervalMs = LLONG_MAX / 2;
-  if (intervalMs > maxIntervalMs) {
-    intervalMs = maxIntervalMs;
+  // A longer timer cannot be armed, so the cycle runs early. That costs little: a cycle that finds
+  // nothing to collect is skipped cheaply.
+  if (intervalMs >= RS_MAX_TIMER_DELAY_MS) {
+    return RS_MAX_TIMER_DELAY_MS;
   }
-  // Randomness avoids congestion by GCs from different shards. Both terms are at most half the
-  // range, so the sum cannot overflow.
-  return intervalMs + (long long)(draw % (unsigned long)intervalMs);
+  // Randomness avoids congestion by GCs from different shards. Both terms are below INT_MAX, so
+  // the sum cannot overflow.
+  const long long delayMs = intervalMs + (long long)(draw % (unsigned long)intervalMs);
+  return delayMs < RS_MAX_TIMER_DELAY_MS ? delayMs : RS_MAX_TIMER_DELAY_MS;
 }
 
 static bool GCTimerPlan_Equal(GCTimerPlan a, GCTimerPlan b) {
   return a.kind == b.kind && a.intervalMs == b.intervalMs;
-}
-
-static uint64_t GC_ClockNowMs(void) {
-  return rs_wall_clock_convert_ns_to_ms(rs_wall_clock_now_ns());
-}
-uint64_t (*GC_NowMs)(void) = GC_ClockNowMs;
-
-// Arms the timer for the next step toward `deadlineMs`, keeping the deadline for the step's
-// callback while it lies further than one module timer can wait.
-static RedisModuleTimerID GCContext_ArmStep(GCContext* gc, uint64_t deadlineMs, uint64_t nowMs) {
-  const bool shortOfDeadline =
-      deadlineMs > nowMs && deadlineMs - nowMs > (uint64_t)RS_MAX_TIMER_DELAY_MS;
-  gc->stepDeadlineMs = shortOfDeadline ? deadlineMs : 0;
-  return RedisModule_CreateTimer(RSDummyContext, RS_TimerDelayToDeadlineMs(deadlineMs, nowMs),
-                                 timerCallback, gc);
 }
 
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs) {
@@ -143,11 +130,8 @@ static bool GCContext_ArmTimer(GCContext* gc) {
   }
   const GCTimerPlan plan = gc->callbacks.nextTimer(gc->gcCtx);
   IncrementGCTimerArm();
-  const uint64_t now = GC_NowMs();
-  // Cannot wrap: the delay is under LLONG_MAX, and the monotonic clock is far below the rest of
-  // the uint64_t range.
-  const uint64_t delay = (uint64_t)GCContext_NextPeriodMs(gc, plan.intervalMs);
-  gc->timerID = GCContext_ArmStep(gc, now + delay, now);
+  gc->timerID = RedisModule_CreateTimer(RSDummyContext, GCContext_NextPeriodMs(gc, plan.intervalMs),
+                                        timerCallback, gc);
   if (gc->timerID == 0) {
     RedisModule_Log(RSDummyContext, "warning", "GC did not schedule next collection");
     return false;
@@ -270,21 +254,6 @@ static void timerCallback(RedisModuleCtx* ctx, void* data) {
 
   if (!gc->enabled || GCContext_IsSchedulingPaused(gc)) {
     return;  // the resume path re-arms
-  }
-  // A step short of the deadline, not a new arm: the plan and the deadline carry over. A dropped
-  // index skips the rest, so the run that frees this context comes now.
-  if (gc->stepDeadlineMs && gc->callbacks.indexExists(gc->gcCtx)) {
-    // An interval changed since the arm is armed afresh, as at any wake-up: otherwise lowering
-    // a huge interval would never reach a timer stepping toward a deadline set by it.
-    if (!GCTimerPlan_Equal(gc->callbacks.nextTimer(gc->gcCtx), gc->armedPlan)) {
-      GCContext_ArmTimer(gc);
-      return;
-    }
-    gc->timerID = GCContext_ArmStep(gc, gc->stepDeadlineMs, GC_NowMs());
-    if (gc->timerID == 0) {
-      RedisModule_Log(RSDummyContext, "warning", "GC did not schedule next collection");
-    }
-    return;
   }
   if (RedisModule_AvoidReplicaTraffic && RedisModule_AvoidReplicaTraffic()) {
     // If slave traffic is not allowed it means that there is a state machine running
