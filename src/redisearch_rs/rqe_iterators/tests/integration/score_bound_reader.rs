@@ -14,11 +14,13 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use ffi::IndexFlags;
 use index_result::RSIndexResult;
-use inverted_index::{FilterMaskReader, IndexReader};
+use inverted_index::{
+    FilterMaskReader, IndexReader, RefreshOutcome, ResumableReader, SuspendableReader,
+};
 use proptest::prelude::*;
 use rqe_core::{DocId, FieldMask, RS_FIELDMASK_ALL};
 use rqe_iterators::{
-    ExpirationChecker, NoOpChecker, RQEIterator, RQEValidateStatus,
+    ExpirationChecker, NoOpChecker, RQEIterator, RQESuspendedIterator, ResumeOutcome,
     inverted_index::InvIndIterator,
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -102,8 +104,8 @@ impl BlockedReader {
     }
 }
 
-impl IndexReader<'static> for BlockedReader {
-    fn next_record(&mut self, result: &mut RSIndexResult<'static>) -> std::io::Result<bool> {
+impl<'index> IndexReader<'index> for BlockedReader {
+    fn next_record(&mut self, result: &mut RSIndexResult<'index>) -> std::io::Result<bool> {
         let (block, index) = self.next;
         if block >= self.blocks.len() {
             return Ok(false);
@@ -124,7 +126,7 @@ impl IndexReader<'static> for BlockedReader {
     fn seek_record(
         &mut self,
         doc_id: DocId,
-        result: &mut RSIndexResult<'static>,
+        result: &mut RSIndexResult<'index>,
     ) -> std::io::Result<bool> {
         self.jump_to_block_of(doc_id);
         while self.next_record(result)? {
@@ -186,7 +188,7 @@ impl IndexReader<'static> for BlockedReader {
 
     fn next_record_with_threshold(
         &mut self,
-        result: &mut RSIndexResult<'static>,
+        result: &mut RSIndexResult<'index>,
         min_competitive_score: MinCompetitiveScore,
     ) -> std::io::Result<bool> {
         loop {
@@ -212,6 +214,32 @@ impl IndexReader<'static> for BlockedReader {
     }
 }
 
+/// Implements the suspend/resume reader traits for test readers, which own their blocks and
+/// so are their own suspended form. Resuming reseeks exactly when a GC pass is pending.
+macro_rules! suspends_as_itself {
+    ($($reader:ty),+) => {$(
+        // SAFETY: `Suspended` is `Self`, so the layouts are identical.
+        unsafe impl SuspendableReader for $reader {
+            type Suspended = Self;
+        }
+
+        // SAFETY: `Resumed` is `Self`, so the layouts are identical.
+        unsafe impl ResumableReader for $reader {
+            type Resumed<'a> = Self;
+
+            unsafe fn refresh_pointers(&mut self) -> RefreshOutcome {
+                if self.needs_revalidation() {
+                    RefreshOutcome::NeedsReseek
+                } else {
+                    RefreshOutcome::Ok
+                }
+            }
+        }
+    )+};
+}
+
+suspends_as_itself!(BlockedReader, DefaultThresholdRead, MultiValueReader);
+
 fn iterator<R: IndexReader<'static>>(reader: R) -> InvIndIterator<'static, R, NoOpChecker> {
     InvIndIterator::new(reader, RSIndexResult::build_virt().build(), NoOpChecker)
 }
@@ -223,15 +251,15 @@ fn threshold(value: f64) -> MinCompetitiveScore {
 /// [`BlockedReader`] without its own thresholded read, so the trait's default runs.
 struct DefaultThresholdRead(BlockedReader);
 
-impl IndexReader<'static> for DefaultThresholdRead {
-    fn next_record(&mut self, result: &mut RSIndexResult<'static>) -> std::io::Result<bool> {
+impl<'index> IndexReader<'index> for DefaultThresholdRead {
+    fn next_record(&mut self, result: &mut RSIndexResult<'index>) -> std::io::Result<bool> {
         self.0.next_record(result)
     }
 
     fn seek_record(
         &mut self,
         doc_id: DocId,
-        result: &mut RSIndexResult<'static>,
+        result: &mut RSIndexResult<'index>,
     ) -> std::io::Result<bool> {
         self.0.seek_record(doc_id, result)
     }
@@ -306,7 +334,7 @@ fn hooks_report_the_reader_bounds() {
 /// Composites read the hooks after every move they make on a leaf, not only after a read.
 #[test]
 #[cfg_attr(miri, ignore = "requires C FFI (MockContext)")]
-fn hooks_follow_skip_to_and_a_revalidation_that_moves() {
+fn hooks_follow_skip_to_and_a_resume_that_moves() {
     let mut it = iterator(BlockedReader::new(weak_strong_weak()));
     assert!(it.skip_to(4).unwrap().is_some());
     assert_eq!(it.current_max_score(), 0.5);
@@ -331,11 +359,13 @@ fn hooks_follow_skip_to_and_a_revalidation_that_moves() {
         Block::tight(&[(5, 0.3)]),
     ]);
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-    let status = it.revalidate(&mock_ctx.spec_read()).unwrap();
-    assert!(matches!(
-        status,
-        RQEValidateStatus::Moved { current: Some(_) }
-    ));
+    let ResumeOutcome::Moved(it) = Box::new(it)
+        .suspend()
+        .resume(&mock_ctx.spec_read())
+        .unwrap()
+    else {
+        panic!("GC removed the current document, so resuming moves");
+    };
     assert_eq!(it.last_doc_id(), 4);
     assert_eq!(it.current_max_score(), 0.5);
     assert_eq!(
@@ -390,15 +420,15 @@ fn thresholded_read_drops_records_through_the_default_reader_method() {
 /// defaults for every bound hook run.
 struct MultiValueReader(BlockedReader);
 
-impl IndexReader<'static> for MultiValueReader {
-    fn next_record(&mut self, result: &mut RSIndexResult<'static>) -> std::io::Result<bool> {
+impl<'index> IndexReader<'index> for MultiValueReader {
+    fn next_record(&mut self, result: &mut RSIndexResult<'index>) -> std::io::Result<bool> {
         self.0.next_record(result)
     }
 
     fn seek_record(
         &mut self,
         doc_id: DocId,
-        result: &mut RSIndexResult<'static>,
+        result: &mut RSIndexResult<'index>,
     ) -> std::io::Result<bool> {
         self.0.seek_record(doc_id, result)
     }
@@ -541,7 +571,7 @@ proptest! {
         masked in any::<bool>(),
     ) {
         let min = threshold(threshold_value);
-        let mask_of = |id: DocId| -> FieldMask { if id % 3 == 0 { 0b01 } else { 0b10 } };
+        let mask_of = |id: DocId| -> FieldMask { if id.is_multiple_of(3) { 0b01 } else { 0b10 } };
         let expected: Vec<DocId> = blocks
             .iter()
             .flat_map(|block| block.docs.iter().copied())
