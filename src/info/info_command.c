@@ -329,10 +329,9 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   size_t offset_vec_records = isDisk ? 0 : sp->stats.offsetVecRecords;
 
   REPLY_KVINT("num_records", num_records);
-  // Only indexes with score skipping report the key, so FT.INFO of every other index is
-  // unchanged. The flag is only ever set on disk indexes.
-  if (sp->flags & Index_DiskScoreSkipping) {
-    REPLY_KVINT("disk_score_skipping", 1);
+  // The flag is only ever set on disk indexes, so only they report it.
+  if (isDisk) {
+    REPLY_KVINT("disk_score_skipping", !!(sp->flags & Index_DiskScoreSkipping));
   }
   REPLY_KVNUM("inverted_sz_mb", inverted_size / (float)0x100000);
   REPLY_KVNUM("vector_index_sz_mb", vector_indexes_size / (float)0x100000);
