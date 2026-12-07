@@ -31,7 +31,7 @@ def setup_hash_index(env):
 
 
 def loaded(env, query, *args):
-    """{id: the alias `c`, or None} for every row of `query`, in id order."""
+    """`(id, the alias `c` or None)` for every row of `query`, in id order."""
     rows = aggregate_rows(env, query, 'LOAD', '1', '@id', *args, 'SORTBY', '2', '@id', 'ASC')
     return [(int(row['id']), row.get('c')) for row in rows]
 
@@ -283,11 +283,13 @@ def testTagApplyAndFilterReadTheAlias(env):
 
 @with_unstable_features
 def testTagAndNumericAliasesInOneQuery(env):
-    """TAG and NUMERIC loading clauses each fill their own alias."""
+    """TAG and NUMERIC loading clauses each fill their own alias, in either order: the TAG
+    clause's yield request is first or second."""
     setup_hash_index(env)
-    rows = aggregate_rows(env, '@t:{red|blue} => {$as: c} @n:[15 45] => {$as: v}',
-                          'SORTBY', '2', '@v', 'ASC')
-    env.assertEqual(rows, [{'c': 'blue', 'v': '20'}, {'c': 'red', 'v': '40'}])
+    for query in ['@t:{red|blue} => {$as: c} @n:[15 45] => {$as: v}',
+                  '@n:[15 45] => {$as: v} @t:{red|blue} => {$as: c}']:
+        rows = aggregate_rows(env, query, 'SORTBY', '2', '@v', 'ASC')
+        env.assertEqual(rows, [{'c': 'blue', 'v': '20'}, {'c': 'red', 'v': '40'}], message=query)
 
 
 @with_unstable_features

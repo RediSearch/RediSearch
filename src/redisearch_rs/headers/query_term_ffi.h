@@ -114,7 +114,8 @@ void QueryTerm_SetIDFs(struct RSQueryTerm *term, double idf, double bm25_idf);
  * # Safety
  *
  * `term` must be a valid, non-null pointer to an [`RSQueryTerm`] previously
- * allocated by [`NewQueryTerm`], not yet shared with another record.
+ * allocated by [`NewQueryTerm`] and not yet handed to an iterator or any
+ * other owner; no other reference to it may exist during the call.
  */
 void QueryTerm_SetLoadRequest(struct RSQueryTerm *term, int load_request);
 

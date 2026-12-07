@@ -114,11 +114,13 @@ pub unsafe extern "C" fn QueryTerm_GetID(term: *const RSQueryTerm) -> c_int {
 /// # Safety
 ///
 /// `term` must be a valid, non-null pointer to an [`RSQueryTerm`] previously
-/// allocated by [`NewQueryTerm`], not yet shared with another record.
+/// allocated by [`NewQueryTerm`] and not yet handed to an iterator or any
+/// other owner; no other reference to it may exist during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn QueryTerm_SetLoadRequest(term: *mut RSQueryTerm, load_request: c_int) {
     debug_assert!(!term.is_null(), "term cannot be NULL");
-    // SAFETY: caller guarantees `term` is valid, non-null and exclusively ours.
+    // SAFETY: caller guarantees `term` is valid, non-null, still owned by the
+    // caller and referenced nowhere else during the call.
     let term = unsafe { &mut *term };
     term.set_load_request(u32::try_from(load_request).ok());
 }

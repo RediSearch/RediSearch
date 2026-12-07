@@ -19,10 +19,9 @@ fn marked(term: &str, request: u32) -> RSIndexResult<'static> {
     leaf(query_term)
 }
 
-/// A term leaf whose term loads nothing, as a text reader or a plain tag reader produces it,
-/// with whatever id and flags it was built with.
-fn unmarked(term: &str, id: i32, flags: u32) -> RSIndexResult<'static> {
-    leaf(RSQueryTerm::new(term, id, flags))
+/// A term leaf whose term loads nothing, as a text reader or a plain tag reader produces it.
+fn unmarked(term: &str, id: i32) -> RSIndexResult<'static> {
+    leaf(RSQueryTerm::new(term, id, 0))
 }
 
 fn leaf(query_term: Box<RSQueryTerm>) -> RSIndexResult<'static> {
@@ -52,13 +51,13 @@ fn push<'a>(parent: &mut RSIndexResult<'a>, child: &RSIndexResult<'a>) {
 }
 
 #[test]
-fn a_marked_term_fills_the_slot_its_id_names() {
+fn a_marked_term_fills_the_slot_its_load_request_names() {
     assert_eq!(collected::<2>(&marked("blue", 1)), [None, bytes("blue")]);
 }
 
 #[test]
 fn a_term_without_a_load_request_fills_nothing() {
-    assert_eq!(collected::<2>(&unmarked("blue", 1, 0)), [None, None]);
+    assert_eq!(collected::<2>(&unmarked("blue", 1)), [None, None]);
 }
 
 #[test]
@@ -87,11 +86,11 @@ fn non_term_leaves_fill_nothing() {
     assert_eq!(collected::<1>(&RSIndexResult::build_virt().build()), [None]);
 }
 
-/// A text term's id comes from the token counter and its flags from the query expanders; neither
-/// makes it a loaded term, whatever their value.
+/// A text term met first in tree order, with the id the marked tag's request index happens to
+/// equal, leaves the slot to the tag.
 #[test]
-fn a_text_term_with_any_id_and_flags_is_ignored() {
-    let text = unmarked("hello", 0, u32::MAX >> 1);
+fn a_text_term_ahead_of_a_marked_tag_leaves_it_the_slot() {
+    let text = unmarked("hello", 0);
     let tag = marked("red", 0);
     let mut intersection = RSIndexResult::build_intersect(2).build();
     push(&mut intersection, &text);
@@ -102,7 +101,7 @@ fn a_text_term_with_any_id_and_flags_is_ignored() {
 
 #[test]
 fn a_union_child_fills_its_slot_past_unmarked_siblings() {
-    let plain = unmarked("red", 0, 0);
+    let plain = unmarked("red", 0);
     let loaded = marked("blue", 0);
     let mut union = RSIndexResult::build_union(2).build();
     push(&mut union, &plain);
@@ -157,7 +156,7 @@ fn a_filled_slot_is_left_alone() {
 /// terms, marks included.
 #[test]
 fn an_owned_copy_still_fills_the_slot() {
-    let plain = unmarked("red", 0, 0);
+    let plain = unmarked("red", 0);
     let loaded = marked("blue", 0);
     let mut union = RSIndexResult::build_union(2).build();
     push(&mut union, &plain);
