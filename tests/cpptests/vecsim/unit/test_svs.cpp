@@ -13,6 +13,7 @@
 #include "unit_test_utils.h"
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -3172,8 +3173,9 @@ TEST(SVSTest, save_last_search_mode) {
     auto *const svs_index = dynamic_cast<SVSIndexBase *>(index);
     ASSERT_NE(svs_index, nullptr);
 
-    const fs::path index_path = fs::path(::testing::TempDir()) / "vecsim_test_last_search_mode";
-    fs::create_directories(index_path);
+    std::string index_dir = (fs::path(::testing::TempDir()) / "vecsim_test_XXXXXX").string();
+    ASSERT_NE(mkdtemp(index_dir.data()), nullptr);
+    const fs::path index_path{index_dir};
 
     const auto expect_saved_mode = [&](VecSearchMode expected) {
         svs_index->saveIndex(index_path.string());
