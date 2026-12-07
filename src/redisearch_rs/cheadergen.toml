@@ -169,6 +169,8 @@ after_includes = """
 // Rust type name `RSQueryNode` as a bare reference, so we surface a matching
 // typedef here for the C compiler.
 typedef struct RSQueryNode RSQueryNode;
+// Declared rather than included: `query_optimizer.h` defines it.
+typedef struct QOptimizer QOptimizer;
 """
 
 [header.module_init_ffi]

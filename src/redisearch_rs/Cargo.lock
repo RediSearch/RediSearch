@@ -1348,9 +1348,7 @@ dependencies = [
  "inverted_index",
  "inverted_index_ffi",
  "libc",
- "numeric_range_tree",
  "numeric_range_tree_ffi",
- "numeric_score_source",
  "query_types",
  "redis-module",
  "redis_mock",
@@ -1713,7 +1711,6 @@ name = "numeric_score_source"
 version = "0.0.1"
 dependencies = [
  "build_utils",
- "cheadergen",
  "ffi",
  "field",
  "index_result",
@@ -2072,6 +2069,8 @@ dependencies = [
  "inverted_index",
  "inverted_index_ffi",
  "lending-iterator",
+ "numeric_range_tree",
+ "numeric_score_source",
  "query",
  "query_error",
  "query_eval",
@@ -2101,6 +2100,8 @@ version = "0.0.1"
 dependencies = [
  "ffi",
  "global_config",
+ "inverted_index",
+ "query_error",
  "query_eval",
  "rqe_iterators",
  "slots_tracker",

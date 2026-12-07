@@ -10,7 +10,6 @@
 use std::ptr::NonNull;
 
 use ffi::QueryIterator;
-use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
     c2rust::CRQEIterator,
     interop::RQEIteratorWrapper,
@@ -113,44 +112,4 @@ pub unsafe extern "C" fn NewIntersectionIterator(
     // SAFETY: `its` is a valid Redis-allocated pointer per the function's safety contract.
     unsafe { free_iterators_array(its) };
     wrapper
-}
-
-/// Append a new child iterator to the intersection.
-///
-/// Transfers ownership of `child` to the intersection. Updates the estimated result count
-/// if the new child has a lower estimate than the current minimum.
-///
-/// # Note
-///
-/// Unlike the constructor, this method does **not** re-sort the child list after insertion.
-///
-/// # Safety
-///
-/// 1. `header` must be a valid non-null pointer created via [`NewIntersectionIterator()`].
-/// 2. `child` must be a valid non-null pointer to a `QueryIterator`, not aliased.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn AddIntersectionIteratorChild(
-    header: *mut QueryIterator,
-    child: *mut QueryIterator,
-) {
-    debug_assert!(!header.is_null());
-    // SAFETY: `header` is non-null per 1.
-    let header = unsafe { NonNull::new_unchecked(header) };
-    debug_assert_eq!(
-        // SAFETY: safe thanks to 1
-        unsafe { header.as_ref().type_ },
-        IteratorType::Intersect,
-        "Expected an INTERSECT_ITERATOR"
-    );
-    debug_assert!(!child.is_null());
-    // SAFETY: 1. and 2. by 1. 3. C does not touch the intersection while adding a child to
-    // it. 4. The borrow ends within this call, while 1 keeps the iterator alive.
-    let wrapper = unsafe {
-        RQEIteratorWrapper::<Intersection<CRQEIterator>>::mut_ref_from_header_ptr(header)
-    };
-    // SAFETY: safe thanks to 2; both `new_unchecked` and `CRQEIterator::new` are
-    // justified by the same contract point.
-    #[expect(clippy::multiple_unsafe_ops_per_block)]
-    let child = unsafe { CRQEIterator::new(NonNull::new_unchecked(child)) };
-    wrapper.inner_mut().push_child(child);
 }

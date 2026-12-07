@@ -344,6 +344,12 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "src/query_optimizer.h",
+        fns: &[],
+        types: &["QOptimizer"],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/redis_index.h",
         fns: &["Redis_OpenInvertedIndex", "Redis_OpenReaderIndex"],
         types: &[],
