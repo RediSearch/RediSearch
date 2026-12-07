@@ -176,6 +176,7 @@ export const profile: Profile<PortPlan> = {
     { name: 'swap', checks: { test: [], miri: ['miri'], lint: LINT } },
   ],
   languages: { from: 'C', to: 'Rust' },
+  sizeSources: (plan) => plan.module.filter((p) => /\.(c|h)$/.test(p)),
   classify: (path) =>
     /(^|\/)(Cargo\.toml|build\.rs)$/.test(path)
       ? 'build'
