@@ -3156,11 +3156,11 @@ TEST(SVSTest, save_last_search_mode) {
 
     const size_t dim = 4;
     const size_t n = 10;
-    SVSParams params = {.type = VecSimType_FLOAT32,
-                        .dim = dim,
-                        .metric = VecSimMetric_L2,
-                        .quantBits = VecSimSvsQuant_NONE};
-    VecSimParams index_params = CreateParams(params);
+    const SVSParams params = {.type = VecSimType_FLOAT32,
+                              .dim = dim,
+                              .metric = VecSimMetric_L2,
+                              .quantBits = VecSimSvsQuant_NONE};
+    const VecSimParams index_params = CreateParams(params);
     VecSimIndex *index = VecSimIndex_New(&index_params);
     ASSERT_NE(index, nullptr);
     std::vector<std::array<float, dim>> v(n);
@@ -3169,26 +3169,33 @@ TEST(SVSTest, save_last_search_mode) {
         VecSimIndex_AddVector(index, v[i].data(), i);
     }
 
-    const fs::path index_path = fs::temp_directory_path() / "vecsim_test_last_search_mode";
-    fs::create_directories(index_path);
-    auto svs_index = dynamic_cast<SVSIndexBase *>(index);
+    auto *const svs_index = dynamic_cast<SVSIndexBase *>(index);
     ASSERT_NE(svs_index, nullptr);
 
-    auto expect_saved_mode = [&](VecSearchMode expected) {
+    const fs::path tmp{fs::temp_directory_path()};
+    auto subdir = "vecsim_test_" + std::to_string(std::rand());
+    auto index_path = tmp / subdir;
+    while (fs::exists(index_path)) {
+        subdir = "vecsim_test_" + std::to_string(std::rand());
+        index_path = tmp / subdir;
+    }
+    fs::create_directories(index_path);
+
+    const auto expect_saved_mode = [&](VecSearchMode expected) {
         svs_index->saveIndex(index_path.string());
         std::ifstream metadata(index_path / "metadata", std::ios::binary);
         ASSERT_TRUE(metadata.is_open());
         metadata.seekg(-static_cast<std::streamoff>(sizeof(VecSearchMode)), std::ios::end);
-        VecSearchMode saved;
+        VecSearchMode saved = EMPTY_MODE;
         metadata.read(reinterpret_cast<char *>(&saved), sizeof(saved));
         ASSERT_TRUE(metadata.good());
         EXPECT_EQ(saved, expected);
     };
 
     VecSimQueryReply_Free(VecSimIndex_TopKQuery(index, v[0].data(), 1, nullptr, BY_SCORE));
-    expect_saved_mode(STANDARD_KNN);
+    ASSERT_NO_FATAL_FAILURE(expect_saved_mode(STANDARD_KNN));
     VecSimQueryReply_Free(VecSimIndex_RangeQuery(index, v[0].data(), 1, nullptr, BY_SCORE));
-    expect_saved_mode(RANGE_QUERY);
+    ASSERT_NO_FATAL_FAILURE(expect_saved_mode(RANGE_QUERY));
 
     VecSimIndex_Free(index);
     fs::remove_all(index_path);
