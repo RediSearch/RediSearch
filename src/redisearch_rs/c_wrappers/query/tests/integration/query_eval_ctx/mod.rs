@@ -285,6 +285,36 @@ fn binding_an_id_past_the_end_of_another_context_panics() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "requires C FFI (array_ensure_append_n_func)")]
+fn next_tag_reader_idx_counts_on_its_own_request() {
+    with_yield_requests(|ctx| {
+        // SAFETY: static C string literals — non-null, NUL-terminated, and
+        // outliving the array.
+        let _ = unsafe {
+            (
+                ctx.add_yield_request(c"v".as_ptr(), false),
+                ctx.add_yield_request(c"w".as_ptr(), false),
+            )
+        };
+        assert_eq!(ctx.next_tag_reader_idx(1), 0);
+        assert_eq!(ctx.next_tag_reader_idx(1), 1);
+
+        let requests = ctx.yield_requests();
+        assert_eq!(requests[0].num_tag_readers, 0, "a fresh request has none");
+        assert_eq!(requests[1].num_tag_readers, 2);
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (array_ensure_append_n_func)")]
+#[should_panic(expected = "must index a reserved request")]
+fn next_tag_reader_idx_past_the_requests_panics() {
+    with_yield_requests(|ctx| {
+        ctx.next_tag_reader_idx(0);
+    });
+}
+
+#[test]
 fn yield_requests_is_empty_before_any_are_reserved() {
     // A tracked array reads as a null head until its first append, which is not
     // a length of zero to read but the absence of a length header altogether.

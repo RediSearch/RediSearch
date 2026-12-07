@@ -209,6 +209,8 @@ static ResultProcessor *getYieldedValuesLoaderRP(RedisSearchCtx *sctx, const Que
   YieldRequest *requests = ast->yieldRequests;
   const bool loadsTags = ast->root && IndexLoading_TreeLoadsTag(ast->root);
   const RLookupKey **keys = loadsTags ? rm_calloc(array_len(requests), sizeof(*keys)) : NULL;
+  uint32_t *numTagReaders =
+      loadsTags ? rm_calloc(array_len(requests), sizeof(*numTagReaders)) : NULL;
   ResultProcessor *rp = NULL;
   for (size_t i = 0; i < array_len(requests); i++) {
     const char *name = requests[i].key_name;
@@ -227,6 +229,7 @@ static ResultProcessor *getYieldedValuesLoaderRP(RedisSearchCtx *sctx, const Que
     }
     if (keys) {
       keys[i] = key;
+      numTagReaders[i] = requests[i].numTagReaders;
     }
 
     // In some cases the iterator that requested the additional field can be NULL (if some other iterator knows early
@@ -237,10 +240,11 @@ static ResultProcessor *getYieldedValuesLoaderRP(RedisSearchCtx *sctx, const Que
       *requests[i].key_handle->key_ptr = key;
     }
   }
-  rp = RPYieldedValuesLoader_New(keys, keys ? array_len(requests) : 0);
+  rp = RPYieldedValuesLoader_New(keys, numTagReaders, keys ? array_len(requests) : 0);
 
 cleanup:
   rm_free(keys);
+  rm_free(numTagReaders);
   return rp;
 }
 

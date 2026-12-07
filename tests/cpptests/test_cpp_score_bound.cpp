@@ -257,7 +257,7 @@ class ScoreThresholdChainTest : public EmptyIndexTest {
 TEST_F(ScoreThresholdChainTest, reachesTheRootThroughScorerProfileAndYieldedValuesLoader) {
   const size_t n = 20, k = 5;
   pushIndex(n);
-  push(RPYieldedValuesLoader_New(NULL, 0));
+  push(RPYieldedValuesLoader_New(NULL, NULL, 0));
   pushProfile();
   push(newScorer());
   pushProfile();

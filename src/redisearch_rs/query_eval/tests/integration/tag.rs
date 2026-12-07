@@ -2727,11 +2727,13 @@ fn drain_loads(it: &mut ContractChecker<EvalResult<'_>>) -> Vec<Load> {
 }
 
 /// The fixture's query reserved exactly one yield request, at index 0, and
-/// left it unbound: a tag value is read off the hit tree, not off an iterator.
-fn assert_one_unbound_request(fixture: &TagFixture) {
+/// left it unbound (a tag value is read off the hit tree, not off an
+/// iterator), counting `num_tag_readers` readers on it.
+fn assert_one_unbound_request(fixture: &TagFixture, num_tag_readers: u32) {
     let requests = fixture.ctx.yield_requests();
     assert_eq!(requests.len(), 1, "the clause reserves one request");
     assert!(requests[0].key_handle.is_null(), "no iterator binds a key");
+    assert_eq!(requests[0].num_tag_readers, num_tag_readers);
 }
 
 /// The yield target of the clause's reader `tag_term_value_idx`, under the query's first
@@ -2767,7 +2769,7 @@ fn eval_tag_with_alias_marks_each_reader_with_its_own_value() {
     let hits = drain_loads(&mut it);
     drop(it);
 
-    assert_one_unbound_request(&fixture);
+    assert_one_unbound_request(&fixture, 2);
     let apple = (TAG_APPLE.to_vec(), target(0));
     let banana = (TAG_BANANA.to_vec(), target(1));
     assert_eq!(
@@ -2777,6 +2779,30 @@ fn eval_tag_with_alias_marks_each_reader_with_its_own_value() {
             (2, vec![apple], Some(TAG_APPLE.to_vec())),
             (3, vec![banana.clone()], Some(TAG_BANANA.to_vec())),
             (4, vec![banana], Some(TAG_BANANA.to_vec())),
+        ]
+    );
+}
+
+/// A reader whose tag has no postings still takes an index, so the indices of a
+/// clause's readers count every reader it tried to open.
+#[test]
+fn eval_tag_with_alias_counts_a_reader_without_postings() {
+    let mut fixture = TagFixture::new(TagOptions {
+        children: vec![Child::Token(b"absent"), Child::Token(TAG_APPLE)],
+        alias: Some(c"v"),
+        ..TagOptions::default()
+    });
+    let mut it = fixture.eval().expect("apple has documents");
+    let hits = drain_loads(&mut it);
+    drop(it);
+
+    assert_one_unbound_request(&fixture, 2);
+    let apple = (TAG_APPLE.to_vec(), target(1));
+    assert_eq!(
+        hits,
+        vec![
+            (1, vec![apple.clone()], Some(TAG_APPLE.to_vec())),
+            (2, vec![apple], Some(TAG_APPLE.to_vec())),
         ]
     );
 }
@@ -2796,7 +2822,7 @@ fn eval_tag_prefix_with_alias_gives_every_expansion_its_own_value() {
     let hits = drain_loads(&mut it);
     drop(it);
 
-    assert_one_unbound_request(&fixture);
+    assert_one_unbound_request(&fixture, 2);
     let docs: Vec<_> = hits.iter().map(|(doc, ..)| *doc).collect();
     assert_eq!(docs, vec![1, 2, 3]);
     let targets = targets_by_tag(&hits);
