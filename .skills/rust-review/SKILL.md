@@ -317,15 +317,16 @@ released. Check:
 - On resume, a revision or unique ID is re-checked before references are re-formed, and
   derived state is refreshed (e.g. `has_multivalued_docs()`).
 - `Active` ↔ `Suspended` casts transition every field, assert layout unconditionally,
-  keep the same dyn trait (`dyn RQEIteratorPrintable` is not `dyn RQEIterator`), hold no
-  `iter_mut` borrow across a retag, and preserve the heap address C caches in
-  `header.current`. Before re-promoting a carried result, check its exact kind and that it
+  keep the same erased type (`TypeErasedRQEIterator`/`RQEDynIterator`) and keep a boxed
+  child boxed (a `Suspended` type that drops the `Box` rewrites the slot as the wrong
+  type), hold no `iter_mut` borrow across a retag, and preserve the heap address C caches
+  in `header.current`. Before re-promoting a carried result, check its exact kind and that it
   is the borrowed, not owned, representation.
 - A setter that replaces a registered handle invalidates the old one first.
 - A GC delta computed before an unlock carries the scanned object's unique ID, and apply
   rejects a replacement; a scanned leaf that has since split denies its delta. Counts are
   derived from the post-apply state.
-- Coexisting new and legacy paths (`resume` vs `revalidate`, Rust vs C) agree on the same
+- Coexisting new and legacy paths (Rust `resume` vs the C `Revalidate` callback) agree on the same
   states: EOF short-circuit, child error/abort precedence, removal order (`swap_remove`
   changes ties), metrics across rebuild, and `Moved` on the same doc (no `skip_to` to an equal
   ID).
