@@ -16,9 +16,19 @@
 //! including scenarios the fixed drains never reach — is checked on every
 //! single operation, at the operation that commits the violation.
 
+use std::ptr::NonNull;
+
 use index_result::RSIndexResult;
+use index_spec::IndexSpecReadGuard;
 use rqe_core::DocId;
-use rqe_iterators::{IteratorType, RQEIterator, RQEIteratorError, SkipToOutcome};
+use rqe_iterators::{
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
+    boxed::{
+        assert_layout_compatible, finish_resume_in_place, resume_child_slot_in_place,
+        suspend_child_slot_in_place,
+    },
+};
 
 /// Where the checker believes the wrapped iterator stands, updated on every
 /// operation that can move it.
@@ -111,14 +121,17 @@ enum Ordering {
 ///
 /// # Limitations
 ///
-/// The checker verifies the [`RQEIterator`] surface only. It does not
-/// implement the suspend/resume machinery
-/// ([`RQEIteratorBoxed`](rqe_iterators::RQEIteratorBoxed)), so tests
-/// exercising that path still drive the unwrapped iterator. The cross-cycle
-/// guarantees are asserted by
-/// [`revalidate_via_resume`](crate::revalidate_via_resume) instead, which every
-/// resume test funnels through.
+/// The checker verifies the read surface only; the suspend/resume guarantees
+/// are asserted by [`revalidate_via_resume`](crate::revalidate_via_resume).
+///
+/// # Invariants
+///
+/// 1. `ContractChecker<I>` and
+///    `ContractChecker<`[`I::Suspended`](RQEIterator::Suspended)`>` are
+///    layout-compatible: the struct is `#[repr(C)]` and only `inner` changes
+///    type.
 #[expect(rustdoc::private_intra_doc_links)]
+#[repr(C)]
 pub struct ContractChecker<I> {
     inner: I,
     position: Position,
@@ -340,7 +353,36 @@ impl<'index, I: RQEIterator<'index>> ContractChecker<I> {
     }
 }
 
+impl<I: rqe_iterators::profile_print::ProfilePrint> rqe_iterators::profile_print::ProfilePrint
+    for ContractChecker<I>
+{
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        self.inner.print_profile(map, ctx);
+    }
+}
+
 impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ContractChecker<I> {
+    type Suspended = ContractChecker<I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        const { assert_layout_compatible::<Self, Self::Suspended>() };
+        let raw = NonNull::new(Box::into_raw(self)).expect("Box pointers are non-null");
+        // SAFETY: `raw` came from `Box::into_raw`, so the projection stays within
+        // the allocation and creates no reference.
+        let inner = unsafe { &raw mut (*raw.as_ptr()).inner };
+        let inner = NonNull::new(inner).expect("a field of a non-null allocation is non-null");
+        // SAFETY: `inner` points at the valid, exclusively-owned wrapped
+        // iterator, and the allocation is only read as `Self::Suspended` below.
+        unsafe { suspend_child_slot_in_place(inner) };
+        // SAFETY: `inner` now holds `I::Suspended`, so by invariant 1 the
+        // allocation is a valid `ContractChecker<I::Suspended>`.
+        unsafe { Box::from_raw(raw.cast::<Self::Suspended>().as_ptr()) }
+    }
+
     #[track_caller]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         match self.position {
@@ -581,5 +623,55 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ContractChecker<I> 
             self.inner.last_doc_id(),
         );
         Ok(self.inner.current())
+    }
+}
+
+impl<'query, S: RQESuspendedIterator<'query>> RQESuspendedIterator<'query> for ContractChecker<S> {
+    type Resumed<'index>
+        = ContractChecker<S::Resumed<'index>>
+    where
+        'query: 'index;
+
+    /// A resume that moves the wrapped iterator re-anchors the checker's
+    /// position record where it landed.
+    fn resume<'index>(
+        self: Box<Self>,
+        guard: &IndexSpecReadGuard<'index>,
+    ) -> Result<ResumeOutcome<Box<Self::Resumed<'index>>>, RQEIteratorError>
+    where
+        'query: 'index,
+    {
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw`, so the projection stays within
+        // the allocation and creates no reference.
+        let inner = unsafe { &raw mut (*raw).inner };
+        let inner = NonNull::new(inner).expect("a field of a non-null allocation is non-null");
+        // SAFETY: `inner` points at the valid, exclusively-owned suspended
+        // iterator; `finish_resume_in_place` handles each outcome's slot state.
+        let outcome = unsafe { resume_child_slot_in_place(inner, guard) };
+        // SAFETY: 1. `raw` came from `Box::into_raw` and nothing borrows it.
+        // 2. `outcome` is the payload's; the other fields are `Copy`.
+        // 3. By invariant 1, a resumed `inner` makes the allocation a valid
+        // `ContractChecker<S::Resumed<'index>>`.
+        let outcome = unsafe { finish_resume_in_place::<_, Self::Resumed<'index>>(raw, outcome) }?;
+        Ok(match outcome {
+            ResumeOutcome::Moved(mut checker) => {
+                checker.position = if checker.inner.at_eof() {
+                    Position::PastEnd
+                } else {
+                    Position::On(checker.inner.last_doc_id())
+                };
+                ResumeOutcome::Moved(checker)
+            }
+            outcome => outcome,
+        })
+    }
+
+    fn last_doc_id(&self) -> DocId {
+        self.inner.last_doc_id()
+    }
+
+    fn num_estimated(&self) -> usize {
+        self.inner.num_estimated()
     }
 }
