@@ -1422,6 +1422,7 @@ def test_reply_loop_cuts_the_rows_a_safe_loader_holds_while_memory_stays_over(en
     is still over the limit after the load, the reply ends after the first row with the OOM
     warning, as the stop's own cut does; once memory has recovered every held row comes, with the
     warning."""
+    skipIfNoEnableAssert(env)
     create_index(env)
     set_workers(env, 2)
     try:
