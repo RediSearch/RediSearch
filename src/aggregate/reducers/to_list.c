@@ -9,6 +9,30 @@
 #include <aggregate/reducer.h>
 
 #include "reducers_ffi.h"
+#include "util/dict/dict.h"
+#include "value_ffi.h"
+
+static uint64_t hashFunction_RSValue(const void *key) {
+  return RSValue_Hash(key, 0);
+}
+static void *dup_RSValue(void *p, const void *key) {
+  return RSValue_IncrRef((RSValue *)key);
+}
+static int compare_RSValue(void *privdata, const void *key1, const void *key2) {
+  return RSValue_Equal(key1, key2, NULL);
+}
+static void destructor_RSValue(void *privdata, void *key) {
+  RSValue_DecrRef((RSValue *)key);
+}
+
+dictType dictTypeRSValueSet = {
+  .hashFunction = hashFunction_RSValue,
+  .keyDup = dup_RSValue,
+  .valDup = NULL,
+  .keyCompare = compare_RSValue,
+  .keyDestructor = destructor_RSValue,
+  .valDestructor = NULL,
+};
 
 Reducer *RDCRToList_New(const ReducerOptions *opts) {
   const RLookupKey *srckey;

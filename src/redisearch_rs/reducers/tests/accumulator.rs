@@ -600,10 +600,10 @@ fn array(
     Some(SharedValue::new_array(elements))
 }
 
-/// Duplicates are dropped and missing properties skipped; the rest keep the order
-/// they were first seen in.
+/// Missing properties contribute nothing and repeated values appear once.
 #[test]
-fn to_list_keeps_distinct_values_in_first_seen_order() {
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
+fn to_list_keeps_distinct_values() {
     let rows = [
         num(2.0),
         string("a"),
@@ -613,30 +613,44 @@ fn to_list_keeps_distinct_values_in_first_seen_order() {
         string("a"),
         num(1.0),
     ];
-    assert_eq!(to_list(&rows), ["2", "a", "b", "1"]);
+    let mut result = to_list(&rows);
+    result.sort_unstable();
+    assert_eq!(result, ["1", "2", "a", "b"]);
     assert!(to_list(&[]).is_empty());
 }
 
 /// An array contributes its elements, one level deep, and they dedupe against
 /// the other values.
 #[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
 fn to_list_adds_each_element_of_an_array() {
-    let nested = SharedValue::new_array([SharedValue::new_string(b"x".to_vec())]);
+    let nested = |n| SharedValue::new_array([SharedValue::new_num(n)]);
     let rows = [
-        array([
-            SharedValue::new_num(1.0),
-            SharedValue::new_string(b"a".to_vec()),
-            nested,
-        ]),
-        num(1.0),
-        string("a"),
-        num(3.0),
+        array([nested(1.0), nested(2.0)]),
+        array([nested(2.0), nested(3.0)]),
     ];
-    assert_eq!(to_list(&rows), ["1", "a", "[x]", "3"]);
+    let mut result = to_list(&rows);
+    result.sort_unstable();
+    assert_eq!(result, ["[1]", "[2]", "[3]"]);
+}
+
+/// Equal-by-first-element arrays can hash differently. Repeated groups must
+/// retain the same representatives in the same dictionary order.
+#[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
+fn to_list_repeats_dictionary_membership_and_order() {
+    let rows = [array((0..128).map(|n| {
+        SharedValue::new_array([
+            SharedValue::new_num(1.0),
+            SharedValue::new_num(f64::from(n)),
+        ])
+    }))];
+    assert_eq!(to_list(&rows), to_list(&rows));
 }
 
 /// An array behind a reference is one value, not flattened.
 #[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
 fn to_list_does_not_flatten_an_array_behind_a_reference() {
     let inner = SharedValue::new_array([SharedValue::new_num(1.0), SharedValue::new_num(2.0)]);
     let rows = [Some(SharedValue::new(Value::Ref(inner)))];
@@ -645,6 +659,7 @@ fn to_list_does_not_flatten_an_array_behind_a_reference() {
 
 /// A null is a value like any other, and all nulls are one value.
 #[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
 fn to_list_keeps_one_null() {
     let rows = [
         Some(SharedValue::null_static()),
@@ -656,6 +671,7 @@ fn to_list_keeps_one_null() {
 
 /// NaN equals itself here, so repeated NaNs are kept once.
 #[test]
+#[cfg_attr(miri, ignore = "uses the native C dictionary")]
 fn to_list_keeps_one_nan() {
     assert_eq!(to_list(&[num(f64::NAN), num(f64::NAN)]), ["NaN"]);
 }

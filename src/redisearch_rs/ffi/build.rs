@@ -469,7 +469,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "RS_dictReleaseIterator",
         ],
         types: &["dictType"],
-        vars: &["DICT_OK", "dictTypeHeapHiddenStrings"],
+        vars: &["DICT_OK", "dictTypeHeapHiddenStrings", "dictTypeRSValueSet"],
     },
     HeaderAllowlist {
         path: "src/util/references.h",
