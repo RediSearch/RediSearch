@@ -94,7 +94,7 @@ fn batches_below_the_memory_limit_run_to_the_end() {
 
 #[test]
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
-fn a_top_k_filled_by_its_first_batch_is_not_stopped() {
+fn a_top_k_filled_by_its_first_batch_stops_for_oom_before_yielding() {
     let index = TestIndex::flat(N, DIM);
     let _pressure = ForcedMemoryRatio::set(1.0);
     // The even docs are spread evenly, so the first batch fills the top k.
@@ -107,15 +107,16 @@ fn a_top_k_filled_by_its_first_batch_is_not_stopped() {
         TopKMode::Batches,
     );
 
-    let expected: Vec<DocId> = (0..K as DocId).map(|i| N as DocId - 2 * i).collect();
-    assert_eq!(collect_ids(&mut it), expected);
+    // The exact read before the heap is drained catches pressure that arrived within the batch,
+    // which the amortized per-candidate read has not reached yet.
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
     assert_eq!(it.metrics().num_batches, 1);
-    assert!(!memory_stopped(&index));
+    assert!(memory_stopped(&index));
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
-fn a_filter_exhausted_by_its_first_batch_is_not_stopped() {
+fn a_filter_exhausted_by_its_first_batch_stops_for_oom_before_yielding() {
     let index = TestIndex::flat(N, DIM);
     let _pressure = ForcedMemoryRatio::set(1.0);
     // Fewer docs pass than K, and the first batch, sized for that selectivity, covers the index.
@@ -129,9 +130,9 @@ fn a_filter_exhausted_by_its_first_batch_is_not_stopped() {
         TopKMode::ForcedBatches,
     );
 
-    assert_eq!(collect_ids(&mut it), (1..=few).rev().collect::<Vec<_>>());
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
     assert_eq!(it.metrics().num_batches, 1);
-    assert!(!memory_stopped(&index));
+    assert!(memory_stopped(&index));
 }
 
 /// An adhoc scan over the docs `1..=FILTERED` with a k that exceeds them, so it ends by exhausting
