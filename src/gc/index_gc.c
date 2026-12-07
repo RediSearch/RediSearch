@@ -171,16 +171,6 @@ static GCTimerPlan nextTimerCb(void *ctx) {
                        .intervalMs = GC_IntervalSecToMs(IndexGC_RunIntervalSec(gc))};
 }
 
-static bool indexExistsCb(void *ctx) {
-  const IndexGC *gc = ctx;
-  StrongRef ref = WeakRef_Promote(gc->index);
-  if (!StrongRef_Get(ref)) {
-    return false;
-  }
-  StrongRef_Release(ref);
-  return true;
-}
-
 static void onQueueRunCb(void *ctx) {
   IndexGC *gc = ctx;
   StrongRef ref = WeakRef_Promote(gc->index);
@@ -210,7 +200,6 @@ IndexGC *IndexGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   callbacks->renderStats = statsCb;
   callbacks->renderStatsForInfo = statsForInfoCb;
   callbacks->nextTimer = nextTimerCb;
-  callbacks->indexExists = indexExistsCb;
   callbacks->onDelete = deleteOrUpdateCb;
   callbacks->onWrite = NULL; // writes are not tracked for forkGC
   callbacks->onUpdate = deleteOrUpdateCb;

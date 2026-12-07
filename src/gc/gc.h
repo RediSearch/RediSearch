@@ -17,7 +17,6 @@
 #include "util/dllist.h"
 #include "util/references.h"
 #include "util/rs_atomic.h"
-#include "util/module_timer.h"
 #include <time.h>
 #include <limits.h>
 
@@ -144,9 +143,6 @@ typedef struct GCCallbacks {
   // Always yields a plan, even once the index is gone: a drop that overtakes a pending re-arm
   // relies on the timer armed from it to find the drop and free the context.
   GCTimerPlan (*nextTimer)(void* ctx);
-  // Main thread only. Whether the index is still there, so a timer stepping toward a far
-  // deadline can hand a drop to a run now rather than at that deadline.
-  bool (*indexExists)(void* ctx);
   void (*getStats)(void* gcCtx, InfoGCStats* out);
   // Optional. Called on the main thread each time a scheduled run is queued, once the run holds
   // the context and before the GC pool can start it, so the run sees the settings as they were
@@ -162,11 +158,6 @@ typedef struct GCContext {
   // interval change can tell whether the waiting timer is already armed with the new value.
   // Guarded by the GIL
   GCTimerPlan armedPlan;
-  // A delay past RS_MAX_TIMER_DELAY_MS is armed in steps of at most that. While the live timer
-  // is a step short of its deadline, this holds the deadline in monotonic ms, and the step's
-  // callback arms the next step instead of running -- or arms afresh if the interval changed
-  // since the arm; 0 once the live timer fires at the deadline. Guarded by the GIL
-  uint64_t stepDeadlineMs;
   // Main thread only in the real path; the atomic covers the RS_IsMock fallback, where the GC
   // thread clears it. A bit set so a bit added later can be tested against RUN_PENDING in one
   // read-modify-write; separate relaxed accesses would not be ordered.
@@ -218,13 +209,9 @@ bool GCContext_IsEnabled(const GCContext* gc);
 void GCContext_OnIntervalChanged(GCContext* gc);
 // The delay of a timer armed for `intervalMs`: the interval plus a jitter of
 // `draw % intervalMs`, so it runs from the interval to almost twice it, or 0 for an interval
-// that is not positive. An interval past GC_IntervalSecToMs's bound is taken at that bound, so
-// the sum cannot overflow; GCContext arms a delay past RS_MAX_TIMER_DELAY_MS in steps. `draw`
-// is a random value; a parameter so tests can pin it.
+// that is not positive. Capped at RS_MAX_TIMER_DELAY_MS, the longest a module timer can wait.
+// `draw` is a random value; a parameter so tests can pin it.
 long long GC_TimerDelayMs(long long intervalMs, unsigned long draw);
-// The monotonic clock, in ms, that timer deadlines are kept on. A variable so tests can move
-// time forward between fake timer expiries.
-extern uint64_t (*GC_NowMs)(void);
 // Suspend/resume scheduling for a disk consistency window, leaving `enabled` untouched so a
 // GC stopped by a debug command stays stopped across one. Both require the GIL.
 void GCContext_PauseScheduling(GCContext* gc);
@@ -236,8 +223,7 @@ static inline void InfoGCStats_Add(InfoGCStats* dst, const InfoGCStats* src) {
   dst->totalTime += src->totalTime;
 }
 
-// The delay, in ms, from arming `gc` for `intervalMs` to its run, which GCContext reaches in
-// steps when it is past RS_MAX_TIMER_DELAY_MS.
+// The delay, in ms, before the timer `gc` arms for `intervalMs` fires.
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs);
 
 void GC_ThreadPoolStart();
