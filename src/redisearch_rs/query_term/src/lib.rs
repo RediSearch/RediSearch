@@ -31,8 +31,9 @@ pub struct YieldTarget {
     /// The index of the clause's yield request: the key the string is loaded
     /// under.
     pub request: u32,
-    /// The reader's position among the readers the clause opened, counted
-    /// from 0 in the order it opened them: one per tag the clause can match.
+    /// The reader's position among the readers the clause tried to open,
+    /// counted from 0 in that order. Every attempt takes one, so a tag
+    /// without postings leaves a gap and `{a|a}` takes two.
     pub value: u32,
 }
 

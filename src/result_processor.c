@@ -913,11 +913,11 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
  * `RSQueryTerm::yield_target`.
  *******************************************************************************************************************/
 
-// The values a TAG clause loads, one per reader it opened, indexed by `YieldTarget::value`. Built
-// the first time a row carries that reader's term and shared by every later row, so the copies are
-// bounded by the tags the clause can match (its readers, all opened at evaluation, a pattern's
-// capped by MAXPREFIXEXPANSIONS), not by the rows. Grown only to the highest index seen, so tags
-// that never match cost nothing.
+// The values a TAG clause loads, one per reader it tried to open, indexed by `YieldTarget::value`.
+// Built the first time a row carries that reader's term and shared by every later row, so the
+// copies are bounded by the clause's readers (all opened at evaluation, a pattern's capped by
+// MAXPREFIXEXPANSIONS), not by the rows. Grown only to the highest index seen, so readers that
+// never match, and the gaps a tag without postings leaves, cost nothing.
 typedef struct {
   RSValue **values;
   size_t len;
@@ -949,6 +949,16 @@ static RSValue *loadedTagValue(LoadedTagValues *loaded, const RSQueryTerm *term)
     size_t len;
     const char *str = QueryTerm_GetStrAndLen(term, &len);
     loaded->values[idx] = RSValue_NewCopiedString(str, len);
+  } else {
+#ifdef ENABLE_ASSERT
+    // A reader that breaks the yield-target contract (e.g. a disk iterator giving every term the
+    // same index) would silently load another reader's tag.
+    size_t len, cachedLen;
+    const char *str = QueryTerm_GetStrAndLen(term, &len);
+    const char *cached = RSValue_StringPtrLen(loaded->values[idx], &cachedLen);
+    RS_LOG_ASSERT(cachedLen == len && !memcmp(cached, str, len),
+                  "a yield target names one tag for the whole query");
+#endif
   }
   return loaded->values[idx];
 }
