@@ -420,6 +420,66 @@ static void Indexes_RdbSave2(RedisModuleIO *rdb, int when) {
   }
 }
 
+static bool fieldIsMultiVector(const FieldSpec *fs) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
+    return false;
+  }
+
+  // On disk a vector field is always HNSW, stored as a tiered index.
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  if (params->algo != VecSimAlgo_TIERED) {
+    return false;
+  }
+
+  const VecSimParams *primary = params->algoParams.tieredParams.primaryIndexParams;
+  return primary->algo == VecSimAlgo_HNSWLIB && primary->algoParams.hnswParams.multi;
+}
+
+static uint64_t requiredCaps(void) {
+  if (!SearchDisk_IsEnabled()) {
+    return 0;
+  }
+
+  uint64_t caps = 0;
+  dictIterator *iter = dictGetIterator(specDict_g);
+  dictEntry *entry = NULL;
+  while (!caps && (entry = dictNext(iter))) {
+    const IndexSpec *sp = StrongRef_Get(dictGetRef(entry));
+    for (uint16_t i = 0; i < sp->numFields; ++i) {
+      if (fieldIsMultiVector(&sp->fields[i])) {
+        caps |= REQCAP_DISK_MULTI_VECTOR;
+        break;
+      }
+    }
+  }
+  dictReleaseIterator(iter);
+  return caps;
+}
+
+void Indexes_ReqCapsAuxSave2(RedisModuleIO *rdb, int when) {
+  const uint64_t caps = requiredCaps();
+  if (caps) {
+    RedisModule_SaveUnsigned(rdb, caps);
+  }
+}
+
+int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when) {
+  if (encver > REQCAPS_ENCVER) {
+    RedisModule_LogIOError(rdb, "warning",
+                           "RDB Load: snapshot needs a newer Search (ft_reqcap encver %d)", encver);
+    return REDISMODULE_ERR;
+  }
+
+  const uint64_t caps = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
+  if (caps & ~REQCAPS_KNOWN) {
+    RedisModule_LogIOError(rdb, "warning", "RDB Load: snapshot needs unknown capabilities 0x%llx",
+                           (unsigned long long)(caps & ~REQCAPS_KNOWN));
+    return REDISMODULE_ERR;
+  }
+
+  return REDISMODULE_OK;
+}
+
 // Per-key rdb_load callback for the IndexSpecType module type: load a single
 // spec (legacy or current) and resolve its registry-dependent state. Used for
 // serialization/deserialization and ASM migration; does not register the spec
@@ -450,6 +510,19 @@ static void *IndexSpecType_RdbLoad(RedisModuleIO *rdb, int encver) {
 // registry (Indexes_RdbLoad/Save), while its per-key callbacks serialize a single
 // spec (defined in spec.c); wiring them together is a registry-layer concern.
 int Indexes_RegisterType(RedisModuleCtx *ctx) {
+  // Before ft_index0: Redis saves AUX in registration order, so an older module
+  // refuses the snapshot before it loads any index schema.
+  RedisModuleTypeMethods reqcapTm = {
+      .version = REDISMODULE_TYPE_METHOD_VERSION,
+      .aux_load = Indexes_ReqCapsAuxLoad,
+      .aux_save2 = Indexes_ReqCapsAuxSave2,
+      .aux_save_triggers = REDISMODULE_AUX_BEFORE_RDB,
+  };
+  if (RedisModule_CreateDataType(ctx, "ft_reqcap", REQCAPS_ENCVER, &reqcapTm) == NULL) {
+    RedisModule_Log(ctx, "warning", "Could not create required capabilities type");
+    return REDISMODULE_ERR;
+  }
+
   RedisModuleTypeMethods tm = {
       .version = REDISMODULE_TYPE_METHOD_VERSION,
       .rdb_load = IndexSpecType_RdbLoad,       // We don't store the index spec in the key space,

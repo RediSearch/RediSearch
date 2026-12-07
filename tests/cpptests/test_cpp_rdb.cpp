@@ -2233,3 +2233,94 @@ TEST_F(RdbMockTest, DiskTagCountsRestoreSuffixBeforeStorageBinding) {
   EXPECT_EQ(TrieMapIterator_Next(iter, &key, &len, &count), 0);
   TrieMapIterator_Free(iter);
 }
+
+namespace {
+using IoPtr = std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)>;
+
+// Only a JSON path yields a multi-value vector, so flip the flag on a HASH spec.
+class ScopedVectorSpec {
+ public:
+  explicit ScopedVectorSpec(bool multi);
+  ~ScopedVectorSpec();
+
+ private:
+  StrongRef ref;
+};
+
+ScopedVectorSpec::ScopedVectorSpec(bool multi) {
+  const char *args[] = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          "HNSW", "6",
+                        "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2"};
+  QueryError err = QueryError_Default();
+  ref = IndexSpec_ParseC(NULL, "reqcaps_idx", args, std::size(args), &err);
+  if (QueryError_HasError(&err)) {
+    ADD_FAILURE() << QueryError_GetUserError(&err);
+    QueryError_ClearError(&err);
+    return;
+  }
+
+  IndexSpec *sp = (IndexSpec *)StrongRef_Get(ref);
+  VecSimParams *params = &sp->fields[0].vectorOpts.vecSimParams;
+  params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.multi = multi;
+  Spec_AddToDict(ref.rm);
+}
+
+ScopedVectorSpec::~ScopedVectorSpec() {
+  if (ref.rm) {
+    Indexes_RemoveSpecFromGlobals(ref, false);
+  }
+}
+
+IoPtr SaveReqCaps(bool flex) {
+  IoPtr io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  const bool savedFlex = isFlex;
+  isFlex = flex;
+  Indexes_ReqCapsAuxSave2(io.get(), REDISMODULE_AUX_BEFORE_RDB);
+  isFlex = savedFlex;
+  return io;
+}
+
+IoPtr IoWithCaps(uint64_t caps) {
+  IoPtr io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  RMCK_SaveUnsigned(io.get(), caps);
+  return io;
+}
+}  // namespace
+
+TEST_F(RdbMockTest, ReqCapsNotWrittenForRamMultiVector) {
+  ScopedVectorSpec spec(true);
+  EXPECT_TRUE(SaveReqCaps(false)->buffer.empty());
+}
+
+TEST_F(RdbMockTest, ReqCapsNotWrittenForSingleValueVector) {
+  ScopedVectorSpec spec(false);
+  EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
+}
+
+TEST_F(RdbMockTest, ReqCapsNotWrittenWithoutIndexes) {
+  EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
+}
+
+TEST_F(RdbMockTest, ReqCapsWrittenForFlexMultiVectorAndAccepted) {
+  ScopedVectorSpec spec(true);
+  const IoPtr io = SaveReqCaps(true);
+  ASSERT_EQ(io->buffer.size(), sizeof(uint64_t));
+
+  EXPECT_EQ(RMCK_LoadUnsigned(io.get()), REQCAP_DISK_MULTI_VECTOR);
+  io->read_pos = 0;
+  EXPECT_EQ(REDISMODULE_OK,
+            Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER, REDISMODULE_AUX_BEFORE_RDB));
+  EXPECT_EQ(0, RMCK_IsIOError(io.get()));
+}
+
+TEST_F(RdbMockTest, ReqCapsRejectsUnknownBit) {
+  const IoPtr io = IoWithCaps(REQCAP_DISK_MULTI_VECTOR | ~REQCAPS_KNOWN);
+  EXPECT_EQ(REDISMODULE_ERR,
+            Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER, REDISMODULE_AUX_BEFORE_RDB));
+}
+
+TEST_F(RdbMockTest, ReqCapsRejectsNewerEncverWithoutReading) {
+  const IoPtr io = IoWithCaps(REQCAP_DISK_MULTI_VECTOR);
+  EXPECT_EQ(REDISMODULE_ERR,
+            Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER + 1, REDISMODULE_AUX_BEFORE_RDB));
+  EXPECT_EQ(io->read_pos, 0u);
+}
