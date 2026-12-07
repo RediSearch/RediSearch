@@ -88,7 +88,6 @@ long long GC_JitterIntervalMs(long long intervalMs) {
 
 size_t GC_CleanRatioThreshold(size_t liveDocs, size_t ppm) {
   const size_t scale = GC_CLEAN_RATIO_PPM_SCALE;
-  // Split the product to keep the result in range at the maximum document count and ratio.
   return liveDocs / scale * ppm + (uint64_t)(liveDocs % scale) * ppm / scale;
 }
 
@@ -355,6 +354,12 @@ void GCContext_RenderStatsForInfo(GCContext* gc, RedisModuleInfoCtx* ctx) {
 void GCContext_OnDelete(GCContext* gc) {
   if (gc->callbacks.onDelete) {
     gc->callbacks.onDelete(gc->gcCtx);
+  }
+}
+
+void GCContext_OnWrite(GCContext* gc) {
+  if (gc->callbacks.onWrite) {
+    gc->callbacks.onWrite(gc->gcCtx);
   }
 }
 

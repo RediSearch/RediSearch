@@ -52,22 +52,23 @@ enum { DISK_GC_CHECK_INTERVAL_MS = 10000 };
 
 typedef enum {
   DISK_GC_WAIT,
-  DISK_GC_DELETION_PRESSURE,
+  DISK_GC_CHANGE_PRESSURE,
   DISK_GC_INTERVAL,
   DISK_GC_L0_PRESSURE,
   DISK_GC_FORCED,
 } DiskGCAdmission;
 
 static const char *const admissionNames[] = {
-    [DISK_GC_DELETION_PRESSURE] = "deletion-pressure",
+    [DISK_GC_CHANGE_PRESSURE] = "change-pressure",
     [DISK_GC_INTERVAL] = "interval",
     [DISK_GC_L0_PRESSURE] = "l0-pressure",
     [DISK_GC_FORCED] = "forced",
 };
 
-static void recordLogicalDeletes(DiskGC *gc, size_t count) {
+static void recordDeletes(DiskGC *gc, size_t count) {
   IndexsGlobalStats_IncreaseLogicallyDeleted(count);
   atomic_fetch_add(&gc->logicallyDeleted, count);
+  atomic_fetch_add(&gc->numChanges, count);
 }
 
 static void retireLogicalDeletes(DiskGC *gc, size_t count) {
@@ -83,7 +84,7 @@ static void retireLogicalDeletes(DiskGC *gc, size_t count) {
 static void takeDeferredDeletes(DiskGC *gc, IndexSpec *spec) {
   const size_t deferred = IndexSpec_TakeGCDeferredDeletes(spec);
   if (deferred) {
-    recordLogicalDeletes(gc, deferred);
+    recordDeletes(gc, deferred);
   }
 }
 
@@ -108,15 +109,14 @@ static uint64_t elapsedSinceRunMs(const DiskGC *gc) {
   return monotonicMs() - lastRunEndMs;
 }
 
-static bool hasDeletionPressure(const DiskGC *gc, IndexSpec *sp) {
-  const size_t deleted = atomic_load(&gc->logicallyDeleted);
-  if (deleted == 0 || deleted < gc->cleanThreshold) return false;
+static bool hasChangePressure(const DiskGC *gc, IndexSpec *sp, size_t numChanges) {
+  if (numChanges == 0 || numChanges < gc->cleanThreshold) return false;
   if (gc->cleanRatioPpm == 0) return true;
 
   IndexSpec_LockRead(sp);
   const size_t liveDocs = sp->stats.scoring.numDocuments;
   IndexSpec_Unlock(sp);
-  return deleted >= GC_CleanRatioThreshold(liveDocs, gc->cleanRatioPpm);
+  return numChanges >= GC_CleanRatioThreshold(liveDocs, gc->cleanRatioPpm);
 }
 
 static bool periodicCb(void *privdata, GCForcedRun *forced) {
@@ -143,17 +143,16 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   // Keep eligibility checks under the same teardown/pause gates as the run.
   const bool can_run = !g_diskGcDisabled && sp->diskSpec &&
                        !SearchDisk_IsBackgroundWorkPaused(sp->diskSpec);
+  const size_t numChanges = atomic_load(&gc->numChanges);
   DiskGCAdmission admission = forced ? DISK_GC_FORCED : DISK_GC_WAIT;
   if (can_run && !forced) {
     const uint64_t elapsedMs = elapsedSinceRunMs(gc);
     if (elapsedMs >= (uint64_t)GC_IntervalSecToMs(gc->runIntervalSec)) {
       admission = DISK_GC_INTERVAL;
-    } else if (elapsedMs >= atomic_load(&gc->lastRunTimeMs)) {
-      if (hasDeletionPressure(gc, sp)) {
-        admission = DISK_GC_DELETION_PRESSURE;
-      } else if (SearchDisk_GCL0Pressure(sp->diskSpec)) {
-        admission = DISK_GC_L0_PRESSURE;
-      }
+    } else if (hasChangePressure(gc, sp, numChanges)) {
+      admission = DISK_GC_CHANGE_PRESSURE;
+    } else if (SearchDisk_GCL0Pressure(sp->diskSpec)) {
+      admission = DISK_GC_L0_PRESSURE;
     }
     // Background work may have paused while the worker sampled CF metadata.
     if (admission != DISK_GC_WAIT && SearchDisk_IsBackgroundWorkPaused(sp->diskSpec)) {
@@ -163,6 +162,10 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   if (can_run && admission != DISK_GC_WAIT) {
     DiskGCRunStats stats = {0};
     const DiskGCRunResult result = SearchDisk_RunGC(sp->diskSpec, &stats);
+    if (result == DISK_GC_RUN_OK) {
+      // Keep changes published during compaction for the next pass.
+      atomic_fetch_sub(&gc->numChanges, numChanges);
+    }
     // A trim can publish deleted IDs after the first drain but before storage's
     // snapshot. Wait for its write-locked accounting before retiring those IDs.
     IndexSpec_LockRead(sp);
@@ -264,8 +267,13 @@ static void statsForInfoCb(RedisModuleInfoCtx *ctx, void *gcCtx) {
   RedisModule_InfoEndDictField(ctx);
 }
 
+static void writeCb(void *ctx) {
+  DiskGC *gc = ctx;
+  atomic_fetch_add(&gc->numChanges, (size_t)1);
+}
+
 static void deleteCb(void *ctx) {
-  recordLogicalDeletes(ctx, 1);
+  recordDeletes(ctx, 1);
 }
 
 static void getStatsCb(void *gcCtx, InfoGCStats *out) {
@@ -320,7 +328,7 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
       .overdueCheckForRunEndMs = UINT64_MAX,
       .logicallyDeleted = 0,
   };
-  recordLogicalDeletes(gc, (size_t)restoredDeletes);
+  recordDeletes(gc, (size_t)restoredDeletes);
   prepareRunCb(gc);
 
   callbacks->prepareRun = prepareRunCb;
@@ -330,6 +338,7 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   callbacks->renderStatsForInfo = statsForInfoCb;
   callbacks->getIntervalMs = getIntervalMsCb;
   callbacks->onDelete = deleteCb;
+  callbacks->onWrite = writeCb;
   callbacks->onUpdate = deleteCb;
   callbacks->getStats = getStatsCb;
 

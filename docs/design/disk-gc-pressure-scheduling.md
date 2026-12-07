@@ -13,7 +13,7 @@ index.
 | Setting | Meaning on Flex |
 | --- | --- |
 | `search-thread-gc-run-interval` | Maximum interval between compaction attempts (default 300 seconds). The clock starts when the collector is created and resets when an attempt ends. An idle index also becomes eligible when the interval elapses. |
-| `search-thread-gc-clean-threshold` | Minimum number of obsolete document IDs required for early cleanup (default 10,000). Updating an indexed document invalidates its old ID just as deleting the key does. |
+| `search-thread-gc-clean-threshold` | Minimum number of document changes for early compaction (default 10,000). Each committed insert, update, or delete counts once. |
 | `search-gc-clean-ratio-ppm` | Additional early cleanup threshold in parts per million of the live document count (default 1,000, or 0.1%). A value of zero disables the ratio. |
 
 Flex shares the interval and threshold setting names with the RAM THREAD
@@ -33,14 +33,13 @@ Queueing, pause windows and execution can delay reclamation.
 ## Triggers
 
 At each check, automatic GC requires a live, enabled index with storage
-background work available and no other pending pass. Pressure triggers use
-the previous attempt's postings duration as a cooldown. The interval trigger
-takes priority over that cooldown. The first matching rule admits the pass.
+background work available. Each index can have one queued or running pass.
+The first matching rule admits the pass.
 
 | Signal | Condition |
 | --- | --- |
 | Interval | The configured interval has elapsed since the last compaction attempt ended, or since the collector was created. |
-| Obsolete document IDs | At least one obsolete ID is pending and the count meets both the fixed threshold and the ratio threshold. The ratio threshold is the live document count multiplied by the configured ratio and rounded down. |
+| Document changes | The change count is nonzero and meets both thresholds. The ratio threshold is the live document count multiplied by the configured ratio and rounded down. |
 | L0 pressure | Any one column family compacted by the GC pass has reached the backend file threshold. |
 
 SpeedB's backend uses twelve L0 files in one column family, matching the
@@ -50,7 +49,7 @@ file counts even without fresh writes, covering reopened indexes with existing
 L0 files. SpeedB manages automatic compaction for doc-table and vector storage
 separately.
 
-A debug force request bypasses the automatic triggers and cooldown. It still
+A debug force request bypasses the automatic triggers. It still
 requires a live index and available storage background work. With
 `GC_FORCEINVOKE ... COMPACT_ALL`, a successful postings pass is followed by
 compaction of the doc table and vectors.
@@ -59,8 +58,11 @@ compaction of the doc table and vectors.
 
 A consistency window can cancel manual compaction partway through a postings
 pass. Any completed compactions stay committed, and the backend keeps the
-deleted IDs until every required column family has completed. The attempt
-resets the interval clock and the next pass follows the admission rules above.
+deleted IDs until every required column family has completed. A successful
+pass clears the changes counted at its start. Changes during the pass and
+changes from interrupted passes remain eligible for the next check. On
+restore, existing obsolete IDs seed the count. The interval clock resets
+after every compaction attempt.
 
 Admission reasons are logged at verbose level. The worker samples storage
 metadata outside the schema-map locks. The scheduler adds fixed-size state

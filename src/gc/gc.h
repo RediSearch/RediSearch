@@ -125,6 +125,7 @@ typedef struct GCCallbacks {
   void (*renderStats)(RedisModule_Reply* reply, void* gc);
   void (*renderStatsForInfo)(RedisModuleInfoCtx* ctx, void* gc);
   void (*onDelete)(void* ctx);
+  void (*onWrite)(void* ctx);
   void (*onUpdate)(void* ctx);
   void (*onTerm)(void* ctx);
   // For disk GC, called on the main thread to arm the timer.
@@ -156,6 +157,7 @@ void GCContext_StopMock(GCContext* gc);
 void GCContext_RenderStats(GCContext* gc, RedisModule_Reply* ctx);
 void GCContext_RenderStatsForInfo(GCContext* gc, RedisModuleInfoCtx* ctx);
 void GCContext_OnDelete(GCContext* gc);
+void GCContext_OnWrite(GCContext* gc);
 void GCContext_OnUpdate(GCContext* gc);
 // Queue a demanded collection, built with GCForcedRun_New. `forced` is copied, so the caller
 // keeps no ownership. With a blocked client, the outcome reaches its reply as unblock privdata,
@@ -193,7 +195,8 @@ static inline void InfoGCStats_Add(InfoGCStats* dst, const InfoGCStats* src) {
 
 // A delay between one and two base periods.
 long long GC_JitterIntervalMs(long long intervalMs);
-// The configured fraction of the live documents, rounded down.
+// The configured fraction of live documents, rounded down. Scale the quotient
+// and remainder separately so multiplying the full document count cannot overflow.
 size_t GC_CleanRatioThreshold(size_t liveDocs, size_t ppm);
 // The delay, in ms, before the timer `gc` arms for `intervalMs` fires.
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs);

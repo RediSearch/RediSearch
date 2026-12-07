@@ -26,7 +26,7 @@ extern "C" {
 /* Internal definition of the disk GC context (each disk index has one). */
 typedef struct DiskGC {
   WeakRef index;
-  // Starts at construction and advances after the worker finishes each compaction attempt.
+  // Time the collector was created or the most recent compaction attempt ended.
   RS_Atomic(uint64_t) lastRunEndMs;
   // Main-thread timer state. Allows one quick check for an overdue run.
   uint64_t overdueCheckForRunEndMs;
@@ -34,6 +34,8 @@ typedef struct DiskGC {
   size_t runIntervalSec;
   size_t cleanThreshold;
   size_t cleanRatioPpm;
+  // Committed document changes awaiting a successful postings pass.
+  RS_Atomic(size_t) numChanges;
   // Includes obsolete IDs until the backend retires their markers.
   RS_Atomic(size_t) logicallyDeleted;
 

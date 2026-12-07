@@ -112,22 +112,22 @@ TEST_F(DiskGCSchedulingTest, CancelledL0PassWaitsForPressureToReturn) {
   EXPECT_EQ(runs, 2u);
 }
 
-TEST_F(DiskGCSchedulingTest, PreviousCycleDurationSpreadsOutAutomaticRuns) {
+TEST_F(DiskGCSchedulingTest, PreviousCycleDurationDoesNotDelayPressure) {
   cycleDurationMs = 3600000;
   pressure = true;
   check();
   EXPECT_EQ(runs, 1u);
   const size_t initialProbes = probes;
   check();
-  EXPECT_EQ(runs, 1u);
-  EXPECT_EQ(probes, initialProbes);
+  EXPECT_EQ(runs, 2u);
+  EXPECT_EQ(probes, initialProbes + 1);
   GCForcedRun forced{};
   paused = true;
   check(&forced);
-  EXPECT_EQ(runs, 1u);
+  EXPECT_EQ(runs, 2u);
   paused = false;
   check(&forced);
-  EXPECT_EQ(runs, 2u);
+  EXPECT_EQ(runs, 3u);
 }
 
 TEST_F(DiskGCSchedulingTest, PauseDuringPressureProbePreventsCompaction) {
@@ -200,8 +200,7 @@ TEST_F(DiskGCSchedulingTest, IntervalIsCapturedWhenThePassIsQueued) {
   EXPECT_EQ(runs, 1u);
 }
 
-TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndIntervalTriggers) {
-  api.index.gcL0Pressure = nullptr;
+TEST_F(DiskGCSchedulingTest, ChangeAndIntervalTriggersWorkWithoutL0Pressure) {
   check();
   EXPECT_EQ(runs, 0u);
   callbacks.onDelete(gc);
@@ -217,7 +216,7 @@ TEST_F(DiskGCSchedulingTest, MissingPressureCallbackPreservesDeletionAndInterval
   advanceSinceRun(1000);
   check();
   EXPECT_EQ(runs, 2u);
-  EXPECT_EQ(probes, 0u);
+  EXPECT_EQ(probes, 2u);
 }
 
 TEST_F(DiskGCSchedulingTest, IntervalAdmitsAnIdleIndexAndRestartsAfterThePass) {
@@ -239,12 +238,14 @@ TEST_F(DiskGCSchedulingTest, IntervalAdmitsAnIdleIndexAndRestartsAfterThePass) {
   EXPECT_EQ(runs, 2u);
 }
 
-TEST_F(DiskGCSchedulingTest, EarlyDeletionPressureRequiresTheCountAndRatio) {
+TEST_F(DiskGCSchedulingTest, EarlyChangePressureRequiresTheCountAndRatio) {
   spec->stats.scoring.numDocuments = 4000;
-  for (size_t i = 0; i < 3; ++i) callbacks.onUpdate(gc);
+  callbacks.onWrite(gc);
+  callbacks.onUpdate(gc);
+  callbacks.onDelete(gc);
   check();
   EXPECT_EQ(runs, 0u);
-  callbacks.onUpdate(gc);
+  callbacks.onWrite(gc);
   settings().threadGcCleanThreshold = 5;
   check();
   EXPECT_EQ(runs, 0u);
@@ -263,9 +264,9 @@ TEST_F(DiskGCSchedulingTest, RatioIsCapturedWhenThePassIsQueuedAndZeroDisablesIt
   EXPECT_EQ(runs, 1u);
 }
 
-TEST_F(DiskGCSchedulingTest, CancelledDeletionPressurePassPreservesConcurrentUpdates) {
+TEST_F(DiskGCSchedulingTest, CancelledPassPreservesChanges) {
   callbacks.onDelete(gc);
-  callbacks.onUpdate(gc);
+  callbacks.onWrite(gc);
   check();
   EXPECT_EQ(runs, 0u);
   callbacks.onDelete(gc);
@@ -273,10 +274,24 @@ TEST_F(DiskGCSchedulingTest, CancelledDeletionPressurePassPreservesConcurrentUpd
   outcome = DISK_GC_RUN_RETRY_REQUIRED;
   check();
   EXPECT_EQ(runs, 1u);
-  EXPECT_EQ(gc->logicallyDeleted.load(), 4u);
+  EXPECT_EQ(gc->numChanges.load(), 4u);
+  EXPECT_EQ(gc->logicallyDeleted.load(), 3u);
   updateDuringRun = false;
   outcome = DISK_GC_RUN_OK;
   check();
   EXPECT_EQ(runs, 2u);
+}
+
+TEST_F(DiskGCSchedulingTest, SuccessfulPassKeepsOnlyNewChanges) {
+  for (size_t i = 0; i < 3; ++i) callbacks.onWrite(gc);
+  EXPECT_EQ(gc->logicallyDeleted.load(), 0u);
+  updateDuringRun = true;
+  check();
+  ASSERT_EQ(runs, 1u);
+  EXPECT_EQ(gc->numChanges.load(), 1u);
+  EXPECT_EQ(gc->logicallyDeleted.load(), 1u);
+  updateDuringRun = false;
+  check();
+  EXPECT_EQ(runs, 1u);
 }
 }  // namespace

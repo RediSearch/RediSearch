@@ -82,8 +82,12 @@ static inline bool entryWantsSuffixTrie(const IndexSpec *spec, const ForwardInde
 }
 
 static void handle_gc(const IndexSpec *spec, bool updated) {
-  if (spec->gc && updated) {
-    GCContext_OnUpdate(spec->gc);
+  if (spec->gc) {
+    if (updated) {
+      GCContext_OnUpdate(spec->gc);
+    } else {
+      GCContext_OnWrite(spec->gc);
+    }
   }
 }
 
