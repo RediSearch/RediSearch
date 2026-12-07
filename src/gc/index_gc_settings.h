@@ -120,10 +120,11 @@ void IndexGCSettings_ReportSkipped(void);
 
 struct RedisModule_Reply;
 
-// Replies with FT.INFO's gc_settings map: for each setting, keyed by its GC SET keyword in
-// lowercase, a map of its `override`, null when unset, and its `effective` value. Disk GC ignores
-// the overrides and the policy, so for a disk index `effective` is the search-fork-gc-* value it
-// reads.
+// Replies with FT.INFO's gc_settings map, keyed by config name: every setting the index's GC reads
+// on this node, and every other setting the index has a value for. Each is a map of its
+// `override`, null when unset, and its `effective` value, null for a setting the GC doesn't read.
+// Disk GC ignores the index's values and the policy, so a disk index lists the search-fork-gc-*
+// run interval and clean threshold with the global values as `effective`.
 void IndexGCSettings_RenderInfo(struct RedisModule_Reply *reply, const IndexGCSettings *settings,
                                 bool disk);
 

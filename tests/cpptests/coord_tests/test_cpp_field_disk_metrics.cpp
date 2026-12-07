@@ -341,8 +341,9 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesDocTableResources) {
             output.end());
 }
 
-// The coordinator passes the first shard's gc_settings through as is, null override included,
-// and leaves the section out when no shard sends one, as a shard older than it does.
+// The coordinator passes the first shard's gc_settings through as is, null override and null
+// effective included, and leaves the section out when no shard sends one, as a shard older than
+// it does.
 TEST_F(FieldDiskMetricsTest, InfoReducerPassesFirstShardGcSettings) {
   auto olderShard = []() { return parseReply(Resp().arr(0).s); };
   auto shardReply = [](long long runInterval) {
@@ -350,18 +351,18 @@ TEST_F(FieldDiskMetricsTest, InfoReducerPassesFirstShardGcSettings) {
     r.arr(2)
         .str("gc_settings")
         .arr(4)
-        .str("run_interval")
+        .str("search-thread-gc-run-interval")
         .arr(4)
         .str("override")
         .nil()
         .str("effective")
         .integer(runInterval)
-        .str("clean_threshold")
+        .str("search-fork-gc-run-interval")
         .arr(4)
         .str("override")
-        .integer(0)
+        .integer(100)
         .str("effective")
-        .integer(0);
+        .nil();
     return parseReply(r.s);
   };
   std::array<MRReply *, 3> withSection = {olderShard(), shardReply(10), shardReply(20)};
@@ -395,14 +396,22 @@ TEST_F(FieldDiskMetricsTest, InfoReducerPassesFirstShardGcSettings) {
   output.clear();
   EXPECT_EQ(InfoReplyReducer(mr, static_cast<int>(withSection.size()), withSection.data()),
             REDISMODULE_OK);
-  const std::vector<std::string> expected = {"string:gc_settings",  "array:postponed",
-                                             "buffer:run_interval", "array:postponed",
-                                             "buffer:override",     "null",
-                                             "buffer:effective",    "integer:10",
-                                             "setarray:4",          "buffer:clean_threshold",
-                                             "array:postponed",     "buffer:override",
-                                             "integer:0",           "buffer:effective",
-                                             "integer:0",           "setarray:4",
+  const std::vector<std::string> expected = {"string:gc_settings",
+                                             "array:postponed",
+                                             "buffer:search-thread-gc-run-interval",
+                                             "array:postponed",
+                                             "buffer:override",
+                                             "null",
+                                             "buffer:effective",
+                                             "integer:10",
+                                             "setarray:4",
+                                             "buffer:search-fork-gc-run-interval",
+                                             "array:postponed",
+                                             "buffer:override",
+                                             "integer:100",
+                                             "buffer:effective",
+                                             "null",
+                                             "setarray:4",
                                              "setarray:4"};
   EXPECT_EQ(std::count(output.begin(), output.end(), "string:gc_settings"), 1);
   EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),

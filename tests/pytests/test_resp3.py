@@ -16,10 +16,11 @@ def _index_profile(count):
             'Deleted candidates discarded': 0, 'Candidates not discarded': count}
 
 
-# FT.INFO's gc_settings of an index without overrides; the global values depend on the env.
+# FT.INFO's gc_settings of an index without overrides under the default THREAD policy; the
+# global values depend on the env.
 INHERITED_GC_SETTINGS = {
-    'run_interval': {'override': None, 'effective': ANY},
-    'clean_threshold': {'override': None, 'effective': ANY},
+    'search-thread-gc-run-interval': {'override': None, 'effective': ANY},
+    'search-thread-gc-clean-threshold': {'override': None, 'effective': ANY},
 }
 
 

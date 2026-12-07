@@ -299,30 +299,37 @@ void IndexGCSettings_ReportSkipped(void) {
   }
 }
 
-static void renderSetting(RedisModule_Reply *reply, const char *key,
-                          const IndexGCSettings *settings, IndexGCSettingRole role, bool disk) {
-  // Disk GC ignores the overrides and the policy, and reads the search-fork-gc-* globals.
-  const IndexGCSettingKey active = IndexGCSettings_ActiveKey(role);
-  const IndexGCSettingKey diskKey = role == INDEX_GC_ROLE_RUN_INTERVAL
-                                        ? INDEX_GC_FORK_RUN_INTERVAL
-                                        : INDEX_GC_FORK_CLEAN_THRESHOLD;
-  const IndexGCOverride *override = &settings->overrides[active];
-  const size_t effective = disk ? *IndexGCSettings_Def(diskKey)->global
-                                : IndexGCSettings_Effective(settings, active);
-  RedisModule_ReplyKV_Map(reply, key);
-  if (override->isSet) {
-    RedisModule_ReplyKV_LongLong(reply, "override", (long long)override->value);
-  } else {
-    RedisModule_ReplyKV_Null(reply, "override");
-  }
-  RedisModule_ReplyKV_LongLong(reply, "effective", (long long)effective);
-  RedisModule_Reply_MapEnd(reply);
+// Disk GC reads the FORK globals and ignores the index's values and the policy.
+static bool diskReads(IndexGCSettingKey key) {
+  return key == INDEX_GC_FORK_RUN_INTERVAL || key == INDEX_GC_FORK_CLEAN_THRESHOLD;
 }
 
 void IndexGCSettings_RenderInfo(RedisModule_Reply *reply, const IndexGCSettings *settings,
                                 bool disk) {
   RedisModule_Reply_Map(reply);
-  renderSetting(reply, "run_interval", settings, INDEX_GC_ROLE_RUN_INTERVAL, disk);
-  renderSetting(reply, "clean_threshold", settings, INDEX_GC_ROLE_CLEAN_THRESHOLD, disk);
+  for (size_t i = 0; i < INDEX_GC_SETTINGS_COUNT; ++i) {
+    const IndexGCSettingKey key = (IndexGCSettingKey)i;
+    const IndexGCSettingDef *def = IndexGCSettings_Def(key);
+    const IndexGCOverride *override = &settings->overrides[key];
+    const bool read = disk ? diskReads(key) : IndexGCSettings_ActiveKey(def->role) == key;
+    if (!read && !override->isSet) {
+      continue;
+    }
+    RedisModule_ReplyKV_Map(reply, def->name);
+    if (override->isSet) {
+      RedisModule_ReplyKV_LongLong(reply, "override", (long long)override->value);
+    } else {
+      RedisModule_ReplyKV_Null(reply, "override");
+    }
+    if (!read) {
+      RedisModule_ReplyKV_Null(reply, "effective");
+    } else if (disk) {
+      RedisModule_ReplyKV_LongLong(reply, "effective", (long long)*def->global);
+    } else {
+      RedisModule_ReplyKV_LongLong(reply, "effective",
+                                   (long long)IndexGCSettings_Effective(settings, key));
+    }
+    RedisModule_Reply_MapEnd(reply);
+  }
   RedisModule_Reply_MapEnd(reply);
 }
