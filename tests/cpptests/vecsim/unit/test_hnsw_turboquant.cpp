@@ -12,6 +12,10 @@
 #include "vecsim/index_factories/hnsw_factory.h"
 #include "vecsim/index_factories/tiered_factory.h"
 #include "vecsim/quantization/turboquant_components.h"
+#include "vecsim/quantization/turboquant_kernels.h"
+#include "vecsim/spaces/IP_space.h"
+#include "vecsim/spaces/functions/AVX2_FMA.h"
+#include "vecsim/spaces/functions/AVX512F.h"
 #include "vecsim/vec_sim.h"
 #include "mock_thread_pool.h"
 #include "unit_test_utils.h"
@@ -37,6 +41,12 @@ using namespace vecsim::quantization;
 // Friend of HNSWIndex and TieredHNSWIndex, for typed inspection in the tests below.
 class TurboQuantTest : public ::testing::TestWithParam<unsigned> {
 protected:
+    static void expectSelectedKernels(const TurboQuant &codec, unsigned bits) {
+        const auto expected = spaces::GetTurboQuantKernels(bits);
+        EXPECT_EQ(codec.kernels_.query, expected.query);
+        EXPECT_EQ(codec.kernels_.pair, expected.pair);
+    }
+
     static const TurboQuant &codecOf(const HNSWIndex<float, float> *index) {
         const auto *codec = GetTurboQuantCodec(index->getIndexCalculator());
         if (!codec)
@@ -360,6 +370,7 @@ TEST_P(TurboQuantTest, PublicFactoryMetadataQueriesAndMutation) {
     auto *hnsw = dynamic_cast<HNSWIndex<float, float> *>(index.get());
     ASSERT_NE(hnsw, nullptr);
     const TurboQuant &codec = codecOf(hnsw);
+    expectSelectedKernels(codec, bits);
     EXPECT_TRUE(std::ranges::equal(codec.biasMean(), mean));
     EXPECT_EQ(hnsw->getStoredDataSize(), (dim * bits + 7) / 8 + 2 * sizeof(double));
     EXPECT_EQ(index->debugInfo().commonInfo.memory, hnsw->getAllocator()->getAllocationSize());
@@ -669,6 +680,56 @@ TEST(TurboQuantRotation, DeterministicPerSeedAndDistinctAcrossSeeds) {
         std::sort(sorted.begin(), sorted.end());
         for (uint32_t i = 0; i < 768; ++i)
             EXPECT_EQ(sorted[i], i);
+    }
+}
+
+// Check the production dispatch against the scalar kernels on both packed code widths.
+TEST(TurboQuantKernels, SelectedKernelsMatchScalar) {
+    for (unsigned bits : {2U, 3U}) {
+        const auto scalar_dot =
+            bits == 2 ? turboquant_detail::packedDot<2> : turboquant_detail::packedDot<3>;
+        const auto scalar_pair =
+            bits == 2 ? turboquant_detail::packedPairDot<2> : turboquant_detail::packedPairDot<3>;
+        std::vector<spaces::TurboQuantKernels> kernels{spaces::GetTurboQuantKernels(bits)};
+#ifdef CPU_FEATURES_ARCH_X86_64
+        [[maybe_unused]] auto features = spaces::getCpuOptimizationFeatures();
+#ifdef OPT_AVX512F
+        if (features.avx512f) {
+            EXPECT_EQ(kernels.front().query,
+                      spaces::Choose_TQ_FP32_IP_implementation_AVX512F(bits));
+            EXPECT_EQ(kernels.front().pair, spaces::Choose_TQ_TQ_IP_implementation_AVX512F(bits));
+            // Exercise the fallback without disabling SIMD support in the actual CPU.
+            features.avx512f = false;
+            kernels.push_back(spaces::GetTurboQuantKernels(bits, &features));
+        }
+#endif
+#ifdef OPT_AVX2_FMA
+        if (features.avx2 && features.fma3) {
+            EXPECT_EQ(kernels.back().query,
+                      spaces::Choose_TQ_FP32_IP_implementation_AVX2_FMA(bits));
+            EXPECT_EQ(kernels.back().pair, spaces::Choose_TQ_TQ_IP_implementation_AVX2_FMA(bits));
+        }
+#endif
+#endif
+        std::mt19937 rng(bits); // NOSONAR(S2245) test data
+        for (size_t dim : {64, 768, 1024}) {
+            std::vector<unsigned char> a(dim * bits / 8), b(dim * bits / 8);
+            for (auto &byte : a)
+                byte = static_cast<unsigned char>(rng());
+            for (auto &byte : b)
+                byte = static_cast<unsigned char>(rng());
+            const auto query = gaussianVector(dim, 7 + bits, 0.05f);
+            const auto centroids = gaussianVector(size_t(1) << bits, 11 + bits, 0.1f);
+            const auto *q = reinterpret_cast<const unsigned char *>(query.data());
+            const float dot = scalar_dot(a.data(), q, centroids.data(), dim);
+            const float pair = scalar_pair(a.data(), b.data(), centroids.data(), dim);
+            for (const auto &kernel : kernels) {
+                SCOPED_TRACE(::testing::Message() << "bits " << bits << " dim " << dim);
+                // Only the float summation order differs from the scalar loop.
+                EXPECT_NEAR(kernel.query(a.data(), q, centroids.data(), dim), dot, 1e-5);
+                EXPECT_NEAR(kernel.pair(a.data(), b.data(), centroids.data(), dim), pair, 1e-5);
+            }
+        }
     }
 }
 

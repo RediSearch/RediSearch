@@ -4,6 +4,7 @@
  * the Server Side Public License v1 (SSPLv1).
  */
 
+#include "fast_float/fast_float_strtod.h"
 #include <stdlib.h>
 #include <errno.h>
 #include <math.h>
@@ -132,7 +133,8 @@ int RMUtilInfo_GetDouble(RMUtilInfo *info, const char *key, double *d) {
     return 0;
   }
 
-  *d = strtod(p, NULL);
+  errno = 0;
+  *d = fast_float_strtod(p, NULL);
   if ((errno == ERANGE && (*d == HUGE_VAL || *d == -HUGE_VAL)) || (errno != 0 && *d == 0)) {
     return 0;
   }

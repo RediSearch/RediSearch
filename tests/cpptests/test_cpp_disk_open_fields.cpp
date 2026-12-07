@@ -1043,3 +1043,12 @@ TEST_F(DiskTagPersistenceTest, InvalidSecondDictionaryDiscardsLoadedCountValues)
   EXPECT_EQ(loaded, nullptr);
   QueryError_ClearError(&err);
 }
+
+TEST(DiskMultiValueSupport, OnlySupportedFieldTypes) {
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_FULLTEXT));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_TAG));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_NUMERIC));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEO));
+  EXPECT_TRUE(SearchDisk_SupportsMultiValue(INDEXFLD_T_VECTOR));
+  EXPECT_FALSE(SearchDisk_SupportsMultiValue(INDEXFLD_T_GEOMETRY));
+}

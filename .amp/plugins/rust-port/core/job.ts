@@ -13,8 +13,8 @@
  */
 import { createHash } from 'node:crypto';
 import type { CheckResult } from './checks.ts';
-import type { Size } from './diff.ts';
-import type { Plan } from './plan.ts';
+import type { Band } from './size.ts';
+import { planParts, type Amendment, type Plan } from './plan.ts';
 import type { PR, Stage } from './ports.ts';
 
 /** Assessments a job may run before an operator grants more. */
@@ -30,7 +30,8 @@ export const RETRO = {
 
 export interface State<X = {}> {
   job: Job<X>;
-  evidence: Record<string, Evidence>;
+  /** Completed assessments in order; retries append rather than replacing earlier attempts. */
+  evidence: Evidence[];
   findings: Record<string, Finding>;
 }
 
@@ -38,8 +39,11 @@ export interface Job<X = {}> {
   /** The worker thread, which drives the job from its plan to its retrospective. */
   owner: string;
   plan: Plan<X>;
-  /** Evidence and admissions hold only under the plan they were gathered under. */
+  /** Hash of the last successfully reviewed plan; empty until the first review completes. */
   planHash: string;
+  /** Frozen before the first stage; amendments cannot buy more room. */
+  sourceTokens: number;
+  pressure?: { band: Band; repeats: number };
   started: string;
   admitted: Partial<Record<Stage, { candidate: string; base: string; plan: string }>>;
   prs: Partial<Record<Stage, PR>>;
@@ -53,10 +57,9 @@ export interface Job<X = {}> {
   posted: number[];
   /** A blocker the worker reported; its next claim clears it. */
   blocked?: string;
-  /** The {@link Job.planHash} the reviewers last reviewed; no stage is claimed before it is current. */
-  planReviewed?: string;
-  /** The threads that reviewed the plan, asked again about each amendment. */
-  planReviewers?: { reviewer: string; thread?: string }[];
+  /** One thread per reviewer role, shared by plan reviews and every stage of this job. */
+  reviewers?: Record<string, string>;
+  amendments?: Amendment[];
   /** {@link progressMark} at the last automatic continuation. */
   continued?: string;
   retro?: Retro;
@@ -71,9 +74,11 @@ export interface Evidence {
   /** {@link patchId} of the stage's diff: equal for the same change rebased. */
   patch: string;
   checks: CheckResult[];
-  /** Empty when a check failed, because then the reviewers do not run. */
-  reviewers: { reviewer: string; thread?: string }[];
-  size: Size;
+  /** Historical thread links, not the job's current role registry. Empty when checks failed. */
+  reviewers: string[];
+  /** Number of amendments the reviewers had seen for this assessment. */
+  amendments?: number;
+  tokens: number;
 }
 
 /** A file in the workspace, a line of it, or a test it names, as evidence the plugin checks. */
@@ -115,7 +120,7 @@ export interface Finding {
   /** The deletion patch that confirmed it: every test check passed without the code. */
   readonly deletion?: string;
   /** The reviewer that raised it, whose thread decides a no-change of a confirmed finding. */
-  readonly reviewer?: { label: string; thread?: string };
+  readonly reviewer?: { role: string; thread?: string };
   /** The worker's no-change for a confirmed reviewer finding, until it is closed. */
   dispute?: Dispute;
   links: string[];
@@ -194,10 +199,11 @@ export function hash(...parts: unknown[]): string {
 
 export function newState<X extends object>(owner: string, plan: Plan<X>): State<X> {
   const job: Job<X> = {
-    ...{ owner, plan, planHash: hash(plan), started: new Date().toISOString() },
+    ...{ owner, plan, planHash: '', started: new Date().toISOString() },
+    sourceTokens: 0,
     ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
   };
-  return { job, evidence: {}, findings: {} };
+  return { job, evidence: [], findings: {} };
 }
 
 export const budget = (job: Job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
@@ -221,6 +227,17 @@ export const stageOrder = (job: Job): Stage[] => Object.keys(job.plan.stages);
 export const previousStage = (job: Job, stage: Stage): Stage | undefined =>
   stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
 
+/** Admission depends on the header and the stage's prefix, never on a later part. */
+export const stagePlanHash = (job: Job, stage: Stage): string => {
+  const parts = planParts(job.plan);
+  return hash(
+    parts.header,
+    ...stageOrder(job)
+      .slice(0, stageOrder(job).indexOf(stage) + 1)
+      .map((s) => parts[s]),
+  );
+};
+
 /** Whether the stage was admitted with nothing to change, as its base. */
 export const unchanged = (job: Job, stage: Stage): boolean =>
   !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
@@ -229,21 +246,26 @@ export const unchanged = (job: Job, stage: Stage): boolean =>
 export function isAdmitted(job: Job, stage: Stage): boolean {
   const admission = job.admitted[stage];
   const prev = previousStage(job, stage);
-  if (admission?.plan !== job.planHash) return false;
+  if (admission?.plan !== stagePlanHash(job, stage)) return false;
   return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev]!.candidate);
 }
 
-/** The key of an assessment's evidence in {@link State.evidence}. */
-export const evidenceKey = (stage: Stage, o: { candidate: string; base: string; plan: string }) =>
-  `${stage}:${o.candidate}:${o.base}:${o.plan}`;
+/** The latest assessment of exactly this stage, candidate, base and plan. */
+export const evidenceFor = (
+  state: State,
+  stage: Stage,
+  o: { candidate: string; base: string; plan: string },
+) =>
+  state.evidence.findLast(
+    (e) =>
+      e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan,
+  );
 
 export const passed = (evidence: Evidence) => evidence.checks.every((c) => !c.problem);
 
-/** The stage's reviewed evidence under the current plan, oldest first. */
+/** The stage's reviewed evidence, including before amendments, oldest first. */
 export const reviewedEvidence = (state: State, stage: Stage) =>
-  Object.values(state.evidence).filter(
-    (e) => e.stage === stage && e.plan === state.job.planHash && e.reviewers.length,
-  );
+  state.evidence.filter((e) => e.stage === stage && e.reviewers.length);
 
 /**
  * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
@@ -444,7 +466,7 @@ export function runReport(state: State): string {
   const tally = (key: (f: Finding) => string | undefined, keys: string[]) =>
     keys.map((k) => `${findings.filter((f) => key(f) === k).length} ${k}`).join(', ');
   const assessed = stageOrder(job).map((s) => {
-    const claims = Object.values(state.evidence).filter((e) => e.stage === s).length;
+    const claims = state.evidence.filter((e) => e.stage === s).length;
     const at = isAdmitted(job, s) ? job.admitted[s]!.candidate.slice(0, 10) : undefined;
     return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
   });
@@ -466,6 +488,13 @@ export function runReport(state: State): string {
       ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`),
       ...job.retro.improvements.map(
         (i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`,
+      ),
+    );
+  if (job.amendments?.length)
+    lines.push(
+      '\n### Plan amendments\n',
+      ...job.amendments.map(
+        (a) => `- ${a.reason} (${a.parts.join(', ')})\n\n\`\`\`diff\n${a.diff}\n\`\`\``,
       ),
     );
   return lines.join('\n');
