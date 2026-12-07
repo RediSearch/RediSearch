@@ -41,6 +41,20 @@ extern "C" {
 struct RSQueryTerm *NewQueryTerm(const RSToken *tok, int id);
 
 /**
+ * Like [`NewQueryTerm`], for the query term of a tag reader:
+ * `yield_request_idx` is the index of the yield request of the tag clause
+ * (`$as`) whose matched tag the pipeline loads, or negative for none. See
+ * [`RSQueryTerm::yield_request_idx`].
+ *
+ * # Safety
+ *
+ * As for [`NewQueryTerm`]. A term with a yield request index must have a
+ * string: `tok->str` must not be NULL when `yield_request_idx` is
+ * non-negative.
+ */
+struct RSQueryTerm *NewQueryTermWithYieldRequestIdx(const RSToken *tok, int id, int yield_request_idx);
+
+/**
  * Get the BM25 IDF value from a query term.
  *
  * # Safety
@@ -105,19 +119,6 @@ const char *QueryTerm_GetStrAndLen(const struct RSQueryTerm *term, size_t *out_l
  * allocated by [`NewQueryTerm`].
  */
 void QueryTerm_SetIDFs(struct RSQueryTerm *term, double idf, double bm25_idf);
-
-/**
- * Set the index of the yield request the pipeline loads `term`'s string
- * under, or clear it with a negative `yield_request_idx`. See
- * [`RSQueryTerm::yield_request_idx`].
- *
- * # Safety
- *
- * `term` must be a valid, non-null pointer to an [`RSQueryTerm`] previously
- * allocated by [`NewQueryTerm`] and not yet handed to an iterator or any
- * other owner; no other reference to it may exist during the call.
- */
-void QueryTerm_SetYieldRequestIdx(struct RSQueryTerm *term, int yield_request_idx);
 
 #ifdef __cplusplus
 }  // extern "C"

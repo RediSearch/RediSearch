@@ -14,9 +14,12 @@ use index_result::{RSIndexResult, RSOffsetSlice, RSQueryTerm, YieldedValues};
 
 /// A term leaf as a tag reader of a `$as` clause produces it, its term loading under `request`.
 fn marked(term: &str, request: u32) -> RSIndexResult<'static> {
-    let mut query_term = RSQueryTerm::new(term, 0, 0);
-    query_term.set_yield_request_idx(Some(request));
-    leaf(query_term)
+    leaf(RSQueryTerm::new_bytes_with_yield_request_idx(
+        term.as_bytes(),
+        0,
+        0,
+        Some(request),
+    ))
 }
 
 /// A term leaf whose term loads nothing, as a text reader or a plain tag reader produces it.

@@ -485,7 +485,7 @@ impl TagIndex<InMemoryMode> {
     /// tag in the values trie — that is how it detects that the garbage collector
     /// removed or replaced the inverted index it reads.
     ///
-    /// `yield_request_idx` is set on the reader's query term (see
+    /// `yield_request_idx` is built into the reader's query term (see
     /// [`RSQueryTerm::yield_request_idx`]), which every hit's term record carries.
     ///
     /// # Safety
@@ -508,8 +508,8 @@ impl TagIndex<InMemoryMode> {
             return None;
         }
 
-        let mut term = RSQueryTerm::new_bytes(tag.as_bytes(), 0, 0);
-        term.set_yield_request_idx(yield_request_idx);
+        let term =
+            RSQueryTerm::new_bytes_with_yield_request_idx(tag.as_bytes(), 0, 0, yield_request_idx);
 
         let filter_ctx = FieldFilterContext {
             field: FieldMaskOrIndex::Index(field_index),

@@ -227,7 +227,7 @@ void TagIndex_Commit(TagIndex *idx, const char **values, size_t n, IndexStats *s
  * trieValue is an optional payload for this value from the index's TrieMap.
  * yieldRequestIdx is the index of the yield request of a `$as` clause, or -1 when the clause loads
  * nothing. It is set on the reader's query term, which each hit's term record carries, so the
- * pipeline loads the tag off the hit tree (see `QueryTerm_SetYieldRequestIdx`).
+ * pipeline loads the tag off the hit tree (see `NewQueryTermWithYieldRequestIdx`).
  * Returns NULL if there is no such tag in the index. On a disk-index creation failure, returns
  * NULL and populates `status` (when non-null) with the cause. */
 QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value,

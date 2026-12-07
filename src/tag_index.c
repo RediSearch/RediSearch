@@ -345,8 +345,7 @@ static QueryIterator *TagIndex_GetReader(const TagIndex *idx, const RedisSearchC
                                          const char *value, size_t len, int yieldRequestIdx,
                                          double weight, t_fieldIndex fieldIndex) {
   RSToken tok = {.str = (char *)value, .len = len};
-  RSQueryTerm *t = NewQueryTerm(&tok, 0);
-  QueryTerm_SetYieldRequestIdx(t, yieldRequestIdx);
+  RSQueryTerm *t = NewQueryTermWithYieldRequestIdx(&tok, 0, yieldRequestIdx);
   FieldMaskOrIndex fieldMaskOrIndex = {.index_tag = FieldMaskOrIndex_Index, .index = fieldIndex};
   return NewInvIndIterator_TagQuery(iv, idx, sctx, fieldMaskOrIndex, t, weight);
 }
