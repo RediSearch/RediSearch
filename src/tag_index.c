@@ -369,7 +369,8 @@ QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, co
   if (idx->diskSpec) {
     size_t numDocs = entry == TRIEMAP_NOTFOUND ? 0 : (uintptr_t)entry;
     RSToken tok = {.str = (char *)value, .len = len};
-    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, fieldIndex, weight, numDocs, status);
+    return SearchDisk_NewTagIterator(idx->diskSpec, sctx, &tok, loadRequest, fieldIndex, weight,
+                                     numDocs, status);
   }
 
   InvertedIndex *iv = entry;

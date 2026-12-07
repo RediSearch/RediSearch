@@ -483,12 +483,18 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over documents matching one tag value at the given field index.
     ///
+    /// With a `load_request`, every hit must be a term record carrying one query term built from
+    /// `token` with it as its [load request](RSQueryTerm::load_request), so the pipeline can read
+    /// a `$as` clause's tag off the hit tree. Without one, hits need not carry a term.
+    ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
+    #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         token: &ffi::RSToken,
+        load_request: Option<u32>,
         field_index: FieldIndex,
         weight: f64,
         num_docs: usize,
