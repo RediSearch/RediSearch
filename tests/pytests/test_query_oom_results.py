@@ -434,8 +434,8 @@ def test_hybrid_stored_results_replay_stop_truncates(env):
 @env_spec(protocol=3)
 def test_hybrid_buffered_results_stop_replies_by_on_oom_policy(env):
     """FT.HYBRID maps a stop while buffering its tail like the other commands: ON_OOM FAIL
-    replies the OOM error; under ON_OOM RETURN a tail stop after the merger holds every row cuts
-    nothing, so the reply is complete and warns of nothing."""
+    replies the OOM error; under ON_OOM RETURN the stop found by the tail's own buffering ends it
+    there, so the reply is the rows buffered so far with the OOM warning."""
     try:
         _hybrid_index(env)
         rows = len(env.cmd(*HYBRID)['results'])
@@ -455,8 +455,8 @@ def test_hybrid_buffered_results_stop_replies_by_on_oom_policy(env):
             _set_policies(env, 'fail', 'return', workers)
             memory_pressure(env, 'AT_CALL', tail_buffering_call(2, rows))
             res = env.cmd(*HYBRID)
-            env.assertEqual(len(res['results']), rows, message=(workers, res))
-            env.assertEqual(res['warnings'], [], message=(workers, res))
+            env.assertEqual(len(res['results']), 2, message=(workers, res))
+            env.assertEqual(res['warnings'], [COORD_OOM_WARNING], message=(workers, res))
     finally:
         _reset(env)
 

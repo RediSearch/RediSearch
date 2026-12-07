@@ -100,12 +100,16 @@ static bool oomStopKeepsBufferedRows(const QueryRequestLimits *limits, RSOomPoli
 
 bool PipelineRead_ShouldStop(QueryProcessingCtx *qctx, int *rc) {
   QueryRequestLimits *limits = qctx->limits;
+  const bool stoppedBefore = QueryRequestLimits_IsMemoryStopped(limits);
   if (!QueryMemory_Checkpoint(limits)) {
     return false;
   }
   // Held rows read nothing upstream, so no per-row check there sees a clock deadline: this one
-  // ends the drain on it.
-  if (oomStopKeepsBufferedRows(limits, qctx->oomPolicy) && !QueryRequestLimits_IsTimedOut(limits)) {
+  // ends the drain on it. Only a stop an upstream stage already took lets its held rows come: a
+  // stop found by this loop leaves the rows of a buffering stage unwritten, because each one adds
+  // its expressions and its reply to the memory that stopped the query.
+  if (stoppedBefore && oomStopKeepsBufferedRows(limits, qctx->oomPolicy) &&
+      !QueryRequestLimits_IsTimedOut(limits)) {
     RP_EndRowSourceOnStop(qctx);
     return false;
   }

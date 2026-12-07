@@ -1333,3 +1333,105 @@ def test_pipeline_stop_counts_once_per_query(env):
         env.assertEqual(coord_oom_counters(env), (errors + 1, warnings + 1))
     finally:
         memory_pressure(env, 'RESET')
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_stop_cuts_the_rows_a_safe_loader_holds(env):
+    """With workers the safe loader has buffered and loaded every row before the reply loop reads
+    the first one. A stop found by the reply loop's own checkpoint does not reply those rows: each
+    adds its expressions and its reply to the memory that stopped the query. The reply is the rows
+    already written plus the OOM warning, under every timeout policy, counted once; ON_OOM FAIL
+    replies the OOM error."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        for policy in timeout_policies(env):
+            # The buffer and the load check memory per row, then the reply loop before each row
+            # after the first.
+            for k in (1, 4):
+                at_call = BUILD_CHECKPOINTS + 2 * N_DOCS + k
+                errors, warnings = coord_oom_counters(env)
+                res = run_at_call(env, at_call, *LOADED_AGGREGATE)
+                env.assertEqual(loaded_values(res), hellos(range(k)), message=(policy, k, res))
+                env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=(policy, k, res))
+                env.assertGreaterEqual(res['total_results'], k, message=(policy, k, res))
+                env.assertLessEqual(res['total_results'], N_DOCS, message=(policy, k, res))
+                env.assertEqual(coord_oom_counters(env), (errors, warnings + 1))
+
+                with oom_policy(env, 'fail'):
+                    expect_oom_error_at_call(env, at_call, *LOADED_AGGREGATE)
+                with oom_policy(env, 'ignore'):
+                    res = run_at_call(env, at_call, *LOADED_AGGREGATE)
+                    env.assertEqual(loaded_values(res), hellos(range(N_DOCS)),
+                                    message=(policy, k, res))
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_stop_ends_the_cursor(env):
+    """A stop found by the reply loop of a cursor read replies the rows written so far with the OOM
+    warning and ends the cursor, instead of replying the whole read and leaving the stop to the next one."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        count, k = 8, 3
+        memory_pressure(env, 'AT_CALL', BUILD_CHECKPOINTS + 2 * count + k)
+        try:
+            res, cursor = env.cmd(*LOADED_AGGREGATE, 'WITHCURSOR', 'COUNT', count)
+        finally:
+            memory_pressure(env, 'RESET')
+        env.assertEqual(loaded_values(res), hellos(range(k)), message=res)
+        env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+        env.assertEqual(cursor, 0)
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_stop_replies_a_prefix_of_the_sorted_rows(env):
+    """A stop found by the reply loop while it drains a filled sorter replies the sorted prefix
+    already written, with the OOM warning. A stop the sorter took itself still replies its whole
+    heap (test_sorter_stop_yields_its_sorted_prefix)."""
+    create_index(env)
+    k = 4
+    res = run_at_call(env, BUILD_CHECKPOINTS + N_DOCS + k, *SORTED_AGGREGATE)
+    env.assertEqual([r['extra_attributes']['n'] for r in res['results']],
+                    [str(i) for i in reversed(range(N_DOCS - k, N_DOCS))], message=res)
+    env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+    with oom_policy(env, 'ignore'):
+        res = run_at_call(env, BUILD_CHECKPOINTS + N_DOCS + k, *SORTED_AGGREGATE)
+        env.assertEqual(len(res['results']), N_DOCS, message=res)
+
+
+@skip(cluster=True)
+@env_spec(protocol=2)
+def test_reply_loop_stop_in_resp2(env):
+    """RESP2 has no warning channel: the reply is the rows written so far, short and silent."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        k = 4
+        res = run_at_call(env, BUILD_CHECKPOINTS + 2 * N_DOCS + k, *LOADED_AGGREGATE)
+        env.assertEqual(len(res) - 1, k, message=res)
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_stop_cuts_ft_search_rows_a_safe_loader_holds(env):
+    """FT.SEARCH sorts by score before it loads, so its loader's calls start a sorter's N_DOCS
+    later. A stop found by the reply loop replies the rows already written."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        k = 3
+        res = run_at_call(env, BUILD_CHECKPOINTS + 3 * N_DOCS + k, *LOADED_SEARCH)
+        env.assertEqual(len(res['results']), k, message=res)
+        env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+    finally:
+        set_workers(env, 0)
