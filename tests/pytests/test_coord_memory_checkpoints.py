@@ -1506,7 +1506,7 @@ def shard_oom_counters(conn):
 @skip(cluster=False)
 def test_hybrid_oom_counters_by_role():
     """A clustered FT.HYBRID stopped for memory on two of the three shards counts the stop once in
-    the coordinator section, on the coordinator's process only, and in the shard section of
+    the coordinator section, on the coordinator's process only, and once in the shard section of
     each process whose shard stopped: the internal request a shard runs for the coordinator is
     never a coordinator-side stop. Without and with workers, under ON_OOM FAIL and RETURN."""
     env = Env(protocol=3)
@@ -1554,12 +1554,8 @@ def test_hybrid_oom_counters_by_role():
                 while shard_oom_counters(c) == shard_before and time.time() < deadline:
                     time.sleep(0.05)
                 env.assertEqual(coord_oom_counters(c), coord_before, message=case)
-                errors, warnings = shard_oom_counters(c)
-                env.assertEqual(errors, shard_before[0] + moved[0], message=case)
-                if is_fail:
-                    env.assertEqual(warnings, shard_before[1], message=case)
-                else:
-                    env.assertGreater(warnings, shard_before[1], message=case)
+                env.assertEqual(shard_oom_counters(c),
+                                tuple(a + b for a, b in zip(shard_before, moved)), message=case)
             expect_clean_end(env, coord)
     finally:
         set_workers(env, 0)

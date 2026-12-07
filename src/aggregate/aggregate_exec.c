@@ -690,6 +690,12 @@ static void prepareSendChunkReply_Resp2(AREQ *req, RedisModule_Reply *reply,
       QITR_ReportedTotal(qctx));
 }
 
+// A shard's FT.HYBRID counts a memory stop once, in the reply that hands out its cursors, however
+// many subqueries stopped. The reads of those cursors report the same stop again.
+static inline bool oomWarningCountedByHybridReply(const AREQ *req) {
+  return IsInternal(req) && (IsHybridSearchSubquery(req) || IsHybridVectorSubquery(req));
+}
+
 /**
  * Tracks warnings in global statistics and profile context.
  */
@@ -705,7 +711,9 @@ static void trackWarnings_Resp2(AREQ *req, QueryProcessingCtx *qctx, int rc) {
     ProfileWarnings_Add(&req->profileCtx.warnings, PROFILE_WARNING_TYPE_TIMEOUT);
   }
   if (QueryError_HasQueryOOMWarning(qctx->err)) {
-    QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    if (!oomWarningCountedByHybridReply(req)) {
+      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    }
     ProfileWarnings_Add(&req->profileCtx.warnings, PROFILE_WARNING_TYPE_QUERY_OOM);
   }
   if (QueryError_HasReachedMaxPrefixExpansionsWarning(qctx->err)) {
@@ -914,7 +922,9 @@ static void _replyWarnings(AREQ *req, RedisModule_Reply *reply, int rc) {
     ProfileWarnings_Add(&profileCtx->warnings, PROFILE_WARNING_TYPE_BG_SCAN_OOM);
   }
   if (QueryError_HasQueryOOMWarning(qctx->err)) {
-    QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    if (!oomWarningCountedByHybridReply(req)) {
+      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    }
     // A shard stopped for OOM reports the shard wording, which the coordinator recognizes.
     RedisModule_Reply_SimpleString(reply, IsInternal(req) ? QUERY_WOOM_SHARD : QUERY_WOOM_COORD);
     ProfileWarnings_Add(&profileCtx->warnings, PROFILE_WARNING_TYPE_QUERY_OOM);
