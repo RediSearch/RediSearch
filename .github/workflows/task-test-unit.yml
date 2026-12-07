@@ -2,11 +2,10 @@ name: Common Flow for Unit Tests
 
 # Documentation: https://redislabs.atlassian.net/wiki/spaces/DX/pages/3967844669/RediSearch+CI+refactor
 #
-# Reusable workflow that runs the C/C++ unit tests, the Rust unit tests, and
-# (under sanitizer builds) the MIRI tests against a pre-built RediSearch tree
-# produced by `task-build.yml`. The build artifact is downloaded into `bin/`;
-# no C/C++ or Rust compilation happens here unless cargo decides something is
-# out of date.
+# Reusable workflow that runs the C/C++ unit tests and the Rust unit tests
+# against a pre-built RediSearch tree produced by `task-build.yml`. The build
+# artifact is downloaded into `bin/`. VecSim units do not use that artifact and
+# run in `task-test-vecsim-unit.yml` instead.
 
 on:
   workflow_call:
@@ -127,7 +126,9 @@ jobs:
         if: inputs.image-built != 'true' && inputs.setup-script
         env:
           SETUP_SCRIPT: ${{ inputs.setup-script }}
-        run: ${{ format(env.SETUP_RETRY_LOOP, 'eval "$SETUP_SCRIPT"') }}
+        uses: redislabsdev/redisearch-ci-common/.github/actions/retry-command@v1
+        with:
+          command: eval "$SETUP_SCRIPT"
 
       - name: Post-setup
         if: inputs.post-setup-script
@@ -315,6 +316,7 @@ jobs:
             mkdir -p "$DEST/$(dirname "$log")"
             cp "$log" "$DEST/$log"
           done
+
           echo "Failed-test logs bundled: $(find "$DEST" -type f | wc -l)"
           exit 0
 
@@ -343,6 +345,7 @@ jobs:
         run: |
           python3 .github/scripts/coverage_summary.py \
             --lcov "C unit" bin/unit.info \
+            --lcov "Rust module from C/C++ unit tests" bin/rust_module_unit.info \
             --cobertura "Rust unit" bin/rust_cov.xml
 
       - name: Import Codecov GPG public key
@@ -352,7 +355,7 @@ jobs:
         if: inputs.coverage
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2 NOSONAR
         with:
-          files: bin/unit.info,bin/rust_cov.xml
+          files: bin/unit.info,bin/rust_cov.xml,bin/rust_module_unit.info
           disable_search: true
           flags: unit
           fail_ci_if_error: ${{ env.IS_FORK_PR != 'true' }}

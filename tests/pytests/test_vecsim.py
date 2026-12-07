@@ -608,6 +608,10 @@ def test_create_errors():
         .error().contains('Bad arguments for vector similarity SVS-VAMANA index `REDUCE`')
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 10, 'TYPE', 'FLOAT32', 'DIM', 16, 'DISTANCE_METRIC', 'IP', 'COMPRESSION', 'LeanVec4x8', 'REDUCE', '0.5') \
         .error().contains('Bad arguments for vector similarity SVS-VAMANA index `REDUCE`')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 10, 'TYPE', 'FLOAT32', 'DIM', 16, 'DISTANCE_METRIC', 'IP', 'COMPRESSION', 'LeanVec4x8', 'REDUCE', '17') \
+        .error().contains('REDUCE cannot be greater than DIM')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 10, 'TYPE', 'FLOAT32', 'DIM', 4, 'DISTANCE_METRIC', 'L2', 'COMPRESSION', 'LeanVec8x8', 'REDUCE', '1000000') \
+        .error().contains('REDUCE cannot be greater than DIM')
 
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA', 12, 'TYPE', 'FLOAT32', 'DIM', '1024', 'DISTANCE_METRIC', 'IP', 'GRAPH_MAX_DEGREE', '8', 'CONSTRUCTION_WINDOW_SIZE', '200', 'EPSILON', 'str') \
         .error().contains('Bad arguments for vector similarity SVS-VAMANA index `EPSILON`')
@@ -911,7 +915,7 @@ def test_memory_info():
 def test_hybrid_query_with_text_vamana_adhoc_bf():
     """Validate the automatic ADHOC_BF choices for SVS-VAMANA hybrid queries."""
     # Set high GC threshold so to eliminate sanitizer warnings from of false leaks from forks (MOD-6229)
-    env = Env(moduleArgs='DEFAULT_DIALECT 2 FORK_GC_CLEAN_THRESHOLD 10000 WORKERS 8')
+    env = Env(moduleArgs='DEFAULT_DIALECT 2 WORKERS 8', redisConfigFile=thread_gc_conf(clean_threshold=10000))
     conn = getConnectionByEnv(env)
     dim = 2
     index_size = 1500 * 2 * env.shardsCount # enough docs to trigger svs initialization on all shards
@@ -987,7 +991,7 @@ def test_hybrid_query_with_text_vamana_batches():
     Vamana graph: it can end up with regions the search cannot reach from its entry point, and then
     even a query with a doc's own vector does not return it. The expected results are the exact
     (ADHOC_BF) ones."""
-    env = Env(moduleArgs='DEFAULT_DIALECT 2 FORK_GC_CLEAN_THRESHOLD 10000 WORKERS 8')
+    env = Env(moduleArgs='DEFAULT_DIALECT 2 WORKERS 8', redisConfigFile=thread_gc_conf(clean_threshold=10000))
     conn = getConnectionByEnv(env)
     dim = 2
     index_size = 1500 * 2 * env.shardsCount  # enough docs to initialize SVS on all shards
@@ -1043,7 +1047,7 @@ def test_hybrid_query_batches_mode_with_text():
     # Set high GC threshold so to eliminate sanitizer warnings from of false leaks from forks (MOD-6229)
     # The expected results at the default EF_RUNTIME rely on overwritten vectors leaving the graph at
     # once, which only in-place writes do while the GC is held off.
-    env = Env(moduleArgs='DEFAULT_DIALECT 2 FORK_GC_CLEAN_THRESHOLD 10000', redisConfigFile=min_maintenance_workers_conf(0))
+    env = Env(moduleArgs='DEFAULT_DIALECT 2', redisConfigFile=redis_config_file({'search-min-maintenance-workers': 0, **thread_gc_settings(clean_threshold=10000)}))
     conn = getConnectionByEnv(env)
     # Index size is chosen so that batches mode will be selected by the heuristics.
     dim = 2
@@ -1122,7 +1126,7 @@ def test_hybrid_query_batches_mode_with_tags():
     # Set high GC threshold so to eliminate sanitizer warnings from of false leaks from forks (MOD-6229)
     # The expected results rely on overwritten vectors leaving the graph at once, which only in-place
     # writes do while the GC is held off.
-    env = Env(moduleArgs='DEFAULT_DIALECT 2 FORK_GC_CLEAN_THRESHOLD 10000', redisConfigFile=min_maintenance_workers_conf(0))
+    env = Env(moduleArgs='DEFAULT_DIALECT 2', redisConfigFile=redis_config_file({'search-min-maintenance-workers': 0, **thread_gc_settings(clean_threshold=10000)}))
     conn = getConnectionByEnv(env)
     # Index size is chosen so that batches mode will be selected by the heuristics.
     dim = 2
@@ -1605,12 +1609,20 @@ def test_wrong_vector_size():
 
 
 def test_hybrid_query_cosine():
+    _test_hybrid_query_cosine('FLOAT32')
+
+
+def test_hybrid_query_cosine_float64():
+    _test_hybrid_query_cosine('FLOAT64')
+
+
+def _test_hybrid_query_cosine(data_type):
+    """Both hybrid policies must return the nearest vectors that match the text filter."""
     # Set high GC threshold so to eliminate sanitizer warnings from of false leaks from forks (MOD-6229)
-    env = Env(moduleArgs='DEFAULT_DIALECT 2 FORK_GC_CLEAN_THRESHOLD 10000')
+    env = Env(moduleArgs='DEFAULT_DIALECT 2', redisConfigFile=thread_gc_conf(clean_threshold=10000))
     conn = getConnectionByEnv(env)
     dim = 4
     index_size = 6000 * env.shardsCount
-    data_type = random.choice(['FLOAT32', 'FLOAT64'])
     env.debugPrint(f"data_type for test {env.testName}: {data_type}", force=True)
 
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', '6', 'TYPE', data_type,
@@ -1623,24 +1635,18 @@ def test_hybrid_query_cosine():
         p.execute_command('HSET', i, 'v', vector.tobytes(), 't', 'text value')
     p.execute()
 
-    query_data = create_np_array_typed([1]*dim, data_type)
+    # Keep the query away from the stored directions: distances near zero collapse
+    # neighboring IDs into FLOAT32 ties, especially with several shards.
+    query_data = create_np_array_typed([1] + [0] * (dim - 1), data_type)
 
-    expected_res_ids = [str(index_size-i) for i in range(15)]
+    expected_res_ids = [str(index_size-i) for i in range(10)]
     res = conn.execute_command('FT.SEARCH', 'idx', '(text value)=>[KNN 10 @v $vec_param]',
                                 'SORTBY', '__v_score',
                                 'PARAMS', 2, 'vec_param', query_data.tobytes(),
                                 'RETURN', 0)
     debug_info = to_dict(env.cmd(debug_cmd(), "VECSIM_INFO", "idx", "v"))
     env.assertEqual(debug_info['LAST_SEARCH_MODE'], 'HYBRID_BATCHES')
-    actual_res_ids = [res[1:][i] for i in range(10)]
-    if data_type == 'FLOAT64':
-        # for FLOAT64, expect to get better accuracy
-        env.assertEqual(actual_res_ids, expected_res_ids[:10])
-    else:
-        # The order of ids is not accurate due to floating point numeric errors, but the top k should be
-        # in the last 15 ids.
-        for res_id in actual_res_ids:
-            env.assertContains(res_id, expected_res_ids)
+    env.assertEqual(res, [10] + expected_res_ids)
 
     # Change the text value to 'other' for 10 vectors (with id 10, 20, ..., index_size)
     for i in range(1, int(index_size/10) + 1):
@@ -1656,13 +1662,7 @@ def test_hybrid_query_cosine():
                                 'RETURN', 0)
     debug_info = to_dict(env.cmd(debug_cmd(), "VECSIM_INFO", "idx", "v"))
     env.assertEqual(debug_info['LAST_SEARCH_MODE'], 'HYBRID_ADHOC_BF')
-    actual_res_ids = [res[1:][i] for i in range(10)]
-    if data_type == 'FLOAT64':
-        # for FLOAT64, expect to get better accuracy
-        env.assertEqual(actual_res_ids, expected_res_ids)
-    else:
-        for res_id in actual_res_ids:
-            env.assertContains(res_id, expected_res_ids)
+    env.assertEqual(res, [10] + expected_res_ids)
 
 
 def test_ft_aggregate_basic():
@@ -1723,7 +1723,7 @@ def test_fail_on_v1_dialect():
 
 def test_hybrid_query_with_global_filters():
     # Set high GC threshold so to eliminate sanitizer warnings from of false leaks from forks (MOD-6229)
-    env = Env(moduleArgs='DEFAULT_DIALECT 2 FORK_GC_CLEAN_THRESHOLD 10000')
+    env = Env(moduleArgs='DEFAULT_DIALECT 2', redisConfigFile=thread_gc_conf(clean_threshold=10000))
     conn = getConnectionByEnv(env)
     dim = 2
     index_size = 1000
@@ -2823,7 +2823,7 @@ def test_tiered_index_gc_maintenance_worker():
 
 def _tiered_index_gc(workers_args):
     N = 100
-    env = Env(moduleArgs=f'{workers_args} FORK_GC_RUN_INTERVAL 1000000000000 FORK_GC_CLEAN_THRESHOLD {N}')
+    env = Env(moduleArgs=f'{workers_args}', redisConfigFile=thread_gc_conf(run_interval=1000000000000, clean_threshold=N))
     conn = getConnectionByEnv(env)
     dim = 16
     conn.execute_command('FT.CREATE', 'idx', 'SCHEMA',
@@ -2874,7 +2874,7 @@ def _tiered_index_gc(workers_args):
 @skip(cluster=True)
 def test_vector_only_update_no_reindex():
     """A HASH write changing only the vector must reindex that field and no others."""
-    env = Env(moduleArgs='DEFAULT_DIALECT 2 WORKERS 2 FORK_GC_RUN_INTERVAL 50000')
+    env = Env(moduleArgs='DEFAULT_DIALECT 2 WORKERS 2', redisConfigFile=thread_gc_conf(run_interval=50000))
     conn = getConnectionByEnv(env)
 
     num_docs = 200
@@ -3011,6 +3011,16 @@ def test_max_knn_k():
                'PARAMS', 2, 'BLOB', create_np_array_typed([0] * dim).tobytes(),
                'RETURN', '1', score_name).error().contains('KNN K parameter is too large')
 
+    # The largest accepted K is not reserved up front: it returns what K equal to the index size does.
+    # Not in a cluster, where the coordinator rejects a K above MAXSEARCHRESULTS.
+    if env.isCluster():
+        return
+    blob = create_np_array_typed([0] * dim).tobytes()
+    def search(k):
+        return env.cmd('FT.SEARCH', 'idx', f'*=>[KNN {k} @{vec_fieldname} $BLOB]',
+                       'PARAMS', 2, 'BLOB', blob, 'NOCONTENT', 'LIMIT', 0, 10)
+    env.assertEqual(search(pow(2, 58)), search(10))
+
 def test_vector_index_ptr_valid(env):
     conn = getConnectionByEnv(env)
     # Scenerio1: Vecsim Index scheme with numeric (or non-vector type) and vector type with invalid parameter
@@ -3097,3 +3107,47 @@ def testVectorDimensionSizeOverflow(env):
     env.expect('FT.CREATE', 'valid', 'SCHEMA', 'v', 'VECTOR', 'FLAT', 6,
                'TYPE', 'FLOAT32', 'DIM', 1, 'DISTANCE_METRIC', 'COSINE').ok()
     env.expect('FT.SEARCH', 'valid', '*').equal([0])
+
+
+# Above the coordinator reducer heaps' initial capacity, so the request below makes them grow.
+KNN_GROW_DOCS = 3000
+KNN_GROW_K = 2000
+
+
+def _knn_grow_ids(res):
+    return [int(doc_id.split(':')[1]) for doc_id in res[1::2]]
+
+
+def _knn_grow_n_values(res):
+    return [int(fields[fields.index('n') + 1]) for fields in res[2::2]]
+
+
+@skip(cluster=False)
+def test_knn_large_k_grows_reducer_heaps(env):
+    """KNN keeps the K nearest in one heap and, when sorting by another field, re-sorts them in the
+    offset+limit heap; with K above the initial capacity both must still hold exactly K results."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE',
+               'v', 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2,
+               'DISTANCE_METRIC', 'L2').ok()
+    conn = getConnectionByEnv(env)
+    for i in range(KNN_GROW_DOCS):
+        # Distance to the origin grows with i; n is a permutation of i, so the two orders differ.
+        conn.execute_command('HSET', f'doc:{i}', 'n', (i * 7919) % KNN_GROW_DOCS,
+                             'v', np.array([i, 0], dtype=np.float32).tobytes())
+    query = f'*=>[KNN {KNN_GROW_K} @v $blob]'
+    blob = np.array([0, 0], dtype=np.float32).tobytes()
+
+    res = env.cmd('FT.SEARCH', 'idx', query, 'PARAMS', 2, 'blob', blob,
+                  'LIMIT', 0, KNN_GROW_K, 'NOCONTENT', 'DIALECT', 2)
+    env.assertEqual(res[0], KNN_GROW_K)
+    # Only membership: the cluster reply order of a NOCONTENT KNN query is not by distance.
+    env.assertEqual(sorted(int(doc_id.split(':')[1]) for doc_id in res[1:]), list(range(KNN_GROW_K)))
+
+    res = env.cmd('FT.SEARCH', 'idx', query, 'PARAMS', 2, 'blob', blob,
+                  'SORTBY', 'n', 'ASC', 'LIMIT', 0, KNN_GROW_K, 'RETURN', 1, 'n', 'DIALECT', 2)
+    env.assertEqual(res[0], KNN_GROW_K)
+    env.assertEqual(len(set(_knn_grow_ids(res))), KNN_GROW_K)
+    n_values = _knn_grow_n_values(res)
+    env.assertEqual(n_values, sorted(n_values))
+    # Not asserted: that these are the K nearest. With SORTBY on another field the coordinator ranks
+    # the KNN heap by the sort key instead of the distance, which predates the heap growth.

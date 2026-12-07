@@ -304,9 +304,6 @@ struct FieldIndexerData;
 // The context has had an error and should not be processed further
 #define ACTX_F_ERRORED 0x02
 
-// The content has indexable fields
-#define ACTX_F_INDEXABLES 0x08
-
 // The content has sortable fields
 #define ACTX_F_SORTABLES 0x10
 
@@ -368,6 +365,9 @@ typedef struct RSAddDocumentCtx {
   struct {
     SearchDiskWriteBatchHandle *batch;
     uint32_t oldDocLen;
+    // Length staged into the new doc-table row; `applyDocTable` records the same value in
+    // DocIdMeta and the scoring stats.
+    uint32_t docLen;
     // Optional already-open key handle for the document, supplied by the caller
     // (e.g. the async scan key callback, where the engine hands us an open,
     // pinned key). When non-NULL, applyDocTable updates the DocIdMeta mapping

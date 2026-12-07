@@ -16,7 +16,7 @@ use ref_mode::{Active, Ref, Suspended};
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
     maybe_empty::MaybeEmpty,
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -122,11 +122,11 @@ where
     /// Wrapper around [`TimeoutContext::check_timeout`] to ensure that in case of an error (timeout),
     /// we also mark this iterator as EOF.
     ///
-    /// Returns error [`RQEIteratorError::TimedOut`] if the deadline has been reached or exceeded.
+    /// Returns error [`RQEIteratorError::Stopped`] if the deadline has been reached or exceeded.
     #[inline(always)]
     fn check_timeout(&mut self) -> Result<(), RQEIteratorError> {
         let result = self.timeout_ctx.check_timeout();
-        if matches!(result, Err(RQEIteratorError::TimedOut)) {
+        if matches!(result, Err(RQEIteratorError::Stopped)) {
             // NOTE: this is not done for optimized version of NOT iterator in C
             self.forced_eof = true;
         }
@@ -138,7 +138,9 @@ where
     fn reset_timeout(&mut self) {
         self.timeout_ctx.reset_counter();
     }
+}
 
+impl<'query, Rf: Ref, I, TC> RawNot<'query, Rf, I, TC> {
     /// Get a shared reference to the _child_ iterator
     /// wrapped by this [`Not`] iterator.
     pub const fn child(&self) -> Option<&I> {
@@ -315,35 +317,6 @@ where
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // Get child status
-        match self.child.revalidate(spec)? {
-            RQEValidateStatus::Aborted => {
-                self.child = MaybeEmpty::new_empty();
-                Ok(RQEValidateStatus::Ok)
-            }
-            RQEValidateStatus::Moved { .. } => {
-                // Invariant: after read/skip_to, child is always ahead of NOT's position (or at EOF).
-                // Moved means child moved forward (can't move backward), so our doc remains valid.
-                // Special case: both at initial state (doc_id = 0) is also valid.
-                debug_assert!(
-                    self.child.at_eof()
-                        || self.child.last_doc_id() > self.last_doc_id()
-                        || (self.child.last_doc_id() == 0 && self.last_doc_id() == 0)
-                );
-                Ok(RQEValidateStatus::Ok)
-            }
-            RQEValidateStatus::Ok => {
-                // Child did not move - we did not move
-                Ok(RQEValidateStatus::Ok)
-            }
-        }
-    }
-
-    #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::Not
     }
@@ -439,7 +412,7 @@ where
             Ok(ResumeSlotOutcome::Unchanged) => false,
             Ok(ResumeSlotOutcome::Moved) => true,
             Ok(ResumeSlotOutcome::Aborted) => {
-                // Mirror `revalidate`: `NOT (aborted)` collapses to "NOT empty".
+                // `NOT (aborted)` collapses to "NOT empty": every document matches.
                 // The consumed slot is reinitialised with the `I`-free empty arm,
                 // typed as the *resumed* slot the reinterpretation below expects.
                 // SAFETY: the slot is uninitialised and exclusively owned;
@@ -494,7 +467,7 @@ where
             // valid: read/skip_to always leave the child ahead of us or at EOF, and
             // both still sitting at 0 is the fresh-iterator case. Asserted after the
             // reinterpretation because only there is the child slot typed as an
-            // active iterator; the same check guards `revalidate`'s `Moved` arm.
+            // active iterator.
             debug_assert!(
                 active.child.at_eof()
                     || RQEIterator::last_doc_id(&active.child) > active.last_doc_id()
@@ -502,9 +475,9 @@ where
             );
         }
 
-        // Mirror `revalidate`, which reports `Ok` in all three child outcomes: a
-        // child move doesn't shift NOT's position (NOT keeps its own cursor), and
-        // an aborted child was absorbed above.
+        // `Ok` in all three child outcomes: a child move doesn't shift NOT's
+        // position (NOT keeps its own cursor), and an aborted child was absorbed
+        // above.
         Ok(ResumeOutcome::Ok(active))
     }
 
@@ -521,7 +494,7 @@ where
 impl<'index, TC> crate::interop::ProfileChildren<'index>
     for Not<'index, crate::c2rust::CRQEIterator, TC>
 where
-    TC: TimeoutContext + 'index,
+    TC: TimeoutContext + 'static,
 {
     fn profile_children(self) -> Self {
         Not {
@@ -535,9 +508,9 @@ where
     }
 }
 
-impl<'index, I, TC> ProfilePrint for Not<'index, I, TC>
+impl<'query, Rf: Ref, I, TC> ProfilePrint for RawNot<'query, Rf, I, TC>
 where
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
     TC: TimeoutContext,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {

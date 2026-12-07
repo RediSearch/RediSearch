@@ -81,6 +81,7 @@ fn has_offsets(result: &RSIndexResult) -> bool {
         RawResultData::Virtual
         | RawResultData::Numeric(_)
         | RawResultData::Metric(_)
+        | RawResultData::SparseScore(_)
         | RawResultData::HybridMetric(_) => false,
     }
 }
@@ -100,6 +101,7 @@ fn iterate_offsets<'a>(result: &'a RSIndexResult) -> OffsetIter<'a> {
         RawResultData::Virtual
         | RawResultData::Numeric(_)
         | RawResultData::Metric(_)
+        | RawResultData::SparseScore(_)
         | RawResultData::HybridMetric(_) => OffsetIter::Empty,
         RawResultData::Intersection(agg) | RawResultData::Union(agg) => {
             let n = agg.len();
@@ -481,7 +483,7 @@ mod tests {
             field_mask: 0,
             freq: 0,
             data: wrap(crate::RawAggregateResult::Owned(agg)),
-            metrics: crate::MetricsVec::new(),
+            yielded_values: crate::YieldedValues::new(),
             weight: 0.0,
             has_field_expiration: false,
         }
@@ -545,7 +547,7 @@ mod tests {
             field_mask: 0,
             freq: 0,
             data: RawResultData::Union(RawAggregateResult::Owned(agg)),
-            metrics: crate::MetricsVec::new(),
+            yielded_values: crate::YieldedValues::new(),
             weight: 0.0,
             has_field_expiration: false,
         };

@@ -5,18 +5,18 @@ description: Guidelines for writing Rust tests. Use this when you want to write 
 
 # Guidelines for Writing Rust Tests
 
-Guidelines for writing new tests for Rust code.
-
 ## Guidelines
 
 1. Test against the public API of the code under test.
 2. Test private APIs if and only if the private component is highly complex and difficult to test through the public API.
 3. Use `insta` whenever you are testing output that is difficult to predict or compare.
-4. Where appropriate, use `proptest` to add property-based tests for key invariants.
-5. Testing code should be written with the same care reserved to production code.
-   Avoid unnecessary duplication, introduce helpers to reduce boilerplate and ensure readability.
-   The intent of a test should be obvious or, if not possible, clearly documented.
-6. Do not reference exact line numbers in comments, as they may change over time.
+4. Test a behavior that holds over a range of inputs, such as a conversion, a bound, an ordering
+   or a round trip, with a property test over generated inputs, not with a few hand-picked
+   values. Keep example tests for boundaries and regressions. One property holds for every type:
+   any value its constructors or parsers accept survives every method without panicking. A NaN
+   that passes validation is such a value.
+5. Share repetitive setup with helpers; make test intent clear in code or a concise comment. Follow [`docs-guidelines`](../docs-guidelines/SKILL.md) for comments.
+6. Follow `AGENTS.md`'s rule on code line references.
 7. Test each fact once. A test named for one behavior asserts that behavior, not a mix of
    parsing, defaults and edge cases.
 8. For tables of cases, name each case: a slice of structs or `(name, input, expected)`
@@ -36,19 +36,9 @@ Guidelines for writing new tests for Rust code.
 
 ## Code organization
 
-1. Put tests for public (`pub`) items under the crate's `tests` directory. Two layouts are
-   in use and both are fine — **match whichever the crate already has**:
-   - **`tests/integration/`** — one test crate with its own `main.rs` and a module per
-     area (`trie_rs`, `geo`, `query_eval`, …). Prefer this for a new crate: it compiles as
-     a single unit instead of one binary per file.
-   - **Cargo's default layout** — one integration binary per `tests/*.rs` file (`varint`,
-     `fork_gc`, `rlookup`, …).
-2. If the test *must* rely on private APIs, co-locate it with the code it tests, using a
-   `#[cfg(test)]` module. Integration tests cannot reach `pub(crate)` or private items,
-   so this is the only option for them — but prefer exercising the behavior through the
-   public API where you can, per guideline 2 above.
-3. Making an item `pub` solely so integration tests can reach it is acceptable. We own
-   both the crate and its callers, so visibility hygiene is not worth a review round.
+1. Public API tests go under `tests/`. Match the crate's existing layout: one `tests/integration/main.rs` with area modules, or Cargo's `tests/*.rs` binaries. Prefer the single integration crate for new crates.
+2. Necessary private/`pub(crate)` tests live beside the code in `#[cfg(test)]` modules; prefer public behavior tests per guideline 2.
+3. Making an item `pub` solely for integration tests is acceptable.
 
 ## Dealing with extern C symbols
 

@@ -17,7 +17,7 @@ use std::cmp;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ResumeOutcome, SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
     profile_print::{ProfilePrint, ProfilePrintCtx},
 };
@@ -65,7 +65,7 @@ pub struct RawOptional<'query, Rf: Ref, I> {
     /// It is used while it can still produce results. Once exhausted,
     /// the iterator yields virtual results until [`Optional::max_doc_id`] is reached.
     ///
-    /// In case child aborts during [`RQEIterator::revalidate`],
+    /// In case child aborts during [`RQESuspendedIterator::resume`],
     /// this child is turned into [`OptionalChild::Gone`], changed from the
     /// [`OptionalChild::Present`] state it starts at when creating using
     /// [`Optional::new`]. From that point onward all results will be virtual
@@ -95,7 +95,7 @@ pub struct RawOptional<'query, Rf: Ref, I> {
 /// `MaybeEmptyOption` for the same reason.
 #[repr(C)]
 enum OptionalChild<I> {
-    /// Child aborted during [`RQEIterator::revalidate`] (or otherwise gone):
+    /// Child aborted during [`RQESuspendedIterator::resume`] (or otherwise gone):
     /// only virtual results from here on.
     Gone,
     /// Child still producing results.
@@ -136,6 +136,14 @@ impl<I> OptionalChild<I> {
 /// Alias for an [`Active`] [`RawOptional`] — the only instantiation with an
 /// [`RQEIterator`] impl today.
 pub type Optional<'index, I> = RawOptional<'index, Active<'index>, I>;
+
+impl<'query, Rf: Ref, I> RawOptional<'query, Rf, I> {
+    /// Get a shared reference to the _child_ iterator
+    /// wrapped by this [`Optional`] iterator.
+    pub const fn child(&self) -> Option<&I> {
+        self.child.as_ref()
+    }
+}
 
 // Compile-time proof of invariant 1 on `RawOptional`: for a representative
 // concrete child, the `Active` and `Suspended` instantiations are
@@ -184,12 +192,6 @@ where
             child: OptionalChild::Present(child),
             past_end: false,
         }
-    }
-
-    /// Get a shared reference to the _child_ iterator
-    /// wrapped by this [`Optional`] iterator.
-    pub const fn child(&self) -> Option<&I> {
-        self.child.as_ref()
     }
 
     /// Whether this iterator owes no further result, recording it if the
@@ -311,40 +313,6 @@ where
         Ok(Some(SkipToOutcome::Found(&mut self.result)))
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        let Some(child) = self.child.as_mut() else {
-            return Ok(RQEValidateStatus::Ok);
-        };
-        let last_child_doc_id = child.last_doc_id();
-
-        // Revalidate the child iterator
-        match child.revalidate(spec)? {
-            // Abort: Handle child validation results (but continue processing)
-            status @ (RQEValidateStatus::Aborted | RQEValidateStatus::Moved { .. }) => {
-                if matches!(status, RQEValidateStatus::Aborted) {
-                    self.child = OptionalChild::Gone; // Drop it so we become fully virtual until max is reached
-                }
-
-                Ok(if last_child_doc_id != self.result.doc_id {
-                    // virtual
-                    RQEValidateStatus::Ok
-                } else {
-                    // was real before abort, re-read to
-                    // prevent returning stale data.
-                    RQEValidateStatus::Moved {
-                        current: self.read()?,
-                    }
-                })
-            }
-            // If the current result is virtual,
-            // or if the child was not moved, we can return VALIDATE_OK
-            RQEValidateStatus::Ok => Ok(RQEValidateStatus::Ok),
-        }
-    }
-
     #[inline(always)]
     fn rewind(&mut self) {
         self.result.doc_id = 0;
@@ -451,7 +419,7 @@ where
         // that `Optional` cannot re-validate (it owns no backing for this
         // sentinel), so we abort the resume rather than risk UB. `kind() ==
         // Virtual` is the whole condition: `data` is the only `Rf`-parametrized
-        // field, so it is all the reinterpretation touches — `metrics` are
+        // field, so it is all the reinterpretation touches — `yielded_values` are
         // `'query`-scoped and `dmd` is a plain `*const` raw pointer in both modes.
         // Checked here, safely via `&self`, before `Box::into_raw` opens the
         // raw-pointer critical section, so a violation just drops `self` (the
@@ -489,8 +457,8 @@ where
             }
         };
 
-        // Mirror `revalidate`: an aborted child is dropped (`Gone`), leaving us
-        // fully virtual — it never aborts the whole `Optional`.
+        // An aborted child is dropped (`Gone`), leaving us fully virtual — it
+        // never aborts the whole `Optional`.
         let (child_disturbed, last_child_doc_id) = match step {
             ChildResume::Absent => (false, 0),
             ChildResume::Active { last, moved } => (moved, last),
@@ -526,21 +494,19 @@ where
         // SAFETY: layout-identical to the suspended form by invariant 1 on
         // `RawOptional` (const proof above). `result` is a virtual sentinel built
         // via `build_virt()` (its `data` is `RawResultData::Virtual`, `dmd` is
-        // null, `metrics` is empty), so it carries no index pointers and its
+        // null, `yielded_values` is empty), so it carries no index pointers and its
         // `Suspended → Active<'a>` re-typing is unconditionally sound; the child
         // slot's `S`/`S::Resumed` size/alignment match is enforced by
         // `resume_child_slot_in_place`; the remaining fields carry no `Rf`.
         // `Box::from_raw` reuses the same allocation.
         let mut active = unsafe { Box::from_raw(raw.cast::<Optional<'a, S::Resumed<'a>>>()) };
 
-        // Mirror `revalidate`: a child that aborted or moved forces a re-read
-        // iff the previous result came from the child (its doc id matches the
-        // aggregate's current doc id) rather than being a virtual sentinel.
+        // A child that aborted or moved forces a re-read iff the previous
+        // result came from the child (its doc id matches the aggregate's current
+        // doc id) rather than being a virtual sentinel.
         //
-        // The re-read's outcome needs no inspection here: if it ran off the end
-        // it set `past_end`, so `current()` reports no current and the `Moved`
-        // below carries the same "nothing left" signal that `revalidate`'s
-        // `Moved { current: None }` did.
+        // The re-read's outcome needs no inspection: running off the end sets
+        // `past_end`, so the `Moved` below carries no current.
         let moved = if child_disturbed && last_child_doc_id == active.result.doc_id {
             active.read()?;
             true
@@ -577,9 +543,9 @@ impl<'index> crate::interop::ProfileChildren<'index>
     }
 }
 
-impl<'index, I> ProfilePrint for Optional<'index, I>
+impl<'query, Rf: Ref, I> ProfilePrint for RawOptional<'query, Rf, I>
 where
-    I: RQEIterator<'index> + ProfilePrint,
+    I: ProfilePrint,
 {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         ctx.print_single_child(c"OPTIONAL", self.child(), map);

@@ -127,7 +127,7 @@ fn run_rust(
     mode: TopKMode,
 ) -> usize {
     // Declared before the source so it outlives every result that borrows it.
-    // A zeroed key is enough: the metrics path stores the pointer and never
+    // A zeroed key is enough: the yielded-value path stores the pointer and never
     // dereferences it.
     // SAFETY: `RLookupKey` is plain data whose all-zero state is valid.
     let mut own_key: ffi::RLookupKey = unsafe { std::mem::zeroed() };
@@ -167,7 +167,7 @@ fn run_rust(
     *source.own_key = (&raw mut own_key).cast();
 
     let child: Box<dyn RQEIterator> = Box::new(IdList::<true>::new(ids.to_vec()));
-    // Capture only the child's yielded metrics on a match, rather than
+    // Capture only the child's yielded values on a match, rather than
     // deep-copying its whole scoring subtree.
     let mut it = TopKIterator::new_with_mode(source, Some(child), k, Ascending, mode)
         .with_trim_deep_results(true);

@@ -27,6 +27,7 @@
 #define QN_WILDCARD_QUERY  QueryNodeType_WildcardQuery
 #define QN_NULL            QueryNodeType_Null
 #define QN_MISSING         QueryNodeType_Missing
+#define QN_SPARSE_VECTOR   QueryNodeType_SparseVector
 #define QN_MAX             QueryNodeType_Max
 
 /* Backward-compatible aliases for C code that uses the old enum constant names. */
@@ -156,6 +157,12 @@ enum QueryNodeFlags
    * the internally generated name is hidden from the user.
    */
   QueryNodeFlags_HideVectorDistanceField = 0x40,
+  /**
+   * The node loads the value it matched under the alias stored in
+   * [`QueryNodeOptions::dist_field`] (the `as` query attribute, an
+   * unstable feature). Only set on numeric nodes.
+   */
+  QueryNodeFlags_LoadsValueAs = 0x80,
 };
 #ifndef __cplusplus
 typedef uint32_t QueryNodeFlags;
@@ -190,7 +197,8 @@ enum QueryNodeType
   QueryNodeType_WildcardQuery = 16,
   QueryNodeType_Null = 17,
   QueryNodeType_Missing = 18,
-  QueryNodeType_Max = 19,
+  QueryNodeType_SparseVector = 19,
+  QueryNodeType_Max = 20,
 };
 #ifndef __cplusplus
 typedef uint32_t QueryNodeType;
@@ -488,7 +496,8 @@ typedef struct QueryNodeOptions {
   PhoneticMode phonetic;
   /**
    * Name of the distance field to emit in results (set via the
-   * `yield_distance_as` query attribute on vector nodes). Owned
+   * `yield_distance_as` query attribute on vector nodes), or of the value a
+   * numeric node loads (see [`QueryNodeFlags::LoadsValueAs`]). Owned
    * null-terminated C string, freed with `rm_free` when the query
    * node is destroyed. `NULL` when no distance field is requested.
    */
@@ -553,6 +562,12 @@ typedef struct QueryNodeOptions {
  * Phonetic-matching query expander (`PHONETIC`).
  */
 #define PHONETIC_EXPENDER_NAME "PHONETIC"
+
+/**
+ * Sparse-vector scorer (`SPARSE`): the sum of the scores the query's
+ * `SPARSEVECTOR` nodes yield. The default for a query that has such a node.
+ */
+#define SPARSE_SCORER_NAME "SPARSE"
 
 /**
  * Stemming query expander (`SBSTEM`).

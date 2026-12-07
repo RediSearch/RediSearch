@@ -472,7 +472,7 @@ impl<'query> RawBorrowedAggregateResult<'query, Suspended> {
     /// [`reset`](RawBorrowedAggregateResult::reset) drops the kind mask with the
     /// records and this rebuilds it, but `freq` and `field_mask` live on the
     /// enclosing [`RawIndexResult`] and are the caller's to re-accumulate.
-    /// `metrics` are not: [`RSIndexResult::push_borrowed`] **moves** them out of
+    /// `yielded_values` are not: [`RSIndexResult::push_borrowed`] **moves** them out of
     /// the children when the aggregate is first built, so there is nothing to
     /// re-accumulate and they must be carried across untouched.
     ///
@@ -484,7 +484,7 @@ impl<'query> RawBorrowedAggregateResult<'query, Suspended> {
     /// # Why the child is tied to `'query`
     ///
     /// A child admitted at a shorter lifetime would have its query-pipeline
-    /// pointers — the [`RLookupKey`](ffi::RLookupKey) in its `metrics`, a term
+    /// pointers — the [`RLookupKey`](ffi::RLookupKey) in its `yielded_values`, a term
     /// record's borrowed query term — silently widened to `'query`.
     /// [`RawIndexResult::into_active`] excludes exactly those from the caller's
     /// obligations because the `'query: 'a` bound already covers them, so

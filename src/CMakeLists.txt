@@ -26,11 +26,11 @@ add_custom_target(generate_command_info ALL DEPENDS ${COMMAND_OUTPUT_H} ${COMMAN
 
 #----------------------------------------------------------------------------------------------
 # Add subdirectories for dependencies (from deps/)
+add_subdirectory(${root}/deps/fast_float ${CMAKE_CURRENT_BINARY_DIR}/fast_float)
 add_subdirectory(${root}/deps/rmutil ${CMAKE_CURRENT_BINARY_DIR}/rmutil)
 add_subdirectory(${root}/deps/friso ${CMAKE_CURRENT_BINARY_DIR}/friso)
 include(${root}/cmake/snowball.cmake)
 add_subdirectory(${root}/deps/phonetics ${CMAKE_CURRENT_BINARY_DIR}/phonetics)
-add_subdirectory(${root}/deps/fast_float ${CMAKE_CURRENT_BINARY_DIR}/fast_float)
 
 # Configure libuv options
 set(LIBUV_BUILD_TESTS OFF CACHE BOOL "Build libuv tests" FORCE)
@@ -54,15 +54,9 @@ set(SAVED_C_FLAGS "${CMAKE_C_FLAGS}")
 set(SAVED_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 string(REPLACE "--coverage" "" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
 string(REPLACE "--coverage" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-add_subdirectory(${root}/deps/VectorSimilarity ${CMAKE_CURRENT_BINARY_DIR}/VectorSimilarity)
+add_subdirectory(${root}/src/vecsim ${CMAKE_CURRENT_BINARY_DIR}/VectorSimilarity)
 set(CMAKE_C_FLAGS "${SAVED_C_FLAGS}")
 set(CMAKE_CXX_FLAGS "${SAVED_CXX_FLAGS}")
-
-# Workaround: fmt 11.2.0 is missing <cstdlib> include, which is needed for clang 21+ on macOS
-# This was fixed in fmt 12.0.0, but that requires patching several levels upstream.
-if(TARGET fmt)
-    target_compile_options(fmt PRIVATE "-include" "cstdlib")
-endif()
 
 #----------------------------------------------------------------------------------------------
 # Add subdirectories for src/ components

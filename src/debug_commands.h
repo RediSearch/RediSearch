@@ -145,6 +145,12 @@ void StoreResultsDebugCtx_SetPause(bool pause);
 #define SYNC_POINT_BEFORE_CURSOR_READ_SEND_CHUNK        "BeforeCursorReadSendChunk"
 #define SYNC_POINT_BEFORE_CURSOR_READ_SPEC_PROMOTE      "BeforeCursorReadSpecPromote"
 #define SYNC_POINT_BEFORE_AGGREGATE_RESULTS_CLAIM       "BeforeAggregateResultsClaim"
+#define SYNC_POINT_BEFORE_BACKGROUND_REPLY_ENCODE "BeforeBackgroundReplyEncode"
+#define SYNC_POINT_DURING_BACKGROUND_REPLY_ENCODE "DuringBackgroundReplyEncode"
+#define SYNC_POINT_AFTER_BACKGROUND_REPLY_ENCODE "AfterBackgroundReplyEncode"
+#define SYNC_POINT_BEFORE_COORD_BACKGROUND_REPLY_ENCODE "BeforeCoordBackgroundReplyEncode"
+#define SYNC_POINT_DURING_COORD_BACKGROUND_REPLY_ENCODE "DuringCoordBackgroundReplyEncode"
+#define SYNC_POINT_AFTER_COORD_BACKGROUND_REPLY_ENCODE "AfterCoordBackgroundReplyEncode"
 #define SYNC_POINT_BEFORE_SAFE_LOADER_GIL_LOCK          "BeforeSafeLoaderGILLock"
 #define SYNC_POINT_AFTER_SAFE_LOADER_GIL_HANDSHAKE      "AfterSafeLoaderGILHandshake"
 #define SYNC_POINT_BEFORE_SAFE_LOADER_EXIT_GIL          "BeforeSafeLoaderExitGIL"
@@ -152,10 +158,12 @@ void StoreResultsDebugCtx_SetPause(bool pause);
 #define SYNC_POINT_BEFORE_HYBRID_DEPLETION              "BeforeHybridDepletion"
 #define SYNC_POINT_BEFORE_RPNET_START                   "BeforeRPNetStart"
 #define SYNC_POINT_BEFORE_RPNET_NEXT                    "BeforeRPNetNext"
+#define SYNC_POINT_BEFORE_CURSOR_RESEND_CHECKPOINT      "BeforeCursorResendCheckpoint"
 #define SYNC_POINT_BEFORE_HYBRID_ARM_READS              "BeforeHybridArmReads"
 #define SYNC_POINT_AFTER_ITERATOR_START                 "AfterIteratorStart"
 #define SYNC_POINT_RPNET_REPLY_ADMITTED                 "RpnetReplyAdmitted"
 #define SYNC_POINT_RPNET_WAITING_FOR_REPLY              "RpnetWaitingForReply"
+#define SYNC_POINT_SHARD_REPLY_QUEUED                   "ShardReplyQueued"
 #define SYNC_POINT_BEFORE_QI_TIMEOUT_CHECK              "BeforeQITimeoutCheck"
 #define SYNC_POINT_AFTER_SCHEDULE_DEPLETERS             "AfterScheduleDepleters"
 #define SYNC_POINT_ASYNC_SCAN_BEFORE_FIRST_BATCH        "AsyncScanBeforeFirstBatch"
@@ -171,6 +179,14 @@ void StoreResultsDebugCtx_SetPause(bool pause);
 // SYNC_POINT_GC_BEFORE_DELETED_IDS_REMOVE deterministically wakes into the freed DB
 // (use-after-free) when the disk-GC/teardown handshake was missing.
 #define SYNC_POINT_AFTER_DISK_INDEX_CLOSE               "AfterDiskIndexClose"
+// A query worker about to release its reference to the spec at the end of its job. Lets a test
+// make the last reference of a dropped index be released after shutdown closed the disk context,
+// which is when a worker that was still finishing a request does it.
+#define SYNC_POINT_BEFORE_AREQ_SPEC_RELEASE             "BeforeAreqSpecRelease"
+// Disk shutdown: parked right after the disk context is closed, after releasing a worker parked
+// at SYNC_POINT_BEFORE_AREQ_SPEC_RELEASE. Keeps the process alive so that worker finishes its
+// release; arm it with an auto-release timeout, since the main thread cannot process a SIGNAL.
+#define SYNC_POINT_AFTER_DISK_CONTEXT_CLOSE             "AfterDiskContextClose"
 // Disk async loader: parked right after a swap-prefetch is issued for a non-resident key and
 // before the worker waits for the completion (RSE redisearch_disk). Lets a test mutate or delete
 // the key inside the async swap window so the callback hits the docid-mismatch / expired-doc path,

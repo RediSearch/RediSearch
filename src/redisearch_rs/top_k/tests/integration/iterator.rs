@@ -17,22 +17,51 @@ use index_result::{RSIndexResult, RSOffsetSlice, RSQueryTerm, RSTermRecord};
 use index_spec::IndexSpecReadGuard;
 use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
-    IdList, RQEIterator, RQEIteratorError, RQEValidateStatus, SkipToOutcome, c2rust::CRQEIterator,
-    interop::ProfileChildren, union::Union,
+    IdList, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome, TypeErasedRQEIterator, c2rust::CRQEIterator, interop::ProfileChildren,
+    union::Union,
 };
-use rqe_iterators_test_utils::ContractChecker;
+use rqe_iterators_test_utils::{ContractChecker, ResumeOutcomeExt, revalidate_via_resume};
 use top_k::Ascending;
 use top_k::{
-    BatchStrategy, ScoreSource, TopKIterator, TopKMode, mock::MockScoreBatch, mock::MockScoreSource,
+    BatchStrategy, ScoreBatch, ScoreSource, TopKIterator, TopKMode, mock::MockScoreBatch,
+    mock::MockScoreSource,
 };
 
 // ── Error path stubs ─────────────────────────────────────────────────────────────
+
+struct InterruptibleBatch {
+    inner: MockScoreBatch,
+    remaining: Option<usize>,
+}
+
+impl ScoreBatch for InterruptibleBatch {
+    fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        if let Some(remaining) = &mut self.remaining {
+            if *remaining == 0 {
+                return Err(RQEIteratorError::Stopped);
+            }
+            *remaining -= 1;
+        }
+        self.inner.next()
+    }
+
+    fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        while let Some(pair) = self.next()? {
+            if pair.0 >= target {
+                return Ok(Some(pair));
+            }
+        }
+        Ok(None)
+    }
+}
 
 /// [`ScoreSource`] that serves one batch and then fails, so a collection abort
 /// leaves entries already in the heap.
 #[derive(Default)]
 struct PartialThenTimingOutSource {
     batches_served: usize,
+    batch_error_after: Option<usize>,
 }
 
 impl ScoreSource for PartialThenTimingOutSource {
@@ -45,14 +74,17 @@ impl ScoreSource for PartialThenTimingOutSource {
         false
     }
 
-    type Batch = MockScoreBatch;
+    type Batch = InterruptibleBatch;
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
         if self.batches_served == 0 {
             self.batches_served += 1;
-            return Ok(Some(MockScoreBatch::new(vec![(1, 0.5), (2, 0.25)])));
+            return Ok(Some(InterruptibleBatch {
+                inner: MockScoreBatch::new(vec![(1, 0.5), (2, 0.25)]),
+                remaining: self.batch_error_after,
+            }));
         }
-        Err(RQEIteratorError::TimedOut)
+        Err(RQEIteratorError::Stopped)
     }
 
     fn lookup_score(&mut self, _: DocId) -> Option<f64> {
@@ -74,7 +106,7 @@ impl ScoreSource for PartialThenTimingOutSource {
         RSIndexResult::build_virt().doc_id(doc_id).build()
     }
 
-    fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+    fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
     where
         Self: 'r,
     {
@@ -97,7 +129,7 @@ impl ScoreSource for PartialThenTimingOutSource {
     }
 }
 
-/// [`ScoreSource`] whose [`ScoreSource::next_batch`] unconditionally returns [`RQEIteratorError::TimedOut`],
+/// [`ScoreSource`] whose [`ScoreSource::next_batch`] unconditionally returns [`RQEIteratorError::Stopped`],
 /// counting how many times it was driven.
 ///
 /// Used to verify that timeout errors propagate correctly through [`TopKIterator`],
@@ -121,7 +153,7 @@ impl ScoreSource for TimingOutSource {
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
         self.next_batch_calls += 1;
-        Err(RQEIteratorError::TimedOut)
+        Err(RQEIteratorError::Stopped)
     }
 
     fn lookup_score(&mut self, _: DocId) -> Option<f64> {
@@ -141,7 +173,7 @@ impl ScoreSource for TimingOutSource {
         RSIndexResult::build_virt().doc_id(doc_id).build()
     }
 
-    fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+    fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
     where
         Self: 'r,
     {
@@ -196,7 +228,7 @@ fn drain_scoring_fields<'a>(it: &mut impl RQEIterator<'a>) -> Vec<(DocId, u32, F
 struct TermLeaf<'index> {
     ids: IdList<'index, true>,
     result: RSIndexResult<'index>,
-    abort_on_revalidate: bool,
+    abort_on_resume: bool,
 }
 
 impl TermLeaf<'_> {
@@ -211,15 +243,25 @@ impl TermLeaf<'_> {
                     RSOffsetSlice::from_slice(Self::OFFSETS),
                 )
                 .build(),
-            abort_on_revalidate: false,
+            abort_on_resume: false,
         }
     }
 
-    /// Make [`RQEIterator::revalidate`] report [`RQEValidateStatus::Aborted`], as a leaf
-    /// whose index changed under it does.
-    fn aborting_on_revalidate(mut self) -> Self {
-        self.abort_on_revalidate = true;
+    /// Make [`resume`](RQESuspendedIterator::resume) report [`ResumeOutcome::Aborted`], as a
+    /// leaf whose index changed under it does.
+    fn aborting_on_resume(mut self) -> Self {
+        self.abort_on_resume = true;
         self
+    }
+}
+
+impl rqe_iterators::profile_print::ProfilePrint for TermLeaf<'_> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        ctx.print_leaf(c"TERM_LEAF", map);
     }
 }
 
@@ -256,17 +298,6 @@ impl<'index> RQEIterator<'index> for TermLeaf<'index> {
         }))
     }
 
-    fn revalidate(
-        &mut self,
-        _: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        Ok(if self.abort_on_revalidate {
-            RQEValidateStatus::Aborted
-        } else {
-            RQEValidateStatus::Ok
-        })
-    }
-
     fn rewind(&mut self) {
         self.ids.rewind();
     }
@@ -292,6 +323,47 @@ impl<'index> RQEIterator<'index> for TermLeaf<'index> {
     }
 }
 
+impl<'index> RQEIteratorBoxed<'index> for TermLeaf<'index> {
+    type Suspended = Self;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        // Nothing to weaken: the record's offsets borrow `'static` data.
+        self
+    }
+}
+
+impl<'query> RQESuspendedIterator<'query> for TermLeaf<'query> {
+    type Resumed<'index>
+        = TermLeaf<'index>
+    where
+        'query: 'index;
+
+    fn resume<'index>(
+        self: Box<Self>,
+        _guard: &IndexSpecReadGuard<'index>,
+    ) -> Result<ResumeOutcome<Box<Self::Resumed<'index>>>, RQEIteratorError>
+    where
+        'query: 'index,
+    {
+        if self.abort_on_resume {
+            // Consumed and dropped, as an aborted resume must be.
+            return Ok(ResumeOutcome::Aborted);
+        }
+        // SAFETY: the record borrows only `'static` data and a shared term, so
+        // shortening `'query` to `'index` is sound; the allocation is reused.
+        let resumed = unsafe { Box::from_raw(Box::into_raw(self).cast::<TermLeaf<'index>>()) };
+        Ok(ResumeOutcome::Ok(resumed))
+    }
+
+    fn last_doc_id(&self) -> DocId {
+        RQEIterator::last_doc_id(self)
+    }
+
+    fn num_estimated(&self) -> usize {
+        RQEIterator::num_estimated(self)
+    }
+}
+
 /// Build an [`IdList`] from `ids` and wrap it in a [`CRQEIterator`] so the
 /// typed-child `TopKIterator` variant (which supports [`ProfileChildren`]) can
 /// be exercised in tests.
@@ -300,6 +372,58 @@ fn make_crqe_child(ids: Vec<DocId>) -> CRQEIterator {
 }
 
 // ── State machine ─────────────────────────────────────────────────────────────
+
+#[test]
+fn candidate_rejection_uses_the_score_in_every_collection_mode() {
+    for (name, mode, ids) in [
+        ("filtered", TopKMode::Batches, Some(vec![1, 2, 3])),
+        ("unfiltered", TopKMode::Batches, None),
+        ("adhoc", TopKMode::AdhocBF, Some(vec![1, 2, 3])),
+        ("direct", TopKMode::Unfiltered, None),
+    ] {
+        let scores = vec![(1, 1.0), (2, 2.0), (3, 3.0)];
+        let source =
+            MockScoreSource::new(vec![scores.clone()], scores, |_, _| BatchStrategy::Continue)
+                .with_candidate_filter(|_, score| Ok(score > 1.0));
+        let mut it = TopKIterator::new_with_mode(
+            source,
+            ids.map(IdList::<true>::new),
+            NonZeroUsize::new(3).unwrap(),
+            Ascending,
+            mode,
+        );
+        let mut ids = Vec::new();
+        while let Some(result) = it.read().unwrap() {
+            ids.push(result.doc_id);
+        }
+        assert_eq!(ids, vec![2, 3], "{name}");
+    }
+}
+
+#[test]
+fn candidate_errors_propagate_with_a_child_and_in_direct_mode() {
+    for (mode, child) in [
+        (TopKMode::Batches, Some(IdList::<true>::new(vec![1]))),
+        (TopKMode::AdhocBF, Some(IdList::<true>::new(vec![1]))),
+        (TopKMode::Unfiltered, None),
+    ] {
+        let source = MockScoreSource::new(vec![vec![(1, 1.0)]], vec![(1, 1.0)], |_, _| {
+            BatchStrategy::Continue
+        })
+        .with_candidate_filter(|_, _| Err(RQEIteratorError::Stopped));
+        let mut it = TopKIterator::new_with_mode(
+            source,
+            child,
+            NonZeroUsize::new(1).unwrap(),
+            Ascending,
+            mode,
+        );
+        assert!(
+            matches!(it.read(), Err(RQEIteratorError::Stopped)),
+            "{mode:?}"
+        );
+    }
+}
 
 #[test]
 fn read_triggers_collection_on_first_call() {
@@ -479,7 +603,7 @@ fn unfiltered_timeout_propagated() {
     ));
     assert!(matches!(
         it.read().unwrap_err(),
-        rqe_iterators::RQEIteratorError::TimedOut
+        rqe_iterators::RQEIteratorError::Stopped
     ));
 }
 
@@ -521,7 +645,7 @@ fn failed_collection_yields_what_it_collected() {
         TopKMode::Batches,
     );
 
-    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::TimedOut));
+    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::Stopped));
 
     let mut emitted = Vec::new();
     while let Some(r) = it.read().unwrap() {
@@ -529,6 +653,35 @@ fn failed_collection_yields_what_it_collected() {
     }
     assert_eq!(emitted, vec![2, 1], "best score first");
     assert!(it.at_eof(), "the spent iterator must report EOF");
+}
+
+#[test]
+fn batch_read_errors_preserve_already_collected_hits() {
+    for (name, child_ids, batch_error_after) in [
+        ("unfiltered next", None, 1),
+        ("filtered next", Some(vec![1, 2]), 1),
+        ("filtered skip", Some(vec![1, 4]), 2),
+    ] {
+        let source = PartialThenTimingOutSource {
+            batch_error_after: Some(batch_error_after),
+            ..Default::default()
+        };
+        let mut it = TopKIterator::new_with_mode(
+            source,
+            child_ids.map(IdList::<true>::new),
+            NonZeroUsize::new(5).unwrap(),
+            Ascending,
+            TopKMode::Batches,
+        );
+
+        assert!(
+            matches!(it.read(), Err(RQEIteratorError::Stopped)),
+            "{name}"
+        );
+        let emitted: Vec<_> = std::iter::from_fn(|| it.read().unwrap().map(|r| r.doc_id)).collect();
+        assert_eq!(emitted, vec![1], "{name}");
+        assert!(it.at_eof(), "{name}");
+    }
 }
 
 /// Only an explicit rewind starts a new scan, so a failed collection does not
@@ -652,6 +805,22 @@ fn batches_no_child_keeps_top_k() {
 }
 
 #[test]
+fn batches_no_child_keeps_top_k_across_chunks() {
+    for (name, docs) in [("full chunk", 64), ("partial final chunk", 200)] {
+        let score = |id: DocId| ((id * 37) % 211) as f64;
+        let batch: Vec<(DocId, f64)> = (1..=docs).map(|id| (id, score(id))).collect();
+        let k = 70;
+        let mut expected: Vec<DocId> = (1..=docs).collect();
+        expected.sort_by(|&a, &b| score(a).total_cmp(&score(b)));
+        expected.truncate(k);
+
+        let mut it = batches_no_child(vec![batch], k);
+        let doc_ids: Vec<_> = std::iter::from_fn(|| it.read().unwrap().map(|r| r.doc_id)).collect();
+        assert_eq!(doc_ids, expected, "{name}");
+    }
+}
+
+#[test]
 fn batches_no_child_fewer_than_k_yields_all() {
     let mut it = batches_no_child(vec![vec![(1, 3.0), (2, 1.0)]], 5);
     let doc_ids: Vec<_> = std::iter::from_fn(|| it.read().unwrap().map(|r| r.doc_id)).collect();
@@ -728,7 +897,7 @@ fn unfiltered_timeout_polled_while_skipping_expired() {
         NonZeroUsize::new(3).unwrap(),
         Ascending,
     ));
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 }
 
 #[test]
@@ -748,7 +917,7 @@ fn yield_timeout_polled_while_skipping_expired() {
         NonZeroUsize::new(3).unwrap(),
         Ascending,
     ));
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 }
 
 #[test]
@@ -766,7 +935,7 @@ fn unfiltered_timeout_polled_before_yielding_valid() {
         Ascending,
     ));
     assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 }
 
 #[test]
@@ -786,7 +955,7 @@ fn yield_timeout_polled_before_yielding_valid() {
         Ascending,
     ));
     assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 }
 
 #[test]
@@ -809,7 +978,7 @@ fn timed_out_collection_serves_its_hits_even_if_the_deadline_clears() {
         TopKMode::AdhocBF,
     ));
 
-    assert!(matches!(it.read(), Err(RQEIteratorError::TimedOut)));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
 
     let doc_ids: Vec<_> = std::iter::from_fn(|| it.read().unwrap().map(|r| r.doc_id)).collect();
     assert_eq!(
@@ -872,7 +1041,7 @@ fn rewind_after_mid_collect_error_does_not_retain_stale_heap() {
                 // Session 1: return one batch then error, leaving the heap dirty.
                 match n {
                     0 => Ok(Some(MockScoreBatch::new(vec![(1, 1.0), (3, 3.0)]))),
-                    _ => Err(RQEIteratorError::TimedOut),
+                    _ => Err(RQEIteratorError::Stopped),
                 }
             } else {
                 // Session 2 (after rewind): return the same batch then stop cleanly.
@@ -903,7 +1072,7 @@ fn rewind_after_mid_collect_error_does_not_retain_stale_heap() {
             RSIndexResult::build_virt().doc_id(doc_id).build()
         }
 
-        fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+        fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
         where
             Self: 'r,
         {
@@ -939,7 +1108,7 @@ fn rewind_after_mid_collect_error_does_not_retain_stale_heap() {
 
     // Session 1: the source returns one batch (doc 1, doc 3 land in the heap)
     // then errors before finalize_collection() can drain it.
-    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::TimedOut));
+    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::Stopped));
 
     it.rewind();
 
@@ -1103,10 +1272,10 @@ fn adhoc_empty_child_is_eof() {
 }
 
 /// An adhoc scan that hits the query deadline mid-walk must abort with
-/// [`RQEIteratorError::TimedOut`], not return a truncated top-k.
+/// [`RQEIteratorError::Stopped`], not return a truncated top-k.
 #[test]
 fn adhoc_timeout_propagated() {
-    // Returns `TimedOut` from the second `adhoc_strategy` call, simulating the
+    // Returns `Stopped` from the second `check_timeout` call, simulating the
     // deadline firing after one document has been scored.
     struct TimingOutAdhocSource {
         adhoc_calls: u32,
@@ -1140,7 +1309,7 @@ fn adhoc_timeout_propagated() {
         {
             RSIndexResult::build_virt().doc_id(doc_id).build()
         }
-        fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+        fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
         where
             Self: 'r,
         {
@@ -1154,7 +1323,7 @@ fn adhoc_timeout_propagated() {
         fn check_timeout(&mut self) -> Result<(), RQEIteratorError> {
             self.adhoc_calls += 1;
             if self.adhoc_calls >= 2 {
-                Err(RQEIteratorError::TimedOut)
+                Err(RQEIteratorError::Stopped)
             } else {
                 Ok(())
             }
@@ -1171,7 +1340,7 @@ fn adhoc_timeout_propagated() {
         Ascending,
         TopKMode::AdhocBF,
     ));
-    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::TimedOut));
+    assert!(matches!(it.read().unwrap_err(), RQEIteratorError::Stopped));
 }
 
 // ── ProfileChildren ───────────────────────────────────────────────────────────
@@ -1296,7 +1465,7 @@ fn batches_yield_a_copy_of_the_child_term_record() {
     );
 }
 
-/// A union in the filter drops an aborted child during revalidation, and with it the query
+/// A union in the filter drops an aborted child during resume, and with it the query
 /// term that child's leaf owns, while the top-k still holds the records it captured from that
 /// leaf. Reading their terms afterwards must not touch the freed term; run under miri to
 /// check, since outside it a freed term usually still reads back its old values.
@@ -1306,21 +1475,21 @@ fn batches_captured_terms_survive_a_union_dropping_an_aborted_child() {
     let source = MockScoreSource::new(vec![vec![(1, 0.9), (2, 0.5)]], vec![], |_, _| {
         BatchStrategy::Continue
     });
-    // `bar` matches past the batch, so the union is not at EOF when revalidated: a union at
-    // EOF skips revalidating its children.
-    let foo = TermLeaf::new(vec![1, 2], "foo").aborting_on_revalidate();
+    // `bar` matches past the batch, so the union is not at EOF when resumed: a union at
+    // EOF skips resuming its children.
+    let foo = TermLeaf::new(vec![1, 2], "foo").aborting_on_resume();
     let bar = TermLeaf::new(vec![100], "bar");
     let child = Union::new(vec![
-        Box::new(foo) as Box<dyn RQEIterator<'_> + '_>,
-        Box::new(bar),
+        TypeErasedRQEIterator::new(Box::new(foo)),
+        TypeErasedRQEIterator::new(Box::new(bar)),
     ]);
 
-    let mut it = ContractChecker::new_unordered(TopKIterator::new(
+    let mut it = TypeErasedRQEIterator::new(Box::new(TopKIterator::new(
         source,
-        Box::new(child) as Box<dyn RQEIterator<'_> + '_>,
+        child,
         NonZeroUsize::new(10).unwrap(),
         Ascending,
-    ));
+    )));
 
     let mut emitted = Vec::new();
     let mut read_term = |r: &RSIndexResult<'_>| {
@@ -1334,11 +1503,10 @@ fn batches_captured_terms_survive_a_union_dropping_an_aborted_child() {
 
     // The first read collects every match, capturing `foo`'s records.
     read_term(it.read().unwrap().expect("a first match"));
-    assert_eq!(
-        it.revalidate(&mock_ctx.spec_read()).unwrap(),
-        RQEValidateStatus::Ok,
-        "the union survives on `bar`, so the top-k carries on",
-    );
+    // The union survives on `bar`, so the top-k carries on.
+    let mut it = revalidate_via_resume(it, &mock_ctx.spec_read())
+        .unwrap()
+        .expect_ok();
     while let Some(r) = it.read().unwrap() {
         read_term(r);
     }
@@ -1411,15 +1579,15 @@ fn adhoc_trim_deep_results_yields_metric_only() {
 }
 
 /// Trimming skips the child's scoring subtree but must still carry its yielded
-/// metrics (e.g. `AS`-yielded vector distances), which are explicit output/sort
+/// values (e.g. `AS`-yielded vector distances), which are explicit output/sort
 /// fields rather than part of the rich subtree.
 #[test]
-fn batches_trim_deep_results_preserves_child_metrics() {
+fn batches_trim_deep_results_preserves_child_yielded_values() {
     use rqe_iterators::IdList;
 
-    // The scoring child, plus a yielded metric on top.
+    // The scoring child, plus a yielded value on top.
     let mut child_result = scoring_child_result();
-    child_result.metrics_mut().push_without_key(42.0);
+    child_result.yielded_values_mut().push_without_key(42.0);
     let child = IdList::<true>::with_result(vec![1, 2], child_result);
 
     let source = MockScoreSource::new(vec![vec![(1, 0.9), (2, 0.5)]], vec![], |_, _| {
@@ -1436,12 +1604,12 @@ fn batches_trim_deep_results_preserves_child_metrics() {
 
     let mut emitted = Vec::new();
     while let Some(r) = it.read().unwrap() {
-        let metric = r.metrics_ref().get(0).map(|m| m.value());
-        emitted.push((r.doc_id, r.freq, r.field_mask, metric));
+        let value = r.yielded_values().get(0).map(|m| m.value());
+        emitted.push((r.doc_id, r.freq, r.field_mask, value));
     }
 
     // Rich subtree is trimmed (freq/field_mask carry the metric-only defaults),
-    // but the child's yielded metric rides along on every result.
+    // but the child's yielded value rides along on every result.
     assert_eq!(
         emitted,
         vec![

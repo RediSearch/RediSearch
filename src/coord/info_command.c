@@ -51,6 +51,7 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "inverted_sz_mb", .type = InfoField_DoubleSum},
     {.name = "total_inverted_index_blocks", .type = InfoField_WholeSum},
     {.name = "vector_index_sz_mb", .type = InfoField_DoubleSum},
+    {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
     {.name = "offset_vectors_sz_mb", .type = InfoField_DoubleSum},
     {.name = "doc_table_size_mb", .type = InfoField_DoubleSum},
     {.name = "sortable_values_size_mb", .type = InfoField_DoubleSum},
@@ -70,14 +71,16 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "cleaning", .type = InfoField_WholeSum}};
 
 static InfoFieldSpec docTableSpecs[] = {
-    {.name = "num_docs", .type = InfoField_WholeSum},
-    {.name = "max_doc_id", .type = InfoField_Max},
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
-static InfoFieldSpec dictionaryResourceSpecs[] = {
-    {.name = "ram_metadata_bytes", .type = InfoField_WholeSum},
+static InfoFieldSpec textResourceSpecs[] = {
+    {.name = "memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "storage_bytes", .type = InfoField_WholeSum},
+};
+
+static InfoFieldSpec tagResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
@@ -148,8 +151,8 @@ typedef struct {
   InfoValue cursorValues[NUM_CURSOR_FIELDS_SPEC];
   MRReply *stopWordList;
   InfoValue dialectValues[NUM_DIALECT_FIELDS_SPEC];
-  InfoValue textResources[ARRAY_SIZE(dictionaryResourceSpecs)];
-  InfoValue tagResources[ARRAY_SIZE(dictionaryResourceSpecs)];
+  InfoValue textResources[ARRAY_SIZE(textResourceSpecs)];
+  InfoValue tagResources[ARRAY_SIZE(tagResourceSpecs)];
   InfoValue missingResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue numericResources[ARRAY_SIZE(storageResourceSpecs)];
   InfoValue docTable[ARRAY_SIZE(docTableSpecs)];
@@ -245,6 +248,8 @@ void handleFieldStatistics(InfoFields *fields, MRReply *src, QueryError *error) 
     const char *type = fieldSchemaType(fields->indexSchema, i);
     if (type && strcmp(type, "VECTOR") == 0) {
       FieldSpecStats_DeserializeVectorMetrics(&fieldSpecInfo.stats, serializedFieldSpecInfo);
+    } else if (type && strcmp(type, "SPARSEVECTOR") == 0) {
+      FieldSpecStats_DeserializeSparseVectorMetrics(&fieldSpecInfo.stats, serializedFieldSpecInfo);
     }
     AggregatedFieldSpecInfo_Combine(&fields->fieldSpecInfo_arr[i], &fieldSpecInfo);
     AggregatedFieldSpecInfo_Clear(&fieldSpecInfo); // Free Resources
@@ -327,10 +332,10 @@ static void handleSpecialField(InfoFields *fields, const char *name, MRReply *va
                          docTableSpecs, ARRAY_SIZE(docTableSpecs), 1, error);
         } else if (group && !strcmp(group, "text")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->textResources,
-                         dictionaryResourceSpecs, ARRAY_SIZE(dictionaryResourceSpecs), 1, error);
+                         textResourceSpecs, ARRAY_SIZE(textResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "tag")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->tagResources,
-                         dictionaryResourceSpecs, ARRAY_SIZE(dictionaryResourceSpecs), 1, error);
+                         tagResourceSpecs, ARRAY_SIZE(tagResourceSpecs), 1, error);
         } else if (group && !strcmp(group, "missing")) {
           processKvArray(fields, MRReply_ArrayElement(value, i + 1), fields->missingResources,
                          storageResourceSpecs, ARRAY_SIZE(storageResourceSpecs), 1, error);
@@ -423,9 +428,6 @@ static void replyIndexAverages(RedisModule_Reply *reply, InfoFields *fields) {
   InfoValue *values = fields->toplevelValues;
   const InfoValue *docs =
       findInfoTypeAndValue(values, toplevelSpecs_g, NUM_FIELDS_SPEC, "num_docs").value;
-  if (fields->docTable[0].isSet) {
-    docs = &fields->docTable[0];
-  }
   const InfoValue *records =
       findInfoTypeAndValue(values, toplevelSpecs_g, NUM_FIELDS_SPEC, "num_records").value;
   const InfoValue *size =
@@ -490,14 +492,14 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     }
     if (fields->textResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "text");
-      replyKvArray(reply, fields, fields->textResources, dictionaryResourceSpecs,
-                   ARRAY_SIZE(dictionaryResourceSpecs));
+      replyKvArray(reply, fields, fields->textResources, textResourceSpecs,
+                   ARRAY_SIZE(textResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
     if (fields->tagResources[0].isSet) {
       RedisModule_ReplyKV_Map(reply, "tag");
-      replyKvArray(reply, fields, fields->tagResources, dictionaryResourceSpecs,
-                   ARRAY_SIZE(dictionaryResourceSpecs));
+      replyKvArray(reply, fields, fields->tagResources, tagResourceSpecs,
+                   ARRAY_SIZE(tagResourceSpecs));
       RedisModule_Reply_MapEnd(reply);
     }
     if (fields->missingResources[0].isSet) {

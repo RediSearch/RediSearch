@@ -30,6 +30,16 @@ use rqe_core::{DocId, FieldMask};
 /// Global counter for generating unique index names across tests.
 static INDEX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// How the doc ids of the inverted index built by [`TestContext::tag_with_encoding`]
+/// are encoded.
+#[derive(Clone, Copy, Debug)]
+pub enum DocIdEncoding {
+    /// Variable-length deltas ([`DocIdsOnly`](inverted_index::doc_ids_only::DocIdsOnly)).
+    Varint,
+    /// Fixed-width ids ([`RawDocIdsOnly`](inverted_index::raw_doc_ids_only::RawDocIdsOnly)).
+    Raw,
+}
+
 /// Mutex to serialize TestContext creation and cleanup.
 ///
 /// The C code's global state is not thread-safe. When tests run in parallel with `cargo test`,
@@ -224,7 +234,7 @@ impl TestContext {
     /// The `QueryEvalCtx` is lazily allocated on the first call and freed when
     /// the [`TestContext`] is dropped. Besides the real `sctx` and `docTable`,
     /// every pointer field that the `QueryEvalContext::new` safety contract
-    /// requires to be non-null (`opts`, `status`, `metricRequestsP`, `config`)
+    /// requires to be non-null (`opts`, `status`, `yieldRequestsP`, `config`)
     /// is backed by a valid, owned allocation, so the returned context is sound
     /// to wrap even for evaluation paths that read those fields.
     pub fn qctx(&self) -> ptr::NonNull<ffi::QueryEvalCtx> {
@@ -244,11 +254,11 @@ impl TestContext {
                 assert!(!opts.is_null(), "allocation failed");
 
                 let status = Box::into_raw(Box::new(QueryError::default()));
-                // A valid pointer to an empty (null) `MetricRequest` list head.
-                // Evaluating a node that yields a metric grows the list in
+                // A valid pointer to an empty (null) `YieldRequest` list head.
+                // Evaluating a node that yields a value grows the list in
                 // place; `QctxAlloc`'s teardown reclaims whatever it left.
-                let metric_requests_p =
-                    Box::into_raw(Box::new(ptr::null_mut::<rlookup::MetricRequest<'static>>()));
+                let yield_requests_p =
+                    Box::into_raw(Box::new(ptr::null_mut::<rlookup::YieldRequest<'static>>()));
                 let config = Box::into_raw(Box::new(IteratorsConfig::default()));
 
                 // `sctx` and `spec.docs` are real and outlive the
@@ -260,14 +270,14 @@ impl TestContext {
                 (*qctx).status = status
                     .cast::<query_error::opaque::OpaqueQueryError>()
                     .cast::<ffi::QueryError>();
-                (*qctx).metricRequestsP = metric_requests_p.cast();
+                (*qctx).yieldRequestsP = yield_requests_p.cast();
                 (*qctx).config = config.cast();
 
                 QctxAlloc {
                     qctx,
                     opts,
                     status,
-                    metric_requests_p,
+                    yield_requests_p,
                     config,
                 }
             }
@@ -807,6 +817,14 @@ impl TestContext {
     where
         I: Iterator<Item = u64>,
     {
+        Self::tag_with_encoding(doc_ids, DocIdEncoding::Varint)
+    }
+
+    /// Like [`TestContext::tag`], with the tag's inverted index using `encoding`.
+    pub fn tag_with_encoding<I>(doc_ids: I, encoding: DocIdEncoding) -> Self
+    where
+        I: Iterator<Item = u64>,
+    {
         // Serialize TestContext creation to avoid concurrent access to C global state
         let _lock = CONTEXT_MUTEX.lock().unwrap();
 
@@ -833,9 +851,18 @@ impl TestContext {
         let tag_index = ptr::NonNull::new(tag_index_raw).expect("TagIndex should not be null");
 
         // Create the tag inverted index for "test_tag" via TagIndex_OpenIndex
-        // (CREATE_INDEX = 1 creates a new DocIdsOnly inverted index in the TrieMap)
+        // (CREATE_INDEX = 1 creates a new doc-ids-only inverted index in the TrieMap).
+        // It takes the encoding from the global config, so that is set for this one
+        // call only; holding `CONTEXT_MUTEX` keeps other contexts from observing it.
         let tag_key = CString::new("test_tag").unwrap();
         let mut sz: usize = 0;
+        // SAFETY: `CONTEXT_MUTEX` serialises access to the C globals.
+        let default_raw_encoding = unsafe { ffi::RSGlobalConfig.invertedIndexRawDocidEncoding };
+        // SAFETY: as above.
+        unsafe {
+            ffi::RSGlobalConfig.invertedIndexRawDocidEncoding =
+                matches!(encoding, DocIdEncoding::Raw);
+        }
         let ii_ptr = unsafe {
             ffi::TagIndex_OpenIndex(
                 tag_index_raw,
@@ -845,8 +872,22 @@ impl TestContext {
                 &mut sz,
             )
         };
+        // SAFETY: as above.
+        unsafe { ffi::RSGlobalConfig.invertedIndexRawDocidEncoding = default_raw_encoding };
         assert!(!ii_ptr.is_null(), "TagIndex_OpenIndex returned null");
         let ii = ptr::NonNull::new(ii_ptr.cast()).expect("InvertedIndex should not be null");
+        // SAFETY: `TagIndex_OpenIndex` delegates to `NewInvertedIndex_Ex`, so the
+        // pointer is a valid opaque `InvertedIndex` owned by the tag index.
+        let created = unsafe { ii_ptr.cast::<InvertedIndex>().as_ref() }
+            .expect("InvertedIndex should not be null");
+        assert!(
+            matches!(
+                (encoding, created),
+                (DocIdEncoding::Varint, InvertedIndex::DocIdsOnly(_))
+                    | (DocIdEncoding::Raw, InvertedIndex::RawDocIdsOnly(_))
+            ),
+            "the tag index was not created with the {encoding:?} encoding"
+        );
 
         // Populate with virtual records for each document ID.
         // TagIndex_OpenIndex internally calls NewInvertedIndex_Ex, so the
@@ -1351,13 +1392,13 @@ impl TestContext {
 /// The `QueryEvalContext::new` safety contract requires every pointer field of
 /// the `QueryEvalCtx` to be valid and non-null, so the fields that the
 /// [`TestContext`]'s real `sctx`/`spec` don't already provide (`opts`,
-/// `status`, `metricRequestsP`, `config`) get their own backing allocations
+/// `status`, `yieldRequestsP`, `config`) get their own backing allocations
 /// here. All of them are released when the bundle is dropped.
 struct QctxAlloc {
     qctx: *mut ffi::QueryEvalCtx,
     opts: *mut ffi::RSSearchOptions,
     status: *mut QueryError,
-    metric_requests_p: *mut *mut rlookup::MetricRequest<'static>,
+    yield_requests_p: *mut *mut rlookup::YieldRequest<'static>,
     config: *mut IteratorsConfig,
 }
 
@@ -1370,11 +1411,11 @@ impl Drop for QctxAlloc {
         unsafe {
             drop(Box::from_raw(self.config));
             // The list itself belongs to whatever was evaluated through this
-            // context, not to the allocation above: a node that yields a metric
+            // context, not to the allocation above: a node that yields a value
             // appends an entry, and an iterator that was actually built leaves
             // an owned key handle on it. Both are reclaimed here, as the query
             // AST's teardown does in production.
-            let head = *self.metric_requests_p;
+            let head = *self.yield_requests_p;
             if !head.is_null() {
                 for i in 0..ffi::array_len_func(head.cast()) as usize {
                     let handle = (*head.add(i)).key_handle;
@@ -1384,7 +1425,7 @@ impl Drop for QctxAlloc {
                 }
                 ffi::array_free(head.cast());
             }
-            drop(Box::from_raw(self.metric_requests_p));
+            drop(Box::from_raw(self.yield_requests_p));
             drop(Box::from_raw(self.status));
             dealloc(self.opts.cast(), Layout::new::<ffi::RSSearchOptions>());
             dealloc(self.qctx.cast(), Layout::new::<ffi::QueryEvalCtx>());
@@ -1479,7 +1520,7 @@ impl Default for GlobalGuard {
 
                 unsafe {
                     // DefaultStopWordList is allocated when calling IndexSpec_ParseC()
-                    ffi::StopWordList_FreeGlobals();
+                    stopwords_ffi::StopWordList_FreeGlobals();
                 }
 
                 // NA_rstr (the IndexError default key) is lazily allocated the

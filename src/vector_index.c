@@ -21,7 +21,7 @@
 #include <strings.h>
 #include <time.h>
 
-#include "VecSim/query_results.h"
+#include "vecsim/query_results.h"
 #include "iterators_ffi.h"
 #include "query_param.h"
 #include "rdb.h"
@@ -260,6 +260,7 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
         return NULL;
       }
       RS_ASSERT(q->sctx->limits);
+      // PARAM_VEC borrows the executing AREQ's held argv, released after the iterator tree.
       return NewVectorTopKIterator(vecsim, vq->knn.vector, blobSize, &qParams, vq->knn.k,
                                    q->opts->flags & Search_CanSkipRichResults, child_it,
                                    q->sctx->limits, q->sctx, &filterCtx);
@@ -436,6 +437,10 @@ const char *VecSimHnswCompression_ToString(VecSimQuantType quantType) {
       return VECSIM_NO_COMPRESSION;
     case VecSimQuant_SQ8:
       return VECSIM_SQ8;
+    case VecSimQuant_TQ2:
+      return VECSIM_TQ2;
+    case VecSimQuant_TQ3:
+      return VECSIM_TQ3;
   }
   return NULL;
 }
@@ -458,10 +463,10 @@ const char *VecSimSvsCompression_ToString(VecSimSvsQuantBits quantBits) {
     case VecSimSvsQuant_4x8: return VECSIM_LVQ_4X8;
     case VecSimSvsQuant_4x8_LeanVec: return VECSIM_LEANVEC_4X8;
     case VecSimSvsQuant_8x8_LeanVec: return VECSIM_LEANVEC_8X8;
+    case VecSimSvsQuant_Scalar: return VECSIM_LVQ_SCALAR;
     default:;
   }
-  return NULL;
-
+  return "UNKNOWN";
 }
 
 const char *VecSimSearchHistory_ToString(VecSimOptionMode option) {
@@ -549,9 +554,32 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
   if (params->quantType == VecSimQuant_NONE) {
     return trainingThreshold == 0;
   }
+  if (params->dim == 0 || trainingThreshold > HNSW_QUANT_MAX_TRAINING_THRESHOLD) {
+    return false;
+  }
+  if (params->quantType == VecSimQuant_TQ2 || params->quantType == VecSimQuant_TQ3) {
+    return !SearchDisk_IsEnabledForValidation() && params->type == VecSimType_FLOAT32 &&
+           (params->metric == VecSimMetric_IP || params->metric == VecSimMetric_Cosine) &&
+           params->dim % HNSW_TQ_DIM_MULTIPLE == 0;
+  }
   return params->quantType == VecSimQuant_SQ8 && isSupportedHnswQuantDataType(params->type) &&
-         params->dim > 0 && isSupportedHnswQuantMetric(params->metric) &&
-         trainingThreshold <= HNSW_QUANT_MAX_TRAINING_THRESHOLD;
+         isSupportedHnswQuantMetric(params->metric);
+}
+
+// Takes the wire value so a value wider than the enum cannot narrow into a valid one.
+static bool isValidSvsQuantBits(uint64_t quantBits) {
+  switch (quantBits) {
+    case VecSimSvsQuant_NONE:
+    case VecSimSvsQuant_Scalar:
+    case VecSimSvsQuant_4:
+    case VecSimSvsQuant_8:
+    case VecSimSvsQuant_4x4:
+    case VecSimSvsQuant_4x8:
+    case VecSimSvsQuant_4x8_LeanVec:
+    case VecSimSvsQuant_8x8_LeanVec:
+      return true;
+  }
+  return false;
 }
 
 static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef sp_ref,
@@ -592,7 +620,8 @@ static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, 
       if (hasHnswQuantParams) {
         uint64_t quantType = LoadUnsigned_IOError(rdb, goto fail);
         uint64_t trainingThreshold = LoadUnsigned_IOError(rdb, goto fail);
-        if ((quantType != VecSimQuant_NONE && quantType != VecSimQuant_SQ8) ||
+        if ((quantType != VecSimQuant_NONE && quantType != VecSimQuant_SQ8 &&
+             quantType != VecSimQuant_TQ2 && quantType != VecSimQuant_TQ3) ||
             trainingThreshold > HNSW_QUANT_MAX_TRAINING_THRESHOLD) {
           goto invalidQuantParams;
         }
@@ -611,12 +640,29 @@ static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, 
       primaryParams->algoParams.svsParams.dim = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.metric = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.multi = LoadUnsigned_IOError(rdb, goto fail);
-      primaryParams->algoParams.svsParams.quantBits = LoadUnsigned_IOError(rdb, goto fail);
+      uint64_t quantBits = LoadUnsigned_IOError(rdb, goto fail);
+      if (!isValidSvsQuantBits(quantBits)) {
+        RedisModule_LogIOError(rdb, REDISMODULE_LOGLEVEL_WARNING,
+                               "ERROR: loading vector index failed! Invalid SVS compression");
+        goto fail;
+      }
+      primaryParams->algoParams.svsParams.quantBits = quantBits;
       primaryParams->algoParams.svsParams.graph_max_degree = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.construction_window_size = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.leanvec_dim = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.search_window_size = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.epsilon = LoadDouble_IOError(rdb, goto fail);
+      SVSParams *svsParams = &primaryParams->algoParams.svsParams;
+      // Specs saved before FT.CREATE bounded REDUCE can exceed DIM. Rejecting them would fail
+      // the whole RDB load, although builds without Intel SVS ignore REDUCE and serve them fine.
+      if (VecSim_IsLeanVecCompressionType(svsParams->quantBits) &&
+          svsParams->leanvec_dim > svsParams->dim) {
+        RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_WARNING,
+                        "vector index '%s' - REDUCE %zu is greater than DIM %zu, using DIM",
+                        RSGlobalConfig.hideUserDataFromLog ? "***" : field_name,
+                        svsParams->leanvec_dim, svsParams->dim);
+        svsParams->leanvec_dim = svsParams->dim;
+      }
     } else {
       goto fail; // Unsupported primary algorithm for tiered index
     }
@@ -639,7 +685,7 @@ static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, 
 
 invalidQuantParams:
   RedisModule_LogIOError(rdb, REDISMODULE_LOGLEVEL_WARNING,
-                         "ERROR: loading vector index failed! Invalid HNSW SQ8 parameters");
+                         "ERROR: loading vector index failed! Invalid HNSW quantization parameters");
 fail:
   return REDISMODULE_ERR;
 }

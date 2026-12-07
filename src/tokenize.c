@@ -35,9 +35,6 @@ static void simpleTokenizer_Start(RSTokenizer *base, char *text, size_t len, uin
   self->pos = ctx->text;
 }
 
-// Normalization buffer
-#define MAX_NORMALIZE_SIZE 128
-
 /**
  * Normalizes text.
  * - s contains the raw token
@@ -87,32 +84,21 @@ static char *DefaultNormalize(char *s, char *dst, size_t *len, int *allocated) {
 uint32_t simpleTokenizer_Next(RSTokenizer *base, Token *t) {
   TokenizerCtx *ctx = &base->ctx;
   simpleTokenizer *self = (simpleTokenizer *)base;
+  RS_ASSERT(!(ctx->options & TOKENIZE_NOMODIFY));
   while (self->pos != NULL) {
     // get the next token
     size_t origLen;
     char *tok = toksep(&self->pos, &origLen);
     // normalize the token
     size_t normLen = origLen;
-    char normalized_s[MAX_NORMALIZE_SIZE];
-    char *normBuf;
-
-    if (ctx->options & TOKENIZE_NOMODIFY) { // This is a dead code
-      // The stack MAX_NORMALIZE_SIZE buffer is used only if we don't modify the token, for stack allocation safety
-      if (normLen > MAX_NORMALIZE_SIZE) {
-        normLen = MAX_NORMALIZE_SIZE;
-      }
-      normBuf = normalized_s;
-    } else {
-      normBuf = tok;
-    }
 
     int allocated = 0;
-    char *normalized = DefaultNormalize(tok, normBuf, &normLen, &allocated);
+    char *normalized = DefaultNormalize(tok, tok, &normLen, &allocated);
 
     // ignore tokens that turn into nothing, unless the whole string is empty.
     if ((normalized == NULL || normLen == 0) && !ctx->empty_input) {
       if (allocated) {
-        rm_free(normalized);
+        rm_free(normalized);  // LCOV_EXCL_LINE: empty normalization never allocates
       }
       continue;
     }
@@ -159,7 +145,7 @@ uint32_t simpleTokenizer_Next(RSTokenizer *base, Token *t) {
         rm_free(t->phoneticsPrimary);
         t->phoneticsPrimary = NULL;
       }
-      PhoneticManager_ExpandPhonetics(NULL, tok, normLen, &t->phoneticsPrimary, NULL);
+      PhoneticManager_ExpandPhonetics(tok, normLen, &t->phoneticsPrimary, NULL);
     }
 
     return ctx->lastOffset;

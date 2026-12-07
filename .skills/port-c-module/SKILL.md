@@ -6,15 +6,10 @@ disable-model-invocation: true
 
 # Port Module Skill
 
-Guide for porting a C module to Rust.
-
 ## Arguments
 The module name to port should be provided as an argument (e.g., `/port-module triemap`).
 
 Module to port: `$ARGUMENTS`
-
-## Usage
-Use this skill when starting to port a C module to Rust.
 
 ## Instructions
 
@@ -64,8 +59,14 @@ The most important part of the plan separates what must stay the same from what 
   change so a human reviewer can accept or reject it. The divergences belong in the PR
   description and commit message.
 
-Name each test for the behavior it asserts, never for the contract it belongs to, as
-[`/rust-tests-guidelines`](../rust-tests-guidelines/SKILL.md) describes.
+Map every contract item to tests named for the behavior they assert, never for the contract
+they belong to, as [`/rust-tests-guidelines`](../rust-tests-guidelines/SKILL.md) describes: in
+Rust, and in the flow tests wherever users can see the behavior. The test names then read as the
+contract, such as `invalid_unit_is_reported_before_coordinates_and_radius`: a reviewer can tell
+from the names alone what each item guarantees, and which test fails when it breaks.
+
+Pin a contract item that holds over a range of inputs with property tests, as
+[`/rust-tests-guidelines`](../rust-tests-guidelines/SKILL.md) rule 4 requires.
 
 #### Two PRs
 
@@ -84,19 +85,7 @@ worth fixing first, land them as a PR of their own ahead of the two.
 
 #### Who the port affects
 
-Each port is one step in a migration carried out module by module, by a team that maintains the
-result for years. Before each design choice, ask who else it affects:
-
-- **Reviewers** read every line, and their attention is the migration's scarcest resource:
-  every file touched is one more to open, understand and approve.
-- **Others work in the same code:** changes spread across many files and crates collide with
-  work in flight. A narrow change lands sooner.
-- **Redis users depend on the behavior:** a divergence changes what applications see, and a
-  memory-safety mistake in the FFI crashes the server and can lose data.
-- **Later ports copy this one:** an abstraction, test layout or workaround becomes precedent.
-
-Prefer the change the codebase's own maintainers would make: the smallest one that does the job
-completely.
+Before design choices, consider review cost, collisions with concurrent work, user-visible divergences/FFI safety, and precedent for later ports. Keep the complete change narrow (step 10).
 
 ### 3. Create the Rust Crate
 ```bash
@@ -149,7 +138,6 @@ workspace does not enable yet, so `make lint` enforces them for the new code:
   `build_utils::bind_foreign_c_symbols`, and each benchmark is a group with a `c` function
   calling the C through the generated `ffi` bindings and a `rust` function calling the Rust
   API. Never copy C sources into the benchmark or rebuild C from git history.
-- Use `proptest` for property-based testing where appropriate
 - Testing code should be written with the same care reserved to production code
 
 ### 5. Compare Rust API with C API
