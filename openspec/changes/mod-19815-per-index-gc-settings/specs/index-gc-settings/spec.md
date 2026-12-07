@@ -224,8 +224,10 @@ running, cleaning or not, SHALL keep the values it started with. So raising the
 threshold while a run is queued can let that run clean once more, and lowering it
 applies one run later.
 
-A global `CONFIG SET` SHALL NOT restart any waiting timer: indexes that follow the global
-SHALL use the new value from their next arm.
+A global `CONFIG SET` SHALL NOT restart any waiting timer: an index that follows the
+global SHALL use the new value when its waiting timer next fires, at most `INT_MAX`
+milliseconds (about 24.86 days) later, or at once when `FT.ALTER ... CONFIG SET` sets or
+clears that name for it.
 
 #### Scenario: Lowering a long interval
 - **WHEN** the node runs FORK and the GC timer of `idx` was armed 50 seconds ago with a

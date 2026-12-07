@@ -8,7 +8,7 @@ connects the arm-time interval read to the effective-value lookup (2.2). 3 needs
 and 5 merges second adds the ratio names to FT.INFO (5.4). 5 can be dropped or shipped
 in a later release without changing 1–4, because the RDB block (2.4) already takes new
 settings without a version bump. Phase 2: 6 needs 1–4 (and 5 for the ratio on disk); 7
-needs 2 and 3, and its Flex path needs 6.
+needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 
 ## 0. Spec review ([MOD-20259](https://redislabs.atlassian.net/browse/MOD-20259))
 
@@ -196,3 +196,10 @@ needs 2 and 3, and its Flex path needs 6.
       FORK, `deny-oom` and partial apply in a cluster, the coordinator's FT.INFO showing
       the first shard, how the clean ratio combines with the clean threshold (both must
       be met)
+
+## 9. Backport to 8.8-rse, after 1–5 merge on master (`design.md`, Release lines)
+
+- [ ] 9.1 Decide the RDB format the backport saves: the line is at version 29 and lacks
+      format 30 (disk TAG dictionaries), which version 32 implies for disk indexes with
+      TAG fields; format 31 writes nothing for its indexes
+- [ ] 9.2 Port 1–5 onto the line

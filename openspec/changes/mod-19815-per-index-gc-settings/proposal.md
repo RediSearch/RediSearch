@@ -70,8 +70,9 @@ FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
 - The command is all-or-nothing, changes no schema, and triggers no reindex.
 - A new run interval restarts the index's waiting timer from the command, when the
   effective interval differs from the one that timer was armed with. A global
-  `CONFIG SET` of an interval still applies from each index's next arm, as today: it
-  touches no timer, instead of walking every index. A new threshold or ratio applies to
+  `CONFIG SET` of an interval still reaches each index when its waiting timer next
+  fires, as today, at most about 24.86 days later: it touches no timer, instead of
+  walking every index. A new threshold or ratio applies to
   runs queued after the change; a run already queued or running keeps the values it
   started with.
 - GC caps the delay it arms at `INT_MAX` milliseconds (about 24.86 days), the longest one
@@ -116,6 +117,11 @@ Designed here (`design.md`, Phase 2) and shipped after tasks 0–5:
   Until task 7, running `FT.ALTER` right after `FT.CREATE` covers the rebuild and
   alias-swap pattern, because the new index has no deletes yet.
 
+### Release lines
+
+The feature lands on master first. A backport to 8.8-rse follows once tasks 1–5 are
+merged on master, with its RDB format decided then (see `design.md`, Release lines).
+
 ### Non-goals
 
 - Per-index values for configs other than the allowlisted GC settings.
@@ -127,7 +133,3 @@ Designed here (`design.md`, Phase 2) and shipped after tasks 0–5:
   unchanged.
 - Stopping or bounding a cycle that is already running
   ([MOD-19577](https://redislabs.atlassian.net/browse/MOD-19577)).
-- Backports. A release line cut from master after this lands carries it, at version 32,
-  like any other master change. No existing release line gets it as a patch, which would
-  need an encoding version change within a patch release, and lines 8.8 and older don't
-  get it at all.

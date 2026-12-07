@@ -164,11 +164,14 @@ it, so a later per-index setting is one more row:
 
 ## Release lines
 
-Not backported. A release line cut from master after T1–T5 merge carries the feature
-at version 32, with versions 30 and 31, like any other master change. No existing
-release line gets it as a patch: that would need an index encoding version change
-within a patch release, and a line that skipped to 32 would hold an RDB history no
-other line has. Lines 8.8 and older don't get it.
+- **Master first.** T1–T5 land on master, where the GC block is version 32, after
+  versions 30 and 31.
+- **Then 8.8-rse**, once T1–T5 are merged on master (task 9).
+- **Known format constraint for 8.8-rse.** It is at encoding version 29 and lacks
+  format 30, the disk TAG dictionaries (`INDEX_SST_TAG_VALUES_VERSION`, from master's
+  MOD-14129 change), which master's version 32 implies for disk indexes with TAG fields.
+  Format 31, sparse vectors, writes nothing for its indexes. Which format the backport
+  saves is decided at backport time.
 
 ## Scheduler (T1)
 
@@ -224,8 +227,10 @@ Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
   indexes use the new value at their next arm. The two differ on purpose: `FT.ALTER`
   changes one index, so restarting its timer costs one disarm and one arm, while
   restarting on `CONFIG SET` would walk every index on the node and change existing
-  behavior. Until an inheriting index's next arm, it waits out its current timer, at
-  most about 24.86 days.
+  behavior. A lowered global interval reaches an inheriting index when its waiting timer
+  next fires, at most about 24.86 days later, or at once through `FT.ALTER ... CONFIG
+  SET` for that index (`GCContext_OnIntervalChanged`). No step state is kept, so nothing
+  between fires re-reads the interval.
 - Disk GC shares this code, so it gets the same arming, jitter and cap with the global
   interval. Its cycle logic is unchanged, including where it refreshes its own
   `intervalSec`, until task 6 (Phase 2). The existing disk GC tests must keep passing.
@@ -463,7 +468,7 @@ Existing behavior that per-index settings do not depend on, left as it is:
 | A fixed RDB layout per setting | Every new GC setting would need another version bump. |
 | Setting names in the RDB block | Ties the format to the spelling; a fixed id per row is shorter and survives a rename. |
 | Setting values as fixed 64-bit numbers in the RDB block | A loader could skip an unknown id only if its value had that size. A string buffer lets a later setting hold any value. |
-| Backport to release lines, with or without persistence | With persistence, a patch release would change the index encoding version and give that line an RDB history no other line has. Without it, behind the unstable gate, the values would be lost on restart and failover, which defeats the feature. Lines cut from master carry it instead. |
+| Backport ahead of master, or without persistence behind the unstable gate | Ahead of master, the line would fix a format and behavior master hasn't settled. Without persistence, the values would be lost on restart and failover, which defeats the feature. The 8.8-rse backport follows master and ports the merged stack. |
 | GC options in `FT.CREATE` in phase 1 | Not needed to keep the first API change small. Task 7 adds them as parsing into the same stored fields (Phase 2). Until then, `FT.ALTER` right after `FT.CREATE` covers rebuild and alias swap, since the new index has no deletes yet. |
 | A per-index GC policy now | The policy is fixed at load for the whole node, and a doc table keeps the THREAD GC's deleted-ID set only when the node runs THREAD. A policy of none also stops tiered vector GC, which runs inside the cycle. Postponed; it can be added later as one more allowlist entry with no version bump. |
 | Under THREAD, a per-index clean threshold also turns the ratio off | One setting would silently change two rules. T5's per-index ratio sets the ratio on its own. |
@@ -482,7 +487,8 @@ The spec delta describes the recommended answer to each.
    `FT._LIST WITHCLUSTERSTATE` won't flag a shard that missed the change in a partial
    fan-out. The comment above `IndexSpec_RdbSave` asks for schema-defining members to
    be mirrored in the fingerprint; a line next to the new block says it is not one.
-3. **Release lines (settled).** Not backported; see Release lines.
+3. **Release lines (settled).** Master first, then a backport to 8.8-rse once T1–T5
+   merge; its RDB format is decided then. See Release lines.
 4. **Syntax (settled).** `CONFIG SET` with `search-*` names and an allowlist, replacing
    `GC SET` keywords.
 
