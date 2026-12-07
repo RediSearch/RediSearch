@@ -3172,13 +3172,7 @@ TEST(SVSTest, save_last_search_mode) {
     auto *const svs_index = dynamic_cast<SVSIndexBase *>(index);
     ASSERT_NE(svs_index, nullptr);
 
-    const fs::path tmp{fs::temp_directory_path()};
-    auto subdir = "vecsim_test_" + std::to_string(std::rand());
-    auto index_path = tmp / subdir;
-    while (fs::exists(index_path)) {
-        subdir = "vecsim_test_" + std::to_string(std::rand());
-        index_path = tmp / subdir;
-    }
+    const fs::path index_path = fs::path(::testing::TempDir()) / "vecsim_test_last_search_mode";
     fs::create_directories(index_path);
 
     const auto expect_saved_mode = [&](VecSearchMode expected) {
@@ -3187,7 +3181,7 @@ TEST(SVSTest, save_last_search_mode) {
         ASSERT_TRUE(metadata.is_open());
         metadata.seekg(-static_cast<std::streamoff>(sizeof(VecSearchMode)), std::ios::end);
         VecSearchMode saved = EMPTY_MODE;
-        metadata.read(reinterpret_cast<char *>(&saved), sizeof(saved));
+        Serializer::readBinaryPOD(metadata, saved);
         ASSERT_TRUE(metadata.good());
         EXPECT_EQ(saved, expected);
     };
