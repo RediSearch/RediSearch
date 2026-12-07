@@ -15,8 +15,8 @@ use rqe_core::DocId;
 use index_spec::IndexSpecReadGuard;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -71,6 +71,21 @@ impl<I> ConstantBound<I> {
 }
 
 impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
+    type Suspended = ConstantBoundSuspended<I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let Self {
+            inner,
+            max_score,
+            dropped_rest,
+        } = *self;
+        Box::new(ConstantBoundSuspended {
+            inner: Box::new(inner).suspend(),
+            max_score,
+            dropped_rest,
+        })
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.dropped_rest {
             return None;
@@ -151,23 +166,6 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
 impl<I: ProfilePrint> ProfilePrint for ConstantBound<I> {
     fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
         self.inner.print_profile(map, ctx);
-    }
-}
-
-impl<'index, I: RQEIteratorBoxed<'index>> RQEIteratorBoxed<'index> for ConstantBound<I> {
-    type Suspended = ConstantBoundSuspended<I::Suspended>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let Self {
-            inner,
-            max_score,
-            dropped_rest,
-        } = *self;
-        Box::new(ConstantBoundSuspended {
-            inner: Box::new(inner).suspend(),
-            max_score,
-            dropped_rest,
-        })
     }
 }
 
