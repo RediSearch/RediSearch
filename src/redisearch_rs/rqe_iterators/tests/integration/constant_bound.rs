@@ -12,7 +12,7 @@
 
 use rqe_core::DocId;
 use rqe_iterators::{
-    ConstantBound, Intersection, RQEIterator, UnionFullFlat,
+    ConstantBound, Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat,
     id_list::IdListSorted,
     score_bound::{BlockBound, MinCompetitiveScore},
 };
@@ -115,8 +115,8 @@ fn intersection_skips_the_windows_the_constant_cannot_lift_over_the_threshold() 
     let filter = ConstantBound::new(IdListSorted::new((1..=9).collect::<Vec<_>>()), 1.0);
     let mut it = ContractChecker::new(Intersection::new(
         vec![
-            Box::new(term) as Box<dyn RQEIterator<'static>>,
-            Box::new(filter),
+            TypeErasedRQEIterator::boxed(term),
+            TypeErasedRQEIterator::boxed(filter),
         ],
         1.0,
         false,
@@ -135,9 +135,8 @@ fn intersection_skips_the_windows_the_constant_cannot_lift_over_the_threshold() 
 #[test]
 fn union_sums_the_constant_only_on_documents_it_holds() {
     let mut it = UnionFullFlat::new(vec![
-        Box::new(ConstantBound::new(IdListSorted::new(vec![1, 2]), 1.0))
-            as Box<dyn RQEIterator<'static>>,
-        Box::new(ConstantBound::new(IdListSorted::new(vec![2]), 3.0)),
+        TypeErasedRQEIterator::boxed(ConstantBound::new(IdListSorted::new(vec![1, 2]), 1.0)),
+        TypeErasedRQEIterator::boxed(ConstantBound::new(IdListSorted::new(vec![2]), 3.0)),
     ]);
     it.read().expect("read failed").expect("a document");
     assert_eq!(it.current_max_score(), 1.0);
