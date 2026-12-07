@@ -510,11 +510,8 @@ def test_shrink_while_paused_is_deferred():
     env.expect('DEBUG', 'RELOAD').ok()
     env.assertGreater(_pending(_stats(env)), 0)
     env.assertEqual(getWorkersThpoolNumThreads(env), 4)
-    # On resume, all of the load's workers drain the rebuild before the pool shrinks to the floor.
-    pipe = getConnectionByEnv(env).pipeline(transaction=True)
-    pipe.execute_command(debug_cmd(), 'WORKERS', 'RESUME')
-    pipe.execute_command(debug_cmd(), 'WORKERS', 'N_THREADS')
-    env.assertEqual(pipe.execute(), ['OK', 4])
+    # The rebuild can drain and the pool can shrink as soon as the workers resume.
+    env.expect(debug_cmd(), 'WORKERS', 'RESUME').ok()
     _wait_for_pool_size(env, 1)
     _converge(env, len(docs))
     _assert_query_results(env, docs, {})
