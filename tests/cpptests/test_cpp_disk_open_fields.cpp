@@ -260,18 +260,25 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
   EXPECT_FALSE(sp->flags & Index_StoreFieldFlags);
 }
 
-TEST_F(DiskSchemaOpenTest, ReplayCreatesDiskTq2WithTrainingWhileAdmissionIsDisabled) {
-  Restore<bool> gate{RSGlobalConfig.diskTq2Enabled};
+class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
+                                 public ::testing::WithParamInterface<VecSimQuantType> {};
+
+INSTANTIATE_TEST_SUITE_P(BothWidths, DiskTurboQuantReplayTest,
+                         ::testing::Values(VecSimQuant_TQ2, VecSimQuant_TQ3));
+
+TEST_P(DiskTurboQuantReplayTest, ReplayCreatesDiskIndexWithTrainingWhileAdmissionIsDisabled) {
+  Restore<bool> gate{RSGlobalConfig.diskTurboQuantEnabled};
   Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
   Restore<decltype(RedisModule_GetClientId)> clientId{RedisModule_GetClientId};
-  RSGlobalConfig.diskTq2Enabled = false;
+  RSGlobalConfig.diskTurboQuantEnabled = false;
 
   static constexpr size_t trainingThreshold = 32;
   const std::string thresholdArg = std::to_string(trainingThreshold);
   const std::vector<const char *> schema = {
       "v", "VECTOR", "HNSW", "18", "TYPE", "FLOAT32", "DIM", "64", "DISTANCE_METRIC", "IP",
       "M", "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10", "RERANK", "TRUE",
-      "COMPRESSION", "TQ2", "TRAINING_THRESHOLD", thresholdArg.c_str(),
+      "COMPRESSION", VecSimHnswCompression_ToString(GetParam()),
+      "TRAINING_THRESHOLD", thresholdArg.c_str(),
   };
   api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *,
                                     const VecSimParamsDisk *params) -> void * {
@@ -279,7 +286,7 @@ TEST_F(DiskSchemaOpenTest, ReplayCreatesDiskTq2WithTrainingWhileAdmissionIsDisab
     const auto &tiered = params->indexParams->algoParams.tieredParams;
     EXPECT_EQ(tiered.specificParams.tieredHnswDiskParams.QuantNormalizationSetSize,
               trainingThreshold);
-    EXPECT_EQ(tiered.primaryIndexParams->algoParams.hnswParams.quantType, VecSimQuant_TQ2);
+    EXPECT_EQ(tiered.primaryIndexParams->algoParams.hnswParams.quantType, GetParam());
     return VecSimIndex_New(tiered.primaryIndexParams);
   };
 
@@ -291,7 +298,7 @@ TEST_F(DiskSchemaOpenTest, ReplayCreatesDiskTq2WithTrainingWhileAdmissionIsDisab
     RedisModule_GetClientId =
         aof ? +[](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; } : nullptr;
     QueryError err = QueryError_Default();
-    IndexSpec *sp = create(aof ? "disk_tq2_aof" : "disk_tq2_replica", schema, &err);
+    IndexSpec *sp = create(aof ? "disk_tq_aof" : "disk_tq_replica", schema, &err);
     ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
     auto *field = &sp->fields[0];
     events.clear();

@@ -147,7 +147,8 @@ VecSimIndex *openVectorIndex(RedisModuleCtx *ctx, FieldSpec *fieldSpec, bool cre
           tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize;
       VecSimQuantType quantType = tieredParams->primaryIndexParams->algoParams.hnswParams.quantType;
       tieredParams->specificParams.tieredHnswDiskParams.QuantNormalizationSetSize =
-          (quantType == VecSimQuant_SQ8 || quantType == VecSimQuant_TQ2) ? trainingThreshold : 0;
+          (quantType == VecSimQuant_SQ8 || quantType == VecSimQuant_TQ2 || quantType == VecSimQuant_TQ3)
+              ? trainingThreshold : 0;
       // Disk path - create disk-based HNSW index
       VecSimParamsDisk diskParams = {
           .indexParams = &diskIndexParams,
@@ -558,8 +559,7 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
   }
   if (params->quantType == VecSimQuant_TQ2 || params->quantType == VecSimQuant_TQ3) {
     if (SearchDisk_IsEnabledForValidation() &&
-        (params->quantType == VecSimQuant_TQ3 ||
-         params->dim > VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM)) {
+        params->dim > VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM) {
       return false;
     }
     return params->type == VecSimType_FLOAT32 &&

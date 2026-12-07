@@ -920,15 +920,9 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
   }
   // Disk-mode validation: enforce mandatory parameters
   if (isSpecOnDiskForValidation(sp)) {
-    if (hnswParams->quantType == VecSimQuant_TQ3) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                          "Disk index does not support COMPRESSION TQ3");
-      return 0;
-    }
-    if (hnswParams->quantType == VecSimQuant_TQ2 &&
-        hnswParams->dim > VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM) {
+    if (isTq && hnswParams->dim > VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM) {
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-                                      "Disk COMPRESSION TQ2 DIM cannot exceed %d",
+                                      "Disk TurboQuant DIM cannot exceed %d",
                                       VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM);
       return 0;
     }
@@ -1731,8 +1725,9 @@ static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
   if (params->type == VecSimType_FLOAT64 && !RSGlobalConfig.diskFloat64Enabled) {
     error = "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
             "only after all receivers support it";
-  } else if (params->quantType == VecSimQuant_TQ2 && !RSGlobalConfig.diskTq2Enabled) {
-    error = "Disk COMPRESSION TQ2 is disabled; enable search-disk-tq2-enabled "
+  } else if ((params->quantType == VecSimQuant_TQ2 || params->quantType == VecSimQuant_TQ3) &&
+             !RSGlobalConfig.diskTurboQuantEnabled) {
+    error = "Disk TurboQuant compression is disabled; enable search-disk-turboquant-enabled "
             "only after all nodes have upgraded";
   } else {
     return 1;
