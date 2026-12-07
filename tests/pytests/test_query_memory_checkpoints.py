@@ -980,6 +980,23 @@ def test_loader_drains_a_held_sorter_prefix_across_cursor_reads(env):
             env.assertEqual(warnings[-1], [COORD_OOM_WARNING], message=(workers, warnings))
 
 
+def read_cursor_under_pressure(env, cursor):
+    """Reads `cursor` to its end with memory over the limit from the first read, and returns the
+    rows and the warning of each read. Armed only now, so the query that made the cursor never
+    saw it."""
+    rows, warnings = [], []
+    memory_pressure(env, 'READ_INTERVAL', 1)
+    memory_pressure(env, 'RATIO', '1.5')
+    try:
+        while cursor:
+            res, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)
+            rows += res['results']
+            warnings.append(res['warning'])
+    finally:
+        memory_pressure(env, 'RESET')
+    return rows, warnings
+
+
 @skip(cluster=True)
 @env_spec(protocol=3)
 def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
@@ -1003,16 +1020,9 @@ def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
                 memory_pressure(env, 'RESET')
             rows, warnings = list(res['results']), [res['warning']]
             first_read_rows = len(rows)
-            # Armed after the cursor exists, so only the reads see it.
-            memory_pressure(env, 'READ_INTERVAL', 1)
-            memory_pressure(env, 'RATIO', '1.5')
-            try:
-                while cursor:
-                    res, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)
-                    rows += res['results']
-                    warnings.append(res['warning'])
-            finally:
-                memory_pressure(env, 'RESET')
+            more_rows, more_warnings = read_cursor_under_pressure(env, cursor)
+            rows += more_rows
+            warnings += more_warnings
             held = [f'hello{i}' for i in reversed(range(k))]
             got = [r['extra_attributes']['t'] for r in rows]
             # Without workers the plain loader loads each row as it streams it, with no buffer to cut.
@@ -1040,15 +1050,9 @@ def test_loader_load_phase_cuts_a_held_sorter_prefix_under_sustained_pressure(en
             memory_pressure(env, 'RESET')
         rows, warnings = list(res['results']), [res['warning']]
         first_read_rows = len(rows)
-        memory_pressure(env, 'READ_INTERVAL', 1)
-        memory_pressure(env, 'RATIO', '1.5')
-        try:
-            while cursor:
-                res, cursor = env.cmd('FT.CURSOR', 'READ', 'idx', cursor)
-                rows += res['results']
-                warnings.append(res['warning'])
-        finally:
-            memory_pressure(env, 'RESET')
+        more_rows, more_warnings = read_cursor_under_pressure(env, cursor)
+        rows += more_rows
+        warnings += more_warnings
         held = [f'hello{i}' for i in reversed(range(k))]
         got = [r['extra_attributes']['t'] for r in rows]
         env.assertEqual(got, held if workers == 0 else held[:first_read_rows],
