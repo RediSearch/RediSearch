@@ -193,7 +193,12 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/geo_index.h",
-        fns: &["GeoFilter_Free", "GeoFilter_Validate", "NewGeoFilter"],
+        fns: &[
+            "GeoFilter_Free",
+            "GeoFilter_Validate",
+            "NewGeoFilter",
+            "isWithinRadius",
+        ],
         types: &[],
         vars: &[],
     },
@@ -282,12 +287,13 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &["QueryEvalCtx"],
         vars: &[],
     },
-    // Vector iterator tests fake memory pressure and trigger a memory stop.
+    // Iterator and query-evaluation tests fake memory pressure and trigger a memory stop.
     HeaderAllowlist {
         path: "src/query_memory.h",
         fns: &[
             "QueryMemory_ResetFakePressure",
             "QueryMemory_SetForcedRatio",
+            "QueryMemory_SetPressureAtCall",
         ],
         types: &[],
         vars: &["QUERY_MEMORY_RATIO_READ_INTERVAL"],
@@ -456,6 +462,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/tag_index.h",
         fns: &[
+            "NewTagIndex",
             "TagIndex_Commit",
             "TagIndex_DeleteTagSuffix",
             "TagIndex_DeleteTagValue",
@@ -588,7 +595,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/wildcard/wildcard.h",
-        fns: &["Wildcard_RemoveEscape"],
+        fns: &["Wildcard_RemoveEscape", "Wildcard_MatchChar"],
         types: &[],
         vars: &[],
     },

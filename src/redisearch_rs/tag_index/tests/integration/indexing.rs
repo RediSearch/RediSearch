@@ -11,7 +11,8 @@
 //! iterating the indexed tags.
 
 use index_result::RSIndexResult;
-use tag_index::{InMemoryMode, SuffixQuery, Tag, TagIndex, TagValueReader};
+use inverted_index::{IndexReader, opaque::InvertedIndex};
+use tag_index::{DocIdEncoding, InMemoryMode, SuffixQuery, Tag, TagIndex};
 
 use crate::util::{commit_mem, index_mem, value_iter_keys};
 
@@ -57,44 +58,11 @@ fn index_and_commit_agree_on_the_key() {
     );
 }
 
-/// `TagValueReader` walks a tag's postings in ascending document order and
-/// reports the end of the list, staying there once reached.
-// Crossing a block boundary needs more documents than
-// `DocIdsOnly::RECOMMENDED_BLOCK_ENTRIES`, which is a fixed trait constant — there is no
-// smaller corpus that keeps the property, and interpreting that many writes exceeds
-// `nextest`'s slow-test budget. `inverted_index`'s own Miri tests cover the multi-block
-// path by overriding the block capacity instead.
+// Traversing more than one posting block exceeds Miri's test-time budget.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tag_value_reader_reads_every_posting_in_order() {
-    // A `DocIdsOnly` block holds up to 1000 entries, so index past that to make
-    // the reader cross a block boundary.
-    const N: u64 = 1500;
-
-    let mut tag_index = TagIndex::<InMemoryMode>::new(false);
-    for doc_id in 1..=N {
-        index_mem(&mut tag_index, &[b"team"], doc_id);
-    }
-
-    let ii = tag_index.find_value(b"team").expect("tag was indexed");
-    let mut reader = TagValueReader::new(ii);
-    let mut record = RSIndexResult::build_virt().doc_id(0).build();
-
-    let mut doc_ids = Vec::new();
-    while reader
-        .next_record(&mut record)
-        .expect("postings written by `index` decode cleanly")
-    {
-        doc_ids.push(record.doc_id);
-    }
-
-    assert_eq!(doc_ids, (1..=N).collect::<Vec<_>>());
-    assert!(
-        !reader
-            .next_record(&mut record)
-            .expect("postings written by `index` decode cleanly"),
-        "a reader at the end of the postings stays there"
-    );
+    check_postings(DocIdEncoding::Varint, 1500);
 }
 
 /// `commit` forwards tags to the suffix index when suffix indexing is
@@ -109,17 +77,11 @@ fn commit_registers_tags_in_the_suffix_index_when_enabled() {
     index_mem(&mut tag_index, tags, 1);
     commit_mem(&mut tag_index, tags);
 
-    for key in [b"foo".as_slice(), b"oo", b"o"] {
-        assert!(
-            tag_index.suffix_contains(key),
-            "`{}` must be registered in the suffix index",
-            String::from_utf8_lossy(key)
-        );
+    let mut suffixes = tag_index.suffix_value_iter().unwrap();
+    for key in [b"foo".as_slice(), b"o", b"oo"] {
+        assert_eq!(suffixes.advance(), Tag::new(key));
     }
-    assert!(
-        !tag_index.suffix_contains(b"bar"),
-        "an unrelated key must not be registered"
-    );
+    assert!(suffixes.advance().is_none());
 }
 
 /// With suffix indexing disabled, `commit` is a no-op on the suffix index.
@@ -131,32 +93,33 @@ fn commit_does_not_touch_the_suffix_index_when_disabled() {
     index_mem(&mut tag_index, tags, 1);
     commit_mem(&mut tag_index, tags);
 
-    assert!(!tag_index.suffix_contains(b"foo"));
+    assert!(tag_index.suffix_value_iter().is_none());
 }
 
 #[test]
 fn field_expiration_flag_round_trips() {
+    check_postings(DocIdEncoding::Varint, 2);
+    check_postings(DocIdEncoding::Raw, 2);
+}
+
+fn check_postings(encoding: DocIdEncoding, docs: u64) {
     let mut tag_index = TagIndex::<InMemoryMode>::new(false);
     let tags = &[Tag::new(b"team").unwrap()];
-
-    // Doc 1 has no TTL on this field; doc 2 does.
-    for (doc_id, has_field_expiration) in [(1, false), (2, true)] {
-        tag_index.index(tags, doc_id, has_field_expiration);
+    for id in 1..=docs {
+        tag_index.index(tags, id, id == 2, encoding);
     }
-
-    let ii = tag_index.find_value(b"team").expect("tag was indexed");
-    let mut reader = TagValueReader::new(ii);
+    let posting = tag_index.find_value(b"team").unwrap();
+    let mut reader: Box<dyn IndexReader<'_>> = match (encoding, posting) {
+        (DocIdEncoding::Varint, InvertedIndex::DocIdsOnly(ii)) => Box::new(ii.reader()),
+        (DocIdEncoding::Raw, InvertedIndex::RawDocIdsOnly(ii)) => Box::new(ii.reader()),
+        _ => panic!("posting did not use the requested encoding"),
+    };
     let mut record = RSIndexResult::build_virt().doc_id(0).build();
-
-    let mut seen = Vec::new();
-    while reader
-        .next_record(&mut record)
-        .expect("postings written by `index` decode cleanly")
-    {
-        seen.push((record.doc_id, record.has_field_expiration));
+    for id in 1..=docs {
+        assert!(reader.next_record(&mut record).unwrap());
+        assert_eq!((record.doc_id, record.has_field_expiration), (id, id == 2));
     }
-
-    assert_eq!(seen, [(1, false), (2, true)]);
+    assert!(!reader.next_record(&mut record).unwrap());
 }
 
 /// Tags are yielded in lexicographical order, whatever the insertion order.
@@ -197,7 +160,7 @@ fn iter_values_yields_the_stored_entries_in_order() {
             .find_value(tag.as_bytes())
             .expect("yielded tag is indexed");
         assert!(
-            std::ptr::eq(ii, found),
+            std::ptr::eq(ii.as_ref(), found),
             "the yielded reference should be the inverted index stored in the trie"
         );
         seen += 1;

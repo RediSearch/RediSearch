@@ -847,6 +847,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "geo_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "geo",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "geo_ffi"
 version = "0.0.1"
 dependencies = [
@@ -3396,15 +3409,32 @@ dependencies = [
  "index_result",
  "inverted_index",
  "lending-iterator",
+ "proptest",
  "query_term",
+ "rdb_io",
  "redis_mock",
  "redisearch_rs",
  "rqe_iterators",
  "rqe_iterators_test_utils",
  "rqe_wildcard",
+ "string_utils",
  "tag_index",
  "thin_vec",
+ "trie_rdb",
  "trie_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tag_index_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "redis_mock",
+ "redisearch_rs",
+ "tag_index",
  "workspace_hack",
 ]
 

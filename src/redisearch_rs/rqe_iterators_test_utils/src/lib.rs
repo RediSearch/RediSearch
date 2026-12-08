@@ -13,6 +13,7 @@
 //! for setting up test environments.
 
 pub mod contract_checker;
+pub mod memory_pressure;
 #[expect(clippy::undocumented_unsafe_blocks)]
 #[expect(clippy::multiple_unsafe_ops_per_block)]
 pub mod mock_context;
@@ -24,6 +25,7 @@ pub mod test_context;
 
 pub use contract_checker::ContractChecker;
 use index_spec::IndexSpecReadGuard;
+pub use memory_pressure::FakeMemoryPressure;
 pub use mock_context::MockContext;
 pub use mock_expiration::MockExpirationChecker;
 pub use profile_capture::{assert_suspended_prints_as_active, capture_profile, profile_of};
