@@ -207,7 +207,7 @@ void RPQueryIterator_GetCandidateCounts(ResultProcessor *rp, uint64_t *discarded
  * Enable async metadata reads when supported and configured; otherwise keep synchronous reads.
  * Call once after attaching the processor to its query context, before execution.
  */
-void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
+void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp, bool countOnly);
 
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in

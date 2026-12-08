@@ -498,6 +498,9 @@ t_docId SearchDisk_PutDocument(RedisSearchDiskIndexSpec *handle, SearchDiskWrite
  */
 bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const RedisSearchCtx *sctx, t_docId docId, RSDocumentMetadata *dmd, struct timespec *current_time, DiskReadFailureReason *failure_reason);
 
+/** Returns whether the disk backend can answer visibility entirely from RAM. */
+bool SearchDisk_GetCachedVisibility(const RedisSearchCtx *sctx, t_docId docId, bool *visible);
+
 /**
  * @brief Check if a document ID is deleted
  *
