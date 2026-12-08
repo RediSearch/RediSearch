@@ -52,6 +52,7 @@ members = [
     "stopwords_bencher",
     "string_utils",
     "tag_index",
+    "tag_index_bencher",
     "term_dictionary",
     "term_suffix_index",
     "timeout",
