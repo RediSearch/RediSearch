@@ -495,6 +495,23 @@ ResultProcessor *processLoadStep(PLN_LoadStep *loadStep, RLookup *lookup,
   rpUpstream = pushRP(&pipeline->qctx, rp, rpUpstream); \
   rp = NULL;
 
+static bool isGlobalCount(const AGGPlan *plan) {
+  const PLN_GroupStep *group = NULL;
+  for (const DLLIST_node *node = plan->steps.next; node != &plan->steps; node = node->next) {
+    const PLN_BaseStep *step = DLLIST_ITEM(node, PLN_BaseStep, llnodePln);
+    if (step->type == PLN_T_ROOT) {
+      continue;
+    }
+    if (step->type != PLN_T_GROUP || group) {
+      return false;
+    }
+    group = (const PLN_GroupStep *)step;
+  }
+  return group && array_len(PLNGroupStep_GetProperties(group)) == 0 &&
+         array_len(group->reducers) == 1 && !strcasecmp(group->reducers[0].name, "COUNT") &&
+         AC_NumRemaining(&group->reducers[0].args) == 0;
+}
+
 /**
  * Builds the document search and scoring pipeline that executes queries against the index.
  * This creates the initial pipeline components that find matching documents and calculate
@@ -528,10 +545,11 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
   ResultProcessor *rpUpstream = NULL;
   pipeline->qctx.rootProc = pipeline->qctx.endProc = rp;
   PUSH_RP();
-  const bool countOnly = IsSearch(&params->common) && IsCount(&params->common) &&
-                         !params->ast->yieldRequests &&
+  const bool countOnly = !params->ast->yieldRequests &&
                          !(params->common.reqflags &
-                           (QEXEC_F_SEND_SCORES | QEXEC_F_SEND_SCORES_AS_FIELD));
+                           (QEXEC_F_SEND_SCORES | QEXEC_F_SEND_SCORES_AS_FIELD)) &&
+                         ((IsSearch(&params->common) && IsCount(&params->common)) ||
+                          (IsAggregate(&params->common) && isGlobalCount(&pipeline->ap)));
   RPQueryIterator_ConfigureAsyncIO(rpUpstream, countOnly);
 
   // Load the values the iterators yielded into each row, under their RLookup keys.
