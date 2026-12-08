@@ -4,8 +4,9 @@ name: Common Flow for Build
 #
 # Reusable workflow that performs setup, builds the RediSearch module (and
 # coordinator binaries) with `make build TESTS=1`, and uploads the contents of
-# `bin/` as a workflow artifact. Downstream test workflows
-# (`task-test-unit.yml`, `task-test-flow.yml`) consume that artifact.
+# `bin/` as a workflow artifact plus the Rust nextest archive as a separate
+# `<artifact-name>-rust-tests` artifact. `task-test-flow.yml` consumes only the
+# first; `task-test-unit.yml` consumes both.
 #
 # Only RediSearch is built here. The two external binaries the flow tests need —
 # redis-server and the RedisJSON module — are produced by `task-build-redis.yml`
@@ -216,6 +217,12 @@ jobs:
           # cargo nextest archive bundles libzstd into its own binary, so this
           # works regardless of whether the zstd CLI is installed on the runner.
           RUST_TEST_ARCHIVE_PATH: ${{ github.workspace }}/nextest-archive.tar.zst
+          # Full debuginfo on ~200 Rust test binaries made the nextest archive
+          # ~7 GB, dominating archive/upload/download time. Line tables keep
+          # file:line in panic backtraces and crash reports at a fraction of
+          # the size. Only affects the `optimised_test` profile used by
+          # basic-test; sanitizer and coverage builds use `dev`.
+          CARGO_PROFILE_OPTIMISED_TEST_DEBUG: line-tables-only
         run: make build TESTS=1
       - name: Validate glibc version
         if: runner.os == 'Linux'
@@ -293,12 +300,23 @@ jobs:
           echo "Tarball size:"
           ls -lh bin.tar.gz
 
+      # The nextest archive ships as a separate `<artifact-name>-rust-tests`
+      # artifact so the flow-test jobs, which only need bin/, don't have to
+      # download it. Only task-test-unit.yml fetches both.
       - name: Upload build artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ inputs.artifact-name }}
-          path: |
-            bin.tar.gz
-            nextest-archive.tar.zst
+          path: bin.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload Rust test archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ inputs.artifact-name }}-rust-tests
+          path: nextest-archive.tar.zst
+          # Already zstd-compressed; re-zipping it only burns CPU.
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
