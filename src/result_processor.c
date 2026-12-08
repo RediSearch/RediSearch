@@ -267,6 +267,16 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
   return true;
 }
 
+static bool tryCachedCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
+  return self->cachedCount && !isTrimming && !self->querySlots &&
+         SearchDisk_GetCachedVisibility(self->sctx, docId, visible);
+}
+
+static void countCachedDocument(ResultProcessor *base, SearchResult *res, t_docId docId) {
+  base->parent->totalResults++;
+  SearchResult_SetDocId(res, docId);
+}
+
 /**
  * Refill the IndexResult queue from the iterator.
  * Fills up to current capacity, doesn't grow the queue.
@@ -306,8 +316,7 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     }
 
     bool visible;
-    if (self->cachedCount && !isTrimming && !self->querySlots &&
-        SearchDisk_GetCachedVisibility(sctx, docId, &visible)) {
+    if (tryCachedCount(self, docId, &visible)) {
       if (visible) {
         *cachedId = docId;
         break;
@@ -555,6 +564,16 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     // validate current result only once
     needToValidateCurrent = false;
 
+    bool visible;
+    if (tryCachedCount(self, it->lastDocId, &visible)) {
+      recordCandidate(self, !visible, isProfiled);
+      if (visible) {
+        countCachedDocument(base, res, it->lastDocId);
+        return RS_RESULT_OK;
+      }
+      continue;
+    }
+
     // Get document metadata (either from disk or in-memory DocTable)
     if (!getDocumentMetadata(spec, &spec->docs, sctx, it, self->prefetchDmd, &dmd, self,
                              isProfiled)) {
@@ -624,8 +643,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
 
     if (cachedId) {
-      base->parent->totalResults++;
-      SearchResult_SetDocId(res, cachedId);
+      countCachedDocument(base, res, cachedId);
       return RS_RESULT_OK;
     }
 
@@ -768,6 +786,8 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp, bool countOnly) {
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
+  self->cachedCount = countOnly && sctx->spec->diskSpec &&
+                      (sctx->spec->flags & Index_DiskDocTableRamSlim);
   if (!sctx->spec->diskSpec || !SearchDisk_IsAsyncIOSupported() ||
       !SearchDisk_GetAsyncIOEnabled()) {
     return;
@@ -777,7 +797,6 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp, bool countOnly) {
       sctx->spec->diskSpec, sctx, self->async.poolSize, rp->parent->isProfile);
   if (pool) {
     IndexResultAsyncRead_SetupAsyncPool(&self->async, pool);
-    self->cachedCount = countOnly && (sctx->spec->flags & Index_DiskDocTableRamSlim);
     if (self->readsScoreThreshold) {
       rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskWithThresholdProfiled
                                        : rpQueryItNextAsyncDiskWithThreshold;
