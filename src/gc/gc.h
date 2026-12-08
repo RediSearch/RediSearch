@@ -196,8 +196,10 @@ static inline void InfoGCStats_Add(InfoGCStats* dst, const InfoGCStats* src) {
 // A delay between one and two base periods.
 long long GC_JitterIntervalMs(long long intervalMs);
 struct IndexSpec;
-// Test both clean thresholds. The caller keeps sp alive. A zero ratio skips
-// reading the live document count.
+// Require the fixed threshold and the configured fraction of live documents,
+// rounded down. For example, 1,000 ppm adds a minimum of 1,000 changes for
+// one million live documents. A zero ratio disables the relative threshold.
+// The caller keeps sp alive.
 bool GC_MeetsCleanThreshold(struct IndexSpec* sp, size_t changes, size_t threshold, size_t ppm);
 // The delay, in ms, before the timer `gc` arms for `intervalMs` fires.
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs);
