@@ -16,6 +16,7 @@
 #include "index_utils.h"
 #include "iterator_util.h"
 
+#include "config.h"
 #include "iterators/vector_top_k.h"
 #include "iterators_ffi.h"
 #include "redisearch.h"
@@ -79,6 +80,8 @@ struct MockAdhocBfCtx : public VecSimAdhocBfCtx {
 struct MockDiskVecSimIndex : public VecSimIndexInterface {
     std::map<labelType, double> sq8Distances;
     std::map<labelType, double> exactDistances;
+    // The answer of this index's own hybrid-policy heuristic.
+    bool prefersAdHoc = true;
 
     MockDiskVecSimIndex(std::shared_ptr<VecSimAllocator> alloc,
                         std::map<labelType, double> sq8,
@@ -125,7 +128,7 @@ struct MockDiskVecSimIndex : public VecSimIndexInterface {
     VecSimBatchIterator *newBatchIterator(const void *, VecSimQueryParams *) const override {
         return nullptr;
     }
-    bool preferAdHocSearch(size_t, size_t, bool) const override { return true; }
+    bool preferAdHocSearch(size_t, size_t, bool) const override { return prefersAdHoc; }
     void setLastSearchMode(VecSearchMode) override {}
     void runGC() override {}
     void acquireSharedLocks() override {}
@@ -158,24 +161,37 @@ struct TestHybrid {
 
 class HybridReaderDiskTest : public ::testing::Test {
     std::array<float, 4> queryVec = {1.0f, 2.0f, 3.0f, 4.0f};
+    decltype(RSGlobalConfig.diskHybridAuto) savedAuto{};
+    decltype(RSGlobalConfig.diskHybridAutoStartRatio) savedStartRatio{};
 protected:
     std::unique_ptr<MockQueryEvalCtx> mockCtx;
-    void SetUp() override { mockCtx = std::make_unique<MockQueryEvalCtx>(100, 10); }
+    void SetUp() override {
+        mockCtx = std::make_unique<MockQueryEvalCtx>(100, 10);
+        savedAuto = RSGlobalConfig.diskHybridAuto;
+        savedStartRatio = RSGlobalConfig.diskHybridAutoStartRatio;
+    }
+    void TearDown() override {
+        RSGlobalConfig.diskHybridAuto = savedAuto;
+        RSGlobalConfig.diskHybridAutoStartRatio = savedStartRatio;
+    }
 
-    // Creates a vector top-k iterator forced into ADHOC_BF / disk mode.
+    // Creates a disk vector top-k iterator, forced into ADHOC_BF unless `searchMode` overrides it.
     TestHybrid makeIterator(std::map<labelType, double> sq8,
                             std::map<labelType, double> exact,
                             std::vector<t_docId> docIds,
                             size_t k,
                             t_fieldIndex filterFieldIndex = RS_INVALID_FIELD_INDEX,
-                            bool rerank = false) {
+                            bool rerank = false,
+                            VecSearchMode searchMode = HYBRID_ADHOC_BF,
+                            bool indexPrefersAdHoc = true) {
         auto alloc = VecSimAllocator::newVecsimAllocator();
         auto *index = new (alloc) MockDiskVecSimIndex(alloc, std::move(sq8), std::move(exact));
+        index->prefersAdHoc = indexPrefersAdHoc;
 
         auto child = new MockIterator(std::move(docIds));
 
         VecSimQueryParams qParams = {};
-        qParams.searchMode = HYBRID_ADHOC_BF;
+        qParams.searchMode = searchMode;
         qParams.hnswDiskRuntimeParams.shouldRerank = rerank ? VecSimBool_TRUE : VecSimBool_UNSET;
 
         FieldMaskOrIndex fmi = {.index_tag = FieldMaskOrIndex_Index,
@@ -214,6 +230,26 @@ protected:
 // ============================================================================
 // Tests
 // ============================================================================
+
+// With the disk auto policy on and no policy pinned by the query, the decision tree chooses the
+// mode instead of the index: this index asks for batches, which the mock cannot serve, and the
+// tree's ad-hoc start still returns the top-k.
+TEST_F(HybridReaderDiskTest, AutoPolicyReplacesIndexHeuristic) {
+    RSGlobalConfig.diskHybridAuto = true;
+    RSGlobalConfig.diskHybridAutoStartRatio = DISK_HYBRID_AUTO_START_RATIO_MAX;
+
+    std::map<labelType, double> sq8 = {{1, 0.5}, {2, 0.1}, {3, 0.8}};
+    auto [index, it, child] = makeIterator(sq8, {}, {1, 2, 3}, 2, RS_INVALID_FIELD_INDEX,
+                                           /*rerank*/ false, EMPTY_MODE,
+                                           /*indexPrefersAdHoc*/ false);
+
+    ASSERT_NE(it, nullptr);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)2);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)1);
+    ASSERT_EQ(it->Read(it), ITERATOR_EOF);
+}
 
 // Basic top-k: verify that the k results with the lowest distances are returned in score order.
 TEST_F(HybridReaderDiskTest, BasicTopK) {

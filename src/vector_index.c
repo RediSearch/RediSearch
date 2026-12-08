@@ -179,6 +179,10 @@ static int VectorQuery_ValidateDiskHybridPolicy(const QueryEvalCtx *q, const Vec
   if (!SearchDisk_IsEnabledForValidation() || vq->type != VECSIM_QT_KNN || child_it == NULL) {
     return REDISMODULE_OK;
   }
+  // With the auto policy on, the iterator picks the mode itself.
+  if (RSGlobalConfig.diskHybridAuto) {
+    return REDISMODULE_OK;
+  }
 
   if (!VectorQuery_HasParam(vq, VECSIM_HYBRID_POLICY, sizeof(VECSIM_HYBRID_POLICY) - 1)) {
     const char *policy = q->reqFlags & QEXEC_F_IS_HYBRID_VECTOR_AGGREGATE_SUBQUERY

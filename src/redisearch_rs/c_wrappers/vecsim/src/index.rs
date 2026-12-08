@@ -159,6 +159,12 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_IndexSize(self.inner.as_ptr()) }
     }
 
+    /// Dimension of the vectors in this index.
+    pub fn dim(&self) -> usize {
+        // SAFETY: `self.inner` upholds its invariant.
+        unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.dim
+    }
+
     /// Whether VecSim stores this index's vectors on disk.
     pub fn is_disk(&self) -> bool {
         // SAFETY: `self.inner` upholds its invariant.

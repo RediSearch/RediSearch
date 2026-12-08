@@ -17,7 +17,7 @@ use rqe_core::DocId;
 use rqe_iterators::{
     ExpirationChecker, FieldExpirationChecker, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
 };
-use vector_score_source::{NewVectorTopK, new_vector_top_k};
+use vector_score_source::{DiskHybridPolicy, NewVectorTopK, new_vector_top_k};
 
 use crate::without_skip_to;
 
@@ -105,6 +105,9 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
         0 => DocId::MAX,
         bound => bound,
     };
+    let disk_policy = global_config::disk_hybrid_auto().then(|| DiskHybridPolicy {
+        start_ratio: global_config::disk_hybrid_auto_start_ratio(),
+    });
     // SAFETY: `index`, `query_vector`, and `timeout` are guaranteed by 1, 2, and 7.
     let reduced = unsafe {
         new_vector_top_k(
@@ -117,6 +120,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
             checker,
             child,
             max_doc_id,
+            disk_policy,
         )
     };
     box_reduced(reduced)

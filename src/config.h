@@ -281,6 +281,13 @@ typedef struct {
   unsigned int diskAsyncReadQueueFactor;
   // If true, fallback to main thread when BlockClient is unavailable.
   bool fallbackToMainThreadWhenBlockClientUnavailable;
+  // Let a filtered KNN query on a disk HNSW index run without an explicit HYBRID_POLICY. The mode
+  // is then chosen by a decision tree instead of the index, which always prefers ad-hoc brute
+  // force.
+  bool diskHybridAuto;
+  // Start in ad-hoc brute force when the filter's estimate of matching documents is at most this
+  // share of the index, and in batches otherwise. In units of 1/DISK_HYBRID_AUTO_START_RATIO_MAX.
+  unsigned int diskHybridAutoStartRatio;
 } RSConfig;
 
 typedef enum {
@@ -483,6 +490,8 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DISK_ASYNC_READ_QUEUE_FACTOR_MAX 16
 static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <= UINT16_MAX,
               "queue depth must fit IndexResultAsyncReadState's uint16_t queueSize");
+#define DISK_HYBRID_AUTO_START_RATIO_MAX 10000
+#define DEFAULT_DISK_HYBRID_AUTO_START_RATIO 550
 #define DEFAULT_MAX_INDEXES 200000
 
 // default configuration
@@ -560,6 +569,8 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .diskAsyncReadPoolSize = DEFAULT_DISK_ASYNC_READ_POOL_SIZE,                \
     .diskAsyncReadQueueFactor = DEFAULT_DISK_ASYNC_READ_QUEUE_FACTOR,          \
     .fallbackToMainThreadWhenBlockClientUnavailable = true,                    \
+    .diskHybridAuto = false,                                                   \
+    .diskHybridAutoStartRatio = DEFAULT_DISK_HYBRID_AUTO_START_RATIO,          \
   }
 
 #define REDIS_ARRAY_LIMIT 7

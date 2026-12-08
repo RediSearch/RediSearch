@@ -132,6 +132,8 @@ configPair_t __configPairs[] = {
   {"search-disk-use-direct-reads",     "search-disk-use-direct-reads"},
   {"search-_disk-async-read-pool-size",   "search-_disk-async-read-pool-size"},
   {"search-_disk-async-read-queue-factor", "search-_disk-async-read-queue-factor"},
+  {"search-_disk-hybrid-auto",             "search-_disk-hybrid-auto"},
+  {"search-_disk-hybrid-auto-start-ratio", "search-_disk-hybrid-auto-start-ratio"},
 };
 
 static const char* FTConfigNameToConfigName(const char *name) {
@@ -2881,6 +2883,24 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       REDISMODULE_CONFIG_UNPREFIXED, 1,
       DISK_ASYNC_READ_QUEUE_FACTOR_MAX, get_uint_numeric_config, set_uint_numeric_config, NULL,
       (void *)&(RSGlobalConfig.diskAsyncReadQueueFactor)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterBoolConfig(
+      ctx, "search-_disk-hybrid-auto", 0,
+      REDISMODULE_CONFIG_UNPREFIXED,
+      get_bool_config, set_bool_config, NULL,
+      (void *)&(RSGlobalConfig.diskHybridAuto)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterNumericConfig(
+      ctx, "search-_disk-hybrid-auto-start-ratio", DEFAULT_DISK_HYBRID_AUTO_START_RATIO,
+      REDISMODULE_CONFIG_UNPREFIXED, 0,
+      DISK_HYBRID_AUTO_START_RATIO_MAX, get_uint_numeric_config, set_uint_numeric_config, NULL,
+      (void *)&(RSGlobalConfig.diskHybridAutoStartRatio)
     )
   )
 

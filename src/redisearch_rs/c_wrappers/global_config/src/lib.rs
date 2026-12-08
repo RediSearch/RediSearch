@@ -30,7 +30,7 @@
 //! and Rust side to load them atomically.
 
 use std::{
-    ffi::{c_char, c_int},
+    ffi::{c_char, c_int, c_uint},
     ptr::NonNull,
 };
 
@@ -78,6 +78,14 @@ config_accessors! {
     /// The shortest normalized term, in bytes, that gets a phonetic expansion when indexed
     /// (`MIN_PHONETIC_TERM_LEN`).
     min_phonetic_term_len() -> usize = minPhoneticTermLen;
+
+    /// Whether a filtered KNN query on a disk HNSW index may run without an explicit
+    /// `HYBRID_POLICY` (`search-_disk-hybrid-auto`).
+    disk_hybrid_auto() -> bool = diskHybridAuto;
+
+    /// The share of the index at or below which such a query's filter estimate makes it start
+    /// in ad-hoc brute force (`search-_disk-hybrid-auto-start-ratio`).
+    disk_hybrid_auto_start_ratio() -> c_uint = diskHybridAutoStartRatio;
 }
 
 /// The shortest normalized term, in bytes, that gets a stem expansion when indexed

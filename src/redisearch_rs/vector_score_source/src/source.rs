@@ -29,7 +29,7 @@ use vecsim::{
     AdhocBfCtx, BatchIterator, IndexRef, QueryError, QueryVector, ReplyOrder, SharedLockGuard,
 };
 
-use crate::score_batch::VecSimScoreBatch;
+use crate::{DiskHybridPolicy, disk_policy::BatchProgress, score_batch::VecSimScoreBatch};
 
 /// Adhoc-BF path selection and the scan-scoped state owned by each path.
 ///
@@ -79,6 +79,10 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// whose scores are already exact. Immutable after construction.
     should_rerank: bool,
 
+    /// Decision tree consulted instead of VecSim's own heuristic. Only ever set
+    /// for a disk index. Immutable after construction.
+    disk_policy: Option<DiskHybridPolicy>,
+
     /// Fixed batch size; `0` means compute dynamically per batch. Immutable
     /// after construction.
     fixed_batch_size: usize,
@@ -108,6 +112,13 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     child_num_estimated: usize,
     /// `k - heap_count`, updated by `batch_strategy`. Reset on rewind.
     k_remaining: usize,
+    /// Batches run in the current scan. Unlike
+    /// [`num_iterations`](Self::num_iterations) it is reset on rewind, because
+    /// the [`DiskHybridPolicy`] judges a scan by its own batches.
+    scan_batches: usize,
+    /// Vectors requested from the batch iterator in the current scan. Reset on
+    /// rewind.
+    scan_retrieved: usize,
 
     /// Field-expiration filter for the vector field, consulted at yield time
     /// via [`ScoreSource::is_expired`]. Use [`NoOpChecker`](rqe_iterators::NoOpChecker) to disable.
@@ -195,6 +206,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             timeout,
             adhoc_state,
             should_rerank,
+            disk_policy: None,
             batch_iter: None,
             fixed_batch_size,
             num_iterations: 0,
@@ -203,6 +215,8 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             child_num_estimated,
             initial_child_num_estimated: child_num_estimated,
             k_remaining: k,
+            scan_batches: 0,
+            scan_retrieved: 0,
             expiration,
             unfiltered_consumed: false,
             max_doc_id: DocId::MAX,
@@ -228,10 +242,40 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.index.size()
     }
 
-    /// Ask VecSim whether adhoc-BF is preferred over batches for the given
-    /// filter-subset size and k.
-    pub fn prefer_adhoc(&self, subset_size: usize, k: usize, initial_check: bool) -> bool {
-        self.index.prefer_adhoc(subset_size, k, initial_check)
+    /// Route hybrid-policy decisions through `policy` instead of VecSim's
+    /// heuristic. Ignored for a RAM index, whose index type carries its own
+    /// heuristic.
+    pub fn with_disk_hybrid_policy(mut self, policy: Option<DiskHybridPolicy>) -> Self {
+        self.disk_policy = policy.filter(|_| self.index.is_disk());
+        self
+    }
+
+    /// Whether a query starts in adhoc-BF, given the filter-subset size and k:
+    /// the [`DiskHybridPolicy`] when one is installed, VecSim's heuristic
+    /// otherwise.
+    pub fn starts_in_adhoc(&self, subset_size: usize, k: usize) -> bool {
+        match self.disk_policy {
+            Some(policy) => policy.starts_in_adhoc(self.index_size(), subset_size),
+            None => self.index.prefer_adhoc(subset_size, k, true),
+        }
+    }
+
+    /// Whether a query running in batches switches to adhoc-BF after a batch
+    /// that left `heap_count` of the `k` results collected: the
+    /// [`DiskHybridPolicy`] when one is installed, VecSim's heuristic otherwise.
+    fn switches_to_adhoc(&self, heap_count: usize, k: usize) -> bool {
+        if self.disk_policy.is_none() {
+            return self.index.prefer_adhoc(self.child_num_estimated, k, false);
+        }
+        DiskHybridPolicy::switches_to_adhoc(&BatchProgress {
+            k,
+            dim: self.index.dim(),
+            batches_run: self.scan_batches,
+            // The last batch may have asked for more than the index holds.
+            retrieved: self.scan_retrieved.min(self.index_size()),
+            found: heap_count,
+            refined_estimate: self.child_num_estimated,
+        })
     }
 
     /// The hybrid search policy the user pinned explicitly via the
@@ -342,6 +386,8 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
 
         let batch_size = self.compute_next_batch_size();
         self.num_iterations += 1;
+        self.scan_batches += 1;
+        self.scan_retrieved = self.scan_retrieved.saturating_add(batch_size.get());
 
         // Track the largest dynamically-computed batch and the (zero-based)
         // iteration that produced it. A user-pinned size never varies, so the
@@ -477,6 +523,8 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     fn rewind(&mut self) {
         self.batch_iter = None;
         self.k_remaining = self.k;
+        self.scan_batches = 0;
+        self.scan_retrieved = 0;
         self.child_num_estimated = self.initial_child_num_estimated;
         self.unfiltered_consumed = false;
     }
@@ -593,8 +641,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             return BatchStrategy::Continue;
         }
 
-        let prefer_adhoc = self.index.prefer_adhoc(self.child_num_estimated, k, false);
-        if prefer_adhoc {
+        if self.switches_to_adhoc(heap_count, k) {
             BatchStrategy::SwitchToAdhoc
         } else {
             BatchStrategy::Continue
@@ -656,7 +703,7 @@ mod tests {
 
     use super::refine_child_estimated;
     use crate::{
-        VectorScoreSource,
+        DiskHybridPolicy, VectorScoreSource,
         test_utils::{TestIndex, uniform_blob},
     };
 
@@ -687,6 +734,20 @@ mod tests {
         child_est: usize,
     ) -> VectorScoreSource<'_, NoOpChecker> {
         index.source(uniform_blob(0.0, 1), 0, k, child_est)
+    }
+
+    /// A RAM index keeps VecSim's own heuristic: a [`DiskHybridPolicy`] is not
+    /// installed on it.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn disk_hybrid_policy_is_not_installed_on_a_ram_index() {
+        let index = TestIndex::flat(3, 1);
+        let never_adhoc = DiskHybridPolicy { start_ratio: 0 };
+        let source = flat_source(&index, 3, 3).with_disk_hybrid_policy(Some(never_adhoc));
+
+        assert!(source.disk_policy.is_none());
+        // VecSim prefers ad-hoc on an index this small, which `never_adhoc` would not.
+        assert!(source.starts_in_adhoc(3, 3));
     }
 
     /// Entering adhoc must release the batch iterator before acquiring the adhoc
