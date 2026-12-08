@@ -24,6 +24,19 @@ use nul_terminated_bytes::NulTerminatedBytes;
 #[cheadergen::config(export)]
 pub type RSTokenFlags = u32;
 
+/// Where the pipeline loads the string of a tag reader's query term, for a
+/// tag clause that loads the tag it matched (`$as`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldTarget {
+    /// The index of the clause's yield request: the key the string is loaded
+    /// under.
+    pub yield_request_idx: u32,
+    /// The reader's position among the readers the clause tried to open,
+    /// counted from 0 in that order. Every attempt takes one, so a tag
+    /// without postings leaves a gap and `{a|a}` takes two.
+    pub tag_term_value_idx: u32,
+}
+
 /// A single term being evaluated at query time.
 ///
 /// Each term carries scoring metadata ([`idf`](RSQueryTerm::idf),
@@ -45,6 +58,9 @@ pub struct RSQueryTerm {
     flags: RSTokenFlags,
     /// Inverse document frequency for BM25 scoring.
     bm25_idf: f64,
+    /// Where the pipeline loads this term's string, for the term of a tag
+    /// reader whose clause loads the matched tag (`$as`).
+    yield_target: Option<YieldTarget>,
 }
 
 impl RSQueryTerm {
@@ -64,12 +80,25 @@ impl RSQueryTerm {
     /// byte sequences that are not valid UTF-8 (e.g. after case-folding
     /// applied to some Unicode codepoints).
     pub fn new_bytes(s: &[u8], id: i32, flags: RSTokenFlags) -> Box<Self> {
+        Self::new_bytes_with_yield_target(s, id, flags, None)
+    }
+
+    /// Like [`new_bytes`](Self::new_bytes), for the query term of a tag reader
+    /// whose clause loads the tag it matched (`$as`): see
+    /// [`yield_target`](Self::yield_target).
+    pub fn new_bytes_with_yield_target(
+        s: &[u8],
+        id: i32,
+        flags: RSTokenFlags,
+        yield_target: Option<YieldTarget>,
+    ) -> Box<Self> {
         Box::new(Self {
             string: Some(NulTerminatedBytes::from(s)),
             idf: 1.0,
             id,
             flags,
             bm25_idf: 0.0,
+            yield_target,
         })
     }
 
@@ -83,6 +112,7 @@ impl RSQueryTerm {
             id,
             flags,
             bm25_idf: 0.0,
+            yield_target: None,
         })
     }
 
@@ -123,6 +153,12 @@ impl RSQueryTerm {
     /// Each term in the query gets an incremental ID assigned during parsing.
     pub const fn id(&self) -> i32 {
         self.id
+    }
+
+    /// Where the pipeline loads this term's string, or [`None`] for a term
+    /// whose string is not loaded.
+    pub const fn yield_target(&self) -> Option<YieldTarget> {
+        self.yield_target
     }
 
     /// Get the term string length in bytes, excluding the trailing NUL.
@@ -184,6 +220,18 @@ mod tests {
         let a = RSQueryTerm::new("hello", 1, 0);
         let b = RSQueryTerm::new("hello", 2, 0);
         assert_ne!(*a, *b);
+    }
+
+    #[test]
+    fn only_the_yield_target_constructor_marks_a_term() {
+        assert_eq!(RSQueryTerm::new("blue", 0, 0).yield_target(), None);
+        let target = YieldTarget {
+            yield_request_idx: 2,
+            tag_term_value_idx: 5,
+        };
+        let term = RSQueryTerm::new_bytes_with_yield_target(b"blue", 0, 0, Some(target));
+        assert_eq!(term.yield_target(), Some(target));
+        assert_eq!(term.as_bytes(), Some(&b"blue"[..]));
     }
 
     #[test]

@@ -29,6 +29,7 @@
 #include "field_spec.h"
 #include "profile/profile.h"
 #include "query.h"
+#include "index_loading.h"
 #include "query_error.h"
 #include "query_error_ffi.h"
 #include "query_flags.h"
@@ -206,12 +207,17 @@ static ResultProcessor *getGroupRP(Pipeline *pipeline, const AggregationPipeline
 static ResultProcessor *getYieldedValuesLoaderRP(RedisSearchCtx *sctx, const QueryAST *ast,
                                                  RLookup *rl, QueryError *status) {
   YieldRequest *requests = ast->yieldRequests;
+  const bool loadsTags = ast->root && IndexLoading_TreeLoadsTag(ast->root);
+  const RLookupKey **keys = loadsTags ? rm_calloc(array_len(requests), sizeof(*keys)) : NULL;
+  uint32_t *numTagReaders =
+      loadsTags ? rm_calloc(array_len(requests), sizeof(*numTagReaders)) : NULL;
+  ResultProcessor *rp = NULL;
   for (size_t i = 0; i < array_len(requests); i++) {
     const char *name = requests[i].key_name;
     size_t name_len = strlen(name);
     if (IndexSpec_GetFieldWithLength(sctx->spec, name, name_len)) {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_INDEX_EXISTS, "Property", " `%s` already exists in schema", name);
-      return NULL;
+      goto cleanup;
     }
     // Set HIDDEN flag for internal yielded values
     uint32_t flags = requests[i].isInternal ? RLOOKUP_F_HIDDEN : RLOOKUP_F_NOFLAGS;
@@ -219,7 +225,11 @@ static ResultProcessor *getYieldedValuesLoaderRP(RedisSearchCtx *sctx, const Que
     RLookupKey *key = RLookup_GetKey_WriteEx(rl, name, name_len, flags);
     if (!key) {
       QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_DUP_FIELD, "Property", " `%s` specified more than once", name);
-      return NULL;
+      goto cleanup;
+    }
+    if (keys) {
+      keys[i] = key;
+      numTagReaders[i] = requests[i].numTagReaders;
     }
 
     // In some cases the iterator that requested the additional field can be NULL (if some other iterator knows early
@@ -230,7 +240,12 @@ static ResultProcessor *getYieldedValuesLoaderRP(RedisSearchCtx *sctx, const Que
       *requests[i].key_handle->key_ptr = key;
     }
   }
-  return RPYieldedValuesLoader_New();
+  rp = RPYieldedValuesLoader_New(keys, numTagReaders, keys ? array_len(requests) : 0);
+
+cleanup:
+  rm_free(keys);
+  rm_free(numTagReaders);
+  return rp;
 }
 
 // Returns true if the pipeline requires an arrange step.

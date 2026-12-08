@@ -41,6 +41,20 @@ extern "C" {
 struct RSQueryTerm *NewQueryTerm(const RSToken *tok, int id);
 
 /**
+ * Like [`NewQueryTerm`], for the query term of a tag reader whose clause
+ * loads the tag it matched (`$as`): `yield_request_idx` and `yield_tag_term_value_idx`
+ * are the [`YieldTarget`]'s fields of the same names, and a negative
+ * `yield_request_idx` means none. See [`RSQueryTerm::yield_target`].
+ *
+ * # Safety
+ *
+ * As for [`NewQueryTerm`]. A term with a yield target must have a string:
+ * `tok->str` must not be NULL when `yield_request_idx` is non-negative, and
+ * `yield_tag_term_value_idx` must then be non-negative too.
+ */
+struct RSQueryTerm *NewQueryTermWithYieldTarget(const RSToken *tok, int id, int yield_request_idx, int yield_tag_term_value_idx);
+
+/**
  * Get the BM25 IDF value from a query term.
  *
  * # Safety
@@ -93,6 +107,17 @@ size_t QueryTerm_GetLen(const struct RSQueryTerm *term);
  * - `out_len` must be a valid pointer to write the length to
  */
 const char *QueryTerm_GetStrAndLen(const struct RSQueryTerm *term, size_t *out_len);
+
+/**
+ * Get the [`YieldTarget::tag_term_value_idx`] of a query term, or -1 when it has no
+ * [yield target](RSQueryTerm::yield_target).
+ *
+ * # Safety
+ *
+ * `term` must be a valid, non-null pointer to an [`RSQueryTerm`] previously
+ * allocated by [`NewQueryTerm`] or [`NewQueryTermWithYieldTarget`].
+ */
+int QueryTerm_GetYieldTagTermValueIdx(const struct RSQueryTerm *term);
 
 /**
  * Set both IDF values (TF-IDF and BM25) on a query term.

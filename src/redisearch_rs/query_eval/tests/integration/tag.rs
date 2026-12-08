@@ -22,14 +22,19 @@
 //! cannot execute.
 #![cfg(not(miri))]
 
-use std::{ffi::CString, ptr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{CStr, CString},
+    ptr,
+};
 
 use field::FieldMaskOrIndex;
 use index_result::{RSIndexResult, RawAggregateResult};
 use query::mock::{MockQueryNode, TokenNodeType};
 use query_eval::{Config, EvalResult, QueryEvalContext, QueryNodeMut, eval_node};
 use query_flags::{QEFlag, QEFlags};
-use query_types::QueryNodeType;
+use query_term::YieldTarget;
+use query_types::{QueryNodeFlags, QueryNodeType};
 use rqe_core::DocId;
 use rqe_iterators::{IteratorsConfig, RQEIterator};
 use rqe_iterators_test_utils::{
@@ -257,6 +262,8 @@ struct TagOptions {
     /// node's real one, fails the same way whatever that real index turns
     /// out to be.
     field_expiration_docs: &'static [DocId],
+    /// The `$as` alias the node loads its matched tag under, if any.
+    alias: Option<&'static CStr>,
 }
 
 // Hand-written, *not* derived: a derived `Default` would give `weight: 0.0` --
@@ -277,6 +284,7 @@ impl Default for TagOptions {
             min_term_prefix: None,
             timeout: Timeout::NoTimeout,
             field_expiration_docs: &[],
+            alias: None,
         }
     }
 }
@@ -693,6 +701,11 @@ impl TagFixture {
         let field_index = unsafe { field_spec.as_ref() }.index;
         node.set_tag_field_index(field_index);
         node.set_children(&child_ptrs);
+        if let Some(alias) = opts.alias {
+            // The evaluator only borrows the alias, which is `'static`.
+            node.opts_mut().dist_field = alias.as_ptr().cast_mut();
+            node.opts_mut().flags |= QueryNodeFlags::LoadsValueAs;
+        }
 
         Self {
             _guard,
@@ -2672,4 +2685,205 @@ fn eval_tag_reader_filters_an_expired_field() {
         .mark_index_expired(vec![1], FieldMaskOrIndex::Index(field_index));
     let mut it = fixture.eval().expect("apple is indexed");
     assert_eq!(drain_doc_ids(&mut it), vec![2]);
+}
+
+// ---------------------------------------------------------------------------
+// Index loading (`$as`)
+// ---------------------------------------------------------------------------
+
+/// The tag and yield target of the query term of every term record under `result`.
+fn marks(result: &RSIndexResult<'_>) -> Vec<(Vec<u8>, Option<YieldTarget>)> {
+    if let Some(record) = result.as_term() {
+        let term = record
+            .query_term()
+            .expect("a tag hit carries its reader's term");
+        let tag = term.as_bytes().expect("a tag has a string").to_vec();
+        return vec![(tag, term.yield_target())];
+    }
+    let Some(aggregate) = result.as_aggregate() else {
+        return Vec::new();
+    };
+    (0..aggregate.len())
+        .flat_map(|i| marks(aggregate.get(i).expect("in bounds")))
+        .collect()
+}
+
+/// A hit's doc id, the tags and yield targets of its term records, and the tag
+/// the pipeline would load for the query's one yield request.
+type Load = (DocId, Vec<(Vec<u8>, Option<YieldTarget>)>, Option<Vec<u8>>);
+
+/// The [`Load`] of every hit of `it`.
+fn drain_loads(it: &mut ContractChecker<EvalResult<'_>>) -> Vec<Load> {
+    assert_current_contract(it);
+    it.rewind();
+    let mut hits = Vec::new();
+    while let Some(result) = it.read().expect("read must not fail while draining") {
+        let mut terms = [None];
+        result.collect_loaded_terms(&mut terms);
+        let tag = terms[0].map(|term| term.as_bytes().expect("a tag has a string").to_vec());
+        hits.push((result.doc_id, marks(result), tag));
+    }
+    hits
+}
+
+/// The fixture's query reserved exactly one yield request, at index 0, and
+/// left it unbound (a tag value is read off the hit tree, not off an
+/// iterator), counting `num_tag_readers` readers on it.
+fn assert_one_unbound_request(fixture: &TagFixture, num_tag_readers: u32) {
+    let requests = fixture.ctx.yield_requests();
+    assert_eq!(requests.len(), 1, "the clause reserves one request");
+    assert!(requests[0].key_handle.is_null(), "no iterator binds a key");
+    assert_eq!(requests[0].num_tag_readers, num_tag_readers);
+}
+
+/// The yield target of the clause's reader `tag_term_value_idx`, under the query's first
+/// (and only) yield request.
+const fn target(tag_term_value_idx: u32) -> Option<YieldTarget> {
+    Some(YieldTarget {
+        yield_request_idx: 0,
+        tag_term_value_idx,
+    })
+}
+
+/// The yield target each tag's records carry across `hits`, checking a tag
+/// always carries the same one.
+fn targets_by_tag(hits: &[Load]) -> BTreeMap<Vec<u8>, Option<YieldTarget>> {
+    let mut targets = BTreeMap::new();
+    for (doc, marks, _) in hits {
+        for (tag, mark) in marks {
+            let seen = *targets.entry(tag.clone()).or_insert(*mark);
+            assert_eq!(seen, *mark, "doc {doc}: {tag:?} carries one target");
+        }
+    }
+    targets
+}
+
+#[test]
+fn eval_tag_with_alias_marks_each_reader_with_its_own_value() {
+    let mut fixture = TagFixture::new(TagOptions {
+        children: vec![Child::Token(TAG_APPLE), Child::Token(TAG_BANANA)],
+        alias: Some(c"v"),
+        ..TagOptions::default()
+    });
+    let mut it = fixture.eval().expect("apple and banana have documents");
+    let hits = drain_loads(&mut it);
+    drop(it);
+
+    assert_one_unbound_request(&fixture, 2);
+    let apple = (TAG_APPLE.to_vec(), target(0));
+    let banana = (TAG_BANANA.to_vec(), target(1));
+    assert_eq!(
+        hits,
+        vec![
+            (1, vec![apple.clone()], Some(TAG_APPLE.to_vec())),
+            (2, vec![apple], Some(TAG_APPLE.to_vec())),
+            (3, vec![banana.clone()], Some(TAG_BANANA.to_vec())),
+            (4, vec![banana], Some(TAG_BANANA.to_vec())),
+        ]
+    );
+}
+
+/// A reader whose tag has no postings still takes an index, so the indices of a
+/// clause's readers count every reader it tried to open.
+#[test]
+fn eval_tag_with_alias_counts_a_reader_without_postings() {
+    let mut fixture = TagFixture::new(TagOptions {
+        children: vec![Child::Token(b"absent"), Child::Token(TAG_APPLE)],
+        alias: Some(c"v"),
+        ..TagOptions::default()
+    });
+    let mut it = fixture.eval().expect("apple has documents");
+    let hits = drain_loads(&mut it);
+    drop(it);
+
+    assert_one_unbound_request(&fixture, 2);
+    let apple = (TAG_APPLE.to_vec(), target(1));
+    assert_eq!(
+        hits,
+        vec![
+            (1, vec![apple.clone()], Some(TAG_APPLE.to_vec())),
+            (2, vec![apple], Some(TAG_APPLE.to_vec())),
+        ]
+    );
+}
+
+#[test]
+fn eval_tag_prefix_with_alias_gives_every_expansion_its_own_value() {
+    let mut fixture = TagFixture::new(TagOptions {
+        children: vec![Child::Prefix {
+            pattern: b"ap",
+            prefix: true,
+            suffix: false,
+        }],
+        alias: Some(c"v"),
+        ..TagOptions::default()
+    });
+    let mut it = fixture.eval().expect("apple and apricot match `ap*`");
+    let hits = drain_loads(&mut it);
+    drop(it);
+
+    assert_one_unbound_request(&fixture, 2);
+    let docs: Vec<_> = hits.iter().map(|(doc, ..)| *doc).collect();
+    assert_eq!(docs, vec![1, 2, 3]);
+    let targets = targets_by_tag(&hits);
+    let values: BTreeSet<_> = targets
+        .values()
+        .map(|mark| mark.expect("every expansion is marked").tag_term_value_idx)
+        .collect();
+    assert_eq!(
+        targets.keys().map(Vec::as_slice).collect::<Vec<_>>(),
+        vec![TAG_APPLE, TAG_APRICOT]
+    );
+    assert_eq!(values, BTreeSet::from([0, 1]), "{targets:?}");
+    assert!(
+        targets
+            .values()
+            .all(|mark| mark.is_some_and(|t| t.yield_request_idx == 0))
+    );
+
+    let tags: Vec<_> = hits.into_iter().map(|(_, _, tag)| tag).collect();
+    assert_eq!(tags[0].as_deref(), Some(TAG_APPLE));
+    // Doc 2 holds both values; which record the walk meets first is the union's.
+    assert!(matches!(tags[1].as_deref(), Some(TAG_APPLE | TAG_APRICOT)));
+    assert_eq!(tags[2].as_deref(), Some(TAG_APRICOT));
+}
+
+#[test]
+fn eval_tag_without_alias_leaves_its_terms_unmarked() {
+    let mut fixture = TagFixture::new(TagOptions {
+        children: vec![Child::Token(TAG_APPLE), Child::Token(TAG_BANANA)],
+        ..TagOptions::default()
+    });
+    let mut it = fixture.eval().expect("apple and banana have documents");
+    let hits = drain_loads(&mut it);
+    drop(it);
+
+    assert!(fixture.ctx.yield_requests().is_empty());
+    assert_eq!(
+        hits.iter().map(|(doc, ..)| *doc).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    for (doc, marks, tag) in &hits {
+        assert!(
+            marks.iter().all(|(_, mark)| mark.is_none()),
+            "doc {doc}: {marks:?}"
+        );
+        assert_eq!(tag, &None, "doc {doc}");
+    }
+}
+
+#[test]
+fn eval_tag_with_alias_under_a_negation_is_rejected() {
+    let mut fixture = TagFixture::new(TagOptions {
+        children: vec![Child::Token(TAG_APPLE)],
+        alias: Some(c"v"),
+        in_not_sub_tree: true,
+        ..TagOptions::default()
+    });
+    fixture.eval_yielding_nothing();
+    assert_eq!(
+        fixture.ctx.status().code(),
+        query_error::QueryErrorCode::BadAttr
+    );
+    assert!(fixture.ctx.yield_requests().is_empty());
 }

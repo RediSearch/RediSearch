@@ -29,7 +29,7 @@ use thiserror::Error;
 use ::inverted_index::{FieldMask, NumericFilter};
 use index_result::{RSIndexResult, RawIndexResult};
 pub use query_error::QueryError;
-use query_term::RSQueryTerm;
+use query_term::{RSQueryTerm, YieldTarget};
 
 pub mod boxed;
 pub mod c2rust;
@@ -444,12 +444,19 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over documents matching one tag value at the given field index.
     ///
+    /// `yield_target` follows the contract of `yieldRequestIdx` / `yieldTagTermValueIdx` on
+    /// `IndexDiskAPI`'s `newTagIterator` (`search_disk_api.h`): with one, every hit is a term
+    /// record carrying a query term built from `token` with it, by
+    /// [`RSQueryTerm::new_bytes_with_yield_target`].
+    ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
+    #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         token: &ffi::RSToken,
+        yield_target: Option<YieldTarget>,
         field_index: FieldIndex,
         weight: f64,
         num_docs: usize,

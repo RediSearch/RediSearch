@@ -161,7 +161,7 @@ use index_result::RSIndexResult;
 #[cfg(feature = "test-utils")]
 use inverted_index::RepairContext;
 use inverted_index::{DocId, IndexReader, InvertedIndex, doc_ids_only::DocIdsOnly};
-use query_term::RSQueryTerm;
+use query_term::{RSQueryTerm, YieldTarget};
 use rqe_iterators::{
     FieldExpirationChecker,
     inverted_index::{Tag as TagIterator, TagLookup},
@@ -485,6 +485,9 @@ impl TagIndex<InMemoryMode> {
     /// tag in the values trie — that is how it detects that the garbage collector
     /// removed or replaced the inverted index it reads.
     ///
+    /// `yield_target` is built into the reader's query term (see
+    /// [`RSQueryTerm::yield_target`]), which every hit's term record carries.
+    ///
     /// # Safety
     ///
     /// 1. `self` must outlive the returned iterator, and must not be mutated while
@@ -495,6 +498,7 @@ impl TagIndex<InMemoryMode> {
         &self,
         sctx: NonNull<RedisSearchCtx>,
         tag: Tag<'_>,
+        yield_target: Option<YieldTarget>,
         weight: f64,
         field_index: t_fieldIndex,
         lookup: TrieLookup,
@@ -504,7 +508,7 @@ impl TagIndex<InMemoryMode> {
             return None;
         }
 
-        let term = RSQueryTerm::new_bytes(tag.as_bytes(), 0, 0);
+        let term = RSQueryTerm::new_bytes_with_yield_target(tag.as_bytes(), 0, 0, yield_target);
 
         let filter_ctx = FieldFilterContext {
             field: FieldMaskOrIndex::Index(field_index),

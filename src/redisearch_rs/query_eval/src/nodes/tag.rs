@@ -10,7 +10,7 @@
 //! Evaluation of `QN_TAG` query nodes.
 
 use std::{
-    ffi::{CStr, c_void},
+    ffi::{CStr, c_int, c_void},
     ops::Bound,
     ptr::NonNull,
 };
@@ -19,6 +19,7 @@ use fat_array::{FatArray, FatArrayRef};
 use lending_iterator::LendingIterator as _;
 use query::{QueryNode, WildcardMode};
 use query_flags::QEFlag;
+use query_term::YieldTarget;
 use query_types::QueryNodeType;
 use rqe_core::FieldIndex;
 use rqe_iterators::{
@@ -33,7 +34,8 @@ use trie_rs::{
 
 use super::wildcard_query::below_min_term_prefix;
 use crate::{
-    Config, Evaluated, QueryEvalContext, QueryNodeMut, expansion::memory_stop, into_child_iterator,
+    Config, Evaluated, QueryEvalContext, QueryNodeMut, expansion::memory_stop, index_load,
+    into_child_iterator,
 };
 
 /// Run a TAG walk with a stop callback that cannot outlive the evaluation context.
@@ -76,6 +78,12 @@ fn suffix_reader_should_stop(ctx: &mut QueryEvalContext, remaining: &mut u32) ->
 
 /// `QN_TAG` — evaluate exact values and tag-specific expansions against a tag
 /// field's own index.
+///
+/// On a node with a `$as` alias, every tag reader's query term carries a
+/// [`YieldTarget`]: the clause's [`index_load::yield_request_idx`] and the
+/// reader's position among the readers the clause opens; see
+/// [`index_load::reserve_alias_request`] for when the alias is rejected
+/// instead.
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
     mut node: QueryNodeMut<'_>,
@@ -100,11 +108,15 @@ pub(crate) fn eval<'index>(
         field.types() & ffi::FieldType_INDEXFLD_T_TAG != 0,
         "a tag node must reference a tag field"
     );
+
+    let load = index_load::reserve_alias_request(ctx, &node)?;
+    let yield_request_idx = load.map(index_load::yield_request_idx);
+
     // SAFETY: the field is a tag field (asserted above), so `tagOpts` is the active union member.
     let index = NonNull::new(unsafe { field.__bindgen_anon_1.tagOpts.tagIndex })?;
     // SAFETY: the tag index belongs to the field; the query's spec read lock keeps
     // it alive and excludes writers, so it is not restructured during evaluation.
-    let index = unsafe { TagIndexRef::new(index) };
+    let index = unsafe { TagIndexRef::new(index, yield_request_idx) };
 
     let weight = node.opts().weight;
     let min_term_prefix = ctx.config().min_term_prefix as usize;
@@ -127,6 +139,9 @@ pub(crate) fn eval<'index>(
     // We want results from every matching child (`quick_exit == false`) unless
     // either (1) we are inside a `NOT` subtree, where only the id set matters,
     // or (2) the node's weight is zero, so its subtree is irrelevant to scoring.
+    // Unlike the `union` node, a loading clause keeps the weight-0 quick exit:
+    // every child's terms carry the clause's one yield request index, so the
+    // single child reported still loads a value the document matched.
     let quick_exit = ctx.in_not_sub_tree() || weight == 0.0;
     let children = (0..num_children)
         .map_while(|i| {
@@ -759,6 +774,14 @@ fn open_reader(
     weight: f64,
     field_index: ffi::t_fieldIndex,
 ) -> Option<NonNull<ffi::QueryIterator>> {
+    let (yield_request_idx, yield_tag_term_value_idx) =
+        next_yield_target(ctx, index).map_or((-1, 0), |target| {
+            let as_int = |n: u32| c_int::try_from(n).expect("yield indices fit a C `int`");
+            (
+                as_int(target.yield_request_idx),
+                as_int(target.tag_term_value_idx),
+            )
+        });
     // SAFETY: `index` is live by its type invariant, `ctx` supplies a live
     // search context and status, and `value` is length-delimited and readable
     // for the call. A non-null `trie_value` comes from the live entry for `value`.
@@ -769,6 +792,8 @@ fn open_reader(
             value.as_ptr().cast(),
             value.len(),
             trie_value,
+            yield_request_idx,
+            yield_tag_term_value_idx,
             weight,
             field_index,
             ctx.status_ptr(),
@@ -792,24 +817,44 @@ fn open_reader_child(
     Some(unsafe { CRQEIterator::new(reader) })
 }
 
-/// A tag index that stays alive for the whole query evaluation.
+/// The yield target of the next reader a loading clause opens on `index`, if
+/// it loads: its yield request, and the reader's index among the readers it
+/// tried to open, counted on the request so the pipeline can size the
+/// clause's value cache.
+fn next_yield_target(ctx: &mut QueryEvalContext, index: TagIndexRef) -> Option<YieldTarget> {
+    let yield_request_idx = index.yield_request_idx?;
+    Some(YieldTarget {
+        yield_request_idx,
+        tag_term_value_idx: ctx.next_tag_reader_idx(yield_request_idx as usize),
+    })
+}
+
+/// A tag index that stays alive for the whole query evaluation, as one clause
+/// reads it.
 #[derive(Clone, Copy)]
-struct TagIndexRef(NonNull<ffi::TagIndex>);
+struct TagIndexRef {
+    index: NonNull<ffi::TagIndex>,
+    yield_request_idx: Option<u32>,
+}
 
 impl TagIndexRef {
-    /// Wrap a tag index pointer.
+    /// Wrap a tag index pointer, for a clause whose readers' query terms load
+    /// under the yield request at `yield_request_idx`, if any.
     ///
     /// # Safety
     ///
     /// `index` must point to a tag index that stays alive and is not
     /// restructured for as long as the query is being evaluated.
-    const unsafe fn new(index: NonNull<ffi::TagIndex>) -> Self {
-        Self(index)
+    const unsafe fn new(index: NonNull<ffi::TagIndex>, yield_request_idx: Option<u32>) -> Self {
+        Self {
+            index,
+            yield_request_idx,
+        }
     }
 
     /// The raw pointer to the tag index.
     const fn as_ptr(self) -> *mut ffi::TagIndex {
-        self.0.as_ptr()
+        self.index.as_ptr()
     }
 
     /// The index's values trie, mapping each tag value to its postings.

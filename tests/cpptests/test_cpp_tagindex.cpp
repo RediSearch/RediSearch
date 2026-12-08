@@ -118,8 +118,8 @@ TEST_F(TagIndexTest, testCreate) {
   ASSERT_EQ(N * v.size() + v2.size(), stats.numRecords);
 
   MockQueryEvalCtx mockQctx(N, N);
-  QueryIterator *it =
-      TagIndex_OpenReader(idx, &mockQctx.sctx, "hello", 5, nullptr, 1, RS_INVALID_FIELD_INDEX, NULL);
+  QueryIterator *it = TagIndex_OpenReader(idx, &mockQctx.sctx, "hello", 5, nullptr, -1, 0, 1,
+                                          RS_INVALID_FIELD_INDEX, NULL);
   ASSERT_TRUE(it != NULL);
   t_docId n = 1;
 
@@ -162,8 +162,8 @@ TEST_F(TagIndexTest, testSkipToLastId) {
   IndexStats stats = {0};
   indexTags(idx, v, docId, &stats);
   MockQueryEvalCtx mockQctx(1, 1);
-  QueryIterator *it =
-      TagIndex_OpenReader(idx, &mockQctx.sctx, "hello", 5, nullptr, 1, RS_INVALID_FIELD_INDEX, NULL);
+  QueryIterator *it = TagIndex_OpenReader(idx, &mockQctx.sctx, "hello", 5, nullptr, -1, 0, 1,
+                                          RS_INVALID_FIELD_INDEX, NULL);
   IteratorStatus rc = it->Read(it);
   ASSERT_EQ(rc, ITERATOR_OK);
   ASSERT_EQ(it->lastDocId, docId);
@@ -404,9 +404,8 @@ TEST_F(TagIndexTest, testOpenReaderEdgeCases) {
 
   // NULL index -> NULL reader
   {
-    ASSERT_TRUE(
-        TagIndex_OpenReader(NULL, &mockQctx.sctx, "x", 1, nullptr, 1, RS_INVALID_FIELD_INDEX,
-                            NULL) == NULL);
+    ASSERT_TRUE(TagIndex_OpenReader(NULL, &mockQctx.sctx, "x", 1, nullptr, -1, 0, 1,
+                                    RS_INVALID_FIELD_INDEX, NULL) == NULL);
   }
 
   // Absent tag -> NULL reader
@@ -417,9 +416,8 @@ TEST_F(TagIndexTest, testOpenReaderEdgeCases) {
     TagIndexIndexCtx ctx = {NULL, &v[0], 1, 1, false, &stats};
     TagIndex_Index(NULL, idx, &ctx);
 
-    ASSERT_TRUE(TagIndex_OpenReader(idx, &mockQctx.sctx, "missing", 7, nullptr, 1,
-                                   RS_INVALID_FIELD_INDEX,
-                                    NULL) == NULL);
+    ASSERT_TRUE(TagIndex_OpenReader(idx, &mockQctx.sctx, "missing", 7, nullptr, -1, 0, 1,
+                                    RS_INVALID_FIELD_INDEX, NULL) == NULL);
     TagIndex_Free(idx);
   }
 }

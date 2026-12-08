@@ -309,6 +309,7 @@ impl QueryEvalContext {
             key_name,
             key_handle: std::ptr::null_mut(),
             is_internal,
+            num_tag_readers: 0,
         };
 
         // SAFETY: invariant (2) of `new` guarantees `yieldRequestsP` points to
@@ -433,6 +434,37 @@ impl QueryEvalContext {
         unsafe { (*request).key_handle = handle.as_ptr() };
 
         handle
+    }
+
+    /// Count one more tag reader of the TAG clause whose yield request sits at
+    /// `request_idx`, and return the reader's index among the clause's
+    /// readers: the request's [`num_tag_readers`](YieldRequest::num_tag_readers)
+    /// before the call.
+    ///
+    /// # Panics
+    ///
+    /// If `request_idx` does not index a request of this context.
+    pub fn next_tag_reader_idx(&mut self, request_idx: usize) -> u32 {
+        let head_slot = self.as_mut().yieldRequestsP.cast::<*mut YieldRequest<'_>>();
+        // SAFETY: invariant (2) of `new` guarantees `yieldRequestsP` points to
+        // a live head slot, and (3) gives us exclusive access to it.
+        let head = unsafe { *head_slot };
+        // SAFETY: `head` is either null or the tracked array
+        // `add_yield_request` grew, and the length read accepts both.
+        let len = unsafe { ffi::array_len_func(head.cast()) } as usize;
+        assert!(
+            request_idx < len,
+            "`request_idx` must index a reserved request"
+        );
+        // SAFETY: `request_idx` is in bounds (asserted above), so the offset is
+        // too.
+        let request = unsafe { head.add(request_idx) };
+        // SAFETY: `request` points at that live, initialised element, which
+        // nothing else aliases (invariant (3) of `new`).
+        let request = unsafe { &mut *request };
+        let idx = request.num_tag_readers;
+        request.num_tag_readers = idx + 1;
+        idx
     }
 
     /// The yield requests reserved so far, in the order they were reserved.

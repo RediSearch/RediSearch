@@ -83,6 +83,7 @@ impl SearchEnterpriseIterators for MockEnterpriseIterators {
         &self,
         _index: &'index mut ffi::RedisSearchDiskIndexSpec,
         _token: &ffi::RSToken,
+        _yield_target: Option<query_term::YieldTarget>,
         _field_index: FieldIndex,
         _weight: f64,
         _num_docs: usize,
