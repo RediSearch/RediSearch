@@ -32,11 +32,12 @@ RULES = {
         (r"MaxStartups|drop connection .* (past|at) MaxStartups", "MaxStartups throttling"),
         (r"no more sessions|session open refused", "session limit"),
         (r"resource temporarily unavailable|fork:|fork of unprivileged child failed|cannot allocate memory", "resource exhaustion"),
-        (r"connection reset", "connection reset"),
         (r"broken pipe", "broken pipe"),
         (r"timed? out|timeout", "connection timeout"),
         (r"refused|administratively prohibited|connect failed", "connection refused"),
         (r"unable to negotiate|kex_exchange_identification|banner exchange", "handshake error"),
+        (r"(?:disconnect|connection closed|connection reset).*\[preauth\]", "pre-authentication disconnect"),
+        (r"connection reset", "connection reset"),
         (r"^Received disconnect|^Disconnected from|^Connection closed by|^Connection from .* closed", "peer disconnected"),
         (r"^Accepted (publickey|password|keyboard-interactive)", "authentication accepted"),
         (r"^Failed (publickey|password|keyboard-interactive)", "authentication failed"),
@@ -121,7 +122,12 @@ def journal(source):
                     detail = ""
                     if source == "kernel" and priority in "01234567" and len(priority) == 1:
                         detail = " priority=" + priority
-                    emit(source, label + detail, ts=ts, category=label)
+                    if source == "kernel" and label == "out of memory":
+                        victim = re.search(r"Killed process (\d{1,10}) \(([^)]{1,32})\)", message, re.I)
+                        if victim:
+                            process = victim[2] if victim[2] in {"redis-server", "sshd", "sshd-session"} else "other"
+                            detail += f" victim={process} pid={victim[1]}"
+                    emit(source, label + detail, ts=ts, category=(label, "victim" if " victim=" in detail else "general"))
         emit(source, "journal follower exited; retrying", kind="health", category="restart")
         time.sleep(5)
 
@@ -177,8 +183,8 @@ def scan(root, cursors):
                     if key not in cursors:
                         emit("redis", f"port={port} log attached", kind="health", category=(port, "attach"))
                     offset, partial = cursors.get(key, (0, b""))
-                    if offset > info.st_size or info.st_size - offset > 1_048_576:
-                        offset, partial = max(0, info.st_size - 131072), b""
+                    if offset > info.st_size:
+                        offset, partial = 0, b""
                     stream.seek(offset)
                     data = partial + stream.read(131072)
                     lines = data.split(b"\n")
