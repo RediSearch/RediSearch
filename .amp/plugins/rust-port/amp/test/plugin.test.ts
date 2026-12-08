@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { validateProposals, validateVerdict } from '../../core/review.ts';
-import { ampHost, pluginDrift } from '../plugin.ts';
+import plugin, { ampHost, pluginDrift } from '../plugin.ts';
 
 /** An Amp whose reviewer submissions and turn endings are driven by the test. */
 function amp() {
@@ -38,7 +38,6 @@ function amp() {
     ),
   };
   let submit: any;
-  let end: any;
   const api = {
     system: { ampURL: new URL('https://ampcode.com') },
     createAgent: (config: CreateAgentConfig) => {
@@ -52,15 +51,13 @@ function amp() {
     registerTool: (tool: any) => {
       submit = tool.execute;
     },
-    on: (_event: string, handler: any) => {
-      end = handler;
-    },
   } as any;
+  const threads = ampHost(api, 'rust-port');
   return {
-    threads: ampHost(api, 'rust-port'),
+    threads,
     seen,
     submit: (input: unknown, id = 'T-r') => submit(input, { thread: { id } }),
-    end: (status = 'done') => end({ thread: { id: 'T-r' }, status }),
+    end: (status = 'done') => threads.endReview('T-r', status),
   };
 }
 
@@ -102,7 +99,7 @@ test('a reviewer is a labelled read-only thread under the worker that answers wh
 test('a reviewer that ends without submission is nudged once, then fails immediately', async () => {
   const { threads, seen, end, submit } = amp();
   const response = threads.ask('T-r', 'the brief', asked);
-  assert.equal(end().action, 'continue');
+  assert.equal(end()?.action, 'continue');
   assert.equal(end(), undefined);
   await assert.rejects(response, /without submit_review/);
   assert.equal(seen.cancelled, 1);
@@ -157,4 +154,19 @@ test('operations wait while the checkout holds another build of the plugin than 
   assert.match((await drift())!, /is not the one running .*reloaded from the checkout/);
   await writeFile(bundle, 'loaded');
   assert.equal(await drift(), undefined);
+});
+
+test('the plugin registers one handler per turn event, which is all Amp keeps', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'plugin-'));
+  const events: string[] = [];
+  plugin({
+    system: { workspaceRoot: `file://${root}`, ampURL: new URL('https://ampcode.com') },
+    helpers: { filePathFromURI: (uri: string) => new URL(uri).pathname },
+    onDispose: () => {},
+    logger: { log: () => {} },
+    registerTool: () => {},
+    registerCommand: () => {},
+    on: (event: string) => void events.push(event),
+  } as any);
+  assert.deepEqual(events.sort(), ['agent.end', 'agent.start']);
 });

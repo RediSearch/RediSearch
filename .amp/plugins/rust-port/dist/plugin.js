@@ -17726,7 +17726,11 @@ function threadID(id) {
         throw new Error(`${id} is not an Amp thread`);
     return id;
 }
-/** Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`. */
+/**
+ * Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`.
+ * Amp keeps one `agent.end` handler per plugin, the last registered, so the plugin's handler
+ * passes each turn ending to {@link endReview} rather than this registering its own.
+ */
 function ampHost(amp, name) {
     const pending = new Map();
     amp.registerTool({
@@ -17783,16 +17787,16 @@ function ampHost(amp, name) {
             return 'Review submitted.';
         },
     });
-    amp.on('agent.end', (event) => {
-        const review = pending.get(event.thread.id);
-        if (review?.end(event.status))
-            return {
-                action: 'continue',
-                userMessage: 'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
-                maxContinuations: 1,
-            };
-    });
     return {
+        /** Settles the pending review of `thread` when its turn ends, or nudges it to submit. */
+        endReview(thread, status) {
+            if (pending.get(thread)?.end(status))
+                return {
+                    action: 'continue',
+                    userMessage: 'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
+                    maxContinuations: 1,
+                };
+        },
         threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
         toolName: (operation) => `port_${operation}`,
         async startReviewer({ parent, labels, role }) {
@@ -17960,6 +17964,9 @@ function plugin (amp) {
         return content ? { message: { content, display: true } } : {};
     });
     amp.on('agent.end', async (event) => {
+        const nudge = threads.endReview(event.thread.id, event.status);
+        if (nudge)
+            return nudge;
         if (event.status !== 'done')
             return;
         const next = await port.endTurn(event.thread.id);

@@ -11,7 +11,7 @@
  * The Amp plugin: the {@link Host} on Amp threads, and the engine's operations and turn hooks
  * registered with Amp.
  */
-import type { PluginAPI, ThreadID } from '@ampcode/plugin';
+import type { AgentEndResult, PluginAPI, ThreadID } from '@ampcode/plugin';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -33,11 +33,15 @@ function threadID(id: string): ThreadID {
   return id;
 }
 
-/** Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`. */
+/**
+ * Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`.
+ * Amp keeps one `agent.end` handler per plugin, the last registered, so the plugin's handler
+ * passes each turn ending to {@link endReview} rather than this registering its own.
+ */
 export function ampHost(
-  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'registerTool' | 'on'>,
+  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'registerTool'>,
   name: string,
-): Host {
+): Host & { endReview(thread: string, status: string): AgentEndResult } {
   const pending = new Map<string, { submit(input: unknown): void; end(status: string): boolean }>();
   amp.registerTool({
     name: 'submit_review',
@@ -95,17 +99,17 @@ export function ampHost(
       return 'Review submitted.';
     },
   });
-  amp.on('agent.end', (event) => {
-    const review = pending.get(event.thread.id);
-    if (review?.end(event.status))
-      return {
-        action: 'continue',
-        userMessage:
-          'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
-        maxContinuations: 1,
-      };
-  });
   return {
+    /** Settles the pending review of `thread` when its turn ends, or nudges it to submit. */
+    endReview(thread, status) {
+      if (pending.get(thread)?.end(status))
+        return {
+          action: 'continue',
+          userMessage:
+            'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
+          maxContinuations: 1,
+        };
+    },
     threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
     toolName: (operation) => `port_${operation}`,
 
@@ -297,6 +301,8 @@ export default function (amp: PluginAPI) {
   });
 
   amp.on('agent.end', async (event) => {
+    const nudge = threads.endReview(event.thread.id, event.status);
+    if (nudge) return nudge;
     if (event.status !== 'done') return;
     const next = await port.endTurn(event.thread.id);
     if (next && 'stop' in next) {
