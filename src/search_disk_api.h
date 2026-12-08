@@ -377,9 +377,11 @@ typedef struct BasicDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param memoryLimitBytes Current bigredis-max-ram value in bytes
+   * @param maxMemoryPercentage Current search-disk-cache-limit-percentage value
    * @return true if all derived capacities were applied
    */
-  bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes);
+  bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes,
+                            size_t maxMemoryPercentage);
 
   /**
    * @brief Charge one index against the open-files reservation, requesting more

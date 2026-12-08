@@ -2420,11 +2420,19 @@ def test_flex_disk_resource_configs(env):
         'search-disk-write-buffer-per-index-mb': '3',
         'search-disk-max-open-files': '200',
     }
+    mutable = 'search-disk-cache-limit-percentage'
     wildcard_result = env.cmd('CONFIG', 'GET', 'search-disk-*')
     for name, default in configs.items():
         env.expect('CONFIG', 'GET', name).equal([name, default])
         env.assertNotIn(name, wildcard_result)
-        env.expect('CONFIG', 'SET', name, default).error()
+        if name != mutable:
+            env.expect('CONFIG', 'SET', name, default).error()
+
+    env.expect('CONFIG', 'SET', mutable, '45').ok()
+    env.expect('CONFIG', 'GET', mutable).equal([mutable, '45'])
+    env.expect('CONFIG', 'SET', mutable, '101').error()
+    env.expect('CONFIG', 'GET', mutable).equal([mutable, '45'])
+    env.expect('CONFIG', 'SET', mutable, configs[mutable]).ok()
 
 
 def _disk_resource_startup_config(directives):

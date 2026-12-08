@@ -124,7 +124,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     initMissingResult = true;
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
 
-    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
+    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
     api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
     api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
     // The mock uses the C spec as an opaque disk handle.
@@ -359,6 +359,26 @@ TEST_F(DiskSchemaOpenTest, CreateIsRefusedAboveTheWriteBufferBudget) {
       << message;
   QueryError_ClearError(&err);
   EXPECT_EQ(openCalls.size(), 2u);
+}
+
+TEST_F(DiskSchemaOpenTest, CacheLimitPercentageReachesDiskBackend) {
+  Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
+      RSGlobalConfig.diskMaxMemoryPercentage};
+  static size_t appliedPercentage;
+  static bool applyResult;
+  appliedPercentage = 0;
+  applyResult = true;
+  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t maxMemoryPercentage) {
+    appliedPercentage = maxMemoryPercentage;
+    return applyResult;
+  };
+
+  RSGlobalConfig.diskMaxMemoryPercentage = 45;
+  EXPECT_TRUE(SearchDisk_ApplyCacheLimitPercentage());
+  EXPECT_EQ(appliedPercentage, 45u);
+
+  applyResult = false;
+  EXPECT_FALSE(SearchDisk_ApplyCacheLimitPercentage());
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {

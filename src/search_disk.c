@@ -892,12 +892,24 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate) {
   disk->index.closeConsistencyWindow(sp->diskSpec, reopenNumericGate);
 }
 
-void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes) {
+static bool SearchDisk_ApplyMemoryLimits(void) {
   RS_ASSERT(disk && disk_db);
+  return disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes,
+                                       RSGlobalConfig.diskMaxMemoryPercentage);
+}
+
+void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes) {
   diskMemoryLimitBytes = memoryLimitBytes;
-  if (!disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes)) {
+  if (!SearchDisk_ApplyMemoryLimits()) {
     RedisModule_Log(RSDummyContext, "warning", "Failed to apply updated disk memory limit");
   }
+}
+
+bool SearchDisk_ApplyCacheLimitPercentage(void) {
+  if (!SearchDisk_IsInitialized()) {
+    return true;
+  }
+  return SearchDisk_ApplyMemoryLimits();
 }
 
 bool SearchDisk_RegisterSlotTrim(RedisSearchDiskIndexSpec *index, const SearchDiskSlotRange *ranges,

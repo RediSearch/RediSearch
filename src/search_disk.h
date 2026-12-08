@@ -1034,6 +1034,14 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate);
  */
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
 
+/**
+ * @brief Apply the current search-disk-cache-limit-percentage to the Search disk resource limits.
+ *
+ * @return false if the disk backend rejected the value, in which case the limits are unchanged.
+ *         true if the limits were applied or the disk backend is not initialized.
+ */
+bool SearchDisk_ApplyCacheLimitPercentage(void);
+
 // ---------------------------------------------------------------------------
 // Fork × compaction debug coordinator (FT.DEBUG REPL_COMPACTION_COORDINATOR)
 // Declared via search_disk_api.h; redeclared here so debug_commands.c only

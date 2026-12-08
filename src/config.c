@@ -814,6 +814,20 @@ static int set_gc_threads(const char *name, long long val, void *privdata,
   return rc;
 }
 
+// Redis calls this on CONFIG SET only, after the set callback, and restores the previous value
+// when it fails.
+static int apply_disk_cache_limit_percentage(RedisModuleCtx *ctx, void *privdata,
+                                             RedisModuleString **err) {
+  REDISMODULE_NOT_USED(ctx);
+  REDISMODULE_NOT_USED(privdata);
+  if (!SearchDisk_ApplyCacheLimitPercentage()) {
+    *err =
+        RedisModule_CreateStringPrintf(NULL, "Failed to apply search-disk-cache-limit-percentage");
+    return REDISMODULE_ERR;
+  }
+  return REDISMODULE_OK;
+}
+
 // Shared by search-min-operation-workers and search-min-maintenance-workers.
 static int set_min_workers(const char *name,
                       long long val, void *privdata, RedisModuleString **err) {
@@ -2838,9 +2852,9 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-disk-cache-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
+      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_UNPREFIXED,
       DISK_MAX_MEMORY_PERCENTAGE_MIN, DISK_MAX_MEMORY_PERCENTAGE_MAX, get_uint8_numeric_config,
-      set_uint8_numeric_config, NULL,
+      set_uint8_numeric_config, apply_disk_cache_limit_percentage,
       (void *)&(RSGlobalConfig.diskMaxMemoryPercentage)
     )
   )
