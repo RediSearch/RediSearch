@@ -2586,6 +2586,35 @@ def test_flex_search_disk_async_read_pool_size(env):
     env.expect('CONFIG', 'SET', 'search-_disk-async-read-pool-size', '16').ok()
 
 @skip(cluster=True)
+def test_disk_hybrid_auto_configs(env):
+    """Defaults and accepted ranges of the disk auto hybrid policy configuration"""
+    defaults = {
+        'search-_disk-hybrid-auto': 'no',
+        'search-_disk-hybrid-auto-adhoc-above-k': '75',
+        'search-_disk-hybrid-auto-switch-ratio': '5076',
+    }
+    for name, value in defaults.items():
+        env.expect('CONFIG', 'GET', name).equal([name, value])
+
+    env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto', 'yes').ok()
+    env.expect('CONFIG', 'GET', 'search-_disk-hybrid-auto').equal(['search-_disk-hybrid-auto', 'yes'])
+
+    # Boundary values
+    env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto-adhoc-above-k', '0').ok()
+    env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto-adhoc-above-k', '4294967295').ok()
+    env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto-switch-ratio', '0').ok()
+    env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto-switch-ratio', '10000').ok()
+
+    # The ratio is a share of the index, so it cannot exceed the whole of it
+    env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto-switch-ratio', '10001').error()\
+        .contains('argument must be between 0 and 10000')
+    env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto-adhoc-above-k', '-1').error()
+
+    # RLTest reuses the server across tests, so hand it back at the defaults
+    for name, value in defaults.items():
+        env.expect('CONFIG', 'SET', name, value).ok()
+
+@skip(cluster=True)
 def test_flex_search_disk_async_read_queue_factor(env):
     """Test search-_disk-async-read-queue-factor validation in Flex mode"""
     env.expect('CONFIG', 'GET', 'search-_disk-async-read-queue-factor')\
