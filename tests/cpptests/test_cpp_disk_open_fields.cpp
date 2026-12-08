@@ -394,7 +394,7 @@ TEST_F(DiskSchemaOpenTest, FailedCreateWithoutReasonReportsGenericError) {
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
+  Restore flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   openResult = false;
   EXPECT_DEATH(
@@ -406,7 +406,7 @@ TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicatedMissingStorageFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
+  Restore flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   initMissingResult = false;
   EXPECT_DEATH(
@@ -418,7 +418,7 @@ TEST_F(DiskSchemaOpenTest, ReplicatedMissingStorageFailureAborts) {
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicatedResourcePreparationFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
+  Restore flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return false; };
   EXPECT_DEATH(
