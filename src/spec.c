@@ -1727,12 +1727,15 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
   // FLAT field, which are not tiered.
   const VecSimParams *params = &fs->vectorOpts.vecSimParams;
   VecSimType type;
-  if (params->algo == VecSimAlgo_TIERED) {
-    type = params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.type;
-  } else if (params->algo == VecSimAlgo_BF) {
-    type = params->algoParams.bfParams.type;
-  } else {
-    return 1;
+  switch (params->algo) {
+    case VecSimAlgo_TIERED:
+      type = params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.type;
+      break;
+    case VecSimAlgo_BF:
+      type = params->algoParams.bfParams.type;
+      break;
+    default:
+      return 1;
   }
   if (type != VecSimType_FLOAT64) {
     return 1;
