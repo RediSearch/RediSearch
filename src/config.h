@@ -259,6 +259,7 @@ typedef struct {
   bool monitorExpiration;
   // Maximum memory available to Search disk resources, as a percentage of the memory limit.
   uint8_t diskMaxMemoryPercentage;
+  size_t diskDocMetadataMaxBytes;
   // Controls SpeedB OS page-cache behaviour for disk indexes (MOD-15866).
   // Both default to false; users opt in via search-disk-drop-read-cache and
   // search-disk-use-direct-reads at load time.  These are RSE-only knobs and
