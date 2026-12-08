@@ -2421,10 +2421,14 @@ def test_flex_disk_resource_configs(env):
         'search-disk-max-open-files': '200',
     }
     mutable = 'search-disk-cache-limit-percentage'
+    visible = (mutable, 'search-disk-sst-reader-pool-size')
     wildcard_result = env.cmd('CONFIG', 'GET', 'search-disk-*')
     for name, default in configs.items():
         env.expect('CONFIG', 'GET', name).equal([name, default])
-        env.assertNotIn(name, wildcard_result)
+        if name in visible:
+            env.assertContains(name, wildcard_result)
+        else:
+            env.assertNotIn(name, wildcard_result)
         if name != mutable:
             env.expect('CONFIG', 'SET', name, default).error()
 

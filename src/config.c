@@ -2852,7 +2852,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-disk-cache-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_UNPREFIXED,
+      REDISMODULE_CONFIG_UNPREFIXED,
       DISK_MAX_MEMORY_PERCENTAGE_MIN, DISK_MAX_MEMORY_PERCENTAGE_MAX, get_uint8_numeric_config,
       set_uint8_numeric_config, apply_disk_cache_limit_percentage,
       (void *)&(RSGlobalConfig.diskMaxMemoryPercentage)
@@ -2862,7 +2862,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-disk-sst-reader-pool-size", DEFAULT_DISK_SST_READER_POOL_SIZE,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
+      REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
       DISK_SST_READER_POOL_SIZE_MIN, DISK_SST_READER_POOL_SIZE_MAX, get_int_numeric_config,
       set_int_numeric_config, NULL,
       (void *)&(RSGlobalConfig.diskSstReaderPoolSize)
