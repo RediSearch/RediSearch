@@ -295,6 +295,11 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
       });
     },
 
+    async pull(pull_number) {
+      const { data } = await (await api()).rest.pulls.get({ owner, repo, pull_number });
+      return { head: data.head.sha, merged: (data.merged && data.merge_commit_sha) || undefined };
+    },
+
     async replyToComment(pull_number, comment_id, body) {
       const reply = { owner, repo, pull_number, comment_id, body };
       return (await (await api()).rest.pulls.createReplyForReviewComment(reply)).data.id;

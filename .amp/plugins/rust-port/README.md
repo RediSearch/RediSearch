@@ -90,7 +90,13 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    miss or after two minutes. Final messages are not parsed.
 4. **Admission**, if the evidence passed and no blocking finding holds the stage: the stage PR is
    opened or updated, stacked on the one before it, and the same worker goes on to the next
-   stage.
+   stage. A stage normally descends from the admitted one before it. Once that stage's PR has
+   merged exactly its admitted head, a squash or rebase merge included, the next stage may
+   instead be rebased onto the base branch carrying the merge commit. The merge is recorded, the
+   merged stage can no longer be claimed, and its size still counts toward the stages after it.
+   Publication never overwrites a PR head pushed outside the plugin; once an operator accepts
+   such a push with **rust-port: Adopt a PR head pushed outside the plugin**, the next claim of
+   that stage may replace it. Adopting admits nothing.
 
 Evidence is an append-only assessment history. A claim reuses the latest assessment matching its
 stage, candidate, base and the hash of the header plus every stage up to that one. Amending a part

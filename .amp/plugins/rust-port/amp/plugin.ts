@@ -425,6 +425,25 @@ export default async function (amp: PluginAPI) {
     },
   );
 
+  command(
+    'adopt',
+    'Adopt a PR head pushed outside the plugin',
+    'Operator-only acceptance of a stage PR head someone else pushed, so publication may replace it',
+    async (ctx) => {
+      const summary = await port.summary();
+      if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+      const stage = await ctx.ui.select({
+        title: "Which stage's pushed PR head becomes its published one? It still needs a claim.",
+        message: summary,
+        options: profile.stages.map((s) => s.name),
+        requireHuman: true,
+      });
+      if (!stage) return;
+      const head = await port.adopt(stage, amp.system.user?.email ?? 'an operator');
+      await ctx.ui.notify(`Recorded: the ${stage} PR's head ${head} is adopted.`);
+    },
+  );
+
   amp.on('agent.start', async (event) => {
     const { definition } = await amp.threads.get(event.thread.id).agent();
     const content = await port.startTurn(event.thread.id);

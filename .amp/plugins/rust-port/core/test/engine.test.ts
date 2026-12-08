@@ -48,7 +48,7 @@ async function setup(
   await commit({ README: 'r\n', 'module.c': 'int x;', 'module.h': 'extern int x;' });
   // The work goes on a branch of its own, so `main` stays the base the first stage diffs against.
   await sh(['checkout', '-q', '-b', 'work']);
-  const { forge, published, linked, feedback, remotes } = fakeForge();
+  const { forge, published, linked, feedback, remotes, pulls } = fakeForge();
   const port = engine({
     ...{
       root,
@@ -71,7 +71,10 @@ async function setup(
     await writeFile(file, JSON.stringify(saved));
   };
   await run('plan', { plan: planned });
-  return { port, run, commit, state, edit, published, linked, forge, feedback, remotes, root };
+  return {
+    ...{ port, run, commit, state, edit, published, linked, forge, feedback, remotes, pulls },
+    root,
+  };
 }
 
 test('size spans stages, cannot be reset by amendments, and never prevents admission', async () => {
@@ -325,6 +328,63 @@ test('a reviewed stage keeps its own floor when the stage before it shrinks', as
   await run('claim', { stage: 'a', revision: smaller });
   const grown = await commit({ 'b/x.rs': 'fn b() { 1 + 2 }' });
   await assert.rejects(run('claim', { stage: 'b', revision: grown }), /this fix adds code/);
+});
+
+test('a stage rebased onto the squash merge of the admitted one before it keeps its size and reviews', async () => {
+  const { host, sent } = fakeHost();
+  const { port, run, commit, state, published, pulls, root } = await setup(host);
+  const sh = (args: string[]) => git(root, args);
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const b = await commit({ 'b/lib.rs': 'fn b() {}' });
+  await run('claim', { stage: 'b', revision: b });
+  const reviewed = (await state()).evidence.at(-1)!;
+
+  // a's PR is squashed into main, which moves on; b is rebased onto it.
+  await sh(['checkout', '-q', 'main']);
+  await sh(['checkout', a, '--', 'a']);
+  await sh(['commit', '-qm', 'squash a']);
+  const squash = await sh(['rev-parse', 'HEAD']);
+  const upstream = await commit({ 'upstream.rs': 'fn upstream() {}' });
+  await sh(['checkout', '-q', '-b', 'rebased']);
+  await sh(['cherry-pick', b]);
+  const rebased = await sh(['rev-parse', 'HEAD']);
+
+  const unmerged = /does not descend from the admitted a revision.*nor from a merge of its PR/;
+  await assert.rejects(run('claim', { stage: 'b', revision: rebased }), unmerged);
+  // A PR that merged more than was admitted brought in unreviewed code.
+  pulls.set(1, { head: b, merged: squash });
+  await assert.rejects(run('claim', { stage: 'b', revision: rebased }), unmerged);
+  pulls.set(1, { head: a, merged: squash });
+  // Someone pushed the rebase to b's PR directly; an operator adopts it so the claim may replace it.
+  await assert.rejects(port.adopt('b', 'op@example.com'), /still at the published/);
+  pulls.set(2, { head: rebased });
+  assert.equal(await port.adopt('b', 'op@example.com'), rebased);
+  await assert.rejects(port.adopt('a', 'op@example.com'), /PR #1 merged/);
+  assert.equal((await state()).job.prs.b!.head, rebased);
+  assert.equal((await state()).job.admitted.b!.candidate, b, 'adopting admits nothing');
+  assert.match(sent.at(-1)!.message, /adopted .* It is not admitted: claim b again/);
+  const asked = sent.length;
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
+
+  const saved = await state();
+  assert.deepEqual(saved.job.merged, { a: { number: 1, commit: squash, tokens: 8 } });
+  assert.equal(saved.job.admitted.b!.base, upstream);
+  assert.ok(isAdmitted(saved.job, 'b'));
+  const rebasedEvidence = saved.evidence.at(-1)!;
+  assert.equal(rebasedEvidence.tokens, reviewed.tokens);
+  assert.equal(rebasedEvidence.stageTokens, reviewed.stageTokens);
+  assert.deepEqual(rebasedEvidence.reviewers, reviewed.reviewers);
+  assert.equal(sent.length, asked, 'the unchanged patch is not reviewed again');
+  assert.equal(published.at(-1)!.base, 'main');
+  assert.match(published.at(-1)!.body, /`a` merged as #1/);
+  assert.match(published.at(-1)!.body, /`b` head .* pushed outside the plugin .* adopted by op@/);
+
+  // b's own floor holds on its new base.
+  await commit({ 'b/lib.rs': 'fn b() { 1 }' });
+  const grows = await sh(['rev-parse', 'HEAD']);
+  await assert.rejects(run('claim', { stage: 'b', revision: grows }), /this fix adds code/);
+  await assert.rejects(run('claim', { stage: 'a', revision: grows }), /a merged as PR #1/);
 });
 
 async function bothClaimed() {
