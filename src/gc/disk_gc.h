@@ -34,7 +34,7 @@ typedef struct DiskGC {
   size_t runIntervalSec;
   size_t cleanThreshold;
   size_t cleanRatioPpm;
-  // Committed document changes awaiting a successful postings pass.
+  // Committed document inserts, updates, and deletes awaiting a successful postings pass.
   RS_Atomic(size_t) numChanges;
   // Includes obsolete IDs until the backend retires their markers.
   RS_Atomic(size_t) logicallyDeleted;
