@@ -2242,6 +2242,8 @@ class ScopedVectorSpec {
  public:
   explicit ScopedVectorSpec(bool multi);
   ~ScopedVectorSpec();
+  ScopedVectorSpec(const ScopedVectorSpec &) = delete;
+  ScopedVectorSpec &operator=(const ScopedVectorSpec &) = delete;
 
  private:
   StrongRef ref;
@@ -2251,14 +2253,14 @@ ScopedVectorSpec::ScopedVectorSpec(bool multi) {
   const char *args[] = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          "HNSW", "6",
                         "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2"};
   QueryError err = QueryError_Default();
-  ref = IndexSpec_ParseC(NULL, "reqcaps_idx", args, std::size(args), &err);
+  ref = IndexSpec_ParseC(nullptr, "reqcaps_idx", args, std::size(args), &err);
   if (QueryError_HasError(&err)) {
     ADD_FAILURE() << QueryError_GetUserError(&err);
     QueryError_ClearError(&err);
     return;
   }
 
-  IndexSpec *sp = (IndexSpec *)StrongRef_Get(ref);
+  auto *sp = static_cast<IndexSpec *>(StrongRef_Get(ref));
   VecSimParams *params = &sp->fields[0].vectorOpts.vecSimParams;
   params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.multi = multi;
   Spec_AddToDict(ref.rm);
