@@ -23,7 +23,8 @@
 
 // A used-memory ratio at or above this is out of memory, for the query entry guard and the
 // in-query memory checkpoints alike. The checkpoints read the GIL-free estimate, which also counts
-// the replication and AOF buffers, so they trip no later than the entry guard.
+// the replication and AOF buffers, so on RAM they trip no later than the entry guard. On Flex the
+// entry guard reads the same estimate.
 #define REDIS_MEMORY_OOM_RATIO 1.0f
 
 // Get the used memory ratio from Redis modules API.

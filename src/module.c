@@ -235,7 +235,16 @@ static inline bool checkEnterpriseACL(RedisModuleCtx *ctx, IndexSpec *sp) {
 // Assumes the GIL is held by the caller
 static inline bool estimateOOM(void) {
   const float forcedRatio = QueryMemory_GetForcedRatio();
-  return forcedRatio >= 0 ? forcedRatio >= REDIS_MEMORY_OOM_RATIO : RedisMemory_isOutOfMemory();
+  if (forcedRatio >= 0) {
+    return forcedRatio >= REDIS_MEMORY_OOM_RATIO;
+  }
+  // On Flex the maxmemory-state ratio counts the flash quota against RAM+flash, so a full flash
+  // quota refuses every query while RAM is fine, and it is 0 on replicas. Use the RAM estimate
+  // the checkpoints use.
+  if (SearchDisk_IsEnabled()) {
+    return RedisMemory_GetUsedMemoryRatioEstimate() >= REDIS_MEMORY_OOM_RATIO;
+  }
+  return RedisMemory_isOutOfMemory();
 }
 
 // OOM guardrail for queries function
