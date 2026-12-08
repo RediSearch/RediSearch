@@ -88,6 +88,7 @@ impl OptimizerFixture {
             min_term_prefix: 2,
             min_stem_length: 4,
             min_union_iter_heap: 20,
+            disk_hybrid_auto: false,
         });
         let mut qctx = context.qctx();
         // SAFETY: `qctx` is a valid, exclusively-owned `QueryEvalCtx`; `config` is

@@ -18,7 +18,8 @@ use rqe_iterators::{ExpirationChecker, RQEIterator, c2rust::CRQEIterator};
 use top_k::{ChildReduction, TopKIterator, reduce_child};
 
 use crate::{
-    VectorScoreSource, VectorTopKIterator, new_vector_top_k_filtered, new_vector_top_k_unfiltered,
+    HybridHeuristic, VectorScoreSource, VectorTopKIterator, new_vector_top_k_filtered,
+    new_vector_top_k_unfiltered,
 };
 
 /// Result of [`new_vector_top_k`]: the iterator to expose, already reduced to
@@ -35,7 +36,9 @@ pub enum NewVectorTopK<'index, E: ExpirationChecker> {
 /// Build the vector top-k iterator for the given query, applying the child
 /// reduction and choosing the unfiltered or filtered construction accordingly.
 ///
-/// `max_doc_id` is passed to [`VectorScoreSource::with_max_doc_id`].
+/// `max_doc_id` is passed to [`VectorScoreSource::with_max_doc_id`], and
+/// `heuristic` to [`VectorScoreSource::with_hybrid_heuristic`] for a filtered
+/// query.
 ///
 /// # Safety
 ///
@@ -54,6 +57,7 @@ pub unsafe fn new_vector_top_k<'index, E>(
     expiration: E,
     child: Option<CRQEIterator>,
     max_doc_id: DocId,
+    heuristic: HybridHeuristic,
 ) -> NewVectorTopK<'index, E>
 where
     E: ExpirationChecker + 'index,
@@ -103,7 +107,8 @@ where
                     expiration,
                 )
             }
-            .with_max_doc_id(max_doc_id);
+            .with_max_doc_id(max_doc_id)
+            .with_hybrid_heuristic(heuristic);
             NewVectorTopK::Filtered(new_vector_top_k_filtered(
                 source,
                 child,

@@ -24,6 +24,7 @@ extern crate redisearch_rs;
 #[cfg(test)]
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
+pub mod disk_policy;
 pub mod reducer;
 pub mod score_batch;
 pub mod source;
@@ -34,7 +35,7 @@ pub use reducer::{NewVectorTopK, new_vector_top_k};
 use rqe_iterators::c2rust::CRQEIterator;
 use rqe_iterators::profile_print::ProfilePrint;
 pub use score_batch::VecSimScoreBatch;
-pub use source::VectorScoreSource;
+pub use source::{HybridHeuristic, VectorScoreSource};
 
 use std::{ffi::CStr, num::NonZeroUsize};
 
@@ -98,7 +99,7 @@ pub fn new_vector_top_k_unfiltered<'index, E: ExpirationChecker + 'index>(
 /// When the user pinned a policy via the `HYBRID_POLICY` query attribute
 /// (reflected in [`VectorScoreSource::requested_search_mode`]), that policy is
 /// honored. Otherwise the initial mode (Batches vs AdhocBF) is chosen via
-/// [`VecSimIndex_PreferAdHocSearch`] using the child's estimated result count,
+/// [`VectorScoreSource::starts_in_adhoc`] using the child's estimated result count,
 /// and the source may switch modes mid-execution via
 /// [`BatchStrategy::SwitchToAdhoc`].
 ///
@@ -112,7 +113,7 @@ pub fn new_vector_top_k_unfiltered<'index, E: ExpirationChecker + 'index>(
 /// of its deep-copied scoring subtree.
 ///
 /// [`VectorScoreSource::requested_search_mode`]: source::VectorScoreSource::requested_search_mode
-/// [`VecSimIndex_PreferAdHocSearch`]: ffi::VecSimIndex_PreferAdHocSearch
+/// [`VectorScoreSource::starts_in_adhoc`]: source::VectorScoreSource::starts_in_adhoc
 /// [`BatchStrategy::SwitchToAdhoc`]: top_k::BatchStrategy::SwitchToAdhoc
 pub fn new_vector_top_k_filtered<'index, E, C>(
     source: VectorScoreSource<'index, E>,
@@ -136,7 +137,7 @@ where
         TopKMode::ForcedBatches
     } else {
         let child_est = child.num_estimated().min(source.index_size());
-        if source.prefer_adhoc(child_est, k.get(), true) {
+        if source.starts_in_adhoc(child_est, k.get()) {
             TopKMode::AdhocBF
         } else {
             TopKMode::Batches

@@ -71,6 +71,7 @@ impl NumericFixture {
             min_term_prefix: 2,
             min_stem_length: 4,
             min_union_iter_heap: 20,
+            disk_hybrid_auto: false,
         });
         // SAFETY: `qctx` is a valid, exclusively-owned `QueryEvalCtx`; `config` is
         // boxed, so it outlives `ctx` and shares the C config layout.

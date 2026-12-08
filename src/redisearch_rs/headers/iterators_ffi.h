@@ -391,6 +391,10 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  *
  * A set `sctx->maxVisibleDocId` keeps later documents out of the k results.
  *
+ * `disk_hybrid_auto` is the query's [`IteratorsConfig::disk_hybrid_auto`]. When
+ * `true`, a filtered query on a disk index that pins no `HYBRID_POLICY` has its
+ * mode chosen by [`HybridHeuristic::DiskTree`] instead of by the index.
+ *
  * # Safety
  *
  * 1. `index` is non-null and [valid], and outlives the returned iterator.
@@ -411,8 +415,10 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty
  * [`IteratorType::Hybrid`]: rqe_iterators::IteratorType::Hybrid
  * [`VectorTopKIterator`]: vector_score_source::VectorTopKIterator
+ * [`IteratorsConfig::disk_hybrid_auto`]: rqe_iterators::IteratorsConfig::disk_hybrid_auto
+ * [`HybridHeuristic::DiskTree`]: vector_score_source::HybridHeuristic::DiskTree
  */
-QueryIterator *NewVectorTopKIterator(VecSimIndex *index, const void *query_vector, size_t vector_byte_len, const VecSimQueryParams *query_params, size_t k, bool can_trim_deep_results, QueryIterator *child, QueryRequestLimits *timeout, RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx);
+QueryIterator *NewVectorTopKIterator(VecSimIndex *index, const void *query_vector, size_t vector_byte_len, const VecSimQueryParams *query_params, size_t k, bool can_trim_deep_results, QueryIterator *child, QueryRequestLimits *timeout, RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx, bool disk_hybrid_auto);
 
 /**
  * Creates a new non-optimized wildcard iterator over the `[0, max_id]` document id range.

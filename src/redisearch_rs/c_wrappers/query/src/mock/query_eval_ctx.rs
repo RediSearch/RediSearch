@@ -120,6 +120,7 @@ impl MockQueryEvalCtx {
                 min_term_prefix: 2,
                 min_stem_length: 4,
                 min_union_iter_heap: 20,
+                disk_hybrid_auto: false,
             }));
 
             let qctx = alloc_zeroed(Layout::new::<ffi::QueryEvalCtx>()).cast::<ffi::QueryEvalCtx>();

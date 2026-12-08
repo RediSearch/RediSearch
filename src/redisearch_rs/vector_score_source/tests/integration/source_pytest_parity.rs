@@ -183,7 +183,7 @@ fn small_index_prefers_adhoc() {
 
     let subset = 31;
     let source = index.source(uniform_blob(n as f32, dim), n, k, subset);
-    assert!(source.prefer_adhoc(subset, k, true));
+    assert!(source.starts_in_adhoc(subset, k));
 }
 
 /// From `test_vecsim.py::test_hybrid_query_with_numeric`: a contiguous high

@@ -17,7 +17,7 @@ use rqe_core::DocId;
 use rqe_iterators::{
     ExpirationChecker, FieldExpirationChecker, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
 };
-use vector_score_source::{NewVectorTopK, new_vector_top_k};
+use vector_score_source::{HybridHeuristic, NewVectorTopK, new_vector_top_k};
 
 use crate::without_skip_to;
 
@@ -40,6 +40,10 @@ use crate::without_skip_to;
 ///
 /// A set `sctx->maxVisibleDocId` keeps later documents out of the k results.
 ///
+/// `disk_hybrid_auto` is the query's [`IteratorsConfig::disk_hybrid_auto`]. When
+/// `true`, a filtered query on a disk index that pins no `HYBRID_POLICY` has its
+/// mode chosen by [`HybridHeuristic::DiskTree`] instead of by the index.
+///
 /// # Safety
 ///
 /// 1. `index` is non-null and [valid], and outlives the returned iterator.
@@ -60,6 +64,8 @@ use crate::without_skip_to;
 /// [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty
 /// [`IteratorType::Hybrid`]: rqe_iterators::IteratorType::Hybrid
 /// [`VectorTopKIterator`]: vector_score_source::VectorTopKIterator
+/// [`IteratorsConfig::disk_hybrid_auto`]: rqe_iterators::IteratorsConfig::disk_hybrid_auto
+/// [`HybridHeuristic::DiskTree`]: vector_score_source::HybridHeuristic::DiskTree
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NewVectorTopKIterator(
     index: *mut VecSimIndex,
@@ -72,6 +78,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
     timeout: *mut QueryRequestLimits,
     sctx: *mut RedisSearchCtx,
     filter_ctx: *const FieldFilterContext,
+    disk_hybrid_auto: bool,
 ) -> *mut QueryIterator {
     // SAFETY: guaranteed by 2.
     let query_vector =
@@ -106,6 +113,11 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
         0 => DocId::MAX,
         bound => bound,
     };
+    let heuristic = if disk_hybrid_auto {
+        HybridHeuristic::DiskTree
+    } else {
+        HybridHeuristic::Index
+    };
     // SAFETY: `index`, `query_vector`, and `timeout` are guaranteed by 1, 2, and 7.
     let reduced = unsafe {
         new_vector_top_k(
@@ -118,6 +130,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
             checker,
             child,
             max_doc_id,
+            heuristic,
         )
     };
     box_reduced(reduced)
