@@ -33,7 +33,7 @@ import {
   withPatch,
 } from './confirm.ts';
 import { diffStat, parseDiff, patchId } from './diff.ts';
-import { countTokens, measureSize, sizeBand, sizePressure } from './size.ts';
+import { countTokens, measureSize, sizeBand, sizeLimits, sizePressure } from './size.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
@@ -54,12 +54,15 @@ import {
   previousStage,
   proposeDismissal,
   settleDispute,
+  sizeGranted,
   unchanged,
   progressMark,
   replaceFindings,
   repliesDue,
   repliesOwed,
   RETRO,
+  pendingWaiver,
+  growthFloor,
   reviewedEvidence,
   runReport,
   stopReason,
@@ -528,18 +531,38 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const base = await stageBase(state, stage, candidate, portBase);
     const claimed = { root, vcs, profile, state, stage, base, candidate };
     const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+    const own = (await measureSize(vcs, profile, base, candidate)).tokens;
     const problems = await checkClaim(claimed);
-    if (tokens > Math.min(...reviewedEvidence(state, stage).map((e) => e.tokens)))
+    // Evidence recorded before stage sizes were kept is measured from its own revisions, and kept
+    // only once measured: one whose revisions are gone counts with the port's size until then.
+    for (const e of reviewedEvidence(state, stage))
+      if (e.stageTokens === undefined)
+        try {
+          e.stageTokens = (await measureSize(vcs, profile, e.base, e.candidate)).tokens;
+        } catch (error) {
+          debug(`${stage} at ${e.candidate} cannot be measured alone, so counts whole: ${error}`);
+        }
+    const floor = growthFloor(state, stage);
+    const waiver = own > floor ? pendingWaiver(job, stage, candidate) : undefined;
+    if (own > floor && !waiver) {
+      job.floorRefusal = { stage, candidate, tokens: own, floor };
       problems.push(
         'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
       );
-    const band = sizeBand(tokens, job.sourceTokens);
+    } else {
+      if (own > floor)
+        debug(`${stage} ${candidate} grows past its floor of ${floor} under an operator waiver`);
+      // A later revision of the stage got past the floor, so the refused one is not worth waiving.
+      if (job.floorRefusal?.stage === stage) delete job.floorRefusal;
+    }
+    const granted = sizeGranted(job);
+    const band = sizeBand(tokens, job.sourceTokens, granted);
     const prior = job.pressure;
     const repeats = prior?.band === band ? prior.repeats + 1 : 0;
-    job.pressure = { band, repeats };
+    job.pressure = { band, repeats, stage, tokens };
     const pressure = sizePressure(largest, band, repeats);
     debug(
-      `size ${stage} ${candidate}: ${JSON.stringify({ tokens, largest, source: job.sourceTokens, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`,
+      `size ${stage} ${candidate}: ${JSON.stringify({ tokens, own, floor, largest, source: job.sourceTokens, granted, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`,
     );
     if (band === 'far' && prior?.band !== 'far')
       await host
@@ -561,7 +584,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const reason = stopReason(job);
       if (reason)
         throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-      const assessment = assess(state, stage, candidate, base, tokens, signal);
+      const assessment = assess(state, stage, candidate, base, { tokens, own }, signal);
       const result = await assessment.finally(discardCheckChanges);
       if ((await vcs.currentRevision().catch(() => '')) !== candidate)
         throw new Error('The checkout changed during assessment; its evidence was discarded');
@@ -584,6 +607,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       // Recorded first, so the PR's run record shows it; a failed publication throws, and a
       // failed call saves nothing.
       job.admitted[stage] = admission;
+      // The operator accepted this size: it is the stage's floor from now on, however admitted.
+      if (waiver) waiver.applied = { tokens: own, evidence: state.evidence.length };
       await publish(state, stage, candidate);
     }
     return newFindingsMessage(
@@ -653,7 +678,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     stage: Stage,
     candidate: string,
     base: string,
-    tokens: number,
+    size: { tokens: number; own: number },
     signal: AbortSignal,
   ) {
     const { job } = state;
@@ -727,7 +752,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     }
     cancel.throwIfAborted();
     const evidence: Evidence = {
-      ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks, tokens },
+      ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks },
+      ...{ tokens: size.tokens, stageTokens: size.own },
       amendments: job.amendments?.length,
       reviewers: same?.reviewers ?? reviews.map((r) => r.thread),
     };
@@ -786,7 +812,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const admission = job.admitted[stage];
     const evidence = admission && evidenceFor(state, stage, admission);
     const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
-    const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
+    const overBudget =
+      evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
     const forge = o.forge(job.plan.repository);
     const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
     job.prs[stage] = await forge.publish({
@@ -1049,6 +1076,69 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         const state = await load();
         if (!state) return false;
         state.job.grants.push({ amount, at: new Date().toISOString(), by });
+        await save(state);
+        return true;
+      }),
+
+    /**
+     * The size measurements an operator weighs before a size grant, which the worker never sees;
+     * undefined when there is no job.
+     */
+    async sizeSummary(): Promise<string | undefined> {
+      const state = await loadQuietly();
+      if (!state) return;
+      const { job } = state;
+      const granted = sizeGranted(job);
+      const limits = sizeLimits(job.sourceTokens, granted);
+      const latest = job.pressure;
+      const grants = job.sizeGrants.length;
+      return [
+        latest
+          ? `The last claim (${latest.stage}) grew the port by ${latest.tokens} tokens: ${sizeBand(latest.tokens, job.sourceTokens, granted)}.`
+          : 'No claim was measured yet.',
+        `The C has ${job.sourceTokens} tokens; ${granted} were granted in ${grants} grant${grants === 1 ? '' : 's'}.`,
+        `Limits: quiet up to ${limits.quiet}, large up to ${limits.large}, over up to ${limits.over}, far beyond.`,
+      ].join('\n');
+    },
+
+    /** The last claim the growth floor refused, as an operator weighs waiving it. */
+    async floorRefusal(): Promise<
+      { stage: Stage; candidate: string; details: string } | undefined
+    > {
+      const refusal = (await loadQuietly())?.job.floorRefusal;
+      if (!refusal) return;
+      const { stage, candidate, tokens, floor } = refusal;
+      return {
+        ...{ stage, candidate },
+        details: `${stage} at ${candidate} grows the stage to ${tokens} tokens; its floor is ${floor}. A waiver lets this exact revision past the floor once; every other gate, check and review still runs, and once it is admitted, its size becomes the new floor.`,
+      };
+    },
+
+    /** Waives the growth floor for one revision of `stage`, and tells the worker to claim it. */
+    waiveFloor: (stage: Stage, candidate: string, by: string) =>
+      enqueue(`waive the floor of ${stage} at ${candidate}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        state.job.floorWaivers.push({ stage, candidate, at: new Date().toISOString(), by });
+        // Another refusal recorded while the operator decided stays to be waived on its own.
+        const refusal = state.job.floorRefusal;
+        if (refusal?.stage === stage && refusal.candidate === candidate)
+          delete state.job.floorRefusal;
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} waived the growth floor for ${stage} at ${candidate}: claim it again.`,
+          )
+          .catch((e) => debug(`telling the worker of the floor waiver failed: ${e}`));
+      }),
+
+    /** Grants an operator's further size allowance, in tokens; false when there is no job. */
+    grantSize: (tokens: number, by: string) =>
+      enqueue(`grant ${tokens} size tokens`, async () => {
+        const state = await load();
+        if (!state) return false;
+        state.job.sizeGrants.push({ tokens, at: new Date().toISOString(), by });
         await save(state);
         return true;
       }),

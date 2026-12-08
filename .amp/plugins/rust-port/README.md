@@ -68,10 +68,16 @@ The header is every non-stage field; each stage is its own part. Reviewers recei
 and changed-part diff. A claim under an unreviewed plan is refused. Each
 `port_claim` of a committed, checked-out revision:
 
-1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor
-   (a reviewed stage's token growth, tests included, may not grow), the house rules, the cited tests, fixes the
-   candidate lacks, and the profile's own gates, such as everything the plan's `symbols` promise
-   for the swap.
+1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor (a reviewed
+   stage's own diff, tests included, may not grow in tokens, whatever happens to the stages
+   before it), the house rules, the cited tests, fixes the candidate lacks, and the profile's own
+   gates, such as everything the plan's `symbols` promise for the swap. An operator who accepts a
+   refused revision's growth runs **rust-port: Waive the growth floor**, which lets that exact
+   revision past the floor once and tells the worker to claim it again; every other gate, check
+   and review still runs. Once admitted, even on reused evidence, its size is the stage's new
+   floor, lowered only by later reviews. A waived revision held back by a failed check or finding
+   keeps its waiver; a fix in a new revision needs another. A later revision that passes the
+   floor withdraws the refusal from waiving.
 2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
    are reported together, stopping before the next group if any failed. Bench runs alone, last;
    then every fixed finding's reproduction.
@@ -105,7 +111,10 @@ still uncovered on its PR, the same way.
 Size pressure in `core/size.ts` spans the whole port, tests and benches included. The C allowance
 is frozen at planning; the comparison follows rebases without charging upstream work. Every size
 can be assessed and admitted; unusually large ports alert the operator and mark the PR for human
-review. Measurements stay in private state and logs, not worker results or reviewer briefs.
+review. An operator who accepts a port's size runs **rust-port: Grant size budget**, which shows
+the measurements and raises every limit by the tokens granted; agents cannot. A grant clears a
+PR's over-budget mark when that PR is next published. Measurements stay in private state and
+logs, not worker results or reviewer briefs.
 The pinned grammar WASMs live in `syntax/`; their npm versions and shared MIT notice are in
 `syntax/LICENSE`. Updating a grammar means replacing its WASM from that package. Only the runtime
 is installed and bundled; no grammar source packages or native addons are needed.
