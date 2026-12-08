@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import boto3
+from host import classify
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -67,6 +68,8 @@ cat > "$script"
 if ! sudo -n systemctl is-active --quiet redisearch-benchmark-diagnostic.service; then
     sudo -n systemd-run --unit=redisearch-benchmark-diagnostic --collect \
         --property=User=ubuntu --property=NoNewPrivileges=yes \
+        --property=Restart=on-failure --property=RestartSec=10s \
+        --property=StartLimitIntervalSec=5min --property=StartLimitBurst=4 \
         --property=StandardOutput=append:/dev/ttyS0 /usr/bin/python3 -u "$script"
 fi
 """
@@ -79,15 +82,13 @@ fi
     return True
 
 
-def publish(logs, stream, console, previous, coverage):
-    # GetConsoleOutput returns overlapping snapshots capped at 64 KiB. Keep only
-    # this snapshot's IDs for deduplication, and advance them after a successful write.
-    current = set()
-    events = []
-    observed = set()
-    for line in console.splitlines():
-        if not line.startswith(PREFIX):
-            continue
+# A panic can reach the EC2 serial console after journald and the observer stop.
+# printk normally supplies monotonic seconds since boot, not a UTC timestamp.
+PRINTK = re.compile(r"^(?:<[0-7]>)?\[\s*(\d{1,12}(?:\.\d{1,9})?)\]\s*(?:\[\s*[TC]\d+\]\s*)?(.*)$")
+
+
+def diagnostic_event(line, observed_ms):
+    if line.startswith(PREFIX):
         message = line[len(PREFIX):]
         try:
             record = json.loads(message)
@@ -95,28 +96,64 @@ def publish(logs, stream, console, previous, coverage):
             if (not all(type(x) is int for x in event_id)
                     or record["source"] not in ("sshd", "kernel", "redis")
                     or not isinstance(record["message"], str)):
-                continue
+                return None
         except (ValueError, KeyError, TypeError):
-            continue
+            return None
         source, text = record["source"], record["message"]
+        coverage = None
         if source in ("sshd", "kernel") and (record.get("kind") == "event" or
                 text == "journal readable; observed a current-boot record"):
-            observed.add(source)
+            coverage = source
         if source == "redis":
             for port in ("20000", "20001"):
                 if text.startswith(f"port={port} "):
-                    observed.add(f"redis:{port}")
+                    coverage = f"redis:{port}"
+        return event_id, {"timestamp": record["ts"], "message": message}, coverage
+
+    match = PRINTK.match(line)
+    text = match[2] if match else line
+    if text.startswith("Kernel panic - not syncing:"):
+        label = "kernel panic"
+    elif match:
+        label = classify("kernel", text)
+    else:
+        return None
+    if label is None:
+        return None
+    record = {"source": "kernel", "kind": "event", "message": label,
+              "via": "ec2-console", "observed_ts": observed_ms}
+    if match:
+        record["kernel_uptime_seconds"] = match[1]
+    return ("console", line), {"timestamp": observed_ms, "message": json.dumps(record)}, "kernel"
+
+
+def publish(logs, stream, console, previous, coverage):
+    # GetConsoleOutput returns overlapping snapshots capped at 64 KiB. Track all
+    # handled IDs, including rejected ones, but confirm coverage only on acceptance.
+    current = set()
+    pending = []
+    observed_ms = time.time_ns() // 1_000_000
+    for line in console.splitlines():
+        event = diagnostic_event(line, observed_ms)
+        if event is None:
+            continue
+        event_id, payload, source = event
         if event_id not in current and event_id not in previous:
-            events.append({"timestamp": record["ts"], "message": message})
+            pending.append((payload, source))
         current.add(event_id)
-    if events:
-        events.sort(key=lambda event: event["timestamp"])
-        result = logs.put_log_events(logGroupName=GROUP, logStreamName=stream, logEvents=events)
-        if result.get("rejectedLogEventsInfo"):
-            raise ValueError(f"CloudWatch rejected diagnostic events: {result['rejectedLogEventsInfo']}")
-        if not previous:
+    if pending:
+        pending.sort(key=lambda event: event[0]["timestamp"])
+        result = logs.put_log_events(logGroupName=GROUP, logStreamName=stream,
+                                     logEvents=[payload for payload, _ in pending])
+        rejected = result.get("rejectedLogEventsInfo", {})
+        first = max(rejected.get("tooOldLogEventEndIndex", 0), rejected.get("expiredLogEventEndIndex", -1) + 1)
+        last = rejected.get("tooNewLogEventStartIndex", len(pending))
+        accepted = pending[first:last]
+        coverage.update(source for _, source in accepted if source)
+        if rejected:
+            print(f"::warning::Partial CloudWatch diagnostic batch; rejection indexes: {rejected}", flush=True)
+        if accepted and not previous:
             print(f"Published diagnostic records to {GROUP} / {stream}", flush=True)
-    coverage.update(observed)
     return current
 
 
@@ -140,7 +177,7 @@ def collect(args, work):
     def finish(signum, frame):
         nonlocal deadline
         # EC2 can publish a final console snapshot after Terraform tears down the server.
-        deadline = time.monotonic() + (60 if installed else 0)
+        deadline = time.monotonic() + (60 if host else 0)
 
     signal.signal(signal.SIGTERM, finish)
     signal.signal(signal.SIGINT, finish)
@@ -157,9 +194,9 @@ def collect(args, work):
                     stream = ident
                     print(f"Watching benchmark server {ident}", flush=True)
                 console = ec2.get_console_output(InstanceId=ident, Latest=True).get("Output") or ""
+                previous = publish(logs, stream, console, previous, coverage)
                 if not installed and deadline is None:
                     installed = install(host, console, key, work, eic)
-                previous = publish(logs, stream, console, previous, coverage)
         except (ClientError, BotoCoreError, subprocess.SubprocessError, OSError) as error:
             print(f"Benchmark diagnostic retry: {error}", flush=True)
         time.sleep(POLL_SECONDS)
