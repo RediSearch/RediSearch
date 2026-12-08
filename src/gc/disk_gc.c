@@ -9,7 +9,6 @@
 #include "disk_gc.h"
 
 #include <stdatomic.h>
-#include <stdlib.h>
 #include <pthread.h>
 #include <time.h>
 #include <stdbool.h>
@@ -322,10 +321,12 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   *gc = (DiskGC){
       .index = StrongRef_Demote(spec_ref),
       .lastRunEndMs = monotonicMs(),
-      .intervalJitterSeed = (unsigned)rand(),
       .overdueCheckForRunEndMs = UINT64_MAX,
       .logicallyDeleted = 0,
   };
+  if (!RS_IsMock) {
+    RedisModule_GetRandomBytes((unsigned char *)&gc->intervalJitterSeed, sizeof(gc->intervalJitterSeed));
+  }
   recordDeletes(gc, (size_t)restoredDeletes);
   prepareRunCb(gc);
 
