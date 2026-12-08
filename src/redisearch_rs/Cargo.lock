@@ -402,6 +402,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "cndict_loader"
+version = "0.0.1"
+dependencies = [
+ "miniz_oxide",
+ "proptest",
+ "thiserror",
+ "workspace_hack",
+]
+
+[[package]]
+name = "cndict_loader_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "friso",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "console"
 version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -793,6 +816,20 @@ name = "fnv_ffi"
 version = "0.0.1"
 dependencies = [
  "fnv",
+ "workspace_hack",
+]
+
+[[package]]
+name = "friso"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cndict_loader",
+ "ffi",
+ "friso",
+ "redis-module",
+ "redis_mock",
+ "redisearch_rs",
  "workspace_hack",
 ]
 
