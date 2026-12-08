@@ -1,0 +1,392 @@
+{
+  "old_commit": "24a6de0515274d444d400cf2ebcc2665c70fffc9",
+  "candidate_commit": "815319c0f806e4af8dccedcc9a0ba087de53b505",
+  "floor": 0.75,
+  "build_fingerprints": [
+    "ba7c0a91d60c0ad6934b5197da7d91f0fe9d9225756ad118e02f5bb24eae9157",
+    "fee09fb11b08bbffc8d558e358966aaf81cf9eed259bb565dbdda6101e4a4575",
+    "e8a8aa75fa90d98b2d1ce795ccce10ea34f25fc7d488ee7997fd06d9153e747e",
+    30000,
+    3,
+    6,
+    48
+  ],
+  "overall": {
+    "expected": 35280,
+    "measured": 35146,
+    "missing": 134,
+    "comparable": 35139,
+    "passes": 35079,
+    "at_or_below_floor": 60,
+    "candidate_failed": 0,
+    "unverified": 7,
+    "stock_mean_ms": 689.3705375044063,
+    "candidate_mean_ms": 655.7555371161483,
+    "mean_change_pct": -4.876187559443412,
+    "mean_cell_change_pct": -1.3998133455251183,
+    "worst_ratio": 0.5422745456623614,
+    "all_above_floor": false,
+    "attempt_status": {
+      "stock": {
+        "ok": 105417,
+        "timeout": 21
+      },
+      "candidate": {
+        "ok": 105417,
+        "timeout": 21
+      }
+    }
+  },
+  "sizes": {
+    "10000000": {
+      "expected": 17640,
+      "measured": 17640,
+      "missing": 0,
+      "comparable": 17640,
+      "passes": 17604,
+      "at_or_below_floor": 36,
+      "candidate_failed": 0,
+      "unverified": 0,
+      "stock_mean_ms": 410.65081600665155,
+      "candidate_mean_ms": 372.87614149236583,
+      "mean_change_pct": -9.198733581397256,
+      "mean_cell_change_pct": -1.8434376417848484,
+      "worst_ratio": 0.5422745456623614,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 52920
+        },
+        "candidate": {
+          "ok": 52920
+        }
+      }
+    },
+    "25000000": {
+      "expected": 17640,
+      "measured": 17506,
+      "missing": 134,
+      "comparable": 17499,
+      "passes": 17475,
+      "at_or_below_floor": 24,
+      "candidate_failed": 0,
+      "unverified": 7,
+      "stock_mean_ms": 970.3360719475398,
+      "candidate_mean_ms": 940.9142626892394,
+      "mean_change_pct": -3.0321256839652033,
+      "mean_cell_change_pct": -0.9526145006756046,
+      "worst_ratio": 0.5944638568226367,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 52497,
+          "timeout": 21
+        },
+        "candidate": {
+          "ok": 52497,
+          "timeout": 21
+        }
+      }
+    }
+  },
+  "shapes": {
+    "10000000x128": {
+      "expected": 4410,
+      "measured": 4410,
+      "missing": 0,
+      "comparable": 4410,
+      "passes": 4388,
+      "at_or_below_floor": 22,
+      "candidate_failed": 0,
+      "unverified": 0,
+      "stock_mean_ms": 267.46785034935755,
+      "candidate_mean_ms": 240.07873884399092,
+      "mean_change_pct": -10.240150907704193,
+      "mean_cell_change_pct": -2.0955628461423017,
+      "worst_ratio": 0.601898396927789,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 13230
+        },
+        "candidate": {
+          "ok": 13230
+        }
+      },
+      "worker": {
+        "n": 10000000,
+        "dim": 128,
+        "cells": 4410,
+        "build_id": "d06989623da74b16970c80d9cdf473af",
+        "redis_run_id": "07f5fa1eabb83de6e6681f4574ca55c533b2a1bb",
+        "build_seconds": 3434.69,
+        "statuses": {
+          "ok": 26460
+        },
+        "arm_control_profile": {
+          "stock": "HYBRID_BATCHES",
+          "candidate": "HYBRID_ADHOC_BF"
+        },
+        "query_seconds": 6716.09
+      }
+    },
+    "10000000x256": {
+      "expected": 4410,
+      "measured": 4410,
+      "missing": 0,
+      "comparable": 4410,
+      "passes": 4404,
+      "at_or_below_floor": 6,
+      "candidate_failed": 0,
+      "unverified": 0,
+      "stock_mean_ms": 356.41678215449735,
+      "candidate_mean_ms": 327.38018611572187,
+      "mean_change_pct": -8.146809435642366,
+      "mean_cell_change_pct": -1.08025940093224,
+      "worst_ratio": 0.6061875474563402,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 13230
+        },
+        "candidate": {
+          "ok": 13230
+        }
+      },
+      "worker": {
+        "n": 10000000,
+        "dim": 256,
+        "cells": 4410,
+        "build_id": "2363d1bd8de94120aed94be0a1f53a19",
+        "redis_run_id": "3c12e4e1c746971a2fff5db36326e3dcba89bc04",
+        "build_seconds": 3529.26,
+        "statuses": {
+          "ok": 26460
+        },
+        "arm_control_profile": {
+          "stock": "HYBRID_BATCHES",
+          "candidate": "HYBRID_ADHOC_BF"
+        },
+        "query_seconds": 9047.91
+      }
+    },
+    "10000000x512": {
+      "expected": 4410,
+      "measured": 4410,
+      "missing": 0,
+      "comparable": 4410,
+      "passes": 4405,
+      "at_or_below_floor": 5,
+      "candidate_failed": 0,
+      "unverified": 0,
+      "stock_mean_ms": 440.22885250566895,
+      "candidate_mean_ms": 392.50573038480724,
+      "mean_change_pct": -10.840525751375452,
+      "mean_cell_change_pct": -3.2613600607292597,
+      "worst_ratio": 0.6843570429683586,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 13230
+        },
+        "candidate": {
+          "ok": 13230
+        }
+      },
+      "worker": {
+        "n": 10000000,
+        "dim": 512,
+        "cells": 4410,
+        "build_id": "6964435eaa994e488ecf9409a1ddb76d",
+        "redis_run_id": "df7a46770df495029174af00e465f10975d1f7ee",
+        "build_seconds": 3753.65,
+        "statuses": {
+          "ok": 26460
+        },
+        "arm_control_profile": {
+          "stock": "HYBRID_BATCHES",
+          "candidate": "HYBRID_ADHOC_BF"
+        },
+        "query_seconds": 11018.37
+      }
+    },
+    "10000000x1024": {
+      "expected": 4410,
+      "measured": 4410,
+      "missing": 0,
+      "comparable": 4410,
+      "passes": 4407,
+      "at_or_below_floor": 3,
+      "candidate_failed": 0,
+      "unverified": 0,
+      "stock_mean_ms": 578.4897790170824,
+      "candidate_mean_ms": 531.5399106249433,
+      "mean_change_pct": -8.115937410668172,
+      "mean_cell_change_pct": -0.9365682593355921,
+      "worst_ratio": 0.5422745456623614,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 13230
+        },
+        "candidate": {
+          "ok": 13230
+        }
+      },
+      "worker": {
+        "n": 10000000,
+        "dim": 1024,
+        "cells": 4410,
+        "build_id": "dbf67e59bbf84208ac53fe3b2044e1aa",
+        "redis_run_id": "c8b26c449b9c21bffff65dbd8c0e88a53e832186",
+        "build_seconds": 3995.3,
+        "statuses": {
+          "ok": 26460
+        },
+        "arm_control_profile": {
+          "stock": "HYBRID_BATCHES",
+          "candidate": "HYBRID_ADHOC_BF"
+        },
+        "query_seconds": 14686.92
+      }
+    },
+    "25000000x128": {
+      "expected": 4410,
+      "measured": 4410,
+      "missing": 0,
+      "comparable": 4410,
+      "passes": 4403,
+      "at_or_below_floor": 7,
+      "candidate_failed": 0,
+      "unverified": 0,
+      "stock_mean_ms": 672.8502951206349,
+      "candidate_mean_ms": 650.3539601904762,
+      "mean_change_pct": -3.343438368578755,
+      "mean_cell_change_pct": -1.7488938729854877,
+      "worst_ratio": 0.7054514894594489,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 13230
+        },
+        "candidate": {
+          "ok": 13230
+        }
+      },
+      "worker": {
+        "n": 25000000,
+        "dim": 128,
+        "cells": 4410,
+        "build_id": "d06989623da74b16970c80d9cdf473af",
+        "redis_run_id": "07f5fa1eabb83de6e6681f4574ca55c533b2a1bb",
+        "build_seconds": 15861.34,
+        "statuses": {
+          "ok": 26460
+        },
+        "arm_control_profile": {},
+        "query_seconds": 17507.18
+      }
+    },
+    "25000000x256": {
+      "expected": 4410,
+      "measured": 4410,
+      "missing": 0,
+      "comparable": 4410,
+      "passes": 4405,
+      "at_or_below_floor": 5,
+      "candidate_failed": 0,
+      "unverified": 0,
+      "stock_mean_ms": 838.6594280712018,
+      "candidate_mean_ms": 838.7209199247922,
+      "mean_change_pct": 0.007332160294404311,
+      "mean_cell_change_pct": 0.212434534862031,
+      "worst_ratio": 0.5944638568226367,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 13230
+        },
+        "candidate": {
+          "ok": 13230
+        }
+      },
+      "worker": {
+        "n": 25000000,
+        "dim": 256,
+        "cells": 4410,
+        "build_id": "2363d1bd8de94120aed94be0a1f53a19",
+        "redis_run_id": "3c12e4e1c746971a2fff5db36326e3dcba89bc04",
+        "build_seconds": 15995.16,
+        "statuses": {
+          "ok": 26460
+        },
+        "arm_control_profile": {},
+        "query_seconds": 22192.99
+      }
+    },
+    "25000000x512": {
+      "expected": 4410,
+      "measured": 4410,
+      "missing": 0,
+      "comparable": 4410,
+      "passes": 4398,
+      "at_or_below_floor": 12,
+      "candidate_failed": 0,
+      "unverified": 0,
+      "stock_mean_ms": 1082.3126307578987,
+      "candidate_mean_ms": 1063.8189774306122,
+      "mean_change_pct": -1.7087163913384384,
+      "mean_cell_change_pct": -1.7651654180851044,
+      "worst_ratio": 0.6042545818320616,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 13230
+        },
+        "candidate": {
+          "ok": 13230
+        }
+      },
+      "worker": {
+        "n": 25000000,
+        "dim": 512,
+        "cells": 4410,
+        "build_id": "6964435eaa994e488ecf9409a1ddb76d",
+        "redis_run_id": "df7a46770df495029174af00e465f10975d1f7ee",
+        "build_seconds": 16578.32,
+        "statuses": {
+          "ok": 26460
+        },
+        "arm_control_profile": {},
+        "query_seconds": 28394.56
+      }
+    },
+    "25000000x1024": {
+      "expected": 4410,
+      "measured": 4276,
+      "missing": 134,
+      "comparable": 4269,
+      "passes": 4269,
+      "at_or_below_floor": 0,
+      "candidate_failed": 0,
+      "unverified": 7,
+      "stock_mean_ms": 1297.9982061587414,
+      "candidate_mean_ms": 1219.675982905052,
+      "mean_change_pct": -6.034077927231807,
+      "mean_cell_change_pct": -0.49417567871694806,
+      "worst_ratio": 0.7612287250280562,
+      "all_above_floor": false,
+      "attempt_status": {
+        "stock": {
+          "ok": 12807,
+          "timeout": 21
+        },
+        "candidate": {
+          "ok": 12807,
+          "timeout": 21
+        }
+      },
+      "worker": null
+    }
+  }
+}
