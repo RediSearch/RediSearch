@@ -1980,6 +1980,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   size_t dummy2;
   int rc = AC_OK;
   ACArgSpec *errarg = NULL;
+  bool hasDocTable = false;
   ACArgSpec flex_argopts[] = {
     {.name = "ON", .target = &options->rule.type, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = "PREFIX", .target = &options->prefixes, .type = AC_ARGTYPE_SUBARGS},
@@ -2014,7 +2015,30 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {.name = NULL}
   };
   ACArgSpec *argopts = flex ? flex_argopts : non_flex_argopts;
-  rc = AC_ParseArgSpec(ac, argopts, &errarg);
+  while ((rc = AC_ParseArgSpec(ac, argopts, &errarg)) == AC_ERR_ENOENT &&
+         AC_AdvanceIfMatch(ac, "DOCTABLE")) {
+    if (!flex) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE requires a Flex index");
+      return REDISMODULE_ERR;
+    }
+    if (hasDocTable) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE may only be specified once");
+      return REDISMODULE_ERR;
+    }
+    hasDocTable = true;
+    const char *mode;
+    size_t modeLen;
+    if (AC_GetString(ac, &mode, &modeLen, 0) != AC_OK) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK or RAM_SLIM");
+      return REDISMODULE_ERR;
+    }
+    if (modeLen == sizeof("RAM_SLIM") - 1 && !strncasecmp(mode, "RAM_SLIM", modeLen)) {
+      options->flags |= Index_DiskDocTableRamSlim;
+    } else if (modeLen != sizeof("DISK") - 1 || strncasecmp(mode, "DISK", modeLen)) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK or RAM_SLIM");
+      return REDISMODULE_ERR;
+    }
+  }
   if (rc == AC_ERR_ENOENT && flex) {
     const char *arg;
     AC_GetString(ac, &arg, NULL, AC_F_NOADVANCE);
@@ -3642,6 +3666,9 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   RedisModule_Free(rawName);
 
   flags = (IndexFlags)LoadUnsigned_IOError(rdb, goto cleanup_name);
+  if (encver < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION) {
+    flags &= ~Index_DiskDocTableRamSlim;
+  }
   if (flags & Index_StoreNumeric) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Invalid index storage flags");
     goto cleanup_name;

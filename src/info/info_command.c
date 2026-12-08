@@ -78,6 +78,9 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
   RedisModule_ReplyKV_Map(reply, "index_definition"); // index_definition
 
   REPLY_KVSTR("key_type", DocumentType_ToString(rule->type));
+  if (sp->flags & Index_DiskDocTableRamSlim) {
+    REPLY_KVSTR("doc_table_storage", "RAM_SLIM");
+  }
 
   int num_prefixes = array_len(rule->prefixes);
   if (num_prefixes) {

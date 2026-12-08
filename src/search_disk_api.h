@@ -192,6 +192,7 @@ typedef struct SearchDiskResourceConfig {
   size_t memoryLimitBytes;
   size_t maxMemoryPercentage;
   size_t sstReaderPoolSize;
+  size_t docMetadataMaxBytes;
 } SearchDiskResourceConfig;
 
 /** A schema field borrowed by the index-open APIs. */
