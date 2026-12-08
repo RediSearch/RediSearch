@@ -150,6 +150,17 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "src/byte_offsets.h",
+        fns: &[
+            "LoadByteOffsets",
+            "RSByteOffsets_Free",
+            "RSByteOffset_Iterate",
+            "RSByteOffsetIterator_Next",
+        ],
+        types: &["RSByteOffsetIterator"],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/config.h",
         fns: &[],
         types: &[],

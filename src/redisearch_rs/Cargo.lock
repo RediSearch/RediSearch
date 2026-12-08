@@ -177,6 +177,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "byte_offsets"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "thiserror",
+ "varint",
+ "workspace_hack",
+]
+
+[[package]]
+name = "byte_offsets_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "byte_offsets",
+ "criterion",
+ "ffi",
+ "libc",
+ "redis_mock",
+ "redisearch_rs",
+ "varint",
+ "workspace_hack",
+]
+
+[[package]]
 name = "bytecount"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

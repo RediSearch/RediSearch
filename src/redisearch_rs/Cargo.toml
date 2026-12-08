@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "build_utils",
+    "byte_offsets",
+    "byte_offsets_bencher",
     "c_entrypoint/*",
     "c_wrappers/*",
     "deleted_docs",
@@ -131,6 +133,7 @@ publish = false
 [workspace.dependencies]
 buffer = { path = "./c_wrappers/buffer" }
 build_utils = { path = "./build_utils" }
+byte_offsets = { path = "./byte_offsets" }
 c_ffi_utils = { path = "./c_entrypoint/c_ffi_utils" }
 c_trie = { path = "./c_wrappers/c_trie" }
 document = { path = "./document" }
