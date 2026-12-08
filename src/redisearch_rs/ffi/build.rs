@@ -140,9 +140,14 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "deps/rmutil/args.h",
-        fns: &["AC_GetStringNC"],
-        types: &["ArgsCursor", "ACType"],
-        vars: &[],
+        fns: &[
+            "AC_GetStringNC",
+            "AC_GetString",
+            "AC_GetDouble",
+            "AC_Advance",
+        ],
+        types: &["ArgsCursor", "ACType", "ACStatus"],
+        vars: &["AC_F_NOADVANCE"],
     },
     HeaderAllowlist {
         path: "deps/snowball/include/libstemmer.h",
@@ -217,17 +222,6 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/forward_index.h",
         fns: &["InvertedIndex_WriteForwardIndexEntry"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
-        path: "src/geo_index.h",
-        fns: &[
-            "GeoFilter_Free",
-            "GeoFilter_Validate",
-            "NewGeoFilter",
-            "isWithinRadius",
-        ],
         types: &[],
         vars: &[],
     },
@@ -703,7 +697,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // (`BM25_STD_SCORER_NAME`, `DEFAULT_EXPANDER_NAME`, ...), whose single source
     // of truth is the Rust `query_types` crate.
     "query_types.h",
-    // `geo_index.h` includes `geo_ffi.h` for the Rust geo function declarations.
+    // `search_options.h` uses the generated GEO filter layouts.
     "geo_ffi.h",
     // `src/field_spec.h`, `src/info/index_error.h`, and `src/util/timeout.h`
     // contain `static inline` functions calling `QueryError_GetDisplayableError`

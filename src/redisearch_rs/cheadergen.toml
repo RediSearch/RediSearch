@@ -86,6 +86,12 @@ typedef uint64_t t_fieldMask;
 
 [header.field]
 
+[header.geo_ffi]
+includes = ["rmutil/args.h"]
+after_includes = """
+typedef struct FieldSpec FieldSpec;
+"""
+
 [header.language]
 # Hand-written because cheadergen cannot export an enum-typed constant. It must name
 # the same language as `#[default]` on `Language`, which `RSLanguage_Find(NULL, _)` returns.
