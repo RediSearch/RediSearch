@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "tokenize.h"
+#include "tokenize_cn.h"
 #include "toksep.h"
 #include "config.h"
 #include "friso/friso.h"
@@ -242,6 +242,7 @@ RSTokenizer *NewChineseTokenizer(Stemmer *stemmer, StopWordList *stopwords, uint
   cnTokenizer *tokenizer = rm_calloc(1, sizeof(*tokenizer));
   tokenizer->fTask = friso_new_task();
   maybeFrisoInit();
+  tokenizer->base.backend = TokenizerBackend_Chinese;
   tokenizer->base.ctx.options = opts;
   tokenizer->base.ctx.stopwords = stopwords;
   tokenizer->base.Start = cnTokenizer_Start;
