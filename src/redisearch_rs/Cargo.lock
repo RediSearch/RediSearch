@@ -1661,6 +1661,8 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "cheadergen",
+ "ffi",
+ "field",
  "index_result",
  "inverted_index",
  "itertools 0.15.0",
@@ -1673,6 +1675,7 @@ dependencies = [
  "rqe_iterator_type",
  "rqe_iterators",
  "rqe_iterators_test_utils",
+ "slots_tracker",
  "top_k",
  "workspace_hack",
 ]
@@ -2692,6 +2695,7 @@ dependencies = [
  "rlookup",
  "rqe_core",
  "rqe_iterators",
+ "slots_tracker",
  "stopwords_ffi",
  "ttl_table",
  "varint_ffi",
