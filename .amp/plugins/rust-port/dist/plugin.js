@@ -14662,13 +14662,16 @@ const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].c
  * that stage merged, the claim checked that the base carries its merge instead.
  */
 function isAdmitted(job, stage) {
+    // A merged stage is final: no amendment can change what the base branch already carries.
+    if (job.merged?.[stage])
+        return true;
     const admission = job.admitted[stage];
     const prev = previousStage(job, stage);
     if (admission?.plan !== stagePlanHash(job, stage))
         return false;
     return (!prev ||
         (isAdmitted(job, prev) &&
-            (admission.base === job.admitted[prev].candidate || !!job.merged?.[prev])));
+            (!!job.merged?.[prev] || admission.base === job.admitted[prev].candidate)));
 }
 /** The latest assessment of exactly this stage, candidate, base and plan. */
 const evidenceFor = (state, stage, o) => state.evidence.findLast((e) => e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan);
@@ -15092,7 +15095,7 @@ function github(o) {
             }
             return readFeedback(ci, data, stage, number, posted, head);
         },
-        /** An existing PR keeps its base: GitHub refuses to change it within a stack. */
+        /** An existing PR keeps its base unless its stage's base moved, as when the stage before it merged. */
         async publish(o) {
             const octokit = await api();
             const fetched = o.existing
@@ -15122,8 +15125,17 @@ function github(o) {
             const head = `${owner}:${o.branch}`;
             // A PR created before the plugin could record it, say by a run that died, is adopted.
             const open = current ?? (await octokit.rest.pulls.list({ owner, repo, state: 'open', head })).data[0];
+            // An existing PR is retargeted only when its stage's base moved, as when the stage before
+            // it merged; GitHub may refuse that within a stack, which then needs a human.
+            const retarget = open?.state === 'open' && open.base.ref !== o.base ? { base: o.base } : {};
             const { data: pr } = open
-                ? await octokit.rest.pulls.update({ ...fields, pull_number: open.number })
+                ? await octokit.rest.pulls
+                    .update({ ...fields, ...retarget, pull_number: open.number })
+                    .catch((error) => {
+                    if (!('base' in retarget))
+                        throw error;
+                    throw new Error(`PR #${open.number} could not be moved from ${open.base.ref} onto ${o.base}; retarget it by hand and claim again: ${error}`);
+                })
                 : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
             return { number: pr.number, url: pr.html_url, head: o.candidate };
         },
@@ -20670,14 +20682,14 @@ function engine(o) {
             return portBase;
         if (!isAdmitted(state.job, prev))
             throw new Error(`Get ${prev} admitted before ${stage}`);
-        const base = admitted[prev].candidate;
-        if (await descends(candidate, base))
+        const base = admitted[prev]?.candidate;
+        if (base && (await descends(candidate, base)))
             return base;
         // A squash or rebase merge brings the admitted revision in as another commit; the stage then
         // stands on the base branch that carries it.
         if (await mergedInto(state, prev, portBase))
             return portBase;
-        throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base}, nor from a merge of its PR into ${state.job.plan.baseBranch}`);
+        throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base ?? state.job.merged?.[prev]?.commit}, nor from a merge of its PR into ${state.job.plan.baseBranch}`);
     }
     const descends = async (revision, ancestor) => (await vcs.mergeBase(ancestor, revision).catch(() => '')) === ancestor;
     /**
@@ -21104,6 +21116,8 @@ function engine(o) {
             const adopted = { stage, head: pull.head, replaced: pr.head, at, by };
             state.job.adopted = [...(state.job.adopted ?? []), adopted];
             pr.head = pull.head;
+            // The PR now carries unassessed code, so the stage, and those built on it, need a claim.
+            delete state.job.admitted[stage];
             await save(state);
             await host
                 .sendMessage(state.job.owner, `${prefix} ${by} adopted ${pull.head}, pushed to PR #${pr.number} outside the plugin, as the ${stage} PR's head. It is not admitted: claim ${stage} again.`)

@@ -362,7 +362,7 @@ test('a stage rebased onto the squash merge of the admitted one before it keeps 
   assert.equal(await port.adopt('b', 'op@example.com'), rebased);
   await assert.rejects(port.adopt('a', 'op@example.com'), /PR #1 merged/);
   assert.equal((await state()).job.prs.b!.head, rebased);
-  assert.equal((await state()).job.admitted.b!.candidate, b, 'adopting admits nothing');
+  assert.equal((await state()).job.admitted.b, undefined, 'the adopted head must be claimed');
   assert.match(sent.at(-1)!.message, /adopted .* It is not admitted: claim b again/);
   const asked = sent.length;
   assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
@@ -385,6 +385,12 @@ test('a stage rebased onto the squash merge of the admitted one before it keeps 
   const grows = await sh(['rev-parse', 'HEAD']);
   await assert.rejects(run('claim', { stage: 'b', revision: grows }), /this fix adds code/);
   await assert.rejects(run('claim', { stage: 'a', revision: grows }), /a merged as PR #1/);
+
+  // An amendment invalidates b but cannot strand it behind the merged a.
+  const { stages: _, ...header } = plan;
+  await run('amend', { reason: 'Amend the structure', header: { ...header, structure: 'new' } });
+  await sh(['checkout', '-q', rebased]);
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
 });
 
 async function bothClaimed() {

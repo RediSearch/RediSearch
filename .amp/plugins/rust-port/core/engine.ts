@@ -666,13 +666,13 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const prev = previousStage(state.job, stage);
     if (!prev) return portBase;
     if (!isAdmitted(state.job, prev)) throw new Error(`Get ${prev} admitted before ${stage}`);
-    const base = admitted[prev]!.candidate;
-    if (await descends(candidate, base)) return base;
+    const base = admitted[prev]?.candidate;
+    if (base && (await descends(candidate, base))) return base;
     // A squash or rebase merge brings the admitted revision in as another commit; the stage then
     // stands on the base branch that carries it.
     if (await mergedInto(state, prev, portBase)) return portBase;
     throw new Error(
-      `${candidate} does not descend from the admitted ${prev} revision ${base}, nor from a merge of its PR into ${state.job.plan.baseBranch}`,
+      `${candidate} does not descend from the admitted ${prev} revision ${base ?? state.job.merged?.[prev]?.commit}, nor from a merge of its PR into ${state.job.plan.baseBranch}`,
     );
   }
 
@@ -1137,6 +1137,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         const adopted = { stage, head: pull.head, replaced: pr.head, at, by };
         state.job.adopted = [...(state.job.adopted ?? []), adopted];
         pr.head = pull.head;
+        // The PR now carries unassessed code, so the stage, and those built on it, need a claim.
+        delete state.job.admitted[stage];
         await save(state);
         await host
           .sendMessage(

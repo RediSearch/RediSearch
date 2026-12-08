@@ -276,13 +276,15 @@ export const unchanged = (job: Job, stage: Stage): boolean =>
  * that stage merged, the claim checked that the base carries its merge instead.
  */
 export function isAdmitted(job: Job, stage: Stage): boolean {
+  // A merged stage is final: no amendment can change what the base branch already carries.
+  if (job.merged?.[stage]) return true;
   const admission = job.admitted[stage];
   const prev = previousStage(job, stage);
   if (admission?.plan !== stagePlanHash(job, stage)) return false;
   return (
     !prev ||
     (isAdmitted(job, prev) &&
-      (admission.base === job.admitted[prev]!.candidate || !!job.merged?.[prev]))
+      (!!job.merged?.[prev] || admission.base === job.admitted[prev]!.candidate))
   );
 }
 
