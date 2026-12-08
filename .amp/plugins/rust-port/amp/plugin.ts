@@ -357,6 +357,48 @@ export default async function (amp: PluginAPI) {
   });
 
   command(
+    'grant-size',
+    'Grant size budget',
+    'Operator-only allowance of more tokens before size pressure',
+    async (ctx) => {
+      const summary = await port.sizeSummary();
+      if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+      const tokens = Number(
+        await ctx.ui.input({
+          title: 'Raise every size limit by how many tokens?',
+          helpText: summary,
+          requireHuman: true,
+        }),
+      );
+      if (Number.isInteger(tokens) && tokens > 0)
+        await port.grantSize(tokens, amp.system.user?.email ?? 'unknown');
+    },
+  );
+
+  command(
+    'waive-floor',
+    'Waive the growth floor',
+    'Operator-only: let one refused revision of a reviewed stage grow',
+    async (ctx) => {
+      const refusal = await port.floorRefusal();
+      if (!refusal) return ctx.ui.notify('No claim was refused by the growth floor');
+      const WAIVE = `Waive it for ${refusal.stage} at ${refusal.candidate.slice(0, 10)}`;
+      const choice = await ctx.ui.select({
+        title: 'Waive the growth floor?',
+        message: refusal.details,
+        options: [WAIVE, 'Keep the floor'],
+        requireHuman: true,
+      });
+      if (choice === WAIVE)
+        await port.waiveFloor(
+          refusal.stage,
+          refusal.candidate,
+          amp.system.user?.email ?? 'unknown',
+        );
+    },
+  );
+
+  command(
     'settle',
     'Settle a disputed finding',
     'Operator-only ruling on a no-change a reviewer rejected or could not judge',

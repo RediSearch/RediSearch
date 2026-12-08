@@ -41,9 +41,26 @@ export interface Job<X = {}> {
   plan: Plan<X>;
   /** Hash of the last successfully reviewed plan; empty until the first review completes. */
   planHash: string;
-  /** Frozen before the first stage; amendments cannot buy more room. */
+  /** Frozen before the first stage; amendments cannot buy more room, only {@link sizeGrants}. */
   sourceTokens: number;
-  pressure?: { band: Band; repeats: number };
+  /** Tokens operators added to every size limit. */
+  sizeGrants: { tokens: number; at: string; by: string }[];
+  /**
+   * Revisions operators let grow past their reviewed stage's floor, once each. `applied` is set
+   * when the waived revision is admitted: its size becomes the stage's floor, lowered only by
+   * reviews from the `evidence` count on.
+   */
+  floorWaivers: {
+    stage: Stage;
+    candidate: string;
+    at: string;
+    by: string;
+    applied?: { tokens: number; evidence: number };
+  }[];
+  /** The last claim the floor refused, which an operator may waive. */
+  floorRefusal?: { stage: Stage; candidate: string; tokens: number; floor: number };
+  /** The size band of the last measured claim, refused or not, and how often it repeated. */
+  pressure?: { band: Band; repeats: number; stage: Stage; tokens: number };
   started: string;
   admitted: Partial<Record<Stage, { candidate: string; base: string; plan: string }>>;
   prs: Partial<Record<Stage, PR>>;
@@ -79,6 +96,8 @@ export interface Evidence {
   /** Number of amendments the reviewers had seen for this assessment. */
   amendments?: number;
   tokens: number;
+  /** The stage's own growth over its base, which its growth floor bounds. */
+  stageTokens?: number;
 }
 
 /** A file in the workspace, a line of it, or a test it names, as evidence the plugin checks. */
@@ -200,13 +219,16 @@ export function hash(...parts: unknown[]): string {
 export function newState<X extends object>(owner: string, plan: Plan<X>): State<X> {
   const job: Job<X> = {
     ...{ owner, plan, planHash: '', started: new Date().toISOString() },
-    sourceTokens: 0,
+    ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [] },
     ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
   };
   return { job, evidence: [], findings: {} };
 }
 
 export const budget = (job: Job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
+
+/** Tokens operators granted on top of the size allowance. */
+export const sizeGranted = (job: Job) => job.sizeGrants.reduce((sum, g) => sum + g.tokens, 0);
 
 /** Why the job may not go on without a human, if it may not. */
 export function stopReason(job: Job): string | undefined {
@@ -266,6 +288,30 @@ export const passed = (evidence: Evidence) => evidence.checks.every((c) => !c.pr
 /** The stage's reviewed evidence, including before amendments, oldest first. */
 export const reviewedEvidence = (state: State, stage: Stage) =>
   state.evidence.filter((e) => e.stage === stage && e.reviewers.length);
+
+/** The operator's waiver that still lets `candidate` of `stage` past its floor, if any. */
+export const pendingWaiver = (job: Job, stage: Stage, candidate: string) =>
+  job.floorWaivers.find((w) => w.stage === stage && w.candidate === candidate && !w.applied);
+
+/**
+ * The most tokens a reviewed stage's own diff may grow to: the size of its last admitted waived
+ * revision, lowered by every review since, or before any, its smallest reviewed size; unbounded
+ * before its first review. Being the stage's own, it holds whatever happens to the stages before
+ * it. Evidence measured only for the whole port counts with that size.
+ */
+export function growthFloor(state: State, stage: Stage): number {
+  const applied = state.job.floorWaivers
+    .flatMap((w) => (w.stage === stage && w.applied ? [w.applied] : []))
+    .sort((a, b) => a.evidence - b.evidence)
+    .at(-1);
+  const since = state.evidence.slice(applied?.evidence ?? 0);
+  return Math.min(
+    applied?.tokens ?? Infinity,
+    ...since
+      .filter((e) => e.stage === stage && e.reviewers.length)
+      .map((e) => e.stageTokens ?? e.tokens),
+  );
+}
 
 /**
  * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
