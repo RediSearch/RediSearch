@@ -79,11 +79,12 @@ fi
     return True
 
 
-def publish(logs, stream, console, previous):
+def publish(logs, stream, console, previous, coverage):
     # GetConsoleOutput returns overlapping snapshots capped at 64 KiB. Keep only
     # this snapshot's IDs for deduplication, and advance them after a successful write.
     current = set()
     events = []
+    observed = set()
     for line in console.splitlines():
         if not line.startswith(PREFIX):
             continue
@@ -97,6 +98,14 @@ def publish(logs, stream, console, previous):
                 continue
         except (ValueError, KeyError, TypeError):
             continue
+        source, text = record["source"], record["message"]
+        if source in ("sshd", "kernel") and (record.get("kind") == "event" or
+                text == "journal readable; observed a current-boot record"):
+            observed.add(source)
+        if source == "redis":
+            for port in ("20000", "20001"):
+                if text.startswith(f"port={port} "):
+                    observed.add(f"redis:{port}")
         if event_id not in current and event_id not in previous:
             events.append({"timestamp": record["ts"], "message": message})
         current.add(event_id)
@@ -107,6 +116,7 @@ def publish(logs, stream, console, previous):
             raise ValueError(f"CloudWatch rejected diagnostic events: {result['rejectedLogEventsInfo']}")
         if not previous:
             print(f"Published diagnostic records to {GROUP} / {stream}", flush=True)
+    coverage.update(observed)
     return current
 
 
@@ -124,7 +134,7 @@ def collect(args, work):
     stream = None
     installed = False
     previous = set()
-    received = False
+    coverage = set()
     deadline = None
 
     def finish(signum, frame):
@@ -149,13 +159,13 @@ def collect(args, work):
                 console = ec2.get_console_output(InstanceId=ident, Latest=True).get("Output") or ""
                 if not installed and deadline is None:
                     installed = install(host, console, key, work, eic)
-                previous = publish(logs, stream, console, previous)
-                received = received or bool(previous)
+                previous = publish(logs, stream, console, previous, coverage)
         except (ClientError, BotoCoreError, subprocess.SubprocessError, OSError) as error:
             print(f"Benchmark diagnostic retry: {error}", flush=True)
         time.sleep(POLL_SECONDS)
-    if not received:
-        print("::warning::No benchmark diagnostic records reached CloudWatch during this job", flush=True)
+    missing = {"sshd", "kernel", "redis:20000", "redis:20001"} - coverage
+    if missing:
+        print("::warning::Missing confirmed CloudWatch coverage for " + ", ".join(sorted(missing)), flush=True)
 
 
 if __name__ == "__main__":
