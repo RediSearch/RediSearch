@@ -28,10 +28,12 @@ typedef struct DiskGC {
   WeakRef index;
   // Time the collector was created or the most recent compaction attempt ended.
   RS_Atomic(uint64_t) lastRunEndMs;
+  // Immutable random seed used to spread interval deadlines across indexes.
+  unsigned intervalJitterSeed;
   // Main-thread timer state. Allows one quick check for an overdue run.
   uint64_t overdueCheckForRunEndMs;
   // Configuration captured on the main thread before dispatch.
-  size_t runIntervalSec;
+  uint64_t runIntervalMs;
   size_t cleanThreshold;
   size_t cleanRatioPpm;
   // Committed document inserts, updates, and deletes awaiting a successful postings pass.

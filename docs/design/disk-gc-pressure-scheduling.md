@@ -26,9 +26,9 @@ of those keys to the corresponding THREAD settings to tune the disk collector.
 
 Unset settings use the module's Flex defaults.
 
-The main thread captures the settings when it queues a pass. A runtime update
-applies to the next pass queued and does not re-arm an existing timer.
-Queueing, pause windows and execution can delay reclamation.
+The main thread captures the settings when it queues a pass. It also reads
+the live interval whenever it arms a timer. An already armed timer keeps its
+scheduled time. Queueing, pause windows and execution can delay reclamation.
 
 ## Triggers
 
@@ -38,7 +38,7 @@ The first matching rule admits the pass.
 
 | Signal | Condition |
 | --- | --- |
-| Interval | The configured interval has elapsed since the last compaction attempt ended, or since the collector was created. |
+| Interval | The deadline has elapsed since the last compaction attempt ended, or since the collector was created. An index can qualify before the configured interval by a fixed random offset of up to 10% of the interval, capped at ten seconds. |
 | Document changes | The change count is nonzero and meets both thresholds. The ratio threshold is the live document count multiplied by the configured ratio and rounded down. |
 | L0 pressure | Any one column family compacted by the GC pass has reached the backend file threshold. |
 

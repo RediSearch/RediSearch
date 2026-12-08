@@ -9,6 +9,7 @@
 #include "disk_gc.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <time.h>
 #include <stdbool.h>
@@ -109,6 +110,12 @@ static uint64_t elapsedSinceRunMs(const DiskGC *gc) {
   return monotonicMs() - lastRunEndMs;
 }
 
+static uint64_t runIntervalMs(const DiskGC *gc, size_t intervalSec) {
+  const uint64_t intervalMs = GC_IntervalSecToMs(intervalSec);
+  const uint64_t jitterLimitMs = MIN(intervalMs / 10, DISK_GC_CHECK_INTERVAL_MS);
+  return intervalMs - gc->intervalJitterSeed % (jitterLimitMs + 1);
+}
+
 static bool periodicCb(void *privdata, GCForcedRun *forced) {
   DiskGC *gc = privdata;
   StrongRef spec_ref = IndexSpecRef_Promote(gc->index);
@@ -137,7 +144,7 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   DiskGCAdmission admission = forced ? DISK_GC_FORCED : DISK_GC_WAIT;
   if (can_run && !forced) {
     const uint64_t elapsedMs = elapsedSinceRunMs(gc);
-    if (elapsedMs >= (uint64_t)GC_IntervalSecToMs(gc->runIntervalSec)) {
+    if (elapsedMs >= gc->runIntervalMs) {
       admission = DISK_GC_INTERVAL;
     } else if (numChanges &&
                GC_MeetsCleanThreshold(sp, numChanges, gc->cleanThreshold, gc->cleanRatioPpm)) {
@@ -278,19 +285,18 @@ static void getStatsCb(void *gcCtx, InfoGCStats *out) {
 static void prepareRunCb(void *gcCtx) {
   DiskGC *gc = gcCtx;
   const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-  gc->runIntervalSec = settings->threadGcRunIntervalSec;
+  gc->runIntervalMs = runIntervalMs(gc, settings->threadGcRunIntervalSec);
   gc->cleanThreshold = settings->threadGcCleanThreshold;
   gc->cleanRatioPpm = settings->gcCleanRatioPpm;
   const uint64_t lastRunEndMs = atomic_load_explicit(&gc->lastRunEndMs, memory_order_relaxed);
   const uint64_t elapsedMs = monotonicMs() - lastRunEndMs;
-  gc->overdueCheckForRunEndMs =
-      elapsedMs >= (uint64_t)GC_IntervalSecToMs(gc->runIntervalSec) ? lastRunEndMs : UINT64_MAX;
+  gc->overdueCheckForRunEndMs = elapsedMs >= gc->runIntervalMs ? lastRunEndMs : UINT64_MAX;
 }
 
 static long long getIntervalMsCb(void *gcCtx) {
   const DiskGC *gc = gcCtx;
   const uint64_t intervalMs =
-      GC_IntervalSecToMs(RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec);
+      runIntervalMs(gc, RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec);
   const uint64_t lastRunEndMs = atomic_load_explicit(&gc->lastRunEndMs, memory_order_relaxed);
   const uint64_t elapsedMs = monotonicMs() - lastRunEndMs;
   const long long checkMs = GC_JitterIntervalMs(DISK_GC_CHECK_INTERVAL_MS);
@@ -316,6 +322,7 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   *gc = (DiskGC){
       .index = StrongRef_Demote(spec_ref),
       .lastRunEndMs = monotonicMs(),
+      .intervalJitterSeed = (unsigned)rand(),
       .overdueCheckForRunEndMs = UINT64_MAX,
       .logicallyDeleted = 0,
   };

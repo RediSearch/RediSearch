@@ -989,6 +989,7 @@ TEST(GCTimerPeriod, OnlyForkAddsJitterToTheSuppliedDelay) {
   EXPECT_EQ(range(disk), std::make_pair(intervalMs, intervalMs));
 
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Fork;
+  EXPECT_EQ(range(disk), std::make_pair(intervalMs, intervalMs));
   auto [forkLo, forkHi] = range(inMemory);
   EXPECT_GE(forkLo, intervalMs);
   EXPECT_LT(forkHi, 2 * intervalMs);

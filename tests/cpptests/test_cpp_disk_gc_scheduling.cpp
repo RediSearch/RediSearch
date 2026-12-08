@@ -200,6 +200,24 @@ TEST_F(DiskGCSchedulingTest, IntervalIsCapturedWhenThePassIsQueued) {
   EXPECT_EQ(runs, 1u);
 }
 
+TEST_F(DiskGCSchedulingTest, IntervalDeadlinesSpreadCollectorsStartedTogether) {
+  settings().threadGcRunIntervalSec = 4;
+  GCCallbacks otherCallbacks{};
+  DiskGC* other = DiskGC_Create(ref, &otherCallbacks);
+  gc->intervalJitterSeed = 0;
+  other->intervalJitterSeed = 400;
+  advanceSinceRun(1000);
+  other->lastRunEndMs.store(gc->lastRunEndMs.load());
+
+  const long long later = callbacks.getIntervalMs(gc);
+  const long long earlier = otherCallbacks.getIntervalMs(other);
+  otherCallbacks.onTerm(other);
+
+  EXPECT_GT(earlier, 1);
+  EXPECT_LT(earlier, later);
+  EXPECT_LE(later, 3000);
+}
+
 TEST_F(DiskGCSchedulingTest, ChangeAndIntervalTriggersWorkWithoutL0Pressure) {
   check();
   EXPECT_EQ(runs, 0u);
