@@ -417,6 +417,18 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "criterion",
+ "friso",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "cndict_loader_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cndict_loader_ffi",
  "ffi",
  "friso",
  "redis_mock",
@@ -2354,6 +2366,7 @@ name = "redisearch_rs"
 version = "0.0.1"
 dependencies = [
  "buffer",
+ "cndict_loader_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
  "fnv_ffi",
@@ -2744,6 +2757,7 @@ name = "rqe_wildcard"
 version = "0.0.1"
 dependencies = [
  "build_utils",
+ "cndict_loader_ffi",
  "criterion",
  "deleted_docs_ffi",
  "doc_key_map_ffi",

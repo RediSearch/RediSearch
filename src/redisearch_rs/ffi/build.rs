@@ -56,12 +56,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &[],
         vars: &[],
     },
-    HeaderAllowlist {
-        path: "src/cndict_loader.h",
-        fns: &["ChineseDictLoad"],
-        types: &[],
-        vars: &[],
-    },
     // `c_entrypoint/tokenize_ffi`: pools of reusable tokenizers.
     HeaderAllowlist {
         path: "src/util/mempool/mempool.h",

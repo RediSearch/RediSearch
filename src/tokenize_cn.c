@@ -15,7 +15,8 @@
 #include "toksep.h"
 #include "config.h"
 #include "friso/friso.h"
-#include "cndict_loader.h"
+#include "cndict_loader_ffi.h"
+#include "cndict/cndict_data.h"
 #include "util/minmax.h"
 #include "rmutil/rm_assert.h"
 #include "rmalloc.h"
@@ -51,7 +52,8 @@ static void maybeFrisoInit() {
     }
   } else {
     friso_dic_t dic = friso_dic_new();
-    ChineseDictLoad(dic);
+    int status = ChineseDictLoad(dic);
+    RS_LOG_ASSERT_ALWAYS(status == 0, "Failed to load the compiled Chinese dictionary");
     ChineseDictConfigure(friso_g, config_g);
     friso_set_dic(friso_g, dic);
   }
