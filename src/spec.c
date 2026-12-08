@@ -1323,17 +1323,14 @@ static bool validateJsonFieldPath(const IndexSpec *sp, const FieldSpec *fs, Quer
   return false;
 }
 
-// Admission rules of a FLAT vector field on a disk index. The element type and the single-value
-// rule match the disk HNSW gate in parseVectorField_hnsw.
+// Admission rules of a FLAT vector field on a disk index. The element types match disk HNSW's
+// (FLOAT64 stays behind the disk FLOAT64 config, see validateDiskFloat64Admission), and
+// multi-value vectors are accepted.
 static int parseVectorField_validate_disk_flat(const BFParams *bfParams, QueryError *status) {
-  if (bfParams->type != VecSimType_FLOAT32 && bfParams->type != VecSimType_FLOAT16) {
+  if (bfParams->type != VecSimType_FLOAT32 && bfParams->type != VecSimType_FLOAT16 &&
+      bfParams->type != VecSimType_FLOAT64) {
     QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
       "Disk FLAT index does not support %s vector type", VecSimType_ToString(bfParams->type));
-    return 0;
-  }
-  if (bfParams->multi) {
-    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-      "Disk index does not support multi-value vectors");
     return 0;
   }
   return 1;
@@ -1378,8 +1375,8 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
     fs->vectorOpts.vecSimParams.algoParams.bfParams.blockSize = 0;
     fs->vectorOpts.vecSimParams.algoParams.bfParams.multi = multi;
     result = parseVectorField_flat(fs, &fs->vectorOpts.vecSimParams, ac, status);
-    // The disk FLAT index stores FP32 and FP16 single-value vectors. It takes no COMPRESSION or
-    // RERANK, which parseVectorField_flat already rejects as unknown FLAT parameters.
+    // The disk FLAT index stores FP32, FP16 and FP64 vectors, single or multi-value. It takes no
+    // COMPRESSION or RERANK, which parseVectorField_flat already rejects as unknown FLAT parameters.
     if (result && isSpecOnDiskForValidation(sp)) {
       result = parseVectorField_validate_disk_flat(&fs->vectorOpts.vecSimParams.algoParams.bfParams,
                                                    status);
@@ -1726,15 +1723,18 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
   if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
     return 1;
   }
-  // Only a tiered (HNSW) field has a primary index to read below. A disk FLAT field's parameters
-  // are not tiered, and parseVectorField_validate_disk_flat has already refused FP64 for it.
-  if (fs->vectorOpts.vecSimParams.algo != VecSimAlgo_TIERED) {
+  // The element type is in the primary HNSW index of a tiered field, and in the parameters of a
+  // FLAT field, which are not tiered.
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  VecSimType type;
+  if (params->algo == VecSimAlgo_TIERED) {
+    type = params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.type;
+  } else if (params->algo == VecSimAlgo_BF) {
+    type = params->algoParams.bfParams.type;
+  } else {
     return 1;
   }
-
-  const VecSimParams *primary =
-      fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
-  if (primary->algoParams.hnswParams.type != VecSimType_FLOAT64) {
+  if (type != VecSimType_FLOAT64) {
     return 1;
   }
 

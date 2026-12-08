@@ -1328,8 +1328,9 @@ def test_ram_float64_ignores_disk_admission(env):
 @skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_disk_flat_create_validation(env):
-    """FLAT is accepted on a disk index for FP32 and FP16, and nothing else about it changes."""
-    for data_type in ('FLOAT32', 'FLOAT16'):
+    """FLAT is accepted on a disk index for FP32 and FP16, and for FP64 once it is enabled."""
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    for data_type in ('FLOAT32', 'FLOAT16', 'FLOAT64'):
         for metric in ('L2', 'IP', 'COSINE'):
             params = ['TYPE', data_type, 'DIM', 4, 'DISTANCE_METRIC', metric]
             env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
@@ -1337,7 +1338,7 @@ def test_flex_disk_flat_create_validation(env):
             env.expect('FT.DROPINDEX', 'flat').ok()
 
     base = ['DIM', 4, 'DISTANCE_METRIC', 'L2']
-    for data_type in ('FLOAT64', 'BFLOAT16', 'INT8', 'UINT8'):
+    for data_type in ('BFLOAT16', 'INT8', 'UINT8'):
         params = ['TYPE', data_type, *base]
         env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
                    'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
@@ -1425,28 +1426,28 @@ def test_flex_disk_hnsw_vector_search_still_runs_in_nonblocking_contexts(env):
 @skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_disk_flat_float64_admission_gate(env):
-    """With FLOAT64 disabled on disk, the FLOAT64 admission gate lets a FLAT field through to the FLAT
-    rules: FP32 is accepted and FP64 is rejected by the FLAT type rule, not by the HNSW gate."""
-    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    """A disk FLAT FLOAT64 field follows the disk FLOAT64 config like HNSW: rejected while it is
+    off, accepted once it is on. FLOAT32 is unaffected."""
     base = ['DIM', 4, 'DISTANCE_METRIC', 'L2']
-    params = ['TYPE', 'FLOAT32', *base]
-    env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-               'v', 'VECTOR', 'FLAT', len(params), *params).ok()
-    params = ['TYPE', 'FLOAT64', *base]
+    fp32 = ['TYPE', 'FLOAT32', *base]
+    fp64 = ['TYPE', 'FLOAT64', *base]
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    env.expect('FT.CREATE', 'flat32', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'FLAT', len(fp32), *fp32).ok()
     env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-               'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
-                   'Disk FLAT index does not support')
+               'v', 'VECTOR', 'FLAT', len(fp64), *fp64).error().contains('Disk FLOAT64 is disabled')
     env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'FLAT', len(fp64), *fp64).ok()
 
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_disk_flat_rejects_multi_value_vectors(env):
-    """A disk FLAT field over a multi-value JSONPath is rejected; a single-value path is accepted."""
+def test_flex_disk_flat_accepts_multi_value_vectors(env):
+    """A disk FLAT field accepts a multi-value JSONPath, like disk HNSW."""
     params = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
     env.expect('FT.CREATE', 'multi', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
-               '$.vecs[*]', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params) \
-        .error().contains('Disk index does not support multi-value vectors')
+               '$.vecs[*]', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params).ok()
     env.expect('FT.CREATE', 'single', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
                '$.vec', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params).ok()
 
