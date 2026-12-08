@@ -127,6 +127,7 @@ typedef struct {
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
+  bool cachedCount;
 #ifdef ENABLE_ASSERT
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
@@ -273,7 +274,8 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
  */
 static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQueryIterator *self,
                                                                           bool withThreshold,
-                                                                          bool isProfiled) {
+                                                                          bool isProfiled,
+                                                                          t_docId *cachedId) {
   QueryIterator *it = self->iterator;
   RedisSearchCtx *sctx = self->sctx;
 
@@ -300,6 +302,16 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     const bool deleted = SearchDisk_DocIdDeleted(sctx->spec->diskSpec, docId);
     recordCandidate(self, deleted, isProfiled);
     if (deleted) {
+      continue;
+    }
+
+    bool visible;
+    if (self->cachedCount && !isTrimming && !self->querySlots &&
+        SearchDisk_GetCachedVisibility(sctx, docId, &visible)) {
+      if (visible) {
+        *cachedId = docId;
+        break;
+      }
       continue;
     }
 
@@ -602,13 +614,20 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     }
 
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
-    int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled);
+    t_docId cachedId = 0;
+    int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &cachedId);
     if (refillResult == RS_RESULT_STOPPED) {
       return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
     }
 
     // Step 1b: Submit any queued results to async pool (keep pipeline full)
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
+
+    if (cachedId) {
+      base->parent->totalResults++;
+      SearchResult_SetDocId(res, cachedId);
+      return RS_RESULT_OK;
+    }
 
     // Step 2: Try to serve a ready result if we have one
     RSIndexResult *indexResult = IndexResultAsyncRead_PopReadyResult(&self->async);
@@ -744,7 +763,7 @@ ResultProcessor *RPQueryIterator_New(QueryIterator *root,
   return &ret->base;
 }
 
-void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
+void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp, bool countOnly) {
   RS_ASSERT(rp->type == RP_INDEX && rp->parent);
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
@@ -758,6 +777,7 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
       sctx->spec->diskSpec, sctx, self->async.poolSize, rp->parent->isProfile);
   if (pool) {
     IndexResultAsyncRead_SetupAsyncPool(&self->async, pool);
+    self->cachedCount = countOnly && (sctx->spec->flags & Index_DiskDocTableRamSlim);
     if (self->readsScoreThreshold) {
       rp->Next = rp->parent->isProfile ? rpQueryItNextAsyncDiskWithThresholdProfiled
                                        : rpQueryItNextAsyncDiskWithThreshold;

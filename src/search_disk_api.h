@@ -1069,6 +1069,11 @@ typedef struct DocTableDiskAPI {
    * Requires a live, non-NULL pool created with isProfiled=true and no concurrent mutation.
    */
   uint64_t (*asyncReadPoolGetAsyncWaitTime)(RedisSearchDiskAsyncReadPool pool);
+
+  /** Checks visibility without I/O. Returns false when the caller must use the disk path. */
+  bool (*getCachedVisibility)(RedisSearchDiskIndexSpec *handle, RedisSearchDiskQueryView *view,
+                              t_docId docId, const t_expirationTimePoint *expirationPoint,
+                              bool *visible);
 } DocTableDiskAPI;
 
 typedef struct VectorDiskAPI {

@@ -528,7 +528,11 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
   ResultProcessor *rpUpstream = NULL;
   pipeline->qctx.rootProc = pipeline->qctx.endProc = rp;
   PUSH_RP();
-  RPQueryIterator_ConfigureAsyncIO(rpUpstream);
+  const bool countOnly = IsSearch(&params->common) && IsCount(&params->common) &&
+                         !params->ast->yieldRequests &&
+                         !(params->common.reqflags &
+                           (QEXEC_F_SEND_SCORES | QEXEC_F_SEND_SCORES_AS_FIELD));
+  RPQueryIterator_ConfigureAsyncIO(rpUpstream, countOnly);
 
   // Load the values the iterators yielded into each row, under their RLookup keys.
   // We need this RP only if yieldRequests is not empty.
