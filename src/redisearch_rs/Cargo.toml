@@ -3,6 +3,8 @@ members = [
     "build_utils",
     "c_entrypoint/*",
     "c_wrappers/*",
+    "cndict_loader",
+    "cndict_loader_bencher",
     "deleted_docs",
     "document",
     "ffi",
@@ -11,6 +13,7 @@ members = [
     "index_gc",
     "generational_slab",
     "geo",
+    "geo_bencher",
     "hyperloglog",
     "index_result",
     "inverted_index",
@@ -19,6 +22,8 @@ members = [
     "nul_terminated_bytes",
     "over_aligned_alloc",
     "numeric_range_tree",
+    "phonetic_manager",
+    "phonetic_manager_bencher",
     "sparse_vector_index",
     "thin_vec",
     "qint",
@@ -49,9 +54,12 @@ members = [
     "stopwords_bencher",
     "string_utils",
     "tag_index",
+    "tag_index_bencher",
     "term_dictionary",
     "term_suffix_index",
     "timeout",
+    "tokenize",
+    "tokenize_bencher",
     "toksep",
     "toksep_bencher",
     "tools/license_header_linter",
@@ -128,6 +136,7 @@ buffer = { path = "./c_wrappers/buffer" }
 build_utils = { path = "./build_utils" }
 c_ffi_utils = { path = "./c_entrypoint/c_ffi_utils" }
 c_trie = { path = "./c_wrappers/c_trie" }
+cndict_loader = { path = "./cndict_loader" }
 document = { path = "./document" }
 dict = { path = "./c_wrappers/dict" }
 document_metadata = { path = "./c_wrappers/document_metadata" }
@@ -137,6 +146,7 @@ ffi = { path = "./ffi", default-features = false }
 field = { path = "./field" }
 field_spec = { path = "./c_wrappers/field_spec" }
 fnv = { path = "./fnv" }
+friso = { path = "./c_wrappers/friso" }
 index_gc = { path = "./index_gc" }
 generational_slab = { path = "./generational_slab" }
 geo = { path = "./geo" }
@@ -153,6 +163,7 @@ nul_terminated_bytes = { path = "./nul_terminated_bytes" }
 over_aligned_alloc = { path = "./over_aligned_alloc" }
 numeric_range_tree = { path = "./numeric_range_tree" }
 numeric_score_source = { path = "./numeric_score_source" }
+phonetic_manager = { path = "./phonetic_manager" }
 sparse_vector_index = { path = "./sparse_vector_index" }
 redis_reply = { path = "./redis_reply" }
 qint = { path = "./qint" }
@@ -189,6 +200,7 @@ term_dictionary = { path = "./term_dictionary" }
 term_suffix_index = { path = "./term_suffix_index" }
 thin_vec = { path = "./thin_vec" }
 timeout = { path = "timeout" }
+tokenize = { path = "./tokenize" }
 toksep = { path = "./toksep" }
 top_k = { path = "./top_k" }
 tracing_assert = { path = "./tracing_assert" }
@@ -234,6 +246,7 @@ lending-iterator = "0.1.7"
 libc = "0.2.180"
 nix = { version = "0.26", default-features = false, features = ["poll"] }
 memchr = "2.7.6"
+miniz_oxide = "0.8"
 pin-project = "1.1.10"
 plotters = { version = "0.3.7", default-features = false, features = ["svg_backend", "line_series"] }
 pretty_assertions = "1.4.1"

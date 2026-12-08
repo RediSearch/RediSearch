@@ -13,7 +13,7 @@ if (RMUTIL_TESTS OR BUILD_SEARCH_UNIT_TESTS)
 		add_executable(${name} "${name}.c" $<TARGET_OBJECTS:rmutil>)
 		target_compile_definitions(${name} PRIVATE REDISMODULE_MAIN)
 		# libm: the rmutil objects (cmdparse.c) use round()
-		target_link_libraries(${name} ${CMAKE_LD_LIBS} m)
+		target_link_libraries(${name} ${CMAKE_LD_LIBS} m fast_float_strtod)
 		# The unit-test runner discovers C test binaries by scanning
 		# <build>/tests/ctests for test_* executables.
 		set_target_properties(${name} PROPERTIES

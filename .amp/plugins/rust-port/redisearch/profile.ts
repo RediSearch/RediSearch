@@ -9,6 +9,7 @@
 
 /** Everything specific to RediSearch: its layout, checks, CI and house rules. */
 import { existsSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import type { CI } from '../core/github.ts';
 import type { Rule } from '../core/gates.ts';
@@ -29,6 +30,7 @@ import {
   rustHouseRules,
   countMatches,
   miriExclusionNote,
+  withoutLiterals,
   withoutTests,
   type Layout,
 } from '../c-to-rust/rust.ts';
@@ -52,6 +54,9 @@ const FLOW_RUN = /\bRUN_PYTEST\b/i;
 const SELECTED_RUN = /(^|\s)TEST=/i;
 /** Whichever nightly rustup has, which may lack Miri, instead of the one `.rust-nightly` pins. */
 const UNPINNED_NIGHTLY = /\+nightly(?![-\w])/;
+/** Only package selection belongs to the plan; runner parallelism belongs to the plugin. */
+const MIRI_COMMAND =
+  /^cd src\/redisearch_rs\s*&&\s*cargo \+\$\(cat \.\.\/\.\.\/\.rust-nightly\) miri nextest run(?: -p [\w-]+)+$/;
 const RELEASE_NOTES = /^- \[([ x])\] This PR (requires|does not require) release notes/gim;
 
 // Miri runs in every stage that writes Rust, because nothing tells reliably whether a change reaches `unsafe` code.
@@ -101,13 +106,35 @@ export function releaseNoteErrors(body: string): string[] {
     : ['needs both release-notes boxes of the PR template, exactly one of them ticked'];
 }
 
+const REDIS_ALLOC = /RedisModule_(Try)?(Alloc|Calloc|Realloc)\b|RedisModule_Strdup\b/g;
+const REDIS_ALLOC_MESSAGE =
+  'calls the Redis allocator directly; allocate with `Box`, the global allocator';
+/** The Rust wrapper of the C Friso library, whose strings C frees. */
+const FRISO_WRAPPER = `${WORKSPACE}c_wrappers/friso/src/lib.rs`;
+/** The references to the Redis allocator in a file's production code, comments and strings aside. */
+const redisAllocs = (text: string): string[] =>
+  withoutLiterals(withoutTests(text)).match(REDIS_ALLOC) ?? [];
+
 /** The house rules maintainers raise on every port (.skills/rust-review § 3k). */
 export const RULES: Rule[] = [
   ...rustHouseRules(layout),
+  // Tests may call the Redis allocator explicitly: under the mock allocator, `Box` and the Redis
+  // allocator differ, so memory C frees with `rm_free` must come from the Redis allocator.
   {
-    applies: (path) => rust(path) && !isTest(path),
-    count: (text) => countMatches(text, /RedisModule_(Alloc|Calloc|Realloc)\b/g),
-    message: 'calls the Redis allocator directly; allocate with `Box`, the global allocator',
+    applies: (path) => rust(path) && !isTest(path) && path !== FRISO_WRAPPER,
+    count: (text) => redisAllocs(text).length,
+    message: REDIS_ALLOC_MESSAGE,
+  },
+  {
+    // Friso frees the dictionary strings it takes with `rm_free`, and its native tests run under
+    // the mock allocator, so the wrapper may name `RedisModule_Strdup` once, to bind the copy it
+    // makes of each string. Any further reference, or any other Redis allocator, still counts.
+    applies: (path) => path === FRISO_WRAPPER,
+    count: (text) => {
+      const allocs = redisAllocs(text);
+      return allocs.length - (allocs.includes('RedisModule_Strdup') ? 1 : 0);
+    },
+    message: REDIS_ALLOC_MESSAGE,
   },
   {
     applies: (path) => rust(path) && path !== `${layout.ffi}redisearch_rs/src/lib.rs`,
@@ -154,6 +181,8 @@ under an LCOV exclusion. Any other change to the C is a defect of this stage.`,
  */
 export const profile: Profile<PortPlan> = {
   name: 'rust-port',
+  checkGroups: [['fmt', 'lint', 'clippy'], ['test', 'mutants'], ['miri'], ['bench']],
+  checkEnv: { NEXTEST_TEST_THREADS: String(availableParallelism()) },
   stages: [
     // A coverage run is a debug build, so the assertions the stage adds hold under every flow test.
     { name: 'coverage', checks: { test: ['RUN_PYTEST', 'COV=1'] } },
@@ -170,6 +199,7 @@ export const profile: Profile<PortPlan> = {
     { name: 'swap', checks: { test: [], miri: ['miri'], lint: LINT } },
   ],
   languages: { from: 'C', to: 'Rust' },
+  sizeSources: (plan) => plan.module.filter((p) => /\.(c|h)$/.test(p)),
   classify: (path) =>
     /(^|\/)(Cargo\.toml|build\.rs)$/.test(path)
       ? 'build'
@@ -203,26 +233,36 @@ export const profile: Profile<PortPlan> = {
     ),
     // Coverage of a subset of the flow tests reads as gaps the full suite does not have.
     ...plan.stages.coverage.checks
+      .flat()
       .filter((c) => c.kind === 'test' && SUBSET_RUN.test(c.command))
       .map(() => 'coverage test check selects flow tests with TEST= or QUICK=1; run them all'),
     ...Object.entries(plan.stages).flatMap(([s, { checks }]) =>
-      checks.flatMap((c) => [
-        ...(UNPINNED_NIGHTLY.test(c.command)
-          ? [`${s} ${c.kind} check runs +nightly; run the toolchain .rust-nightly pins`]
-          : []),
-        ...(s !== 'coverage' && COVERAGE_RUN.test(c.command)
-          ? [`${s} ${c.kind} check measures coverage with COV=1, which only coverage needs`]
-          : []),
-        ...(s === 'rust' && FLOW_RUN.test(c.command) && !SELECTED_RUN.test(c.command)
-          ? [`rust ${c.kind} check runs every flow test; select the ones the plan cites with TEST=`]
-          : []),
-      ]),
+      checks
+        .flat()
+        .flatMap((c) => [
+          ...(c.kind === 'miri' && !MIRI_COMMAND.test(c.command)
+            ? [
+                `${s} miri check must select packages only: cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p <crate>; the plugin sets parallelism`,
+              ]
+            : []),
+          ...(UNPINNED_NIGHTLY.test(c.command)
+            ? [`${s} ${c.kind} check runs +nightly; run the toolchain .rust-nightly pins`]
+            : []),
+          ...(s !== 'coverage' && COVERAGE_RUN.test(c.command)
+            ? [`${s} ${c.kind} check measures coverage with COV=1, which only coverage needs`]
+            : []),
+          ...(s === 'rust' && FLOW_RUN.test(c.command) && !SELECTED_RUN.test(c.command)
+            ? [
+                `rust ${c.kind} check runs every flow test; select the ones the plan cites with TEST=`,
+              ]
+            : []),
+        ]),
     ),
     // At `coverage` a test runs against the C, so it cannot show the Rust's divergent behavior.
     ...plan.divergences.flatMap((d, i) =>
       d.test.stage === 'coverage' ? [`divergences[${i}] test must be cited at rust or later`] : [],
     ),
-    ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE })),
+    ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE, layout })),
   ],
   checkClaim: async (o) => [
     ...multiCratePaths(o.plan.stages[o.stage].paths, await o.vcs.listFiles(o.candidate)),

@@ -2566,6 +2566,7 @@ static searchRequestCtx *initSearchRequestCtx(RedisModuleString **argv, int argc
   }
 
   req->base.async.requiresAggregateResultsSync = timeoutConfig.timeoutPolicy == TimeoutPolicy_ReturnStrict;
+  req->serializeInReplyCallback = timeoutConfig.timeoutPolicy == TimeoutPolicy_ReturnStrict;
   return req;
 }
 
@@ -2887,7 +2888,8 @@ int DistAggregateCommandImp(RedisModuleCtx *ctx, RedisModuleString **argv, int a
 
   RSTimeoutPolicy policy = r->base.limits.timeout.config.timeoutPolicy;
   if (policy == TimeoutPolicy_Fail || policy == TimeoutPolicy_ReturnStrict) {
-    reply_cb = DistAggregateReplyCallback;
+    r->encodeReplyInBackground = policy == TimeoutPolicy_Fail;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistAggregateReplyCallback : NULL;
     timeout_cb = (policy == TimeoutPolicy_Fail) ? DistAggregateTimeoutFailCallback
                                                 : DistAggregateTimeoutReturnStrictCallback;
     timeout_ms = queryTimeoutMS;
@@ -3013,7 +3015,7 @@ int DistHybridCommandInternal(RedisModuleCtx *ctx, RedisModuleString **argv, int
   hreq->profileClocks.coordStartTime = coordInitialTime;
 
   if (policy != TimeoutPolicy_Return) {
-    reply_cb = DistHybridReplyCallback;
+    reply_cb = policy == TimeoutPolicy_ReturnStrict ? DistHybridReplyCallback : NULL;
     timeout_cb = (policy == TimeoutPolicy_Fail) ? DistHybridTimeoutFailCallback
                                                 : DistHybridTimeoutReturnStrictCallback;
     timeout_ms = queryTimeoutMS;
@@ -3207,6 +3209,7 @@ static void bailOut(RedisModuleBlockedClient *bc, QueryError *status) {
   // RETURN-STRICT may own reduction on main; only the result owner can publish an error.
   if (QueryRequest_TryClaimResults(request)) {
     QueryError_CloneFrom(status, &request->reply.err);
+    CoordSearchReducer_ReplyFromBackground(QueryRequest_GetSearch(request));
     QueryRequest_SignalResultsComplete(request);
   }
   // Clear the original status after cloning (or if timeout owns reply) to avoid double-free or
@@ -3747,13 +3750,6 @@ static int RediSearch_InitModuleConfig(RedisModuleCtx *ctx, RedisModuleString **
   RSConfig_SetLoadingStartupConfig(false);
   if (loadConfigsRC == REDISMODULE_ERR) {
     RedisModule_Log(ctx, "warning", "Could not run RedisModule_LoadConfigs(ctx)");
-    return REDISMODULE_ERR;
-  }
-  if (RSGlobalConfig.diskMinMemoryBudgetPercentage >
-      RSGlobalConfig.diskMaxMemoryPercentage) {
-    RedisModule_Log(ctx, "warning",
-                    "search-disk-write-buffer-min-percentage must not exceed "
-                    "search-disk-memory-limit-percentage");
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;

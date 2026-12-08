@@ -41,8 +41,26 @@ header_name = "language"
 [package.toksep_ffi]
 header_name = "toksep"
 
+[package.tokenize_ffi]
+header_name = "tokenize"
+
+[header.tokenize]
+includes = ["rmalloc.h", "stemmer.h", "stopwords.h"]
+trailer = """
+#define Token_Destroy(t) do { \\
+  rm_free((t)->phoneticsPrimary); \\
+  rm_free((t)->allocatedTok); \\
+} while (0)
+"""
+
 [package.stopwords_ffi]
 header_name = "stopwords"
+
+[package.stemmer_ffi]
+header_name = "stemmer"
+
+[package.phonetic_manager_ffi]
+header_name = "phonetic_manager"
 
 [c]
 cpp_compat = true

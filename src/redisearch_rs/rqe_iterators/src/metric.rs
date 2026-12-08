@@ -12,8 +12,8 @@
 use std::ptr::NonNull;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     id_list::{IdList, RawIdList, SuspendedIdList},
     interop::RQEIteratorWrapper,
     metric_lazy::{MetricLazySortedById, MetricLazySortedByScore},
@@ -96,24 +96,24 @@ impl<'query, Rf: Ref, const SORTED_BY_ID: bool> RawMetric<'query, Rf, SORTED_BY_
 }
 
 #[inline(always)]
-fn set_result_metrics(result: &mut RSIndexResult, val: f64, key: *mut RLookupKey<'_>) {
+fn set_yielded_value(result: &mut RSIndexResult, val: f64, key: *mut RLookupKey<'_>) {
     if let Some(num) = result.as_numeric_mut() {
         *num = val;
     } else {
         panic!("Result is not numeric");
     }
 
-    let metrics = result.metrics_mut();
-    metrics.reset();
+    let values = result.yielded_values_mut();
+    values.reset();
     if key.is_null() {
-        metrics.push_without_key(val);
+        values.push_without_key(val);
     } else {
-        // The metrics vector types the key the way C sees it: the header
+        // `YieldedValues` types the key the way C sees it: the header
         // `RLookupKey` is exported under, which is this key's first field.
         //
         // SAFETY: `key` is non-null per the check above, and a valid `RLookupKey`
         // pointer that outlives this result (upheld by callers in `read` and `skip_to`).
-        metrics.push_with_key(unsafe { &*key.cast::<ffi::RLookupKey>() }, val);
+        values.push_with_key(unsafe { &*key.cast::<ffi::RLookupKey>() }, val);
     };
 }
 
@@ -195,6 +195,20 @@ impl<'query, Rf: Ref, const SORTED_BY_ID: bool> RawMetric<'query, Rf, SORTED_BY_
 }
 
 impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SORTED_BY_ID> {
+    type Suspended = SuspendedMetric<'index, SORTED_BY_ID>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let active = NonNull::new(Box::into_raw(self)).expect("Box pointers are non-null");
+
+        // SAFETY: `suspend_in_place`'s contract is met — `active` is aligned and
+        // initialized (it just came from a `Box`), and unaliased (this function owns `self`).
+        let suspended_ptr = unsafe { Metric::<'index, SORTED_BY_ID>::suspend_in_place(active) };
+
+        // SAFETY: `suspended_ptr` reuses the same allocation from `Box::into_raw` above, so the
+        // address is unchanged and every field is now valid at the suspended type.
+        unsafe { Box::from_raw(suspended_ptr.as_ptr()) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.base.current()
@@ -209,7 +223,7 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
         };
         let val = self.metric_data[offset - 1];
 
-        set_result_metrics(result, val, self.own_key);
+        set_yielded_value(result, val, self.own_key);
         Ok(Some(result))
     }
 
@@ -225,7 +239,7 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
             .base
             .current()
             .expect("The underlying ID list skipped successfully, so it shouldn't be at EOF");
-        set_result_metrics(current, val, self.own_key);
+        set_yielded_value(current, val, self.own_key);
         let outcome = if found {
             SkipToOutcome::Found(current)
         } else {
@@ -253,14 +267,6 @@ impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SO
     #[inline(always)]
     fn at_eof(&self) -> bool {
         self.base.at_eof()
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        self.base.revalidate(spec)
     }
 
     #[inline(always)]
@@ -341,22 +347,6 @@ impl<'index, const SORTED_BY_ID: bool> Metric<'index, SORTED_BY_ID> {
         unsafe { IdList::<'index, SORTED_BY_ID>::suspend_in_place(base_slot) };
 
         slot.cast::<SuspendedMetric<'index, SORTED_BY_ID>>()
-    }
-}
-
-impl<'index, const SORTED_BY_ID: bool> RQEIteratorBoxed<'index> for Metric<'index, SORTED_BY_ID> {
-    type Suspended = SuspendedMetric<'index, SORTED_BY_ID>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let active = NonNull::new(Box::into_raw(self)).expect("Box pointers are non-null");
-
-        // SAFETY: `suspend_in_place`'s contract is met — `active` is aligned and
-        // initialized (it just came from a `Box`), and unaliased (this function owns `self`).
-        let suspended_ptr = unsafe { Metric::<'index, SORTED_BY_ID>::suspend_in_place(active) };
-
-        // SAFETY: `suspended_ptr` reuses the same allocation from `Box::into_raw` above, so the
-        // address is unchanged and every field is now valid at the suspended type.
-        unsafe { Box::from_raw(suspended_ptr.as_ptr()) }
     }
 }
 

@@ -36,6 +36,7 @@
 #include "util/strconv.h"
 #include "rmutil/rm_assert.h"
 #include "query_internal.h"
+#include "index_loading.h"
 #include "aggregate/aggregate.h"
 #include "suffix.h"
 #include "search_disk.h"
@@ -669,17 +670,17 @@ void QAST_Destroy(QueryAST *q) {
   QueryNode_Free(q->root);
   q->root = NULL;
 
-  // Free the key handles in metric requests
-  if (q->metricRequests) {
-    for (size_t i = 0; i < array_len(q->metricRequests); i++) {
-      if (q->metricRequests[i].key_handle) {
-        rm_free(q->metricRequests[i].key_handle);
+  // Free the key handles in yield requests
+  if (q->yieldRequests) {
+    for (size_t i = 0; i < array_len(q->yieldRequests); i++) {
+      if (q->yieldRequests[i].key_handle) {
+        rm_free(q->yieldRequests[i].key_handle);
       }
     }
   }
 
-  array_free(q->metricRequests);
-  q->metricRequests = NULL;
+  array_free(q->yieldRequests);
+  q->yieldRequests = NULL;
   q->numTokens = 0;
   q->numParams = 0;
   rm_free(q->query);
@@ -1074,6 +1075,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       const FieldSpec *nfFs = spec->fields + f->fieldIndex;
       s = sdscatprintf(s, "NUMERIC {%f %s @%s %s %f}", f->min, f->minInclusive ? "<=" : "<",
                        HiddenString_GetUnsafe(nfFs->fieldName, NULL), f->maxInclusive ? "<=" : "<", f->max);
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
     } break;
     case QN_UNION:
       s = sdscat(s, "UNION {\n");
@@ -1381,6 +1385,10 @@ static int QueryNode_ApplyAttribute(QueryNode *qn, QueryAttribute *attr, QueryEr
     qn->opts.distField = (char *)attr->value;
     attr->value = NULL;
     res = 1;
+
+  } else if (STR_EQCASE(attr->name, attr->namelen, AS_ATTR)) {
+    // Reports its own error, more specific than an unknown attribute.
+    return IndexLoading_ApplyAlias(qn, attr, status);
 
   } else if (qn->type == QN_VECTOR) {
     res = QueryVectorNode_ApplyAttribute(qn->vn.vq, attr, status);

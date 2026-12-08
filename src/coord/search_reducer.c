@@ -10,12 +10,14 @@
 #include "search_reducer.h"
 #include "aggregate/aggregate.h"
 #include "aggregate/aggregate_debug.h"
+#include "aggregate/aggregate_exec_common.h"
 #include "concurrent_ctx.h"
 #include "debug_commands.h"
 #include "dist_profile.h"
 #include "fast_float/fast_float_strtod.h"
 #include "info/global_stats.h"
 #include "query_error_ffi.h"
+#include "query_memory.h"
 #include "reply.h"
 #include "resp3.h"
 #include "rmr/reply.h"
@@ -67,21 +69,26 @@ typedef struct searchReducerCtx {
   specialCaseCtx *reduceSpecialCaseCtxKnn;
   specialCaseCtx *reduceSpecialCaseCtxSortby;
 
-  MRReply *warning;
+  // Bit per QueryWarningCode seen in the shards' replies.
+  uint32_t warningCodes;
+  // First shard warning that has no code (e.g. an indexing failure), relayed verbatim. Points into
+  // a reply that outlives the reducer.
+  MRReply *uncodedWarning;
+
+  // Whether merging checks memory per row (mergeRowShouldStop).
+  bool rowStopChecks;
 } searchReducerCtx;
+
+// Per merged row, so one large shard reply cannot run far past the limit before the reducer's
+// read after that reply.
+static bool mergeRowShouldStop(searchReducerCtx *rCtx) {
+  return rCtx->rowStopChecks && QueryMemory_Checkpoint(&rCtx->searchCtx->base.limits);
+}
 
 typedef struct {
   searchResult *result;
   double score;
 } scoredSearchResultWrapper;
-
-// Whether merging replies should end. The timeout callback owns the reply, so a fired
-// blocked-client timeout does not stop its own merge, but a memory stop still does: it must not
-// leave the main thread merging every queued shard reply.
-static inline bool replyMergeShouldStop(searchRequestCtx *req, bool fromTimeout) {
-  return QueryRequestLimits_IsMemoryStopped(&req->base.limits) ||
-         (!fromTimeout && QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits));
-}
 
 static int searchResultReducer(searchRequestCtx *req, int count, MRReply **replies,
                                bool fromTimeout);
@@ -433,6 +440,20 @@ static void ProcessKNNSearchResult(searchResult *res, searchReducerCtx *rCtx, do
   }
 }
 
+static void collectShardWarnings(searchReducerCtx *rCtx, MRReply *warnings) {
+  const size_t len = MRReply_Length(warnings);
+  for (size_t i = 0; i < len; ++i) {
+    MRReply *warning = MRReply_ArrayElement(warnings, i);
+    const QueryWarningCode code =
+        QueryWarningCode_GetCodeFromMessage(MRReply_String(warning, NULL));
+    if (code != QUERY_WARNING_CODE_OK) {
+      rCtx->warningCodes |= 1u << code;
+    } else if (!rCtx->uncodedWarning) {
+      rCtx->uncodedWarning = warning;
+    }
+  }
+}
+
 static void ProcessKNNSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
   if (arr == NULL) {
     return;
@@ -455,14 +476,15 @@ static void ProcessKNNSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
     // Check for a warning
     MRReply *warning = MRReply_MapElement(arr, "warning");
     RS_LOG_ASSERT(warning && MRReply_Type(warning) == MR_REPLY_ARRAY, "invalid warning record");
-    if (!rCtx->warning && MRReply_Length(warning) > 0) {
-      rCtx->warning = warning;
-    }
+    collectShardWarnings(rCtx, warning);
 
     MRReply *results = MRReply_MapElement(arr, "results");
     RS_LOG_ASSERT(results && MRReply_Type(results) == MR_REPLY_ARRAY, "invalid results record");
     size_t len = MRReply_Length(results);
     for (int j = 0; j < len; ++j) {
+      if (mergeRowShouldStop(rCtx)) {
+        break;
+      }
       res = newResult_resp3(rCtx->cachedResult, results, j, &rCtx->offsets,
                             rCtx->searchCtx->withExplainScores, reduceSpecialCaseCtxSortBy);
       if (res && res->id) {
@@ -503,6 +525,9 @@ static void ProcessKNNSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
             RSDummyContext, "warning",
             "got a bad reply from redisearch, reply contains less parameters then expected");
         rCtx->errorOccurred = true;
+        break;
+      }
+      if (mergeRowShouldStop(rCtx)) {
         break;
       }
       res = newResult_resp2(rCtx->cachedResult, arr, j, &rCtx->offsets,
@@ -627,9 +652,7 @@ static void processSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
     // Check for a warning
     MRReply *warning = MRReply_MapElement(arr, "warning");
     RS_LOG_ASSERT(warning && MRReply_Type(warning) == MR_REPLY_ARRAY, "invalid warning record");
-    if (!rCtx->warning && MRReply_Length(warning) > 0) {
-      rCtx->warning = warning;
-    }
+    collectShardWarnings(rCtx, warning);
 
     MRReply *total_results = MRReply_MapElement(arr, "total_results");
     if (!total_results) {
@@ -646,6 +669,9 @@ static void processSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
 
     bool needScore = rCtx->offsets.score > 0;
     for (int i = 0; i < len; ++i) {
+      if (mergeRowShouldStop(rCtx)) {
+        break;
+      }
       searchResult *res =
           newResult_resp3(rCtx->cachedResult, results, i, &rCtx->offsets,
                           rCtx->searchCtx->withExplainScores, rCtx->reduceSpecialCaseCtxSortby);
@@ -667,6 +693,9 @@ static void processSearchReply(MRReply *arr, searchReducerCtx *rCtx) {
             RSDummyContext, "warning",
             "got a bad reply from redisearch, reply contains less parameters then expected");
         rCtx->errorOccurred = true;
+        break;
+      }
+      if (mergeRowShouldStop(rCtx)) {
         break;
       }
       searchResult *res = newResult_resp2(rCtx->cachedResult, arr, j, &rCtx->offsets,
@@ -739,6 +768,12 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
   // Number of results to actually return
   size_t num = req->offset + req->limit;
 
+  // A stop requested while reducing is replied as the OOM warning. Under ON_OOM FAIL the stop is
+  // an error: serializeSearchReply fails it before the first byte, and a timeout callback that owns
+  // the reply keeps the timeout outcome. The reply loops below can only cut it further.
+  req->queryOOM |= QueryRequestLimits_IsMemoryStopped(&req->base.limits) &&
+                   req->base.reqConfig.oomPolicy != OomPolicy_Fail;
+
   size_t qlen = heap_count(rCtx->pq);
   size_t pos = qlen;
 
@@ -763,35 +798,6 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
       RedisModule_Reply_EmptyArray(reply);
     }
 
-    RedisModule_Reply_SimpleString(reply, "warning");  // >warning
-    if (rCtx->warning) {
-      size_t len = MRReply_Length(rCtx->warning);
-      RedisModule_Reply_ArrayWithLen(reply, len);
-      // Iterate over warning array and track warnings
-      for (size_t i = 0; i < len; ++i) {
-        // Extract warning string and track it
-        MRReply *currentWarning = MRReply_ArrayElement(rCtx->warning, i);
-        const char *warning_str = MRReply_String(currentWarning, NULL);
-        QueryWarningCode warningCode = QueryWarningCode_GetCodeFromMessage(warning_str);
-        QueryWarningsGlobalStats_UpdateWarning(warningCode, 1, COORD_ERR_WARN);
-
-        // Reply warning
-        MR_ReplyWithMRReply(reply, currentWarning);
-      }
-    } else if (req->queryOOM) {
-      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1,
-                                             COORD_ERR_WARN);
-      // We use the cluster warning since shard level warning sent via empty reply bailout
-      RedisModule_Reply_ArrayWithLen(reply, 1);
-      RedisModule_Reply_SimpleString(reply, QUERY_WOOM_COORD);
-    } else if (req->timedOut) {
-      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_TIMED_OUT, 1, COORD_ERR_WARN);
-      RedisModule_Reply_ArrayWithLen(reply, 1);
-      RedisModule_Reply_SimpleString(reply, QueryWarning_Strwarning(QUERY_WARNING_CODE_TIMED_OUT));
-    } else {
-      RedisModule_Reply_EmptyArray(reply);
-    }
-
     RedisModule_ReplyKV_LongLong(reply, "total_results", rCtx->totalReplies);
 
     if (rCtx->searchCtx->format & QEXEC_FORMAT_EXPAND) {
@@ -802,10 +808,19 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
 
     RedisModule_ReplyKV_Array(reply, "results");  // >results
 
+#ifdef ENABLE_ASSERT
+    if (!req->serializeInReplyCallback) SyncPoint_Wait("CoordSearchReplyStarted");
+#endif
+
     // id, the optional sections below, and the trailing "values" placeholder.
     const size_t entries = 2 + req->withScores + req->withPayload +
                            (req->withSortingKeys && req->withSortby) + !req->noContent;
     for (size_t i = rCtx->searchCtx->offset; i < qlen && i < num; ++i) {
+      if (StoredResults_ShouldStop(&req->base.limits, req->base.reqConfig.oomPolicy,
+                                   &req->base.reply.err)) {
+        req->queryOOM = true;
+        break;
+      }
       RedisModule_Reply_MapWithLen(reply, entries);  // >> result
       searchResult *res = results[i];
 
@@ -845,13 +860,45 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
     }
 
     RedisModule_Reply_ArrayEnd(reply);  // >results
+
+    // After the results, so a reply cut short for memory still carries its warning.
+    // The shards' uncoded warning, then their codes and the timeout, each once in code order, then
+    // the coordinator's own OOM.
+    uint32_t bits = rCtx->warningCodes;
+    if (req->timedOut && ((!bits && !rCtx->uncodedWarning) ||
+                          QueryRequestLimits_IsMemoryStopped(&req->base.limits))) {
+      bits |= 1u << QUERY_WARNING_CODE_TIMED_OUT;
+    }
+    RedisModule_Reply_SimpleString(reply, "warning");  // >warning
+    RedisModule_Reply_ArrayWithLen(
+        reply, !!rCtx->uncodedWarning + __builtin_popcount(bits) + req->queryOOM);
+    if (rCtx->uncodedWarning) MR_ReplyWithMRReply(reply, rCtx->uncodedWarning);
+    for (; bits; bits &= bits - 1) {
+      const QueryWarningCode code = __builtin_ctz(bits);
+      QueryWarningsGlobalStats_UpdateWarning(code, 1, COORD_ERR_WARN);
+      RedisModule_Reply_SimpleString(reply, QueryWarning_Strwarning(code));
+    }
+    if (req->queryOOM) {
+      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1,
+                                             COORD_ERR_WARN);
+      RedisModule_Reply_SimpleString(reply, QUERY_WOOM_COORD);
+    }
   }
   //-------------------------------------------------------------------------------------------
   else  // RESP2
   {
     RedisModule_Reply_LongLong(reply, rCtx->totalReplies);
 
+#ifdef ENABLE_ASSERT
+    if (!req->serializeInReplyCallback) SyncPoint_Wait("CoordSearchReplyStarted");
+#endif
+
     for (pos = rCtx->searchCtx->offset; pos < qlen && pos < num; pos++) {
+      if (StoredResults_ShouldStop(&req->base.limits, req->base.reqConfig.oomPolicy,
+                                   &req->base.reply.err)) {
+        req->queryOOM = true;
+        break;
+      }
       searchResult *res = results[pos];
       RedisModule_Reply_StringBuffer(reply, res->id, res->idLen);
       if (req->withScores) {
@@ -880,7 +927,8 @@ static void sendSearchResults(RedisModule_Reply *reply, searchReducerCtx *rCtx) 
   }
   RedisModule_Reply_MapOrArrayEnd(reply);
 
-  if (req->queryOOM) {
+  // RESP3 counted it with its warning section; RESP2 replies no warning but the stop still counts.
+  if (req->queryOOM && !reply->resp3) {
     QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1,
                                            COORD_ERR_WARN);
   }
@@ -960,6 +1008,63 @@ void sendSearchResults_EmptyResults(RedisModule_Reply *reply, searchRequestCtx *
   }
 }
 
+// Replies with the request's stored error, or with its reduced results, which it consumes.
+// The error stays stored for the reply callback's accounting.
+// ctx must target the client or its blocked-client reply buffer.
+static void serializeSearchReply(RedisModuleCtx *ctx, searchRequestCtx *req) {
+  struct MRCtx *mrctx = req->mrctx;
+  QueryError *err = &req->base.reply.err;
+  if (QueryError_HasError(err)) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(err));
+    return;
+  }
+  if (MRCtx_GetNumReplied(mrctx) == 0 && !req->rctx) {
+    // Can happen in a topology error, before or after we sent the command to the cluster
+    RedisModule_ReplyWithError(ctx, "Could not send query to cluster");
+    return;
+  }
+  // ON_OOM FAIL cannot fail once the first reply byte is out, so this is its last chance: it
+  // fails a stop requested while reducing, and pressure that began since.
+  if (req->base.reqConfig.oomPolicy == OomPolicy_Fail &&
+      QueryMemory_CheckBeforeExecution(&req->base.limits, OomPolicy_Fail, err) ==
+          REDISMODULE_ERR) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(err));
+    return;
+  }
+
+  searchReducerCtx *rCtx = req->rctx;
+  // Without replies only a fan-out stop gets here, and it left the reducer initialized
+  RS_ASSERT(rCtx);
+
+  RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
+  // A worker context opened after the client left reports RESP2 whatever the command used,
+  // while the shard replies and the blocked client's reply buffer keep the dispatch protocol.
+  reply->resp3 = MRCtx_GetCommandProtocol(mrctx) == 3;
+  if (!rCtx->pq) {
+    // A fan-out stop that discarded every reply left nothing to merge.
+    sendSearchResults_EmptyResults(reply, req);
+  } else if (req->profileArgs > 0) {
+    profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
+                       &req->profileClock, rs_wall_clock_now_ns());
+  } else {
+    sendSearchResults(reply, rCtx);
+  }
+  RedisModule_EndReply(reply);
+}
+
+void CoordSearchReducer_ReplyFromBackground(searchRequestCtx *req) {
+  if (req->serializeInReplyCallback ||
+      QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
+    return;
+  }
+  RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(MRCtx_GetBlockedClient(req->mrctx));
+  serializeSearchReply(ctx, req);
+  RedisModule_FreeThreadSafeContext(ctx);
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("CoordSearchReplySerialized");
+#endif
+}
+
 static void searchResultReducer_wrapper(void *mc_v) {
   struct MRCtx *mc = mc_v;
   searchRequestCtx *req = MRCtx_GetPrivData(mc);
@@ -982,11 +1087,28 @@ static bool should_return_error(const searchRequestCtx *req, QueryErrorCode errC
   }
   // Check if this is an OOM error with non-fail policy
   if (errCode == QUERY_ERROR_CODE_OUT_OF_MEMORY) {
-    return RSGlobalConfig.requestConfigParams.oomPolicy == OomPolicy_Fail;
+    return req->base.reqConfig.oomPolicy == OomPolicy_Fail;
   }
 
   // For any other error, return it
   return true;
+}
+
+// Whether merging replies should end, on a blocked-client timeout or on memory, read once per
+// reply merged but the last: after it serializeSearchReply reads for ON_OOM FAIL, and under RETURN
+// the reply loops cut by their own reads. A stop requested before reducing (by the fan-out)
+// already discarded the replies that landed after it, so the ones kept are merged. The timeout
+// callback owns the reply, so a fired blocked-client timeout does not stop its own merge and
+// memory is not read again, but a memory stop requested meanwhile still does: it must not leave
+// the main thread merging every queued shard reply.
+static inline bool replyMergeShouldStop(searchRequestCtx *req, bool stoppedBeforeReducing,
+                                        bool lastReply, bool fromTimeout) {
+  QueryRequestLimits *limits = &req->base.limits;
+  if (fromTimeout) {
+    return !stoppedBeforeReducing && QueryRequestLimits_IsMemoryStopped(limits);
+  }
+  return QueryRequestLimits_IsBlockedClientTimedOut(limits) ||
+         (!stoppedBeforeReducing && !lastReply && QueryMemory_CheckpointExact(limits));
 }
 
 static int searchResultReducer(searchRequestCtx *req, int count, MRReply **replies,
@@ -995,6 +1117,10 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   searchReducerCtx *rCtx = NULL;
   int profile = 0;
   size_t num = 0;
+  MRReply *returnedReply = NULL;
+  QueryErrorCode returnedCode = QUERY_ERROR_CODE_OK;
+  // A stop requested before reducing (in the fan-out) leaves the replies kept so far to merge.
+  const bool stoppedBeforeReducing = QueryRequestLimits_IsMemoryStopped(&req->base.limits);
 
 #ifdef ENABLE_ASSERT
   if (!fromTimeout) SyncPoint_Wait("BeforeCoordReducerClaim");
@@ -1036,8 +1162,17 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   req->rctx = rCtx;
   // Set searchCtx early so it's available even if we bail out early
   rCtx->searchCtx = req;
+  // The timeout callback's reducer merges what landed; a fan-out stop already kept only the
+  // replies to merge.
+  rCtx->rowStopChecks = !fromTimeout && !stoppedBeforeReducing;
 
   profile = req->profileArgs > 0;
+
+  // A fan-out stop that discarded every reply has nothing to merge; serializeSearchReply replies
+  // empty.
+  if (!fromTimeout && stoppedBeforeReducing && count == 0) {
+    goto cleanup;
+  }
 
   // got no replies
   if (!fromTimeout && (count == 0 || req->limit < 0)) {
@@ -1047,7 +1182,8 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   }
 
   // Traverse the replies, check for early bail-out which we want for all errors
-  // but timeout+non-strict timeout policy.
+  // but timeout+non-strict timeout policy. Every reply is scanned: among the errors that must be
+  // returned the first wins, except that an OOM error replaces a timeout one.
   for (int i = 0; i < count; i++) {
     MRReply *curr_rep = replies[i];
     if (MRReply_Type(curr_rep) == MR_REPLY_ERROR) {
@@ -1055,13 +1191,20 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
       rCtx->lastError = curr_rep;
       const char *errStr = MRReply_String(curr_rep, NULL);
       QueryErrorCode errCode = QueryError_GetCodeFromMessage(errStr);
-      if (should_return_error(req, errCode)) {
-        // Shard reply already contains the prefixed error string — set directly.
-        QueryError_SetCode(&req->base.reply.err, errCode);
-        QueryError_SetDetail(&req->base.reply.err, errStr);
-        goto cleanup;
+      if (should_return_error(req, errCode) &&
+          (!returnedReply || (returnedCode == QUERY_ERROR_CODE_TIMED_OUT &&
+                              errCode == QUERY_ERROR_CODE_OUT_OF_MEMORY))) {
+        returnedReply = curr_rep;
+        returnedCode = errCode;
       }
     }
+  }
+  if (returnedReply) {
+    // Shard reply already contains the prefixed error string — set directly.
+    rCtx->lastError = returnedReply;
+    QueryError_SetCode(&req->base.reply.err, returnedCode);
+    QueryError_SetDetail(&req->base.reply.err, MRReply_String(returnedReply, NULL));
+    goto cleanup;
   }
 
   // Get reply offsets
@@ -1099,7 +1242,7 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
   if (!profile) {
     for (int i = 0; i < count; ++i) {
       rCtx->processReply(replies[i], rCtx);
-      if (replyMergeShouldStop(req, fromTimeout)) {
+      if (replyMergeShouldStop(req, stoppedBeforeReducing, i == count - 1, fromTimeout)) {
         goto cleanup;
       }
     }
@@ -1119,7 +1262,7 @@ static int searchResultReducer(searchRequestCtx *req, int count, MRReply **repli
         mr_reply = MRReply_ArrayElement(replies[i], 0);
       }
       rCtx->processReply(mr_reply, rCtx);
-      if (replyMergeShouldStop(req, fromTimeout)) {
+      if (replyMergeShouldStop(req, stoppedBeforeReducing, i == count - 1, fromTimeout)) {
         goto cleanup;
       }
     }
@@ -1165,6 +1308,10 @@ cleanup:
     searchReqCtx_SetExecutionStage(req, QUERY_TIMEOUT_STAGE_REPLY);
   }
 
+  if (!fromTimeout) {
+    CoordSearchReducer_ReplyFromBackground(req);
+  }
+
   if (bc && !fromTimeout && !QueryRequestLimits_IsBlockedClientTimedOut(&req->base.limits)) {
     RedisModule_BlockedClientMeasureTimeEnd(bc);
   }
@@ -1184,37 +1331,25 @@ int CoordSearchReducer_Reply(RedisModuleCtx *ctx, RedisModuleString **argv, int 
     searchRequestCtx *req = QueryRequest_GetSearch(request);
     struct MRCtx *mrctx = req->mrctx;
 
-    // Check if we have an error and return it
+    if (req->serializeInReplyCallback) {
+      serializeSearchReply(ctx, req);
+    }
+
     if (QueryError_HasError(&request->reply.err)) {
       // Track error in global statistics
       QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(&request->reply.err), 1,
                                          COORD_ERR_WARN);
-      QueryError_ReplyAndClear(ctx, &request->reply.err);
+      QueryError_ClearError(&request->reply.err);
       return REDISMODULE_OK;
     }
 
-    if (MRCtx_GetNumReplied(mrctx) == 0) {
-      // Can happen in a topology error, before or after we sent the command to the cluster
-      RedisModule_ReplyWithError(ctx, "Could not send query to cluster");
+    if (MRCtx_GetNumReplied(mrctx) == 0 && !req->rctx) {
+      // Zero-send fanout unblocks directly, without a worker to encode the error.
+      if (!req->serializeInReplyCallback) {
+        RedisModule_ReplyWithError(ctx, "Could not send query to cluster");
+      }
       return REDISMODULE_OK;
     }
-
-    searchReducerCtx *rCtx = req->rctx;
-    // If NumReplied > 0 we expect ReducerCtx to be initialized
-    RS_ASSERT(rCtx)
-
-    RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
-
-    if (req->profileArgs > 0) {
-      // Profile command
-      profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
-                         &req->profileClock, rs_wall_clock_now_ns());
-    } else {
-      // Non-profile command
-      sendSearchResults(reply, rCtx);
-    }
-
-    RedisModule_EndReply(reply);
 
     rs_wall_clock_ns_t duration = rs_wall_clock_elapsed_ns(&req->initClock);
     TotalGlobalStats_CountQuery(QEXEC_F_IS_SEARCH, duration);
@@ -1294,7 +1429,10 @@ int CoordSearchReducer_TimeoutPartial(RedisModuleCtx *ctx, RedisModuleString **a
   req->timedOut = true;
 
   RedisModule_Reply _reply = RedisModule_NewReply(ctx), *reply = &_reply;
-  if (req->profileArgs > 0) {
+  if (!rCtx->pq) {
+    // A fan-out stop that discarded every reply left nothing to merge.
+    sendSearchResults_EmptyResults(reply, req);
+  } else if (req->profileArgs > 0) {
     profileSearchReply(reply, rCtx, MRCtx_GetNumReplied(mrctx), MRCtx_GetReplies(mrctx),
                        &req->profileClock, rs_wall_clock_now_ns());
   } else {

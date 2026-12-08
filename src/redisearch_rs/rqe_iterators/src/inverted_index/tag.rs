@@ -21,8 +21,8 @@ use ref_mode::{Active, Ref, Suspended};
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
 
 use crate::{
-    ExpirationChecker, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
-    RQESuspendedIterator, RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    ExpirationChecker, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator,
+    ResumeOutcome, SkipToOutcome,
     profile_print::{ProfilePrint, ProfilePrintCtx},
 };
 
@@ -79,7 +79,7 @@ where
 {
     /// The inverted index currently stored for this iterator's tag value,
     /// freshly resolved, or `None` when the iterator must
-    /// [`abort`](RQEValidateStatus::Aborted) — the garbage collector removed all
+    /// [`abort`](ResumeOutcome::Aborted) — the garbage collector removed all
     /// the tag's documents, or replaced its inverted index with a new allocation.
     ///
     /// Hands back the resolution so the caller can
@@ -186,11 +186,26 @@ where
 
 impl<'index, E, L, C> RQEIterator<'index> for Tag<'index, E, L, C>
 where
-    E: DecodedBy + 'index,
+    E: DecodedBy + OpaqueEncoding<Storage = inverted_index::InvertedIndex<E>> + 'static,
     <E as DecodedBy>::Decoder: DocIdsDecoder,
-    C: ExpirationChecker,
-    L: TagLookup<E>,
+    C: ExpirationChecker + 'static,
+    L: TagLookup<E> + 'static,
 {
+    // The inner reader is concretely `RawIndexReaderCore<Rf, E>`, so the core
+    // iterator's frozen `RA` slot defaults to the `Active` reader and stays
+    // identical across the cast while the inner reader weakens.
+    type Suspended = RawTag<'index, Suspended, E, L, C>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `RawTag` is a `#[repr(C)]` struct whose only `Rf`-dependent
+        // field is the inner `RawInvIndIterator`, layout-identical across modes
+        // by invariant 1 on [`RawInvIndIterator`] (const proof there); the
+        // `lookup` field carries no `Rf`. `Box::from_raw` reuses the same heap
+        // allocation.
+        unsafe { Box::from_raw(raw as *mut RawTag<'index, Suspended, E, L, C>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.it.current()
@@ -230,25 +245,6 @@ where
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        let Some(ii) = self.resolve_live_index() else {
-            return Ok(RQEValidateStatus::Aborted);
-        };
-
-        // `revalidate` reads the index's GC marker through the reader's pointer,
-        // which may not have survived a write to the index.
-        // SAFETY: 1. `points_to_ii` held. 2. `ii` was resolved just now, under the
-        // read lock `spec` witnesses. 3. The revalidation protocol only lets the
-        // index be written while the reader is parked across a lock release.
-        unsafe { self.it.reader.reseat_index(ii) };
-
-        self.it.revalidate(spec)
-    }
-
-    #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::InvIdxTag
     }
@@ -272,29 +268,6 @@ where
         }
         ctx.print_optional_counters(map);
         ctx.print_estimated(map);
-    }
-}
-
-impl<'index, E, L, C> RQEIteratorBoxed<'index> for Tag<'index, E, L, C>
-where
-    E: DecodedBy + OpaqueEncoding<Storage = inverted_index::InvertedIndex<E>> + 'static,
-    <E as DecodedBy>::Decoder: DocIdsDecoder,
-    C: ExpirationChecker + 'static,
-    L: TagLookup<E> + 'static,
-{
-    // The inner reader is concretely `RawIndexReaderCore<Rf, E>`, so the core
-    // iterator's frozen `RA` slot defaults to the `Active` reader and stays
-    // identical across the cast while the inner reader weakens.
-    type Suspended = RawTag<'index, Suspended, E, L, C>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `RawTag` is a `#[repr(C)]` struct whose only `Rf`-dependent
-        // field is the inner `RawInvIndIterator`, layout-identical across modes
-        // by invariant 1 on [`RawInvIndIterator`] (const proof there); the
-        // `lookup` field carries no `Rf`. `Box::from_raw` reuses the same heap
-        // allocation.
-        unsafe { Box::from_raw(raw as *mut RawTag<'index, Suspended, E, L, C>) }
     }
 }
 

@@ -14,11 +14,15 @@
 //! - `in_order`: Require terms to appear in order
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
-    composite::{FreeSuspendedShell, repush_borrowed_entries},
+    composite::{
+        FreeSuspendedShell, repush_borrowed_entries, scale_by_weight, summed_block_bound,
+        summed_max_score,
+    },
     profile_print::{ProfilePrint, ProfilePrintCtx},
+    score_bound::{self, BlockBound, MinCompetitiveScore},
 };
 
 use index_result::{RSIndexResult, RSResultKind, RawIndexResult};
@@ -47,7 +51,7 @@ use std::ptr::NonNull;
 ///    `#[repr(C)]` over a `Vec` of children and a [`RawIndexResult`], so
 ///    `RawIntersection<Active, I>` and `RawIntersection<Suspended, I::Suspended>`
 ///    are layout-identical given that each child `I` and its `I::Suspended` are.
-///    This is what lets [`suspend`](RQEIteratorBoxed::suspend) /
+///    This is what lets [`suspend`](RQEIterator::suspend) /
 ///    [`resume`](RQESuspendedIterator::resume) reuse the intersection's
 ///    allocation and its children buffer across the cycle.
 #[repr(C)]
@@ -80,7 +84,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawIntersection<'static, Active<'static>, AChild>;
     type S = RawIntersection<'static, Suspended, SChild>;
     assert!(offset_of!(A, children) == offset_of!(S, children));
@@ -339,65 +343,6 @@ where
             .unwrap_or(0)
     }
 
-    /// Re-seeks to `target` after revalidation, rebuilding the aggregate on the
-    /// consensus found.
-    fn reseek(&mut self, target: DocId) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        debug_assert!(target > self.last_doc_id, "re-seek must move forward");
-        match self.skip_to(target)? {
-            Some(_) => Ok(RQEValidateStatus::Moved {
-                current: Some(&mut self.result),
-            }),
-            None => Ok(RQEValidateStatus::Moved { current: None }),
-        }
-    }
-
-    /// Settles the intersection after [`revalidate`](RQEIterator::revalidate)
-    /// has walked every child.
-    ///
-    /// [`resume`](RQESuspendedIterator::resume) cannot call this: it has to
-    /// settle the result before the cast, so it calls [`settle_after_walk`]
-    /// there and [`apply_verdict`](Self::apply_verdict) after it.
-    fn settle(
-        &mut self,
-        walk: ChildWalk,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // SAFETY: the two `Ref` modes of `RawIndexResult` are layout-identical
-        // (the const proof in `index_result`'s core), and viewing the result as
-        // suspended only weakens its pointers. The settle derives every entry
-        // afresh from a live borrow of a child this intersection owns for
-        // `'index`, and nothing takes `&mut` to a child before the result is
-        // read back as active, except a re-seek, which rebuilds the aggregate
-        // itself. `self.result` is a field disjoint from `self.children`.
-        let result =
-            unsafe { &mut *(&raw mut self.result).cast::<RawIndexResult<'index, Suspended>>() };
-        match settle_after_walk(
-            result,
-            &mut self.children,
-            self.last_doc_id,
-            self.is_eof,
-            walk,
-        ) {
-            Some(verdict) => self.apply_verdict(verdict),
-            None => Ok(RQEValidateStatus::Aborted),
-        }
-    }
-
-    /// Carries out what [`settle_after_walk`] decided.
-    fn apply_verdict(
-        &mut self,
-        verdict: SettleVerdict,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        match verdict {
-            SettleVerdict::Idle | SettleVerdict::Refreshed => Ok(RQEValidateStatus::Ok),
-            SettleVerdict::Ended => {
-                self.is_eof = true;
-                Ok(RQEValidateStatus::Moved { current: None })
-            }
-            // The re-seek rebuilds the aggregate the settle cleared.
-            SettleVerdict::Reseek => self.reseek(self.furthest_child_doc_id()),
-        }
-    }
-
     /// Reads from the first child. Returns the doc_id or None if EOF.
     fn read_from_first_child(&mut self) -> Result<Option<DocId>, RQEIteratorError> {
         match self.children[0].read()? {
@@ -444,6 +389,117 @@ where
         }
     }
 
+    /// Upper bound on the score of `target`, should every child match it, from what the children
+    /// already hold: a child on `target` contributes its own
+    /// [`current_max_score`](RQEIterator::current_max_score), one behind it the maximum of the
+    /// block it stands in, provided that block reaches `target`. A child whose block does not
+    /// reach `target`, or that reports none, makes the bound infinite. Scaled by
+    /// [`scale_by_weight`].
+    ///
+    /// `target` must be the furthest any child stands, as in
+    /// [`read_above_threshold`](Self::read_above_threshold).
+    fn target_bound(&self, target: DocId) -> f64 {
+        let sum: f64 = self
+            .children
+            .iter()
+            .map(|child| {
+                debug_assert!(
+                    child.last_doc_id() <= target,
+                    "no child stands past the alignment target",
+                );
+                if child.last_doc_id() == target {
+                    return child.current_max_score();
+                }
+                if let Some(block) = child.current_block_bound()
+                    && block.covers(target)
+                {
+                    block.max_score
+                } else {
+                    f64::INFINITY
+                }
+            })
+            .sum();
+        scale_by_weight(sum, self.result.weight)
+    }
+
+    /// Reads the next document that can reach `min_competitive_score`, as
+    /// [`read_with_threshold`](RQEIterator::read_with_threshold) does.
+    ///
+    /// Aligns the children as [`find_consensus`](Self::find_consensus) does, except that before
+    /// each step it runs two checks, each of which moves only the first child:
+    /// - The window from the alignment target up to the earliest end among the children's blocks:
+    ///   every document there that all children can match is bounded by the sum of their block
+    ///   bounds, so when that sum cannot reach the threshold the first child jumps past the window.
+    /// - The target itself, by [`target_bound`](Self::target_bound): when the children already on
+    ///   it and the blocks of the others cannot reach the threshold, the first child moves past it
+    ///   and the others are not moved onto it.
+    ///
+    /// An agreed document whose own bound cannot reach the threshold is dropped.
+    fn read_above_threshold(
+        &mut self,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<DocId>, RQEIteratorError> {
+        let Some(mut target) = self.read_from_first_child()? else {
+            return Ok(None);
+        };
+        loop {
+            // `target` is the furthest any child stands, so every child's block covers the
+            // window that starts there.
+            if let Some(BlockBound { last_doc_id, .. }) =
+                summed_block_bound(&self.children, self.result.weight).filter(|window| {
+                    window.covers(target)
+                        && score_bound::can_drop(window.max_score, min_competitive_score)
+                })
+                && let Some(past_window) = last_doc_id.checked_add(1)
+            {
+                match self.children[0].skip_to(past_window)? {
+                    Some(SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r)) => {
+                        target = r.doc_id;
+                    }
+                    None => {
+                        self.is_eof = true;
+                        return Ok(None);
+                    }
+                }
+                continue;
+            }
+            if score_bound::can_drop(self.target_bound(target), min_competitive_score) {
+                let Some(past_target) = target.checked_add(1) else {
+                    self.is_eof = true;
+                    return Ok(None);
+                };
+                match self.children[0].skip_to(past_target)? {
+                    Some(SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r)) => {
+                        target = r.doc_id;
+                    }
+                    None => {
+                        self.is_eof = true;
+                        return Ok(None);
+                    }
+                }
+                continue;
+            }
+            match self.agree_on_doc_id(target)? {
+                AgreeResult::Ahead(new_target) => target = new_target,
+                AgreeResult::Eof => return Ok(None),
+                AgreeResult::Agreed => {
+                    let bound = summed_max_score(&self.children, self.result.weight);
+                    if !score_bound::can_drop(bound, min_competitive_score) {
+                        self.build_aggregate_result(target);
+                        if !self.needs_relevancy_check() || self.current_is_relevant() {
+                            self.last_doc_id = target;
+                            return Ok(Some(target));
+                        }
+                    }
+                    let Some(next) = self.read_from_first_child()? else {
+                        return Ok(None);
+                    };
+                    target = next;
+                }
+            }
+        }
+    }
+
     /// Builds the aggregate result from all children's current results.
     ///
     /// # Why `unsafe` is used here
@@ -471,7 +527,7 @@ where
         // Reset all per-document accumulating fields before building the new aggregate.
         self.result.freq = 0;
         self.result.field_mask = 0;
-        self.result.metrics.reset();
+        self.result.yielded_values.reset();
         if let Some(agg) = self.result.as_aggregate_mut() {
             agg.reset();
         }
@@ -479,7 +535,7 @@ where
 
         for child in &mut self.children {
             if let Some(child_result) = child.current() {
-                let child_metrics = std::mem::take(&mut child_result.metrics);
+                let child_yielded_values = std::mem::take(&mut child_result.yielded_values);
                 let child_ptr: *const RSIndexResult<'index> = child_result;
                 // SAFETY:
                 // - `child_ptr` was derived from a valid `&mut RSIndexResult`, so it
@@ -490,7 +546,7 @@ where
                 //   index-backed results; children are owned by `self` and outlive
                 //   this call.
                 let child_ref = unsafe { &*child_ptr };
-                self.result.push_borrowed(child_ref, child_metrics);
+                self.result.push_borrowed(child_ref, child_yielded_values);
             }
         }
     }
@@ -577,6 +633,36 @@ impl<'index, I> RQEIterator<'index> for Intersection<'index, I>
 where
     I: RQEIterator<'index>,
 {
+    type Suspended = RawIntersection<'index, Suspended, I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Each child goes through its own `suspend`, so a type-erased child
+        // swaps its vtable; the inner iterator's heap address is preserved
+        // either way. The buffer pointer and length are read up front so no
+        // `&mut Vec<I>` stays live while the slots are retyped.
+        let (base, len) = {
+            // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
+            // initialised, exclusively owned); the borrow is used only to reach
+            // the buffer pointer and length.
+            let children: &mut Vec<I> = unsafe { &mut (*raw).children };
+            (children.as_mut_ptr(), children.len())
+        };
+        for i in 0..len {
+            // SAFETY: `i` is in bounds of the children buffer.
+            let slot = NonNull::new(unsafe { base.add(i) }).expect("child slot is non-null");
+            // SAFETY: `slot` holds a valid, owned `I`; the helper leaves it in
+            // a valid `I::Suspended` state.
+            unsafe { suspend_child_slot_in_place(slot) };
+        }
+        // SAFETY: every slot now holds its suspended child at its original
+        // address, so the aggregate's entries still point at live results; the
+        // other fields are `Rf`-free. The two forms are layout-identical by
+        // invariant 1 on `RawIntersection`, and `Box::from_raw` reuses the
+        // allocation, so every interior address survives the cycle.
+        unsafe { Box::from_raw(raw as *mut RawIntersection<'index, Suspended, I::Suspended>) }
+    }
+
     #[inline]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         (!self.is_eof).then_some(&mut self.result)
@@ -687,21 +773,6 @@ where
         self.is_eof
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        let mut walk = ChildWalk::Unchanged;
-        for child in &mut self.children {
-            match child.revalidate(spec)? {
-                RQEValidateStatus::Aborted => return Ok(RQEValidateStatus::Aborted),
-                RQEValidateStatus::Moved { current } => walk = walk.and_moved(current.is_none()),
-                RQEValidateStatus::Ok => {}
-            }
-        }
-        self.settle(walk)
-    }
-
     #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::Intersect
@@ -710,44 +781,39 @@ where
     fn intersection_sort_weight(&self, _prioritize_union_children: bool) -> f64 {
         1.0 / self.children.len().max(1) as f64
     }
-}
 
-impl<'index, I> RQEIteratorBoxed<'index> for Intersection<'index, I>
-where
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = RawIntersection<'index, Suspended, I::Suspended>;
+    fn reports_score_bounds(&self) -> bool {
+        crate::composite::all_report_score_bounds(&self.children)
+    }
 
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Each child goes through its own `suspend`, so a type-erased child
-        // swaps its vtable; the inner iterator's heap address is preserved
-        // either way. The buffer pointer and length are read up front so no
-        // `&mut Vec<I>` stays live while the slots are retyped.
-        let (base, len) = {
-            // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
-            // initialised, exclusively owned); the borrow is used only to reach
-            // the buffer pointer and length.
-            let children: &mut Vec<I> = unsafe { &mut (*raw).children };
-            (children.as_mut_ptr(), children.len())
-        };
-        for i in 0..len {
-            // SAFETY: `i` is in bounds of the children buffer.
-            let slot = NonNull::new(unsafe { base.add(i) }).expect("child slot is non-null");
-            // SAFETY: `slot` holds a valid, owned `I`; the helper leaves it in
-            // a valid `I::Suspended` state.
-            unsafe { suspend_child_slot_in_place(slot) };
+    fn current_max_score(&self) -> f64 {
+        if self.is_eof {
+            return f64::INFINITY;
         }
-        // SAFETY: every slot now holds its suspended child at its original
-        // address, so the aggregate's entries still point at live results; the
-        // other fields are `Rf`-free. The two forms are layout-identical by
-        // invariant 1 on `RawIntersection`, and `Box::from_raw` reuses the
-        // allocation, so every interior address survives the cycle.
-        unsafe { Box::from_raw(raw as *mut RawIntersection<'index, Suspended, I::Suspended>) }
+        summed_max_score(&self.children, self.result.weight)
+    }
+
+    fn current_block_bound(&self) -> Option<BlockBound> {
+        if self.is_eof || self.last_doc_id == 0 {
+            return None;
+        }
+        summed_block_bound(&self.children, self.result.weight)
+    }
+
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        if self.is_eof {
+            return Ok(None);
+        }
+        Ok(self
+            .read_above_threshold(min_competitive_score)?
+            .map(|_| &mut self.result))
     }
 }
 
-/// How an intersection's children came through revalidation or resume.
+/// How an intersection's children came through a resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildWalk {
     /// Every child stayed where it stood.
@@ -770,8 +836,8 @@ impl ChildWalk {
     }
 }
 
-/// What an intersection does once every child has been revalidated or
-/// resumed, as decided by [`settle_after_walk`].
+/// What an intersection does once every child has been resumed, as decided
+/// by [`settle_after_walk`].
 #[must_use = "the verdict decides what the intersection publishes"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettleVerdict {
@@ -788,11 +854,10 @@ enum SettleVerdict {
     Reseek,
 }
 
-/// Decide what an intersection does once every child has been revalidated or
-/// resumed, and leave its result safe to re-narrow.
+/// Decide what an intersection does once every child has been resumed, and
+/// leave its result safe to re-narrow.
 ///
-/// Shared by [`revalidate`](RQEIterator::revalidate) and
-/// [`resume`](RQESuspendedIterator::resume). Runs after the child walk, so a
+/// Runs after [`resume`](RQESuspendedIterator::resume)'s child walk, so a
 /// child's error or abort wins over a substitute put there through
 /// [`current`](RQEIterator::current). A child may report a move without
 /// leaving its position, so the aggregate is refreshed rather than re-sought
@@ -887,8 +952,8 @@ where
         let is_eof = self.is_eof;
         let raw = Box::into_raw(self);
 
-        // Resume every child in place, walking them as `revalidate` does. Slots
-        // never move, so the entries' addresses stay right, but their
+        // Resume every child in place; one aborting aborts the intersection.
+        // Slots never move, so the entries' addresses stay right, but their
         // provenance does not survive a child's transition: they are rebuilt or
         // cleared below, before the cast.
         let (base, len) = {
@@ -923,8 +988,8 @@ where
             match unsafe { resume_child_slot_in_place(elem, guard) }? {
                 ResumeSlotOutcome::Unchanged => {}
                 ResumeSlotOutcome::Moved => {
-                    // `revalidate` reads the EOF from its `Moved` payload; here
-                    // it is read off the resumed child.
+                    // The slot helper hands back no result, so the EOF is
+                    // read off the resumed child.
                     //
                     // SAFETY: the helper just rewrote the slot as a valid
                     // `S::Resumed<'a>`.
@@ -978,10 +1043,20 @@ where
         // pointer into `result` valid.
         let mut active = unsafe { Box::from_raw(raw.cast::<Intersection<'a, S::Resumed<'a>>>()) };
 
-        match active.apply_verdict(verdict)? {
-            RQEValidateStatus::Ok => Ok(ResumeOutcome::Ok(active)),
-            RQEValidateStatus::Moved { .. } => Ok(ResumeOutcome::Moved(active)),
-            RQEValidateStatus::Aborted => unreachable!("applying a verdict never aborts"),
+        match verdict {
+            SettleVerdict::Idle | SettleVerdict::Refreshed => Ok(ResumeOutcome::Ok(active)),
+            SettleVerdict::Ended => {
+                active.is_eof = true;
+                Ok(ResumeOutcome::Moved(active))
+            }
+            // Re-seeking to the furthest child rebuilds the aggregate the
+            // settle cleared.
+            SettleVerdict::Reseek => {
+                let target = active.furthest_child_doc_id();
+                debug_assert!(target > active.last_doc_id, "re-seek must move forward");
+                active.skip_to(target)?;
+                Ok(ResumeOutcome::Moved(active))
+            }
         }
     }
 

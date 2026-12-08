@@ -12,8 +12,8 @@ use index_result::{RSIndexResult, RSResultKind};
 use inverted_index::{InvertedIndex, doc_ids_only::DocIdsOnly};
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
 use rqe_iterators::{
-    RQEIterator, RQEValidateStatus, ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator,
-    empty::Empty, id_list::IdListSorted, inverted_index::Wildcard, not::Not,
+    RQEIterator, ResumeOutcome, SkipToOutcome, TypeErasedRQEIterator, empty::Empty,
+    id_list::IdListSorted, inverted_index::Wildcard, not::Not,
     optional_optimized::OptionalOptimized,
 };
 use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
@@ -27,7 +27,7 @@ use crate::utils;
 /// in read/skip tests.
 ///
 /// Uses [`MockContext`], which leaves `spec.existingDocs` null.
-/// This means [`Wildcard::revalidate`] will
+/// This means resuming a suspended [`Wildcard`] will
 /// return `Aborted` — so this helper must not be used in revalidation tests.
 /// Use [`TestContext::wildcard`](rqe_iterators_test_utils::TestContext::wildcard)
 /// for those instead.
@@ -266,12 +266,20 @@ mod optional_optimized_iterator_tests {
     fn test_skip_to_exhaustive() {
         // Mirror the C++ fixture: wildcard = multiples of 5 in [5..=95],
         // child = even multiples of 10 in [20..=90].
+        #[cfg(not(miri))]
         const WILDCARD_DOCS: [DocId; 19] = [
             5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95,
         ];
+        #[cfg(not(miri))]
         const CHILD_DOCS_EXH: [DocId; 8] = [20, 30, 40, 50, 60, 70, 80, 90];
+        // Still exhaust every ordered pair, with gaps landing on both real and virtual
+        // hits, and virtual hits before, between and after the real hits.
+        #[cfg(miri)]
+        const WILDCARD_DOCS: [DocId; 5] = [2, 4, 6, 8, 10];
+        #[cfg(miri)]
+        const CHILD_DOCS_EXH: [DocId; 2] = [4, 8];
         const WEIGHT_EXH: f64 = 4.6;
-        const MAX_EXH: DocId = 95;
+        const MAX_EXH: DocId = WILDCARD_DOCS[WILDCARD_DOCS.len() - 1];
 
         let wcii = utils::Mock::new(WILDCARD_DOCS);
         let child = utils::Mock::new(CHILD_DOCS_EXH);
@@ -598,401 +606,12 @@ mod optional_optimized_iterator_sparse_wcii_tests {
     }
 }
 
-mod optional_optimized_iterator_revalidate_tests {
+/// Revalidation driven through [`RQEIterator::suspend`] and
+/// [`RQESuspendedIterator::resume`], including the allocation reuse across the
+/// cycle and the behaviour at the `max_doc_id` boundary.
+mod optional_optimized_iterator_resume_tests {
     use super::*;
-
-    const MAX_DOC_ID: DocId = 100;
-    const WEIGHT: f64 = 2.;
-    const NUM_DOCS: usize = 5;
-    const CHILD_DOCS: [DocId; NUM_DOCS] = [10, 20, 30, 50, 80];
-
-    /// Tests using [`Wildcard`] as the wildcard iterator,
-    /// requiring [`TestContext::wildcard`] which touches global C state and is not
-    /// compatible with miri.
-    #[cfg(not(miri))]
-    mod with_inverted_wildcard {
-        use inverted_index::opaque::OpaqueEncoding;
-        use rqe_iterators::inverted_index::Wildcard;
-        use rqe_iterators_test_utils::{GlobalGuard, TestContext};
-
-        use super::*;
-
-        fn setup<'index>(
-            test_ctx: &'index TestContext,
-        ) -> (
-            ContractChecker<
-                OptionalOptimized<
-                    'index,
-                    Wildcard<'index, DocIdsOnly>,
-                    utils::Mock<'index, NUM_DOCS>,
-                >,
-            >,
-            utils::MockData,
-        ) {
-            let ii = DocIdsOnly::from_opaque(test_ctx.wildcard_inverted_index());
-            let wcii = Wildcard::new(ii.reader(), 0.);
-            let child = utils::Mock::new(CHILD_DOCS);
-            let data = child.data();
-            let it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-            (it, data)
-        }
-
-        #[test]
-        fn test_revalidate_ok() {
-            let _guard = GlobalGuard::default();
-            let test_ctx = TestContext::wildcard(1..=MAX_DOC_ID);
-            let (mut it, mut data) = setup(&test_ctx);
-
-            data.set_revalidate_result(utils::MockRevalidateResult::Ok);
-
-            let _ = it.read().expect("read").expect("result");
-            let _ = it.read().expect("read").expect("result");
-
-            let status = it.revalidate(&*test_ctx.spec_read()).expect("revalidate");
-            assert!(matches!(status, RQEValidateStatus::Ok));
-            assert_eq!(data.revalidate_count(), 1);
-
-            // Can continue reading
-            let _ = it.read().expect("read after revalidate").expect("result");
-        }
-
-        #[test]
-        fn test_revalidate_child_aborted() {
-            let _guard = GlobalGuard::default();
-            let test_ctx = TestContext::wildcard(1..=MAX_DOC_ID);
-            let (mut it, mut data) = setup(&test_ctx);
-
-            data.set_revalidate_result(utils::MockRevalidateResult::Abort);
-
-            // Position on a virtual result (doc 1)
-            let r = it.read().expect("read").expect("result");
-            assert_eq!(r.doc_id, 1);
-
-            let status = it.revalidate(&*test_ctx.spec_read()).expect("revalidate");
-            // Child aborted while on a virtual result → Ok (no state change needed)
-            assert!(matches!(status, RQEValidateStatus::Ok));
-            assert!(
-                it.inner().child().is_none(),
-                "child must be replaced by Empty after abort"
-            );
-            assert_eq!(data.revalidate_count(), 1);
-
-            // All subsequent reads are virtual
-            let r = it.read().expect("read").expect("result");
-            assert_eq!(r.weight, 0.);
-        }
-
-        #[test]
-        fn test_revalidate_child_moved_on_real() {
-            let _guard = GlobalGuard::default();
-            let test_ctx = TestContext::wildcard(1..=MAX_DOC_ID);
-            let (mut it, mut data) = setup(&test_ctx);
-
-            // Position on a real result (doc 10)
-            match it.skip_to(10).expect("no error") {
-                Some(SkipToOutcome::Found(r)) => assert_eq!(r.doc_id, 10),
-                other => panic!("unexpected: {other:?}"),
-            }
-
-            data.set_revalidate_result(utils::MockRevalidateResult::Move);
-            let status = it.revalidate(&*test_ctx.spec_read()).expect("revalidate");
-            // Child moved while on a real result → Moved
-            assert!(matches!(status, RQEValidateStatus::Moved { .. }));
-            assert_eq!(data.revalidate_count(), 1);
-        }
-
-        #[test]
-        fn test_revalidate_child_moved_on_virtual() {
-            let _guard = GlobalGuard::default();
-            let test_ctx = TestContext::wildcard(1..=MAX_DOC_ID);
-            let (mut it, mut data) = setup(&test_ctx);
-
-            // Position on a virtual result (doc 15, not in CHILD_DOCS)
-            match it.skip_to(15).expect("no error") {
-                Some(SkipToOutcome::Found(r)) => assert_eq!(r.doc_id, 15),
-                other => panic!("unexpected: {other:?}"),
-            }
-
-            data.set_revalidate_result(utils::MockRevalidateResult::Move);
-            let status = it.revalidate(&*test_ctx.spec_read()).expect("revalidate");
-            // Child moved while on a virtual result → Ok
-            assert!(matches!(status, RQEValidateStatus::Ok));
-            assert_eq!(data.revalidate_count(), 1);
-        }
-    }
-
-    #[test]
-    fn test_revalidate_wcii_aborted() {
-        // Use Mock as wcii so we can configure it to abort.
-        const WCII_DOCS: usize = 10;
-        let wcii_docs: [DocId; WCII_DOCS] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-        let wcii = utils::Mock::new(wcii_docs);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new(CHILD_DOCS);
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        // Read one result first
-        let _ = it.read().expect("read").expect("result");
-
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Abort);
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        assert!(matches!(status, RQEValidateStatus::Aborted));
-    }
-
-    /// An iterator that has already run past its own end is not revived by a
-    /// wildcard that moves onto a live document: the status must agree with what
-    /// `current()` and `at_eof()` report, or a parent is handed a result the
-    /// iterator itself denies having.
-    #[test]
-    fn test_revalidate_after_latched_eof_reports_no_current() {
-        // `wcii` still holds 5 and 7 after doc 1, so its move lands well within
-        // `MAX_DOC_ID` — the iterator's own end is what has been passed.
-        let wcii = utils::Mock::new([1u64, 5, 7]);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new([9u64]);
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        let r = it.read().expect("read").expect("result");
-        assert_eq!(r.doc_id, 1);
-
-        // Skipping beyond `MAX_DOC_ID` runs the iterator past its end.
-        assert!(it.skip_to(MAX_DOC_ID + 1).expect("skip_to").is_none());
-        assert!(it.at_eof());
-        assert!(it.current().is_none());
-
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        assert!(
-            matches!(status, RQEValidateStatus::Moved { current: None }),
-            "expected Moved with no current, got {status:?}",
-        );
-        assert!(it.at_eof());
-        assert!(it.current().is_none());
-    }
-
-    /// When `wcii` moves to a position where `child` also has a match, `revalidate`
-    /// must return `Moved` with a real result carrying the configured weight.
-    #[test]
-    fn test_revalidate_wcii_moved_real_hit() {
-        // wcii: [5, 20], child: [5, 20]
-        // After reading doc 5, wcii moves to doc 20 on revalidation.
-        // Child has doc 20 as well → real hit.
-        let wcii = utils::Mock::new([5u64, 20]);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new([5u64, 20]);
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        let r = it.read().expect("read").expect("result");
-        assert_eq!(r.doc_id, 5);
-
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        match status {
-            RQEValidateStatus::Moved { current: Some(r) } => {
-                assert_eq!(r.doc_id, 20);
-                assert_eq!(r.weight, WEIGHT);
-            }
-            _ => panic!("expected Moved with a real result"),
-        }
-        assert_eq!(it.last_doc_id(), 20);
-    }
-
-    /// When `wcii` moves to a position where `child` has no match, `revalidate`
-    /// must return `Moved` with a virtual result (zero weight) at the new doc ID.
-    #[test]
-    fn test_revalidate_wcii_moved_virtual_hit() {
-        // wcii: [5, 20], child: [5, 25]
-        // After reading doc 5, wcii moves to doc 20 on revalidation.
-        // Child's next doc after 5 is 25, so there is no match at 20 → virtual hit.
-        let wcii = utils::Mock::new([5u64, 20]);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new([5u64, 25]);
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        let r = it.read().expect("read").expect("result");
-        assert_eq!(r.doc_id, 5);
-
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        match status {
-            RQEValidateStatus::Moved { current: Some(r) } => {
-                assert_eq!(r.doc_id, 20);
-                assert_eq!(r.weight, 0.); // virtual result carries zero weight
-            }
-            _ => panic!("expected Moved with a virtual result"),
-        }
-        assert_eq!(it.last_doc_id(), 20);
-    }
-
-    /// When `wcii` moves during `revalidate` to a doc ID that exceeds `max_doc_id`,
-    /// `revalidate` must return `Moved { current: None }` and set `at_eof`.
-    #[test]
-    fn test_revalidate_wcii_moved_past_max_doc_id() {
-        // wcii: [5, 150], max_doc_id: 100.
-        // After reading doc 5, wcii moves to doc 150 on revalidation.
-        // 150 > max_doc_id → iterator is at EOF.
-        let wcii = utils::Mock::new([5u64, 150]);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new(CHILD_DOCS);
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        let r = it.read().expect("read").expect("result");
-        assert_eq!(r.doc_id, 5);
-
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        match status {
-            RQEValidateStatus::Moved { current: None } => {}
-            other => panic!("expected Moved{{None}}, got {other:?}"),
-        }
-        assert!(it.at_eof());
-    }
-
-    /// Regression test: when `wcii` moves to its own EOF during `revalidate`
-    /// (i.e. `wcii.revalidate()` returns `Moved { current: None }`), the
-    /// optional iterator must propagate `Moved { current: None }` immediately,
-    /// without reading the stale `last_doc_id` from `wcii`.
-    ///
-    /// Before the fix, the `Moved` branch called `wcii.last_doc_id()` — which
-    /// still held the previous position — and resolved a result there instead
-    /// of propagating the EOF signal.
-    #[test]
-    fn test_revalidate_wcii_moved_to_eof() {
-        // wcii has a single document (5). After reading it, wcii is at its own EOF.
-        // Mock::revalidate with Move returns Moved { current: None } when at EOF.
-        let wcii = utils::Mock::new([5u64]);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new([5u64]);
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        // Consume the only document; wcii's last_doc_id is now 5 (stale after EOF).
-        let r = it.read().expect("read").expect("result");
-        assert_eq!(r.doc_id, 5);
-
-        // wcii is at EOF; Move revalidation returns Moved { current: None }.
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        match status {
-            RQEValidateStatus::Moved { current: None } => {}
-            other => panic!("expected Moved{{None}}, got {other:?}"),
-        }
-        assert!(it.at_eof(), "iterator must be at EOF");
-        assert_eq!(wcii_data.revalidate_count(), 1);
-    }
-
-    /// When `child` aborts and `wcii` moves simultaneously, the iterator must:
-    /// - Replace `child` with `Empty`.
-    /// - Return `Moved` at the new `wcii` position (virtual hit, since child is gone).
-    #[test]
-    fn test_revalidate_child_aborted_wcii_moved() {
-        let wcii = utils::Mock::new([5u64, 20]);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new([5u64, 35]);
-        let mut child_data = child.data();
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        // Position on doc 5 (real hit: both wcii and child land there).
-        let r = it.read().expect("read").expect("result");
-        assert_eq!(r.doc_id, 5);
-
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        child_data.set_revalidate_result(utils::MockRevalidateResult::Abort);
-
-        // wcii moves to 20; child aborts → replaced by Empty → virtual hit at 20.
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        match status {
-            RQEValidateStatus::Moved { current: Some(r) } => {
-                assert_eq!(r.doc_id, 20);
-                assert_eq!(r.weight, 0.); // virtual: child is gone
-            }
-            other => panic!("expected Moved with virtual result, got {other:?}"),
-        }
-        assert!(
-            it.inner().child().is_none(),
-            "child must be replaced by Empty after abort"
-        );
-        assert_eq!(wcii_data.revalidate_count(), 1);
-        assert_eq!(child_data.revalidate_count(), 1);
-    }
-
-    /// When `wcii` aborts the entire optional iterator must abort immediately,
-    /// without even revalidating `child`.
-    #[test]
-    fn test_revalidate_child_moved_wcii_aborted() {
-        let wcii = utils::Mock::new([5u64, 20]);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new([5u64, 35]);
-        let mut child_data = child.data();
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        let r = it.read().expect("read").expect("result");
-        assert_eq!(r.doc_id, 5);
-
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Abort);
-        child_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        assert!(matches!(status, RQEValidateStatus::Aborted));
-        // wcii was checked; child must NOT have been revalidated (short-circuit).
-        assert_eq!(wcii_data.revalidate_count(), 1);
-        assert_eq!(child_data.revalidate_count(), 0);
-    }
-
-    /// When both `wcii` and `child` move, the iterator must return `Moved` at
-    /// `wcii`'s new position, with the appropriate real-vs-virtual result.
-    #[test]
-    fn test_revalidate_child_moved_wcii_moved() {
-        // wcii: [5, 20, 35] — after reading doc 5 it will move to 20 on revalidation.
-        // child: [5, 25, 35] — child has no hit at 20, so landing is virtual.
-        let wcii = utils::Mock::new([5u64, 20, 35]);
-        let mut wcii_data = wcii.data();
-        let child = utils::Mock::new([5u64, 25, 35]);
-        let mut child_data = child.data();
-        let mut it = ContractChecker::new(OptionalOptimized::new(wcii, child, MAX_DOC_ID, WEIGHT));
-
-        let r = it.read().expect("read").expect("result");
-        assert_eq!(r.doc_id, 5);
-
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        child_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-
-        // wcii moves to 20; child moves to 25 — no child hit at 20 → virtual.
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let status = it.revalidate(&*mock_ctx.spec_read()).expect("revalidate");
-        match status {
-            RQEValidateStatus::Moved { current: Some(r) } => {
-                assert_eq!(r.doc_id, 20);
-                assert_eq!(r.weight, 0.); // virtual
-            }
-            other => panic!("expected Moved, got {other:?}"),
-        }
-        assert_eq!(it.last_doc_id(), 20);
-        assert_eq!(wcii_data.revalidate_count(), 1);
-        assert_eq!(child_data.revalidate_count(), 1);
-
-        // Can still read after revalidation.
-        let r = it.read().expect("read after revalidate").expect("result");
-        assert!(r.doc_id > 20);
-    }
-}
-
-/// Revalidation driven through [`RQEIteratorBoxed::suspend`] and
-/// [`RQESuspendedIterator::resume`] rather than [`RQEIterator::revalidate`]: the
-/// scenarios of
-/// [`optional_optimized_iterator_revalidate_tests`](super::optional_optimized_iterator_revalidate_tests),
-/// plus the allocation reuse and the boundary behaviour that only this path can
-/// exhibit.
-mod via_resume {
-    use super::*;
-    use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator};
+    use rqe_iterators::{RQEIterator, RQESuspendedIterator};
 
     const MAX_DOC_ID: DocId = 100;
     const WEIGHT: f64 = 2.;
@@ -1030,7 +649,7 @@ mod via_resume {
             let test_ctx = TestContext::wildcard(1..=MAX_DOC_ID);
             let (mut it, mut data) = setup(&test_ctx);
 
-            data.set_revalidate_result(utils::MockRevalidateResult::Ok);
+            data.set_resume_result(utils::MockResumeResult::Ok);
 
             let _ = it.read().expect("read").expect("result");
             let _ = it.read().expect("read").expect("result");
@@ -1039,7 +658,7 @@ mod via_resume {
             let mut it = revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
                 .expect("resume failed")
                 .expect_ok();
-            assert_eq!(data.revalidate_count(), 1);
+            assert_eq!(data.resume_count(), 1);
 
             let _ = it.read().expect("read after revalidate").expect("result");
         }
@@ -1050,7 +669,7 @@ mod via_resume {
             let test_ctx = TestContext::wildcard(1..=MAX_DOC_ID);
             let (mut it, mut data) = setup(&test_ctx);
 
-            data.set_revalidate_result(utils::MockRevalidateResult::Abort);
+            data.set_resume_result(utils::MockResumeResult::Abort);
 
             let r = it.read().expect("read").expect("result");
             assert_eq!(r.doc_id, 1);
@@ -1063,7 +682,7 @@ mod via_resume {
             // The resumed iterator is type-erased and no longer exposes the
             // concrete `child()` accessor; the virtual read below (weight 0)
             // confirms the child was dropped and we fell back to virtual.
-            assert_eq!(data.revalidate_count(), 1);
+            assert_eq!(data.resume_count(), 1);
 
             let r = it.read().expect("read").expect("result");
             assert_eq!(r.weight, 0.);
@@ -1080,12 +699,12 @@ mod via_resume {
                 other => panic!("unexpected: {other:?}"),
             }
 
-            data.set_revalidate_result(utils::MockRevalidateResult::Move);
+            data.set_resume_result(utils::MockResumeResult::Move);
             let guard = test_ctx.spec_read();
             revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
                 .expect("resume failed")
                 .expect_moved();
-            assert_eq!(data.revalidate_count(), 1);
+            assert_eq!(data.resume_count(), 1);
         }
 
         #[test]
@@ -1099,13 +718,13 @@ mod via_resume {
                 other => panic!("unexpected: {other:?}"),
             }
 
-            data.set_revalidate_result(utils::MockRevalidateResult::Move);
+            data.set_resume_result(utils::MockResumeResult::Move);
             let guard = test_ctx.spec_read();
             // Child moved while on a virtual result → Ok
             revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
                 .expect("resume failed")
                 .expect_ok();
-            assert_eq!(data.revalidate_count(), 1);
+            assert_eq!(data.resume_count(), 1);
         }
     }
 
@@ -1120,7 +739,7 @@ mod via_resume {
 
         let _ = it.read().expect("read").expect("result");
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Abort);
+        wcii_data.set_resume_result(utils::MockResumeResult::Abort);
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
         let outcome = revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
@@ -1138,7 +757,7 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
         let mut it = revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
@@ -1160,7 +779,7 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
         let mut it = revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
@@ -1182,7 +801,7 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
         let it = revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
@@ -1203,14 +822,14 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
         let it = revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
             .expect("resume failed")
             .expect_moved();
         assert!(it.at_eof(), "iterator must be at EOF");
-        assert_eq!(wcii_data.revalidate_count(), 1);
+        assert_eq!(wcii_data.resume_count(), 1);
     }
 
     #[test]
@@ -1224,8 +843,8 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        child_data.set_revalidate_result(utils::MockRevalidateResult::Abort);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
+        child_data.set_resume_result(utils::MockResumeResult::Abort);
 
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
@@ -1238,8 +857,8 @@ mod via_resume {
         // The resumed iterator is type-erased and no longer exposes the
         // concrete `child()` accessor; the virtual result above (weight 0)
         // confirms the aborted child was replaced by `Empty`.
-        assert_eq!(wcii_data.revalidate_count(), 1);
-        assert_eq!(child_data.revalidate_count(), 1);
+        assert_eq!(wcii_data.resume_count(), 1);
+        assert_eq!(child_data.resume_count(), 1);
     }
 
     #[test]
@@ -1253,16 +872,16 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Abort);
-        child_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Abort);
+        child_data.set_resume_result(utils::MockResumeResult::Move);
 
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
         let outcome = revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
             .expect("resume failed");
         assert!(matches!(outcome, ResumeOutcome::Aborted));
-        assert_eq!(wcii_data.revalidate_count(), 1);
-        assert_eq!(child_data.revalidate_count(), 0);
+        assert_eq!(wcii_data.resume_count(), 1);
+        assert_eq!(child_data.resume_count(), 0);
     }
 
     #[test]
@@ -1276,8 +895,8 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
-        child_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
+        child_data.set_resume_result(utils::MockResumeResult::Move);
 
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
         let guard = mock_ctx.spec_read();
@@ -1288,8 +907,8 @@ mod via_resume {
         assert_eq!(r.doc_id, 20);
         assert_eq!(r.weight, 0.);
         assert_eq!(it.last_doc_id(), 20);
-        assert_eq!(wcii_data.revalidate_count(), 1);
-        assert_eq!(child_data.revalidate_count(), 1);
+        assert_eq!(wcii_data.resume_count(), 1);
+        assert_eq!(child_data.resume_count(), 1);
 
         let r = it.read().expect("read after revalidate").expect("result");
         assert!(r.doc_id > 20);
@@ -1414,7 +1033,7 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
         let mut active = match it.suspend().resume(&guard).expect("resume failed") {
             ResumeOutcome::Moved(a) => a,
             ResumeOutcome::Ok(_) => panic!("expected Moved, got Ok"),
@@ -1449,7 +1068,7 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
         let mut active = match it.suspend().resume(&guard).expect("resume failed") {
             ResumeOutcome::Moved(a) => a,
             ResumeOutcome::Ok(_) => panic!("expected Moved, got Ok"),
@@ -1497,9 +1116,8 @@ mod via_resume {
     /// The moved-wcii sibling of [`resume_preserves_bound_eof_when_wcii_unchanged`]:
     /// a wildcard that resumes onto a live in-bound document does not revive an
     /// iterator already past its own end — and must not *settle* on it either.
-    /// `revalidate`'s `past_end` guard reports the move and leaves the position and
-    /// the child untouched; resume has to make the same call rather than dragging
-    /// `last_doc_id` and the child forward on a finished iterator.
+    /// The `past_end` guard reports the move and leaves the position and the child
+    /// untouched.
     #[test]
     fn resume_moved_wcii_does_not_settle_a_finished_iterator() {
         let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
@@ -1522,7 +1140,7 @@ mod via_resume {
         let child_reads_before = child_data.read_count();
 
         // GC moves the wildcard onto doc 5 — live and within the bound.
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
         let mut active = match it.suspend().resume(&guard).expect("resume failed") {
             ResumeOutcome::Moved(a) => a,
             ResumeOutcome::Ok(_) => panic!("expected Moved (wcii moved), got Ok"),
@@ -1599,7 +1217,7 @@ mod via_resume {
         let r = it.read().expect("read").expect("result");
         assert_eq!(r.doc_id, 5);
 
-        wcii_data.set_revalidate_result(utils::MockRevalidateResult::Move);
+        wcii_data.set_resume_result(utils::MockResumeResult::Move);
         let mut active = match it.suspend().resume(&guard).expect("resume failed") {
             ResumeOutcome::Moved(a) => a,
             ResumeOutcome::Ok(_) => panic!("expected Moved, got Ok"),
@@ -1666,7 +1284,7 @@ mod via_resume {
         assert_eq!(r.weight, WEIGHT, "doc 5 is a real child hit");
 
         // First cycle: the child aborts and is replaced by `Empty`.
-        child_data.set_revalidate_result(utils::MockRevalidateResult::Abort);
+        child_data.set_resume_result(utils::MockResumeResult::Abort);
         let guard = mock_ctx.spec_read();
         let active = match it.suspend().resume(&guard).expect("first resume failed") {
             ResumeOutcome::Ok(a) | ResumeOutcome::Moved(a) => a,

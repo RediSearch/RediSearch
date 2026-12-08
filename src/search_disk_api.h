@@ -191,9 +191,7 @@ typedef struct DiskGCRunStats {
 typedef struct SearchDiskResourceConfig {
   size_t memoryLimitBytes;
   size_t maxMemoryPercentage;
-  size_t minMemoryBudgetPercentage;
-  size_t wbmBudgetPerIndexMB;
-  int maxOpenFiles;
+  size_t sstReaderPoolSize;
 } SearchDiskResourceConfig;
 
 /** A schema field borrowed by the index-open APIs. */
@@ -211,9 +209,9 @@ typedef struct BasicDiskAPI {
   /**
    * @brief Open the disk storage context
    * @param ctx Redis module context
-   * @param resourceConfig Resource limits. The shared cache capacity uses the maximum-memory
-   *        percentage. The shared WBM target is the per-index budget multiplied by the current
-   *        live logical-index count, bounded by the minimum WBM budget and maximum-memory cap.
+   * @param resourceConfig Resource limits. The maximum-memory percentage of the memory limit
+   *        is one budget: the shared cache capacity, to which the shared WBM charges the
+   *        write buffers.
    * @param logObfuscation true to enable obfuscation, false to disable
    * @param dropReadCache When true, hints the OS to evict pages after reading
    * @param useDirectReads When true, opens files with O_DIRECT to bypass the OS page cache
@@ -240,6 +238,7 @@ typedef struct BasicDiskAPI {
    * @param indexName Name of the index
    * @param obfuscatedName Obfuscated name of the index (for logging)
    * @param obfuscatedNameLen Length of the obfuscated name
+   * @param specId Index incarnation ID used to derive the storage path
    * @param type Document type
    * @param deleteBeforeOpen If true, delete any existing data before opening
    * @param flags The index's `IndexSpec::flags`. Selects which per-posting data TEXT
@@ -261,8 +260,9 @@ typedef struct BasicDiskAPI {
    */
   RedisSearchDiskIndexSpec *(*openIndexSpec)(
       RedisModuleCtx *ctx, RedisSearchDisk *disk, const HiddenString *indexName,
-      const char *obfuscatedName, size_t obfuscatedNameLen, DocumentType type,
-      bool deleteBeforeOpen, IndexFlags flags, const SearchDiskField *fields, size_t numFields,
+      const char *obfuscatedName, size_t obfuscatedNameLen, uint64_t specId,
+      DocumentType type, bool deleteBeforeOpen, IndexFlags flags, const SearchDiskField *fields,
+      size_t numFields,
       const SearchDiskCompactionCallbacks *callbacks, void *private_data, QueryError *status);
   /**
    * @brief Close an index spec
@@ -344,6 +344,7 @@ typedef struct BasicDiskAPI {
    * @param indexName Name of the index
    * @param obfuscatedName Obfuscated name of the index (for logging)
    * @param obfuscatedNameLen Length of the obfuscated name
+   * @param specId Index incarnation ID used to derive the storage path
    * @param type Document type for this index
    * @param rdbState Temporary RDB state from loadRdbToTempObject (will be consumed)
    * @param flags The index's `IndexSpec::flags`, as for openIndexSpec.
@@ -357,9 +358,9 @@ typedef struct BasicDiskAPI {
    */
   RedisSearchDiskIndexSpec *(*openIndexSpecWithRdbState)(
       RedisModuleCtx *ctx, RedisSearchDisk *disk, const HiddenString *indexName,
-      const char *obfuscatedName, size_t obfuscatedNameLen, DocumentType type,
-      RedisSearchDiskRdbState *rdbState, IndexFlags flags, const SearchDiskField *fields,
-      size_t numFields, const SearchDiskCompactionCallbacks *callbacks, void *private_data);
+      const char *obfuscatedName, size_t obfuscatedNameLen, uint64_t specId,
+      DocumentType type, RedisSearchDiskRdbState *rdbState, IndexFlags flags,
+      const SearchDiskField *fields, size_t numFields, const SearchDiskCompactionCallbacks *callbacks, void *private_data);
 
   /**
    * @brief Free a temporary RDB state object.
@@ -376,14 +377,12 @@ typedef struct BasicDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param memoryLimitBytes Current bigredis-max-ram value in bytes
-   * @param logicalIndexCount Current logical disk-index count
    * @return true if all derived capacities were applied
    */
-  bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes,
-                            size_t logicalIndexCount);
+  bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes);
 
   /**
-   * @brief Charge one index against the search-disk-max-open-files cap, requesting more
+   * @brief Charge one index against the open-files reservation, requesting more
    * of the process's RLIMIT_NOFILE headroom from Redis if the current grant is insufficient.
    *
    * Real admission check: used only for new-index creation, from SearchDisk_CanCreateIndex.
@@ -405,7 +404,7 @@ typedef struct BasicDiskAPI {
   /**
    * Reserve FD headroom for unopened RDB indexes in addition to live disk handles.
    * Does not charge an index or leave a pending create reservation. Successful opens
-   * account for their own caps; an aborted load leaves reusable headroom.
+   * charge the reservation themselves; an aborted load leaves reusable headroom.
    * Must run on the main thread before SST loading is committed.
    */
   bool (*reserveRestoreOpenFiles)(RedisSearchDisk *disk, size_t unopenedIndexCount);
@@ -1191,6 +1190,11 @@ typedef struct PerFieldCfDiskMetrics {
   uint64_t estimate_num_keys;  // estimated number of keys in the field's CF
 } PerFieldCfDiskMetrics;
 
+typedef struct TagResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} TagResourceMetrics;
+
 typedef struct TextResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
@@ -1201,18 +1205,38 @@ typedef struct DocTableResourceMetrics {
   uint64_t storage_bytes;
 } DocTableResourceMetrics;
 
+typedef struct MissingResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} MissingResourceMetrics;
+
+typedef struct NumericResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} NumericResourceMetrics;
+
+typedef struct GeoResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} GeoResourceMetrics;
+
 /* Numeric cached values; reading these never collects native properties. */
 typedef struct CachedIndexMetrics {
   uint64_t memory;
   uint64_t disk_usage;
   uint64_t blocks;
   TextResourceMetrics text;
+  TagResourceMetrics tag;
   DocTableResourceMetrics doc_table;
+  MissingResourceMetrics missing;
+  NumericResourceMetrics numeric;
+  GeoResourceMetrics geo;
 } CachedIndexMetrics;
 
 /* Search-owned totals across local indexes for INFO output. */
 typedef struct IndexInfoTotals {
   uint64_t text_ram_metadata_bytes;
+  uint64_t tag_ram_metadata_bytes;
   uint64_t num_docs;
 } IndexInfoTotals;
 

@@ -609,14 +609,18 @@ fn read_timeout_via_timeout_ctx() {
     );
 }
 
+/// Suspend/resume over a real wildcard inverted index, so a GC can move the
+/// wildcard; mock-only coverage is in `resume_over_mocks`.
 #[cfg(not(miri))] // TestContext relies on ffi calls
 mod revalidate {
     use super::*;
-    use crate::utils::MockRevalidateResult;
+    use crate::utils::MockResumeResult;
     use ffi::IndexFlags_Index_DocIdsOnly;
     use inverted_index::{InvertedIndex, doc_ids_only::DocIdsOnly, opaque::OpaqueEncoding};
-    use rqe_iterators::RQEValidateStatus;
-    use rqe_iterators_test_utils::{GlobalGuard, TestContext};
+    use rqe_iterators::{ResumeOutcome, TypeErasedRQEIterator};
+    use rqe_iterators_test_utils::{
+        GlobalGuard, ResumeOutcomeExt, TestContext, revalidate_via_resume,
+    };
 
     /// Wildcard doc IDs used by the revalidate tests.
     const WC_IDS: [DocId; 20] = [
@@ -670,336 +674,13 @@ mod revalidate {
         ii.apply_gc(scan_delta);
     }
 
-    // Child OK, Wildcard OK (no index changes)
+    /// Catching the child up to the wildcard's new position is what makes
+    /// the membership test that follows it mean anything, and the contract
+    /// keeps a failed skip from parking the child on the probed id. Swallow
+    /// the failure and that test reads "undecided" as "absent", publishing a
+    /// document this iterator exists to exclude.
     #[test]
-    fn revalidate_child_ok_wc_ok() {
-        let (_guard, context) = make_revalidate_context();
-        let (mut it, mut child_data) = create_not_optimized(&context);
-        child_data.set_revalidate_result(MockRevalidateResult::Ok);
-
-        it.read().unwrap().unwrap();
-        it.read().unwrap().unwrap();
-        let original = it.last_doc_id();
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert_eq!(status, RQEValidateStatus::Ok);
-        assert_eq!(child_data.revalidate_count(), 1);
-        assert_eq!(it.last_doc_id(), original);
-        it.read().unwrap().unwrap();
-    }
-
-    // Child ABORTED, Wildcard OK
-    #[test]
-    fn revalidate_child_aborted_wc_ok() {
-        let (_guard, context) = make_revalidate_context();
-        let (mut it, mut child_data) = create_not_optimized(&context);
-        child_data.set_revalidate_result(MockRevalidateResult::Abort);
-
-        it.read().unwrap().unwrap();
-        let original = it.last_doc_id();
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert_eq!(status, RQEValidateStatus::Ok);
-        assert_eq!(it.last_doc_id(), original);
-        it.read().unwrap().unwrap();
-    }
-
-    // Child MOVED, Wildcard OK
-    #[test]
-    fn revalidate_child_moved_wc_ok() {
-        let (_guard, context) = make_revalidate_context();
-        let (mut it, mut child_data) = create_not_optimized(&context);
-        child_data.set_revalidate_result(MockRevalidateResult::Move);
-
-        it.read().unwrap().unwrap();
-        let original = it.last_doc_id();
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert_eq!(status, RQEValidateStatus::Ok);
-        assert_eq!(child_data.revalidate_count(), 1);
-        assert_eq!(it.last_doc_id(), original);
-        it.read().unwrap().unwrap();
-    }
-
-    // Wildcard ABORTED (existingDocs replaced) — child state is irrelevant
-    // because the wildcard abort short-circuits before checking the child.
-    #[test]
-    fn revalidate_wc_aborted() {
-        let (_guard, context) = make_revalidate_context();
-        let (mut it, _child_data) = create_not_optimized(&context);
-
-        it.read().unwrap().unwrap();
-
-        // Replace existingDocs with a different inverted index to trigger abort.
-        let new_ii = Box::into_raw(Box::new(inverted_index::opaque::InvertedIndex::DocIdsOnly(
-            InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly),
-        )));
-        // We temporarily swap `existingDocs` to trigger a wildcard abort.
-        let old_existing_docs = context.spec_read().existing_docs_ptr();
-
-        context.spec_write().set_existing_docs_ptr(new_ii.cast());
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert_eq!(status, RQEValidateStatus::Aborted);
-
-        // Restoring the original `existingDocs` pointer and dropping
-        // `new_ii` which was created via `Box::into_raw` above.
-        context
-            .spec_write()
-            .set_existing_docs_ptr(old_existing_docs);
-        // SAFETY: Dropping Box from raw pointer.
-        unsafe {
-            drop(Box::from_raw(new_ii));
-        }
-    }
-
-    // Wildcard MOVED (GC a document) + Child OK
-    #[test]
-    fn revalidate_child_ok_wc_moved() {
-        let (_guard, context) = make_revalidate_context();
-        let (mut it, mut child_data) = create_not_optimized(&context);
-        child_data.set_revalidate_result(MockRevalidateResult::Ok);
-
-        // Read first result (doc_id = 1, which is in wcii but not in child).
-        it.read().unwrap().unwrap();
-        let original = it.last_doc_id();
-        assert_eq!(original, 1);
-
-        // GC doc_id=1 from the wildcard inverted index to trigger Moved.
-        gc_document(&context, 1);
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert!(matches!(status, RQEValidateStatus::Moved { .. }));
-        // Wildcard moved past 1 → iterator advanced.
-        assert!(it.last_doc_id() > original);
-    }
-
-    // Wildcard MOVED + Child ABORTED
-    #[test]
-    fn revalidate_child_aborted_wc_moved() {
-        let (_guard, context) = make_revalidate_context();
-        let (mut it, mut child_data) = create_not_optimized(&context);
-        child_data.set_revalidate_result(MockRevalidateResult::Abort);
-
-        it.read().unwrap().unwrap();
-        let original = it.last_doc_id();
-        assert_eq!(original, 1);
-
-        gc_document(&context, 1);
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert!(matches!(status, RQEValidateStatus::Moved { .. }));
-        assert!(it.last_doc_id() > original);
-    }
-
-    // Wildcard MOVED + Child MOVED
-    #[test]
-    fn revalidate_child_moved_wc_moved() {
-        let (_guard, context) = make_revalidate_context();
-        let (mut it, mut child_data) = create_not_optimized(&context);
-        child_data.set_revalidate_result(MockRevalidateResult::Move);
-
-        it.read().unwrap().unwrap();
-        let original = it.last_doc_id();
-        assert_eq!(original, 1);
-
-        gc_document(&context, 1);
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert!(matches!(status, RQEValidateStatus::Moved { .. }));
-        assert!(it.last_doc_id() > original);
-        it.read().unwrap().unwrap();
-    }
-
-    /// A wildcard that resurrects itself must not resurrect the `NOT` above it.
-    ///
-    /// The mock deliberately breaks the contract here — it reports `Moved` back onto a
-    /// document *behind* the position it held while past its end, which no conforming
-    /// iterator does. That is the only way to reach the latch, and what it pins down:
-    /// this iterator's exhaustion is its own state, not something inherited from
-    /// whatever the wildcard answers.
-    #[test]
-    fn revalidate_stays_exhausted_when_wildcard_resurrects() {
-        let (_guard, context) = make_revalidate_context();
-
-        let wcii = Mock::new([1, 5, 10]);
-        let mut wc_data = wcii.data();
-        // Out of range of the wildcard, so every wildcard document is a NOT result.
-        let child = Mock::new([1000]);
-        let mut it =
-            ContractChecker::new(NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker));
-
-        // Drain: the wildcard running out is what exhausts this iterator.
-        while it.read().unwrap().is_some() {}
-        assert!(it.at_eof());
-
-        // The wildcard comes back live on a document it had already yielded.
-        wc_data.set_revalidate_reseeks_to(Some(5));
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert!(matches!(status, RQEValidateStatus::Moved { current: None }));
-        assert!(
-            it.at_eof(),
-            "a resurrected wildcard must not revive the NOT above it",
-        );
-
-        // And it stays exhausted: nothing the wildcard recovered leaks out on a read.
-        assert!(it.read().unwrap().is_none());
-        assert!(it.at_eof());
-    }
-
-    /// The latch is a fix, not hardening: a *conforming* wildcard reaches it.
-    ///
-    /// `skip_to` past `max_doc_id` ends this iterator without touching the wildcard,
-    /// which is left live on a document. The wildcard then moving forward under GC is
-    /// what any conforming iterator does — but assigning `forced_eof` from
-    /// `wcii.at_eof()` would read that as "not at EOF" and clear a flag set for an
-    /// unrelated reason, handing the next `read` an iterator that already reported it
-    /// had nothing left.
-    #[test]
-    fn revalidate_after_skip_past_max_doc_id_does_not_revive_the_iterator() {
-        let (_guard, context) = make_revalidate_context();
-
-        let wcii = Mock::new([5, 10, 50, 60]);
-        let mut wc_data = wcii.data();
-        // Out of range of the wildcard, so every wildcard document is a NOT result.
-        let child = Mock::new([1000]);
-        let mut it =
-            ContractChecker::new(NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker));
-
-        assert_eq!(it.read().unwrap().unwrap().doc_id, 5);
-        assert_eq!(it.read().unwrap().unwrap().doc_id, 10);
-
-        // Past the bound: this ends the iterator, and returns before the wildcard is
-        // asked anything — so the wildcard is still sitting on doc 10, not at EOF.
-        assert!(it.skip_to(101).unwrap().is_none());
-        assert!(it.at_eof());
-
-        // GC drops doc 10; the wildcard moves forward onto 50. Forward is the only
-        // direction it may move, so nothing about this breaks the contract.
-        wc_data.set_revalidate_result(MockRevalidateResult::Move);
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert!(matches!(status, RQEValidateStatus::Moved { current: None }));
-        assert!(it.at_eof());
-
-        // 60 is still in range and absent from the child, so it is only the latch that
-        // keeps it from being yielded by an iterator that is done.
-        assert!(
-            it.read().unwrap().is_none(),
-            "a skip past max_doc_id ends the iterator for good, whatever the wildcard \
-             recovers afterwards",
-        );
-        assert!(it.at_eof());
-    }
-
-    /// Wildcard moves to the same position as child after revalidation.
-    #[test]
-    fn revalidate_wc_moves_to_same_id_as_child() {
-        let (_guard, context) = make_revalidate_context();
-        let (mut it, mut child_data) = create_not_optimized(&context);
-        child_data.set_revalidate_result(MockRevalidateResult::Ok);
-
-        // Read two docs to position: wc at 5, child at 10.
-        it.read().unwrap().unwrap(); // doc 1
-        it.read().unwrap().unwrap(); // doc 5
-        assert_eq!(it.last_doc_id(), 5);
-
-        // GC doc_id=5. After revalidation, wcii should move to 10.
-        // Since child is also at 10, read_inner should advance past it.
-        gc_document(&context, 5);
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert!(matches!(status, RQEValidateStatus::Moved { .. }));
-        assert!(!it.at_eof());
-        // Wildcard moved to 10 which matches child → read_inner → 15.
-        assert_eq!(it.last_doc_id(), 15);
-        it.read().unwrap().unwrap();
-    }
-
-    /// A wildcard that revalidates onto a document past `max_doc_id` is out of this
-    /// iterator's range, so there is no valid position to report — the same answer
-    /// the read loop and `skip_to` give when the wildcard steps over the bound.
-    ///
-    /// Without the check the branch reports `Moved { current: Some(_) }` carrying
-    /// that out-of-range id, which a native parent would take as a live result.
-    #[test]
-    fn revalidate_wc_moved_past_max_doc_id_reports_no_position() {
-        // The wildcard holds 1 and 50; `max_doc_id` is 10, so 50 is out of range.
-        let (_guard, context) = (
-            GlobalGuard::default(),
-            TestContext::wildcard([1, 50].iter().copied()),
-        );
-        let ii = DocIdsOnly::from_opaque(context.wildcard_inverted_index());
-        let wcii = rqe_iterators::inverted_index::Wildcard::new(ii.reader(), 1.0);
-        let child = Mock::<1>::new([100]); // never matches
-        let mut child_data = child.data();
-        child_data.set_revalidate_result(MockRevalidateResult::Ok);
-        let mut it =
-            ContractChecker::new(NotOptimized::new(wcii, child, 10, 1.0, NoTimeoutChecker));
-
-        let doc = it
-            .read()
-            .expect("read must not fail")
-            .expect("1 is in range");
-        assert_eq!(doc.doc_id, 1);
-
-        // GC doc 1, so the wildcard's only remaining document is the out-of-range 50.
-        gc_document(&context, 1);
-
-        let status = it
-            .revalidate(&*context.spec_read())
-            .expect("revalidate must not fail");
-        assert!(
-            matches!(status, RQEValidateStatus::Moved { current: None }),
-            "50 is past max_doc_id, so there is no position to report, got {status:?}",
-        );
-        assert!(it.at_eof());
-        assert!(it.current().is_none());
-    }
-
-    /// Wildcard moves to EOF after GC removes all remaining documents.
-    #[test]
-    fn revalidate_wc_moved_to_eof() {
-        // Wildcard has a single document.
-        let (_guard, context) = (
-            GlobalGuard::default(),
-            TestContext::wildcard([1].iter().copied()),
-        );
-        let ii = DocIdsOnly::from_opaque(context.wildcard_inverted_index());
-        let wcii = rqe_iterators::inverted_index::Wildcard::new(ii.reader(), 1.0);
-        let child = Mock::<1>::new([100]); // child won't match
-        let mut child_data = child.data();
-        child_data.set_revalidate_result(MockRevalidateResult::Ok);
-        let mut it =
-            ContractChecker::new(NotOptimized::new(wcii, child, 200, 1.0, NoTimeoutChecker));
-
-        // Read the single document.
-        let doc = it.read().unwrap().unwrap();
-        assert_eq!(doc.doc_id, 1);
-
-        // GC the only document so wildcard becomes empty on revalidation.
-        gc_document(&context, 1);
-
-        let status = it.revalidate(&*context.spec_read()).unwrap();
-        assert!(
-            matches!(status, RQEValidateStatus::Moved { current: None }),
-            "Expected Moved {{ current: None }}, got {status:?}"
-        );
-        assert!(it.at_eof());
-    }
-
-    /// Catching the child up to the wildcard's new position is what makes the
-    /// membership test that follows it mean anything. A failure there leaves
-    /// membership *undecided* — and since the contract keeps a failed skip from
-    /// parking the child on the probed id, the test would read it as "absent"
-    /// and publish a document the NOT exists to exclude. So the error goes to
-    /// the caller instead.
-    #[test]
-    fn revalidate_child_skip_error_propagates() {
-        // A sparse wildcard, so GC-ing its first document makes it jump far
-        // enough forward to leave the child behind — the only shape in which the
-        // catch-up skip runs at all.
+    fn resume_child_skip_error_propagates() {
         let (_guard, context) = (
             GlobalGuard::default(),
             TestContext::wildcard([1, 50].iter().copied()),
@@ -1007,15 +688,15 @@ mod revalidate {
         let ii = DocIdsOnly::from_opaque(context.wildcard_inverted_index());
         let wcii = rqe_iterators::inverted_index::Wildcard::new(ii.reader(), 1.0);
         // The child holds 50 — the id the wildcard lands on below — so the
-        // membership that cannot be decided is one where the answer is "present",
-        // and guessing is wrong rather than merely unlucky.
+        // membership that cannot be decided is one where the answer is
+        // "present".
         let child = Mock::<2>::new([3, 50]);
         let mut child_data = child.data();
-        child_data.set_revalidate_result(MockRevalidateResult::Ok);
+        child_data.set_resume_result(MockResumeResult::Ok);
         let mut it = NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker);
 
-        // Doc 1. Catching the child up to it stops on 3, behind the wildcard's
-        // remaining document.
+        // Doc 1. Catching the child up to it stops on 3, behind the
+        // wildcard's remaining document.
         assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
 
         // From here the child cannot be caught up.
@@ -1023,33 +704,34 @@ mod revalidate {
 
         // GC doc 1, so the wildcard moves onto 50, past the child at 3.
         gc_document(&context, 1);
-        let error = it
-            .revalidate(&*context.spec_read())
-            .expect_err("a child that cannot be caught up must reach the caller");
-        assert!(
-            matches!(error, RQEIteratorError::Stopped),
-            "the child's error must be propagated as it stands, got {error:?}",
-        );
+
+        let guard = context.spec_read();
+        match revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard) {
+            Err(RQEIteratorError::Stopped) => {}
+            Err(other) => {
+                panic!("the child's error must be propagated as it stands: {other:?}")
+            }
+            Ok(_) => panic!("a child that cannot be caught up must reach the caller"),
+        }
     }
 
-    /// A revalidation whose scan fails has no position to report, and neither
-    /// status it could return would be true — so the error goes to the caller,
-    /// which aborts the iterator. Reporting `Moved { current: None }` instead
-    /// would say "exhausted" to a parent that acts on it, leaving any later read
-    /// to resurrect behind its back.
+    /// A failing scan leaves no position to report, and neither outcome the
+    /// resume could return would be true: `Moved` with no position says
+    /// "exhausted", which every composite acts on, so a later `read` finding
+    /// a document would resurrect this iterator behind a parent that has
+    /// already written it off.
     #[test]
-    fn revalidate_scan_error_propagates() {
+    fn resume_scan_error_propagates() {
         let (_guard, context) = make_revalidate_context();
         let ii = DocIdsOnly::from_opaque(context.wildcard_inverted_index());
         let wcii = rqe_iterators::inverted_index::Wildcard::new(ii.reader(), 1.0);
-        // A single child document, at the id the wildcard moves onto below — so
-        // the scan that move triggers reads the child past its end, which is
-        // where the failure is injected.
+        // A single child document, at the id the wildcard moves onto below —
+        // so the scan that move triggers reads the child past its end, which
+        // is where the failure is injected.
         let child = Mock::<1>::new([10]);
         let mut child_data = child.data();
-        child_data.set_revalidate_result(MockRevalidateResult::Ok);
-        let mut it =
-            ContractChecker::new(NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker));
+        child_data.set_resume_result(MockResumeResult::Ok);
+        let mut it = NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker);
 
         it.read().unwrap().unwrap(); // doc 1
         it.read().unwrap().unwrap(); // doc 5, pulling the child forward to 10
@@ -1060,358 +742,214 @@ mod revalidate {
         // GC doc 5, so the wildcard moves onto 10 — which the child holds, so
         // the iterator scans for the next valid result and the scan fails.
         gc_document(&context, 5);
-        let error = it
-            .revalidate(&*context.spec_read())
-            .expect_err("a failing revalidation scan must reach the caller");
-        assert!(
-            matches!(error, RQEIteratorError::Stopped),
-            "the child's error must be propagated as it stands, got {error:?}",
-        );
 
-        // Nothing further is asserted, and nothing may be: an `Err` from
-        // `revalidate` reaches the C boundary as `VALIDATE_ABORTED`, and an
-        // aborted iterator is dropped rather than used.
+        let guard = context.spec_read();
+        match revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard) {
+            Err(RQEIteratorError::Stopped) => {}
+            Err(other) => {
+                panic!("the child's error must be propagated as it stands: {other:?}")
+            }
+            Ok(_) => panic!("a failing resume scan must reach the caller"),
+        }
     }
 
-    /// The transitions covered by the enclosing module, driven through
-    /// `suspend`/`resume` instead of the legacy `revalidate`. These live inside
-    /// the miri gate because they need a real wildcard inverted index to move;
-    /// the mock-only resume coverage is in `resume_over_mocks`.
-    ///
-    /// `ContractChecker` does not implement the suspend/resume surface, so the
-    /// iterator is unwrapped to cross the cycle and re-wrapped on the other
-    /// side. That keeps the reads *after* the resume checked, as their legacy
-    /// twins are — which is where a resume that published a position the
-    /// iterator does not actually hold shows up.
-    mod via_resume {
-        use super::*;
-        use rqe_iterators::{ResumeOutcome, TypeErasedRQEIterator};
-        use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
+    #[test]
+    fn revalidate_child_ok_wc_ok() {
+        let (_guard, context) = make_revalidate_context();
+        let (mut it, mut child_data) = create_not_optimized(&context);
+        child_data.set_resume_result(MockResumeResult::Ok);
 
-        /// The resume twin of `revalidate_child_skip_error_propagates`.
-        ///
-        /// Catching the child up to the wildcard's new position is what makes
-        /// the membership test that follows it mean anything, and the contract
-        /// keeps a failed skip from parking the child on the probed id. Swallow
-        /// the failure and that test reads "undecided" as "absent", publishing a
-        /// document this iterator exists to exclude.
-        #[test]
-        fn resume_child_skip_error_propagates() {
-            let (_guard, context) = (
-                GlobalGuard::default(),
-                TestContext::wildcard([1, 50].iter().copied()),
-            );
-            let ii = DocIdsOnly::from_opaque(context.wildcard_inverted_index());
-            let wcii = rqe_iterators::inverted_index::Wildcard::new(ii.reader(), 1.0);
-            // The child holds 50 — the id the wildcard lands on below — so the
-            // membership that cannot be decided is one where the answer is
-            // "present".
-            let child = Mock::<2>::new([3, 50]);
-            let mut child_data = child.data();
-            child_data.set_revalidate_result(MockRevalidateResult::Ok);
-            let mut it = NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker);
+        it.read().unwrap().unwrap();
+        it.read().unwrap().unwrap();
+        let original = it.last_doc_id();
 
-            // Doc 1. Catching the child up to it stops on 3, behind the
-            // wildcard's remaining document.
-            assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
+        let guard = context.spec_read();
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_ok();
+        assert_eq!(child_data.resume_count(), 1);
+        assert_eq!(it.last_doc_id(), original);
+        it.read().unwrap().unwrap();
+    }
 
-            // From here the child cannot be caught up.
-            child_data.set_error_on_skip_to(Some(MockIteratorError::TimeoutError(None)));
+    #[test]
+    fn revalidate_child_aborted_wc_ok() {
+        let (_guard, context) = make_revalidate_context();
+        let (mut it, mut child_data) = create_not_optimized(&context);
+        child_data.set_resume_result(MockResumeResult::Abort);
 
-            // GC doc 1, so the wildcard moves onto 50, past the child at 3.
-            gc_document(&context, 1);
+        it.read().unwrap().unwrap();
+        let original = it.last_doc_id();
 
-            let guard = context.spec_read();
-            match revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard) {
-                Err(RQEIteratorError::Stopped) => {}
-                Err(other) => {
-                    panic!("the child's error must be propagated as it stands: {other:?}")
-                }
-                Ok(_) => panic!("a child that cannot be caught up must reach the caller"),
-            }
+        let guard = context.spec_read();
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_ok();
+        assert_eq!(it.last_doc_id(), original);
+        it.read().unwrap().unwrap();
+    }
+
+    #[test]
+    fn revalidate_child_moved_wc_ok() {
+        let (_guard, context) = make_revalidate_context();
+        let (mut it, mut child_data) = create_not_optimized(&context);
+        child_data.set_resume_result(MockResumeResult::Move);
+
+        it.read().unwrap().unwrap();
+        let original = it.last_doc_id();
+
+        let guard = context.spec_read();
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_ok();
+        assert_eq!(child_data.resume_count(), 1);
+        assert_eq!(it.last_doc_id(), original);
+        it.read().unwrap().unwrap();
+    }
+
+    #[test]
+    fn revalidate_wc_aborted() {
+        let (_guard, context) = make_revalidate_context();
+        let (mut it, _child_data) = create_not_optimized(&context);
+
+        it.read().unwrap().unwrap();
+
+        let new_ii = Box::into_raw(Box::new(inverted_index::opaque::InvertedIndex::DocIdsOnly(
+            InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly),
+        )));
+        let old_existing_docs = context.spec_read().existing_docs_ptr();
+        context.spec_write().set_existing_docs_ptr(new_ii.cast());
+
+        let guard = context.spec_read();
+        let outcome =
+            revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard).expect("resume failed");
+        assert!(matches!(outcome, ResumeOutcome::Aborted));
+
+        context
+            .spec_write()
+            .set_existing_docs_ptr(old_existing_docs);
+        // SAFETY: Dropping Box from raw pointer.
+        unsafe {
+            drop(Box::from_raw(new_ii));
         }
+    }
 
-        /// The resume twin of `revalidate_scan_error_propagates`.
-        ///
-        /// A failing scan leaves no position to report, and neither outcome the
-        /// resume could return would be true: `Moved` with no position says
-        /// "exhausted", which every composite acts on, so a later `read` finding
-        /// a document would resurrect this iterator behind a parent that has
-        /// already written it off.
-        #[test]
-        fn resume_scan_error_propagates() {
-            let (_guard, context) = make_revalidate_context();
-            let ii = DocIdsOnly::from_opaque(context.wildcard_inverted_index());
-            let wcii = rqe_iterators::inverted_index::Wildcard::new(ii.reader(), 1.0);
-            // A single child document, at the id the wildcard moves onto below —
-            // so the scan that move triggers reads the child past its end, which
-            // is where the failure is injected.
-            let child = Mock::<1>::new([10]);
-            let mut child_data = child.data();
-            child_data.set_revalidate_result(MockRevalidateResult::Ok);
-            let mut it = NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker);
+    #[test]
+    fn revalidate_child_ok_wc_moved() {
+        let (_guard, context) = make_revalidate_context();
+        let (mut it, mut child_data) = create_not_optimized(&context);
+        child_data.set_resume_result(MockResumeResult::Ok);
 
-            it.read().unwrap().unwrap(); // doc 1
-            it.read().unwrap().unwrap(); // doc 5, pulling the child forward to 10
-            assert_eq!(it.last_doc_id(), 5);
+        it.read().unwrap().unwrap();
+        let original = it.last_doc_id();
+        assert_eq!(original, 1);
 
-            child_data.set_error_at_done(Some(MockIteratorError::TimeoutError(None)));
+        gc_document(&context, 1);
 
-            // GC doc 5, so the wildcard moves onto 10 — which the child holds, so
-            // the iterator scans for the next valid result and the scan fails.
-            gc_document(&context, 5);
+        let guard = context.spec_read();
+        let it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_moved();
+        assert!(it.last_doc_id() > original);
+    }
 
-            let guard = context.spec_read();
-            match revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard) {
-                Err(RQEIteratorError::Stopped) => {}
-                Err(other) => {
-                    panic!("the child's error must be propagated as it stands: {other:?}")
-                }
-                Ok(_) => panic!("a failing resume scan must reach the caller"),
-            }
-        }
+    #[test]
+    fn revalidate_child_aborted_wc_moved() {
+        let (_guard, context) = make_revalidate_context();
+        let (mut it, mut child_data) = create_not_optimized(&context);
+        child_data.set_resume_result(MockResumeResult::Abort);
 
-        #[test]
-        fn revalidate_child_ok_wc_ok() {
-            let (_guard, context) = make_revalidate_context();
-            let (mut it, mut child_data) = create_not_optimized(&context);
-            child_data.set_revalidate_result(MockRevalidateResult::Ok);
+        it.read().unwrap().unwrap();
+        let original = it.last_doc_id();
+        assert_eq!(original, 1);
 
-            it.read().unwrap().unwrap();
-            it.read().unwrap().unwrap();
-            let original = it.last_doc_id();
+        gc_document(&context, 1);
 
-            let guard = context.spec_read();
-            let mut it = ContractChecker::new(
-                revalidate_via_resume(
-                    TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                    &guard,
-                )
-                .expect("resume failed")
-                .expect_ok(),
-            );
-            assert_eq!(child_data.revalidate_count(), 1);
-            assert_eq!(it.last_doc_id(), original);
-            it.read().unwrap().unwrap();
-        }
+        let guard = context.spec_read();
+        let it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_moved();
+        assert!(it.last_doc_id() > original);
+    }
 
-        #[test]
-        fn revalidate_child_aborted_wc_ok() {
-            let (_guard, context) = make_revalidate_context();
-            let (mut it, mut child_data) = create_not_optimized(&context);
-            child_data.set_revalidate_result(MockRevalidateResult::Abort);
+    #[test]
+    fn revalidate_child_moved_wc_moved() {
+        let (_guard, context) = make_revalidate_context();
+        let (mut it, mut child_data) = create_not_optimized(&context);
+        child_data.set_resume_result(MockResumeResult::Move);
 
-            it.read().unwrap().unwrap();
-            let original = it.last_doc_id();
+        it.read().unwrap().unwrap();
+        let original = it.last_doc_id();
+        assert_eq!(original, 1);
 
-            let guard = context.spec_read();
-            let mut it = ContractChecker::new(
-                revalidate_via_resume(
-                    TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                    &guard,
-                )
-                .expect("resume failed")
-                .expect_ok(),
-            );
-            assert_eq!(it.last_doc_id(), original);
-            it.read().unwrap().unwrap();
-        }
+        gc_document(&context, 1);
 
-        #[test]
-        fn revalidate_child_moved_wc_ok() {
-            let (_guard, context) = make_revalidate_context();
-            let (mut it, mut child_data) = create_not_optimized(&context);
-            child_data.set_revalidate_result(MockRevalidateResult::Move);
+        let guard = context.spec_read();
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_moved();
+        assert!(it.last_doc_id() > original);
+        it.read().unwrap().unwrap();
+    }
 
-            it.read().unwrap().unwrap();
-            let original = it.last_doc_id();
+    #[test]
+    fn revalidate_wc_moves_to_same_id_as_child() {
+        let (_guard, context) = make_revalidate_context();
+        let (mut it, mut child_data) = create_not_optimized(&context);
+        child_data.set_resume_result(MockResumeResult::Ok);
 
-            let guard = context.spec_read();
-            let mut it = ContractChecker::new(
-                revalidate_via_resume(
-                    TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                    &guard,
-                )
-                .expect("resume failed")
-                .expect_ok(),
-            );
-            assert_eq!(child_data.revalidate_count(), 1);
-            assert_eq!(it.last_doc_id(), original);
-            it.read().unwrap().unwrap();
-        }
+        it.read().unwrap().unwrap();
+        it.read().unwrap().unwrap();
+        assert_eq!(it.last_doc_id(), 5);
 
-        #[test]
-        fn revalidate_wc_aborted() {
-            let (_guard, context) = make_revalidate_context();
-            let (mut it, _child_data) = create_not_optimized(&context);
+        gc_document(&context, 5);
 
-            it.read().unwrap().unwrap();
+        let guard = context.spec_read();
+        let mut it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_moved();
+        assert!(!it.at_eof());
+        assert_eq!(it.last_doc_id(), 15);
+        it.read().unwrap().unwrap();
+    }
 
-            let new_ii =
-                Box::into_raw(Box::new(inverted_index::opaque::InvertedIndex::DocIdsOnly(
-                    InvertedIndex::<DocIdsOnly>::new(IndexFlags_Index_DocIdsOnly),
-                )));
-            let old_existing_docs = context.spec_read().existing_docs_ptr();
-            context.spec_write().set_existing_docs_ptr(new_ii.cast());
+    #[test]
+    fn revalidate_wc_moved_to_eof() {
+        let (_guard, context) = (
+            GlobalGuard::default(),
+            TestContext::wildcard([1].iter().copied()),
+        );
+        let ii = DocIdsOnly::from_opaque(context.wildcard_inverted_index());
+        let wcii = rqe_iterators::inverted_index::Wildcard::new(ii.reader(), 1.0);
+        let child = Mock::<1>::new([100]);
+        let mut child_data = child.data();
+        child_data.set_resume_result(MockResumeResult::Ok);
+        let mut it =
+            ContractChecker::new(NotOptimized::new(wcii, child, 200, 1.0, NoTimeoutChecker));
 
-            let guard = context.spec_read();
-            let outcome = revalidate_via_resume(
-                TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                &guard,
-            )
-            .expect("resume failed");
-            assert!(matches!(outcome, ResumeOutcome::Aborted));
+        let doc = it.read().unwrap().unwrap();
+        assert_eq!(doc.doc_id, 1);
 
-            context
-                .spec_write()
-                .set_existing_docs_ptr(old_existing_docs);
-            // SAFETY: Dropping Box from raw pointer.
-            unsafe {
-                drop(Box::from_raw(new_ii));
-            }
-        }
+        gc_document(&context, 1);
 
-        #[test]
-        fn revalidate_child_ok_wc_moved() {
-            let (_guard, context) = make_revalidate_context();
-            let (mut it, mut child_data) = create_not_optimized(&context);
-            child_data.set_revalidate_result(MockRevalidateResult::Ok);
-
-            it.read().unwrap().unwrap();
-            let original = it.last_doc_id();
-            assert_eq!(original, 1);
-
-            gc_document(&context, 1);
-
-            let guard = context.spec_read();
-            let it = ContractChecker::new(
-                revalidate_via_resume(
-                    TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                    &guard,
-                )
-                .expect("resume failed")
-                .expect_moved(),
-            );
-            assert!(it.last_doc_id() > original);
-        }
-
-        #[test]
-        fn revalidate_child_aborted_wc_moved() {
-            let (_guard, context) = make_revalidate_context();
-            let (mut it, mut child_data) = create_not_optimized(&context);
-            child_data.set_revalidate_result(MockRevalidateResult::Abort);
-
-            it.read().unwrap().unwrap();
-            let original = it.last_doc_id();
-            assert_eq!(original, 1);
-
-            gc_document(&context, 1);
-
-            let guard = context.spec_read();
-            let it = ContractChecker::new(
-                revalidate_via_resume(
-                    TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                    &guard,
-                )
-                .expect("resume failed")
-                .expect_moved(),
-            );
-            assert!(it.last_doc_id() > original);
-        }
-
-        #[test]
-        fn revalidate_child_moved_wc_moved() {
-            let (_guard, context) = make_revalidate_context();
-            let (mut it, mut child_data) = create_not_optimized(&context);
-            child_data.set_revalidate_result(MockRevalidateResult::Move);
-
-            it.read().unwrap().unwrap();
-            let original = it.last_doc_id();
-            assert_eq!(original, 1);
-
-            gc_document(&context, 1);
-
-            let guard = context.spec_read();
-            let mut it = ContractChecker::new(
-                revalidate_via_resume(
-                    TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                    &guard,
-                )
-                .expect("resume failed")
-                .expect_moved(),
-            );
-            assert!(it.last_doc_id() > original);
-            it.read().unwrap().unwrap();
-        }
-
-        #[test]
-        fn revalidate_wc_moves_to_same_id_as_child() {
-            let (_guard, context) = make_revalidate_context();
-            let (mut it, mut child_data) = create_not_optimized(&context);
-            child_data.set_revalidate_result(MockRevalidateResult::Ok);
-
-            it.read().unwrap().unwrap();
-            it.read().unwrap().unwrap();
-            assert_eq!(it.last_doc_id(), 5);
-
-            gc_document(&context, 5);
-
-            let guard = context.spec_read();
-            let mut it = ContractChecker::new(
-                revalidate_via_resume(
-                    TypeErasedRQEIterator::new(Box::new(it.into_inner())),
-                    &guard,
-                )
-                .expect("resume failed")
-                .expect_moved(),
-            );
-            assert!(!it.at_eof());
-            assert_eq!(it.last_doc_id(), 15);
-            it.read().unwrap().unwrap();
-        }
-
-        #[test]
-        fn revalidate_wc_moved_to_eof() {
-            let (_guard, context) = (
-                GlobalGuard::default(),
-                TestContext::wildcard([1].iter().copied()),
-            );
-            let ii = DocIdsOnly::from_opaque(context.wildcard_inverted_index());
-            let wcii = rqe_iterators::inverted_index::Wildcard::new(ii.reader(), 1.0);
-            let child = Mock::<1>::new([100]);
-            let mut child_data = child.data();
-            child_data.set_revalidate_result(MockRevalidateResult::Ok);
-            let mut it = NotOptimized::new(wcii, child, 200, 1.0, NoTimeoutChecker);
-
-            let doc = it.read().unwrap().unwrap();
-            assert_eq!(doc.doc_id, 1);
-
-            gc_document(&context, 1);
-
-            let guard = context.spec_read();
-            let it = ContractChecker::new(
-                revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(it)), &guard)
-                    .expect("resume failed")
-                    .expect_moved(),
-            );
-            assert!(it.at_eof());
-        }
+        let guard = context.spec_read();
+        let it = revalidate_via_resume(TypeErasedRQEIterator::boxed(it), &guard)
+            .expect("resume failed")
+            .expect_moved();
+        assert!(it.at_eof());
     }
 }
 
 /// Suspend/resume coverage that needs no real index: both sub-iterators are
 /// mocks and the lock comes from `MockContext`, so — unlike
-/// `revalidate::via_resume` — nothing here calls into FFI and miri runs all of
+/// the `revalidate` module — nothing here calls into FFI and miri runs all of
 /// it. That matters more for this iterator than for its siblings: its resume is
 /// the stack's only bespoke two-slot `ptr::read`/`ptr::write`/`dealloc`
 /// teardown, and miri is what validates it.
 mod resume_over_mocks {
     use super::*;
-    use crate::utils::MockRevalidateResult;
-    use rqe_iterators::{
-        RQEIteratorBoxed, RQESuspendedIterator, RQEValidateStatus, ResumeOutcome,
-        TypeErasedRQEIterator,
-    };
+    use crate::utils::MockResumeResult;
+    use rqe_iterators::{RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator};
 
     /// The lock guard every test here resumes under.
     fn mock_context() -> rqe_iterators_test_utils::MockContext {
@@ -1505,7 +1043,7 @@ mod resume_over_mocks {
 
     /// A wildcard that resumes onto a document past `max_doc_id` is out of this
     /// iterator's range, so the move carries no position — the same answer the
-    /// read loop, `skip_to` and `revalidate` all give when the wildcard steps
+    /// read loop and `skip_to` give when the wildcard steps
     /// over the bound. Without the check the resumed iterator would publish that
     /// out-of-range id as its current result.
     #[test]
@@ -1514,8 +1052,7 @@ mod resume_over_mocks {
         let guard = mock_ctx.spec_read();
         // The wildcard holds 1 and 50; `max_doc_id` is 10, so 50 is out of range.
         let wcii = Mock::new([1u64, 50]);
-        wcii.data()
-            .set_revalidate_result(MockRevalidateResult::Move);
+        wcii.data().set_resume_result(MockResumeResult::Move);
         let child = Mock::new([100u64]); // never matches
         let mut it = Box::new(NotOptimized::new(wcii, child, 10, 1.0, NoTimeoutChecker));
 
@@ -1586,17 +1123,14 @@ mod resume_over_mocks {
         );
     }
 
-    /// An aborting wildcard is the base going away, so the whole iterator aborts
-    /// — and, as in `revalidate`, that decision is taken before the child is
-    /// touched at all. It is also the abort path through `FreeSuspendedShell`,
-    /// which frees the allocation with both slots gone.
+    /// An aborting wildcard aborts the whole iterator before the child is
+    /// touched, through `FreeSuspendedShell` with both slots gone.
     #[test]
     fn resume_aborts_when_wildcard_aborts_without_touching_the_child() {
         let mock_ctx = mock_context();
         let guard = mock_ctx.spec_read();
         let wcii = Mock::new([1u64, 2, 3, 4, 5]);
-        wcii.data()
-            .set_revalidate_result(MockRevalidateResult::Abort);
+        wcii.data().set_resume_result(MockResumeResult::Abort);
         let child = Mock::new([2u64, 4]);
         let child_data = child.data();
         let mut it = Box::new(NotOptimized::new(wcii, child, 5, 1.0, NoTimeoutChecker));
@@ -1610,9 +1144,9 @@ mod resume_over_mocks {
             .expect("an aborting wildcard is not an error");
         assert!(matches!(outcome, ResumeOutcome::Aborted));
         assert_eq!(
-            child_data.revalidate_count(),
+            child_data.resume_count(),
             0,
-            "the wildcard abort must short-circuit before the child is driven, as in revalidate",
+            "the wildcard abort must short-circuit before the child is driven",
         );
     }
 
@@ -1654,8 +1188,7 @@ mod resume_over_mocks {
         assert_eq!(doc.doc_id, 3);
     }
 
-    /// The outcome shape the legacy and resume paths share, for the differential
-    /// tests below.
+    /// How a resume came out, errors included.
     #[derive(Debug, PartialEq, Eq)]
     enum Outcome {
         Ok,
@@ -1664,141 +1197,143 @@ mod resume_over_mocks {
         Failed,
     }
 
-    /// Read `it` to completion, collecting the doc ids it yields.
-    fn drain<'index>(it: &mut impl RQEIterator<'index>) -> Vec<DocId> {
-        let mut seen = Vec::new();
-        while let Some(doc) = it.read().expect("read failed") {
-            seen.push(doc.doc_id);
-        }
-        seen
+    /// How a resume came out, the document it published, and everything read
+    /// afterwards.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Resumed {
+        outcome: Outcome,
+        current: Option<DocId>,
+        tail: Vec<DocId>,
     }
 
-    /// Drive `build()` through the legacy `revalidate` and through
-    /// `suspend`/`resume`, and require both to agree on the outcome *and* on
-    /// everything read afterwards. `what` names the scenario in the failure.
-    fn assert_paths_agree<'index, W, I>(
-        what: &str,
-        guard: &index_spec::IndexSpecReadGuard<'index>,
-        build: impl Fn() -> Box<NotOptimized<'index, W, I, NoTimeoutChecker>>,
-    ) where
-        W: RQEIteratorBoxed<'index>,
-        I: RQEIteratorBoxed<'index>,
-    {
-        let mut legacy = build();
-        let legacy_outcome = match legacy.revalidate(guard) {
-            Ok(RQEValidateStatus::Ok) => Outcome::Ok,
-            Ok(RQEValidateStatus::Moved { .. }) => Outcome::Moved,
-            Ok(RQEValidateStatus::Aborted) => Outcome::Aborted,
-            Err(_) => Outcome::Failed,
-        };
-        // An aborted or failed iterator is dropped rather than used, so there is
-        // nothing left to read on either path.
-        let legacy_tail = match legacy_outcome {
-            Outcome::Ok | Outcome::Moved => drain(&mut *legacy),
-            Outcome::Aborted | Outcome::Failed => Vec::new(),
-        };
-
-        let (resumed_outcome, resumed_tail) = match build().suspend().resume(guard) {
-            Ok(ResumeOutcome::Ok(mut it)) => (Outcome::Ok, drain(&mut *it)),
-            Ok(ResumeOutcome::Moved(mut it)) => (Outcome::Moved, drain(&mut *it)),
-            Ok(ResumeOutcome::Aborted) => (Outcome::Aborted, Vec::new()),
-            Err(_) => (Outcome::Failed, Vec::new()),
-        };
-
-        assert_eq!(
-            legacy_outcome, resumed_outcome,
-            "{what}: the two paths disagree on the outcome",
-        );
-        assert_eq!(
-            legacy_tail, resumed_tail,
-            "{what}: the two paths disagree on what is read afterwards",
-        );
-    }
-
-    /// While the legacy `revalidate` and the new `resume` both exist they are two
-    /// spellings of one transition, and sibling iterators in this stack have
-    /// already drifted between them — a sub-iterator outcome absorbed on one path
-    /// and forwarded on the other, or a re-read done only once. Drive both over
-    /// every wildcard × child outcome pair, error outcomes included.
-    #[test]
-    fn revalidate_and_resume_agree_on_every_outcome_pair() {
-        let outcomes = [
-            MockRevalidateResult::Ok,
-            MockRevalidateResult::Move,
-            MockRevalidateResult::Abort,
-            MockRevalidateResult::TimedOut,
-        ];
-        for wc_outcome in outcomes {
-            for child_outcome in outcomes {
-                let mock_ctx = mock_context();
-                let guard = mock_ctx.spec_read();
-                // NOT sits on doc 1 with the child pulled ahead to 3, so a
-                // wildcard move lands on a document the child already holds —
-                // the shape that exercises the catch-up and the re-scan.
-                let build = || {
-                    let wcii = Mock::new([1u64, 3, 5, 7]);
-                    wcii.data().set_revalidate_result(wc_outcome);
-                    let child = Mock::new([3u64, 7]);
-                    child.data().set_revalidate_result(child_outcome);
-                    let mut it =
-                        Box::new(NotOptimized::new(wcii, child, 10, 1.0, NoTimeoutChecker));
-                    let doc = it.read().expect("read failed").expect("expected doc");
-                    assert_eq!(doc.doc_id, 1);
-                    it
-                };
-                assert_paths_agree(
-                    &format!("wildcard {wc_outcome:?}, child {child_outcome:?}"),
-                    &guard,
-                    build,
-                );
+    impl Resumed {
+        fn new(outcome: Outcome, current: Option<DocId>, tail: &[DocId]) -> Self {
+            Self {
+                outcome,
+                current,
+                tail: tail.to_vec(),
             }
         }
+
+        /// An aborted or failed resume leaves no iterator to read from.
+        fn gone(outcome: Outcome) -> Self {
+            Self::new(outcome, None, &[])
+        }
     }
 
-    /// The two ways the post-move sync can fail. Both leave membership
-    /// undecided, and both used to be swallowed on the resume path while
-    /// `revalidate` propagated them — a `NOT` publishing a document it exists to
-    /// exclude, and an "exhausted" report a later read could contradict.
-    #[test]
-    fn revalidate_and_resume_agree_when_the_post_move_sync_fails() {
-        // The wildcard's move jumps to 50, leaving the child behind on 3, so the
-        // catch-up skip runs — and fails.
-        let mock_ctx = mock_context();
-        let guard = mock_ctx.spec_read();
-        assert_paths_agree("catch-up skip fails", &guard, || {
-            let wcii = Mock::new([1u64, 50]);
-            wcii.data()
-                .set_revalidate_result(MockRevalidateResult::Move);
-            // The child holds 50, so the membership that cannot be decided is one
-            // whose true answer is "present".
-            let child = Mock::new([3u64, 50]);
-            child
-                .data()
-                .set_error_on_skip_to(Some(MockIteratorError::TimeoutError(None)));
-            let mut it = Box::new(NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker));
-            let doc = it.read().expect("read failed").expect("expected doc");
-            assert_eq!(doc.doc_id, 1);
-            it
-        });
+    /// Suspend and resume `it`, then report the outcome, the published
+    /// document and the rest of the documents, contract-checking the reads.
+    fn resume_and_drain<'index, W, I>(
+        guard: &index_spec::IndexSpecReadGuard<'index>,
+        it: Box<NotOptimized<'index, W, I, NoTimeoutChecker>>,
+    ) -> Resumed
+    where
+        W: RQEIterator<'index>,
+        I: RQEIterator<'index>,
+    {
+        let (outcome, active) = match it.suspend().resume(guard) {
+            Ok(ResumeOutcome::Ok(active)) => (Outcome::Ok, active),
+            Ok(ResumeOutcome::Moved(active)) => (Outcome::Moved, active),
+            Ok(ResumeOutcome::Aborted) => return Resumed::gone(Outcome::Aborted),
+            Err(_) => return Resumed::gone(Outcome::Failed),
+        };
+        let mut active = ContractChecker::new(*active);
+        let current = active.current().map(|r| r.doc_id);
+        let mut tail = Vec::new();
+        while let Some(doc) = active.read().expect("read failed") {
+            tail.push(doc.doc_id);
+        }
+        Resumed {
+            outcome,
+            current,
+            tail,
+        }
+    }
 
-        // The wildcard's move lands *on* the child's position, so the scan for the
-        // next valid result runs — and reads the child past its end, where the
-        // failure is injected.
+    /// Every wildcard × child outcome pair, errors included. NOT sits on doc 1
+    /// with the child ahead on 3, so a wildcard move lands on a document the
+    /// child holds and exercises the catch-up and re-scan.
+    #[test]
+    fn resume_handles_every_outcome_pair() {
+        use MockResumeResult::{Abort, Move, Ok as Stay, TimedOut};
+        let cases = [
+            // The wildcard is resumed first; an unrecoverable base ends the
+            // iterator before the child is driven at all.
+            (TimedOut, Stay, Resumed::gone(Outcome::Failed)),
+            (TimedOut, TimedOut, Resumed::gone(Outcome::Failed)),
+            (Abort, Stay, Resumed::gone(Outcome::Aborted)),
+            (Abort, TimedOut, Resumed::gone(Outcome::Aborted)),
+            // A still wildcard keeps NOT on 1, whatever the child does.
+            (Stay, Stay, Resumed::new(Outcome::Ok, Some(1), &[5])),
+            // The child moving to 7 dropped 3 from the exclusion set.
+            (Stay, Move, Resumed::new(Outcome::Ok, Some(1), &[3, 5])),
+            // An aborted child excludes nothing.
+            (Stay, Abort, Resumed::new(Outcome::Ok, Some(1), &[3, 5, 7])),
+            (Stay, TimedOut, Resumed::gone(Outcome::Failed)),
+            // The wildcard moves onto 3, which the child holds, so the re-scan
+            // settles on 5.
+            (Move, Stay, Resumed::new(Outcome::Moved, Some(5), &[])),
+            // The child moved off 3, so the wildcard's 3 is a valid result.
+            (Move, Move, Resumed::new(Outcome::Moved, Some(3), &[5])),
+            (Move, Abort, Resumed::new(Outcome::Moved, Some(3), &[5, 7])),
+            (Move, TimedOut, Resumed::gone(Outcome::Failed)),
+        ];
+        for (wc_outcome, child_outcome, expected) in cases {
+            let mock_ctx = mock_context();
+            let guard = mock_ctx.spec_read();
+            let wcii = Mock::new([1u64, 3, 5, 7]);
+            wcii.data().set_resume_result(wc_outcome);
+            let child = Mock::new([3u64, 7]);
+            child.data().set_resume_result(child_outcome);
+            let mut it = Box::new(NotOptimized::new(wcii, child, 10, 1.0, NoTimeoutChecker));
+            assert_eq!(it.read().expect("read failed").expect("doc 1").doc_id, 1);
+
+            assert_eq!(
+                resume_and_drain(&guard, it),
+                expected,
+                "wildcard {wc_outcome:?}, child {child_outcome:?}",
+            );
+        }
+    }
+
+    /// A failing child catch-up after a wildcard move leaves membership
+    /// undecided, so the error reaches the caller instead of NOT publishing 50,
+    /// which the child holds.
+    #[test]
+    fn resume_surfaces_a_failing_catch_up_after_a_wildcard_move() {
         let mock_ctx = mock_context();
         let guard = mock_ctx.spec_read();
-        assert_paths_agree("re-scan fails", &guard, || {
-            let wcii = Mock::new([1u64, 5, 10]);
-            wcii.data()
-                .set_revalidate_result(MockRevalidateResult::Move);
-            let child = Mock::new([5u64]);
-            child
-                .data()
-                .set_error_at_done(Some(MockIteratorError::TimeoutError(None)));
-            let mut it = Box::new(NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker));
-            let doc = it.read().expect("read failed").expect("expected doc");
-            assert_eq!(doc.doc_id, 1);
-            it
-        });
+        // The wildcard's move jumps to 50, leaving the child behind on 3.
+        let wcii = Mock::new([1u64, 50]);
+        wcii.data().set_resume_result(MockResumeResult::Move);
+        let child = Mock::new([3u64, 50]);
+        child
+            .data()
+            .set_error_on_skip_to(Some(MockIteratorError::TimeoutError(None)));
+        let mut it = Box::new(NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker));
+        assert_eq!(it.read().expect("read failed").expect("doc 1").doc_id, 1);
+
+        assert_eq!(resume_and_drain(&guard, it), Resumed::gone(Outcome::Failed));
+    }
+
+    /// A failing re-scan after a wildcard move onto the child's position has no
+    /// truthful outcome, so the error reaches the caller.
+    #[test]
+    fn resume_surfaces_a_failing_re_scan_after_a_wildcard_move() {
+        let mock_ctx = mock_context();
+        let guard = mock_ctx.spec_read();
+        // The wildcard moves onto 5, where the child sits; the re-scan reads the
+        // child past its end, where the failure is injected.
+        let wcii = Mock::new([1u64, 5, 10]);
+        wcii.data().set_resume_result(MockResumeResult::Move);
+        let child = Mock::new([5u64]);
+        child
+            .data()
+            .set_error_at_done(Some(MockIteratorError::TimeoutError(None)));
+        let mut it = Box::new(NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker));
+        assert_eq!(it.read().expect("read failed").expect("doc 1").doc_id, 1);
+
+        assert_eq!(resume_and_drain(&guard, it), Resumed::gone(Outcome::Failed));
     }
 
     /// Exhaustion has to survive the cycle, and a *conforming* wildcard reaches
@@ -1808,18 +1343,12 @@ mod resume_over_mocks {
     /// assigning `past_end` from `wcii.at_eof()` reads that as "not at EOF" and
     /// clears a flag set for an unrelated reason, handing back a resumed iterator
     /// that had already reported it was done.
-    ///
-    /// The legacy twin is
-    /// `revalidate::revalidate_after_skip_past_max_doc_id_does_not_revive_the_iterator`.
-    /// Its sibling there — a wildcard that re-seeks *backwards* — has no resume
-    /// counterpart: `set_revalidate_reseeks_to` steers only `Mock::revalidate`.
     #[test]
     fn resume_after_skip_past_max_doc_id_does_not_revive_the_iterator() {
         let mock_ctx = mock_context();
         let guard = mock_ctx.spec_read();
         let wcii = Mock::new([5u64, 10, 50, 60]);
-        wcii.data()
-            .set_revalidate_result(MockRevalidateResult::Move);
+        wcii.data().set_resume_result(MockResumeResult::Move);
         // Out of range of the wildcard, so every wildcard document is a NOT result.
         let child = Mock::new([1000u64]);
         let mut it = Box::new(NotOptimized::new(wcii, child, 100, 1.0, NoTimeoutChecker));

@@ -17,10 +17,10 @@ use index_result::{RSIndexResult, RSOffsetSlice, RSQueryTerm, RSTermRecord};
 use index_spec::IndexSpecReadGuard;
 use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
-    IdList, RQEIterator, RQEIteratorError, RQEValidateStatus, SkipToOutcome, c2rust::CRQEIterator,
-    interop::ProfileChildren, union::Union,
+    IdList, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome, SkipToOutcome,
+    TypeErasedRQEIterator, c2rust::CRQEIterator, interop::ProfileChildren, union::Union,
 };
-use rqe_iterators_test_utils::ContractChecker;
+use rqe_iterators_test_utils::{ContractChecker, ResumeOutcomeExt, revalidate_via_resume};
 use top_k::Ascending;
 use top_k::{
     BatchStrategy, ScoreBatch, ScoreSource, TopKIterator, TopKMode, mock::MockScoreBatch,
@@ -62,6 +62,8 @@ struct PartialThenTimingOutSource {
     batches_served: usize,
     batch_error_after: Option<usize>,
 }
+
+impl_leaf_source_profile!(PartialThenTimingOutSource);
 
 impl ScoreSource for PartialThenTimingOutSource {
     fn release_index_handles(&mut self) {
@@ -105,7 +107,7 @@ impl ScoreSource for PartialThenTimingOutSource {
         RSIndexResult::build_virt().doc_id(doc_id).build()
     }
 
-    fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+    fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
     where
         Self: 'r,
     {
@@ -137,6 +139,8 @@ impl ScoreSource for PartialThenTimingOutSource {
 struct TimingOutSource {
     next_batch_calls: usize,
 }
+
+impl_leaf_source_profile!(TimingOutSource);
 
 impl ScoreSource for TimingOutSource {
     fn release_index_handles(&mut self) {
@@ -172,7 +176,7 @@ impl ScoreSource for TimingOutSource {
         RSIndexResult::build_virt().doc_id(doc_id).build()
     }
 
-    fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+    fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
     where
         Self: 'r,
     {
@@ -198,8 +202,8 @@ impl ScoreSource for TimingOutSource {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Ascending comparator: lower score is better (e.g. vector distance).
-fn make_child<'a>(ids: Vec<DocId>) -> Box<dyn RQEIterator<'a> + 'a> {
-    Box::new(IdList::<true>::new(ids))
+fn make_child<'a>(ids: Vec<DocId>) -> TypeErasedRQEIterator<'a> {
+    TypeErasedRQEIterator::new(Box::new(IdList::<true>::new(ids)))
 }
 
 /// A child result carrying the scoring inputs a text match contributes —
@@ -227,7 +231,7 @@ fn drain_scoring_fields<'a>(it: &mut impl RQEIterator<'a>) -> Vec<(DocId, u32, F
 struct TermLeaf<'index> {
     ids: IdList<'index, true>,
     result: RSIndexResult<'index>,
-    abort_on_revalidate: bool,
+    abort_on_resume: bool,
 }
 
 impl TermLeaf<'_> {
@@ -242,19 +246,36 @@ impl TermLeaf<'_> {
                     RSOffsetSlice::from_slice(Self::OFFSETS),
                 )
                 .build(),
-            abort_on_revalidate: false,
+            abort_on_resume: false,
         }
     }
 
-    /// Make [`RQEIterator::revalidate`] report [`RQEValidateStatus::Aborted`], as a leaf
-    /// whose index changed under it does.
-    fn aborting_on_revalidate(mut self) -> Self {
-        self.abort_on_revalidate = true;
+    /// Make [`resume`](RQESuspendedIterator::resume) report [`ResumeOutcome::Aborted`], as a
+    /// leaf whose index changed under it does.
+    fn aborting_on_resume(mut self) -> Self {
+        self.abort_on_resume = true;
         self
     }
 }
 
+impl rqe_iterators::profile_print::ProfilePrint for TermLeaf<'_> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+    ) {
+        ctx.print_leaf(c"TERM_LEAF", map);
+    }
+}
+
 impl<'index> RQEIterator<'index> for TermLeaf<'index> {
+    type Suspended = Self;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        // Nothing to weaken: the record's offsets borrow `'static` data.
+        self
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.ids.current()?;
         Some(&mut self.result)
@@ -287,17 +308,6 @@ impl<'index> RQEIterator<'index> for TermLeaf<'index> {
         }))
     }
 
-    fn revalidate(
-        &mut self,
-        _: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        Ok(if self.abort_on_revalidate {
-            RQEValidateStatus::Aborted
-        } else {
-            RQEValidateStatus::Ok
-        })
-    }
-
     fn rewind(&mut self) {
         self.ids.rewind();
     }
@@ -320,6 +330,38 @@ impl<'index> RQEIterator<'index> for TermLeaf<'index> {
 
     fn intersection_sort_weight(&self, _: bool) -> f64 {
         1.0
+    }
+}
+
+impl<'query> RQESuspendedIterator<'query> for TermLeaf<'query> {
+    type Resumed<'index>
+        = TermLeaf<'index>
+    where
+        'query: 'index;
+
+    fn resume<'index>(
+        self: Box<Self>,
+        _guard: &IndexSpecReadGuard<'index>,
+    ) -> Result<ResumeOutcome<Box<Self::Resumed<'index>>>, RQEIteratorError>
+    where
+        'query: 'index,
+    {
+        if self.abort_on_resume {
+            // Consumed and dropped, as an aborted resume must be.
+            return Ok(ResumeOutcome::Aborted);
+        }
+        // SAFETY: the record borrows only `'static` data and a shared term, so
+        // shortening `'query` to `'index` is sound; the allocation is reused.
+        let resumed = unsafe { Box::from_raw(Box::into_raw(self).cast::<TermLeaf<'index>>()) };
+        Ok(ResumeOutcome::Ok(resumed))
+    }
+
+    fn last_doc_id(&self) -> DocId {
+        RQEIterator::last_doc_id(self)
+    }
+
+    fn num_estimated(&self) -> usize {
+        RQEIterator::num_estimated(self)
     }
 }
 
@@ -598,7 +640,7 @@ fn failed_collection_is_not_restarted_on_every_read() {
 fn failed_collection_yields_what_it_collected() {
     let mut it = TopKIterator::new_with_mode(
         PartialThenTimingOutSource::default(),
-        None::<Box<dyn RQEIterator<'_>>>,
+        None::<TypeErasedRQEIterator<'_>>,
         NonZeroUsize::new(5).unwrap(),
         Ascending,
         TopKMode::Batches,
@@ -740,7 +782,7 @@ fn batches_multiple_batches() {
 fn batches_no_child(
     batches: Vec<Vec<(DocId, f64)>>,
     k: usize,
-) -> TopKIterator<'static, MockScoreSource, Box<dyn RQEIterator<'static>>> {
+) -> TopKIterator<'static, MockScoreSource, TypeErasedRQEIterator<'static>> {
     let source = MockScoreSource::new(batches, vec![], |_, _| BatchStrategy::Continue);
     TopKIterator::new_with_mode(
         source,
@@ -981,6 +1023,8 @@ fn rewind_after_mid_collect_error_does_not_retain_stale_heap() {
         rewind_count: u32,
     }
 
+    impl_leaf_source_profile!(OnceErrorSource);
+
     impl ScoreSource for OnceErrorSource {
         fn release_index_handles(&mut self) {
             // Only call counters; its batches are built in memory.
@@ -1031,7 +1075,7 @@ fn rewind_after_mid_collect_error_does_not_retain_stale_heap() {
             RSIndexResult::build_virt().doc_id(doc_id).build()
         }
 
-        fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+        fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
         where
             Self: 'r,
         {
@@ -1239,6 +1283,8 @@ fn adhoc_timeout_propagated() {
     struct TimingOutAdhocSource {
         adhoc_calls: u32,
     }
+    impl_leaf_source_profile!(TimingOutAdhocSource);
+
     impl ScoreSource for TimingOutAdhocSource {
         fn release_index_handles(&mut self) {
             // Only a call counter; its batches are built in memory.
@@ -1268,7 +1314,7 @@ fn adhoc_timeout_propagated() {
         {
             RSIndexResult::build_virt().doc_id(doc_id).build()
         }
-        fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+        fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
         where
             Self: 'r,
         {
@@ -1370,7 +1416,7 @@ fn batches_preserves_child_scoring_fields() {
 
     let mut it = ContractChecker::new_unordered(TopKIterator::new(
         source,
-        Box::new(child) as Box<dyn RQEIterator<'_> + '_>,
+        TypeErasedRQEIterator::new(Box::new(child)),
         NonZeroUsize::new(10).unwrap(),
         Ascending,
     ));
@@ -1396,7 +1442,7 @@ fn batches_yield_a_copy_of_the_child_term_record() {
 
     let mut it = ContractChecker::new_unordered(TopKIterator::new(
         source,
-        Box::new(TermLeaf::new(vec![1, 2], "foo")) as Box<dyn RQEIterator<'_> + '_>,
+        TypeErasedRQEIterator::new(Box::new(TermLeaf::new(vec![1, 2], "foo"))),
         NonZeroUsize::new(10).unwrap(),
         Ascending,
     ));
@@ -1424,7 +1470,7 @@ fn batches_yield_a_copy_of_the_child_term_record() {
     );
 }
 
-/// A union in the filter drops an aborted child during revalidation, and with it the query
+/// A union in the filter drops an aborted child during resume, and with it the query
 /// term that child's leaf owns, while the top-k still holds the records it captured from that
 /// leaf. Reading their terms afterwards must not touch the freed term; run under miri to
 /// check, since outside it a freed term usually still reads back its old values.
@@ -1434,21 +1480,21 @@ fn batches_captured_terms_survive_a_union_dropping_an_aborted_child() {
     let source = MockScoreSource::new(vec![vec![(1, 0.9), (2, 0.5)]], vec![], |_, _| {
         BatchStrategy::Continue
     });
-    // `bar` matches past the batch, so the union is not at EOF when revalidated: a union at
-    // EOF skips revalidating its children.
-    let foo = TermLeaf::new(vec![1, 2], "foo").aborting_on_revalidate();
+    // `bar` matches past the batch, so the union is not at EOF when resumed: a union at
+    // EOF skips resuming its children.
+    let foo = TermLeaf::new(vec![1, 2], "foo").aborting_on_resume();
     let bar = TermLeaf::new(vec![100], "bar");
     let child = Union::new(vec![
-        Box::new(foo) as Box<dyn RQEIterator<'_> + '_>,
-        Box::new(bar),
+        TypeErasedRQEIterator::new(Box::new(foo)),
+        TypeErasedRQEIterator::new(Box::new(bar)),
     ]);
 
-    let mut it = ContractChecker::new_unordered(TopKIterator::new(
+    let mut it = TypeErasedRQEIterator::new(Box::new(TopKIterator::new(
         source,
-        Box::new(child) as Box<dyn RQEIterator<'_> + '_>,
+        child,
         NonZeroUsize::new(10).unwrap(),
         Ascending,
-    ));
+    )));
 
     let mut emitted = Vec::new();
     let mut read_term = |r: &RSIndexResult<'_>| {
@@ -1462,11 +1508,10 @@ fn batches_captured_terms_survive_a_union_dropping_an_aborted_child() {
 
     // The first read collects every match, capturing `foo`'s records.
     read_term(it.read().unwrap().expect("a first match"));
-    assert_eq!(
-        it.revalidate(&mock_ctx.spec_read()).unwrap(),
-        RQEValidateStatus::Ok,
-        "the union survives on `bar`, so the top-k carries on",
-    );
+    // The union survives on `bar`, so the top-k carries on.
+    let mut it = revalidate_via_resume(it, &mock_ctx.spec_read())
+        .unwrap()
+        .expect_ok();
     while let Some(r) = it.read().unwrap() {
         read_term(r);
     }
@@ -1491,7 +1536,7 @@ fn batches_trim_deep_results_yields_metric_only() {
 
     let mut it = TopKIterator::new(
         source,
-        Box::new(child) as Box<dyn RQEIterator<'_> + '_>,
+        TypeErasedRQEIterator::new(Box::new(child)),
         NonZeroUsize::new(10).unwrap(),
         Ascending,
     )
@@ -1523,7 +1568,7 @@ fn adhoc_trim_deep_results_yields_metric_only() {
 
     let mut it = TopKIterator::new_with_mode(
         source,
-        Some(Box::new(child) as Box<dyn RQEIterator<'_> + '_>),
+        Some(TypeErasedRQEIterator::new(Box::new(child))),
         NonZeroUsize::new(10).unwrap(),
         Ascending,
         TopKMode::AdhocBF,
@@ -1539,15 +1584,15 @@ fn adhoc_trim_deep_results_yields_metric_only() {
 }
 
 /// Trimming skips the child's scoring subtree but must still carry its yielded
-/// metrics (e.g. `AS`-yielded vector distances), which are explicit output/sort
+/// values (e.g. `AS`-yielded vector distances), which are explicit output/sort
 /// fields rather than part of the rich subtree.
 #[test]
-fn batches_trim_deep_results_preserves_child_metrics() {
+fn batches_trim_deep_results_preserves_child_yielded_values() {
     use rqe_iterators::IdList;
 
-    // The scoring child, plus a yielded metric on top.
+    // The scoring child, plus a yielded value on top.
     let mut child_result = scoring_child_result();
-    child_result.metrics_mut().push_without_key(42.0);
+    child_result.yielded_values_mut().push_without_key(42.0);
     let child = IdList::<true>::with_result(vec![1, 2], child_result);
 
     let source = MockScoreSource::new(vec![vec![(1, 0.9), (2, 0.5)]], vec![], |_, _| {
@@ -1556,7 +1601,7 @@ fn batches_trim_deep_results_preserves_child_metrics() {
 
     let mut it = TopKIterator::new(
         source,
-        Box::new(child) as Box<dyn RQEIterator<'_> + '_>,
+        TypeErasedRQEIterator::new(Box::new(child)),
         NonZeroUsize::new(10).unwrap(),
         Ascending,
     )
@@ -1564,12 +1609,12 @@ fn batches_trim_deep_results_preserves_child_metrics() {
 
     let mut emitted = Vec::new();
     while let Some(r) = it.read().unwrap() {
-        let metric = r.metrics_ref().get(0).map(|m| m.value());
-        emitted.push((r.doc_id, r.freq, r.field_mask, metric));
+        let value = r.yielded_values().get(0).map(|m| m.value());
+        emitted.push((r.doc_id, r.freq, r.field_mask, value));
     }
 
     // Rich subtree is trimmed (freq/field_mask carry the metric-only defaults),
-    // but the child's yielded metric rides along on every result.
+    // but the child's yielded value rides along on every result.
     assert_eq!(
         emitted,
         vec![
@@ -1596,7 +1641,7 @@ fn batches_trim_deep_results_payload_carries_source_score() {
 
     let mut it = TopKIterator::new(
         source,
-        Box::new(child) as Box<dyn RQEIterator<'_> + '_>,
+        TypeErasedRQEIterator::new(Box::new(child)),
         NonZeroUsize::new(10).unwrap(),
         Ascending,
     )

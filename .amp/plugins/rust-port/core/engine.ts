@@ -32,7 +32,8 @@ import {
   runReproduction,
   withPatch,
 } from './confirm.ts';
-import { diffStat, parseDiff, patchId, sizeClass, type Size } from './diff.ts';
+import { diffStat, parseDiff, patchId } from './diff.ts';
+import { countTokens, measureSize, sizeBand, sizePressure } from './size.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
@@ -41,10 +42,11 @@ import {
   budget,
   closeFinding,
   done,
-  evidenceKey,
+  evidenceFor,
   formatFindings,
   hash,
   isAdmitted,
+  stagePlanHash,
   needsApproval,
   newState,
   outstanding,
@@ -72,10 +74,17 @@ import {
   type Retro,
   type State,
 } from './job.ts';
-import { citedTests, pullRequest, validatePlan, type Plan } from './plan.ts';
+import {
+  citedTests,
+  planChange,
+  pullRequest,
+  validatePlan,
+  type Amendment,
+  type Plan,
+} from './plan.ts';
 import type { Forge, Host, Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
-import { disputeBrief, parseVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
+import { disputeBrief, validateVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
 import { stateFile } from './state-file.ts';
 
 /** How long one assessment's checks and reviewers may take. */
@@ -132,8 +141,6 @@ export interface EngineOptions<X> {
   host: Host;
   vcs: Vcs;
   forge: (repository: string) => Forge;
-  /** The documents the worker follows, in order. */
-  policy: string[];
   log: (message: string) => void;
   /** Called with the job's summary whenever its state is saved. */
   saved?: (summary: string) => void;
@@ -146,20 +153,71 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const stages = profile.stages.map((s) => s.name);
   const { toolName: tool } = host;
   const prefix = `[${profile.name}]`;
-  const quoted = o.policy.map((p) => `\`${p}\``);
-  const policy =
-    quoted.length > 1 ? `${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}` : quoted[0];
-  const follow = `Follow ${policy}`;
+  const guidance = (skill: string) => `Load ${profile.name}:${skill}.`;
   // The job's stage order is the profile's: every plan is recorded in it, and a state written
   // before that rule is brought into it when loaded.
   const inStageOrder = (plan: Plan<X>) => {
     plan.stages = Object.fromEntries(stages.map((s) => [s, plan.stages[s]]));
   };
-  const { debug, load, loadQuietly, save, enqueue, withOwnedJob } = stateFile<X>({
-    ...{ dir: o.dir, name: profile.name, log: o.log },
-    prepare: (state) => inStageOrder(state.job.plan),
+  const { debug, load, loadQuietly, save, enqueue } = stateFile<X>({
+    ...{ dir: o.dir, log: o.log },
+    prepare: (state) => {
+      inStageOrder(state.job.plan);
+      // Whole-plan evidence from a running job also proves each prefix of that same plan.
+      for (const stage of stages) {
+        const admission = state.job.admitted[stage];
+        if (admission?.plan === state.job.planHash)
+          admission.plan = stagePlanHash(state.job, stage);
+      }
+      for (const evidence of state.evidence)
+        if (evidence.plan === state.job.planHash)
+          evidence.plan = stagePlanHash(state.job, evidence.stage);
+    },
     saved: (state) => o.saved?.(summary(state)),
   });
+
+  /** Initial plans and amendments pass the same local, remote and project checks. */
+  async function checkPlan(plan: Plan<X>, fresh: boolean, recorded?: Plan<X>): Promise<string> {
+    const errors = validatePlan(plan, profile);
+    if (errors.length) throw new Error(errors.join('\n'));
+    inStageOrder(plan);
+    errors.push(
+      ...(await o.forge(plan.repository).checkRemote({
+        remote: plan.remote,
+        branches: stages.map((s) => `${plan.branchPrefix}-${s}`),
+        fresh,
+      })),
+    );
+    const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+    errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base, recorded })) ?? []));
+    if (errors.length) throw new Error(errors.join('\n'));
+    return base;
+  }
+
+  /** Failed operations retain role threads, but never an unreviewed plan or evidence. */
+  async function withState<T>(state: State<X>, fn: () => Promise<T>): Promise<T> {
+    try {
+      const result = await fn();
+      await save(state);
+      return result;
+    } catch (error) {
+      const recorded = await load();
+      if (recorded && hash(recorded.job.reviewers) !== hash(state.job.reviewers)) {
+        recorded.job.reviewers = state.job.reviewers;
+        await save(recorded);
+      }
+      throw error;
+    }
+  }
+
+  function withOwnedJob<T>(name: string, thread: string, fn: (state: State<X>) => Promise<T>) {
+    return enqueue(name, async () => {
+      const state = await load();
+      if (state?.job.owner !== thread)
+        throw new Error(`This thread does not own a ${profile.name} job`);
+      return withState(state, () => fn(state));
+    });
+  }
 
   // ## The worker's operations
   //
@@ -168,7 +226,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const operations: Operation[] = [
     {
       name: 'plan',
-      description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
+      description: `${guidance('planning')} Record the plan once. Blocks for design review and returns findings. Use amend for later changes.`,
       schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
       run: (input, thread, signal) =>
         enqueue(tool('plan'), async () => {
@@ -176,36 +234,85 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           const recorded = await load();
           if (recorded && recorded.job.owner !== thread)
             throw new Error('Another thread owns the job');
-          const errors = validatePlan(plan, profile);
-          let base = '';
-          if (!errors.length) {
-            inStageOrder(plan);
-            const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
-            const remote = { remote: plan.remote, branches, fresh: !recorded };
-            errors.push(...(await o.forge(plan.repository).checkRemote(remote)));
-            base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-            errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+          if (recorded) throw new Error('A plan is recorded; amend it.');
+          const base = await checkPlan(plan, true);
+          const state = newState(thread, plan);
+          for (const path of new Set(profile.sizeSources(plan))) {
+            const text = await vcs.readFileAt(base, path);
+            if (text === undefined) throw new Error(`The module source ${path} is missing`);
+            state.job.sourceTokens += await countTokens(text, path);
           }
-          if (errors.length) throw new Error(errors.join('\n'));
-          const state = recorded ?? newState(thread, plan);
+          await reviewDesign(state, base, signal);
+          await save(state);
+          return newFindingsMessage(state, `${summary(state)} ${guidance('claiming')}`);
+        }),
+    },
+    {
+      name: 'amend',
+      description: `${guidance('planning')} Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.`,
+      schema: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string' },
+          header: { type: 'object' },
+          stages: {
+            type: 'object',
+            properties: Object.fromEntries(stages.map((s) => [s, { type: 'object' }])),
+            additionalProperties: false,
+          },
+        },
+        required: ['reason'],
+      },
+      run: (input, thread, signal) =>
+        withOwnedJob(tool('amend'), thread, async (state) => {
+          const { job } = state;
+          const {
+            reason,
+            header,
+            stages: replacements,
+          } = input as {
+            reason: string;
+            header?: Omit<Plan<X>, 'stages'>;
+            stages?: Plan<X>['stages'];
+          };
+          if (typeof reason !== 'string' || !reason.trim() || /[\r\n]/.test(reason))
+            throw new Error('Give a one-line amendment reason');
+          if (replacements && Object.keys(replacements).some((s) => !stages.includes(s)))
+            throw new Error(`stages must name only ${stages.join(', ')}`);
+          if (header && 'stages' in header) throw new Error('header excludes stages');
+          const { stages: oldStages, ...oldHeader } = job.plan;
+          const plan = {
+            ...(header ?? oldHeader),
+            stages: { ...oldStages, ...replacements },
+          } as Plan<X>;
+          const base = await checkPlan(plan, false, job.plan);
           const where = (p: Plan) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
-          const moved = hash(where(state.job.plan)) !== hash(where(plan));
-          if (Object.keys(state.job.prs).length && moved)
+          if (Object.keys(job.prs).length && hash(where(job.plan)) !== hash(where(plan)))
             throw new Error(
               'The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed',
             );
-          state.job.plan = plan;
-          state.job.planHash = hash(plan);
-          // Recording the same plan again only reviews it if it never was, as for an older job.
-          if (state.job.planReviewed !== state.job.planHash)
-            await reviewDesign(state, base, signal);
+          const amendment = planChange(job.plan, plan, reason.trim());
+          if (!amendment.parts.length) throw new Error('No plan parts changed');
+          job.plan = plan;
+          job.amendments = [...(job.amendments ?? []), amendment];
+          await reviewDesign(state, base, signal, amendment);
+          // Newly raised plan findings can require an otherwise-kept stage to be claimed again.
+          for (const f of outstanding(state).filter((f) => f.source === 'plan' && f.blocking))
+            delete job.admitted[f.stage];
+          // A forge outage must not lose an already-reviewed amendment.
           await save(state);
-          return newFindingsMessage(state, `${follow}. ${summary(state)}`);
+          for (const stage of stages.filter((s) => job.prs[s]))
+            await publish(state, stage, job.prs[stage]!.head);
+          const surviving = stages.filter((s) => isAdmitted(job, s));
+          return newFindingsMessage(
+            state,
+            `Amended ${amendment.parts.join(', ')} (${reason.trim()}). Kept: ${surviving.join(', ') || 'none'}. Claim again: ${stages.filter((s) => !isAdmitted(job, s)).join(', ') || 'none'}. ${summary(state)}`,
+          );
         }),
     },
     {
       name: 'claim',
-      description: `Claim that a committed, checked-out revision completes a stage. Blocks while checks and the stage's reviewers run, opens or updates the stage PR on admission, and returns new findings.`,
+      description: `${guidance('claiming')} Claim a committed, checked-out stage revision. Blocks for checks and review; publishes on admission and returns findings.`,
       schema: {
         type: 'object',
         properties: {
@@ -235,8 +342,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'close',
-      description:
-        "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
+      description: `${guidance('resolving-findings')} Close a reviewer finding or comment with evidence. A confirmed finding's no-change needs reviewer acceptance or a human ruling. Checks and CI close themselves.`,
       schema: {
         type: 'object',
         properties: {
@@ -244,8 +350,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           resolution: { type: 'string', enum: ['fixed', 'no-change'] },
           reason: {
             type: 'string',
-            description:
-              'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
+            description: 'Required for no-change and review threads: a short plain-line reply.',
           },
           evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
           performance: {
@@ -291,7 +396,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'retro',
-      description: `Once every stage is admitted, nothing is outstanding and CI is green, record the postmortem ${policy} describe, each item citing evidence. It finishes the job.`,
+      description: `${guidance('retrospecting')} Record an evidence-backed postmortem after all stages are admitted, findings closed and CI green. Finishes the job.`,
       schema: { type: 'object', properties: RETRO_SCHEMA, required: Object.keys(RETRO) },
       run: (input, thread) =>
         withOwnedJob(tool('retro'), thread, async (state) => {
@@ -316,12 +421,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'findings',
-      description: 'List every outstanding finding.',
+      description: `${guidance('resolving-findings')} List every outstanding finding.`,
       schema: { type: 'object', properties: {} },
       run: (_, thread) =>
         withOwnedJob(tool('findings'), thread, async (state) => {
           const listed = formatFindings(outstanding(state), tool('close'));
-          return `${summary(state)}\n\n${listed || 'No outstanding findings.'}`;
+          return `${summary(state)}\n\n${listed ? `${guidance('resolving-findings')}\n${listed}` : 'No outstanding findings.'}`;
         }),
     },
   ];
@@ -337,7 +442,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     return enqueue('start', async () => {
       const state = (await load())!;
       await collectFeedback(state).catch((e) => debug(`forge feedback collection failed: ${e}`));
-      const content = newFindingsMessage(state, `${prefix} ${follow}. ${summary(state)}`);
+      const content = newFindingsMessage(state, `${prefix} ${summary(state)}`);
       await save(state);
       return content;
     });
@@ -390,7 +495,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       await save(state);
       return {
         continue: done(state)
-          ? `Every stage is admitted, nothing is outstanding and CI is green. Write the retrospective with ${tool('retro')} as ${policy} describe: a self-critical postmortem about the next iteration, not a recap.`
+          ? `Every stage is admitted, findings closed and CI green. ${guidance('retrospecting')} Write the retrospective with ${tool('retro')}.`
           : `Continue the ${profile.name} job.`,
       };
     });
@@ -403,62 +508,88 @@ export function engine<X extends object>(o: EngineOptions<X>) {
 
   async function claim(state: State<X>, stage: Stage, revision: string, signal: AbortSignal) {
     const { job } = state;
-    delete job.blocked;
-    if (job.planReviewed !== job.planHash)
+    const errors = validatePlan(job.plan, profile);
+    if (errors.length)
       throw new Error(
-        `The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`,
+        `The saved plan is no longer valid; amend it with ${tool('amend')} before claiming:\n${errors.join('\n')}`,
+      );
+    delete job.blocked;
+    if (job.planHash !== hash(job.plan))
+      throw new Error(
+        `The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`,
       );
     const candidate = await vcs.resolveRevision(revision);
     if ((await vcs.currentRevision()) !== candidate)
       throw new Error(`Check out ${candidate} before claiming it`);
-    const base = await stageBase(state, stage, candidate);
+    const portBase = await vcs.mergeBase(
+      candidate,
+      await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch),
+    );
+    const base = await stageBase(state, stage, candidate, portBase);
     const claimed = { root, vcs, profile, state, stage, base, candidate };
-    const { problems, size } = await checkClaim(claimed);
+    const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+    const problems = await checkClaim(claimed);
+    if (tokens > Math.min(...reviewedEvidence(state, stage).map((e) => e.tokens)))
+      problems.push(
+        'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
+      );
+    const band = sizeBand(tokens, job.sourceTokens);
+    const prior = job.pressure;
+    const repeats = prior?.band === band ? prior.repeats + 1 : 0;
+    job.pressure = { band, repeats };
+    const pressure = sizePressure(largest, band, repeats);
+    debug(
+      `size ${stage} ${candidate}: ${JSON.stringify({ tokens, largest, source: job.sourceTokens, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`,
+    );
+    if (band === 'far' && prior?.band !== 'far')
+      await host
+        .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
+        .catch((e) => debug(`size notification failed: ${e}`));
+    await save(state);
     if (problems.length)
-      throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}`);
+      throw new Error(
+        `${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${pressure ? `\n\n${pressure}` : ''}`,
+      );
 
-    // Evidence is bound to stage, candidate, base and plan; changing any misses.
-    const key = evidenceKey(stage, { candidate, base, plan: job.planHash });
+    const admission = { candidate, base, plan: stagePlanHash(job, stage) };
+    let evidence = evidenceFor(state, stage, admission);
     // A stage that changes nothing has nothing to check or review, and opens no PR.
     const empty = candidate === base;
     if (empty) debug(`${stage} changes nothing, so it is skipped`);
-    else if (state.evidence[key] && passed(state.evidence[key])) debug('reusing passing evidence');
+    else if (evidence && passed(evidence)) debug('reusing passing evidence');
     else {
       const reason = stopReason(job);
       if (reason)
         throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-      const assessment = assess(state, stage, candidate, base, size, signal);
-      const { evidence, findings } = await assessment.finally(discardCheckChanges);
+      const assessment = assess(state, stage, candidate, base, tokens, signal);
+      const result = await assessment.finally(discardCheckChanges);
       if ((await vcs.currentRevision().catch(() => '')) !== candidate)
         throw new Error('The checkout changed during assessment; its evidence was discarded');
       job.used++;
-      // Only failed evidence is assessed again; keeping it lets the run record count every attempt.
-      if (state.evidence[key]) state.evidence[`${key}#${job.used}`] = state.evidence[key];
-      state.evidence[key] = evidence;
+      evidence = result.evidence;
+      state.evidence.push(evidence);
       replaceFindings(state, stage, 'check', await checkFailures(evidence));
-      addFindings(state, findings);
+      addFindings(state, result.findings);
       // Saved before the forge is asked, so a forge failure cannot lose the evidence.
       await save(state);
     }
     await collectFeedback(state);
 
     const holding = outstanding(state).filter((f) => blocksAdmission(f, stage));
-    const admitted = (empty || passed(state.evidence[key])) && !holding.length;
+    const admitted = (empty || passed(evidence!)) && !holding.length;
     debug(
       `${stage} ${admitted ? 'admitted' : 'not admitted'}, held by [${holding.map((f) => f.id)}]`,
     );
     if (admitted) {
       // Recorded first, so the PR's run record shows it; a failed publication throws, and a
       // failed call saves nothing.
-      job.admitted[stage] = { candidate, base, plan: job.planHash };
+      job.admitted[stage] = admission;
       await publish(state, stage, candidate);
     }
-    const big = sizeClass(size.lines);
     return newFindingsMessage(
       state,
       `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
-        `It adds ${size.lines} lines in ${size.files} files, ${size.code} net lines of code.` +
-        (big ? ` ${big.label}: ${big.note}` : ''),
+        pressure,
     );
   }
 
@@ -467,31 +598,43 @@ export function engine<X extends object>(o: EngineOptions<X>) {
    * an amendment, asks the same threads again. Their findings replace the open ones of the last
    * plan review: one a reviewer no longer raises closes.
    */
-  async function reviewDesign(state: State<X>, base: string, signal: AbortSignal) {
+  async function reviewDesign(
+    state: State<X>,
+    base: string,
+    signal: AbortSignal,
+    amendment?: Amendment,
+  ) {
     const { job } = state;
     const timeoutMs = ASSESSMENT_MINUTES * 60_000;
     const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
     const reviews = await reviewPlan(host, {
-      ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+      ...{ plan: job.plan, profile, owner: job.owner },
+      threads: (job.reviewers ??= {}),
+      findings: Object.values(state.findings),
+      amendment,
       ...{ signal: stop, timeoutMs, debug },
     });
     stop.throwIfAborted();
     const findings = await planFindings(root, reviews, {
-      ...{ base, stages, link: host.threadUrl, debug },
+      ...{ base, link: host.threadUrl, debug },
     });
     for (const stage of stages) {
       const raised = findings.filter((f) => f.stage === stage);
       replaceFindings(state, stage, 'plan', raised);
     }
-    job.planReviewers = reviews.map((r) => ({ reviewer: r.label, thread: r.thread }));
-    job.planReviewed = job.planHash;
+    job.planHash = hash(job.plan);
   }
 
   /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
-  async function stageBase(state: State<X>, stage: Stage, candidate: string): Promise<string> {
-    const { plan, admitted } = state.job;
+  async function stageBase(
+    state: State<X>,
+    stage: Stage,
+    candidate: string,
+    portBase: string,
+  ): Promise<string> {
+    const { admitted } = state.job;
     const prev = previousStage(state.job, stage);
-    if (!prev) return vcs.mergeBase(candidate, await vcs.fetchBranch(plan.remote, plan.baseBranch));
+    if (!prev) return portBase;
     if (!isAdmitted(state.job, prev)) throw new Error(`Get ${prev} admitted before ${stage}`);
     const base = admitted[prev]!.candidate;
     if ((await vcs.mergeBase(base, candidate).catch(() => '')) !== base)
@@ -501,17 +644,16 @@ export function engine<X extends object>(o: EngineOptions<X>) {
 
   /**
    * Runs the stage's checks, re-runs the reproductions of its fixed findings, and, if all pass,
-   * the reviewers: fresh ones on the first review under the plan, then the same threads asked
-   * about the change since. A rebase that leaves the patch unchanged keeps its reviews. A reviewer
-   * that fails twice, or a cancelled claim, throws and records nothing, because that says nothing
-   * about the candidate.
+   * the job's reviewers, asked about the change since their previous review. A rebase that leaves
+   * the patch unchanged keeps its reviews. A failed reviewer or cancelled claim records no
+   * evidence, because that says nothing about the candidate.
    */
   async function assess(
     state: State<X>,
     stage: Stage,
     candidate: string,
     base: string,
-    size: Size,
+    tokens: number,
     signal: AbortSignal,
   ) {
     const { job } = state;
@@ -527,7 +669,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const stop = AbortSignal.any([cancel, AbortSignal.timeout(timeoutMs)]);
     const env: CheckEnv = {
       ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
-      vars: { CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
+      vars: { ...profile.checkEnv, CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
     };
     const planned = job.plan.stages[stage].checks;
     const checks: CheckResult[] = await runChecks(env, planned);
@@ -561,7 +703,9 @@ export function engine<X extends object>(o: EngineOptions<X>) {
 
     const earlier = reviewedEvidence(state, stage);
     const failing = checks.some((c) => c.problem);
-    const same = failing ? undefined : earlier.find((e) => e.patch === patch);
+    const same = failing
+      ? undefined
+      : earlier.find((e) => e.patch === patch && e.plan === stagePlanHash(job, stage));
     const prior = earlier.at(-1);
     let reviews: Review[] = [];
     if (same) debug(`reusing the reviews of ${same.candidate}, whose patch is the same`);
@@ -572,20 +716,23 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         await writeFile(delta, await vcs.diff(prior!.candidate, candidate, { renames: true }));
       reviews = await reviewStage(host, {
         ...{ plan: job.plan, profile, stage, owner: job.owner },
+        threads: (job.reviewers ??= {}),
+        findings: Object.values(state.findings),
         ...{ candidate, base, diff, delta, prior },
-        ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+        amendments: job.amendments?.slice(prior?.amendments ?? 0),
+        stat: diffStat(parseDiff(text)),
         notes: profile.describeChange?.(parseDiff(text)),
         ...{ signal: stop, timeoutMs, debug },
       });
     }
     cancel.throwIfAborted();
     const evidence: Evidence = {
-      ...{ stage, candidate, base, plan: job.planHash, patch, checks, size },
-      reviewers:
-        same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
+      ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks, tokens },
+      amendments: job.amendments?.length,
+      reviewers: same?.reviewers ?? reviews.map((r) => r.thread),
     };
     const findings = await confirmProposals(env, profile, reviews, {
-      ...{ stage, candidate, tests: planned.filter((c) => c.kind === 'test') },
+      ...{ stage, candidate, tests: planned.flat().filter((c) => c.kind === 'test') },
       link: host.threadUrl,
     });
     // Timed-out trials would weaken findings to suggestions, so a timeout discards the assessment.
@@ -602,9 +749,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         .map(async (c) => {
           const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
           return {
-            ...{ key: `check:${stage}:${c.command}`, source: 'check' as const, stage },
+            ...{ key: `check:${stage}:${c.kind}:${c.command}`, source: 'check' as const, stage },
             ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
-            body: [`\`${c.command}\``, c.log && `Log: ${c.log}`, tail].filter(Boolean).join('\n'),
+            body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', tail]
+              .filter(Boolean)
+              .join('\n'),
             links: [],
           };
         }),
@@ -634,11 +783,15 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const prev = stages
       .slice(0, stages.indexOf(stage))
       .findLast((s) => job.prs[s] && !unchanged(job, s));
-    const evidence = state.evidence[evidenceKey(stage, job.admitted[stage]!)];
+    const admission = job.admitted[stage];
+    const evidence = admission && evidenceFor(state, stage, admission);
     const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
+    const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
     const forge = o.forge(job.plan.repository);
+    const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
     job.prs[stage] = await forge.publish({
-      ...pullRequest(job.plan, profile, stage, runReport(state), reports),
+      ...pr,
+      body: overBudget ? `**Over budget — human size review required.**\n\n${pr.body}` : pr.body,
       ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
       base: prev ? branch(prev) : job.plan.baseBranch,
     });
@@ -668,15 +821,19 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       return escalate(
         `the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`,
       );
-    const thread = f.reviewer?.thread;
+    const reviewer = f.reviewer;
+    const thread = reviewer && (state.job.reviewers?.[reviewer.role] ?? reviewer.thread);
     if (!thread) return escalate('no reviewer thread is on record for it');
     let verdict;
     try {
       const timeoutMs = DISPUTE_MINUTES * 60_000;
       const cancel = AbortSignal.any([signal, o.disposed]);
-      const reply = await host.ask(thread, disputeBrief(f), { signal: cancel, timeoutMs });
+      verdict = await host.ask(thread, disputeBrief(f), {
+        signal: cancel,
+        timeoutMs,
+        validate: validateVerdict,
+      });
       cancel.throwIfAborted();
-      verdict = parseVerdict(reply);
     } catch (error) {
       if (signal.aborted || o.disposed.aborted) throw error;
       return escalate(`its reviewer could not be asked (${error})`);
@@ -714,7 +871,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       throw new Error(
         `${f.id} records no deletion to measure, so its no-change cannot rest on speed`,
       );
-    const bench = job.plan.stages[f.stage].checks.filter((c) => c.kind === 'bench');
+    const bench = job.plan.stages[f.stage].checks.filter((g) => g[0].kind === 'bench');
     if (!bench.length) throw new Error(`${f.stage} has no bench check to measure with`);
     const stopped = stopReason(job);
     if (stopped)
@@ -731,7 +888,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       await mkdir(dir, { recursive: true });
       const env: CheckEnv = {
         ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
-        vars: { CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
+        vars: { ...profile.checkEnv, CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
       };
       const results =
         side === 'kept' ? await runChecks(env, bench) : await withPatch(env, f.deletion!, bench);
@@ -741,10 +898,10 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const result = results.find((r) => r.measurements?.[benchmark] !== undefined);
       if (!result) {
         const problems = results.flatMap((r) =>
-          r.problem ? [`\`${r.command}\` ${r.problem}`] : [],
+          r.problem ? [`${r.kind} (${r.log}): ${r.problem}`] : [],
         );
         throw new Error(
-          `${bench.map((c) => `\`${c.command}\``).join(', ')} measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`,
+          `Bench checks measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`,
         );
       }
       logs.push(result.log);
@@ -819,7 +976,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const { job } = state;
     const reason = stopReason(job);
     const listed = stages.map((s) =>
-      `${s} ${isAdmitted(job, s) ? 'admitted' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim(),
+      `${s} ${isAdmitted(job, s) ? 'admitted' : job.admitted[s] && job.admitted[s]!.plan !== stagePlanHash(job, s) ? 'pending (plan amended)' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim(),
     );
     return `${reason ? `stopped: ${reason}. ` : ''}${listed.join('; ')}. ${job.used}/${budget(job)} assessments.`;
   }
@@ -830,7 +987,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const total = outstanding(state).length;
     debug(`delivering [${fresh.map((f) => f.id)}], ${total} outstanding`);
     const findings = `Findings: ${fresh.length} new, ${total} outstanding (${tool('findings')} lists all).`;
-    return [`${headline} ${findings}`, formatFindings(fresh, tool('close'))]
+    return [
+      `${headline} ${findings}`,
+      fresh.length ? guidance('resolving-findings') : '',
+      formatFindings(fresh, tool('close')),
+    ]
       .filter(Boolean)
       .join('\n\n');
   }
