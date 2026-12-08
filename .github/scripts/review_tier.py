@@ -61,6 +61,9 @@ class FileDiff:
     new_path: str | None  # None for a deleted file
     # Each hunk line with its prefix: " " context, "-" removed, "+" added.
     lines: list[str] = field(default_factory=list)
+    # The text git prints after a hunk's `@@` header (the enclosing item),
+    # keyed by the index in `lines` of the hunk's first line.
+    hunk_context: dict[int, str] = field(default_factory=dict)
 
     @property
     def path(self) -> str:
@@ -169,6 +172,7 @@ def parse_diff(diff: str) -> list[FileDiff]:
             old_count, new_count = m.groups()
             old_left = 1 if old_count is None else int(old_count)
             new_left = 1 if new_count is None else int(new_count)
+            cur.hunk_context[len(cur.lines)] = text[m.end() :].strip()
     return files
 
 
@@ -212,6 +216,13 @@ is_test_data = any_glob(
 # Matches the `*.txt` test-data glob, but defines test targets, so it counts.
 is_build_file = any_glob("**/CMakeLists.txt")
 COMMENT = re.compile(r"^\s*(//|/\*|\*)")
+# Test doubles that live outside the test directories.
+is_mock = any_glob("**/redis_mock/**", "**/mock/**", "**/mock.rs")
+CFG_TEST = re.compile(r"^\s*#\[cfg\(test\)\]\s*$")
+RUST_ATTR = re.compile(r"^\s*#\[")
+INLINE_MOD = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{\s*$")
+# A hunk header names only the enclosing item, not its `#[cfg(test)]`.
+TEST_MOD_CONTEXT = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+\w*tests?\w*\s*\{")
 
 
 Matcher = Callable[[Sequence[FileDiff]], Iterator[tuple[str, str]]]
@@ -407,19 +418,57 @@ def generated(path: str, exists: Callable[[str], bool]) -> bool:
     return p.name in ("parser.c", "parser.h") and exists(str(p.with_name("parser.y")))  # Lemon
 
 
+def code_lines(f: FileDiff) -> int:
+    """Added and removed lines that are neither blank nor comments, outside
+    inline Rust test modules.
+
+    A test module is a `mod name {` right after `#[cfg(test)]`, up to the `}`
+    at its indentation, or a hunk whose header names a `mod tests {`. Both
+    sides of the diff share one walk, so this is an estimate.
+    """
+    rust = f.path.endswith(".rs")
+    pending = False
+    test_mod_end: str | None = None  # the line that closes the test module
+    n = 0
+    for i, line in enumerate(f.lines):
+        text = line[1:]
+        if rust and TEST_MOD_CONTEXT.match(f.hunk_context.get(i, "")):
+            test_mod_end = "}"
+        if rust and test_mod_end is None:
+            if CFG_TEST.match(text):
+                pending = True
+            elif pending and not RUST_ATTR.match(text):
+                if m := INLINE_MOD.match(text):
+                    test_mod_end = m.group(1) + "}"
+                pending = False
+        in_tests = test_mod_end is not None
+        if in_tests and text.rstrip() == test_mod_end:
+            test_mod_end = None
+        if line[:1] in "+-" and not in_tests and text.strip() and not COMMENT.match(text):
+            n += 1
+    return n
+
+
 def changed_lines(files: Sequence[FileDiff], exists: Callable[[str], bool]) -> dict[str, int]:
+    """Changed lines three ways: `raw`; `counted`, without generated files and
+    test data, for the T1 and split limits; and `code`, product source only,
+    for the small-fix limit."""
     in_diff = {p for f in files for p in f.paths}
 
     def known(p: str) -> bool:
         return p in in_diff or exists(p)
 
-    raw = counted = 0
+    raw = counted = code = 0
     for f in files:
         n = sum(1 for _ in f.changed())
         raw += n
-        if not (generated(f.path, known) or (is_test_data(f.path) and not is_build_file(f.path))):
+        if generated(f.path, known):
+            continue
+        if not (is_test_data(f.path) and not is_build_file(f.path)):
             counted += n
-    return {"raw": raw, "counted": counted}
+        if is_source(f.path) and not (is_test(f.path) or is_mock(f.path) or is_vendored(f.path)):
+            code += code_lines(f)
+    return {"raw": raw, "counted": counted, "code": code}
 
 
 def compute_floor(diff: str, exists: Callable[[str], bool] = lambda p: Path(p).exists()) -> dict:
@@ -515,7 +564,8 @@ def decide(
         lines.append(f"\n**Floor `{floor_tier.label}`:** no rule in the diff matched.")
     cl = floor.get("changed_lines")
     if cl:
-        lines.append(f"Changed lines: {cl['counted']} counted, {cl['raw']} raw.")
+        code = f", {cl['code']} code" if "code" in cl else ""
+        lines.append(f"Changed lines: {cl['counted']} counted, {cl['raw']} raw{code}.")
     if claude and leaks(claude["comment"], secrets, procedure):
         lines.append(
             "\nThe review-tier session's comment was withheld because it failed the "

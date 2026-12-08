@@ -60,7 +60,7 @@ class FloorTests(unittest.TestCase):
         result = floor(modified("docs/guide.md", " intro", "-old", "+new"))
         self.assertEqual(result["tier"], "T0")
         self.assertEqual(result["findings"], [])
-        self.assertEqual(result["changed_lines"], {"raw": 2, "counted": 2})
+        self.assertEqual(result["changed_lines"], {"raw": 2, "counted": 2, "code": 0})
 
     def test_t3_path(self) -> None:
         result = floor(modified("src/gc/gc.c", "-int a;", "+int b;"))
@@ -199,7 +199,7 @@ class FloorTests(unittest.TestCase):
         diff = "diff --git a/src/gc/gc.c b/src/gc/gc.c\nold mode 100644\nnew mode 100755\n"
         result = floor(diff)
         self.assertEqual(rules(result), {("T3 path", "src/gc/gc.c")})
-        self.assertEqual(result["changed_lines"], {"raw": 0, "counted": 0})
+        self.assertEqual(result["changed_lines"], {"raw": 0, "counted": 0, "code": 0})
 
     def test_rename_with_an_edit(self) -> None:
         diff = (
@@ -228,14 +228,65 @@ class FloorTests(unittest.TestCase):
             modified("src/redisearch_rs/headers/foo.h", "+x"),
             modified("tests/cpptests/vecsim/unit/data/v.bin", "+x"),
         )
-        self.assertEqual(result["changed_lines"], {"raw": 8, "counted": 2})
+        self.assertEqual(result["changed_lines"], {"raw": 8, "counted": 2, "code": 0})
 
     def test_test_cmakelists_is_counted(self) -> None:
         result = floor(
             modified("tests/cpptests/CMakeLists.txt", "-a", "+b"),
             modified("tests/pytests/data/words.txt", "+x"),
         )
-        self.assertEqual(result["changed_lines"], {"raw": 3, "counted": 2})
+        self.assertEqual(result["changed_lines"], {"raw": 3, "counted": 2, "code": 0})
+
+    def test_code_lines_skip_tests_comments_and_blank_lines(self) -> None:
+        result = floor(
+            modified(
+                "src/query.c", " int a;", "-int b = 1;", "+int b = 2;", "+", "+// why", "+ * more"
+            ),
+            modified("tests/pytests/test_query.py", "+def test_fix(env):", "+    pass"),
+            modified("tests/cpptests/test_cpp_query.cpp", "+TEST_F(Q, Fix) {}"),
+            modified("src/redisearch_rs/redis_mock/src/call.rs", "+fn mocked() {}"),
+            modified("deps/rmutil/util.c", "+int x;"),
+        )
+        self.assertEqual(result["changed_lines"]["code"], 2)
+        self.assertEqual(result["changed_lines"]["counted"], 10)
+
+    def test_code_lines_skip_an_inline_rust_test_module(self) -> None:
+        result = floor(
+            modified(
+                "src/redisearch_rs/foo/src/lib.rs",
+                "-fn f() -> u8 { 1 }",
+                "+fn f() -> u8 { 2 }",
+                " ",
+                "+#[cfg(test)]",
+                "+mod tests {",
+                "+    #[test]",
+                "+    fn fixed() {",
+                "+        assert_eq!(super::f(), 2);",
+                "+    }",
+                "+}",
+                "+fn g() {}",
+            )
+        )
+        # `#[cfg(test)]` itself counts: it sits outside the module.
+        self.assertEqual(result["changed_lines"]["code"], 4)
+
+    def test_code_lines_skip_a_hunk_inside_mod_tests(self) -> None:
+        diff = (
+            "diff --git a/src/redisearch_rs/foo/src/lib.rs b/src/redisearch_rs/foo/src/lib.rs\n"
+            "--- a/src/redisearch_rs/foo/src/lib.rs\n+++ b/src/redisearch_rs/foo/src/lib.rs\n"
+            "@@ -1,1 +1,1 @@ impl Foo {\n-    let a = 1;\n+    let a = 2;\n"
+            "@@ -40,1 +40,2 @@ mod tests {\n     #[test]\n+    fn more() {}\n"
+        )
+        result = review_tier.compute_floor(diff, exists=lambda _: False)
+        self.assertEqual(result["changed_lines"]["code"], 2)
+
+    def test_cfg_test_on_an_out_of_line_module_is_code(self) -> None:
+        result = floor(
+            modified(
+                "src/redisearch_rs/foo/src/lib.rs", "+#[cfg(test)]", "+mod tests;", "+fn g() {}"
+            )
+        )
+        self.assertEqual(result["changed_lines"]["code"], 3)
 
     def test_cli_writes_floor_json(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as d:
