@@ -483,3 +483,6 @@ after_includes = """
 // `TimeToLiveTable` is opaque on the C side — only passed by pointer.
 typedef struct TimeToLiveTable TimeToLiveTable;
 """
+
+[header.cndict_loader_ffi]
+includes = ["friso/friso.h"]
