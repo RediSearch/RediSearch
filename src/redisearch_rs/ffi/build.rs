@@ -287,12 +287,13 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &["QueryEvalCtx"],
         vars: &[],
     },
-    // Vector iterator tests fake memory pressure and trigger a memory stop.
+    // Iterator and query-evaluation tests fake memory pressure and trigger a memory stop.
     HeaderAllowlist {
         path: "src/query_memory.h",
         fns: &[
             "QueryMemory_ResetFakePressure",
             "QueryMemory_SetForcedRatio",
+            "QueryMemory_SetPressureAtCall",
         ],
         types: &[],
         vars: &["QUERY_MEMORY_RATIO_READ_INTERVAL"],
