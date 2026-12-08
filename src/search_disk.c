@@ -595,6 +595,12 @@ bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const Redi
     return disk->docTable.getDocumentMetadata(handle, docId, dmd, &sdsnewlen, current_time, view, failure_reason);
 }
 
+bool SearchDisk_GetCachedVisibility(const RedisSearchCtx *sctx, t_docId docId, bool *visible) {
+    return disk->docTable.getCachedVisibility &&
+           disk->docTable.getCachedVisibility(sctx->spec->diskSpec, sctx->diskQueryView, docId,
+                                              &sctx->currentTime, visible);
+}
+
 bool SearchDisk_DocIdDeleted(RedisSearchDiskIndexSpec *handle, t_docId docId) {
     RS_ASSERT(disk && handle);
     return disk->docTable.isDocIdDeleted(handle, docId);
