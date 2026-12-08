@@ -1634,7 +1634,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
   };
   constexpr size_t diskDimLimit = VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM;
   constexpr size_t aboveDiskDimLimit = diskDimLimit + HNSW_TQ_DIM_MULTIPLE;
-  const TestParams cases[]{
+  const std::array<TestParams, 25> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
       {2, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
@@ -1664,7 +1664,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
        REDISMODULE_OK},
       {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 128, VecSimMetric_Cosine, true, REDISMODULE_OK},
       {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, aboveDiskDimLimit, VecSimMetric_IP, true},
-  };
+  }};
   for (const auto &test : cases) {
     SCOPED_TRACE(::testing::Message()
                  << "compression=" << test.compression << " threshold=" << test.threshold

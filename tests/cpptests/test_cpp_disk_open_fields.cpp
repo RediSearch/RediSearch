@@ -267,9 +267,9 @@ INSTANTIATE_TEST_SUITE_P(BothWidths, DiskTurboQuantReplayTest,
                          ::testing::Values(VecSimQuant_TQ2, VecSimQuant_TQ3));
 
 TEST_P(DiskTurboQuantReplayTest, ReplayCreatesDiskIndexWithTrainingWhileAdmissionIsDisabled) {
-  Restore<bool> gate{RSGlobalConfig.diskTurboQuantEnabled};
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
-  Restore<decltype(RedisModule_GetClientId)> clientId{RedisModule_GetClientId};
+  Restore gate{RSGlobalConfig.diskTurboQuantEnabled};
+  Restore flags{RedisModule_GetContextFlags};
+  Restore clientId{RedisModule_GetClientId};
   RSGlobalConfig.diskTurboQuantEnabled = false;
 
   static constexpr size_t trainingThreshold = 32;

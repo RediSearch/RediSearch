@@ -184,15 +184,14 @@ public:
     // Restore before publishing the codec or using it to encode a new vector.
     void restoreCentroids(std::span<const float> centers) {
         if (centers.size() != centroids_.size() ||
-            !std::all_of(
-                centers.begin(), centers.end(),
+            !std::ranges::all_of(
+                centers,
                 [](float center) { return std::isfinite(center) && std::abs(center) <= 1.0f; }) ||
-            std::adjacent_find(centers.begin(), centers.end(), std::greater_equal<float>{}) !=
-                centers.end() ||
+            std::ranges::adjacent_find(centers, std::greater_equal<float>{}) != centers.end() ||
             centers[centers.size() / 2 - 1] >= 0 || centers[centers.size() / 2] <= 0) {
             throw std::invalid_argument("Invalid persisted TurboQuant centroids");
         }
-        std::copy(centers.begin(), centers.end(), centroids_.begin());
+        std::ranges::copy(centers, centroids_.begin());
     }
     // Packed codes followed by an FP64 scale and the FP64 input-to-mean inner product.
     static size_t storageBytes(size_t dim, unsigned bits) {

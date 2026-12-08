@@ -276,7 +276,8 @@ TEST_P(TurboQuantTest, UnalignedInputPreservesEncodedAndPreparedBytes) {
     alignas(float) std::array<unsigned char, dim * sizeof(float) + 1> unaligned;
     std::memcpy(unaligned.data() + 1, input.data(), dim * sizeof(float));
 
-    std::vector<unsigned char> stored(codec->storageBytes()), stored_unaligned(stored.size());
+    std::vector<unsigned char> stored(codec->storageBytes());
+    std::vector<unsigned char> stored_unaligned(stored.size());
     codec->encode(input.data(), stored.data());
     codec->encode(unaligned.data() + 1, stored_unaligned.data());
     EXPECT_EQ(stored, stored_unaligned);
