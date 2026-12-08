@@ -25,11 +25,13 @@ extern crate redisearch_rs;
 #[cfg(test)]
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
+pub mod query;
 pub mod range_iterator;
 pub mod reducer;
 pub mod score_batch;
 pub mod source;
 
+pub use query::new_numeric_top_k_query_iterator;
 pub use range_iterator::NumericRangeIterator;
 pub use reducer::{HeapReserveError, new_numeric_top_k};
 pub use score_batch::NumericScoreBatch;

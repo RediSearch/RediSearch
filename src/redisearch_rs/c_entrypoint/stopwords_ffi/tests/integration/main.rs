@@ -145,6 +145,41 @@ fn custom_list_lives_until_last_unref() {
 }
 
 #[test]
+fn retaining_null_disables_filtering() {
+    // SAFETY: 1. Null is explicitly accepted.
+    assert!(unsafe { RetainedStopWords::retain(ptr::null_mut()) }.is_none());
+}
+
+#[test]
+fn retained_counted_list_holds_one_reference_until_dropped() {
+    // SAFETY: 1 of Arc::from_raw: owned transfers the sole strong reference of an
+    // Arc::into_raw pointer, reconstructed once with its original type.
+    let custom = unsafe {
+        std::sync::Arc::from_raw(owned(stopwords::StopWordList::new([b"custom".as_slice()])))
+    };
+    // SAFETY: 1. custom keeps this constructor list live through retention.
+    let retained =
+        unsafe { RetainedStopWords::retain(std::sync::Arc::as_ptr(&custom).cast_mut()) }.unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&custom), 2);
+    assert!(retained.words().contains(b"custom"));
+    drop(retained);
+    assert_eq!(std::sync::Arc::strong_count(&custom), 1);
+}
+
+// Miri reports a use after free if dropping the handle frees the borrowed list.
+#[test]
+fn retained_borrowed_list_outlives_its_handle() {
+    let mut words = list([b"word".as_slice()]);
+    // SAFETY: 1. words is a borrowed constructor list that outlives the handle.
+    let retained = unsafe { RetainedStopWords::retain(&raw mut words) }.unwrap();
+    assert!(retained.words().contains(b"word"));
+    drop(retained);
+    // SAFETY: 1, 2. words is still live; the search buffer is readable.
+    let found = unsafe { StopWordList_Contains(&raw mut words, c"word".as_ptr(), 4) };
+    assert_eq!(found, 1);
+}
+
+#[test]
 fn null_list_or_term_never_matches() {
     let mut list = list([b"word".as_slice()]);
     // SAFETY: 1, 2. A null term is explicitly accepted; list is live.

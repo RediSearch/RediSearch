@@ -72,11 +72,12 @@ void SearchDisk_UpdateLogObfuscation();
 // Basic API wrappers
 
 /**
- * @brief Return whether one more disk index fits the configured write-buffer budget and the
- * search-disk-max-open-files cap.
+ * @brief Return whether one more disk index fits the write-buffer budget and the open-files
+ * reservation.
  *
- * Applies only to new index creation. On success, charges the FD cap immediately; call
- * SearchDisk_ReleaseCreateFailure if the index does not end up opening.
+ * Applies only to new index creation. On success, charges the index against the open-files
+ * reservation immediately; call SearchDisk_ReleaseCreateFailure if the index does not end up
+ * opening.
  *
  * @param status Receives the reason creation was rejected.
  */
@@ -691,8 +692,8 @@ bool SearchDisk_IsEnabledForValidation();
  * @brief Check if a disk JSON index supports multi-value fields of the given type:
  * dynamic JSONPaths and JSON arrays at a single path.
  *
- * VECTOR must stay false here: an array at a single path is a vector's blob,
- * and multi-value vectors need their own disk support.
+ * For VECTOR, an array at a single path is one vector; a dynamic path supplies
+ * multiple vectors.
  *
  * @param types The field's type
  * @return true if multi-value is supported for the type, false otherwise

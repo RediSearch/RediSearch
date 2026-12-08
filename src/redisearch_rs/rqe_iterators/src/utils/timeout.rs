@@ -14,6 +14,10 @@ pub use timeout::{DeadlineTimeoutChecker, NoTimeoutChecker, TimeoutCheckResult, 
 
 use crate::{RQEIteratorError, utils::timespec::deadline_passed};
 
+/// How many candidate documents an iterator reads between two checks of the
+/// query deadline, for iterators that read many candidates per result.
+pub const CANDIDATE_TIMEOUT_CHECK_GRANULARITY: u32 = 100;
+
 /// Abstraction over the different ways a query iterator can detect that the
 /// surrounding query has run out of time.
 ///

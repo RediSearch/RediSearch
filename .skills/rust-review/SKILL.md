@@ -244,6 +244,7 @@ Check every row explicitly:
 | Parse, don't validate: build the validated type once, when the value is constructed | Re-validating on every use, e.g. `validate().expect(…)` in a read loop |
 | C ABI types and `extern "C"` items only in the `c_entrypoint/*_ffi` crate | ABI types or `extern` declarations in the pure crate |
 | An exported C ABI symbol has a production C caller | Exports kept only for C/C++ tests |
+| Lifetime names that say what the borrow is tied to, e.g. `'index`, `'query`, `'spec`; `'a` only when nothing more specific exists | `'a`, `'b`, … on items whose lifetimes have a nameable owner, or several bare letters the reader must match up by hand |
 
 Every row is a rule, including those partly enforced by [`port-c-module`](../port-c-module/SKILL.md)'s Clippy lints.
 

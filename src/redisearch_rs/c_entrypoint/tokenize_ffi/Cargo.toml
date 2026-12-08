@@ -1,0 +1,37 @@
+[package]
+name = "tokenize_ffi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[lints]
+workspace = true
+
+[features]
+unittest = []
+
+[dependencies]
+cheadergen.workspace = true
+ffi.workspace = true
+global_config.workspace = true
+language_ffi = { path = "../language_ffi" }
+redis-module.workspace = true
+stemmer_ffi = { path = "../stemmer_ffi" }
+stopwords_ffi = { path = "../stopwords_ffi" }
+tokenize.workspace = true
+workspace_hack.workspace = true
+
+[build-dependencies]
+build_utils.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+redis_mock.workspace = true
+redisearch_rs = { path = "../redisearch_rs", features = ["mock_allocator"] }
+stopwords.workspace = true
+tokenize_ffi = { path = ".", features = ["unittest"] }
