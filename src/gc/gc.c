@@ -24,6 +24,7 @@
 #include "redisearch.h"
 #include "result_processor.h"
 #include "debug_commands.h"
+#include "spec.h"
 
 static redisearch_thpool_t *gcThreadpool_g = NULL;
 GilGate gcGilGate_g = GIL_GATE_INIT;
@@ -86,9 +87,18 @@ long long GC_JitterIntervalMs(long long intervalMs) {
   return intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
 }
 
-size_t GC_CleanRatioThreshold(size_t liveDocs, size_t ppm) {
+bool GC_MeetsCleanThreshold(IndexSpec* sp, size_t changes, size_t threshold, size_t ppm) {
+  if (changes < threshold) return false;
+  if (ppm == 0) return true;
+
+  IndexSpec_LockRead(sp);
+  const size_t liveDocs = sp->stats.scoring.numDocuments;
+  IndexSpec_Unlock(sp);
+
+  // Scale the quotient and remainder separately to avoid overflowing the product.
   const size_t scale = GC_CLEAN_RATIO_PPM_SCALE;
-  return liveDocs / scale * ppm + (uint64_t)(liveDocs % scale) * ppm / scale;
+  const size_t ratioThreshold = liveDocs / scale * ppm + (uint64_t)(liveDocs % scale) * ppm / scale;
+  return changes >= ratioThreshold;
 }
 
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs) {

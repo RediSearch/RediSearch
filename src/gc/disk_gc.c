@@ -51,17 +51,17 @@ static bool g_diskGcDisabled = false;
 enum { DISK_GC_CHECK_INTERVAL_MS = 10000 };
 
 typedef enum {
-  DISK_GC_WAIT,
-  DISK_GC_CHANGE_PRESSURE,
-  DISK_GC_INTERVAL,
-  DISK_GC_L0_PRESSURE,
-  DISK_GC_FORCED,
+  DISK_GC_WAIT,             // Skip compaction on this check.
+  DISK_GC_CHANGE_PRESSURE,  // Committed document changes meet both thresholds.
+  DISK_GC_INTERVAL,         // The configured time between attempts has elapsed.
+  DISK_GC_FILE_PRESSURE,    // A postings column family has reached the L0 file threshold.
+  DISK_GC_FORCED,           // A debug request bypasses automatic eligibility.
 } DiskGCAdmission;
 
 static const char *const admissionNames[] = {
     [DISK_GC_CHANGE_PRESSURE] = "change-pressure",
     [DISK_GC_INTERVAL] = "interval",
-    [DISK_GC_L0_PRESSURE] = "l0-pressure",
+    [DISK_GC_FILE_PRESSURE] = "l0-pressure",
     [DISK_GC_FORCED] = "forced",
 };
 
@@ -109,16 +109,6 @@ static uint64_t elapsedSinceRunMs(const DiskGC *gc) {
   return monotonicMs() - lastRunEndMs;
 }
 
-static bool hasChangePressure(const DiskGC *gc, IndexSpec *sp, size_t numChanges) {
-  if (numChanges == 0 || numChanges < gc->cleanThreshold) return false;
-  if (gc->cleanRatioPpm == 0) return true;
-
-  IndexSpec_LockRead(sp);
-  const size_t liveDocs = sp->stats.scoring.numDocuments;
-  IndexSpec_Unlock(sp);
-  return numChanges >= GC_CleanRatioThreshold(liveDocs, gc->cleanRatioPpm);
-}
-
 static bool periodicCb(void *privdata, GCForcedRun *forced) {
   DiskGC *gc = privdata;
   StrongRef spec_ref = IndexSpecRef_Promote(gc->index);
@@ -149,10 +139,11 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
     const uint64_t elapsedMs = elapsedSinceRunMs(gc);
     if (elapsedMs >= (uint64_t)GC_IntervalSecToMs(gc->runIntervalSec)) {
       admission = DISK_GC_INTERVAL;
-    } else if (hasChangePressure(gc, sp, numChanges)) {
+    } else if (numChanges &&
+               GC_MeetsCleanThreshold(sp, numChanges, gc->cleanThreshold, gc->cleanRatioPpm)) {
       admission = DISK_GC_CHANGE_PRESSURE;
     } else if (SearchDisk_GCL0Pressure(sp->diskSpec)) {
-      admission = DISK_GC_L0_PRESSURE;
+      admission = DISK_GC_FILE_PRESSURE;
     }
     // Background work may have paused while the worker sampled CF metadata.
     if (admission != DISK_GC_WAIT && SearchDisk_IsBackgroundWorkPaused(sp->diskSpec)) {
