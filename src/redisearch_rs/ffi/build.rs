@@ -28,6 +28,40 @@ struct HeaderAllowlist {
 /// Bindgen inputs. Each entry both feeds clang and constrains which symbols
 /// bindgen emits. Sorted alphabetically by `path` for easy scanning.
 const HEADERS: &[HeaderAllowlist] = &[
+    HeaderAllowlist {
+        path: "deps/cndict/cndict_data.h",
+        fns: &[],
+        types: &[],
+        vars: &[
+            "ChineseDict",
+            "ChineseDictCompressedLength",
+            "ChineseDictFullLength",
+        ],
+    },
+    HeaderAllowlist {
+        path: "deps/friso/friso.h",
+        fns: &[
+            "friso_dic_new",
+            "friso_dic_free",
+            "friso_dic_add_with_fre",
+            "friso_dic_get",
+            "friso_all_dic_size",
+        ],
+        types: &["friso_dic_t"],
+        vars: &["__FRISO_LEXICON_LENGTH__"],
+    },
+    HeaderAllowlist {
+        path: "deps/friso/friso_API.h",
+        fns: &["new_array_list_with_opacity", "array_list_add"],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/cndict_loader.h",
+        fns: &["ChineseDictLoad"],
+        types: &[],
+        vars: &[],
+    },
     // `c_entrypoint/tokenize_ffi`: pools of reusable tokenizers.
     HeaderAllowlist {
         path: "src/util/mempool/mempool.h",
