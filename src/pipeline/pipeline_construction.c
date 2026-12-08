@@ -512,6 +512,16 @@ static bool isGlobalCount(const AGGPlan *plan) {
          AC_NumRemaining(&group->reducers[0].args) == 0;
 }
 
+static bool isSearchCountPlan(const AGGPlan *plan) {
+  for (const DLLIST_node *node = plan->steps.next; node != &plan->steps; node = node->next) {
+    const PLN_BaseStep *step = DLLIST_ITEM(node, PLN_BaseStep, llnodePln);
+    if (step->type != PLN_T_ROOT && step->type != PLN_T_ARRANGE) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Builds the document search and scoring pipeline that executes queries against the index.
  * This creates the initial pipeline components that find matching documents and calculate
@@ -548,7 +558,8 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
   const bool countOnly = !params->ast->yieldRequests &&
                          !(params->common.reqflags &
                            (QEXEC_F_SEND_SCORES | QEXEC_F_SEND_SCORES_AS_FIELD)) &&
-                         ((IsSearch(&params->common) && IsCount(&params->common)) ||
+                         ((IsSearch(&params->common) && IsCount(&params->common) &&
+                           isSearchCountPlan(&pipeline->ap)) ||
                           (IsAggregate(&params->common) && isGlobalCount(&pipeline->ap)));
   RPQueryIterator_ConfigureAsyncIO(rpUpstream, countOnly);
 

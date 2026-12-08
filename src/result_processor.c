@@ -267,9 +267,14 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
   return true;
 }
 
+static bool countNeedsKey(const RPQueryIterator *self) {
+  return isTrimming || (self->querySlots &&
+         __atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion);
+}
+
 static bool tryCachedCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
-  return self->cachedCount && !isTrimming && !self->querySlots &&
-         SearchDisk_GetCachedVisibility(self->sctx, docId, visible);
+  return self->cachedCount && !countNeedsKey(self) &&
+         SearchDisk_GetCachedVisibility(self->sctx, docId, visible) && !countNeedsKey(self);
 }
 
 static void countCachedDocument(ResultProcessor *base, SearchResult *res, t_docId docId) {
@@ -566,7 +571,9 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
 
     bool visible;
     if (tryCachedCount(self, it->lastDocId, &visible)) {
-      recordCandidate(self, !visible, isProfiled);
+      if (isProfiled) {
+        recordCandidate(self, SearchDisk_DocIdDeleted(spec->diskSpec, it->lastDocId), true);
+      }
       if (visible) {
         countCachedDocument(base, res, it->lastDocId);
         return RS_RESULT_OK;
@@ -634,15 +641,22 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
 
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
     t_docId cachedId = 0;
-    int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &cachedId);
-    if (refillResult == RS_RESULT_STOPPED) {
-      return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
+    const bool hasReady = self->async.readyResultsIndex < array_len(self->async.readyResults);
+    if (!self->cachedCount || !hasReady) {
+      int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &cachedId);
+      if (refillResult == RS_RESULT_STOPPED) {
+        return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
+      }
     }
 
     // Step 1b: Submit any queued results to async pool (keep pipeline full)
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
 
     if (cachedId) {
+      // Ready disk reads are consumed on the next call even if the cache has more hits.
+      if (!DLLIST_IS_EMPTY(&self->async.pendingResults)) {
+        IndexResultAsyncRead_Poll(&self->async, 0, &sctx->currentTime);
+      }
       countCachedDocument(base, res, cachedId);
       return RS_RESULT_OK;
     }
