@@ -1420,3 +1420,69 @@ def test_flex_disk_hnsw_vector_search_still_runs_in_nonblocking_contexts(env):
         env.assertEqual(responses[0][0], 1)
     finally:
         env.expect('CONFIG', 'SET', option, previous).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_flat_float64_admission_gate(env):
+    """With FLOAT64 disabled on disk, the FLOAT64 admission gate lets a FLAT field through to the FLAT
+    rules: FP32 is accepted and FP64 is rejected by the FLAT type rule, not by the HNSW gate."""
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    base = ['DIM', 4, 'DISTANCE_METRIC', 'L2']
+    params = ['TYPE', 'FLOAT32', *base]
+    env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'FLAT', len(params), *params).ok()
+    params = ['TYPE', 'FLOAT64', *base]
+    env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
+                   'Disk FLAT index does not support')
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_flat_rejects_multi_value_vectors(env):
+    """A disk FLAT field over a multi-value JSONPath is rejected; a single-value path is accepted."""
+    params = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    env.expect('FT.CREATE', 'multi', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vecs[*]', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params) \
+        .error().contains('Disk index does not support multi-value vectors')
+    env.expect('FT.CREATE', 'single', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vec', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True, module_args='WORKERS 2')
+def test_flex_disk_flat_rejection_targets_only_flat_vector_nodes(env):
+    """The inline rejection follows the vector field the query searches, wherever it sits in the
+    query tree: it rejects a FLAT search nested in a union, and lets text-only searches and searches
+    of an HNSW field in the same index run inline."""
+    flat = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    hnsw = [*flat, 'M', 16, 'EF_CONSTRUCTION', 100, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT',
+               'flatv', 'VECTOR', 'FLAT', len(flat), *flat,
+               'hnswv', 'VECTOR', 'HNSW', len(hnsw), *hnsw).ok()
+    blob = create_np_array_typed([1.0, 0.0], 'FLOAT32').tobytes()
+    env.expect('HSET', 'doc:1', 't', 'hello', 'flatv', blob, 'hnswv', blob).equal(3)
+
+    option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
+    previous = env.cmd('CONFIG', 'GET', option)[1]
+
+    def run_in_multi(query):
+        command = ['FT.SEARCH', 'idx', query, 'NOCONTENT', 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+        with env.getConnection().pipeline(transaction=True) as pipeline:
+            pipeline.execute_command(*command)
+            return pipeline.execute(raise_on_error=False)[0]
+
+    try:
+        env.expect('CONFIG', 'SET', option, 'yes').ok()
+        rejected = ['@t:hello | @flatv:[VECTOR_RANGE 10 $b]',
+                    '@t:hello @flatv:[VECTOR_RANGE 10 $b]']
+        for query in rejected:
+            env.assertContains('disk FLAT vector queries need worker execution',
+                               str(run_in_multi(query)), message=query)
+        for query in ['@t:hello', '*=>[KNN 1 @hnswv $b]', '@t:hello | @hnswv:[VECTOR_RANGE 10 $b]']:
+            result = run_in_multi(query)
+            env.assertEqual(result[0], 1, message=f'{query}: {result}')
+    finally:
+        env.expect('CONFIG', 'SET', option, previous).ok()

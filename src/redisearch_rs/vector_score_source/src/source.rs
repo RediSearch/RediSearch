@@ -915,6 +915,19 @@ mod tests {
         assert_eq!(source.compute_next_batch_size().get(), 2);
     }
 
+    /// A RAM index is not a disk FLAT index, so the batch cap stays off and
+    /// `disk_rerank` reports no disk setting, for either algorithm.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn ram_indexes_are_not_disk_flat() {
+        for index in [TestIndex::flat(4, 1), TestIndex::hnsw(4, 1)] {
+            let source = flat_source(&index, 1, 4);
+            assert!(!source.index.is_disk_flat());
+            assert_eq!(source.index.disk_rerank(&source.query_params), None);
+            assert_eq!(source.batch_size_cap, usize::MAX);
+        }
+    }
+
     /// A pinned `BATCH_SIZE` overrides the dynamic estimate: every batch
     /// requests exactly that size, whatever the child estimate does, and the
     /// profile metrics report it at the first iteration.
