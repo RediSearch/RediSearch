@@ -956,6 +956,9 @@ void HNSWIndex<DataType, DistType>::getNeighborsByHeuristic2_internal(
         bool good = true;
         const void *curr_vector = getDataByInternalId(current_pair->second);
 
+        // Candidates are ordered by distance from the center. An already-selected neighbor can
+        // cover a later candidate, so pruning the direct edge favors diverse neighbors.
+        // Alpha scales the distance to the selected neighbor. At 1, it preserves the original rule.
         for (size_t i = 0; i < return_list.size(); i++) {
             DistType candidate_to_selected_dist =
                 this->calcDistance(cached_vectors[i], curr_vector);
