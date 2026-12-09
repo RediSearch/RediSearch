@@ -19,7 +19,6 @@
 #include <thread>
 
 extern "C" {
-#include "indexes.h"
 #include "search_disk.h"
 extern RedisSearchDiskAPI *disk;
 extern RedisSearchDisk *disk_db;
@@ -158,6 +157,8 @@ TEST_F(DiskCloseLifetimeTest, ShutdownClosesIdleIndexWhileAReferenceKeepsBusyInd
           const auto &part = result->GetTestPartResult(i);
           if (part.failed()) std::cerr << part << '\n';
         }
+        // The child exits before the global test environment's teardown runs.
+        RMCK_Shutdown();
         // A normal exit flushes the child process's coverage counters.
         std::exit(result->Failed() ? EXIT_FAILURE : EXIT_SUCCESS);
       },
