@@ -58,6 +58,11 @@ def install(host, console, key, work, instance_connect):
             InstanceOSUser="ubuntu", SSHPublicKey=key.with_suffix(".pub").read_text().strip())
         if not response["Success"]:
             return False
+    # redisbench-admin saves the CI key with mode 0644. Paramiko accepts it, but
+    # OpenSSH ignores a private key that other users can read.
+    identity = work / "identity"
+    identity.write_bytes(key.read_bytes())
+    identity.chmod(0o600)
     # The Ubuntu user owns the helper. systemd opens the serial device and runs
     # Python as ubuntu; installing the helper grants it no root privileges.
     command = """
@@ -77,7 +82,7 @@ fi
                     "-o", "StrictHostKeyChecking=yes", "-o", f"HostKeyAlias={ident}",
                     "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"UserKnownHostsFile={known}",
                     "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=7",
-                    "-i", str(key), "ubuntu@" + host["PublicIpAddress"], command],
+                    "-i", str(identity), "ubuntu@" + host["PublicIpAddress"], command],
                    input=Path(__file__).with_name("host.py").read_bytes(), check=True, timeout=25)
     return True
 
