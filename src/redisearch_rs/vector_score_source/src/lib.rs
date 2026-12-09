@@ -25,6 +25,7 @@ extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
 pub mod interop;
+mod ram_auto_policy;
 pub mod reducer;
 pub mod score_batch;
 pub mod source;
@@ -116,7 +117,7 @@ pub fn new_vector_top_k_unfiltered<'index, E: ExpirationChecker + 'index>(
 /// [`VecSimIndex_PreferAdHocSearch`]: ffi::VecSimIndex_PreferAdHocSearch
 /// [`BatchStrategy::SwitchToAdhoc`]: top_k::BatchStrategy::SwitchToAdhoc
 pub fn new_vector_top_k_filtered<'index, E, C>(
-    source: VectorScoreSource<'index, E>,
+    mut source: VectorScoreSource<'index, E>,
     child: C,
     k: NonZeroUsize,
     can_trim_deep_results: bool,
@@ -136,8 +137,7 @@ where
     } else if requested == VecSearchMode_HYBRID_BATCHES {
         TopKMode::ForcedBatches
     } else {
-        let child_est = child.num_estimated().min(source.index_size());
-        if source.prefer_adhoc(child_est, k.get(), true) {
+        if source.prefer_initial_adhoc(child.num_estimated(), k.get(), child.type_()) {
             TopKMode::AdhocBF
         } else {
             TopKMode::Batches

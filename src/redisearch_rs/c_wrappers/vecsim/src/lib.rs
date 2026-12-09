@@ -26,6 +26,6 @@ mod params;
 mod reply;
 
 pub use batch::BatchIterator;
-pub use index::{AdhocBfCtx, IndexRef, QueryVector, SharedLockGuard};
+pub use index::{AdhocBfCtx, HybridSearchMode, IndexRef, QueryVector, SharedLockGuard};
 pub use params::{QueryError, ReplyOrder};
 pub use reply::{QueryReply, ReplyResults};

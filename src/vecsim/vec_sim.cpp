@@ -539,6 +539,10 @@ extern "C" bool VecSimIndex_PreferAdHocSearch(VecSimIndex *index, size_t subsetS
     return index->preferAdHocSearch(subsetSize, k, initial_check);
 }
 
+extern "C" void VecSimIndex_SetLastSearchMode(VecSimIndex *index, VecSearchMode mode) {
+    index->setLastSearchMode(mode);
+}
+
 // Ad-hoc Brute Force Context API - delegates to virtual methods on the index/context
 extern "C" VecSimAdhocBfCtx *VecSimIndex_AdhocBfCtx_New(VecSimIndex *index, const void *queryBlob) {
     return index->newAdhocBfCtx(queryBlob);

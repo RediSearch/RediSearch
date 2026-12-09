@@ -276,6 +276,9 @@ void VecSimTieredIndex_GC(VecSimIndex *index);
 bool VecSimIndex_PreferAdHocSearch(VecSimIndex *index, size_t subsetSize, size_t k,
                                    bool initial_check);
 
+/** Record the effective search mode when the caller overrides the index heuristic. */
+void VecSimIndex_SetLastSearchMode(VecSimIndex *index, VecSearchMode mode);
+
 /**
  * @brief Acquire/Release the required locks of the tiered index externally before executing an
  * an unsafe *READ* operation (as the locks are acquired for shared ownership).
