@@ -27,6 +27,8 @@ members = [
     "sparse_vector_index",
     "thin_vec",
     "qint",
+    "quantile",
+    "quantile_bencher",
     "query_error",
     "query_flags",
     "query_term",
@@ -167,6 +169,7 @@ phonetic_manager = { path = "./phonetic_manager" }
 sparse_vector_index = { path = "./sparse_vector_index" }
 redis_reply = { path = "./redis_reply" }
 qint = { path = "./qint" }
+quantile = { path = "./quantile" }
 query = { path = "./c_wrappers/query" }
 query_error = { path = "./query_error" }
 query_eval = { path = "./query_eval" }
