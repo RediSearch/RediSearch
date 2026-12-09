@@ -319,11 +319,11 @@ TEST_F(InfoSectionsTest, ProductionCreateAndDropPublishCachedUsage) {
   RSGlobalConfig.gcConfigParams.enableGC = false;
   static uint64_t total;
   total = 0;
-  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
+  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
   api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
   api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
   api.basic.openIndexSpec = [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *,
-                               const char *, size_t, DocumentType, bool, IndexFlags,
+                               const char *, size_t, uint64_t, DocumentType, bool, IndexFlags,
                                const SearchDiskField *, size_t,
                                const SearchDiskCompactionCallbacks *, void *privateData,
                                QueryError *) {

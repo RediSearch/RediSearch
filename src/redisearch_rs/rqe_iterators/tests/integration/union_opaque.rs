@@ -20,13 +20,12 @@ use std::ffi::CStr;
 
 use query_types::QueryNodeType;
 use rqe_iterators::{
-    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionOpaque, UnionQuickFlat,
-    UnionQuickHeap, UnionVariant,
+    RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
+    UnionFullFlat, UnionFullHeap, UnionOpaque, UnionQuickFlat, UnionQuickHeap, UnionVariant,
 };
 use rqe_iterators_test_utils::{MockContext, ResumeOutcomeExt, revalidate_via_resume};
 
-use crate::utils::{Mock, MockIteratorError, MockRevalidateResult, erased_single_doc_children};
+use crate::utils::{Mock, MockIteratorError, MockResumeResult, erased_single_doc_children};
 
 /// Which concrete union sits inside the [`UnionOpaque`] under test.
 ///
@@ -129,12 +128,8 @@ fn resume_reports_moved_per_variant(#[case] which: Which) {
     let mock_ctx = MockContext::new(0, 0);
     let child0: Mock<'_, 3> = Mock::new([10, 30, 50]);
     let child1: Mock<'_, 3> = Mock::new([20, 40, 60]);
-    child0
-        .data()
-        .set_revalidate_result(MockRevalidateResult::Move);
-    child1
-        .data()
-        .set_revalidate_result(MockRevalidateResult::Move);
+    child0.data().set_resume_result(MockResumeResult::Move);
+    child1.data().set_resume_result(MockResumeResult::Move);
 
     let mut union = opaque(variant_of(which, erased(child0, child1)));
     assert_eq!(union.read().unwrap().unwrap().doc_id, 10);
@@ -254,12 +249,8 @@ fn resume_frees_the_shell_when_the_payload_aborts() {
     let mock_ctx = MockContext::new(0, 0);
     let child0: Mock<'_, 2> = Mock::new([10, 30]);
     let child1: Mock<'_, 2> = Mock::new([20, 40]);
-    child0
-        .data()
-        .set_revalidate_result(MockRevalidateResult::Abort);
-    child1
-        .data()
-        .set_revalidate_result(MockRevalidateResult::Abort);
+    child0.data().set_resume_result(MockResumeResult::Abort);
+    child1.data().set_resume_result(MockResumeResult::Abort);
 
     let mut union = opaque(UnionVariant::FlatFull(UnionFullFlat::new(erased(
         child0, child1,

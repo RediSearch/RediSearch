@@ -1,5 +1,5 @@
 [package]
-name = "metrics_ffi"
+name = "yielded_values_ffi"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -10,7 +10,6 @@ test = false
 bench = false
 
 [dependencies]
-ffi.workspace = true
 index_result.workspace = true
 workspace_hack.workspace = true
 

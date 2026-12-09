@@ -617,6 +617,8 @@ def _getRDBFilePath(env: Env):
 LLONG_MAX = (1 << 63) - 1
 INT_MAX = (1 << 31) - 1
 UINT64_MAX = (1 << 64) - 1
+DISK_SST_READER_POOL_SIZE_MIN = 1024
+DISK_SST_READER_POOL_SIZE_MAX = 1 << 20
 UINT32_MAX = (1 << 32) - 1
 MAX_AGGREGATE_REQUEST_RESULTS = (1 << 31)
 DEFAULT_MAX_AGGREGATE_REQUEST_RESULTS = MAX_AGGREGATE_REQUEST_RESULTS
@@ -2411,6 +2413,8 @@ def testDefaultScorerConfig(env):
 @skip(cluster=True)
 def test_flex_disk_resource_configs(env):
     configs = {
+        'search-disk-cache-limit-percentage': '30',
+        'search-disk-sst-reader-pool-size': '50000',
         'search-disk-memory-limit-percentage': '60',
         'search-disk-write-buffer-min-percentage': '20',
         'search-disk-write-buffer-per-index-mb': '3',
@@ -2446,28 +2450,12 @@ def _disk_resource_startup_log(log_dir):
 def test_flex_disk_resource_config_startup_boundaries():
     accepted = (
         {
-            'search-disk-memory-limit-percentage': '1',
-            'search-disk-write-buffer-min-percentage': '1',
-            'search-disk-write-buffer-per-index-mb': '1',
-            'search-disk-max-open-files': '138',
+            'search-disk-cache-limit-percentage': '1',
+            'search-disk-sst-reader-pool-size': str(DISK_SST_READER_POOL_SIZE_MIN),
         },
         {
-            'search-disk-memory-limit-percentage': '60',
-            'search-disk-write-buffer-min-percentage': '20',
-            'search-disk-write-buffer-per-index-mb': '2',
-            'search-disk-max-open-files': '139',
-        },
-        {
-            'search-disk-memory-limit-percentage': '99',
-            'search-disk-write-buffer-min-percentage': '99',
-            'search-disk-write-buffer-per-index-mb': '3',
-            'search-disk-max-open-files': '140',
-        },
-        {
-            'search-disk-memory-limit-percentage': '100',
-            'search-disk-write-buffer-min-percentage': '100',
-            'search-disk-write-buffer-per-index-mb': '4',
-            'search-disk-max-open-files': str(INT_MAX),
+            'search-disk-cache-limit-percentage': '100',
+            'search-disk-sst-reader-pool-size': str(DISK_SST_READER_POOL_SIZE_MAX),
         },
     )
     for expected in accepted:
@@ -2487,6 +2475,37 @@ def test_flex_disk_resource_config_startup_boundaries():
                 env.expect('CONFIG', 'GET', name).equal([name, value])
         finally:
             env.stop()
+
+
+@skip(cluster=True, redis_less_than='7.9.227', asan=True, enterprise=False,
+      missing_redis_command='bigstore')
+def test_flex_ignored_disk_resource_configs_at_startup():
+    ignored = {
+        'search-disk-memory-limit-percentage': '80',
+        'search-disk-write-buffer-min-percentage': '90',
+        'search-disk-write-buffer-per-index-mb': '5',
+        'search-disk-max-open-files': '1000',
+    }
+    log_dir, config_path = _disk_resource_startup_config(ignored.items())
+    env = Env(
+        noDefaultModuleArgs=True,
+        redisConfigFile=config_path,
+        logDir=log_dir,
+        freshEnv=True,
+    )
+    try:
+        env.assertTrue(env.isUp())
+        env.expect('CONFIG', 'GET', 'search-disk-cache-limit-percentage').equal(
+            ['search-disk-cache-limit-percentage', '30']
+        )
+        env.expect('CONFIG', 'GET', 'search-disk-sst-reader-pool-size').equal(
+            ['search-disk-sst-reader-pool-size', '50000']
+        )
+    finally:
+        env.stop()
+    startup_log = _disk_resource_startup_log(log_dir)
+    for name in ignored:
+        assert f'{name} is deprecated and has no effect' in startup_log
 
 
 def _assert_disk_resource_startup_rejected(directives, diagnostic, config_issue=None):
@@ -2518,49 +2537,26 @@ def _assert_disk_resource_startup_rejected(directives, diagnostic, config_issue=
 def test_flex_disk_resource_config_startup_rejections():
     invalid = (
         (
-            (('search-disk-memory-limit-percentage', '0'),),
+            (('search-disk-cache-limit-percentage', '0'),),
             'argument must be between 1 and 100 inclusive',
-            'search-disk-memory-limit-percentage',
+            'search-disk-cache-limit-percentage',
         ),
         (
-            (('search-disk-memory-limit-percentage', '101'),),
+            (('search-disk-cache-limit-percentage', '101'),),
             'argument must be between 1 and 100 inclusive',
-            'search-disk-memory-limit-percentage',
+            'search-disk-cache-limit-percentage',
         ),
         (
-            (('search-disk-write-buffer-min-percentage', '0'),),
-            'argument must be between 1 and 100 inclusive',
-            'search-disk-write-buffer-min-percentage',
+            (('search-disk-sst-reader-pool-size', str(DISK_SST_READER_POOL_SIZE_MIN - 1)),),
+            f'argument must be between {DISK_SST_READER_POOL_SIZE_MIN} and '
+            f'{DISK_SST_READER_POOL_SIZE_MAX} inclusive',
+            'search-disk-sst-reader-pool-size',
         ),
         (
-            (('search-disk-write-buffer-min-percentage', '101'),),
-            'argument must be between 1 and 100 inclusive',
-            'search-disk-write-buffer-min-percentage',
-        ),
-        (
-            (('search-disk-write-buffer-per-index-mb', '0'),),
-            f'argument must be between 1 and {UINT64_MAX // (1024 * 1024)} inclusive',
-            'search-disk-write-buffer-per-index-mb',
-        ),
-        (
-            (('search-disk-write-buffer-per-index-mb',
-              str(UINT64_MAX // (1024 * 1024) + 1)),),
-            f'argument must be between 1 and {UINT64_MAX // (1024 * 1024)} inclusive',
-            'search-disk-write-buffer-per-index-mb',
-        ),
-        (
-            (('search-disk-max-open-files', '137'),),
-            f'argument must be between 138 and {INT_MAX} inclusive',
-            'search-disk-max-open-files',
-        ),
-        (
-            (
-                ('search-disk-write-buffer-min-percentage', '21'),
-                ('search-disk-memory-limit-percentage', '20'),
-            ),
-            'search-disk-write-buffer-min-percentage must not exceed '
-            'search-disk-memory-limit-percentage',
-            None,
+            (('search-disk-sst-reader-pool-size', str(DISK_SST_READER_POOL_SIZE_MAX + 1)),),
+            f'argument must be between {DISK_SST_READER_POOL_SIZE_MIN} and '
+            f'{DISK_SST_READER_POOL_SIZE_MAX} inclusive',
+            'search-disk-sst-reader-pool-size',
         ),
     )
     for directives, diagnostic, config_issue in invalid:

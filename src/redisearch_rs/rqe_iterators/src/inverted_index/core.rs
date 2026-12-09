@@ -17,8 +17,8 @@ use ref_mode::{Active, Ref, Suspended};
 use rqe_core::DocId;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     expiration_checker::{ExpirationChecker, NoOpChecker},
 };
 
@@ -409,7 +409,7 @@ where
 
         // The seeker found a record but it's expired. Fall back to read to get the next valid record.
         // This matches the C implementation behavior in InvIndIterator_SkipTo_CheckExpiration.
-        match self.read()? {
+        match (self.read_impl)(self)? {
             Some(_) => {
                 // Found a valid record, it must be greater than the requested doc_id.
                 // It cannot be equal to the requested doc_id because multi-values indices are only
@@ -426,9 +426,47 @@ where
 
 impl<'index, R, E> RQEIterator<'index> for InvIndIterator<'index, R, E>
 where
-    R: IndexReader<'index>,
-    E: ExpirationChecker,
+    R: IndexReader<'index> + SuspendableReader + 'index,
+    E: ExpirationChecker + 'static,
+    R::Suspended: ResumableReader,
 {
+    // Reader weakens `R -> R::Suspended`, but the frozen `RA` slot stays `R` (the
+    // active reader), so `read_impl`/`skip_to_impl` keep an identical type.
+    type Suspended = RawInvIndIterator<'index, Suspended, R::Suspended, E, R>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        // Reuse the same allocation so external pointers into the iterator
+        // interior (composite aggregate results) stay valid across the cycle.
+        let active: *mut Self = Box::into_raw(self);
+
+        // SAFETY: `active` just came from a `Box`, so it is non-null, aligned,
+        // initialized, and unaliased (we own it). `&raw mut` forms a field
+        // pointer without creating a reference, leaving provenance over the
+        // whole allocation intact for the cast below.
+        let result_slot = unsafe { &raw mut (*active).result };
+        // SAFETY: `result_slot` is a field pointer derived from the non-null `active`, so it
+        // is non-null too.
+        let result_slot = unsafe { NonNull::new_unchecked(result_slot) };
+        // SAFETY: `result_slot` points at an initialized `RSIndexResult<'index>`
+        // and is unaliased. Suspending only loosens validity, so there is no
+        // further precondition. Converting the `Rf`-carrying `result` field
+        // through the canonical in-place conversion — rather than folding it
+        // into the blanket struct reinterpretation below — keeps the
+        // borrowed-data transition explicit and auditable.
+        unsafe { RawIndexResult::<Active<'index>>::into_suspended_in_place(result_slot) };
+
+        // SAFETY: `result` is now the suspended form; the only other `Rf`-dependent
+        // field, `reader`, is reinterpreted `R -> R::Suspended` — sound by
+        // invariant 1 on `RawInvIndIterator` (const proof above) given invariant 1
+        // on the reader `R`. The `read_impl`/`skip_to_impl` fn-pointer fields are
+        // frozen at `RA = R` and so are *not* reinterpreted by this cast at all.
+        // `Box::from_raw` reuses the same allocation, so the box address is
+        // preserved.
+        unsafe {
+            Box::from_raw(active.cast::<RawInvIndIterator<'index, Suspended, R::Suspended, E, R>>())
+        }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         // `at_eos` is set only by a read/skip that found no record, never while
@@ -473,95 +511,6 @@ where
 
     fn at_eof(&self) -> bool {
         self.at_eos
-    }
-
-    fn revalidate(
-        &mut self,
-        _spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        if !self.reader.needs_revalidation() {
-            return Ok(RQEValidateStatus::Ok);
-        }
-
-        // Either a GC cycle moved the entries this reader had already passed, or a write
-        // reallocated the block buffer it was reading. Both leave the cached read offset
-        // describing something that is no longer there, so the position has to be found again by
-        // seeking to the last document id we returned.
-        let last_doc_id = self.last_doc_id();
-        let was_at_eos = self.at_eos;
-        let result_doc_id = self.result.doc_id;
-        // Reset the state of the reader
-        self.rewind();
-
-        if was_at_eos {
-            // Restore the past-the-end position rather than re-seek to it. Exhaustion is
-            // terminal (see [`RQEIterator::at_eof`]), and re-seeking would end it silently: the
-            // `rewind` clears `at_eos`, and the seek then *finds* the document we already
-            // yielded, so we would come back live on a result our parent has consumed.
-            //
-            // The `rewind` above still has to run: it is the only thing that refreshes the
-            // reader's `gc_marker` and repoints it at a valid block, which is why
-            // [`ResumableReader::refresh_pointers`] leaves the buffer pointer stale on the GC
-            // path.
-            self.at_eos = true;
-            self.last_doc_id = last_doc_id;
-            // Skipping the re-seek also skips the re-decode that would have rebuilt these
-            // against the live buffer, and [`RefreshOutcome::NeedsReseek`] — the only way here —
-            // says an `RSOffsetSlice` borrowed from the old buffer does not survive GC. Nothing
-            // reads them (`current()` answers `None` while `at_eos`), but they sit behind an
-            // [`Active`] `SharedPtr` whose invariant says the referent is live. Only `Borrowed`
-            // points into the index.
-            if let Some(RawTermRecord::Borrowed { offsets, .. }) = self.result.as_term_mut() {
-                *offsets = RawOffsetSlice::empty();
-            }
-            // Composites cache raw pointers into a child's result, so leave the id the last yield
-            // put there rather than the zero `rewind` wrote. Only reachable through those cached
-            // pointers, so no Rust-side test observes it.
-            self.result.doc_id = result_doc_id;
-            return Ok(RQEValidateStatus::Ok);
-        }
-
-        if last_doc_id == 0 {
-            // No need to skip if we're starting from the very beginning.
-            return Ok(RQEValidateStatus::Ok);
-        }
-
-        /// Which of the three re-seek outcomes we landed on, as a plain tag: the borrow
-        /// [`skip_to`](RQEIterator::skip_to) hands back has to end before `self` can be
-        /// touched again.
-        enum Reseek {
-            Found,
-            Moved,
-            Exhausted,
-        }
-
-        // Try jumping to the last docId
-        let reseek = match self.skip_to(last_doc_id)? {
-            Some(SkipToOutcome::Found(_)) => Reseek::Found,
-            Some(SkipToOutcome::NotFound(_)) => Reseek::Moved,
-            None => Reseek::Exhausted,
-        };
-
-        match reseek {
-            Reseek::Found => Ok(RQEValidateStatus::Ok),
-            Reseek::Moved => {
-                let current = self.current();
-                // The re-seek carried a result, so it left us on a document. Asserted rather
-                // than assumed: a `None` here would quietly downgrade this to
-                // `Moved { current: None }`, which reads as exhausted.
-                debug_assert!(current.is_some());
-                Ok(RQEValidateStatus::Moved { current })
-            }
-            Reseek::Exhausted => {
-                // The document we were sitting on is gone and there is nothing after it, so we
-                // are now past the end. An exhausted iterator still reports the position its
-                // last yield left it at (see [`RQEIterator::last_doc_id`]) — the `rewind` above
-                // zeroed it, and `skip_to` leaves it alone when it carries no result, so restore
-                // it rather than claiming we never read anything.
-                self.last_doc_id = last_doc_id;
-                Ok(RQEValidateStatus::Moved { current: None })
-            }
-        }
     }
 
     #[inline(always)]
@@ -721,9 +670,12 @@ where
                 active.rewind();
 
                 if was_at_eos {
-                    // The same restore, for the same reasons — including why the `rewind` above
-                    // still has to run — as the [`RQEIterator::revalidate`] twin. The offsets it
-                    // clears there are cleared on this path already, ahead of the cast above.
+                    // Restore the past-the-end position instead of re-seeking: exhaustion is
+                    // terminal (see [`RQEIterator::at_eof`]), and the seek would *find* the
+                    // document already yielded and come back live on it. The `rewind` above
+                    // still has to run, as only it refreshes the reader's `gc_marker` and block
+                    // (see [`ResumableReader::refresh_pointers`]). `result.doc_id` is restored
+                    // for composites that cache raw pointers into this result.
                     active.at_eos = true;
                     active.last_doc_id = last_doc_id;
                     active.result.doc_id = result_doc_id;
@@ -740,58 +692,13 @@ where
                     Some(SkipToOutcome::Found(_)) => ResumeStatus::Unchanged,
                     Some(SkipToOutcome::NotFound(_)) => ResumeStatus::Moved,
                     None => {
-                        // Past the end now. Restore the position the last yield left, which the
-                        // `rewind` above zeroed — see the matching arm in
-                        // [`RQEIterator::revalidate`].
+                        // Past the end now. An exhausted iterator still reports its last
+                        // yield (see [`RQEIterator::last_doc_id`]), which `rewind` zeroed.
                         active.last_doc_id = last_doc_id;
                         ResumeStatus::Moved
                     }
                 })
             }
-        }
-    }
-}
-
-impl<'index, R, E> RQEIteratorBoxed<'index> for InvIndIterator<'index, R, E>
-where
-    R: IndexReader<'index> + SuspendableReader + 'index,
-    R::Suspended: ResumableReader,
-    E: ExpirationChecker + 'static,
-{
-    // Reader weakens `R -> R::Suspended`, but the frozen `RA` slot stays `R` (the
-    // active reader), so `read_impl`/`skip_to_impl` keep an identical type.
-    type Suspended = RawInvIndIterator<'index, Suspended, R::Suspended, E, R>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        // Reuse the same allocation so external pointers into the iterator
-        // interior (composite aggregate results) stay valid across the cycle.
-        let active: *mut Self = Box::into_raw(self);
-
-        // SAFETY: `active` just came from a `Box`, so it is non-null, aligned,
-        // initialized, and unaliased (we own it). `&raw mut` forms a field
-        // pointer without creating a reference, leaving provenance over the
-        // whole allocation intact for the cast below.
-        let result_slot = unsafe { &raw mut (*active).result };
-        // SAFETY: `result_slot` is a field pointer derived from the non-null `active`, so it
-        // is non-null too.
-        let result_slot = unsafe { NonNull::new_unchecked(result_slot) };
-        // SAFETY: `result_slot` points at an initialized `RSIndexResult<'index>`
-        // and is unaliased. Suspending only loosens validity, so there is no
-        // further precondition. Converting the `Rf`-carrying `result` field
-        // through the canonical in-place conversion — rather than folding it
-        // into the blanket struct reinterpretation below — keeps the
-        // borrowed-data transition explicit and auditable.
-        unsafe { RawIndexResult::<Active<'index>>::into_suspended_in_place(result_slot) };
-
-        // SAFETY: `result` is now the suspended form; the only other `Rf`-dependent
-        // field, `reader`, is reinterpreted `R -> R::Suspended` — sound by
-        // invariant 1 on `RawInvIndIterator` (const proof above) given invariant 1
-        // on the reader `R`. The `read_impl`/`skip_to_impl` fn-pointer fields are
-        // frozen at `RA = R` and so are *not* reinterpreted by this cast at all.
-        // `Box::from_raw` reuses the same allocation, so the box address is
-        // preserved.
-        unsafe {
-            Box::from_raw(active.cast::<RawInvIndIterator<'index, Suspended, R::Suspended, E, R>>())
         }
     }
 }

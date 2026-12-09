@@ -7,11 +7,13 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+use rlookup::RLookupKeyHandle;
+use rqe_iterators::TypeErasedRQEIterator;
 use rqe_iterators::{
-    IteratorType, RQEIterator, RQEValidateStatus,
+    IteratorType, RQEIterator,
     metric::{MetricSortedById, MetricSortedByScore},
 };
-use rqe_iterators_test_utils::ContractChecker;
+use rqe_iterators_test_utils::{ContractChecker, ResumeOutcomeExt, revalidate_via_resume};
 
 #[test]
 fn type_sorted_by_id() {
@@ -89,8 +91,8 @@ mod metrics_tests {
             assert_eq!(res.kind(), RSResultKind::Metric);
             assert_eq!(res.as_numeric(), Some(metric_data[j]));
 
-            let metrics = res.metrics_ref();
-            let entry = metrics.get(0).expect("should have one entry");
+            let values = res.yielded_values();
+            let entry = values.get(0).expect("should have one entry");
             assert!(entry.key().is_none());
             assert_eq!(entry.value(), metric_data[j]);
             assert_eq!(it.last_doc_id(), expected_id);
@@ -119,8 +121,8 @@ mod metrics_tests {
         assert_eq!(first_doc.kind(), RSResultKind::Metric);
         assert_eq!(first_doc.as_numeric().unwrap(), metric_data[0]);
 
-        let metrics = first_doc.metrics_ref();
-        let entry = metrics.get(0).expect("should have one entry");
+        let values = first_doc.yielded_values();
+        let entry = values.get(0).expect("should have one entry");
         assert!(entry.key().is_none());
         assert_eq!(entry.value(), metric_data[0]);
         assert_eq!(it.last_doc_id(), first_id);
@@ -153,8 +155,8 @@ mod metrics_tests {
                 assert_eq!(res.kind(), RSResultKind::Metric);
                 assert_eq!(res.as_numeric().unwrap(), metric_data[j]);
 
-                let metrics = res.metrics_ref();
-                let entry = metrics.get(0).expect("should have one entry");
+                let values = res.yielded_values();
+                let entry = values.get(0).expect("should have one entry");
                 assert!(entry.key().is_none());
                 assert_eq!(entry.value(), metric_data[j]);
                 // Should land on next existing id
@@ -172,8 +174,8 @@ mod metrics_tests {
             assert_eq!(res.kind(), RSResultKind::Metric);
             assert_eq!(res.as_numeric().unwrap(), metric_data[j]);
 
-            let metrics = res.metrics_ref();
-            let entry = metrics.get(0).expect("should have one entry");
+            let values = res.yielded_values();
+            let entry = values.get(0).expect("should have one entry");
             assert!(entry.key().is_none());
             assert_eq!(entry.value(), metric_data[j]);
             assert!(!it.at_eof(), "still positioned on {id}");
@@ -202,6 +204,8 @@ mod metrics_tests {
     /// Skip between any (ordered) pair of IDs in the list, testing all combinations
     #[apply(id_cases)]
     fn skip_between_any_pair(#[case] case: &[u64]) {
+        #[cfg(miri)]
+        let case = &case[..case.len().min(16)];
         if case.len() < 2 {
             return;
         }
@@ -254,8 +258,8 @@ mod metrics_tests {
             assert_eq!(res.doc_id, id);
             assert_eq!(res.as_numeric().unwrap(), metric_data[j]);
 
-            let metrics = res.metrics_ref();
-            let entry = metrics.get(0).expect("should have one entry");
+            let values = res.yielded_values();
+            let entry = values.get(0).expect("should have one entry");
             assert!(entry.key().is_none());
             assert_eq!(entry.value(), metric_data[j]);
             assert_eq!(it.last_doc_id(), id);
@@ -270,8 +274,8 @@ mod metrics_tests {
             assert_eq!(res.doc_id, id);
             assert_eq!(res.as_numeric().unwrap(), metric_data[j]);
 
-            let metrics = res.metrics_ref();
-            let entry = metrics.get(0).expect("should have one entry");
+            let values = res.yielded_values();
+            let entry = values.get(0).expect("should have one entry");
             assert!(entry.key().is_none());
             assert_eq!(entry.value(), metric_data[j]);
             assert_eq!(it.last_doc_id(), id);
@@ -290,44 +294,27 @@ mod metrics_tests {
 }
 
 #[test]
-fn revalidate() {
+fn resume() {
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
     let metric_data = vec![0.1, 0.2, 0.3];
-    let mut it = ContractChecker::new(MetricSortedById::new(vec![1, 2, 3], metric_data));
-    let status = it.revalidate(&*mock_ctx.spec_read()).unwrap();
-    assert_eq!(status, RQEValidateStatus::Ok);
-}
+    let mut handle = RLookupKeyHandle {
+        key_ptr: std::ptr::null_mut(),
+        is_valid: true,
+    };
+    let mut it = MetricSortedById::new(vec![1, 2, 3], metric_data);
+    // SAFETY: (1) `handle` is initialized and declared before `it`, so it outlives it.
+    // (2) No handle was attached before. (3) Nothing else borrows `handle` while `it`
+    // is dropped.
+    unsafe { it.set_handle(Some(std::ptr::NonNull::from(&mut handle))) };
 
-mod via_resume {
-    use super::*;
-    use rlookup::RLookupKeyHandle;
-    use rqe_iterators::TypeErasedRQEIterator;
-    use rqe_iterators_test_utils::{ResumeOutcomeExt, revalidate_via_resume};
-    use std::ptr::NonNull;
+    let _it = revalidate_via_resume(
+        TypeErasedRQEIterator::new(Box::new(it)),
+        &mock_ctx.spec_read(),
+    )
+    .expect("resume should not fail")
+    .expect_ok();
 
-    #[test]
-    fn revalidate() {
-        let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
-        let metric_data = vec![0.1, 0.2, 0.3];
-        let mut handle = RLookupKeyHandle {
-            key_ptr: std::ptr::null_mut(),
-            is_valid: true,
-        };
-        let mut it = MetricSortedById::new(vec![1, 2, 3], metric_data);
-        // SAFETY: (1) `handle` is initialized and declared before `it`, so it outlives it.
-        // (2) No handle was attached before. (3) Nothing else borrows `handle` while `it`
-        // is dropped.
-        unsafe { it.set_handle(Some(NonNull::from(&mut handle))) };
-
-        let _it = revalidate_via_resume(
-            TypeErasedRQEIterator::new(Box::new(it)),
-            &mock_ctx.spec_read(),
-        )
-        .expect("resume should not fail")
-        .expect_ok();
-
-        assert!(handle.is_valid);
-    }
+    assert!(handle.is_valid);
 }
 
 #[test]

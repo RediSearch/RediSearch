@@ -433,8 +433,8 @@ static size_t indexSpecTotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t
   res += DocTable_DeletedDocsMemoryUsage(&sp->docs);
   res += DocTable_KeyMapMemoryUsage(&sp->docs);
   res += sp->docs.sortablesSize;
-  res += text_overhead ? text_overhead :  IndexSpec_collect_text_overhead(sp);
-  res += tags_overhead ? tags_overhead : IndexSpec_collect_tags_overhead(sp);
+  res += text_overhead;
+  res += tags_overhead;
   res += IndexSpec_collect_numeric_overhead(sp);
   res += sp->stats.invertedSize;
   res += sp->stats.offsetVecsSize;
@@ -445,11 +445,18 @@ static size_t indexSpecTotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t
 
 size_t IndexSpec_TotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t text_overhead,
                                size_t vector_overhead) {
+  if (!tags_overhead) {
+    tags_overhead = IndexSpec_collect_tags_overhead(sp);
+  }
+  if (!text_overhead) {
+    text_overhead = IndexSpec_collect_text_overhead(sp);
+  }
   return indexSpecTotalMemUsage(sp, tags_overhead, text_overhead, vector_overhead, false, 0);
 }
 
-size_t IndexSpec_TotalMemUsageForInfo(IndexSpec *sp, size_t vector_overhead, size_t disk_memory) {
-  return indexSpecTotalMemUsage(sp, 0, 0, vector_overhead, true, disk_memory);
+size_t IndexSpec_TotalMemUsageForInfo(IndexSpec *sp, size_t tags_overhead, size_t text_overhead,
+                                     size_t vector_overhead, size_t disk_memory) {
+  return indexSpecTotalMemUsage(sp, tags_overhead, text_overhead, vector_overhead, true, disk_memory);
 }
 
 const char *IndexSpec_FormatName(const IndexSpec *sp, bool obfuscate) {
@@ -588,6 +595,10 @@ static int parseVectorField_GetHnswQuantType(ArgsCursor *ac, VecSimQuantType *qu
   }
   if (STR_EQCASE(quantTypeStr, len, VECSIM_SQ8)) {
     *quantType = VecSimQuant_SQ8;
+  } else if (STR_EQCASE(quantTypeStr, len, VECSIM_TQ2)) {
+    *quantType = VecSimQuant_TQ2;
+  } else if (STR_EQCASE(quantTypeStr, len, VECSIM_TQ3)) {
+    *quantType = VecSimQuant_TQ3;
   } else {
     return AC_ERR_ENOENT;
   }
@@ -633,7 +644,7 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
     return 0;
   }
   const VecSimParams *estimateParams = primaryParams;
-  if (hnswParams->quantType == VecSimQuant_SQ8) {
+  if (hnswParams->quantType != VecSimQuant_NONE) {
     estimateParams = params;
   }
   // BLOCK_SIZE is deprecated and not respected when set by user as of INDEX_VECSIM_SVS_VAMANA_VERSION.
@@ -873,8 +884,27 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
     return 0;
   }
 
-  if (hnswParams->quantType != VecSimQuant_NONE && hnswParams->type != VecSimType_FLOAT32 &&
-      hnswParams->type != VecSimType_FLOAT16) {
+  const bool isTq = hnswParams->quantType == VecSimQuant_TQ2 ||
+                    hnswParams->quantType == VecSimQuant_TQ3;
+  if (isTq) {
+    if (hnswParams->type != VecSimType_FLOAT32) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "COMPRESSION TQ2 and TQ3 are only supported for FLOAT32 vectors");
+      return 0;
+    }
+    if (hnswParams->metric == VecSimMetric_L2) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "COMPRESSION TQ2 and TQ3 support only the IP and COSINE distance metrics");
+      return 0;
+    }
+    if (hnswParams->dim % HNSW_TQ_DIM_MULTIPLE != 0) {
+      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+                                       "COMPRESSION TQ2 and TQ3 require DIM to be a multiple of %d",
+                                       HNSW_TQ_DIM_MULTIPLE);
+      return 0;
+    }
+  } else if (hnswParams->quantType != VecSimQuant_NONE &&
+             hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT16) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         "COMPRESSION is only supported for FLOAT32 and FLOAT16 vector types");
     return 0;
@@ -891,6 +921,11 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
   // Disk-mode validation: enforce mandatory parameters
   if (isSpecOnDiskForValidation(sp)) {
     // Keep this admission gate out of shared parameter validation, which also runs on RDB load.
+    if (isTq) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "Disk index does not support COMPRESSION TQ2 or TQ3");
+      return 0;
+    }
     if (hnswParams->quantType == VecSimQuant_SQ8 && !RSGlobalConfig.diskSq8Enabled) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                           "Disk COMPRESSION SQ8 is disabled; enable search-disk-sq8-enabled "
@@ -902,11 +937,6 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
       const char *typeName = VecSimType_ToString(hnswParams->type);
       QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
         "Disk index does not support %s vector type", typeName);
-      return 0;
-    }
-    if (hnswParams->multi) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-        "Disk index does not support multi-value vectors");
       return 0;
     }
     if (!mandM) {
