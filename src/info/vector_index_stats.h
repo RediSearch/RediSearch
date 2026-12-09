@@ -37,7 +37,6 @@ typedef struct {
     VectorIndexStats_Getter getter;
 } VectorIndexStats_GetterMapping;
 
-void VectorIndexStats_AddRam(VecSimMemoryBreakdown *dst, const VecSimMemoryBreakdown *src);
 void VectorIndexStats_Agg(VectorIndexStats *first, const VectorIndexStats *second);
 VectorIndexStats VectorIndexStats_Init();
 
