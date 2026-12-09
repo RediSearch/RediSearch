@@ -64,6 +64,7 @@ unsafe fn make_index(n: usize) -> *mut VecSimIndex {
                 epsilon: 0.01,
                 quantType: VecSimQuantType_VecSimQuant_NONE,
                 quantParams: std::ptr::null(),
+                alpha: 0.0,
             },
         },
         logCtx: std::ptr::null_mut(),
@@ -164,7 +165,7 @@ fn run_rust(
     // Yield the vector score under a lookup key, as a real query does; without
     // one the score push is skipped entirely.
     let mut source = source;
-    *source.own_key = (&raw mut own_key).cast();
+    *source.key_mut_ref() = (&raw mut own_key).cast();
 
     let child = TypeErasedRQEIterator::new(Box::new(IdList::<true>::new(ids.to_vec())));
     // Capture only the child's yielded values on a match, rather than

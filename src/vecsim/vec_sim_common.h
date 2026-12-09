@@ -29,6 +29,7 @@ extern "C" {
 
 // HNSW default parameters
 #define HNSW_DEFAULT_M       16
+#define HNSW_DEFAULT_ALPHA   1.0
 #define HNSW_DEFAULT_EF_C    200
 #define HNSW_DEFAULT_EF_RT   10
 #define HNSW_DEFAULT_EPSILON 0.01
@@ -200,6 +201,7 @@ typedef struct {
     // construction.
     // L2 centering keeps queries in FLOAT32, including when the input type is FLOAT16.
     const void *quantParams;
+    double alpha; // Neighbor pruning multiplier. Zero selects HNSW_DEFAULT_ALPHA.
 } HNSWParams;
 
 typedef struct {

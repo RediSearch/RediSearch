@@ -18,10 +18,8 @@ use rqe_iterators::{
     FieldExpirationChecker, MemTracker, NoTracker,
     geo_shape::GeoShape,
     interop::RQEIteratorWrapper,
-    utils::{AnyTimeoutContext, OwnedSlice},
+    utils::{AnyTimeoutContext, CANDIDATE_TIMEOUT_CHECK_GRANULARITY, OwnedSlice},
 };
-
-use crate::TIMEOUT_CHECK_GRANULARITY;
 
 /// A [`MemTracker`] that adjusts an externally-owned `usize` counter through a
 /// raw pointer — the geometry index's allocation counter, shared from C across
@@ -116,7 +114,8 @@ pub unsafe extern "C" fn NewGeometryQueryIterator(
 
     // SAFETY: precondition 1 keeps `sctx` and its request timeout valid until the iterator is
     // dropped, and excludes source changes and deadline writes during probes.
-    let timeout_ctx = unsafe { AnyTimeoutContext::from_sctx(sctx_nn, TIMEOUT_CHECK_GRANULARITY) };
+    let timeout_ctx =
+        unsafe { AnyTimeoutContext::from_sctx(sctx_nn, CANDIDATE_TIMEOUT_CHECK_GRANULARITY) };
 
     let ids_list = if let Some(ids) = NonNull::new(ids) {
         // SAFETY: precondition 3.
