@@ -663,7 +663,8 @@ template <typename DataType, typename DistType>
 VecSimIndexStatsInfo VecSimTieredIndex<DataType, DistType>::statisticInfo() const {
     const auto memory = allocationBreakdown();
     auto stats = VecSimIndexStatsInfo{
-        .memory = memory.frontend_ram_bytes + memory.backend_ram_bytes + memory.management_ram_bytes,
+        .memory =
+            memory.frontend_ram_bytes + memory.backend_ram_bytes + memory.management_ram_bytes,
         .numberOfMarkedDeleted = this->getNumMarkedDeleted(),
         .directHNSWInsertions = 0, // Base tiered index returns 0; TieredHNSWIndex overrides
         .flatBufferSize = this->frontendIndex->indexSize(),
