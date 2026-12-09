@@ -5,7 +5,7 @@
  * Licensed under your choice of the Redis Source Available License 2.0
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
-*/
+ */
 #include "indexes_info.h"
 
 #include <string.h>  // Add this for strerror
@@ -97,7 +97,8 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     info.total_active_write_threads += activeWrites;
     BGIndexerInProgress |= sp->scan_in_progress;
     info.total_num_docs_in_indexes += sp->stats.scoring.numDocuments;
-    info.total_inverted_index_blocks += cachedDisk ? diskMetrics.blocks : IndexSpec_TotalBlockCount(sp);
+    info.total_inverted_index_blocks +=
+        cachedDisk ? diskMetrics.blocks : IndexSpec_TotalBlockCount(sp);
 
     // Index errors metrics
     size_t index_error_count = IndexSpec_GetIndexErrorCount(sp);
@@ -115,7 +116,7 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     IndexSpec_Unlock(sp);
   }
   dictReleaseIterator(iter);
-  if (info.min_mem == -1) info.min_mem = 0;             // No index found
+  if (info.min_mem == -1) info.min_mem = 0;                    // No index found
   if (BGIndexerInProgress) info.total_active_write_threads++;  // BG indexer is currently active
 
   // Process-wide vector memory not tied to any specific spec (e.g. the shared SVS
