@@ -208,6 +208,7 @@ jobs:
       # artifact keeps the original attempt's name. Reconstructing here would
       # look for an artifact that was never produced.
       artifact-name: ${{ needs.build.outputs.artifact-name }}
+      rust-tests-artifact-name: ${{ needs.build.outputs.rust-tests-artifact-name }}
       name: ${{ needs.get-config.outputs.name }}
       container: ${{ needs.get-config.outputs.container }}
       env: ${{ needs.get-config.outputs.env }}
