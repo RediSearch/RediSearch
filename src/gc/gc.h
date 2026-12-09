@@ -178,6 +178,11 @@ bool GCContext_BeginDrop(GCContext* gc);
 // that discovers the drop and frees the context.
 void GCContext_FinishDrop(GCContext* gc);
 bool GCContext_IsEnabled(const GCContext* gc);
+// The delay of a timer armed for `intervalMs`: the interval plus a jitter of
+// `draw % intervalMs`, so it runs from the interval to almost twice it, or 0 for an interval
+// that is not positive. Capped at RS_MAX_TIMER_DELAY_MS, the longest a module timer can wait.
+// `draw` is a random value; a parameter so tests can pin it.
+long long GC_TimerDelayMs(long long intervalMs, unsigned long draw);
 // Suspend/resume scheduling for a disk consistency window, leaving `enabled` untouched so a
 // GC stopped by a debug command stays stopped across one. Both require the GIL.
 void GCContext_PauseScheduling(GCContext* gc);

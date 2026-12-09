@@ -27,6 +27,8 @@
 #include "redis_index.h"
 #include "index_utils.h"
 #include "notifications.h"
+#include "rmalloc.h"
+#include "util/module_timer.h"
 extern "C" {
 #include "util/dict.h"
 }
@@ -40,6 +42,7 @@ extern "C" {
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <vector>
 
 /**
  * The following tests purpose is to make sure the garbage collection is working properly,
@@ -967,6 +970,134 @@ TEST_F(ThreadGCTest, testRunScannersReportsADroppedSpec) {
   WeakRef_Release(dropped);
   ASSERT_EQ(THREAD_GC_SPEC_DELETED, result);
   ASSERT_EQ(0, pruned);
+}
+
+TEST(GCTimerDelayTest, testJitterRange) {
+  EXPECT_EQ(GC_TimerDelayMs(0, 12345), 0);
+  EXPECT_EQ(GC_TimerDelayMs(-1000, 12345), 0);  // not a config value, but never a negative delay
+  EXPECT_EQ(GC_TimerDelayMs(10000, 0), 10000);
+  EXPECT_EQ(GC_TimerDelayMs(10000, 7), 10007);
+  EXPECT_EQ(GC_TimerDelayMs(10000, 19999), 19999);  // almost twice the interval, never twice
+  EXPECT_EQ(GC_TimerDelayMs(10000, 20000), 10000);
+}
+
+// Redis cannot serve a module timer past RS_MAX_TIMER_DELAY_MS (MOD-21060), so a longer delay,
+// from the interval or its jitter, is cut to it.
+TEST(GCTimerDelayTest, testCapsAtOneTimer) {
+  static_assert(RS_MAX_TIMER_DELAY_MS <= INT_MAX);
+  EXPECT_EQ(GC_TimerDelayMs(1073741823, 1073741822), 2147483645LL);  // just under the cap
+  EXPECT_EQ(GC_TimerDelayMs(GC_IntervalSecToMs(1073742), 1073741999), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(GC_TimerDelayMs(GC_IntervalSecToMs(2147484), 0), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(GC_TimerDelayMs(GC_IntervalSecToMs(2592000), 2591999999UL), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(GC_TimerDelayMs(GC_IntervalSecToMs(SIZE_MAX), ULONG_MAX), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(GC_TimerDelayMs(LLONG_MAX, ULONG_MAX), RS_MAX_TIMER_DELAY_MS);
+}
+
+TEST(ModuleTimerTest, testDelayToDeadline) {
+  const uint64_t now = 1000;
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(0, now), 0);  // past
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(now, now), 0);
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(now + 1, now), 1);
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(now + RS_MAX_TIMER_DELAY_MS, now), RS_MAX_TIMER_DELAY_MS);
+  // Further out, the timer fires at the cap and re-arms for what is left.
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(now + RS_MAX_TIMER_DELAY_MS + 1, now), RS_MAX_TIMER_DELAY_MS);
+  EXPECT_EQ(RS_TimerDelayToDeadlineMs(UINT64_MAX, now), RS_MAX_TIMER_DELAY_MS);
+}
+
+/**
+ * Timer arming. A hand-built GCContext with a fake GC behind its callbacks and fake timers, so
+ * what the scheduler arms is recorded rather than waited for.
+ */
+
+namespace {
+struct FakeGCTimers {
+  static inline std::vector<mstime_t> armed;  // the delay of each arm, in order
+  static inline RedisModuleTimerProc lastProc = nullptr;
+  static inline void *lastData = nullptr;
+  static inline long long intervalMs;  // what the fake GC asks for next
+  static inline std::atomic<bool> terminated{false};
+
+  static RedisModuleTimerID Create(RedisModuleCtx *, mstime_t period, RedisModuleTimerProc proc,
+                                   void *data) {
+    armed.push_back(period);
+    lastProc = proc;
+    lastData = data;
+    return armed.size();
+  }
+  // What Redis does when the last timer armed expires.
+  static void Fire() {
+    lastProc(RSDummyContext, lastData);
+  }
+  static int Stop(RedisModuleCtx *, RedisModuleTimerID, void **) {
+    return REDISMODULE_OK;
+  }
+  static long long GetIntervalMs(void *) {
+    return intervalMs;
+  }
+  // A run that ends the GC: no reschedule, and the context is freed after onTerm.
+  static bool LastRun(void *, GCForcedRun *) {
+    return false;
+  }
+  static void OnTerm(void *) {
+    terminated = true;
+  }
+};
+}  // namespace
+
+class GCSchedulerTest : public ::testing::Test {
+ protected:
+  // Heap-allocated like a real context, since the run that ends it frees it.
+  GCContext *gc = nullptr;
+  const decltype(RedisModule_CreateTimer) savedCreateTimer = RedisModule_CreateTimer;
+  const decltype(RedisModule_StopTimer) savedStopTimer = RedisModule_StopTimer;
+
+  void SetUp() override {
+    // Installing a timer API makes RS_IsMock false for the whole process, so a GC job still
+    // running from an earlier test would take the real path into an event loop the mock has not.
+    ASSERT_EQ(GC_ThreadPoolJobsInProgress(), (size_t)0);
+    FakeGCTimers::armed.clear();
+    FakeGCTimers::intervalMs = 1000000;
+    FakeGCTimers::terminated = false;
+    // Installing a timer API also turns RS_IsMock off for the scheduler, which is what lets
+    // it arm at all.
+    RedisModule_CreateTimer = FakeGCTimers::Create;
+    RedisModule_StopTimer = FakeGCTimers::Stop;
+    gc = static_cast<GCContext *>(rm_calloc(1, sizeof(GCContext)));
+    gc->callbacks.getIntervalMs = FakeGCTimers::GetIntervalMs;
+    gc->callbacks.periodicCallback = FakeGCTimers::LastRun;
+    gc->callbacks.onTerm = FakeGCTimers::OnTerm;
+  }
+
+  void TearDown() override {
+    if (!FakeGCTimers::terminated) {
+      rm_free(gc);  // never run, so never freed
+    }
+    RedisModule_CreateTimer = savedCreateTimer;
+    RedisModule_StopTimer = savedStopTimer;
+  }
+};
+
+TEST_F(GCSchedulerTest, testShortDelayIsArmedAsIs) {
+  GCContext_Start(gc);
+  ASSERT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+  EXPECT_GE(FakeGCTimers::armed.back(), FakeGCTimers::intervalMs);
+  EXPECT_LT(FakeGCTimers::armed.back(), FakeGCTimers::intervalMs * 2);
+}
+
+// A delay past RS_MAX_TIMER_DELAY_MS is armed at the cap, and that timer's firing is a run, not a
+// step toward the configured interval.
+TEST_F(GCSchedulerTest, testLongDelayRunsAtTheCap) {
+  FakeGCTimers::intervalMs = 5000000000LL;  // about 58 days
+  GCContext_Start(gc);
+  ASSERT_EQ(FakeGCTimers::armed.size(), (size_t)1);
+  EXPECT_EQ(FakeGCTimers::armed.back(), RS_MAX_TIMER_DELAY_MS);
+
+  FakeGCTimers::Fire();
+  for (int i = 0; i < 5000 && !FakeGCTimers::terminated; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(FakeGCTimers::terminated);
+  EXPECT_EQ(FakeGCTimers::armed.size(), (size_t)1);  // no further timer
 }
 
 // In-memory THREAD cycles fork nothing, so their timers fire on the interval; FORK and disk
