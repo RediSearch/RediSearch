@@ -77,7 +77,6 @@ static void FieldSpecStats_Combine(FieldSpecStats *first, const FieldSpecStats *
     }
     if (first->type == INDEXFLD_T_VECTOR) {
         VectorIndexStats_Agg(&first->vecStats, &second->vecStats);
-        first->hasVectorRam |= second->hasVectorRam;
     } else if (first->type == INDEXFLD_T_SPARSE_VECTOR) {
         SparseVectorIndexStats_Combine(&first->sparseStats, &second->sparseStats);
     }
@@ -154,12 +153,9 @@ static void FieldStats_DeserializeDiskMetrics(FieldSpecStats *stats, const MRRep
 
 void FieldSpecStats_DeserializeVectorMetrics(FieldSpecStats *stats, const MRReply *reply) {
     stats->type = INDEXFLD_T_VECTOR;
-    // Older disk shards send the per-field CF pair. Only scalar fields still expose it.
-    stats->cfDisk.available = false;
     const MRReply *frontend = MRReply_MapElement(reply, "frontend_ram_bytes");
     const MRReply *backend = MRReply_MapElement(reply, "backend_ram_bytes");
     const MRReply *management = MRReply_MapElement(reply, "management_ram_bytes");
-    stats->hasVectorRam = frontend || backend || management;
     if (frontend) stats->vecStats.ram.frontend_ram_bytes = MRReply_Integer(frontend);
     if (backend) stats->vecStats.ram.backend_ram_bytes = MRReply_Integer(backend);
     if (management) stats->vecStats.ram.management_ram_bytes = MRReply_Integer(management);
@@ -214,7 +210,7 @@ void FieldSpecStats_Reply(const FieldSpecStats* stats, RedisModule_Reply *reply)
         REPLY_KVINT(FIELD_DISK_TOTAL_BYTES, stats->cfDisk.total_bytes);
         REPLY_KVINT(FIELD_DISK_NUM_KEYS, stats->cfDisk.estimate_num_keys);
     }
-    if (stats->hasVectorRam) {
+    if (stats->type == INDEXFLD_T_VECTOR && SearchDisk_IsEnabled()) {
         REPLY_KVINT("frontend_ram_bytes", stats->vecStats.ram.frontend_ram_bytes);
         REPLY_KVINT("backend_ram_bytes", stats->vecStats.ram.backend_ram_bytes);
         REPLY_KVINT("management_ram_bytes", stats->vecStats.ram.management_ram_bytes);
@@ -372,8 +368,6 @@ static void FieldSpecStats_PopulateDiskMetrics(FieldSpecStats *stats, const Inde
     // TAG/NUMERIC/GEO fields each own a CF keyed by the field index fs->index
     // (tag_<i> / numeric_<i>); GEO reuses the numeric CF.
     stats->cfDisk = SearchDisk_GetCfFieldMetrics(sp->diskSpec, fs->index);
-  } else if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
-    stats->hasVectorRam = true;
   }
 }
 

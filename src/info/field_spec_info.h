@@ -32,7 +32,6 @@ typedef struct FieldSpecStats {
   // Optional disk-backed FT.INFO metrics; each `available` flag gates output.
   PerFieldTextDiskMetrics textDisk;
   PerFieldCfDiskMetrics cfDisk;
-  bool hasVectorRam;
 } FieldSpecStats;
 
 // Same as AggregatedFieldSpecInfo but local to a specific field inside a shard

@@ -24,6 +24,7 @@
 #include "redismock/redismock.h"
 extern "C" {
 #include "coord/info_command.h"
+extern bool isFlex;
 }
 
 #include <algorithm>
@@ -145,7 +146,11 @@ std::vector<std::string> reduceInfoReplies(std::vector<MRReply *> replies) {
 
 }  // namespace
 
-class FieldDiskMetricsTest : public ::testing::Test {};
+class FieldDiskMetricsTest : public ::testing::Test {
+ protected:
+  bool savedFlex = isFlex;
+  void TearDown() override { isFlex = savedFlex; }
+};
 
 // A single text-field shard reply parses into available textDisk metrics and no
 // cf metrics.
@@ -368,22 +373,20 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsVectorResourcesAndKeepsLegacyMemory) {
-  auto shardReply = [](bool resp3, long long memory, long long ram, bool legacyDisk) {
+  auto shardReply = [](bool resp3, long long memory, long long ram, bool disk) {
     Resp r;
-    r.map(ram ? 3 : 2, resp3);
+    r.map(disk ? 3 : 2, resp3);
     r.str("attributes").arr(1).map(1, resp3).str("type").str("VECTOR");
     r.str("field statistics").arr(1);
-    r.s += fieldEntry("embedding", "embedding", ram ? 4 : legacyDisk ? 3 : 1, [&](Resp &field) {
+    r.s += fieldEntry("embedding", "embedding", disk ? 4 : 1, [&](Resp &field) {
       field.str("memory").integer(memory);
-      if (ram) {
+      if (disk) {
         field.str("frontend_ram_bytes").integer(ram);
         field.str("backend_ram_bytes").integer(2 * ram);
         field.str("management_ram_bytes").integer(3 * ram);
-      } else if (legacyDisk) {
-        field.str("disk_total_bytes").integer(123).str("disk_num_keys").integer(45);
       }
     }, resp3);
-    if (ram) {
+    if (disk) {
       r.str("column_families").map(1, resp3).str("vector").map(5, resp3)
           .str("frontend_ram_bytes").integer(ram)
           .str("backend_ram_bytes").integer(2 * ram)
@@ -397,17 +400,17 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsVectorResourcesAndKeepsLegacyMemory)
     return std::search(output.begin(), output.end(), expected.begin(), expected.end()) != output.end();
   };
   for (bool resp3 : {false, true}) {
-    const auto output = reduceInfoReplies({shardReply(resp3, 60, 10, false),
-                                           shardReply(resp3, 120, 20, false),
-                                           shardReply(resp3, 100, 0, true),
-                                           shardReply(resp3, 80, 0, false)});
+    isFlex = true;
+    const auto output = reduceInfoReplies({shardReply(resp3, 60, 10, true),
+                                           shardReply(resp3, 120, 20, true),
+                                           shardReply(resp3, 0, 0, true)});
     EXPECT_TRUE(contains(output, {"string:column_families", "map:postponed", "string:vector",
                                  "map:postponed", "string:frontend_ram_bytes", "integer:30",
                                  "string:backend_ram_bytes", "integer:60",
                                  "string:management_ram_bytes", "integer:90",
                                  "string:memtable_bytes", "integer:120",
                                  "string:storage_bytes", "integer:150"}));
-    EXPECT_TRUE(contains(output, {"string:memory", "integer:360"}));
+    EXPECT_TRUE(contains(output, {"string:memory", "integer:180"}));
     EXPECT_TRUE(contains(output, {"string:flat_buffer_size", "integer:0",
                                  "string:frontend_ram_bytes", "integer:30",
                                  "string:backend_ram_bytes", "integer:60",
@@ -415,6 +418,13 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsVectorResourcesAndKeepsLegacyMemory)
     EXPECT_FALSE(contains(output, {"string:disk_total_bytes"}));
     EXPECT_FALSE(contains(output, {"string:disk_num_keys"}));
 
+    const auto empty = reduceInfoReplies({shardReply(resp3, 0, 0, true)});
+    EXPECT_TRUE(contains(empty, {"string:flat_buffer_size", "integer:0",
+                                "string:frontend_ram_bytes", "integer:0",
+                                "string:backend_ram_bytes", "integer:0",
+                                "string:management_ram_bytes", "integer:0"}));
+
+    isFlex = false;
     const auto ror = reduceInfoReplies({shardReply(resp3, 80, 0, false)});
     EXPECT_TRUE(contains(ror, {"string:memory", "integer:80"}));
     EXPECT_FALSE(contains(ror, {"string:frontend_ram_bytes"}));
