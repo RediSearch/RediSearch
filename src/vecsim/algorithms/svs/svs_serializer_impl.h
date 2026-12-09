@@ -56,7 +56,7 @@ void SVSIndex<MetricType, DataType, isMulti, QuantBits, ResidualBits, IsLeanVec>
     writeBinaryPOD(output, static_cast<bool>(isMulti));        // Template parameter isMulti
 
     // Save additional metadata for validation during loading
-    writeBinaryPOD(output, this->lastMode); // Last search mode
+    writeBinaryPOD(output, this->lastMode.load()); // Last search mode
 }
 
 // Saves metadata (e.g., encoding version) to satisfy Serializer interface.
