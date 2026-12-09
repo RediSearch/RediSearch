@@ -345,6 +345,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx);
  * consult this to fall back to their current value with a warning instead of returning
  * REDISMODULE_ERR, which would abort module init. */
 void RSConfig_SetLoadingStartupConfig(bool loading);
+bool RSConfig_RamHnswAutoPolicyEnabled(void);
 
 /**
  * Writes the retrieval of the configuration value to the network.
