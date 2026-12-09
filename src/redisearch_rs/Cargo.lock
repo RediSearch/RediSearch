@@ -191,13 +191,20 @@ dependencies = [
 name = "byte_offsets_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "byte_offsets",
  "criterion",
- "ffi",
- "libc",
- "redis_mock",
- "redisearch_rs",
+ "varint",
+ "workspace_hack",
+]
+
+[[package]]
+name = "byte_offsets_ffi"
+version = "0.0.1"
+dependencies = [
+ "byte_offsets",
+ "c_ffi_utils",
+ "cheadergen",
+ "redis-module",
  "varint",
  "workspace_hack",
 ]
@@ -2440,6 +2447,7 @@ name = "redisearch_rs"
 version = "0.0.1"
 dependencies = [
  "buffer",
+ "byte_offsets_ffi",
  "cndict_loader_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
@@ -2831,6 +2839,7 @@ name = "rqe_wildcard"
 version = "0.0.1"
 dependencies = [
  "build_utils",
+ "byte_offsets_ffi",
  "cndict_loader_ffi",
  "criterion",
  "deleted_docs_ffi",
@@ -4113,7 +4122,6 @@ dependencies = [
  "ffi",
  "index_result",
  "inverted_index",
- "ref_mode",
  "workspace_hack",
 ]
 
