@@ -32,6 +32,9 @@ typedef struct {
   size_t total_mem;  // Total memory used by the indexes
   size_t min_mem;    // Memory used by the smallest (local) index
   size_t max_mem;    // Memory used by the largest (local) index
+  uint64_t indexes_ram_bytes;
+  uint64_t largest_index_ram_bytes;
+  uint64_t largest_index_storage_bytes;
   uint64_t text_ram_metadata_bytes;
   uint64_t tag_ram_metadata_bytes;
   VecSimMemoryBreakdown disk_vector_ram;
