@@ -302,4 +302,26 @@ size_t EstimateElementSize(const TieredIndexParams *params) {
     return est;
 }
 
+size_t EstimateDiskBackendElementSize(const TieredIndexParams *params) {
+    if (params->primaryIndexParams->algo != VecSimAlgo_HNSWLIB) {
+        return EstimateElementSize(params);
+    }
+
+    const auto &hnsw_params = params->primaryIndexParams->algoParams.hnswParams;
+    // Same rule as the disk index: only SQ8 trains, and only with a positive threshold.
+    const bool with_mean = hnsw_params.quantType == VecSimQuant_SQ8 &&
+                           params->specificParams.tieredHnswParams.QuantNormalizationSetSize > 0;
+    return HNSWFactory::EstimateDiskBackendElementSize(&hnsw_params, with_mean);
+}
+
+size_t EstimateDiskResizeElementSize(const TieredIndexParams *params) {
+    if (params->primaryIndexParams->algo != VecSimAlgo_HNSWLIB) {
+        return EstimateElementSize(params);
+    }
+
+    const auto bf_params = TieredHNSWFactory::NewBFParams(params);
+    return std::max(EstimateDiskBackendElementSize(params),
+                    BruteForceFactory::EstimateElementSize(&bf_params));
+}
+
 }; // namespace TieredFactory

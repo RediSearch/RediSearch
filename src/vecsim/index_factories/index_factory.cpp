@@ -71,4 +71,24 @@ size_t EstimateElementSize(const VecSimParams *params) {
     return -1;
 }
 
+size_t EstimateDiskBackendElementSize(const VecSimParams *params) {
+    switch (params->algo) {
+    case VecSimAlgo_HNSWLIB:
+        return HNSWFactory::EstimateDiskBackendElementSize(&params->algoParams.hnswParams,
+                                                           /* with_mean = */ false);
+    case VecSimAlgo_TIERED:
+        return TieredFactory::EstimateDiskBackendElementSize(&params->algoParams.tieredParams);
+    default:
+        return EstimateElementSize(params);
+    }
+}
+
+size_t EstimateDiskResizeElementSize(const VecSimParams *params) {
+    if (params->algo == VecSimAlgo_TIERED) {
+        return TieredFactory::EstimateDiskResizeElementSize(&params->algoParams.tieredParams);
+    }
+
+    return EstimateDiskBackendElementSize(params);
+}
+
 } // namespace VecSimFactory

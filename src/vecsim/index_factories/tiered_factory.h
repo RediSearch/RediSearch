@@ -31,6 +31,11 @@ VecSimIndex *NewIndex(const TieredIndexParams *params);
 size_t EstimateInitialSize(const TieredIndexParams *params);
 size_t EstimateElementSize(const TieredIndexParams *params);
 
+// Disk HNSW sizing, see VecSimIndex_EstimateDiskBackendElementSize. Non-HNSW primary indexes fall
+// back to EstimateElementSize.
+size_t EstimateDiskBackendElementSize(const TieredIndexParams *params);
+size_t EstimateDiskResizeElementSize(const TieredIndexParams *params);
+
 #ifdef BUILD_TESTS
 namespace TieredHNSWFactory {
 // Build tiered index from existing HNSW index - for internal benchmarks purposes
