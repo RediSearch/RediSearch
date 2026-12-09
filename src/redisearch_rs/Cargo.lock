@@ -1669,6 +1669,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "numeric_filter"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "workspace_hack",
+]
+
+[[package]]
+name = "numeric_filter_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "numeric_filter",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "numeric_range_tree"
 version = "0.0.1"
 dependencies = [
