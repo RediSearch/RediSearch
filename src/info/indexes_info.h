@@ -40,6 +40,7 @@ typedef struct {
 
   // GC
   InfoGCStats gc_stats;  // Garbage collection statistics
+  uint64_t pending_gc_task_count;  // Disk indexes for which GCContext_HasQueuedTask holds
 
   // Field stats
   TotalIndexesFieldsInfo fields_stats;  // Aggregated Fields statistics
