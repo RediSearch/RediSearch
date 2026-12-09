@@ -126,7 +126,7 @@ test('a port plan needs its module, symbols, PR template and behavior-named test
     'swap body needs both release-notes boxes of the PR template, exactly one of them ticked',
     'coverage test check selects flow tests with TEST= or QUICK=1; run them all',
     'divergences[0] test must be cited at rust or later',
-    'module needs the C files being ported: sources and headers',
+    'module needs the C files being ported: its sources and any headers of its own',
     'symbols[0] needs c and exactly one of rust or a retired reason',
     'tests/pytests/test_geo.py::testGeoContract is named for its artifact; name it for the behavior it asserts',
     'rust bench check filters the benchmarks (--); run them all',
@@ -146,7 +146,7 @@ test('each stage runs only the tests it needs, on the pinned toolchain', async (
     'rust test check runs every flow test; select the ones the plan cites with TEST=',
     'rust miri check must select packages only: cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p <crate>; the plugin sets parallelism',
     'rust miri check runs +nightly; run the toolchain .rust-nightly pins',
-    'module needs the C files being ported: sources and headers',
+    'module needs the C files being ported: its sources and any headers of its own',
   ]);
 });
 
@@ -179,7 +179,7 @@ test('Miri plans select packages but cannot override the plugin runner or parall
   const command = selected.stages.rust.checks[2][0].command;
   selected.stages.rust.checks[2][0].command = `${command} -p rqe_iterators`;
   assert.deepEqual(await inspect(selected), [
-    'module needs the C files being ported: sources and headers',
+    'module needs the C files being ported: its sources and any headers of its own',
   ]);
   assert.equal(Number(profile.checkEnv!.NEXTEST_TEST_THREADS), availableParallelism());
   for (const override of [
