@@ -1233,6 +1233,8 @@ typedef struct VectorResourceMetrics {
 /* Numeric cached values; reading these never collects native properties. */
 typedef struct CachedIndexMetrics {
   uint64_t memory;
+  /* Memtables and estimated SST-reader RAM, excluding SST storage and cache. */
+  uint64_t ram_usage_bytes;
   uint64_t disk_usage;
   uint64_t blocks;
   TextResourceMetrics text;

@@ -62,6 +62,12 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     CachedIndexMetrics diskMetrics = {0};
     if (cachedDisk) {
       diskMetrics = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
+      uint64_t ram = diskMetrics.ram_usage_bytes + text_overhead + tags_overhead + vec_info.memory;
+      info.indexes_ram_bytes += ram;
+      if (ram > info.largest_index_ram_bytes) info.largest_index_ram_bytes = ram;
+      if (diskMetrics.disk_usage > info.largest_index_storage_bytes) {
+        info.largest_index_storage_bytes = diskMetrics.disk_usage;
+      }
       info.text_ram_metadata_bytes += text_overhead;
       info.tag_ram_metadata_bytes += tags_overhead;
       info.disk_vector_ram.frontend_ram_bytes += vec_info.ram.frontend_ram_bytes;

@@ -331,6 +331,12 @@ static inline void AddToInfo_IndexesEmpty(RedisModuleInfoCtx *ctx) {
 
 void AddToInfo_Memory(RedisModuleInfoCtx *ctx, TotalIndexesInfo *total_info) {
 
+  if (SearchDisk_IsEnabled()) {
+    RedisModule_InfoAddFieldULongLong(ctx, "indexes_ram_bytes", total_info->indexes_ram_bytes);
+    RedisModule_InfoAddFieldULongLong(ctx, "largest_index_ram_bytes", total_info->largest_index_ram_bytes);
+    RedisModule_InfoAddFieldULongLong(ctx, "largest_index_storage_bytes", total_info->largest_index_storage_bytes);
+  }
+
   // Total
   RedisModule_InfoAddFieldULongLong(ctx, "used_memory_indexes", total_info->total_mem);
   RedisModule_InfoAddFieldDouble(ctx, "used_memory_indexes_human", MEMORY_MB(total_info->total_mem));
