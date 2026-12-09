@@ -4,9 +4,10 @@ name: Common Flow for Build
 #
 # Reusable workflow that performs setup, builds the RediSearch module (and
 # coordinator binaries) with `make build TESTS=1`, and uploads the contents of
-# `bin/` as a workflow artifact plus the Rust nextest archive as a separate
-# artifact (the `rust-tests-artifact-name` output). `task-test-flow.yml` consumes
-# only the first; `task-test-unit.yml` consumes both.
+# `bin/` as a workflow artifact. Downstream test workflows
+# (`task-test-unit.yml`, `task-test-flow.yml`) consume that artifact. The Rust
+# tests are not built here: `task-test-rust.yml` compiles and runs them in
+# parallel with this build.
 #
 # Only RediSearch is built here. The two external binaries the flow tests need —
 # redis-server and the RedisJSON module — are produced by `task-build-redis.yml`
@@ -30,10 +31,7 @@ on:
         type: boolean
         default: false
       artifact-name:
-        description: >-
-          Name of the workflow artifact uploaded with the contents of bin/. The
-          Rust nextest archive is uploaded alongside it under the name given by
-          the rust-tests-artifact-name output.
+        description: 'Name of the workflow artifact uploaded with the contents of bin/.'
         type: string
         required: true
       # Resolved platform config — produced by task-get-config.yml at the
@@ -73,9 +71,6 @@ on:
         # Reusable-workflow outputs must map from a job output, not directly
         # from inputs — otherwise validation can reject it / it evaluates empty.
         value: ${{ jobs.common-flow.outputs.artifact-name }}
-      rust-tests-artifact-name:
-        description: 'Name of the uploaded Rust nextest archive artifact.'
-        value: ${{ jobs.common-flow.outputs.rust-tests-artifact-name }}
 
 env:
   COV: ${{ inputs.coverage && 1 || 0 }} # convert the boolean input to numeric
@@ -105,7 +100,6 @@ jobs:
     name: Build ${{ inputs.name }}
     outputs:
       artifact-name: ${{ inputs.artifact-name }}
-      rust-tests-artifact-name: ${{ inputs.artifact-name }}-rust-tests
     runs-on: ${{ inputs.env || vars.RUNS_ON || 'ubuntu-latest' }}
     # Runner-local env is unavailable while GitHub creates the job container.
     # Use the resolved runner label as the pre-container signal for GitHub-hosted
@@ -183,20 +177,6 @@ jobs:
         with:
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
 
-      - name: Reduce Rust test-profile debuginfo
-        # Full debuginfo on ~200 Rust test binaries made the nextest archive
-        # ~7 GB, dominating archive/upload/download time. Line tables keep
-        # file:line in panic backtraces and crash reports at a fraction of the
-        # size.
-        # Only the `optimised_test` profile reads this, and only basic-test
-        # builds use it; sanitizer and coverage builds use `dev`. Setting it
-        # only there keeps their Rust cache keys unchanged.
-        # Exported before the setup step so Swatinem/rust-cache sees it and
-        # folds it into the cache key: otherwise a cache built with different
-        # debuginfo is restored, fully rebuilt, and never replaced.
-        if: inputs.san == '' && !inputs.coverage
-        run: echo "CARGO_PROFILE_OPTIMISED_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
-
       - name: Setup build environment
         uses: ./.github/actions/setup-build-env
         with:
@@ -213,31 +193,25 @@ jobs:
           install-script: 'true'
           rust-cache: 'true'
           rust-cache-key: ${{ inputs.platform }}-${{ inputs.architecture }}-${{ inputs.san }}-${{ inputs.coverage && 'cov' || '' }}
-          # task-build produces the nextest archive (ARCHIVE_RUST_TESTS=1), which
-          # needs cargo-nextest / cargo-llvm-cov from install_rust_deps.sh.
+          # Installs the nightly's rust-src component, which the SAN=address
+          # build's -Zbuild-std needs. The prebuilt image already has it, but
+          # without this a sanitizer build on a runner without that image (a
+          # fork PR, or a failed image build) fails.
           rust-test-deps: 'true'
           github-token: ${{ github.token }}
           python-test-deps: 'true'
           sanitizer-setup: 'true'
 
-      - name: Build (incl. Rust nextest archive)
-        # `make build TESTS=1` builds redisearch.so + C test binaries; with
-        # ARCHIVE_RUST_TESTS=1 the same build.sh invocation also produces the
-        # nextest archive at $RUST_TEST_ARCHIVE_PATH right after the build,
-        # while the cargo target dir is hot. See
-        # https://nexte.st/docs/ci-features/archiving/.
+      - name: Build
+        # `make build TESTS=1` builds redisearch.so + C test binaries.
         env:
           SAN: ${{ inputs.san }}
           COV: ${{ inputs.coverage && 1 || 0 }}
           ENABLE_ASSERT: 1
-          ARCHIVE_RUST_TESTS: 1
           # Skip the Rust → C FFI header regeneration here; freshness is enforced
           # only in the lint job. Building with stale headers would otherwise mask
           # a missing `make generate-rust-headers` commit.
           REDISEARCH_GENERATE_HEADERS: "0"
-          # cargo nextest archive bundles libzstd into its own binary, so this
-          # works regardless of whether the zstd CLI is installed on the runner.
-          RUST_TEST_ARCHIVE_PATH: ${{ github.workspace }}/nextest-archive.tar.zst
         run: make build TESTS=1
       - name: Validate glibc version
         if: runner.os == 'Linux'
@@ -266,9 +240,9 @@ jobs:
         # We therefore drop:
         #   * *.o / *.obj / *.a (except libredisearch_all.a) — linker inputs
         #     already baked into the .so / test binaries.
-        #   * bin/redisearch_rs/ — the Rust workspace target/. The nextest
-        #     archive carries everything Rust tests need, and shipping target/
-        #     across machines doesn't actually save cargo recompile time.
+        #   * bin/redisearch_rs/ — the Rust workspace target/. The Rust tests
+        #     compile in their own job, and shipping target/ across machines
+        #     doesn't actually save cargo recompile time.
         #   * bin/**/_deps/ — vendored library sources (eve, spdlog, fmt,
         #     tomlplusplus, googletest, googlebench, …) and their CMake
         #     fetch/build/subbuild dirs. Already linked into our outputs;
@@ -295,7 +269,7 @@ jobs:
           EXCLUDES=$(mktemp)
           {
             # Rust workspace target/ — cached by Swatinem, never shipped in the
-            # artifact (the nextest archive carries the test binaries).
+            # artifact.
             echo 'bin/redisearch_rs'
             # C-side intermediates: object files + static archives (except the
             # aggregated libredisearch_all.a that the Rust workspace links to).
@@ -315,9 +289,6 @@ jobs:
           echo "Tarball size:"
           ls -lh bin.tar.gz
 
-      # The nextest archive ships as a separate artifact (named by the
-      # rust-tests-artifact-name output) so the flow-test jobs, which only need
-      # bin/, don't have to download it. Only task-test-unit.yml fetches both.
       - name: Upload build artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -326,13 +297,3 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload Rust test archive
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          # Keep in sync with jobs.common-flow.outputs.rust-tests-artifact-name.
-          name: ${{ inputs.artifact-name }}-rust-tests
-          path: nextest-archive.tar.zst
-          # Already zstd-compressed; re-zipping it only burns CPU.
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
