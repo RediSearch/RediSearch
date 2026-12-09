@@ -27,7 +27,7 @@ extern "C" {
 typedef struct DiskGC {
   WeakRef index;
   // Immutable random seed used to spread checks across indexes.
-  unsigned intervalJitterSeed;
+  uint64_t intervalJitterSeed;
   // Configuration captured on the main thread before dispatch.
   size_t cleanThreshold;
   size_t cleanRatioPpm;

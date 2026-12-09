@@ -265,9 +265,9 @@ static long long getIntervalMsCb(void *gcCtx) {
   const DiskGC *gc = gcCtx;
   const long long intervalMs =
       GC_IntervalSecToMs(RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec);
-  // Spread checks without materially changing the configured cadence.
-  const unsigned jitterLimitMs = MIN(intervalMs / 10, 1000);
-  return intervalMs + gc->intervalJitterSeed % (jitterLimitMs + 1);
+  // Spread checks when many indexes on a shard start together.
+  const uint64_t jitterLimitMs = (uint64_t)intervalMs / 2;
+  return intervalMs + (long long)(gc->intervalJitterSeed % (jitterLimitMs + 1));
 }
 
 DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {

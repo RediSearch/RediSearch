@@ -167,16 +167,19 @@ TEST_F(DiskGCSchedulingTest, TimerUsesTheCurrentCheckInterval) {
 }
 
 TEST_F(DiskGCSchedulingTest, CheckIntervalsStaggerCollectors) {
-  settings().threadGcRunIntervalSec = 4;
   GCCallbacks otherCallbacks{};
   DiskGC* other = DiskGC_Create(ref, &otherCallbacks);
   gc->intervalJitterSeed = 0;
-  other->intervalJitterSeed = 400;
-  EXPECT_EQ(callbacks.getIntervalMs(gc), 4000);
-  EXPECT_EQ(otherCallbacks.getIntervalMs(other), 4400);
-  settings().threadGcRunIntervalSec = 20;
-  other->intervalJitterSeed = 1000;
-  EXPECT_EQ(otherCallbacks.getIntervalMs(other), 21000);
+  other->intervalJitterSeed = 5000;
+  EXPECT_EQ(callbacks.getIntervalMs(gc), 10000);
+  EXPECT_EQ(otherCallbacks.getIntervalMs(other), 15000);
+
+  settings().threadGcRunIntervalSec = GC_MAX_INTERVAL_SEC;
+  const long long maxIntervalMs = GC_IntervalSecToMs(GC_MAX_INTERVAL_SEC);
+  other->intervalJitterSeed = maxIntervalMs / 2;
+  EXPECT_EQ(otherCallbacks.getIntervalMs(other), maxIntervalMs + maxIntervalMs / 2);
+  ++other->intervalJitterSeed;
+  EXPECT_EQ(otherCallbacks.getIntervalMs(other), maxIntervalMs);
   otherCallbacks.onTerm(other);
 }
 

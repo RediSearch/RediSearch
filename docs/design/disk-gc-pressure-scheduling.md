@@ -9,7 +9,7 @@ NUMERIC/GEO and slot postings.
 
 | Setting | Meaning on Flex |
 | --- | --- |
-| `search-thread-gc-run-interval` | Base delay between pressure checks (default 10 seconds). A fixed per-index offset of up to 10% of the delay, capped at one second, staggers checks. |
+| `search-thread-gc-run-interval` | Base delay between pressure checks, shared by all indexes on the shard (default 10 seconds). |
 | `search-thread-gc-clean-threshold` | Minimum number of document changes for count-based compaction (default 10,000). Each committed insert, update, or delete counts once. |
 | `search-gc-clean-ratio-ppm` | Additional threshold for count-based compaction in parts per million of the live document count (default 1,000, or 0.1%). A value of zero disables the ratio. |
 
@@ -21,7 +21,10 @@ On Flex, `search-fork-gc-run-interval` and `search-fork-gc-clean-threshold`
 retain their historical defaults (300 seconds and 10,000). Migrate overrides
 of those keys to the corresponding THREAD settings to tune the disk collector.
 
-Unset settings use the module's Flex defaults.
+Unset settings use the module's Flex defaults. Each index adds a random offset
+of up to half the configured delay to spread checks across the shard. The offset
+stays fixed for that index while the setting is unchanged. The default arms
+timers for 10 to 15 seconds.
 
 The main thread captures the two change thresholds when it queues a check. It
 reads the live interval whenever it arms a timer. An already armed timer keeps
