@@ -839,6 +839,11 @@ typedef struct IndexDiskAPI {
    */
   QueryIterator *(*newMissingIterator)(RedisSearchDiskIndexSpec *index, t_fieldIndex fieldIndex,
                                        RedisSearchDiskQueryView *view, QueryError *status);
+
+  /** GC worker only. Reports whether a column family compacted by runGC has
+   * reached the backend's L0 file threshold.
+   */
+  bool (*gcL0Pressure)(RedisSearchDiskIndexSpec *index);
 } IndexDiskAPI;
 
 /** Disk index operations supporting slot migration. */
