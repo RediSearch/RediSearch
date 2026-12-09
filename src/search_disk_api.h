@@ -378,7 +378,8 @@ typedef struct BasicDiskAPI {
    * @param disk Pointer to the disk context
    * @param memoryLimitBytes Current bigredis-max-ram value in bytes
    * @param maxMemoryPercentage Current search-disk-cache-limit-percentage value
-   * @return true if all derived capacities were applied
+   * @return true if all derived capacities were applied. false if the values were rejected, in
+   *         which case no capacity changed.
    */
   bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes,
                             size_t maxMemoryPercentage);

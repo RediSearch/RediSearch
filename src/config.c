@@ -820,9 +820,13 @@ static int apply_disk_cache_limit_percentage(RedisModuleCtx *ctx, void *privdata
                                              RedisModuleString **err) {
   REDISMODULE_NOT_USED(ctx);
   REDISMODULE_NOT_USED(privdata);
-  if (!SearchDisk_ApplyCacheLimitPercentage()) {
-    *err =
-        RedisModule_CreateStringPrintf(NULL, "Failed to apply search-disk-cache-limit-percentage");
+  if (!SearchDisk_IsInitialized()) {
+    return REDISMODULE_OK;
+  }
+  const char *reason = NULL;
+  if (!SearchDisk_UpdateCacheLimitPercentage(&reason)) {
+    *err = RedisModule_CreateStringPrintf(NULL, "Cannot set search-disk-cache-limit-percentage: %s",
+                                          reason);
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
