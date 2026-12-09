@@ -3,9 +3,9 @@ name: Common Flow for standalone Rust test runs
 # Documentation: https://redislabs.atlassian.net/wiki/spaces/DX/pages/3967844669/RediSearch+CI+refactor
 #
 # Reusable workflow that runs the Rust workspace's tests under a checking tool
-# that compiles the tests itself, so the nextest-archive workflow doesn't apply
-# — every run is a fresh cargo compile. Decoupled from the build/artifact
-# pipeline entirely so it doesn't gate any other test job.
+# that compiles the tests itself — every run is a fresh cargo compile.
+# Decoupled from the build/artifact pipeline entirely so it doesn't gate any
+# other test job.
 #
 # - miri: interprets the tests' MIR to catch undefined behavior.
 # - valgrind: runs the natively compiled tests, with build.sh's default

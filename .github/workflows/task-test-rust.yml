@@ -1,0 +1,264 @@
+name: Common Flow for Rust Tests
+
+# Documentation: https://redislabs.atlassian.net/wiki/spaces/DX/pages/3967844669/RediSearch+CI+refactor
+#
+# Reusable workflow that builds and runs the Rust workspace's tests with
+# `make rust-tests`. It compiles everything it needs itself (the C side for
+# libredisearch_all.a, then the Rust test binaries), so it depends on nothing
+# from `task-build.yml`. Callers should start it alongside the module build:
+# compiling the Rust tests dominates the job, and shipping the compiled tests
+# to another job as an artifact costs more than compiling them here.
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: 'Platform name (e.g., ubuntu:noble, macos-15); keys the Rust cache.'
+        type: string
+        required: true
+      architecture:
+        description: 'Architecture (x86_64, aarch64); keys the Rust cache.'
+        type: string
+        required: true
+      san:
+        type: string
+      coverage:
+        type: boolean
+        default: false
+      test-timeout:
+        type: number
+        default: 120
+      fail-fast:
+        type: boolean
+        default: false
+        description: "If true, the workflow will terminate as soon as one test step fails."
+      # Resolved platform config — produced by task-get-config.yml at the
+      # pipeline level so this workflow doesn't redo it. Caller must supply.
+      name:
+        type: string
+        default: ''
+      container:
+        type: string
+        default: ''
+      env:
+        type: string
+        default: ''
+      install-mode:
+        type: string
+        default: ''
+      setup-script:
+        type: string
+        default: ''
+      post-setup-script:
+        type: string
+        default: ''
+      # Prebuilt container image (task-build-cached-container.yml outputs).
+      image:
+        type: string
+        default: ''
+      image-built:
+        description: "'true' when the prebuilt image is available; falls back to inputs.container otherwise."
+        type: string
+        default: 'false'
+
+env:
+  COV: ${{ inputs.coverage && 1 || 0 }}
+  RUST_BACKTRACE: "full"
+  RUSTFLAGS: "-Dwarnings"
+  BUILD_INTEL_SVS_OPT: "yes"
+  SETUP_RETRY_LOOP: |
+    SUCCESS=0
+    for i in 1 2 3 4 5; do
+      echo "Attempt $i of 5"
+      if {0}; then
+        echo "Setup succeeded"
+        SUCCESS=1
+        break
+      fi
+      if [ $i -lt 5 ]; then
+        echo "Setup failed, retrying in 30 seconds..."
+        sleep 30
+      fi
+    done
+    [ $SUCCESS -eq 1 ] || exit 1
+
+jobs:
+  common-flow:
+    name: Rust tests on ${{ inputs.name }}
+    # Coverage lands on the Intel instance type so the Intel-only SVS code paths
+    # (LVQ, LeanVec) are exercised; see "Require an Intel CPU" in task-test.yml.
+    runs-on: ${{ (inputs.coverage && endsWith(inputs.env, '-u-x64-medium') && fromJSON(format('["{0}","ghr-ec2-instance-type:m6i.xlarge"]', inputs.env))) || inputs.env || vars.RUNS_ON || 'ubuntu-latest' }}
+    # Runner-local env is unavailable while GitHub creates the job container.
+    # Use the resolved runner label as the pre-container signal for GitHub-hosted
+    # mounts; runner-local env is not available yet.
+    container: ${{
+      inputs.container
+        && fromJSON(
+          format('{{"image":"{0}","options":"--user root {1} {2}"}}',
+            inputs.image-built == 'true' && inputs.image || inputs.container,
+            startsWith(inputs.container, 'alpine:') && (startsWith(inputs.env || vars.RUNS_ON || 'ubuntu-latest', 'ubuntu') && '-v /opt:/opt:rw,rshared -v /opt:/__e/node20:ro,rshared -v /opt:/__e/node24:ro,rshared' || '-v /opt/gha-alpine-node:/opt:rw -v /opt/gha-alpine-node:/__e/node20:ro -v /opt/gha-alpine-node:/__e/node24:ro') || '',
+            startsWith(inputs.env || vars.RUNS_ON || 'ubuntu-latest', 'ubuntu') && '-v /usr/share/dotnet:/host/usr/share/dotnet -v /usr/local/lib/android:/host/usr/local/lib/android -v /opt/ghc:/host/opt/ghc -v /opt/hostedtoolcache:/host/opt/hostedtoolcache' || '')
+        )
+      || null }}
+
+    permissions:
+      contents: read  # actions/checkout
+      id-token: write # OIDC role assumption for sccache S3
+      packages: read  # pull container image from GHCR
+      actions: write  # Swatinem/rust-cache read/write of GH cache
+
+    env:
+      IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+
+    defaults:
+      run:
+        shell: bash -l -eo pipefail {0}
+    steps:
+      - name: Install bash
+        if: startsWith(inputs.container, 'alpine:')
+        shell: sh -l -eo pipefail {0}
+        run: ${{ format(env.SETUP_RETRY_LOOP, 'apk add bash') }}
+
+      - name: Setup Dependencies
+        if: inputs.image-built != 'true' && inputs.setup-script
+        env:
+          SETUP_SCRIPT: ${{ inputs.setup-script }}
+        uses: redislabsdev/redisearch-ci-common/.github/actions/retry-command@v1
+        with:
+          command: eval "$SETUP_SCRIPT"
+
+      - name: Post-setup
+        if: inputs.post-setup-script
+        env:
+          POST_SETUP_SCRIPT: ${{ inputs.post-setup-script }}
+        run: eval "$POST_SETUP_SCRIPT"
+
+      - name: Full checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: recursive
+
+      - name: Free up disk space
+        uses: ./.github/actions/github-hosted-runner-cleanup
+      - name: Fix HOME Directory
+        if: ${{ inputs.image-built == 'true' && inputs.container }}
+        shell: bash
+        run: |
+          h=$(getent passwd "$(id -un)" | cut -d: -f6)
+          if [ "$h" = "$HOME" ]; then
+            echo "HOME fine: $HOME"
+            exit 0
+          fi
+          echo "HOME=$HOME was broken. Setting it to $h"
+          ls -ld "$HOME"
+          ls -ld "$h"
+          echo "USER: $USER"
+          echo "id: $(id)"
+          echo "HOME=$h" >> "$GITHUB_ENV"
+
+      - name: Configure Tracebit canary credentials
+        uses: ./.github/actions/tracebit-container
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+
+      # sccache keeps the C build that produces libredisearch_all.a fast. The
+      # Rust cache uses its own prefix: this job's target dir holds the test
+      # binaries, unlike the module build's.
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          install-mode: ${{ inputs.install-mode }}
+          image-built: ${{ inputs.image-built }}
+          is-fork-pr: ${{ env.IS_FORK_PR }}
+          san: ${{ inputs.san }}
+          setup-sccache: 'true'
+          sccache-aws-role: ${{ vars.SCCACHE_AWS_ROLE_TO_ASSUME }}
+          sccache-s3-bucket: ${{ vars.SCCACHE_S3_BUCKET }}
+          sccache-s3-region: ${{ vars.SCCACHE_S3_REGION }}
+          sccache-s3-key-prefix: ${{ vars.SCCACHE_S3_KEY_PREFIX }}
+          install-script: 'true'
+          rust-cache: 'true'
+          rust-cache-prefix-key: v2-rust-tests
+          rust-cache-key: ${{ inputs.platform }}-${{ inputs.architecture }}-${{ inputs.san }}-${{ inputs.coverage && 'cov' || '' }}
+          rust-test-deps: 'true'
+          github-token: ${{ github.token }}
+          sanitizer-setup: 'true'
+
+      - name: Set Artifact Names
+        # Used by failure-path log upload below.
+        id: artifact-names
+        env:
+          SAN_LABEL: ${{ inputs.san == 'address' && 'sanitizer' || '' }}
+          COV_LABEL: ${{ inputs.coverage && 'coverage test' || '' }}
+          PLATFORM: ${{ inputs.container || inputs.env }}
+          ARCH: ${{ runner.arch }}
+        run: |
+          UNIQUE_ID="$RANDOM$RANDOM"
+          ARTIFACT_NAME=$(echo "${SAN_LABEL} ${COV_LABEL} ${PLATFORM} ${ARCH} rust unit - ${UNIQUE_ID}" | \
+                       sed -e 's/[":\/\\<>\|*?]/_/g' -e 's/__*/_/g' -e 's/^_//' -e 's/_$//')
+          echo "Artifact name: ${ARTIFACT_NAME}"
+          echo "name=${ARTIFACT_NAME}" >> $GITHUB_OUTPUT
+
+      - name: Rust tests
+        # Builds the module and C/C++ test binaries (including
+        # libredisearch_all.a, which the FFI test crates link against), then
+        # compiles and runs the Rust tests.
+        # Coverage runs them through a local nextest archive rather than
+        # `make rust-tests`: build.sh only measures coverage with nextest (and
+        # its `coverage` profile's retries and hang detector) when running from
+        # an archive. Plain `make rust-tests` uses `cargo llvm-cov test`.
+        timeout-minutes: ${{ fromJSON(inputs.test-timeout) }}
+        id: rust_unit_tests
+        continue-on-error: ${{ !inputs.fail-fast }}
+        env:
+          SAN: ${{ inputs.san }}
+          LOG: 1
+          CLEAR_LOGS: 0
+          ENABLE_ASSERT: 1
+          # Header freshness is enforced only in the lint job; don't regenerate here.
+          REDISEARCH_GENERATE_HEADERS: "0"
+          RUST_TEST_ARCHIVE_PATH: ${{ github.workspace }}/nextest-archive.tar.zst
+        run: |
+          if [[ "$COV" == "1" ]]; then
+            make archive-rust-tests
+            SKIP_BUILD=1 make rust-tests-from-archive
+          else
+            make rust-tests
+          fi
+
+      - name: Show sccache stats
+        if: always()
+        run: ${SCCACHE_PATH:-sccache} --show-stats || true
+
+      - name: Upload Test Logs (failure)
+        if: failure() || steps.rust_unit_tests.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Unit Test Logs ${{ steps.artifact-names.outputs.name }}
+          path: tests/**/logs/*.log*
+          if-no-files-found: ignore
+
+      - name: Fail flow if tests failed
+        if: failure() || steps.rust_unit_tests.outcome == 'failure'
+        run: |
+          echo "Rust tests: ${{ steps.rust_unit_tests.outcome }}"
+          exit 1
+
+      - name: Summarize branch coverage
+        if: inputs.coverage
+        run: |
+          python3 .github/scripts/coverage_summary.py \
+            --cobertura "Rust unit" bin/rust_cov.xml
+
+      - name: Import Codecov GPG public key
+        if: inputs.coverage
+        run: gpg --import .github/codecov_gpg.pub
+      - name: Upload Rust unit coverage
+        if: inputs.coverage
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2 NOSONAR
+        with:
+          files: bin/rust_cov.xml
+          disable_search: true
+          flags: unit
+          fail_ci_if_error: ${{ env.IS_FORK_PR != 'true' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
