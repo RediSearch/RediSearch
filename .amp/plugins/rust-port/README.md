@@ -80,7 +80,16 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    floor withdraws the refusal from waiving.
 2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
    are reported together, stopping before the next group if any failed. Bench runs alone, last;
-   then every fixed finding's reproduction.
+   then every fixed finding's reproduction. A maintainer who accepts a benchmark slowdown, say to
+   judge it with macro benchmarks instead, has an operator run **rust-port: Waive a benchmark
+   regression** in the worker's thread. It offers the latest claim of a stage that failed only
+   because a bench check measured Rust too slow, never a bench that crashed or measured
+   incompletely, and records the reason given. Claiming that exact revision again runs every
+   check; that bench command's slowdown stays a failure in the evidence, its finding closes as
+   `waived`, not `passed`, and the cited tests, reproductions, reviewers and admission go on as
+   usual. Reviewers and the PR are told it failed and why it was waived. A waiver covers one
+   revision and one bench command: any other failure still holds the claim back, and a fix in
+   a new revision, even a rebase, needs another.
 3. **Reviewers**, if all passed: one thread per role for the whole job, including the plan and
    its amendments. Threads rotate near 200k context tokens with their role's open and closed
    findings. A finding blocks only if its failing test fails, its deletion keeps the tests
