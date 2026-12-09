@@ -13,14 +13,16 @@
 use std::{ffi::CStr, ptr::NonNull};
 
 use ffi::{
-    QueryAST, QueryError, QueryEvalCtx, QueryIterator, RSSearchOptions, RedisSearchCtx,
+    QOptimizer, QueryAST, QueryError, QueryEvalCtx, RSQueryNode, RSSearchOptions, RedisSearchCtx,
     ResultProcessor,
 };
+use inverted_index::NumericFilter;
+use query_error::{QueryErrorCode, opaque::OpaqueQueryError};
 use query_eval::{
-    Config, DocIdCoverage, QueryEvalContext, QueryIteratorTree, QueryNodeMut,
-    scorers::BuiltInScorer,
+    Config, DocIdCoverage, IteratorOptimization, NumericSortBy, QueryEvalContext,
+    QueryIteratorTree, QueryNodeMut, QueryNodeRef, Strategy, scorers::BuiltInScorer,
 };
-use rqe_iterators::{IteratorsConfig, c2rust::CRQEIterator};
+use rqe_iterators::IteratorsConfig;
 use slots_tracker::SlotRangeArray;
 
 /// Snapshot the evaluator's configuration.
@@ -62,7 +64,7 @@ fn eval_config(iterators: &IteratorsConfig) -> Config {
 /// # Safety
 ///
 /// 1. `qast` must be a non-null pointer to a valid [`QueryAST`] whose `root` is
-///    a valid [`RSQueryNode`](ffi::RSQueryNode); it (and its
+///    a valid [`RSQueryNode`]; it (and its
 ///    `yieldRequests`/`config` fields) must stay valid and exclusively borrowed
 ///    for the duration of the call. The root's subtree must also satisfy
 ///    invariants (4), (5), and (6) of [`QueryNodeMut::new`], since evaluation
@@ -153,50 +155,6 @@ pub unsafe extern "C" fn QueryIteratorTree_Free(tree: Option<NonNull<QueryIterat
     }
 }
 
-/// Return the root iterator of `tree`, which the tree keeps owning.
-///
-/// It stops being the root once [`QueryIteratorTree_SetRoot`] or
-/// [`QueryIteratorTree_Profile`] replaces it.
-///
-/// # Safety
-///
-/// 1. `tree` must be a tree returned by [`QAST_Iterate`] that has not been
-///    released yet.
-#[unsafe(no_mangle)]
-pub const unsafe extern "C" fn QueryIteratorTree_Root(
-    tree: NonNull<QueryIteratorTree<'static>>,
-) -> NonNull<QueryIterator> {
-    // SAFETY: `tree` points to a live tree (precondition 1).
-    unsafe { tree.as_ref() }.root_ptr()
-}
-
-/// Replace the root iterator of `tree` with `root`, as
-/// [`QueryIteratorTree::replace_root`] does.
-///
-/// The previous root is not freed: `root` must take ownership of it, typically
-/// as a child, or it leaks.
-///
-/// # Safety
-///
-/// 1. `tree` must be a tree returned by [`QAST_Iterate`] that has not been
-///    released yet.
-/// 2. `tree` must not be accessed through any other pointer, from this or
-///    another thread, for the duration of the call.
-/// 3. `root` must satisfy the safety invariants of
-///    [`CRQEIterator::new`](rqe_iterators::c2rust::CRQEIterator::new).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn QueryIteratorTree_SetRoot(
-    mut tree: NonNull<QueryIteratorTree<'static>>,
-    root: NonNull<QueryIterator>,
-) {
-    // SAFETY: `tree` points to a live tree (precondition 1), not aliased for
-    // the call (precondition 2).
-    let tree = unsafe { tree.as_mut() };
-    // SAFETY: `root` satisfies the `CRQEIterator::new` invariants (precondition 3).
-    let root = unsafe { CRQEIterator::new(root) };
-    let _ = tree.replace_root(root);
-}
-
 /// Profile `tree` in place, via [`QueryIteratorTree::into_profiled`].
 ///
 /// # Safety
@@ -261,4 +219,115 @@ pub unsafe extern "C" fn QueryIteratorTree_IntoResultProcessor(
         )
     };
     NonNull::new(rp).expect("the query iterator result processor must not be NULL")
+}
+
+/// Rewrite `tree` for the strategy `optimizer` picked from the parsed query,
+/// via [`QueryIteratorTree::optimize`].
+///
+/// Records the strategy it settles on in `optimizer`. Returns `false`, with
+/// `status` set and the tree unchanged, when the rewrite fails.
+///
+/// # Safety
+///
+/// 1. `tree` must be a tree returned by [`QAST_Iterate`], not released or
+///    profiled yet, built from the query tree under `ast_root`, and not
+///    accessed through any other pointer for the duration of the call.
+/// 2. `optimizer` must point to a [valid] [`QOptimizer`] filled in from the
+///    parsed query, not accessed through any other pointer for the duration of
+///    the call. With a sort field, its `fieldName` is a valid NUL-terminated
+///    string and its `nf` is null or [valid].
+/// 3. `ast_root` must point to a [valid] query node.
+/// 4. `sctx` must be the search context `tree` was built with, satisfying
+///    preconditions 1, 2 and 4 of [`QueryIteratorTree::optimize`].
+/// 5. `status` must point to a [valid] [`QueryError`](query_error::QueryError),
+///    not accessed through any other pointer for the duration of the call.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn QueryIteratorTree_Optimize(
+    mut tree: NonNull<QueryIteratorTree<'static>>,
+    mut optimizer: NonNull<QOptimizer>,
+    ast_root: NonNull<RSQueryNode>,
+    sctx: NonNull<RedisSearchCtx>,
+    status: NonNull<OpaqueQueryError>,
+) -> bool {
+    // SAFETY: `tree` points to a live tree, not aliased for the call (precondition 1).
+    let tree = unsafe { tree.as_mut() };
+    // SAFETY: `optimizer` is valid and not aliased for the call (precondition 2).
+    let optimizer = unsafe { optimizer.as_mut() };
+    // SAFETY: `ast_root` points to a valid query node (precondition 3).
+    let ast_root = unsafe { QueryNodeRef::new(ast_root) };
+
+    // SAFETY: precondition 2.
+    let strategy = unsafe { strategy_from_c(optimizer) };
+    let optimization = IteratorOptimization {
+        strategy,
+        limit: optimizer.limit,
+    };
+
+    // SAFETY: 1., 2. and 4. by precondition 4. 3. by precondition 1.
+    match unsafe { tree.optimize(&optimization, &ast_root, sctx) } {
+        Ok(strategy) => {
+            optimizer.type_ = strategy_to_c(strategy);
+            true
+        }
+        Err(err) => {
+            // SAFETY: precondition 5.
+            let status = unsafe { query_error::QueryError::from_opaque_mut_ptr(status.as_ptr()) }
+                .expect("status is non-null");
+            status.set_error(QueryErrorCode::Limit, &err.to_string());
+            false
+        }
+    }
+}
+
+/// The [`Strategy`] `optimizer` picked, borrowing its sort field.
+///
+/// # Panics
+///
+/// Panics on an optimization type no parsed query is given, and on a numeric
+/// sort strategy without a sort field.
+///
+/// # Safety
+///
+/// 1. When `optimizer` has a sort field, its `fieldName` is a valid
+///    NUL-terminated string and its `nf`, if non-null, a valid numeric filter,
+///    both outliving `'query`.
+unsafe fn strategy_from_c<'query>(optimizer: &'query QOptimizer) -> Strategy<'query> {
+    let sort_by = || {
+        assert!(
+            !optimizer.field.is_null(),
+            "a numeric sort strategy has a numeric sort field"
+        );
+        // SAFETY: with a sort field, `fieldName` is a valid NUL-terminated
+        // string outliving `'query` (1.).
+        let field_name = unsafe { CStr::from_ptr(optimizer.fieldName) };
+        // SAFETY: `nf` is null or a valid numeric filter outliving `'query`
+        // (1.), and `ffi::NumericFilter` is generated from `NumericFilter`.
+        let range = unsafe { optimizer.nf.cast::<NumericFilter>().as_ref() };
+        NumericSortBy {
+            field_name: field_name.to_bytes(),
+            ascending: optimizer.asc,
+            range,
+        }
+    };
+    match optimizer.type_ {
+        ffi::Q_Optimize_Type_Q_OPT_NONE => Strategy::None,
+        ffi::Q_Optimize_Type_Q_OPT_UNDECIDED => Strategy::Undecided(sort_by()),
+        ffi::Q_Optimize_Type_Q_OPT_PARTIAL_RANGE => Strategy::PartialRange(sort_by()),
+        ffi::Q_Optimize_Type_Q_OPT_NO_SORTER => Strategy::NoSorter,
+        ffi::Q_Optimize_Type_Q_OPT_HYBRID => Strategy::Hybrid(sort_by()),
+        other => panic!("unexpected optimization type {other}"),
+    }
+}
+
+/// The C optimization type for a [`Strategy`].
+const fn strategy_to_c(strategy: Strategy) -> ffi::Q_Optimize_Type {
+    match strategy {
+        Strategy::None => ffi::Q_Optimize_Type_Q_OPT_NONE,
+        Strategy::Undecided(_) => ffi::Q_Optimize_Type_Q_OPT_UNDECIDED,
+        Strategy::PartialRange(_) => ffi::Q_Optimize_Type_Q_OPT_PARTIAL_RANGE,
+        Strategy::NoSorter => ffi::Q_Optimize_Type_Q_OPT_NO_SORTER,
+        Strategy::Hybrid(_) => ffi::Q_Optimize_Type_Q_OPT_HYBRID,
+    }
 }

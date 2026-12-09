@@ -100,7 +100,6 @@ file(GLOB SOURCES CONFIGURE_DEPENDS
 
     "${root}/deps/cndict/cndict_data.c"
     "${root}/deps/libnu/*.c"
-    "${root}/deps/miniz/*.c"
     "${root}/deps/fast_float/*.c"
     "${root}/deps/thpool/*.c")
 

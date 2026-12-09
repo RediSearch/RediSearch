@@ -78,6 +78,11 @@ export interface Forge {
     posted: number[];
     head: string;
   }): Promise<{ findings: NewFinding[]; pending: boolean }>;
+  /**
+   * PR `number`'s head now, or the head it merged and the commit that brought it into its base,
+   * which a squash or rebase makes a new one.
+   */
+  pull(number: number): Promise<{ head: string; merged?: string }>;
   /** Replies to a review thread's first comment; the reply's ID. */
   replyToComment(pr: number, comment: number, body: string): Promise<number>;
   resolveThread(thread: string): Promise<void>;
@@ -141,8 +146,15 @@ export interface Profile<X = {}> {
   isTestCommand(command: string): boolean;
   judges: Record<string, Judge<X>>;
   reviewers: Reviewer[];
-  /** What the plan gets wrong about the repository at `base`, once it is well formed. */
-  checkPlan?(plan: Plan<X>, o: { root: string; vcs: Vcs; base: string }): Promise<string[]>;
+  /**
+   * What the plan gets wrong about the repository at `base`, once it is well formed. `recorded` is
+   * the plan an amendment replaces, absent for a new plan, so rules added after a job was planned
+   * can spare what the amendment leaves unchanged.
+   */
+  checkPlan?(
+    plan: Plan<X>,
+    o: { root: string; vcs: Vcs; base: string; recorded?: Plan<X> },
+  ): Promise<string[]>;
   /** What else rejects a claim before anything runs. */
   checkClaim?(o: {
     root: string;

@@ -72,11 +72,12 @@ void SearchDisk_UpdateLogObfuscation();
 // Basic API wrappers
 
 /**
- * @brief Return whether one more disk index fits the configured write-buffer budget and the
- * search-disk-max-open-files cap.
+ * @brief Return whether one more disk index fits the write-buffer budget and the open-files
+ * reservation.
  *
- * Applies only to new index creation. On success, charges the FD cap immediately; call
- * SearchDisk_ReleaseCreateFailure if the index does not end up opening.
+ * Applies only to new index creation. On success, charges the index against the open-files
+ * reservation immediately; call SearchDisk_ReleaseCreateFailure if the index does not end up
+ * opening.
  *
  * @param status Receives the reason creation was rejected.
  */
@@ -394,6 +395,9 @@ bool SearchDisk_GetDocumentLength(RedisSearchDiskIndexSpec *handle, t_docId docI
  *              (MUST NOT be NULL; RS_ASSERT)
  */
 DiskGCRunResult SearchDisk_RunGC(RedisSearchDiskIndexSpec *index, DiskGCRunStats *stats);
+
+/** See IndexDiskAPI.gcL0Pressure. */
+bool SearchDisk_GCL0Pressure(RedisSearchDiskIndexSpec *index);
 
 /**
  * @brief Create an IndexIterator for a term in the inverted index
