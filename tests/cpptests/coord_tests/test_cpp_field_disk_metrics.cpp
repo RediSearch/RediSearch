@@ -306,13 +306,15 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextOverheadAndColumnFamilyResources
             output.end());
 }
 
-TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
-  auto shardReply = [](long long memtable, long long storage) {
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
+  auto shardReply = [](const char *overhead, long long memtable, long long storage) {
     Resp r;
-    r.arr(2)
+    r.arr(4)
+        .str("tag_overhead_sz_mb")
+        .str(overhead)
         .str("column_families")
         .arr(2)
-        .str("missing")
+        .str("tag")
         .arr(4)
         .str("memtable_bytes")
         .integer(memtable)
@@ -320,20 +322,51 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsMissingColumnFamilyResources) {
         .integer(storage);
     return parseReply(r.s);
   };
-  const auto output = reduceInfoReplies({shardReply(20, 1000), shardReply(50, 4000)});
+  const auto output = reduceInfoReplies({shardReply("0.25", 20, 1000), shardReply("0.5", 50, 4000)});
 
-  const std::vector<std::string> expected = {"string:column_families",
-                                             "map:postponed",
-                                             "string:missing",
-                                             "map:postponed",
-                                             "string:memtable_bytes",
-                                             "integer:70",
-                                             "string:storage_bytes",
-                                             "integer:5000",
-                                             "setmap:2",
-                                             "setmap:1"};
-  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+  const std::vector<std::string> overhead = {"string:tag_overhead_sz_mb", "double:0.750000"};
+  EXPECT_NE(std::search(output.begin(), output.end(), overhead.begin(), overhead.end()),
             output.end());
+
+  const std::vector<std::string> resources = {
+      "string:column_families", "map:postponed", "string:tag", "map:postponed",
+      "string:memtable_bytes", "integer:70", "string:storage_bytes", "integer:5000",
+      "setmap:2", "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
+            output.end());
+}
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsStorageColumnFamilyResources) {
+  for (const char *group : {"missing", "numeric", "geo"}) {
+    SCOPED_TRACE(group);
+    auto shardReply = [group](long long memtable, long long storage) {
+      Resp r;
+      r.arr(2)
+          .str("column_families")
+          .arr(2)
+          .str(group)
+          .arr(4)
+          .str("memtable_bytes")
+          .integer(memtable)
+          .str("storage_bytes")
+          .integer(storage);
+      return parseReply(r.s);
+    };
+    const auto output = reduceInfoReplies({shardReply(20, 1000), shardReply(50, 4000)});
+
+    const std::vector<std::string> expected = {"string:column_families",
+                                               "map:postponed",
+                                               std::string("string:") + group,
+                                               "map:postponed",
+                                               "string:memtable_bytes",
+                                               "integer:70",
+                                               "string:storage_bytes",
+                                               "integer:5000",
+                                               "setmap:2",
+                                               "setmap:1"};
+    EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+              output.end());
+  }
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamilyResources) {

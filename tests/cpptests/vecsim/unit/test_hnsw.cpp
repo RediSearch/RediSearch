@@ -1365,6 +1365,20 @@ TYPED_TEST(HNSWTest, hnsw_resolve_epsilon_runtime_params) {
                                         QUERY_TYPE_RANGE, nullptr),
               VecSim_OK);
     ASSERT_FLOAT_EQ(qparams.hnswRuntimeParams.epsilon, 0.001);
+    const char epsilon_with_trailing_digit[] = "0.19";
+    rparams[0].value = epsilon_with_trailing_digit;
+    rparams[0].valLen = 3;
+    ASSERT_EQ(VecSimIndex_ResolveParams(index, rparams.data(), rparams.size(), &qparams,
+                                        QUERY_TYPE_RANGE, nullptr),
+              VecSim_OK);
+    ASSERT_DOUBLE_EQ(qparams.hnswRuntimeParams.epsilon, 0.1);
+
+    const char hexadecimal_epsilon[] = "0x1p-1";
+    rparams[0].value = hexadecimal_epsilon;
+    rparams[0].valLen = sizeof(hexadecimal_epsilon) - 1;
+    ASSERT_EQ(VecSimIndex_ResolveParams(index, rparams.data(), rparams.size(), &qparams,
+                                        QUERY_TYPE_RANGE, nullptr),
+              VecSimParamResolverErr_BadValue);
 
     rparams[0] = (VecSimRawParam){.name = "wrong_name",
                                   .nameLen = strlen("wrong_name"),

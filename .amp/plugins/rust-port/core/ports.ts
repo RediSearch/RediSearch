@@ -20,10 +20,14 @@ export type Stage = string;
 /** Where the worker and its reviewers run as threads. */
 export interface Host {
   threadUrl(thread: string): string;
+  /** Alerts the operator without feeding private measurements back to the worker. */
+  notify(message: string): Promise<void>;
   /** The name the worker calls an operation by. */
   toolName(operation: string): string;
   /** A read-only reviewer thread under the worker `parent`, told it is `role`. */
   startReviewer(o: { parent: string; labels: string[]; role: string }): Promise<string>;
+  /** Latest reviewer input context estimate, including cached tokens. */
+  reviewerTokens(thread: string): Promise<number>;
   sendMessage(thread: string, message: string): Promise<void>;
   /**
    * Sends `message` and waits for a validated tool submission. When it fails, times out or `signal` aborts, the
@@ -122,6 +126,8 @@ export interface Profile<X = {}> {
   /** The language ported from and to; the divergence fields are their lowercase names. */
   languages: { from: string; to: string };
   classify(path: string): 'build' | 'rule' | 'generated' | 'test' | 'source';
+  /** Original module files whose syntax determines the port's private size allowance. */
+  sizeSources(plan: Plan<X>): string[];
   /** The text outside the tests a source file holds, where its language puts tests there. */
   stripTests?(path: string, text: string): string | undefined;
   /** An added line that switches a test off. */
@@ -135,8 +141,15 @@ export interface Profile<X = {}> {
   isTestCommand(command: string): boolean;
   judges: Record<string, Judge<X>>;
   reviewers: Reviewer[];
-  /** What the plan gets wrong about the repository at `base`, once it is well formed. */
-  checkPlan?(plan: Plan<X>, o: { root: string; vcs: Vcs; base: string }): Promise<string[]>;
+  /**
+   * What the plan gets wrong about the repository at `base`, once it is well formed. `recorded` is
+   * the plan an amendment replaces, absent for a new plan, so rules added after a job was planned
+   * can spare what the amendment leaves unchanged.
+   */
+  checkPlan?(
+    plan: Plan<X>,
+    o: { root: string; vcs: Vcs; base: string; recorded?: Plan<X> },
+  ): Promise<string[]>;
   /** What else rejects a claim before anything runs. */
   checkClaim?(o: {
     root: string;

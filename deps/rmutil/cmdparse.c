@@ -4,6 +4,7 @@
  * the Server Side Public License v1 (SSPLv1).
  */
 
+#include "fast_float/fast_float_strtod.h"
 #include "cmdparse.h"
 #include "alloc.h"
 
@@ -493,8 +494,8 @@ static int parseInt(const char *arg, long long *val) {
 
 static int parseDouble(const char *arg, double *d) {
   char *e;
-  *d = strtod(arg, &e);
   errno = 0;
+  *d = fast_float_strtod(arg, &e);
 
   if ((errno == ERANGE && (*d == HUGE_VAL || *d == -HUGE_VAL)) || (errno != 0 && *d == 0) ||
       *e != '\0') {

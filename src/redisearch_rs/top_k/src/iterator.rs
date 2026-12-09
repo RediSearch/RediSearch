@@ -18,8 +18,8 @@ use ref_mode::{Active, Ref, Suspended};
 use rqe_core::DocId;
 use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
-    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome,
+    RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome, SkipToOutcome,
+    TypeErasedRQEIterator,
     boxed::{
         ResumeSlotOutcome, assert_layout_compatible, resume_child_slot_in_place,
         suspend_child_slot_in_place,
@@ -117,9 +117,9 @@ pub struct TopKMetrics {
 enum ChildCapture {
     /// The child's full record, so relevance scoring sees its term records.
     Full,
-    /// Only the child's yielded metrics (see
+    /// Only the child's yielded values (see
     /// [`with_trim_deep_results`](TopKIterator::with_trim_deep_results)).
-    Metrics,
+    YieldedValues,
     /// Nothing: the source builds every yielded result itself (see
     /// [`ScoreSource::yields_child_record`]).
     Nothing,
@@ -147,7 +147,7 @@ enum Phase {
 /// Parameterised over a [`Ref`] mode: [`TopKIterator`] is the [`Active`]
 /// instantiation that implements [`RQEIterator`], and
 /// `RawTopK<'query, Suspended, S, I::Suspended, O>` its suspended counterpart (see
-/// [`RQEIteratorBoxed::suspend`]).
+/// [`RQEIterator::suspend`]).
 ///
 /// # Invariants
 ///
@@ -158,7 +158,7 @@ enum Phase {
 ///    [`suspend_child_slot_in_place`]). Every other field has the *same* type in
 ///    both instantiations, and `Rf` is carried by the zero-sized `_marker`
 ///    alone. The `const` block below proves this for a representative
-///    instantiation, which is what lets [`suspend`](RQEIteratorBoxed::suspend)
+///    instantiation, which is what lets [`suspend`](RQEIterator::suspend)
 ///    and [`resume`](RQESuspendedIterator::resume) reinterpret the owning `Box`
 ///    in place rather than rebuilding it.
 /// 2. **The result buffers hold no index-backed payload.** `heap`, `results` and
@@ -166,11 +166,11 @@ enum Phase {
 ///    because the records parked in them borrow nothing from the index: they are
 ///    produced exclusively by `capture_child_record` (whose
 ///    [`to_owned`](RSIndexResult::to_owned) copies the offset bytes and
-///    deep-copies aggregate children), by `capture_child_metrics` (a
+///    deep-copies aggregate children), by `capture_child_yielded_values` (a
 ///    metric-only result), or by [`ScoreSource::build_result`], whose contract
 ///    obliges every source to return such a record. What survives is
 ///    the shared `RSQueryTerm`s and the query's `RLookupKey`-backed
-///    metrics — neither of which a mode transition weakens or
+///    yielded values — neither of which a mode transition weakens or
 ///    re-narrows. `carries_no_index_borrow` states the property in code;
 ///    because neither that trait contract nor the `&mut` handout from
 ///    [`current`](RQEIterator::current) can be enforced statically, it is
@@ -207,7 +207,7 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascend
     direct_batch: Option<S::Batch>,
     k: NonZeroUsize,
     /// When `true`, filtered modes skip deep-copying the child's rich result
-    /// subtree and yield its metrics with the source's score attached.
+    /// subtree and yield only its yielded values, with the source's score attached.
     /// Set when the downstream pipeline needs no rich results (no relevance
     /// scorer or highlighter that reads the child's term records).
     can_trim_deep_results: bool,
@@ -224,7 +224,7 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascend
     /// [`rewind`](RQEIterator::rewind). See invariant 4.
     source_stale: bool,
     /// The source's estimate capped by `k`, recorded by
-    /// [`suspend`](RQEIteratorBoxed::suspend) while the lock is still held, so
+    /// [`suspend`](RQEIterator::suspend) while the lock is still held, so
     /// the suspended [`num_estimated`](RQESuspendedIterator::num_estimated)
     /// never asks the source (invariant 4).
     suspended_estimate: usize,
@@ -237,7 +237,7 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascend
 
 /// Alias for an [`Active`] [`RawTopK`] — the only instantiation with an
 /// [`RQEIterator`] impl.
-pub type TopKIterator<'index, S, C = Box<dyn RQEIterator<'index> + 'index>, O = Ascending> =
+pub type TopKIterator<'index, S, C = TypeErasedRQEIterator<'index>, O = Ascending> =
     RawTopK<'index, Active<'index>, S, C, O>;
 
 /// Child-filter slot for [`RawTopK`].
@@ -368,7 +368,7 @@ const _: () = {
             RSIndexResult::build_virt().doc_id(doc_id).build()
         }
 
-        fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+        fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
         where
             Self: 'r,
         {
@@ -392,7 +392,7 @@ const _: () = {
     }
 
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawTopK<'static, Active<'static>, ProofSource, AChild>;
     type S = RawTopK<'static, Suspended, ProofSource, SChild>;
 
@@ -418,7 +418,7 @@ const _: () = {
 };
 
 impl<'index, S: ScoreSource + 'index, O: ScoreOrdering>
-    TopKIterator<'index, S, Box<dyn RQEIterator<'index> + 'index>, O>
+    TopKIterator<'index, S, TypeErasedRQEIterator<'index>, O>
 {
     /// Create a new unfiltered [`TopKIterator`] (no child filter).
     ///
@@ -488,9 +488,9 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// Set whether filtered modes may yield metric-only results.
     ///
     /// When `true`, the collection phase captures only each matching child's
-    /// yielded metrics instead of deep-copying its whole record, and the yield
+    /// yielded values instead of deep-copying its whole record, and the yield
     /// phase hands those back with the source's score attached via
-    /// [`ScoreSource::attach_score_metric`].
+    /// [`ScoreSource::attach_yielded_score`].
     /// Leave `false` (the default) whenever a downstream scorer or highlighter
     /// reads the child's term records.
     pub fn with_trim_deep_results(mut self, trim: bool) -> Self {
@@ -528,7 +528,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         if !self.source.yields_child_record() {
             ChildCapture::Nothing
         } else if self.can_trim_deep_results {
-            ChildCapture::Metrics
+            ChildCapture::YieldedValues
         } else {
             ChildCapture::Full
         }
@@ -804,12 +804,12 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
 
             // Filtered mode carries the child's captured data. Without trimming,
             // the stored record is the child's full subtree, kept so BM25 inputs
-            // survive; when trimming it holds only the child's yielded metrics.
+            // survive; when trimming it holds only the child's yielded values.
             // A source that builds its own result (e.g. numeric `SORTBY`) opts out
             // and takes the source-built path below.
             if self.child.is_some() && self.source.yields_child_record() {
                 if self.can_trim_deep_results {
-                    // Carry the child's captured metrics and attach our score
+                    // Carry the child's captured yielded values and attach our score
                     // last, so a lookup key shared with the child (e.g. nested
                     // KNN reusing an `AS` alias) keeps the outer vector score.
                     let mut result = match record {
@@ -820,14 +820,14 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                         continue;
                     }
                     self.last_doc_id = doc_id;
-                    // A carried record holds only the child's metrics, with a zeroed
+                    // A carried record holds only the child's yielded values, with a zeroed
                     // payload. The score is this record's own value, so it has to reach
                     // the payload too — that is what `ScoreSource::build_result` puts
                     // there, and what consumers reading the record numerically expect.
                     if let Some(value) = result.as_numeric_mut() {
                         *value = score;
                     }
-                    self.source.attach_score_metric(&mut result, score);
+                    self.source.attach_yielded_score(&mut result, score);
                     self.current = Some(result);
                     return Ok(self.current.as_mut());
                 }
@@ -844,7 +844,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     continue;
                 }
                 self.last_doc_id = doc_id;
-                self.source.attach_score_metric(&mut record, score);
+                self.source.attach_yielded_score(&mut record, score);
                 self.current = Some(record);
                 return Ok(self.current.as_mut());
             }
@@ -861,9 +861,69 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     }
 }
 
-impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreOrdering>
-    RQEIterator<'index> for TopKIterator<'index, S, C, O>
+impl<'index, S, C, O> RQEIterator<'index> for TopKIterator<'index, S, C, O>
+where
+    S: ScoreSource + TopKSourceProfile + 'index,
+    C: RQEIterator<'index> + 'index,
+    O: ScoreOrdering + 'index,
 {
+    type Suspended = RawTopK<'index, Suspended, S, C::Suspended, O>;
+
+    fn suspend(mut self: Box<Self>) -> Box<Self::Suspended> {
+        // The `const _` proof of invariant 1 covers only a representative
+        // instantiation; these fire at the generics actually used. The child
+        // check is not left to `suspend_child_slot_in_place` because an
+        // unfiltered top-k never calls it, yet `TopKChild<C>` still sizes with
+        // `C`.
+        const { assert_layout_compatible::<Self, Self::Suspended>() };
+        const { assert_layout_compatible::<C, C::Suspended>() };
+
+        // The source is the one part of us the `Ref` split does not describe: it
+        // is carried across identically, so anything index-backed inside it
+        // would outlive the read guard it was made under. Hand it the chance to
+        // let go before the lock drops.
+        self.suspended_estimate = self.k.get().min(self.source.num_estimated());
+        self.source.release_index_handles();
+
+        // Nothing else is touched: the yield position (`phase`, `results`,
+        // `yield_pos`, `direct_batch`) is what `resume` must preserve, and the
+        // buffered records carry no index-backed payload (invariant 2), so they
+        // survive the lock release untouched.
+        // Weakening a borrow is sound whatever the buffers hold, so this is an
+        // early warning, not a guard: the release-mode guarantee is the same
+        // check at the resume boundary, which is where the borrows are
+        // re-narrowed and where a violation would actually be unsound.
+        debug_assert!(
+            self.buffers_carry_no_index_borrows(),
+            "a record parked for yielding borrows index data, or the heap \
+             survived collection (invariants 2/3): it cannot survive the lock \
+             release this suspend is preparing for",
+        );
+
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
+        // initialised, exclusively owned), so `&raw mut` can form a pointer to
+        // the child slot without creating a reference to the whole value.
+        let child_slot = unsafe { &raw mut (*raw).child };
+        // SAFETY: `child_slot` is valid and exclusively owned, so `&mut` is a
+        // sound unique borrow of the slot.
+        if let Some(child) = unsafe { &mut *child_slot }.as_mut() {
+            // Route the transition through the trait: a dyn-erased child swaps
+            // its vtable, which a byte reinterpretation of the slot would not.
+            //
+            // SAFETY: `child` is a valid, exclusively-owned `C`; the helper
+            // leaves the slot holding a valid `C::Suspended`.
+            unsafe { suspend_child_slot_in_place(NonNull::from(child)) };
+        }
+        // SAFETY: the child slot (if occupied) now holds `C::Suspended` and
+        // `TopKChild::Absent` is `C`-free, so the allocation is a valid
+        // `RawTopK<'index, Suspended, S, C::Suspended, O>` — layout-identical to the
+        // active form by invariant 1, checked for this instantiation by the
+        // `const` assertions at the top of this function. `Box::from_raw` reuses
+        // the same allocation, so every interior address survives the cycle.
+        unsafe { Box::from_raw(raw.cast::<RawTopK<'index, Suspended, S, C::Suspended, O>>()) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         // Every yield path — filtered (stored record) and unfiltered (source-built)
@@ -957,77 +1017,11 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     }
 }
 
-impl<
-    'index,
-    S: ScoreSource + TopKSourceProfile + 'index,
-    I: RQEIteratorBoxed<'index>,
-    O: ScoreOrdering + 'index,
-> RQEIteratorBoxed<'index> for TopKIterator<'index, S, I, O>
-{
-    type Suspended = RawTopK<'index, Suspended, S, I::Suspended, O>;
-
-    fn suspend(mut self: Box<Self>) -> Box<Self::Suspended> {
-        // The `const _` proof of invariant 1 covers only a representative
-        // instantiation; these fire at the generics actually used. The child
-        // check is not left to `suspend_child_slot_in_place` because an
-        // unfiltered top-k never calls it, yet `TopKChild<I>` still sizes with
-        // `I`.
-        const { assert_layout_compatible::<Self, Self::Suspended>() };
-        const { assert_layout_compatible::<I, I::Suspended>() };
-
-        // The source is the one part of us the `Ref` split does not describe: it
-        // is carried across identically, so anything index-backed inside it
-        // would outlive the read guard it was made under. Hand it the chance to
-        // let go before the lock drops.
-        self.suspended_estimate = self.k.get().min(self.source.num_estimated());
-        self.source.release_index_handles();
-
-        // Nothing else is touched: the yield position (`phase`, `results`,
-        // `yield_pos`, `direct_batch`) is what `resume` must preserve, and the
-        // buffered records carry no index-backed payload (invariant 2), so they
-        // survive the lock release untouched.
-        // Weakening a borrow is sound whatever the buffers hold, so this is an
-        // early warning, not a guard: the release-mode guarantee is the same
-        // check at the resume boundary, which is where the borrows are
-        // re-narrowed and where a violation would actually be unsound.
-        debug_assert!(
-            self.buffers_carry_no_index_borrows(),
-            "a record parked for yielding borrows index data, or the heap \
-             survived collection (invariants 2/3): it cannot survive the lock \
-             release this suspend is preparing for",
-        );
-
-        let raw = Box::into_raw(self);
-        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
-        // initialised, exclusively owned), so `&raw mut` can form a pointer to
-        // the child slot without creating a reference to the whole value.
-        let child_slot = unsafe { &raw mut (*raw).child };
-        // SAFETY: `child_slot` is valid and exclusively owned, so `&mut` is a
-        // sound unique borrow of the slot.
-        if let Some(child) = unsafe { &mut *child_slot }.as_mut() {
-            // Route the transition through the trait: a dyn-erased child swaps
-            // its vtable, which a byte reinterpretation of the slot would not.
-            //
-            // SAFETY: `child` is a valid, exclusively-owned `I`; the helper
-            // leaves the slot holding a valid `I::Suspended`.
-            unsafe { suspend_child_slot_in_place(NonNull::from(child)) };
-        }
-        // SAFETY: the child slot (if occupied) now holds `I::Suspended` and
-        // `TopKChild::Absent` is `I`-free, so the allocation is a valid
-        // `RawTopK<'index, Suspended, S, I::Suspended, O>` — layout-identical to the
-        // active form by invariant 1, checked for this instantiation by the
-        // `const` assertions at the top of this function. `Box::from_raw` reuses
-        // the same allocation, so every interior address survives the cycle.
-        unsafe { Box::from_raw(raw.cast::<RawTopK<'index, Suspended, S, I::Suspended, O>>()) }
-    }
-}
-
-impl<
-    'query,
+impl<'query, S, IS, O> RQESuspendedIterator<'query> for RawTopK<'query, Suspended, S, IS, O>
+where
     S: ScoreSource + TopKSourceProfile + 'query,
     IS: RQESuspendedIterator<'query>,
     O: ScoreOrdering + 'query,
-> RQESuspendedIterator<'query> for RawTopK<'query, Suspended, S, IS, O>
 {
     type Resumed<'index>
         = RawTopK<'index, Active<'index>, S, IS::Resumed<'index>, O>
@@ -1231,7 +1225,7 @@ impl ChildCapture {
     fn apply<'index>(self, record: &RSIndexResult<'index>) -> Option<RSIndexResult<'index>> {
         match self {
             Self::Full => Some(capture_child_record(record)),
-            Self::Metrics => Some(capture_child_metrics(record)),
+            Self::YieldedValues => Some(capture_child_yielded_values(record)),
             Self::Nothing => None,
         }
     }
@@ -1253,19 +1247,19 @@ fn capture_child_record<'index>(record: &RSIndexResult<'index>) -> RSIndexResult
     record.to_owned()
 }
 
-/// Capture only the child's yielded metrics (e.g. `AS`-yielded vector
+/// Capture only the child's yielded values (e.g. `AS`-yielded vector
 /// distances) into a fresh metric-only result.
 ///
 /// Used on the trim path, where the child's deep scoring subtree is skipped but
-/// its yielded metrics remain explicit output/sort fields that must still be
-/// carried. Cloning copies each metric entry by value; the `RLookupKey`s they
+/// its yielded values remain explicit output/sort fields that must still be
+/// carried. Cloning copies each yielded value; the `RLookupKey`s they
 /// reference are owned by the query and stay valid for `'index`, so the copy
 /// outlives subsequent child reads.
-fn capture_child_metrics<'index>(record: &RSIndexResult<'index>) -> RSIndexResult<'index> {
+fn capture_child_yielded_values<'index>(record: &RSIndexResult<'index>) -> RSIndexResult<'index> {
     let mut owned = RSIndexResult::build_metric(0.0)
         .doc_id(record.doc_id)
         .build();
-    owned.metrics = record.metrics.clone();
+    owned.yielded_values = record.yielded_values.clone();
     owned
 }
 
@@ -1376,8 +1370,8 @@ impl<S: ScoreSource> Drop for AdhocScope<'_, S> {
 /// Source-side profile rendering. The blanket [`ProfilePrint`] impl below
 /// forwards [`TopKIterator`] profile output to the source.
 ///
-/// A suspended [`TopKIterator`] must print its profile too, so every source it
-/// is built over needs this.
+/// [`ProfilePrint`] is a supertrait of [`RQEIterator`], so every source a
+/// [`TopKIterator`] is built over needs this.
 pub trait TopKSourceProfile {
     /// Render this source's profile entry.
     ///
@@ -1428,7 +1422,7 @@ impl<'index, S: ScoreSource + TopKSourceProfile + 'index, O: ScoreOrdering + 'in
 
 #[cfg(test)]
 mod tests {
-    use index_result::{MetricsVec, RSOffsetSlice, RSQueryTerm};
+    use index_result::{RSOffsetSlice, RSQueryTerm, YieldedValues};
     use rqe_iterators::Empty;
     use rqe_iterators_test_utils::MockContext;
 
@@ -1508,7 +1502,7 @@ mod tests {
                 .build()
         }
 
-        fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+        fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
         where
             Self: 'r,
         {
@@ -1579,7 +1573,7 @@ mod tests {
             RSIndexResult::build_virt().doc_id(doc_id).build()
         }
 
-        fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+        fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
         where
             Self: 'r,
         {
@@ -1720,7 +1714,7 @@ mod tests {
     fn borrowed_aggregate_is_rejected() {
         let leaf = leaf_term_record();
         let mut union = RSIndexResult::build_union(1).doc_id(1).build();
-        union.push_borrowed(&leaf, MetricsVec::new());
+        union.push_borrowed(&leaf, YieldedValues::new());
 
         assert!(!carries_no_index_borrow(&union));
     }
@@ -1731,12 +1725,12 @@ mod tests {
         let virt = RSIndexResult::build_virt().doc_id(1).build();
 
         let mut term_union = RSIndexResult::build_union(1).doc_id(1).build();
-        term_union.push_borrowed(&leaf, MetricsVec::new());
+        term_union.push_borrowed(&leaf, YieldedValues::new());
         let term_union = term_union.to_owned();
         assert!(carries_no_index_borrow(&term_union));
 
         let mut virt_union = RSIndexResult::build_union(1).doc_id(1).build();
-        virt_union.push_borrowed(&virt, MetricsVec::new());
+        virt_union.push_borrowed(&virt, YieldedValues::new());
         let mut virt_union = virt_union.to_owned();
         assert!(carries_no_index_borrow(&virt_union));
 

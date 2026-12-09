@@ -14,11 +14,15 @@
 //! - `in_order`: Require terms to appear in order
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
-    composite::{FreeSuspendedShell, repush_borrowed_entries},
+    composite::{
+        FreeSuspendedShell, repush_borrowed_entries, scale_by_weight, summed_block_bound,
+        summed_max_score,
+    },
     profile_print::{ProfilePrint, ProfilePrintCtx},
+    score_bound::{self, BlockBound, MinCompetitiveScore},
 };
 
 use index_result::{RSIndexResult, RSResultKind, RawIndexResult};
@@ -47,7 +51,7 @@ use std::ptr::NonNull;
 ///    `#[repr(C)]` over a `Vec` of children and a [`RawIndexResult`], so
 ///    `RawIntersection<Active, I>` and `RawIntersection<Suspended, I::Suspended>`
 ///    are layout-identical given that each child `I` and its `I::Suspended` are.
-///    This is what lets [`suspend`](RQEIteratorBoxed::suspend) /
+///    This is what lets [`suspend`](RQEIterator::suspend) /
 ///    [`resume`](RQESuspendedIterator::resume) reuse the intersection's
 ///    allocation and its children buffer across the cycle.
 #[repr(C)]
@@ -80,7 +84,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawIntersection<'static, Active<'static>, AChild>;
     type S = RawIntersection<'static, Suspended, SChild>;
     assert!(offset_of!(A, children) == offset_of!(S, children));
@@ -385,6 +389,117 @@ where
         }
     }
 
+    /// Upper bound on the score of `target`, should every child match it, from what the children
+    /// already hold: a child on `target` contributes its own
+    /// [`current_max_score`](RQEIterator::current_max_score), one behind it the maximum of the
+    /// block it stands in, provided that block reaches `target`. A child whose block does not
+    /// reach `target`, or that reports none, makes the bound infinite. Scaled by
+    /// [`scale_by_weight`].
+    ///
+    /// `target` must be the furthest any child stands, as in
+    /// [`read_above_threshold`](Self::read_above_threshold).
+    fn target_bound(&self, target: DocId) -> f64 {
+        let sum: f64 = self
+            .children
+            .iter()
+            .map(|child| {
+                debug_assert!(
+                    child.last_doc_id() <= target,
+                    "no child stands past the alignment target",
+                );
+                if child.last_doc_id() == target {
+                    return child.current_max_score();
+                }
+                if let Some(block) = child.current_block_bound()
+                    && block.covers(target)
+                {
+                    block.max_score
+                } else {
+                    f64::INFINITY
+                }
+            })
+            .sum();
+        scale_by_weight(sum, self.result.weight)
+    }
+
+    /// Reads the next document that can reach `min_competitive_score`, as
+    /// [`read_with_threshold`](RQEIterator::read_with_threshold) does.
+    ///
+    /// Aligns the children as [`find_consensus`](Self::find_consensus) does, except that before
+    /// each step it runs two checks, each of which moves only the first child:
+    /// - The window from the alignment target up to the earliest end among the children's blocks:
+    ///   every document there that all children can match is bounded by the sum of their block
+    ///   bounds, so when that sum cannot reach the threshold the first child jumps past the window.
+    /// - The target itself, by [`target_bound`](Self::target_bound): when the children already on
+    ///   it and the blocks of the others cannot reach the threshold, the first child moves past it
+    ///   and the others are not moved onto it.
+    ///
+    /// An agreed document whose own bound cannot reach the threshold is dropped.
+    fn read_above_threshold(
+        &mut self,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<DocId>, RQEIteratorError> {
+        let Some(mut target) = self.read_from_first_child()? else {
+            return Ok(None);
+        };
+        loop {
+            // `target` is the furthest any child stands, so every child's block covers the
+            // window that starts there.
+            if let Some(BlockBound { last_doc_id, .. }) =
+                summed_block_bound(&self.children, self.result.weight).filter(|window| {
+                    window.covers(target)
+                        && score_bound::can_drop(window.max_score, min_competitive_score)
+                })
+                && let Some(past_window) = last_doc_id.checked_add(1)
+            {
+                match self.children[0].skip_to(past_window)? {
+                    Some(SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r)) => {
+                        target = r.doc_id;
+                    }
+                    None => {
+                        self.is_eof = true;
+                        return Ok(None);
+                    }
+                }
+                continue;
+            }
+            if score_bound::can_drop(self.target_bound(target), min_competitive_score) {
+                let Some(past_target) = target.checked_add(1) else {
+                    self.is_eof = true;
+                    return Ok(None);
+                };
+                match self.children[0].skip_to(past_target)? {
+                    Some(SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r)) => {
+                        target = r.doc_id;
+                    }
+                    None => {
+                        self.is_eof = true;
+                        return Ok(None);
+                    }
+                }
+                continue;
+            }
+            match self.agree_on_doc_id(target)? {
+                AgreeResult::Ahead(new_target) => target = new_target,
+                AgreeResult::Eof => return Ok(None),
+                AgreeResult::Agreed => {
+                    let bound = summed_max_score(&self.children, self.result.weight);
+                    if !score_bound::can_drop(bound, min_competitive_score) {
+                        self.build_aggregate_result(target);
+                        if !self.needs_relevancy_check() || self.current_is_relevant() {
+                            self.last_doc_id = target;
+                            return Ok(Some(target));
+                        }
+                    }
+                    let Some(next) = self.read_from_first_child()? else {
+                        return Ok(None);
+                    };
+                    target = next;
+                }
+            }
+        }
+    }
+
     /// Builds the aggregate result from all children's current results.
     ///
     /// # Why `unsafe` is used here
@@ -412,7 +527,7 @@ where
         // Reset all per-document accumulating fields before building the new aggregate.
         self.result.freq = 0;
         self.result.field_mask = 0;
-        self.result.metrics.reset();
+        self.result.yielded_values.reset();
         if let Some(agg) = self.result.as_aggregate_mut() {
             agg.reset();
         }
@@ -420,7 +535,7 @@ where
 
         for child in &mut self.children {
             if let Some(child_result) = child.current() {
-                let child_metrics = std::mem::take(&mut child_result.metrics);
+                let child_yielded_values = std::mem::take(&mut child_result.yielded_values);
                 let child_ptr: *const RSIndexResult<'index> = child_result;
                 // SAFETY:
                 // - `child_ptr` was derived from a valid `&mut RSIndexResult`, so it
@@ -431,7 +546,7 @@ where
                 //   index-backed results; children are owned by `self` and outlive
                 //   this call.
                 let child_ref = unsafe { &*child_ptr };
-                self.result.push_borrowed(child_ref, child_metrics);
+                self.result.push_borrowed(child_ref, child_yielded_values);
             }
         }
     }
@@ -518,6 +633,36 @@ impl<'index, I> RQEIterator<'index> for Intersection<'index, I>
 where
     I: RQEIterator<'index>,
 {
+    type Suspended = RawIntersection<'index, Suspended, I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Each child goes through its own `suspend`, so a type-erased child
+        // swaps its vtable; the inner iterator's heap address is preserved
+        // either way. The buffer pointer and length are read up front so no
+        // `&mut Vec<I>` stays live while the slots are retyped.
+        let (base, len) = {
+            // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
+            // initialised, exclusively owned); the borrow is used only to reach
+            // the buffer pointer and length.
+            let children: &mut Vec<I> = unsafe { &mut (*raw).children };
+            (children.as_mut_ptr(), children.len())
+        };
+        for i in 0..len {
+            // SAFETY: `i` is in bounds of the children buffer.
+            let slot = NonNull::new(unsafe { base.add(i) }).expect("child slot is non-null");
+            // SAFETY: `slot` holds a valid, owned `I`; the helper leaves it in
+            // a valid `I::Suspended` state.
+            unsafe { suspend_child_slot_in_place(slot) };
+        }
+        // SAFETY: every slot now holds its suspended child at its original
+        // address, so the aggregate's entries still point at live results; the
+        // other fields are `Rf`-free. The two forms are layout-identical by
+        // invariant 1 on `RawIntersection`, and `Box::from_raw` reuses the
+        // allocation, so every interior address survives the cycle.
+        unsafe { Box::from_raw(raw as *mut RawIntersection<'index, Suspended, I::Suspended>) }
+    }
+
     #[inline]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         (!self.is_eof).then_some(&mut self.result)
@@ -636,40 +781,35 @@ where
     fn intersection_sort_weight(&self, _prioritize_union_children: bool) -> f64 {
         1.0 / self.children.len().max(1) as f64
     }
-}
 
-impl<'index, I> RQEIteratorBoxed<'index> for Intersection<'index, I>
-where
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = RawIntersection<'index, Suspended, I::Suspended>;
+    fn reports_score_bounds(&self) -> bool {
+        crate::composite::all_report_score_bounds(&self.children)
+    }
 
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Each child goes through its own `suspend`, so a type-erased child
-        // swaps its vtable; the inner iterator's heap address is preserved
-        // either way. The buffer pointer and length are read up front so no
-        // `&mut Vec<I>` stays live while the slots are retyped.
-        let (base, len) = {
-            // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
-            // initialised, exclusively owned); the borrow is used only to reach
-            // the buffer pointer and length.
-            let children: &mut Vec<I> = unsafe { &mut (*raw).children };
-            (children.as_mut_ptr(), children.len())
-        };
-        for i in 0..len {
-            // SAFETY: `i` is in bounds of the children buffer.
-            let slot = NonNull::new(unsafe { base.add(i) }).expect("child slot is non-null");
-            // SAFETY: `slot` holds a valid, owned `I`; the helper leaves it in
-            // a valid `I::Suspended` state.
-            unsafe { suspend_child_slot_in_place(slot) };
+    fn current_max_score(&self) -> f64 {
+        if self.is_eof {
+            return f64::INFINITY;
         }
-        // SAFETY: every slot now holds its suspended child at its original
-        // address, so the aggregate's entries still point at live results; the
-        // other fields are `Rf`-free. The two forms are layout-identical by
-        // invariant 1 on `RawIntersection`, and `Box::from_raw` reuses the
-        // allocation, so every interior address survives the cycle.
-        unsafe { Box::from_raw(raw as *mut RawIntersection<'index, Suspended, I::Suspended>) }
+        summed_max_score(&self.children, self.result.weight)
+    }
+
+    fn current_block_bound(&self) -> Option<BlockBound> {
+        if self.is_eof || self.last_doc_id == 0 {
+            return None;
+        }
+        summed_block_bound(&self.children, self.result.weight)
+    }
+
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        if self.is_eof {
+            return Ok(None);
+        }
+        Ok(self
+            .read_above_threshold(min_competitive_score)?
+            .map(|_| &mut self.result))
     }
 }
 
