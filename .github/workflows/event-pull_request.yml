@@ -175,9 +175,9 @@ jobs:
       partition: count:${{ matrix.shard }}/3
 
   # ------------------------------------------------------------------
-  # Rust tests under valgrind run independently too: `cargo valgrind test`
-  # compiles its own optimised test binaries, so there is no build artifact
-  # to reuse. Not sharded: build.sh's valgrind run has no partition support.
+  # Rust tests under valgrind run independently too: build.sh compiles its
+  # own optimised test binaries, so there is no build artifact to reuse. Not
+  # sharded: build.sh already runs the binaries in parallel, one per core.
   # ------------------------------------------------------------------
 
   rust-valgrind:
