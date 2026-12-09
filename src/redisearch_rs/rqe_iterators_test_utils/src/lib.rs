@@ -29,12 +29,23 @@ pub use memory_pressure::FakeMemoryPressure;
 pub use mock_context::MockContext;
 pub use mock_expiration::MockExpirationChecker;
 pub use profile_capture::{assert_suspended_prints_as_active, capture_profile, profile_of};
+use rlookup::RLookupKeyHandle;
 use rqe_core::DocId;
 use rqe_iterators::{
     RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
     TypeErasedRQESuspendedIterator,
 };
 pub use test_context::{DocIdEncoding, GlobalGuard, TestContext, with_c_globals_locked};
+
+/// A detached [`RLookupKeyHandle`] marked valid, for asserting that an
+/// iterator clears [`is_valid`](RLookupKeyHandle::is_valid) when it lets go of
+/// it.
+pub const fn valid_key_handle<'index>() -> RLookupKeyHandle<'index> {
+    RLookupKeyHandle {
+        key_ptr: std::ptr::null_mut(),
+        is_valid: true,
+    }
+}
 
 /// Drive `it` from its current position to exhaustion, asserting that it
 /// upholds the contract on [`current`](RQEIterator::current) and
