@@ -1237,7 +1237,6 @@ typedef struct IndexInfoTotals {
   uint64_t tag_ram_metadata_bytes;
   uint64_t num_docs;
   VecSimMemoryBreakdown vector_ram;
-  bool has_disk_indexes;
 } IndexInfoTotals;
 
 typedef struct MetricsDiskAPI {

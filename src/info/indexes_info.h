@@ -35,7 +35,6 @@ typedef struct {
   uint64_t text_ram_metadata_bytes;
   uint64_t tag_ram_metadata_bytes;
   VecSimMemoryBreakdown disk_vector_ram;
-  bool has_disk_indexes;
 
   // Indexing
   rs_wall_clock_ns_t indexing_time;  // Time spent on indexing

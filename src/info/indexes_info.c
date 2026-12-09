@@ -65,7 +65,6 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
       info.text_ram_metadata_bytes += text_overhead;
       info.tag_ram_metadata_bytes += tags_overhead;
       VectorIndexStats_AddRam(&info.disk_vector_ram, &vec_info.ram);
-      info.has_disk_indexes = true;
     }
     size_t cur_mem = IndexSpec_TotalMemUsageForInfo(sp, tags_overhead, text_overhead,
                                                     vec_info.memory, diskMetrics.memory);
