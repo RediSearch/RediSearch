@@ -13,14 +13,18 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <future>
+#include <iostream>
 #include <thread>
 
 extern "C" {
+#include "indexes.h"
 #include "search_disk.h"
 extern RedisSearchDiskAPI *disk;
 extern RedisSearchDisk *disk_db;
 extern bool isFlex;
+void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent event, uint64_t subevent, void *data);
 }
 
 namespace {
@@ -95,6 +99,69 @@ TEST_F(DiskCloseLifetimeTest, SkipsTheIndexCloseOnceTheContextIsClosed) {
 
   EXPECT_FALSE(SearchDisk_CloseIndex(handle()));
   EXPECT_EQ(closeIndexCalls, 0);
+}
+
+TEST_F(DiskCloseLifetimeTest, ShutdownClosesIdleIndexWhileAReferenceKeepsBusyIndexAlive) {
+  // Shutdown permanently disables disk GC. Run it in a separate process so the
+  // rest of the unit suite can still run disk GC.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  auto shutdown = [&] {
+    static int marked = 0;
+    static int unregistered = 0;
+    api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) { ++marked; };
+    api.basic.closeIndexOnMainThread = [](RedisModuleCtx *, RedisSearchDisk *,
+                                         RedisSearchDiskIndexSpec *) {
+      EXPECT_EQ(marked, 2);
+      ++unregistered;
+    };
+    auto addIndex = [](const char *name) {
+      const char *args[] = {"SCHEMA", "t", "TEXT"};
+      QueryError error = QueryError_Default();
+      StrongRef ref = IndexSpec_ParseC(nullptr, name, args, 3, &error);
+      if (auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref))) {
+        spec->diskSpec = reinterpret_cast<RedisSearchDiskIndexSpec *>(spec);
+        spec->diskRegistered = true;
+        Spec_AddToDict(ref.rm);
+      }
+      return ref;
+    };
+    ASSERT_NE(addIndex("shutdown_idle").rm, nullptr);
+    StrongRef busy = addIndex("shutdown_busy");
+    ASSERT_NE(busy.rm, nullptr);
+    StrongRef worker = StrongRef_Clone(busy);
+    WeakRef queued = StrongRef_Demote(busy);
+    auto *busySpec = static_cast<IndexSpec *>(StrongRef_Get(worker));
+    auto *busyHandle = busySpec->diskSpec;
+    isFlex = true;
+
+    ShutdownDiskClose(RSDummyContext, RedisModuleEvent_Shutdown, 0, nullptr);
+
+    EXPECT_EQ(marked, 2);
+    EXPECT_EQ(unregistered, 2);
+    EXPECT_EQ(dictSize(specDict_g), 0u);
+    EXPECT_EQ(closeIndexCalls, 1);
+    EXPECT_EQ(closeContextCalls, 1);
+    EXPECT_TRUE(indexClosedBeforeContext);
+    EXPECT_EQ(busySpec->diskSpec, busyHandle);
+    StrongRef promoted = WeakRef_Promote(queued);
+    EXPECT_EQ(promoted.rm, nullptr);
+    if (promoted.rm) StrongRef_Release(promoted);
+    WeakRef_Release(queued);
+    StrongRef_Release(worker);
+    EXPECT_EQ(closeIndexCalls, 1);
+  };
+  EXPECT_EXIT(
+      {
+        shutdown();
+        const auto *result = ::testing::UnitTest::GetInstance()->current_test_info()->result();
+        for (int i = 0; i < result->total_part_count(); ++i) {
+          const auto &part = result->GetTestPartResult(i);
+          if (part.failed()) std::cerr << part << '\n';
+        }
+        // A normal exit flushes the child process's coverage counters.
+        std::exit(result->Failed() ? EXIT_FAILURE : EXIT_SUCCESS);
+      },
+      ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
 // Workers building a query pipeline ask this while shutdown may be freeing the context, so the
