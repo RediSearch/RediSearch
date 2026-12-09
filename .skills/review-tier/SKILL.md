@@ -47,11 +47,13 @@ all three:
   `Cargo.lock`, `src/query_parser/v2/parser.c` (from `parser.y`), and
   `src/aggregate/expr/lexer.c` and other Ragel output (from `.rl`).
 - **Code:** for the small-fix limit, only lines in product source (C, C++, Rust). Tests, test
-  mocks (`redis_mock`, `mock/`, `mock.rs`), inline Rust test modules (`#[cfg(test)] mod`),
-  comments, blank lines, and vendored `deps/` don't count.
+  mocks and support crates (`redis_mock`, `mock/`, `mock.rs`, `mock_*.rs`, `*_test_utils/`,
+  `*_bencher/`, `tracing_assert/`), inline Rust test modules (`#[cfg(test)] mod`), comments,
+  blank lines, and vendored `deps/` don't count.
 
-The small-fix limit is soft. A fix above it can still take the route if a code owner accepts it
-and says why, so over the limit, report that the route needs that acceptance; don't rule it out.
+The small-fix limit is soft: a code owner can accept a fix above it and say why. You can't see
+that acceptance, so a fix over the limit doesn't qualify for a small-fix route in your verdict.
+Give the tier it gets without the route, and say that a code owner can still accept it.
 The page says the limit keeps features and refactors out of the route, so a change that is
 mostly a feature or a refactor doesn't belong in the route at any size.
 
@@ -92,8 +94,9 @@ size.
 The general rule covers shared logic and behavior other code relies on. A fix that only makes
 one code path do what is already defined (documented behavior, an existing test, or what the
 sibling path or the original C code does) follows the normal tier rules, unless it touches a
-listed T3 path. Name what defines the behavior when you apply this, because "already defined"
-is the claim a reviewer will check.
+listed T3 path. Concurrency is on that list, so a fix that adds or reorders a lock stays T3 even
+when the sibling path already takes that lock. Name what defines the behavior when you apply
+this, because "already defined" is the claim a reviewer will check.
 
 For `INFO` and other reported metrics, apply the page's contract definition. Renaming,
 removing, or redefining a field is a contract change. Fixing a counter to match its documented
@@ -107,7 +110,8 @@ These raise a PR to at least T2 whatever its size:
 - It changes agent instruction files: `.skills/`, `.claude/`, `AGENTS.md`, `CLAUDE.md`,
   `.cursor/`, `.github/copilot-instructions.md`, `.amp/` policy and prompt files, and similar
   files. Markdown here is still T2.
-- It changes features or behavior in query, indexing, result-processing, or cluster code.
+- It changes features or behavior in query, indexing, result-processing, or cluster code, unless
+  it is a T1 small fix (see Step 6).
 
 ## Step 5: Check the experimental exception
 

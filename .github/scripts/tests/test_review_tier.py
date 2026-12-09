@@ -240,15 +240,36 @@ class FloorTests(unittest.TestCase):
     def test_code_lines_skip_tests_comments_and_blank_lines(self) -> None:
         result = floor(
             modified(
-                "src/query.c", " int a;", "-int b = 1;", "+int b = 2;", "+", "+// why", "+ * more"
+                "src/query.c",
+                " int a;",
+                "-int b = 1;",
+                "+int b = 2;",
+                "+",
+                "+// why",
+                "+/* start",
+                "+ * more",
+                "+ *",
+                "+ */",
             ),
             modified("tests/pytests/test_query.py", "+def test_fix(env):", "+    pass"),
             modified("tests/cpptests/test_cpp_query.cpp", "+TEST_F(Q, Fix) {}"),
             modified("src/redisearch_rs/redis_mock/src/call.rs", "+fn mocked() {}"),
+            modified(
+                "src/redisearch_rs/rqe_iterators_test_utils/src/mock_context.rs", "+fn m() {}"
+            ),
+            modified("src/redisearch_rs/geo_bencher/build.rs", "+fn main() {}"),
             modified("deps/rmutil/util.c", "+int x;"),
         )
         self.assertEqual(result["changed_lines"]["code"], 2)
-        self.assertEqual(result["changed_lines"]["counted"], 10)
+        self.assertEqual(result["changed_lines"]["counted"], 15)
+
+    def test_code_lines_count_a_pointer_write(self) -> None:
+        result = floor(modified("src/query.c", "+  *err = 1;", "+  *(char**)out = s;"))
+        self.assertEqual(result["changed_lines"]["code"], 2)
+
+    def test_pointer_write_matches_a_hunk_rule(self) -> None:
+        result = floor(modified("src/query.c", "+*lock = pthread_mutex_lock(&m);"))
+        self.assertEqual(result["tier"], "T3")
 
     def test_code_lines_skip_an_inline_rust_test_module(self) -> None:
         result = floor(
@@ -280,6 +301,16 @@ class FloorTests(unittest.TestCase):
         result = review_tier.compute_floor(diff, exists=lambda _: False)
         self.assertEqual(result["changed_lines"]["code"], 2)
 
+    def test_code_lines_resume_in_the_hunk_after_a_test_module(self) -> None:
+        path = "src/redisearch_rs/foo/src/lib.rs"
+        diff = (
+            f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            "@@ -1,2 +1,3 @@\n #[cfg(test)]\n mod tests {\n+    fn helper() {}\n"
+            "@@ -90,1 +91,2 @@ fn later() {\n     let a = 1;\n+    let b = 2;\n"
+        )
+        result = review_tier.compute_floor(diff, exists=lambda _: False)
+        self.assertEqual(result["changed_lines"]["code"], 1)
+
     def test_cfg_test_on_an_out_of_line_module_is_code(self) -> None:
         result = floor(
             modified(
@@ -298,7 +329,7 @@ class FloorTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["tier"], "T3")
 
 
-T1_FLOOR = {"tier": "T1", "findings": [], "changed_lines": {"raw": 5, "counted": 5}}
+T1_FLOOR = {"tier": "T1", "findings": [], "changed_lines": {"raw": 5, "counted": 5, "code": 3}}
 
 
 def claude(tier: str, experimental: bool = False) -> dict:
@@ -312,6 +343,15 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(result["add"], ["risk:T2"])
         self.assertIn(review_tier.MARKER, result["body"])
         self.assertIn("Reasoning.", result["body"])
+
+    def test_comment_reports_the_line_counts(self) -> None:
+        result = review_tier.decide(T1_FLOOR, claude("T1"), [])
+        self.assertIn("Changed lines: 5 counted, 5 raw, 3 code.", result["body"])
+
+    def test_comment_omits_a_code_count_the_floor_lacks(self) -> None:
+        old = {**T1_FLOOR, "changed_lines": {"raw": 5, "counted": 5}}
+        result = review_tier.decide(old, claude("T1"), [])
+        self.assertIn("Changed lines: 5 counted, 5 raw.", result["body"])
 
     def test_session_cannot_lower_the_floor(self) -> None:
         result = review_tier.decide({**T1_FLOOR, "tier": "T3"}, claude("T0"), [])

@@ -215,9 +215,19 @@ is_test_data = any_glob(
 )
 # Matches the `*.txt` test-data glob, but defines test targets, so it counts.
 is_build_file = any_glob("**/CMakeLists.txt")
-COMMENT = re.compile(r"^\s*(//|/\*|\*)")
-# Test doubles that live outside the test directories.
-is_mock = any_glob("**/redis_mock/**", "**/mock/**", "**/mock.rs")
+# A block comment's continuation `*` is followed by a space or the line end, which
+# a dereference such as `*err = 1;` never is.
+COMMENT = re.compile(r"^\s*(//|/\*|\*/|\*(\s|$))")
+# Test doubles and test-support crates that live outside the test directories.
+is_test_support = any_glob(
+    "**/redis_mock/**",
+    "**/mock/**",
+    "**/mock.rs",
+    "**/mock_*.rs",
+    "**/*_test_utils/**",
+    "**/*_bencher/**",
+    "**/tracing_assert/**",
+)
 CFG_TEST = re.compile(r"^\s*#\[cfg\(test\)\]\s*$")
 RUST_ATTR = re.compile(r"^\s*#\[")
 INLINE_MOD = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{\s*$")
@@ -423,8 +433,9 @@ def code_lines(f: FileDiff) -> int:
     inline Rust test modules.
 
     A test module is a `mod name {` right after `#[cfg(test)]`, up to the `}`
-    at its indentation, or a hunk whose header names a `mod tests {`. Both
-    sides of the diff share one walk, so this is an estimate.
+    at its indentation, or a hunk whose header names a `mod tests {`. Each
+    hunk starts outside a test module unless its header says otherwise, and
+    both sides of the diff share one walk, so this is an estimate.
     """
     rust = f.path.endswith(".rs")
     pending = False
@@ -432,8 +443,10 @@ def code_lines(f: FileDiff) -> int:
     n = 0
     for i, line in enumerate(f.lines):
         text = line[1:]
-        if rust and TEST_MOD_CONTEXT.match(f.hunk_context.get(i, "")):
-            test_mod_end = "}"
+        if rust and i in f.hunk_context:
+            # Lines between hunks are unseen, so each hunk starts from its header alone.
+            pending = False
+            test_mod_end = "}" if TEST_MOD_CONTEXT.match(f.hunk_context[i]) else None
         if rust and test_mod_end is None:
             if CFG_TEST.match(text):
                 pending = True
@@ -466,7 +479,8 @@ def changed_lines(files: Sequence[FileDiff], exists: Callable[[str], bool]) -> d
             continue
         if not (is_test_data(f.path) and not is_build_file(f.path)):
             counted += n
-        if is_source(f.path) and not (is_test(f.path) or is_mock(f.path) or is_vendored(f.path)):
+        excluded = is_test(f.path) or is_test_support(f.path) or is_vendored(f.path)
+        if is_source(f.path) and not excluded:
             code += code_lines(f)
     return {"raw": raw, "counted": counted, "code": code}
 
