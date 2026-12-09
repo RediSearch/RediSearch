@@ -21427,7 +21427,7 @@ async function judgeBenchmarks(dirs, since, slowdownPercent) {
     return {
         measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
         problem: slow.length
-            ? `is too slow compared with C: ${slow.join(', ')}. Optimize the Rust and claim again.`
+            ? `is too slow compared with C: ${slow.join(', ')}. Profile the slow groups, optimize the Rust and claim again.`
             : undefined,
         report: `### Microbenchmark results
 
@@ -22656,7 +22656,7 @@ async function plugin (amp) {
         disposed: disposed.signal,
     });
     const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
-    for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
+    for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting', 'profiling'])
         await amp.registerSkill({ path: `skills/${name}`, listed: false });
     const worker = amp.createAgent({
         name: WORKER,

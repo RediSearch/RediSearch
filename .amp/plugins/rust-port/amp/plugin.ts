@@ -293,7 +293,7 @@ export default async function (amp: PluginAPI) {
   });
 
   const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
-  for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
+  for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting', 'profiling'])
     await amp.registerSkill({ path: `skills/${name}`, listed: false });
   const worker = amp.createAgent({
     name: WORKER,
