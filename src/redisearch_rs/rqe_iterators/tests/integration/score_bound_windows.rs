@@ -17,7 +17,8 @@ use proptest::prelude::*;
 use query_types::QueryNodeType;
 use rqe_core::DocId;
 use rqe_iterators::{
-    Empty, Intersection, RQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat, UnionQuickHeap,
+    Empty, Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap,
+    UnionQuickFlat, UnionQuickHeap,
     c2rust::CRQEIterator,
     interop::RQEIteratorWrapper,
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
@@ -27,7 +28,7 @@ use rqe_iterators::{
 use crate::utils::blocked::{Block, Blocked, BlockedLog, Tree, drain_above, leaf_spec, tree};
 
 type Log = Rc<RefCell<BlockedLog>>;
-type DynIterator = Box<dyn RQEIterator<'static>>;
+type DynIterator = TypeErasedRQEIterator<'static>;
 
 /// The threshold the score sorter passes down for heap minimum `theta`: the minimum itself.
 fn min_competitive(theta: f64) -> MinCompetitiveScore {
@@ -249,7 +250,7 @@ fn weighted<U: RQEIterator<'static> + 'static>(mut union: U, weight: f64) -> Dyn
         .current()
         .expect("an unread union over children holds a result")
         .weight = weight;
-    Box::new(union)
+    TypeErasedRQEIterator::boxed(union)
 }
 
 /// The union a query builds: an opaque union over C-wrapped children, itself reached through
@@ -271,7 +272,7 @@ fn opaque_union(
         weight,
     );
     // SAFETY: `build_union` returns a uniquely-owned header with every required callback set.
-    Box::new(unsafe { CRQEIterator::new(header) })
+    TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(header) })
 }
 
 /// `a` has two weak blocks then a strong one; `b` sits far ahead in a block of its own, so every
@@ -681,15 +682,23 @@ fn nested_composites_skip_through_their_composite_children() {
         Nested {
             name: "AND(OR(a, b), c)",
             build: |[a, b, c]| {
-                let or: DynIterator = Box::new(UnionFullFlat::new(vec![a, b]));
-                Box::new(Intersection::new(vec![or, Box::new(c)], 1.0, false))
+                let or: DynIterator = TypeErasedRQEIterator::boxed(UnionFullFlat::new(vec![a, b]));
+                TypeErasedRQEIterator::boxed(Intersection::new(
+                    vec![or, TypeErasedRQEIterator::boxed(c)],
+                    1.0,
+                    false,
+                ))
             },
         },
         Nested {
             name: "OR(AND(a, b), c)",
             build: |[a, b, c]| {
-                let and: DynIterator = Box::new(Intersection::new(vec![a, b], 1.0, false));
-                Box::new(UnionFullHeap::new(vec![and, Box::new(c)]))
+                let and: DynIterator =
+                    TypeErasedRQEIterator::boxed(Intersection::new(vec![a, b], 1.0, false));
+                TypeErasedRQEIterator::boxed(UnionFullHeap::new(vec![
+                    and,
+                    TypeErasedRQEIterator::boxed(c),
+                ]))
             },
         },
     ];
@@ -911,7 +920,11 @@ proptest! {
 fn quick_heap_union_does_not_count_a_child_already_at_eof() {
     let (a, _) = leaf(vec![Block::uniform(1..=4, 1.0)]);
     let (b, _) = leaf(vec![Block::uniform(3..=6, 1.0)]);
-    let children: Vec<DynIterator> = vec![Box::new(Empty), Box::new(a), Box::new(b)];
+    let children: Vec<DynIterator> = vec![
+        TypeErasedRQEIterator::boxed(Empty),
+        TypeErasedRQEIterator::boxed(a),
+        TypeErasedRQEIterator::boxed(b),
+    ];
     let mut it = UnionQuickHeap::new(children);
 
     it.read_with_threshold(min_competitive(0.5), &mut NoTimeoutChecker)

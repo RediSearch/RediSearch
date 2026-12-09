@@ -40,6 +40,6 @@ typedef enum {
   Index_HasSparseVec = 0x100000,  // Index has at least one sparse vector field
 
   // A disk index whose term blocks keep score bounds. Set at FT.CREATE from
-  // `search-_disk-score-skipping` and fixed for the index's lifetime.
+  // `search-disk-score-skipping` and fixed for the index's lifetime.
   Index_DiskScoreSkipping = 0x200000,
 } IndexFlags;

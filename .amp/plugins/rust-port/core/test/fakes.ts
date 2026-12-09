@@ -18,7 +18,9 @@ export function fakeHost(
   const sent: { thread: string; message: string }[] = [];
   const host: Host = {
     threadUrl: (thread) => `https://host/${thread}`,
+    notify: async () => {},
     toolName: (operation) => `port_${operation}`,
+    reviewerTokens: async () => 0,
     async startReviewer(o) {
       const id = `T-${started.length + 1}`;
       started.push({ id, ...o });
@@ -63,6 +65,7 @@ export const profile: Profile = {
     { name: 'b', checks: { test: [] } },
   ],
   languages: { from: 'Old', to: 'New' },
+  sizeSources: () => ['module.c', 'module.h'],
   classify: (path) => (/(^|\/)tests\//.test(path) ? 'test' : 'source'),
   disabledTestPattern: /@skip/,
   rules: [],

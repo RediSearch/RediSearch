@@ -18,9 +18,9 @@ use proptest::prelude::*;
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
 use rqe_iterators::utils::{NoTimeoutChecker, TimeoutContext};
 use rqe_iterators::{
-    Intersection, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
-    RQESuspendedIterator, ResumeOutcome, SkipToOutcome, UnionFullFlat, UnionFullHeap,
-    UnionQuickFlat, UnionQuickHeap,
+    Intersection, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
+    UnionQuickHeap,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -202,6 +202,15 @@ impl Blocked<'_> {
 }
 
 impl<'index> RQEIterator<'index> for Blocked<'index> {
+    type Suspended = BlockedSuspended;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `Blocked` and `BlockedSuspended` are layout-identical, and the result, virtual
+        // or an owned term record without a query term, borrows nothing for `'index`.
+        unsafe { Box::from_raw(raw.cast::<BlockedSuspended>()) }
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.position().map(|_| &mut self.result)
     }
@@ -348,17 +357,6 @@ const _: () = {
     assert!(align_of::<A>() == align_of::<S>());
 };
 
-impl<'index> RQEIteratorBoxed<'index> for Blocked<'index> {
-    type Suspended = BlockedSuspended;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `Blocked` and `BlockedSuspended` are layout-identical, and the result, virtual
-        // or an owned term record without a query term, borrows nothing for `'index`.
-        unsafe { Box::from_raw(raw.cast::<BlockedSuspended>()) }
-    }
-}
-
 impl<'query> RQESuspendedIterator<'query> for BlockedSuspended {
     type Resumed<'index>
         = Blocked<'index>
@@ -450,18 +448,18 @@ impl Tree {
     pub(crate) fn build(
         &self,
         logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
-    ) -> Box<dyn RQEIterator<'static>> {
+    ) -> TypeErasedRQEIterator<'static> {
         match self {
             Self::Leaf(spec) => {
                 let leaf = Blocked::new(spec.blocks.clone());
                 logs.push(leaf.log());
                 if spec.reports_blocks {
-                    Box::new(leaf)
+                    TypeErasedRQEIterator::boxed(leaf)
                 } else {
-                    Box::new(leaf.without_block_bounds())
+                    TypeErasedRQEIterator::boxed(leaf.without_block_bounds())
                 }
             }
-            Self::And(children) => Box::new(Intersection::new(
+            Self::And(children) => TypeErasedRQEIterator::boxed(Intersection::new(
                 children.iter().map(|child| child.build(logs)).collect(),
                 1.0,
                 false,
@@ -473,10 +471,10 @@ impl Tree {
             } => {
                 let children: Vec<_> = children.iter().map(|child| child.build(logs)).collect();
                 match (*heap, *quick_exit) {
-                    (true, false) => Box::new(UnionFullHeap::new(children)),
-                    (false, false) => Box::new(UnionFullFlat::new(children)),
-                    (true, true) => Box::new(UnionQuickHeap::new(children)),
-                    (false, true) => Box::new(UnionQuickFlat::new(children)),
+                    (true, false) => TypeErasedRQEIterator::boxed(UnionFullHeap::new(children)),
+                    (false, false) => TypeErasedRQEIterator::boxed(UnionFullFlat::new(children)),
+                    (true, true) => TypeErasedRQEIterator::boxed(UnionQuickHeap::new(children)),
+                    (false, true) => TypeErasedRQEIterator::boxed(UnionQuickFlat::new(children)),
                 }
             }
         }
