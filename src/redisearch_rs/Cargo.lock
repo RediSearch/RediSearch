@@ -4208,7 +4208,6 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "ffi",
- "field",
  "index_result",
  "redis_mock",
  "redis_reply",

@@ -432,8 +432,8 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * Construct a vector top-k iterator and expose it as a C [`QueryIterator`].
  *
  * This call can reduce to an `Empty` iterator, whose `type_` is
- * [`IteratorType::Empty`] rather than [`IteratorType::Hybrid`]. The accessors in
- * [`vector_score_source::interop`] must not be called on such a handle.
+ * [`IteratorType::Empty`] rather than [`IteratorType::Hybrid`]. Only a
+ * [`IteratorType::Hybrid`] handle may be downcast to a [`VectorTopKIterator`].
  *
  * Pass `child = NULL` for a pure KNN query; pass a valid owning child iterator
  * for a hybrid (filtered) query.
@@ -467,6 +467,7 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  * [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty
  * [`IteratorType::Hybrid`]: rqe_iterators::IteratorType::Hybrid
+ * [`VectorTopKIterator`]: vector_score_source::VectorTopKIterator
  */
 QueryIterator *NewVectorTopKIterator(VecSimIndex *index, const void *query_vector, size_t vector_byte_len, const VecSimQueryParams *query_params, size_t k, bool can_trim_deep_results, QueryIterator *child, QueryRequestLimits *timeout, RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx);
 

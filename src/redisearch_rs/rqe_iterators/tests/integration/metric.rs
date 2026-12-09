@@ -366,185 +366,165 @@ fn metric_upholds_current_contract() {
     assert_current_contract_via_skip_to(&mut it, 6);
 }
 
-/// The header dispatch behind [`own_key_ref`](rqe_iterators::metric::own_key_ref)
-/// and [`set_key_handle`](rqe_iterators::metric::set_key_handle): the four metric
-/// flavours are distinct Rust types behind one C-ABI header, so each has to land
-/// on its own fields.
-mod header_dispatch {
+/// [`key_mut_ref`] and [`set_handle`] on every metric flavour, lazy ones
+/// included since they delegate to an inner iterator.
+///
+/// [`key_mut_ref`]: rqe_iterators::metric::Metric::key_mut_ref
+/// [`set_handle`]: rqe_iterators::metric::Metric::set_handle
+mod key_slot {
     use std::ptr::NonNull;
 
-    use ffi::QueryIterator;
     use rlookup::{RLookupKey, RLookupKeyHandle};
     use rqe_iterators::{
         deferred::Producer,
-        interop::RQEIteratorWrapper,
-        metric::{self, MetricSortedById, MetricSortedByScore, MetricType},
+        metric::{MetricSortedById, MetricSortedByScore, MetricType},
         metric_lazy::{MetricLazySortedById, MetricLazySortedByScore},
     };
+    use rqe_iterators_test_utils::valid_key_handle;
 
-    use crate::utils::Mock;
+    /// The key-slot API of the four metric flavours, so one test body covers
+    /// them all.
+    trait KeySlot {
+        fn key_mut_ref(&mut self) -> &mut *mut RLookupKey<'static>;
+
+        /// Attach `handle`, invalidating any different previously attached
+        /// handle.
+        ///
+        /// # Safety
+        ///
+        /// 1. `handle` is [`None`], or points to an initialized
+        ///    [`RLookupKeyHandle`] that remains alive until the iterator is
+        ///    dropped or the handle is replaced.
+        /// 2. The `is_valid` field of the previously attached handle, if it
+        ///    differs from `handle`, must be writable exclusively during this
+        ///    call.
+        /// 3. The `is_valid` field of `handle` must be writable exclusively
+        ///    whenever the iterator invalidates it: when the iterator is
+        ///    dropped or the handle is replaced.
+        unsafe fn set_handle(&mut self, handle: Option<NonNull<RLookupKeyHandle<'static>>>);
+    }
+
+    macro_rules! impl_key_slot {
+        ($($ty:ty),*) => {$(
+            impl KeySlot for $ty {
+                fn key_mut_ref(&mut self) -> &mut *mut RLookupKey<'static> {
+                    <$ty>::key_mut_ref(self)
+                }
+
+                unsafe fn set_handle(&mut self, handle: Option<NonNull<RLookupKeyHandle<'static>>>) {
+                    // SAFETY: (1), (2) and (3) are the inherent `set_handle`'s
+                    // (1), (2) and (3), upheld by the caller.
+                    unsafe { <$ty>::set_handle(self, handle) }
+                }
+            }
+        )*};
+    }
+
+    impl_key_slot!(
+        MetricSortedById<'static>,
+        MetricSortedByScore<'static>,
+        MetricLazySortedById<'static>,
+        MetricLazySortedByScore<'static>
+    );
 
     /// A producer that must never run: these tests wire keys, they never read.
     fn unused_producer() -> Producer<'static> {
         Box::new(|| unreachable!("wiring a key must not read the iterator"))
     }
 
-    /// A lowered iterator, released through the C-ABI callback `boxed_new`
-    /// populated.
-    ///
-    /// Owning it rather than freeing by hand is what keeps a test that unwinds
-    /// from leaking: `drop` runs during the unwind, which is the safe point a
-    /// panicking dispatch otherwise leaves no room for. Both leak checks in CI
-    /// — miri and the sanitized run — fail on a leak, so a `#[should_panic]`
-    /// test cannot simply abandon its iterator.
-    struct OwnedHeader(Option<NonNull<QueryIterator>>);
-
-    impl OwnedHeader {
-        fn new(raw: NonNull<QueryIterator>) -> Self {
-            Self(Some(raw))
-        }
-
-        fn as_non_null(&self) -> NonNull<QueryIterator> {
-            self.0.expect("iterator has already been released")
-        }
-
-        /// Release now, for a test that has to observe what freeing did — the
-        /// handle invalidation is only visible once the iterator has gone.
-        fn free(&mut self) {
-            let Some(it) = self.0.take() else {
-                return;
-            };
-            // SAFETY: `it` is a live header from `boxed_new`, taken out of the
-            // option so this runs exactly once, and unused afterwards.
-            let free = unsafe { it.as_ref() }.Free.expect("Free must be populated");
-            // SAFETY: `boxed_new` populates every callback, and ownership passes here.
-            unsafe { free(it.as_ptr()) };
-        }
-    }
-
-    impl Drop for OwnedHeader {
-        fn drop(&mut self) {
-            self.free();
-        }
-    }
-
-    /// One lowered iterator per metric flavour, named for the assertion messages.
-    fn headers() -> [(&'static str, OwnedHeader); 4] {
-        let raw = [
-            RQEIteratorWrapper::boxed_new(MetricSortedById::new(vec![1], vec![0.5])),
-            RQEIteratorWrapper::boxed_new(MetricSortedByScore::new(vec![1], vec![0.5])),
-            RQEIteratorWrapper::boxed_new(MetricLazySortedById::new(
-                unused_producer(),
-                1,
-                MetricType::VectorDistance,
-            )),
-            RQEIteratorWrapper::boxed_new(MetricLazySortedByScore::new(
-                unused_producer(),
-                1,
-                MetricType::VectorDistance,
-            )),
-        ];
-        let names = [
-            "sorted by id",
-            "sorted by score",
-            "lazy sorted by id",
-            "lazy sorted by score",
-        ];
-
-        std::array::from_fn(|i| (names[i], OwnedHeader::new(raw[i])))
+    /// One iterator per metric flavour, named for the assertion messages.
+    fn iterators() -> [(&'static str, Box<dyn KeySlot>); 4] {
+        [
+            (
+                "sorted by id",
+                Box::new(MetricSortedById::new(vec![1], vec![0.5])),
+            ),
+            (
+                "sorted by score",
+                Box::new(MetricSortedByScore::new(vec![1], vec![0.5])),
+            ),
+            (
+                "lazy sorted by id",
+                Box::new(MetricLazySortedById::new(
+                    unused_producer(),
+                    1,
+                    MetricType::VectorDistance,
+                )),
+            ),
+            (
+                "lazy sorted by score",
+                Box::new(MetricLazySortedByScore::new(
+                    unused_producer(),
+                    1,
+                    MetricType::VectorDistance,
+                )),
+            ),
+        ]
     }
 
     #[test]
-    fn own_key_ref_reaches_each_flavours_own_slot() {
-        let headers = headers();
-        // Stand-ins for the keys the pipeline resolves: distinct, never dereferenced.
-        let mut keys = [0u64; 4];
+    fn key_mut_ref_is_the_iterators_own_slot() {
+        let mut iterators = iterators();
+        // Stand-in for the key the pipeline resolves: never dereferenced.
+        let mut key = 0u64;
+        let key_ptr = (&raw mut key).cast::<RLookupKey<'static>>();
 
-        for (i, (name, it)) in headers.iter().enumerate() {
-            // SAFETY: `it` is a live metric iterator, held exclusively here.
-            let slot = unsafe { metric::own_key_ref(it.as_non_null()) };
-            // SAFETY: `slot` is that iterator's own key slot, live and initialised.
-            let key = unsafe { &mut *slot.as_ptr() };
-            assert!(key.is_null(), "{name}: a fresh iterator has no key yet");
-            *key = (&raw mut keys[i]).cast::<RLookupKey<'_>>();
-        }
-
-        // A second dispatch reads the slot back: it belongs to the iterator rather
-        // than to the call, and no flavour writes into another's.
-        for (i, (name, it)) in headers.iter().enumerate() {
-            // SAFETY: as above.
-            let slot = unsafe { metric::own_key_ref(it.as_non_null()) };
-            // SAFETY: as above.
-            let key = unsafe { &mut *slot.as_ptr() };
-            assert_eq!(
-                *key,
-                (&raw mut keys[i]).cast::<RLookupKey<'_>>(),
-                "{name}: dispatched to the wrong iterator's key slot"
+        for (name, it) in &mut iterators {
+            assert!(
+                it.key_mut_ref().is_null(),
+                "{name}: a fresh iterator has no key yet"
             );
-            // The stand-ins are not real keys: clear them before `headers` drops.
-            *key = std::ptr::null_mut();
+            *it.key_mut_ref() = key_ptr;
+            // The slot belongs to the iterator, not to the call.
+            assert_eq!(
+                *it.key_mut_ref(),
+                key_ptr,
+                "{name}: the slot did not keep the key"
+            );
+            // The stand-in is not a real key: clear it before the iterator drops.
+            *it.key_mut_ref() = std::ptr::null_mut();
         }
     }
 
     #[test]
-    fn set_key_handle_invalidates_each_flavours_own_handle() {
-        let mut headers = headers();
-        let mut handles = [(); 4].map(|()| RLookupKeyHandle {
-            key_ptr: std::ptr::null_mut(),
-            is_valid: true,
-        });
+    fn dropping_invalidates_the_handle() {
+        let mut handles = [(); 4].map(|()| valid_key_handle());
 
-        for ((name, it), handle) in headers.iter().zip(&mut handles) {
-            // SAFETY: `it` is a live metric iterator held exclusively, and `handle`
-            // outlives it — the iterators are freed before `handles` goes out of scope.
-            unsafe { metric::set_key_handle(it.as_non_null(), Some(NonNull::from(&mut *handle))) };
+        for ((name, mut it), handle) in iterators().into_iter().zip(&mut handles) {
+            // SAFETY: `handle` outlives `it`, which is dropped below, and
+            // nothing else borrows it meanwhile.
+            unsafe { it.set_handle(Some(NonNull::from(&mut *handle))) };
             assert!(handle.is_valid, "{name}: wiring a handle must not clear it");
-        }
-
-        // Released here rather than left to drop: the invalidation below is only
-        // observable once the iterators have gone.
-        for (_, it) in &mut headers {
-            it.free();
-        }
-
-        // Each iterator must have invalidated the handle it was given — a flavour
-        // dispatched as another would write the handle at the wrong offset, and
-        // this one would still read as valid.
-        for ((name, _), handle) in headers.iter().zip(&handles) {
+            drop(it);
             assert!(
                 !handle.is_valid,
-                "{name}: freeing the iterator must invalidate its own handle"
+                "{name}: dropping the iterator must invalidate its handle"
             );
         }
     }
 
     #[test]
     fn replacing_and_detaching_handles_invalidates_previous_handles() {
-        let mut first = [(); 4].map(|()| RLookupKeyHandle {
-            key_ptr: std::ptr::null_mut(),
-            is_valid: true,
-        });
-        let mut second = [(); 4].map(|()| RLookupKeyHandle {
-            key_ptr: std::ptr::null_mut(),
-            is_valid: true,
-        });
-        let mut headers = headers();
+        let mut first = [(); 4].map(|()| valid_key_handle());
+        let mut second = [(); 4].map(|()| valid_key_handle());
 
-        for (((name, it), first), second) in headers.iter_mut().zip(&mut first).zip(&mut second) {
+        for (((name, mut it), first), second) in
+            iterators().into_iter().zip(&mut first).zip(&mut second)
+        {
             let first_ptr = NonNull::from(&mut *first);
             let second_ptr = NonNull::from(&mut *second);
-            // SAFETY: both handles outlive the exclusively owned iterator and
-            // remain writable until they are detached below.
-            unsafe { metric::set_key_handle(it.as_non_null(), Some(first_ptr)) };
+            // SAFETY: both handles outlive the iterator and remain writable
+            // until they are detached below.
+            unsafe { it.set_handle(Some(first_ptr)) };
             // SAFETY: the same handle remains attached and exclusively writable.
-            unsafe { metric::set_key_handle(it.as_non_null(), Some(first_ptr)) };
+            unsafe { it.set_handle(Some(first_ptr)) };
             assert!(
                 first.is_valid,
                 "{name}: reattaching the same handle preserves it"
             );
 
             // SAFETY: both handles remain alive and exclusively writable.
-            unsafe { metric::set_key_handle(it.as_non_null(), Some(second_ptr)) };
+            unsafe { it.set_handle(Some(second_ptr)) };
             assert!(
                 !first.is_valid,
                 "{name}: replacement invalidates the old handle"
@@ -555,26 +535,11 @@ mod header_dispatch {
             );
 
             // SAFETY: the attached handle remains alive and exclusively writable.
-            unsafe { metric::set_key_handle(it.as_non_null(), None) };
+            unsafe { it.set_handle(None) };
             assert!(
                 !second.is_valid,
                 "{name}: detachment invalidates the handle"
             );
-            it.free();
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "expected a metric iterator")]
-    fn own_key_ref_rejects_a_non_metric_iterator() {
-        let it = OwnedHeader::new(RQEIteratorWrapper::boxed_new(Mock::new([1, 2, 3])));
-
-        // SAFETY: the header is a live, exclusively-held wrapper reporting its
-        // type honestly — `Mock` tags itself `IteratorType::Mock`. That is the
-        // whole pre-condition; being a metric iterator is not one, it is the
-        // documented panic condition, and this asserts it fires. The dispatch
-        // reads the type tag and nothing else, so the iterator is untouched and
-        // `it` can still free it as the unwind passes through.
-        unsafe { metric::own_key_ref(it.as_non_null()) };
     }
 }

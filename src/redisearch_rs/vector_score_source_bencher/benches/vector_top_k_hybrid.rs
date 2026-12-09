@@ -164,7 +164,7 @@ fn run_rust(
     // Yield the vector score under a lookup key, as a real query does; without
     // one the score push is skipped entirely.
     let mut source = source;
-    *source.own_key = (&raw mut own_key).cast();
+    *source.key_mut_ref() = (&raw mut own_key).cast();
 
     let child = TypeErasedRQEIterator::new(Box::new(IdList::<true>::new(ids.to_vec())));
     // Capture only the child's yielded values on a match, rather than
