@@ -676,14 +676,24 @@ void ShutdownEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
   RedisModule_Log(ctx, "notice", "%s", "End releasing RediSearch resources");
 }
 
-// Latched true when a foreground hot-restart save runs (SYNC_RDB_START with SST,
-// see PersistenceEvent). On a successful save it stays set, because the save is
+// Latched true when a foreground hot-restart save runs (see PersistenceEvent for
+// how SYNC_RDB_START is recognised as one). On a successful save it stays set, because the save is
 // immediately followed by process exit and the shutdown handler below reads it
 // to decide whether the on-disk DBs must be preserved for the restart. It is
 // cleared again if the save fails (PERSISTENCE_FAILED): the process keeps
 // running after a failed save, so a later ordinary shutdown must not mistake the
 // stale latch for a successful hot restart and skip the on-disk index deletion.
 static bool g_hotRestartSave = false;
+
+// Whether the server marks hot-restart saves with REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART.
+// Servers that have RedisModuleEvent_SSTPersistence do. On older ones a hot restart is the
+// only foreground save with the SST flag on, so the flag alone identifies it.
+static bool g_serverReportsHotRestart = false;
+
+// True while the disk consistency window belongs to an SST persistence backup: opened at
+// its PRE_CHECKPOINT, closed at its SNAPSHOT_TAKEN or ABORT. A hot-restart save that takes a
+// backup clears it at SYNC_RDB_START and ends the window the hot-restart way instead.
+static bool g_sstPersistenceWindow = false;
 
 // Delete every disk-backed index's on-disk database on a normal shutdown.
 //
@@ -1191,22 +1201,78 @@ static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
   }
 }
 
+// SST persistence (backup) event handler.
+//
+// Keeps the disk indexes frozen from the backup's checkpoint until the RAM snapshot paired
+// with it is taken: after the fork for a background save, after the RDB body for a
+// foreground one. No command runs in between, so only background writers need stopping.
+static void SSTPersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
+                                void *data) {
+  REDISMODULE_NOT_USED(eid);
+  REDISMODULE_NOT_USED(data);
+  RS_ASSERT(SearchDisk_IsEnabled());
+
+  if (!SearchDisk_IsInitialized()) {
+    return;
+  }
+
+  switch (subevent) {
+    case REDISMODULE_SUBEVENT_SST_PERSISTENCE_PRE_CHECKPOINT:
+      RedisModule_Log(ctx, "notice", "SST persistence: PRE_CHECKPOINT");
+      // Redis starts no backup inside an SST replication session or another backup.
+      RS_ASSERT(!DiskConsistencyWindow_IsOpen());
+      DiskConsistencyWindow_Begin();
+      g_sstPersistenceWindow = true;
+      break;
+    case REDISMODULE_SUBEVENT_SST_PERSISTENCE_SNAPSHOT_TAKEN:
+    case REDISMODULE_SUBEVENT_SST_PERSISTENCE_ABORT:
+      RedisModule_Log(
+          ctx, "notice", "SST persistence: %s",
+          subevent == REDISMODULE_SUBEVENT_SST_PERSISTENCE_ABORT ? "ABORT" : "SNAPSHOT_TAKEN");
+      if (g_sstPersistenceWindow) {
+        g_sstPersistenceWindow = false;
+        DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
+      }
+      break;
+    default:
+      RS_LOG_ASSERT_FMT(false, "Received unknown sub-event %llu for SST persistence",
+                        (unsigned long long)subevent);
+      RedisModule_Log(ctx, "warning", "SST persistence: unknown sub-event %llu",
+                      (unsigned long long)subevent);
+      break;
+  }
+}
+
+// Whether a foreground save is a hot restart (SHUTDOWN hot_restart, DEBUG RELOAD HOT).
+static bool IsHotRestartSave(uint64_t subevent, const RedisModulePersistenceInfo *info,
+                             bool useSst) {
+  if (subevent != REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START) {
+    return false;
+  }
+  if (g_serverReportsHotRestart) {
+    // A SAVE or RM_RdbSave under SST persistence is RAM-only too, so the SST flag no
+    // longer tells. The data pointer is NULL only on servers too old to report.
+    return info && (info->flags & REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART);
+  }
+  return useSst;
+}
+
 // Persistence event handler.
 // Called on BGSAVE/AOF rewrite start and end.
 static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
                              uint64_t subevent, void *data) {
   REDISMODULE_NOT_USED(eid);
-  REDISMODULE_NOT_USED(data);
   RS_ASSERT(SearchDisk_IsEnabled());
   bool useSst = IS_SST_RDB_IN_PROCESS(ctx);
 
   switch (subevent) {
   case REDISMODULE_SUBEVENT_PERSISTENCE_RDB_START:
+  case REDISMODULE_SUBEVENT_PERSISTENCE_AOF_START:
     // In a fork child this bit is COW-inherited, not a lock this process holds.
     disk_window_held &= ~(unsigned)DISK_WINDOW_VECSIM_LOCK;
     g_hotRestartSave = false;
-    // Async (fork child) save: BGSAVE / replication. This can never be a hot
-    // restart (those only happen in the foreground, main-process SYNC_ variant)
+    // Async (fork child) save: BGSAVE / AOF rewrite / replication. This can never be a
+    // hot restart (those only happen in the foreground, main-process SYNC_ variant)
     RedisModule_Log(ctx, "notice", "SAVE start mode=%s proc=fork sst=%s",
                     useSst ? "PARTIAL_RDB" : "FULL_RDB", useSst ? "true" : "false");
     if (!useSst) {
@@ -1214,10 +1280,14 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
     }
     break;
   case REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START:
-    disk_window_held &= ~(unsigned)DISK_WINDOW_VECSIM_LOCK;
+  case REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_AOF_START:
     if (!useSst) {
       RedisModule_Log(ctx, "notice", "SAVE start mode=FULL_RDB proc=main sst=false");
       DocIdMeta_SetForgetDocIdMetadata(true);
+    } else if (!IsHotRestartSave(subevent, data, useSst)) {
+      // A foreground SST persistence save (SAVE, RM_RdbSave): the SSTPersistence
+      // PRE_CHECKPOINT already froze the disk indexes and its SNAPSHOT_TAKEN resumes them.
+      RedisModule_Log(ctx, "notice", "SAVE start mode=SST_PERSISTENCE proc=main sst=true");
     } else {
       // Hot restart: a RAM-only RDB (restart.rdb) is being saved in the
       // foreground alongside the on-disk state. The replication
@@ -1226,11 +1296,20 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       RedisModule_Log(ctx, "notice", "SAVE start mode=HOT_RESTART proc=main sst=true disk_index=preserved");
       // Latch so the upcoming shutdown keeps the on-disk DBs (see ShutdownDiskClose).
       g_hotRestartSave = true;
-      DiskConsistencyWindow_Begin();
+      // Redis starts no hot-restart save inside an SST replication session, so an open
+      // window is this save's own SST backup. Take it over: the hot-restart end below keeps
+      // the DBs frozen until exit, which the backup's SNAPSHOT_TAKEN would undo.
+      RS_ASSERT(DiskConsistencyWindow_IsOpen() == g_sstPersistenceWindow);
+      if (g_sstPersistenceWindow) {
+        g_sstPersistenceWindow = false;
+      } else {
+        DiskConsistencyWindow_Begin();
+      }
     }
     break;
   case REDISMODULE_SUBEVENT_PERSISTENCE_ENDED:
-    if (DiskConsistencyWindow_IsOpen()) {
+    // A window owned by an SST persistence backup ends at its SNAPSHOT_TAKEN instead.
+    if (DiskConsistencyWindow_IsOpen() && !g_sstPersistenceWindow) {
       // Only a real hot restart freezes: the process exits shortly, so resuming GC or
       // reopening the gate would let the kept DBs advance past what restart.rdb captured.
       // Any other SST save reaching here leaves the process running, so it must unwind.
@@ -1244,7 +1323,8 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
     }
     break;
   case REDISMODULE_SUBEVENT_PERSISTENCE_FAILED:
-    if (DiskConsistencyWindow_IsOpen()) {
+    // A window owned by an SST persistence backup ends at its ABORT instead.
+    if (DiskConsistencyWindow_IsOpen() && !g_sstPersistenceWindow) {
       // Unwind the hot-restart consistency window opened at SYNC_RDB_START,
       // re-enabling compactions defensively on failure.
       DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
@@ -1325,6 +1405,14 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
     RedisModule_Log(ctx, "notice", "Subscribe to SST replication events");
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SSTReplication, SSTReplicationEvent);
+
+    RedisModule_Log(ctx, "notice", "Subscribe to SST persistence events");
+    g_serverReportsHotRestart =
+        RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SSTPersistence,
+                                           SSTPersistenceEvent) == REDISMODULE_OK;
+    if (!g_serverReportsHotRestart) {
+      RedisModule_Log(ctx, "notice", "SST persistence events are not supported by the server");
+    }
   }
 }
 
@@ -1360,7 +1448,16 @@ void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
 // replication does so once its RDB and SST phases are done, before the final
 // ingestion wait. Latching at start lets the LOADING_ENDED handler run the
 // finish step regardless of the flag's clear-timing.
+//
+// A load that restores an SST persistence backup starts with the flag OFF: the server
+// turns it on only when the RDB or the AOF manifest names the backup, and announces that
+// with LOADING_SST_START / LOADING_SST_ENDED before the RDB body, which latch it too.
 static bool g_sstLoadStaged = false;
+
+// Set once the staged specs have been opened at LOADING_SST_RDB_READY, so LOADING_ENDED
+// does not open them again. Servers without that subevent leave it false, and the specs
+// are opened at LOADING_ENDED as before.
+static bool g_sstLoadFinished = false;
 
 // This function is called in case the server is started or
 // when the replica is loading the RDB file from the master.
@@ -1374,6 +1471,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     if (useSst) {
       g_sstLoadStaged = true;
     }
+    g_sstLoadFinished = false;
     // Two orthogonal dimensions here, logged separately:
     //  - source: where the data arrives from (chosen by rdbflags in the
     //    server's loadingFireEvent) — an RDB file, an AOF, or a replication
@@ -1398,19 +1496,37 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_SST_START:
+    if (useSst) {
+      g_sstLoadStaged = true;
+    }
     RedisModule_Log(RSDummyContext, "notice", "LOAD sst-ingest start");
     break;
   case REDISMODULE_SUBEVENT_LOADING_SST_ENDED:
+    if (useSst) {
+      g_sstLoadStaged = true;
+    }
     RedisModule_Log(RSDummyContext, "notice", "LOAD sst-ingest end");
     break;
   case REDISMODULE_SUBEVENT_LOADING_RDB_ENDED:
     RedisModule_Log(RSDummyContext, "notice", "LOAD rdb-stream end");
     break;
+  case REDISMODULE_SUBEVENT_LOADING_SST_RDB_READY:
+    // The SST files and the RDB are both in place and nothing has run on top of them yet:
+    // for an AOF load its incremental tail replays next, for replication its buffered
+    // stream. Fired once by every SST load, local or replication.
+    RedisModule_Log(RSDummyContext, "notice", "LOAD sst-rdb ready");
+    if (SearchDisk_IsEnabled() && (useSst || g_sstLoadStaged) && !g_sstLoadFinished) {
+      Indexes_FinishSSTReplication(ctx);
+      g_sstLoadFinished = true;
+    }
+    break;
   case REDISMODULE_SUBEVENT_LOADING_ENDED: {
     // The server may have cleared the SST_RDB flag before firing this event
     // (see g_sstLoadStaged), so decide from the latch as well as the flag.
-    bool finishSst = useSst || g_sstLoadStaged;
+    bool finishSst = (useSst || g_sstLoadStaged) && !g_sstLoadFinished;
+    bool reusedSst = useSst || g_sstLoadStaged;
     g_sstLoadStaged = false;
+    g_sstLoadFinished = false;
     if (!SearchDisk_IsEnabled()) {
       // This only handles legacy indices that are not available in disk
       Indexes_EndRDBLoadingEvent(ctx);
@@ -1420,7 +1536,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end disk=%s ok=true",
-                    finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
+                    reusedSst ? "reuse-from-SST" : "rebuild-from-keyspace");
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_FAILED:
@@ -1429,6 +1545,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     // staged for the round so the next attempt starts from a clean slate.
     // No-op when no specs are staged.
     g_sstLoadStaged = false;
+    g_sstLoadFinished = false;
     if (SearchDisk_IsEnabled()) {
       Indexes_AbortSSTReplicationLoading(ctx);
     }

@@ -613,6 +613,7 @@ typedef void (*RedisModuleEventLoopOneShotFunc)(void *user_data);
 /* Bigredis Extension: Use IDs >= 1100 to maintain ABI compatibility with OSS Redis */
 #define REDISMODULE_EVENT_SST_REPLICATION 1100
 #define REDISMODULE_EVENT_SERVER_READY 1101
+#define REDISMODULE_EVENT_SST_PERSISTENCE 1102
 
 typedef struct RedisModuleEvent {
     uint64_t id;        /* REDISMODULE_EVENT_... defines. */
@@ -759,6 +760,10 @@ static const RedisModuleEvent
     RedisModuleEvent_ServerReady = {
         REDISMODULE_EVENT_SERVER_READY,
         1
+    },
+    RedisModuleEvent_SSTPersistence = {
+        REDISMODULE_EVENT_SST_PERSISTENCE,
+        1
     };
 
 /* Those are values that are used for the 'subevent' callback argument. */
@@ -778,7 +783,8 @@ static const RedisModuleEvent
 #define REDISMODULE_SUBEVENT_LOADING_SST_START 5
 #define REDISMODULE_SUBEVENT_LOADING_RDB_ENDED 6
 #define REDISMODULE_SUBEVENT_LOADING_SST_ENDED 7
-#define _REDISMODULE_SUBEVENT_LOADING_NEXT 8
+#define REDISMODULE_SUBEVENT_LOADING_SST_RDB_READY 8
+#define _REDISMODULE_SUBEVENT_LOADING_NEXT 9
 
 #define REDISMODULE_SUBEVENT_CLIENT_CHANGE_CONNECTED 0
 #define REDISMODULE_SUBEVENT_CLIENT_CHANGE_DISCONNECTED 1
@@ -828,6 +834,11 @@ static const RedisModuleEvent
 #define REDISMODULE_SUBEVENT_SST_REPL_ABORT 3
 #define REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT 4
 #define _REDISMODULE_SUBEVENT_SST_REPL_NEXT 5
+
+#define REDISMODULE_SUBEVENT_SST_PERSISTENCE_PRE_CHECKPOINT 0
+#define REDISMODULE_SUBEVENT_SST_PERSISTENCE_SNAPSHOT_TAKEN 1
+#define REDISMODULE_SUBEVENT_SST_PERSISTENCE_ABORT 2
+#define _REDISMODULE_SUBEVENT_SST_PERSISTENCE_NEXT 3
 
 #define REDISMODULE_SUBEVENT_FORK_CHILD_BORN 0
 #define REDISMODULE_SUBEVENT_FORK_CHILD_DIED 1
@@ -933,6 +944,27 @@ typedef struct RedisModuleFlushInfo {
 } RedisModuleFlushInfoV1;
 
 #define RedisModuleFlushInfo RedisModuleFlushInfoV1
+
+/* Flags of RedisModulePersistenceInfo. */
+#define REDISMODULE_PERSISTENCE_FLAG_SYNCER (1<<0) /* The save feeds a syncer replica, which converts the RDB
+                                                      into one restore per key and cannot read a value that
+                                                      depends on the other values of the RDB. */
+#define REDISMODULE_PERSISTENCE_FLAG_STDRDB (1<<1) /* The save is a standard RDB (REPLCONF REQ STDRDB), such
+                                                      as a backup or an export. Such an RDB is imported one
+                                                      key at a time, so the same applies. */
+#define REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART (1<<2) /* The save is a hot restart (SHUTDOWN hot_restart or
+                                                           DEBUG RELOAD HOT): the process restarts from this RDB
+                                                           and its live Speedb files right after it. */
+
+#define REDISMODULE_PERSISTENCEINFO_VERSION 1
+typedef struct RedisModulePersistenceInfo {
+    uint64_t version;       /* Not used since this structure is never passed
+                               from the module to the core right now. Here
+                               for future compatibility. */
+    uint64_t flags;         /* REDISMODULE_PERSISTENCE_FLAG_*. */
+} RedisModulePersistenceInfoV1;
+
+#define RedisModulePersistenceInfo RedisModulePersistenceInfoV1
 
 #define REDISMODULE_MODULE_CHANGE_VERSION 1
 typedef struct RedisModuleModuleChange {
