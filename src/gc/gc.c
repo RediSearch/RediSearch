@@ -83,10 +83,6 @@ static bool GCContext_IsSchedulingPaused(GCContext* gc) {
   return (RS_AtomicUintLoadRelaxed(&gc->schedFlags) & GC_SCHED_PAUSED) != 0;
 }
 
-long long GC_JitterIntervalMs(long long intervalMs) {
-  return intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
-}
-
 bool GC_MeetsCleanThreshold(IndexSpec* sp, size_t changes, size_t threshold, size_t ppm) {
   if (changes < threshold) return false;
   if (ppm == 0) return true;
@@ -102,9 +98,9 @@ bool GC_MeetsCleanThreshold(IndexSpec* sp, size_t changes, size_t threshold, siz
 }
 
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs) {
-  // Disk GC applies jitter in its own callback so it can cap the delay at its deadline.
+  // Disk GC bounds its jitter in its interval callback.
   if (gc->diskGC || RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread) return intervalMs;
-  return GC_JitterIntervalMs(intervalMs);
+  return intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
 }
 
 static RedisModuleTimerID scheduleNextIn(GCContext* gc, long long intervalMs) {

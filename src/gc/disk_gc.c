@@ -10,7 +10,6 @@
 
 #include <stdatomic.h>
 #include <pthread.h>
-#include <time.h>
 #include <stdbool.h>
 
 #include "config.h"
@@ -48,19 +47,15 @@
 static pthread_rwlock_t g_diskGcRunLock = PTHREAD_RWLOCK_INITIALIZER;
 static bool g_diskGcDisabled = false;
 
-enum { DISK_GC_CHECK_INTERVAL_MS = 10000 };
-
 typedef enum {
   DISK_GC_WAIT,             // Skip compaction on this check.
   DISK_GC_CHANGE_PRESSURE,  // Committed document changes meet both thresholds.
-  DISK_GC_INTERVAL,         // The configured time between attempts has elapsed.
   DISK_GC_FILE_PRESSURE,    // A postings column family has reached the L0 file threshold.
   DISK_GC_FORCED,           // A debug request bypasses automatic eligibility.
 } DiskGCAdmission;
 
 static const char *const admissionNames[] = {
     [DISK_GC_CHANGE_PRESSURE] = "change-pressure",
-    [DISK_GC_INTERVAL] = "interval",
     [DISK_GC_FILE_PRESSURE] = "l0-pressure",
     [DISK_GC_FORCED] = "forced",
 };
@@ -98,23 +93,6 @@ static void accumulateCycleStats(DiskGC *gc, const DiskGCRunStats *stats) {
   retireLogicalDeletes(gc, stats->num_cleaned_docs);
 }
 
-static uint64_t monotonicMs(void) {
-  struct timespec now;
-  clock_gettime(CLOCK_MONOTONIC, &now);
-  return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
-
-static uint64_t elapsedSinceRunMs(const DiskGC *gc) {
-  const uint64_t lastRunEndMs = atomic_load_explicit(&gc->lastRunEndMs, memory_order_relaxed);
-  return monotonicMs() - lastRunEndMs;
-}
-
-static uint64_t runIntervalMs(const DiskGC *gc, size_t intervalSec) {
-  const uint64_t intervalMs = GC_IntervalSecToMs(intervalSec);
-  const uint64_t jitterLimitMs = MIN(intervalMs / 10, DISK_GC_CHECK_INTERVAL_MS);
-  return intervalMs - gc->intervalJitterSeed % (jitterLimitMs + 1);
-}
-
 static bool periodicCb(void *privdata, GCForcedRun *forced) {
   DiskGC *gc = privdata;
   StrongRef spec_ref = IndexSpecRef_Promote(gc->index);
@@ -142,11 +120,8 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
   const size_t numChanges = atomic_load(&gc->numChanges);
   DiskGCAdmission admission = forced ? DISK_GC_FORCED : DISK_GC_WAIT;
   if (can_run && !forced) {
-    const uint64_t elapsedMs = elapsedSinceRunMs(gc);
-    if (elapsedMs >= gc->runIntervalMs) {
-      admission = DISK_GC_INTERVAL;
-    } else if (numChanges &&
-               GC_MeetsCleanThreshold(sp, numChanges, gc->cleanThreshold, gc->cleanRatioPpm)) {
+    if (numChanges &&
+        GC_MeetsCleanThreshold(sp, numChanges, gc->cleanThreshold, gc->cleanRatioPpm)) {
       admission = DISK_GC_CHANGE_PRESSURE;
     } else if (SearchDisk_GCL0Pressure(sp->diskSpec)) {
       admission = DISK_GC_FILE_PRESSURE;
@@ -186,8 +161,6 @@ static bool periodicCb(void *privdata, GCForcedRun *forced) {
         forced->outcome = GC_FORCED_RUN_COMPACT_ALL_INCOMPLETE;
       }
     }
-
-    atomic_store_explicit(&gc->lastRunEndMs, monotonicMs(), memory_order_relaxed);
   } else if (forced && forced->compactAll) {
     forced->outcome = GC_FORCED_RUN_COMPACT_ALL_INCOMPLETE;
   }
@@ -284,28 +257,17 @@ static void getStatsCb(void *gcCtx, InfoGCStats *out) {
 static void prepareRunCb(void *gcCtx) {
   DiskGC *gc = gcCtx;
   const GCSettings *settings = &RSGlobalConfig.gcConfigParams.gcSettings;
-  gc->runIntervalMs = runIntervalMs(gc, settings->threadGcRunIntervalSec);
   gc->cleanThreshold = settings->threadGcCleanThreshold;
   gc->cleanRatioPpm = settings->gcCleanRatioPpm;
-  const uint64_t lastRunEndMs = atomic_load_explicit(&gc->lastRunEndMs, memory_order_relaxed);
-  const uint64_t elapsedMs = monotonicMs() - lastRunEndMs;
-  gc->overdueCheckForRunEndMs = elapsedMs >= gc->runIntervalMs ? lastRunEndMs : UINT64_MAX;
 }
 
 static long long getIntervalMsCb(void *gcCtx) {
   const DiskGC *gc = gcCtx;
-  const uint64_t intervalMs =
-      runIntervalMs(gc, RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec);
-  const uint64_t lastRunEndMs = atomic_load_explicit(&gc->lastRunEndMs, memory_order_relaxed);
-  const uint64_t elapsedMs = monotonicMs() - lastRunEndMs;
-  const long long checkMs = GC_JitterIntervalMs(DISK_GC_CHECK_INTERVAL_MS);
-  if (elapsedMs >= intervalMs) {
-    // Catch deadlines crossed before re-arming without polling a paused backend in a loop.
-    const bool avoidsReplicaTraffic =
-        RedisModule_AvoidReplicaTraffic && RedisModule_AvoidReplicaTraffic();
-    return gc->overdueCheckForRunEndMs == lastRunEndMs || avoidsReplicaTraffic ? checkMs : 1;
-  }
-  return (long long)MIN((uint64_t)checkMs, intervalMs - elapsedMs);
+  const long long intervalMs =
+      GC_IntervalSecToMs(RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec);
+  // Spread checks without materially changing the configured cadence.
+  const unsigned jitterLimitMs = MIN(intervalMs / 10, 1000);
+  return intervalMs + gc->intervalJitterSeed % (jitterLimitMs + 1);
 }
 
 DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
@@ -320,8 +282,6 @@ DiskGC *DiskGC_Create(StrongRef spec_ref, GCCallbacks *callbacks) {
   DiskGC *gc = rm_calloc(1, sizeof(*gc));
   *gc = (DiskGC){
       .index = StrongRef_Demote(spec_ref),
-      .lastRunEndMs = monotonicMs(),
-      .overdueCheckForRunEndMs = UINT64_MAX,
       .logicallyDeleted = 0,
   };
   if (!RS_IsMock) {

@@ -193,8 +193,6 @@ static inline void InfoGCStats_Add(InfoGCStats* dst, const InfoGCStats* src) {
   dst->totalTime += src->totalTime;
 }
 
-// A delay between one and two base periods.
-long long GC_JitterIntervalMs(long long intervalMs);
 struct IndexSpec;
 // Require the fixed threshold and the configured fraction of live documents,
 // rounded down. For example, 1,000 ppm adds a minimum of 1,000 changes for

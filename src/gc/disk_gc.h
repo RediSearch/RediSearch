@@ -26,14 +26,9 @@ extern "C" {
 /* Internal definition of the disk GC context (each disk index has one). */
 typedef struct DiskGC {
   WeakRef index;
-  // Time the collector was created or the most recent compaction attempt ended.
-  RS_Atomic(uint64_t) lastRunEndMs;
-  // Immutable random seed used to spread interval deadlines across indexes.
+  // Immutable random seed used to spread checks across indexes.
   unsigned intervalJitterSeed;
-  // Main-thread timer state. Allows one quick check for an overdue run.
-  uint64_t overdueCheckForRunEndMs;
   // Configuration captured on the main thread before dispatch.
-  uint64_t runIntervalMs;
   size_t cleanThreshold;
   size_t cleanRatioPpm;
   // Committed document inserts, updates, and deletes awaiting a successful postings pass.
