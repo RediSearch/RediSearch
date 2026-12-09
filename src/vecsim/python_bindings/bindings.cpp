@@ -838,6 +838,7 @@ PYBIND11_MODULE(VecSim, m) {
         .def_readwrite("efConstruction", &HNSWParams::efConstruction)
         .def_readwrite("efRuntime", &HNSWParams::efRuntime)
         .def_readwrite("epsilon", &HNSWParams::epsilon)
+        .def_readwrite("alpha", &HNSWParams::alpha)
         .def_readwrite("quantType", &HNSWParams::quantType);
 
     py::class_<BFParams>(m, "BFParams")

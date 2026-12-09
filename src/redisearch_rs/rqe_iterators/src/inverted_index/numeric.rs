@@ -10,8 +10,8 @@
 use std::{f64, ptr::NonNull};
 
 use crate::{
-    FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
-    RQESuspendedIterator, ResumeOutcome, SkipToOutcome,
+    FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator,
+    ResumeOutcome, SkipToOutcome,
     c2rust::CRQEIterator,
     expiration_checker::{ExpirationChecker, NoOpChecker},
     profile_print::{ProfilePrint, ProfilePrintCtx, format_g},
@@ -20,6 +20,7 @@ use ffi::{
     FieldType_INDEXFLD_T_GEO, FieldType_INDEXFLD_T_NUMERIC, IndexFlags, QueryIterator,
     RedisSearchCtx,
 };
+use geo::RadiusFilter;
 use index_result::RSIndexResult;
 use index_spec::IndexSpecReadGuard;
 use inverted_index::{
@@ -233,31 +234,6 @@ where
     }
 }
 
-impl<'index, R, E> RQEIteratorBoxed<'index> for Numeric<'index, R, E>
-where
-    R: NumericReader<'index> + ReseatIndex<NumericIndex> + SuspendableReader + 'index,
-    R::Suspended: ResumableReader + ReseatIndex<NumericIndex>,
-    for<'a> <R::Suspended as ResumableReader>::Resumed<'a>:
-        NumericReader<'a> + ReseatIndex<NumericIndex>,
-    E: ExpirationChecker + 'static,
-{
-    // Reader weakens `R -> R::Suspended`; the frozen `RA = R` slot keeps the
-    // inner iterator's dispatch pointers unchanged across the cast.
-    type Suspended = RawNumeric<'index, Suspended, R::Suspended, E, R>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `RawNumeric` is `#[repr(C)]` over the inner
-        // `RawInvIndIterator`, layout-identical across modes by invariant 1 on
-        // [`RawInvIndIterator`]: `reader` weakens `R -> R::Suspended` while the
-        // frozen `RA = R` slot keeps the dispatch pointers unchanged. The
-        // remaining fields (`range_tree_info`, `range_min`, `range_max`) carry no
-        // `Rf`, so they survive the cast unchanged. `Box::from_raw` reuses the
-        // same heap allocation.
-        unsafe { Box::from_raw(raw as *mut RawNumeric<'index, Suspended, R::Suspended, E, R>) }
-    }
-}
-
 impl<'query, RS, E, RA> RQESuspendedIterator<'query> for RawNumeric<'query, Suspended, RS, E, RA>
 where
     RS: ResumableReader + ReseatIndex<NumericIndex>,
@@ -324,9 +300,28 @@ where
 }
 impl<'index, R, E> RQEIterator<'index> for Numeric<'index, R, E>
 where
-    R: NumericReader<'index> + ReseatIndex<NumericIndex>,
-    E: ExpirationChecker,
+    R: NumericReader<'index> + ReseatIndex<NumericIndex> + SuspendableReader + 'index,
+    E: ExpirationChecker + 'static,
+    R::Suspended: ResumableReader + ReseatIndex<NumericIndex>,
+    for<'a> <R::Suspended as ResumableReader>::Resumed<'a>:
+        NumericReader<'a> + ReseatIndex<NumericIndex>,
 {
+    // Reader weakens `R -> R::Suspended`; the frozen `RA = R` slot keeps the
+    // inner iterator's dispatch pointers unchanged across the cast.
+    type Suspended = RawNumeric<'index, Suspended, R::Suspended, E, R>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `RawNumeric` is `#[repr(C)]` over the inner
+        // `RawInvIndIterator`, layout-identical across modes by invariant 1 on
+        // [`RawInvIndIterator`]: `reader` weakens `R -> R::Suspended` while the
+        // frozen `RA = R` slot keeps the dispatch pointers unchanged. The
+        // remaining fields (`range_tree_info`, `range_min`, `range_max`) carry no
+        // `Rf`, so they survive the cast unchanged. `Box::from_raw` reuses the
+        // same heap allocation.
+        unsafe { Box::from_raw(raw as *mut RawNumeric<'index, Suspended, R::Suspended, E, R>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.it.current()
@@ -485,7 +480,7 @@ type GeoArm<'query, Rf> = RawNumeric<
 ///
 /// 1. **Layout compatibility across modes.** `NumericIteratorVariant<'query>`
 ///    and `NumericIteratorVariantSuspended<'query>` are layout-identical, so
-///    [`suspend`](RQEIteratorBoxed::suspend) /
+///    [`suspend`](RQEIterator::suspend) /
 ///    [`resume`](RQESuspendedIterator::resume) can transition each payload in
 ///    place and then reinterpret the owning `Box` between the two. Being a single
 ///    `#[repr(C, u8)]` generic, the two share a tag encoding and variant order by
@@ -506,7 +501,7 @@ pub enum RawNumericIteratorVariant<'query, Rf: Ref> {
 pub type NumericIteratorVariant<'index> = RawNumericIteratorVariant<'index, Active<'index>>;
 
 /// [`Suspended`]-mode counterpart of [`NumericIteratorVariant`], used as its
-/// [`RQEIteratorBoxed::Suspended`] type. Retains the `'query` lifetime so
+/// [`RQEIterator::Suspended`] type. Retains the `'query` lifetime so
 /// query-attached borrows stay valid across the suspend/resume cycle.
 pub type NumericIteratorVariantSuspended<'query> = RawNumericIteratorVariant<'query, Suspended>;
 
@@ -549,6 +544,7 @@ impl<'query, Rf: Ref> RawNumericIteratorVariant<'query, Rf> {
 
 impl<'index> NumericIteratorVariant<'index> {
     /// Creates a [`NumericIteratorVariant`] for each range in `tree` matching `filter`.
+    /// GEO queries pass a validated `radius` to check the candidates from each range.
     ///
     /// # Returns
     ///
@@ -565,6 +561,7 @@ impl<'index> NumericIteratorVariant<'index> {
         sctx: NonNull<ffi::RedisSearchCtx>,
         filter: &'index NumericFilter,
         field_ctx: &field::FieldFilterContext,
+        radius: Option<RadiusFilter>,
     ) -> Vec<Self> {
         let field_index = match field_ctx.field {
             field::FieldMaskOrIndex::Index(index) => index,
@@ -590,22 +587,10 @@ impl<'index> NumericIteratorVariant<'index> {
                 let min_val = range.min_val();
                 let max_val = range.max_val();
 
-                // Determine if we can skip the filter: if the filter is numeric (not geo)
-                // and both the range min and max are within the filter bounds, the reader
-                // doesn't need to check the filter for each record.
-                let reader_filter = if filter.is_numeric_filter()
-                    && filter.value_in_range(min_val)
-                    && filter.value_in_range(max_val)
-                {
-                    None
-                } else {
-                    Some(filter)
-                };
-
                 let reader = range.entries().reader();
 
                 // SAFETY: 1. guarantees `sctx` and `sctx.spec` are valid for the iterators' lifetime.
-                let expiration_checker = unsafe {
+                let expiry = unsafe {
                     crate::FieldExpirationChecker::new(
                         sctx,
                         field::FieldFilterContext {
@@ -617,18 +602,19 @@ impl<'index> NumericIteratorVariant<'index> {
                 };
 
                 // SAFETY: by 3.
-                let source = unsafe { RangeSource::new(tree, node) };
-                // SAFETY: 1. `reader` reads the range `node` holds.
-                unsafe {
-                    Self::new(
-                        reader,
-                        reader_filter,
-                        expiration_checker,
-                        Some(source),
-                        min_val,
-                        max_val,
-                    )
+                let source = Some(unsafe { RangeSource::new(tree, node) });
+                if let Some(radius) = radius {
+                    // SAFETY: `reader` reads the range `node` holds.
+                    return unsafe {
+                        Self::new_geo(reader, radius, expiry, source, min_val, max_val)
+                    };
                 }
+                // A wholly contained numeric range needs no per-record checks.
+                let reader_filter = (!(filter.value_in_range(min_val)
+                    && filter.value_in_range(max_val)))
+                .then_some(filter);
+                // SAFETY: 1. `reader` reads the range `node` holds.
+                unsafe { Self::new(reader, reader_filter, expiry, source, min_val, max_val) }
             })
             .collect()
     }
@@ -637,8 +623,7 @@ impl<'index> NumericIteratorVariant<'index> {
     ///
     /// The variant is selected as follows:
     /// - `filter` is `None` → [`NumericIteratorVariant::Unfiltered`]
-    /// - `filter` is `Some(f)` where `f.is_numeric_filter()` → [`NumericIteratorVariant::Filtered`]
-    /// - `filter` is `Some(f)` where `!f.is_numeric_filter()` → [`NumericIteratorVariant::Geo`]
+    /// - `filter` is `Some(_)` → [`NumericIteratorVariant::Filtered`]
     ///
     /// # Safety
     ///
@@ -665,7 +650,7 @@ impl<'index> NumericIteratorVariant<'index> {
                 };
                 Self::Unfiltered(iter)
             }
-            Some(f) if f.is_numeric_filter() => {
+            Some(f) => {
                 // SAFETY: forwarded from this function's contract; the filtering
                 // readers read the same range as `reader`.
                 let iter = unsafe {
@@ -679,25 +664,70 @@ impl<'index> NumericIteratorVariant<'index> {
                 };
                 Self::Filtered(iter)
             }
-            Some(f) => {
-                // SAFETY: forwarded from this function's contract; the filtering
-                // readers read the same range as `reader`.
-                let iter = unsafe {
-                    Numeric::new(
-                        FilterGeoReader::new(*f, reader),
-                        expiration_checker,
-                        range_source,
-                        Some(range_min),
-                        Some(range_max),
-                    )
-                };
-                Self::Geo(iter)
-            }
         }
+    }
+
+    /// Create a GEO iterator that measures and filters candidates using `radius`.
+    ///
+    /// # Safety
+    /// 1. `range_source` and `reader` must meet the requirements of [`Numeric::new`].
+    pub unsafe fn new_geo(
+        reader: NumericIndexReader<'index>,
+        radius: RadiusFilter,
+        expiration_checker: FieldExpirationChecker,
+        range_source: Option<RangeSource>,
+        range_min: f64,
+        range_max: f64,
+    ) -> Self {
+        // SAFETY: the filtering reader reads the same range as `reader`.
+        Self::Geo(unsafe {
+            Numeric::new(
+                FilterGeoReader::new(radius, reader),
+                expiration_checker,
+                range_source,
+                Some(range_min),
+                Some(range_max),
+            )
+        })
     }
 }
 
 impl<'index> RQEIterator<'index> for NumericIteratorVariant<'index> {
+    type Suspended = NumericIteratorVariantSuspended<'index>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Transition the payload in place, arm by arm. Both enums are the same
+        // `#[repr(C, u8)]` generic at different `Rf`, so they share a tag
+        // encoding and variant order; the helper writes exactly the arm's
+        // `Suspended` projection, which invariant 1's proof (a) pins to the
+        // matching suspended arm. Together those make the final whole-box cast
+        // sound. The tag byte itself is untouched.
+        //
+        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
+        // initialised, exclusively owned); the `&mut` borrow is confined to the
+        // match.
+        match unsafe { raw.as_mut() }.expect("`Box::into_raw` never returns null") {
+            NumericIteratorVariant::Unfiltered(it) => {
+                // SAFETY: `it` is the valid, exclusively-owned payload; the
+                // helper reinitialises the slot as its `Suspended` form in place.
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
+            }
+            NumericIteratorVariant::Filtered(it) => {
+                // SAFETY: as above.
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
+            }
+            NumericIteratorVariant::Geo(it) => {
+                // SAFETY: as above.
+                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
+            }
+        }
+        // SAFETY: the payload now holds its `Suspended` form at the same offset,
+        // and the tag encodes the same variant in both enums. `Box::from_raw`
+        // reuses the same allocation, so the box address is preserved.
+        unsafe { Box::from_raw(raw.cast::<NumericIteratorVariantSuspended<'index>>()) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         match self {
@@ -809,14 +839,12 @@ impl<Rf: Ref> ProfilePrint for RawNumericIteratorVariant<'_, Rf> {
     }
 }
 
-/// Build a numeric (or geo) filter iterator over all matching sub-ranges of the
+/// Build a numeric filter iterator over all matching sub-ranges of the
 /// field's [`NumericRangeTree`].
 ///
 /// Opens the field's range tree, collects one iterator per matching sub-range
 /// (a [`NumericIteratorVariant`] each), and combines them with
-/// [`build_union`](crate::union_opaque::build_union). The node type recorded on
-/// the union is [`Numeric`](QueryNodeType::Numeric) or [`Geo`](QueryNodeType::Geo)
-/// depending on the filter.
+/// [`build_union`](crate::union_opaque::build_union).
 ///
 /// Returns [`None`] — an empty (matchless) result, not an error — when the index
 /// does not exist for the field (nothing indexed yet) or when no sub-range
@@ -827,7 +855,7 @@ impl<Rf: Ref> ProfilePrint for RawNumericIteratorVariant<'_, Rf> {
 /// 1. `sctx.spec` must be a valid non-null [`IndexSpec`](ffi::IndexSpec); `sctx`
 ///    and its spec must remain valid for the lifetime of the returned iterator.
 /// 2. `flt.field_index` must be within `sctx.spec`'s current field count, and the
-///    field at that index must be of numeric or geo type.
+///    field at that index must be numeric.
 /// 3. `field_ctx.field` must be a field index (not a field mask).
 pub unsafe fn build_numeric_filter_iterator(
     sctx: &RedisSearchCtx,
@@ -835,12 +863,6 @@ pub unsafe fn build_numeric_filter_iterator(
     min_union_iter_heap: usize,
     field_ctx: &field::FieldFilterContext,
 ) -> Option<NonNull<QueryIterator>> {
-    let node_type = if flt.is_numeric_filter() {
-        QueryNodeType::Numeric
-    } else {
-        QueryNodeType::Geo
-    };
-
     // SAFETY: precondition (1) — `sctx.spec` is valid and non-null.
     let spec = unsafe { &mut *sctx.spec };
     debug_assert!(
@@ -855,15 +877,16 @@ pub unsafe fn build_numeric_filter_iterator(
     // then and now (existing indices stay valid), and `spec` is the current field
     // array, read under the lock evaluation holds.
     let fs = unsafe { &*fs_ptr };
-    // The field is numeric/geo, so its tree is a `NumericRangeTree`. Copy the
+    // The field is numeric, so its tree is a `NumericRangeTree`. Copy the
     // owner's pointer rather than open the tree through a `&mut`, as
     // `RangeSource::new` requires.
     let tree = NonNull::new(fs.tree.cast::<NumericRangeTree>())?;
 
     // SAFETY: `sctx`/`sctx.spec` remain valid (1); `field_ctx.field` is a field
     // index (3).
-    let variants =
-        unsafe { NumericIteratorVariant::from_tree(tree, NonNull::from(sctx), flt, field_ctx) };
+    let variants = unsafe {
+        NumericIteratorVariant::from_tree(tree, NonNull::from(sctx), flt, field_ctx, None)
+    };
     if variants.is_empty() {
         return None;
     }
@@ -873,9 +896,13 @@ pub unsafe fn build_numeric_filter_iterator(
         .map(CRQEIterator::from_rust_leaf)
         .collect();
 
-    let iter =
-        crate::union_opaque::build_union(children, true, min_union_iter_heap, node_type, 1.0);
-    Some(iter)
+    Some(crate::union_opaque::build_union(
+        children,
+        true,
+        min_union_iter_heap,
+        QueryNodeType::Numeric,
+        1.0,
+    ))
 }
 
 // Compile-time proof of invariant 1 on `RawNumericIteratorVariant`: a
@@ -886,7 +913,7 @@ pub unsafe fn build_numeric_filter_iterator(
 // What remains to be proven:
 //
 // (a) **Arm correspondence.** `suspend` fills each payload slot with
-//     `<active arm as RQEIteratorBoxed>::Suspended` — see
+//     `<active arm as RQEIterator>::Suspended` — see
 //     [`crate::boxed::suspend_child_slot_in_place`] — and only then relabels the
 //     owning box. That is sound only if the suspended enum's matching arm *is*
 //     that projection. Asserted below as a type equality rather than a layout
@@ -921,7 +948,7 @@ const _: () = {
     /// (a) — fails to compile unless suspending `A` yields exactly `S`.
     const fn assert_suspends_to<A, S>()
     where
-        A: RQEIteratorBoxed<'static>,
+        A: RQEIterator<'static>,
         A::Suspended: IsSame<S>,
     {
     }
@@ -965,43 +992,6 @@ const _: () = {
             == align_of::<NumericIteratorVariantSuspended<'static>>()
     );
 };
-
-impl<'index> RQEIteratorBoxed<'index> for NumericIteratorVariant<'index> {
-    type Suspended = NumericIteratorVariantSuspended<'index>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Transition the payload in place, arm by arm. Both enums are the same
-        // `#[repr(C, u8)]` generic at different `Rf`, so they share a tag
-        // encoding and variant order; the helper writes exactly the arm's
-        // `Suspended` projection, which invariant 1's proof (a) pins to the
-        // matching suspended arm. Together those make the final whole-box cast
-        // sound. The tag byte itself is untouched.
-        //
-        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
-        // initialised, exclusively owned); the `&mut` borrow is confined to the
-        // match.
-        match unsafe { raw.as_mut() }.expect("`Box::into_raw` never returns null") {
-            NumericIteratorVariant::Unfiltered(it) => {
-                // SAFETY: `it` is the valid, exclusively-owned payload; the
-                // helper reinitialises the slot as its `Suspended` form in place.
-                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
-            }
-            NumericIteratorVariant::Filtered(it) => {
-                // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
-            }
-            NumericIteratorVariant::Geo(it) => {
-                // SAFETY: as above.
-                unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) }
-            }
-        }
-        // SAFETY: the payload now holds its `Suspended` form at the same offset,
-        // and the tag encodes the same variant in both enums. `Box::from_raw`
-        // reuses the same allocation, so the box address is preserved.
-        unsafe { Box::from_raw(raw.cast::<NumericIteratorVariantSuspended<'index>>()) }
-    }
-}
 
 impl<'query> RQESuspendedIterator<'query> for NumericIteratorVariantSuspended<'query> {
     type Resumed<'a>

@@ -4,9 +4,9 @@ name: Pull Request Flow
 #
 # Each PR fans out into independent per-job-type pipelines (basic-test,
 # coverage, sanitize). Each pipeline runs its own build and its own test jobs
-# (unit + standalone flow + coordinator flow), so e.g. basic-test's tests
-# never wait on the sanitize build. MIRI runs as its own top-level job —
-# untethered from the build artifact since it can't reuse the nextest archive.
+# (unit + Rust + standalone flow + coordinator flow), so e.g. basic-test's
+# tests never wait on the sanitize build. MIRI runs as its own top-level job,
+# untethered from the build artifact since it compiles its own tests.
 
 # Floor, not a grant: every job below declares what it needs, so this only
 # stops a job added later from silently inheriting the repository default.

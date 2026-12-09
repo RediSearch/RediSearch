@@ -24,6 +24,7 @@
 #include "redisearch.h"
 #include "result_processor.h"
 #include "debug_commands.h"
+#include "spec.h"
 
 static redisearch_thpool_t *gcThreadpool_g = NULL;
 GilGate gcGilGate_g = GIL_GATE_INIT;
@@ -74,7 +75,7 @@ GCContext* GCContext_CreateGC(StrongRef spec_ref, uint32_t gcPolicy) {
 static void timerCallback(RedisModuleCtx* ctx, void* data);
 static void taskCallback(void* data);
 
-static bool GCContext_RunPending(GCContext* gc) {
+bool GCContext_RunPending(const GCContext* gc) {
   return (RS_AtomicUintLoadRelaxed(&gc->schedFlags) & GC_SCHED_RUN_PENDING) != 0;
 }
 
@@ -82,11 +83,24 @@ static bool GCContext_IsSchedulingPaused(GCContext* gc) {
   return (RS_AtomicUintLoadRelaxed(&gc->schedFlags) & GC_SCHED_PAUSED) != 0;
 }
 
+bool GC_MeetsCleanThreshold(IndexSpec* sp, size_t changes, size_t threshold, size_t ppm) {
+  if (changes < threshold) return false;
+  if (ppm == 0) return true;
+
+  IndexSpec_LockRead(sp);
+  const size_t liveDocs = sp->stats.scoring.numDocuments;
+  IndexSpec_Unlock(sp);
+
+  // Scale the quotient and remainder separately to avoid overflowing the product.
+  const size_t scale = GC_CLEAN_RATIO_PPM_SCALE;
+  const size_t ratioThreshold = liveDocs / scale * ppm + (uint64_t)(liveDocs % scale) * ppm / scale;
+  return changes >= ratioThreshold;
+}
+
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs) {
-  // Spread forks and disk compactions of indexes and shards that would otherwise start together.
-  // In-memory thread cycles fork nothing, and the pool already bounds how many run at once.
-  bool inMemoryThread = !gc->diskGC && RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread;
-  return !inMemoryThread && intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
+  // Disk GC bounds its jitter in its interval callback.
+  if (gc->diskGC || RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread) return intervalMs;
+  return intervalMs > 0 ? intervalMs + rand() % intervalMs : intervalMs;
 }
 
 static RedisModuleTimerID scheduleNextIn(GCContext* gc, long long intervalMs) {
@@ -124,11 +138,19 @@ static void GCContext_DisarmTimer(GCContext* gc) {
   }
 }
 
-// Claims RUN_PENDING and queues a run, or does nothing if a run already holds this context --
-// two runs behind one bit would let the first one's tail clear it while the second is still
-// queued, and every guard that reads RUN_PENDING would be void from then on.
-static void GCContext_QueueRun(GCContext* gc) {
+// A queued pass owns the context until the worker hands it back to the main thread.
+static bool GCContext_PrepareRun(GCContext* gc) {
   if (RS_AtomicUintFetchOrRelaxed(&gc->schedFlags, GC_SCHED_RUN_PENDING) & GC_SCHED_RUN_PENDING) {
+    return false;
+  }
+  if (gc->callbacks.prepareRun) {
+    gc->callbacks.prepareRun(gc->gcCtx);
+  }
+  return true;
+}
+
+static void GCContext_QueueRun(GCContext* gc) {
+  if (!GCContext_PrepareRun(gc)) {
     return;  // that run's tail re-arms
   }
   if (redisearch_thpool_add_work(gcThreadpool_g, taskCallback, gc, THPOOL_PRIORITY_HIGH) != 0) {
@@ -155,7 +177,8 @@ static void GCDebugTask_Finish(GCDebugTask *task) {
 static void rearmOneShotCb(void* data) {
   GCContext* gc = data;
   RS_AtomicUintFetchAndRelaxed(&gc->schedFlags, ~(unsigned)GC_SCHED_RUN_PENDING);
-  if (GCContext_ArmTimerIn(gc, gc->pendingIntervalMs)) {
+  const long long interval = gc->diskGC ? gc->callbacks.getIntervalMs(gc->gcCtx) : gc->pendingIntervalMs;
+  if (GCContext_ArmTimerIn(gc, interval)) {
     IncrementGCTimerArmFromOneShot();
   }
 }
@@ -189,7 +212,9 @@ static void runPass(GCContext* gc, GCDebugTask *task) {
       }
       return;
     }
-    gc->pendingIntervalMs = gc->callbacks.getIntervalMs(gc->gcCtx);
+    if (!gc->diskGC) {
+      gc->pendingIntervalMs = gc->callbacks.getIntervalMs(gc->gcCtx);
+    }
 
     // Test hook (ENABLE_ASSERT): park with the pass over but the re-arm not yet posted -- the
     // window a drop can overtake, where RUN_PENDING is held by a run that no longer exists.
@@ -360,7 +385,7 @@ void GCContext_GetStats(GCContext* gc, InfoGCStats* out) {
 static GCForcedRunOutcome GCContext_CommonForceInvoke(GCContext* gc, RedisModuleBlockedClient* bc,
                                                       GCForcedRun forced) {
   GCDebugTask *task = GCDebugTaskCreate(gc, bc, forced);
-  if (RS_AtomicUintFetchOrRelaxed(&gc->schedFlags, GC_SCHED_RUN_PENDING) & GC_SCHED_RUN_PENDING) {
+  if (!GCContext_PrepareRun(gc)) {
     task->forced.outcome = GC_FORCED_RUN_BUSY;
     GCDebugTask_Finish(task);
     return GC_FORCED_RUN_BUSY;

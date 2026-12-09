@@ -235,7 +235,7 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
       return readFeedback(ci, data, stage, number, posted, head);
     },
 
-    /** An existing PR keeps its base: GitHub refuses to change it within a stack. */
+    /** An existing PR keeps its base unless its stage's base moved, as when the stage before it merged. */
     async publish(o) {
       const octokit = await api();
       const fetched = o.existing
@@ -269,8 +269,18 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
       // A PR created before the plugin could record it, say by a run that died, is adopted.
       const open =
         current ?? (await octokit.rest.pulls.list({ owner, repo, state: 'open', head })).data[0];
+      // An existing PR is retargeted only when its stage's base moved, as when the stage before
+      // it merged; GitHub may refuse that within a stack, which then needs a human.
+      const retarget = open?.state === 'open' && open.base.ref !== o.base ? { base: o.base } : {};
       const { data: pr } = open
-        ? await octokit.rest.pulls.update({ ...fields, pull_number: open.number })
+        ? await octokit.rest.pulls
+            .update({ ...fields, ...retarget, pull_number: open.number })
+            .catch((error) => {
+              if (!('base' in retarget)) throw error;
+              throw new Error(
+                `PR #${open.number} could not be moved from ${open.base.ref} onto ${o.base}; retarget it by hand and claim again: ${error}`,
+              );
+            })
         : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
       return { number: pr.number, url: pr.html_url, head: o.candidate };
     },
@@ -293,6 +303,11 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
         cwd: root,
         env: { GH_TOKEN: token, GITHUB_TOKEN: token, GH_REPO: repository, GH_PROMPT_DISABLED: '1' },
       });
+    },
+
+    async pull(pull_number) {
+      const { data } = await (await api()).rest.pulls.get({ owner, repo, pull_number });
+      return { head: data.head.sha, merged: (data.merged && data.merge_commit_sha) || undefined };
     },
 
     async replyToComment(pull_number, comment_id, body) {

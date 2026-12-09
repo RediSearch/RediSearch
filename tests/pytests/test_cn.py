@@ -117,6 +117,84 @@ def testMixedEscapes(env):
     r = env.cmd('ft.search', 'idx', 'world\\-')
     env.assertEqual('doc3', r[1])
 
+@skip(cluster=True)
+def testEscapedSeparatorsAtEnd(env):
+    """Return an accumulated term even when only ignored punctuation follows it."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'LANGUAGE', 'chinese',
+               'SCHEMA', 'txt', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    for key, text in [('pending', 'hello\\-\\'), ('trailing', 'world\\ '),
+                      ('isolated', '\\- sentinel'),
+                      ('punctuation', ',.!')]:
+        conn.execute_command('HSET', key, 'txt', text)
+    env.expect('FT.SEARCH', 'idx', 'hello\\-', 'NOCONTENT').equal([1, 'pending'])
+    env.expect('FT.SEARCH', 'idx', 'world\\ ', 'NOCONTENT').equal([1, 'trailing'])
+    env.expect('FT.SEARCH', 'idx', 'sentinel', 'NOCONTENT').equal([1, 'isolated'])
+    env.expect('FT.SEARCH', 'idx', 'hello|world', 'NOCONTENT').equal([0])
+
+@skip(cluster=True)
+def testEscapedTermCapacity(env):
+    """Bound a joined term and continue scanning the document after saturation."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'LANGUAGE', 'chinese',
+               'SCHEMA', 'txt', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'long', 'txt', ('a' * 20 + '\\ ') * 20 + ' trailing')
+    term = ('a' * 20 + ' ') * 12 + 'aaaa'
+    env.expect('FT.SEARCH', 'idx', term.replace(' ', '\\ '), 'NOCONTENT').equal([1, 'long'])
+    env.expect('FT.SEARCH', 'idx', 'trailing', 'NOCONTENT').equal([1, 'long'])
+    env.expect('FT.SEARCH', 'idx', (term + 'a').replace(' ', '\\ '),
+               'NOCONTENT').equal([0])
+
+@skip(cluster=True)
+def testChineseFieldPositions(env):
+    """Keep phrases and highlight offsets after empty fields and pooled tokenizer reuse."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'LANGUAGE', 'chinese',
+               'SCHEMA', 'first', 'TEXT', 'second', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    for key, first in [('empty', ''), ('punctuation', ',.!'), ('words', 'before text')]:
+        conn.execute_command('HSET', key, 'first', first, 'second', 'alpha beta')
+    result = env.cmd('FT.SEARCH', 'idx', '@second:"alpha beta"', 'NOCONTENT')
+    env.assertEqual([result[0]] + sorted(result[1:]), [3, 'empty', 'punctuation', 'words'])
+    env.expect('FT.SEARCH', 'idx', '@second:beta', 'INKEYS', 1, 'empty',
+               'RETURN', 1, 'second', 'HIGHLIGHT', 'FIELDS', 1, 'second').equal(
+                   [1, 'empty', ['second', 'alpha <b>beta</b>']])
+
+@skip(cluster=True)
+def testChineseEmbeddedNul(env):
+    """Stop segmentation at NUL without rejecting or rewriting a binary-safe hash value."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'LANGUAGE', 'chinese',
+               'SCHEMA', 'txt', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    text = 'hello\\-world\0hidden'
+    conn.execute_command('HSET', 'binary', 'txt', text)
+    env.expect('FT.SEARCH', 'idx', 'hello\\-world').equal([1, 'binary', ['txt', text]])
+    env.expect('FT.SEARCH', 'idx', 'hidden', 'NOCONTENT').equal([0])
+
+@skip(cluster=True)
+def testCustomChineseDictionary():
+    """Use FRISOINI's dictionary while overriding English secondary segmentation."""
+    with tempfile.TemporaryDirectory() as directory:
+        files = {
+            'friso.ini': f'friso.lex_dir = {directory}/\nfriso.mode = 1\nfriso.en_sseg = 1\n',
+            'friso.lex.ini': '__LEX_CJK_WORDS__:[\ncustom.lex;\n]\n',
+            'custom.lex': '火/null/100\n星/null/100\n猫/null/100\n火星猫/null/100\n',
+        }
+        for filename, content in files.items():
+            with open(os.path.join(directory, filename), 'w') as output:
+                output.write(content)
+        env = Env(moduleArgs=f'FRISOINI {directory}/friso.ini')
+        try:
+            env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'LANGUAGE', 'chinese',
+                       'SCHEMA', 'txt', 'TEXT').ok()
+            conn = getConnectionByEnv(env)
+            conn.execute_command('HSET', 'custom', 'txt', '火星猫 abc123')
+            env.expect('FT.SEARCH', 'idx', '火星猫', 'NOCONTENT').equal([1, 'custom'])
+            env.expect('FT.SEARCH', 'idx', '火星', 'NOCONTENT').equal([0])
+            env.expect('FT.SEARCH', 'idx', 'abc123', 'NOCONTENT').equal([1, 'custom'])
+            env.expect('FT.SEARCH', 'idx', 'abc|123', 'NOCONTENT').equal([0])
+        finally:
+            env.stop()
+
 def testSynonym(env):
     # TODO: remove once Sanitizer/Coordinator problem is fixed (issue #3523)
     if SANITIZER:

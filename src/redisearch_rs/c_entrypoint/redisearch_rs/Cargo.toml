@@ -32,6 +32,7 @@ walkdir.workspace = true
 
 [dependencies]
 buffer = { workspace = true }
+cndict_loader_ffi = { path = "../cndict_loader_ffi" }
 deleted_docs_ffi = { path = "../deleted_docs_ffi" }
 fnv_ffi = { path = "../fnv_ffi" }
 index_gc_ffi = { path = "../index_gc_ffi" }
@@ -56,6 +57,7 @@ stopwords_ffi = { path = "../stopwords_ffi" }
 string_utils_ffi = { path = "../string_utils_ffi" }
 term_dictionary_ffi = { path = "../term_dictionary_ffi" }
 term_suffix_index_ffi = { path = "../term_suffix_index_ffi" }
+tokenize_ffi = { path = "../tokenize_ffi" }
 toksep_ffi = { path = "../toksep_ffi" }
 triemap_ffi = { path = "../triemap_ffi" }
 trie_rdb_ffi = { path = "../trie_rdb_ffi" }

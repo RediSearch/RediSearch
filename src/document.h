@@ -12,12 +12,13 @@
 #include "redismodule.h"
 #include "search_ctx.h"
 #include "redisearch.h"
-#include "tokenize.h"
 #include "concurrent_ctx.h"
 #include "byte_offsets.h"
 #include "rmutil/args.h"
 #include "json.h"
 #include "ttl_table.h"
+
+typedef struct RSTokenizer RSTokenizer;
 
 // Forward declaration of the C-side write-batch wrapper (defined in search_disk.h).
 // Forward-declared here to avoid pulling the entire disk-API surface into document.h.

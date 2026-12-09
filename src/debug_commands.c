@@ -1291,7 +1291,8 @@ DEBUG_COMMAND(DiskFlushNoWait) {
 
 // FT.DEBUG DISK_PAUSE_BG_WORK <index>
 // Pause background flush and compaction on the index's database. Blocks until
-// in-flight jobs drain. Must be balanced by DISK_RESUME_BG_WORK; while paused,
+// in-flight storage jobs drain. Refuses a pending GC pass, which can itself
+// need those workers. Must be balanced by DISK_RESUME_BG_WORK; while paused,
 // DISK_FLUSH, GC_FORCEINVOKE and GC_FORCEBGINVOKE are rejected — all deadlock.
 DEBUG_COMMAND(DiskPauseBackgroundWork) {
   if (!debugCommandsEnabled(ctx)) {
@@ -1311,6 +1312,9 @@ DEBUG_COMMAND(DiskPauseBackgroundWork) {
     return RedisModule_ReplyWithError(ctx, "Index is not a disk index");
   }
 
+  if (sp->gc && GCContext_RunPending(sp->gc)) {
+    return RedisModule_ReplyWithError(ctx, "GC_BUSY another GC run of this index is in progress");
+  }
   SearchDisk_PauseBackgroundWork(sp->diskSpec);
   RedisModule_ReplyWithSimpleString(ctx, "OK");
   return REDISMODULE_OK;

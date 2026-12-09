@@ -14,8 +14,8 @@
 //! - `in_order`: Require terms to appear in order
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
     composite::{
         FreeSuspendedShell, repush_borrowed_entries, scale_by_weight, summed_block_bound,
@@ -51,7 +51,7 @@ use std::ptr::NonNull;
 ///    `#[repr(C)]` over a `Vec` of children and a [`RawIndexResult`], so
 ///    `RawIntersection<Active, I>` and `RawIntersection<Suspended, I::Suspended>`
 ///    are layout-identical given that each child `I` and its `I::Suspended` are.
-///    This is what lets [`suspend`](RQEIteratorBoxed::suspend) /
+///    This is what lets [`suspend`](RQEIterator::suspend) /
 ///    [`resume`](RQESuspendedIterator::resume) reuse the intersection's
 ///    allocation and its children buffer across the cycle.
 #[repr(C)]
@@ -84,7 +84,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawIntersection<'static, Active<'static>, AChild>;
     type S = RawIntersection<'static, Suspended, SChild>;
     assert!(offset_of!(A, children) == offset_of!(S, children));
@@ -260,28 +260,6 @@ where
                 .weight(weight)
                 .build(),
         }
-    }
-
-    /// Dynamically append a new child iterator.
-    ///
-    /// Updates `num_expected` if the new child has a lower estimate than the current minimum.
-    ///
-    /// # Note
-    ///
-    /// Unlike the constructor, this method does **not** re-sort the child list after insertion.
-    ///
-    /// Only valid before the first read: a child added later would sit behind
-    /// the documents already yielded.
-    pub fn push_child(&mut self, child: I) {
-        debug_assert!(
-            self.last_doc_id == 0,
-            "children can only be added before iteration"
-        );
-        let est = child.num_estimated();
-        if est < self.num_expected {
-            self.num_expected = est;
-        }
-        self.children.push(child);
     }
 
     /// Returns a mutable iterator over all child iterators.
@@ -633,6 +611,36 @@ impl<'index, I> RQEIterator<'index> for Intersection<'index, I>
 where
     I: RQEIterator<'index>,
 {
+    type Suspended = RawIntersection<'index, Suspended, I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Each child goes through its own `suspend`, so a type-erased child
+        // swaps its vtable; the inner iterator's heap address is preserved
+        // either way. The buffer pointer and length are read up front so no
+        // `&mut Vec<I>` stays live while the slots are retyped.
+        let (base, len) = {
+            // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
+            // initialised, exclusively owned); the borrow is used only to reach
+            // the buffer pointer and length.
+            let children: &mut Vec<I> = unsafe { &mut (*raw).children };
+            (children.as_mut_ptr(), children.len())
+        };
+        for i in 0..len {
+            // SAFETY: `i` is in bounds of the children buffer.
+            let slot = NonNull::new(unsafe { base.add(i) }).expect("child slot is non-null");
+            // SAFETY: `slot` holds a valid, owned `I`; the helper leaves it in
+            // a valid `I::Suspended` state.
+            unsafe { suspend_child_slot_in_place(slot) };
+        }
+        // SAFETY: every slot now holds its suspended child at its original
+        // address, so the aggregate's entries still point at live results; the
+        // other fields are `Rf`-free. The two forms are layout-identical by
+        // invariant 1 on `RawIntersection`, and `Box::from_raw` reuses the
+        // allocation, so every interior address survives the cycle.
+        unsafe { Box::from_raw(raw as *mut RawIntersection<'index, Suspended, I::Suspended>) }
+    }
+
     #[inline]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         (!self.is_eof).then_some(&mut self.result)
@@ -780,41 +788,6 @@ where
         Ok(self
             .read_above_threshold(min_competitive_score)?
             .map(|_| &mut self.result))
-    }
-}
-
-impl<'index, I> RQEIteratorBoxed<'index> for Intersection<'index, I>
-where
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = RawIntersection<'index, Suspended, I::Suspended>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Each child goes through its own `suspend`, so a type-erased child
-        // swaps its vtable; the inner iterator's heap address is preserved
-        // either way. The buffer pointer and length are read up front so no
-        // `&mut Vec<I>` stays live while the slots are retyped.
-        let (base, len) = {
-            // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned,
-            // initialised, exclusively owned); the borrow is used only to reach
-            // the buffer pointer and length.
-            let children: &mut Vec<I> = unsafe { &mut (*raw).children };
-            (children.as_mut_ptr(), children.len())
-        };
-        for i in 0..len {
-            // SAFETY: `i` is in bounds of the children buffer.
-            let slot = NonNull::new(unsafe { base.add(i) }).expect("child slot is non-null");
-            // SAFETY: `slot` holds a valid, owned `I`; the helper leaves it in
-            // a valid `I::Suspended` state.
-            unsafe { suspend_child_slot_in_place(slot) };
-        }
-        // SAFETY: every slot now holds its suspended child at its original
-        // address, so the aggregate's entries still point at live results; the
-        // other fields are `Rf`-free. The two forms are layout-identical by
-        // invariant 1 on `RawIntersection`, and `Box::from_raw` reuses the
-        // allocation, so every interior address survives the cycle.
-        unsafe { Box::from_raw(raw as *mut RawIntersection<'index, Suspended, I::Suspended>) }
     }
 }
 

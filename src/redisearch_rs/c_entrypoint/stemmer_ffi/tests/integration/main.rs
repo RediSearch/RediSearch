@@ -41,6 +41,20 @@ fn stem_callback_reports_logical_length_and_nul_terminates() {
 }
 
 #[test]
+fn native_backend_stems_like_the_callback() {
+    let owner = NewStemmer(SnowballStemmer, RSLanguage::English);
+    // SAFETY: NewStemmer returned an owned, initialized stemmer, exclusively used here.
+    let stemmer = unsafe { owner.as_mut() }.unwrap();
+    // SAFETY: 1. NewStemmer built this context, which only the callbacks have touched.
+    let native = unsafe { stemmer.native() };
+    let expansion = native.stem(b"going").unwrap().unwrap();
+    assert_eq!(expansion.as_bytes(), b"+go");
+    assert!(native.stem(b"world").unwrap().is_none());
+    // SAFETY: 1. The owner is transferred exactly once; no result remains borrowed.
+    unsafe { stemmer.Free.unwrap()(owner) };
+}
+
+#[test]
 fn languages_without_algorithm_have_no_stemmer() {
     assert!(NewStemmer(SnowballStemmer, RSLanguage::Chinese).is_null());
 }

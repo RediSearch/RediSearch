@@ -402,6 +402,41 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "cndict_loader"
+version = "0.0.1"
+dependencies = [
+ "miniz_oxide",
+ "proptest",
+ "thiserror",
+ "workspace_hack",
+]
+
+[[package]]
+name = "cndict_loader_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "friso",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "cndict_loader_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cndict_loader_ffi",
+ "ffi",
+ "friso",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "console"
 version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -797,6 +832,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "friso"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cndict_loader",
+ "ffi",
+ "friso",
+ "redis-module",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "fs-err"
 version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -847,14 +896,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "geo_bencher"
+version = "0.0.1"
+dependencies = [
+ "criterion",
+ "geo",
+ "workspace_hack",
+]
+
+[[package]]
 name = "geo_ffi"
 version = "0.0.1"
 dependencies = [
+ "build_utils",
  "cheadergen",
  "decorum",
+ "ffi",
  "geo",
+ "geo_ffi",
  "query_error",
  "redis-module",
+ "redis_mock",
+ "redisearch_rs",
+ "rqe_core",
+ "rqe_iterators",
  "tracing",
  "tracing_log_error",
  "workspace_hack",
@@ -1223,6 +1288,7 @@ dependencies = [
  "cheadergen",
  "enumflags2",
  "ffi",
+ "geo",
  "index_result",
  "pretty_assertions",
  "proptest",
@@ -1282,9 +1348,7 @@ dependencies = [
  "inverted_index",
  "inverted_index_ffi",
  "libc",
- "numeric_range_tree",
  "numeric_range_tree_ffi",
- "numeric_score_source",
  "query_types",
  "redis-module",
  "redis_mock",
@@ -1647,7 +1711,8 @@ name = "numeric_score_source"
 version = "0.0.1"
 dependencies = [
  "build_utils",
- "cheadergen",
+ "ffi",
+ "field",
  "index_result",
  "inverted_index",
  "itertools 0.15.0",
@@ -1660,6 +1725,7 @@ dependencies = [
  "rqe_iterator_type",
  "rqe_iterators",
  "rqe_iterators_test_utils",
+ "slots_tracker",
  "top_k",
  "workspace_hack",
 ]
@@ -1944,6 +2010,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "quantile"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rstest",
+ "workspace_hack",
+]
+
+[[package]]
+name = "quantile_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "quantile",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "query"
 version = "0.0.1"
 dependencies = [
@@ -2003,6 +2091,8 @@ dependencies = [
  "inverted_index",
  "inverted_index_ffi",
  "lending-iterator",
+ "numeric_range_tree",
+ "numeric_score_source",
  "query",
  "query_error",
  "query_eval",
@@ -2032,6 +2122,8 @@ version = "0.0.1"
 dependencies = [
  "ffi",
  "global_config",
+ "inverted_index",
+ "query_error",
  "query_eval",
  "rqe_iterators",
  "slots_tracker",
@@ -2301,6 +2393,7 @@ name = "redisearch_rs"
 version = "0.0.1"
 dependencies = [
  "buffer",
+ "cndict_loader_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
  "fnv_ffi",
@@ -2332,6 +2425,7 @@ dependencies = [
  "syn 2.0.118",
  "term_dictionary_ffi",
  "term_suffix_index_ffi",
+ "tokenize_ffi",
  "toksep_ffi",
  "toml",
  "trie_rdb_ffi",
@@ -2678,6 +2772,7 @@ dependencies = [
  "rlookup",
  "rqe_core",
  "rqe_iterators",
+ "slots_tracker",
  "stopwords_ffi",
  "ttl_table",
  "varint_ffi",
@@ -2689,6 +2784,7 @@ name = "rqe_wildcard"
 version = "0.0.1"
 dependencies = [
  "build_utils",
+ "cndict_loader_ffi",
  "criterion",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
@@ -2718,6 +2814,7 @@ dependencies = [
  "sparse_vector_index_ffi",
  "stemmer_ffi",
  "stopwords_ffi",
+ "tokenize_ffi",
  "toksep_ffi",
  "triemap_ffi",
  "ttl_table_ffi",
@@ -3394,15 +3491,32 @@ dependencies = [
  "index_result",
  "inverted_index",
  "lending-iterator",
+ "proptest",
  "query_term",
+ "rdb_io",
  "redis_mock",
  "redisearch_rs",
  "rqe_iterators",
  "rqe_iterators_test_utils",
  "rqe_wildcard",
+ "string_utils",
  "tag_index",
  "thin_vec",
+ "trie_rdb",
  "trie_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tag_index_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "redis_mock",
+ "redisearch_rs",
+ "tag_index",
  "workspace_hack",
 ]
 
@@ -3532,6 +3646,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokenize"
+version = "0.0.1"
+dependencies = [
+ "language",
+ "phonetic_manager",
+ "proptest",
+ "redis_mock",
+ "redisearch_rs",
+ "stemmer",
+ "stopwords",
+ "string_utils",
+ "toksep",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "language",
+ "redis_mock",
+ "redisearch_rs",
+ "stemmer",
+ "stopwords",
+ "tokenize",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cheadergen",
+ "ffi",
+ "global_config",
+ "language_ffi",
+ "libc",
+ "redis-module",
+ "redis_mock",
+ "redisearch_rs",
+ "stemmer_ffi",
+ "stopwords",
+ "stopwords_ffi",
+ "tokenize",
+ "tokenize_ffi",
+ "workspace_hack",
+]
+
+[[package]]
 name = "toksep"
 version = "0.0.1"
 dependencies = [
@@ -3630,6 +3796,7 @@ dependencies = [
  "index_spec",
  "rand 0.10.1",
  "redis_mock",
+ "redis_reply",
  "redisearch_rs",
  "rqe_core",
  "rqe_iterator_type",
@@ -4064,7 +4231,6 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "ffi",
- "field",
  "index_result",
  "redis_mock",
  "redis_reply",
