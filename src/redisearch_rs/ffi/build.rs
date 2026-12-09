@@ -28,6 +28,41 @@ struct HeaderAllowlist {
 /// Bindgen inputs. Each entry both feeds clang and constrains which symbols
 /// bindgen emits. Sorted alphabetically by `path` for easy scanning.
 const HEADERS: &[HeaderAllowlist] = &[
+    HeaderAllowlist {
+        path: "deps/cndict/cndict_data.h",
+        fns: &[],
+        types: &[],
+        vars: &[
+            "ChineseDict",
+            "ChineseDictCompressedLength",
+            "ChineseDictFullLength",
+        ],
+    },
+    HeaderAllowlist {
+        path: "deps/friso/friso.h",
+        fns: &[
+            "friso_dic_new",
+            "friso_dic_free",
+            "friso_dic_add_with_fre",
+            "friso_dic_get",
+            "friso_all_dic_size",
+        ],
+        types: &["friso_dic_t"],
+        vars: &["__FRISO_LEXICON_LENGTH__"],
+    },
+    HeaderAllowlist {
+        path: "deps/friso/friso_API.h",
+        fns: &["new_array_list_with_opacity", "array_list_add"],
+        types: &[],
+        vars: &[],
+    },
+    // `c_entrypoint/tokenize_ffi`: pools of reusable tokenizers.
+    HeaderAllowlist {
+        path: "src/util/mempool/mempool.h",
+        fns: &["mempool_get", "mempool_release", "mempool_test_set_global"],
+        types: &["mempool_t", "mempool_options"],
+        vars: &[],
+    },
     // `c_wrappers/vecsim`: query replies and their iterators.
     HeaderAllowlist {
         path: "src/vecsim/query_results.h",
@@ -105,9 +140,14 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "deps/rmutil/args.h",
-        fns: &["AC_GetStringNC"],
-        types: &["ArgsCursor", "ACType"],
-        vars: &[],
+        fns: &[
+            "AC_GetStringNC",
+            "AC_GetString",
+            "AC_GetDouble",
+            "AC_Advance",
+        ],
+        types: &["ArgsCursor", "ACType", "ACStatus"],
+        vars: &["AC_F_NOADVANCE"],
     },
     HeaderAllowlist {
         path: "deps/snowball/include/libstemmer.h",
@@ -158,6 +198,7 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/doc_table.h",
         fns: &[
             "DMD_Free",
+            "DocTable_AddPendingDeletion",
             "DocTable_BuildKeyMapBatch",
             "DocTable_DeleteById",
             "DocTable_Exists",
@@ -181,12 +222,6 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/forward_index.h",
         fns: &["InvertedIndex_WriteForwardIndexEntry"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
-        path: "src/geo_index.h",
-        fns: &["GeoFilter_Free", "GeoFilter_Validate", "NewGeoFilter"],
         types: &[],
         vars: &[],
     },
@@ -275,12 +310,13 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &["QueryEvalCtx"],
         vars: &[],
     },
-    // Vector iterator tests fake memory pressure and trigger a memory stop.
+    // Iterator and query-evaluation tests fake memory pressure and trigger a memory stop.
     HeaderAllowlist {
         path: "src/query_memory.h",
         fns: &[
             "QueryMemory_ResetFakePressure",
             "QueryMemory_SetForcedRatio",
+            "QueryMemory_SetPressureAtCall",
         ],
         types: &[],
         vars: &["QUERY_MEMORY_RATIO_READ_INTERVAL"],
@@ -305,6 +341,12 @@ const HEADERS: &[HeaderAllowlist] = &[
             "QueryVerbatimNode",
             "RSQueryNode",
         ],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/query_optimizer.h",
+        fns: &[],
+        types: &["QOptimizer"],
         vars: &[],
     },
     HeaderAllowlist {
@@ -449,6 +491,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/tag_index.h",
         fns: &[
+            "NewTagIndex",
             "TagIndex_Commit",
             "TagIndex_DeleteTagSuffix",
             "TagIndex_DeleteTagValue",
@@ -581,7 +624,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/wildcard/wildcard.h",
-        fns: &["Wildcard_RemoveEscape"],
+        fns: &["Wildcard_RemoveEscape", "Wildcard_MatchChar"],
         types: &[],
         vars: &[],
     },
@@ -660,7 +703,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // (`BM25_STD_SCORER_NAME`, `DEFAULT_EXPANDER_NAME`, ...), whose single source
     // of truth is the Rust `query_types` crate.
     "query_types.h",
-    // `geo_index.h` includes `geo_ffi.h` for the Rust geo function declarations.
+    // `search_options.h` uses the generated GEO filter layouts.
     "geo_ffi.h",
     // `src/field_spec.h`, `src/info/index_error.h`, and `src/util/timeout.h`
     // contain `static inline` functions calling `QueryError_GetDisplayableError`
@@ -698,8 +741,10 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "types_ffi.h",
     // TAG GC walks the C TagIndex values trie directly.
     "triemap_ffi.h",
-    // `src/tokenize.h` includes the stopword list declarations.
+    // The generated `tokenize.h` includes the stopword list declarations.
     "stopwords.h",
+    // `forward_index.h` exposes Token to callers that build it by value.
+    "tokenize.h",
     // `aggregate.h` includes `value_ffi.h`.
     "value_ffi.h",
     // `src/byte_offsets.h` defines `static inline` functions that call

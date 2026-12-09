@@ -285,6 +285,35 @@ static long long get_int_numeric_config(const char *name, void *privdata) {
   return (long long)(*(int *)privdata);
 }
 
+// Disk configs that no longer have an effect. They stay registered because the server
+// does not start when its config file sets a name that no module registers.
+static struct {
+  const char *name;
+  long long value;  // Starts at the last default.
+  long long min, max;
+} ignoredDiskConfigs[] = {
+  {"search-disk-memory-limit-percentage", 60, 1, 100},
+  {"search-disk-write-buffer-min-percentage", 20, 1, 100},
+  {"search-disk-write-buffer-per-index-mb", 3, 1, SIZE_MAX / (1024 * 1024)},
+  {"search-disk-max-open-files", 200, 138, INT_MAX},
+};
+
+static long long get_ignored_disk_config(const char *name, void *privdata) {
+  REDISMODULE_NOT_USED(name);
+  return *(long long *)privdata;
+}
+
+static int set_ignored_disk_config(const char *name, long long val, void *privdata,
+                                   RedisModuleString **err) {
+  REDISMODULE_NOT_USED(err);
+  long long *value = privdata;
+  if (val != *value) {
+    RedisModule_Log(RSDummyContext, "warning", "%s is deprecated and has no effect", name);
+  }
+  *value = val;
+  return REDISMODULE_OK;
+}
+
 // Custom setter for _MIN_TRIM_DELAY with validation
 static int set_min_trim_delay_numeric_config(const char *name, long long val,
                                      void *privdata, RedisModuleString **err) {
@@ -2277,20 +2306,20 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig (
       ctx, "search-thread-gc-clean-threshold",
-      DEFAULT_THREAD_GC_CLEAN_THRESHOLD, REDISMODULE_CONFIG_UNPREFIXED, 0,
+      SearchDisk_IsEnabledForValidation() ? DEFAULT_DISK_GC_CLEAN_THRESHOLD : DEFAULT_THREAD_GC_CLEAN_THRESHOLD,
+      REDISMODULE_CONFIG_UNPREFIXED, 0,
       LLONG_MAX, get_size_t_numeric_config, set_size_t_numeric_config, NULL,
       (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold)
     )
   )
 
-  RM_TRY(
-    RedisModule_RegisterNumericConfig (
+  RM_TRY(RedisModule_RegisterNumericConfig(
       ctx, "search-thread-gc-run-interval",
-      DEFAULT_THREAD_GC_RUN_INTERVAL, REDISMODULE_CONFIG_UNPREFIXED, 1,
-      MAX_THREAD_GC_RUN_INTERVAL, get_size_t_numeric_config, set_size_t_numeric_config, NULL,
-      (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec)
-    )
-  )
+      SearchDisk_IsEnabledForValidation() ? DEFAULT_DISK_THREAD_GC_RUN_INTERVAL
+                                          : DEFAULT_THREAD_GC_RUN_INTERVAL,
+      REDISMODULE_CONFIG_UNPREFIXED, 1, MAX_THREAD_GC_RUN_INTERVAL, get_size_t_numeric_config,
+      set_size_t_numeric_config, NULL,
+      (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec)))
 
   RM_TRY(
     RedisModule_RegisterNumericConfig (
@@ -2808,7 +2837,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-memory-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
+      ctx, "search-disk-cache-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
       REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
       DISK_MAX_MEMORY_PERCENTAGE_MIN, DISK_MAX_MEMORY_PERCENTAGE_MAX, get_uint8_numeric_config,
       set_uint8_numeric_config, NULL,
@@ -2818,33 +2847,24 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-write-buffer-min-percentage",
-      DEFAULT_DISK_MIN_MEMORY_BUDGET_PERCENTAGE,
+      ctx, "search-disk-sst-reader-pool-size", DEFAULT_DISK_SST_READER_POOL_SIZE,
       REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
-      DISK_MIN_MEMORY_BUDGET_PERCENTAGE_MIN, DISK_MIN_MEMORY_BUDGET_PERCENTAGE_MAX,
-      get_uint8_numeric_config, set_uint8_numeric_config, NULL,
-      (void *)&(RSGlobalConfig.diskMinMemoryBudgetPercentage)
+      DISK_SST_READER_POOL_SIZE_MIN, DISK_SST_READER_POOL_SIZE_MAX, get_int_numeric_config,
+      set_int_numeric_config, NULL,
+      (void *)&(RSGlobalConfig.diskSstReaderPoolSize)
     )
   )
 
-  RM_TRY(
-    RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-write-buffer-per-index-mb", DEFAULT_DISK_WBM_BUDGET_PER_INDEX_MB,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
-      1, DISK_WBM_BUDGET_PER_INDEX_MAX_MB, get_size_t_numeric_config,
-      set_size_t_numeric_config, NULL,
-      (void *)&(RSGlobalConfig.diskWbmBudgetPerIndexMB)
+  for (size_t i = 0; i < sizeof(ignoredDiskConfigs) / sizeof(*ignoredDiskConfigs); i++) {
+    RM_TRY(
+      RedisModule_RegisterNumericConfig(
+        ctx, ignoredDiskConfigs[i].name, ignoredDiskConfigs[i].value,
+        REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
+        ignoredDiskConfigs[i].min, ignoredDiskConfigs[i].max, get_ignored_disk_config,
+        set_ignored_disk_config, NULL, (void *)&ignoredDiskConfigs[i].value
+      )
     )
-  )
-
-  RM_TRY(
-    RedisModule_RegisterNumericConfig(
-      ctx, "search-disk-max-open-files", DEFAULT_DISK_MAX_OPEN_FILES,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
-      DISK_MAX_OPEN_FILES_MIN, INT_MAX, get_int_numeric_config, set_int_numeric_config, NULL,
-      (void *)&(RSGlobalConfig.diskMaxOpenFiles)
-    )
-  )
+  }
 
   RM_TRY(
     RedisModule_RegisterNumericConfig(

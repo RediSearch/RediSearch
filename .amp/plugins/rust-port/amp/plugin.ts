@@ -11,19 +11,24 @@
  * The Amp plugin: the {@link Host} on Amp threads, and the engine's operations and turn hooks
  * registered with Amp.
  */
-import type { AgentEndResult, PluginAPI, ThreadID } from '@ampcode/plugin';
+import type {
+  AgentEndResult,
+  PluginAPI,
+  ThreadID,
+  ToolCallEvent,
+  ToolCallResult,
+} from '@ampcode/plugin';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { gitVcs } from '../core/git.ts';
 import { github } from '../core/github.ts';
 import { engine } from '../core/engine.ts';
 import type { Host } from '../core/ports.ts';
 import { ci, profile } from '../redisearch/profile.ts';
 
-/** Where the plugin lives in the workspace, and the policy documents of each layer, in order. */
 const PLUGIN = '.amp/plugins/rust-port/';
-const POLICY = ['core', 'amp', 'redisearch'].map((layer) => `${PLUGIN}${layer}/policy.md`);
+const WORKER = 'rust-port-worker';
 
 type Handler = Parameters<PluginAPI['registerCommand']>[2];
 const isThread = (id: string): id is ThreadID => id.startsWith('T-');
@@ -39,7 +44,7 @@ function threadID(id: string): ThreadID {
  * passes each turn ending to {@link endReview} rather than this registering its own.
  */
 export function ampHost(
-  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'registerTool'>,
+  amp: Pick<PluginAPI, 'system' | 'threads' | 'createAgent' | 'registerTool' | 'ui'>,
   name: string,
 ): Host & { endReview(thread: string, status: string): AgentEndResult } {
   const pending = new Map<string, { submit(input: unknown): void; end(status: string): boolean }>();
@@ -111,6 +116,7 @@ export function ampHost(
         };
     },
     threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
+    notify: (message) => amp.ui.notify(message),
     toolName: (operation) => `port_${operation}`,
 
     async startReviewer({ parent, labels, role }) {
@@ -132,6 +138,21 @@ export function ampHost(
       await amp.threads
         .get(threadID(thread))
         .appendUserMessage({ type: 'user-message', content: message });
+    },
+
+    async reviewerTokens(thread) {
+      const messages = await amp.threads
+        .get(threadID(thread))
+        .messages({ from: 'end', limit: 20, roles: ['assistant'] });
+      const latest = messages.findLast((m) => m.role === 'assistant' && m.usage);
+      if (latest?.role !== 'assistant' || !latest.usage) return 0;
+      const u = latest.usage;
+      return (
+        u.inputTokens +
+        (u.cacheCreationInputTokens ?? 0) +
+        (u.cacheReadInputTokens ?? 0) +
+        u.outputTokens
+      );
     },
 
     async ask<T>(
@@ -207,8 +228,8 @@ const digest = async (file: string) =>
 
 /**
  * Why the operations must wait, once the checkout's build of the plugin is no longer the one
- * running, as after the worker checks out a revision with another plugin: the policies the worker
- * reads would then describe gates the running code does not have.
+ * running, as after the worker checks out a revision with another plugin: its phase skills would
+ * then describe gates the running code does not have.
  */
 export function pluginDrift(bundle: string, debug: (message: string) => void) {
   const loaded = digest(bundle).then(
@@ -223,7 +244,39 @@ export function pluginDrift(bundle: string, debug: (message: string) => void) {
   };
 }
 
-export default function (amp: PluginAPI) {
+/** A deterrent for direct inspection, not a sandbox against arbitrary shell programs. */
+function workerAccess(root: string, event: ToolCallEvent): ToolCallResult {
+  if (
+    ![
+      'Read',
+      'Grep',
+      'glob',
+      'edit_file',
+      'create_file',
+      'apply_patch',
+      'shell_command',
+      'Bash',
+    ].includes(event.tool)
+  )
+    return { action: 'allow' };
+  const text = JSON.stringify(event.input);
+  const cwd = resolve(
+    root,
+    String(event.input.workdir ?? event.input.cwd ?? event.input.dir ?? '.'),
+  );
+  const paths = [cwd, ...text.split(/[\s"'`<>|;&()[\]{},=]+/)].map((p) => resolve(cwd, p));
+  const protectedPath =
+    /(?:\.amp\/(?:plugins(?:\/|$)|settings\.json|rust-port(?:\/(?!runs(?:\/|$))|$))|\.config\/amp\/(?:plugins(?:\/|$)|settings\.json))/;
+  if (paths.some((p) => protectedPath.test(p)))
+    return {
+      action: 'reject-and-continue',
+      message:
+        'Port workers cannot inspect or change plugin implementation, configuration or internal records. Check run logs under .amp/rust-port/runs/ remain available for evidence. Use the port operations and the phase skill named in their messages. If an operation gives no actionable next step, report its error with port_blocked for the operator.',
+    };
+  return { action: 'allow' };
+}
+
+export default async function (amp: PluginAPI) {
   if (!amp.system.workspaceRoot) return;
   const root = amp.helpers.filePathFromURI(amp.system.workspaceRoot);
   const disposed = new AbortController();
@@ -234,24 +287,59 @@ export default function (amp: PluginAPI) {
   const port = engine({
     ...{ root, dir: join(root, '.amp', profile.name), profile, host: threads, vcs: gitVcs(root) },
     forge: (repository) => github({ root, repository, ci }),
-    policy: POLICY,
     log: (message) => amp.logger.log(message),
     saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
     disposed: disposed.signal,
   });
 
   const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
+  for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
+    await amp.registerSkill({ path: `skills/${name}`, listed: false });
+  const worker = amp.createAgent({
+    name: WORKER,
+    model: 'openai/gpt-6.2-sol',
+    instructions: await readFile(join(root, PLUGIN, 'core/policy.md'), 'utf8'),
+    tools: {
+      include: [
+        'shell_command',
+        'shell_command_status',
+        'shell_command_kill',
+        'Read',
+        'Grep',
+        'glob',
+        'edit_file',
+        'create_file',
+        'apply_patch',
+        'Task',
+        'skill',
+        ...port.operations.map((operation) => threads.toolName(operation.name)),
+      ],
+      exclude: ['tool_search', 'code_exec'],
+    },
+  });
+  amp.registerAgentMode({
+    key: WORKER,
+    label: 'Port worker',
+    description: 'Ports a RediSearch C module through the plugin-gated stages. Use for port jobs.',
+    agent: worker.definition,
+  });
+  const workers = new Set<string>();
   for (const operation of port.operations)
     amp.registerTool({
       name: threads.toolName(operation.name),
       description: operation.description,
       inputSchema: operation.schema,
       execute: async (input, ctx) => {
+        if (operation.name === 'plan') workers.add(ctx.thread.id);
         const problem = await drift();
         if (problem) throw new Error(problem);
         return operation.run(input, ctx.thread.id, ctx.signal);
       },
     });
+
+  amp.on('tool.call', (event) =>
+    workers.has(event.thread.id) ? workerAccess(root, event) : { action: 'allow' },
+  );
 
   const command = (id: string, title: string, description: string, run: Handler) =>
     amp.registerCommand(id, { title, category: profile.name, description }, run);
@@ -267,6 +355,48 @@ export default function (amp: PluginAPI) {
     );
     if (amount > 0) await port.grant(amount, amp.system.user?.email ?? 'unknown');
   });
+
+  command(
+    'grant-size',
+    'Grant size budget',
+    'Operator-only allowance of more tokens before size pressure',
+    async (ctx) => {
+      const summary = await port.sizeSummary();
+      if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+      const tokens = Number(
+        await ctx.ui.input({
+          title: 'Raise every size limit by how many tokens?',
+          helpText: summary,
+          requireHuman: true,
+        }),
+      );
+      if (Number.isInteger(tokens) && tokens > 0)
+        await port.grantSize(tokens, amp.system.user?.email ?? 'unknown');
+    },
+  );
+
+  command(
+    'waive-floor',
+    'Waive the growth floor',
+    'Operator-only: let one refused revision of a reviewed stage grow',
+    async (ctx) => {
+      const refusal = await port.floorRefusal();
+      if (!refusal) return ctx.ui.notify('No claim was refused by the growth floor');
+      const WAIVE = `Waive it for ${refusal.stage} at ${refusal.candidate.slice(0, 10)}`;
+      const choice = await ctx.ui.select({
+        title: 'Waive the growth floor?',
+        message: refusal.details,
+        options: [WAIVE, 'Keep the floor'],
+        requireHuman: true,
+      });
+      if (choice === WAIVE)
+        await port.waiveFloor(
+          refusal.stage,
+          refusal.candidate,
+          amp.system.user?.email ?? 'unknown',
+        );
+    },
+  );
 
   command(
     'settle',
@@ -295,8 +425,30 @@ export default function (amp: PluginAPI) {
     },
   );
 
+  command(
+    'adopt',
+    'Adopt a PR head pushed outside the plugin',
+    'Operator-only acceptance of a stage PR head someone else pushed, so publication may replace it',
+    async (ctx) => {
+      const summary = await port.summary();
+      if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+      const stage = await ctx.ui.select({
+        title: "Which stage's pushed PR head becomes its published one? It still needs a claim.",
+        message: summary,
+        options: profile.stages.map((s) => s.name),
+        requireHuman: true,
+      });
+      if (!stage) return;
+      const head = await port.adopt(stage, amp.system.user?.email ?? 'an operator');
+      await ctx.ui.notify(`Recorded: the ${stage} PR's head ${head} is adopted.`);
+    },
+  );
+
   amp.on('agent.start', async (event) => {
+    const { definition } = await amp.threads.get(event.thread.id).agent();
     const content = await port.startTurn(event.thread.id);
+    if (content || (definition.kind === 'agent-definition' && definition.name === WORKER))
+      workers.add(event.thread.id);
     return content ? { message: { content, display: true } } : {};
   });
 

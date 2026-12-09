@@ -4,8 +4,9 @@ name: Common Flow for Unit Tests
 #
 # Reusable workflow that runs the C/C++ unit tests and the Rust unit tests
 # against a pre-built RediSearch tree produced by `task-build.yml`. The build
-# artifact is downloaded into `bin/`. VecSim units do not use that artifact and
-# run in `task-test-vecsim-unit.yml` instead.
+# artifact is downloaded into `bin/`, and the Rust nextest archive from the
+# companion `rust-tests-artifact-name` artifact. VecSim units do not use
+# those artifacts and run in `task-test-vecsim-unit.yml` instead.
 
 on:
   workflow_call:
@@ -36,6 +37,10 @@ on:
         description: "If true, the workflow will terminate as soon as one test step fails."
       artifact-name:
         description: 'Workflow artifact name to download (produced by task-build.yml).'
+        type: string
+        required: true
+      rust-tests-artifact-name:
+        description: 'Rust nextest archive artifact name to download (task-build.yml rust-tests-artifact-name output).'
         type: string
         required: true
       # Resolved platform config — produced by task-get-config.yml at the
@@ -183,7 +188,14 @@ jobs:
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: ${{ inputs.artifact-name }}
-          # bin.tar.gz + nextest-archive.tar.zst land in the working directory.
+          # bin.tar.gz lands in the working directory.
+
+      - name: Download Rust test archive
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          # Uploaded separately by task-build.yml so flow-test jobs can skip it.
+          name: ${{ inputs.rust-tests-artifact-name }}
+          # nextest-archive.tar.zst lands in the working directory.
 
       - name: Unpack build artifact
         # Untar instead of relying on the artifact's zip layout so executable

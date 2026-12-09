@@ -55,16 +55,8 @@ static bool belowCleanThreshold(IndexSpec *sp, size_t deleted) {
   if (!threadPolicyEnabled()) {
     return deleted < settings->forkGcCleanThreshold;
   }
-  const size_t ppm = settings->gcCleanRatioPpm;
-  if (deleted < settings->threadGcCleanThreshold || !ppm) {
-    return deleted < settings->threadGcCleanThreshold;
-  }
-  IndexSpec_LockRead(sp);
-  const size_t docs = sp->stats.scoring.numDocuments;
-  IndexSpec_Unlock(sp);
-  // Split so the product cannot overflow.
-  const size_t scale = GC_CLEAN_RATIO_PPM_SCALE;
-  return deleted < docs / scale * ppm + docs % scale * ppm / scale;
+  return !GC_MeetsCleanThreshold(sp, deleted, settings->threadGcCleanThreshold,
+                                 settings->gcCleanRatioPpm);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {

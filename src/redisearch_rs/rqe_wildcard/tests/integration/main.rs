@@ -13,6 +13,7 @@
 // wildcard.c.o's RS_ABORT macro (in debug builds) pulls in RSDummyContext,
 // which cascades through most of the archive.
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
+extern crate cndict_loader_ffi as _;
 extern crate deleted_docs_ffi as _;
 extern crate doc_key_map_ffi as _;
 extern crate fnv_ffi as _;
@@ -36,6 +37,7 @@ extern crate sorting_vector_ffi as _;
 extern crate sparse_vector_index_ffi as _;
 extern crate stemmer_ffi as _;
 extern crate stopwords_ffi as _;
+extern crate tokenize_ffi as _;
 extern crate toksep_ffi as _;
 extern crate triemap_ffi as _;
 extern crate ttl_table_ffi as _;

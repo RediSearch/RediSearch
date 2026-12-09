@@ -63,6 +63,9 @@ export function blockBodies(text: string, header: RegExp): string[] {
   });
 }
 
+/** The text with its strings, char literals and comments blanked, so names in them do not count. */
+export const withoutLiterals = (text: string) => text.replace(new RegExp(LITERAL.source, 'g'), ' ');
+
 export const countMatches = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 0;
 
 /**
