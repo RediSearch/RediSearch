@@ -3369,6 +3369,11 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                           backendIndexInfo.commonInfo.memory +
                                           frontendIndexInfo.commonInfo.memory);
     EXPECT_EQ(info.commonInfo.memory, stats.memory);
+    EXPECT_EQ(stats.memoryBreakdown.frontend_ram_bytes,
+              tiered_index->frontendIndex->getAllocator()->getAllocationSize());
+    EXPECT_EQ(stats.memoryBreakdown.backend_ram_bytes,
+              tiered_index->backendIndex->getAllocator()->getAllocationSize());
+    EXPECT_EQ(stats.memoryBreakdown.management_ram_bytes, allocator->getAllocationSize());
     EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_FALSE);
     EXPECT_EQ(info.tieredInfo.bufferLimit, 1000);
     EXPECT_EQ(info.tieredInfo.specificTieredBackendInfo.hnswTieredInfo.pendingSwapJobsThreshold, 1);
@@ -3400,6 +3405,11 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                           info.tieredInfo.backendCommonInfo.memory +
                                           info.tieredInfo.frontendCommonInfo.memory);
     EXPECT_EQ(info.commonInfo.memory, stats.memory);
+    EXPECT_EQ(stats.memoryBreakdown.frontend_ram_bytes,
+              tiered_index->frontendIndex->getAllocator()->getAllocationSize());
+    EXPECT_EQ(stats.memoryBreakdown.backend_ram_bytes,
+              tiered_index->backendIndex->getAllocator()->getAllocationSize());
+    EXPECT_EQ(stats.memoryBreakdown.management_ram_bytes, allocator->getAllocationSize());
     EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_TRUE);
     // Vector is in flat buffer, no direct insertions yet
     EXPECT_EQ(stats.flatBufferSize, 1);
@@ -3419,6 +3429,11 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                           info.tieredInfo.backendCommonInfo.memory +
                                           info.tieredInfo.frontendCommonInfo.memory);
     EXPECT_EQ(info.commonInfo.memory, stats.memory);
+    EXPECT_EQ(stats.memoryBreakdown.frontend_ram_bytes,
+              tiered_index->frontendIndex->getAllocator()->getAllocationSize());
+    EXPECT_EQ(stats.memoryBreakdown.backend_ram_bytes,
+              tiered_index->backendIndex->getAllocator()->getAllocationSize());
+    EXPECT_EQ(stats.memoryBreakdown.management_ram_bytes, allocator->getAllocationSize());
     EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_FALSE);
     // Vector moved from flat buffer to HNSW by background thread
     EXPECT_EQ(stats.flatBufferSize, 0);
@@ -3439,6 +3454,11 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                               info.tieredInfo.backendCommonInfo.memory +
                                               info.tieredInfo.frontendCommonInfo.memory);
         EXPECT_EQ(info.commonInfo.memory, stats.memory);
+        EXPECT_EQ(stats.memoryBreakdown.frontend_ram_bytes,
+                  tiered_index->frontendIndex->getAllocator()->getAllocationSize());
+        EXPECT_EQ(stats.memoryBreakdown.backend_ram_bytes,
+                  tiered_index->backendIndex->getAllocator()->getAllocationSize());
+        EXPECT_EQ(stats.memoryBreakdown.management_ram_bytes, allocator->getAllocationSize());
         EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_TRUE);
     }
 
@@ -3456,6 +3476,11 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                           info.tieredInfo.backendCommonInfo.memory +
                                           info.tieredInfo.frontendCommonInfo.memory);
     EXPECT_EQ(info.commonInfo.memory, stats.memory);
+    EXPECT_EQ(stats.memoryBreakdown.frontend_ram_bytes,
+              tiered_index->frontendIndex->getAllocator()->getAllocationSize());
+    EXPECT_EQ(stats.memoryBreakdown.backend_ram_bytes,
+              tiered_index->backendIndex->getAllocator()->getAllocationSize());
+    EXPECT_EQ(stats.memoryBreakdown.management_ram_bytes, allocator->getAllocationSize());
     EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_FALSE);
 }
 
