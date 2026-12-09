@@ -77,7 +77,7 @@ pub(crate) fn wrap_in_value_loader<'index>(
 }
 
 /// Whether `node` itself loads a value.
-fn loads(node: &QueryNodeRef) -> bool {
+pub(crate) fn loads(node: &QueryNodeRef) -> bool {
     node.opts().flags.contains(QueryNodeFlags::LoadsValueAs)
 }
 

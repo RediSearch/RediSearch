@@ -14,7 +14,6 @@
 #include "query.h"
 #include "vecsim/vec_sim.h"
 #include "field.h"
-#include "numeric_score_source.h"
 #include "query_types.h"
 #include "rqe_core.h"
 #include "rqe_iterators.h"
@@ -86,23 +85,6 @@ typedef struct RedisModuleCtx RedisModuleCtx;
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
-
-/**
- * Append a new child iterator to the intersection.
- *
- * Transfers ownership of `child` to the intersection. Updates the estimated result count
- * if the new child has a lower estimate than the current minimum.
- *
- * # Note
- *
- * Unlike the constructor, this method does **not** re-sort the child list after insertion.
- *
- * # Safety
- *
- * 1. `header` must be a valid non-null pointer created via [`NewIntersectionIterator()`].
- * 2. `child` must be a valid non-null pointer to a `QueryIterator`, not aliased.
- */
-void AddIntersectionIteratorChild(QueryIterator *header, QueryIterator *child);
 
 /**
  * Profile-wrap an iterator and its entire subtree.
@@ -357,45 +339,6 @@ QueryIterator *NewNotIterator(QueryIterator *child, t_docId max_doc_id, double w
 QueryIterator *NewNumericFilterIterator(const RedisSearchCtx *ctx, const struct NumericFilter *flt, FieldType _for_type, const struct IteratorsConfig *config, const struct FieldFilterContext *filter_ctx);
 
 /**
- * Construct a numeric top-k iterator and expose it as a C [`QueryIterator`].
- *
- * This call can reduce to an `Empty` iterator (`k == 0`, or a child that can
- * never match). It returns `NULL` when the heap's initial, capped reservation
- * fails, leaving `child` owned by the caller.
- *
- * Pass `child = NULL` for a plain `SORTBY numeric` range scan; pass a valid
- * owning child iterator for a filtered query, whose selectivity sizes the
- * initial value-window and drives the expand-and-retry path.
- *
- * `filter` is read once to copy the numeric range parameters, including the
- * sort direction; it is not retained after this call. `mode` is the
- * [`NumericOptimizerMode`] the query plan chose.
- *
- * Documents the doc table no longer shows (deleted, or hidden by a pending slot
- * deletion) are dropped before they can take a top-k slot.
- *
- * # Safety
- *
- * 1. `tree` is non-null and satisfies [`NumericTreeRef::from_raw`]'s safety
- *    requirements for the returned iterator's lifetime, including owner-derived
- *    provenance if the tree may be mutated.
- * 2. `filter` is non-null and [valid] for a [`NumericFilter`] for the duration
- *    of this call.
- * 3. `child`, when non-null, is a [valid], owning `QueryIterator *` with every
- *    callback populated.
- * 4. `sctx` is non-null and [valid] for a [`RedisSearchCtx`] with a [valid]
- *    `spec`, both outliving the returned iterator at a stable address. The request
- *    timeout reached through `sctx.limits` must also remain valid at a stable address
- *    until the iterator is dropped. Timeout source changes and deadline writes may
- *    happen only between probes; only the blocked-client flag may change concurrently.
- * 5. `filter_ctx` is non-null and [valid] for a [`FieldFilterContext`] for the
- *    duration of this call.
- *
- * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
- */
-QueryIterator *NewNumericTopKIterator(const struct NumericRangeTree *tree, const struct NumericFilter *filter, size_t k, size_t num_docs, enum NumericOptimizerMode mode, QueryIterator *child, const RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx);
-
-/**
  * Creates a new iterator over a list of sorted document IDs.
  *
  * # Safety
@@ -520,17 +463,6 @@ bool RQEIterators_GetMockRevalidateTimeout(void);
  * `VECSIM_MOCK_TIMEOUT` one it mirrors, so a test that enables it must disable it again.
  */
 void RQEIterators_SetMockRevalidateTimeout(bool enabled);
-
-/**
- * Trims a union iterator for the LIMIT optimizer, then switches to unsorted
- * sequential read mode.
- *
- * # Safety
- *
- * 1. `it` must be a valid non-null pointer to a non-reduced union iterator
- *    created via [`NewUnionIterator`].
- */
-void TrimUnionIterator(QueryIterator *it, size_t limit, bool asc);
 
 /**
  *
