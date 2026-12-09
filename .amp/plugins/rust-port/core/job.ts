@@ -12,7 +12,7 @@
  * findings, which are everything left to do. Functions here only read and change that state.
  */
 import { createHash } from 'node:crypto';
-import type { CheckResult } from './checks.ts';
+import { fails, type CheckResult } from './checks.ts';
 import type { Band } from './size.ts';
 import { planParts, type Amendment, type Plan } from './plan.ts';
 import type { PR, Stage } from './ports.ts';
@@ -56,6 +56,20 @@ export interface Job<X = {}> {
     at: string;
     by: string;
     applied?: { tokens: number; evidence: number };
+  }[];
+  /**
+   * Benchmark slowdowns operators accepted, each for one bench `command` of one revision of a
+   * stage, with the failure they saw. Claiming that revision again runs every check, and lets that
+   * command's slowdown through, as a failure, to the cited tests, reproductions and reviewers.
+   */
+  benchWaivers: {
+    stage: Stage;
+    candidate: string;
+    command: string;
+    problem: string;
+    reason: string;
+    at: string;
+    by: string;
   }[];
   /** The last claim the floor refused, which an operator may waive. */
   floorRefusal?: { stage: Stage; candidate: string; tokens: number; floor: number };
@@ -155,8 +169,11 @@ export interface Finding {
   /** The PRs a reply was posted on. */
   answered?: number[];
   closed?: {
-    /** `superseded`: the same failure was reported again on a newer revision. */
-    resolution: 'fixed' | 'no-change' | 'passed' | 'superseded';
+    /**
+     * `superseded`: the same failure was reported again on a newer revision. `waived`: the check
+     * failed again, but an operator, `approvedBy`, accepted its slowdown for the `reason` given.
+     */
+    resolution: 'fixed' | 'no-change' | 'passed' | 'superseded' | 'waived';
     reason?: string;
     evidence?: FileRef[];
     /** Who accepted the no-change of a confirmed reviewer finding: its reviewer or a human. */
@@ -226,7 +243,7 @@ export function hash(...parts: unknown[]): string {
 export function newState<X extends object>(owner: string, plan: Plan<X>): State<X> {
   const job: Job<X> = {
     ...{ owner, plan, planHash: '', started: new Date().toISOString() },
-    ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [] },
+    ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [], benchWaivers: [] },
     ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
   };
   return { job, evidence: [], findings: {} };
@@ -299,7 +316,8 @@ export const evidenceFor = (
       e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan,
   );
 
-export const passed = (evidence: Evidence) => evidence.checks.every((c) => !c.problem);
+/** Whether nothing in the evidence holds the stage back; a waived slowdown still shows as failed. */
+export const passed = (evidence: Evidence) => !evidence.checks.some(fails);
 
 /** The stage's reviewed evidence, including before amendments, oldest first. */
 export const reviewedEvidence = (state: State, stage: Stage) =>
@@ -539,7 +557,11 @@ export function runReport(state: State): string {
     `- ${assessed.join('; ')}.`,
     `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
       `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
-    `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
+    `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded', 'waived'])}.`,
+    ...job.benchWaivers.map(
+      (w) =>
+        `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: benchmark regression waived by ${w.by} on ${w.at}: ${w.reason} The check \`${w.command}\` failed: ${w.problem}`,
+    ),
     ...Object.entries(job.merged ?? {}).map(
       ([s, m]) => `- \`${s}\` merged as #${m!.number} in ${m!.commit.slice(0, 10)}.`,
     ),

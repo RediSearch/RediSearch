@@ -231,6 +231,95 @@ test('an operator waiver lets one refused revision past the floor, then bounds l
   assert.match(await run('claim', { stage: 'a', revision: same }), /Stage a admitted/);
 });
 
+/** Stage `a` with bench checks that read `files`: a log saying `slow` measures Rust 1.12x C. */
+async function benching(files = ['a/speed.txt']) {
+  const benched = structuredClone(plan);
+  for (const file of files)
+    benched.stages.a.checks.push([{ kind: 'bench', command: `cat ${file}` }]);
+  const judges: Profile['judges'] = {
+    bench: ({ log }) =>
+      log.includes('slow')
+        ? {
+            measurements: { chinese: 1.12 },
+            problem: 'is too slow compared with C: chinese 1.12x.',
+          }
+        : { measurements: { chinese: 0.9 } },
+  };
+  const fake = fakeHost();
+  return { ...fake, ...(await setup(fake.host, judges, benched)) };
+}
+
+test('a benchmark slowdown holds admission until an operator waives that revision, then the claim goes on', async () => {
+  const { port, run, commit, state, published, started, sent } = await benching();
+  const slow = await commit({ 'a/t.txt': 'pins\n', 'a/speed.txt': 'slow\n' });
+  assert.match(await run('claim', { stage: 'a', revision: slow }), /was not admitted/);
+  let saved = await state();
+  const [finding] = Object.values(saved.findings).filter((f) => f.source === 'check');
+  assert.match(finding.body, /Waive a benchmark regression/);
+  await assert.rejects(
+    run('close', { id: finding.id, resolution: 'no-change', reason: 'macro', evidence: [] }),
+    /closes itself once it passes/,
+  );
+  assert.equal(started.length, 0);
+  assert.equal(published.length, 0);
+  // Claiming the same revision again without a waiver fails the same way.
+  assert.match(await run('claim', { stage: 'a', revision: slow }), /was not admitted/);
+  assert.equal(isAdmitted((await state()).job, 'a'), false);
+
+  const refusal = (await port.benchRefusal())!;
+  assert.deepEqual(refusal, {
+    ...{ stage: 'a', candidate: slow, command: 'cat a/speed.txt' },
+    problem: 'is too slow compared with C: chinese 1.12x.',
+  });
+  await port.waiveBench(refusal, 'Macro benchmarks will judge it.', 'op@example.com');
+  assert.equal(await port.benchRefusal(), undefined);
+  assert.match(sent.at(-1)!.message, /op@example.com waived the benchmark regression of a/);
+
+  assert.match(await run('claim', { stage: 'a', revision: slow }), /Stage a admitted/);
+  saved = await state();
+  const bench = saved.evidence.at(-1)!.checks.find((c) => c.kind === 'bench')!;
+  assert.equal(bench.problem, 'is too slow compared with C: chinese 1.12x.');
+  assert.deepEqual(
+    { ...bench.waived, at: undefined },
+    { by: 'op@example.com', reason: 'Macro benchmarks will judge it.', at: undefined },
+  );
+  const closed = Object.values(saved.findings)
+    .filter((f) => f.source === 'check')
+    .map((f) => f.closed);
+  assert.deepEqual(closed.at(-1), {
+    ...{ resolution: 'waived', reason: 'Macro benchmarks will judge it.' },
+    approvedBy: 'op@example.com',
+  });
+  assert.ok(!closed.some((c) => c?.resolution === 'passed'));
+  // The reviewers ran, told the bench failed and was waived rather than that it passed.
+  assert.equal(started.length, 1);
+  const brief = sent.find((m) => m.thread === started[0].id)!.message;
+  assert.match(brief, /These checks passed: `echo pins`\./);
+  assert.match(brief, /`cat a\/speed.txt` failed: is too slow .* op@example.com waived it/);
+  assert.match(published.at(-1)!.body, /Benchmark regression waived.*Macro benchmarks/);
+  assert.match(published.at(-1)!.body, /benchmark regression waived by op@example.com/);
+});
+
+test('a benchmark waiver covers one revision and one bench command, never a broken bench', async () => {
+  const { port, run, commit } = await benching(['a/speed.txt', 'a/other.txt']);
+  const broken = await commit({ 'a/t.txt': 'pins\n' });
+  assert.match(await run('claim', { stage: 'a', revision: broken }), /was not admitted/);
+  assert.equal(await port.benchRefusal(), undefined);
+
+  const slow = await commit({ 'a/speed.txt': 'slow\n', 'a/other.txt': 'slow\n' });
+  await run('claim', { stage: 'a', revision: slow });
+  await port.waiveBench((await port.benchRefusal())!, 'Accepted.', 'op@example.com');
+  // The second bench command now runs, and its slowdown is not waived.
+  assert.match(await run('claim', { stage: 'a', revision: slow }), /was not admitted/);
+  const second = (await port.benchRefusal())!;
+  assert.deepEqual([second.candidate, second.command], [slow, 'cat a/other.txt']);
+
+  const fix = await commit({ 'a/t.txt': 'pins fixed\n' });
+  assert.match(await run('claim', { stage: 'a', revision: fix }), /was not admitted/);
+  const next = (await port.benchRefusal())!;
+  assert.deepEqual([next.candidate, next.command], [fix, 'cat a/speed.txt']);
+});
+
 test('a refusal is no longer offered for waiving once a later revision passes the floor', async () => {
   const { port, run, commit } = await setup();
   const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });

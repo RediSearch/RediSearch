@@ -24,7 +24,15 @@
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { readLog, runChecks, testRan, type CheckEnv, type CheckResult } from './checks.ts';
+import {
+  fails,
+  readLog,
+  runChecks,
+  slowdown,
+  testRan,
+  type CheckEnv,
+  type CheckResult,
+} from './checks.ts';
 import {
   confirmProposals,
   performanceVerdict,
@@ -596,6 +604,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       job.used++;
       evidence = result.evidence;
       state.evidence.push(evidence);
+      // A waived slowdown failed again: its finding closes as waived, never as passed.
+      for (const c of evidence.checks.filter((c) => c.waived))
+        for (const f of outstanding(state))
+          if (f.stage === stage && f.key === checkKey(stage, c))
+            f.closed = { resolution: 'waived', reason: c.waived!.reason, approvedBy: c.waived!.by };
       replaceFindings(state, stage, 'check', await checkFailures(evidence));
       addFindings(state, result.findings);
       // Saved before the forge is asked, so a forge failure cannot lose the evidence.
@@ -744,6 +757,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const env: CheckEnv = {
       ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
       vars: { ...profile.checkEnv, CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
+      waive: (c) => {
+        const w = job.benchWaivers.find(
+          (w) => w.stage === stage && w.candidate === candidate && w.command === c.command,
+        );
+        return w && { by: w.by, at: w.at, reason: w.reason };
+      },
     };
     const planned = job.plan.stages[stage].checks;
     const checks: CheckResult[] = await runChecks(env, planned);
@@ -755,7 +774,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       });
     // A failed check already rejects the candidate, and the checks after it ran none of their
     // tests, so neither the cited tests nor the fixes' reproductions are looked at.
-    const rejected = checks.some((c) => c.problem);
+    const rejected = checks.some(fails);
     if (!rejected) {
       const logs = (await Promise.all(checks.map((c) => readLog(c.log)))).join('\n');
       const unrun = citedTests(job.plan, stage).filter((t) => !testRan(logs, t.name));
@@ -776,7 +795,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     }
 
     const earlier = reviewedEvidence(state, stage);
-    const failing = checks.some((c) => c.problem);
+    const failing = checks.some(fails);
     const same = failing
       ? undefined
       : earlier.find((e) => e.patch === patch && e.plan === stagePlanHash(job, stage));
@@ -796,6 +815,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         amendments: job.amendments?.slice(prior?.amendments ?? 0),
         stat: diffStat(parseDiff(text)),
         notes: profile.describeChange?.(parseDiff(text)),
+        waived: checks.filter((c) => c.waived),
         ...{ signal: stop, timeoutMs, debug },
       });
     }
@@ -815,25 +835,32 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     return { evidence, findings };
   }
 
-  /** Failed checks, as findings that only a later passing assessment closes. */
+  /**
+   * Failed checks, as findings that only a later passing assessment, or the operator's waiver of
+   * the same revision's slowdown, closes.
+   */
   async function checkFailures(evidence: Evidence): Promise<NewFinding[]> {
     const { stage, candidate } = evidence;
     return Promise.all(
-      evidence.checks
-        .filter((c) => c.problem)
-        .map(async (c) => {
-          const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
-          return {
-            ...{ key: `check:${stage}:${c.kind}:${c.command}`, source: 'check' as const, stage },
-            ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
-            body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', tail]
-              .filter(Boolean)
-              .join('\n'),
-            links: [],
-          };
-        }),
+      evidence.checks.filter(fails).map(async (c) => {
+        const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
+        const waivable =
+          slowdown(c) &&
+          `Only an operator can accept this slowdown for this exact revision, with ${profile.name}: Waive a benchmark regression; if a maintainer accepted it, report that with ${tool('blocked')}.`;
+        return {
+          ...{ key: checkKey(stage, c), source: 'check' as const, stage },
+          ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
+          body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', waivable, tail]
+            .filter(Boolean)
+            .join('\n'),
+          links: [],
+        };
+      }),
     );
   }
+
+  /** What identifies a check's failure across claims of its stage. */
+  const checkKey = (stage: Stage, c: CheckResult) => `check:${stage}:${c.kind}:${c.command}`;
 
   /**
    * Puts back what an assessment changed or created, such as the sources `cargo mutants
@@ -860,7 +887,15 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
     const admission = job.admitted[stage];
     const evidence = admission && evidenceFor(state, stage, admission);
-    const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
+    const reports =
+      evidence?.checks
+        .flatMap((c) => [
+          c.waived &&
+            `**Benchmark regression waived.** \`${c.command}\` failed: ${c.problem} ${c.waived.by} waived it on ${c.waived.at}: ${c.waived.reason}`,
+          c.report,
+        ])
+        .filter(Boolean)
+        .join('\n\n') ?? '';
     const overBudget =
       evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
     const forge = o.forge(job.plan.repository);
@@ -1210,6 +1245,60 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             `${prefix} ${by} waived the growth floor for ${stage} at ${candidate}: claim it again.`,
           )
           .catch((e) => debug(`telling the worker of the floor waiver failed: ${e}`));
+      }),
+
+    /**
+     * The latest claim of a stage that failed only on benchmark slowdowns no operator waived, as an
+     * operator weighs waiving them; undefined when there is none. A later claim of the stage
+     * withdraws it, whatever its outcome.
+     */
+    async benchRefusal(): Promise<
+      { stage: Stage; candidate: string; command: string; problem: string } | undefined
+    > {
+      const state = await loadQuietly();
+      if (!state) return;
+      const latest = stages
+        .map((s) => state.evidence.findLastIndex((e) => e.stage === s))
+        .filter((i) => i >= 0)
+        .sort((a, b) => b - a)
+        .map((i) => state.evidence[i]);
+      for (const { stage, candidate, checks } of latest) {
+        const failed = checks.filter(fails);
+        if (!failed.length || !failed.every(slowdown)) continue;
+        const { command, problem } = failed[0];
+        const waived = state.job.benchWaivers.some(
+          (w) => w.stage === stage && w.candidate === candidate && w.command === command,
+        );
+        if (!waived) return { stage, candidate, command, problem: problem! };
+      }
+    },
+
+    /**
+     * Records an operator's waiver of the benchmark slowdown of `command` at one revision of
+     * `stage`, and tells the worker to claim it again, when its every check runs again.
+     */
+    waiveBench: (
+      o: { stage: Stage; candidate: string; command: string; problem: string },
+      reason: string,
+      by: string,
+    ) =>
+      enqueue(`waive the ${o.stage} benchmark regression at ${o.candidate}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        if (!reason.trim()) throw new Error('A benchmark waiver needs the reason it is accepted');
+        state.job.benchWaivers.push({
+          ...o,
+          reason: reason.trim(),
+          at: new Date().toISOString(),
+          by,
+        });
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} waived the benchmark regression of ${o.stage} at ${o.candidate} (${reason.trim()}): claim it again. Every check and review still runs; the waiver covers only this revision's slowdown in \`${o.command}\`.`,
+          )
+          .catch((e) => debug(`telling the worker of the benchmark waiver failed: ${e}`));
       }),
 
     /** Grants an operator's further size allowance, in tokens; false when there is no job. */
