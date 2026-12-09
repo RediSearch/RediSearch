@@ -37,12 +37,18 @@ on:
           Safe signal to run only the Amp plugin tests and skip the C/C++, Rust and
           Python suites.
         value: ${{ jobs.change-checks.outputs.ONLY_AMP_CHANGED }}
+      ONLY_DOCS_CHANGED:
+        description: >-
+          Indicates every changed file is documentation (Markdown, reStructuredText,
+          AsciiDoc, docs/**, or agent instructions under .skills/ and .claude/). Safe
+          signal to skip every build and test suite.
+        value: ${{ jobs.change-checks.outputs.ONLY_DOCS_CHANGED }}
       MIRI_RELEVANT:
         description: >-
           False only when the change is confined to a category MIRI can't be affected
           by (it only interprets the Rust workspace, src/redisearch_rs): pure C/C++ unit
-          test edits, or pure Python flow test edits.
-        value: ${{ jobs.change-checks.outputs.ONLY_CPP_TESTS_CHANGED != 'true' && jobs.change-checks.outputs.ONLY_PY_TESTS_CHANGED != 'true' }}
+          test edits, pure Python flow test edits, or documentation.
+        value: ${{ jobs.change-checks.outputs.ONLY_CPP_TESTS_CHANGED != 'true' && jobs.change-checks.outputs.ONLY_PY_TESTS_CHANGED != 'true' && jobs.change-checks.outputs.ONLY_DOCS_CHANGED != 'true' }}
 
 jobs:
   change-checks:
@@ -87,6 +93,9 @@ jobs:
           steps.check-cmake.outputs.changed != 'true' &&
           steps.check-workflows.outputs.changed != 'true'
         }}
+      # Its own allowlist rather than "not CODE_CHANGED": check-code also ignores *.txt,
+      # which covers build and test inputs (deps/stemmers/modules.txt, include_bytes! data).
+      ONLY_DOCS_CHANGED: ${{ steps.check-non-docs.outputs.changed != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -205,6 +214,21 @@ jobs:
         with:
           files: |
                 .amp/**
+      - name: Check if anything other than documentation was changed
+        id: check-non-docs
+        uses: redislabsdev/redisearch-ci-common/.github/actions/changed-paths@v1
+        with: # No Markdown here is compiled (no include_str! of a .md) or read by the PR pipeline.
+          files: |
+                **
+          files_ignore: |
+                docs/**
+                .skills/**
+                **/.skills/**
+                **/.claude/**
+                **/*.md
+                **/*.markdown
+                **/*.rst
+                **/*.adoc
       - name: Check if rust micro-benchmarks were changed
         id: check-micro-benchmarks
         uses: redislabsdev/redisearch-ci-common/.github/actions/changed-paths@v1
