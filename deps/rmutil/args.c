@@ -4,6 +4,8 @@
  * the Server Side Public License v1 (SSPLv1).
  */
 
+#include <errno.h>
+#include "fast_float/fast_float_strtod.h"
 #include "args.h"
 #include "redismodule.h"
 #include <float.h>
@@ -106,8 +108,8 @@ int AC_GetLongLong(ArgsCursor *ac, long long *ll, int flags) {
   // to parse it as a double. This will work if the number is in the format of
   // 3.00, OR if the number is in the format of 3.14 *AND* AC_F_COALESCE is set.
   // Here and in AC_GetDouble: RSTRING cursors carry user command argv and use
-  // the strict RedisModule conversions; the char* branches keep C-library
-  // leniency and only ever see internally generated canonical tokens.
+  // the strict RedisModule conversions; the char* branches only see
+  // internally generated canonical tokens.
   if (ac->type == AC_TYPE_RSTRING) {
     if (RedisModule_StringToLongLong(AC_CURRENT(ac), &tmpll) == REDISMODULE_ERR) {
       hasErr = 1;
@@ -165,16 +167,27 @@ GEN_AC_FUNC(AC_GetSize, size_t, 0, SIZE_MAX, 1)
 
 int AC_GetDouble(ArgsCursor *ac, double *d, int flags) {
   double tmpd = 0;
-  if (ac->type == AC_TYPE_RSTRING) {
-    if (RedisModule_StringToDouble(ac->objs[ac->offset], &tmpd) != REDISMODULE_OK) {
-      return AC_ERR_PARSE;
+  switch (ac->type) {
+    case AC_TYPE_RSTRING:
+      if (RedisModule_StringToDouble(AC_CURRENT(ac), &tmpd) != REDISMODULE_OK) {
+        return AC_ERR_PARSE;
+      }
+      break;
+    case AC_TYPE_CHAR:
+    case AC_TYPE_SDS: {
+      const char *arg = AC_CURRENT(ac);
+      size_t len = ac->type == AC_TYPE_SDS ? sdslen((sds)arg) : strlen(arg);
+      const char *end = arg + len;
+      char *parsed_end;
+      errno = 0;
+      tmpd = fast_float_strtod_n(arg, end, &parsed_end);
+      if (parsed_end != end || errno == ERANGE || tmpd == HUGE_VAL || tmpd == -HUGE_VAL) {
+        return AC_ERR_PARSE;
+      }
+      break;
     }
-  } else {
-    char *endptr = AC_CURRENT(ac);
-    tmpd = strtod(AC_CURRENT(ac), &endptr);
-    if (*endptr != '\0' || tmpd == HUGE_VAL || tmpd == -HUGE_VAL) {
+    default:
       return AC_ERR_PARSE;
-    }
   }
   if ((flags & AC_F_GE0) && tmpd < 0.0) {
     return AC_ERR_ELIMIT;

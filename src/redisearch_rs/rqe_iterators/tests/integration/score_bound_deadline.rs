@@ -15,8 +15,8 @@ use proptest::prelude::*;
 use query_types::QueryNodeType;
 use rqe_core::DocId;
 use rqe_iterators::{
-    Intersection, RQEIterator, RQEIteratorError, SkipToOutcome, UnionFullFlat, UnionFullHeap,
-    UnionQuickFlat, UnionQuickHeap,
+    Intersection, RQEIterator, RQEIteratorError, SkipToOutcome, TypeErasedRQEIterator,
+    UnionFullFlat, UnionFullHeap, UnionQuickFlat, UnionQuickHeap,
     c2rust::CRQEIterator,
     score_bound::MinCompetitiveScore,
     union_opaque::build_union,
@@ -89,13 +89,21 @@ fn union_children() -> Vec<Blocked<'static>> {
     ]
 }
 
-type UnionBuilder = fn(Vec<Blocked<'static>>) -> Box<dyn RQEIterator<'static>>;
+type UnionBuilder = fn(Vec<Blocked<'static>>) -> TypeErasedRQEIterator<'static>;
 
 const UNIONS: [(&str, UnionBuilder); 4] = [
-    ("full flat", |c| Box::new(UnionFullFlat::new(c))),
-    ("full heap", |c| Box::new(UnionFullHeap::new(c))),
-    ("quick flat", |c| Box::new(UnionQuickFlat::new(c))),
-    ("quick heap", |c| Box::new(UnionQuickHeap::new(c))),
+    ("full flat", |c| {
+        TypeErasedRQEIterator::boxed(UnionFullFlat::new(c))
+    }),
+    ("full heap", |c| {
+        TypeErasedRQEIterator::boxed(UnionFullHeap::new(c))
+    }),
+    ("quick flat", |c| {
+        TypeErasedRQEIterator::boxed(UnionQuickFlat::new(c))
+    }),
+    ("quick heap", |c| {
+        TypeErasedRQEIterator::boxed(UnionQuickHeap::new(c))
+    }),
 ];
 
 /// The deadline as the index result processor hands it on: through `ReadWithThreshold` with the

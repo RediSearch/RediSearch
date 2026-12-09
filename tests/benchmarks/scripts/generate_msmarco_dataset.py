@@ -179,8 +179,8 @@ def generate_numeric_fields_for_doc(doc_id: str, body: str) -> Tuple[int, int, i
       duplicates-per-value axis at matched selectivities.
     - n_cat: uniform in [0, 10) — extreme duplication, ~10% of docs per value
     - doc_len: raw body length — natural skewed distribution. Computed from
-      the raw body (before HASH escaping / JSON normalization) so the value is
-      identical across both document formats.
+      the raw body (before normalize_text) so the value does not depend on how
+      line breaks are stored.
     """
     base_hash = zlib.crc32(doc_id.encode('utf-8'))
     # Two independent CRC32s combined into 64 bits: a single 32-bit hash
@@ -315,24 +315,19 @@ def generate_missing_fields_for_doc(doc_id: str) -> List[str]:
     ]
 
 
-def escape_redis_string(s: str) -> str:
-    """Escape special characters for Redis protocol (HSET field values)."""
-    if s is None:
-        return ""
-    return s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ').replace('\r', '')
-
-
 def normalize_text(s: str) -> str:
     """
-    Normalize whitespace for a field value used in a JSON document.
+    Replace each line break (CRLF, LF or a lone CR) in a text field value with
+    one space.
 
-    Mirrors the newline/CR handling of escape_redis_string so the indexed text
-    is identical between the HASH and JSON datasets, but leaves quote/backslash
-    escaping to the JSON serializer (json_dumps), which handles it correctly.
+    The tokenizer does not split on line breaks, so one left in the value, or
+    removed without a space, would index the words around it as a single term.
+    Quotes and backslashes are left alone: a backslash added here would be
+    stored in the value, where the tokenizer reads it as an escape.
     """
     if s is None:
         return ""
-    return s.replace('\n', ' ').replace('\r', '')
+    return s.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
 
 
 def should_sample_doc(doc_id: str, sample_pct: int) -> bool:
@@ -499,8 +494,6 @@ def generate_setup_commands_from_shards(
                 # comma-separated string (no JSON array) so that indexing it as
                 # TAG with an explicit SEPARATOR "," splits it identically to the
                 # HASH dataset (JSON TAG fields otherwise default to no separator).
-                # json_dumps handles escaping; normalize_text only strips
-                # newlines/CR so the indexed text matches the HASH dataset.
                 json_doc = {
                     "doc_id": doc_id,
                     "url": normalize_text(doc.get("url", "")),
@@ -522,11 +515,10 @@ def generate_setup_commands_from_shards(
                     "WRITE", "W1", "1", "JSON.SET", doc_key, "$", json_dumps(json_doc)
                 ])
             else:
-                # Extract fields
-                url = escape_redis_string(doc.get("url", ""))
-                title = escape_redis_string(doc.get("title", ""))
-                headings = escape_redis_string(doc.get("headings", ""))
-                body = escape_redis_string(doc.get("body", ""))
+                url = normalize_text(doc.get("url", ""))
+                title = normalize_text(doc.get("title", ""))
+                headings = normalize_text(doc.get("headings", ""))
+                body = normalize_text(doc.get("body", ""))
 
                 # Write HSET command row
                 row = [

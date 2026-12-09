@@ -14,7 +14,8 @@ use proptest::prelude::*;
 use query_types::scorers::BuiltInScorer;
 use rqe_core::DocId;
 use rqe_iterators::{
-    Intersection, RQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat, UnionQuickHeap,
+    Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
+    UnionQuickHeap,
     score_bound::{BoundComposition, MinCompetitiveScore},
 };
 
@@ -51,20 +52,20 @@ fn each_bounded_scorer_maps_to_its_composition() {
     assert_eq!(BoundComposition::for_scorer(None), Conservative);
 }
 
-type UnionBuilder = fn(Vec<Blocked<'static>>, BoundComposition) -> Box<dyn RQEIterator<'static>>;
+type UnionBuilder = fn(Vec<Blocked<'static>>, BoundComposition) -> TypeErasedRQEIterator<'static>;
 
 const UNIONS: [(&str, UnionBuilder); 4] = [
     ("full flat", |c, b| {
-        Box::new(UnionFullFlat::new(c).with_bound_composition(b))
+        TypeErasedRQEIterator::boxed(UnionFullFlat::new(c).with_bound_composition(b))
     }),
     ("full heap", |c, b| {
-        Box::new(UnionFullHeap::new(c).with_bound_composition(b))
+        TypeErasedRQEIterator::boxed(UnionFullHeap::new(c).with_bound_composition(b))
     }),
     ("quick flat", |c, b| {
-        Box::new(UnionQuickFlat::new(c).with_bound_composition(b))
+        TypeErasedRQEIterator::boxed(UnionQuickFlat::new(c).with_bound_composition(b))
     }),
     ("quick heap", |c, b| {
-        Box::new(UnionQuickHeap::new(c).with_bound_composition(b))
+        TypeErasedRQEIterator::boxed(UnionQuickHeap::new(c).with_bound_composition(b))
     }),
 ];
 

@@ -12,7 +12,7 @@
 
 use rqe_core::DocId;
 use rqe_iterators::{
-    Intersection, RQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
+    Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
     c2rust::CRQEIterator,
     id_list::IdListSorted,
     interop::RQEIteratorWrapper,
@@ -26,7 +26,7 @@ use rqe_iterators::{
 
 use crate::utils::blocked::{Block, Blocked, drain_above};
 
-type DynIterator = Box<dyn RQEIterator<'static>>;
+type DynIterator = TypeErasedRQEIterator<'static>;
 
 /// The threshold `value`, which the test knows to be positive.
 fn min_score(value: f64) -> MinCompetitiveScore {
@@ -52,8 +52,8 @@ fn leaves_report_no_bound_by_default() {
 /// A composite reports bounds only when every child does.
 #[test]
 fn reports_score_bounds_composes() {
-    let term = || -> DynIterator { Box::new(Blocked::single([1], 1.0)) };
-    let plain = || -> DynIterator { Box::new(IdListSorted::new(vec![1])) };
+    let term = || -> DynIterator { TypeErasedRQEIterator::boxed(Blocked::single([1], 1.0)) };
+    let plain = || -> DynIterator { TypeErasedRQEIterator::boxed(IdListSorted::new(vec![1])) };
 
     assert!(Intersection::new(vec![term(), term()], 1.0, false).reports_score_bounds());
     assert!(!Intersection::new(vec![term(), plain()], 1.0, false).reports_score_bounds());
@@ -71,13 +71,11 @@ fn reports_score_bounds_composes() {
     let optional = Optional::new(5, 1.0, Blocked::single([1], 1.0));
     assert!(!optional.reports_score_bounds());
 
-    // Wrappers pass the answer through.
-    assert!(
-        Profile::new(MaybeEmpty::new(Box::new(Blocked::single([1], 1.0)))).reports_score_bounds()
-    );
-    assert!(
-        !Profile::new(MaybeEmpty::new(Box::new(IdListSorted::new(vec![1])))).reports_score_bounds()
-    );
+    // Wrappers, type erasure included, pass the answer through.
+    let erased = TypeErasedRQEIterator::boxed(Blocked::single([1], 1.0));
+    assert!(Profile::new(MaybeEmpty::new(erased)).reports_score_bounds());
+    let erased = TypeErasedRQEIterator::boxed(IdListSorted::new(vec![1]));
+    assert!(!Profile::new(MaybeEmpty::new(erased)).reports_score_bounds());
 }
 
 #[test]
@@ -169,8 +167,8 @@ fn not_and_optional_report_no_bound() {
     // An intersection with a NOT or optional child can no longer be bounded.
     let mut and_not = Intersection::new(
         vec![
-            Box::new(Blocked::single([1, 3], 1.0)) as DynIterator,
-            Box::new(Not::new(
+            TypeErasedRQEIterator::boxed(Blocked::single([1, 3], 1.0)),
+            TypeErasedRQEIterator::boxed(Not::new(
                 Blocked::single([2], 1.0),
                 5,
                 1.0,
@@ -234,7 +232,9 @@ fn wrappers_forward_every_hook() {
     let leaf = Blocked::new(vec![Block::loose(&[(1, 2.5), (2, 2.5)], 3.0)]);
     let log = leaf.log();
 
-    let mut it = Profile::new(MaybeEmpty::new(Box::new(leaf)));
+    // Type erasure sits between the leaf and the wrappers, as in a query tree.
+    let mut it = Profile::new(MaybeEmpty::new(TypeErasedRQEIterator::boxed(leaf)));
+    assert!(it.reports_score_bounds());
     let doc = it
         .read_with_threshold(min_score(1.25), &mut NoTimeoutChecker)
         .expect("read failed")

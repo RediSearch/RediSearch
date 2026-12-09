@@ -136,9 +136,13 @@ jobs:
             - Return only the structured output:
               - `tier`: the tier, `T0` to `T3`.
               - `experimental`: whether the experimental exception applies.
-              - `comment`: GitHub Markdown, short, covering the skill's Output items 2 to 6.
-                This repository is public and the procedure is internal: name its rules
-                in your own words and never quote the page's text. The workflow adds the
+              - `comment`: GitHub Markdown, short, covering the skill's Output items 2, 3, 5
+                and 6. This repository is public and the procedure is internal: name its
+                rules in your own words and never quote the page's text, including for
+                item 2. Skip item 4: do not list what the tier requires before merge, since
+                those items in the page's words read as a quote. Instead, note any item the
+                PR misses that the diff shows, such as a missing round-trip test, and say
+                the tier's full checklist is on the procedure page. The workflow adds the
                 label and the floor's findings above your comment, so do not repeat them.
           claude_args: >-
             --model opus

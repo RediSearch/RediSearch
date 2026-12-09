@@ -19,9 +19,9 @@ use rqe_core::{DocId, RS_FIELDMASK_ALL};
 use rqe_iterators::score_bound::BoundComposition;
 use rqe_iterators::utils::{NoTimeoutChecker, TimeoutContext};
 use rqe_iterators::{
-    Intersection, IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError,
-    RQESuspendedIterator, ResumeOutcome, SkipToOutcome, UnionFullFlat, UnionFullHeap,
-    UnionQuickFlat, UnionQuickHeap,
+    Intersection, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
+    UnionQuickHeap,
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -203,6 +203,15 @@ impl Blocked<'_> {
 }
 
 impl<'index> RQEIterator<'index> for Blocked<'index> {
+    type Suspended = BlockedSuspended;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `Blocked` and `BlockedSuspended` are layout-identical, and the result, virtual
+        // or an owned term record without a query term, borrows nothing for `'index`.
+        unsafe { Box::from_raw(raw.cast::<BlockedSuspended>()) }
+    }
+
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.position().map(|_| &mut self.result)
     }
@@ -349,17 +358,6 @@ const _: () = {
     assert!(align_of::<A>() == align_of::<S>());
 };
 
-impl<'index> RQEIteratorBoxed<'index> for Blocked<'index> {
-    type Suspended = BlockedSuspended;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `Blocked` and `BlockedSuspended` are layout-identical, and the result, virtual
-        // or an owned term record without a query term, borrows nothing for `'index`.
-        unsafe { Box::from_raw(raw.cast::<BlockedSuspended>()) }
-    }
-}
-
 impl<'query> RQESuspendedIterator<'query> for BlockedSuspended {
     type Resumed<'index>
         = Blocked<'index>
@@ -459,7 +457,7 @@ impl Tree {
     pub(crate) fn build(
         &self,
         logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
-    ) -> Box<dyn RQEIterator<'static>> {
+    ) -> TypeErasedRQEIterator<'static> {
         self.build_with(logs, BoundComposition::Conservative)
     }
 
@@ -469,7 +467,7 @@ impl Tree {
         &self,
         logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
         composition: BoundComposition,
-    ) -> Box<dyn RQEIterator<'static>> {
+    ) -> TypeErasedRQEIterator<'static> {
         self.build_weighted(logs, composition, 1.0)
     }
 
@@ -479,19 +477,19 @@ impl Tree {
         logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
         composition: BoundComposition,
         weight: f64,
-    ) -> Box<dyn RQEIterator<'static>> {
+    ) -> TypeErasedRQEIterator<'static> {
         match self {
             Self::Weighted(weight, inner) => inner.build_weighted(logs, composition, *weight),
             Self::Leaf(spec) => {
                 let leaf = Blocked::new(spec.blocks.clone());
                 logs.push(leaf.log());
                 if spec.reports_blocks {
-                    Box::new(leaf)
+                    TypeErasedRQEIterator::boxed(leaf)
                 } else {
-                    Box::new(leaf.without_block_bounds())
+                    TypeErasedRQEIterator::boxed(leaf.without_block_bounds())
                 }
             }
-            Self::And(children) => Box::new(
+            Self::And(children) => TypeErasedRQEIterator::boxed(
                 Intersection::new(
                     children
                         .iter()
@@ -511,19 +509,19 @@ impl Tree {
                     .iter()
                     .map(|child| child.build_with(logs, composition))
                     .collect();
-                let mut union: Box<dyn RQEIterator<'static>> = match (*heap, *quick_exit) {
-                    (true, false) => {
-                        Box::new(UnionFullHeap::new(children).with_bound_composition(composition))
-                    }
-                    (false, false) => {
-                        Box::new(UnionFullFlat::new(children).with_bound_composition(composition))
-                    }
-                    (true, true) => {
-                        Box::new(UnionQuickHeap::new(children).with_bound_composition(composition))
-                    }
-                    (false, true) => {
-                        Box::new(UnionQuickFlat::new(children).with_bound_composition(composition))
-                    }
+                let mut union: TypeErasedRQEIterator<'static> = match (*heap, *quick_exit) {
+                    (true, false) => TypeErasedRQEIterator::boxed(
+                        UnionFullHeap::new(children).with_bound_composition(composition),
+                    ),
+                    (false, false) => TypeErasedRQEIterator::boxed(
+                        UnionFullFlat::new(children).with_bound_composition(composition),
+                    ),
+                    (true, true) => TypeErasedRQEIterator::boxed(
+                        UnionQuickHeap::new(children).with_bound_composition(composition),
+                    ),
+                    (false, true) => TypeErasedRQEIterator::boxed(
+                        UnionQuickFlat::new(children).with_bound_composition(composition),
+                    ),
                 };
                 // The query builder sets every node's weight; a union's result starts at 0.
                 union

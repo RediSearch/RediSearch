@@ -18,13 +18,13 @@ use std::{cmp::Reverse, collections::BinaryHeap, ops::ControlFlow, ptr::NonNull}
 
 use crate::composite::FreeSuspendedShell;
 use crate::union::{
-    RebuildOutcome, SettleOutcome, rebuild_borrowed_entries, restore_gathered_metrics,
+    RebuildOutcome, SettleOutcome, rebuild_borrowed_entries, restore_gathered_yielded_values,
     result_is_borrowed_union,
 };
 use crate::utils::{DocIdMinHeap, HeapEntry};
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place},
 };
 use index_spec::IndexSpecReadGuard;
@@ -91,7 +91,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawUnionHeap<'static, Active<'static>, AChild, false>;
     type S = RawUnionHeap<'static, Suspended, SChild, false>;
     assert!(offset_of!(A, children) == offset_of!(S, children));
@@ -267,9 +267,9 @@ where
         &mut self,
         original_last_doc_id: DocId,
     ) -> Result<SettleOutcome, RQEIteratorError> {
-        // A move to another document publishes that document's metrics, drained
+        // A move to another document publishes that document's yielded values, drained
         // afresh by the rebuild; staying put has to restore these.
-        let gathered = std::mem::take(&mut self.result.metrics);
+        let gathered = std::mem::take(&mut self.result.yielded_values);
 
         let Some(mut min) = self.heap.peek() else {
             self.is_eof = true;
@@ -323,7 +323,7 @@ where
                     "staying put must leave the position untouched",
                 );
 
-                restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+                restore_gathered_yielded_values::<QUICK_EXIT>(&mut self.result, gathered);
                 return Ok(SettleOutcome::Unchanged);
             }
 
@@ -352,7 +352,7 @@ where
                     "staying put must leave the position untouched",
                 );
 
-                restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+                restore_gathered_yielded_values::<QUICK_EXIT>(&mut self.result, gathered);
                 return Ok(SettleOutcome::Unchanged);
             }
 
@@ -384,7 +384,7 @@ where
         }
 
         if self.last_doc_id() == original_last_doc_id {
-            restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+            restore_gathered_yielded_values::<QUICK_EXIT>(&mut self.result, gathered);
             return Ok(SettleOutcome::Unchanged);
         }
 
@@ -537,14 +537,14 @@ where
         let result = &mut self.result;
         for_each_contributor(self.heap.as_slice(), min_id, |child_idx| {
             if let Some(child_result) = children[child_idx].current() {
-                let drained_metrics = std::mem::take(&mut child_result.metrics);
+                let drained_yielded_values = std::mem::take(&mut child_result.yielded_values);
                 let child_ptr: *const RSIndexResult<'index> = child_result;
                 // SAFETY: We need a raw pointer to decouple the borrow of the child's
                 // result from `&mut self.result`. This is sound because:
                 // 1. `self.children[i]` and `self.result` are disjoint fields — no aliasing.
                 // 2. The child is owned by `self`, so the 'index data remains valid.
                 let child_ref = unsafe { &*child_ptr };
-                result.push_borrowed(child_ref, drained_metrics);
+                result.push_borrowed(child_ref, drained_yielded_values);
             }
         });
     }
@@ -636,14 +636,14 @@ where
         self.result.doc_id = child.last_doc_id();
 
         if let Some(child_result) = child.current() {
-            let drained_metrics = std::mem::take(&mut child_result.metrics);
+            let drained_yielded_values = std::mem::take(&mut child_result.yielded_values);
             let child_ptr: *const RSIndexResult<'index> = child_result;
             // SAFETY: We need a raw pointer to decouple the borrow of the child's
             // result from `&mut self.result`. This is sound because:
             // 1. `self.children[i]` and `self.result` are disjoint fields — no aliasing.
             // 2. The child is owned by `self`, so the 'index data remains valid.
             let child_ref = unsafe { &*child_ptr };
-            self.result.push_borrowed(child_ref, drained_metrics);
+            self.result.push_borrowed(child_ref, drained_yielded_values);
         }
     }
 }
@@ -656,6 +656,26 @@ impl<'index, I, const QUICK_EXIT: bool> RQEIterator<'index> for UnionHeap<'index
 where
     I: RQEIterator<'index>,
 {
+    type Suspended = RawUnionHeap<'index, Suspended, I::Suspended, QUICK_EXIT>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned for
+        // the rest of this function.
+        let children = unsafe { NonNull::from(&mut (*raw).children) };
+        // SAFETY: 1. `children` is valid and unaliased, as above. 2. Each
+        // element is the child itself. 3. The cast below relabels every slot as
+        // `I::Suspended`.
+        unsafe { crate::boxed::suspend_children_in_place(children, |child| child) };
+        // SAFETY: `RawUnionHeap` is `#[repr(C)]` over `Vec<I>` (now byte-
+        // rewritten as `Vec<I::Suspended>` contents), `result:
+        // RawIndexResult<Rf>` (layout-compatible via `SharedPtr`), and
+        // a heap of plain doc-ids/indices (no `Rf` in its types).
+        unsafe {
+            Box::from_raw(raw as *mut RawUnionHeap<'index, Suspended, I::Suspended, QUICK_EXIT>)
+        }
+    }
+
     #[inline]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         (!self.is_eof).then_some(&mut self.result)
@@ -871,40 +891,14 @@ where
     }
 }
 
-impl<'index, I, const QUICK_EXIT: bool> RQEIteratorBoxed<'index>
-    for UnionHeap<'index, I, QUICK_EXIT>
-where
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = RawUnionHeap<'index, Suspended, I::Suspended, QUICK_EXIT>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned for
-        // the rest of this function.
-        let children = unsafe { NonNull::from(&mut (*raw).children) };
-        // SAFETY: 1. `children` is valid and unaliased, as above. 2. Each
-        // element is the child itself. 3. The cast below relabels every slot as
-        // `I::Suspended`.
-        unsafe { crate::boxed::suspend_children_in_place(children, |child| child) };
-        // SAFETY: `RawUnionHeap` is `#[repr(C)]` over `Vec<I>` (now byte-
-        // rewritten as `Vec<I::Suspended>` contents), `result:
-        // RawIndexResult<Rf>` (layout-compatible via `SharedPtr`), and
-        // a heap of plain doc-ids/indices (no `Rf` in its types).
-        unsafe {
-            Box::from_raw(raw as *mut RawUnionHeap<'index, Suspended, I::Suspended, QUICK_EXIT>)
-        }
-    }
-}
-
 /// The position, among `children`, of the child a `QUICK_EXIT` union's
 /// aggregate was backed by, if that child still sits on `doc_id`.
 ///
 /// A quick union reports a single child, and when no child changed, the
 /// rebuild of its entries has to keep that backer: re-picking is not neutral
-/// even among children on the same document. The backer's metrics were moved
+/// even among children on the same document. The backer's yielded values were moved
 /// into the union when it was picked, so a different backer would publish one
-/// child's entry beside another's metrics.
+/// child's entry beside another's yielded values.
 ///
 /// The backer is recognised by address; only the address is compared, so the
 /// stale entry is never read. The precondition that makes that match exact is
@@ -930,7 +924,7 @@ where
             // moved either (`resume_child_slot_in_place`). Every candidate is a live,
             // distinct object, and at most one of them sits at `backer`. A child breaking
             // that would at worst be mistaken for the backer — still a child on `doc_id`,
-            // so the entry stays sound and only the metrics are misattributed.
+            // so the entry stays sound and only the yielded values are misattributed.
             current.doc_id == doc_id && std::ptr::addr_eq(backer, &raw const *current)
         })
     })
