@@ -6,7 +6,11 @@ name: Pull Request Flow
 # coverage, sanitize). Each pipeline runs its own build and its own test jobs
 # (unit + Rust + standalone flow + coordinator flow), so e.g. basic-test's
 # tests never wait on the sanitize build. MIRI runs as its own top-level job,
-# untethered from the build artifact since it compiles its own tests.
+# untethered from the build artifact since it compiles its own tests. A
+# documentation-only change (ONLY_DOCS_CHANGED in task-check-changes.yml) skips
+# basic-test, coverage, sanitize, vecsim, miri and rust-valgrind. Docs under
+# .github/workflows/, actions/ or scripts/ still count as a workflow change, so
+# lint and amp-tests run for them.
 
 # Floor, not a grant: every job below declares what it needs, so this only
 # stops a job added later from silently inheriting the repository default.
@@ -70,8 +74,9 @@ jobs:
 
   basic-test:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    # A change confined to .amp/ runs only the Amp plugin tests, unless the label asks for more.
-    if: ${{ (needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' || contains(github.event.pull_request.labels.*.name, 'enforce:test')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # A change confined to .amp/ runs only the Amp plugin tests, and a documentation-only change
+    # runs none, unless the label asks for more.
+    if: ${{ ((needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' && needs.check-what-changed.outputs.ONLY_DOCS_CHANGED != 'true') || contains(github.event.pull_request.labels.*.name, 'enforce:test')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -93,8 +98,9 @@ jobs:
 
   coverage:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    # Skipped as a whole for a change confined to .amp/: it has no C, Rust or Python lines to cover.
-    if: ${{ vars.ENABLE_CODE_COVERAGE != 'false' && needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # Skipped as a whole for a change confined to .amp/ or to documentation: it has no C, Rust or
+    # Python lines to cover.
+    if: ${{ vars.ENABLE_CODE_COVERAGE != 'false' && needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' && needs.check-what-changed.outputs.ONLY_DOCS_CHANGED != 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -116,8 +122,9 @@ jobs:
 
   sanitize:
     needs: [check-what-changed, get-latest-redis-tag, spellcheck]
-    # A change confined to .amp/ runs only the Amp plugin tests, unless the label asks for more.
-    if: ${{ (needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' || contains(github.event.pull_request.labels.*.name, 'enforce:sanitize')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # A change confined to .amp/ runs only the Amp plugin tests, and a documentation-only change
+    # runs none, unless the label asks for more.
+    if: ${{ ((needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' && needs.check-what-changed.outputs.ONLY_DOCS_CHANGED != 'true') || contains(github.event.pull_request.labels.*.name, 'enforce:sanitize')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       packages: write
@@ -191,7 +198,7 @@ jobs:
 
   vecsim:
     needs: check-what-changed
-    if: ${{ needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' }}
+    if: ${{ needs.check-what-changed.outputs.ONLY_AMP_CHANGED != 'true' && needs.check-what-changed.outputs.ONLY_DOCS_CHANGED != 'true' }}
     permissions:
       contents: read
       actions: read
@@ -233,6 +240,7 @@ jobs:
           profile: administrator
           profile-region: us-east-1
           async: true
-      # VecSim must have run and passed, except for a change confined to .amp/, which skips it.
-      - if: (needs.vecsim.result != 'success' && !(needs.vecsim.result == 'skipped' && needs.check-what-changed.outputs.ONLY_AMP_CHANGED == 'true')) || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      # VecSim must have run and passed, except for a change confined to .amp/ or to
+      # documentation, which skips it.
+      - if: (needs.vecsim.result != 'success' && !(needs.vecsim.result == 'skipped' && (needs.check-what-changed.outputs.ONLY_AMP_CHANGED == 'true' || needs.check-what-changed.outputs.ONLY_DOCS_CHANGED == 'true'))) || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
