@@ -95,7 +95,9 @@ jobs:
         }}
       # Its own allowlist rather than "not CODE_CHANGED": check-code also ignores *.txt,
       # which covers build and test inputs (deps/stemmers/modules.txt, include_bytes! data).
-      ONLY_DOCS_CHANGED: ${{ steps.check-non-docs.outputs.changed != 'true' }}
+      # Requires a docs match as well as no other match: changed-files turns a failed diff
+      # into an empty file list with only a warning, which would otherwise read as docs-only.
+      ONLY_DOCS_CHANGED: ${{ steps.check-docs.outputs.changed == 'true' && steps.check-non-docs.outputs.changed != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -214,6 +216,19 @@ jobs:
         with:
           files: |
                 .amp/**
+      - name: Check if documentation was changed
+        id: check-docs
+        uses: redislabsdev/redisearch-ci-common/.github/actions/changed-paths@v1
+        with: # Keep in sync with check-non-docs' files_ignore.
+          files: |
+                docs/**
+                .skills/**
+                **/.skills/**
+                **/.claude/**
+                **/*.md
+                **/*.markdown
+                **/*.rst
+                **/*.adoc
       - name: Check if anything other than documentation was changed
         id: check-non-docs
         uses: redislabsdev/redisearch-ci-common/.github/actions/changed-paths@v1
