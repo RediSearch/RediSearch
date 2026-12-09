@@ -74,7 +74,10 @@ const plan: Plan<PortPlan> = {
       s,
       {
         deliverable: `${s} deliverable`,
-        paths: [`src/redisearch_rs/geo/`],
+        // The swap exports the pure crate from its FFI crate, which it alone changes.
+        paths: [
+          s === 'swap' ? 'src/redisearch_rs/c_entrypoint/geo_ffi/' : 'src/redisearch_rs/geo/',
+        ],
         title: 't',
         body: `b\n\n${NOTES}`,
         checks: [['lint'], ['test', 'mutants'], ['miri'], ['bench']].flatMap((group) => {
@@ -245,7 +248,10 @@ test('every PR lists the divergences, then folds away the plan and the run recor
     pullRequest(exempt, profile, 'swap', '').body,
     /testUnits`, `src\/redisearch_rs\/geo\/tests\/units\.rs::unknown_unit` Boundary only: C frees the filter\./,
   );
-  assert.match(folded, /`swap` may change `src\/redisearch_rs\/geo\/` and must pass \[`make lint/);
+  assert.match(
+    folded,
+    /`swap` may change `src\/redisearch_rs\/c_entrypoint\/geo_ffi\/` and must pass \[`make lint/,
+  );
   assert.match(folded, /- `GeoFilter_Validate`: `geo::RadiusFilter::new`/);
   assert.match(folded, /### Run\n<\/details>/);
   assert.doesNotMatch(folded, /Divergences from C/);

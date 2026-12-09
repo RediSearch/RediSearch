@@ -302,3 +302,18 @@ test('a fresh job refuses stage branches that already exist on the remote', asyn
   ]);
   assert.deepEqual(await check(false), []);
 });
+
+test('a known conflict with the base is a finding of its own; an unknown one is not', () => {
+  const merge = (mergeable: string) =>
+    read(
+      { mergeable, baseRefName: 'master', commits: checks(run('pr-validation', null)) },
+      'rust',
+      3,
+    );
+  const [conflict] = merge('CONFLICTING').failures;
+  assert.equal(conflict.title, 'PR #3 conflicts with master');
+  // Not the CI gate's key, so a CI failure on the same PR is a separate finding.
+  assert.equal(conflict.key, 'conflict:rust');
+  assert.deepEqual(merge('UNKNOWN').failures, []);
+  assert.deepEqual(merge('MERGEABLE').failures, []);
+});

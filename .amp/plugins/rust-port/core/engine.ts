@@ -679,6 +679,9 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const prev = previousStage(state.job, stage);
     if (!prev) return portBase;
     if (!isAdmitted(state.job, prev)) throw new Error(`Get ${prev} admitted before ${stage}`);
+    // A skipped stage holds nothing, so the next one stands where it would: on the stage before
+    // it, or on the base branch wherever it is now, so a rebase needs no claim of the skipped one.
+    if (unchanged(state.job, prev)) return stageBase(state, prev, candidate, portBase);
     const base = admitted[prev]?.candidate;
     if (base && (await descends(candidate, base))) return base;
     // A squash or rebase merge brings the admitted revision in as another commit; the stage then
@@ -1050,9 +1053,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       );
       pending ||= feedback.pending;
       addFindings(state, comments);
-      // CI still running on a new head has not passed yet, so its finding stays open.
+      // CI still running on a new head has not passed yet, so its finding stays open. A conflict
+      // is known now, whatever CI says, so it stays open only while the forge still reports it.
       const running = feedback.pending
-        ? outstanding(state).filter((f) => f.stage === stage && f.source === 'ci')
+        ? outstanding(state).filter(
+            (f) => f.stage === stage && f.source === 'ci' && !f.key.startsWith('conflict:'),
+          )
         : [];
       replaceFindings(state, stage, 'ci', [...ci, ...running]);
     }

@@ -532,6 +532,46 @@ test('a stage that changes nothing is skipped for free, and the next opens into 
     published.map((p) => [p.branch, p.base]),
     [['p-b', base]],
   );
+
+  // Once the base branch moves, the rebased stage stands on it; the skipped stage needs no claim.
+  await git(root, ['checkout', '-q', 'main']);
+  const moved = await commit({ 'upstream.txt': 'upstream\n' });
+  await git(root, ['checkout', '-q', 'work']);
+  await git(root, ['rebase', '-q', 'main']);
+  const rebased = await git(root, ['rev-parse', 'HEAD']);
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
+  const { job } = await state();
+  assert.equal(job.admitted.b!.base, moved);
+  assert.ok(isAdmitted(job, 'a') && isAdmitted(job, 'b'));
+});
+
+test('a stage after a skipped one stands on the last stage that changed something', async () => {
+  const planned = structuredClone(plan);
+  planned.stages.c = { ...planned.stages.b, paths: ['c/'], title: 't c', body: 'b c' };
+  const stages = [...profile.stages, { name: 'c', checks: { test: [] } }];
+  const { run, commit, state, published, root } = await setup(
+    undefined,
+    {},
+    planned,
+    undefined,
+    stages,
+  );
+  const a = await commit({ 'a/t.txt': 'pins x\n' });
+  assert.match(await run('claim', { stage: 'a', revision: a }), /Stage a admitted/);
+  assert.match(await run('claim', { stage: 'b', revision: a }), /changes nothing/);
+  const c = await commit({ 'c/x.txt': 'c\n' });
+  assert.match(await run('claim', { stage: 'c', revision: c }), /Stage c admitted/);
+  assert.equal((await state()).job.admitted.c!.base, a);
+  assert.deepEqual(published.at(-1)!.base, 'p-a');
+
+  // Changing the first stage and skipping the second on it again leaves the third on the old one.
+  await git(root, ['checkout', '-q', '--detach', a]);
+  const changed = await commit({ 'a/t.txt': 'pins y\n' });
+  assert.match(await run('claim', { stage: 'a', revision: changed }), /Stage a admitted/);
+  assert.match(await run('claim', { stage: 'b', revision: changed }), /changes nothing/);
+  const { job } = await state();
+  assert.ok(isAdmitted(job, 'b'));
+  assert.ok(!isAdmitted(job, 'c'));
 });
 
 test('the worker that plans the job claims every stage, each PR stacked on the one before', async () => {
@@ -903,6 +943,27 @@ test('a moved PR head is acted on while another stage waits for CI', async () =>
   });
   await port.startTurn(WORKER);
   assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
+});
+
+test('a conflict with the base keeps the worker going, holds no admission, and closes once gone', async () => {
+  const { port, run, commit, feedback, state, b } = await bothClaimed();
+  const conflict = {
+    ...{ source: 'ci' as const, key: 'conflict:b', stage: 'b', revision: b, blocking: true },
+    ...{ links: [], title: 'PR #2 conflicts with main', body: 'Rebase the stack.' },
+  };
+  const open = async () =>
+    Object.values((await state()).findings).filter((f) => f.key === 'conflict:b' && !f.closed);
+  feedback.set(2, { findings: [conflict], pending: false });
+  await port.startTurn(WORKER);
+  assert.equal((await open()).length, 1);
+  assert.deepEqual(await port.endTurn(WORKER), { continue: 'Continue the port job.' });
+  // Publishing the rebased stage is what resolves the conflict, so the conflict cannot hold it.
+  const rebased = await commit({ 'b/x.txt': 'new\n' });
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
+  // The new head's CI is still running, but the forge no longer reports the conflict.
+  feedback.set(2, { findings: [], pending: true });
+  await port.startTurn(WORKER);
+  assert.deepEqual(await open(), []);
 });
 
 test('a reply that failed to post keeps the worker going while CI is pending', async () => {
