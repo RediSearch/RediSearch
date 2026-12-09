@@ -62,6 +62,18 @@ pub struct Stemmer {
     pub r#type: StemmerType,
 }
 
+impl Stemmer {
+    /// Borrow the backend, invalidating any previously returned stem bytes.
+    ///
+    /// # Safety
+    /// 1. This owner was returned by [`NewStemmer`] and its context has not been freed
+    ///    or modified outside the stemmer callbacks. Its backend is exclusively accessible.
+    pub const unsafe fn native(&mut self) -> &mut SnowballStemmer {
+        // SAFETY: 1. The constructor allocated this context with the backend's type.
+        unsafe { self.ctx.cast::<SnowballStemmer>().as_mut() }.expect("non-null context")
+    }
+}
+
 #[track_caller]
 fn debug_assert_non_null<T>(pointer: *mut T) -> *mut T {
     debug_assert!(!pointer.is_null());

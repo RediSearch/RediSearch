@@ -21,6 +21,7 @@
 static REDIS_MODULE_ALLOCATOR: over_aligned_alloc::OverAligned<redis_module::alloc::RedisAlloc> =
     over_aligned_alloc::OverAligned(redis_module::alloc::RedisAlloc);
 
+pub use cndict_loader_ffi as cndict_loader;
 pub use deleted_docs_ffi as deleted_docs;
 pub use doc_key_map_ffi as doc_key_map;
 pub use fnv_ffi as fnv;
@@ -48,6 +49,7 @@ pub use stopwords_ffi as stopwords;
 pub use string_utils_ffi as string_utils;
 pub use term_dictionary_ffi as term_dictionary;
 pub use term_suffix_index_ffi as term_suffix_index;
+pub use tokenize_ffi as tokenize;
 pub use toksep_ffi as toksep;
 pub use trie_rdb_ffi as trie_rdb;
 pub use triemap_ffi as triemap;

@@ -51,7 +51,8 @@ use crate::{
 ///    in the header.
 /// 2. The inner iterator never moves, so every iterator must resume into the
 ///    allocation it was suspended in: C keeps pointers into it across lock cycles,
-///    such as the slot [`own_key_ref`](crate::metric::own_key_ref) hands out.
+///    such as the slot a metric iterator's
+///    [`key_mut_ref`](crate::metric::Metric::key_mut_ref) hands out.
 #[repr(C)]
 pub struct RQEIteratorWrapper<'index, I>
 where

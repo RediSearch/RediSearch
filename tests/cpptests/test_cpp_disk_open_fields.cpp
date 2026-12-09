@@ -63,6 +63,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
   std::vector<StrongRef> created;
 
   static inline std::vector<std::string> events;
+  static inline double forwardedAlpha;
   static inline std::vector<std::vector<Desc>> openCalls;
   // The schema must be complete before the database is opened.
   static inline std::vector<size_t> numFieldsAtOpen;
@@ -124,7 +125,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     initMissingResult = true;
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
 
-    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
+    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
     api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
     api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
     // The mock uses the C spec as an opaque disk handle.
@@ -168,6 +169,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *index,
                                       const VecSimParamsDisk *params) -> void * {
       EXPECT_EQ(params->diskContext->storage, index);
+      forwardedAlpha = params->indexParams->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.alpha;
       events.emplace_back("createVector");
       return VecSimIndex_New(params->indexParams->algoParams.tieredParams.primaryIndexParams);
     };
@@ -355,6 +357,29 @@ TEST_F(DiskSchemaOpenTest, FailedCreateWithoutReasonReportsGenericError) {
   QueryError_ClearError(&err);
 }
 
+TEST_F(DiskSchemaOpenTest, CreateIsRefusedAboveTheWriteBufferBudget) {
+  Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
+      RSGlobalConfig.diskMaxMemoryPercentage};
+  RSGlobalConfig.diskMaxMemoryPercentage = 50;
+  // The maximum memory is the budget of two indexes.
+  SearchDisk_UpdateMemoryLimit(size_t{4} * DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024);
+
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("open_fields_budget_1", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+  ASSERT_NE(create("open_fields_budget_2", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+
+  EXPECT_EQ(create("open_fields_budget_3", {"title", "TEXT"}, &err), nullptr);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_DISK_CREATION);
+  std::string message = QueryError_GetUserError(&err);
+  EXPECT_NE(message.find("write-buffer budget exceeds Search disk maximum memory"),
+            std::string::npos)
+      << message;
+  QueryError_ClearError(&err);
+  EXPECT_EQ(openCalls.size(), 2u);
+}
+
 TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
   Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
@@ -379,18 +404,6 @@ TEST_F(DiskSchemaOpenTest, ReplicatedMissingStorageFailureAborts) {
       "");
 }
 
-TEST_F(DiskSchemaOpenTest, ReplicatedResourcePreparationFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
-  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return false; };
-  EXPECT_DEATH(
-      {
-        QueryError err = QueryError_Default();
-        create("replicated_prepare_fail", {"title", "TEXT"}, &err);
-      },
-      "");
-}
-
 class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
  protected:
   RedisModuleIO *io = nullptr;
@@ -398,7 +411,7 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
 
   // Saves a disk index created from `schema` and loads it back without opening its disk index.
   void saveAndLoad(const char *name, std::vector<const char *> schema,
-                   std::vector<const char *> options = {}) {
+                   std::vector<const char *> options = {}, int version = INDEX_CURRENT_VERSION) {
     QueryError err = QueryError_Default();
     IndexSpec *sp = create(name, schema, &err, options);
     ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
@@ -409,7 +422,7 @@ class DiskSchemaOpenLoadTest : public DiskSchemaOpenTest {
     created.pop_back();
     io->read_pos = 0;
 
-    loaded = IndexSpec_RdbLoad(io, INDEX_CURRENT_VERSION, false, &err);
+    loaded = IndexSpec_RdbLoad(io, version, false, &err);
     ASSERT_NE(loaded, nullptr) << QueryError_GetUserError(&err);
     events.clear();
     openCalls.clear();
@@ -435,6 +448,22 @@ const std::vector<Desc> kLoadedFields = {
     {1, INDEXFLD_T_TAG},
     {2, INDEXFLD_T_VECTOR},
 };
+
+TEST_F(DiskSchemaOpenLoadTest, LegacyHnswSchemaUsesHistoricalPruning) {
+  // The previous schema encoding ended the HNSW options immediately after RERANK.
+  constexpr double alpha = 1.125;
+  Restore saveDouble{RedisModule_SaveDouble};
+  RedisModule_SaveDouble = [](RedisModuleIO *io, double value) {
+    if (value != alpha) RMCK_SaveDouble(io, value);
+  };
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad(
+      "legacy_alpha", {"v", "VECTOR", "HNSW", "16", "TYPE", "FLOAT32", "DIM", "4",
+                       "DISTANCE_METRIC", "L2", "M", "16", "EF_CONSTRUCTION", "200",
+                       "EF_RUNTIME", "10", "RERANK", "FALSE", "ALPHA", "1.125"},
+      {}, INDEX_VECTOR_ALPHA_VERSION - 1));
+  EXPECT_DOUBLE_EQ(loaded->fields[0].vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.alpha, 1.0);
+  EXPECT_FALSE(loaded->fields[0].vectorOpts.diskCtx.rerank);
+}
 
 TEST_F(DiskSchemaOpenLoadTest, RdbLoadOpensAllFieldsOnce) {
   ASSERT_NO_FATAL_FAILURE(saveAndLoad(
@@ -538,10 +567,16 @@ TEST_F(DiskSchemaOpenLoadTest, SstOpenForwardsIndexFlags) {
 }
 
 TEST_F(DiskSchemaOpenLoadTest, SstOpenPassesVectorSchemaBeforeCreatingVector) {
-  ASSERT_NO_FATAL_FAILURE(saveAndLoad("schema_sst_vector", withVector({"tags", "TAG"}, "v")));
+  double constexpr alpha = 1.125;
+  ASSERT_NO_FATAL_FAILURE(saveAndLoad(
+      "schema_sst_vector", {"tags", "TAG", "v", "VECTOR", "HNSW", "16", "TYPE", "FLOAT32",
+                            "DIM", "4", "DISTANCE_METRIC", "L2", "M", "16", "EF_CONSTRUCTION",
+                            "200", "EF_RUNTIME", "10", "RERANK", "FALSE", "ALPHA", "1.125"}));
+  forwardedAlpha = 0;
   loaded->pendingDiskRdbState = reinterpret_cast<RedisSearchDiskRdbState *>(&rdbStateToken);
   ASSERT_TRUE(IndexSpec_SSTRdbOpenAndApply(RSDummyContext, loaded));
   EXPECT_EQ(events, (std::vector<std::string>{"openIndexWithRdbState", "createVector"}));
+  EXPECT_DOUBLE_EQ(forwardedAlpha, alpha);
   ASSERT_EQ(openCalls.size(), 1u);
   EXPECT_EQ(openCalls[0], (std::vector<Desc>{{0, INDEXFLD_T_TAG}, {1, INDEXFLD_T_VECTOR}}));
   EXPECT_EQ(loaded->pendingDiskRdbState, nullptr);
