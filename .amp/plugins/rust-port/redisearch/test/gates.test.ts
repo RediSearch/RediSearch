@@ -45,7 +45,7 @@ async function repository() {
   const diff = async (base: string, candidate: string) =>
     parseDiff(await sh(['diff', base, candidate]));
   const swap = (plan: Plan<PortPlan>, candidate: string, files: FileChange[] = []) =>
-    checkSwap(layout, { root, vcs, plan, stage: 'swap', candidate, files });
+    checkSwap(layout, { root, vcs, plan, stage: 'swap', rust: 'rust', candidate, files });
   return { root, sh, vcs, commit, diff, swap };
 }
 
@@ -162,6 +162,49 @@ test('the swap deletes exactly the C tests the plan replaces, wherever else thei
   assert.deepEqual(await check(unlisted), [
     `${cpp}::GeoTest.radius is deleted, but replacedTests does not name the test replacing it`,
     `${ctest}::testParse is deleted, but replacedTests does not name the test replacing it`,
+  ]);
+});
+
+test('the swap may change the tests of the pure crate the Rust writes, and other crates, only', async () => {
+  const { commit, diff, swap } = await repository();
+  const geo = 'src/redisearch_rs/geo/';
+  const bencher = 'src/redisearch_rs/geo_bencher/';
+  const base = await commit({
+    [`${geo}src/lib.rs`]: 'pub fn f() {}\n',
+    [`${bencher}src/lib.rs`]: '',
+  });
+  const candidate = await commit({
+    [`${geo}src/lib.rs`]: 'pub fn f() {}\npub fn g() {}\n',
+    [`${geo}tests/units.rs`]: 'fn unknown_unit() {}\n',
+    [`${bencher}src/lib.rs`]: 'pub fn bench() {}\n',
+  });
+  const plan = (checks: object[]) =>
+    portPlan({
+      module: [],
+      symbols: [],
+      replacedTests: [],
+      contract: [
+        {
+          behavior: 'b',
+          tests: [{ path: `${geo}tests/units.rs`, name: 'unknown_unit', stage: 'rust' }],
+        },
+      ],
+      // Paths may divide the crate; its root is still the whole crate.
+      stages: {
+        rust: { paths: [`${geo}src/`, `${geo}tests/`, bencher] },
+        swap: { checks: [checks] },
+      },
+    });
+  const files = await diff(base, candidate);
+  assert.deepEqual(
+    await swap(plan([{ kind: 'mutants', command: 'cargo mutants' }]), candidate, files),
+    [
+      `swap changes the pure crate rust writes (${geo}src/lib.rs): move these changes into the rust commit, claim rust again, then rebase swap onto it`,
+    ],
+  );
+  // The bencher is other Rust: it needs mutation testing, not a move.
+  assert.deepEqual((await swap(plan([]), candidate, files)).slice(1), [
+    `swap changes Rust outside its FFI crate (${bencher}src/lib.rs): add a mutants check`,
   ]);
 });
 

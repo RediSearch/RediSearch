@@ -1519,7 +1519,10 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
 
   // check possible optimization after creation of QueryIterator tree
   if (IsOptimized(req)) {
-    if (QOptimizer_Iterators(req, req->optimizer, status) != REDISMODULE_OK) {
+    // The numeric top-k and the trimmed numeric union read the in-memory DocTable and
+    // NumericRangeTree. AREQ_Compile rejects the queries that would set QEXEC_OPTIMIZE
+    // on disk specs (DIALECT 4 and WITHOUTCOUNT), so the spec is in memory here.
+    if (!QueryIteratorTree_Optimize(req->iteratorTree, req->optimizer, ast->root, sctx, status)) {
       return REDISMODULE_ERR;
     }
   }

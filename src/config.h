@@ -259,10 +259,6 @@ typedef struct {
   bool monitorExpiration;
   // Maximum memory available to Search disk resources, as a percentage of the memory limit.
   uint8_t diskMaxMemoryPercentage;
-  // Minimum shared WBM capacity, as a percentage of the memory limit.
-  uint8_t diskMinMemoryBudgetPercentage;
-  // Per-index contribution to the shared WBM target for current live logical indexes.
-  size_t diskWbmBudgetPerIndexMB;
   // Controls SpeedB OS page-cache behaviour for disk indexes (MOD-15866).
   // Both default to false; users opt in via search-disk-drop-read-cache and
   // search-disk-use-direct-reads at load time.  These are RSE-only knobs and
@@ -280,10 +276,9 @@ typedef struct {
   // ships the flag.
   bool diskScoreSkipping;
   bool diskFloat64Enabled;
-  // Per-DB SpeedB open-file cap, and the per-index cost charged against the process-wide file-descriptor reservation
-  // (see SearchDisk_CanCreateIndex). Immutable, so a deployment with few, very large indexes must set this at startup
-  // rather than raising it later.
-  int diskMaxOpenFiles;
+  // Open SST readers that all disk indexes of the shard share. Load-time only: the pool is created
+  // before the first index database opens.
+  int diskSstReaderPoolSize;
   // Concurrent async document-metadata reads a single query iterator keeps in flight.
   unsigned int diskAsyncReadPoolSize;
   // Index results a query queues ahead of submission, as a multiple of
@@ -423,6 +418,7 @@ long long getRedisConfigNumeric(RedisModuleCtx *ctx, const char *confName, long 
 #define MAX_GC_THREADS 64
 static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte");
 #define DEFAULT_DISK_GC_RUN_INTERVAL 300
+#define DEFAULT_DISK_THREAD_GC_RUN_INTERVAL 10
 #define DEFAULT_DISK_GC_CLEAN_THRESHOLD 10000
 #define DEFAULT_INDEX_CURSOR_LIMIT 128
 #define MAX_AGGREGATE_REQUEST_RESULTS (1ULL << 31)
@@ -478,20 +474,15 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_MIN_TRIM_DELAY 2000  // 2 seconds in milliseconds
 #define DEFAULT_MAX_TRIM_DELAY 5000  // 5 seconds in milliseconds
 #define DEFAULT_TRIMMING_STATE_CHECK_DELAY 100 // 0.1 seconds in milliseconds (We check the trimming state every 0.1 seconds, between MIN_TRIM_DELAY and MAX_TRIM_DELAY)
-#define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 60
+#define DEFAULT_DISK_MAX_MEMORY_PERCENTAGE 30
 #define DISK_MAX_MEMORY_PERCENTAGE_MIN 1
 #define DISK_MAX_MEMORY_PERCENTAGE_MAX 100
-#define DEFAULT_DISK_MIN_MEMORY_BUDGET_PERCENTAGE 20
-#define DISK_MIN_MEMORY_BUDGET_PERCENTAGE_MIN 1
-#define DISK_MIN_MEMORY_BUDGET_PERCENTAGE_MAX 100
-#define DEFAULT_DISK_WBM_BUDGET_PER_INDEX_MB 3
-#define DISK_WBM_BUDGET_PER_INDEX_MAX_MB (SIZE_MAX / (1024 * 1024))
-#define DEFAULT_DISK_MAX_OPEN_FILES 200
-// Smallest accepted positive cap. Admission reserves the cap per index, but SpeedB keeps more open: its table cache
-// (cap - 10 readers) is split into 64 shards that each round up to whole readers, so caps 20-74 keep up to 64 SSTs open
-// and caps 75-138 up to 128, plus fixed files and a directory handle per column family. 138 is the top of a rounding
-// step, where the reservation is closest to what an index can hold.
-#define DISK_MAX_OPEN_FILES_MIN 138
+// Part of the shared WBM capacity that each disk index must have. An index that does not fit
+// is not created.
+#define DISK_WBM_BUDGET_PER_INDEX_MB 1
+#define DEFAULT_DISK_SST_READER_POOL_SIZE 50000
+#define DISK_SST_READER_POOL_SIZE_MIN 1024
+#define DISK_SST_READER_POOL_SIZE_MAX (1 << 20)
 #define DEFAULT_DISK_ASYNC_READ_POOL_SIZE 16
 #define DISK_ASYNC_READ_POOL_SIZE_MAX 1024
 #define DEFAULT_DISK_ASYNC_READ_QUEUE_FACTOR 1
@@ -565,8 +556,6 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .simulateInFlex = false,                                                   \
     .monitorExpiration = true,                                                 \
     .diskMaxMemoryPercentage = DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,             \
-    .diskMinMemoryBudgetPercentage = DEFAULT_DISK_MIN_MEMORY_BUDGET_PERCENTAGE, \
-    .diskWbmBudgetPerIndexMB = DEFAULT_DISK_WBM_BUDGET_PER_INDEX_MB,           \
     .diskDropReadCache = false,                                                \
     .diskUseDirectReads = false,                                               \
     .diskStatistics = false,                                                   \
@@ -574,7 +563,7 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .diskSq8Enabled = false,                                                   \
     .diskScoreSkipping = false,                                                \
     .diskFloat64Enabled = false,                                               \
-    .diskMaxOpenFiles = DEFAULT_DISK_MAX_OPEN_FILES,                           \
+    .diskSstReaderPoolSize = DEFAULT_DISK_SST_READER_POOL_SIZE,                \
     .diskAsyncReadPoolSize = DEFAULT_DISK_ASYNC_READ_POOL_SIZE,                \
     .diskAsyncReadQueueFactor = DEFAULT_DISK_ASYNC_READ_QUEUE_FACTOR,          \
     .fallbackToMainThreadWhenBlockClientUnavailable = true,                    \

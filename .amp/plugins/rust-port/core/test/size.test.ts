@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { countTokens, PRESSURE, sizeBand, sizePressure } from '../size.ts';
+import { countTokens, PRESSURE, sizeBand, sizeLimits, sizePressure } from '../size.ts';
 
 test('syntax counts ignore layout and comments, keep literals atomic, and recover errors', async () => {
   for (const source of ['fn f() { 1 }', '/* words */ fn long_name ( ) {\n 1 // more words\n}'])
@@ -38,6 +38,14 @@ test('pressure uses the calibrated boundaries plus fixed room for tiny ports', (
       [2300, 103],
     ].map(([n, c]) => sizeBand(n, c)),
     ['quiet', 'quiet', 'quiet', 'far'],
+  );
+});
+
+test('granted tokens raise every size limit alike', () => {
+  assert.deepEqual(sizeLimits(1000, 500), { quiet: 4980, large: 7050, over: 9720 });
+  assert.deepEqual(
+    [4980, 4981, 7051, 9721].map((n) => sizeBand(n, 1000, 500)),
+    ['quiet', 'large', 'over', 'far'],
   );
 });
 

@@ -17,22 +17,11 @@ use std::{
 use ffi::QueryIterator;
 use query_types::QueryNodeType;
 
-use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
-    IteratorsConfig, RQEIterator,
+    IteratorsConfig,
     c2rust::CRQEIterator,
-    interop::RQEIteratorWrapper,
-    union_opaque::{UnionOpaque, build_union, build_union_with_q_str},
+    union_opaque::{build_union, build_union_with_q_str},
 };
-
-/// Concrete [`RQEIteratorWrapper`] used to expose a [`UnionOpaque`] to C.
-///
-/// The wrapper pairs a [`QueryIterator`] header (read by C code) with the Rust
-/// [`UnionOpaque`] payload. All `unsafe extern "C"` functions in this
-/// module recover a reference to the wrapper from a raw `*mut QueryIterator`
-/// via [`RQEIteratorWrapper::ref_from_header_ptr`] /
-/// [`RQEIteratorWrapper::mut_ref_from_header_ptr`].
-type UnionWrapper<'index> = RQEIteratorWrapper<'index, UnionOpaque<'index, CRQEIterator>>;
 
 // ============================================================================
 // FFI: Constructor
@@ -133,44 +122,3 @@ pub unsafe extern "C" fn NewUnionIterator(
 // ============================================================================
 // FFI: Profile accessors
 // ============================================================================
-
-// ============================================================================
-// FFI: Query optimizer support
-// ============================================================================
-
-/// Trims a union iterator for the LIMIT optimizer, then switches to unsorted
-/// sequential read mode.
-///
-/// # Safety
-///
-/// 1. `it` must be a valid non-null pointer to a non-reduced union iterator
-///    created via [`NewUnionIterator`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn TrimUnionIterator(it: *mut QueryIterator, limit: usize, asc: bool) {
-    debug_assert!(!it.is_null());
-    // SAFETY: `it` is non-null per 1.
-    let it = unsafe { NonNull::new_unchecked(it) };
-    // SAFETY: caller guarantees `it` is valid and points to a union iterator (1).
-    debug_assert_eq!(unsafe { it.as_ref().type_ }, IteratorType::Union);
-    // SAFETY: 1. and 2. by 1. 3. C does not touch the union while trimming it. 4. The borrow
-    // ends within this call, while 1 keeps the iterator alive.
-    let wrapper = unsafe { UnionWrapper::mut_ref_from_header_ptr(it) };
-    let dispatch = wrapper.inner_mut();
-
-    // With fewer than 3 children, trimming is a no-op — keep the
-    // current sorted union variant so skip_to and merge order are preserved.
-    if dispatch.num_children_total() < 3 {
-        return;
-    }
-
-    // Preserve the result weight before trimming — the new UnionTrimmed
-    // creates a fresh RSIndexResult with weight 0.0.
-    let weight = dispatch.current().map_or(0.0, |r| r.weight);
-
-    dispatch.variant.trim(limit, asc);
-    dispatch.set_result_weight(weight);
-
-    // The old variant (and its RSIndexResult) was dropped by `trim()`, so
-    // `header.current` is now dangling. Sync it to the new variant's result.
-    wrapper.sync_current();
-}

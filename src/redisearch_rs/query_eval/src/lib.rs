@@ -43,8 +43,10 @@ mod disk;
 mod expansion;
 mod index_load;
 mod nodes;
+mod optimizer;
 
 pub use config::Config;
+pub use optimizer::{IteratorOptimization, NumericSortBy, OptimizeError, Strategy};
 
 use nodes::{
     fuzzy, geo, geometry, ids, missing, not, null, numeric, optional, phrase, prefix,
@@ -242,11 +244,10 @@ impl<'index> QueryIteratorTree<'index> {
         self.coverage
     }
 
-    /// Replace the root iterator with `root`, returning the previous one
-    /// unfreed, typically because `root` already owns it as a child.
-    pub fn replace_root(&mut self, root: CRQEIterator) -> NonNull<ffi::QueryIterator> {
+    /// Replace the root iterator with `root`, freeing the previous one.
+    fn set_root(&mut self, root: CRQEIterator) {
         self.coverage = DocIdCoverage::of(&root);
-        std::mem::replace(&mut self.root, root).into_raw()
+        self.root = root;
     }
 
     /// Consume the tree into its owning root iterator handle.

@@ -116,7 +116,7 @@ impl<'index, I: RQEIterator<'index>> UnionVariant<'index, I> {
         };
         match trimmed {
             Some(t) => *self = Self::Trimmed(t),
-            // Should not happen — TrimUnionIterator guards on >= 3 children.
+            // Should not happen: `trim_union_iterator` guards on >= 3 children.
             None => unreachable!("trim called with fewer than 3 children"),
         }
     }
@@ -239,6 +239,59 @@ impl<'index, I: RQEIterator<'index>> UnionOpaque<'index, I> {
             UnionVariant::Trimmed(it) => Box::new(it.children_mut()),
         }
     }
+}
+
+/// Trim the union behind `it` to the children needed for the first `limit`
+/// results in `asc` order, then switch it to unsorted sequential-read mode.
+///
+/// A union with fewer than 3 children is left as is, so it keeps its sorted
+/// variant and can still skip to a document id.
+///
+/// # Safety
+///
+/// 1. `it` must be the header of a live [`RQEIteratorWrapper`] around a
+///    [`UnionOpaque`] over [`CRQEIterator`] children, created via
+///    [`RQEIteratorWrapper::boxed_new`] or
+///    [`RQEIteratorWrapper::boxed_new_compound`]. A header reporting
+///    [`IteratorType::Union`] is not enough: an [`IndexLoad`](crate::index_load::IndexLoad)
+///    decorator reports its child's union type too.
+/// 2. Nothing else may access the iterator for the duration of the call.
+/// 3. The iterator must not be suspended, and the index data its children
+///    read stays valid for the duration of the call: trimming reads each
+///    child's estimate.
+pub unsafe fn trim_union_iterator(it: NonNull<QueryIterator>, limit: usize, asc: bool) {
+    // SAFETY: `it` is valid and aligned, being the header of a live iterator (1.),
+    // and nothing mutates it concurrently (2.).
+    debug_assert_union_header(unsafe { it.as_ref() });
+    // SAFETY: 1. and 2. of `mut_ref_from_header_ptr` by 1. 3. by 2. 4. by 3.
+    let wrapper =
+        unsafe { RQEIteratorWrapper::<UnionOpaque<'_, CRQEIterator>>::mut_ref_from_header_ptr(it) };
+    let union = wrapper.inner_mut();
+
+    if union.num_children_total() < 3 {
+        return;
+    }
+
+    // `trim` builds a fresh result with weight 0, so carry the weight over.
+    let weight = union.current().map_or(0.0, |r| r.weight);
+    union.variant.trim(limit, asc);
+    union.set_result_weight(weight);
+
+    // `trim` dropped the previous variant and its result, which the header
+    // still points to.
+    wrapper.sync_current();
+}
+
+/// Check the part of [`trim_union_iterator`]'s precondition 1 that can be
+/// checked: the header reports a union. It cannot tell a union from an
+/// [`IndexLoad`](crate::index_load::IndexLoad) decorator around one.
+#[track_caller]
+fn debug_assert_union_header(header: &QueryIterator) {
+    debug_assert_eq!(
+        header.type_,
+        IteratorType::Union,
+        "only a union iterator can be trimmed"
+    );
 }
 
 impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for UnionOpaque<'index, I>

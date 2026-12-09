@@ -12,7 +12,7 @@
 use std::ptr::NonNull;
 
 use query_error::QueryErrorCode;
-use rqe_iterators::build_geo_range_iterator;
+use rqe_iterators::{build_geo_range_iterator, validate_geo_radius};
 use search_disk::SearchDiskHandle;
 
 use crate::{
@@ -35,16 +35,11 @@ pub(crate) fn eval<'index>(
     gf: *mut ffi::GeoFilter,
     config: Config,
 ) -> Option<Evaluated<'index>> {
-    let status = ctx.status_ptr();
-    // SAFETY: `gf` is a valid, non-null `GeoFilter` (well-formed geo node) and
-    // `status` is the query's valid `QueryError` accumulator
-    // (`QueryEvalContext` invariant (2)).
-    if unsafe { ffi::GeoFilter_Validate(gf, status) } == 0 {
-        return None;
-    }
+    // SAFETY: A well-formed node carries a live filter that evaluation accesses exclusively.
+    let filter = unsafe { gf.as_mut() }.expect("a GEO node carries a filter");
+    let radius = validate_geo_radius(filter, ctx.status())?;
 
-    // SAFETY: `gf` is a valid, non-null `GeoFilter` (well-formed geo node).
-    let field_index = unsafe { (*gf).fieldIndex };
+    let field_index = filter.fieldIndex;
     // `fieldIndex` is `RS_INVALID_FIELD_INDEX` when this node was parsed with no
     // local spec (e.g. a coordinator shard); nothing upstream stops it from
     // reaching evaluation against a different, spec-bearing context.
@@ -59,7 +54,7 @@ pub(crate) fn eval<'index>(
         let field_ptr = unsafe { spec.fields.add(field_index as usize) };
         // SAFETY: `field_ptr` points into the live spec's field array, which the
         // query's spec read lock keeps alive and unmodified throughout evaluation.
-        let field = unsafe { &*field_ptr };
+        let field = unsafe { field_ptr.as_ref() }.expect("a GEO node carries a field index");
         // Both query parsers and the legacy `GEOFILTER` argument build a geo node only on a
         // GEO field.
         assert!(
@@ -79,16 +74,12 @@ pub(crate) fn eval<'index>(
         let max_score = constant_bound_for(ctx, config, &disk, ConstantLeaf::Numeric);
         let view = NonNull::new(ctx.sctx().diskQueryView)
             .expect("query.sctx.diskQueryView is null for a disk-backed geo query");
-        // SAFETY: `gf` is valid and, during single-threaded evaluation,
-        // exclusively owned for `'index`, so a `&'index mut` is sound.
-        let gf_ref = unsafe { &mut *gf };
-        let field_index = gf_ref.fieldIndex;
         // SAFETY: the wrapped disk spec is valid for `'index` (`QueryEvalContext`
         // invariants 1/2) and single-threaded query evaluation gives us the only
         // live reference to it; the enterprise iterators are registered whenever
         // a disk index is in use; `field_index` belongs to the geo node's field
         // spec; `view` is the disk read view taken at query start.
-        return match unsafe { disk.new_geo_iterator(gf_ref, field_index, view) } {
+        return match unsafe { disk.new_geo_iterator(filter, field_index, view) } {
             Ok(it) => Some(Evaluated::RustLeaf(with_constant_bound(it, max_score))),
             Err(err) => {
                 // Surface the failure via `status` so the query aborts with an
@@ -101,10 +92,6 @@ pub(crate) fn eval<'index>(
     }
 
     let sctx = NonNull::from(ctx.sctx());
-    let min_union_iter_heap = config.min_union_iter_heap;
-    // SAFETY: `gf` is valid and, during evaluation, exclusively owned, so a
-    // `&mut` is sound.
-    let gf_ref = unsafe { &mut *gf };
     // SAFETY: `build_geo_range_iterator` preconditions hold:
     // 1. `sctx`/`sctx.spec` are valid and outlive the iterator —
     //    `QueryEvalContext` invariants (1)/(2).
@@ -112,7 +99,6 @@ pub(crate) fn eval<'index>(
     //    (well-formed geo node).
     // 3. `gf.numericFilters` is NULL on entry (freshly parsed geo node) and is
     //    populated/owned by `gf`, freed by `GeoFilter_Free`.
-    let iter = unsafe { build_geo_range_iterator(sctx, gf_ref, min_union_iter_heap) };
-
-    iter.map(Evaluated::RustCompound)
+    unsafe { build_geo_range_iterator(sctx, filter, radius, config.min_union_iter_heap) }
+        .map(Evaluated::RustCompound)
 }

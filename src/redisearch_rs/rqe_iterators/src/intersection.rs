@@ -283,28 +283,6 @@ where
         }
     }
 
-    /// Dynamically append a new child iterator.
-    ///
-    /// Updates `num_expected` if the new child has a lower estimate than the current minimum.
-    ///
-    /// # Note
-    ///
-    /// Unlike the constructor, this method does **not** re-sort the child list after insertion.
-    ///
-    /// Only valid before the first read: a child added later would sit behind
-    /// the documents already yielded.
-    pub fn push_child(&mut self, child: I) {
-        debug_assert!(
-            self.last_doc_id == 0,
-            "children can only be added before iteration"
-        );
-        let est = child.num_estimated();
-        if est < self.num_expected {
-            self.num_expected = est;
-        }
-        self.children.push(child);
-    }
-
     /// Returns a mutable iterator over all child iterators.
     pub fn children_mut(&mut self) -> impl Iterator<Item = &mut I> {
         self.children.iter_mut()

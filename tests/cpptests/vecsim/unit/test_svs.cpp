@@ -13,9 +13,12 @@
 #include "unit_test_utils.h"
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <vector>
+#include <unistd.h>
 #if HAVE_SVS
 #include <sstream>
 #include "spdlog/sinks/ostream_sink.h"
@@ -3147,6 +3150,52 @@ TEST(SVSTest, save_load) {
             fs::remove_all(index_path); // Cleanup the saved index directory
         }
     }
+}
+
+TEST(SVSTest, save_last_search_mode) {
+    namespace fs = std::filesystem;
+    VecSimIndexInterface::setLogCallbackFunction(svsTestLogCallBackNoDebug);
+
+    const size_t dim = 4;
+    const size_t n = 10;
+    const SVSParams params = {.type = VecSimType_FLOAT32,
+                              .dim = dim,
+                              .metric = VecSimMetric_L2,
+                              .quantBits = VecSimSvsQuant_NONE};
+    const VecSimParams index_params = CreateParams(params);
+    VecSimIndex *index = VecSimIndex_New(&index_params);
+    ASSERT_NE(index, nullptr);
+    std::vector<std::array<float, dim>> v(n);
+    for (size_t i = 0; i < n; i++) {
+        GenerateVector<float>(v[i].data(), dim, i);
+        VecSimIndex_AddVector(index, v[i].data(), i);
+    }
+
+    auto *const svs_index = dynamic_cast<SVSIndexBase *>(index);
+    ASSERT_NE(svs_index, nullptr);
+
+    std::string index_dir = (fs::path(::testing::TempDir()) / "vecsim_test_XXXXXX").string();
+    ASSERT_NE(mkdtemp(index_dir.data()), nullptr);
+    const fs::path index_path{index_dir};
+
+    const auto expect_saved_mode = [&](VecSearchMode expected) {
+        svs_index->saveIndex(index_path.string());
+        std::ifstream metadata(index_path / "metadata", std::ios::binary);
+        ASSERT_TRUE(metadata.is_open());
+        metadata.seekg(-static_cast<std::streamoff>(sizeof(VecSearchMode)), std::ios::end);
+        VecSearchMode saved = EMPTY_MODE;
+        Serializer::readBinaryPOD(metadata, saved);
+        ASSERT_TRUE(metadata.good());
+        EXPECT_EQ(saved, expected);
+    };
+
+    VecSimQueryReply_Free(VecSimIndex_TopKQuery(index, v[0].data(), 1, nullptr, BY_SCORE));
+    ASSERT_NO_FATAL_FAILURE(expect_saved_mode(STANDARD_KNN));
+    VecSimQueryReply_Free(VecSimIndex_RangeQuery(index, v[0].data(), 1, nullptr, BY_SCORE));
+    ASSERT_NO_FATAL_FAILURE(expect_saved_mode(RANGE_QUERY));
+
+    VecSimIndex_Free(index);
+    fs::remove_all(index_path);
 }
 
 TYPED_TEST(SVSTest, logging_runtime_params) {
