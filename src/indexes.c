@@ -425,7 +425,7 @@ static bool fieldIsMultiVector(const FieldSpec *fs) {
     return false;
   }
 
-  // On disk a vector field is always tiered HNSW; disk FLAT, once allowed, needs its own bit.
+  // On disk a vector field is always tiered HNSW.
   const VecSimParams *params = &fs->vectorOpts.vecSimParams;
   if (params->algo == VecSimAlgo_TIERED) {
     params = params->algoParams.tieredParams.primaryIndexParams;

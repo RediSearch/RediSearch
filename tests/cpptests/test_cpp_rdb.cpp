@@ -2237,10 +2237,13 @@ TEST_F(RdbMockTest, DiskTagCountsRestoreSuffixBeforeStorageBinding) {
 namespace {
 using IoPtr = std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)>;
 
+constexpr bool kMulti = true;
+constexpr bool kFlat = true;
+
 // Only a JSON path yields a multi-value vector, so flip the flag on a HASH spec.
 class ScopedVectorSpec {
  public:
-  ScopedVectorSpec(bool multi, bool flat = false);
+  explicit ScopedVectorSpec(bool multi, bool flat = false);
   ~ScopedVectorSpec();
   ScopedVectorSpec(const ScopedVectorSpec &) = delete;
   ScopedVectorSpec &operator=(const ScopedVectorSpec &) = delete;
@@ -2250,7 +2253,8 @@ class ScopedVectorSpec {
 };
 
 ScopedVectorSpec::ScopedVectorSpec(bool multi, bool flat) {
-  const char *args[] = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          flat ? "FLAT" : "HNSW", "6",
+  const char *algo = flat ? "FLAT" : "HNSW";
+  const char *args[] = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          algo, "6",
                         "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2",
                         "t",    "TEXT"};
   QueryError err = QueryError_Default();
@@ -2304,7 +2308,7 @@ TEST_F(RdbMockTest, ReqCapsNotWrittenForSingleValueVector) {
 }
 
 TEST_F(RdbMockTest, ReqCapsNotWrittenForFlatMultiVector) {
-  ScopedVectorSpec spec(true, true);
+  ScopedVectorSpec spec(kMulti, kFlat);
   EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
 }
 
