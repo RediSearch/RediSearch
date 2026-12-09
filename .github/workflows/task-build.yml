@@ -123,15 +123,6 @@ jobs:
       IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
       # LTO is disabled on coverage and sanitizer tasks
       LTO: ${{ inputs.enable-lto == '1' && inputs.san == '' && !inputs.coverage && 1 || 0 }}
-      # Full debuginfo on ~200 Rust test binaries made the nextest archive
-      # ~7 GB, dominating archive/upload/download time. Line tables keep
-      # file:line in panic backtraces and crash reports at a fraction of the
-      # size. Only affects the `optimised_test` profile used by basic-test;
-      # sanitizer and coverage builds use `dev`.
-      # Set at job level, not on the build step, so Swatinem/rust-cache sees it
-      # and folds it into the cache key: otherwise a cache built with different
-      # debuginfo is restored, fully rebuilt, and never replaced.
-      CARGO_PROFILE_OPTIMISED_TEST_DEBUG: line-tables-only
 
     defaults:
       run:
@@ -184,6 +175,20 @@ jobs:
         uses: ./.github/actions/tracebit-container
         with:
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
+
+      - name: Reduce Rust test-profile debuginfo
+        # Full debuginfo on ~200 Rust test binaries made the nextest archive
+        # ~7 GB, dominating archive/upload/download time. Line tables keep
+        # file:line in panic backtraces and crash reports at a fraction of the
+        # size.
+        # Only the `optimised_test` profile reads this, and only basic-test
+        # builds use it; sanitizer and coverage builds use `dev`. Setting it
+        # only there keeps their Rust cache keys unchanged.
+        # Exported before the setup step so Swatinem/rust-cache sees it and
+        # folds it into the cache key: otherwise a cache built with different
+        # debuginfo is restored, fully rebuilt, and never replaced.
+        if: inputs.san == '' && !inputs.coverage
+        run: echo "CARGO_PROFILE_OPTIMISED_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
 
       - name: Setup build environment
         uses: ./.github/actions/setup-build-env
