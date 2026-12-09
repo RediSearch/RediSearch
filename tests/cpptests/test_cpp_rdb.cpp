@@ -2240,7 +2240,7 @@ using IoPtr = std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)>;
 // Only a JSON path yields a multi-value vector, so flip the flag on a HASH spec.
 class ScopedVectorSpec {
  public:
-  explicit ScopedVectorSpec(bool multi);
+  ScopedVectorSpec(bool multi, bool flat = false);
   ~ScopedVectorSpec();
   ScopedVectorSpec(const ScopedVectorSpec &) = delete;
   ScopedVectorSpec &operator=(const ScopedVectorSpec &) = delete;
@@ -2249,9 +2249,10 @@ class ScopedVectorSpec {
   StrongRef ref;
 };
 
-ScopedVectorSpec::ScopedVectorSpec(bool multi) {
-  const char *args[] = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          "HNSW", "6",
-                        "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2"};
+ScopedVectorSpec::ScopedVectorSpec(bool multi, bool flat) {
+  const char *args[] = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          flat ? "FLAT" : "HNSW", "6",
+                        "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2",
+                        "t",    "TEXT"};
   QueryError err = QueryError_Default();
   ref = IndexSpec_ParseC(nullptr, "reqcaps_idx", args, std::size(args), &err);
   if (QueryError_HasError(&err)) {
@@ -2262,7 +2263,11 @@ ScopedVectorSpec::ScopedVectorSpec(bool multi) {
 
   auto *sp = static_cast<IndexSpec *>(StrongRef_Get(ref));
   VecSimParams *params = &sp->fields[0].vectorOpts.vecSimParams;
-  params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.multi = multi;
+  if (flat) {
+    params->algoParams.bfParams.multi = multi;
+  } else {
+    params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.multi = multi;
+  }
   Spec_AddToDict(ref.rm);
 }
 
@@ -2298,6 +2303,11 @@ TEST_F(RdbMockTest, ReqCapsNotWrittenForSingleValueVector) {
   EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
 }
 
+TEST_F(RdbMockTest, ReqCapsNotWrittenForFlatMultiVector) {
+  ScopedVectorSpec spec(true, true);
+  EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
+}
+
 TEST_F(RdbMockTest, ReqCapsNotWrittenWithoutIndexes) {
   EXPECT_TRUE(SaveReqCaps(true)->buffer.empty());
 }
@@ -2312,6 +2322,10 @@ TEST_F(RdbMockTest, ReqCapsWrittenForFlexMultiVectorAndAccepted) {
   EXPECT_EQ(REDISMODULE_OK,
             Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER, REDISMODULE_AUX_BEFORE_RDB));
   EXPECT_EQ(0, RMCK_IsIOError(io.get()));
+}
+
+TEST_F(RdbMockTest, ReqCapsRegisterFailsOnDuplicateType) {
+  EXPECT_EQ(REDISMODULE_ERR, Indexes_RegisterType(ctx));
 }
 
 TEST_F(RdbMockTest, ReqCapsRejectsUnknownBit) {

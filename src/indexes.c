@@ -425,14 +425,12 @@ static bool fieldIsMultiVector(const FieldSpec *fs) {
     return false;
   }
 
-  // On disk a vector field is always HNSW, stored as a tiered index.
+  // On disk a vector field is always tiered HNSW; disk FLAT, once allowed, needs its own bit.
   const VecSimParams *params = &fs->vectorOpts.vecSimParams;
-  if (params->algo != VecSimAlgo_TIERED) {
-    return false;
+  if (params->algo == VecSimAlgo_TIERED) {
+    params = params->algoParams.tieredParams.primaryIndexParams;
   }
-
-  const VecSimParams *primary = params->algoParams.tieredParams.primaryIndexParams;
-  return primary->algo == VecSimAlgo_HNSWLIB && primary->algoParams.hnswParams.multi;
+  return params->algo == VecSimAlgo_HNSWLIB && params->algoParams.hnswParams.multi;
 }
 
 static uint64_t requiredCaps(void) {
@@ -443,7 +441,7 @@ static uint64_t requiredCaps(void) {
   uint64_t caps = 0;
   dictIterator *iter = dictGetIterator(specDict_g);
   dictEntry *entry = NULL;
-  while ((entry = dictNext(iter)) && !caps) {
+  while ((entry = dictNext(iter))) {
     const IndexSpec *sp = StrongRef_Get(dictGetRef(entry));
     for (uint16_t i = 0; i < sp->numFields; ++i) {
       if (fieldIsMultiVector(&sp->fields[i])) {
