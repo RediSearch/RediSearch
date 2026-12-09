@@ -48,6 +48,8 @@ stack support, or when registration fails, the PRs stay ordinary PRs chained thr
 bases; a failure is only logged.
 
 The worker uses local `gh` for GitHub reads and the plugin collects feedback at turn starts.
+A stage PR GitHub reports as conflicting with its base is a CI finding: it asks for a rebase
+but holds no admission, since publishing the rebased stage is what resolves it.
 When only CI or comments remain, resume it later; the lean worker has no subscription tools.
 
 The worker's `tool.call` hook rejects direct reads, searches, edits and shell commands touching
@@ -71,7 +73,8 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
 1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor (a reviewed
    stage's own diff, tests included, may not grow in tokens, whatever happens to the stages
    before it), the house rules, the cited tests, fixes the candidate lacks, and the profile's own
-   gates, such as everything the plan's `symbols` promise for the swap. An operator who accepts a
+   gates, such as everything the plan's `symbols` promise for the swap, and that the swap leaves
+   the pure crate's production code to the Rust stage. An operator who accepts a
    refused revision's growth runs **rust-port: Waive the growth floor**, which lets that exact
    revision past the floor once and tells the worker to claim it again; every other gate, check
    and review still runs. Once admitted, even on reused evidence, its size is the stage's new
@@ -105,7 +108,9 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    merged stage can no longer be claimed, and its size still counts toward the stages after it.
    Publication never overwrites a PR head pushed outside the plugin; once an operator accepts
    such a push with **rust-port: Adopt a PR head pushed outside the plugin**, the next claim of
-   that stage may replace it. Adopting admits nothing.
+   that stage may replace it. Adopting admits nothing. A stage skipped for changing nothing
+   holds nothing, so the stage after it stands on the base branch wherever it moves: rebasing
+   the stack never needs the skipped stage claimed again.
 
 Evidence is an append-only assessment history. A claim reuses the latest assessment matching its
 stage, candidate, base and the hash of the header plus every stage up to that one. Amending a part

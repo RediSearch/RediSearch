@@ -289,6 +289,17 @@ export const unchanged = (job: Job, stage: Stage): boolean =>
   !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 
 /**
+ * The admitted revision `stage` is built on: that of the nearest earlier stage that changed
+ * something, passing over skipped stages, which hold nothing. Undefined when the stage stands on
+ * the base branch, wherever it is: no such stage remains, or the one reached merged into it.
+ */
+function builtOn(job: Job, stage: Stage): string | undefined {
+  const prev = previousStage(job, stage);
+  if (!prev || job.merged?.[prev]) return undefined;
+  return unchanged(job, prev) ? builtOn(job, prev) : job.admitted[prev]!.candidate;
+}
+
+/**
  * A stage stays admitted while the plan and the admitted stage it was built on are unchanged. Once
  * that stage merged, the claim checked that the base carries its merge instead.
  */
@@ -298,11 +309,10 @@ export function isAdmitted(job: Job, stage: Stage): boolean {
   const admission = job.admitted[stage];
   const prev = previousStage(job, stage);
   if (admission?.plan !== stagePlanHash(job, stage)) return false;
-  return (
-    !prev ||
-    (isAdmitted(job, prev) &&
-      (!!job.merged?.[prev] || admission.base === job.admitted[prev]!.candidate))
-  );
+  if (!prev) return true;
+  if (!isAdmitted(job, prev)) return false;
+  const base = builtOn(job, stage);
+  return base === undefined || admission.base === base;
 }
 
 /** The latest assessment of exactly this stage, candidate, base and plan. */
