@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+
+#------------------------------------------------------------------------------
+# Run the Rust tests under valgrind, one test binary per core.
+#
+# Usage: rust-valgrind-tests [cargo test arguments...]
+#   e.g. rust-valgrind-tests --profile=optimised_test --workspace -p trie_rs
+#
+# Run from the Cargo workspace. Set VALGRINDFLAGS to pass extra flags, such
+# as --suppressions, to valgrind.
+#
+# `cargo valgrind test` runs the test binaries one after another, and under
+# valgrind a binary's threads share a single core, so the other cores sit
+# idle. This script instead runs `cargo test` with itself as the cargo runner,
+# in a recording mode: each test binary cargo would run is saved, with its
+# arguments, working directory and environment, instead of being run. The
+# saved commands then run under cargo-valgrind (the runner `cargo valgrind
+# test` uses), as many at a time as there are cores. Since cargo still picks
+# the binaries and their arguments, every `cargo test` argument keeps its
+# meaning.
+#
+# Doctests are not run: rustdoc ignores the cargo runner, so they never ran
+# under valgrind anyway.
+#------------------------------------------------------------------------------
+
+set -euo pipefail
+
+# Recording mode: cargo invokes this script as `<script> <test binary> <args>`.
+# Commands are numbered in the order cargo runs them, which is sequential.
+if [[ -n "${RUST_VALGRIND_RECORD_DIR:-}" ]]; then
+  record_dir=$RUST_VALGRIND_RECORD_DIR
+  unset RUST_VALGRIND_RECORD_DIR
+  n=$(printf '%04d' "$(find "$record_dir" -name '*.cmd' | wc -l)")
+  env -0 > "$record_dir/$n.env"
+  printf '%s\0' "$PWD" "$@" > "$record_dir/$n.cmd"
+  exit 0
+fi
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+mkdir "$work_dir/cmds" "$work_dir/logs" "$work_dir/failed"
+
+host=$(rustc -vV | sed -n 's/^host: //p')
+runner_var="CARGO_TARGET_$(echo "$host" | tr 'a-z.-' 'A-Z__')_RUNNER"
+
+# `--tests` leaves out the doctests, which would otherwise run natively here.
+env "$runner_var=$(realpath "${BASH_SOURCE[0]}")" \
+  RUST_VALGRIND_RECORD_DIR="$work_dir/cmds" \
+  cargo test --tests "$@" -- --nocapture
+
+# Runs one recorded test binary from its working directory, with the
+# environment cargo gave it, writing its output to a log of its own so
+# parallel runs don't interleave.
+run_recorded() {
+  local id=$1 vars cmd
+  mapfile -d '' -t vars < "$work_dir/cmds/$id.env"
+  mapfile -d '' -t cmd < "$work_dir/cmds/$id.cmd"
+  local name start=$SECONDS
+  name=$(basename "${cmd[1]}")
+  if (cd "${cmd[0]}" && env -i "${vars[@]}" cargo-valgrind "${cmd[@]:1}") \
+      > "$work_dir/logs/$id.log" 2>&1; then
+    echo "PASS ($((SECONDS - start))s) $name"
+  else
+    echo "FAIL ($((SECONDS - start))s) $name"
+    touch "$work_dir/failed/$name"
+  fi
+}
+
+mapfile -t ids < <(cd "$work_dir/cmds" && ls ./*.cmd | sed 's#^\./##; s#\.cmd$##')
+max_jobs=$(nproc)
+echo "Running ${#ids[@]} test binaries under valgrind, $max_jobs at a time..."
+running=0
+for id in "${ids[@]}"; do
+  if (( running >= max_jobs )); then
+    wait -n || true
+    running=$((running - 1))
+  fi
+  run_recorded "$id" &
+  running=$((running + 1))
+done
+wait
+
+# Print every binary's full output, in the order cargo would have run them.
+for id in "${ids[@]}"; do
+  mapfile -d '' -t cmd < "$work_dir/cmds/$id.cmd"
+  echo "     Running ${cmd[*]:1}"
+  cat "$work_dir/logs/$id.log"
+done
+
+failed=$(ls "$work_dir/failed")
+if [[ -n "$failed" ]]; then
+  echo "Valgrind tests failed in:"
+  echo "$failed"
+  exit 1
+fi
