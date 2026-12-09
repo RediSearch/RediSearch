@@ -21335,6 +21335,8 @@ function blockBodies(text, header) {
         return [];
     });
 }
+/** The text with its strings, char literals and comments blanked, so names in them do not count. */
+const withoutLiterals = (text) => text.replace(new RegExp(LITERAL.source, 'g'), ' ');
 const countMatches = (text, pattern) => text.match(pattern)?.length ?? 0;
 /**
  * Whether a test is named for the artifact it belongs to rather than the behavior it asserts,
@@ -21902,13 +21904,32 @@ function releaseNoteErrors(body) {
         ? []
         : ['needs both release-notes boxes of the PR template, exactly one of them ticked'];
 }
+const REDIS_ALLOC = /RedisModule_(Try)?(Alloc|Calloc|Realloc)\b|RedisModule_Strdup\b/g;
+const REDIS_ALLOC_MESSAGE = 'calls the Redis allocator directly; allocate with `Box`, the global allocator';
+/** The Rust wrapper of the C Friso library, whose strings C frees. */
+const FRISO_WRAPPER = `${WORKSPACE}c_wrappers/friso/src/lib.rs`;
+/** The references to the Redis allocator in a file's production code, comments and strings aside. */
+const redisAllocs = (text) => withoutLiterals(withoutTests(text)).match(REDIS_ALLOC) ?? [];
 /** The house rules maintainers raise on every port (.skills/rust-review § 3k). */
 const RULES = [
     ...rustHouseRules(layout),
+    // Tests may call the Redis allocator explicitly: under the mock allocator, `Box` and the Redis
+    // allocator differ, so memory C frees with `rm_free` must come from the Redis allocator.
     {
-        applies: (path) => rust(path) && !isTest(path),
-        count: (text) => countMatches(text, /RedisModule_(Alloc|Calloc|Realloc)\b/g),
-        message: 'calls the Redis allocator directly; allocate with `Box`, the global allocator',
+        applies: (path) => rust(path) && !isTest(path) && path !== FRISO_WRAPPER,
+        count: (text) => redisAllocs(text).length,
+        message: REDIS_ALLOC_MESSAGE,
+    },
+    {
+        // Friso frees the dictionary strings it takes with `rm_free`, and its native tests run under
+        // the mock allocator, so the wrapper may name `RedisModule_Strdup` once, to bind the copy it
+        // makes of each string. Any further reference, or any other Redis allocator, still counts.
+        applies: (path) => path === FRISO_WRAPPER,
+        count: (text) => {
+            const allocs = redisAllocs(text);
+            return allocs.length - (allocs.includes('RedisModule_Strdup') ? 1 : 0);
+        },
+        message: REDIS_ALLOC_MESSAGE,
     },
     {
         applies: (path) => rust(path) && path !== `${layout.ffi}redisearch_rs/src/lib.rs`,
