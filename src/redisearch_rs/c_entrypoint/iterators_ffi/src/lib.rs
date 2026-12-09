@@ -16,7 +16,6 @@ pub mod intersection;
 pub mod inverted_index;
 pub mod metric;
 pub mod not;
-pub mod numeric_top_k;
 pub mod profile;
 mod profile_print;
 pub mod union;
@@ -27,9 +26,6 @@ use std::ptr::NonNull;
 
 use ffi::QueryIterator;
 use rqe_iterators::interop::patch_vtable;
-
-/// Probe the query deadline once every this many candidate documents.
-const TIMEOUT_CHECK_GRANULARITY: u32 = 100;
 
 /// Hand a freshly boxed top-k iterator to C with its `SkipTo` cleared.
 ///

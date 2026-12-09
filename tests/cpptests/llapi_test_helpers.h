@@ -28,8 +28,6 @@ typedef size_t RSFieldID;
 #define RSFIELD_INVALID SIZE_MAX
 
 typedef struct Document RSDoc;
-typedef struct RSQueryNode RSQNode;
-typedef struct RS_ApiIter RSResultsIterator;
 typedef struct RSIdxOptions RSIndexOptions;
 
 #define RSFLDTYPE_DEFAULT 0x00
@@ -81,14 +79,6 @@ RSFieldID RediSearch_CreateField(RSIndex* idx, const char* name, unsigned ftype,
   RediSearch_CreateField(idx, name, RSFLDTYPE_VECTOR, RSFLDOPT_NONE)
 
 int RediSearch_DeleteDocument(RSIndex* sp, const void* docKey, size_t len);
-
-RSResultsIterator* RediSearch_GetResultsIterator(RSQNode* qn, RSIndex* sp);
-
-RSResultsIterator* RediSearch_IterateQuery(RSIndex* sp, const char* s, size_t n, char** err);
-
-const void* RediSearch_ResultsIteratorNext(RSResultsIterator* iter, RSIndex* sp, size_t* len);
-
-void RediSearch_ResultsIteratorFree(RSResultsIterator* iter);
 
 const char* RediSearch_HiddenStringGet(const HiddenString* hs);
 
