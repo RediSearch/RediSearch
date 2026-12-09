@@ -2421,7 +2421,7 @@ def test_flex_disk_resource_configs(env):
         'search-disk-max-open-files': '200',
     }
     mutable = 'search-disk-cache-limit-percentage'
-    visible = (mutable, 'search-disk-sst-reader-pool-size')
+    visible = ('search-disk-cache-limit-percentage', 'search-disk-sst-reader-pool-size')
     wildcard_result = env.cmd('CONFIG', 'GET', 'search-disk-*')
     for name, default in configs.items():
         env.expect('CONFIG', 'GET', name).equal([name, default])
