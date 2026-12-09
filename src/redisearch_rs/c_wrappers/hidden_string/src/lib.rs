@@ -121,7 +121,7 @@ impl<'a> OwnedHiddenString<'a> {
     }
 
     /// Transfer ownership of the wrapper, but not its backing string, to C.
-    pub fn into_raw(self) -> *mut ffi::HiddenString {
+    pub const fn into_raw(self) -> *mut ffi::HiddenString {
         let ptr = self.ptr.as_ptr();
         std::mem::forget(self);
         ptr

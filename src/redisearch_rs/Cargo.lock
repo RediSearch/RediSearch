@@ -2860,6 +2860,7 @@ dependencies = [
  "language_ffi",
  "memchr",
  "module_init_ffi",
+ "numeric_filter_ffi",
  "numeric_range_tree_ffi",
  "phonetic_manager_ffi",
  "proptest",
