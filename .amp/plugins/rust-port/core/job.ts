@@ -64,6 +64,13 @@ export interface Job<X = {}> {
   started: string;
   admitted: Partial<Record<Stage, { candidate: string; base: string; plan: string }>>;
   prs: Partial<Record<Stage, PR>>;
+  /**
+   * Admitted stages whose PR merged into the base branch, by the commit that brought them in, with
+   * the size they carried, which the stages after them still count.
+   */
+  merged?: Partial<Record<Stage, { number: number; commit: string; tokens: number }>>;
+  /** PR heads pushed outside the plugin that an operator accepted as published. */
+  adopted?: { stage: Stage; head: string; replaced: string; at: string; by: string }[];
   /** Assessments run; grants extend {@link BUDGET}. */
   used: number;
   grants: { amount: number; at: string; by: string }[];
@@ -264,12 +271,21 @@ export const stagePlanHash = (job: Job, stage: Stage): string => {
 export const unchanged = (job: Job, stage: Stage): boolean =>
   !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 
-/** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
+/**
+ * A stage stays admitted while the plan and the admitted stage it was built on are unchanged. Once
+ * that stage merged, the claim checked that the base carries its merge instead.
+ */
 export function isAdmitted(job: Job, stage: Stage): boolean {
+  // A merged stage is final: no amendment can change what the base branch already carries.
+  if (job.merged?.[stage]) return true;
   const admission = job.admitted[stage];
   const prev = previousStage(job, stage);
   if (admission?.plan !== stagePlanHash(job, stage)) return false;
-  return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev]!.candidate);
+  return (
+    !prev ||
+    (isAdmitted(job, prev) &&
+      (!!job.merged?.[prev] || admission.base === job.admitted[prev]!.candidate))
+  );
 }
 
 /** The latest assessment of exactly this stage, candidate, base and plan. */
@@ -524,6 +540,13 @@ export function runReport(state: State): string {
     `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
       `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
     `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
+    ...Object.entries(job.merged ?? {}).map(
+      ([s, m]) => `- \`${s}\` merged as #${m!.number} in ${m!.commit.slice(0, 10)}.`,
+    ),
+    ...(job.adopted ?? []).map(
+      (a) =>
+        `- \`${a.stage}\` head ${a.head.slice(0, 10)}, pushed outside the plugin over ${a.replaced.slice(0, 10)}, adopted by ${a.by} on ${a.at}.`,
+    ),
   ];
   if (job.retro)
     lines.push(

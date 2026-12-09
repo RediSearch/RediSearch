@@ -14657,13 +14657,21 @@ const stagePlanHash = (job, stage) => {
 };
 /** Whether the stage was admitted with nothing to change, as its base. */
 const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
-/** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
+/**
+ * A stage stays admitted while the plan and the admitted stage it was built on are unchanged. Once
+ * that stage merged, the claim checked that the base carries its merge instead.
+ */
 function isAdmitted(job, stage) {
+    // A merged stage is final: no amendment can change what the base branch already carries.
+    if (job.merged?.[stage])
+        return true;
     const admission = job.admitted[stage];
     const prev = previousStage(job, stage);
     if (admission?.plan !== stagePlanHash(job, stage))
         return false;
-    return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev].candidate);
+    return (!prev ||
+        (isAdmitted(job, prev) &&
+            (!!job.merged?.[prev] || admission.base === job.admitted[prev].candidate)));
 }
 /** The latest assessment of exactly this stage, candidate, base and plan. */
 const evidenceFor = (state, stage, o) => state.evidence.findLast((e) => e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan);
@@ -14876,6 +14884,8 @@ function runReport(state) {
         `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
             `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
         `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
+        ...Object.entries(job.merged ?? {}).map(([s, m]) => `- \`${s}\` merged as #${m.number} in ${m.commit.slice(0, 10)}.`),
+        ...(job.adopted ?? []).map((a) => `- \`${a.stage}\` head ${a.head.slice(0, 10)}, pushed outside the plugin over ${a.replaced.slice(0, 10)}, adopted by ${a.by} on ${a.at}.`),
     ];
     if (job.retro)
         lines.push('\n### Retrospective\n', ...job.retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...job.retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
@@ -15085,7 +15095,7 @@ function github(o) {
             }
             return readFeedback(ci, data, stage, number, posted, head);
         },
-        /** An existing PR keeps its base: GitHub refuses to change it within a stack. */
+        /** An existing PR keeps its base unless its stage's base moved, as when the stage before it merged. */
         async publish(o) {
             const octokit = await api();
             const fetched = o.existing
@@ -15115,8 +15125,17 @@ function github(o) {
             const head = `${owner}:${o.branch}`;
             // A PR created before the plugin could record it, say by a run that died, is adopted.
             const open = current ?? (await octokit.rest.pulls.list({ owner, repo, state: 'open', head })).data[0];
+            // An existing PR is retargeted only when its stage's base moved, as when the stage before
+            // it merged; GitHub may refuse that within a stack, which then needs a human.
+            const retarget = open?.state === 'open' && open.base.ref !== o.base ? { base: o.base } : {};
             const { data: pr } = open
-                ? await octokit.rest.pulls.update({ ...fields, pull_number: open.number })
+                ? await octokit.rest.pulls
+                    .update({ ...fields, ...retarget, pull_number: open.number })
+                    .catch((error) => {
+                    if (!('base' in retarget))
+                        throw error;
+                    throw new Error(`PR #${open.number} could not be moved from ${open.base.ref} onto ${o.base}; retarget it by hand and claim again: ${error}`);
+                })
                 : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
             return { number: pr.number, url: pr.html_url, head: o.candidate };
         },
@@ -15140,6 +15159,10 @@ function github(o) {
                 cwd: root,
                 env: { GH_TOKEN: token, GITHUB_TOKEN: token, GH_REPO: repository, GH_PROMPT_DISABLED: '1' },
             });
+        },
+        async pull(pull_number) {
+            const { data } = await (await api()).rest.pulls.get({ owner, repo, pull_number });
+            return { head: data.head.sha, merged: (data.merged && data.merge_commit_sha) || undefined };
         },
         async replyToComment(pull_number, comment_id, body) {
             const reply = { owner, repo, pull_number, comment_id, body };
@@ -20534,13 +20557,18 @@ function engine(o) {
         delete job.blocked;
         if (job.planHash !== hash(job.plan))
             throw new Error(`The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`);
+        if (job.merged?.[stage])
+            throw new Error(`${stage} merged as PR #${job.merged[stage].number}; claim the next stage`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
         const portBase = await vcs.mergeBase(candidate, await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch));
         const base = await stageBase(state, stage, candidate, portBase);
         const claimed = { root, vcs, profile, state, stage, base, candidate };
-        const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+        const measured = await measureSize(vcs, profile, portBase, candidate);
+        const { largest } = measured;
+        // Merged stages are upstream now, but still count, so a merge neither frees room nor resets it.
+        const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
         const own = (await measureSize(vcs, profile, base, candidate)).tokens;
         const problems = await checkClaim(claimed);
         // Evidence recorded before stage sizes were kept is measured from its own revisions, and kept
@@ -20654,10 +20682,56 @@ function engine(o) {
             return portBase;
         if (!isAdmitted(state.job, prev))
             throw new Error(`Get ${prev} admitted before ${stage}`);
-        const base = admitted[prev].candidate;
-        if ((await vcs.mergeBase(base, candidate).catch(() => '')) !== base)
-            throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base}`);
-        return base;
+        const base = admitted[prev]?.candidate;
+        if (base && (await descends(candidate, base)))
+            return base;
+        // A squash or rebase merge brings the admitted revision in as another commit; the stage then
+        // stands on the base branch that carries it.
+        if (await mergedInto(state, prev, portBase))
+            return portBase;
+        throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base ?? state.job.merged?.[prev]?.commit}, nor from a merge of its PR into ${state.job.plan.baseBranch}`);
+    }
+    const descends = async (revision, ancestor) => (await vcs.mergeBase(ancestor, revision).catch(() => '')) === ancestor;
+    /**
+     * Whether `stage`'s PR merged exactly its admitted revision, by a commit `portBase` carries.
+     * The forge's answer is recorded, with the size the stage carried, the first time it holds.
+     */
+    async function mergedInto(state, stage, portBase) {
+        const { job } = state;
+        const recorded = job.merged?.[stage];
+        if (recorded)
+            return descends(portBase, recorded.commit);
+        const pr = job.prs[stage];
+        const admission = job.admitted[stage];
+        if (!pr)
+            return false;
+        const pull = await o.forge(job.plan.repository).pull(pr.number);
+        if (!pull.merged)
+            return false;
+        // Anything pushed to the PR after admission merged unreviewed, so it does not count.
+        if (pull.head !== admission.candidate) {
+            debug(`PR #${pr.number} merged ${pull.head}, not the admitted ${admission.candidate}`);
+            return false;
+        }
+        if (!(await descends(portBase, pull.merged)))
+            return false;
+        // Without its size the stages after it would gain the room it took.
+        const evidence = evidenceFor(state, stage, admission);
+        if (!evidence)
+            throw new Error(`No evidence is recorded for the admitted ${stage}`);
+        const { tokens } = evidence;
+        job.merged = { ...job.merged, [stage]: { number: pr.number, commit: pull.merged, tokens } };
+        debug(`${stage} merged as PR #${pr.number} in ${pull.merged}`);
+        return true;
+    }
+    /** The size the latest merged stage before `stage` carried into `portBase`, which still counts. */
+    async function mergedTokens(state, stage, portBase) {
+        for (const s of stages.slice(0, stages.indexOf(stage)).reverse()) {
+            const merge = state.job.merged?.[s];
+            if (merge && (await descends(portBase, merge.commit)))
+                return merge.tokens;
+        }
+        return 0;
     }
     /**
      * Runs the stage's checks, re-runs the reproductions of its fixed findings, and, if all pass,
@@ -20786,7 +20860,7 @@ function engine(o) {
             return void debug(`${stage} changes nothing, so it has no PR`);
         const prev = stages
             .slice(0, stages.indexOf(stage))
-            .findLast((s) => job.prs[s] && !unchanged(job, s));
+            .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
         const admission = job.admitted[stage];
         const evidence = admission && evidenceFor(state, stage, admission);
         const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
@@ -21021,6 +21095,34 @@ function engine(o) {
             await host
                 .sendMessage(state.job.owner, `${prefix} ${message}`)
                 .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
+        }),
+        /**
+         * An operator's acceptance of the head someone pushed to `stage`'s open PR as the one the job
+         * published, so publication may replace it. The stage is not admitted at that head.
+         */
+        adopt: (stage, by) => enqueue(`adopt ${stage}`, async () => {
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            const pr = state.job.prs[stage];
+            if (!pr)
+                throw new Error(`${stage} has no PR`);
+            const pull = await o.forge(state.job.plan.repository).pull(pr.number);
+            if (pull.merged)
+                throw new Error(`PR #${pr.number} merged; there is nothing to adopt`);
+            if (pull.head === pr.head)
+                throw new Error(`PR #${pr.number} is still at the published ${pr.head}`);
+            const at = new Date().toISOString();
+            const adopted = { stage, head: pull.head, replaced: pr.head, at, by };
+            state.job.adopted = [...(state.job.adopted ?? []), adopted];
+            pr.head = pull.head;
+            // The PR now carries unassessed code, so the stage, and those built on it, need a claim.
+            delete state.job.admitted[stage];
+            await save(state);
+            await host
+                .sendMessage(state.job.owner, `${prefix} ${by} adopted ${pull.head}, pushed to PR #${pr.number} outside the plugin, as the ${stage} PR's head. It is not admitted: claim ${stage} again.`)
+                .catch((e) => debug(`telling the worker of the adopted ${stage} head failed: ${e}`));
+            return pull.head;
         }),
         /** Grants an operator's further assessments; false when there is no job. */
         grant: (amount, by) => enqueue(`grant ${amount}`, async () => {
@@ -22513,6 +22615,21 @@ async function plugin (amp) {
             return;
         const by = amp.system.user?.email ?? 'an operator';
         await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
+    });
+    command('adopt', 'Adopt a PR head pushed outside the plugin', 'Operator-only acceptance of a stage PR head someone else pushed, so publication may replace it', async (ctx) => {
+        const summary = await port.summary();
+        if (!summary)
+            return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+        const stage = await ctx.ui.select({
+            title: "Which stage's pushed PR head becomes its published one? It still needs a claim.",
+            message: summary,
+            options: profile.stages.map((s) => s.name),
+            requireHuman: true,
+        });
+        if (!stage)
+            return;
+        const head = await port.adopt(stage, amp.system.user?.email ?? 'an operator');
+        await ctx.ui.notify(`Recorded: the ${stage} PR's head ${head} is adopted.`);
     });
     amp.on('agent.start', async (event) => {
         const { definition } = await amp.threads.get(event.thread.id).agent();
