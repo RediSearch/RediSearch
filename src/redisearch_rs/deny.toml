@@ -31,3 +31,7 @@ allow = [
 ]
 # Workspace packages will be ignored.
 private = { ignore = true }
+exceptions = [
+    # Needed to build tree-sitter for the `port_graph` tool.
+    { allow = ["Zlib"], crate = "foldhash@0.2.0" },
+]

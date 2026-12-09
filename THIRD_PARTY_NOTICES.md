@@ -8,6 +8,7 @@ workspace license policy is enforced by `cargo deny check licenses` using
 | Package | Version | License | Use |
 | --- | --- | --- | --- |
 | `priority-queue` | `2.7.0` | `MPL-2.0` | Provides the double-ended priority queue used by `COLLECT DISTINCT` to deduplicate by projected value while retaining the best `SORTBY` representative. |
+| `foldhash` | `0.2.0` | `Zlib` | Hash function used by `serde_json`'s `preserve_order` feature, which tree-sitter enables in its build script when built for the `port_graph` tool. Not linked into the module. |
 
 ## Scalable Vector Search (SVS)
 
