@@ -273,15 +273,15 @@ jobs:
     name: ${{ inputs.job-type }} (Standalone${{ strategy.job-total > 1 && format(' {0}/{1}', matrix.shard, strategy.job-total) || '' }})
     needs: [get-config, build-image, build, build-redis, build-rejson]
     if: ${{ !inputs.skip-flow-tests && !cancelled() && needs.build.result == 'success' && needs.build-redis.result == 'success' && needs.build-rejson.result == 'success' && (needs.build-image.result == 'success' || needs.build-image.result == 'skipped') }}
-    # Under ASan the standalone suite takes about twice as long as a
-    # coordinator shard, so sanitize splits it across shards too. Like the
-    # coordinator shards, the split is per test, not per file: tests from one
-    # file can run on different shards. basic-test and coverage stay unsharded;
-    # the coverage shard count feeds codecov.notify.after_n_builds in
-    # .github/codecov.yml.
+    # Under ASan or coverage instrumentation the standalone suite takes about
+    # twice as long as a coordinator shard, so sanitize and coverage split it
+    # across shards too. Like the coordinator shards, the split is per test,
+    # not per file: tests from one file can run on different shards.
+    # basic-test stays unsharded. The coverage shard count feeds
+    # codecov.notify.after_n_builds in .github/codecov.yml.
     strategy:
       matrix:
-        shard: ${{ fromJSON(inputs.job-type == 'sanitize' && '[1, 2]' || '[1]') }}
+        shard: ${{ fromJSON(inputs.job-type == 'basic-test' && '[1]' || '[1, 2]') }}
       fail-fast: false
     permissions:
       contents: read

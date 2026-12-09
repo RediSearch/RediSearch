@@ -2,11 +2,11 @@ codecov:
   require_ci_to_pass: false # Enabling Codecov to report status even if the CI fails
   notify:
     wait_for_ci: false # Enabling Codecov to report coverage even if the CI has not completed
-    # A PR coverage run uploads from 8 parallel jobs (unit, Rust, VecSim unit,
-    # standalone, and each coordinator shard in flow-pr-pipeline.yml). Without
+    # A PR coverage run uploads from 9 parallel jobs (unit, Rust, VecSim unit,
+    # and each standalone and coordinator shard in flow-pr-pipeline.yml). Without
     # this, Codecov reports on the first upload and revises the comment and
     # checks as the rest arrive.
-    after_n_builds: 8
+    after_n_builds: 9
 coverage:
   status:
     project: # Configurations for the project coverage status
