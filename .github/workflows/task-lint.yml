@@ -29,13 +29,13 @@ jobs:
       SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
     with:
       container: ubuntu:noble
-      runner-env: ${{ vars.RUNS_ON_X64_MEDIUM || vars.RUNS_ON || 'ubuntu-latest' }}
+      runner-env: ${{ github.event_name == 'pull_request' && 'prod-u-x64-medium' || vars.RUNS_ON_X64_MEDIUM || vars.RUNS_ON || 'ubuntu-latest' }}
 
   lint:
     name: Linting
     needs: build-image
     if: ${{ !cancelled() }}
-    runs-on: ${{ vars.RUNS_ON_X64_MEDIUM || vars.RUNS_ON || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && 'prod-u-x64-medium' || vars.RUNS_ON_X64_MEDIUM || vars.RUNS_ON || 'ubuntu-latest' }}
     permissions:
       contents: read  # actions/checkout
       id-token: write # OIDC role assumption for sccache S3
