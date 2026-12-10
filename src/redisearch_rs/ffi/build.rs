@@ -444,6 +444,16 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "src/slot_ranges.h",
+        fns: &[
+            "SlotRangesArray_Serialize",
+            "SlotRangesArray_Deserialize",
+            "SlotRangeArray_ContainsSlot",
+        ],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/spec.h",
         fns: &[
             "IndexSpec_AcquireWriteLock",
