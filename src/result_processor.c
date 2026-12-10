@@ -197,12 +197,12 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
   root->iterator->Suspend(root->iterator);
 }
 
+static bool tryCachedCount(const RPQueryIterator *self, t_docId docId, bool *visible);
+
 /****
  * getDocumentMetadata - get the document metadata for the current document from the iterator.
- * If the document is deleted or expired, return false.
- * If the document is not deleted or expired, return true.
- * If the document is not deleted or expired, and dmd is not NULL, set *dmd to the document
- * metadata.
+ * Returns false when the candidate is not visible. On success, sets *dmd to the metadata
+ * or to NULL when the cache has proved visibility for a count.
  * @param spec The index spec
  * @param docs The document table
  * @param sctx The search context
@@ -217,16 +217,23 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
     IndexSpec *spec, DocTable *docs, RedisSearchCtx *sctx, const QueryIterator *it,
     bool prefetchDmd, const RSDocumentMetadata **dmd, RPQueryIterator *self, bool isProfiled) {
   if (spec->diskSpec) {
+    const t_docId docId = it->current->docId;
+    const bool deleted = SearchDisk_DocIdDeleted(spec->diskSpec, docId);
+    recordCandidate(self, deleted, isProfiled);
+    if (deleted) {
+      return false;
+    }
+    bool visible;
+    if (tryCachedCount(self, docId, &visible)) {
+      *dmd = NULL;
+      return visible;
+    }
     RSDocumentMetadata *diskDmd = (RSDocumentMetadata *)rm_calloc(1, sizeof(RSDocumentMetadata));
     diskDmd->sortVector = RSSortingVector_Empty();
     diskDmd->ref_count = 1;
-    // Start from checking the deleted-ids (in memory), then perform IO
-    const bool deleted = SearchDisk_DocIdDeleted(spec->diskSpec, it->current->docId);
-    recordCandidate(self, deleted, isProfiled);
     DiskReadFailureReason failureReason = DISK_READ_ERROR;
-    const bool foundDocument =
-        !deleted && SearchDisk_GetDocumentMetadata(spec->diskSpec, sctx, it->current->docId,
-                                                   diskDmd, &sctx->currentTime, &failureReason);
+    const bool foundDocument = SearchDisk_GetDocumentMetadata(
+        spec->diskSpec, sctx, docId, diskDmd, &sctx->currentTime, &failureReason);
     if (!foundDocument) {
       DMD_Return(diskDmd);
       return false;
@@ -267,14 +274,22 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
   return true;
 }
 
+static bool querySlotsNeedValidation(const RPQueryIterator *self) {
+  return self->querySlots &&
+         __atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion;
+}
+
 static bool countNeedsKey(const RPQueryIterator *self) {
-  return isTrimming || (self->querySlots &&
-         __atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion);
+  return isTrimming || querySlotsNeedValidation(self);
 }
 
 static bool tryCachedCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
-  return self->cachedCount && !countNeedsKey(self) &&
-         SearchDisk_GetCachedVisibility(self->sctx, docId, visible) && !countNeedsKey(self);
+  if (!self->cachedCount || countNeedsKey(self) ||
+      !SearchDisk_GetCachedVisibility(self->sctx, docId, visible)) {
+    return false;
+  }
+  // Migration or the keyspace version may change while visibility is looked up.
+  return !countNeedsKey(self);
 }
 
 static void countCachedDocument(ResultProcessor *base, SearchResult *res, t_docId docId) {
@@ -366,7 +381,7 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
   }
 
   // Check query slots (internal command filtering)
-  if (self->querySlots && (__atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion)) {
+  if (querySlotsNeedValidation(self)) {
     // Disk DMDs do not carry the slot (see SearchDisk_GetDocumentMetadata), so hash their key.
     const uint16_t slot = self->sctx->spec->diskSpec ? RedisModule_ClusterKeySlotC(dmd->keyPtr, sdslen(dmd->keyPtr)) : dmd->slot;
     if (!SlotRangeArray_ContainsSlot(self->querySlots, slot)) {
@@ -569,26 +584,14 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     // validate current result only once
     needToValidateCurrent = false;
 
-    if (self->cachedCount) {
-      if (SearchDisk_DocIdDeleted(spec->diskSpec, it->lastDocId)) {
-        recordCandidate(self, true, isProfiled);
-        continue;
-      }
-      bool visible;
-      if (tryCachedCount(self, it->lastDocId, &visible)) {
-        recordCandidate(self, false, isProfiled);
-        if (visible) {
-          countCachedDocument(base, res, it->lastDocId);
-          return RS_RESULT_OK;
-        }
-        continue;
-      }
-    }
-
-    // Get document metadata (either from disk or in-memory DocTable)
     if (!getDocumentMetadata(spec, &spec->docs, sctx, it, self->prefetchDmd, &dmd, self,
                              isProfiled)) {
       continue;
+    }
+
+    if (!dmd) {
+      countCachedDocument(base, res, it->current->docId);
+      return RS_RESULT_OK;
     }
 
     if (!validateDmdSlot(self, dmd)) {

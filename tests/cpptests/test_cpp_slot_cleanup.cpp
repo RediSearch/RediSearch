@@ -542,6 +542,10 @@ class BufferedDiskQuery {
     return counts;
   }
 
+  size_t totalResults() const {
+    return processing.totalResults;
+  }
+
   uint32_t skipped() const {
     return activeProcessing->skippedResults;
   }
@@ -711,6 +715,7 @@ TEST_F(DiskSlotVisibilityTest, SynchronousCountUsesCacheAndFallsBackOnMiss) {
   BufferedDiskQuery query(ctx, spec, nullptr, true, true);
   EXPECT_EQ(query.remaining(), (std::vector<t_docId>{3, 4, 5, 6}));
   EXPECT_EQ(diskReads, (std::vector<t_docId>{4, 5, 6}));
+  EXPECT_EQ(query.totalResults(), 4);
   EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
 }
 
@@ -730,6 +735,7 @@ TEST_F(DiskSlotAsyncVisibilityTest, CachedCountsDeliverPendingReadsExactlyOnce) 
   std::sort(ids.begin(), ids.end());
   EXPECT_EQ(ids, (std::vector<t_docId>{2, 4, 5, 6}));
   EXPECT_EQ(pool.adds, 2);
+  EXPECT_EQ(query.totalResults(), 4);
   EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
 }
 
