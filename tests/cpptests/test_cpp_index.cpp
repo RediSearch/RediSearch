@@ -1391,15 +1391,12 @@ struct SimulateInFlexGuard {
 
 // Restores RSGlobalConfig.vssMaxResize (the block memory limit, in bytes) on scope exit.
 struct RestoreVssMaxResizeGuard {
-  unsigned prev;
-  RestoreVssMaxResizeGuard();
+  unsigned prev = RSGlobalConfig.vssMaxResize;
+  RestoreVssMaxResizeGuard() = default;
   RestoreVssMaxResizeGuard(const RestoreVssMaxResizeGuard &) = delete;
   RestoreVssMaxResizeGuard &operator=(const RestoreVssMaxResizeGuard &) = delete;
   ~RestoreVssMaxResizeGuard();
 };
-
-RestoreVssMaxResizeGuard::RestoreVssMaxResizeGuard() : prev(RSGlobalConfig.vssMaxResize) {
-}
 
 RestoreVssMaxResizeGuard::~RestoreVssMaxResizeGuard() {
   RSGlobalConfig.vssMaxResize = prev;
@@ -1409,17 +1406,18 @@ RestoreVssMaxResizeGuard::~RestoreVssMaxResizeGuard() {
 struct CaptureLogGuard {
   using LogFn = void (*)(RedisModuleCtx *, const char *, const char *, ...);
   static std::string last;
-  LogFn prev;
+  LogFn prev = RedisModule_Log;
   CaptureLogGuard();
   CaptureLogGuard(const CaptureLogGuard &) = delete;
   CaptureLogGuard &operator=(const CaptureLogGuard &) = delete;
   ~CaptureLogGuard();
-  static void capture(RedisModuleCtx *, const char *, const char *fmt, ...);
+  static void capture(RedisModuleCtx *, const char *, const char *fmt, ...)
+      __attribute__((format(printf, 3, 4)));
 };
 
 std::string CaptureLogGuard::last;
 
-CaptureLogGuard::CaptureLogGuard() : prev(RedisModule_Log) {
+CaptureLogGuard::CaptureLogGuard() {
   RedisModule_Log = capture;
 }
 
@@ -1428,12 +1426,12 @@ CaptureLogGuard::~CaptureLogGuard() {
 }
 
 void CaptureLogGuard::capture(RedisModuleCtx *, const char *, const char *fmt, ...) {
-  char buffer[BUFSIZ];
+  std::array<char, BUFSIZ> buffer;
   va_list args;
   va_start(args, fmt);
-  vsnprintf(buffer, sizeof(buffer), fmt, args);
+  vsnprintf(buffer.data(), buffer.size(), fmt, args);
   va_end(args);
-  last = buffer;
+  last = buffer.data();
 }
 
 // Consumes the parsed spec's StrongRef on scope exit (via
@@ -1746,14 +1744,14 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat64) {
 }
 
 // Parses a one-field FLOAT32 L2 HNSW schema; RERANK is disk-only.
-static StrongRef parseHnswBlockSizeSchema(size_t dim, bool disk, QueryError *err) {
+static StrongRef parseHnswBlockSizeSchema(size_t dim, bool onDisk, QueryError *err) {
   const std::string dimStr = std::to_string(dim);
   std::vector<const char *> args = {"ON",   "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR",
                                     "HNSW", nullptr};
   const size_t countIdx = args.size() - 1;
   args.insert(args.end(), {"TYPE", "FLOAT32", "DIM", dimStr.c_str(), "DISTANCE_METRIC", "L2", "M",
                            "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10"});
-  if (disk) {
+  if (onDisk) {
     args.insert(args.end(), {"RERANK", "TRUE"});
   }
   const std::string count = std::to_string(args.size() - countIdx - 1);
