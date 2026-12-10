@@ -22018,8 +22018,12 @@ async function checkSwap(layout, o) {
     if (misplaced.length)
         problems.push(`${o.stage} changes the pure crate ${o.rust} writes (${misplaced.join(', ')}): move these ` +
             `changes into the ${o.rust} commit, claim ${o.rust} again, then rebase ${o.stage} onto it`);
-    // Exports are not mutation candidates, but other Rust the swap adds is.
-    const pure = changed.filter((f) => layout.isPure(f) && !misplaced.includes(f));
+    // Exports are not mutation candidates, but other Rust the swap adds is. Deleted lines, imports
+    // and linkage, such as a removed build script or an `extern crate`, give it nothing to mutate.
+    const pure = o.files
+        .filter((f) => changed.includes(f.path) && layout.isPure(f.path) && addsCode(f.added))
+        .map((f) => f.path)
+        .filter((f) => !misplaced.includes(f));
     if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
         problems.push(`${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`);
     const headers = tracked.filter((f) => f.startsWith(layout.headers));
@@ -22055,6 +22059,19 @@ async function checkSwap(layout, o) {
         problems.push(`${name} is exported, but no production code calls it: delete it, and point any test ` +
             'that calls it at the Rust API');
     return problems;
+}
+/**
+ * Whether added Rust lines hold anything but comments, attributes, `use`, `extern crate` and
+ * `mod` declarations: code cargo mutants could mutate. A macro call counts, since it may expand
+ * to code.
+ */
+function addsCode(added) {
+    const rest = added
+        .join('\n')
+        .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')
+        .replace(/#!?\[[^\]]*\]/g, '')
+        .replace(/\b(pub(\([^)]*\))?\s+)?(use|extern\s+crate)\b[^;]*;|\bmod\s+\w+\s*;/g, '');
+    return /\S/.test(rest);
 }
 /**
  * The C and C++ tests a diff deletes: definitions it removes and does not add back, as a
