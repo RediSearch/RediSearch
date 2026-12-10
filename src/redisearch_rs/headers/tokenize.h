@@ -17,8 +17,8 @@
  */
 typedef enum TokenFlags {
   /**
-   * [`Token::tok`] does not point into the document and must be copied before the
-   * caller releases [`Token::allocatedTok`].
+   * [`Token::tok`] does not point into the document and must be copied before its
+   * backing storage is released or reused.
    */
   Token_CopyRaw = 1,
   /**
@@ -60,8 +60,8 @@ typedef struct StopWordList StopWordList;
  */
 typedef struct Token {
   /**
-   * Normalized term bytes, not NUL-terminated: either inside the document or
-   * [`Self::allocatedTok`].
+   * Normalized term bytes, not NUL-terminated. Chinese terms borrow tokenizer storage;
+   * simple terms borrow the document or [`Self::allocatedTok`].
    */
   const char *tok;
   /**
@@ -98,13 +98,13 @@ typedef struct Token {
    */
   uint32_t pos;
   /**
-   * Caller-owned allocation backing [`Self::tok`], or null when it points into the document.
+   * Caller-owned allocation backing [`Self::tok`], or null when the term is borrowed.
    */
   char *allocatedTok;
 } Token;
 
 /**
- * Shared prefix also embedded by the Chinese C implementation.
+ * Tokenizer state exposed to C callers.
  */
 typedef struct TokenizerCtx {
   /**
@@ -116,7 +116,7 @@ typedef struct TokenizerCtx {
    */
   size_t len;
   /**
-   * Stopwords borrowed by the Chinese backend; null for the simple backend.
+   * Reserved ABI field; always null.
    */
   struct StopWordList *stopwords;
   /**
@@ -145,16 +145,16 @@ typedef struct TokenizerCtx {
  *    backend accepts null to disable scanning. It points to `len` initialized, exclusively
  *    writable bytes in one live allocation (`len <= isize::MAX`), live through the last
  *    [`Self::Next`] call. Document, owner, stemmer, and output do not overlap.
- * 3. The Chinese backend scans to NUL, so its document has a NUL at offset `len` and none
- *    earlier. The simple backend scans at most `len` bytes.
+ * 3. The Chinese backend requires a NUL at offset `len` and stops scanning at the first
+ *    NUL. The simple backend scans at most `len` bytes.
  * 4. Non-null stemmers are live, aligned constructor results, exclusively borrowed through
  *    their last use by [`Self::Next`]. Stopwords satisfy [`RetainedStopWords::retain`]'s
  *    requirements: the simple backend retains them on construction and [`Self::Reset`].
- *    The Chinese backend borrows its constructor's stopwords until destruction.
+ *    The Chinese backend ignores both resources.
  * 5. [`Self::Next`]'s output points to non-null, aligned, exclusively writable storage for
  *    one [`Token`]. Fields may be uninitialized except [`Token::phoneticsPrimary`], which
- *    must own a live Redis allocation or be null when phonetics is enabled. A successful
- *    call initializes every other field.
+ *    must own a live Redis allocation or be null when the simple backend enables phonetics.
+ *    A successful call initializes every other field.
  * 6. Returned allocated tokens and phonetics belong to the caller; release allocated tokens
  *    before reusing their output storage. Stems live until the next stemmer call, and token
  *    bytes marked [`TokenFlags::CopyRaw`] must be copied before the next tokenizer callback.
@@ -182,8 +182,8 @@ typedef struct RSTokenizer {
    */
   void (*Start)(struct RSTokenizer *, char *, size_t, uint16_t);
   /**
-   * Restart positions. The simple backend also replaces its stemmer, stopwords and
-   * options, and forgets the current document.
+   * Restart positions and forget the current document. The simple backend also replaces
+   * its stemmer, stopwords and options.
    */
   void (*Reset)(struct RSTokenizer *, struct Stemmer *, struct StopWordList *, uint16_t);
 } RSTokenizer;
@@ -226,6 +226,15 @@ extern "C" {
  * 2. Inputs satisfy [`RSTokenizer`]'s callback safety rules for borrowed resources.
  */
 struct RSTokenizer *GetTokenizer(enum RSLanguage language, struct Stemmer *stemmer, struct StopWordList *words);
+
+/**
+ * Allocate a Chinese tokenizer; release it through [`RSTokenizer::Free`].
+ * Stemmer and stopword arguments are ignored; Friso uses its own dictionary.
+ *
+ * # Safety
+ * 1. The Redis allocator and immutable `FRISOINI` configuration are initialized.
+ */
+struct RSTokenizer *NewChineseTokenizer(struct Stemmer *_stemmer, struct StopWordList *_words, uint16_t options);
 
 /**
  * Allocate a simple tokenizer; release it through [`RSTokenizer::Free`].

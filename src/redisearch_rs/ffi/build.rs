@@ -63,13 +63,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &[],
         vars: &[],
     },
-    // The C reference implementation for the Chinese tokenizer benchmark.
-    HeaderAllowlist {
-        path: "src/tokenize_cn.h",
-        fns: &["NewChineseTokenizer"],
-        types: &[],
-        vars: &[],
-    },
     // `c_entrypoint/tokenize_ffi`: pools of reusable tokenizers.
     HeaderAllowlist {
         path: "src/util/mempool/mempool.h",

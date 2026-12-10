@@ -178,7 +178,7 @@ fn unicode_growth_transfers_only_the_expanded_allocation() {
 #[cfg(not(miri))]
 static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// Only the C backend tests install system allocator callbacks.
+// Tests that call native dependencies install system allocator callbacks.
 #[cfg(not(miri))]
 fn init_c_allocator() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
@@ -192,6 +192,75 @@ fn init_c_allocator() {
         redis_module::raw::RedisModule_Free = Some(libc::free);
         redis_module::raw::RedisModule_Strdup = Some(libc::strdup);
     });
+}
+
+// Friso executes C code that Miri cannot interpret.
+#[cfg(not(miri))]
+#[test]
+fn chinese_callbacks_preserve_caller_owned_token_storage() {
+    init_c_allocator();
+    let mut text = b"  HeLLo\\ world\0".to_vec();
+    let start = text.as_mut_ptr();
+    let mut phonetics = *b"AB\0";
+    let phonetics_ptr = phonetics.as_mut_ptr().cast();
+    let mut output = MaybeUninit::<Token>::uninit();
+    let token = output.as_mut_ptr();
+    // SAFETY: NewChineseTokenizer rule 1: allocator callbacks are installed and the test
+    // archive supplies the default configuration. RSTokenizer rules 1–5: the owner is
+    // exclusive, the terminated document and output are live, aligned and disjoint, and
+    // Chinese callbacks do not use phonetics even when requested. Rule 6: read borrowed
+    // bytes before the next callback; Free consumes the owner after the document drops.
+    unsafe {
+        let owner = NewChineseTokenizer(ptr::null_mut(), ptr::null_mut(), 0);
+        (&raw mut (*token).phoneticsPrimary).write(phonetics_ptr);
+        ((*owner).Start.unwrap())(owner, start.cast(), text.len() - 1, TOKENIZE_PHONETICS);
+        (*owner).ctx.lastOffset = 9;
+        assert_eq!(((*owner).Next.unwrap())(owner, token), 10);
+        assert_eq!((*token).pos, 10);
+        assert_eq!((*token).raw, start.add(2).cast());
+        assert_eq!((*token).rawLen, 12);
+        assert_eq!(
+            slice::from_raw_parts((*token).tok.cast::<u8>(), (*token).tokLen as usize),
+            b"hello world"
+        );
+        assert_eq!(
+            (*token).flags,
+            TokenFlags::CopyRaw as u32 | TokenFlags::CopyStem as u32
+        );
+        assert!((*token).stem.is_null());
+        assert_eq!((*token).stemLen, 0);
+        assert!((*token).allocatedTok.is_null());
+        assert_eq!((*token).phoneticsPrimary, phonetics_ptr);
+        assert_eq!(phonetics, *b"AB\0");
+        assert_eq!(((*owner).Next.unwrap())(owner, token), 0);
+        drop(text);
+        ((*owner).Free.unwrap())(owner);
+    }
+}
+
+// Friso executes C code that Miri cannot interpret.
+#[cfg(not(miri))]
+#[test]
+fn chinese_constructor_ignores_supplied_stopwords() {
+    init_c_allocator();
+    // SAFETY: Arc reconstruction takes the one strong reference transferred by `owned`.
+    let words = unsafe {
+        Arc::from_raw(stopwords_ffi::owned(stopwords::StopWordList::new([
+            b"hello".as_slice(),
+        ])))
+    };
+    let mut text = *b"hello\0";
+    let mut output = MaybeUninit::<Token>::uninit();
+    // SAFETY: NewChineseTokenizer rule 1: allocator callbacks and default configuration
+    // are initialized. RSTokenizer rules 1–5: the owner is exclusive and the terminated
+    // text, list, and output are live, aligned and disjoint. Rule 6: Free consumes the owner.
+    unsafe {
+        let owner = NewChineseTokenizer(ptr::null_mut(), Arc::as_ptr(&words).cast_mut(), 0);
+        assert_eq!(Arc::strong_count(&words), 1);
+        ((*owner).Start.unwrap())(owner, text.as_mut_ptr().cast(), text.len() - 1, 0);
+        assert_eq!(((*owner).Next.unwrap())(owner, output.as_mut_ptr()), 1);
+        ((*owner).Free.unwrap())(owner);
+    }
 }
 
 // The tokenizer pool executes C code that Miri cannot interpret.
