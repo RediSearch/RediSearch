@@ -177,6 +177,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "byte_offsets"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "thin_vec",
+ "thiserror",
+ "varint",
+ "workspace_hack",
+]
+
+[[package]]
+name = "byte_offsets_bencher"
+version = "0.0.1"
+dependencies = [
+ "byte_offsets",
+ "criterion",
+ "varint",
+ "workspace_hack",
+]
+
+[[package]]
+name = "byte_offsets_ffi"
+version = "0.0.1"
+dependencies = [
+ "byte_offsets",
+ "c_ffi_utils",
+ "cheadergen",
+ "redis-module",
+ "varint",
+ "workspace_hack",
+]
+
+[[package]]
 name = "bytecount"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1680,12 +1713,27 @@ dependencies = [
 name = "numeric_filter_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "criterion",
- "ffi",
  "numeric_filter",
+ "workspace_hack",
+]
+
+[[package]]
+name = "numeric_filter_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cheadergen",
+ "ffi",
+ "hidden_string",
+ "inverted_index",
+ "numeric_filter",
+ "numeric_filter_ffi",
+ "query_error",
+ "redis-module",
  "redis_mock",
  "redisearch_rs",
+ "rqe_core",
  "workspace_hack",
 ]
 
@@ -1746,6 +1794,7 @@ dependencies = [
  "rqe_iterator_type",
  "rqe_iterators",
  "rqe_iterators_test_utils",
+ "search_disk",
  "slots_tracker",
  "top_k",
  "workspace_hack",
@@ -2034,21 +2083,17 @@ dependencies = [
 name = "quantile"
 version = "0.0.1"
 dependencies = [
+ "criterion",
  "proptest",
  "rstest",
  "workspace_hack",
 ]
 
 [[package]]
-name = "quantile_bencher"
+name = "quantile_ffi"
 version = "0.0.1"
 dependencies = [
- "build_utils",
- "criterion",
- "ffi",
  "quantile",
- "redis_mock",
- "redisearch_rs",
  "workspace_hack",
 ]
 
@@ -2414,6 +2459,7 @@ name = "redisearch_rs"
 version = "0.0.1"
 dependencies = [
  "buffer",
+ "byte_offsets_ffi",
  "cndict_loader_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
@@ -2424,9 +2470,11 @@ dependencies = [
  "iterators_ffi",
  "language_ffi",
  "module_init_ffi",
+ "numeric_filter_ffi",
  "numeric_range_tree_ffi",
  "over_aligned_alloc",
  "phonetic_manager_ffi",
+ "quantile_ffi",
  "query_error_ffi",
  "query_eval_ffi",
  "query_term_ffi",
@@ -2805,6 +2853,7 @@ name = "rqe_wildcard"
 version = "0.0.1"
 dependencies = [
  "build_utils",
+ "byte_offsets_ffi",
  "cndict_loader_ffi",
  "criterion",
  "deleted_docs_ffi",
@@ -2818,9 +2867,11 @@ dependencies = [
  "language_ffi",
  "memchr",
  "module_init_ffi",
+ "numeric_filter_ffi",
  "numeric_range_tree_ffi",
  "phonetic_manager_ffi",
  "proptest",
+ "quantile_ffi",
  "query_error_ffi",
  "query_eval_ffi",
  "query_term_ffi",
@@ -3171,11 +3222,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slot_ranges_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "redis_mock",
+ "redisearch_rs",
+ "slots_tracker",
+ "workspace_hack",
+]
+
+[[package]]
 name = "slots_tracker"
 version = "0.0.1"
 dependencies = [
  "cheadergen",
+ "proptest",
  "workspace_hack",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4087,7 +4153,6 @@ dependencies = [
  "ffi",
  "index_result",
  "inverted_index",
- "ref_mode",
  "workspace_hack",
 ]
 

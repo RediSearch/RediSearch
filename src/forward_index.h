@@ -9,14 +9,13 @@
 #ifndef __FORWARD_INDEX_H__
 #define __FORWARD_INDEX_H__
 #include "redisearch.h"
+#include "inverted_index.h"
 #include "util/block_alloc.h"
 #include "util/khtable.h"
 #include "util/mempool.h"
 #include "varint_ffi.h"
 #include "tokenize.h"
 #include "document.h"
-
-typedef struct InvertedIndex InvertedIndex;
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,14 +63,14 @@ typedef struct ForwardIndex {
 
 typedef struct {
   const char *doc;
-  ByteOffsetWriter *allOffsets;
+  VarintVectorWriter *allOffsets;
   ForwardIndex *idx;
   t_fieldId fieldId;
   float fieldScore;
 } ForwardIndexTokenizerCtx;
 
 static inline void ForwardIndexTokenizerCtx_Init(ForwardIndexTokenizerCtx *ctx, ForwardIndex *idx,
-                                                 const char *doc, ByteOffsetWriter *vvw,
+                                                 const char *doc, VarintVectorWriter *vvw,
                                                  t_fieldId fieldId, float score) {
   ctx->idx = idx;
   ctx->fieldId = fieldId;

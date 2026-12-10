@@ -244,6 +244,7 @@ public:
             .numberOfMarkedDeleted = 0,
             .directHNSWInsertions = 0,
             .flatBufferSize = 0,
+            .memoryBreakdown = {},
         };
     }
 
