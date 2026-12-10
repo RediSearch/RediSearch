@@ -23,7 +23,7 @@ const REMOTE =
 
 const FEEDBACK = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state headRefOid url
+    state headRefOid url mergeable baseRefName
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
       nodes { id isResolved path line
       root: comments(first: 1) { nodes { databaseId } }
@@ -161,6 +161,20 @@ export function readFeedback(
       findings.push(finding('comment', key, title, trimComment(c.body), c.url));
     }
 
+  // GitHub reports UNKNOWN while it computes mergeability; only a known conflict is raised. As a
+  // CI finding it holds no admission, so the rebased stage can still publish, and it closes once
+  // the PR merges cleanly again.
+  if (pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING')
+    findings.push({
+      ...finding(
+        'ci',
+        `conflict:${stage}`,
+        `PR #${number} conflicts with ${pr.baseRefName}`,
+        `Rebase the stack onto ${pr.baseRefName}, resolve each conflict in the stage it belongs to, then claim the stages again from the first.`,
+        pr.url,
+      ),
+      revision: head ?? pr.headRefOid,
+    });
   if (stale) return { findings: [...findings, stale], pending: false };
 
   // The gate reports after the slowest check, so until then a failed check is reported at once

@@ -2,11 +2,10 @@ name: Common Flow for Unit Tests
 
 # Documentation: https://redislabs.atlassian.net/wiki/spaces/DX/pages/3967844669/RediSearch+CI+refactor
 #
-# Reusable workflow that runs the C/C++ unit tests and the Rust unit tests
-# against a pre-built RediSearch tree produced by `task-build.yml`. The build
-# artifact is downloaded into `bin/`, and the Rust nextest archive from the
-# companion `rust-tests-artifact-name` artifact. VecSim units do not use
-# those artifacts and run in `task-test-vecsim-unit.yml` instead.
+# Reusable workflow that runs the C/C++ unit tests against a pre-built
+# RediSearch tree produced by `task-build.yml`. The build artifact is downloaded
+# into `bin/`. The Rust tests run in `task-test-rust.yml` and the VecSim units in
+# `task-test-vecsim-unit.yml`; neither uses that artifact.
 
 on:
   workflow_call:
@@ -37,10 +36,6 @@ on:
         description: "If true, the workflow will terminate as soon as one test step fails."
       artifact-name:
         description: 'Workflow artifact name to download (produced by task-build.yml).'
-        type: string
-        required: true
-      rust-tests-artifact-name:
-        description: 'Rust nextest archive artifact name to download (task-build.yml rust-tests-artifact-name output).'
         type: string
         required: true
       # Resolved platform config — produced by task-get-config.yml at the
@@ -190,19 +185,11 @@ jobs:
           name: ${{ inputs.artifact-name }}
           # bin.tar.gz lands in the working directory.
 
-      - name: Download Rust test archive
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          # Uploaded separately by task-build.yml so flow-test jobs can skip it.
-          name: ${{ inputs.rust-tests-artifact-name }}
-          # nextest-archive.tar.zst lands in the working directory.
-
       - name: Unpack build artifact
         # Untar instead of relying on the artifact's zip layout so executable
-        # bits are preserved (the C/C++ test binaries need to run). The Rust
-        # nextest archive is left as-is — `cargo nextest run --archive-file`
-        # reads it directly. gzip rather than zstd so we don't need the zstd
-        # CLI to be present in the runner image.
+        # bits are preserved (the C/C++ test binaries need to run). gzip rather
+        # than zstd so we don't need the zstd CLI to be present in the runner
+        # image.
         run: |
           set -euo pipefail
           tar -xzf bin.tar.gz
@@ -211,8 +198,6 @@ jobs:
           du -sh bin
           echo "Restored test binaries:"
           find bin -type f -perm -u+x | grep -E '(rstest|test_|bench_)' | head -20 || true
-          test -s nextest-archive.tar.zst || { echo "nextest-archive.tar.zst missing"; exit 1; }
-          ls -lh nextest-archive.tar.zst
 
       - name: Verify test binaries present
         # A partial or corrupt artifact must not silently pass: sbin/unit-tests
@@ -266,23 +251,6 @@ jobs:
           SKIP_BUILD: 1
         run: make unit-tests
 
-      - name: Rust tests
-        # Runs the Rust tests from the nextest archive uploaded by task-build.
-        # No cargo compilation happens here. MIRI runs in task-build (sanitize
-        # variant only) since miri can't archive.
-        timeout-minutes: ${{ fromJSON(inputs.test-timeout) }}
-        id: rust_unit_tests
-        continue-on-error: ${{ !inputs.fail-fast }}
-        env:
-          SAN: ${{ inputs.san }}
-          COV: ${{ inputs.coverage && 1 || 0 }}
-          LOG: 1
-          CLEAR_LOGS: 0
-          ENABLE_ASSERT: 1
-          SKIP_BUILD: 1
-          RUST_TEST_ARCHIVE_PATH: ${{ github.workspace }}/nextest-archive.tar.zst
-        run: make rust-tests-from-archive
-
       - name: Decode C++ crash stack traces
         if: failure() || steps.c_unit_tests.outcome == 'failure'
         run: |
@@ -299,11 +267,7 @@ jobs:
           fi
 
       - name: Upload Test Logs (failure)
-        if: >
-          failure() || (
-            steps.rust_unit_tests.outcome == 'failure' ||
-            steps.c_unit_tests.outcome == 'failure'
-          )
+        if: failure() || steps.c_unit_tests.outcome == 'failure'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: Unit Test Logs ${{ steps.artifact-names.outputs.name }}
@@ -316,9 +280,7 @@ jobs:
       - name: Collect failed-test-only logs
         # Focused bundle for the PR triage workflow (it downloads
         # "Failed Test Logs *"). The C/C++ CTest summary logs (rstest*.log) are
-        # only meaningful when the C/C++ unit tests failed; a Rust-only failure
-        # leaves them reporting success, so gate strictly on a C/C++ failure
-        # (a Rust failure is surfaced from the job log by triage instead).
+        # only meaningful when the C/C++ unit tests failed.
         if: ${{ steps.c_unit_tests.outcome == 'failure' }}
         run: |
           set +e
@@ -342,14 +304,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Fail flow if tests failed
-        if: |
-          failure() || (
-            steps.rust_unit_tests.outcome == 'failure' ||
-            steps.c_unit_tests.outcome == 'failure'
-          )
+        if: failure() || steps.c_unit_tests.outcome == 'failure'
         run: |
           echo "C/C++ tests: ${{ steps.c_unit_tests.outcome }}"
-          echo "Rust tests: ${{ steps.rust_unit_tests.outcome }}"
           exit 1
 
       - name: Summarize branch coverage
@@ -357,8 +314,7 @@ jobs:
         run: |
           python3 .github/scripts/coverage_summary.py \
             --lcov "C unit" bin/unit.info \
-            --lcov "Rust module from C/C++ unit tests" bin/rust_module_unit.info \
-            --cobertura "Rust unit" bin/rust_cov.xml
+            --lcov "Rust module from C/C++ unit tests" bin/rust_module_unit.info
 
       - name: Import Codecov GPG public key
         if: inputs.coverage
@@ -367,7 +323,7 @@ jobs:
         if: inputs.coverage
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2 NOSONAR
         with:
-          files: bin/unit.info,bin/rust_cov.xml,bin/rust_module_unit.info
+          files: bin/unit.info,bin/rust_module_unit.info
           disable_search: true
           flags: unit
           fail_ci_if_error: ${{ env.IS_FORK_PR != 'true' }}

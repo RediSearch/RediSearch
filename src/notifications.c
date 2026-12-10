@@ -687,28 +687,14 @@ void ShutdownEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
 // stale latch for a successful hot restart and skip the on-disk index deletion.
 static bool g_hotRestartSave = false;
 
-// Delete every disk-backed index's on-disk database on a normal shutdown.
-//
-// Why an *explicit* close (and not just a mark) is required here:
-//
-// The actual file deletion lives in the Rust side, in the database's Drop.
-// The catch is *ownership*: the Rust index handle is owned by
-// the C IndexSpec as a raw pointer (sp->diskSpec, a Box::into_raw), and the
-// ONLY thing that ever drops that Box is SearchDisk_CloseIndex.
-//
-// The teardown runs in three steps, waiting out any in-flight disk GC run in the
-// middle. This close force-drops the Box directly, bypassing the StrongRef refcount
-// that normally serialises a background GC cycle against the close (on FT.DROPINDEX
-// the StrongRef destructor defers the close until periodicCb releases its ref).
-// Without the wait, a GC compaction cycle still running run_gc against a spec we
-// drop here dereferences a freed database -> SIGSEGV (see
-// docs/design/gc-shutdown-teardown-race-crash.md).
+// Retire disk indexes on a normal shutdown. Existing StrongRefs keep their
+// storage alive until the last query or background job releases the spec.
 static void DeleteDiskIndexesOnShutdown(RedisModuleCtx *ctx) {
   if (!specDict_g) {
     return;
   }
 
-  // Pass 1: main-thread teardown + mark for deletion on every disk spec.
+  // Mark before waiting for GC so compactions are cancelled first.
   // SearchDisk_MarkIndexForDeletion also disable_compactions(), which cancels the
   // in-flight GC cycle (the GC pool has a single thread) so the wait below returns
   // promptly instead of sitting through a full compaction.
@@ -718,30 +704,17 @@ static void DeleteDiskIndexesOnShutdown(RedisModuleCtx *ctx) {
     StrongRef spec_ref = dictGetRef(entry);
     IndexSpec *sp = StrongRef_Get(spec_ref);
     if (sp && sp->diskSpec) {
-      // Main-thread teardown must always precede close (see SearchDisk_CloseIndex docs).
-      SearchDisk_CloseIndexOnMainThread(ctx, sp);
       SearchDisk_MarkIndexForDeletion(sp->diskSpec);
     }
   }
   dictReleaseIterator(iter);
 
-  // Take the run lock and disable disk GC, waiting out any in-flight run: after this
-  // no run is executing and none will start.
   DiskGC_LockRunsAndDisable();
-
-  // Pass 2: drop each Rust handle — closes SpeedB and deletes the marked files.
-  iter = dictGetIterator(specDict_g);
-  while ((entry = dictNext(iter))) {
-    StrongRef spec_ref = dictGetRef(entry);
-    IndexSpec *sp = StrongRef_Get(spec_ref);
-    if (sp && sp->diskSpec) {
-      SearchDisk_CloseIndex(sp->diskSpec);
-      sp->diskSpec = NULL;
-    }
-  }
-  dictReleaseIterator(iter);
-
   DiskGC_UnlockRuns();
+
+  // The specs are already marked. Unlink through the normal teardown so queued
+  // jobs cannot promote them and active jobs keep their database until release.
+  Indexes_Free(ctx, specDict_g, false);
 
 #ifdef ENABLE_ASSERT
   SyncPoint_Wait(SYNC_POINT_AFTER_DISK_INDEX_CLOSE);

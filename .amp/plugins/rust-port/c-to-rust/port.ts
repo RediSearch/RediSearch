@@ -39,22 +39,76 @@ export interface PortPlan {
   replacedTests: { path: string; name: string; by: Pick<Test, 'path' | 'name'> }[];
 }
 
+/** A crate's root, before the first `src`, `tests` or `benches` directory Cargo looks for. */
+const CRATE_ROOT = /^(.*?\/)(?:src|tests|benches)\//;
+
 /**
- * Functions a C header declares: a name with a return type before it, either type words or a
- * macro call on the same line such as `arrayof(char**)`. Column-zero macro calls such as
- * `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs and static functions are skipped.
+ * The root directories of the pure crate the `rust` stage writes: the crates of the pure contract
+ * tests cited at it within its paths, however finely those paths divide the crate. Benchers and
+ * other crates it changes are not that crate.
  */
-export function headerFunctions(header: string): string[] {
+export function pureCrateDirs(
+  plan: Plan<PortPlan>,
+  rust: Stage,
+  layout: Pick<Layout, 'isPure'>,
+): string[] {
+  const paths = plan.stages[rust]?.paths ?? [];
+  const roots = (plan.contract ?? [])
+    .flatMap((c) => c?.tests ?? [])
+    .filter(
+      (t) =>
+        t?.stage === rust && layout.isPure(t.path ?? '') && !filesOutside([t.path], paths).length,
+    )
+    // A test outside Cargo's layout stands for the directory holding it.
+    .map((t) => CRATE_ROOT.exec(t.path)?.[1] ?? t.path.replace(/[^/]*$/, ''));
+  return [...new Set(roots)];
+}
+
+/**
+ * The prototypes in C code: a name with a return type before it, either type words or a macro
+ * call on the same line such as `arrayof(char**)`, and the code from its opening parenthesis.
+ * Column-zero macro calls such as `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs
+ * and static functions are skipped.
+ */
+function prototypes(text: string) {
   // Comments become blank space, keeping lines, so prose in them never reads as a prototype.
   // `extern` is dropped, so a variable typed by a macro call, `extern arrayof(int*) x;`, does
   // not read as a function named for its macro.
-  const code = header
+  const code = text
     .replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, ' '))
     .replace(/\/\/[^\n]*/g, '')
     .replace(/^extern\s+/gm, '');
   const pattern =
     /^(?!typedef\b|static\b|#|\/\/|\/?\*|\s)(?:\w+\([^()]*\)(?:[ \t]*|[ \t]*\n[ \t]+)|(?:[\w*]+[\s*]+)+)(\w+)\s*\(/gm;
-  return [...code.matchAll(pattern)].map((m) => m[1]);
+  return [...code.matchAll(pattern)].map((m) => ({
+    name: m[1],
+    rest: code.slice(m.index + m[0].length - 1),
+  }));
+}
+
+/** Functions a C header declares. */
+export const headerFunctions = (header: string): string[] => prototypes(header).map((p) => p.name);
+
+/**
+ * Functions a C source defines with external linkage: prototypes whose parameter list a body
+ * follows. A forward declaration of a function defined elsewhere is not one of them.
+ */
+export function sourceFunctions(source: string): string[] {
+  const defined = ({ rest }: { rest: string }) => {
+    let depth = 0;
+    for (const [i, c] of [...rest].entries()) {
+      depth += c === '(' ? 1 : c === ')' ? -1 : 0;
+      if (!depth) return /^\s*\{/.test(rest.slice(i + 1));
+    }
+    return false;
+  };
+  return [
+    ...new Set(
+      prototypes(source)
+        .filter(defined)
+        .map((p) => p.name),
+    ),
+  ];
 }
 
 /**
@@ -72,11 +126,11 @@ export function cTests(text: string): string[] {
 }
 
 /**
- * What a port's plan gets wrong: a module without sources and headers, symbols missing or
- * invented against the headers on the base branch, replaced tests the base branch lacks, outside
- * the swap's paths or covered by no cited test, contract behavior the pure crate does not
- * implement by the Rust stage, tests named for their artifact, filtered benchmarks, missing
- * Cargo tools, and paths spanning several crates.
+ * What a port's plan gets wrong: a module without sources, symbols missing or invented against
+ * its headers on the base branch, or its sources when it has no headers of its own, replaced
+ * tests the base branch lacks, outside the swap's paths or covered by no cited test, contract
+ * behavior the pure crate does not implement by the Rust stage, tests named for their artifact,
+ * filtered benchmarks, missing Cargo tools, and paths spanning several crates.
  */
 export async function checkPortPlan(
   plan: Plan<PortPlan>,
@@ -86,15 +140,21 @@ export async function checkPortPlan(
     vcs: Vcs;
     base: string;
     workspace: string;
-    layout: Pick<Layout, 'isPure'>;
+    layout: Pick<Layout, 'isPure' | 'isTest'>;
     recorded?: Plan<PortPlan>;
   },
 ): Promise<string[]> {
   const errors: string[] = [];
   const nonblank = (v: unknown) => typeof v === 'string' && v.trim();
-  if (!plan.module?.some((p) => p?.endsWith?.('.c')) || !plan.module.some((p) => p.endsWith('.h')))
-    errors.push('module needs the C files being ported: sources and headers');
-  if (!plan.symbols?.length) errors.push('symbols needs every function the headers declare');
+  // A module whose functions a shared header declares lists only its sources: the swap deletes
+  // the module, and the shared header stays.
+  if (
+    !Array.isArray(plan.module) ||
+    !plan.module.every(nonblank) ||
+    !plan.module.some((p) => p.endsWith('.c'))
+  )
+    errors.push('module needs the C files being ported: its sources and any headers of its own');
+  if (!plan.symbols?.length) errors.push('symbols needs every function the module declares');
   for (const [i, s] of (plan.symbols ?? []).entries())
     if (
       !nonblank(s?.c) ||
@@ -144,6 +204,24 @@ export async function checkPortPlan(
           'boundary, with the reason, only when the C ABI alone can observe it',
       );
   }
+  // The swap only exports the pure crate, so it may change that crate's tests and benches and
+  // nothing else of it. A plan already recorded so keeps its swap paths until it amends them.
+  const swapPaths = plan.stages[swap]?.paths ?? [];
+  const keptSwap = sameCrate && isDeepStrictEqual(o.recorded?.stages?.[swap]?.paths, swapPaths);
+  if (rust && !keptSwap) {
+    const crates = pureCrateDirs(plan, rust, o.layout);
+    for (const path of swapPaths) {
+      const dir = path.replace(/\/*$/, '/');
+      const crate = crates.find(
+        (c) => c.startsWith(dir) || (dir.startsWith(c) && !o.layout.isTest(dir)),
+      );
+      if (crate)
+        errors.push(
+          `${swap} paths include ${path}, in the pure crate ${crate} that ${rust} writes: ` +
+            `the ${swap} may change only its tests and benches; change the rest in ${rust}`,
+        );
+    }
+  }
   for (const t of cited.filter((t) => namedForArtifact(t.name)))
     errors.push(
       `${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`,
@@ -157,11 +235,15 @@ export async function checkPortPlan(
   if (errors.length) return errors;
 
   errors.push(...(await missingCargoTools(o.root, o.workspace)));
+  // Without headers of its own, the module's functions are those its sources define externally.
   const declared = new Set<string>();
-  for (const path of plan.module.filter((p) => p.endsWith('.h'))) {
-    const header = await o.vcs.readFileAt(o.base, path);
-    if (header === undefined) errors.push(`${path} is not on ${plan.baseBranch}`);
-    else for (const name of headerFunctions(header)) declared.add(name);
+  const headers = plan.module.filter((p) => p.endsWith('.h'));
+  for (const path of headers.length ? headers : plan.module.filter((p) => p.endsWith('.c'))) {
+    const text = await o.vcs.readFileAt(o.base, path);
+    if (text === undefined) errors.push(`${path} is not on ${plan.baseBranch}`);
+    else
+      for (const name of (headers.length ? headerFunctions : sourceFunctions)(text))
+        declared.add(name);
   }
   const mapped = new Set(plan.symbols.map((s) => s.c));
   const unmapped = [...declared].filter((name) => !mapped.has(name));
@@ -195,7 +277,8 @@ ${(plan.replacedTests ?? []).map((r) => `- \`${r.path}::${r.name}\`: by \`${r.by
 /**
  * What the swap leaves undone: a Rust replacement or generated export missing, a module file or
  * replaced test left, a C test deleted that the plan does not replace, an export no production
- * code calls, or Rust outside the FFI crate without a mutants check.
+ * code calls, production code of the pure crate the stage before it writes, or other Rust outside
+ * the FFI crate without a mutants check.
  * A C definition left elsewhere fails to link against the Rust export of its name. The candidate
  * is the clean checkout at `root`.
  */
@@ -206,6 +289,8 @@ export async function checkSwap(
     vcs: Vcs;
     plan: Plan<PortPlan>;
     stage: Stage;
+    /** The stage before the swap, which writes the pure crate. */
+    rust: Stage;
     candidate: string;
     files: FileChange[];
   },
@@ -213,8 +298,18 @@ export async function checkSwap(
   const problems: string[] = [];
   const tracked = await o.vcs.listFiles(o.candidate);
   const read = fileReader(o.root);
+  // The stage before the swap writes the pure crate, which reviewers of that PR expect to read in
+  // full; the swap only exports it, so it may change the crate's tests and benches alone.
+  const crates = pureCrateDirs(o.plan, o.rust, layout);
+  const changed = o.files.map((f) => f.path).filter((f) => !layout.isTest(f));
+  const misplaced = changed.filter((f) => crates.some((c) => f.startsWith(c)));
+  if (misplaced.length)
+    problems.push(
+      `${o.stage} changes the pure crate ${o.rust} writes (${misplaced.join(', ')}): move these ` +
+        `changes into the ${o.rust} commit, claim ${o.rust} again, then rebase ${o.stage} onto it`,
+    );
   // Exports are not mutation candidates, but other Rust the swap adds is.
-  const pure = o.files.map((f) => f.path).filter((f) => layout.isPure(f) && !layout.isTest(f));
+  const pure = changed.filter((f) => layout.isPure(f) && !misplaced.includes(f));
   if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
     problems.push(
       `${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`,

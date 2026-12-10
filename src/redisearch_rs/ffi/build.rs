@@ -183,6 +183,17 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "src/byte_offsets.h",
+        fns: &[
+            "LoadByteOffsets",
+            "RSByteOffsets_Free",
+            "RSByteOffset_Iterate",
+            "RSByteOffsetIterator_Next",
+        ],
+        types: &["RSByteOffsetIterator"],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/config.h",
         fns: &[],
         types: &[],
@@ -277,7 +288,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/numeric_filter.h",
-        fns: &["NewNumericFilter", "NumericFilter_Free"],
+        fns: &["NewNumericFilter", "NumericFilter_Free", "parseDoubleRange"],
         types: &[],
         vars: &[],
     },
@@ -597,6 +608,12 @@ const HEADERS: &[HeaderAllowlist] = &[
         ],
         types: &["dictType"],
         vars: &["DICT_OK", "dictTypeHeapHiddenStrings"],
+    },
+    HeaderAllowlist {
+        path: "src/util/quantile.h",
+        fns: &["NewQuantileStream", "QS_Insert", "QS_Query", "QS_Free"],
+        types: &["QuantStream"],
+        vars: &[],
     },
     HeaderAllowlist {
         path: "src/util/references.h",

@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "build_utils",
+    "byte_offsets",
+    "byte_offsets_bencher",
     "c_entrypoint/*",
     "c_wrappers/*",
     "cndict_loader",
@@ -21,12 +23,16 @@ members = [
     "language",
     "nul_terminated_bytes",
     "over_aligned_alloc",
+    "numeric_filter",
+    "numeric_filter_bencher",
     "numeric_range_tree",
     "phonetic_manager",
     "phonetic_manager_bencher",
     "sparse_vector_index",
     "thin_vec",
     "qint",
+    "quantile",
+    "quantile_bencher",
     "query_error",
     "query_flags",
     "query_term",
@@ -134,6 +140,7 @@ publish = false
 [workspace.dependencies]
 buffer = { path = "./c_wrappers/buffer" }
 build_utils = { path = "./build_utils" }
+byte_offsets = { path = "./byte_offsets" }
 c_ffi_utils = { path = "./c_entrypoint/c_ffi_utils" }
 c_trie = { path = "./c_wrappers/c_trie" }
 cndict_loader = { path = "./cndict_loader" }
@@ -161,12 +168,14 @@ inverted_index = { path = "./inverted_index" }
 language = { path = "./language" }
 nul_terminated_bytes = { path = "./nul_terminated_bytes" }
 over_aligned_alloc = { path = "./over_aligned_alloc" }
+numeric_filter = { path = "./numeric_filter" }
 numeric_range_tree = { path = "./numeric_range_tree" }
 numeric_score_source = { path = "./numeric_score_source" }
 phonetic_manager = { path = "./phonetic_manager" }
 sparse_vector_index = { path = "./sparse_vector_index" }
 redis_reply = { path = "./redis_reply" }
 qint = { path = "./qint" }
+quantile = { path = "./quantile" }
 query = { path = "./c_wrappers/query" }
 query_error = { path = "./query_error" }
 query_eval = { path = "./query_eval" }

@@ -814,6 +814,24 @@ static int set_gc_threads(const char *name, long long val, void *privdata,
   return rc;
 }
 
+// Redis calls this on CONFIG SET only, after the set callback, and restores the previous value
+// when it fails.
+static int apply_disk_cache_limit_percentage(RedisModuleCtx *ctx, void *privdata,
+                                             RedisModuleString **err) {
+  REDISMODULE_NOT_USED(ctx);
+  REDISMODULE_NOT_USED(privdata);
+  if (!SearchDisk_IsInitialized()) {
+    return REDISMODULE_OK;
+  }
+  const char *reason = NULL;
+  if (!SearchDisk_UpdateCacheLimitPercentage(&reason)) {
+    *err = RedisModule_CreateStringPrintf(NULL, "Cannot set search-disk-cache-limit-percentage: %s",
+                                          reason);
+    return REDISMODULE_ERR;
+  }
+  return REDISMODULE_OK;
+}
+
 // Shared by search-min-operation-workers and search-min-maintenance-workers.
 static int set_min_workers(const char *name,
                       long long val, void *privdata, RedisModuleString **err) {
@@ -2838,9 +2856,9 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-disk-cache-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
+      REDISMODULE_CONFIG_UNPREFIXED,
       DISK_MAX_MEMORY_PERCENTAGE_MIN, DISK_MAX_MEMORY_PERCENTAGE_MAX, get_uint8_numeric_config,
-      set_uint8_numeric_config, NULL,
+      set_uint8_numeric_config, apply_disk_cache_limit_percentage,
       (void *)&(RSGlobalConfig.diskMaxMemoryPercentage)
     )
   )
@@ -2848,7 +2866,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-disk-sst-reader-pool-size", DEFAULT_DISK_SST_READER_POOL_SIZE,
-      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
+      REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED,
       DISK_SST_READER_POOL_SIZE_MIN, DISK_SST_READER_POOL_SIZE_MAX, get_int_numeric_config,
       set_int_numeric_config, NULL,
       (void *)&(RSGlobalConfig.diskSstReaderPoolSize)

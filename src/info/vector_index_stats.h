@@ -14,12 +14,14 @@
 #endif
 
 #include <string.h>
+#include "vecsim/vec_sim_common.h"
 
 typedef struct VectorIndexStats {
   size_t memory;
   size_t marked_deleted;
   size_t direct_hnsw_insertions;  // Vectors inserted directly to HNSW (bypassing flat buffer)
   size_t flat_buffer_size;        // Current flat buffer size (tiered indexes only)
+  VecSimMemoryBreakdown ram;
 } VectorIndexStats;
 
 typedef void (*VectorIndexStats_Setter)(VectorIndexStats*, size_t);

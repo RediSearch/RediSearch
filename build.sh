@@ -58,7 +58,13 @@ RUST_TOOLCHAIN_MODIFIER="" # Rust toolchain to use (e.g., +nightly)
 
 # Rust code is built first, so exclude benchmarking crates that link C code,
 # since the static libraries they depend on haven't been built yet.
-EXCLUDE_RUST_BENCHING_CRATES_LINKING_C="--exclude cndict_loader_bencher --exclude inverted_index_bencher --exclude numeric_score_source_bencher --exclude phonetic_manager_bencher --exclude rqe_iterators_bencher --exclude iterators_ffi --exclude stemmer_bencher --exclude tokenize_bencher --exclude top_k_bencher --exclude trie_bencher --exclude triemap_ffi --exclude ttl_table_bencher --exclude vector_score_source_bencher"
+# Every `*_bencher` crate is excluded, whether or not it links C, so that adding
+# a bencher crate doesn't require editing this list. The Makefile's
+# `get_rust_exclude_crates` applies the same rule.
+EXCLUDE_RUST_BENCHING_CRATES_LINKING_C="--exclude iterators_ffi --exclude triemap_ffi"
+for bencher_dir in "$ROOT"/src/redisearch_rs/*_bencher/; do
+  EXCLUDE_RUST_BENCHING_CRATES_LINKING_C+=" --exclude $(basename "$bencher_dir")"
+done
 
 # Retrieve our pinned nightly version.
 NIGHTLY_VERSION=$(cat ${ROOT}/.rust-nightly)
