@@ -22,6 +22,12 @@ FRISO_API int utf8_next_word(
 {
     if ( *idx >= task->length ) return 0;
 
+    // A partial character cannot be decoded or advanced as a complete character.
+    if (get_utf8_bytes(task->text[*idx]) > task->length - *idx) {
+        *idx = task->length;
+        return 0;
+    }
+
     // Get the number of bytes the current Unicode character occupies in UTF-8
     task->unicode = get_utf8_unicode(task->text + (*idx));
     if (task->unicode >= Cn_T2S_MinChr && task->unicode <= Cn_T2S_MaxChr) {
@@ -81,7 +87,7 @@ FRISO_API int get_utf8_bytes( char value )
 /*
  * get the unicode serial of a utf-8 char.
  * 
- * @param  ch
+ * @param  ch  pointer into a NUL-terminated byte string
  * @return int.
  */
 FRISO_API int get_utf8_unicode( const fstring ch ) 
@@ -97,6 +103,7 @@ FRISO_API int get_utf8_unicode( const fstring ch )
     case 2:
         b1 = *ch;
         b2 = *(ch + 1);
+        if (b2 == '\0') break;
 
         *bit         = (b1 << 6) + (b2 & 0x3F);
         *(bit+1)     = (b1 >> 2) & 0x07;
@@ -104,7 +111,9 @@ FRISO_API int get_utf8_unicode( const fstring ch )
     case 3:
         b1 = *ch;
         b2 = *(ch + 1);
+        if (b2 == '\0') break;
         b3 = *(ch + 2);
+        if (b3 == '\0') break;
 
         *bit        = (b2 << 6) + (b3 & 0x3F);
         *(bit+1)    = (b1 << 4) + ((b2 >> 2) & 0x0F);

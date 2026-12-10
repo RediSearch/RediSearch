@@ -172,3 +172,28 @@ fn keeps_mixed_letter_digit_terms_unsplit() {
     assert_eq!(source.word(), b"qq2013");
     assert!(source.next().is_none());
 }
+
+#[test]
+fn ignores_incomplete_utf8_at_the_end_of_input() {
+    init_redis();
+    let mut task = friso::Task::new(None);
+    for character in ['é', '猫', '🐈'] {
+        let mut buffer = [0; 4];
+        let encoded = character.encode_utf8(&mut buffer).as_bytes();
+        for tail in 1..encoded.len() {
+            let input = CString::new([b"hello ", &encoded[..tail]].concat()).unwrap();
+            // SAFETY: 1. The CString remains initialized and unchanged during this scan.
+            unsafe { task.bind(input.as_ptr().cast_mut()) };
+            // SAFETY: 1. The CString remains live through the source borrow.
+            let mut source = unsafe { task.source() };
+            assert_eq!(source.next().unwrap().raw, 0..5, "{character}: {tail}");
+            assert_eq!(source.word(), b"hello");
+            assert!(source.next().is_none(), "{character}: {tail}");
+            assert_eq!(
+                source.advance(0),
+                input.as_bytes().len(),
+                "{character}: {tail}"
+            );
+        }
+    }
+}
