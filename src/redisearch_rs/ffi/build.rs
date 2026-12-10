@@ -351,9 +351,9 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/redisearch.h",
-        fns: &["RSIndexResult_IterateOffsets"],
+        fns: &[],
         types: &["RSToken"],
-        vars: &["BAD_POINTER_ADDR", "RS_OFFSETVECTOR_EOF"],
+        vars: &["BAD_POINTER_ADDR"],
     },
     HeaderAllowlist {
         path: "src/doc_id_meta.h",
@@ -681,6 +681,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `DocumentType` is used as a bitfield in `RSDocumentMetadata`
     // (src/redisearch.h) — the full enum definition is required.
     "document_rs.h",
+    // `redisearch.h` exposes the offset iterator's callback layout to C callers.
+    "offset_vector_ffi.h",
     // `FieldExpirationPredicate` is taken by value in TTL table function
     // signatures (src/ttl_table.h).
     "field.h",

@@ -65,32 +65,6 @@ static RSQueryTerm *makeTestQueryTerm() {
   return NewQueryTerm(&tok, 1);
 }
 
-TEST_F(IndexTest, testVarint) {
-  VarintVectorWriter *vw = NewVarintVectorWriter(8);
-  uint32_t expected[5] = {10, 1000, 1020, 10000, 10020};
-  for (int i = 0; i < 5; i++) {
-    VVW_Write(vw, expected[i]);
-  }
-
-  // VVW_Write(vw, 100);
-  VVW_Truncate(vw);
-
-  const RSOffsetSlice vec = {
-      .data = const_cast<uint8_t*>(VVW_GetByteData(vw)),
-      .len = static_cast<uint32_t>(VVW_GetByteLength(vw)),
-  };
-  RSOffsetIterator it = RSOffsetVector_Iterate(&vec, NULL);
-  int x = 0;
-  uint32_t n = 0;
-  while (RS_OFFSETVECTOR_EOF != (n = it.Next(it.ctx, NULL))) {
-    auto curexp = expected[x++];
-    ASSERT_EQ(curexp, n) << "Wrong number decoded";
-    // printf("%d %d\n", x, n);
-  }
-  it.Free(it.ctx);
-  VVW_Free(vw);
-}
-
 class IndexFlagsTest : public testing::TestWithParam<int> {};
 
 TEST_P(IndexFlagsTest, testRWFlags) {
