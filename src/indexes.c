@@ -19,7 +19,6 @@
 // scanner only reads specDict_g as a data dependency; it never calls back here.
 
 #include <errno.h>
-#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -483,8 +482,8 @@ int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when __attribute_
 
   const uint64_t caps = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
   if (caps & ~REQCAPS_KNOWN) {
-    RedisModule_LogIOError(rdb, "warning",
-                           "RDB Load: snapshot needs unknown capabilities 0x%" PRIx64,
+    // ~REQCAPS_KNOWN is unsigned long long, so the expression is too.
+    RedisModule_LogIOError(rdb, "warning", "RDB Load: snapshot needs unknown capabilities 0x%llx",
                            caps & ~REQCAPS_KNOWN);
     return REDISMODULE_ERR;
   }
