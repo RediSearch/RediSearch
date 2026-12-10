@@ -416,7 +416,9 @@ extern "C" fn read_with_threshold<'index, I: RQEIterator<'index> + 'index>(
     // for.
     let outcome = match MinCompetitiveScore::new(min_competitive_score) {
         Some(min_competitive_score) => {
-            // SAFETY: C passes the query's own limits, which outlive the read, or null.
+            // SAFETY: 1. of `from_limits`: C passes null or the query's own limits, which stay
+            // valid for this read (1. of `TimeoutContextRequest::new`), and which C writes only
+            // between execution cycles (2.) or atomically (3.). `timeout` ends with the read.
             let mut timeout = unsafe {
                 AnyTimeoutContext::from_limits(limits, THRESHOLDED_READ_TIMEOUT_GRANULARITY)
             };
