@@ -43,7 +43,6 @@
 #include "result_processor.h"
 #include "result_processor_ffi.h"
 #include "search_options.h"
-#include "slot_ranges.h"
 #include "slots_tracker_ffi.h"
 #include "util/arr/arr.h"
 

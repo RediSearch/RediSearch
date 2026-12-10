@@ -13,7 +13,7 @@
 #include "indexes.h"
 #include "rmalloc.h"
 #include "search_disk.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 
 #include <stdatomic.h>
 

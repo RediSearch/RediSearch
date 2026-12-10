@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "rmalloc.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "redismock/redismock.h"
 #include "redismock/internal.h"
 

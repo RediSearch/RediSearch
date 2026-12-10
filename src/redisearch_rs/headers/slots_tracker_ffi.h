@@ -29,9 +29,72 @@ typedef struct OptionSlotTrackerVersion {
   uint32_t version;
 } OptionSlotTrackerVersion;
 
+/**
+ * Internal argument carrying the coordinator's requested slots.
+ */
+#define SLOTS_STR "_SLOTS_INFO"
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * Returns an independent native array owned by C and freed with `rm_free`.
+ *
+ * # Safety
+ *
+ * 1. `src` must point to an aligned, initialized [`SlotRangeArray`] with a nonnegative count.
+ * 2. Its header and trailing ranges must be [valid] for reads and remain immutable during this call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct RedisModuleSlotRangeArray *SlotRangeArray_Clone(const struct RedisModuleSlotRangeArray *src);
+
+/**
+ * Returns whether any range includes `slot`, including either endpoint.
+ *
+ * # Safety
+ *
+ * 1. `slot_ranges` must point to an aligned, initialized [`SlotRangeArray`] with a nonnegative count.
+ * 2. Its header and trailing ranges must be [valid] for reads and remain immutable during this call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool SlotRangeArray_ContainsSlot(const struct RedisModuleSlotRangeArray *slot_ranges, uint16_t slot);
+
+/**
+ * Returns the native and serialized size of an array with `num_ranges` ranges.
+ */
+size_t SlotRangeArray_SizeOf(uint32_t num_ranges);
+
+/**
+ * Returns an independent native array owned by C and freed with `rm_free`, or null on malformed input.
+ *
+ * Serialized bytes need no native alignment. A null `buf` with zero `buf_len` is accepted.
+ *
+ * # Safety
+ *
+ * 1. For a nonzero `buf_len`, `buf` must be non-null and [valid] for reads of `buf_len` initialized
+ *    bytes in one allocation, remain immutable during this call, and `buf_len` must not exceed
+ *    [`isize::MAX`].
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct RedisModuleSlotRangeArray *SlotRangesArray_Deserialize(const char *buf, size_t buf_len);
+
+/**
+ * Returns an independent little-endian byte buffer owned by C and freed with `rm_free`.
+ *
+ * Its length is [`SlotRangeArray_SizeOf`] applied to the source count.
+ *
+ * # Safety
+ *
+ * 1. `slot_range_array` must point to an aligned, initialized [`SlotRangeArray`] with a nonnegative count.
+ * 2. Its header and trailing ranges must be [valid] for reads and remain immutable during this call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+char *SlotRangesArray_Serialize(const struct RedisModuleSlotRangeArray *slot_range_array);
 
 /**
  * Checks if all requested slots are available and returns version information.

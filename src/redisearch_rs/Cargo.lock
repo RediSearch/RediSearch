@@ -3225,11 +3225,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slot_ranges_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "criterion",
- "ffi",
- "redis_mock",
- "redisearch_rs",
  "slots_tracker",
  "workspace_hack",
 ]
@@ -3248,6 +3244,7 @@ dependencies = [
 name = "slots_tracker_ffi"
 version = "0.0.1"
 dependencies = [
+ "cheadergen",
  "slots_tracker",
  "workspace_hack",
 ]

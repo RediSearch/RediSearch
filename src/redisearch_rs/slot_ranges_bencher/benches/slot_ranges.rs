@@ -25,30 +25,7 @@ use slots_tracker::{
     SlotRange,
     slot_ranges::{contains_slot, deserialize, serialize},
 };
-use std::{ffi::c_void, hint::black_box, ptr::NonNull};
-
-extern crate redisearch_rs;
-redis_mock::mock_or_stub_missing_redis_c_symbols!();
-
-/// Owns a result allocated through the C baseline's mocked Redis allocator.
-struct CAllocation(NonNull<c_void>);
-
-impl CAllocation {
-    /// Takes ownership of a non-null result, mapping a decode failure to [`None`].
-    ///
-    /// # Safety
-    ///
-    /// 1. A non-null `pointer` must be a live, exclusively owned allocation from the mocked Redis allocator.
-    unsafe fn from_raw(pointer: *mut c_void) -> Option<Self> {
-        NonNull::new(pointer).map(Self)
-    }
-}
-
-impl Drop for CAllocation {
-    fn drop(&mut self) {
-        redis_mock::allocator::free_shim(self.0.as_ptr());
-    }
-}
+use std::hint::black_box;
 
 fn slot_ranges(c: &mut Criterion) {
     for count in [0_u16, 1, 16, 256] {
@@ -59,43 +36,11 @@ fn slot_ranges(c: &mut Criterion) {
             })
             .collect();
         let bytes = serialize(&ranges);
-        let mut native = vec![u32::from(count)];
-        native.extend(ranges.iter().map(|r| {
-            let [a, b] = r.start.to_ne_bytes();
-            let [c, d] = r.end.to_ne_bytes();
-            u32::from_ne_bytes([a, b, c, d])
-        }));
-        let aligned_bytes: Vec<_> = bytes
-            .chunks_exact(4)
-            .map(|word| u32::from_ne_bytes(word.try_into().expect("encoded words have four bytes")))
-            .collect();
-        let source = native.as_ptr();
         let mut group = c.benchmark_group(format!("serialize/{count}"));
-        group.bench_function("c", |b| {
-            b.iter(|| {
-                // SAFETY: `native` is aligned and contains its count followed by initialized endpoint pairs.
-                let pointer = unsafe { ffi::SlotRangesArray_Serialize(black_box(source.cast())) };
-                // SAFETY: 1. The C call returned a fresh allocation through the mocked Redis allocator.
-                unsafe { CAllocation::from_raw(pointer.cast()) }.expect("C serialization allocates")
-            })
-        });
         group.bench_function("rust", |b| b.iter(|| serialize(black_box(&ranges))));
         group.finish();
 
         let mut group = c.benchmark_group(format!("deserialize/{count}"));
-        group.bench_function("c", |b| {
-            b.iter(|| {
-                // SAFETY: `aligned_bytes` stores the encoded bytes in aligned u32 words and remains live.
-                let pointer = unsafe {
-                    ffi::SlotRangesArray_Deserialize(
-                        black_box(aligned_bytes.as_ptr().cast()),
-                        black_box(bytes.len()),
-                    )
-                };
-                // SAFETY: 1. A non-null result is a fresh allocation through the mocked Redis allocator.
-                unsafe { CAllocation::from_raw(pointer.cast()) }.expect("valid encoded ranges")
-            })
-        });
         group.bench_function("rust", |b| {
             b.iter(|| {
                 deserialize(black_box(&bytes))
@@ -110,14 +55,6 @@ fn slot_ranges(c: &mut Criterion) {
             ("miss", u16::MAX),
         ] {
             let mut group = c.benchmark_group(format!("contains/{name}/{count}"));
-            group.bench_function("c", |b| {
-                b.iter(|| {
-                    // SAFETY: `native` remains an aligned initialized array for the whole benchmark.
-                    unsafe {
-                        ffi::SlotRangeArray_ContainsSlot(black_box(source.cast()), black_box(slot))
-                    }
-                })
-            });
             group.bench_function("rust", |b| {
                 b.iter(|| contains_slot(black_box(&ranges), black_box(slot)))
             });

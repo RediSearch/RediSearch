@@ -60,7 +60,6 @@
 #include "search_disk_api.h"
 #include "search_result_rs.h"
 #include "shard_window_ratio.h"
-#include "slot_ranges.h"
 #include "slots_tracker_ffi.h"
 #include "spec.h"
 #include "util/dict/dict.h"

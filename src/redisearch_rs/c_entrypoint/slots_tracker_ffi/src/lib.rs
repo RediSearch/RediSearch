@@ -21,6 +21,13 @@
 //! as a u32. These are currently wrapped in the C ASM API header
 //! for atomic management on the C side.
 
+mod slot_ranges;
+
+pub use slot_ranges::{
+    SLOTS_STR, SlotRangeArray_Clone, SlotRangeArray_ContainsSlot, SlotRangeArray_SizeOf,
+    SlotRangesArray_Deserialize, SlotRangesArray_Serialize,
+};
+
 use slots_tracker::{SlotRange, SlotRangeArray, SlotsTracker, Version};
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -124,7 +131,20 @@ where
     TRACKER.with_borrow_mut(f)
 }
 
-/// Converts a C SlotRangeArray pointer to a core library SlotRange slice.
+/// Checks the locally verifiable preconditions of a raw slice.
+#[track_caller]
+fn debug_assert_slice_metadata<T>(pointer: *const T, len: usize) {
+    debug_assert!(!pointer.is_null(), "slice pointer is null");
+    debug_assert!(pointer.is_aligned(), "slice pointer is unaligned");
+    debug_assert!(
+        size_of::<T>()
+            .checked_mul(len)
+            .is_some_and(|bytes| bytes <= isize::MAX as usize),
+        "slice size exceeds isize::MAX"
+    );
+}
+
+/// Borrows a native [`SlotRangeArray`]'s trailing ranges.
 ///
 /// # Panics
 ///
@@ -132,22 +152,21 @@ where
 ///
 /// # Safety
 ///
-/// The caller must ensure the pointer is valid and points to a properly initialized
-/// SlotRangeArray with at least `num_ranges` elements in the flexible array.
-unsafe fn parse_slot_ranges<'a>(ranges: *const SlotRangeArray) -> &'a [SlotRange] {
-    debug_assert!(!ranges.is_null(), "SlotRangeArray pointer is null");
-
-    // SAFETY: Caller guarantees valid pointer
-    let ranges = unsafe { &*ranges };
-
-    assert!(
-        ranges.num_ranges >= 0,
-        "num_ranges must be at least 0, got {}",
-        ranges.num_ranges
-    );
-
-    // SAFETY: Caller guarantees the flexible array has num_ranges elements
-    unsafe { std::slice::from_raw_parts(ranges.ranges.as_ptr(), ranges.num_ranges as usize) }
+/// 1. `ranges` must point to an aligned, initialized [`SlotRangeArray`] with a nonnegative count.
+/// 2. Its header and trailing ranges must be [valid] for reads and remain immutable for `'ranges`.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+unsafe fn parse_slot_ranges<'ranges>(ranges: *const SlotRangeArray) -> &'ranges [SlotRange] {
+    debug_assert_slice_metadata(ranges, 1);
+    // SAFETY: 1, 2. The caller supplies an initialized, aligned header valid for the returned borrow.
+    let header = unsafe { ranges.as_ref() }.expect("SlotRangeArray pointer is non-null");
+    let len = usize::try_from(header.num_ranges).expect("range count must be nonnegative");
+    // Derive the trailing pointer from the allocation, not the header's zero-length array reference.
+    // SAFETY: 1, 2. The allocation includes the initialized header and its trailing ranges.
+    let data = unsafe { ranges.add(1) }.cast::<SlotRange>();
+    debug_assert_slice_metadata(data, len);
+    // SAFETY: 1, 2. The trailing initialized ranges share the header's allocation and borrow lifetime.
+    unsafe { std::slice::from_raw_parts(data, len) }
 }
 
 // ============================================================================
@@ -331,41 +350,8 @@ pub unsafe extern "C" fn slots_tracker_has_fully_available_overlap(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn slots_tracker_get_local_slots() -> *mut SlotRangeArray {
     with_tracker(|tracker| {
-        let local = tracker.local_slot_ranges();
-        let num_ranges = local.len() as i32;
-
-        let layout = local_slots_array_layout(local.len());
-        // SAFETY: `layout` has a non-zero size (it includes the `num_ranges` header).
-        let array = unsafe { std::alloc::alloc(layout) }.cast::<SlotRangeArray>();
-        if array.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-
-        // SAFETY: `array` is a fresh, properly-aligned allocation for a SlotRangeArray
-        // header (per `layout`), so writing its `num_ranges` field is in bounds.
-        unsafe {
-            (*array).num_ranges = num_ranges;
-        }
-
-        // SAFETY: `&raw mut` only computes the address of the trailing flexible array; the
-        // deref of `array` is sound because it points to the live allocation above.
-        let ranges = unsafe { &raw mut (*array).ranges }.cast::<SlotRange>();
-
-        // SAFETY: the allocation has room for `local.len()` ranges right after the header
-        // (per `layout`), and `local` cannot overlap the freshly allocated `array`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(local.as_ptr(), ranges, local.len());
-        }
-        array
+        slot_ranges::into_slot_range_array(tracker.local_slot_ranges().iter().copied())
     })
-}
-
-/// Computes the allocation layout of a `SlotRangeArray` holding `num_ranges` ranges.
-fn local_slots_array_layout(num_ranges: usize) -> std::alloc::Layout {
-    let (layout, _) = std::alloc::Layout::new::<SlotRangeArray>()
-        .extend(std::alloc::Layout::array::<SlotRange>(num_ranges).expect("layout overflow"))
-        .expect("layout overflow");
-    layout.pad_to_align()
 }
 
 /// Checks if all requested slots are available and returns version information.
