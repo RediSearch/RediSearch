@@ -2,10 +2,10 @@
 
 ## Why
 
-The query engine on a disk index reads the document table for every matching candidate. Most of the metadata needed to check visibility and compute scores is small and fixed-size. The Redis key is variable-size, and many queries need it only after narrowing the result set. Counts can often finish without reading keys at all.
+A disk index may fetch the full document row for every candidate. Key-independent counts only need document visibility, and the complete row often contains a much larger key and additional metadata.
 
 ## What changes
 
-Propose a Flex-only option, `FT.CREATE ... DOCTABLE RAM_SLIM`, to keep a bounded, rebuildable copy of non-key document metadata in RAM. `DISK` is the default. The disk row continues to hold the complete metadata. A shard-wide byte cap also defaults to zero. If the cache is unavailable or exceeds the cap, the index uses the current disk read path.
+Add the Flex-only `FT.CREATE ... DOCTABLE RAM_SLIM` mode, with `DISK` as the default. The first phase caches presence, slot, and expiration for eligible counts. Complete rows stay in SpeedB. All opted-in indexes on a shard share a startup byte cap that defaults to zero. A cache miss reads the authoritative row, including immediately after SST reopen.
 
-This proposal covers the command, persistence, and query pipeline contract for review. See the [design](design.md) for the proposed API and correctness rules.
+The [design](design.md) covers the query eligibility, deployment, memory and persistence contracts. The [tasks](tasks.md) describe later key resolution and reclamation.
