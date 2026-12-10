@@ -96,13 +96,17 @@ impl BoundFold {
         self.folded = self.fold.apply(self.folded, bound);
     }
 
-    /// The bound on a composite of weight `weight` over the children added.
+    /// The bound on a composite of weight `weight` over the children added. Scaling a `0` fold
+    /// by an infinite weight, or an infinite one by `0`, yields `+∞` rather than NaN: no caller
+    /// may hold a NaN bound, since the result processor asserts that a kept document's bound
+    /// reaches the threshold.
     pub(crate) const fn bound(self, weight: f64) -> f64 {
-        match self.composition {
+        let bound = match self.composition {
             BoundComposition::WeightedSum => self.folded * weight,
             BoundComposition::DocumentScore => self.folded,
             BoundComposition::Conservative => self.folded * weight.max(1.0),
-        }
+        };
+        if bound.is_nan() { f64::INFINITY } else { bound }
     }
 }
 
