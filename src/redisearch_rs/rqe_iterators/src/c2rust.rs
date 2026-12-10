@@ -425,7 +425,8 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         let callback = unsafe { self.ReadWithThreshold.unwrap_unchecked() };
         // The header can front a Rust iterator, as a profiled root's does, which loops and must
         // see the same deadline.
-        // SAFETY: As in `read`; the limits outlive the read, or are null.
+        // SAFETY: As in `read`; the limits are null or come from a `RequestLimits`, valid while
+        // `timeout` is borrowed for this call by 1. of `RequestLimits::new`.
         let status = unsafe {
             callback(
                 self.header.as_ptr(),
