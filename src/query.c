@@ -32,7 +32,7 @@
 #include "extension.h"
 #include "hiredis/sds.h"
 #include "tag_index.h"
-#include "numeric_filter.h"
+#include "numeric_filter_ffi.h"
 #include "util/strconv.h"
 #include "rmutil/rm_assert.h"
 #include "query_internal.h"

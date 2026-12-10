@@ -47,7 +47,7 @@
 #include "hiredis/sds.h"
 #include "hybrid/hybrid_cursor_mappings.h"
 #include "language.h"
-#include "numeric_filter.h"
+#include "numeric_filter_ffi.h"
 #include "param.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_construction.h"
@@ -587,12 +587,11 @@ err:
 
 static int parseQueryLegacyArgs(ArgsCursor *ac, RSSearchOptions *options, bool *hasEmptyFilterValue, QueryError *status) {
   if (AC_AdvanceIfMatch(ac, "FILTER")) {
-    // Numeric filter
-    LegacyNumericFilter **curpp = array_ensure_tail(&options->legacy.filters, LegacyNumericFilter *);
-    *curpp = NumericFilter_LegacyParse(ac, hasEmptyFilterValue, status);
-    if (!*curpp) {
+    LegacyNumericFilter filter;
+    if (NumericFilter_LegacyParse(ac, hasEmptyFilterValue, status, &filter) != REDISMODULE_OK) {
       return ARG_ERROR;
     }
+    array_ensure_append_1(options->legacy.filters, filter);
   } else if (AC_AdvanceIfMatch(ac, "GEOFILTER")) {
     LegacyGeoFilter cur_gf;
     if (GeoFilter_LegacyParse(&cur_gf, ac, hasEmptyFilterValue, status) != REDISMODULE_OK) {
@@ -713,11 +712,6 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
-      // WITHOUTCOUNT enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
-      // on disk indexes (it relies on RAM-only structures). Reject rather than silently degrade.
-      if (!SearchDisk_MarkUnsupportedArgumentIfDiskEnabled("WITHOUTCOUNT", status)) {
-        return REDISMODULE_ERR;
-      }
       AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
       AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
@@ -1352,14 +1346,6 @@ int AREQ_Compile(AREQ *req, RedisModuleCtx *ctx, uint32_t offset, bool isDiskInd
       !(AREQ_RequestFlags(req) & (QEXEC_F_SEND_SCORES | QEXEC_F_SENDRAWIDS | QEXEC_F_SEND_PAYLOADS |
                                   QEXEC_F_SEND_SORTKEYS | QEXEC_F_REQUIRED_FIELDS));
 
-  // DIALECT 4 enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
-  // on disk.
-  if (isDiskIndex && req->base.reqConfig.dialectVersion >= 4) {
-    if (!SearchDisk_MarkUnsupportedArgumentIfDiskEnabled("DIALECT 4", status)) {
-      goto error;
-    }
-  }
-
   // Cap the per-query timeout to _MAX_FOREGROUND_TIMEOUT_LIMIT when workers
   // are disabled; the state flag drives the RESP3 MaxTimeoutCapped warning.
   if (RSConfig_CapQueryTimeoutToForegroundLimit(&req->base.limits.timeout.config.queryTimeoutMS)) {
@@ -1405,10 +1391,9 @@ static int applyGlobalFilters(RSSearchOptions *opts, QueryAST *ast, const RedisS
   /** The following blocks will set filter options on the entire query */
   if (opts->legacy.filters) {
     for (size_t ii = 0; ii < array_len(opts->legacy.filters); ++ii) {
-      LegacyNumericFilter *filter = opts->legacy.filters[ii];
+      LegacyNumericFilter *filter = &opts->legacy.filters[ii];
 
       const FieldSpec *fs = IndexSpec_GetField(sctx->spec, filter->field);
-      filter->base.fieldIndex = fs ? fs->index : RS_INVALID_FIELD_INDEX;
       if (!fs || !FIELD_IS(fs, INDEXFLD_T_NUMERIC)) {
         if (dialect != 1) {
           const HiddenString *fieldName = filter->field;
@@ -1425,15 +1410,10 @@ static int applyGlobalFilters(RSSearchOptions *opts, QueryAST *ast, const RedisS
           continue; // Keep the filter entry in the legacy filters array for AREQ_Free()
         }
       }
-      RS_ASSERT(filter->field);
-      // Need to free the hidden string since we pass the base pointer to the query AST
-      // And we are about to zero out the filter in the legacy filters
-      HiddenString_Free(filter->field, false);
-      filter->field = NULL;
-      QAST_GlobalFilterOptions legacyFilterOpts = {.numeric = &filter->base};
+      QAST_GlobalFilterOptions legacyFilterOpts = {
+        .numeric = LegacyNumericFilter_TakeNumeric(filter, fs->index)
+      };
       QAST_SetGlobalFilters(ast, &legacyFilterOpts);
-      opts->legacy.filters[ii] = NULL;  // so AREQ_Free() doesn't free the filters themselves, which
-                                        // are now owned by the query object
     }
   }
   if (opts->legacy.geo_filters) {
@@ -1884,10 +1864,7 @@ void AREQ_Free(AREQ *req) {
 
   if (req->searchopts.legacy.filters) {
     for (size_t ii = 0; ii < array_len(req->searchopts.legacy.filters); ++ii) {
-      LegacyNumericFilter *nf = req->searchopts.legacy.filters[ii];
-      if (nf) {
-        LegacyNumericFilter_Free(req->searchopts.legacy.filters[ii]);
-      }
+      LegacyNumericFilter_Free(&req->searchopts.legacy.filters[ii]);
     }
     array_free(req->searchopts.legacy.filters);
   }

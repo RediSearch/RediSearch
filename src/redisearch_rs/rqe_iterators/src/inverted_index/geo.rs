@@ -106,18 +106,13 @@ pub unsafe fn build_geo_numeric_filters<'index>(
         if range.min == range.max {
             continue;
         }
-        // SAFETY: FFI call; `gf` is a valid `GeoFilter` for the duration of this call.
-        let filt_ptr = unsafe {
-            ffi::NewNumericFilter(
-                range.min as f64,
-                range.max as f64,
-                true, // inclusiveMin
-                true, // inclusiveMax
-                true, // ascending
-                field_index,
-                (gf as *const GeoFilter).cast(),
-            )
-        } as *mut NumericFilter;
+        let filt_ptr = Box::into_raw(Box::new(NumericFilter {
+            min: range.min as f64,
+            max: range.max as f64,
+            field_index,
+            geo_filter: (&raw const *gf).cast(),
+            ..NumericFilter::default()
+        }));
         // SAFETY: numeric_filters is a valid array of [`geo::GEO_RANGE_COUNT`] elements;
         // `ii` is bounded by `ranges.iter()`, which has the same length.
         unsafe { (*numeric_filters)[ii] = filt_ptr };
@@ -130,12 +125,6 @@ pub unsafe fn build_geo_numeric_filters<'index>(
 /// Frees the per-range `numericFilters` array that [`build_geo_numeric_filters`]
 /// stored on a [`GeoFilter`], together with every non-null [`NumericFilter`] it
 /// owns.
-///
-/// This is the deallocation counterpart of [`build_geo_numeric_filters`] and
-/// must stay in lockstep with it. Each piece is reclaimed with the allocator
-/// that produced it: the array container with the Rust allocator (`Box::from_raw`
-/// undoing the `Box::into_raw`) and each entry with `NumericFilter_Free` (the C
-/// allocator `NewNumericFilter` used).
 ///
 /// Does nothing when `filters` is [`None`].
 ///
@@ -161,9 +150,8 @@ pub unsafe fn free_geo_numeric_filters(filters: Option<NonNull<*mut NumericFilte
     };
     for &filt_ptr in array.iter() {
         if !filt_ptr.is_null() {
-            // SAFETY: each non-null entry is a live `NumericFilter` from
-            // `NewNumericFilter`, owned by `gf` and freed here exactly once.
-            unsafe { ffi::NumericFilter_Free(filt_ptr.cast()) };
+            // SAFETY: The array exclusively owns each non-null Box pointer stored by the builder.
+            drop(unsafe { Box::from_raw(filt_ptr) });
         }
     }
     // Dropping `array` releases the container via the Rust allocator.
