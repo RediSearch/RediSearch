@@ -12,15 +12,8 @@ workspace = true
 name = "byte_offsets"
 harness = false
 
-[build-dependencies]
-build_utils.workspace = true
-
 [dependencies]
 byte_offsets.workspace = true
 criterion.workspace = true
-ffi.workspace = true
-libc.workspace = true
-redis_mock.workspace = true
-redisearch_rs = { workspace = true, features = ["mock_allocator"] }
 varint.workspace = true
 workspace_hack.workspace = true

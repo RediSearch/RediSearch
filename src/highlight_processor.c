@@ -16,7 +16,7 @@
 #include "value_ffi.h"
 #include "util/minmax.h"
 #include "toksep.h"
-#include "byte_offsets.h"
+#include "byte_offsets_ffi.h"
 #include "field_spec.h"
 #include "language.h"
 #include "redisearch.h"
