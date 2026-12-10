@@ -14,7 +14,7 @@
 
 ### Requirement: Enforce one local cache budget
 
-The backend SHALL bound the combined charged allocations of all opted-in indexes on each shard by Flex RAM outside the configured SpeedB budget. Selecting `RAM_SLIM` is the sole opt-in.
+The backend SHALL admit new cache allocations across all opted-in indexes on a shard only if the combined charged bytes fit within the configured Flex RAM less the configured SpeedB budget. A live reduction may leave previously admitted allocations above the new bound until released. Selecting `RAM_SLIM` is the sole opt-in.
 
 #### Scenario: Use disk when the cache is unavailable
 
@@ -28,12 +28,13 @@ The backend SHALL bound the combined charged allocations of all opted-in indexes
 
 #### Scenario: Report shard admission
 
-- **WHEN** Flex reports the Search disk memory budget
-- **THEN** `INFO SEARCH` reports the effective shard cap, charged allocations and admission denials
+- **WHEN** disk Search metrics are available on a Flex shard
+- **THEN** `INFO SEARCH` reports `search_disk_doc_metadata_cache_limit_bytes`, `search_disk_doc_metadata_cache_charged_bytes` and `search_disk_doc_metadata_cache_allocation_denials`
+- **AND** an attempted cache allocation with zero capacity increases denials and leaves the charged bytes at zero
 
 ### Requirement: Preserve document visibility
 
-For the original query view and visibility rules, a cache hit SHALL produce the same visibility decision as fetching the full metadata. A pipeline stage that needs full metadata SHALL receive it through the existing read path.
+For the original query view and visibility rules, a cache hit SHALL produce the same visibility decision as fetching the full metadata. Only a count consumer that needs the document ID alone may use a hit. A shard lookup requiring a routing or slot check that uses the Redis key SHALL use the existing full-row path, including ongoing Redis trimming and pending Search slot cleanup. A pipeline stage that needs full metadata SHALL receive it through that path.
 
 ### Requirement: Preserve the requested mode across persistence and replay
 
@@ -41,5 +42,5 @@ The index-spec encoding SHALL persist the requested mode. Index specs written be
 
 #### Scenario: Reopen an opted-in index with a different local cap
 
-- **WHEN** a primary or replica reopens an opted-in index on a shard with a different cap
-- **THEN** the index keeps the requested mode and serves the same results with the new shard's available cache capacity
+- **WHEN** an opted-in index with resident documents is reopened with the SpeedB budget set to 100 percent of the local Flex limit
+- **THEN** `FT.INFO` still reports `RAM_SLIM`, the reported cache limit and charged bytes are zero, and counts agree with the original shard
