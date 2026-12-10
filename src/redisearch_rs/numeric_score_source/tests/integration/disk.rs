@@ -435,3 +435,55 @@ fn successive_windows_tile_the_ranges() {
         assert_eq!(all, (0..10).collect::<Vec<_>>());
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "Too slow to run under miri")]
+fn filtered_retries_past_a_partially_covered_first_range_miss_and_repeat_nothing() {
+    let entries = shuffled_entries(1000);
+    // Every 25th doc: a 4% child, so a small first window takes several retries.
+    let child_ids: Vec<DocId> = (1..=1000).filter(|id| id % 25 == 0).collect();
+    // Each filter cuts the first bucket in sort order in half.
+    for filter in [
+        NumericFilter {
+            min: 4.5,
+            ..full_range(true)
+        },
+        NumericFilter {
+            max: 994.5,
+            ..full_range(false)
+        },
+    ] {
+        let in_range: Vec<(DocId, f64)> = entries
+            .iter()
+            .copied()
+            .filter(|&(_, value)| MockDiskRanges::admits(&filter, value))
+            .collect();
+        for limit in [5, 20] {
+            let (ranges, _) = MockDiskRanges::new(&entries, 10, filter);
+            let window = RangeWindow { offset: 0, limit };
+            let source = NumericScoreSource::filtered_over(
+                DiskRangeIndex::new(Box::new(ranges)),
+                window,
+                in_range.len(),
+            );
+            let k = 15;
+            let mut it = new_numeric_top_k_filtered(
+                source,
+                IdList::<true>::new(child_ids.clone()),
+                NonZeroUsize::new(k).unwrap(),
+            );
+
+            assert_eq!(
+                sorted_by_doc(drain(&mut it)),
+                sorted_by_doc(brute_force(
+                    &in_range,
+                    Some(&child_ids),
+                    k,
+                    filter.ascending
+                )),
+                "ascending: {}, limit: {limit}",
+                filter.ascending
+            );
+        }
+    }
+}
