@@ -1772,6 +1772,7 @@ dependencies = [
  "rqe_iterator_type",
  "rqe_iterators",
  "rqe_iterators_test_utils",
+ "search_disk",
  "slots_tracker",
  "top_k",
  "workspace_hack",

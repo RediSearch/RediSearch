@@ -714,11 +714,6 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       }
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
-      // WITHOUTCOUNT enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
-      // on disk indexes (it relies on RAM-only structures). Reject rather than silently degrade.
-      if (!SearchDisk_MarkUnsupportedArgumentIfDiskEnabled("WITHOUTCOUNT", status)) {
-        return REDISMODULE_ERR;
-      }
       AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
       if (IsAggregate(req)) {
         AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
@@ -1354,14 +1349,6 @@ int AREQ_Compile(AREQ *req, RedisModuleCtx *ctx, uint32_t offset, bool isDiskInd
       req->base.reqConfig.internalRespSchemaEnabled && IsInternal(req) && IsAggregate(req) &&
       !(AREQ_RequestFlags(req) & (QEXEC_F_SEND_SCORES | QEXEC_F_SENDRAWIDS | QEXEC_F_SEND_PAYLOADS |
                                   QEXEC_F_SEND_SORTKEYS | QEXEC_F_REQUIRED_FIELDS));
-
-  // DIALECT 4 enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
-  // on disk.
-  if (isDiskIndex && req->base.reqConfig.dialectVersion >= 4) {
-    if (!SearchDisk_MarkUnsupportedArgumentIfDiskEnabled("DIALECT 4", status)) {
-      goto error;
-    }
-  }
 
   // Cap the per-query timeout to _MAX_FOREGROUND_TIMEOUT_LIMIT when workers
   // are disabled; the state flag drives the RESP3 MaxTimeoutCapped warning.

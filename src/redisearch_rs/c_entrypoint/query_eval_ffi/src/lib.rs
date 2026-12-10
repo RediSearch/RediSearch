@@ -19,7 +19,7 @@ use ffi::{
 use inverted_index::NumericFilter;
 use query_error::{QueryErrorCode, opaque::OpaqueQueryError};
 use query_eval::{
-    Config, DocIdCoverage, IteratorOptimization, NumericSortBy, QueryEvalContext,
+    Config, DocIdCoverage, IteratorOptimization, NumericSortBy, OptimizeError, QueryEvalContext,
     QueryIteratorTree, QueryNodeMut, QueryNodeRef, Strategy, scorers::BuiltInScorer,
 };
 use rqe_iterators::IteratorsConfig;
@@ -275,7 +275,11 @@ pub unsafe extern "C" fn QueryIteratorTree_Optimize(
             // SAFETY: precondition 5.
             let status = unsafe { query_error::QueryError::from_opaque_mut_ptr(status.as_ptr()) }
                 .expect("status is non-null");
-            status.set_error(QueryErrorCode::Limit, &err.to_string());
+            let code = match err {
+                OptimizeError::HeapReserve => QueryErrorCode::Limit,
+                OptimizeError::DiskRanges(_) => QueryErrorCode::DiskIteratorCreation,
+            };
+            status.set_error(code, &err.to_string());
             false
         }
     }
