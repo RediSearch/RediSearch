@@ -26,6 +26,15 @@ The startup setting `search-disk-doc-metadata-max-bytes` SHALL cap the combined 
 - **WHEN** an index requests `RAM_SLIM`
 - **THEN** `FT.INFO` reports that requested mode with the index definition even when the effective read path is disk
 
+#### Scenario: Report shard admission
+
+- **WHEN** a positive local cap is configured
+- **THEN** `INFO SEARCH` reports the effective shard cap, charged allocations and admission denials
+
+### Requirement: Preserve document visibility
+
+For the original query view and visibility rules, a cache hit SHALL produce the same visibility decision as fetching the full metadata. A pipeline stage that needs full metadata SHALL receive it through the existing read path.
+
 ### Requirement: Preserve the requested mode across persistence and replay
 
 The index-spec encoding SHALL persist the requested mode. Index specs written before support for the option SHALL load as `DISK`. The local memory cap is deployment configuration. The cache contents are derived from the authoritative table.
