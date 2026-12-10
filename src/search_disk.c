@@ -84,20 +84,29 @@ static size_t SearchDisk_RegisteredIndexCount(void) {
   return SearchDisk_CountDiskIndexes(false);
 }
 
-static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, QueryError *status) {
+// Sets `*count` to the number of disk indexes whose write-buffer budgets fit the Search disk
+// maximum memory. Returns false, and sets nothing, if the memory configuration is invalid.
+static bool SearchDisk_MaxIndexCount(size_t *count) {
   const size_t percentage = RSGlobalConfig.diskMaxMemoryPercentage;
   if (diskMemoryLimitBytes == 0 || percentage == 0 || percentage > 100) {
+    return false;
+  }
+  const size_t maximumMemory =
+      (diskMemoryLimitBytes / 100) * percentage + ((diskMemoryLimitBytes % 100) * percentage) / 100;
+  *count = maximumMemory / ((size_t)DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024);
+  return true;
+}
+
+static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, QueryError *status) {
+  size_t maxCount;
+  if (!SearchDisk_MaxIndexCount(&maxCount)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
                         restoring
                             ? "Cannot restore disk index: invalid Search disk memory configuration"
                             : "Cannot create disk index: invalid Search disk memory configuration");
     return false;
   }
-  const size_t maximumMemory =
-      (diskMemoryLimitBytes / 100) * percentage + ((diskMemoryLimitBytes % 100) * percentage) / 100;
-
-  const size_t budgetPerIndex = (size_t)DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024;
-  if (count > maximumMemory / budgetPerIndex) {
+  if (count > maxCount) {
     QueryError_SetError(
         status, QUERY_ERROR_CODE_DISK_CREATION,
         restoring
@@ -895,9 +904,28 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate) {
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes) {
   RS_ASSERT(disk && disk_db);
   diskMemoryLimitBytes = memoryLimitBytes;
-  if (!disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes)) {
+  if (!disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes,
+                                     RSGlobalConfig.diskMaxMemoryPercentage)) {
     RedisModule_Log(RSDummyContext, "warning", "Failed to apply updated disk memory limit");
   }
+}
+
+bool SearchDisk_UpdateCacheLimitPercentage(const char **reason) {
+  RS_ASSERT(disk && disk_db && reason);
+  size_t maxCount;
+  // A value that the registered indexes do not fit would also fail their restore on the next load.
+  if (SearchDisk_MaxIndexCount(&maxCount) && SearchDisk_RegisteredIndexCount() > maxCount) {
+    *reason =
+        "the write-buffer budgets of the existing disk indexes exceed the Search disk "
+        "maximum memory; use a higher value or reduce the number of indexes";
+    return false;
+  }
+  if (!disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes,
+                                     RSGlobalConfig.diskMaxMemoryPercentage)) {
+    *reason = "the disk backend refused the value; see the log";
+    return false;
+  }
+  return true;
 }
 
 bool SearchDisk_RegisterSlotTrim(RedisSearchDiskIndexSpec *index, const SearchDiskSlotRange *ranges,

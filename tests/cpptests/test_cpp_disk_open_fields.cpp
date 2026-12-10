@@ -124,7 +124,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     initMissingResult = true;
     closeOnMainThreadCalls = closeIndexSpecCalls = 0;
 
-    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
+    api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
     api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
     api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
     // The mock uses the C spec as an opaque disk handle.
@@ -359,6 +359,64 @@ TEST_F(DiskSchemaOpenTest, CreateIsRefusedAboveTheWriteBufferBudget) {
       << message;
   QueryError_ClearError(&err);
   EXPECT_EQ(openCalls.size(), 2u);
+}
+
+TEST_F(DiskSchemaOpenTest, CacheLimitPercentageReachesDiskBackend) {
+  Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
+      RSGlobalConfig.diskMaxMemoryPercentage};
+  static size_t appliedPercentage;
+  static bool applyResult;
+  appliedPercentage = 0;
+  applyResult = true;
+  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t maxMemoryPercentage) {
+    appliedPercentage = maxMemoryPercentage;
+    return applyResult;
+  };
+
+  const char *reason = nullptr;
+  RSGlobalConfig.diskMaxMemoryPercentage = 45;
+  EXPECT_TRUE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_EQ(appliedPercentage, 45u);
+
+  RSGlobalConfig.diskMaxMemoryPercentage = 55;
+  SearchDisk_UpdateMemoryLimit(size_t{1} << 40);
+  EXPECT_EQ(appliedPercentage, 55u);
+
+  applyResult = false;
+  EXPECT_FALSE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  ASSERT_NE(reason, nullptr);
+  EXPECT_NE(std::string(reason).find("see the log"), std::string::npos) << reason;
+}
+
+TEST_F(DiskSchemaOpenTest, CacheLimitPercentageBelowTheRegisteredIndexesIsRefused) {
+  Restore<decltype(RSGlobalConfig.diskMaxMemoryPercentage)> percentage{
+      RSGlobalConfig.diskMaxMemoryPercentage};
+  static size_t backendCalls;
+  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) {
+    ++backendCalls;
+    return true;
+  };
+  RSGlobalConfig.diskMaxMemoryPercentage = 50;
+  // The maximum memory is the budget of two indexes.
+  SearchDisk_UpdateMemoryLimit(size_t{4} * DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024);
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("open_fields_percentage_1", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+  ASSERT_NE(create("open_fields_percentage_2", {"title", "TEXT"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+  backendCalls = 0;
+
+  // The maximum memory is the budget of one index.
+  RSGlobalConfig.diskMaxMemoryPercentage = 25;
+  const char *reason = nullptr;
+  EXPECT_FALSE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  ASSERT_NE(reason, nullptr);
+  EXPECT_NE(std::string(reason).find("existing disk indexes"), std::string::npos) << reason;
+  EXPECT_EQ(backendCalls, 0u);
+
+  RSGlobalConfig.diskMaxMemoryPercentage = 50;
+  EXPECT_TRUE(SearchDisk_UpdateCacheLimitPercentage(&reason));
+  EXPECT_EQ(backendCalls, 1u);
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
