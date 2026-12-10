@@ -21824,20 +21824,46 @@ function pureCrateDirs(plan, rust, layout) {
     return [...new Set(roots)];
 }
 /**
- * Functions a C header declares: a name with a return type before it, either type words or a
- * macro call on the same line such as `arrayof(char**)`. Column-zero macro calls such as
- * `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs and static functions are skipped.
+ * The prototypes in C code: a name with a return type before it, either type words or a macro
+ * call on the same line such as `arrayof(char**)`, and the code from its opening parenthesis.
+ * Column-zero macro calls such as `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs
+ * and static functions are skipped.
  */
-function headerFunctions(header) {
+function prototypes(text) {
     // Comments become blank space, keeping lines, so prose in them never reads as a prototype.
     // `extern` is dropped, so a variable typed by a macro call, `extern arrayof(int*) x;`, does
     // not read as a function named for its macro.
-    const code = header
+    const code = text
         .replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, ' '))
         .replace(/\/\/[^\n]*/g, '')
         .replace(/^extern\s+/gm, '');
     const pattern = /^(?!typedef\b|static\b|#|\/\/|\/?\*|\s)(?:\w+\([^()]*\)(?:[ \t]*|[ \t]*\n[ \t]+)|(?:[\w*]+[\s*]+)+)(\w+)\s*\(/gm;
-    return [...code.matchAll(pattern)].map((m) => m[1]);
+    return [...code.matchAll(pattern)].map((m) => ({
+        name: m[1],
+        rest: code.slice(m.index + m[0].length - 1),
+    }));
+}
+/** Functions a C header declares. */
+const headerFunctions = (header) => prototypes(header).map((p) => p.name);
+/**
+ * Functions a C source defines with external linkage: prototypes whose parameter list a body
+ * follows. A forward declaration of a function defined elsewhere is not one of them.
+ */
+function sourceFunctions(source) {
+    const defined = ({ rest }) => {
+        let depth = 0;
+        for (const [i, c] of [...rest].entries()) {
+            depth += c === '(' ? 1 : c === ')' ? -1 : 0;
+            if (!depth)
+                return /^\s*\{/.test(rest.slice(i + 1));
+        }
+        return false;
+    };
+    return [
+        ...new Set(prototypes(source)
+            .filter(defined)
+            .map((p) => p.name)),
+    ];
 }
 /**
  * Tests a C or C++ file defines: gtest's `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST` and
@@ -21853,19 +21879,23 @@ function cTests(text) {
     ];
 }
 /**
- * What a port's plan gets wrong: a module without sources and headers, symbols missing or
- * invented against the headers on the base branch, replaced tests the base branch lacks, outside
- * the swap's paths or covered by no cited test, contract behavior the pure crate does not
- * implement by the Rust stage, tests named for their artifact, filtered benchmarks, missing
- * Cargo tools, and paths spanning several crates.
+ * What a port's plan gets wrong: a module without sources, symbols missing or invented against
+ * its headers on the base branch, or its sources when it has no headers of its own, replaced
+ * tests the base branch lacks, outside the swap's paths or covered by no cited test, contract
+ * behavior the pure crate does not implement by the Rust stage, tests named for their artifact,
+ * filtered benchmarks, missing Cargo tools, and paths spanning several crates.
  */
 async function checkPortPlan(plan, stages, o) {
     const errors = [];
     const nonblank = (v) => typeof v === 'string' && v.trim();
-    if (!plan.module?.some((p) => p?.endsWith?.('.c')) || !plan.module.some((p) => p.endsWith('.h')))
-        errors.push('module needs the C files being ported: sources and headers');
+    // A module whose functions a shared header declares lists only its sources: the swap deletes
+    // the module, and the shared header stays.
+    if (!Array.isArray(plan.module) ||
+        !plan.module.every(nonblank) ||
+        !plan.module.some((p) => p.endsWith('.c')))
+        errors.push('module needs the C files being ported: its sources and any headers of its own');
     if (!plan.symbols?.length)
-        errors.push('symbols needs every function the headers declare');
+        errors.push('symbols needs every function the module declares');
     for (const [i, s] of (plan.symbols ?? []).entries())
         if (!nonblank(s?.c) ||
             !nonblank(s?.rust ?? s?.retired) ||
@@ -21930,13 +21960,15 @@ async function checkPortPlan(plan, stages, o) {
     if (errors.length)
         return errors;
     errors.push(...(await missingCargoTools(o.root, o.workspace)));
+    // Without headers of its own, the module's functions are those its sources define externally.
     const declared = new Set();
-    for (const path of plan.module.filter((p) => p.endsWith('.h'))) {
-        const header = await o.vcs.readFileAt(o.base, path);
-        if (header === undefined)
+    const headers = plan.module.filter((p) => p.endsWith('.h'));
+    for (const path of headers.length ? headers : plan.module.filter((p) => p.endsWith('.c'))) {
+        const text = await o.vcs.readFileAt(o.base, path);
+        if (text === undefined)
             errors.push(`${path} is not on ${plan.baseBranch}`);
         else
-            for (const name of headerFunctions(header))
+            for (const name of (headers.length ? headerFunctions : sourceFunctions)(text))
                 declared.add(name);
     }
     const mapped = new Set(plan.symbols.map((s) => s.c));
