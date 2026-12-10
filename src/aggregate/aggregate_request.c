@@ -709,8 +709,9 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       }
     } else if (AC_AdvanceIfMatch(ac, "WITHCOUNT")) {
       AREQ_RemoveRequestFlags(req, QEXEC_OPTIMIZE);
-      // Set for FT.SEARCH too: score skipping must not drop a match WITHCOUNT asks to count.
-      AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
+      if (IsAggregate(req)) {
+        AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
+      }
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
       // WITHOUTCOUNT enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
@@ -719,7 +720,9 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
         return REDISMODULE_ERR;
       }
       AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
-      AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
+      if (IsAggregate(req)) {
+        AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
+      }
       optimization_specified = true;
     } else {
       ParseAggPlanContext papCtx = makeParseAggPlanContext(req);
