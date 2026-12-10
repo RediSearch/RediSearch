@@ -86,8 +86,7 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    claim the gates refused, worded as reported, one or all of them, and requires the reason and
    who approved it. Claiming that exact revision again leaves out only those problems: every
    other gate, check, review and admission rule still runs, and the reviewers and the stage PR
-   are told what was waived and why. A new revision, even a rebase, needs a new waiver, and a
-   gate that stops early, as the scope does, may report more once waived. A refused worker
+   are told what was waived and why. A new revision, even a rebase, needs a new waiver. A refused worker
    reports an approved exception with `port_blocked`; a stopped job's notification names the
    operator commands that could unblock it. Waivers cover gates only: a failed check other than
    a benchmark slowdown, CI, and reviewer findings have no waiver.

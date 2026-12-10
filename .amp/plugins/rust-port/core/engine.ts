@@ -547,12 +547,14 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
     const own = (await measureSize(vcs, profile, base, candidate)).tokens;
     // An operator's waiver lets through only the exact problem it names, and only at this revision.
-    const gatesWaived: GateWaiver[] = [];
-    const problems: string[] = [];
-    for (const problem of await checkClaim(claimed)) {
-      const w = job.gateWaivers.find(
+    const gateWaiver = (problem: string) =>
+      job.gateWaivers.find(
         (w) => w.stage === stage && w.candidate === candidate && w.problem === problem,
       );
+    const gatesWaived: GateWaiver[] = [];
+    const problems: string[] = [];
+    for (const problem of await checkClaim({ ...claimed, waived: (p) => !!gateWaiver(p) })) {
+      const w = gateWaiver(problem);
       if (w) gatesWaived.push(w);
       else problems.push(problem);
     }
@@ -1350,7 +1352,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       if (!refusal) return;
       return {
         ...refusal,
-        details: `${refusal.stage} at ${refusal.candidate} was refused before assessment:\n- ${refusal.problems.join('\n- ')}\n\nA waiver lets this exact revision past the problems you choose, recorded with your reason on its PR and in the reviewers' brief. Claiming it again runs every other gate, check and review; a gate this one hid may still refuse it. A new revision, even a rebase, needs a new waiver.`,
+        details: `${refusal.stage} at ${refusal.candidate} was refused before assessment:\n- ${refusal.problems.join('\n- ')}\n\nA waiver lets this exact revision past the problems you choose, recorded with your reason on its PR and in the reviewers' brief. Claiming it again runs every other gate, check and review. A new revision, even a rebase, needs a new waiver.`,
       };
     },
 

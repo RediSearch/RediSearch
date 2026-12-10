@@ -339,6 +339,19 @@ test('a gate waiver covers any gate, such as the scope or a cited test', async (
   }
 });
 
+test('waiving the scope leaves every other gate refusing what it was not waived for', async () => {
+  const { port, run, commit } = await gated();
+  const revision = await commit({ 'a/t.txt': 'pins\n', 'b/mock.rs': '#[global_allocator]\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision }), /outside a\/; revert/);
+  const [scope] = (await port.gateRefusal())!.problems;
+  await port.waiveGates('a', revision, [scope], 'Approved move.', 'op@example.com');
+  await assert.rejects(
+    run('claim', { stage: 'a', revision }),
+    (e: Error) => !/outside a\//.test(e.message) && /b\/mock.rs adds an allocator/.test(e.message),
+  );
+  assert.deepEqual((await port.gateRefusal())!.problems, ['b/mock.rs adds an allocator']);
+});
+
 /** Stage `a` with bench checks that read `files`: a log saying `slow` measures Rust 1.12x C. */
 async function benching(files = ['a/speed.txt']) {
   const benched = structuredClone(plan);

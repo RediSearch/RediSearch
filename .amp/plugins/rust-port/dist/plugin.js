@@ -20078,16 +20078,21 @@ function ruleViolations(rules, path, before, after) {
 }
 /** Why the candidate cannot be the stage, before spending an assessment. */
 async function checkClaim(o) {
-    const { root, vcs, profile, state, stage, base, candidate } = o;
+    const { root, vcs, profile, state, stage, base, candidate, waived = () => false } = o;
     const { plan } = state.job;
     const files = parseDiff(await vcs.diff(base, candidate));
     const own = files.filter((f) => profile.classify(f.path) !== 'generated');
     const { paths } = plan.stages[stage];
     // Without rename detection a moved file names both its paths, so neither escapes the scope.
     const stray = filesOutside(own.map((f) => f.path), paths);
-    if (stray.length)
-        return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
-    const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
+    const problems = stray.length
+        ? [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`]
+        : [];
+    // Out of scope, the other gates only add noise, unless an operator waived the scope problem:
+    // then they run, so that waiver lets nothing else through.
+    if (problems.length && !waived(problems[0]))
+        return problems;
+    problems.push(...blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`));
     for (const { path } of files) {
         const before = await vcs.readFileAt(base, path);
         const after = await vcs.readFileAt(candidate, path);
@@ -20611,10 +20616,11 @@ function engine(o) {
         const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
         const own = (await measureSize(vcs, profile, base, candidate)).tokens;
         // An operator's waiver lets through only the exact problem it names, and only at this revision.
+        const gateWaiver = (problem) => job.gateWaivers.find((w) => w.stage === stage && w.candidate === candidate && w.problem === problem);
         const gatesWaived = [];
         const problems = [];
-        for (const problem of await checkClaim(claimed)) {
-            const w = job.gateWaivers.find((w) => w.stage === stage && w.candidate === candidate && w.problem === problem);
+        for (const problem of await checkClaim({ ...claimed, waived: (p) => !!gateWaiver(p) })) {
+            const w = gateWaiver(problem);
             if (w)
                 gatesWaived.push(w);
             else
@@ -21334,7 +21340,7 @@ function engine(o) {
                 return;
             return {
                 ...refusal,
-                details: `${refusal.stage} at ${refusal.candidate} was refused before assessment:\n- ${refusal.problems.join('\n- ')}\n\nA waiver lets this exact revision past the problems you choose, recorded with your reason on its PR and in the reviewers' brief. Claiming it again runs every other gate, check and review; a gate this one hid may still refuse it. A new revision, even a rebase, needs a new waiver.`,
+                details: `${refusal.stage} at ${refusal.candidate} was refused before assessment:\n- ${refusal.problems.join('\n- ')}\n\nA waiver lets this exact revision past the problems you choose, recorded with your reason on its PR and in the reviewers' brief. Claiming it again runs every other gate, check and review. A new revision, even a rebase, needs a new waiver.`,
             };
         },
         /**
