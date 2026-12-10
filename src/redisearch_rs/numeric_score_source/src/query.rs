@@ -167,7 +167,10 @@ pub unsafe fn new_disk_numeric_top_k_query_iterator(
     // SAFETY: guaranteed by 1.
     let timeout =
         unsafe { AnyTimeoutContext::from_sctx(sctx, CANDIDATE_TIMEOUT_CHECK_GRANULARITY) };
-    // SAFETY: guaranteed by 1.
+    // SAFETY: valid for the iterator's lifetime by 1. This handle aliases the
+    // `&mut` the provider holds, as every disk iterator of one query aliases the
+    // others' over the same spec: it is an opaque C handle that Rust never reads
+    // or writes through, and only C dereferences it.
     let deletions =
         unsafe { SearchDiskHandle::new(disk_spec) }.expect("sctx.spec.diskSpec is non-null");
     let validity = move |doc_id| !deletions.doc_id_deleted(doc_id);
