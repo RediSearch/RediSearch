@@ -240,6 +240,35 @@ test('the swap may change the tests of the pure crate the Rust writes, and other
   ]);
 });
 
+test('a swap needs a mutants check only for Rust code it adds outside its FFI crate', async () => {
+  const { commit, diff, swap } = await repository();
+  const bencher = 'src/redisearch_rs/geo_bencher/';
+  const base = await commit({
+    [`${bencher}build.rs`]: 'fn main() {\n    build_utils::bind_foreign_c_symbols();\n}\n',
+    [`${bencher}src/lib.rs`]: 'pub fn bench() {}\n',
+  });
+  const plan = portPlan({
+    module: [],
+    symbols: [],
+    replacedTests: [],
+    stages: { swap: { checks: [] } },
+  });
+  const check = async (candidate: string) => swap(plan, candidate, await diff(base, candidate));
+  // Deleting a build script and linking a crate in give cargo mutants nothing to mutate.
+  const linkage = await commit({
+    [`${bencher}build.rs`]: '',
+    [`${bencher}src/lib.rs`]:
+      '// Links the exports.\nextern crate geo_ffi as _;\n#[expect(unused)]\nuse geo::Geo;\npub fn bench() {}\n',
+  });
+  assert.deepEqual(await check(linkage), []);
+  const behavior = await commit({
+    [`${bencher}src/lib.rs`]: 'extern crate geo_ffi as _;\npub fn bench() -> u32 {\n    1\n}\n',
+  });
+  assert.deepEqual(await check(behavior), [
+    `swap changes Rust outside its FFI crate (${bencher}src/lib.rs): add a mutants check`,
+  ]);
+});
+
 test('a plan made before replacedTests existed replaces no test', async () => {
   const { commit, swap } = await repository();
   const plan = portPlan({ module: [], symbols: [], stages: { swap: { checks: [] } } });
