@@ -42,7 +42,6 @@ typedef enum {
 typedef struct {
   const char *name;
   InfoFieldType type;
-  bool startsTopLevelTail;
 } InfoFieldSpec;
 
 static InfoFieldSpec toplevelSpecs_g[] = {
@@ -71,7 +70,7 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "number_of_uses", .type = InfoField_Max},
     {.name = "number_of_admin_ops", .type = InfoField_Max},
     {.name = "cleaning", .type = InfoField_WholeSum},
-    {.name = "total_indexing_time", .type = InfoField_DoubleSum, .startsTopLevelTail = true},
+    {.name = "total_indexing_time", .type = InfoField_DoubleSum},
     {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
 };
 
@@ -506,12 +505,8 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
   replyKvArray(reply, fields, fields->dialectValues, dialectSpecs, NUM_DIALECT_FIELDS_SPEC);
   RedisModule_Reply_MapEnd(reply);
 
-  size_t tailStart = 0;
-  while (tailStart < NUM_FIELDS_SPEC && !toplevelSpecs_g[tailStart].startsTopLevelTail) {
-    ++tailStart;
-  }
   computeIndexAverages(fields);
-  replyKvArray(reply, fields, fields->toplevelValues, toplevelSpecs_g, tailStart);
+  replyKvArray(reply, fields, fields->toplevelValues, toplevelSpecs_g, NUM_FIELDS_SPEC);
 
   // Global index error stats
   RedisModule_Reply_SimpleString(reply, IndexError_ObjectName);
@@ -525,8 +520,6 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     RedisModule_Reply_ArrayEnd(reply); // >Field statistics
   }
 
-  replyKvArray(reply, fields, fields->toplevelValues + tailStart, toplevelSpecs_g + tailStart,
-               NUM_FIELDS_SPEC - tailStart);
   if (fields->textResources[0].isSet || fields->docTable[0].isSet ||
       fields->missingResources[0].isSet || fields->tagResources[0].isSet ||
       fields->numericResources[0].isSet || fields->geoResources[0].isSet ||
