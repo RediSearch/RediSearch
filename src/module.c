@@ -3266,6 +3266,11 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
     MRCommand_ReplaceArg(cmd, 0, "_FT.PROFILE", sizeof("_FT.PROFILE") - 1);
   }
 
+  // adding the WITHSCORES option only if there is no SORTBY (hence the score is the default sort key)
+  if (!req->withSortby) {
+    MRCommand_Insert(cmd, 3 + req->profileArgs, "WITHSCORES", sizeof("WITHSCORES") - 1);
+  }
+
   // Append required fields if any
   sendRequiredFields(req, cmd);
 
@@ -3276,13 +3281,6 @@ static int prepareCommand(MRCommand *cmd, const searchRequestCtx *req, RedisModu
     MRCommand_Free(cmd);
     QueryError_SetCode(status, QUERY_ERROR_CODE_DROPPED_BACKGROUND);
     return REDISMODULE_ERR;
-  }
-
-  // The coordinator only needs an implicit score when it can merge result rows.
-  const bool cachedCount = req->limit == 0 && (sp->flags & Index_DiskDocTableRamSlim) &&
-                           !RMUtil_ArgExists("SCORER", argv, argc, 3 + req->profileArgs);
-  if (!req->withSortby && !cachedCount) {
-    MRCommand_Insert(cmd, 3 + req->profileArgs, "WITHSCORES", sizeof("WITHSCORES") - 1);
   }
 
   uint16_t arg_pos = 3 + req->profileArgs;

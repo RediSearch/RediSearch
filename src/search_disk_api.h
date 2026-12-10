@@ -1070,7 +1070,10 @@ typedef struct DocTableDiskAPI {
    */
   uint64_t (*asyncReadPoolGetAsyncWaitTime)(RedisSearchDiskAsyncReadPool pool);
 
-  /** Checks visibility without I/O. Returns false when the caller must use the disk path. */
+  /**
+   * Checks the query view, live deletion and trim state, and expiry at expirationPoint
+   * without I/O. A true return sets visible. A false return requires the disk path.
+   */
   bool (*getCachedVisibility)(RedisSearchDiskIndexSpec *handle, RedisSearchDiskQueryView *view,
                               t_docId docId, const t_expirationTimePoint *expirationPoint,
                               bool *visible);

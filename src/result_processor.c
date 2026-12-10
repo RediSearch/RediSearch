@@ -569,16 +569,20 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     // validate current result only once
     needToValidateCurrent = false;
 
-    bool visible;
-    if (tryCachedCount(self, it->lastDocId, &visible)) {
-      if (isProfiled) {
-        recordCandidate(self, SearchDisk_DocIdDeleted(spec->diskSpec, it->lastDocId), true);
+    if (self->cachedCount) {
+      if (SearchDisk_DocIdDeleted(spec->diskSpec, it->lastDocId)) {
+        recordCandidate(self, true, isProfiled);
+        continue;
       }
-      if (visible) {
-        countCachedDocument(base, res, it->lastDocId);
-        return RS_RESULT_OK;
+      bool visible;
+      if (tryCachedCount(self, it->lastDocId, &visible)) {
+        recordCandidate(self, false, isProfiled);
+        if (visible) {
+          countCachedDocument(base, res, it->lastDocId);
+          return RS_RESULT_OK;
+        }
+        continue;
       }
-      continue;
     }
 
     // Get document metadata (either from disk or in-memory DocTable)
@@ -653,6 +657,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
 
     if (cachedId) {
+      RS_ASSERT(!hasReady);
       // Ready disk reads are consumed on the next call even if the cache has more hits.
       if (!DLLIST_IS_EMPTY(&self->async.pendingResults)) {
         IndexResultAsyncRead_Poll(&self->async, 0, &sctx->currentTime);
