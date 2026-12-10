@@ -753,18 +753,17 @@ namespace {
 // A job the test can hold on a GC-pool thread, following the MarkAndWait pattern in
 // test_cpp_thpool.cpp: spin on an atomic rather than block on the pool's own synchronization.
 struct ParkedGCJob {
-  std::atomic<bool> running{false};
+  enum class State { Queued, Running, Done };
+  std::atomic<State> state{State::Queued};
   std::atomic<bool> hold{true};
-  std::atomic<bool> done{false};  // Run's last access: the job may be freed once it is set
 
   static void Run(void *p) {
     ParkedGCJob *job = static_cast<ParkedGCJob *>(p);
-    job->running = true;
+    job->state = State::Running;
     while (job->hold) {
       std::this_thread::sleep_for(std::chrono::microseconds(1));
     }
-    job->running = false;
-    job->done = true;
+    job->state = State::Done;  // Run's last access: the job may be freed once it is set
   }
 };
 }  // namespace
@@ -780,7 +779,7 @@ TEST_F(IndexGCTest, testWaitForPauseTimesOutWhileAJobRuns) {
     ParkedGCJob &job;
     ~Cleanup() {
       job.hold = false;
-      while (!job.done) {
+      while (job.state != ParkedGCJob::State::Done) {
         std::this_thread::sleep_for(std::chrono::microseconds(1));
       }
       GC_ThreadPoolResume();
@@ -788,10 +787,9 @@ TEST_F(IndexGCTest, testWaitForPauseTimesOutWhileAJobRuns) {
   } cleanup{job};
 
   GC_ThreadPoolAddJobForTests(ParkedGCJob::Run, &job);
-  // Wait for Run itself, not for the in-progress count: the pool increments that when it pulls
-  // the job, so a worker descheduled before its first statement would let Cleanup see
-  // running == false and destroy `job` under it on an early ASSERT return.
-  while (!job.running) {
+  // The pause must find the job on a thread: a still-queued job never starts,
+  // leaving nothing to time out on and Cleanup waiting for a Done that never comes.
+  while (job.state != ParkedGCJob::State::Running) {
     std::this_thread::sleep_for(std::chrono::microseconds(1));
   }
 
@@ -993,15 +991,17 @@ class QueuedGCTaskTest : public ThreadGCTest {
       parked.push_back(std::make_unique<ParkedGCJob>());
       GC_ThreadPoolAddJobForTests(ParkedGCJob::Run, parked.back().get());
     }
-    for (auto &job : parked) {
-      ASSERT_TRUE(RS::WaitForCondition([&job] { return job->running.load(); }, 5, 1000));
+    for (const auto &job : parked) {
+      ASSERT_TRUE(RS::WaitForCondition([&job] { return job->state == ParkedGCJob::State::Running; },
+                                       5, 1000));
     }
   }
 
   void releaseWorkers() {
-    for (auto &job : parked) job->hold = false;
+    for (const auto &job : parked) job->hold = false;
     for (auto &job : parked) {
-      if (!RS::WaitForCondition([&job] { return job->done.load(); }, 5, 1000)) {
+      if (!RS::WaitForCondition([&job] { return job->state == ParkedGCJob::State::Done; }, 5,
+                                1000)) {
         ADD_FAILURE() << "a parked job did not finish";
         job.release();  // the pool may still run it: leak it rather than free it under the pool
       }
