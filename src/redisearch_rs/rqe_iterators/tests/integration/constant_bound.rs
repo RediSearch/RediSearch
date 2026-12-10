@@ -12,13 +12,19 @@
 
 use rqe_core::DocId;
 use rqe_iterators::{
-    ConstantBound, Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat,
+    ConstantBound, Intersection, RQEIterator, RQEIteratorError, RQESuspendedIterator,
+    ResumeOutcome, TypeErasedRQEIterator, UnionFullFlat,
     id_list::IdListSorted,
     score_bound::{BlockBound, MinCompetitiveScore},
 };
-use rqe_iterators_test_utils::ContractChecker;
+use rqe_iterators_test_utils::{
+    ContractChecker, MockContext, ResumeOutcomeExt, revalidate_via_resume,
+};
 
-use crate::utils::blocked::{Block, Blocked, drain_above};
+use crate::utils::{
+    Mock, MockIteratorError, MockResumeResult,
+    blocked::{Block, Blocked, drain_above},
+};
 
 fn threshold(value: f64) -> MinCompetitiveScore {
     MinCompetitiveScore::new(value).expect("a positive threshold")
@@ -154,4 +160,73 @@ fn a_negative_bound_is_rejected() {
 #[should_panic(expected = "a constant bound must be at least 0")]
 fn a_nan_bound_is_rejected() {
     ConstantBound::new(IdListSorted::new(vec![1]), f64::NAN);
+}
+
+/// Suspend and resume keep the wrapper's allocation, and with it `inner`, which holds its result
+/// inline: the type-erased resume asserts it, and a parent's pointer into that result survives.
+#[test]
+fn suspend_and_resume_keep_the_iterator_in_place() {
+    let mock_ctx = MockContext::new(0, 0);
+    let guard = mock_ctx.spec_read();
+    let mut it =
+        TypeErasedRQEIterator::boxed(ConstantBound::new(IdListSorted::new(vec![3, 7]), 1.5));
+    it.read().expect("read failed").expect("a document");
+    let result_before: *const _ = it.current().expect("positioned");
+
+    let mut it = revalidate_via_resume(it, &guard)
+        .expect("resume failed")
+        .expect_ok();
+    let result_after: *const _ = it.current().expect("still positioned");
+    assert_eq!(result_after, result_before);
+    assert_eq!(it.last_doc_id(), 3);
+    assert_eq!(it.current_max_score(), 1.5);
+    assert_eq!(it.read().expect("read failed").map(|r| r.doc_id), Some(7));
+}
+
+#[test]
+fn resume_forwards_a_moved_inner() {
+    let mock_ctx = MockContext::new(0, 0);
+    let guard = mock_ctx.spec_read();
+    let inner = Mock::new([1, 2, 3]);
+    inner.data().set_resume_result(MockResumeResult::Move);
+    let it = Box::new(ConstantBound::new(inner, 1.0));
+
+    let outcome = it.suspend().resume(&guard).expect("resume failed");
+    assert!(matches!(outcome, ResumeOutcome::Moved(_)));
+}
+
+#[test]
+fn resume_forwards_an_aborted_inner() {
+    let mock_ctx = MockContext::new(0, 0);
+    let guard = mock_ctx.spec_read();
+    let inner = Mock::new([1, 2, 3]);
+    let mut data = inner.data();
+    data.set_resume_result(MockResumeResult::Abort);
+    let it = Box::new(ConstantBound::new(inner, 1.0));
+
+    let outcome = it.suspend().resume(&guard).expect("resume failed");
+    assert!(matches!(outcome, ResumeOutcome::Aborted));
+    assert_eq!(
+        data.suspended_drop_count(),
+        1,
+        "the consumed inner is dropped once"
+    );
+}
+
+#[test]
+fn resume_forwards_an_inner_error() {
+    let mock_ctx = MockContext::new(0, 0);
+    let guard = mock_ctx.spec_read();
+    let inner = Mock::new([1, 2, 3]);
+    let mut data = inner.data();
+    data.set_error_on_resume(Some(MockIteratorError::TimeoutError(None)));
+    let it = Box::new(ConstantBound::new(inner, 1.0));
+
+    let result = it.suspend().resume(&guard);
+    assert!(matches!(result, Err(RQEIteratorError::Stopped)));
+    assert_eq!(
+        data.suspended_drop_count(),
+        1,
+        "the consumed inner is dropped once"
+    );
 }
