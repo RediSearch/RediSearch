@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "build_utils",
+    "byte_offsets",
+    "byte_offsets_bencher",
     "c_entrypoint/*",
     "c_wrappers/*",
     "cndict_loader",
@@ -30,7 +32,6 @@ members = [
     "thin_vec",
     "qint",
     "quantile",
-    "quantile_bencher",
     "query_error",
     "query_flags",
     "query_term",
@@ -49,6 +50,7 @@ members = [
     "rqe_iterators_bencher",
     "rqe_iterators_test_utils",
     "search_result",
+    "slot_ranges_bencher",
     "slots_tracker",
     "sorting_vector",
     "spellcheck_dictionary",
@@ -138,6 +140,7 @@ publish = false
 [workspace.dependencies]
 buffer = { path = "./c_wrappers/buffer" }
 build_utils = { path = "./build_utils" }
+byte_offsets = { path = "./byte_offsets" }
 c_ffi_utils = { path = "./c_entrypoint/c_ffi_utils" }
 c_trie = { path = "./c_wrappers/c_trie" }
 cndict_loader = { path = "./cndict_loader" }
@@ -297,6 +300,7 @@ walkdir = "2"
 wildcard_cloudflare = { package = "wildcard", version = "0.3.0" }
 wyhash = "0.5"
 xxhash-rust = "0.8"
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
 [workspace.dependencies.redis-module]
 git = "https://github.com/RedisLabsModules/redismodule-rs.git"

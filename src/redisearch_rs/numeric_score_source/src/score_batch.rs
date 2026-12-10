@@ -131,6 +131,7 @@ impl ScoreBatch for NumericScoreBatch<'_> {
 
     #[inline(always)]
     fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        debug_assert!(target > self.last, "skip_to must move forward");
         self.read(target)
     }
 }
