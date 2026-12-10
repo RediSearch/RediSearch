@@ -9,6 +9,8 @@
 
 //! [`ConstantBound`]: score bounds for a leaf whose contribution does not depend on the document.
 
+use std::{mem::MaybeUninit, ptr::NonNull};
+
 use crate::utils::TimeoutContext;
 use index_result::RSIndexResult;
 use rqe_core::DocId;
@@ -18,6 +20,7 @@ use index_spec::IndexSpecReadGuard;
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
     SkipToOutcome,
+    boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
     profile_print::{ProfilePrint, ProfilePrintCtx},
     score_bound::{BlockBound, MinCompetitiveScore, can_drop},
 };
@@ -33,6 +36,15 @@ use crate::{
 /// documents. A thresholded read below the bound ends the iterator, since none of its remaining
 /// documents can reach the threshold either. That only happens when this leaf is the root:
 /// composites never hand their threshold to their children.
+///
+/// # Invariants
+///
+/// 1. `#[repr(C)]`, so `ConstantBound<I>` and `ConstantBound<I::Suspended>` are
+///    layout-identical whenever `I` and `I::Suspended` are. [`suspend`](RQEIterator::suspend)
+///    and [`resume`](RQESuspendedIterator::resume) rely on it to relabel the owning `Box` in
+///    place, so neither this wrapper nor `inner` moves across the cycle. Proven by the `const _`
+///    block below.
+#[repr(C)]
 pub struct ConstantBound<I> {
     inner: I,
     max_score: f64,
@@ -40,6 +52,16 @@ pub struct ConstantBound<I> {
     /// [`rewind`](RQEIterator::rewind). `inner` keeps its own position, which nothing reads.
     dropped_rest: bool,
 }
+
+// Compile-time proof of invariant 1 for a representative child. `inner`'s own `I`/`I::Suspended`
+// match is enforced generically by `suspend_child_slot_in_place`.
+const _: () = {
+    use std::mem::{align_of, size_of};
+    type A = ConstantBound<crate::Wildcard<'static>>;
+    type S = ConstantBound<<crate::Wildcard<'static> as RQEIterator<'static>>::Suspended>;
+    assert!(size_of::<A>() == size_of::<S>());
+    assert!(align_of::<A>() == align_of::<S>());
+};
 
 impl<I> ConstantBound<I> {
     /// Bound every document `inner` yields by `max_score`.
@@ -72,19 +94,18 @@ impl<I> ConstantBound<I> {
 }
 
 impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ConstantBound<I> {
-    type Suspended = ConstantBoundSuspended<I::Suspended>;
+    type Suspended = ConstantBound<I::Suspended>;
 
     fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let Self {
-            inner,
-            max_score,
-            dropped_rest,
-        } = *self;
-        Box::new(ConstantBoundSuspended {
-            inner: Box::new(inner).suspend(),
-            max_score,
-            dropped_rest,
-        })
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw`: valid, aligned and not aliased.
+        let inner = NonNull::from(unsafe { &mut (*raw).inner });
+        // SAFETY: `inner` is a valid `I` that nothing else aliases. The helper leaves a valid
+        // `I::Suspended` in the slot, read as such below.
+        unsafe { suspend_child_slot_in_place(inner) };
+        // SAFETY: `inner` now holds an `I::Suspended` and the other fields do not depend on `I`,
+        // so by invariant 1 the allocation is a valid `ConstantBound<I::Suspended>`.
+        unsafe { Box::from_raw(raw.cast::<ConstantBound<I::Suspended>>()) }
     }
 
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
@@ -171,17 +192,7 @@ impl<I: ProfilePrint> ProfilePrint for ConstantBound<I> {
     }
 }
 
-/// Suspended counterpart of [`ConstantBound`]: its bound and whether a thresholded read already
-/// ended it, around the suspended `inner`.
-pub struct ConstantBoundSuspended<S> {
-    inner: Box<S>,
-    max_score: f64,
-    dropped_rest: bool,
-}
-
-impl<'query, S: RQESuspendedIterator<'query>> RQESuspendedIterator<'query>
-    for ConstantBoundSuspended<S>
-{
+impl<'query, S: RQESuspendedIterator<'query>> RQESuspendedIterator<'query> for ConstantBound<S> {
     type Resumed<'index>
         = ConstantBound<S::Resumed<'index>>
     where
@@ -194,18 +205,32 @@ impl<'query, S: RQESuspendedIterator<'query>> RQESuspendedIterator<'query>
     where
         'query: 'index,
     {
-        let Self {
-            inner,
-            max_score,
-            dropped_rest,
-        } = *self;
-        Ok(inner.resume(guard)?.map(|inner| {
-            Box::new(ConstantBound {
-                inner: *inner,
-                max_score,
-                dropped_rest,
-            })
-        }))
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw`: valid, aligned and not aliased.
+        let inner = NonNull::from(unsafe { &mut (*raw).inner });
+        // SAFETY: `inner` is a valid `S` that nothing else aliases. On `Unchanged`/`Moved` the
+        // slot holds a valid `S::Resumed<'index>`, read as such below; otherwise it is left
+        // uninitialised, and the allocation is freed without dropping it.
+        let outcome = unsafe { resume_child_slot_in_place(inner, guard) };
+        let moved = match outcome {
+            Ok(ResumeSlotOutcome::Unchanged) => false,
+            Ok(ResumeSlotOutcome::Moved) => true,
+            Ok(ResumeSlotOutcome::Aborted) | Err(_) => {
+                // SAFETY: `raw` came from `Box::into_raw` and is no longer used. `MaybeUninit`
+                // has the same layout and frees the allocation without dropping the consumed
+                // `inner`; the other fields need no drop.
+                drop(unsafe { Box::from_raw(raw.cast::<MaybeUninit<Self>>()) });
+                return outcome.map(|_| ResumeOutcome::Aborted);
+            }
+        };
+        // SAFETY: `inner` now holds an `S::Resumed<'index>` and the other fields do not depend
+        // on `S`, so by invariant 1 the allocation is a valid `ConstantBound<S::Resumed<'index>>`.
+        let active = unsafe { Box::from_raw(raw.cast::<ConstantBound<S::Resumed<'index>>>()) };
+        Ok(if moved {
+            ResumeOutcome::Moved(active)
+        } else {
+            ResumeOutcome::Ok(active)
+        })
     }
 
     fn last_doc_id(&self) -> DocId {
@@ -214,11 +239,5 @@ impl<'query, S: RQESuspendedIterator<'query>> RQESuspendedIterator<'query>
 
     fn num_estimated(&self) -> usize {
         self.inner.num_estimated()
-    }
-}
-
-impl<S: ProfilePrint> ProfilePrint for ConstantBoundSuspended<S> {
-    fn print_profile(&self, map: &mut redis_reply::MapBuilder<'_>, ctx: &mut ProfilePrintCtx<'_>) {
-        self.inner.print_profile(map, ctx);
     }
 }
