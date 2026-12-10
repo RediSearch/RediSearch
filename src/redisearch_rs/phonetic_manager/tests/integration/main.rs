@@ -36,7 +36,8 @@ mod native {
         if !pointer.is_null() {
             LIVE.with(|n| n.set(n.get() - 1));
         }
-        redis_mock::allocator::free_shim(pointer);
+        // SAFETY: The backend returns an owned allocation from track_allocate, or null.
+        unsafe { redis_mock::allocator::free_shim(pointer) };
     }
 
     fn init() {

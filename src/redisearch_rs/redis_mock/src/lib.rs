@@ -11,7 +11,7 @@
 //! [Redis modules' API](https://redis.io/docs/latest/develop/reference/modules/modules-api-ref/).
 //!
 //! In particular, it redirects [its heap allocation facilities](https://redis.io/docs/latest/develop/reference/modules/modules-api-ref/#heap-allocation-raw-functions)
-//! to use Rust's global allocator.
+//! to libc and installs [`allocator::MockAllocator`] for Rust allocations.
 //! This is particularly useful when benchmarking a Rust re-implementation against the original
 //! C code, since it levels the playing field by forcing both to use the same memory allocator.
 
@@ -285,13 +285,24 @@ macro_rules! stub_c_fn {
 }
 
 #[macro_export]
-/// A macro to define Redis' allocation symbols in terms of Rust's global allocator.
+/// Defines Redis' allocation symbols and installs [`allocator::MockAllocator`]
+/// as Rust's global allocator so buffers can cross between C and Rust.
 ///
 /// It also defines empty stub functions for other C symbols that are not used by Rust.
 ///
 /// It's designed to be used in tests and benchmarks.
+/// `with_allocator Type = value` installs a custom allocator instead; it must
+/// delegate successful allocations to [`allocator::MockAllocator`].
 macro_rules! mock_or_stub_missing_redis_c_symbols {
     () => {
+        $crate::mock_or_stub_missing_redis_c_symbols!(
+            with_allocator $crate::allocator::MockAllocator = $crate::allocator::MOCK_ALLOCATOR
+        );
+    };
+    (with_allocator $allocator:ty = $value:expr) => {
+        #[global_allocator]
+        static REDIS_MOCK_ALLOCATOR: $allocator = $value;
+
         #[unsafe(no_mangle)]
         unsafe extern "C" fn rm_alloc_impl(size: usize) -> *mut std::ffi::c_void {
             $crate::allocator::alloc_shim(size)
@@ -307,12 +318,14 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
             ptr: *mut std::ffi::c_void,
             size: usize,
         ) -> *mut std::ffi::c_void {
-            $crate::allocator::realloc_shim(ptr, size)
+            // SAFETY: 1. Redis callers pass null or transfer a live system allocation.
+            unsafe { $crate::allocator::realloc_shim(ptr, size) }
         }
 
         #[unsafe(no_mangle)]
         unsafe extern "C" fn rm_free_impl(ptr: *mut std::ffi::c_void) {
-            $crate::allocator::free_shim(ptr)
+            // SAFETY: Redis callers transfer a live system allocation or null.
+            unsafe { $crate::allocator::free_shim(ptr) }
         }
 
         #[unsafe(no_mangle)]

@@ -7,206 +7,82 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc};
-use std::ffi::c_void;
-use std::ptr;
+//! Redis allocation mocks backed by libc and the matching Rust global allocator.
 
-const ALIGNMENT: usize = 2 * std::mem::align_of::<usize>();
-const HEADER_SIZE: usize = 2 * std::mem::size_of::<usize>();
+use std::{ffi::c_void, ptr};
 
-#[inline]
-fn layout_for(total: usize) -> Layout {
-    debug_assert!(total > 0);
-    debug_assert!(total < (isize::MAX / 2) as usize);
-    Layout::from_size_align(total, ALIGNMENT).unwrap()
+#[cfg(miri)]
+use MiriRedisAlloc as RedisAlloc;
+// Miri cannot read RedisAlloc's extern statics; use direct callbacks below.
+#[cfg(not(miri))]
+use redis_module::alloc::RedisAlloc;
+
+/// The production allocator composition, using mocked Redis callbacks in tests.
+///
+/// [`mock_or_stub_missing_redis_c_symbols!`](crate::mock_or_stub_missing_redis_c_symbols)
+/// installs this alongside the C allocation callbacks. Buffers whose alignment
+/// exceeds [`over_aligned_alloc::MAX_INNER_ALIGN`] must be returned to Rust for
+/// deallocation; other buffers can be freed by [`free_shim`].
+pub type MockAllocator = over_aligned_alloc::OverAligned<RedisAlloc>;
+
+/// The shared [`MockAllocator`] used by ordinary and failure-injecting test binaries.
+pub const MOCK_ALLOCATOR: MockAllocator = over_aligned_alloc::OverAligned(RedisAlloc);
+
+// Miri cannot read the extern RedisModule_* statics used by RedisAlloc. Call the
+// same mock callbacks directly, retaining production's OverAligned adapter.
+#[cfg(miri)]
+/// The Redis callbacks accessed without extern statics under Miri.
+pub struct MiriRedisAlloc;
+
+#[cfg(miri)]
+// SAFETY: the callbacks supply malloc-aligned storage and free it with libc;
+// OverAligned handles layouts exceeding that alignment, just as in production.
+unsafe impl std::alloc::GlobalAlloc for MiriRedisAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        alloc_shim(layout.size()).cast()
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, _layout: std::alloc::Layout) {
+        // SAFETY: the caller returns a live allocation from the mock callbacks.
+        unsafe { free_shim(pointer.cast()) };
+    }
 }
 
-/// Allocates the required memory of `size` bytes for the caller usage. The caller must invoke `free_shim`
-/// to free the memory when it is no longer needed.
-///
-/// The allocator includes an additional header to keep track of the requested size.
-/// That size information will be required, later on, if reallocating or deallocating the
-/// buffer that this function returns.
-///
-/// If the reallocation fails and the size is non-zero, it panics.
-///
-/// The pointer returned by this function points right after the header slot, which is
-/// invisible to the caller. Or it returns a null pointer if the size is zero.
-///
-/// Safety:
-/// 1. The caller must ensure that the pointer returned by this function is freed using `free_shim` and
-///    not another free function.
+/// Frees a system allocation, including null pointers.
+pub use libc::free as free_shim;
+
+/// Allocates system memory, returning null for zero size or allocation failure.
 pub extern "C" fn alloc_shim(size: usize) -> *mut c_void {
     if size == 0 {
         return ptr::null_mut();
     }
-
-    let alloc_size = match size.checked_add(HEADER_SIZE) {
-        Some(n) => n,
-        None => return ptr::null_mut(),
-    };
-
-    // Safety: `alloc` is called with a valid `Layout` of non zero size and returns
-    // a pointer to `alloc_size` bytes aligned to `ALIGNMENT` or null on OOM.
-    let base = unsafe { alloc(layout_for(alloc_size)) };
-    if base.is_null() {
-        return ptr::null_mut();
-    }
-
-    let h0 = base as *mut usize;
-    // Safety: `h0` points into the allocated block and we write exactly one `usize`
-    // that fits within the first `HEADER_SIZE` bytes we reserved for the header.
-    unsafe { *h0 = alloc_size };
-
-    let h1 = base.wrapping_add(std::mem::size_of::<usize>()) as *mut usize;
-    // Safety: `h1` is within the allocated header region and disjoint from `h0`.
-    // Since the header is two words-long, and we only need one word
-    // for required metadata (i.e. the actual allocated space),
-    // we can use the second word to keep track of additional information
-    // that can be handy when troubleshooting, such as the size
-    // requested by the user.
-    unsafe { *h1 = size };
-
-    // Compute user pointer just after the header while preserving alignment.
-    base.wrapping_add(HEADER_SIZE) as *mut c_void
+    // SAFETY: malloc accepts every size and returns null on allocation failure.
+    unsafe { libc::malloc(size) }
 }
 
-/// Allocates the required memory of `size`*`count` bytes for the caller usage. The caller must invoke `free_shim`
-/// to free the memory when it is no longer needed.
-///
-/// The function behaves like [alloc_shim] but besides the header slots initializes the allocated memory to zero.
-///
-/// That also implicates that if either `size` or `count` is zero, the function returns a null pointer.
-///
-/// Safety:
-/// 1. The caller must ensure that pointers returned by this function are freed using `free_shim`.
+/// Allocates zeroed system memory, returning null for zero size or allocation failure.
 pub extern "C" fn calloc_shim(count: usize, size: usize) -> *mut c_void {
-    let req = match count.checked_mul(size) {
-        Some(n) if n > 0 => n,
-        _ => return ptr::null_mut(),
-    };
-
-    let alloc_size = match req.checked_add(HEADER_SIZE) {
-        Some(n) => n,
-        None => return ptr::null_mut(),
-    };
-
-    // Safety: `alloc_zeroed` is called with a valid non zero `Layout` and returns
-    // a zero initialized block aligned to `ALIGNMENT` or null on OOM.
-    let base = unsafe { alloc_zeroed(layout_for(alloc_size)) };
-    if base.is_null() {
+    if count == 0 || size == 0 {
         return ptr::null_mut();
     }
-
-    let h0 = base as *mut usize;
-    // Safety: `h0` is within the allocated header region.
-    unsafe { *h0 = alloc_size };
-
-    let h1 = base.wrapping_add(std::mem::size_of::<usize>()) as *mut usize;
-    // Safety: `h1` is within the allocated header region and disjoint from `h0`.
-    // Since the header is two words-long, and we only need one word
-    // for required metadata (i.e. the actual allocated space),
-    // we can use the second word to keep track of additional information
-    // that can be handy when troubleshooting, such as the size
-    // requested by the user.
-    unsafe { *h1 = req };
-
-    // pointer after header, alignment preserved since HEADER_SIZE is a multiple of ALIGNMENT.
-    base.wrapping_add(HEADER_SIZE) as *mut c_void
+    // SAFETY: calloc checks multiplication overflow and returns null on failure.
+    unsafe { libc::calloc(count, size) }
 }
 
-/// Frees the memory allocated by the `alloc_shim`, `calloc_shim` or `realloc_shim` functions.
+/// Resizes a system allocation, freeing it and returning null for zero size.
 ///
-/// It retrieves the original pointer by subtracting the header size from the given pointer.
-/// The function then retrieves the size from the first 8 bytes of the original pointer.
-/// Finally, it deallocates the memory using Rust's `dealloc` function, which uses free from libc.
-/// The function does nothing if the pointer is null.
+/// # Safety
 ///
-/// Safety:
-/// 1. The caller must ensure that the pointer is valid and was allocated by `alloc_shim`.
-pub extern "C" fn free_shim(ptr_user: *mut c_void) {
-    if ptr_user.is_null() {
-        return;
-    }
-
-    let user = ptr_user as *mut u8;
-    let base = user.wrapping_sub(HEADER_SIZE);
-
-    let h0 = base as *mut usize;
-
-    // Safety: `h0` points to the header we wrote at allocation time.
-    let alloc_size = unsafe { *h0 };
-
-    // Safety: We pass the exact `Layout` used to allocate `base`, satisfying the allocator contract.
-    unsafe { dealloc(base, layout_for(alloc_size)) }
-}
-
-/// Reallocates the required memory of `size` bytes for the caller usage. The `ptr` must be created
-/// via `alloc_shim`, `calloc_shim` or `realloc_shim` functions. The caller must invoke `free_shim`
-/// to free the memory when it is no longer needed.
-///
-/// If this is called with a null pointer, it behaves like `alloc_shim`. If the size is zero, the function
-/// frees the memory and returns a null pointer.
-///
-/// It retrieves the original pointer by subtracting the header size from the given pointer.
-/// The function then retrieves the size from the first 8 bytes of the original pointer.
-///
-/// The pointer returned by this function points right after the header slot, which is
-/// invisible to the caller.
-///
-/// If the pointer is null, it behaves like `alloc_shim`.
-/// If the reallocation fails and the size is non-zero, it panics.
-///
-/// Safety:
-/// 1. The caller must ensure that the pointer is valid and was allocated by `alloc_shim`.
-///
-/// If the pointer is null the function behaves like `alloc_shim`, that means if size is zero
-/// the function returns a null pointer.
-pub extern "C" fn realloc_shim(ptr_user: *mut c_void, new_size: usize) -> *mut c_void {
-    if ptr_user.is_null() {
-        return alloc_shim(new_size);
-    }
-    if new_size == 0 {
-        free_shim(ptr_user);
+/// 1. `pointer` must be null or a live, exclusively owned system allocation
+///    compatible with `realloc`. A non-null pointer must not be used after success.
+pub unsafe extern "C" fn realloc_shim(pointer: *mut c_void, size: usize) -> *mut c_void {
+    if size == 0 {
+        // SAFETY: 1. The caller transfers a live system allocation or null.
+        unsafe { free_shim(pointer) };
         return ptr::null_mut();
     }
-
-    let user = ptr_user as *mut u8;
-    let base = user.wrapping_sub(HEADER_SIZE);
-
-    let h0_old = base as *mut usize;
-
-    // Safety: `h0_old` points to the header we wrote for this allocation.
-    let old_alloc_size = unsafe { *h0_old };
-    let old_layout = layout_for(old_alloc_size);
-
-    let new_alloc_size = match new_size.checked_add(HEADER_SIZE) {
-        Some(n) => n,
-        None => return ptr::null_mut(),
-    };
-
-    // Safety: `realloc` is called with the exact old layout and the new total size.
-    // On success it returns a valid pointer to `new_alloc_size` bytes aligned to `ALIGNMENT`.
-    let new_base = unsafe { realloc(base, old_layout, new_alloc_size) };
-    if new_base.is_null() {
-        return ptr::null_mut();
-    }
-
-    let h0_new = new_base as *mut usize;
-    // Safety: `h0_new` points to the start of the new header block.
-    unsafe { *h0_new = new_alloc_size };
-
-    let h1_new = new_base.wrapping_add(std::mem::size_of::<usize>()) as *mut usize;
-    // Safety: `h1_new` is within the allocated header region and disjoint from `h0_new`.
-    // Since the header is two words-long, and we only need one word
-    // for required metadata (i.e. the actual allocated space),
-    // we can use the second word to keep track of additional information
-    // that can be handy when troubleshooting, such as the size
-    // requested by the user.
-    unsafe { *h1_new = new_size };
-
-    // pointer just after the header
-    new_base.wrapping_add(HEADER_SIZE) as *mut c_void
+    // SAFETY: 1. The caller supplies a live system allocation or null; size is nonzero.
+    unsafe { libc::realloc(pointer, size) }
 }
 
 #[cfg(test)]
@@ -215,46 +91,50 @@ mod tests {
 
     #[test]
     fn test_normal_allocs() {
-        let size = 100;
-        let ptr = alloc_shim(size);
-        assert!(!ptr.is_null());
-        free_shim(ptr);
+        let pointer = alloc_shim(100);
+        assert!(!pointer.is_null());
+        // SAFETY: The allocation is live and exclusively owned here.
+        unsafe { free_shim(pointer) };
 
-        let ptr = calloc_shim(10, size);
-        assert!(!ptr.is_null());
-        free_shim(ptr);
+        let pointer = calloc_shim(10, 100);
+        assert!(!pointer.is_null());
+        // SAFETY: calloc returned 1000 initialized bytes, owned until the free below.
+        assert!(
+            unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 1000) }
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        // SAFETY: The allocation is live and exclusively owned here.
+        unsafe { free_shim(pointer) };
     }
 
     #[test]
     fn test_realloc() {
-        let size = 128;
-        let ptr = alloc_shim(size);
-        assert!(!ptr.is_null());
+        let pointer = alloc_shim(128);
+        assert!(!pointer.is_null());
+        // SAFETY: 1. The allocation is live and exclusively owned here.
+        let pointer = unsafe { realloc_shim(pointer, 64) };
+        assert!(!pointer.is_null());
+        // SAFETY: The reallocated buffer is live and exclusively owned here.
+        unsafe { free_shim(pointer) };
 
-        let new_size = 64;
-        let new_ptr = realloc_shim(ptr, new_size);
-        assert!(!new_ptr.is_null());
-        free_shim(new_ptr);
-
-        let ptr = realloc_shim(std::ptr::null_mut(), 100);
-        assert!(!ptr.is_null());
-        free_shim(ptr);
+        // SAFETY: 1. Null requests a new allocation.
+        let pointer = unsafe { realloc_shim(ptr::null_mut(), 100) };
+        assert!(!pointer.is_null());
+        // SAFETY: The allocation is live and exclusively owned here.
+        unsafe { free_shim(pointer) };
     }
 
     #[test]
     fn test_zero_sizes() {
-        let ptr = alloc_shim(0);
-        assert!(ptr.is_null());
-
-        let ptr = calloc_shim(0, 100);
-        assert!(ptr.is_null());
-
-        let ptr = calloc_shim(10, 0);
-        assert!(ptr.is_null());
-
-        let ptr = alloc_shim(32);
-        let ptr = realloc_shim(ptr, 0);
-        assert!(ptr.is_null());
-        free_shim(ptr);
+        assert!(alloc_shim(0).is_null());
+        assert!(calloc_shim(0, 100).is_null());
+        assert!(calloc_shim(10, 0).is_null());
+        let pointer = alloc_shim(32);
+        assert!(!pointer.is_null());
+        // SAFETY: 1. The allocation is live and exclusively owned here.
+        assert!(unsafe { realloc_shim(pointer, 0) }.is_null());
+        // SAFETY: free accepts null.
+        unsafe { free_shim(ptr::null_mut()) };
     }
 }
