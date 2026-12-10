@@ -71,7 +71,6 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "number_of_uses", .type = InfoField_Max},
     {.name = "number_of_admin_ops", .type = InfoField_Max},
     {.name = "cleaning", .type = InfoField_WholeSum},
-    // Emit this field and the rest of the table after the existing object replies.
     {.name = "total_indexing_time", .type = InfoField_DoubleSum, .startsTopLevelTail = true},
     {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
 };
