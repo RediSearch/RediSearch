@@ -1182,10 +1182,10 @@ typedef struct PerFieldTextDiskMetrics {
 } PerFieldTextDiskMetrics;
 
 /**
- * @brief Per-field disk metrics for a TAG, NUMERIC, GEO, or VECTOR field.
+ * @brief Per-field disk metrics for a TAG, NUMERIC, or GEO field.
  *
  * Each of these field types owns its own column family (`tag_<index>`,
- * `numeric_<index>`, `geo_<index>`, `vector_<index>`), so per-field metrics are read directly
+ * `numeric_<index>`, `geo_<index>`), so per-field metrics are read directly
  * from that field's CF. No new counters are maintained for this type; the
  * values come from the storage layer's per-CF statistics on demand.
  */
@@ -1225,6 +1225,11 @@ typedef struct GeoResourceMetrics {
   uint64_t storage_bytes;
 } GeoResourceMetrics;
 
+typedef struct VectorResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} VectorResourceMetrics;
+
 /* Numeric cached values; reading these never collects native properties. */
 typedef struct CachedIndexMetrics {
   uint64_t memory;
@@ -1236,6 +1241,7 @@ typedef struct CachedIndexMetrics {
   MissingResourceMetrics missing;
   NumericResourceMetrics numeric;
   GeoResourceMetrics geo;
+  VectorResourceMetrics vector;
 } CachedIndexMetrics;
 
 /* Search-owned totals across local indexes for INFO output. */
@@ -1243,6 +1249,7 @@ typedef struct IndexInfoTotals {
   uint64_t text_ram_metadata_bytes;
   uint64_t tag_ram_metadata_bytes;
   uint64_t num_docs;
+  VecSimMemoryBreakdown vector_ram;
 } IndexInfoTotals;
 
 typedef struct MetricsDiskAPI {
@@ -1357,8 +1364,7 @@ typedef struct MetricsDiskAPI {
    * These field types each own their own column family (`tag_<index>`,
    * `numeric_<index>`, `geo_<index>`), named with the field's unique `fieldIndex`. The disk
    * side resolves the field's CF from `fieldIndex` and reads its per-CF
-   * statistics. VECTOR fields are keyed by name instead — use
-   * `getVectorFieldMetrics`.
+   * statistics.
    *
    * Data-only: performs no Redis reply formatting. Returns `{ .available =
    * false }` for an unknown index, an unsupported field type, or when no CF
@@ -1370,27 +1376,6 @@ typedef struct MetricsDiskAPI {
    */
   PerFieldCfDiskMetrics (*getCfFieldMetrics)(const RedisSearchDiskIndexSpec *index,
                                              t_fieldIndex fieldIndex);
-
-  /**
-   * @brief Get per-field disk metrics for a VECTOR field.
-   *
-   * A vector field's column family is named `vector_<fieldName>`, so — unlike
-   * TAG/NUMERIC fields — its CF is keyed by the field name, not the numeric
-   * field index. The name passed here must be the same raw field name used when
-   * the vector index storage was created/bound (`VecSimParamsDisk`'s disk
-   * context `indexName`).
-   *
-   * Data-only: performs no Redis reply formatting. Returns `{ .available =
-   * false }` for an unknown name or when no CF data is available, without
-   * crashing.
-   *
-   * @param index        Pointer to the index spec
-   * @param fieldName    Raw vector field name identifying the field's CF
-   * @param fieldNameLen Length of `fieldName` in bytes
-   * @return Per-field column-family metrics
-   */
-  PerFieldCfDiskMetrics (*getVectorFieldMetrics)(const RedisSearchDiskIndexSpec *index,
-                                                 const char *fieldName, size_t fieldNameLen);
 
   /**
    * @brief Debug: storage-engine level and block-cache stats for every column family of
