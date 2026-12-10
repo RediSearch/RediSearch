@@ -71,7 +71,7 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "number_of_admin_ops", .type = InfoField_Max},
     {.name = "cleaning", .type = InfoField_WholeSum}};
 
-static InfoFieldSpec appendedSpecs[] = {
+static InfoFieldSpec toplevelAppendedSpecs_g[] = {
     {.name = "total_indexing_time", .type = InfoField_DoubleSum},
     {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
 };
@@ -159,7 +159,7 @@ typedef struct {
   MRReply *indexSchema;
   MRReply *indexOptions;
   InfoValue toplevelValues[NUM_FIELDS_SPEC];
-  InfoValue appendedValues[ARRAY_SIZE(appendedSpecs)];
+  InfoValue toplevelAppendedValues[ARRAY_SIZE(toplevelAppendedSpecs_g)];
   AggregatedFieldSpecInfo *fieldSpecInfo_arr;
   IndexError indexError;
   InfoValue gcValues[NUM_GC_FIELDS_SPEC];
@@ -322,7 +322,7 @@ static void recomputeAverageCycleTimeMs(InfoValue* gcValues, InfoFieldSpec* gcSp
 // Handle fields which aren't InfoValue types
 static void handleSpecialField(InfoFields *fields, const char *name, MRReply *value, QueryError *error) {
   struct InfoFieldTypeAndValue appended = findInfoTypeAndValue(
-      fields->appendedValues, appendedSpecs, ARRAY_SIZE(appendedSpecs), name);
+      fields->toplevelAppendedValues, toplevelAppendedSpecs_g, ARRAY_SIZE(toplevelAppendedSpecs_g), name);
   if (appended.value) {
     convertField(appended.value, value, appended.type);
   } else if (!strcmp(name, "index_name")) {
@@ -527,7 +527,8 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     RedisModule_Reply_ArrayEnd(reply); // >Field statistics
   }
 
-  replyKvArray(reply, fields, fields->appendedValues, appendedSpecs, ARRAY_SIZE(appendedSpecs));
+  replyKvArray(reply, fields, fields->toplevelAppendedValues, toplevelAppendedSpecs_g,
+               ARRAY_SIZE(toplevelAppendedSpecs_g));
   if (fields->textResources[0].isSet || fields->docTable[0].isSet ||
       fields->missingResources[0].isSet || fields->tagResources[0].isSet ||
       fields->numericResources[0].isSet || fields->geoResources[0].isSet ||
