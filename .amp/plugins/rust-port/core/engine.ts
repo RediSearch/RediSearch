@@ -80,6 +80,7 @@ import {
   type Evidence,
   type FileRef,
   type Finding,
+  type GateWaiver,
   type Measurement,
   type NewFinding,
   type Retro,
@@ -545,7 +546,21 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     // Merged stages are upstream now, but still count, so a merge neither frees room nor resets it.
     const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
     const own = (await measureSize(vcs, profile, base, candidate)).tokens;
-    const problems = await checkClaim(claimed);
+    // An operator's waiver lets through only the exact problem it names, and only at this revision.
+    const gatesWaived: GateWaiver[] = [];
+    const problems: string[] = [];
+    for (const problem of await checkClaim(claimed)) {
+      const w = job.gateWaivers.find(
+        (w) => w.stage === stage && w.candidate === candidate && w.problem === problem,
+      );
+      if (w) gatesWaived.push(w);
+      else problems.push(problem);
+    }
+    if (gatesWaived.length)
+      debug(`${stage} ${candidate} passes waived gates: ${gatesWaived.map((w) => w.problem)}`);
+    if (problems.length) job.gateRefusal = { stage, candidate, problems: [...problems] };
+    else if (job.gateRefusal?.stage === stage) delete job.gateRefusal;
+    const gated = problems.length;
     // Evidence recorded before stage sizes were kept is measured from its own revisions, and kept
     // only once measured: one whose revisions are gone counts with the port's size until then.
     for (const e of reviewedEvidence(state, stage))
@@ -582,10 +597,14 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
         .catch((e) => debug(`size notification failed: ${e}`));
     await save(state);
-    if (problems.length)
+    if (problems.length) {
+      const waivable = gated
+        ? `\n\nFix these unless the plan's owner or a maintainer approved one as an exception; then report which, and who approved it, with ${tool('blocked')}. Only an operator can waive a gate, for this exact revision, with ${profile.name}: Waive claim gates.`
+        : '';
       throw new Error(
-        `${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${pressure ? `\n\n${pressure}` : ''}`,
+        `${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${waivable}${pressure ? `\n\n${pressure}` : ''}`,
       );
+    }
 
     const admission = { candidate, base, plan: stagePlanHash(job, stage) };
     let evidence = evidenceFor(state, stage, admission);
@@ -597,7 +616,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const reason = stopReason(job);
       if (reason)
         throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-      const assessment = assess(state, stage, candidate, base, { tokens, own }, signal);
+      const size = { tokens, own };
+      const assessment = assess(state, stage, candidate, base, size, gatesWaived, signal);
       const result = await assessment.finally(discardCheckChanges);
       if ((await vcs.currentRevision().catch(() => '')) !== candidate)
         throw new Error('The checkout changed during assessment; its evidence was discarded');
@@ -744,6 +764,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     candidate: string,
     base: string,
     size: { tokens: number; own: number },
+    gatesWaived: GateWaiver[],
     signal: AbortSignal,
   ) {
     const { job } = state;
@@ -817,7 +838,14 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         ...{ candidate, base, diff, delta, prior },
         amendments: job.amendments?.slice(prior?.amendments ?? 0),
         stat: diffStat(parseDiff(text)),
-        notes: profile.describeChange?.(parseDiff(text)),
+        notes:
+          [
+            profile.describeChange?.(parseDiff(text)),
+            gatesWaived.length &&
+              `An operator waived these gates for this revision; a finding that only restates one is no finding:\n${gatesWaived.map((w) => `- ${w.problem} (${w.by}: ${w.reason})`).join('\n')}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n') || undefined,
         waived: checks.filter((c) => c.waived),
         ...{ signal: stop, timeoutMs, debug },
       });
@@ -890,15 +918,19 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
     const admission = job.admitted[stage];
     const evidence = admission && evidenceFor(state, stage, admission);
-    const reports =
-      evidence?.checks
-        .flatMap((c) => [
-          c.waived &&
-            `**Benchmark regression waived.** \`${c.command}\` failed: ${c.problem} ${c.waived.by} waived it on ${c.waived.at}: ${c.waived.reason}`,
-          c.report,
-        ])
-        .filter(Boolean)
-        .join('\n\n') ?? '';
+    const gates = job.gateWaivers
+      .filter((w) => w.stage === stage && w.candidate === candidate)
+      .map((w) => `**Gate waived.** ${w.problem} ${w.by} waived it on ${w.at}: ${w.reason}`);
+    const reports = [
+      ...gates,
+      ...(evidence?.checks ?? []).flatMap((c) => [
+        c.waived &&
+          `**Benchmark regression waived.** \`${c.command}\` failed: ${c.problem} ${c.waived.by} waived it on ${c.waived.at}: ${c.waived.reason}`,
+        c.report,
+      ]),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
     const overBudget =
       evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
     const forge = o.forge(job.plan.repository);
@@ -1305,6 +1337,51 @@ export function engine<X extends object>(o: EngineOptions<X>) {
             `${prefix} ${by} waived the benchmark regression of ${o.stage} at ${o.candidate} (${reason.trim()}): claim it again. Every check and review still runs; the waiver covers only this revision's slowdown in \`${o.command}\`.`,
           )
           .catch((e) => debug(`telling the worker of the benchmark waiver failed: ${e}`));
+      }),
+
+    /**
+     * The gate problems of the last claim the gates refused, as an operator weighs waiving them;
+     * undefined when there is none. A later claim of the stage replaces it, whatever its outcome.
+     */
+    async gateRefusal(): Promise<
+      { stage: Stage; candidate: string; problems: string[]; details: string } | undefined
+    > {
+      const refusal = (await loadQuietly())?.job.gateRefusal;
+      if (!refusal) return;
+      return {
+        ...refusal,
+        details: `${refusal.stage} at ${refusal.candidate} was refused before assessment:\n- ${refusal.problems.join('\n- ')}\n\nA waiver lets this exact revision past the problems you choose, recorded with your reason on its PR and in the reviewers' brief. Claiming it again runs every other gate, check and review; a gate this one hid may still refuse it. A new revision, even a rebase, needs a new waiver.`,
+      };
+    },
+
+    /**
+     * Records an operator's waiver of `problems`, each exactly as the last gate refusal of one
+     * revision of `stage` reported it, and tells the worker to claim it again.
+     */
+    waiveGates: (stage: Stage, candidate: string, problems: string[], reason: string, by: string) =>
+      enqueue(`waive ${problems.length} gates of ${stage} at ${candidate}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        if (!reason.trim()) throw new Error('A gate waiver needs the reason it is accepted');
+        const refusal = state.job.gateRefusal;
+        const refused = refusal?.stage === stage && refusal.candidate === candidate;
+        const unknown = problems.filter((p) => !refused || !refusal.problems.includes(p));
+        if (!problems.length || unknown.length)
+          throw new Error(
+            `Only a problem the last refusal of ${stage} at ${candidate} reported can be waived${unknown.length ? `, not: ${unknown.join('; ')}` : ''}`,
+          );
+        const at = new Date().toISOString();
+        for (const problem of problems)
+          state.job.gateWaivers.push({ stage, candidate, problem, reason: reason.trim(), at, by });
+        refusal!.problems = refusal!.problems.filter((p) => !problems.includes(p));
+        if (!refusal!.problems.length) delete state.job.gateRefusal;
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} waived these gates for ${stage} at ${candidate} (${reason.trim()}):\n- ${problems.join('\n- ')}\n\nClaim it again. Every other gate, check and review still runs; the waiver covers only this revision.`,
+          )
+          .catch((e) => debug(`telling the worker of the gate waiver failed: ${e}`));
       }),
 
     /** Grants an operator's further size allowance, in tokens; false when there is no job. */

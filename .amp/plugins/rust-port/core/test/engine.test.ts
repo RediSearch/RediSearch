@@ -29,6 +29,7 @@ async function setup(
   reviewers: Profile['reviewers'] = profile.reviewers,
   stages = profile.stages,
   checkPlan?: Profile['checkPlan'],
+  extra: Partial<Profile> = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'engine-'));
   const dir = await mkdtemp(join(tmpdir(), 'engine-state-'));
@@ -53,7 +54,7 @@ async function setup(
     ...{
       root,
       dir,
-      profile: { ...profile, stages, judges, reviewers, checkPlan },
+      profile: { ...profile, stages, judges, reviewers, checkPlan, ...extra },
       host,
       vcs: gitVcs(root),
     },
@@ -229,6 +230,113 @@ test('an operator waiver lets one refused revision past the floor, then bounds l
   await assert.rejects(run('claim', { stage: 'a', revision: larger }), /this fix adds code/);
   const same = await commit({ 'a/lib.rs': 'fn a() { 2 + 1 }' });
   assert.match(await run('claim', { stage: 'a', revision: same }), /Stage a admitted/);
+});
+
+/**
+ * A port whose house rule refuses an added allocator and whose own gate refuses a Miri exclusion
+ * with no explanation beside it, as RediSearch's do.
+ */
+async function gated() {
+  const fake = fakeHost();
+  const extra: Partial<Profile> = {
+    rules: [
+      {
+        applies: (path) => path.endsWith('.rs'),
+        count: (text) => text.split('#[global_allocator]').length - 1,
+        message: 'adds an allocator',
+      },
+    ],
+    checkClaim: async ({ files }) =>
+      files
+        .filter((f) => f.added.some((l) => l.includes('cfg(miri)')))
+        .map((f) => `${f.path} excludes code under Miri with no explanation`),
+  };
+  const all = await setup(fake.host, {}, plan, profile.reviewers, profile.stages, undefined, extra);
+  return { ...fake, ...all };
+}
+
+test('an operator waives the gate problems a claim was refused for, at that revision only', async () => {
+  const { port, run, commit, state, published, started, sent } = await gated();
+  const refused = await commit({
+    'a/t.txt': 'pins\n',
+    'a/mock.rs': '#[global_allocator]\n',
+    'a/alloc.rs': '#[cfg(miri)]\n',
+  });
+  const error = await run('claim', { stage: 'a', revision: refused }).then(
+    () => assert.fail('the gates let it through'),
+    (e: Error) => e.message,
+  );
+  assert.match(error, /a\/mock.rs adds an allocator/);
+  assert.match(error, /report which, and who approved it, with port_blocked/);
+  assert.match(error, /Only an operator can waive a gate.*port: Waive claim gates/);
+  assert.equal((await state()).job.used, 0);
+  const refusal = (await port.gateRefusal())!;
+  assert.deepEqual(refusal.problems, [
+    'a/mock.rs adds an allocator',
+    'a/alloc.rs excludes code under Miri with no explanation',
+  ]);
+  assert.equal(refusal.candidate, refused);
+
+  // Nothing outside the refusal, and nothing without a reason, can be waived.
+  await assert.rejects(
+    port.waiveGates('a', refused, ['a/t.txt adds an allocator'], 'ok', 'op@example.com'),
+    /Only a problem the last refusal .* reported can be waived, not: a\/t.txt/,
+  );
+  await assert.rejects(
+    port.waiveGates('a', refused, ['a/mock.rs adds an allocator'], ' ', 'op@example.com'),
+    /needs the reason/,
+  );
+  assert.deepEqual((await state()).job.gateWaivers, []);
+
+  // Waiving one problem leaves the other blocking.
+  const reason = 'The owner approved the test allocator.';
+  await port.waiveGates('a', refused, ['a/mock.rs adds an allocator'], reason, 'op@example.com');
+  assert.match(sent.at(-1)!.message, /op@example.com waived these gates for a at .*adds an alloc/s);
+  await assert.rejects(
+    run('claim', { stage: 'a', revision: refused }),
+    (e: Error) => !/mock\.rs/.test(e.message) && /a\/alloc.rs excludes code/.test(e.message),
+  );
+  assert.deepEqual((await port.gateRefusal())!.problems, [refusal.problems[1]]);
+  await port.waiveGates('a', refused, [refusal.problems[1]], reason, 'op@example.com');
+  assert.equal(await port.gateRefusal(), undefined);
+
+  // The checks and the reviewers still run, and the reviewers and the PR are told of the waiver.
+  assert.match(await run('claim', { stage: 'a', revision: refused }), /Stage a admitted/);
+  assert.equal((await state()).job.used, 1);
+  const brief = sent.find((m) => m.thread === started[0].id)!.message;
+  assert.match(brief, /These checks passed: `echo pins`/);
+  assert.match(brief, /An operator waived these gates.*\n- a\/mock.rs adds an allocator \(op@/s);
+  assert.match(published.at(-1)!.body, /\*\*Gate waived\.\*\* a\/alloc.rs excludes code/);
+  assert.match(published.at(-1)!.body, /gate waived by op@example.com .* The owner approved/);
+
+  // A new revision with the same problems needs new waivers.
+  const next = await commit({ 'a/t.txt': 'pins again\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision: next }), /adds an allocator/);
+  assert.equal((await port.gateRefusal())!.candidate, next);
+});
+
+test('an ordinary claim records no gate refusal, even from a state saved before gate waivers', async () => {
+  const { port, run, commit, edit } = await gated();
+  await edit((saved) => delete (saved.job as Partial<State['job']>).gateWaivers);
+  const clean = await commit({ 'a/t.txt': 'pins\n' });
+  assert.match(await run('claim', { stage: 'a', revision: clean }), /Stage a admitted/);
+  assert.equal(await port.gateRefusal(), undefined);
+});
+
+test('a gate waiver covers any gate, such as the scope or a cited test', async () => {
+  for (const [files, refusal] of [
+    [{ 'a/t.txt': 'pins\n', 'b/x.txt': 'x\n' }, /outside a\/; revert/],
+    [{ 'a/t.txt': 'gone\n' }, /a\/t.txt.*pins/],
+  ] as const) {
+    const { port, run, commit, published } = await gated();
+    const revision = await commit(files);
+    await assert.rejects(run('claim', { stage: 'a', revision }), refusal);
+    const { problems } = (await port.gateRefusal())!;
+    assert.equal(problems.length, 1);
+    await port.waiveGates('a', revision, problems, 'Agreed with the owner.', 'op@example.com');
+    assert.match(await run('claim', { stage: 'a', revision }), /Stage a admitted/);
+    assert.match(published.at(-1)!.body, /Gate waived.*Agreed with the owner/);
+  }
 });
 
 /** Stage `a` with bench checks that read `files`: a log saying `slow` measures Rust 1.12x C. */
