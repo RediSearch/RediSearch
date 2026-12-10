@@ -1764,6 +1764,7 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
       break;
     }
   }
+  SearchResult_Destroy(&resToBuffer);
   rp->parent->resultLimit = bufferLimit; // Restore the result limit
   // A stop requested by this loader's checkpoint under a RETURN stop policy still ends the query
   // after this buffer. A stop held upstream ends it when that stage runs out of rows.
