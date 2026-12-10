@@ -223,7 +223,6 @@ bool SearchDisk_Initialize(RedisModuleCtx *ctx) {
     .memoryLimitBytes = diskMemoryLimitBytes,
     .maxMemoryPercentage = RSGlobalConfig.diskMaxMemoryPercentage,
     .sstReaderPoolSize = (size_t)RSGlobalConfig.diskSstReaderPoolSize,
-    .docMetadataMaxBytes = RSGlobalConfig.diskDocMetadataMaxBytes,
   };
   disk_db = disk->basic.open(ctx, &resource_config, RSGlobalConfig.hideUserDataFromLog,
                              RSGlobalConfig.diskDropReadCache, RSGlobalConfig.diskUseDirectReads,
