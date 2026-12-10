@@ -62,6 +62,7 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     CachedIndexMetrics diskMetrics = {0};
     if (cachedDisk) {
       diskMetrics = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
+      info.disk_indexes_with_indexmissing += IndexSpec_HasIndexMissing(sp);
       info.text_ram_metadata_bytes += text_overhead;
       info.tag_ram_metadata_bytes += tags_overhead;
       info.disk_vector_ram.frontend_ram_bytes += vec_info.ram.frontend_ram_bytes;

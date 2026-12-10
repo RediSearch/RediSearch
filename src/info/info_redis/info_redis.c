@@ -315,6 +315,9 @@ void AddToInfo_Indexes(RedisModuleInfoCtx *ctx, TotalIndexesInfo *total_info) {
                                     total_info->total_num_docs_in_indexes);
   RedisModule_InfoAddFieldULongLong(ctx, "total_inverted_index_blocks",
                                     total_info->total_inverted_index_blocks);
+  if (SearchDisk_IsEnabled()) {
+    RedisModule_InfoAddFieldULongLong(ctx, "indexes_with_indexmissing_count", total_info->disk_indexes_with_indexmissing);
+  }
 }
 
 static inline void AddToInfo_IndexesEmpty(RedisModuleInfoCtx *ctx) {
@@ -327,6 +330,9 @@ static inline void AddToInfo_IndexesEmpty(RedisModuleInfoCtx *ctx) {
   RedisModule_InfoAddFieldDouble(ctx, "total_indexing_time", 0);
   RedisModule_InfoAddFieldULongLong(ctx, "total_num_docs_in_indexes", 0);
   RedisModule_InfoAddFieldULongLong(ctx, "total_inverted_index_blocks", 0);
+  if (SearchDisk_IsEnabled()) {
+    RedisModule_InfoAddFieldULongLong(ctx, "indexes_with_indexmissing_count", 0);
+  }
 }
 
 void AddToInfo_Memory(RedisModuleInfoCtx *ctx, TotalIndexesInfo *total_info) {
