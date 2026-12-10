@@ -39,6 +39,31 @@ export interface PortPlan {
   replacedTests: { path: string; name: string; by: Pick<Test, 'path' | 'name'> }[];
 }
 
+/** A crate's root, before the first `src`, `tests` or `benches` directory Cargo looks for. */
+const CRATE_ROOT = /^(.*?\/)(?:src|tests|benches)\//;
+
+/**
+ * The root directories of the pure crate the `rust` stage writes: the crates of the pure contract
+ * tests cited at it within its paths, however finely those paths divide the crate. Benchers and
+ * other crates it changes are not that crate.
+ */
+export function pureCrateDirs(
+  plan: Plan<PortPlan>,
+  rust: Stage,
+  layout: Pick<Layout, 'isPure'>,
+): string[] {
+  const paths = plan.stages[rust]?.paths ?? [];
+  const roots = (plan.contract ?? [])
+    .flatMap((c) => c?.tests ?? [])
+    .filter(
+      (t) =>
+        t?.stage === rust && layout.isPure(t.path ?? '') && !filesOutside([t.path], paths).length,
+    )
+    // A test outside Cargo's layout stands for the directory holding it.
+    .map((t) => CRATE_ROOT.exec(t.path)?.[1] ?? t.path.replace(/[^/]*$/, ''));
+  return [...new Set(roots)];
+}
+
 /**
  * Functions a C header declares: a name with a return type before it, either type words or a
  * macro call on the same line such as `arrayof(char**)`. Column-zero macro calls such as
@@ -86,7 +111,7 @@ export async function checkPortPlan(
     vcs: Vcs;
     base: string;
     workspace: string;
-    layout: Pick<Layout, 'isPure'>;
+    layout: Pick<Layout, 'isPure' | 'isTest'>;
     recorded?: Plan<PortPlan>;
   },
 ): Promise<string[]> {
@@ -144,6 +169,24 @@ export async function checkPortPlan(
           'boundary, with the reason, only when the C ABI alone can observe it',
       );
   }
+  // The swap only exports the pure crate, so it may change that crate's tests and benches and
+  // nothing else of it. A plan already recorded so keeps its swap paths until it amends them.
+  const swapPaths = plan.stages[swap]?.paths ?? [];
+  const keptSwap = sameCrate && isDeepStrictEqual(o.recorded?.stages?.[swap]?.paths, swapPaths);
+  if (rust && !keptSwap) {
+    const crates = pureCrateDirs(plan, rust, o.layout);
+    for (const path of swapPaths) {
+      const dir = path.replace(/\/*$/, '/');
+      const crate = crates.find(
+        (c) => c.startsWith(dir) || (dir.startsWith(c) && !o.layout.isTest(dir)),
+      );
+      if (crate)
+        errors.push(
+          `${swap} paths include ${path}, in the pure crate ${crate} that ${rust} writes: ` +
+            `the ${swap} may change only its tests and benches; change the rest in ${rust}`,
+        );
+    }
+  }
   for (const t of cited.filter((t) => namedForArtifact(t.name)))
     errors.push(
       `${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`,
@@ -195,7 +238,8 @@ ${(plan.replacedTests ?? []).map((r) => `- \`${r.path}::${r.name}\`: by \`${r.by
 /**
  * What the swap leaves undone: a Rust replacement or generated export missing, a module file or
  * replaced test left, a C test deleted that the plan does not replace, an export no production
- * code calls, or Rust outside the FFI crate without a mutants check.
+ * code calls, production code of the pure crate the stage before it writes, or other Rust outside
+ * the FFI crate without a mutants check.
  * A C definition left elsewhere fails to link against the Rust export of its name. The candidate
  * is the clean checkout at `root`.
  */
@@ -206,6 +250,8 @@ export async function checkSwap(
     vcs: Vcs;
     plan: Plan<PortPlan>;
     stage: Stage;
+    /** The stage before the swap, which writes the pure crate. */
+    rust: Stage;
     candidate: string;
     files: FileChange[];
   },
@@ -213,8 +259,18 @@ export async function checkSwap(
   const problems: string[] = [];
   const tracked = await o.vcs.listFiles(o.candidate);
   const read = fileReader(o.root);
+  // The stage before the swap writes the pure crate, which reviewers of that PR expect to read in
+  // full; the swap only exports it, so it may change the crate's tests and benches alone.
+  const crates = pureCrateDirs(o.plan, o.rust, layout);
+  const changed = o.files.map((f) => f.path).filter((f) => !layout.isTest(f));
+  const misplaced = changed.filter((f) => crates.some((c) => f.startsWith(c)));
+  if (misplaced.length)
+    problems.push(
+      `${o.stage} changes the pure crate ${o.rust} writes (${misplaced.join(', ')}): move these ` +
+        `changes into the ${o.rust} commit, claim ${o.rust} again, then rebase ${o.stage} onto it`,
+    );
   // Exports are not mutation candidates, but other Rust the swap adds is.
-  const pure = o.files.map((f) => f.path).filter((f) => layout.isPure(f) && !layout.isTest(f));
+  const pure = changed.filter((f) => layout.isPure(f) && !misplaced.includes(f));
   if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
     problems.push(
       `${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`,

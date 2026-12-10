@@ -899,12 +899,8 @@ dependencies = [
 name = "geo_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "criterion",
- "ffi",
  "geo",
- "redis_mock",
- "redisearch_rs",
  "workspace_hack",
 ]
 
@@ -912,11 +908,18 @@ dependencies = [
 name = "geo_ffi"
 version = "0.0.1"
 dependencies = [
+ "build_utils",
  "cheadergen",
  "decorum",
+ "ffi",
  "geo",
+ "geo_ffi",
  "query_error",
  "redis-module",
+ "redis_mock",
+ "redisearch_rs",
+ "rqe_core",
+ "rqe_iterators",
  "tracing",
  "tracing_log_error",
  "workspace_hack",
@@ -1285,6 +1288,7 @@ dependencies = [
  "cheadergen",
  "enumflags2",
  "ffi",
+ "geo",
  "index_result",
  "pretty_assertions",
  "proptest",
@@ -1344,9 +1348,7 @@ dependencies = [
  "inverted_index",
  "inverted_index_ffi",
  "libc",
- "numeric_range_tree",
  "numeric_range_tree_ffi",
- "numeric_score_source",
  "query_types",
  "redis-module",
  "redis_mock",
@@ -1667,6 +1669,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "numeric_filter"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "workspace_hack",
+]
+
+[[package]]
+name = "numeric_filter_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "numeric_filter",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "numeric_range_tree"
 version = "0.0.1"
 dependencies = [
@@ -1709,7 +1732,6 @@ name = "numeric_score_source"
 version = "0.0.1"
 dependencies = [
  "build_utils",
- "cheadergen",
  "ffi",
  "field",
  "index_result",
@@ -2009,6 +2031,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "quantile"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rstest",
+ "workspace_hack",
+]
+
+[[package]]
+name = "quantile_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "quantile",
+ "redis_mock",
+ "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
 name = "query"
 version = "0.0.1"
 dependencies = [
@@ -2068,6 +2112,8 @@ dependencies = [
  "inverted_index",
  "inverted_index_ffi",
  "lending-iterator",
+ "numeric_range_tree",
+ "numeric_score_source",
  "query",
  "query_error",
  "query_eval",
@@ -2097,6 +2143,8 @@ version = "0.0.1"
 dependencies = [
  "ffi",
  "global_config",
+ "inverted_index",
+ "query_error",
  "query_eval",
  "rqe_iterators",
  "slots_tracker",
@@ -4204,7 +4252,6 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "ffi",
- "field",
  "index_result",
  "redis_mock",
  "redis_reply",

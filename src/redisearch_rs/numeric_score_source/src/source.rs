@@ -65,12 +65,10 @@ impl DocValidity for AllValid {
 /// `Optimizer mode` entry of an `FT.PROFILE` reply.
 ///
 /// The strategy is fixed by the plan before the source exists, so the source only
-/// reports it and never acts on it. Crosses the FFI boundary because no runtime
+/// reports it and never acts on it. The caller passes it in because no runtime
 /// state recovers it: a filtered range whose window never widens is
 /// [`PartialRange`](Self::PartialRange) despite having a child.
-#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cheadergen::config(prefix_with_name, rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum NumericOptimizerMode {
     /// One bounded slice of the value-ordered stream is expected to satisfy the
     /// limit, so no window expansion is anticipated.

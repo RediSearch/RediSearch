@@ -48,6 +48,8 @@ stack support, or when registration fails, the PRs stay ordinary PRs chained thr
 bases; a failure is only logged.
 
 The worker uses local `gh` for GitHub reads and the plugin collects feedback at turn starts.
+A stage PR GitHub reports as conflicting with its base is a CI finding: it asks for a rebase
+but holds no admission, since publishing the rebased stage is what resolves it.
 When only CI or comments remain, resume it later; the lean worker has no subscription tools.
 
 The worker's `tool.call` hook rejects direct reads, searches, edits and shell commands touching
@@ -71,7 +73,8 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
 1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor (a reviewed
    stage's own diff, tests included, may not grow in tokens, whatever happens to the stages
    before it), the house rules, the cited tests, fixes the candidate lacks, and the profile's own
-   gates, such as everything the plan's `symbols` promise for the swap. An operator who accepts a
+   gates, such as everything the plan's `symbols` promise for the swap, and that the swap leaves
+   the pure crate's production code to the Rust stage. An operator who accepts a
    refused revision's growth runs **rust-port: Waive the growth floor**, which lets that exact
    revision past the floor once and tells the worker to claim it again; every other gate, check
    and review still runs. Once admitted, even on reused evidence, its size is the stage's new
@@ -80,7 +83,16 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    floor withdraws the refusal from waiving.
 2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
    are reported together, stopping before the next group if any failed. Bench runs alone, last;
-   then every fixed finding's reproduction.
+   then every fixed finding's reproduction. A maintainer who accepts a benchmark slowdown, say to
+   judge it with macro benchmarks instead, has an operator run **rust-port: Waive a benchmark
+   regression** in the worker's thread. It offers the latest claim of a stage that failed only
+   because a bench check measured Rust too slow, never a bench that crashed or measured
+   incompletely, and records the reason given. Claiming that exact revision again runs every
+   check; that bench command's slowdown stays a failure in the evidence, its finding closes as
+   `waived`, not `passed`, and the cited tests, reproductions, reviewers and admission go on as
+   usual. Reviewers and the PR are told it failed and why it was waived. A waiver covers one
+   revision and one bench command: any other failure still holds the claim back, and a fix in
+   a new revision, even a rebase, needs another.
 3. **Reviewers**, if all passed: one thread per role for the whole job, including the plan and
    its amendments. Threads rotate near 200k context tokens with their role's open and closed
    findings. A finding blocks only if its failing test fails, its deletion keeps the tests
@@ -90,7 +102,15 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    miss or after two minutes. Final messages are not parsed.
 4. **Admission**, if the evidence passed and no blocking finding holds the stage: the stage PR is
    opened or updated, stacked on the one before it, and the same worker goes on to the next
-   stage.
+   stage. A stage normally descends from the admitted one before it. Once that stage's PR has
+   merged exactly its admitted head, a squash or rebase merge included, the next stage may
+   instead be rebased onto the base branch carrying the merge commit. The merge is recorded, the
+   merged stage can no longer be claimed, and its size still counts toward the stages after it.
+   Publication never overwrites a PR head pushed outside the plugin; once an operator accepts
+   such a push with **rust-port: Adopt a PR head pushed outside the plugin**, the next claim of
+   that stage may replace it. Adopting admits nothing. A stage skipped for changing nothing
+   holds nothing, so the stage after it stands on the base branch wherever it moves: rebasing
+   the stack never needs the skipped stage claimed again.
 
 Evidence is an append-only assessment history. A claim reuses the latest assessment matching its
 stage, candidate, base and the hash of the header plus every stage up to that one. Amending a part

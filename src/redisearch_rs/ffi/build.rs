@@ -140,9 +140,14 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "deps/rmutil/args.h",
-        fns: &["AC_GetStringNC"],
-        types: &["ArgsCursor", "ACType"],
-        vars: &[],
+        fns: &[
+            "AC_GetStringNC",
+            "AC_GetString",
+            "AC_GetDouble",
+            "AC_Advance",
+        ],
+        types: &["ArgsCursor", "ACType", "ACStatus"],
+        vars: &["AC_F_NOADVANCE"],
     },
     HeaderAllowlist {
         path: "deps/snowball/include/libstemmer.h",
@@ -221,17 +226,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
-        path: "src/geo_index.h",
-        fns: &[
-            "GeoFilter_Free",
-            "GeoFilter_Validate",
-            "NewGeoFilter",
-            "isWithinRadius",
-        ],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/geometry/geometry_api.h",
         fns: &["GeometryApi_Get"],
         types: &["GeometryApi"],
@@ -283,7 +277,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/numeric_filter.h",
-        fns: &["NewNumericFilter", "NumericFilter_Free"],
+        fns: &["NewNumericFilter", "NumericFilter_Free", "parseDoubleRange"],
         types: &[],
         vars: &[],
     },
@@ -347,6 +341,12 @@ const HEADERS: &[HeaderAllowlist] = &[
             "QueryVerbatimNode",
             "RSQueryNode",
         ],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/query_optimizer.h",
+        fns: &[],
+        types: &["QOptimizer"],
         vars: &[],
     },
     HeaderAllowlist {
@@ -599,6 +599,12 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["DICT_OK", "dictTypeHeapHiddenStrings"],
     },
     HeaderAllowlist {
+        path: "src/util/quantile.h",
+        fns: &["NewQuantileStream", "QS_Insert", "QS_Query", "QS_Free"],
+        types: &["QuantStream"],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/util/references.h",
         fns: &["StrongRef_Get"],
         types: &[],
@@ -703,7 +709,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // (`BM25_STD_SCORER_NAME`, `DEFAULT_EXPANDER_NAME`, ...), whose single source
     // of truth is the Rust `query_types` crate.
     "query_types.h",
-    // `geo_index.h` includes `geo_ffi.h` for the Rust geo function declarations.
+    // `search_options.h` uses the generated GEO filter layouts.
     "geo_ffi.h",
     // `src/field_spec.h`, `src/info/index_error.h`, and `src/util/timeout.h`
     // contain `static inline` functions calling `QueryError_GetDisplayableError`

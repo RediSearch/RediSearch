@@ -67,7 +67,10 @@ const vcs = {
   listFiles: async () => [],
 } as unknown as Vcs;
 /** The fake plan's stages are `a`, writing the Rust in `a/`, then `b`, the swap in `b/`. */
-const layout = { isPure: (path: string) => !path.startsWith('b/') };
+const layout = {
+  isPure: (path: string) => !path.startsWith('b/'),
+  isTest: (path: string) => /(^|\/)tests\//.test(path),
+};
 const check = (plan: Plan<PortPlan>, recorded?: Plan<PortPlan>) =>
   checkPortPlan(plan, profile.stages, {
     root: '.',
@@ -153,6 +156,38 @@ test('an amendment is held to the pure-crate rule only for the contract items it
     (await contract({ ...p, contract: [kept, changed] }, recorded)).map((e) => e.split(':')[0]),
     ['contract[1] needs a test cited at a in the pure crate it writes'],
   );
+});
+
+test('the swap may list only the tests of the pure crate the Rust stage writes', async () => {
+  const swapPaths = (paths: string[]) => ({
+    ...p,
+    replacedTests: [],
+    stages: { ...p.stages, b: { ...p.stages.b, paths } },
+  });
+  const misplaced = (plan: Plan<PortPlan>, recorded?: Plan<PortPlan>) =>
+    check(plan, recorded).then((e) => e.filter((x) => x.startsWith('b paths')));
+  assert.deepEqual(await misplaced(swapPaths(['b/', 'a/tests/'])), []);
+  assert.deepEqual(await misplaced(swapPaths(['b/', 'a/src/', 'a/'])), [
+    'b paths include a/src/, in the pure crate a/ that a writes: the b may change only its tests and benches; change the rest in a',
+    'b paths include a/, in the pure crate a/ that a writes: the b may change only its tests and benches; change the rest in a',
+  ]);
+  // A plan recorded before the rule keeps its swap paths until an amendment changes them.
+  const recorded = swapPaths(['b/', 'a/']);
+  assert.deepEqual(await misplaced(recorded, recorded), []);
+  assert.equal((await misplaced(swapPaths(['b/', 'a/', 'c/']), recorded)).length, 1);
+  // A Rust stage listing parts of a Cargo crate still writes the whole crate.
+  const split = {
+    ...p,
+    replacedTests: [],
+    contract: [{ behavior: 'b', tests: [{ path: 'a/tests/t.rs', name: 'pins', stage: 'a' }] }],
+    stages: {
+      a: { ...p.stages.a, paths: ['a/src/', 'a/tests/'] },
+      b: { ...p.stages.b, paths: ['b/', 'a/tests/', 'a/src/'] },
+    },
+  };
+  assert.deepEqual(await misplaced(split), [
+    'b paths include a/src/, in the pure crate a/ that a writes: the b may change only its tests and benches; change the rest in a',
+  ]);
 });
 
 test('a replaced C test is on the base branch, in the swap paths, and covered by a cited test', async () => {

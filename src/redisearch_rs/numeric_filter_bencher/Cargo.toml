@@ -1,0 +1,24 @@
+[package]
+name = "numeric_filter_bencher"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "range_args"
+harness = false
+
+[build-dependencies]
+build_utils.workspace = true
+
+[dependencies]
+criterion.workspace = true
+ffi.workspace = true
+numeric_filter.workspace = true
+redis_mock.workspace = true
+redisearch_rs = { workspace = true, features = ["mock_allocator"] }
+workspace_hack.workspace = true

@@ -399,6 +399,32 @@ export default async function (amp: PluginAPI) {
   );
 
   command(
+    'waive-bench',
+    'Waive a benchmark regression',
+    "Operator-only: accept one revision's benchmark slowdown, with the reason, so its claim goes on",
+    async (ctx) => {
+      const refusal = await port.benchRefusal();
+      if (!refusal) return ctx.ui.notify('No claim is held back only by a benchmark slowdown');
+      const { stage, candidate, command, problem } = refusal;
+      const WAIVE = `Waive it for ${stage} at ${candidate.slice(0, 10)}`;
+      const choice = await ctx.ui.select({
+        title: 'Waive the benchmark regression?',
+        message: `${stage} at ${candidate}: \`${command}\` failed: ${problem}\n\nA waiver lets this exact revision's slowdown in this check through, recorded as a failure with your reason on its PR. Claiming it again runs every check, the cited tests, reproductions and reviewers; any other failure still holds it back. A new revision needs a new waiver.`,
+        options: [WAIVE, 'Keep the benchmark gate'],
+        requireHuman: true,
+      });
+      if (choice !== WAIVE) return;
+      const reason = await ctx.ui.input({
+        title: 'Why is this regression accepted?',
+        helpText: 'Recorded with the waiver and shown on the stage PR.',
+        requireHuman: true,
+      });
+      if (!reason?.trim()) return ctx.ui.notify('No reason given, so nothing was waived');
+      await port.waiveBench(refusal, reason, amp.system.user?.email ?? 'unknown');
+    },
+  );
+
+  command(
     'settle',
     'Settle a disputed finding',
     'Operator-only ruling on a no-change a reviewer rejected or could not judge',
@@ -422,6 +448,25 @@ export default async function (amp: PluginAPI) {
       if (!ruling) return;
       const by = amp.system.user?.email ?? 'an operator';
       await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
+    },
+  );
+
+  command(
+    'adopt',
+    'Adopt a PR head pushed outside the plugin',
+    'Operator-only acceptance of a stage PR head someone else pushed, so publication may replace it',
+    async (ctx) => {
+      const summary = await port.summary();
+      if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+      const stage = await ctx.ui.select({
+        title: "Which stage's pushed PR head becomes its published one? It still needs a claim.",
+        message: summary,
+        options: profile.stages.map((s) => s.name),
+        requireHuman: true,
+      });
+      if (!stage) return;
+      const head = await port.adopt(stage, amp.system.user?.email ?? 'an operator');
+      await ctx.ui.notify(`Recorded: the ${stage} PR's head ${head} is adopted.`);
     },
   );
 
