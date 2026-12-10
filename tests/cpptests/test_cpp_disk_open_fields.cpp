@@ -256,21 +256,21 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
   EXPECT_FALSE(sp->flags & Index_StoreFieldFlags);
 }
 
-// The config at create sets the index's score-skipping flag.
-TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingModeAsAFlag) {
-  Restore scoreSkipping{RSGlobalConfig.diskScoreSkipping};
+// `SCORE_SKIPPING YES` sets the index's score-skipping flag; `NO` or omitting it leaves it off.
+TEST_F(DiskSchemaOpenTest, CreateRecordsTheScoreSkippingOptionAsAFlag) {
   QueryError err = QueryError_Default();
-
-  RSGlobalConfig.diskScoreSkipping = true;
-  IndexSpec *on = create("skipping_on", {"title", "TEXT"}, &err);
+  IndexSpec *on = create("skipping_on", {"title", "TEXT"}, &err, {"SCORE_SKIPPING", "YES"});
   ASSERT_NE(on, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_TRUE(on->flags & Index_DiskScoreSkipping);
   EXPECT_EQ(flagsAtOpen.back(), on->flags);
 
-  RSGlobalConfig.diskScoreSkipping = false;
-  IndexSpec *off = create("skipping_off", {"title", "TEXT"}, &err);
+  IndexSpec *off = create("skipping_off", {"title", "TEXT"}, &err, {"SCORE_SKIPPING", "NO"});
   ASSERT_NE(off, nullptr) << QueryError_GetUserError(&err);
   EXPECT_FALSE(off->flags & Index_DiskScoreSkipping);
-  EXPECT_TRUE(on->flags & Index_DiskScoreSkipping);
+
+  IndexSpec *omitted = create("skipping_omitted", {"title", "TEXT"}, &err);
+  ASSERT_NE(omitted, nullptr) << QueryError_GetUserError(&err);
+  EXPECT_FALSE(omitted->flags & Index_DiskScoreSkipping);
 }
 
 TEST_F(DiskSchemaOpenTest, MemoryIndexDoesNotOpenDiskFieldStorage) {
@@ -561,14 +561,12 @@ TEST_F(DiskSchemaOpenLoadTest, RdbLoadForwardsIndexFlags) {
   EXPECT_FALSE(loaded->flags & Index_StoreTermOffsets);
 }
 
-// A loaded index keeps the mode it was saved with, whatever the config says when it loads.
-TEST_F(DiskSchemaOpenLoadTest, RdbLoadKeepsTheScoreSkippingModeWhateverTheConfig) {
-  Restore scoreSkipping{RSGlobalConfig.diskScoreSkipping};
+// A loaded index keeps the mode it was created with, and opens its disk index in it.
+TEST_F(DiskSchemaOpenLoadTest, RdbLoadKeepsTheScoreSkippingMode) {
   for (bool saved : {true, false}) {
-    RSGlobalConfig.diskScoreSkipping = saved;
-    ASSERT_NO_FATAL_FAILURE(
-        saveAndLoad(saved ? "skipping_saved_on" : "skipping_saved_off", {"title", "TEXT"}));
-    RSGlobalConfig.diskScoreSkipping = !saved;
+    ASSERT_NO_FATAL_FAILURE(saveAndLoad(saved ? "skipping_saved_on" : "skipping_saved_off",
+                                        {"title", "TEXT"},
+                                        {"SCORE_SKIPPING", saved ? "YES" : "NO"}));
 
     QueryError err = QueryError_Default();
     ASSERT_EQ(IndexSpec_RdbLoadOpenDisk(RSDummyContext, loaded, false, &err), REDISMODULE_OK)
