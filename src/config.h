@@ -270,11 +270,6 @@ typedef struct {
   bool diskStatistics;
   // Admit new disk SQ8 fields only after every node has upgraded; existing indexes still load.
   bool diskSq8Enabled;
-  // Score-skipping mode of disk indexes created from now on, recorded in each index's
-  // `Index_DiskScoreSkipping` flag, which it keeps for its lifetime. A replica applying a
-  // replicated FT.CREATE takes its own value, so it must match the primary's; a full sync
-  // ships the flag.
-  bool diskScoreSkipping;
   bool diskFloat64Enabled;
   // Open SST readers that all disk indexes of the shard share. Load-time only: the pool is created
   // before the first index database opens.
@@ -561,7 +556,6 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .diskStatistics = false,                                                   \
     .requestConfigParams.diskScoreSkippingQuery = true,                        \
     .diskSq8Enabled = false,                                                   \
-    .diskScoreSkipping = false,                                                \
     .diskFloat64Enabled = false,                                               \
     .diskSstReaderPoolSize = DEFAULT_DISK_SST_READER_POOL_SIZE,                \
     .diskAsyncReadPoolSize = DEFAULT_DISK_ASYNC_READ_POOL_SIZE,                \
