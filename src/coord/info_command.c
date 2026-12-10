@@ -35,7 +35,7 @@ typedef enum {
   InfoField_DoubleSum,
   InfoField_DoubleAverage,
   InfoField_Max,
-  InfoField_ComputedDouble,
+  InfoField_Emit,
 } InfoFieldType;
 
 // Field specification
@@ -60,8 +60,8 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "text_overhead_sz_mb", .type = InfoField_DoubleSum},
     {.name = "total_index_memory_sz_mb", .type = InfoField_DoubleSum},
     {.name = "geoshapes_sz_mb", .type = InfoField_DoubleSum},
-    {.name = "records_per_doc_avg", .type = InfoField_ComputedDouble},
-    {.name = "bytes_per_record_avg", .type = InfoField_ComputedDouble},
+    {.name = "records_per_doc_avg", .type = InfoField_Emit},
+    {.name = "bytes_per_record_avg", .type = InfoField_Emit},
     {.name = "offsets_per_term_avg", .type = InfoField_DoubleAverage},
     {.name = "offset_bits_per_record_avg", .type = InfoField_DoubleAverage},
     {.name = "indexing", .type = InfoField_WholeSum},
@@ -196,7 +196,7 @@ static void convertField(InfoValue *dst, MRReply *src, InfoFieldType type) {
       dst->u.total_l += tmp;
       break;
     }
-    case InfoField_ComputedDouble:
+    case InfoField_Emit:
       return;
     case InfoField_DoubleSum: {
       double d;
@@ -432,7 +432,7 @@ static void replyKvArray(RedisModule_Reply *reply, InfoFields *fields, InfoValue
     int type = specs[ii].type;
     if (type == InfoField_WholeSum || type == InfoField_Max) {
       RedisModule_ReplyKV_LongLong(reply, key, source->u.total_l);
-    } else if (type == InfoField_DoubleSum || type == InfoField_ComputedDouble) {
+    } else if (type == InfoField_DoubleSum || type == InfoField_Emit) {
       RedisModule_ReplyKV_Double(reply, key, source->u.total_d);
     } else if (type == InfoField_DoubleAverage) {
       if (source->u.avg.count) {
