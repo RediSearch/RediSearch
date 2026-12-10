@@ -42,6 +42,7 @@ typedef enum {
 typedef struct {
   const char *name;
   InfoFieldType type;
+  bool startsTopLevelTail;
 } InfoFieldSpec;
 
 static InfoFieldSpec toplevelSpecs_g[] = {
@@ -69,10 +70,9 @@ static InfoFieldSpec toplevelSpecs_g[] = {
     {.name = "hash_indexing_failures", .type = InfoField_WholeSum},
     {.name = "number_of_uses", .type = InfoField_Max},
     {.name = "number_of_admin_ops", .type = InfoField_Max},
-    {.name = "cleaning", .type = InfoField_WholeSum}};
-
-static InfoFieldSpec toplevelAppendedSpecs_g[] = {
-    {.name = "total_indexing_time", .type = InfoField_DoubleSum},
+    {.name = "cleaning", .type = InfoField_WholeSum},
+    // Emit this field and the rest of the table after the existing object replies.
+    {.name = "total_indexing_time", .type = InfoField_DoubleSum, .startsTopLevelTail = true},
     {.name = "sparse_vector_index_sz_mb", .type = InfoField_DoubleSum},
 };
 
@@ -159,7 +159,6 @@ typedef struct {
   MRReply *indexSchema;
   MRReply *indexOptions;
   InfoValue toplevelValues[NUM_FIELDS_SPEC];
-  InfoValue toplevelAppendedValues[ARRAY_SIZE(toplevelAppendedSpecs_g)];
   AggregatedFieldSpecInfo *fieldSpecInfo_arr;
   IndexError indexError;
   InfoValue gcValues[NUM_GC_FIELDS_SPEC];
@@ -321,11 +320,7 @@ static void recomputeAverageCycleTimeMs(InfoValue* gcValues, InfoFieldSpec* gcSp
 
 // Handle fields which aren't InfoValue types
 static void handleSpecialField(InfoFields *fields, const char *name, MRReply *value, QueryError *error) {
-  struct InfoFieldTypeAndValue appended = findInfoTypeAndValue(
-      fields->toplevelAppendedValues, toplevelAppendedSpecs_g, ARRAY_SIZE(toplevelAppendedSpecs_g), name);
-  if (appended.value) {
-    convertField(appended.value, value, appended.type);
-  } else if (!strcmp(name, "index_name")) {
+  if (!strcmp(name, "index_name")) {
     if (fields->indexName) {
       return;
     }
@@ -512,8 +507,12 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
   replyKvArray(reply, fields, fields->dialectValues, dialectSpecs, NUM_DIALECT_FIELDS_SPEC);
   RedisModule_Reply_MapEnd(reply);
 
+  size_t tailStart = 0;
+  while (tailStart < NUM_FIELDS_SPEC && !toplevelSpecs_g[tailStart].startsTopLevelTail) {
+    ++tailStart;
+  }
   computeIndexAverages(fields);
-  replyKvArray(reply, fields, fields->toplevelValues, toplevelSpecs_g, NUM_FIELDS_SPEC);
+  replyKvArray(reply, fields, fields->toplevelValues, toplevelSpecs_g, tailStart);
 
   // Global index error stats
   RedisModule_Reply_SimpleString(reply, IndexError_ObjectName);
@@ -527,8 +526,8 @@ static void generateFieldsReply(InfoFields *fields, RedisModule_Reply *reply, bo
     RedisModule_Reply_ArrayEnd(reply); // >Field statistics
   }
 
-  replyKvArray(reply, fields, fields->toplevelAppendedValues, toplevelAppendedSpecs_g,
-               ARRAY_SIZE(toplevelAppendedSpecs_g));
+  replyKvArray(reply, fields, fields->toplevelValues + tailStart, toplevelSpecs_g + tailStart,
+               NUM_FIELDS_SPEC - tailStart);
   if (fields->textResources[0].isSet || fields->docTable[0].isSet ||
       fields->missingResources[0].isSet || fields->tagResources[0].isSet ||
       fields->numericResources[0].isSet || fields->geoResources[0].isSet ||
