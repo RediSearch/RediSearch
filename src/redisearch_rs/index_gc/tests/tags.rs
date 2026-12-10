@@ -317,6 +317,15 @@ impl TestSpec {
         last
     }
 
+    /// The address of the encoded data of block `index` of `red`.
+    fn block_data(&self, index: usize) -> *const u8 {
+        let ii = self.posting_list(0, b"red").unwrap();
+        inverted_index::ii_dispatch!(ii, block_ref, index)
+            .expect("the block exists")
+            .data()
+            .as_ptr()
+    }
+
     fn ids(&self) -> Vec<DocId> {
         fn read_ids<'a>(mut reader: impl IndexReader<'a>) -> Vec<DocId> {
             let mut result = RSIndexResult::build_virt().build();
@@ -886,7 +895,13 @@ fn removing_middle_block_preserves_new_blocks() {
     test.set_live_docs((1..middle).chain([last]));
     let entry = test.scan();
     let new_last = test.fill_to_blocks(4);
+    let last_block_data = test.block_data(2);
     test.apply_and_check(entry, (1..middle).chain(last..=new_last).collect(), 1);
+    let ii = test.posting_list(0, b"red").unwrap();
+    assert_eq!(ii.number_of_blocks(), 3);
+    // The parent appended to the block the child saw last, so it is kept as is
+    // rather than rewritten from the child's copy.
+    assert_eq!(test.block_data(1), last_block_data);
 }
 
 #[test]

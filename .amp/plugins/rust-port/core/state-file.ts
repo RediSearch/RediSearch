@@ -54,6 +54,7 @@ export function stateFile<X>(o: {
     }
     state.job.sizeGrants ??= [];
     state.job.floorWaivers ??= [];
+    state.job.benchWaivers ??= [];
     for (const finding of Object.values(state.findings) as any[]) {
       const reviewer = finding.reviewer;
       if (reviewer?.label) {

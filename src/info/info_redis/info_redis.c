@@ -156,6 +156,7 @@ void RS_moduleInfoFunc(RedisModuleInfoCtx *ctx, int for_crash_report) {
         .text_ram_metadata_bytes = total_info.text_ram_metadata_bytes,
         .tag_ram_metadata_bytes = total_info.tag_ram_metadata_bytes,
         .num_docs = total_info.total_num_docs_in_indexes,
+        .vector_ram = total_info.disk_vector_ram,
     };
     SearchDisk_OutputInfoMetrics(ctx, &totals);
   }

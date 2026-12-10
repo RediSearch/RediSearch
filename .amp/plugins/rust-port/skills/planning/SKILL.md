@@ -24,7 +24,7 @@ The plan is the plugin record, not a file. Supply these fields:
 
 Name tests after behavior, not artifacts such as `contract`, `ABI`, `boundary` or `compat`.
 
-`coverage` adds flow tests, assertions and exclusions. If there is no coverage gap, cite no new coverage-stage tests and claim the base revision; the plugin skips the stage and stacks Rust onto the target branch. `rust` and `swap` deliver the Rust and swap PRs described by `port-c-module`.
+`coverage` adds flow tests, assertions and exclusions. If there is no coverage gap, cite no new coverage-stage tests and claim the base revision; the plugin skips the stage and stacks Rust onto the target branch. `rust` and `swap` deliver the Rust and swap PRs described by `port-c-module`. `rust` writes the whole pure crate, so reviewers read it in one PR; the swap's paths may name that crate's tests and benches, never the crate itself.
 
 ## Planned checks
 

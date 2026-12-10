@@ -25,9 +25,8 @@ use gc::{InvertedIndexGCCallback, InvertedIndexGCReader, InvertedIndexGCWriter};
 use index_result::RSIndexResult;
 pub use inverted_index::opaque::InvertedIndex;
 use inverted_index::{
-    AddRecordOutcome, EntriesTrackingIndex, FieldMaskTrackingIndex, FilterGeoReader,
-    FilterMaskReader, FilterNumericReader, GcApplyInfo, GcScanDelta, IndexBlock, IndexReader as _,
-    ReadFilter,
+    AddRecordOutcome, EntriesTrackingIndex, FieldMaskTrackingIndex, FilterMaskReader,
+    FilterNumericReader, GcApplyInfo, GcScanDelta, IndexBlock, IndexReader as _, ReadFilter,
     debug::{BlockSummary, Summary},
     doc_ids_only::DocIdsOnly,
     fields_offsets::{FieldsOffsets, FieldsOffsetsWide},
@@ -617,13 +616,9 @@ pub enum IndexReader<'index> {
     RawDocIdsOnly(inverted_index::IndexReaderCore<'index, RawDocIdsOnly>),
     Numeric(inverted_index::IndexReaderCore<'index, Numeric>),
     NumericFiltered(FilterNumericReader<inverted_index::IndexReaderCore<'index, Numeric>>),
-    NumericGeoFiltered(FilterGeoReader<inverted_index::IndexReaderCore<'index, Numeric>>),
     NumericFloatCompression(inverted_index::IndexReaderCore<'index, NumericFloatCompression>),
     NumericFilteredFloatCompression(
         FilterNumericReader<inverted_index::IndexReaderCore<'index, NumericFloatCompression>>,
-    ),
-    NumericGeoFilteredFloatCompression(
-        FilterGeoReader<inverted_index::IndexReaderCore<'index, NumericFloatCompression>>,
     ),
 }
 
@@ -646,10 +641,8 @@ macro_rules! ir_dispatch {
             IndexReader::RawDocIdsOnly(ii) => ii.$method($($args),*),
             IndexReader::Numeric(ii) => ii.$method($($args),*),
             IndexReader::NumericFiltered(ii) => ii.$method($($args),*),
-            IndexReader::NumericGeoFiltered(ii) => ii.$method($($args),*),
             IndexReader::NumericFloatCompression(ii) => ii.$method($($args),*),
             IndexReader::NumericFilteredFloatCompression(ii) => ii.$method($($args),*),
-            IndexReader::NumericGeoFilteredFloatCompression(ii) => ii.$method($($args),*),
         }
     };
 }
@@ -712,19 +705,12 @@ impl<'index> IndexReader<'index> {
             (IndexReader::NumericFiltered(ir), InvertedIndex::Numeric(ii)) => {
                 ir.swap_index(&mut ii.inner())
             }
-            (IndexReader::NumericGeoFiltered(ir), InvertedIndex::Numeric(ii)) => {
-                ir.swap_index(&mut ii.inner())
-            }
             (
                 IndexReader::NumericFloatCompression(ir),
                 InvertedIndex::NumericFloatCompression(ii),
             ) => ir.swap_index(&mut ii.inner()),
             (
                 IndexReader::NumericFilteredFloatCompression(ir),
-                InvertedIndex::NumericFloatCompression(ii),
-            ) => ir.swap_index(&mut ii.inner()),
-            (
-                IndexReader::NumericGeoFilteredFloatCompression(ir),
                 InvertedIndex::NumericFloatCompression(ii),
             ) => ir.swap_index(&mut ii.inner()),
             _ => {}
@@ -786,9 +772,6 @@ pub unsafe extern "C" fn NewIndexReader(
         (InvertedIndex::Numeric(ii), ReadFilter::Numeric(filter)) if filter.is_numeric_filter() => {
             IndexReader::NumericFiltered(FilterNumericReader::new(*filter, ii.reader()))
         }
-        (InvertedIndex::Numeric(ii), ReadFilter::Numeric(filter)) => {
-            IndexReader::NumericGeoFiltered(FilterGeoReader::new(*filter, ii.reader()))
-        }
         (InvertedIndex::NumericFloatCompression(ii), ReadFilter::None) => {
             IndexReader::NumericFloatCompression(ii.reader())
         }
@@ -796,12 +779,6 @@ pub unsafe extern "C" fn NewIndexReader(
             if filter.is_numeric_filter() =>
         {
             IndexReader::NumericFilteredFloatCompression(FilterNumericReader::new(
-                *filter,
-                ii.reader(),
-            ))
-        }
-        (InvertedIndex::NumericFloatCompression(ii), ReadFilter::Numeric(filter)) => {
-            IndexReader::NumericGeoFilteredFloatCompression(FilterGeoReader::new(
                 *filter,
                 ii.reader(),
             ))

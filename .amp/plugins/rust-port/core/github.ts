@@ -23,7 +23,7 @@ const REMOTE =
 
 const FEEDBACK = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state headRefOid url
+    state headRefOid url mergeable baseRefName
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
       nodes { id isResolved path line
       root: comments(first: 1) { nodes { databaseId } }
@@ -161,6 +161,20 @@ export function readFeedback(
       findings.push(finding('comment', key, title, trimComment(c.body), c.url));
     }
 
+  // GitHub reports UNKNOWN while it computes mergeability; only a known conflict is raised. As a
+  // CI finding it holds no admission, so the rebased stage can still publish, and it closes once
+  // the PR merges cleanly again.
+  if (pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING')
+    findings.push({
+      ...finding(
+        'ci',
+        `conflict:${stage}`,
+        `PR #${number} conflicts with ${pr.baseRefName}`,
+        `Rebase the stack onto ${pr.baseRefName}, resolve each conflict in the stage it belongs to, then claim the stages again from the first.`,
+        pr.url,
+      ),
+      revision: head ?? pr.headRefOid,
+    });
   if (stale) return { findings: [...findings, stale], pending: false };
 
   // The gate reports after the slowest check, so until then a failed check is reported at once
@@ -235,7 +249,7 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
       return readFeedback(ci, data, stage, number, posted, head);
     },
 
-    /** An existing PR keeps its base: GitHub refuses to change it within a stack. */
+    /** An existing PR keeps its base unless its stage's base moved, as when the stage before it merged. */
     async publish(o) {
       const octokit = await api();
       const fetched = o.existing
@@ -269,8 +283,18 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
       // A PR created before the plugin could record it, say by a run that died, is adopted.
       const open =
         current ?? (await octokit.rest.pulls.list({ owner, repo, state: 'open', head })).data[0];
+      // An existing PR is retargeted only when its stage's base moved, as when the stage before
+      // it merged; GitHub may refuse that within a stack, which then needs a human.
+      const retarget = open?.state === 'open' && open.base.ref !== o.base ? { base: o.base } : {};
       const { data: pr } = open
-        ? await octokit.rest.pulls.update({ ...fields, pull_number: open.number })
+        ? await octokit.rest.pulls
+            .update({ ...fields, ...retarget, pull_number: open.number })
+            .catch((error) => {
+              if (!('base' in retarget)) throw error;
+              throw new Error(
+                `PR #${open.number} could not be moved from ${open.base.ref} onto ${o.base}; retarget it by hand and claim again: ${error}`,
+              );
+            })
         : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
       return { number: pr.number, url: pr.html_url, head: o.candidate };
     },
@@ -293,6 +317,11 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
         cwd: root,
         env: { GH_TOKEN: token, GITHUB_TOKEN: token, GH_REPO: repository, GH_PROMPT_DISABLED: '1' },
       });
+    },
+
+    async pull(pull_number) {
+      const { data } = await (await api()).rest.pulls.get({ owner, repo, pull_number });
+      return { head: data.head.sha, merged: (data.merged && data.merge_commit_sha) || undefined };
     },
 
     async replyToComment(pull_number, comment_id, body) {
