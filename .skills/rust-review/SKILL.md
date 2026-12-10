@@ -110,6 +110,20 @@ Run every check below on the changed Rust code. For each violation found, record
 
 Every `unsafe fn` needs a documented `# Safety` section listing **all** caller preconditions as `1.`, `2.`, …, including validity, alignment, aliasing, lifetime and initialization. Missing docs/sections/preconditions or unnumbered prose/lists are violations.
 
+Preconditions most often missing:
+- Locks the body relies on: the spec read lock, the GIL.
+- Concurrent C access: which fields C or the main thread may write while Rust holds the
+  pointer (name each one, e.g. both the stop flag and `stopReason`).
+- Callbacks: the function pointer is non-null and its `ctx` is valid for it.
+- Retained pointers: what the callee keeps and dereferences later must stay valid at a stable
+  address until drop, and wrappers that forward it must forward the requirement.
+- Union access: the tag or field type that selects the member (`FieldSpecType::Tag` before
+  `tagOpts`).
+
+A contract that delegates ("same as [`own_key_ref`]") says whether it means all of the
+callee's preconditions and recaps them, so a call site can discharge them by number. A claim
+that some FFI state is "always set" is either a precondition or asserted.
+
 #### 3b. Unsafe — call-site safety comments
 
 Immediately precede every unsafe block/call (including calls inside `unsafe fn`) with `// SAFETY:` explaining why **all** operation/callee preconditions, including std's, hold here. Discharge numbered contracts by number, or delegate by number to the enclosing function's contract (`rqe_iterators/src/optional_reducer.rs`). Missing, incomplete, unnumbered or vacuous justifications are violations.
@@ -117,6 +131,14 @@ Immediately precede every unsafe block/call (including calls inside `unsafe fn`)
 #### 3c. Unsafe — validate cheap pre-conditions with assertion helpers
 
 Assert cheap, locally checkable caller preconditions immediately before their first unsafe use: non-null pointers, bounds (including `get_unchecked`), capacity relationships, enum tags. Use a named helper wrapping `debug_assert!`, not a bare assertion; its name states the contract and is shared across entrypoints. Pattern: `slots_tracker/src/slot_set.rs::debug_assert_valid_ranges`; a `#[track_caller]` non-null helper is another example.
+
+This applies to `unsafe fn` preconditions. A check that the soundness of a *safe* API depends
+on (a nesting guard, a union-tag check, a public field of a suspended struct) must hold in
+release builds, or the API must become `unsafe`. Likewise a production `assert!` belongs only
+where continuing would be UB (e.g. a C++ exception unwinding into Rust); for input already
+validated upstream use `debug_assert!`. A branch that cannot happen is an invariant
+(`debug_assert!` plus a release path that keeps the structure consistent), not a `bool` or
+`Result` return that leaves it half-updated.
 
 Do not demand side effects, significant cost, checks as expensive as the guarded operation, or unverifiable validity/initialization/lifetime/provenance/aliasing guarantees. Missing cheap assertions, bare FFI-precondition assertions, or omitted checks without a cost justification are suggestions.
 
@@ -152,6 +174,25 @@ Check especially for:
   and RDB input.
 - Data exposure, ACL/auth bypass, concurrency races, and unbounded allocation, loops,
   or recursion that can cause denial of service.
+- Panics reachable from an `extern "C"` entry point or callback abort Redis: `expect`,
+  `try_into` caps, `CString::new` on unvalidated bytes, capacity overflow.
+- A long-lived `&mut`/`as_mut()` over a whole C struct whose fields C or the main thread touch
+  concurrently, even atomically. Borrow only the fields Rust owns; derive pointers into a
+  shared singleton from `&T`, not `&mut T`.
+- `(NULL, 0)` or an empty `&str` (a dangling pointer) reaching `from_raw_parts` or C pointer
+  arithmetic.
+- Memory that scales with the wrong quantity. Each `reserve` or growing collection must be
+  bounded by k, live documents, or actual deletions, not by postings scanned, ID range width
+  (`first_id..=last_id`, `0..=max_doc_id`), or group count. Watch for per-group state C kept
+  lazy and for a second k-sized buffer while the first is live.
+- Work without a budget. Walks over shared structures (the terms trie, sibling fields) need a
+  work budget separate from semantic caps such as `MAXPREFIXEXPANSIONS`, and observe
+  blocked-client cancellation even when `clock_deadline` is `None`. A loop that may scan the
+  rest of a stream inside one call returns `Stopped`, not EOF. Polling finer than C's
+  per-document bound is not required.
+- Error paths that lose results. A `?` inside a collection loop must not drop items already
+  consumed (`ON_TIMEOUT RETURN` serves partial results), and a "nothing to do" fallback must
+  not report success or forget IDs it should retry.
 
 For any security-sensitive finding, state the concrete impact and the input or code path
 that can trigger it.
@@ -178,6 +219,20 @@ diff and report unmeasured coverage as unmeasured rather than guessing either wa
 Code that does arithmetic or compares values must be tested on the inputs that break
 naive implementations: NaN (alone and mixed, in both orders), ±infinity, overflow
 (including intermediate), numeric strings, mixed types, and ties.
+
+Recurring gaps:
+- Thresholds hard-coded instead of derived from the constant (`NAME_INDEX_MIN_KEYS + 1`).
+- Resumable APIs tested against unchanged state: mutate between chunks (delete/reinsert the
+  cursor key, replace the index) and assert exactly-once.
+- Tests that reach a substitute (`TypeErasedRQEIterator` instead of `CRQEIterator`, a lower-level
+  helper) rather than the production dispatcher or C ABI path.
+- Boundaries not crossed through the public API: accept the last slot, reject the next.
+- A refactor deleting the only test of an edge path, or of a property a new equivalence test
+  does not pin.
+- Tests calling foreign functions without `#[cfg_attr(miri, ignore = "<foreign symbol>")]`;
+  tests toggling process globals sharing a binary with others.
+
+Do not require tests for code that only forwards to std or to an external backend.
 
 Violations:
 - New or changed behavior with no test exercising it.
@@ -224,6 +279,10 @@ Check every row:
 | Data copied only to measure or inspect it | Borrow it |
 | An immediately-invoked closure used to get `?` inside a function | A named helper returning `Result` |
 | Checks for states the types or callers already rule out | Delete them |
+| A new helper or constructor whose body already exists (`has_allocated`, `has_data`), two walks differing by one predicate, or two constructors differing by an `Option` | Call the existing one; one walk taking the predicate; one constructor taking `Option` |
+| Two fields that must not both be set, or a raw integer where a newtype exists | An enum; the newtype |
+| Undo-on-exit done after `f(self)` returns, or a `T: Copy` bound that dodges running `Drop` | A drop guard with a consuming `discharge()`; run element drops |
+| Complexity justified by speed (chunking, gates, `#[inline(always)]`, a stable sort) with no isolated measurement against the simpler alternative | Benchmark it, or remove it |
 | Unrelated churn: reformatted licence headers, reworded comments, renames outside the change | Revert it |
 
 Violations: any of the above. Report one finding per root cause, naming what to delete or
@@ -248,6 +307,31 @@ Check every row explicitly:
 
 Every row is a rule, including those partly enforced by [`port-c-module`](../port-c-module/SKILL.md)'s Clippy lints.
 
+#### 3l. State across lock release, suspension, and GC
+
+GC and writers can free, split, compact, or recreate index structures while the spec lock is
+released. Check:
+- On suspend, every field that borrows or points into index storage is dropped, weakened, or
+  held as a raw/`NonNull` handle before the unlock: the child, score source, cached batch
+  iterator, tree/range references, DMD pointers in buffered results, opaque backend
+  iterators. A dangling `&T` is UB even if never dereferenced.
+- On resume, a revision or unique ID is re-checked before references are re-formed, and
+  derived state is refreshed (e.g. `has_multivalued_docs()`).
+- `Active` ↔ `Suspended` casts transition every field, assert layout unconditionally,
+  keep the same erased type (`TypeErasedRQEIterator`/`RQEDynIterator`) and keep a boxed
+  child boxed (a `Suspended` type that drops the `Box` rewrites the slot as the wrong
+  type), hold no `iter_mut` borrow across a retag, and preserve the heap address C caches
+  in `header.current`. Before re-promoting a carried result, check its exact kind and that it
+  is the borrowed, not owned, representation.
+- A setter that replaces a registered handle invalidates the old one first.
+- A GC delta computed before an unlock carries the scanned object's unique ID, and apply
+  rejects a replacement; a scanned leaf that has since split denies its delta. Counts are
+  derived from the post-apply state.
+- Coexisting new and legacy paths (Rust `resume` vs the C `Revalidate` callback) agree on the same
+  states: EOF short-circuit, child error/abort precedence, removal order (`swap_remove`
+  changes ties), metrics across rebuild, and `Moved` on the same doc (no `skip_to` to an equal
+  ID).
+
 ### 4. Porting-mode checks (only when porting mode = true)
 
 #### 4a. Semantic equivalence
@@ -261,6 +345,18 @@ and verify:
   effects (global state mutations, logging, metric updates).
 - Every behavior that differs from the C is listed as a divergence in the PR description,
   with what C does, what Rust does, and why.
+
+Commonly missed: work done before an early return (`$YIELD_SCORE_AS` registration); the
+trailing NUL `snprintf` wrote; an explicit completion marker rather than EOF as success; the
+exact visibility check (`DocTable_Exists` does not hide pending deletions, `DocTable_Borrow`
+does); `INDEXEMPTY` terms outside the trie; `NOOFFSETS` through unions; a sentinel `0` vs "no
+bound"; C reply types (`size_t` count vs double); length caps C applied to user input; bulk
+encodings (`serde_bytes` for `&[u8]`, batched pipe I/O); C-compatible hashes where shards of
+different versions merge.
+
+Matching C is not proof of correctness. When review shows the C is wrong, the port may keep
+the behavior and track the fix (C and Rust together, the C fix in its own PR with a flow test)
+as a follow-up, unless the bug is a crash, data corruption, memory-safety or security defect.
 
 Incidental C behavior — the state of output arguments after an error, handling of
 out-of-range enum values or sentinels, a crash that becomes an error — should be ported
@@ -325,11 +421,12 @@ At the end, provide a short summary:
   and the wiring it leaves to the swap
 - Whether the change is **ready to merge** or **needs revision**
 
-Blocking violations: any issue in 3a, 3b, 3i, 4a, 4b, or 4c, plus any 3e issue that
+Blocking violations: any issue in 3a, 3b, 3i, 4a, 4b, or 4c, plus any 3l issue that can
+leave a dangling reference, apply a stale delta, or return wrong results, plus any 3e issue that
 can cause memory unsoundness, crashes, data exposure, unauthorized access, or
 denial of service, plus the first two 3g violations (behavior with no test, and
 uncovered code paths), plus any 3j smell that adds more than about ten lines.
 Suggestions: issues in 3c (debug-assert pre-conditions), 3d (intra-doc links),
 3f (reaching Rust-native types/functions through `ffi` instead of their owning
-crate), 3h (avoidable `unsafe`), smaller 3j smells, low-risk robustness improvements in 3e,
+crate), 3l new-vs-legacy mismatches that only affect metrics, 3h (avoidable `unsafe`), smaller 3j smells, low-risk robustness improvements in 3e,
 and tests that exist but are misplaced or otherwise deviate from the guidelines (3g).

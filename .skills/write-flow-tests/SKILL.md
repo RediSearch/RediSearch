@@ -29,6 +29,9 @@ Use RLTest in `tests/pytests/`; index creation and assertions follow the section
 
 - Add `@skip(cluster=True)` to tests that don't exercise cluster-specific behavior. This avoids redundant test runs.
 - If a test does need to run in cluster mode, use `{hash_tag}` key prefixes (e.g., `{doc}:1`) to ensure keys land on the same shard.
+- State the reason for a cluster skip when the test's name and body do not make it obvious.
+- When the change touches coordinator or local-vs-cluster dispatch, add a `shardsCount=1` cluster test: a single-shard cluster is a path neither standalone nor 3-shard runs take.
+- `_FT.DEBUG` subcommands such as `WORKERS` and `_FT.CONFIG SET` are shard-local: apply them on every shard or skip the cluster. Public `FT.INFO` fans out; `_FT.INFO` does not.
 
 ## Index creation
 
@@ -54,6 +57,9 @@ Use RLTest in `tests/pytests/`; index creation and assertions follow the section
   ```
 - Use `env.expect(...).error().contains('...')` for error-path tests.
 - Use `env.assertContains(...)` for checking substrings in responses (e.g., warning messages, explain output).
+- Assert *which* documents and values come back, not only how many. Check reducer and score fields of partial replies, not just row IDs. Do not discard the replies of concurrent queries.
+- When some documents must be absent from a result, include a sentinel document that proves they were indexed.
+- Match the distinguishing error phrase (`'Expected a TAG field'`, not `'TAG'`), and make `message=` show the query that actually ran.
 
 ## Determinism
 
@@ -61,6 +67,19 @@ A test must pass, or fail, for the same reason on every machine. Anything host-s
 dependent — a wall-clock `TIMEOUT`, a sleep, a race with background indexing or GC — should
 prefer a deterministic hook instead; grep `_FT.DEBUG` in `tests/pytests/` for what exists,
 and check the one you pick reaches the code path under test.
+
+- Background work: pause workers (`paused_workers`) or wait for an `ENABLE_ASSERT` sync point, then assert while it is held.
+- Timeouts: fire them with `CLIENT UNBLOCK <id> TIMEOUT`, or confirm the client is blocked through `CLIENT LIST`, rather than racing a short wall-clock timeout.
+- Approximate vector indexes (HNSW, SVS): do not assert exhaustive results or that a document is its own nearest neighbour; assert properties independent of the graph (a full page, distinct results, no deleted docs).
+- Scale fixtures with the shard count when a threshold must be crossed on every shard.
+
+## Covering the change
+
+- Revert the fix and confirm the test fails. Choose data the old code gets wrong, and prove the input reaches the changed branch (`FT.PROFILE`, `FT.EXPLAIN`, a debug counter, or an assertion on the precondition, e.g. that a background job is still pending). Common vacuous setups: data below the threshold under test; `DEL` then `HSET`, which re-creates rather than updates; THREAD GC settings on an index whose GC policy ignores them; a query before `FT.ALTER` that lazily builds the structure the test means to keep absent.
+- Cover each variant the diff changes: case-sensitive and case-insensitive; literal and `PARAMS`; every rejecting context (MULTI/EXEC, Lua, `FT.PROFILE`); `FT.ALTER` as well as `FT.CREATE`; the default when the config is left unset; cursor reads after the first; RDB load from the previous version. Run dialect-sensitive assertions over `range(1, set_max_dialect(env) + 1)`.
+- Pin output the change alters (`FT.EXPLAIN`, profile text), so a later change cannot silently revert it.
+- When the change makes a rejected form succeed or alters a reply shape (including through a dependency bump), grep `tests/pytests/` for `.error()` or exact-reply assertions on that form and update them.
+- An expensive test (huge argument lists, long loops) must guard the fix; otherwise drop it.
 
 ## Deprecated commands
 
@@ -72,4 +91,7 @@ and check the one you pick reaches the code path under test.
 - Name the test for that behavior (`testQuantileIgnoresNaN`), never for the artifact it belongs
   to (`testQuantileContract`).
 - Keep tests focused — one test per code path or behavior.
-- Restore global config changes (e.g., `MAXPREFIXEXPANSIONS`) at the end of the test — tests in a file share one server.
+- Restore global config changes (e.g., `MAXPREFIXEXPANSIONS`) at the end of the test — tests in a file share one server. Use `try/finally` only when a raising call (`env.cmd`, a direct connection call) sits between the change and the reset; RLTest `env.assert*` records a failure without raising.
+- Set explicitly the module defaults a test depends on (`Env(moduleArgs='DEFAULT_DIALECT 2 MINPREFIX 2')`): a changed default, or an earlier test, otherwise alters it.
+- Move setup shared by several tests into a helper (in the file or `common.py`); delete helpers with no caller; batch bulk writes through a non-transactional pipeline.
+- Keep docstrings and comments short and about the behavior under test, not how it is dispatched internally.

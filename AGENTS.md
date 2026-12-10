@@ -112,6 +112,19 @@ Paths below are under `src/` unless stated otherwise:
 - Ground each finding in the input/state/interleaving and resulting failure. Otherwise it is a preference, not a default finding. Missing tests are an exception: name the new/changed behavior and the assertion needed (`rust-review`/`adversarial-review`).
 - Post findings as comments, not requests for changes; a human maintainer is the approval gate.
 
+### Before reporting
+
+Maintainers most often reject findings that fail one of these checks. None of them downgrades a crash, data corruption, memory-safety or security defect, including an unsound safe API whose callers land later: raise those regardless.
+
+- **Reachable at this commit.** In a stack, wiring, consumers, or tests often land in a later PR (read the description). Name the production path; a hazard that needs a component to break its own contract, or input already clamped upstream, is not one.
+- **Introduced here.** Code picked up by a rebase, or behavior that predates the PR, is out of scope unless the diff makes it worse or newly reachable.
+- **Premise checked.** Verify claimed command, API, or client behavior by running it (`FT.EXPLAIN`, `FT.PROFILE`, the real command) or reading its source. The redis mock is not evidence of Redis semantics.
+- **Mode gating.** Check command registration before flagging a mode-specific path: e.g. `FT.ALTER` is disabled on disk. RAM indexes save their schema and metadata in the RDB but rebuild postings and the doc table from the keyspace on load, so a claim that index contents "survive reload" does not apply to them.
+- **Repository boundary.** Disk/Flex backend behavior and its tests live in RediSearchEnterprise; this repo cannot exercise them (`_SIMULATE_IN_FLEX` only enables validation).
+- **Direction and magnitude.** For a race or estimate, state which way the error goes; an error only in the safe direction is not a bug. Quantify resource claims with the real types (u64 doc IDs, the actual k).
+- **Intent.** Behavior that matches C or the sibling construct, or that the PR description declares, is a follow-up at most.
+- **One root cause.** Once the author answers a finding, do not re-raise variations of it as new evidence. When proposing "abort on suspicious state", check that no legitimate state looks the same.
+
 ### First-pass thoroughness
 
 Read every changed line and all edge cases of dense/unfamiliar functions on the first pass; later rounds are delta-only.
