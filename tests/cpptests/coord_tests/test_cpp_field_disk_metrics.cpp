@@ -144,6 +144,22 @@ std::vector<std::string> reduceInfoReplies(std::vector<MRReply *> replies) {
   return output;
 }
 
+void expectInvertedIndexResources(const std::vector<std::string> &output, const char *kind,
+                                  double overheadMb, long long memtableBytes, long long storageBytes) {
+  const std::string indexType = kind;
+  const std::vector<std::string> overhead = {"string:" + indexType + "_overhead_sz_mb",
+                                             "double:" + std::to_string(overheadMb)};
+  EXPECT_NE(std::search(output.begin(), output.end(), overhead.begin(), overhead.end()),
+            output.end());
+
+  const std::vector<std::string> resources = {
+      "string:column_families", "map:postponed", "string:" + indexType, "map:postponed",
+      "string:memtable_bytes", "integer:" + std::to_string(memtableBytes),
+      "string:storage_bytes", "integer:" + std::to_string(storageBytes), "setmap:2", "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
+            output.end());
+}
+
 }  // namespace
 
 class FieldDiskMetricsTest : public ::testing::Test {
@@ -296,16 +312,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextOverheadAndColumnFamilyResources
       .integer(4000);
   const auto output = reduceInfoReplies({parseReply(resp2.s), parseReply(resp3.s)});
 
-  const std::vector<std::string> overhead = {"string:text_overhead_sz_mb", "double:0.750000"};
-  EXPECT_NE(std::search(output.begin(), output.end(), overhead.begin(), overhead.end()),
-            output.end());
-
-  const std::vector<std::string> resources = {
-      "string:column_families", "map:postponed", "string:text", "map:postponed",
-      "string:memtable_bytes", "integer:70", "string:storage_bytes", "integer:5000",
-      "setmap:2", "setmap:1"};
-  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
-            output.end());
+  expectInvertedIndexResources(output, "text", 0.75, 70, 5000);
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
@@ -326,16 +333,7 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
   };
   const auto output = reduceInfoReplies({shardReply("0.25", 20, 1000), shardReply("0.5", 50, 4000)});
 
-  const std::vector<std::string> overhead = {"string:tag_overhead_sz_mb", "double:0.750000"};
-  EXPECT_NE(std::search(output.begin(), output.end(), overhead.begin(), overhead.end()),
-            output.end());
-
-  const std::vector<std::string> resources = {
-      "string:column_families", "map:postponed", "string:tag", "map:postponed",
-      "string:memtable_bytes", "integer:70", "string:storage_bytes", "integer:5000",
-      "setmap:2", "setmap:1"};
-  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
-            output.end());
+  expectInvertedIndexResources(output, "tag", 0.75, 70, 5000);
 }
 
 TEST_F(FieldDiskMetricsTest, InfoReducerSumsStorageColumnFamilyResources) {
