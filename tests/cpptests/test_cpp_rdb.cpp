@@ -2254,11 +2254,11 @@ class ScopedVectorSpec {
 
 ScopedVectorSpec::ScopedVectorSpec(bool multi, bool flat) {
   const char *algo = flat ? "FLAT" : "HNSW";
-  const char *args[] = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          algo, "6",
-                        "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2",
-                        "t",    "TEXT"};
+  std::array args = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          algo, "6",
+                     "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2",
+                     "t",    "TEXT"};
   QueryError err = QueryError_Default();
-  ref = IndexSpec_ParseC(nullptr, "reqcaps_idx", args, std::size(args), &err);
+  ref = IndexSpec_ParseC(nullptr, "reqcaps_idx", args.data(), args.size(), &err);
   if (QueryError_HasError(&err)) {
     ADD_FAILURE() << QueryError_GetUserError(&err);
     QueryError_ClearError(&err);
@@ -2282,7 +2282,7 @@ ScopedVectorSpec::~ScopedVectorSpec() {
 }
 
 IoPtr SaveReqCaps(bool flex) {
-  IoPtr io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  IoPtr io(RMCK_CreateRdbIO(), &RMCK_FreeRdbIO);
   const bool savedFlex = isFlex;
   isFlex = flex;
   Indexes_ReqCapsAuxSave2(io.get(), REDISMODULE_AUX_BEFORE_RDB);
@@ -2291,7 +2291,7 @@ IoPtr SaveReqCaps(bool flex) {
 }
 
 IoPtr IoWithCaps(uint64_t caps) {
-  IoPtr io(RMCK_CreateRdbIO(), RMCK_FreeRdbIO);
+  IoPtr io(RMCK_CreateRdbIO(), &RMCK_FreeRdbIO);
   RMCK_SaveUnsigned(io.get(), caps);
   return io;
 }

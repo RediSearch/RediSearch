@@ -19,6 +19,7 @@
 // scanner only reads specDict_g as a data dependency; it never calls back here.
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -466,14 +467,14 @@ static uint64_t requiredCaps(void) {
   return caps;
 }
 
-void Indexes_ReqCapsAuxSave2(RedisModuleIO *rdb, int when) {
+void Indexes_ReqCapsAuxSave2(RedisModuleIO *rdb, int when __attribute__((unused))) {
   const uint64_t caps = requiredCaps();
   if (caps) {
     RedisModule_SaveUnsigned(rdb, caps);
   }
 }
 
-int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when) {
+int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when __attribute__((unused))) {
   if (encver > REQCAPS_ENCVER) {
     RedisModule_LogIOError(rdb, "warning",
                            "RDB Load: snapshot needs a newer Search (ft_reqcap encver %d)", encver);
@@ -482,8 +483,9 @@ int Indexes_ReqCapsAuxLoad(RedisModuleIO *rdb, int encver, int when) {
 
   const uint64_t caps = LoadUnsigned_IOError(rdb, return REDISMODULE_ERR);
   if (caps & ~REQCAPS_KNOWN) {
-    RedisModule_LogIOError(rdb, "warning", "RDB Load: snapshot needs unknown capabilities 0x%llx",
-                           (unsigned long long)(caps & ~REQCAPS_KNOWN));
+    RedisModule_LogIOError(rdb, "warning",
+                           "RDB Load: snapshot needs unknown capabilities 0x%" PRIx64,
+                           caps & ~REQCAPS_KNOWN);
     return REDISMODULE_ERR;
   }
 
