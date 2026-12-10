@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::ptr::NonNull;
+use std::{marker::PhantomData, ptr::NonNull};
 
 use ffi::{QueryIterator_IsBlockedClientTimedOut, QueryRequestLimits, RedisSearchCtx};
 pub use timeout::{DeadlineTimeoutChecker, NoTimeoutChecker, TimeoutCheckResult, TimeoutChecker};
@@ -54,9 +54,37 @@ pub trait TimeoutContext {
     fn reset_counter(&mut self);
 
     /// The query's request limits this context reads, for a callee that only takes the raw
-    /// limits, such as a C iterator's `ReadWithThreshold`. Null when it reads none.
-    fn request_limits(&self) -> *mut QueryRequestLimits {
-        std::ptr::null_mut()
+    /// limits, such as a C iterator's `ReadWithThreshold`. `None` when it reads none.
+    fn request_limits(&self) -> Option<RequestLimits<'_>> {
+        None
+    }
+}
+
+/// Request limits that a [`TimeoutContext`] reads, valid while the context is borrowed.
+///
+/// Only [`RequestLimits::new`] builds one, so a safe [`TimeoutContext`] cannot hand a callee a
+/// pointer it would trust without meeting that contract.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestLimits<'context> {
+    limits: NonNull<QueryRequestLimits>,
+    _context: PhantomData<&'context ()>,
+}
+
+impl RequestLimits<'_> {
+    /// # Safety
+    ///
+    /// `limits` must uphold the requirements of [`TimeoutContextRequest::new`] for as long as
+    /// the returned handle lives.
+    pub const unsafe fn new(limits: NonNull<QueryRequestLimits>) -> Self {
+        Self {
+            limits,
+            _context: PhantomData,
+        }
+    }
+
+    /// The limits, valid as [`RequestLimits::new`] requires.
+    pub const fn as_ptr(self) -> *mut QueryRequestLimits {
+        self.limits.as_ptr()
     }
 }
 
@@ -274,10 +302,12 @@ impl TimeoutContext for AnyTimeoutContext {
         }
     }
 
-    fn request_limits(&self) -> *mut QueryRequestLimits {
+    fn request_limits(&self) -> Option<RequestLimits<'_>> {
         match self {
-            Self::Request(request) => request.timeout.as_ptr(),
-            Self::NoTimeout(_) => std::ptr::null_mut(),
+            // SAFETY: `TimeoutContextRequest::new` required this of `request.timeout` for as
+            // long as `request` is used, which the handle's borrow of `self` cannot outlive.
+            Self::Request(request) => Some(unsafe { RequestLimits::new(request.timeout) }),
+            Self::NoTimeout(_) => None,
         }
     }
 }

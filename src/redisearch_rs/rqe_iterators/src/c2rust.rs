@@ -9,7 +9,7 @@
 // TODO: remove once we have compound iterators written in Rust that leverage
 //   this shim.
 
-use crate::utils::TimeoutContext;
+use crate::utils::{RequestLimits, TimeoutContext};
 use ffi::{
     IteratorStatus, IteratorStatus_ITERATOR_EOF, IteratorStatus_ITERATOR_NOTFOUND,
     IteratorStatus_ITERATOR_OK, IteratorStatus_ITERATOR_STOPPED, QueryIterator,
@@ -430,7 +430,9 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
             callback(
                 self.header.as_ptr(),
                 min_competitive_score.get(),
-                timeout.request_limits(),
+                timeout
+                    .request_limits()
+                    .map_or(std::ptr::null_mut(), RequestLimits::as_ptr),
             )
         };
         self.read_outcome(status)
