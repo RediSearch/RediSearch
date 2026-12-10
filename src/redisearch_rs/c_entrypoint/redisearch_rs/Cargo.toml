@@ -32,7 +32,6 @@ walkdir.workspace = true
 
 [dependencies]
 buffer = { workspace = true }
-cndict_loader_ffi = { path = "../cndict_loader_ffi" }
 deleted_docs_ffi = { path = "../deleted_docs_ffi" }
 fnv_ffi = { path = "../fnv_ffi" }
 index_gc_ffi = { path = "../index_gc_ffi" }

@@ -21,7 +21,6 @@
 #include "snowball/include/libstemmer.h"
 #include "default.h"
 #include "tokenize.h"
-#include "tokenize_cn.h"
 #include "rmutil/vector.h"
 #include "stemmer.h"
 #include "phonetic_manager.h"

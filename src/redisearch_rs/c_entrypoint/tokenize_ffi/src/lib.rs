@@ -20,12 +20,12 @@
     clippy::indexing_slicing
 )]
 
-//! C tokenizer callbacks and GIL-protected pools; scanning lives in [`tokenize`].
+//! C tokenizer callbacks and GIL-protected pools.
 
 use language_ffi::RSLanguage;
 use std::{
     borrow::Cow,
-    ffi::{c_char, c_void},
+    ffi::{CStr, c_char, c_void},
     ptr, slice,
 };
 use stemmer_ffi::Stemmer;
@@ -36,8 +36,8 @@ use tokenize::{Config, Cursor, Options, PhoneticCode, Phonetics, Stemming};
 #[repr(C)]
 #[cheadergen::config(export)]
 pub enum TokenFlags {
-    /// [`Token::tok`] does not point into the document and must be copied before the
-    /// caller releases [`Token::allocatedTok`].
+    /// [`Token::tok`] does not point into the document and must be copied before its
+    /// backing storage is released or reused.
     #[cheadergen(rename = "Token_CopyRaw")]
     CopyRaw = 1,
     /// [`Token::stem`] is overwritten by the next stemmer call and must be copied.
@@ -50,8 +50,8 @@ pub enum TokenFlags {
 #[expect(non_snake_case)]
 #[cheadergen::config(export)]
 pub struct Token {
-    /// Normalized term bytes, not NUL-terminated: either inside the document or
-    /// [`Self::allocatedTok`].
+    /// Normalized term bytes, not NUL-terminated. Chinese terms borrow tokenizer storage;
+    /// simple terms borrow the document or [`Self::allocatedTok`].
     pub tok: *const c_char,
     /// Length of [`Self::tok`] in bytes; zero only for an empty document.
     pub tokLen: u32,
@@ -70,11 +70,11 @@ pub struct Token {
     pub rawLen: u32,
     /// Position written to the inverted index; also returned by [`RSTokenizer::Next`].
     pub pos: u32,
-    /// Caller-owned allocation backing [`Self::tok`], or null when it points into the document.
+    /// Caller-owned allocation backing [`Self::tok`], or null when the term is borrowed.
     pub allocatedTok: *mut c_char,
 }
 
-/// Shared prefix also embedded by the Chinese C implementation.
+/// Tokenizer state exposed to C callers.
 #[repr(C)]
 #[expect(non_snake_case)]
 #[cheadergen::config(export)]
@@ -83,7 +83,7 @@ pub struct TokenizerCtx {
     pub text: *mut c_char,
     /// Length of [`Self::text`] in bytes.
     pub len: usize,
-    /// Stopwords borrowed by the Chinese backend; null for the simple backend.
+    /// Reserved ABI field; always null.
     pub stopwords: *mut StopWordList,
     /// Position of the last returned token. Callers may advance it between documents to
     /// leave a gap before the next token.
@@ -116,16 +116,16 @@ pub enum TokenizerBackend {
 ///    backend accepts null to disable scanning. It points to `len` initialized, exclusively
 ///    writable bytes in one live allocation (`len <= isize::MAX`), live through the last
 ///    [`Self::Next`] call. Document, owner, stemmer, and output do not overlap.
-/// 3. The Chinese backend scans to NUL, so its document has a NUL at offset `len` and none
-///    earlier. The simple backend scans at most `len` bytes.
+/// 3. The Chinese backend requires a NUL at offset `len` and stops scanning at the first
+///    NUL. The simple backend scans at most `len` bytes.
 /// 4. Non-null stemmers are live, aligned constructor results, exclusively borrowed through
 ///    their last use by [`Self::Next`]. Stopwords satisfy [`RetainedStopWords::retain`]'s
 ///    requirements: the simple backend retains them on construction and [`Self::Reset`].
-///    The Chinese backend borrows its constructor's stopwords until destruction.
+///    The Chinese backend ignores both resources.
 /// 5. [`Self::Next`]'s output points to non-null, aligned, exclusively writable storage for
 ///    one [`Token`]. Fields may be uninitialized except [`Token::phoneticsPrimary`], which
-///    must own a live Redis allocation or be null when phonetics is enabled. A successful
-///    call initializes every other field.
+///    must own a live Redis allocation or be null when the simple backend enables phonetics.
+///    A successful call initializes every other field.
 /// 6. Returned allocated tokens and phonetics belong to the caller; release allocated tokens
 ///    before reusing their output storage. Stems live until the next stemmer call, and token
 ///    bytes marked [`TokenFlags::CopyRaw`] must be copied before the next tokenizer callback.
@@ -144,8 +144,8 @@ pub struct RSTokenizer {
     pub Free: Option<unsafe extern "C" fn(*mut RSTokenizer)>,
     /// Begin a document with `TOKENIZE_*` flags, continuing positions from the previous one.
     pub Start: Option<unsafe extern "C" fn(*mut RSTokenizer, *mut c_char, usize, u16)>,
-    /// Restart positions. The simple backend also replaces its stemmer, stopwords and
-    /// options, and forgets the current document.
+    /// Restart positions and forget the current document. The simple backend also replaces
+    /// its stemmer, stopwords and options.
     pub Reset: Option<unsafe extern "C" fn(*mut RSTokenizer, *mut Stemmer, *mut StopWordList, u16)>,
 }
 
@@ -409,21 +409,147 @@ pub unsafe extern "C" fn NewSimpleTokenizer(
     .cast()
 }
 
+/// Owner of the native scanner and normalized term storage for Chinese callbacks.
+#[repr(C)]
+struct ChineseTokenizer {
+    /// Prefix exposed to C callers.
+    base: RSTokenizer,
+    /// Reusable Friso task that borrows the current document.
+    task: friso::Task,
+    /// Scratch storage for joining escaped segments.
+    cursor: tokenize_cn::Cursor,
+}
+
+/// Begin a NUL-terminated document while keeping the caller's position offset.
+///
+/// # Safety
+/// 1. The owner and document satisfy [`RSTokenizer`]'s Chinese callback rules.
+unsafe extern "C" fn chinese_start(
+    base: *mut RSTokenizer,
+    text: *mut c_char,
+    len: usize,
+    _options: u16,
+) {
+    let base = debug_assert_non_null(base);
+    // SAFETY: 1. The callback receives the exclusive prefix of a live Chinese owner.
+    let owner = unsafe { base.cast::<ChineseTokenizer>().as_mut() }.expect("live Chinese owner");
+    // SAFETY: 1. The document is readable through its first NUL and the task is exclusive.
+    unsafe { owner.task.bind(text) };
+    owner.base.ctx.text = text;
+    owner.base.ctx.len = len;
+}
+
+/// Restart positions and discard any previous document binding.
+///
+/// # Safety
+/// 1. The owner satisfies [`RSTokenizer`]'s Chinese callback rules.
+unsafe extern "C" fn chinese_reset(
+    base: *mut RSTokenizer,
+    _stemmer: *mut Stemmer,
+    _words: *mut StopWordList,
+    _options: u16,
+) {
+    let base = debug_assert_non_null(base);
+    // SAFETY: 1. The callback receives the exclusive prefix of a live Chinese owner.
+    let owner = unsafe { base.cast::<ChineseTokenizer>().as_mut() }.expect("live Chinese owner");
+    let ctx = &mut owner.base.ctx;
+    ctx.text = ptr::null_mut();
+    ctx.len = 0;
+    ctx.lastOffset = 0;
+    owner.task.clear();
+}
+
+/// Destroy the owner without reading the previous document.
+///
+/// # Safety
+/// 1. The owner satisfies [`RSTokenizer`]'s Chinese callback rules for destruction.
+unsafe extern "C" fn chinese_free(base: *mut RSTokenizer) {
+    let base = debug_assert_non_null(base);
+    // SAFETY: 1. Free takes ownership of the original allocation exactly once.
+    drop(unsafe { Box::from_raw(base.cast::<ChineseTokenizer>()) });
+}
+
+/// Lend one term to the caller without touching its phonetic storage.
+///
+/// # Safety
+/// 1. The owner, current document, and output satisfy [`RSTokenizer`]'s Chinese callback rules.
 #[expect(
-    improper_ctypes,
-    reason = "The C backend only stores pointers to the opaque Rust stopword list"
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "Output field writes share one invariant and leave phonetics untouched"
 )]
-unsafe extern "C" {
-    /// Allocate a Chinese tokenizer; release it through [`RSTokenizer::Free`].
-    ///
-    /// # Safety
-    /// 1. Inputs satisfy [`RSTokenizer`]'s callback safety rules and the Redis allocator is
-    ///    initialized.
-    fn NewChineseTokenizer(
-        stemmer: *mut Stemmer,
-        words: *mut StopWordList,
-        options: u16,
-    ) -> *mut RSTokenizer;
+unsafe extern "C" fn chinese_next(base: *mut RSTokenizer, output: *mut Token) -> u32 {
+    let base = debug_assert_non_null(base);
+    let output = debug_assert_non_null(output);
+    // SAFETY: 1. The callback receives the exclusive prefix of a live Chinese owner.
+    let owner = unsafe { base.cast::<ChineseTokenizer>().as_mut() }.expect("live Chinese owner");
+    let ctx = &mut owner.base.ctx;
+    if ctx.text.is_null() {
+        return 0;
+    }
+    // SAFETY: 1. Start supplies a live, initialized document in a single allocation of
+    // at least len bytes. Friso only reads the document.
+    let text = unsafe { slice::from_raw_parts(ctx.text.cast::<u8>(), ctx.len) };
+    // SAFETY: 1. Start bound this document, which remains live and unchanged during the scan.
+    let mut source = unsafe { owner.task.source() };
+    let Some(term) = owner.cursor.next(text, &mut source, ctx.lastOffset) else {
+        return 0;
+    };
+    ctx.lastOffset = term.position;
+    // SAFETY: 1. The output is aligned, disjoint and exclusively writable. Raw field writes
+    // don't read potentially uninitialized fields. The term bytes stay in owner storage.
+    unsafe {
+        (&raw mut (*output).tok).write(term.word.as_ptr().cast());
+        (&raw mut (*output).tokLen).write(term.word.len() as u32);
+        (&raw mut (*output).flags).write(TokenFlags::CopyRaw as u32 | TokenFlags::CopyStem as u32);
+        (&raw mut (*output).stem).write(ptr::null());
+        (&raw mut (*output).stemLen).write(0);
+        (&raw mut (*output).raw).write(ctx.text.wrapping_add(term.raw.start));
+        (&raw mut (*output).rawLen).write((term.raw.end - term.raw.start) as u32);
+        (&raw mut (*output).pos).write(term.position);
+        (&raw mut (*output).allocatedTok).write(ptr::null_mut());
+    }
+    term.position
+}
+
+/// Allocate a Chinese tokenizer; release it through [`RSTokenizer::Free`].
+/// Stemmer and stopword arguments are ignored; Friso uses its own dictionary.
+///
+/// # Safety
+/// 1. The Redis allocator and immutable `FRISOINI` configuration are initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NewChineseTokenizer(
+    _stemmer: *mut Stemmer,
+    _words: *mut StopWordList,
+    options: u16,
+) -> *mut RSTokenizer {
+    // SAFETY: 1. Module startup initializes this field and it is immutable thereafter.
+    let path = unsafe { ffi::RSGlobalConfig.frisoIni };
+    let path = if path.is_null() {
+        None
+    } else {
+        // SAFETY: 1. The immutable configuration stores a live NUL-terminated path.
+        Some(unsafe { CStr::from_ptr(path) })
+    };
+    Box::into_raw(Box::new(ChineseTokenizer {
+        base: RSTokenizer {
+            ctx: TokenizerCtx {
+                text: ptr::null_mut(),
+                len: 0,
+                stopwords: ptr::null_mut(),
+                lastOffset: 0,
+                options,
+                empty_input: false,
+            },
+            backend: TokenizerBackend::Chinese,
+            Next: Some(chinese_next),
+            Free: Some(chinese_free),
+            Start: Some(chinese_start),
+            Reset: Some(chinese_reset),
+        },
+        task: friso::Task::new(path),
+        cursor: tokenize_cn::Cursor::default(),
+    }))
+    .cast()
 }
 
 static mut LATIN_POOL: *mut ffi::mempool_t = ptr::null_mut();
@@ -527,6 +653,8 @@ pub unsafe extern "C" fn Tokenizer_Release(tokenizer: *mut RSTokenizer) {
             unsafe { LATIN_POOL }
         }
         TokenizerBackend::Chinese => {
+            // SAFETY: 1. The tag identifies an exclusively owned Chinese tokenizer.
+            unsafe { chinese_reset(tokenizer, ptr::null_mut(), ptr::null_mut(), 0) };
             // SAFETY: 1. GIL protects the Chinese pool.
             unsafe { CHINESE_POOL }
         }
