@@ -391,14 +391,22 @@ async function filesMatching(paths: string[], read: Read, pattern: RegExp) {
 /**
  * Whether the crate a Rust path starts with defines each item after it, so `geo::RadiusFilter::new`
  * needs `fn new` in a file of the `geo` crate that implements `RadiusFilter`, not any `fn new`.
+ * A bare name is the C symbol it replaces, which production Rust of the workspace exports.
  */
 async function definesRust(layout: Layout, tracked: string[], read: Read, path: string) {
   const [crate, ...items] = path.split('::');
+  if (!items.length) {
+    const exported = new RegExp(`#\\[(unsafe\\()?no_mangle\\)?\\][^{;]*?\\bfn\\s+${crate}\\b`);
+    for (const f of tracked)
+      if (f.startsWith(layout.workspace) && f.endsWith('.rs') && !layout.isTest(f))
+        if (exported.test(withoutTests(await read(f)))) return true;
+    return false;
+  }
   const manifests = tracked.filter(
     (f) => f.startsWith(layout.workspace) && f.endsWith('Cargo.toml'),
   );
   const [manifest] = await filesMatching(manifests, read, new RegExp(`^name = "${crate}"`, 'm'));
-  if (!manifest || !items.length) return false;
+  if (!manifest) return false;
   const dir = manifest.replace(/Cargo\.toml$/, '');
   const inCrate = tracked.filter((f) => f.startsWith(dir));
   const files = (pattern: string) => filesMatching(inCrate, read, wholeWord(pattern));
