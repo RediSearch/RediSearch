@@ -183,6 +183,17 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "src/byte_offsets.h",
+        fns: &[
+            "LoadByteOffsets",
+            "RSByteOffsets_Free",
+            "RSByteOffset_Iterate",
+            "RSByteOffsetIterator_Next",
+        ],
+        types: &["RSByteOffsetIterator"],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/config.h",
         fns: &[],
         types: &[],
@@ -274,12 +285,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         fns: &["JSON_GetJsonFromHandle"],
         types: &[],
         vars: &["RedisJSONAPI_MIN_API_VER", "japi", "japi_ver"],
-    },
-    HeaderAllowlist {
-        path: "src/numeric_filter.h",
-        fns: &["NewNumericFilter", "NumericFilter_Free", "parseDoubleRange"],
-        types: &[],
-        vars: &[],
     },
     HeaderAllowlist {
         path: "src/obfuscation/hidden.h",
@@ -399,7 +404,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/search_disk.h",
-        fns: &["SearchDisk_GetMaxDocId"],
+        fns: &["SearchDisk_GetMaxDocId", "SearchDisk_DocIdDeleted"],
         types: &[],
         vars: &[],
     },
@@ -599,12 +604,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["DICT_OK", "dictTypeHeapHiddenStrings"],
     },
     HeaderAllowlist {
-        path: "src/util/quantile.h",
-        fns: &["NewQuantileStream", "QS_Insert", "QS_Query", "QS_Free"],
-        types: &["QuantStream"],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/util/references.h",
         fns: &["StrongRef_Get"],
         types: &[],
@@ -702,6 +701,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "language.h",
     // `src/redisearch.h` and `src/tokenize.h` include it for `Stemmer` and `STEM_PREFIX`.
     "stemmer.h",
+    // `search_options.h` supplies the filter declarations to the v1 query parser.
+    "numeric_filter_ffi.h",
     // `QEFlags` is included by `src/aggregate/aggregate.h`.
     "query_flags.h",
     // `QueryNodeType` is taken by value in `src/query_node.h`. `src/ext/default.h`

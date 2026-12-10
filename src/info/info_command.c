@@ -309,8 +309,8 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   // index is stored on disk, so their memory must always be reported.
   // VecSim_GetSharedMemory() returns process-wide vector-related allocations not
   // tied to any single index (e.g. the shared SVS thread pool singleton).
-  size_t vector_indexes_size = IndexSpec_VectorIndexesSize(specForOpeningIndexes) +
-                               VecSim_GetSharedMemory();
+  VectorIndexStats vector_stats = IndexSpec_GetVectorIndexesStats(specForOpeningIndexes);
+  size_t vector_indexes_size = vector_stats.memory + VecSim_GetSharedMemory();
   // FT.INFO reports the per-spec block count. `INFO modules` aggregates the same per-spec
   // counter across all specs in `IndexesInfo_TotalInfo`.
   size_t total_ii_blocks = IndexSpec_TotalBlockCount(sp);
@@ -373,6 +373,13 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVMAP("geo");
     REPLY_KVINT("memtable_bytes", resources.geo.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.geo.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("vector");
+    REPLY_KVINT("frontend_ram_bytes", vector_stats.ram.frontend_ram_bytes);
+    REPLY_KVINT("backend_ram_bytes", vector_stats.ram.backend_ram_bytes);
+    REPLY_KVINT("management_ram_bytes", vector_stats.ram.management_ram_bytes);
+    REPLY_KVINT("memtable_bytes", resources.vector.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.vector.storage_bytes);
     REPLY_MAP_END;
     REPLY_MAP_END;
   }
