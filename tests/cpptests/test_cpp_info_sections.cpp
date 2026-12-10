@@ -45,6 +45,7 @@ struct InfoCapture {
   std::set<std::string> requested;
   std::vector<std::string> sections;
   std::map<std::string, std::string> fields;
+  std::vector<std::string> fieldOrder;
   bool selected = false;
 
   static InfoCapture &get(RedisModuleInfoCtx *ctx) {
@@ -58,7 +59,10 @@ struct InfoCapture {
   }
   static int field(RedisModuleInfoCtx *ctx, const char *name, const char *value) {
     auto &info = get(ctx);
-    if (info.selected) info.fields[name] = value;
+    if (info.selected) {
+      info.fields[name] = value;
+      info.fieldOrder.emplace_back(name);
+    }
     return info.selected ? REDISMODULE_OK : REDISMODULE_ERR;
   }
   template <typename T>
@@ -391,6 +395,12 @@ TEST_F(InfoSectionsTest, DiskResourceTotalsUseIndependentMaxima) {
   uint64_t metadata = IndexSpec_collect_text_overhead(spec);
   uint64_t otherMetadata = IndexSpec_collect_text_overhead(otherSpec);
   auto info = run({"memory"});
+  const std::vector<std::string> expectedOrder = {
+      "used_memory_indexes", "used_memory_indexes_human", "smallest_memory_index",
+      "smallest_memory_index_human", "largest_memory_index", "largest_memory_index_human",
+      "indexes_ram_bytes", "largest_index_ram_bytes", "largest_index_storage_bytes",
+  };
+  EXPECT_EQ(info.fieldOrder, expectedOrder);
   EXPECT_EQ(std::stoull(info.fields.at("indexes_ram_bytes")), 120 + metadata + otherMetadata);
   EXPECT_EQ(std::stoull(info.fields.at("largest_index_ram_bytes")),
             std::max(100 + metadata, 20 + otherMetadata));
