@@ -441,7 +441,13 @@ fn successive_windows_tile_the_ranges() {
 fn filtered_retries_past_a_partially_covered_first_range_miss_and_repeat_nothing() {
     let entries = shuffled_entries(1000);
     // Every 25th doc: a 4% child, so a small first window takes several retries.
-    let child_ids: Vec<DocId> = (1..=1000).filter(|id| id % 25 == 0).collect();
+    // Plus docs in both halves of each cut bucket: values 7 and 8 (ascending)
+    // and 992 and 993 (descending) are in range, while 2 and 3, and 997 and 998,
+    // are not.
+    let cut_bucket_ids = [784, 811, 189, 216, 919, 946, 54, 81];
+    let child_ids: Vec<DocId> = (1..=1000)
+        .filter(|id| id % 25 == 0 || cut_bucket_ids.contains(id))
+        .collect();
     // Each filter cuts the first bucket in sort order in half.
     for filter in [
         NumericFilter {
