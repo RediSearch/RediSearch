@@ -29,19 +29,7 @@
 #include "notifications.h"
 extern "C" {
 #include "util/dict.h"
-#ifdef ENABLE_ASSERT
-// From debug_commands.h, which C++ cannot include: it uses C11 atomic types.
-bool SyncPoint_Arm(const char *name);
-void SyncPoint_Signal(const char *name);
-bool SyncPoint_IsWaiting(const char *name);
-void SyncPoint_ClearAll(void);
-#endif
 }
-
-#ifdef ENABLE_ASSERT
-// SYNC_POINT_GC_TASK_START in debug_commands.h. A mismatch fails the test, as the run never parks.
-static constexpr const char *GC_TASK_START = "GCTaskStart";
-#endif
 
 #include <climits>
 #include <iterator>
@@ -51,6 +39,18 @@ static constexpr const char *GC_TASK_START = "GCTaskStart";
 #include <atomic>
 #include <chrono>
 #include <climits>
+
+#ifdef ENABLE_ASSERT
+extern "C" {
+// From debug_commands.h, which C++ cannot include: it uses C11 atomic types.
+bool SyncPoint_Arm(const char *name);
+void SyncPoint_Signal(const char *name);
+bool SyncPoint_IsWaiting(const char *name);
+void SyncPoint_ClearAll(void);
+}
+// SYNC_POINT_GC_TASK_START in debug_commands.h. A mismatch fails the test, as the run never parks.
+static constexpr const char *GC_TASK_START = "GCTaskStart";
+#endif
 
 /**
  * The following tests purpose is to make sure the garbage collection is working properly,
