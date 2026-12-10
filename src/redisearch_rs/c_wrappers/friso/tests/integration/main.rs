@@ -189,11 +189,7 @@ fn ignores_incomplete_utf8_at_the_end_of_input() {
             assert_eq!(source.next().unwrap().raw, 0..5, "{character}: {tail}");
             assert_eq!(source.word(), b"hello");
             assert!(source.next().is_none(), "{character}: {tail}");
-            assert_eq!(
-                source.advance(0),
-                input.as_bytes().len(),
-                "{character}: {tail}"
-            );
+            assert_eq!(source.advance(0), b"hello ".len(), "{character}: {tail}");
         }
     }
 }

@@ -22,9 +22,10 @@ FRISO_API int utf8_next_word(
 {
     if ( *idx >= task->length ) return 0;
 
-    // A partial character cannot be decoded or advanced as a complete character.
-    if (get_utf8_bytes(task->text[*idx]) > task->length - *idx) {
-        *idx = task->length;
+    int bytes = get_utf8_bytes(task->text[*idx]);
+    // Leave an incomplete character at its start so lookahead can rewind correctly.
+    // Unsupported lead bytes still take the existing one-byte fallback below.
+    if (bytes >= 2 && bytes <= 4 && bytes > task->length - *idx) {
         return 0;
     }
 
