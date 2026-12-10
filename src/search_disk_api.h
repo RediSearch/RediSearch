@@ -192,8 +192,6 @@ typedef struct SearchDiskResourceConfig {
   size_t memoryLimitBytes;
   size_t maxMemoryPercentage;
   size_t sstReaderPoolSize;
-  /** Startup cap shared by opted-in indexes on the shard. Zero disables residency. */
-  size_t docMetadataMaxBytes;
 } SearchDiskResourceConfig;
 
 /** A schema field borrowed by the index-open APIs. */
