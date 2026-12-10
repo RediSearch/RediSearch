@@ -1,24 +1,24 @@
 [package]
-name = "quantile_bencher"
+name = "slot_ranges_bencher"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
-[[bench]]
-name = "stream"
-harness = false
+[lints]
+workspace = true
 
-[dependencies]
-criterion.workspace = true
-ffi.workspace = true
-quantile.workspace = true
-redis_mock.workspace = true
-redisearch_rs = { workspace = true, features = ["mock_allocator"] }
-workspace_hack.workspace = true
+[[bench]]
+name = "slot_ranges"
+harness = false
 
 [build-dependencies]
 build_utils.workspace = true
 
-[lints]
-workspace = true
+[dependencies]
+criterion.workspace = true
+ffi.workspace = true
+redis_mock.workspace = true
+redisearch_rs = { workspace = true, features = ["mock_allocator"] }
+slots_tracker.workspace = true
+workspace_hack.workspace = true

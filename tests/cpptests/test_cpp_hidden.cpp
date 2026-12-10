@@ -56,6 +56,25 @@ TEST_F(HiddenTest, testHiddenCompare) {
   HiddenString_Free(lower, true);
 }
 
+// Index names and aliases are binary-safe, so bytes after an interior NUL are part of the identity
+// that the spec and alias dictionaries compare.
+TEST_F(HiddenTest, testHiddenCompareInteriorNul) {
+  const char a[] = "name\0A";
+  const char b[] = "name\0B";
+  const size_t len = sizeof(a) - 1;
+  HiddenString *first = NewHiddenString(a, len, true);
+  HiddenString *second = NewHiddenString(b, len, true);
+  ASSERT_LT(HiddenString_Compare(first, second), 0);
+  ASSERT_GT(HiddenString_Compare(second, first), 0);
+  ASSERT_NE(HiddenString_CompareC(first, b, len), 0);
+  ASSERT_EQ(HiddenString_CompareC(first, a, len), 0);
+  // The alias table finds a spec's own copy of an alias this way when removing it.
+  ASSERT_NE(HiddenString_CaseInsensitiveCompare(first, second), 0);
+  ASSERT_EQ(HiddenString_CaseInsensitiveCompareC(first, "NAME\0a", len), 0);
+  HiddenString_Free(first, true);
+  HiddenString_Free(second, true);
+}
+
 // Test unicode strings comparison
 // The unicode string should get duplicated inside the hidden string ctor
 // So underlying pointers should differ

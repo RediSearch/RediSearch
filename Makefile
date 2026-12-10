@@ -352,9 +352,10 @@ run:
 		fi; \
 	fi
 
-# Function to extract EXCLUDE_RUST_BENCHING_CRATES_LINKING_C from build.sh
+# Rust crates excluded from workspace-wide commands: the same rule as
+# EXCLUDE_RUST_BENCHING_CRATES_LINKING_C in build.sh.
 define get_rust_exclude_crates
-$(shell grep "EXCLUDE_RUST_BENCHING_CRATES_LINKING_C=" build.sh | cut -d'=' -f2 | tr -d '"' | head -n1)
+--exclude iterators_ffi --exclude triemap_ffi $(patsubst %,--exclude %,$(notdir $(patsubst %/,%,$(wildcard $(ROOT)/src/redisearch_rs/*_bencher/))))
 endef
 
 # Regenerate the Rust → C FFI headers under src/redisearch_rs/headers/.

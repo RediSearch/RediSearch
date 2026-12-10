@@ -23,6 +23,7 @@ redis_reply.workspace = true
 rqe_core.workspace = true
 rqe_iterator_type.workspace = true
 rqe_iterators.workspace = true
+search_disk.workspace = true
 top_k.workspace = true
 workspace_hack.workspace = true
 

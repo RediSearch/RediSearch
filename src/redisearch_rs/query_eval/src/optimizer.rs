@@ -18,12 +18,13 @@ use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use inverted_index::NumericFilter;
 use numeric_range_tree::NumericRangeTree;
 use numeric_score_source::{
-    NumericOptimizerMode, new_numeric_top_k_query_iterator, range_iterator::NumericTreeRef,
+    DiskNumericTopKError, NumericOptimizerMode, new_disk_numeric_top_k_query_iterator,
+    new_numeric_top_k_query_iterator, range_iterator::NumericTreeRef,
 };
 use query_types::QueryNodeType;
 use rqe_iterators::{Empty, IteratorType, c2rust::CRQEIterator, union_opaque::trim_union_iterator};
 
-use crate::{QueryIteratorTree, QueryNodeRef, index_load};
+use crate::{QueryIteratorTree, QueryNode, QueryNodeRef, index_load};
 
 /// How the query optimizer executes a query, picked from the parsed query.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +72,9 @@ pub enum OptimizeError {
     /// The heap holding the top `limit` results could not be allocated.
     #[error("OFFSET/LIMIT too large for optimizer allocation")]
     HeapReserve,
+    /// The disk backend could not provide the sort field's ranges.
+    #[error("{0}")]
+    DiskRanges(String),
 }
 
 impl QueryIteratorTree<'_> {
@@ -81,9 +85,11 @@ impl QueryIteratorTree<'_> {
     /// from, after the optimizer took the sort field's range out of it.
     ///
     /// - [`PartialRange`](Strategy::PartialRange): when the query is a single
-    ///   numeric range, trims its union to the ranges the `LIMIT` needs.
-    ///   Otherwise, the root becomes the filter of a numeric top-k over the
-    ///   sort field.
+    ///   numeric range, trims its union to the ranges the `LIMIT` needs. On
+    ///   disk, where that range is one reader with no ranges to trim, a range
+    ///   on the sort field that loads no value becomes the range of a numeric
+    ///   top-k replacing the root. Otherwise, the root becomes the filter of a
+    ///   numeric top-k over the sort field.
     /// - [`Undecided`](Strategy::Undecided): settles as
     ///   [`Hybrid`](Strategy::Hybrid), and the root becomes the filter of a
     ///   numeric top-k over the sort field.
@@ -91,8 +97,8 @@ impl QueryIteratorTree<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizeError::HeapReserve`], leaving the tree unchanged,
-    /// when the numeric top-k cannot reserve its heap.
+    /// Returns [`OptimizeError`], leaving the tree unchanged, when the numeric
+    /// top-k cannot reserve its heap or, on disk, read the sort field.
     ///
     /// # Panics
     ///
@@ -103,8 +109,9 @@ impl QueryIteratorTree<'_> {
     /// # Safety
     ///
     /// 1. `sctx` is [valid] for a [`RedisSearchCtx`](ffi::RedisSearchCtx) with
-    ///    a [valid], in-memory `spec`, both outliving the tree at a stable
-    ///    address. The request timeout reached through `sctx.limits` must also
+    ///    a [valid] `spec`, both outliving the tree at a stable address. For a
+    ///    disk spec, its `diskSpec` and `sctx.diskQueryView` also outlive the
+    ///    tree, with no other live Rust reference to the disk spec. The request timeout reached through `sctx.limits` must also
     ///    remain valid at a stable address until the tree is dropped. Timeout
     ///    source changes and deadline writes may happen only between probes;
     ///    only the blocked-client flag may change concurrently.
@@ -127,7 +134,6 @@ impl QueryIteratorTree<'_> {
         let spec = unsafe { sctx.as_ref() }.spec;
         // SAFETY: 1.
         let spec = unsafe { spec.as_ref() }.expect("the search context has a spec");
-        assert_in_memory_spec(spec);
         let limit = optimization.limit;
         match optimization.strategy {
             Strategy::Hybrid(_) => panic!("the hybrid strategy cannot be decided earlier"),
@@ -137,9 +143,14 @@ impl QueryIteratorTree<'_> {
                 if root_type != IteratorType::Wildcard
                     && ast_root.node_type() == QueryNodeType::Numeric
                 {
+                    if !spec.diskSpec.is_null() {
+                        // SAFETY: forwarded from 1., 2. and 4.
+                        unsafe {
+                            self.optimize_disk_numeric_query(&sort_by, ast_root, limit, sctx, spec)
+                        }?;
                     // A loading clause's decorator reports its union's type,
                     // but is not one.
-                    if root_type == IteratorType::Union && !index_load::loads(ast_root) {
+                    } else if root_type == IteratorType::Union && !index_load::loads(ast_root) {
                         // SAFETY: 1. On an in-memory spec (1.), a non-loading
                         // numeric node with a `Union` root evaluates to a union
                         // wrapper. 2. The tree owns its root and is borrowed
@@ -190,12 +201,45 @@ impl QueryIteratorTree<'_> {
         );
     }
 
+    /// The root of a numeric-only query `ast_root` on a disk spec: a range on
+    /// the sort field becomes the top-k's own range, while a range on another
+    /// field, or one that loads a value, is only its filter.
+    ///
+    /// # Safety
+    ///
+    /// 1., 2. and 4. of [`Self::optimize`], with `spec` being `sctx`'s spec.
+    unsafe fn optimize_disk_numeric_query(
+        &mut self,
+        sort_by: &NumericSortBy,
+        ast_root: &QueryNodeRef,
+        limit: usize,
+        sctx: NonNull<ffi::RedisSearchCtx>,
+        spec: &ffi::IndexSpec,
+    ) -> Result<(), OptimizeError> {
+        let mode = NumericOptimizerMode::PartialRange;
+        let field = sort_field(spec, sort_by);
+        if let QueryNode::Numeric { nf } = ast_root.as_enum()
+            && nf.field_index == field.index
+            && !index_load::loads(ast_root)
+        {
+            let range = *nf;
+            // SAFETY: forwarded from 1., 2. and 4.
+            let top_k =
+                unsafe { numeric_top_k(sort_by, Some(&range), limit, mode, sctx, spec, None) }
+                    .map_err(|(err, _)| err)?;
+            self.set_root(top_k);
+            return Ok(());
+        }
+        // SAFETY: forwarded from 1., 2. and 4.
+        unsafe { self.wrap_in_numeric_top_k(sort_by, limit, mode, sctx, spec) }
+    }
+
     /// Make the root the filter of a numeric top-k over `sort_by`, which
     /// yields the first `limit` results in sort order.
     ///
     /// When the field has no numeric index yet, the root becomes an [`Empty`]
-    /// iterator instead. When the top-k cannot reserve its heap, the root is
-    /// left in place.
+    /// iterator instead. When the top-k cannot be built, the root is left in
+    /// place.
     ///
     /// # Safety
     ///
@@ -208,90 +252,141 @@ impl QueryIteratorTree<'_> {
         sctx: NonNull<ffi::RedisSearchCtx>,
         spec: &ffi::IndexSpec,
     ) -> Result<(), OptimizeError> {
-        // Look the field up again, as the spec's fields may have been
-        // reallocated since the query was parsed.
-        // SAFETY: `spec` is valid (1.), and the name is valid for its length.
-        let field = unsafe {
-            ffi::IndexSpec_GetFieldWithLength(
-                spec,
-                sort_by.field_name.as_ptr().cast(),
-                sort_by.field_name.len(),
-            )
-        };
-        // SAFETY: the lookup returns either null or a pointer into the fields
-        // of the valid spec (1.).
-        let field = unsafe { field.as_ref() }.expect("the sort field is in the spec");
-        // Only a numeric field's tree is a `NumericRangeTree`.
-        assert_numeric_field(field);
-        let field_index = field.index;
-
-        let Some(tree) = NonNull::new(field.tree.cast::<NumericRangeTree>()) else {
-            // No document has a value for the field: nothing to scan.
-            self.set_root(CRQEIterator::from_rust_leaf(Empty));
-            return Ok(());
-        };
-        // SAFETY:
-        // 1. A non-null field tree is a live tree owned by the field, at a
-        //    stable address, and outliving `self` (2.).
-        // 2. `field.tree` is the owner's own pointer, copied rather than
-        //    derived from a reference to the tree.
-        // 3. By 4.
-        let tree = unsafe { NumericTreeRef::from_raw(tree) };
-
-        let mut filter = sort_by.range.copied().unwrap_or(NumericFilter {
-            field_index,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            min_inclusive: true,
-            max_inclusive: true,
-            ..NumericFilter::default()
-        });
-        filter.ascending = sort_by.ascending;
-        let field_filter = FieldFilterContext {
-            field: FieldMaskOrIndex::Index(field_index),
-            predicate: FieldExpirationPredicate::Default,
-        };
-        let num_docs = spec.docs.size;
-
         // The top-k takes the root over as its filter child; this stands in
         // for it meanwhile.
         let placeholder = CRQEIterator::from_rust_leaf(Empty);
         let root = std::mem::replace(&mut self.root, placeholder);
-        // SAFETY: 1. by 1. 2. by 2.
-        let top_k = unsafe {
-            new_numeric_top_k_query_iterator(
-                sctx,
-                tree,
-                filter,
-                limit,
-                num_docs,
-                mode,
-                Some(root),
-                field_filter,
-            )
-        };
-        match top_k {
+        // SAFETY: forwarded from 1., 2. and 4.
+        match unsafe { numeric_top_k(sort_by, sort_by.range, limit, mode, sctx, spec, Some(root)) }
+        {
             Ok(top_k) => {
                 self.set_root(top_k);
                 Ok(())
             }
-            Err(err) => {
+            Err((err, child)) => {
                 // Restoring the same root leaves the coverage as it was.
-                self.root = err.child.expect("the top-k hands its filter child back");
-                Err(OptimizeError::HeapReserve)
+                self.root = child.expect("the top-k hands its filter child back");
+                Err(err)
             }
         }
     }
 }
 
-/// Check that the spec is in memory, as precondition 1 of
-/// [`QueryIteratorTree::optimize`] requires.
-#[track_caller]
-fn assert_in_memory_spec(spec: &ffi::IndexSpec) {
-    assert!(
-        spec.diskSpec.is_null(),
-        "the optimizer reads in-memory numeric trees only"
-    );
+/// The numeric top-k over `sort_by` restricted to `range`, or the whole field
+/// when `None`, filtered by `child`.
+///
+/// An in-memory field with no numeric index yet yields an [`Empty`] iterator,
+/// dropping `child`.
+///
+/// # Errors
+///
+/// Returns the [`OptimizeError`] with `child` when the top-k cannot be built.
+///
+/// # Safety
+///
+/// 1., 2. and 4. of [`QueryIteratorTree::optimize`], with `spec` being
+/// `sctx`'s spec.
+unsafe fn numeric_top_k(
+    sort_by: &NumericSortBy,
+    range: Option<&NumericFilter>,
+    limit: usize,
+    mode: NumericOptimizerMode,
+    sctx: NonNull<ffi::RedisSearchCtx>,
+    spec: &ffi::IndexSpec,
+    child: Option<CRQEIterator>,
+) -> Result<CRQEIterator, (OptimizeError, Option<CRQEIterator>)> {
+    let field = sort_field(spec, sort_by);
+    let field_index = field.index;
+    let mut filter = range.copied().unwrap_or(NumericFilter {
+        field_index,
+        min: f64::NEG_INFINITY,
+        max: f64::INFINITY,
+        min_inclusive: true,
+        max_inclusive: true,
+        ..NumericFilter::default()
+    });
+    filter.ascending = sort_by.ascending;
+    let field_filter = FieldFilterContext {
+        field: FieldMaskOrIndex::Index(field_index),
+        predicate: FieldExpirationPredicate::Default,
+    };
+
+    if !spec.diskSpec.is_null() {
+        // A disk spec keeps no in-memory doc table, so the scoring stats carry
+        // its size.
+        let num_docs = spec.stats.scoring.numDocuments;
+        // SAFETY: 1. by 1.
+        let top_k = unsafe {
+            new_disk_numeric_top_k_query_iterator(
+                sctx,
+                filter,
+                limit,
+                num_docs,
+                mode,
+                child,
+                field_filter,
+            )
+        };
+        return top_k.map_err(|err| match err {
+            DiskNumericTopKError::Ranges { message, child } => {
+                (OptimizeError::DiskRanges(message), child)
+            }
+            DiskNumericTopKError::HeapReserve(err) => (OptimizeError::HeapReserve, err.child),
+        });
+    }
+
+    let Some(tree) = NonNull::new(field.tree.cast::<NumericRangeTree>()) else {
+        // No document has a value for the field: nothing to scan.
+        return Ok(CRQEIterator::from_rust_leaf(Empty));
+    };
+    // SAFETY:
+    // 1. A non-null field tree is a live tree owned by the field, at a
+    //    stable address, and outliving the iterator tree (2.).
+    // 2. `field.tree` is the owner's own pointer, copied rather than
+    //    derived from a reference to the tree.
+    // 3. By 4.
+    let tree = unsafe { NumericTreeRef::from_raw(tree) };
+    let num_docs = spec.docs.size;
+    // SAFETY: 1. by 1. 2. by 2.
+    unsafe {
+        new_numeric_top_k_query_iterator(
+            sctx,
+            tree,
+            filter,
+            limit,
+            num_docs,
+            mode,
+            child,
+            field_filter,
+        )
+    }
+    .map_err(|err| (OptimizeError::HeapReserve, err.child))
+}
+
+/// The sort field of `sort_by` in `spec`, looked up again, as the spec's
+/// fields may have been reallocated since the query was parsed.
+///
+/// # Panics
+///
+/// Panics when the sort field is not a numeric field of `spec`.
+fn sort_field<'spec>(
+    spec: &'spec ffi::IndexSpec,
+    sort_by: &NumericSortBy,
+) -> &'spec ffi::FieldSpec {
+    // SAFETY: `spec` is valid, and the name is valid for its length.
+    let field = unsafe {
+        ffi::IndexSpec_GetFieldWithLength(
+            spec,
+            sort_by.field_name.as_ptr().cast(),
+            sort_by.field_name.len(),
+        )
+    };
+    // SAFETY: the lookup returns either null or a pointer into the fields
+    // of the valid spec.
+    let field = unsafe { field.as_ref() }.expect("the sort field is in the spec");
+    // Only a numeric field's tree is a `NumericRangeTree`.
+    assert_numeric_field(field);
+    field
 }
 
 /// Check that the sort field's tree is a [`NumericRangeTree`].

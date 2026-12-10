@@ -276,12 +276,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["RedisJSONAPI_MIN_API_VER", "japi", "japi_ver"],
     },
     HeaderAllowlist {
-        path: "src/numeric_filter.h",
-        fns: &["NewNumericFilter", "NumericFilter_Free", "parseDoubleRange"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/obfuscation/hidden.h",
         fns: &[
             "HiddenString_CompareC",
@@ -416,7 +410,11 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/search_disk.h",
-        fns: &["SearchDisk_GetMaxDocId", "SearchDisk_GetMaxDocScore"],
+        fns: &[
+            "SearchDisk_GetMaxDocId",
+            "SearchDisk_GetMaxDocScore",
+            "SearchDisk_DocIdDeleted",
+        ],
         types: &[],
         vars: &[],
     },
@@ -464,6 +462,16 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/search_options.h",
         fns: &[],
         types: &["RSSearchFlags"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/slot_ranges.h",
+        fns: &[
+            "SlotRangesArray_Serialize",
+            "SlotRangesArray_Deserialize",
+            "SlotRangeArray_ContainsSlot",
+        ],
+        types: &[],
         vars: &[],
     },
     HeaderAllowlist {
@@ -617,12 +625,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["DICT_OK", "dictTypeHeapHiddenStrings"],
     },
     HeaderAllowlist {
-        path: "src/util/quantile.h",
-        fns: &["NewQuantileStream", "QS_Insert", "QS_Query", "QS_Free"],
-        types: &["QuantStream"],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/util/references.h",
         fns: &["StrongRef_Get"],
         types: &[],
@@ -707,8 +709,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `SparseMetric` is stored by value in `FieldSpec.sparseVecOpts`
     // (src/field_spec.h) — the full enum definition is required.
     "sparse_vector_index.h",
-    // `RSOffsetVector` is embedded by value in `RSByteOffsets`
-    // (src/byte_offsets.h) — the struct body is required.
+    // `src/forward_index.h` returns `AddRecordOutcome` by value.
     "inverted_index.h",
     // Required by `inverted_index.h`.
     "index_result_rs.h",
@@ -720,6 +721,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "language.h",
     // `src/redisearch.h` and `src/tokenize.h` include it for `Stemmer` and `STEM_PREFIX`.
     "stemmer.h",
+    // `search_options.h` supplies the filter declarations to the v1 query parser.
+    "numeric_filter_ffi.h",
     // `QEFlags` is included by `src/aggregate/aggregate.h`.
     "query_flags.h",
     // `QueryNodeType` is taken by value in `src/query_node.h`. `src/ext/default.h`
@@ -771,9 +774,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "tokenize.h",
     // `aggregate.h` includes `value_ffi.h`.
     "value_ffi.h",
-    // `src/byte_offsets.h` defines `static inline` functions that call
-    // `NewVarintVectorWriter` / `VVW_Free` / `VVW_Write`. The whole file is
-    // small (one opaque type + a handful of functions).
+    // The forward index includes the varint writer declarations.
     "varint_ffi.h",
 ];
 
