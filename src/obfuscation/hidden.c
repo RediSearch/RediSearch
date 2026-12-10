@@ -10,7 +10,6 @@
 #include "hidden.h"
 
 #include <string.h>
-#include <strings.h>
 #include <sys/param.h>
 
 #include "rmalloc.h"
@@ -42,7 +41,8 @@ void HiddenString_Free(const HiddenString* hn, bool tookOwnership) {
 };
 
 static inline int Compare(const char *left, size_t left_length, const char *right, size_t right_length) {
-  int result = strncmp(left, right, MIN(left_length, right_length));
+  // memcmp, not strncmp: the bytes after an interior NUL are part of the value.
+  int result = memcmp(left, right, MIN(left_length, right_length));
   if (result != 0 || left_length == right_length) {
     return result;
   } else {
@@ -50,13 +50,21 @@ static inline int Compare(const char *left, size_t left_length, const char *righ
   }
 }
 
+// ASCII only, which is what strncasecmp folds in the C locale Redis runs in.
+static inline unsigned char asciiToLower(unsigned char c) {
+  return (unsigned char)(c - 'A') < 26 ? (unsigned char)(c | 0x20) : c;
+}
+
 static inline int CaseInsensitiveCompare(const char *left, size_t left_length, const char *right, size_t right_length) {
-  int result = strncasecmp(left, right, MIN(left_length, right_length));
-  if (result != 0 || left_length == right_length) {
-    return result;
-  } else {
-    return (int)(left_length - right_length);
+  // Not strncasecmp, for the reason Compare does not use strncmp.
+  const size_t n = MIN(left_length, right_length);
+  for (size_t i = 0; i < n; ++i) {
+    const int diff = asciiToLower((unsigned char)left[i]) - asciiToLower((unsigned char)right[i]);
+    if (diff != 0) {
+      return diff;
+    }
   }
+  return (int)(left_length - right_length);
 }
 
 int HiddenString_CompareC(const HiddenString *left, const char *right, size_t right_length) {
