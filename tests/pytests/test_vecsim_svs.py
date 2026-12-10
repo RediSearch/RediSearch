@@ -834,27 +834,34 @@ def gc_test_common(env, num_workers, compression_types):
             compression_params = ['COMPRESSION', compression_type, 'TRAINING_THRESHOLD', training_threshold]
         message_prefix = f"compression_params: {compression_params}"
 
-        # SVS hands dataset memory back a whole block at a time, and
-        # `svs::data::SimpleData::resize` keeps one empty block when it shrinks
-        # (VectorSimilarity #980). So "GC returned memory" is only observable once a deletion
-        # frees two blocks: three blocks in and two deleted is the cheapest sizing that does,
-        # leaving a block of live vectors. At one block -- the sizing this test used before
-        # #980 -- nothing measurable is ever freed, however many vectors are deleted.
-        #
-        # Only one variant pays for that. Block retention is a property of the SVS dataset, not
-        # of the compression applied to it, so testing it once is enough, and the coverage lane
-        # runs this instrumented: three blocks across every variant timed out there.
         checks_memory_release = compression_type == 'NO_COMPRESSION'
-        index_size = (3 if checks_memory_release else 1) * DEFAULT_BLOCK_SIZE * env.shardsCount
-        vecs_to_delete = (2 * DEFAULT_BLOCK_SIZE * env.shardsCount if checks_memory_release
-                          else DEFAULT_BLOCK_SIZE * env.shardsCount - 24)
-        set_up_database_with_vectors(env, dim, num_docs=index_size, index_name=DEFAULT_INDEX_NAME, datatype=data_type, alg='SVS-VAMANA', additional_vec_params=compression_params)
+        index_size = DEFAULT_BLOCK_SIZE * env.shardsCount
+        vecs_to_delete = 3 * index_size // 4 if checks_memory_release else index_size - 24
+
+        # SVS retains one empty block. Smaller blocks let a single training batch
+        # free whole blocks during GC while keeping live vectors in the index.
+        if checks_memory_release:
+            conn = getConnectionByEnv(env)
+            resize_setting = 'search-vss-max-resize'
+            old_limit = conn.config_get(resize_setting)[resize_setting]
+            conn.config_set(resize_setting, 32 * 1024)
+            try:
+                create_vector_index(env, dim=dim, datatype=data_type, alg='SVS-VAMANA')
+            finally:
+                conn.config_set(resize_setting, old_limit)
+            populate_with_vectors(env, index_size, dim, data_type)
+        else:
+            set_up_database_with_vectors(env, dim, num_docs=index_size, index_name=DEFAULT_INDEX_NAME, datatype=data_type, alg='SVS-VAMANA', additional_vec_params=compression_params)
         wait_for_background_indexing(env, DEFAULT_INDEX_NAME, DEFAULT_FIELD_NAME, message=message_prefix)
 
         tiered_backend_debug_info = get_tiered_backend_debug_info(env, DEFAULT_INDEX_NAME, DEFAULT_FIELD_NAME)
 
         env.assertGreaterEqual(tiered_backend_debug_info['INDEX_SIZE'], DEFAULT_BLOCK_SIZE, message=f"{message_prefix}")
 
+        if checks_memory_release:
+            block_size = tiered_backend_debug_info['BLOCK_SIZE']
+            env.assertGreater(block_size, 0)
+            env.assertLessEqual(2 * block_size, vecs_to_delete)
         size_before = tiered_backend_debug_info['INDEX_SIZE']
         label_count_before = tiered_backend_debug_info['INDEX_LABEL_COUNT']
 
@@ -870,7 +877,9 @@ def gc_test_common(env, num_workers, compression_types):
 
         # Fine-grained SVS consolidation may reclaim deleted labels while the deletes are still
         # being processed, so memory can already change before the full GC below.
-        after_del_memory = get_vecsim_memory(env, DEFAULT_INDEX_NAME, DEFAULT_FIELD_NAME)
+        if checks_memory_release:
+            backend_memory_after_del = tiered_backend_debug_info['MEMORY']
+            after_del_memory = get_vecsim_memory(env, DEFAULT_INDEX_NAME, DEFAULT_FIELD_NAME)
 
         # Index size should reflect the number vectors + marked deleted
         size_after = tiered_backend_debug_info['INDEX_SIZE']
@@ -918,6 +927,8 @@ def gc_test_common(env, num_workers, compression_types):
         if checks_memory_release:
             after_gc_memory = get_vecsim_memory(env, DEFAULT_INDEX_NAME, DEFAULT_FIELD_NAME)
             env.assertLess(after_gc_memory, after_del_memory, message=f"{message_prefix}")
+            env.assertLess(tiered_backend_debug_info['MEMORY'], backend_memory_after_del,
+                           message=message_prefix)
 
         # Index size should be updated
         size_after = tiered_backend_debug_info['INDEX_SIZE']
@@ -939,11 +950,7 @@ def test_gc():
                          f' _FREE_RESOURCE_ON_THREAD FALSE', redisConfigFile=thread_gc_conf(run_interval=1000000, clean_threshold=0))
     gc_test_common(env, num_workers, ['NO_COMPRESSION'] + _gc_compressed_types())
 
-# Split from the compressed variants (MOD-15571 precedent in test_vecsim.py): with no workers, GC
-# runs synchronously on the calling thread rather than handed to the thread pool, and the
-# NO_COMPRESSION variant alone pays for the 3-block sizing `checks_memory_release` needs (see
-# above). Under coverage instrumentation, that no longer fits in the same per-test timeout as the
-# compressed variants below.
+# Synchronous indexing and deletes are slow under sanitizers; run compressed cases separately.
 @skip(cluster=True)
 def test_gc_no_workers():
     num_workers = 0
