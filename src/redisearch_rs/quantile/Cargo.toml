@@ -8,10 +8,15 @@ publish.workspace = true
 [lib]
 bench = false
 
+[[bench]]
+name = "stream"
+harness = false
+
 [dependencies]
 workspace_hack.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 proptest = { workspace = true, features = ["std"] }
 rstest.workspace = true
 

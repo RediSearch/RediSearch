@@ -2076,21 +2076,17 @@ dependencies = [
 name = "quantile"
 version = "0.0.1"
 dependencies = [
+ "criterion",
  "proptest",
  "rstest",
  "workspace_hack",
 ]
 
 [[package]]
-name = "quantile_bencher"
+name = "quantile_ffi"
 version = "0.0.1"
 dependencies = [
- "build_utils",
- "criterion",
- "ffi",
  "quantile",
- "redis_mock",
- "redisearch_rs",
  "workspace_hack",
 ]
 
@@ -2470,6 +2466,7 @@ dependencies = [
  "numeric_range_tree_ffi",
  "over_aligned_alloc",
  "phonetic_manager_ffi",
+ "quantile_ffi",
  "query_error_ffi",
  "query_eval_ffi",
  "query_term_ffi",
@@ -2865,6 +2862,7 @@ dependencies = [
  "numeric_range_tree_ffi",
  "phonetic_manager_ffi",
  "proptest",
+ "quantile_ffi",
  "query_error_ffi",
  "query_eval_ffi",
  "query_term_ffi",

@@ -32,7 +32,6 @@ members = [
     "thin_vec",
     "qint",
     "quantile",
-    "quantile_bencher",
     "query_error",
     "query_flags",
     "query_term",
