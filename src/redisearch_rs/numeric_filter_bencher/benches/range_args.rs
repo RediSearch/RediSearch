@@ -7,13 +7,10 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-use std::{ffi::CStr, hint::black_box, ptr};
+use std::{ffi::CStr, hint::black_box};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use numeric_filter::{Side, Sign, parse_bound};
-
-extern crate redisearch_rs;
-redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
 fn range_args(c: &mut Criterion) {
     for (name, token) in [
@@ -23,24 +20,6 @@ fn range_args(c: &mut Criterion) {
         ("unbounded", c"+inf"),
     ] {
         let mut group = c.benchmark_group(name);
-        group.bench_function("c", |b| {
-            b.iter(|| {
-                let (mut inclusive, mut value) = (true, 0.0);
-                // SAFETY: token is a terminated upper bound, and both outputs are writable.
-                // The valid bounds never use the error pointer.
-                let status = unsafe {
-                    ffi::parseDoubleRange(
-                        black_box(token.as_ptr()),
-                        &mut inclusive,
-                        &mut value,
-                        0,
-                        1,
-                        ptr::null_mut(),
-                    )
-                };
-                black_box((status, value, inclusive));
-            });
-        });
         group.bench_function("rust", |b| {
             b.iter(|| {
                 // SAFETY: token keeps the NUL-terminated buffer alive for this iteration.
