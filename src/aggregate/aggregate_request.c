@@ -709,10 +709,8 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       }
     } else if (AC_AdvanceIfMatch(ac, "WITHCOUNT")) {
       AREQ_RemoveRequestFlags(req, QEXEC_OPTIMIZE);
-      if (IsAggregate(req)) {
-        AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
-      }
-      req->explicitWithCount = true;
+      // Set for FT.SEARCH too: score skipping must not drop a match WITHCOUNT asks to count.
+      AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
       // WITHOUTCOUNT enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
@@ -721,10 +719,7 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
         return REDISMODULE_ERR;
       }
       AREQ_AddRequestFlags(req, QEXEC_OPTIMIZE);
-      if (IsAggregate(req)) {
-        AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
-      }
-      req->explicitWithCount = false;
+      AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       optimization_specified = true;
     } else {
       ParseAggPlanContext papCtx = makeParseAggPlanContext(req);
@@ -1932,7 +1927,7 @@ AggregationPipelineParams AREQ_MakeAggregationPipelineParams(AREQ *req,
     .maxResultsLimit = IsSearch(req) ? req->maxSearchResults : req->maxAggregateResults,
     .groupByLimits = groupByLimits,
     .language = req->searchopts.language,
-    .diskScoreSkippingQuery = req->base.reqConfig.diskScoreSkippingQuery && !req->explicitWithCount,
+    .diskScoreSkippingQuery = req->base.reqConfig.diskScoreSkippingQuery,
   };
 }
 

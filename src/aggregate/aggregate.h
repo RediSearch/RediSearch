@@ -186,11 +186,6 @@ typedef struct AREQ {
   // Finalized by AREQ_Compile and retained across cursor reads.
   bool internalRespSchema;
 
-  // An explicit WITHCOUNT on FT.SEARCH or FT.AGGREGATE. Unlike QEXEC_F_HAS_WITHCOUNT, which only
-  // FT.AGGREGATE sets, it is meant for the score-skipping decision alone: the count must include
-  // every match, so no sorter may publish a threshold.
-  bool explicitWithCount;
-
   // Selected per dispatch for FAIL workers. The worker encodes the reply
   // with no reply callback, the blocked-client timer owns the deadline, and the cycle end
   // finalizes the pending cursor.

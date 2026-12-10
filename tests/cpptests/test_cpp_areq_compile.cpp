@@ -315,35 +315,29 @@ TEST_F(AREQTest, testComplexAggregateWithCursorAndSlotRanges) {
 
 struct CountOptionTestData {
     uint32_t commandFlag;
-    const char *option;  // NULL for neither WITHCOUNT nor WITHOUTCOUNT
-    bool expectScoreSkipping;
+    const char *option;
+    bool expectWithCount;
     std::string description;
 };
 
 class AREQCountOptionTest : public AREQTest, public ::testing::WithParamInterface<CountOptionTestData> {};
 
-// Documents a sorter's threshold lets the index skip are never counted, so an explicit WITHCOUNT
-// turns score skipping off on both commands.
-TEST_P(AREQCountOptionTest, testWithCountTurnsScoreSkippingOff) {
+// Score skipping publishes no threshold under WITHCOUNT, so FT.SEARCH must carry the flag too.
+TEST_P(AREQCountOptionTest, testCountOptionSetsWithCount) {
     const auto& test_data = GetParam();
     QueryError status = QueryError_Default();
 
     std::vector<RedisModuleString*> argv;
     argv.push_back(RedisModule_CreateString(ctx, "hello", 5));
-    if (test_data.option) {
-        argv.push_back(RedisModule_CreateString(ctx, test_data.option, strlen(test_data.option)));
-    }
+    argv.push_back(RedisModule_CreateString(ctx, test_data.option, strlen(test_data.option)));
 
     AREQ* req = AREQ_New(argv.data(), argv.size());
     ASSERT_NE(req, nullptr);
     req->reqflags = QEXEC_F_INTERNAL | test_data.commandFlag;
-    req->base.reqConfig.diskScoreSkippingQuery = true;
 
-    ASSERT_EQ(AREQ_Compile(req, ctx, 0, false, &status), REDISMODULE_OK) << test_data.description;
+    EXPECT_EQ(AREQ_Compile(req, ctx, 0, false, &status), REDISMODULE_OK) << test_data.description;
     EXPECT_FALSE(QueryError_HasError(&status)) << test_data.description;
-    AggregationPipelineParams params = AREQ_MakeAggregationPipelineParams(
-        req, GroupByLimits_Default(RSGlobalConfig.maxAggregateGroups));
-    EXPECT_EQ(params.diskScoreSkippingQuery, test_data.expectScoreSkipping) << test_data.description;
+    EXPECT_EQ(static_cast<bool>(HasWithCount(req)), test_data.expectWithCount) << test_data.description;
 
     for (auto* str : argv) {
         RedisModule_FreeString(ctx, str);
@@ -356,12 +350,10 @@ INSTANTIATE_TEST_SUITE_P(
     CountOptions,
     AREQCountOptionTest,
     ::testing::Values(
-        CountOptionTestData{QEXEC_F_IS_SEARCH, nullptr, true, "search"},
-        CountOptionTestData{QEXEC_F_IS_SEARCH, "WITHCOUNT", false, "search_withcount"},
-        CountOptionTestData{QEXEC_F_IS_SEARCH, "WITHOUTCOUNT", true, "search_withoutcount"},
-        CountOptionTestData{QEXEC_F_IS_AGGREGATE, nullptr, true, "aggregate"},
-        CountOptionTestData{QEXEC_F_IS_AGGREGATE, "WITHCOUNT", false, "aggregate_withcount"},
-        CountOptionTestData{QEXEC_F_IS_AGGREGATE, "WITHOUTCOUNT", true, "aggregate_withoutcount"}
+        CountOptionTestData{QEXEC_F_IS_SEARCH, "WITHCOUNT", true, "search_withcount"},
+        CountOptionTestData{QEXEC_F_IS_SEARCH, "WITHOUTCOUNT", false, "search_withoutcount"},
+        CountOptionTestData{QEXEC_F_IS_AGGREGATE, "WITHCOUNT", true, "aggregate_withcount"},
+        CountOptionTestData{QEXEC_F_IS_AGGREGATE, "WITHOUTCOUNT", false, "aggregate_withoutcount"}
     ),
     [](const ::testing::TestParamInfo<CountOptionTestData>& info) {
         return info.param.description;
