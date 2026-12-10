@@ -249,7 +249,8 @@ void RPSorter_PublishScoreFieldThreshold(ResultProcessor *rp, const RLookupKey *
  * @param scoreTieBreakKey if non-NULL, score ties break by this key's value, not the doc id.
  * @param scoreSkipping whether a full heap may publish its minimum as the pipeline's
  * `minCompetitiveScore`. Documents skipped under it are never counted, so it must be false when
- * the reply counts every match (WITHCOUNT), whatever the request's `diskScoreSkippingQuery`.
+ * the reply counts every match: pass `AggregationPipelineParams::diskScoreSkippingQuery`, which
+ * folds in WITHCOUNT.
  */
 ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreTieBreakKey,
                                      bool scoreSkipping);

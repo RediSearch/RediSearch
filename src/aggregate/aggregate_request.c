@@ -712,6 +712,7 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       if (IsAggregate(req)) {
         AREQ_AddRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       }
+      req->explicitWithCount = true;
       optimization_specified = true;
     } else if (AC_AdvanceIfMatch(ac, "WITHOUTCOUNT")) {
       // WITHOUTCOUNT enables the query optimizer (QEXEC_OPTIMIZE), which is unsupported
@@ -723,6 +724,7 @@ static int parseQueryArgs(ArgsCursor *ac, AREQ *req, RSSearchOptions *searchOpts
       if (IsAggregate(req)) {
         AREQ_RemoveRequestFlags(req, QEXEC_F_HAS_WITHCOUNT);
       }
+      req->explicitWithCount = false;
       optimization_specified = true;
     } else {
       ParseAggPlanContext papCtx = makeParseAggPlanContext(req);
@@ -1930,7 +1932,7 @@ AggregationPipelineParams AREQ_MakeAggregationPipelineParams(AREQ *req,
     .maxResultsLimit = IsSearch(req) ? req->maxSearchResults : req->maxAggregateResults,
     .groupByLimits = groupByLimits,
     .language = req->searchopts.language,
-    .diskScoreSkippingQuery = req->base.reqConfig.diskScoreSkippingQuery,
+    .diskScoreSkippingQuery = req->base.reqConfig.diskScoreSkippingQuery && !req->explicitWithCount,
   };
 }
 
