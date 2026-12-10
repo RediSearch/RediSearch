@@ -237,7 +237,7 @@ test('an operator waiver lets one refused revision past the floor, then bounds l
   assert.deepEqual(await waivable(port, 'floor'), []);
   assert.deepEqual(sent.at(-1), {
     thread: WORKER,
-    message: `[port] op@example.com waived (The owner accepts it.):\n- ${refusal.title}\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`,
+    message: `[port] op@example.com waived (The owner accepts it.):\n- a at ${grows.slice(0, 10)}: the growth floor\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`,
   });
   assert.match(await run('claim', { stage: 'a', revision: grows }), /Stage a admitted/);
   assert.match(published.at(-1)!.body, /Growth floor waived.*The owner accepts it/);
@@ -396,6 +396,22 @@ test('one waiver clears a claim refused by both the floor and a gate', async () 
     published.at(-1)!.body,
     /Growth floor waived.*\n\n\*\*Gate waived\.\*\* a\/mock.rs/s,
   );
+});
+
+test('a gate problem reported twice is offered once and waived once', async () => {
+  const twice = 'a/t.txt does not exist';
+  const extra: Partial<Profile> = { checkClaim: async () => [twice, twice] };
+  const { port, run, commit, state } = await setup(
+    ...([fakeHost().host, {}, plan, profile.reviewers, profile.stages, undefined, extra] as const),
+  );
+  const revision = await commit({ 'a/t.txt': 'pins\n' });
+  await assert.rejects(run('claim', { stage: 'a', revision }), /does not exist/);
+  const [offered, ...rest] = await port.blockers();
+  assert.deepEqual(rest, []);
+  // Both copies, as an older listing offered them, still make one waiver.
+  await port.waive([offered, offered], 'Renamed upstream.', 'op@example.com');
+  assert.equal((await state()).job.gateWaivers.length, 1);
+  assert.match(await run('claim', { stage: 'a', revision }), /Stage a admitted/);
 });
 
 /** Stage `a` with bench checks that read `files`: a log saying `slow` measures Rust 1.12x C. */

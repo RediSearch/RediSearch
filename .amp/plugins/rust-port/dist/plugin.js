@@ -20265,6 +20265,8 @@ const RETRO_SCHEMA = Object.fromEntries(Object.entries(RETRO).map(([list, fields
         },
     },
 ]));
+/** A blocker as the worker hears of it: a floor's measurements stay private. */
+const toldWorker = (b) => b.kind === 'floor' ? `${b.stage} at ${b.candidate.slice(0, 10)}: the growth floor` : b.title;
 /** What tells a blocker from every other, its title aside. */
 const blockerKey = (b) => JSON.stringify([
     b.kind,
@@ -21014,7 +21016,8 @@ function engine(o) {
         const where = (stage, candidate) => `${stage} at ${candidate.slice(0, 10)}`;
         const found = [];
         const gates = job.gateRefusal;
-        for (const problem of gates?.problems ?? []) {
+        // A gate may report the same problem twice, such as two cited tests in one missing file.
+        for (const problem of new Set(gates?.problems)) {
             const { stage, candidate } = gates;
             found.push({
                 kind: 'gate',
@@ -21330,6 +21333,7 @@ function engine(o) {
          * the worker to claim the revisions again. How each waiver applies depends on its kind.
          */
         waive: (chosen, reason, by) => enqueue(`waive ${chosen.map((b) => b.title).join('; ')}`, async () => {
+            chosen = [...new Map(chosen.map((b) => [blockerKey(b), b])).values()];
             const state = await load();
             if (!state)
                 throw new Error(`No ${profile.name} job`);
@@ -21365,7 +21369,7 @@ function engine(o) {
             }
             await save(state);
             await host
-                .sendMessage(job.owner, `${prefix} ${by} waived (${reason}):\n- ${chosen.map((b) => b.title).join('\n- ')}\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`)
+                .sendMessage(job.owner, `${prefix} ${by} waived (${reason}):\n- ${chosen.map(toldWorker).join('\n- ')}\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`)
                 .catch((e) => debug(`telling the worker of the waiver failed: ${e}`));
         }),
         /** Grants an operator's further size allowance, in tokens; false when there is no job. */

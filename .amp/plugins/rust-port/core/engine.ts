@@ -143,6 +143,10 @@ export type Blocker = { stage: Stage; candidate: string; title: string } & (
   | { kind: 'bench'; command: string; problem: string }
 );
 
+/** A blocker as the worker hears of it: a floor's measurements stay private. */
+const toldWorker = (b: Blocker) =>
+  b.kind === 'floor' ? `${b.stage} at ${b.candidate.slice(0, 10)}: the growth floor` : b.title;
+
 /** What tells a blocker from every other, its title aside. */
 const blockerKey = (b: Blocker) =>
   JSON.stringify([
@@ -994,7 +998,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const where = (stage: Stage, candidate: string) => `${stage} at ${candidate.slice(0, 10)}`;
     const found: Blocker[] = [];
     const gates = job.gateRefusal;
-    for (const problem of gates?.problems ?? []) {
+    // A gate may report the same problem twice, such as two cited tests in one missing file.
+    for (const problem of new Set(gates?.problems)) {
       const { stage, candidate } = gates!;
       found.push({
         kind: 'gate',
@@ -1345,6 +1350,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
      */
     waive: (chosen: Blocker[], reason: string, by: string) =>
       enqueue(`waive ${chosen.map((b) => b.title).join('; ')}`, async () => {
+        chosen = [...new Map(chosen.map((b) => [blockerKey(b), b])).values()];
         const state = await load();
         if (!state) throw new Error(`No ${profile.name} job`);
         reason = reason.trim();
@@ -1379,7 +1385,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         await host
           .sendMessage(
             job.owner,
-            `${prefix} ${by} waived (${reason}):\n- ${chosen.map((b) => b.title).join('\n- ')}\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`,
+            `${prefix} ${by} waived (${reason}):\n- ${chosen.map(toldWorker).join('\n- ')}\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`,
           )
           .catch((e) => debug(`telling the worker of the waiver failed: ${e}`));
       }),
