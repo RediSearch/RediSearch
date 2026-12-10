@@ -34,6 +34,7 @@ extern RedisSearchDisk *disk_db;
 }
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <string>
 #include <utility>
@@ -803,4 +804,21 @@ TEST_F(DiskSlotAsyncVisibilityTest, MetadataFailuresDoNotReclassifyAsyncCandidat
   }
   EXPECT_EQ(pool.decoded.size(), 3u);
   EXPECT_EQ(pool.frees, 2u);
+}
+
+static void markRan(void *arg) {
+  static_cast<std::atomic<int> *>(arg)->store(1);
+}
+
+// Callers run the work themselves when the queue says no, so a missing pool must say no.
+TEST(CleanPoolAddWork, RejectsWorkWithoutAPoolAndAcceptsItOnceStarted) {
+  CleanPool_ThreadPoolDestroy();
+  std::atomic<int> ran{0};
+  EXPECT_NE(CleanPool_AddWork(markRan, &ran), 0);
+  EXPECT_EQ(ran.load(), 0);
+
+  CleanPool_ThreadPoolStart();
+  EXPECT_EQ(CleanPool_AddWork(markRan, &ran), 0);
+  CleanPool_Wait();
+  EXPECT_EQ(ran.load(), 1);
 }
