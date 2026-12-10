@@ -114,8 +114,9 @@ typedef struct AggregationPipelineParams {
    *  tokenization, and markup for the specified language. */
   RSLanguage language;
 
-  /** The request's `diskScoreSkippingQuery`, taken when the request was created: whether a score
-   *  sorter may pass its heap minimum upstream as a threshold. */
+  /** Whether a score sorter may pass its heap minimum upstream as a threshold: the request's
+   *  `diskScoreSkippingQuery`, taken when the request was created, unless the request has an
+   *  explicit WITHCOUNT, whose count must include every match. */
   bool diskScoreSkippingQuery;
 } AggregationPipelineParams;
 
