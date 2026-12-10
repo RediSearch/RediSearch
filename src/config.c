@@ -2858,7 +2858,8 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-disk-doc-metadata-max-bytes", 0,
-      REDISMODULE_CONFIG_IMMUTABLE | REDISMODULE_CONFIG_UNPREFIXED | REDISMODULE_CONFIG_MEMORY,
+      REDISMODULE_CONFIG_HIDDEN | REDISMODULE_CONFIG_IMMUTABLE |
+      REDISMODULE_CONFIG_UNPREFIXED | REDISMODULE_CONFIG_MEMORY,
       0, LLONG_MAX, get_size_t_numeric_config, set_size_t_numeric_config, NULL,
       (void *)&(RSGlobalConfig.diskDocMetadataMaxBytes)
     )
