@@ -24,6 +24,12 @@
 #include "util/dict/dict.h"
 #include "util/references.h"
 
+static void accumulateIndexResources(IndexResourceTotals *totals, uint64_t ram, uint64_t storage) {
+  totals->ram_bytes += ram;
+  if (ram > totals->largest_ram_bytes) totals->largest_ram_bytes = ram;
+  if (storage > totals->largest_storage_bytes) totals->largest_storage_bytes = storage;
+}
+
 // Assuming the GIL is held by the caller
 TotalIndexesInfo IndexesInfo_TotalInfo() {
   TotalIndexesInfo info = {0};
@@ -63,11 +69,7 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
     if (cachedDisk) {
       diskMetrics = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
       uint64_t ram = diskMetrics.ram_usage_bytes + text_overhead + tags_overhead + vec_info.memory;
-      info.indexes_ram_bytes += ram;
-      if (ram > info.largest_index_ram_bytes) info.largest_index_ram_bytes = ram;
-      if (diskMetrics.disk_usage > info.largest_index_storage_bytes) {
-        info.largest_index_storage_bytes = diskMetrics.disk_usage;
-      }
+      accumulateIndexResources(&info.disk_resources, ram, diskMetrics.disk_usage);
       info.text_ram_metadata_bytes += text_overhead;
       info.tag_ram_metadata_bytes += tags_overhead;
       info.disk_vector_ram.frontend_ram_bytes += vec_info.ram.frontend_ram_bytes;

@@ -19,6 +19,7 @@ extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -366,15 +367,21 @@ TEST_F(InfoSectionsTest, RegistrationFailureIsReported) {
 }  // namespace
 
 TEST_F(InfoSectionsTest, DiskResourceTotalsUseIndependentMaxima) {
-  const char *args[] = {"SCHEMA", "title", "TEXT"};
+  std::array<const char *, 3> args = {"SCHEMA", "title", "TEXT"};
   QueryError err = QueryError_Default();
-  StrongRef other = IndexSpec_ParseC(nullptr, "info_resources_other", args, 3, &err);
+  StrongRef other{};
+  {
+    // These specs use opaque disk identities, not real storage opened by the parser.
+    Restore<bool> restoreFlex{isFlex};
+    isFlex = false;
+    other = IndexSpec_ParseC(nullptr, "info_resources_other", args.data(), args.size(), &err);
+  }
   auto *otherSpec = static_cast<IndexSpec *>(StrongRef_Get(other));
   ASSERT_NE(otherSpec, nullptr);
   Spec_AddToDict(other.rm);
-  otherSpec->diskSpec = reinterpret_cast<RedisSearchDiskIndexSpec *>(otherSpec);
+  otherSpec->diskSpec = static_cast<RedisSearchDiskIndexSpec *>(static_cast<void *>(otherSpec));
   api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *index) {
-    auto *sp = reinterpret_cast<IndexSpec *>(index);
+    const auto *sp = static_cast<const IndexSpec *>(static_cast<const void *>(index));
     CachedIndexMetrics result{};
     bool first = strcmp(HiddenString_GetUnsafe(sp->specName, nullptr), "info_sections") == 0;
     result.ram_usage_bytes = first ? 100 : 20;
