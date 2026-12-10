@@ -350,9 +350,9 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
       // A descending sort on the score alone is a sort by score: the sorter can publish its
       // heap minimum as the threshold, and confirms the key is the scorer's once the chain is
       // complete. Not on the coordinator, whose rows come from the shards rather than from
-      // iterators, nor with WITHCOUNT, whose total must count every match.
+      // iterators.
       if (params->diskScoreSkippingQuery && !IsCoordinator(&params->common) &&
-          !HasWithCount(&params->common) && nkeys == 1 && !SORTASCMAP_GETASC(astp->sortAscMap, 0) &&
+          nkeys == 1 && !SORTASCMAP_GETASC(astp->sortAscMap, 0) &&
           !earlierStepWritesKey(&pipeline->ap, stp, sortkeys[0], astp->sortKeys[0])) {
         RPSorter_PublishScoreFieldThreshold(rp, sortkeys[0]);
       }
@@ -369,9 +369,7 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
         RLookup *lk = AGPLN_GetLookup(&pipeline->ap, stp, AGPLN_GETLOOKUP_PREV);
         scoreTieBreakKey = RLookup_GetKey_Read(lk, astp->scoreTieBreakField, RLOOKUP_F_HIDDEN);
       }
-      // WITHCOUNT's total must count every match, so it publishes no threshold.
-      rp = RPSorter_NewByScore(maxResults, scoreTieBreakKey,
-                               params->diskScoreSkippingQuery && !HasWithCount(&params->common));
+      rp = RPSorter_NewByScore(maxResults, scoreTieBreakKey, params->diskScoreSkippingQuery);
       up = pushRP(&pipeline->qctx, rp, up);
     }
   }
