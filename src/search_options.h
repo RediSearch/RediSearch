@@ -12,7 +12,7 @@
 #include <stopwords.h>
 #include <redisearch.h>
 #include "numeric_filter.h"
-#include "geo_index.h"
+#include "geo_ffi.h"
 #include "config.h"
 #include "rlookup.h"
 #include "util/dict.h"
@@ -110,7 +110,7 @@ typedef struct {
   /** Legacy options */
   struct {
     LegacyNumericFilter **filters;
-    LegacyGeoFilter **geo_filters;
+    LegacyGeoFilter *geo_filters;
     /* Borrowed from the request's held argv (see QueryRequestArgs.argv) */
     RedisModuleString **infields;
     size_t ninfields;

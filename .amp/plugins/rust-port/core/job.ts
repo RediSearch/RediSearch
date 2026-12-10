@@ -41,12 +41,36 @@ export interface Job<X = {}> {
   plan: Plan<X>;
   /** Hash of the last successfully reviewed plan; empty until the first review completes. */
   planHash: string;
-  /** Frozen before the first stage; amendments cannot buy more room. */
+  /** Frozen before the first stage; amendments cannot buy more room, only {@link sizeGrants}. */
   sourceTokens: number;
-  pressure?: { band: Band; repeats: number };
+  /** Tokens operators added to every size limit. */
+  sizeGrants: { tokens: number; at: string; by: string }[];
+  /**
+   * Revisions operators let grow past their reviewed stage's floor, once each. `applied` is set
+   * when the waived revision is admitted: its size becomes the stage's floor, lowered only by
+   * reviews from the `evidence` count on.
+   */
+  floorWaivers: {
+    stage: Stage;
+    candidate: string;
+    at: string;
+    by: string;
+    applied?: { tokens: number; evidence: number };
+  }[];
+  /** The last claim the floor refused, which an operator may waive. */
+  floorRefusal?: { stage: Stage; candidate: string; tokens: number; floor: number };
+  /** The size band of the last measured claim, refused or not, and how often it repeated. */
+  pressure?: { band: Band; repeats: number; stage: Stage; tokens: number };
   started: string;
   admitted: Partial<Record<Stage, { candidate: string; base: string; plan: string }>>;
   prs: Partial<Record<Stage, PR>>;
+  /**
+   * Admitted stages whose PR merged into the base branch, by the commit that brought them in, with
+   * the size they carried, which the stages after them still count.
+   */
+  merged?: Partial<Record<Stage, { number: number; commit: string; tokens: number }>>;
+  /** PR heads pushed outside the plugin that an operator accepted as published. */
+  adopted?: { stage: Stage; head: string; replaced: string; at: string; by: string }[];
   /** Assessments run; grants extend {@link BUDGET}. */
   used: number;
   grants: { amount: number; at: string; by: string }[];
@@ -79,6 +103,8 @@ export interface Evidence {
   /** Number of amendments the reviewers had seen for this assessment. */
   amendments?: number;
   tokens: number;
+  /** The stage's own growth over its base, which its growth floor bounds. */
+  stageTokens?: number;
 }
 
 /** A file in the workspace, a line of it, or a test it names, as evidence the plugin checks. */
@@ -200,13 +226,16 @@ export function hash(...parts: unknown[]): string {
 export function newState<X extends object>(owner: string, plan: Plan<X>): State<X> {
   const job: Job<X> = {
     ...{ owner, plan, planHash: '', started: new Date().toISOString() },
-    sourceTokens: 0,
+    ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [] },
     ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
   };
   return { job, evidence: [], findings: {} };
 }
 
 export const budget = (job: Job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
+
+/** Tokens operators granted on top of the size allowance. */
+export const sizeGranted = (job: Job) => job.sizeGrants.reduce((sum, g) => sum + g.tokens, 0);
 
 /** Why the job may not go on without a human, if it may not. */
 export function stopReason(job: Job): string | undefined {
@@ -242,12 +271,21 @@ export const stagePlanHash = (job: Job, stage: Stage): string => {
 export const unchanged = (job: Job, stage: Stage): boolean =>
   !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
 
-/** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
+/**
+ * A stage stays admitted while the plan and the admitted stage it was built on are unchanged. Once
+ * that stage merged, the claim checked that the base carries its merge instead.
+ */
 export function isAdmitted(job: Job, stage: Stage): boolean {
+  // A merged stage is final: no amendment can change what the base branch already carries.
+  if (job.merged?.[stage]) return true;
   const admission = job.admitted[stage];
   const prev = previousStage(job, stage);
   if (admission?.plan !== stagePlanHash(job, stage)) return false;
-  return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev]!.candidate);
+  return (
+    !prev ||
+    (isAdmitted(job, prev) &&
+      (!!job.merged?.[prev] || admission.base === job.admitted[prev]!.candidate))
+  );
 }
 
 /** The latest assessment of exactly this stage, candidate, base and plan. */
@@ -266,6 +304,30 @@ export const passed = (evidence: Evidence) => evidence.checks.every((c) => !c.pr
 /** The stage's reviewed evidence, including before amendments, oldest first. */
 export const reviewedEvidence = (state: State, stage: Stage) =>
   state.evidence.filter((e) => e.stage === stage && e.reviewers.length);
+
+/** The operator's waiver that still lets `candidate` of `stage` past its floor, if any. */
+export const pendingWaiver = (job: Job, stage: Stage, candidate: string) =>
+  job.floorWaivers.find((w) => w.stage === stage && w.candidate === candidate && !w.applied);
+
+/**
+ * The most tokens a reviewed stage's own diff may grow to: the size of its last admitted waived
+ * revision, lowered by every review since, or before any, its smallest reviewed size; unbounded
+ * before its first review. Being the stage's own, it holds whatever happens to the stages before
+ * it. Evidence measured only for the whole port counts with that size.
+ */
+export function growthFloor(state: State, stage: Stage): number {
+  const applied = state.job.floorWaivers
+    .flatMap((w) => (w.stage === stage && w.applied ? [w.applied] : []))
+    .sort((a, b) => a.evidence - b.evidence)
+    .at(-1);
+  const since = state.evidence.slice(applied?.evidence ?? 0);
+  return Math.min(
+    applied?.tokens ?? Infinity,
+    ...since
+      .filter((e) => e.stage === stage && e.reviewers.length)
+      .map((e) => e.stageTokens ?? e.tokens),
+  );
+}
 
 /**
  * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
@@ -478,6 +540,13 @@ export function runReport(state: State): string {
     `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
       `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
     `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
+    ...Object.entries(job.merged ?? {}).map(
+      ([s, m]) => `- \`${s}\` merged as #${m!.number} in ${m!.commit.slice(0, 10)}.`,
+    ),
+    ...(job.adopted ?? []).map(
+      (a) =>
+        `- \`${a.stage}\` head ${a.head.slice(0, 10)}, pushed outside the plugin over ${a.replaced.slice(0, 10)}, adopted by ${a.by} on ${a.at}.`,
+    ),
   ];
   if (job.retro)
     lines.push(

@@ -52,6 +52,8 @@ export function stateFile<X>(o: {
       state.job.planHash = state.job.planReviewed ?? '';
       delete state.job.planReviewed;
     }
+    state.job.sizeGrants ??= [];
+    state.job.floorWaivers ??= [];
     for (const finding of Object.values(state.findings) as any[]) {
       const reviewer = finding.reviewer;
       if (reviewer?.label) {

@@ -14624,12 +14624,14 @@ function hash(...parts) {
 function newState(owner, plan) {
     const job = {
         ...{ owner, plan, planHash: '', started: new Date().toISOString() },
-        sourceTokens: 0,
+        ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [] },
         ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
     };
     return { job, evidence: [], findings: {} };
 }
 const budget = (job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
+/** Tokens operators granted on top of the size allowance. */
+const sizeGranted = (job) => job.sizeGrants.reduce((sum, g) => sum + g.tokens, 0);
 /** Why the job may not go on without a human, if it may not. */
 function stopReason(job) {
     if (job.blocked)
@@ -14655,19 +14657,45 @@ const stagePlanHash = (job, stage) => {
 };
 /** Whether the stage was admitted with nothing to change, as its base. */
 const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
-/** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
+/**
+ * A stage stays admitted while the plan and the admitted stage it was built on are unchanged. Once
+ * that stage merged, the claim checked that the base carries its merge instead.
+ */
 function isAdmitted(job, stage) {
+    // A merged stage is final: no amendment can change what the base branch already carries.
+    if (job.merged?.[stage])
+        return true;
     const admission = job.admitted[stage];
     const prev = previousStage(job, stage);
     if (admission?.plan !== stagePlanHash(job, stage))
         return false;
-    return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev].candidate);
+    return (!prev ||
+        (isAdmitted(job, prev) &&
+            (!!job.merged?.[prev] || admission.base === job.admitted[prev].candidate)));
 }
 /** The latest assessment of exactly this stage, candidate, base and plan. */
 const evidenceFor = (state, stage, o) => state.evidence.findLast((e) => e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan);
 const passed = (evidence) => evidence.checks.every((c) => !c.problem);
 /** The stage's reviewed evidence, including before amendments, oldest first. */
 const reviewedEvidence = (state, stage) => state.evidence.filter((e) => e.stage === stage && e.reviewers.length);
+/** The operator's waiver that still lets `candidate` of `stage` past its floor, if any. */
+const pendingWaiver = (job, stage, candidate) => job.floorWaivers.find((w) => w.stage === stage && w.candidate === candidate && !w.applied);
+/**
+ * The most tokens a reviewed stage's own diff may grow to: the size of its last admitted waived
+ * revision, lowered by every review since, or before any, its smallest reviewed size; unbounded
+ * before its first review. Being the stage's own, it holds whatever happens to the stages before
+ * it. Evidence measured only for the whole port counts with that size.
+ */
+function growthFloor(state, stage) {
+    const applied = state.job.floorWaivers
+        .flatMap((w) => (w.stage === stage && w.applied ? [w.applied] : []))
+        .sort((a, b) => a.evidence - b.evidence)
+        .at(-1);
+    const since = state.evidence.slice(applied?.evidence ?? 0);
+    return Math.min(applied?.tokens ?? Infinity, ...since
+        .filter((e) => e.stage === stage && e.reviewers.length)
+        .map((e) => e.stageTokens ?? e.tokens));
+}
 /**
  * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
  * past the revision the finding was raised on, quoting the head that carries it.
@@ -14856,6 +14884,8 @@ function runReport(state) {
         `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
             `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
         `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
+        ...Object.entries(job.merged ?? {}).map(([s, m]) => `- \`${s}\` merged as #${m.number} in ${m.commit.slice(0, 10)}.`),
+        ...(job.adopted ?? []).map((a) => `- \`${a.stage}\` head ${a.head.slice(0, 10)}, pushed outside the plugin over ${a.replaced.slice(0, 10)}, adopted by ${a.by} on ${a.at}.`),
     ];
     if (job.retro)
         lines.push('\n### Retrospective\n', ...job.retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...job.retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
@@ -15065,7 +15095,7 @@ function github(o) {
             }
             return readFeedback(ci, data, stage, number, posted, head);
         },
-        /** An existing PR keeps its base: GitHub refuses to change it within a stack. */
+        /** An existing PR keeps its base unless its stage's base moved, as when the stage before it merged. */
         async publish(o) {
             const octokit = await api();
             const fetched = o.existing
@@ -15095,8 +15125,17 @@ function github(o) {
             const head = `${owner}:${o.branch}`;
             // A PR created before the plugin could record it, say by a run that died, is adopted.
             const open = current ?? (await octokit.rest.pulls.list({ owner, repo, state: 'open', head })).data[0];
+            // An existing PR is retargeted only when its stage's base moved, as when the stage before
+            // it merged; GitHub may refuse that within a stack, which then needs a human.
+            const retarget = open?.state === 'open' && open.base.ref !== o.base ? { base: o.base } : {};
             const { data: pr } = open
-                ? await octokit.rest.pulls.update({ ...fields, pull_number: open.number })
+                ? await octokit.rest.pulls
+                    .update({ ...fields, ...retarget, pull_number: open.number })
+                    .catch((error) => {
+                    if (!('base' in retarget))
+                        throw error;
+                    throw new Error(`PR #${open.number} could not be moved from ${open.base.ref} onto ${o.base}; retarget it by hand and claim again: ${error}`);
+                })
                 : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
             return { number: pr.number, url: pr.html_url, head: o.candidate };
         },
@@ -15120,6 +15159,10 @@ function github(o) {
                 cwd: root,
                 env: { GH_TOKEN: token, GITHUB_TOKEN: token, GH_REPO: repository, GH_PROMPT_DISABLED: '1' },
             });
+        },
+        async pull(pull_number) {
+            const { data } = await (await api()).rest.pulls.get({ owner, repo, pull_number });
+            return { head: data.head.sha, merged: (data.merged && data.merge_commit_sha) || undefined };
         },
         async replyToComment(pull_number, comment_id, body) {
             const reply = { owner, repo, pull_number, comment_id, body };
@@ -19936,15 +19979,19 @@ async function measureSize(vcs, profile, base, candidate) {
         largest: files.slice(0, 3).map((f) => f.path),
     };
 }
-/** Accepted-port quartiles, tightened one step, with boilerplate room for tiny modules. */
-function sizeBand(tokens, sourceTokens) {
-    if (tokens <= FIXED_BASE + 3.48 * sourceTokens)
-        return 'quiet';
-    if (tokens <= FIXED_BASE + 5.55 * sourceTokens)
-        return 'large';
-    if (tokens <= FIXED_BASE + 8.22 * sourceTokens)
-        return 'over';
-    return 'far';
+// Accepted-port quartiles, tightened one step: the C tokens each band below `far` allows.
+const RATIOS = { quiet: 3.48, large: 5.55, over: 8.22 };
+/**
+ * The most tokens each band below `far` holds: boilerplate room for tiny modules, the C's share,
+ * and every token operators granted, which raises all limits alike.
+ */
+function sizeLimits(sourceTokens, granted = 0) {
+    const limit = (band) => FIXED_BASE + granted + RATIOS[band] * sourceTokens;
+    return { quiet: limit('quiet'), large: limit('large'), over: limit('over') };
+}
+function sizeBand(tokens, sourceTokens, granted = 0) {
+    const limits = sizeLimits(sourceTokens, granted);
+    return ['quiet', 'large', 'over'].find((band) => tokens <= limits[band]) ?? 'far';
 }
 /** Maintainer-editable wording, increasingly sharp on consecutive claims in the same band. */
 const PRESSURE = {
@@ -20071,6 +20118,8 @@ function stateFile(o) {
             state.job.planHash = state.job.planReviewed ?? '';
             delete state.job.planReviewed;
         }
+        state.job.sizeGrants ??= [];
+        state.job.floorWaivers ??= [];
         for (const finding of Object.values(state.findings)) {
             const reviewer = finding.reviewer;
             if (reviewer?.label) {
@@ -20508,22 +20557,50 @@ function engine(o) {
         delete job.blocked;
         if (job.planHash !== hash(job.plan))
             throw new Error(`The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`);
+        if (job.merged?.[stage])
+            throw new Error(`${stage} merged as PR #${job.merged[stage].number}; claim the next stage`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
         const portBase = await vcs.mergeBase(candidate, await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch));
         const base = await stageBase(state, stage, candidate, portBase);
         const claimed = { root, vcs, profile, state, stage, base, candidate };
-        const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+        const measured = await measureSize(vcs, profile, portBase, candidate);
+        const { largest } = measured;
+        // Merged stages are upstream now, but still count, so a merge neither frees room nor resets it.
+        const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
+        const own = (await measureSize(vcs, profile, base, candidate)).tokens;
         const problems = await checkClaim(claimed);
-        if (tokens > Math.min(...reviewedEvidence(state, stage).map((e) => e.tokens)))
+        // Evidence recorded before stage sizes were kept is measured from its own revisions, and kept
+        // only once measured: one whose revisions are gone counts with the port's size until then.
+        for (const e of reviewedEvidence(state, stage))
+            if (e.stageTokens === undefined)
+                try {
+                    e.stageTokens = (await measureSize(vcs, profile, e.base, e.candidate)).tokens;
+                }
+                catch (error) {
+                    debug(`${stage} at ${e.candidate} cannot be measured alone, so counts whole: ${error}`);
+                }
+        const floor = growthFloor(state, stage);
+        const waiver = own > floor ? pendingWaiver(job, stage, candidate) : undefined;
+        if (own > floor && !waiver) {
+            job.floorRefusal = { stage, candidate, tokens: own, floor };
             problems.push('this fix adds code to a reviewed stage. pay for it by deleting as much as you add');
-        const band = sizeBand(tokens, job.sourceTokens);
+        }
+        else {
+            if (own > floor)
+                debug(`${stage} ${candidate} grows past its floor of ${floor} under an operator waiver`);
+            // A later revision of the stage got past the floor, so the refused one is not worth waiving.
+            if (job.floorRefusal?.stage === stage)
+                delete job.floorRefusal;
+        }
+        const granted = sizeGranted(job);
+        const band = sizeBand(tokens, job.sourceTokens, granted);
         const prior = job.pressure;
         const repeats = prior?.band === band ? prior.repeats + 1 : 0;
-        job.pressure = { band, repeats };
+        job.pressure = { band, repeats, stage, tokens };
         const pressure = sizePressure(largest, band, repeats);
-        debug(`size ${stage} ${candidate}: ${JSON.stringify({ tokens, largest, source: job.sourceTokens, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`);
+        debug(`size ${stage} ${candidate}: ${JSON.stringify({ tokens, own, floor, largest, source: job.sourceTokens, granted, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`);
         if (band === 'far' && prior?.band !== 'far')
             await host
                 .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
@@ -20543,7 +20620,7 @@ function engine(o) {
             const reason = stopReason(job);
             if (reason)
                 throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-            const assessment = assess(state, stage, candidate, base, tokens, signal);
+            const assessment = assess(state, stage, candidate, base, { tokens, own }, signal);
             const result = await assessment.finally(discardCheckChanges);
             if ((await vcs.currentRevision().catch(() => '')) !== candidate)
                 throw new Error('The checkout changed during assessment; its evidence was discarded');
@@ -20563,6 +20640,9 @@ function engine(o) {
             // Recorded first, so the PR's run record shows it; a failed publication throws, and a
             // failed call saves nothing.
             job.admitted[stage] = admission;
+            // The operator accepted this size: it is the stage's floor from now on, however admitted.
+            if (waiver)
+                waiver.applied = { tokens: own, evidence: state.evidence.length };
             await publish(state, stage, candidate);
         }
         return newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
@@ -20602,10 +20682,56 @@ function engine(o) {
             return portBase;
         if (!isAdmitted(state.job, prev))
             throw new Error(`Get ${prev} admitted before ${stage}`);
-        const base = admitted[prev].candidate;
-        if ((await vcs.mergeBase(base, candidate).catch(() => '')) !== base)
-            throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base}`);
-        return base;
+        const base = admitted[prev]?.candidate;
+        if (base && (await descends(candidate, base)))
+            return base;
+        // A squash or rebase merge brings the admitted revision in as another commit; the stage then
+        // stands on the base branch that carries it.
+        if (await mergedInto(state, prev, portBase))
+            return portBase;
+        throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base ?? state.job.merged?.[prev]?.commit}, nor from a merge of its PR into ${state.job.plan.baseBranch}`);
+    }
+    const descends = async (revision, ancestor) => (await vcs.mergeBase(ancestor, revision).catch(() => '')) === ancestor;
+    /**
+     * Whether `stage`'s PR merged exactly its admitted revision, by a commit `portBase` carries.
+     * The forge's answer is recorded, with the size the stage carried, the first time it holds.
+     */
+    async function mergedInto(state, stage, portBase) {
+        const { job } = state;
+        const recorded = job.merged?.[stage];
+        if (recorded)
+            return descends(portBase, recorded.commit);
+        const pr = job.prs[stage];
+        const admission = job.admitted[stage];
+        if (!pr)
+            return false;
+        const pull = await o.forge(job.plan.repository).pull(pr.number);
+        if (!pull.merged)
+            return false;
+        // Anything pushed to the PR after admission merged unreviewed, so it does not count.
+        if (pull.head !== admission.candidate) {
+            debug(`PR #${pr.number} merged ${pull.head}, not the admitted ${admission.candidate}`);
+            return false;
+        }
+        if (!(await descends(portBase, pull.merged)))
+            return false;
+        // Without its size the stages after it would gain the room it took.
+        const evidence = evidenceFor(state, stage, admission);
+        if (!evidence)
+            throw new Error(`No evidence is recorded for the admitted ${stage}`);
+        const { tokens } = evidence;
+        job.merged = { ...job.merged, [stage]: { number: pr.number, commit: pull.merged, tokens } };
+        debug(`${stage} merged as PR #${pr.number} in ${pull.merged}`);
+        return true;
+    }
+    /** The size the latest merged stage before `stage` carried into `portBase`, which still counts. */
+    async function mergedTokens(state, stage, portBase) {
+        for (const s of stages.slice(0, stages.indexOf(stage)).reverse()) {
+            const merge = state.job.merged?.[s];
+            if (merge && (await descends(portBase, merge.commit)))
+                return merge.tokens;
+        }
+        return 0;
     }
     /**
      * Runs the stage's checks, re-runs the reproductions of its fixed findings, and, if all pass,
@@ -20613,7 +20739,7 @@ function engine(o) {
      * the patch unchanged keeps its reviews. A failed reviewer or cancelled claim records no
      * evidence, because that says nothing about the candidate.
      */
-    async function assess(state, stage, candidate, base, tokens, signal) {
+    async function assess(state, stage, candidate, base, size, signal) {
         const { job } = state;
         const dir = join(o.dir, 'runs', `${job.used + 1}-${stage}`);
         await mkdir(dir, { recursive: true });
@@ -20682,7 +20808,8 @@ function engine(o) {
         }
         cancel.throwIfAborted();
         const evidence = {
-            ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks, tokens },
+            ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks },
+            ...{ tokens: size.tokens, stageTokens: size.own },
             amendments: job.amendments?.length,
             reviewers: same?.reviewers ?? reviews.map((r) => r.thread),
         };
@@ -20733,11 +20860,11 @@ function engine(o) {
             return void debug(`${stage} changes nothing, so it has no PR`);
         const prev = stages
             .slice(0, stages.indexOf(stage))
-            .findLast((s) => job.prs[s] && !unchanged(job, s));
+            .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
         const admission = job.admitted[stage];
         const evidence = admission && evidenceFor(state, stage, admission);
         const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
-        const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
+        const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
         const forge = o.forge(job.plan.repository);
         const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
         job.prs[stage] = await forge.publish({
@@ -20969,12 +21096,96 @@ function engine(o) {
                 .sendMessage(state.job.owner, `${prefix} ${message}`)
                 .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
         }),
+        /**
+         * An operator's acceptance of the head someone pushed to `stage`'s open PR as the one the job
+         * published, so publication may replace it. The stage is not admitted at that head.
+         */
+        adopt: (stage, by) => enqueue(`adopt ${stage}`, async () => {
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            const pr = state.job.prs[stage];
+            if (!pr)
+                throw new Error(`${stage} has no PR`);
+            const pull = await o.forge(state.job.plan.repository).pull(pr.number);
+            if (pull.merged)
+                throw new Error(`PR #${pr.number} merged; there is nothing to adopt`);
+            if (pull.head === pr.head)
+                throw new Error(`PR #${pr.number} is still at the published ${pr.head}`);
+            const at = new Date().toISOString();
+            const adopted = { stage, head: pull.head, replaced: pr.head, at, by };
+            state.job.adopted = [...(state.job.adopted ?? []), adopted];
+            pr.head = pull.head;
+            // The PR now carries unassessed code, so the stage, and those built on it, need a claim.
+            delete state.job.admitted[stage];
+            await save(state);
+            await host
+                .sendMessage(state.job.owner, `${prefix} ${by} adopted ${pull.head}, pushed to PR #${pr.number} outside the plugin, as the ${stage} PR's head. It is not admitted: claim ${stage} again.`)
+                .catch((e) => debug(`telling the worker of the adopted ${stage} head failed: ${e}`));
+            return pull.head;
+        }),
         /** Grants an operator's further assessments; false when there is no job. */
         grant: (amount, by) => enqueue(`grant ${amount}`, async () => {
             const state = await load();
             if (!state)
                 return false;
             state.job.grants.push({ amount, at: new Date().toISOString(), by });
+            await save(state);
+            return true;
+        }),
+        /**
+         * The size measurements an operator weighs before a size grant, which the worker never sees;
+         * undefined when there is no job.
+         */
+        async sizeSummary() {
+            const state = await loadQuietly();
+            if (!state)
+                return;
+            const { job } = state;
+            const granted = sizeGranted(job);
+            const limits = sizeLimits(job.sourceTokens, granted);
+            const latest = job.pressure;
+            const grants = job.sizeGrants.length;
+            return [
+                latest
+                    ? `The last claim (${latest.stage}) grew the port by ${latest.tokens} tokens: ${sizeBand(latest.tokens, job.sourceTokens, granted)}.`
+                    : 'No claim was measured yet.',
+                `The C has ${job.sourceTokens} tokens; ${granted} were granted in ${grants} grant${grants === 1 ? '' : 's'}.`,
+                `Limits: quiet up to ${limits.quiet}, large up to ${limits.large}, over up to ${limits.over}, far beyond.`,
+            ].join('\n');
+        },
+        /** The last claim the growth floor refused, as an operator weighs waiving it. */
+        async floorRefusal() {
+            const refusal = (await loadQuietly())?.job.floorRefusal;
+            if (!refusal)
+                return;
+            const { stage, candidate, tokens, floor } = refusal;
+            return {
+                ...{ stage, candidate },
+                details: `${stage} at ${candidate} grows the stage to ${tokens} tokens; its floor is ${floor}. A waiver lets this exact revision past the floor once; every other gate, check and review still runs, and once it is admitted, its size becomes the new floor.`,
+            };
+        },
+        /** Waives the growth floor for one revision of `stage`, and tells the worker to claim it. */
+        waiveFloor: (stage, candidate, by) => enqueue(`waive the floor of ${stage} at ${candidate}`, async () => {
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            state.job.floorWaivers.push({ stage, candidate, at: new Date().toISOString(), by });
+            // Another refusal recorded while the operator decided stays to be waived on its own.
+            const refusal = state.job.floorRefusal;
+            if (refusal?.stage === stage && refusal.candidate === candidate)
+                delete state.job.floorRefusal;
+            await save(state);
+            await host
+                .sendMessage(state.job.owner, `${prefix} ${by} waived the growth floor for ${stage} at ${candidate}: claim it again.`)
+                .catch((e) => debug(`telling the worker of the floor waiver failed: ${e}`));
+        }),
+        /** Grants an operator's further size allowance, in tokens; false when there is no job. */
+        grantSize: (tokens, by) => enqueue(`grant ${tokens} size tokens`, async () => {
+            const state = await load();
+            if (!state)
+                return false;
+            state.job.sizeGrants.push({ tokens, at: new Date().toISOString(), by });
             await save(state);
             return true;
         }),
@@ -22355,6 +22566,32 @@ async function plugin (amp) {
         if (amount > 0)
             await port.grant(amount, amp.system.user?.email ?? 'unknown');
     });
+    command('grant-size', 'Grant size budget', 'Operator-only allowance of more tokens before size pressure', async (ctx) => {
+        const summary = await port.sizeSummary();
+        if (!summary)
+            return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+        const tokens = Number(await ctx.ui.input({
+            title: 'Raise every size limit by how many tokens?',
+            helpText: summary,
+            requireHuman: true,
+        }));
+        if (Number.isInteger(tokens) && tokens > 0)
+            await port.grantSize(tokens, amp.system.user?.email ?? 'unknown');
+    });
+    command('waive-floor', 'Waive the growth floor', 'Operator-only: let one refused revision of a reviewed stage grow', async (ctx) => {
+        const refusal = await port.floorRefusal();
+        if (!refusal)
+            return ctx.ui.notify('No claim was refused by the growth floor');
+        const WAIVE = `Waive it for ${refusal.stage} at ${refusal.candidate.slice(0, 10)}`;
+        const choice = await ctx.ui.select({
+            title: 'Waive the growth floor?',
+            message: refusal.details,
+            options: [WAIVE, 'Keep the floor'],
+            requireHuman: true,
+        });
+        if (choice === WAIVE)
+            await port.waiveFloor(refusal.stage, refusal.candidate, amp.system.user?.email ?? 'unknown');
+    });
     command('settle', 'Settle a disputed finding', 'Operator-only ruling on a no-change a reviewer rejected or could not judge', async (ctx) => {
         const disputes = await port.disputes();
         if (!disputes.length)
@@ -22378,6 +22615,21 @@ async function plugin (amp) {
             return;
         const by = amp.system.user?.email ?? 'an operator';
         await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
+    });
+    command('adopt', 'Adopt a PR head pushed outside the plugin', 'Operator-only acceptance of a stage PR head someone else pushed, so publication may replace it', async (ctx) => {
+        const summary = await port.summary();
+        if (!summary)
+            return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+        const stage = await ctx.ui.select({
+            title: "Which stage's pushed PR head becomes its published one? It still needs a claim.",
+            message: summary,
+            options: profile.stages.map((s) => s.name),
+            requireHuman: true,
+        });
+        if (!stage)
+            return;
+        const head = await port.adopt(stage, amp.system.user?.email ?? 'an operator');
+        await ctx.ui.notify(`Recorded: the ${stage} PR's head ${head} is adopted.`);
     });
     amp.on('agent.start', async (event) => {
         const { definition } = await amp.threads.get(event.thread.id).agent();

@@ -48,7 +48,7 @@ async function setup(
   await commit({ README: 'r\n', 'module.c': 'int x;', 'module.h': 'extern int x;' });
   // The work goes on a branch of its own, so `main` stays the base the first stage diffs against.
   await sh(['checkout', '-q', '-b', 'work']);
-  const { forge, published, linked, feedback, remotes } = fakeForge();
+  const { forge, published, linked, feedback, remotes, pulls } = fakeForge();
   const port = engine({
     ...{
       root,
@@ -71,7 +71,10 @@ async function setup(
     await writeFile(file, JSON.stringify(saved));
   };
   await run('plan', { plan: planned });
-  return { port, run, commit, state, edit, published, linked, forge, feedback, remotes, root };
+  return {
+    ...{ port, run, commit, state, edit, published, linked, forge, feedback, remotes, pulls },
+    root,
+  };
 }
 
 test('size spans stages, cannot be reset by amendments, and never prevents admission', async () => {
@@ -106,6 +109,23 @@ test('size spans stages, cannot be reset by amendments, and never prevents admis
   assert.match(separate.published[0].body, /Over budget — human size review required/);
   assert.equal(notices.length, 1);
   assert.equal((await separate.state()).job.used, 1);
+});
+
+test('an operator size grant quiets pressure and lifts the over-budget mark', async () => {
+  const { port, run, commit, state, published } = await setup();
+  const far = await commit({ 'a/t.txt': `pins\n${'x\n'.repeat(2000)}` });
+  assert.match(await run('claim', { stage: 'a', revision: far }), /a human needs/);
+  assert.match(published.at(-1)!.body, /Over budget/);
+  assert.match((await port.sizeSummary())!, /grew the port by \d+ tokens: far/);
+  assert.equal(await port.grantSize(2000, 'op@example.com'), true);
+  assert.deepEqual(
+    (await state()).job.sizeGrants.map(({ tokens, by }) => ({ tokens, by })),
+    [{ tokens: 2000, by: 'op@example.com' }],
+  );
+  assert.match((await port.sizeSummary())!, /: quiet\..*2000 were granted in 1 grant\./s);
+  const result = await run('claim', { stage: 'a', revision: far });
+  assert.doesNotMatch(result, /getting pretty big|too much|a human needs/);
+  assert.doesNotMatch(published.at(-1)!.body, /Over budget/);
 });
 
 test('rebasing a reviewed port excludes upstream growth without resetting its allowance', async () => {
@@ -183,6 +203,194 @@ test('reviewed stages cannot grow tokens, even in tests or on the same physical 
   const compact = await commit({ 'a/lib.rs': '// longer explanation\nfn a(){1}', 'a/test.py': '' });
   assert.match(await run('claim', { stage: 'a', revision: compact }), /Stage a admitted/);
   assert.equal((await state()).job.used, 2);
+});
+
+test('an operator waiver lets one refused revision past the floor, then bounds later fixes', async () => {
+  const { host, sent } = fakeHost();
+  const { port, run, commit } = await setup(host);
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  assert.equal(await port.floorRefusal(), undefined);
+  const grows = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: grows }), /this fix adds code/);
+  const refusal = (await port.floorRefusal())!;
+  assert.deepEqual([refusal.stage, refusal.candidate], ['a', grows]);
+  assert.match(refusal.details, /grows the stage to \d+ tokens; its floor is \d+/);
+
+  await port.waiveFloor('a', grows, 'op@example.com');
+  assert.equal(await port.floorRefusal(), undefined);
+  assert.deepEqual(sent.at(-1), {
+    thread: WORKER,
+    message: `[port] op@example.com waived the growth floor for a at ${grows}: claim it again.`,
+  });
+  assert.match(await run('claim', { stage: 'a', revision: grows }), /Stage a admitted/);
+  // The waived revision's size is the new floor, for every later revision.
+  const larger = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 + 3 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: larger }), /this fix adds code/);
+  const same = await commit({ 'a/lib.rs': 'fn a() { 2 + 1 }' });
+  assert.match(await run('claim', { stage: 'a', revision: same }), /Stage a admitted/);
+});
+
+test('a refusal is no longer offered for waiving once a later revision passes the floor', async () => {
+  const { port, run, commit } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const grows = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: grows }), /this fix adds code/);
+  assert.equal((await port.floorRefusal())?.candidate, grows);
+  const trimmed = await commit({ 'a/lib.rs': 'fn a() { 2 }' });
+  assert.match(await run('claim', { stage: 'a', revision: trimmed }), /Stage a admitted/);
+  assert.equal(await port.floorRefusal(), undefined);
+});
+
+test('waiving one refusal keeps a newer one, recorded while the operator decided', async () => {
+  const { port, run, commit, root } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const first = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: first }), /this fix adds code/);
+  await git(root, ['checkout', '-q', a]);
+  const second = await commit({ 'a/lib.rs': 'fn a() { 1 + 3 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: second }), /this fix adds code/);
+  await port.waiveFloor('a', first, 'op@example.com');
+  assert.equal((await port.floorRefusal())?.candidate, second);
+});
+
+test('a waived return to an earlier revision resets the floor, even reusing its evidence, once', async () => {
+  const { port, run, commit, state, root } = await setup();
+  const big = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 + 2 + 3 }' });
+  await run('claim', { stage: 'a', revision: big });
+  await run('claim', { stage: 'a', revision: await commit({ 'a/lib.rs': 'fn a() { 1 }' }) });
+  await git(root, ['checkout', '-q', big]);
+  await assert.rejects(run('claim', { stage: 'a', revision: big }), /this fix adds code/);
+  await port.waiveFloor('a', big, 'op@example.com');
+  assert.match(await run('claim', { stage: 'a', revision: big }), /Stage a admitted/);
+  assert.equal((await state()).job.used, 2);
+  // The operator accepted big's size: a fix between it and the trimmed revision passes.
+  assert.match(
+    await run('claim', { stage: 'a', revision: await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' }) }),
+    /Stage a admitted/,
+  );
+  // The waiver is spent: returning to big is refused again.
+  await git(root, ['checkout', '-q', big]);
+  await assert.rejects(run('claim', { stage: 'a', revision: big }), /this fix adds code/);
+});
+
+test('a reviewed stage is not refused for growth in the stage before it', async () => {
+  const { port, run, commit, root } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  await run('claim', { stage: 'b', revision: await commit({ 'b/x.rs': 'fn b() { 1 }' }) });
+  await git(root, ['checkout', '-q', a]);
+  const grown = await commit({ 'a/lib.rs': 'fn a() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'a', revision: grown }), /this fix adds code/);
+  await port.waiveFloor('a', grown, 'op@example.com');
+  await run('claim', { stage: 'a', revision: grown });
+  const b = await commit({ 'b/x.rs': 'fn b() { 1 }' });
+  assert.match(await run('claim', { stage: 'b', revision: b }), /Stage b admitted/);
+});
+
+test('a state from before stage sizes measures each stage alone, or counts it whole until it can', async () => {
+  const { run, commit, edit, state } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 + 2 + 3 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const b = await commit({ 'b/x.rs': 'fn b() { 1 }' });
+  await run('claim', { stage: 'b', revision: b });
+  const legacy = (gone: boolean) => (saved: any) => {
+    for (const key of ['sizeGrants', 'floorWaivers']) delete saved.job[key];
+    for (const e of saved.evidence) {
+      delete e.stageTokens;
+      if (gone && e.stage === 'b') e.base = '0'.repeat(40);
+    }
+  };
+  const reviewedB = async () => (await state()).evidence.filter((e) => e.stage === 'b')[0];
+  await edit(legacy(false));
+  // b alone is far smaller than the port up to it, so a 2-token fix crosses only b's own floor.
+  const grown = await commit({ 'b/x.rs': 'fn b() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'b', revision: grown }), /this fix adds code/);
+  const measured = await reviewedB();
+  assert.equal(measured.stageTokens, 7);
+  assert.ok(measured.tokens > 9);
+  // Evidence whose base is gone counts with the port's size, and stays unmeasured for later.
+  await edit(legacy(true));
+  assert.match(await run('claim', { stage: 'b', revision: grown }), /Stage b admitted/);
+  assert.equal((await reviewedB()).stageTokens, undefined);
+});
+
+test('a reviewed stage keeps its own floor when the stage before it shrinks', async () => {
+  const { run, commit, root } = await setup();
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 + 2 + 3 }' });
+  await run('claim', { stage: 'a', revision: a });
+  await run('claim', { stage: 'b', revision: await commit({ 'b/x.rs': 'fn b() { 1 }' }) });
+  // a shrinks; b rebased onto it may not spend what a gave up.
+  await git(root, ['checkout', '-q', a]);
+  const smaller = await commit({ 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: smaller });
+  const grown = await commit({ 'b/x.rs': 'fn b() { 1 + 2 }' });
+  await assert.rejects(run('claim', { stage: 'b', revision: grown }), /this fix adds code/);
+});
+
+test('a stage rebased onto the squash merge of the admitted one before it keeps its size and reviews', async () => {
+  const { host, sent } = fakeHost();
+  const { port, run, commit, state, published, pulls, root } = await setup(host);
+  const sh = (args: string[]) => git(root, args);
+  const a = await commit({ 'a/t.txt': 'pins', 'a/lib.rs': 'fn a() { 1 }' });
+  await run('claim', { stage: 'a', revision: a });
+  const b = await commit({ 'b/lib.rs': 'fn b() {}' });
+  await run('claim', { stage: 'b', revision: b });
+  const reviewed = (await state()).evidence.at(-1)!;
+
+  // a's PR is squashed into main, which moves on; b is rebased onto it.
+  await sh(['checkout', '-q', 'main']);
+  await sh(['checkout', a, '--', 'a']);
+  await sh(['commit', '-qm', 'squash a']);
+  const squash = await sh(['rev-parse', 'HEAD']);
+  const upstream = await commit({ 'upstream.rs': 'fn upstream() {}' });
+  await sh(['checkout', '-q', '-b', 'rebased']);
+  await sh(['cherry-pick', b]);
+  const rebased = await sh(['rev-parse', 'HEAD']);
+
+  const unmerged = /does not descend from the admitted a revision.*nor from a merge of its PR/;
+  await assert.rejects(run('claim', { stage: 'b', revision: rebased }), unmerged);
+  // A PR that merged more than was admitted brought in unreviewed code.
+  pulls.set(1, { head: b, merged: squash });
+  await assert.rejects(run('claim', { stage: 'b', revision: rebased }), unmerged);
+  pulls.set(1, { head: a, merged: squash });
+  // Someone pushed the rebase to b's PR directly; an operator adopts it so the claim may replace it.
+  await assert.rejects(port.adopt('b', 'op@example.com'), /still at the published/);
+  pulls.set(2, { head: rebased });
+  assert.equal(await port.adopt('b', 'op@example.com'), rebased);
+  await assert.rejects(port.adopt('a', 'op@example.com'), /PR #1 merged/);
+  assert.equal((await state()).job.prs.b!.head, rebased);
+  assert.equal((await state()).job.admitted.b, undefined, 'the adopted head must be claimed');
+  assert.match(sent.at(-1)!.message, /adopted .* It is not admitted: claim b again/);
+  const asked = sent.length;
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
+
+  const saved = await state();
+  assert.deepEqual(saved.job.merged, { a: { number: 1, commit: squash, tokens: 8 } });
+  assert.equal(saved.job.admitted.b!.base, upstream);
+  assert.ok(isAdmitted(saved.job, 'b'));
+  const rebasedEvidence = saved.evidence.at(-1)!;
+  assert.equal(rebasedEvidence.tokens, reviewed.tokens);
+  assert.equal(rebasedEvidence.stageTokens, reviewed.stageTokens);
+  assert.deepEqual(rebasedEvidence.reviewers, reviewed.reviewers);
+  assert.equal(sent.length, asked, 'the unchanged patch is not reviewed again');
+  assert.equal(published.at(-1)!.base, 'main');
+  assert.match(published.at(-1)!.body, /`a` merged as #1/);
+  assert.match(published.at(-1)!.body, /`b` head .* pushed outside the plugin .* adopted by op@/);
+
+  // b's own floor holds on its new base.
+  await commit({ 'b/lib.rs': 'fn b() { 1 }' });
+  const grows = await sh(['rev-parse', 'HEAD']);
+  await assert.rejects(run('claim', { stage: 'b', revision: grows }), /this fix adds code/);
+  await assert.rejects(run('claim', { stage: 'a', revision: grows }), /a merged as PR #1/);
+
+  // An amendment invalidates b but cannot strand it behind the merged a.
+  const { stages: _, ...header } = plan;
+  await run('amend', { reason: 'Amend the structure', header: { ...header, structure: 'new' } });
+  await sh(['checkout', '-q', rebased]);
+  assert.match(await run('claim', { stage: 'b', revision: rebased }), /Stage b admitted/);
 });
 
 async function bothClaimed() {

@@ -68,10 +68,16 @@ The header is every non-stage field; each stage is its own part. Reviewers recei
 and changed-part diff. A claim under an unreviewed plan is refused. Each
 `port_claim` of a committed, checked-out revision:
 
-1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor
-   (a reviewed stage's token growth, tests included, may not grow), the house rules, the cited tests, fixes the
-   candidate lacks, and the profile's own gates, such as everything the plan's `symbols` promise
-   for the swap.
+1. **Gates**, at no cost: the scope, blank-line-only files, the growth floor (a reviewed
+   stage's own diff, tests included, may not grow in tokens, whatever happens to the stages
+   before it), the house rules, the cited tests, fixes the candidate lacks, and the profile's own
+   gates, such as everything the plan's `symbols` promise for the swap. An operator who accepts a
+   refused revision's growth runs **rust-port: Waive the growth floor**, which lets that exact
+   revision past the floor once and tells the worker to claim it again; every other gate, check
+   and review still runs. Once admitted, even on reused evidence, its size is the stage's new
+   floor, lowered only by later reviews. A waived revision held back by a failed check or finding
+   keeps its waiver; a fix in a new revision needs another. A later revision that passes the
+   floor withdraws the refusal from waiving.
 2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
    are reported together, stopping before the next group if any failed. Bench runs alone, last;
    then every fixed finding's reproduction.
@@ -84,7 +90,13 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    miss or after two minutes. Final messages are not parsed.
 4. **Admission**, if the evidence passed and no blocking finding holds the stage: the stage PR is
    opened or updated, stacked on the one before it, and the same worker goes on to the next
-   stage.
+   stage. A stage normally descends from the admitted one before it. Once that stage's PR has
+   merged exactly its admitted head, a squash or rebase merge included, the next stage may
+   instead be rebased onto the base branch carrying the merge commit. The merge is recorded, the
+   merged stage can no longer be claimed, and its size still counts toward the stages after it.
+   Publication never overwrites a PR head pushed outside the plugin; once an operator accepts
+   such a push with **rust-port: Adopt a PR head pushed outside the plugin**, the next claim of
+   that stage may replace it. Adopting admits nothing.
 
 Evidence is an append-only assessment history. A claim reuses the latest assessment matching its
 stage, candidate, base and the hash of the header plus every stage up to that one. Amending a part
@@ -105,7 +117,10 @@ still uncovered on its PR, the same way.
 Size pressure in `core/size.ts` spans the whole port, tests and benches included. The C allowance
 is frozen at planning; the comparison follows rebases without charging upstream work. Every size
 can be assessed and admitted; unusually large ports alert the operator and mark the PR for human
-review. Measurements stay in private state and logs, not worker results or reviewer briefs.
+review. An operator who accepts a port's size runs **rust-port: Grant size budget**, which shows
+the measurements and raises every limit by the tokens granted; agents cannot. A grant clears a
+PR's over-budget mark when that PR is next published. Measurements stay in private state and
+logs, not worker results or reviewer briefs.
 The pinned grammar WASMs live in `syntax/`; their npm versions and shared MIT notice are in
 `syntax/LICENSE`. Updating a grammar means replacing its WASM from that package. Only the runtime
 is installed and bundled; no grammar source packages or native addons are needed.

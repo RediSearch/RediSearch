@@ -54,7 +54,7 @@ fn big_index() -> (TagIndex<InMemoryMode>, usize) {
 
 /// An uncapped wildcard query over `pattern`: these tests bound the expansion
 /// by the deadline, never by the expansion cap.
-fn wildcard<'p>(pattern: &'p SuffixWildcardPattern<'p>) -> SuffixQuery<'p> {
+const fn wildcard<'p>(pattern: &'p SuffixWildcardPattern<'p>) -> SuffixQuery<'p> {
     SuffixQuery::Wildcard {
         pattern,
         max_prefix_expansions: NO_CAP,
@@ -106,4 +106,44 @@ fn contains_times_out_with_partial_results() {
         .count();
     assert!(got > 0, "the first granularity-1 entries are collected");
     assert!(got < total, "timeout must stop before the full expansion");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // The fixed 100-step poll needs a setup too large for Miri's budget.
+fn stop_before_first_matching_bucket_yields_no_terms() {
+    let mut idx = TagIndex::<InMemoryMode>::new(true);
+    for i in 0..100 {
+        commit_mem(&mut idx, &[format!("bad{i:03}tail").as_bytes()]);
+    }
+    commit_mem(&mut idx, &[b"ax-tail"]);
+    let pattern = SuffixWildcardPattern::new(b"?x*tail").unwrap();
+    let query = wildcard(&pattern);
+    assert!(idx.suffix_expand(query, None).eq([c"ax-tail"]));
+    let mut stopped = idx.suffix_expand_until(query, None, Some(&|| true));
+    assert_eq!(stopped.next(), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // The fixed 100-candidate poll needs too many members for Miri.
+fn stop_inside_bucket_keeps_terms_already_matched() {
+    let mut idx = TagIndex::<InMemoryMode>::new(true);
+    for i in 0..101 {
+        commit_mem(&mut idx, &[format!("{i:03}tail").as_bytes()]);
+    }
+    let pattern = SuffixWildcardPattern::new(b"*tail").unwrap();
+    let mut got = idx.suffix_expand_until(wildcard(&pattern), None, Some(&|| true));
+    assert_eq!(got.next(), Some(c"000tail"));
+    assert_eq!(got.nth(97), Some(c"098tail"));
+    assert!(got.next().is_none());
+    assert!(got.next().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Crossing the fixed 100-step poll is too slow under Miri.
+fn stopped_contains_walk_yields_no_later_buckets() {
+    let (idx, total) = big_index();
+    let query = SuffixQuery::Contains(Tag::new(b"he").unwrap());
+    let mut got = idx.suffix_expand_until(query, None, Some(&|| true));
+    assert_eq!(got.next(), Some(c"he00000"));
+    assert!(1 + got.count() < total);
 }

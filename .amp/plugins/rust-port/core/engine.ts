@@ -33,7 +33,7 @@ import {
   withPatch,
 } from './confirm.ts';
 import { diffStat, parseDiff, patchId } from './diff.ts';
-import { countTokens, measureSize, sizeBand, sizePressure } from './size.ts';
+import { countTokens, measureSize, sizeBand, sizeLimits, sizePressure } from './size.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
@@ -54,12 +54,15 @@ import {
   previousStage,
   proposeDismissal,
   settleDispute,
+  sizeGranted,
   unchanged,
   progressMark,
   replaceFindings,
   repliesDue,
   repliesOwed,
   RETRO,
+  pendingWaiver,
+  growthFloor,
   reviewedEvidence,
   runReport,
   stopReason,
@@ -518,6 +521,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       throw new Error(
         `The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`,
       );
+    if (job.merged?.[stage])
+      throw new Error(`${stage} merged as PR #${job.merged[stage].number}; claim the next stage`);
     const candidate = await vcs.resolveRevision(revision);
     if ((await vcs.currentRevision()) !== candidate)
       throw new Error(`Check out ${candidate} before claiming it`);
@@ -527,19 +532,42 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     );
     const base = await stageBase(state, stage, candidate, portBase);
     const claimed = { root, vcs, profile, state, stage, base, candidate };
-    const { tokens, largest } = await measureSize(vcs, profile, portBase, candidate);
+    const measured = await measureSize(vcs, profile, portBase, candidate);
+    const { largest } = measured;
+    // Merged stages are upstream now, but still count, so a merge neither frees room nor resets it.
+    const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
+    const own = (await measureSize(vcs, profile, base, candidate)).tokens;
     const problems = await checkClaim(claimed);
-    if (tokens > Math.min(...reviewedEvidence(state, stage).map((e) => e.tokens)))
+    // Evidence recorded before stage sizes were kept is measured from its own revisions, and kept
+    // only once measured: one whose revisions are gone counts with the port's size until then.
+    for (const e of reviewedEvidence(state, stage))
+      if (e.stageTokens === undefined)
+        try {
+          e.stageTokens = (await measureSize(vcs, profile, e.base, e.candidate)).tokens;
+        } catch (error) {
+          debug(`${stage} at ${e.candidate} cannot be measured alone, so counts whole: ${error}`);
+        }
+    const floor = growthFloor(state, stage);
+    const waiver = own > floor ? pendingWaiver(job, stage, candidate) : undefined;
+    if (own > floor && !waiver) {
+      job.floorRefusal = { stage, candidate, tokens: own, floor };
       problems.push(
         'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
       );
-    const band = sizeBand(tokens, job.sourceTokens);
+    } else {
+      if (own > floor)
+        debug(`${stage} ${candidate} grows past its floor of ${floor} under an operator waiver`);
+      // A later revision of the stage got past the floor, so the refused one is not worth waiving.
+      if (job.floorRefusal?.stage === stage) delete job.floorRefusal;
+    }
+    const granted = sizeGranted(job);
+    const band = sizeBand(tokens, job.sourceTokens, granted);
     const prior = job.pressure;
     const repeats = prior?.band === band ? prior.repeats + 1 : 0;
-    job.pressure = { band, repeats };
+    job.pressure = { band, repeats, stage, tokens };
     const pressure = sizePressure(largest, band, repeats);
     debug(
-      `size ${stage} ${candidate}: ${JSON.stringify({ tokens, largest, source: job.sourceTokens, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`,
+      `size ${stage} ${candidate}: ${JSON.stringify({ tokens, own, floor, largest, source: job.sourceTokens, granted, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`,
     );
     if (band === 'far' && prior?.band !== 'far')
       await host
@@ -561,7 +589,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       const reason = stopReason(job);
       if (reason)
         throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-      const assessment = assess(state, stage, candidate, base, tokens, signal);
+      const assessment = assess(state, stage, candidate, base, { tokens, own }, signal);
       const result = await assessment.finally(discardCheckChanges);
       if ((await vcs.currentRevision().catch(() => '')) !== candidate)
         throw new Error('The checkout changed during assessment; its evidence was discarded');
@@ -584,6 +612,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       // Recorded first, so the PR's run record shows it; a failed publication throws, and a
       // failed call saves nothing.
       job.admitted[stage] = admission;
+      // The operator accepted this size: it is the stage's floor from now on, however admitted.
+      if (waiver) waiver.applied = { tokens: own, evidence: state.evidence.length };
       await publish(state, stage, candidate);
     }
     return newFindingsMessage(
@@ -636,10 +666,54 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const prev = previousStage(state.job, stage);
     if (!prev) return portBase;
     if (!isAdmitted(state.job, prev)) throw new Error(`Get ${prev} admitted before ${stage}`);
-    const base = admitted[prev]!.candidate;
-    if ((await vcs.mergeBase(base, candidate).catch(() => '')) !== base)
-      throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base}`);
-    return base;
+    const base = admitted[prev]?.candidate;
+    if (base && (await descends(candidate, base))) return base;
+    // A squash or rebase merge brings the admitted revision in as another commit; the stage then
+    // stands on the base branch that carries it.
+    if (await mergedInto(state, prev, portBase)) return portBase;
+    throw new Error(
+      `${candidate} does not descend from the admitted ${prev} revision ${base ?? state.job.merged?.[prev]?.commit}, nor from a merge of its PR into ${state.job.plan.baseBranch}`,
+    );
+  }
+
+  const descends = async (revision: string, ancestor: string) =>
+    (await vcs.mergeBase(ancestor, revision).catch(() => '')) === ancestor;
+
+  /**
+   * Whether `stage`'s PR merged exactly its admitted revision, by a commit `portBase` carries.
+   * The forge's answer is recorded, with the size the stage carried, the first time it holds.
+   */
+  async function mergedInto(state: State<X>, stage: Stage, portBase: string): Promise<boolean> {
+    const { job } = state;
+    const recorded = job.merged?.[stage];
+    if (recorded) return descends(portBase, recorded.commit);
+    const pr = job.prs[stage];
+    const admission = job.admitted[stage]!;
+    if (!pr) return false;
+    const pull = await o.forge(job.plan.repository).pull(pr.number);
+    if (!pull.merged) return false;
+    // Anything pushed to the PR after admission merged unreviewed, so it does not count.
+    if (pull.head !== admission.candidate) {
+      debug(`PR #${pr.number} merged ${pull.head}, not the admitted ${admission.candidate}`);
+      return false;
+    }
+    if (!(await descends(portBase, pull.merged))) return false;
+    // Without its size the stages after it would gain the room it took.
+    const evidence = evidenceFor(state, stage, admission);
+    if (!evidence) throw new Error(`No evidence is recorded for the admitted ${stage}`);
+    const { tokens } = evidence;
+    job.merged = { ...job.merged, [stage]: { number: pr.number, commit: pull.merged, tokens } };
+    debug(`${stage} merged as PR #${pr.number} in ${pull.merged}`);
+    return true;
+  }
+
+  /** The size the latest merged stage before `stage` carried into `portBase`, which still counts. */
+  async function mergedTokens(state: State<X>, stage: Stage, portBase: string) {
+    for (const s of stages.slice(0, stages.indexOf(stage)).reverse()) {
+      const merge = state.job.merged?.[s];
+      if (merge && (await descends(portBase, merge.commit))) return merge.tokens;
+    }
+    return 0;
   }
 
   /**
@@ -653,7 +727,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     stage: Stage,
     candidate: string,
     base: string,
-    tokens: number,
+    size: { tokens: number; own: number },
     signal: AbortSignal,
   ) {
     const { job } = state;
@@ -727,7 +801,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     }
     cancel.throwIfAborted();
     const evidence: Evidence = {
-      ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks, tokens },
+      ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks },
+      ...{ tokens: size.tokens, stageTokens: size.own },
       amendments: job.amendments?.length,
       reviewers: same?.reviewers ?? reviews.map((r) => r.thread),
     };
@@ -782,11 +857,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     if (unchanged(job, stage)) return void debug(`${stage} changes nothing, so it has no PR`);
     const prev = stages
       .slice(0, stages.indexOf(stage))
-      .findLast((s) => job.prs[s] && !unchanged(job, s));
+      .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
     const admission = job.admitted[stage];
     const evidence = admission && evidenceFor(state, stage, admission);
     const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
-    const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens) === 'far';
+    const overBudget =
+      evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
     const forge = o.forge(job.plan.repository);
     const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
     job.prs[stage] = await forge.publish({
@@ -1043,12 +1119,105 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
       }),
 
+    /**
+     * An operator's acceptance of the head someone pushed to `stage`'s open PR as the one the job
+     * published, so publication may replace it. The stage is not admitted at that head.
+     */
+    adopt: (stage: Stage, by: string) =>
+      enqueue(`adopt ${stage}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        const pr = state.job.prs[stage];
+        if (!pr) throw new Error(`${stage} has no PR`);
+        const pull = await o.forge(state.job.plan.repository).pull(pr.number);
+        if (pull.merged) throw new Error(`PR #${pr.number} merged; there is nothing to adopt`);
+        if (pull.head === pr.head)
+          throw new Error(`PR #${pr.number} is still at the published ${pr.head}`);
+        const at = new Date().toISOString();
+        const adopted = { stage, head: pull.head, replaced: pr.head, at, by };
+        state.job.adopted = [...(state.job.adopted ?? []), adopted];
+        pr.head = pull.head;
+        // The PR now carries unassessed code, so the stage, and those built on it, need a claim.
+        delete state.job.admitted[stage];
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} adopted ${pull.head}, pushed to PR #${pr.number} outside the plugin, as the ${stage} PR's head. It is not admitted: claim ${stage} again.`,
+          )
+          .catch((e) => debug(`telling the worker of the adopted ${stage} head failed: ${e}`));
+        return pull.head;
+      }),
+
     /** Grants an operator's further assessments; false when there is no job. */
     grant: (amount: number, by: string) =>
       enqueue(`grant ${amount}`, async () => {
         const state = await load();
         if (!state) return false;
         state.job.grants.push({ amount, at: new Date().toISOString(), by });
+        await save(state);
+        return true;
+      }),
+
+    /**
+     * The size measurements an operator weighs before a size grant, which the worker never sees;
+     * undefined when there is no job.
+     */
+    async sizeSummary(): Promise<string | undefined> {
+      const state = await loadQuietly();
+      if (!state) return;
+      const { job } = state;
+      const granted = sizeGranted(job);
+      const limits = sizeLimits(job.sourceTokens, granted);
+      const latest = job.pressure;
+      const grants = job.sizeGrants.length;
+      return [
+        latest
+          ? `The last claim (${latest.stage}) grew the port by ${latest.tokens} tokens: ${sizeBand(latest.tokens, job.sourceTokens, granted)}.`
+          : 'No claim was measured yet.',
+        `The C has ${job.sourceTokens} tokens; ${granted} were granted in ${grants} grant${grants === 1 ? '' : 's'}.`,
+        `Limits: quiet up to ${limits.quiet}, large up to ${limits.large}, over up to ${limits.over}, far beyond.`,
+      ].join('\n');
+    },
+
+    /** The last claim the growth floor refused, as an operator weighs waiving it. */
+    async floorRefusal(): Promise<
+      { stage: Stage; candidate: string; details: string } | undefined
+    > {
+      const refusal = (await loadQuietly())?.job.floorRefusal;
+      if (!refusal) return;
+      const { stage, candidate, tokens, floor } = refusal;
+      return {
+        ...{ stage, candidate },
+        details: `${stage} at ${candidate} grows the stage to ${tokens} tokens; its floor is ${floor}. A waiver lets this exact revision past the floor once; every other gate, check and review still runs, and once it is admitted, its size becomes the new floor.`,
+      };
+    },
+
+    /** Waives the growth floor for one revision of `stage`, and tells the worker to claim it. */
+    waiveFloor: (stage: Stage, candidate: string, by: string) =>
+      enqueue(`waive the floor of ${stage} at ${candidate}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        state.job.floorWaivers.push({ stage, candidate, at: new Date().toISOString(), by });
+        // Another refusal recorded while the operator decided stays to be waived on its own.
+        const refusal = state.job.floorRefusal;
+        if (refusal?.stage === stage && refusal.candidate === candidate)
+          delete state.job.floorRefusal;
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} waived the growth floor for ${stage} at ${candidate}: claim it again.`,
+          )
+          .catch((e) => debug(`telling the worker of the floor waiver failed: ${e}`));
+      }),
+
+    /** Grants an operator's further size allowance, in tokens; false when there is no job. */
+    grantSize: (tokens: number, by: string) =>
+      enqueue(`grant ${tokens} size tokens`, async () => {
+        const state = await load();
+        if (!state) return false;
+        state.job.sizeGrants.push({ tokens, at: new Date().toISOString(), by });
         await save(state);
         return true;
       }),

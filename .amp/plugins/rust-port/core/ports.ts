@@ -78,6 +78,11 @@ export interface Forge {
     posted: number[];
     head: string;
   }): Promise<{ findings: NewFinding[]; pending: boolean }>;
+  /**
+   * PR `number`'s head now, or the head it merged and the commit that brought it into its base,
+   * which a squash or rebase makes a new one.
+   */
+  pull(number: number): Promise<{ head: string; merged?: string }>;
   /** Replies to a review thread's first comment; the reply's ID. */
   replyToComment(pr: number, comment: number, body: string): Promise<number>;
   resolveThread(thread: string): Promise<void>;
