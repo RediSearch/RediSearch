@@ -15,6 +15,7 @@ unittest = []
 cndict_loader.workspace = true
 ffi.workspace = true
 redis-module.workspace = true
+tokenize_cn.workspace = true
 workspace_hack.workspace = true
 
 [build-dependencies]
