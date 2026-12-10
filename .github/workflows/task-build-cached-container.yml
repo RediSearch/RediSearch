@@ -128,7 +128,6 @@ jobs:
           GHCR_IMAGE: ${{ steps.meta.outputs.ghcr-image }}
           IMAGE_PATH: ${{ steps.meta.outputs.image-path }}
           BUILD_OUTCOME: ${{ steps.build-and-push.outcome }}
-          GHCR_MIRROR_HOST: ${{ vars.GHCR_MIRROR_HOST }}
           # The mirror is only reachable from self-hosted runners; skip the
           # check on GitHub-hosted runners rather than pay for a connection
           # that can't succeed.
