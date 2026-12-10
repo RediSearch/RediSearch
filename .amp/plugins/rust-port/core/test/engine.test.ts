@@ -401,8 +401,16 @@ test('one waiver clears a claim refused by both the floor and a gate', async () 
 test('a gate problem reported twice is offered once and waived once', async () => {
   const twice = 'a/t.txt does not exist';
   const extra: Partial<Profile> = { checkClaim: async () => [twice, twice] };
+  const { host } = fakeHost();
+  const { reviewers, stages } = profile;
   const { port, run, commit, state } = await setup(
-    ...([fakeHost().host, {}, plan, profile.reviewers, profile.stages, undefined, extra] as const),
+    host,
+    {},
+    plan,
+    reviewers,
+    stages,
+    undefined,
+    extra,
   );
   const revision = await commit({ 'a/t.txt': 'pins\n' });
   await assert.rejects(run('claim', { stage: 'a', revision }), /does not exist/);
