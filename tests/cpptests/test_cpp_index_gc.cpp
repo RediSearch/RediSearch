@@ -964,14 +964,6 @@ class QueuedGCTaskTest : public ThreadGCTest {
   GCContext *gc = nullptr;
   std::vector<std::unique_ptr<ParkedGCJob>> parked;
 
-  static bool waitUntil(const std::function<bool()> &pred, int timeoutMs = 5000) {
-    for (int waited = 0; !pred(); ++waited) {
-      if (waited >= timeoutMs) return false;
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return true;
-  }
-
   void SetUp() override {
     ThreadGCTest::SetUp();
     gc = get_spec(ism)->gc;
@@ -987,7 +979,8 @@ class QueuedGCTaskTest : public ThreadGCTest {
     GC_ThreadPoolResume();
     releaseWorkers();
     // A queued run still holds the context, and the spec is freed right after this.
-    EXPECT_TRUE(waitUntil([&] { return !(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING); }));
+    EXPECT_TRUE(RS::WaitForCondition(
+        [this] { return !(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING); }, 5, 1000));
     ThreadGCTest::TearDown();
   }
 
@@ -1001,14 +994,14 @@ class QueuedGCTaskTest : public ThreadGCTest {
       GC_ThreadPoolAddJobForTests(ParkedGCJob::Run, parked.back().get());
     }
     for (auto &job : parked) {
-      ASSERT_TRUE(waitUntil([&] { return job->running.load(); }));
+      ASSERT_TRUE(RS::WaitForCondition([&job] { return job->running.load(); }, 5, 1000));
     }
   }
 
   void releaseWorkers() {
     for (auto &job : parked) job->hold = false;
     for (auto &job : parked) {
-      if (!waitUntil([&] { return job->done.load(); })) {
+      if (!RS::WaitForCondition([&job] { return job->done.load(); }, 5, 1000)) {
         ADD_FAILURE() << "a parked job did not finish";
         job.release();  // the pool may still run it: leak it rather than free it under the pool
       }
@@ -1034,12 +1027,12 @@ TEST_F(QueuedGCTaskTest, testQueuedRunIsCountedUntilAWorkerPicksItUp) {
 #ifdef ENABLE_ASSERT
   ASSERT_TRUE(SyncPoint_Arm(GC_TASK_START));
   releaseWorkers();
-  ASSERT_TRUE(waitUntil([&] { return SyncPoint_IsWaiting(GC_TASK_START); }));
+  ASSERT_TRUE(RS::WaitForCondition([] { return SyncPoint_IsWaiting(GC_TASK_START); }, 5, 1000));
   ASSERT_FALSE(GCContext_HasQueuedTask(gc));  // picked up: executing, not queued
   SyncPoint_Signal(GC_TASK_START);
 #else
   releaseWorkers();
-  ASSERT_TRUE(waitUntil([&] { return !GCContext_HasQueuedTask(gc); }));
+  ASSERT_TRUE(RS::WaitForCondition([this] { return !GCContext_HasQueuedTask(gc); }, 5, 1000));
 #endif
 }
 
@@ -1054,7 +1047,7 @@ TEST_F(QueuedGCTaskTest, testForcedRunIsCountedLikeAScheduledOne) {
   ASSERT_TRUE(GCContext_HasQueuedTask(gc));
 
   releaseWorkers();
-  ASSERT_TRUE(waitUntil([&] { return !GCContext_HasQueuedTask(gc); }));
+  ASSERT_TRUE(RS::WaitForCondition([this] { return !GCContext_HasQueuedTask(gc); }, 5, 1000));
 }
 
 // A run queued before a consistency window stays queued through it, in the order the window uses:
@@ -1072,7 +1065,7 @@ TEST_F(QueuedGCTaskTest, testRunQueuedBeforeAConsistencyWindowStaysCountedThroug
 
   GCContext_ResumeScheduling(gc);
   GC_ThreadPoolResume();
-  ASSERT_TRUE(waitUntil([&] { return !GCContext_HasQueuedTask(gc); }));
+  ASSERT_TRUE(RS::WaitForCondition([this] { return !GCContext_HasQueuedTask(gc); }, 5, 1000));
 }
 
 #ifdef ENABLE_ASSERT
@@ -1081,7 +1074,7 @@ TEST_F(QueuedGCTaskTest, testRunQueuedBeforeAConsistencyWindowStaysCountedThroug
 TEST_F(QueuedGCTaskTest, testRejectedRequestWhileExecutingDoesNotSetTheQueuedBit) {
   ASSERT_TRUE(SyncPoint_Arm(GC_TASK_START));
   ASSERT_EQ(GCContext_ForceBGInvoke(gc, forcedRun()), GC_FORCED_RUN_OK);
-  ASSERT_TRUE(waitUntil([&] { return SyncPoint_IsWaiting(GC_TASK_START); }));
+  ASSERT_TRUE(RS::WaitForCondition([] { return SyncPoint_IsWaiting(GC_TASK_START); }, 5, 1000));
   ASSERT_FALSE(GCContext_HasQueuedTask(gc));
 
   ASSERT_EQ(GCContext_ForceBGInvoke(gc, forcedRun()), GC_FORCED_RUN_BUSY);
