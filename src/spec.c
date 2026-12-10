@@ -2030,6 +2030,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {.name = NULL}
   };
   ACArgSpec *argopts = flex ? flex_argopts : non_flex_argopts;
+  // The option table overwrites repeated values. Check the persisted mode once at its boundary.
   while ((rc = AC_ParseArgSpec(ac, argopts, &errarg)) == AC_ERR_ENOENT &&
          AC_AdvanceIfMatch(ac, "DOCTABLE")) {
     if (!flex) {
@@ -3925,7 +3926,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
   sp->specName = NewHiddenString(legacyName, strlen(legacyName), true);
   sp->obfuscatedName = IndexSpec_FormatObfuscatedName(sp->specName);
   RedisModule_Free(legacyName);
-  sp->flags = (IndexFlags)RedisModule_LoadUnsigned(rdb);
+  sp->flags = (IndexFlags)RedisModule_LoadUnsigned(rdb) & ~Index_DiskDocTableRamSlim;
   if (sp->flags & Index_StoreNumeric) {
     RedisModule_LogIOError(rdb, "warning", "RDB Load: Invalid index storage flags");
     StrongRef_Release(spec_ref);
