@@ -192,6 +192,7 @@ typedef struct SearchDiskResourceConfig {
   size_t memoryLimitBytes;
   size_t maxMemoryPercentage;
   size_t sstReaderPoolSize;
+  /** Startup cap shared by opted-in indexes on the shard. Zero disables residency. */
   size_t docMetadataMaxBytes;
 } SearchDiskResourceConfig;
 
@@ -242,7 +243,8 @@ typedef struct BasicDiskAPI {
    * @param specId Index incarnation ID used to derive the storage path
    * @param type Document type
    * @param deleteBeforeOpen If true, delete any existing data before opening
-   * @param flags The index's `IndexSpec::flags`. Selects which per-posting data TEXT
+   * @param flags The index's `IndexSpec::flags`, including its requested disk doc-table mode.
+   * Also selects which per-posting data TEXT
    *              postings store (`Index_StoreTermOffsets`, `Index_StoreFieldFlags`).
    * @param fields Borrowed schema declarations, used to open CFs with their final options.
    * @param numFields Number of declarations in fields.
@@ -1070,7 +1072,10 @@ typedef struct DocTableDiskAPI {
    */
   uint64_t (*asyncReadPoolGetAsyncWaitTime)(RedisSearchDiskAsyncReadPool pool);
 
-  /** Checks visibility without I/O. Returns false when the caller must use the disk path. */
+  /**
+   * Checks the query view, live deletion and trim state, and expiry at expirationPoint
+   * without I/O. A true return sets visible. A false return requires the disk path.
+   */
   bool (*getCachedVisibility)(RedisSearchDiskIndexSpec *handle, RedisSearchDiskQueryView *view,
                               t_docId docId, const t_expirationTimePoint *expirationPoint,
                               bool *visible);
