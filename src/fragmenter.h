@@ -16,7 +16,8 @@
 #include "stemmer.h"
 #include "redisearch.h"
 #include "stopwords.h"
-#include "byte_offsets.h"
+
+typedef struct RSByteOffsetIterator RSByteOffsetIterator;
 
 /**
  *

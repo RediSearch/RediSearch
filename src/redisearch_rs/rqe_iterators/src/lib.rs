@@ -37,6 +37,7 @@ pub mod c2rust;
 mod composite;
 pub mod config;
 pub mod deferred;
+pub mod disk_numeric_ranges;
 pub mod empty;
 pub mod expiration_checker;
 pub mod geo_shape;
@@ -527,4 +528,26 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         field_index: ffi::t_fieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
+
+    /// Value-ordered access to the numeric index at the given field index,
+    /// restricted to `filter`, for the numeric top-k optimizer.
+    ///
+    /// Called under the spec read lock, like the other iterator constructors;
+    /// see [`DiskNumericRanges`](disk_numeric_ranges::DiskNumericRanges) for
+    /// what the provider must capture before the lock is released.
+    ///
+    /// The default reports the optimizer as unsupported, which fails the query
+    /// rather than silently scanning the whole field.
+    fn numeric_ranges_on_disk<'index>(
+        &self,
+        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _field_index: FieldIndex,
+        _filter: &::inverted_index::NumericFilter,
+        _view: NonNull<ffi::RedisSearchDiskQueryView>,
+    ) -> Result<
+        Box<dyn disk_numeric_ranges::DiskNumericRanges<'index> + 'index>,
+        Box<dyn std::error::Error>,
+    > {
+        Err("the numeric top-k optimizer is not supported on disk".into())
+    }
 }
