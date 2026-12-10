@@ -266,6 +266,29 @@ TEST_P(TurboQuantTest, EncodingAndScoresMatchIndependentReferences) {
     }
 }
 
+TEST_P(TurboQuantTest, UnalignedInputPreservesEncodedAndPreparedBytes) {
+    constexpr size_t dim = 64;
+    auto allocator = VecSimAllocator::newVecsimAllocator();
+    auto codec = newCodec(allocator, dim, GetParam());
+    const auto mean = gaussianVector(dim, 4, 0.07f);
+    codec->setMean(mean);
+    const auto input = gaussianVector(dim, 13, 0.2f);
+    alignas(float) std::array<unsigned char, dim * sizeof(float) + 1> unaligned;
+    std::memcpy(unaligned.data() + 1, input.data(), dim * sizeof(float));
+
+    std::vector<unsigned char> stored(codec->storageBytes());
+    std::vector<unsigned char> stored_unaligned(stored.size());
+    codec->encode(input.data(), stored.data());
+    codec->encode(unaligned.data() + 1, stored_unaligned.data());
+    EXPECT_EQ(stored, stored_unaligned);
+
+    std::vector<float> query(codec->queryBytes() / sizeof(float));
+    std::vector<float> query_unaligned(query.size());
+    codec->prepareQuery(input.data(), query.data());
+    codec->prepareQuery(unaligned.data() + 1, query_unaligned.data());
+    EXPECT_EQ(std::memcmp(query.data(), query_unaligned.data(), codec->queryBytes()), 0);
+}
+
 TEST_P(TurboQuantTest, InnerProductScoresScaleWithTheQuery) {
     constexpr size_t dim = 64;
     const auto mean = gaussianVector(dim, 11, 0.2f);

@@ -518,14 +518,57 @@ def test_flex_disk_hnsw_optional_compression_and_training(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_disk_hnsw_rejects_turbo_quant(env):
-    base = ['TYPE', 'FLOAT32', 'DIM', 64, 'DISTANCE_METRIC', 'IP',
-            'M', 16, 'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
-    for compression in ('TQ2', 'TQ3'):
-        params = [*base, 'COMPRESSION', compression]
-        env.expect('FT.CREATE', 'tq', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-                   'v', 'VECTOR', 'HNSW', len(params), *params).error().contains(
-                       'Disk index does not support COMPRESSION TQ2 or TQ3')
+def test_flex_disk_hnsw_turboquant_admission(env):
+    """Both TurboQuant widths require explicit admission and valid disk HNSW parameters."""
+    gate = 'search-disk-turboquant-enabled'
+    env.expect('CONFIG', 'GET', gate).equal([gate, 'no'])
+
+    def create(name, compression, data_type='FLOAT32', dim=64, metric='IP'):
+        params = ['TYPE', data_type, 'DIM', dim, 'DISTANCE_METRIC', metric, 'M', 16,
+                  'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE',
+                  'COMPRESSION', compression]
+        return env.expect('FT.CREATE', name, 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                          'v', 'VECTOR', 'HNSW', len(params), *params)
+
+    for width in ('TQ2', 'TQ3'):
+        create(width, width).error().contains(f'enable {gate} only after all nodes have upgraded')
+
+    env.expect('CONFIG', 'SET', gate, 'yes').ok()
+    try:
+        for width in ('TQ2', 'TQ3'):
+            create(width, width).ok()
+            create(f'{width}_max_dim', width, dim=1_000_000).ok()
+            for data_type, dim, metric, error in (
+                ('FLOAT16', 64, 'IP', 'are only supported for FLOAT32 vectors'),
+                ('FLOAT32', 64, 'L2', 'support only the IP and COSINE distance metrics'),
+                ('FLOAT32', 96, 'IP', 'require DIM to be a multiple of 64'),
+                ('FLOAT32', 1_000_064, 'IP', 'Disk TurboQuant DIM cannot exceed 1000000'),
+            ):
+                create('invalid_tq', width, data_type, dim, metric).error().contains(error)
+    finally:
+        env.expect('CONFIG', 'SET', gate, 'no').ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_hnsw_turboquant_rdb_reload_with_admission_disabled(env):
+    """Flex restores each persisted compression width and training threshold after admission closes."""
+    gate = 'search-disk-turboquant-enabled'
+    env.expect('CONFIG', 'SET', gate, 'yes').ok()
+    try:
+        for width in ('TQ2', 'TQ3'):
+            params = ['TYPE', 'FLOAT32', 'DIM', 64, 'DISTANCE_METRIC', 'COSINE',
+                      'M', 16, 'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE',
+                      'COMPRESSION', width, 'TRAINING_THRESHOLD', 4]
+            env.expect('FT.CREATE', width, 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                       'v', 'VECTOR', 'HNSW', len(params), *params).ok()
+    finally:
+        env.expect('CONFIG', 'SET', gate, 'no').ok()
+
+    env.dumpAndReload()
+    for width in ('TQ2', 'TQ3'):
+        info = to_dict(index_info(env, width)['attributes'][0])
+        env.assertEqual((info['compression'], info['training_threshold']), (width, 4), message=info)
 
 
 @skip(cluster=True)

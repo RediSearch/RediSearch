@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <numbers>
 #include <random>
@@ -121,6 +122,11 @@ class TurboQuant {
         }
     }
 
+    static float readFloat(const unsigned char *bytes, size_t coordinate) {
+        float value;
+        std::memcpy(&value, bytes + coordinate * sizeof(value), sizeof(value));
+        return value;
+    }
     static double readDouble(const unsigned char *bytes) {
         double value;
         std::memcpy(&value, bytes, sizeof(value));
@@ -174,6 +180,19 @@ public:
     const TurboQuantRotation &rotation() const { return rotation_; }
     std::span<const float> centroids() const { return {centroids_.data(), centroids_.size()}; }
     std::span<const float> biasMean() const { return {bias_mean_.data(), bias_mean_.size()}; }
+
+    // Restore before publishing the codec or using it to encode a new vector.
+    void restoreCentroids(std::span<const float> centers) {
+        if (centers.size() != centroids_.size() ||
+            !std::ranges::all_of(
+                centers,
+                [](float center) { return std::isfinite(center) && std::abs(center) <= 1.0f; }) ||
+            std::ranges::adjacent_find(centers, std::greater_equal<float>{}) != centers.end() ||
+            centers[centers.size() / 2 - 1] >= 0 || centers[centers.size() / 2] <= 0) {
+            throw std::invalid_argument("Invalid persisted TurboQuant centroids");
+        }
+        std::ranges::copy(centers, centroids_.begin());
+    }
     // Packed codes followed by an FP64 scale and the FP64 input-to-mean inner product.
     static size_t storageBytes(size_t dim, unsigned bits) {
         return (dim * bits + 7) / 8 + 2 * sizeof(double);
@@ -187,13 +206,15 @@ public:
     }
 
     // Encodes x - mean. Reads all of `input` before writing `stored`, so they may alias.
-    void encode(const float *input, void *stored) const {
+    void encode(const void *input, void *stored) const {
+        const auto *input_bytes = static_cast<const unsigned char *>(input);
         // Even the sum of squared differences of finite FP32 values fits in FP64.
         double squared_norm = 0, input_mean_dot = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            const double residual = double(input[i]) - bias_mean_[i];
+            const double value = readFloat(input_bytes, i);
+            const double residual = value - bias_mean_[i];
             squared_norm += residual * residual;
-            input_mean_dot += double(input[i]) * bias_mean_[i];
+            input_mean_dot += value * bias_mean_[i];
         }
         auto *bytes = static_cast<unsigned char *>(stored);
         if (squared_norm == 0) {
@@ -205,7 +226,8 @@ public:
         const double inv_norm = 1.0 / norm;
         vecsim_stl::vector<float> unit(dim_, allocator_);
         for (size_t i = 0; i < dim_; ++i) {
-            unit[i] = static_cast<float>((double(input[i]) - bias_mean_[i]) * inv_norm);
+            unit[i] =
+                static_cast<float>((double(readFloat(input_bytes, i)) - bias_mean_[i]) * inv_norm);
         }
         std::memset(bytes, 0, storageBytes());
         {
@@ -227,12 +249,13 @@ public:
         writeDouble(bytes + code_bytes_ + sizeof(double), input_mean_dot);
     }
 
-    // The buffer is FP32-aligned and the FP64 trailer is accessed via memcpy.
-    void prepareQuery(const float *input, void *query) const {
+    // The output buffer is FP32-aligned. Input and the FP64 trailer are read as bytes.
+    void prepareQuery(const void *input, void *query) const {
+        const auto *input_bytes = static_cast<const unsigned char *>(input);
         auto *output = static_cast<float *>(query);
         double mean_ip = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            mean_ip += double(bias_mean_[i]) * input[i];
+            mean_ip += double(bias_mean_[i]) * readFloat(input_bytes, i);
         }
         const double projection =
             bias_mean_norm_squared_ == 0 ? 0 : mean_ip / bias_mean_norm_squared_;
@@ -240,11 +263,13 @@ public:
         // to the mean, scaled to keep the FP32 transform and packed dot bounded.
         double query_scale = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            query_scale = std::max(query_scale, std::abs(input[i] - projection * bias_mean_[i]));
+            query_scale = std::max(
+                query_scale, std::abs(readFloat(input_bytes, i) - projection * bias_mean_[i]));
         }
         const double inv_scale = query_scale == 0 ? 0 : 1.0 / query_scale;
         for (size_t i = 0; i < dim_; ++i) {
-            output[i] = static_cast<float>((input[i] - projection * bias_mean_[i]) * inv_scale);
+            output[i] = static_cast<float>(
+                (readFloat(input_bytes, i) - projection * bias_mean_[i]) * inv_scale);
         }
         vecsim_stl::vector<float> scratch(dim_, allocator_);
         rotation_.apply(output, output, scratch.data());

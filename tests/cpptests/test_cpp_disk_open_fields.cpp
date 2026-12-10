@@ -9,6 +9,12 @@
 
 #include "gtest/gtest.h"
 #include "common.h"
+
+// Give openVectorIndex C linkage before query_test_utils.h includes this header transitively.
+extern "C" {
+#include "vector_index.h"
+}
+
 #include "concurrent_ctx.h"
 #include "query_test_utils.h"
 #include "query_eval_ffi.h"
@@ -256,6 +262,55 @@ TEST_F(DiskSchemaOpenTest, CreateForwardsIndexFlags) {
   EXPECT_FALSE(sp->flags & Index_StoreFieldFlags);
 }
 
+class DiskTurboQuantReplayTest : public DiskSchemaOpenTest,
+                                 public ::testing::WithParamInterface<VecSimQuantType> {};
+
+INSTANTIATE_TEST_SUITE_P(BothWidths, DiskTurboQuantReplayTest,
+                         ::testing::Values(VecSimQuant_TQ2, VecSimQuant_TQ3));
+
+TEST_P(DiskTurboQuantReplayTest, ReplayCreatesDiskIndexWithTrainingWhileAdmissionIsDisabled) {
+  Restore gate{RSGlobalConfig.diskTurboQuantEnabled};
+  Restore flags{RedisModule_GetContextFlags};
+  Restore clientId{RedisModule_GetClientId};
+  RSGlobalConfig.diskTurboQuantEnabled = false;
+
+  static constexpr size_t trainingThreshold = 32;
+  const std::string thresholdArg = std::to_string(trainingThreshold);
+  const std::vector<const char *> schema = {
+      "v", "VECTOR", "HNSW", "18", "TYPE", "FLOAT32", "DIM", "64", "DISTANCE_METRIC", "IP",
+      "M", "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10", "RERANK", "TRUE",
+      "COMPRESSION", VecSimHnswCompression_ToString(GetParam()),
+      "TRAINING_THRESHOLD", thresholdArg.c_str(),
+  };
+  api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *,
+                                    const VecSimParamsDisk *params) -> void * {
+    events.emplace_back("createVector");
+    const auto &tiered = params->indexParams->algoParams.tieredParams;
+    EXPECT_EQ(tiered.specificParams.tieredHnswDiskParams.QuantNormalizationSetSize,
+              trainingThreshold);
+    EXPECT_EQ(tiered.primaryIndexParams->algoParams.hnswParams.quantType, GetParam());
+    return VecSimIndex_New(tiered.primaryIndexParams);
+  };
+
+  for (bool aof : {false, true}) {
+    SCOPED_TRACE(aof ? "AOF replay" : "replication");
+    RedisModule_GetContextFlags =
+        aof ? +[](RedisModuleCtx *) { return 0; }
+            : +[](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+    RedisModule_GetClientId =
+        aof ? +[](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; } : nullptr;
+    QueryError err = QueryError_Default();
+    IndexSpec *sp = create(aof ? "disk_tq_aof" : "disk_tq_replica", schema, &err);
+    ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+    auto *field = &sp->fields[0];
+    events.clear();
+    ASSERT_NE(openVectorIndex(RSDummyContext, field, true), nullptr);
+    EXPECT_EQ(events, std::vector<std::string>{"createVector"});
+    const auto &tiered = field->vectorOpts.vecSimParams.algoParams.tieredParams;
+    EXPECT_EQ(tiered.specificParams.tieredHnswParams.QuantNormalizationSetSize, trainingThreshold);
+  }
+}
+
 TEST_F(DiskSchemaOpenTest, MemoryIndexDoesNotOpenDiskFieldStorage) {
   isFlex = false;
   QueryError err = QueryError_Default();
@@ -422,7 +477,7 @@ TEST_F(DiskSchemaOpenTest, CacheLimitPercentageBelowTheRegisteredIndexesIsRefuse
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
+  Restore flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   openResult = false;
   EXPECT_DEATH(
@@ -434,7 +489,7 @@ TEST_F(DiskSchemaOpenTest, ReplicatedCreateStorageFailureAborts) {
 }
 
 TEST_F(DiskSchemaOpenTest, ReplicatedMissingStorageFailureAborts) {
-  Restore<decltype(RedisModule_GetContextFlags)> flags{RedisModule_GetContextFlags};
+  Restore flags{RedisModule_GetContextFlags};
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
   initMissingResult = false;
   EXPECT_DEATH(
