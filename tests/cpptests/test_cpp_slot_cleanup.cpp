@@ -822,3 +822,11 @@ TEST(CleanPoolAddWork, RejectsWorkWithoutAPoolAndAcceptsItOnceStarted) {
   CleanPool_Wait();
   EXPECT_EQ(ran.load(), 1);
 }
+
+// A fork child inherits the pool pointer but none of its threads, so queued work would never run.
+TEST(CleanPoolAddWork, RejectsWorkInAForkChild) {
+  CleanPool_ThreadPoolStart();
+  std::atomic<int> ran{0};
+  EXPECT_EXIT(exit(CleanPool_AddWork(markRan, &ran) != 0 ? 0 : 1), ::testing::ExitedWithCode(0),
+              "");
+}
