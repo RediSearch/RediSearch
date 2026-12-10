@@ -191,6 +191,12 @@ def collect(args, work):
             host = host or discover(ec2, args.run_id, args.sha, args.started)
             if host:
                 ident = host["InstanceId"]
+                console = ec2.get_console_output(InstanceId=ident, Latest=True).get("Output") or ""
+                if not installed and deadline is None:
+                    try:
+                        installed = install(host, console, key, work, eic)
+                    except (ClientError, BotoCoreError, subprocess.SubprocessError, OSError) as error:
+                        print(f"Benchmark observer installation retry: {error}", flush=True)
                 if not stream:
                     try:
                         logs.create_log_stream(logGroupName=GROUP, logStreamName=ident)
@@ -198,10 +204,7 @@ def collect(args, work):
                         pass
                     stream = ident
                     print(f"Watching benchmark server {ident}", flush=True)
-                console = ec2.get_console_output(InstanceId=ident, Latest=True).get("Output") or ""
                 previous = publish(logs, stream, console, previous, coverage)
-                if not installed and deadline is None:
-                    installed = install(host, console, key, work, eic)
         except (ClientError, BotoCoreError, subprocess.SubprocessError, OSError) as error:
             print(f"Benchmark diagnostic retry: {error}", flush=True)
         time.sleep(POLL_SECONDS)
