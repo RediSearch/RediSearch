@@ -3197,11 +3197,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slot_ranges_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "redis_mock",
+ "redisearch_rs",
+ "slots_tracker",
+ "workspace_hack",
+]
+
+[[package]]
 name = "slots_tracker"
 version = "0.0.1"
 dependencies = [
  "cheadergen",
+ "proptest",
  "workspace_hack",
+ "zerocopy",
 ]
 
 [[package]]
