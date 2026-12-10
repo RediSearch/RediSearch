@@ -18,7 +18,7 @@ The backend SHALL bound the combined charged allocations of all opted-in indexes
 
 #### Scenario: Use disk when the cache is unavailable
 
-- **WHEN** an index requests `RAM_SLIM` and the local admission bound is zero, capacity is exhausted, or the backend cannot serve the cache lookup
+- **WHEN** an index requests `RAM_SLIM` and the local admission bound is zero, capacity is exhausted, or the backend cannot serve the cache lookup, including while Search slot cleanup is pending
 - **THEN** the query uses the disk document table and preserves the same result semantics
 
 #### Scenario: Report the requested mode

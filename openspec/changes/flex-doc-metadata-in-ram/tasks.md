@@ -5,4 +5,4 @@
 - [ ] Pair the Enterprise cache and verify visibility, restore, automatic Flex admission, and performance.
 - [ ] Reclaim excess cache allocations after live Flex budget reduction.
 - [ ] Evaluate a dedicated byte limit after deployment qualification.
-- [ ] Specify supported scoring inputs, key lifetime, and resolver ownership before enabling row-returning plans.
+- [ ] Qualify full non-key residency and specify key lifetime and resolver ownership before enabling scored top-k.
