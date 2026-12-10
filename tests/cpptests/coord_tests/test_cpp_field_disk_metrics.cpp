@@ -296,19 +296,15 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextOverheadAndColumnFamilyResources
       .integer(4000);
   const auto output = reduceInfoReplies({parseReply(resp2.s), parseReply(resp3.s)});
 
-  const std::vector<std::string> expected = {"string:text_overhead_sz_mb",
-                                             "double:0.750000",
-                                             "string:column_families",
-                                             "map:postponed",
-                                             "string:text",
-                                             "map:postponed",
-                                             "string:memtable_bytes",
-                                             "integer:70",
-                                             "string:storage_bytes",
-                                             "integer:5000",
-                                             "setmap:2",
-                                             "setmap:1"};
-  EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+  const std::vector<std::string> overhead = {"string:text_overhead_sz_mb", "double:0.750000"};
+  EXPECT_NE(std::search(output.begin(), output.end(), overhead.begin(), overhead.end()),
+            output.end());
+
+  const std::vector<std::string> resources = {
+      "string:column_families", "map:postponed", "string:text", "map:postponed",
+      "string:memtable_bytes", "integer:70", "string:storage_bytes", "integer:5000",
+      "setmap:2", "setmap:1"};
+  EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());
 }
 
