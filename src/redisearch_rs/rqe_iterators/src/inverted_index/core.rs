@@ -98,6 +98,9 @@ pub struct RawInvIndIterator<'query, Rf: Ref, R, E = NoOpChecker, RA = R> {
     /// keeps an identical type across the suspend/resume cast and can only be
     /// invoked on the active form.
     read_impl: ReadImpl<'query, RA, E>,
+    /// The implementation of the [`read_with_threshold`](RQEIterator::read_with_threshold)
+    /// method, picked with [`Self::read_impl`] and typed over `RA` for the same reason.
+    read_with_threshold_impl: ReadWithThresholdImpl<'query, RA, E>,
     /// The implementation of the [`skip_to`](RQEIterator::skip_to) method.
     /// Typed over the frozen active reader `RA` — see [`Self::read_impl`].
     skip_to_impl: SkipToImpl<'query, RA, E>,
@@ -109,6 +112,15 @@ pub struct RawInvIndIterator<'query, Rf: Ref, R, E = NoOpChecker, RA = R> {
 type ReadImpl<'query, RA, E> =
     for<'s> fn(
         &'s mut InvIndIterator<'query, RA, E>,
+    ) -> Result<Option<&'s mut RSIndexResult<'query>>, RQEIteratorError>;
+
+/// Dispatch pointer backing [`RQEIterator::read_with_threshold`], frozen at the
+/// active reader `RA` — see [`ReadImpl`].
+type ReadWithThresholdImpl<'query, RA, E> =
+    for<'s> fn(
+        &'s mut InvIndIterator<'query, RA, E>,
+        MinCompetitiveScore,
+        &mut dyn TimeoutContext,
     ) -> Result<Option<&'s mut RSIndexResult<'query>>, RQEIteratorError>;
 
 /// Dispatch pointer backing [`RQEIterator::skip_to`], frozen at the active
@@ -150,6 +162,7 @@ const _: () = {
     assert!(offset_of!(A, flags) == offset_of!(S, flags));
     assert!(offset_of!(A, num_docs) == offset_of!(S, num_docs));
     assert!(offset_of!(A, read_impl) == offset_of!(S, read_impl));
+    assert!(offset_of!(A, read_with_threshold_impl) == offset_of!(S, read_with_threshold_impl));
     assert!(offset_of!(A, skip_to_impl) == offset_of!(S, skip_to_impl));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
@@ -235,11 +248,26 @@ where
         // Check if expiration checking is enabled
         let has_expiration = expiration_checker.has_expiration();
 
-        let read_impl = match (skip_multi, has_expiration) {
-            (true, true) => Self::read_skip_multi_check_expiration,
-            (true, false) => Self::read_skip_multi,
-            (false, true) => Self::read_check_expiration,
-            (false, false) => Self::read_default,
+        let (read_impl, read_with_threshold_impl): (
+            ReadImpl<'index, R, E>,
+            ReadWithThresholdImpl<'index, R, E>,
+        ) = match (skip_multi, has_expiration) {
+            (true, true) => (
+                Self::read_as::<true, true>,
+                Self::read_with_threshold_as::<true, true>,
+            ),
+            (true, false) => (
+                Self::read_as::<true, false>,
+                Self::read_with_threshold_as::<true, false>,
+            ),
+            (false, true) => (
+                Self::read_as::<false, true>,
+                Self::read_with_threshold_as::<false, true>,
+            ),
+            (false, false) => (
+                Self::read_as::<false, false>,
+                Self::read_with_threshold_as::<false, false>,
+            ),
         };
 
         let skip_to_impl = if has_expiration {
@@ -260,88 +288,79 @@ where
             flags,
             num_docs,
             read_impl,
+            read_with_threshold_impl,
             skip_to_impl,
         }
     }
 
-    /// Default read implementation, without any additional filtering.
-    fn read_default(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        if self.at_eos {
-            return Ok(None);
-        }
-
-        if self.reader.next_record(&mut self.result)? {
-            self.last_doc_id = self.result.doc_id;
-            Ok(Some(&mut self.result))
-        } else {
-            self.at_eos = true;
-            Ok(None)
-        }
-    }
-
-    /// Read implementation that skips multi-value entries from the same document.
-    fn read_skip_multi(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        if self.at_eos {
-            return Ok(None);
-        }
-
-        while self.reader.next_record(&mut self.result)? {
-            if self.last_doc_id == self.result.doc_id {
-                // Prevent returning the same doc
-                continue;
-            }
-
-            self.last_doc_id = self.result.doc_id;
-            return Ok(Some(&mut self.result));
-        }
-
-        // exited the while loop so we reached the end of the index
-        self.at_eos = true;
-        Ok(None)
-    }
-
-    /// Read implementation that skips entries based on field mask expiration.
-    fn read_check_expiration(
+    /// The [`read_impl`](Self::read_impl) target for one combination of filters.
+    fn read_as<const SKIP_MULTI: bool, const CHECK_EXPIRATION: bool>(
         &mut self,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        self.read_filtered::<SKIP_MULTI, CHECK_EXPIRATION>(None)
+    }
+
+    /// The [`read_with_threshold_impl`](Self::read_with_threshold_impl) target for one
+    /// combination of filters.
+    fn read_with_threshold_as<const SKIP_MULTI: bool, const CHECK_EXPIRATION: bool>(
+        &mut self,
+        min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        self.read_filtered::<SKIP_MULTI, CHECK_EXPIRATION>(Some((min_competitive_score, timeout)))
+    }
+
+    /// Yields the next record, skipping a repeat of the last document when `SKIP_MULTI` and an
+    /// expired one when `CHECK_EXPIRATION`. The filters are const parameters so each
+    /// combination compiles to its own loop, without per-record branches on them. With a
+    /// `threshold`, the reader drops what cannot reach it and the read stops with
+    /// [`RQEIteratorError::Stopped`] once the timeout fires.
+    #[inline(always)]
+    fn read_filtered<const SKIP_MULTI: bool, const CHECK_EXPIRATION: bool>(
+        &mut self,
+        threshold: Option<(MinCompetitiveScore, &mut dyn TimeoutContext)>,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         if self.at_eos {
             return Ok(None);
         }
 
-        while self.reader.next_record(&mut self.result)? {
-            if self.is_current_doc_expired() {
+        let (min_competitive_score, mut timeout) = threshold.unzip();
+        // A stop leaves the reader where a later call resumes, so it must not end the iterator.
+        let stopped = Cell::new(false);
+        let mut should_stop = || {
+            stopped.set(timeout.as_mut().is_some_and(|t| t.check_timeout().is_err()));
+            stopped.get()
+        };
+        loop {
+            let found = match min_competitive_score {
+                None => self.reader.next_record(&mut self.result)?,
+                Some(min) => self.reader.next_record_with_threshold(
+                    &mut self.result,
+                    min,
+                    &mut should_stop,
+                )?,
+            };
+            if !found {
+                break;
+            }
+            if (SKIP_MULTI && self.last_doc_id == self.result.doc_id)
+                || (CHECK_EXPIRATION && self.is_current_doc_expired())
+            {
+                if should_stop() {
+                    break;
+                }
                 continue;
+            }
+            if let Some(min) = min_competitive_score {
+                debug_assert!(!can_drop(self.reader.current_record_max_score(), min));
             }
             self.last_doc_id = self.result.doc_id;
             return Ok(Some(&mut self.result));
         }
 
-        // exited the while loop so we reached the end of the index
-        self.at_eos = true;
-        Ok(None)
-    }
-
-    /// Read implementation that combines skipping multi-value entries and checking field mask expiration.
-    fn read_skip_multi_check_expiration(
-        &mut self,
-    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        if self.at_eos {
-            return Ok(None);
+        if stopped.get() {
+            return Err(RQEIteratorError::Stopped);
         }
-
-        while self.reader.next_record(&mut self.result)? {
-            if self.last_doc_id == self.result.doc_id {
-                // Prevent returning the same doc
-                continue;
-            }
-            if self.is_current_doc_expired() {
-                continue;
-            }
-            self.last_doc_id = self.result.doc_id;
-            return Ok(Some(&mut self.result));
-        }
-
-        // exited the while loop so we reached the end of the index
         self.at_eos = true;
         Ok(None)
     }
@@ -546,43 +565,11 @@ where
         min_competitive_score: MinCompetitiveScore,
         timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        let skip_multi = self.reader.has_duplicates();
         debug_assert!(
-            !(skip_multi && self.reader.reports_score_bounds()),
+            !(self.reader.has_duplicates() && self.reader.reports_score_bounds()),
             "a reader that reports score bounds must yield each document once"
         );
-        if self.at_eos {
-            return Ok(None);
-        }
-        let check_expiration = self.expiration_checker.has_expiration();
-        // A stop leaves the reader where a later call resumes, so it must not end the iterator.
-        let stopped = Cell::new(false);
-        let mut should_stop = || {
-            stopped.set(timeout.check_timeout().is_err());
-            stopped.get()
-        };
-        while self.reader.next_record_with_threshold(
-            &mut self.result,
-            min_competitive_score,
-            &mut should_stop,
-        )? {
-            if (skip_multi && self.last_doc_id == self.result.doc_id)
-                || (check_expiration && self.is_current_doc_expired())
-            {
-                if should_stop() {
-                    break;
-                }
-                continue;
-            }
-            debug_assert!(!can_drop(self.current_max_score(), min_competitive_score));
-            self.last_doc_id = self.result.doc_id;
-            return Ok(Some(&mut self.result));
-        }
-        if stopped.get() {
-            return Err(RQEIteratorError::Stopped);
-        }
-        self.at_eos = true;
-        Ok(None)
+        (self.read_with_threshold_impl)(self, min_competitive_score, timeout)
     }
 }
 // ---- Suspend / Resume ------------------------------------------------------
