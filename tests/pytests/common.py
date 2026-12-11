@@ -591,12 +591,13 @@ if RS_TEST_ENTERPRISE:
     def _enterprise_execute_command(self, *args, **kwargs):
         """Intercept command rewrites for enterprise/OSS compat:
         - FT.CONFIG GET|SET → _FT.CONFIG GET|SET
-        - _FT._RESTOREIFNX → FT._RESTOREIFNX (enterprise registers without leading underscore)
+        - Internal schema replication commands use the FT prefix with proxy coordination
         - FT.PROFILE: strip 'Shard ID' from each shard's flat list to normalize positions
         """
-        # Rewrite _FT._RESTOREIFNX -> FT._RESTOREIFNX
-        if args and str(args[0]).upper() == '_FT._RESTOREIFNX':
-            args = ('FT._RESTOREIFNX',) + tuple(args[1:])
+        if args:
+            command = str(args[0]).upper()
+            if command in ('_FT._RESTOREIFNX', '_FT._ALIASDELIFX', '_FT._DROPINDEXIFX'):
+                args = (command[1:],) + tuple(args[1:])
         if len(args) >= 2 and str(args[0]).upper() == 'FT.CONFIG' and str(args[1]).upper() in ('SET', 'GET'):
             args = ('_FT.CONFIG',) + tuple(args[1:])
         # FT.PROFILE: strip Shard ID from raw RESP2 shard lists so index [3] stays = Iterators profile value
