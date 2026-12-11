@@ -235,6 +235,13 @@ where
         }
     }
 
+    fn max_score(&self) -> f64 {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.max_score(),
+            MaybeEmptyOption::Some(it) => it.max_score(),
+        }
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,

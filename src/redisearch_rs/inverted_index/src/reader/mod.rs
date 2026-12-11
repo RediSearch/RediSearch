@@ -112,6 +112,15 @@ pub trait IndexReader<'index> {
         None
     }
 
+    /// Upper bound on the final score of the record last read and of every one the reader can
+    /// still return, or [`f64::INFINITY`] when unknown.
+    ///
+    /// Holds whether or not the reader is positioned, never rises while the reader lives, and
+    /// must not cost I/O.
+    fn max_score(&self) -> f64 {
+        f64::INFINITY
+    }
+
     /// [`next_record`](Self::next_record), except that records whose
     /// [`current_record_max_score`](Self::current_record_max_score) is below
     /// `min_competitive_score` ([`can_drop`]) are passed over without being returned.

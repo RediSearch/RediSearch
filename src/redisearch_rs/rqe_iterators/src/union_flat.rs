@@ -954,6 +954,16 @@ where
         )
     }
 
+    fn max_score(&self) -> f64 {
+        // A child at its end yields nothing more, so only the live ones bound what is left.
+        crate::composite::combined_list_bound(
+            crate::composite::PivotingUnion::live_children(self),
+            crate::composite::PivotingUnion::score_weight(self),
+            self.bound_composition,
+            crate::composite::Matching::Some,
+        )
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
@@ -985,6 +995,10 @@ where
 
     fn bound_composition(&self) -> BoundComposition {
         self.bound_composition
+    }
+
+    fn finish(&mut self) {
+        self.is_eof = true;
     }
 }
 

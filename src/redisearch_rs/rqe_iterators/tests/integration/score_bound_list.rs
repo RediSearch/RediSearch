@@ -1,0 +1,296 @@
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+*/
+
+//! [`RQEIterator::max_score`], and what the composites skip with it, over [`Blocked`] leaves.
+
+use std::{cell::RefCell, rc::Rc};
+
+use query_types::QueryNodeType;
+use rqe_core::DocId;
+use rqe_iterators::{
+    Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap,
+    c2rust::CRQEIterator,
+    score_bound::{BoundComposition, MinCompetitiveScore},
+    union_opaque::build_union,
+};
+
+use crate::utils::blocked::{Block, Blocked, BlockedLog, drain_above};
+
+type Log = Rc<RefCell<BlockedLog>>;
+type DynIterator = TypeErasedRQEIterator<'static>;
+
+fn min_competitive(theta: f64) -> MinCompetitiveScore {
+    MinCompetitiveScore::new(theta).expect("a positive threshold")
+}
+
+/// A leaf over `blocks` whose list bound is its largest block maximum.
+fn leaf(blocks: Vec<Block>) -> (Blocked<'static>, Log) {
+    let leaf = Blocked::new(blocks).with_list_bound(0.0);
+    let log = leaf.log();
+    (leaf, log)
+}
+
+fn visited(log: &Log) -> Vec<DocId> {
+    log.borrow().visited.clone()
+}
+
+fn ids(range: std::ops::RangeInclusive<DocId>) -> Vec<DocId> {
+    range.collect()
+}
+
+/// Blocks of four documents each over `range`, every document scoring `score`.
+fn blocks_of_four(range: std::ops::RangeInclusive<DocId>, score: f64) -> Vec<Block> {
+    range
+        .collect::<Vec<_>>()
+        .chunks(4)
+        .map(|chunk| Block::uniform(chunk.iter().copied(), score))
+        .collect()
+}
+
+/// A full union over `children`, of the variant `name` names.
+struct FullUnion {
+    name: &'static str,
+    build: fn(Vec<Blocked<'static>>) -> DynIterator,
+}
+
+const FULL_UNIONS: &[FullUnion] = &[
+    FullUnion {
+        name: "full flat",
+        build: |children| TypeErasedRQEIterator::boxed(UnionFullFlat::new(children)),
+    },
+    FullUnion {
+        name: "full heap",
+        build: |children| TypeErasedRQEIterator::boxed(UnionFullHeap::new(children)),
+    },
+    FullUnion {
+        name: "opaque, through the C ABI",
+        build: opaque_union,
+    },
+];
+
+fn opaque_union(children: Vec<Blocked<'static>>) -> DynIterator {
+    let children = children
+        .into_iter()
+        .map(CRQEIterator::from_rust_leaf)
+        .collect();
+    let header = build_union(
+        children,
+        false,
+        usize::MAX,
+        QueryNodeType::Union,
+        1.0,
+        BoundComposition::Conservative,
+    );
+    // SAFETY: `build_union` returns a uniquely-owned header with every required callback set.
+    TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(header) })
+}
+
+/****************************** the bound ******************************/
+
+#[test]
+fn a_leaf_without_a_list_bound_reports_none() {
+    let leaf = Blocked::new(vec![Block::uniform(1..=4, 1.0)]);
+    assert_eq!(leaf.max_score(), f64::INFINITY);
+}
+
+#[test]
+fn composites_fold_their_childrens_list_bounds_as_their_composition_does() {
+    let pair = || {
+        [
+            leaf(vec![Block::uniform(1..=4, 2.0)]).0,
+            leaf(vec![Block::uniform(1..=4, 3.0)]).0,
+        ]
+    };
+    let and = |composition| {
+        Intersection::new(pair().into(), 1.0, false)
+            .with_bound_composition(composition)
+            .max_score()
+    };
+    assert_eq!(and(BoundComposition::Conservative), 5.0);
+    assert_eq!(and(BoundComposition::WeightedSum), 5.0);
+    assert_eq!(and(BoundComposition::DocumentScore), 2.0);
+
+    let or = |composition| {
+        UnionFullHeap::new(pair().into())
+            .with_bound_composition(composition)
+            .max_score()
+    };
+    assert_eq!(or(BoundComposition::Conservative), 5.0);
+    assert_eq!(or(BoundComposition::DocumentScore), 3.0);
+
+    for case in FULL_UNIONS {
+        assert_eq!(
+            (case.build)(pair().into()).max_score(),
+            5.0,
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn a_composite_with_a_child_without_a_list_bound_reports_none() {
+    let children = vec![
+        leaf(vec![Block::uniform(1..=4, 2.0)]).0,
+        Blocked::new(vec![Block::uniform(1..=4, 3.0)]),
+    ];
+    assert_eq!(
+        Intersection::new(children, 1.0, false).max_score(),
+        f64::INFINITY
+    );
+}
+
+#[test]
+fn a_union_drops_the_list_bound_of_a_child_at_its_end() {
+    for case in FULL_UNIONS {
+        let (a, _) = leaf(vec![Block::uniform([1], 3.0)]);
+        let (b, _) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+        let mut it = (case.build)(vec![a, b]);
+        it.read().unwrap();
+        assert_eq!(it.max_score(), 4.0, "{}", case.name);
+        // Moving past 1 runs `a` off its end.
+        it.read().unwrap();
+        assert_eq!(it.max_score(), 1.0, "{}", case.name);
+    }
+}
+
+/****************************** lagging children ******************************/
+
+#[test]
+fn intersection_rejects_a_target_by_a_lagging_childs_list_bound() {
+    // `rare` leads. `common` is behind every target it proposes, in a block that ends before it,
+    // so only its list bound covers the target: at 5 and 15 that rules the target out.
+    let rare = || Block::tight(&[(5, 1.0), (15, 1.0), (25, 3.0)]);
+    let (a, _) = leaf(vec![rare()]);
+    let (b, b_log) = leaf(blocks_of_four(1..=30, 1.0));
+    let mut it = Intersection::new(vec![a, b], 1.0, false);
+    assert_eq!(drain_above(&mut it, min_competitive(3.5)), [25]);
+    assert_eq!(visited(&b_log), [25]);
+
+    // Without a list bound, `common` is moved onto every target to learn its bound.
+    let a = Blocked::new(vec![rare()]);
+    let b = Blocked::new(blocks_of_four(1..=30, 1.0));
+    let b_log = b.log();
+    let mut it = Intersection::new(vec![a, b], 1.0, false);
+    assert_eq!(drain_above(&mut it, min_competitive(3.5)), [25]);
+    assert_eq!(visited(&b_log), [5, 15, 25]);
+}
+
+#[test]
+fn full_unions_pivot_past_an_earlier_block_end_by_its_childs_list_bound() {
+    for case in FULL_UNIONS {
+        // Before 15 only `a` can match, and its list bound alone cannot reach 3, so the pivot
+        // walk goes past the end of its first block.
+        let (a, a_log) = leaf(blocks_of_four(1..=20, 1.0));
+        let (b, _) = leaf(vec![Block::uniform(15..=20, 2.5)]);
+        let mut it = (case.build)(vec![a, b]);
+
+        assert_eq!(
+            drain_above(&mut it, min_competitive(3.0)),
+            ids(15..=20),
+            "{}",
+            case.name
+        );
+        let mut expected = vec![1];
+        expected.extend(15..=20);
+        assert_eq!(visited(&a_log), expected, "{}", case.name);
+    }
+}
+
+#[test]
+fn full_unions_stop_at_an_earlier_block_end_when_its_list_bound_reaches() {
+    for case in FULL_UNIONS {
+        // `a`'s list bound is its strong second block: past the end of its first one, `a` alone
+        // may reach 3.
+        let (a, a_log) = leaf(vec![
+            Block::uniform(1..=5, 1.0),
+            Block::uniform(6..=20, 3.0),
+        ]);
+        let (b, _) = leaf(vec![Block::uniform(12..=20, 2.5)]);
+        let mut it = (case.build)(vec![a, b]);
+
+        assert_eq!(
+            drain_above(&mut it, min_competitive(3.0)),
+            ids(6..=20),
+            "{}",
+            case.name
+        );
+        let mut expected = vec![1];
+        expected.extend(6..=20);
+        assert_eq!(visited(&a_log), expected, "{}", case.name);
+    }
+}
+
+/****************************** early exit ******************************/
+
+#[test]
+fn intersection_ends_without_reading_when_its_list_bound_is_below_the_threshold() {
+    let (a, a_log) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+    let (b, b_log) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+    let mut it = Intersection::new(vec![a, b], 1.0, false);
+    assert_eq!(drain_above(&mut it, min_competitive(2.5)), []);
+    assert!(it.at_eof());
+    assert_eq!(a_log.borrow().reads + a_log.borrow().skip_tos, 0);
+    assert_eq!(b_log.borrow().reads + b_log.borrow().skip_tos, 0);
+}
+
+#[test]
+fn intersection_keeps_reading_when_its_list_bound_equals_the_threshold() {
+    let (a, _) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+    let (b, _) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+    let mut it = Intersection::new(vec![a, b], 1.0, false);
+    assert_eq!(drain_above(&mut it, min_competitive(2.0)), ids(1..=4));
+}
+
+#[test]
+fn full_unions_end_without_reading_when_their_list_bound_is_below_the_threshold() {
+    for case in FULL_UNIONS {
+        let (a, a_log) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+        let (b, b_log) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+        let mut it = (case.build)(vec![a, b]);
+        assert_eq!(
+            drain_above(&mut it, min_competitive(2.5)),
+            [],
+            "{}",
+            case.name
+        );
+        assert!(it.at_eof(), "{}", case.name);
+        assert!(visited(&a_log).is_empty(), "{}", case.name);
+        assert!(visited(&b_log).is_empty(), "{}", case.name);
+
+        let (a, _) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+        let (b, _) = leaf(vec![Block::uniform(1..=4, 1.0)]);
+        let mut it = (case.build)(vec![a, b]);
+        assert_eq!(
+            drain_above(&mut it, min_competitive(2.0)),
+            ids(1..=4),
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn full_unions_end_once_the_children_left_cannot_reach_the_threshold() {
+    for case in FULL_UNIONS {
+        // Once the strong `a` runs out, `b` alone cannot reach 3.5: the union ends instead of
+        // walking `b` to its end.
+        let (a, _) = leaf(vec![Block::uniform(1..=5, 3.0)]);
+        let (b, b_log) = leaf(vec![Block::uniform(1..=50, 1.0)]);
+        let mut it = (case.build)(vec![a, b]);
+        assert_eq!(
+            drain_above(&mut it, min_competitive(3.5)),
+            ids(1..=5),
+            "{}",
+            case.name
+        );
+        assert!(it.at_eof(), "{}", case.name);
+        assert_eq!(visited(&b_log), ids(1..=6), "{}", case.name);
+    }
+}

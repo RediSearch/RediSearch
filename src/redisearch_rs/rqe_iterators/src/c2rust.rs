@@ -416,6 +416,14 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         reported.then_some(block)
     }
 
+    fn max_score(&self) -> f64 {
+        let Some(callback) = self.MaxScore else {
+            return f64::INFINITY;
+        };
+        // SAFETY: As in `reports_score_bounds`.
+        unsafe { callback(self.header.as_ptr()) }
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,

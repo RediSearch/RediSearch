@@ -214,6 +214,12 @@ typedef struct QueryIterator {
   /* The weight an intersection multiplies this child's `NumEstimated` by to order its children:
    * the lowest product goes first. NULL means 1.0, a neutral weight. */
   double (*IntersectionSortWeight)(const struct QueryIterator *self, bool prioritizeUnionChildren);
+
+  /* Upper bound on the final score, under the query's scorer, of the document the iterator stands
+   * on and of every one it can still yield. Unlike `CurrentMaxScore` and `CurrentBlockBound` it holds whether or not the
+   * iterator is positioned, never rises while the iterator lives, and must not cost I/O. NULL
+   * means `+INFINITY`, which is always correct. */
+  double (*MaxScore)(const struct QueryIterator *self);
 } QueryIterator;
 
 static inline ValidateStatus Default_Revalidate(struct QueryIterator *base, struct IndexSpec *spec) {

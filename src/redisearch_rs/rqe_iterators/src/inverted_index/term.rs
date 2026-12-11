@@ -262,6 +262,11 @@ where
     }
 
     #[inline(always)]
+    fn max_score(&self) -> f64 {
+        self.it.max_score()
+    }
+
+    #[inline(always)]
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,

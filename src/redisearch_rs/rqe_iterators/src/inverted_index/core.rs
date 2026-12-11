@@ -325,6 +325,10 @@ where
         }
 
         let (min_competitive_score, mut timeout) = threshold.unzip();
+        if min_competitive_score.is_some_and(|min| can_drop(self.reader.max_score(), min)) {
+            self.at_eos = true;
+            return Ok(None);
+        }
         // A stop leaves the reader where a later call resumes, so it must not end the iterator.
         let stopped = Cell::new(false);
         let mut should_stop = || {
@@ -558,6 +562,10 @@ where
             return None;
         }
         self.reader.current_block_bound()
+    }
+
+    fn max_score(&self) -> f64 {
+        self.reader.max_score()
     }
 
     fn read_with_threshold(
