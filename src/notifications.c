@@ -1364,7 +1364,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     const char *source = subevent == REDISMODULE_SUBEVENT_LOADING_AOF_START    ? "AOF"
                          : subevent == REDISMODULE_SUBEVENT_LOADING_REPL_START ? "REPLICATION"
                                                                                : "RDB_FILE";
-    Indexes_StartRDBLoadingEvent(ctx);
+    Indexes_StartRDBLoadingEvent(ctx, useSst);
     workersThreadPool_OnEventStart();
     RedisModule_Log(RSDummyContext, "notice", "LOAD start source=%s sst=%s disk=%s", source,
                     useSst ? "true" : "false", useSst ? "reuse-from-SST" : "rebuild-from-keyspace");
