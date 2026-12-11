@@ -582,7 +582,7 @@ struct ScopedMockDisk {
     ScopedMockDisk() {
         api.basic.close = [](RedisModuleCtx *, RedisSearchDisk *) {};
         api.metrics.stopMetrics = [](RedisSearchDisk *) {};
-        api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
+        api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
         api.basic.reserveRestoreOpenFiles = [](RedisSearchDisk *, size_t) { return true; };
         api.basic.openIndexSpec = [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *,
                                      const char *, size_t, uint64_t, DocumentType, bool, IndexFlags,
