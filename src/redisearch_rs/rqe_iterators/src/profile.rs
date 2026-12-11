@@ -13,6 +13,7 @@
 //! (read/skip counts and wall-clock time) from a child iterator without
 //! modifying its behavior.
 
+use crate::utils::TimeoutContext;
 use std::ptr::NonNull;
 
 use std::time::{Duration, Instant};
@@ -274,15 +275,41 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for Profile<'index, I> 
         self.child.current_block_bound()
     }
 
+    fn max_score(&self) -> f64 {
+        self.child.max_score()
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         let start = Instant::now();
-        let result = self.child.read_with_threshold(min_competitive_score);
+        let result = self
+            .child
+            .read_with_threshold(min_competitive_score, timeout);
         self.wall_time += start.elapsed();
 
         self.counters.read += 1;
+        if matches!(&result, Ok(None)) {
+            self.counters.eof = true;
+        }
+        result
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        let start = Instant::now();
+        let result = self
+            .child
+            .skip_to_with_threshold(doc_id, min_competitive_score, timeout);
+        self.wall_time += start.elapsed();
+
+        self.counters.skip_to += 1;
         if matches!(&result, Ok(None)) {
             self.counters.eof = true;
         }

@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+use crate::{score_bound::THRESHOLDED_READ_TIMEOUT_GRANULARITY, utils::AnyTimeoutContext};
 use std::{
     mem,
     ptr::NonNull,
@@ -262,6 +263,7 @@ where
                 CurrentBlockBound: Some(current_block_bound::<I>),
                 ReadWithThreshold: Some(read_with_threshold::<I>),
                 IntersectionSortWeight: Some(intersection_sort_weight::<I>),
+                MaxScore: Some(max_score::<I>),
             },
             state: WrapperState::Active(Box::new(inner)),
         });
@@ -405,6 +407,7 @@ where
 extern "C" fn read_with_threshold<'index, I: RQEIterator<'index> + 'index>(
     base: *mut QueryIterator,
     min_competitive_score: f64,
+    limits: *mut ffi::QueryRequestLimits,
 ) -> IteratorStatus {
     debug_assert!(base.is_aligned());
     // SAFETY: 1. by invariant 1. of [`RQEIteratorWrapper`]. 2. C runs one callback at a time on
@@ -413,10 +416,18 @@ extern "C" fn read_with_threshold<'index, I: RQEIterator<'index> + 'index>(
     // A threshold that does not apply could not drop anything, so a plain read is what it asks
     // for.
     let outcome = match MinCompetitiveScore::new(min_competitive_score) {
-        Some(min_competitive_score) => wrapper
-            .state
-            .active_mut()
-            .read_with_threshold(min_competitive_score),
+        Some(min_competitive_score) => {
+            // SAFETY: 1. of `from_limits`: C passes null or the query's own limits, which stay
+            // valid for this read (1. of `TimeoutContextRequest::new`), and which C writes only
+            // between execution cycles (2.) or atomically (3.). `timeout` ends with the read.
+            let mut timeout = unsafe {
+                AnyTimeoutContext::from_limits(limits, THRESHOLDED_READ_TIMEOUT_GRANULARITY)
+            };
+            wrapper
+                .state
+                .active_mut()
+                .read_with_threshold(min_competitive_score, &mut timeout)
+        }
         None => wrapper.state.active_mut().read(),
     };
     publish_read(&mut wrapper.header, outcome)
@@ -646,6 +657,20 @@ extern "C" fn current_max_score<'index, I: RQEIterator<'index> + 'index>(
         )
     };
     wrapper.state.active_ref().current_max_score()
+}
+
+extern "C" fn max_score<'index, I: RQEIterator<'index> + 'index>(
+    base: *const QueryIterator,
+) -> f64 {
+    debug_assert!(base.is_aligned());
+    // SAFETY: 1. and 2. by invariant 1. of [`RQEIteratorWrapper`]. 3. C frees the iterator
+    // before the index data it borrows.
+    let wrapper = unsafe {
+        RQEIteratorWrapper::<'index, I>::ref_from_header_ptr(
+            NonNull::new(base.cast_mut()).expect("`base` must not be null"),
+        )
+    };
+    wrapper.state.active_ref().max_score()
 }
 
 /// Panics while the iterator is suspended, like [`num_estimated`]: an intersection reads its

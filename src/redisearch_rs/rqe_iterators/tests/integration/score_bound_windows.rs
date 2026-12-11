@@ -10,7 +10,8 @@
 //! Window skipping in [`RQEIterator::read_with_threshold`] of the composites, driven over
 //! [`Blocked`] leaves.
 
-use std::{cell::RefCell, rc::Rc};
+use rqe_iterators::utils::NoTimeoutChecker;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use proptest::prelude::*;
 use query_types::QueryNodeType;
@@ -20,7 +21,7 @@ use rqe_iterators::{
     UnionQuickFlat, UnionQuickHeap,
     c2rust::CRQEIterator,
     interop::RQEIteratorWrapper,
-    score_bound::{BlockBound, MinCompetitiveScore, can_drop},
+    score_bound::{BlockBound, BoundComposition, MinCompetitiveScore, can_drop},
     union_opaque::build_union,
 };
 
@@ -269,6 +270,7 @@ fn opaque_union(
         min_union_iter_heap,
         QueryNodeType::Union,
         weight,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
     );
     // SAFETY: `build_union` returns a uniquely-owned header with every required callback set.
     TypeErasedRQEIterator::boxed(unsafe { CRQEIterator::new(header) })
@@ -753,7 +755,7 @@ fn intersection_through_the_c_abi_skips_windows() {
 
 /// Thresholds for successive reads, rising like the minimum of a filling heap. The last one holds
 /// for every later read.
-fn thresholds() -> impl Strategy<Value = Vec<MinCompetitiveScore>> {
+pub(crate) fn thresholds() -> impl Strategy<Value = Vec<MinCompetitiveScore>> {
     proptest::collection::vec(1u8..=32, 1..=6).prop_map(|mut steps| {
         steps.sort_unstable();
         steps
@@ -765,21 +767,34 @@ fn thresholds() -> impl Strategy<Value = Vec<MinCompetitiveScore>> {
 
 /// Checks that thresholded reads of `tree` keep every document a plain read yields that reaches
 /// the threshold in force while it is passed, and yield only real matches, in increasing order,
-/// then EOF. Only the root may receive the threshold.
+/// then EOF.
 fn check_thresholded_reads(
     tree: &Tree,
     thresholds: &[MinCompetitiveScore],
 ) -> Result<(), TestCaseError> {
-    let scores = tree.scores();
-    let mut logs = Vec::new();
-    let mut it = tree.build(&mut logs);
-    let is_leaf = matches!(tree, Tree::Leaf(_));
+    check_thresholded_reads_with(
+        tree,
+        &tree.scores(),
+        BoundComposition::Conservative,
+        thresholds,
+    )
+}
+
+/// [`check_thresholded_reads`], with the composites combining bounds as `composition` does and
+/// the documents scoring `scores`.
+pub(crate) fn check_thresholded_reads_with(
+    tree: &Tree,
+    scores: &BTreeMap<DocId, f64>,
+    composition: BoundComposition,
+    thresholds: &[MinCompetitiveScore],
+) -> Result<(), TestCaseError> {
+    let mut it = tree.build_with(&mut Vec::new(), composition);
 
     let mut previous: DocId = 0;
     for call in 0.. {
         let min = thresholds[call.min(thresholds.len() - 1)];
         let yielded = it
-            .read_with_threshold(min)
+            .read_with_threshold(min, &mut NoTimeoutChecker)
             .expect("read failed")
             .map(|r| r.doc_id);
         // Every document passed during this call that reaches `min` must be the one returned.
@@ -808,12 +823,6 @@ fn check_thresholded_reads(
         previous = doc;
     }
     prop_assert!(it.read().expect("read failed").is_none(), "EOF is terminal");
-
-    let thresholded = logs
-        .iter()
-        .filter(|log| log.borrow().thresholded_reads > 0)
-        .count();
-    prop_assert!(thresholded <= usize::from(is_leaf));
     Ok(())
 }
 
@@ -873,7 +882,10 @@ fn trace_union(
             it.rewind();
         }
         let min = thresholds[call.min(thresholds.len() - 1)];
-        match it.read_with_threshold(min).expect("read failed") {
+        match it
+            .read_with_threshold(min, &mut NoTimeoutChecker)
+            .expect("read failed")
+        {
             Some(r) => docs.push(r.doc_id),
             None => break,
         }
@@ -923,12 +935,12 @@ fn quick_heap_union_does_not_count_a_child_already_at_eof() {
     ];
     let mut it = UnionQuickHeap::new(children);
 
-    it.read_with_threshold(min_competitive(0.5))
+    it.read_with_threshold(min_competitive(0.5), &mut NoTimeoutChecker)
         .expect("read failed");
     assert_eq!(it.num_children_active(), 2, "after the first read");
 
     it.rewind();
-    it.read_with_threshold(min_competitive(0.5))
+    it.read_with_threshold(min_competitive(0.5), &mut NoTimeoutChecker)
         .expect("read failed");
     assert_eq!(it.num_children_active(), 2, "after a rewind");
 }

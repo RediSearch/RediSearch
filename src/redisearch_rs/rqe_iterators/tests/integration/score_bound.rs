@@ -12,7 +12,8 @@
 
 use rqe_core::DocId;
 use rqe_iterators::{
-    Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
+    Intersection, RQEIterator, SkipToOutcome, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap,
+    UnionQuickFlat,
     c2rust::CRQEIterator,
     id_list::IdListSorted,
     interop::RQEIteratorWrapper,
@@ -190,7 +191,7 @@ fn default_read_with_threshold_is_read() {
     loop {
         let expected = plain.read().expect("read failed").map(|r| r.doc_id);
         let actual = thresholded
-            .read_with_threshold(min_score(f64::MAX))
+            .read_with_threshold(min_score(f64::MAX), &mut NoTimeoutChecker)
             .expect("read failed")
             .map(|r| r.doc_id);
         assert_eq!(actual, expected);
@@ -200,25 +201,32 @@ fn default_read_with_threshold_is_read() {
     }
 }
 
-/// Children get plain reads: the threshold bounds the composite's score, not theirs.
+/// An intersection child is moved with the threshold less what its siblings can add at most.
 #[test]
-fn composites_do_not_pass_the_threshold_on() {
-    let leaf = Blocked::single([1, 2], 1.0);
-    let log = leaf.log();
-    let mut and = Intersection::new(vec![leaf], 1.0, false);
+fn intersection_children_get_the_residual_threshold() {
+    let strong = Blocked::new(vec![Block::tight(&[(1, 1.0), (2, 3.0)])]).with_list_bound(1.0);
+    let weak = Blocked::new(vec![Block::tight(&[(1, 1.0), (2, 1.0)])]).with_list_bound(0.0);
+    let (strong_log, weak_log) = (strong.log(), weak.log());
+    let mut and = Intersection::new(vec![strong, weak], 1.0, false);
     let doc = and
-        .read_with_threshold(min_score(0.5))
+        .read_with_threshold(min_score(3.0), &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id);
-    assert_eq!(doc, Some(1));
-    assert_eq!(log.borrow().thresholded_reads, 0);
-    assert_eq!(log.borrow().last_threshold, None);
+    assert_eq!(doc, Some(2));
+    // 3 less the weak child's list bound of 1; the strong one's is 3 plus a slack of 1.
+    assert_eq!(strong_log.borrow().last_threshold, Some(min_score(2.0)));
+    // 3 less the strong child's list bound of 4 leaves nothing to pass over by.
+    assert_eq!(weak_log.borrow().last_threshold, None);
+}
 
-    let leaf = Blocked::single([3], 1.0);
+/// A union child that can reach the threshold on its own is read as usual.
+#[test]
+fn union_children_that_reach_the_threshold_alone_get_plain_reads() {
+    let leaf = Blocked::single([3], 1.0).with_list_bound(0.0);
     let log = leaf.log();
     let mut or = UnionFullFlat::new(vec![leaf]);
     let doc = or
-        .read_with_threshold(min_score(0.5))
+        .read_with_threshold(min_score(0.5), &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id);
     assert_eq!(doc, Some(3));
@@ -236,7 +244,7 @@ fn wrappers_forward_every_hook() {
     let mut it = Profile::new(MaybeEmpty::new(TypeErasedRQEIterator::boxed(leaf)));
     assert!(it.reports_score_bounds());
     let doc = it
-        .read_with_threshold(min_score(1.25))
+        .read_with_threshold(min_score(1.25), &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id);
     assert_eq!(doc, Some(1));
@@ -307,16 +315,82 @@ fn c_threshold_that_cannot_drop_is_a_plain_read() {
         .expect("set by boxed_new");
     for value in [0.0, -1.0, f64::NEG_INFINITY, f64::NAN] {
         // SAFETY: `raw` is a valid, uniquely-owned header.
-        let status = unsafe { read_with_threshold(raw.as_ptr(), value) };
+        let status = unsafe { read_with_threshold(raw.as_ptr(), value, std::ptr::null_mut()) };
         assert_eq!(status, ffi::IteratorStatus_ITERATOR_OK, "{value}");
         assert_eq!(log.borrow().thresholded_reads, 0, "{value}");
         assert_eq!(log.borrow().last_threshold, None, "{value}");
     }
     // SAFETY: As above.
-    let status = unsafe { read_with_threshold(raw.as_ptr(), 1.5) };
+    let status = unsafe { read_with_threshold(raw.as_ptr(), 1.5, std::ptr::null_mut()) };
     assert_eq!(status, ffi::IteratorStatus_ITERATOR_OK);
     assert_eq!(log.borrow().last_threshold, Some(min_score(1.5)));
     // SAFETY: `raw` is still a valid, uniquely-owned header; this takes ownership to free it.
     let it = unsafe { CRQEIterator::new(raw) };
     assert_eq!(it.last_doc_id(), 5);
+}
+
+/****************************** skip_to_with_threshold ******************************/
+
+/// A leaf over 3 (score 4), 5 (score 1) and 7 (score 4), each in its own block.
+fn spaced_blocks() -> Blocked<'static> {
+    Blocked::new(vec![
+        Block::uniform([3], 4.0),
+        Block::uniform([5], 1.0),
+        Block::uniform([7], 4.0),
+    ])
+}
+
+fn skip_with_threshold<'index>(
+    it: &mut impl RQEIterator<'index>,
+    doc_id: DocId,
+    theta: f64,
+) -> Option<(bool, DocId)> {
+    it.skip_to_with_threshold(doc_id, min_score(theta), &mut NoTimeoutChecker)
+        .expect("skip failed")
+        .map(|outcome| match outcome {
+            SkipToOutcome::Found(r) => (true, r.doc_id),
+            SkipToOutcome::NotFound(r) => (false, r.doc_id),
+        })
+}
+
+#[test]
+fn a_thresholded_skip_onto_a_competitive_document_finds_it() {
+    assert_eq!(
+        skip_with_threshold(&mut spaced_blocks(), 3, 2.0),
+        Some((true, 3))
+    );
+}
+
+#[test]
+fn a_thresholded_skip_onto_a_dropped_document_lands_on_a_later_one() {
+    assert_eq!(
+        skip_with_threshold(&mut spaced_blocks(), 5, 2.0),
+        Some((false, 7))
+    );
+}
+
+#[test]
+fn a_thresholded_skip_that_drops_the_rest_of_the_list_ends_the_iterator() {
+    let mut it = spaced_blocks();
+    assert_eq!(skip_with_threshold(&mut it, 5, 5.0), None);
+    assert!(it.at_eof());
+}
+
+/// A thresholded skip after a stopped thresholded read resumes from the target that read stood
+/// on, not from the skip's own earlier id.
+#[test]
+fn an_intersection_skips_with_a_threshold_from_the_target_a_stopped_read_left() {
+    let children = (0..2)
+        .map(|_| Blocked::new(vec![Block::uniform(10..=12, 5.0)]))
+        .collect();
+    let mut it = Intersection::new(children, 1.0, false);
+    let stopped = it.read_with_threshold(
+        min_score(3.0),
+        &mut crate::score_bound_deadline::ExpiresAfter::new(1),
+    );
+    assert!(matches!(
+        stopped,
+        Err(rqe_iterators::RQEIteratorError::Stopped)
+    ));
+    assert_eq!(skip_with_threshold(&mut it, 5, 3.0), Some((false, 10)));
 }

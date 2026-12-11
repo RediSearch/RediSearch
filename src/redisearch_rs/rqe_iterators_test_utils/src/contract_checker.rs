@@ -28,6 +28,7 @@ use rqe_iterators::{
         assert_layout_compatible, finish_resume_in_place, resume_child_slot_in_place,
         suspend_child_slot_in_place,
     },
+    utils::TimeoutContext,
 };
 
 /// Where the checker believes the wrapped iterator stands, updated on every
@@ -603,21 +604,27 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ContractChecker<I> 
         self.inner.current_block_bound()
     }
 
+    fn max_score(&self) -> f64 {
+        self.inner.max_score()
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: rqe_iterators::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         let yielded = self
             .checked_read("read_with_threshold", |inner| {
-                inner.read_with_threshold(min_competitive_score)
+                inner.read_with_threshold(min_competitive_score, timeout)
             })?
             .is_some();
         if !yielded {
             return Ok(None);
         }
         let bound = self.inner.current_max_score();
+        // Not `!can_drop`, which a NaN bound passes: this is the result processor's own check.
         assert!(
-            !rqe_iterators::score_bound::can_drop(bound, min_competitive_score),
+            bound >= min_competitive_score.get(),
             "read_with_threshold: yielded doc {} whose bound {bound} cannot reach \
              {min_competitive_score:?}",
             self.inner.last_doc_id(),

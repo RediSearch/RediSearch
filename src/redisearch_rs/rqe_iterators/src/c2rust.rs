@@ -9,6 +9,7 @@
 // TODO: remove once we have compound iterators written in Rust that leverage
 //   this shim.
 
+use crate::utils::{RequestLimits, TimeoutContext};
 use ffi::{
     IteratorStatus, IteratorStatus_ITERATOR_EOF, IteratorStatus_ITERATOR_NOTFOUND,
     IteratorStatus_ITERATOR_OK, IteratorStatus_ITERATOR_STOPPED, QueryIterator,
@@ -64,8 +65,8 @@ pub struct CRQEIterator {
     /// 2. [`Self::header`] is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo`, `ProfileChildren` and
-    ///    `IntersectionSortWeight`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren`,
+    ///    `IntersectionSortWeight` and `MaxScore`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     header: NonNull<QueryIterator>,
@@ -149,8 +150,8 @@ impl CRQEIterator {
     /// 2. `header` is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo`, `ProfileChildren` and
-    ///    `IntersectionSortWeight`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren`,
+    ///    `IntersectionSortWeight` and `MaxScore`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     pub unsafe fn new(header: NonNull<QueryIterator>) -> Self {
@@ -415,14 +416,34 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         reported.then_some(block)
     }
 
+    fn max_score(&self) -> f64 {
+        let Some(callback) = self.MaxScore else {
+            return f64::INFINITY;
+        };
+        // SAFETY: As in `reports_score_bounds`.
+        unsafe { callback(self.header.as_ptr()) }
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         // SAFETY: Safe thanks to invariant 3. of [`CRQEIterator::header`].
         let callback = unsafe { self.ReadWithThreshold.unwrap_unchecked() };
-        // SAFETY: As in `read`.
-        let status = unsafe { callback(self.header.as_ptr(), min_competitive_score.get()) };
+        // The header can front a Rust iterator, as a profiled root's does, which loops and must
+        // see the same deadline.
+        // SAFETY: As in `read`; the limits are null or come from a `RequestLimits`, valid while
+        // `timeout` is borrowed for this call by 1. of `RequestLimits::new`.
+        let status = unsafe {
+            callback(
+                self.header.as_ptr(),
+                min_competitive_score.get(),
+                timeout
+                    .request_limits()
+                    .map_or(std::ptr::null_mut(), RequestLimits::as_ptr),
+            )
+        };
         self.read_outcome(status)
     }
 }

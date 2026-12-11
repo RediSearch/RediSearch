@@ -8,64 +8,53 @@
 */
 
 //! Types and the drop rule shared by the score-bound hooks of [`RQEIterator`].
-
-use rqe_core::DocId;
+//!
+//! Defined in [`inverted_index::score_bound`], so that readers apply the same drop rule as the
+//! iterators built on them.
 
 #[cfg(doc)]
 use crate::RQEIterator;
 
-/// A bound on the score of every document an iterator can yield from its current position up to
-/// and including [`last_doc_id`](Self::last_doc_id), as reported by
-/// [`RQEIterator::current_block_bound`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BlockBound {
-    /// Last document id the bound covers.
-    pub last_doc_id: DocId,
-    /// Upper bound on the score of each covered document.
-    pub max_score: f64,
+pub use inverted_index::score_bound::{BlockBound, MinCompetitiveScore, can_drop};
+use query_types::scorers::BuiltInScorer;
+
+/// Steps of a [`read_with_threshold`](RQEIterator::read_with_threshold) between two looks at
+/// the query's deadline. A step moves a child or passes over a block, which costs far more than
+/// the clock read.
+pub const THRESHOLDED_READ_TIMEOUT_GRANULARITY: u32 = 100;
+
+/// How a composite combines its children's bounds into its own, which follows how the query's
+/// scorer combines their scores (`ext/default.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoundComposition {
+    /// The scorer sums the children's scores and scales the sum by the node's weight
+    /// (`TFIDF`, `TFIDF.DOCNORM`, `BM25`, `BM25STD`), so the bound is the weight times the sum
+    /// of the children's bounds.
+    WeightedSum,
+    /// The scorer gives every document its own score, whatever the query tree (`DOCSCORE`), so
+    /// each child that matches a document already bounds its score: an intersection takes the
+    /// smallest of its children's bounds, and a union the largest, since which of its children
+    /// match a document it has not reached yet is unknown.
+    DocumentScore,
+    /// The sum of the children's bounds times the weight, but at least the sum: valid for every
+    /// scorer above, for a composite built without knowing the query's.
+    #[default]
+    Conservative,
 }
 
-impl BlockBound {
-    /// Whether the block reaches `doc_id`, for a caller that stands at or before `doc_id`. A
-    /// block that does not bounds nothing at `doc_id`: the iterator's next block is unknown.
-    #[inline(always)]
-    pub const fn covers(&self, doc_id: DocId) -> bool {
-        doc_id <= self.last_doc_id
+impl BoundComposition {
+    /// The composition matching `scorer`, the built-in scorer ranking the query, or
+    /// [`Self::Conservative`] for a custom one or one leaves do not bound.
+    pub const fn for_scorer(scorer: Option<BuiltInScorer>) -> Self {
+        match scorer {
+            Some(
+                BuiltInScorer::TfIdf
+                | BuiltInScorer::TfIdfDocNorm
+                | BuiltInScorer::Bm25
+                | BuiltInScorer::Bm25Std,
+            ) => Self::WeightedSum,
+            Some(BuiltInScorer::DocScore) => Self::DocumentScore,
+            _ => Self::Conservative,
+        }
     }
-}
-
-/// A score that a candidate must reach to enter the results, as handed to
-/// [`RQEIterator::read_with_threshold`].
-///
-/// Always positive, so a value of this type always applies: a caller with no threshold, or with
-/// one that could not drop anything, calls [`read`](RQEIterator::read) instead.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct MinCompetitiveScore(f64);
-
-impl MinCompetitiveScore {
-    /// The threshold `value`, or `None` when it is not positive (NaN included).
-    ///
-    /// Leaves only report bounds under scorers that never score below 0, so a threshold that is
-    /// not positive could not drop anything.
-    #[inline(always)]
-    pub fn new(value: f64) -> Option<Self> {
-        (value > 0.0).then_some(Self(value))
-    }
-
-    /// The threshold as a plain score.
-    #[inline(always)]
-    pub const fn get(self) -> f64 {
-        self.0
-    }
-}
-
-/// Whether a document, or a window of them, whose score is at most `bound` cannot reach
-/// `min_competitive_score`.
-///
-/// A plain strict comparison, with no margin: a bound equal to the threshold is kept, so a
-/// document tying the heap minimum still reaches the sorter's tie-break. A bound computed
-/// separately from the scorer must therefore never round below the score the scorer computes.
-#[inline(always)]
-pub fn can_drop(bound: f64, min_competitive_score: MinCompetitiveScore) -> bool {
-    bound < min_competitive_score.0
 }

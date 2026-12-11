@@ -17,6 +17,7 @@ pub mod not;
 pub mod not_optimized;
 pub mod optional;
 pub mod optional_optimized;
+pub mod score_skipping;
 pub mod union;
 pub mod wildcard;
 

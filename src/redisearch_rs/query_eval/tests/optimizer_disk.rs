@@ -23,7 +23,7 @@ use std::{cell::RefCell, ptr::NonNull};
 use rqe_core::FieldIndex;
 use rqe_iterators::{
     IteratorType, QueryError, SEARCH_ENTERPRISE_ITERATORS, SearchEnterpriseIterators,
-    TypeErasedRQEIterator,
+    TermScoringContext, TypeErasedRQEIterator,
     disk_numeric_ranges::{DiskNumericRange, DiskNumericRanges},
     id_list::IdListSorted,
 };
@@ -75,7 +75,7 @@ impl SearchEnterpriseIterators for MockDiskIterators {
         _index: &'index mut ffi::RedisSearchDiskIndexSpec,
         _query_term: Box<query_term::RSQueryTerm>,
         _field_mask: inverted_index::FieldMask,
-        _weight: f64,
+        _scoring: TermScoringContext,
         _num_docs: usize,
         _view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
@@ -87,7 +87,7 @@ impl SearchEnterpriseIterators for MockDiskIterators {
         _index: &'index mut ffi::RedisSearchDiskIndexSpec,
         _query_term: Box<query_term::RSQueryTerm>,
         _field_mask: inverted_index::FieldMask,
-        _weight: f64,
+        _scoring: TermScoringContext,
         _num_docs: usize,
         _view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {

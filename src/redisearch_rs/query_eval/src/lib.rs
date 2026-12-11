@@ -38,6 +38,7 @@ pub use query_types::{expanders, scorers};
 use scorers::{BuiltInScorer, RequestedScorer};
 
 mod config;
+pub mod constant_leaf_bound;
 mod disk;
 mod expansion;
 mod index_load;
@@ -416,17 +417,31 @@ fn expansion_needs_offsets(
     if ctx.spec().flags & ffi::IndexFlags_Index_StoreTermOffsets == 0 {
         return false;
     }
-    // The query's own scorer wins; a query that sets none falls back to the
-    // configured default, while a custom (non built-in) scorer conservatively
-    // needs offsets since we can't resolve what it does.
-    let scorer = match ctx.scorer() {
+    // A custom (non built-in) scorer conservatively needs offsets since we
+    // can't resolve what it does.
+    offsets == OffsetRequirement::Required
+        || slop_forces_offsets(opts.max_slop, opts.in_order)
+        || effective_scorer(ctx, config).is_none_or(BuiltInScorer::needs_offsets)
+}
+
+/// How the query's composites combine their children's bounds: as the scorer ranking it,
+/// [`effective_scorer`], combines their scores.
+pub(crate) fn bound_composition(
+    ctx: &QueryEvalContext,
+    config: Config,
+) -> rqe_iterators::score_bound::BoundComposition {
+    rqe_iterators::score_bound::BoundComposition::for_scorer(effective_scorer(ctx, config))
+}
+
+/// The built-in scorer ranking the query's results, or [`None`] for a custom
+/// one: the query's own scorer wins, and a query that sets none falls back to
+/// the configured [`default_scorer`](Config::default_scorer).
+fn effective_scorer(ctx: &QueryEvalContext, config: Config) -> Option<BuiltInScorer> {
+    match ctx.scorer() {
         RequestedScorer::Unset => config.default_scorer,
         RequestedScorer::Custom(_) => None,
         RequestedScorer::BuiltIn(scorer) => Some(scorer),
-    };
-    offsets == OffsetRequirement::Required
-        || slop_forces_offsets(opts.max_slop, opts.in_order)
-        || scorer.is_none_or(BuiltInScorer::needs_offsets)
+    }
 }
 
 #[cfg(test)]

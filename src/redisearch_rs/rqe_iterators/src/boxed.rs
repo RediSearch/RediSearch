@@ -41,6 +41,7 @@
 //! (`-> TypeErasedRQESuspendedIterator`). Trait objects and dynamic children go
 //! through `dyn RQEDynIterator`, never `dyn RQEIterator`.
 
+use crate::utils::TimeoutContext;
 use std::ptr::NonNull;
 
 use ffi::t_docId;
@@ -175,11 +176,21 @@ pub trait RQEDynIterator<'index>: ProfilePrint + 'index {
     fn current_max_score(&self) -> f64;
     /// Object-safe counterpart of [`RQEIterator::current_block_bound`].
     fn current_block_bound(&self) -> Option<crate::score_bound::BlockBound>;
+    /// Object-safe counterpart of [`RQEIterator::max_score`].
+    fn max_score(&self) -> f64;
     /// Object-safe counterpart of [`RQEIterator::read_with_threshold`].
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError>;
+    /// Object-safe counterpart of [`RQEIterator::skip_to_with_threshold`].
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: t_docId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError>;
 
     /// Type-erased counterpart of [`RQEIterator::suspend`].
     fn suspend(self: Box<Self>) -> TypeErasedRQESuspendedIterator<'index>;
@@ -763,11 +774,32 @@ impl<'index, T: RQEIterator<'index> + 'index> RQEDynIterator<'index> for T {
     }
 
     #[inline(always)]
+    fn max_score(&self) -> f64 {
+        <T as RQEIterator<'index>>::max_score(self)
+    }
+
+    #[inline(always)]
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        <T as RQEIterator<'index>>::read_with_threshold(self, min_competitive_score)
+        <T as RQEIterator<'index>>::read_with_threshold(self, min_competitive_score, timeout)
+    }
+
+    #[inline(always)]
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: t_docId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        <T as RQEIterator<'index>>::skip_to_with_threshold(
+            self,
+            doc_id,
+            min_competitive_score,
+            timeout,
+        )
     }
 
     #[inline(always)]
@@ -886,11 +918,28 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     }
 
     #[inline(always)]
+    fn max_score(&self) -> f64 {
+        self.0.max_score()
+    }
+
+    #[inline(always)]
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        self.0.read_with_threshold(min_competitive_score)
+        self.0.read_with_threshold(min_competitive_score, timeout)
+    }
+
+    #[inline(always)]
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: t_docId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        self.0
+            .skip_to_with_threshold(doc_id, min_competitive_score, timeout)
     }
 }
 
