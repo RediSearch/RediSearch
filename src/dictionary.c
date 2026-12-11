@@ -126,22 +126,6 @@ int DictAddCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
   const char *dictName = RedisModule_StringPtrLen(argv[1], NULL);
 
-  // Reject the whole command, before touching the dictionary, if any term is shorter than
-  // MINPREFIX: FT.SPELLCHECK never checks terms that short, so they would be dead suggestions.
-  uint32_t minTermLen = RSGlobalConfig.iteratorsConfigParams.minTermPrefix;
-  for (int i = 2; i < argc; ++i) {
-    size_t termLen;
-    const char *term = RedisModule_StringPtrLen(argv[i], &termLen);
-    if (termLen < minTermLen) {
-      RedisModule_ReplyWithErrorFormat(
-          ctx,
-          "Term is shorter than the minimum length for dictionary terms (see MINPREFIX): "
-          "'%.*s' has fewer than %u characters",
-          (int)termLen, term, minTermLen);
-      return REDISMODULE_OK;
-    }
-  }
-
   int retVal = Dictionary_Add(ctx, dictName, argv + 2, argc - 2);
 
   RedisModule_ReplyWithLongLong(ctx, retVal);

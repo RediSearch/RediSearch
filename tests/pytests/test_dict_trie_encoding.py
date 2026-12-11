@@ -114,8 +114,7 @@ def testNulConsumedAsContinuationByte(env):
 
 def testLoneNulNotAdded(env):
     # A term that decodes to zero runes is silently dropped (reply 0, no error).
-    # Two NULs clear MINPREFIX by byte length but still decode to nothing.
-    env.expect('ft.dictadd', 'dict', b'\x00\x00').equal(0)
+    env.expect('ft.dictadd', 'dict', b'\x00').equal(0)
     env.expect('ft.dictdump', 'dict').equal([])
 
 def testOverlongNulTruncates(env):
@@ -194,8 +193,8 @@ def testMultibyteTermLengthGateIsBytes(env):
 
 def testEmptyTermNotAdded(env):
     # Zero-length input is the lower end of the same silent-drop surface: the
-    # MINPREFIX rejects it before the trie sees it, so DICTADD replies with an error.
-    env.expect('ft.dictadd', 'dict', '').error().contains('shorter than the minimum length')
+    # trie rejects an empty key, DICTADD reports 0 added rather than an error.
+    env.expect('ft.dictadd', 'dict', '').equal(0)
     env.expect('ft.dictdump', 'dict').equal([])
 
 
