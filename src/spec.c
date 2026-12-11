@@ -2044,6 +2044,10 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       return REDISMODULE_ERR;
     }
   }
+  // Benchmark-only: an omitted SCORE_SKIPPING means YES on Flex.
+  if (flex && !scoreSkipping) {
+    options->flags |= Index_DiskScoreSkipping;
+  }
   if (scoreSkipping) {
     if (!strcasecmp(scoreSkipping, "YES")) {
       options->flags |= Index_DiskScoreSkipping;
