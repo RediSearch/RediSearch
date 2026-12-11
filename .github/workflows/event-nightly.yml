@@ -32,8 +32,8 @@ jobs:
       # Track unstable so nightly catches upstream Redis breakage; PR/merge
       # CI uses the latest release.
       redis-ref: unstable
-      job-test-config: '{"test": "", "coverage": "", "sanitize": ""}'
-      options: ${{ vars.ENABLE_CODE_COVERAGE != 'false' && 'unit-tests,coordinator,standalone,rejson,coverage,sanitize' || 'unit-tests,coordinator,standalone,rejson,sanitize' }}
+      job-test-config: '{"test": "", "coverage": "", "sanitize": "", "tsan": "TEST=test_tsan_hybrid.py"}'
+      options: ${{ vars.ENABLE_CODE_COVERAGE != 'false' && 'unit-tests,coordinator,standalone,rejson,coverage,sanitize,tsan' || 'unit-tests,coordinator,standalone,rejson,sanitize,tsan' }}
       rejson-branch: master
 
   micro-benchmarks:
