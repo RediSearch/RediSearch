@@ -1250,6 +1250,7 @@ dependencies = [
  "cheadergen",
  "enumflags2",
  "ffi",
+ "proptest",
  "query_term",
  "ref_mode",
  "rqe_core",
@@ -1827,6 +1828,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "offset_vector_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "index_result",
+ "redis_mock",
+ "redisearch_rs",
+ "varint",
+ "workspace_hack",
 ]
 
 [[package]]

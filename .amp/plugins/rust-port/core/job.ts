@@ -71,8 +71,16 @@ export interface Job<X = {}> {
     at: string;
     by: string;
   }[];
+  /**
+   * Gate problems operators accepted, each for one revision of a stage, worded exactly as the gate
+   * reported it. Claiming that revision again leaves only that problem out; every other gate,
+   * check and review still runs.
+   */
+  gateWaivers: GateWaiver[];
   /** The last claim the floor refused, which an operator may waive. */
   floorRefusal?: { stage: Stage; candidate: string; tokens: number; floor: number };
+  /** The gate problems of the last claim the gates refused, which an operator may waive. */
+  gateRefusal?: { stage: Stage; candidate: string; problems: string[] };
   /** The size band of the last measured claim, refused or not, and how often it repeated. */
   pressure?: { band: Band; repeats: number; stage: Stage; tokens: number };
   started: string;
@@ -101,6 +109,15 @@ export interface Job<X = {}> {
   /** {@link progressMark} at the last automatic continuation. */
   continued?: string;
   retro?: Retro;
+}
+
+export interface GateWaiver {
+  stage: Stage;
+  candidate: string;
+  problem: string;
+  reason: string;
+  at: string;
+  by: string;
 }
 
 /** What one assessment of a candidate showed, bound to its stage, base and plan. */
@@ -243,7 +260,7 @@ export function hash(...parts: unknown[]): string {
 export function newState<X extends object>(owner: string, plan: Plan<X>): State<X> {
   const job: Job<X> = {
     ...{ owner, plan, planHash: '', started: new Date().toISOString() },
-    ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [], benchWaivers: [] },
+    ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [], benchWaivers: [], gateWaivers: [] },
     ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
   };
   return { job, evidence: [], findings: {} };
@@ -571,6 +588,10 @@ export function runReport(state: State): string {
     ...job.benchWaivers.map(
       (w) =>
         `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: benchmark regression waived by ${w.by} on ${w.at}: ${w.reason} The check \`${w.command}\` failed: ${w.problem}`,
+    ),
+    ...job.gateWaivers.map(
+      (w) =>
+        `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: gate waived by ${w.by} on ${w.at}: ${w.reason} The gate reported: ${w.problem}`,
     ),
     ...Object.entries(job.merged ?? {}).map(
       ([s, m]) => `- \`${s}\` merged as #${m!.number} in ${m!.commit.slice(0, 10)}.`,

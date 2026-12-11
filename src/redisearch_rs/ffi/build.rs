@@ -351,9 +351,9 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/redisearch.h",
-        fns: &[],
+        fns: &["RSIndexResult_IterateOffsets"],
         types: &["RSToken"],
-        vars: &["BAD_POINTER_ADDR"],
+        vars: &["BAD_POINTER_ADDR", "RS_OFFSETVECTOR_EOF"],
     },
     HeaderAllowlist {
         path: "src/extension.h",

@@ -46,8 +46,10 @@ export async function checkClaim<X extends object>(o: {
   stage: Stage;
   base: string;
   candidate: string;
+  /** Whether an operator waived `problem` for this claim. */
+  waived?: (problem: string) => boolean;
 }): Promise<string[]> {
-  const { root, vcs, profile, state, stage, base, candidate } = o;
+  const { root, vcs, profile, state, stage, base, candidate, waived = () => false } = o;
   const { plan } = state.job;
   const files = parseDiff(await vcs.diff(base, candidate));
   const own = files.filter((f) => profile.classify(f.path) !== 'generated');
@@ -57,9 +59,13 @@ export async function checkClaim<X extends object>(o: {
     own.map((f) => f.path),
     paths,
   );
-  if (stray.length)
-    return [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`];
-  const problems = blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`);
+  const problems = stray.length
+    ? [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`]
+    : [];
+  // Out of scope, the other gates only add noise, unless an operator waived the scope problem:
+  // then they run, so that waiver lets nothing else through.
+  if (problems.length && !waived(problems[0])) return problems;
+  problems.push(...blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`));
   for (const { path } of files) {
     const before = await vcs.readFileAt(base, path);
     const after = await vcs.readFileAt(candidate, path);

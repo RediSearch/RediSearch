@@ -29,6 +29,9 @@ pub struct DiskNumericRange {
     pub id: u64,
     /// Number of entries in the range, an estimate is acceptable. Sizes the
     /// optimizer's windows; it is never used as a result count.
+    ///
+    /// Zero only when the range holds no entries: the optimizer skips such a
+    /// range without reading it, as it skips an empty tree range.
     pub num_docs: usize,
     /// Whether the filter the range was found for admits all of its values.
     pub coverage: RangeCoverage,
