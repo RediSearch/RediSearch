@@ -1000,6 +1000,46 @@ where
     fn finish(&mut self) {
         self.is_eof = true;
     }
+
+    fn child_slots(&self) -> usize {
+        self.num_active
+    }
+
+    fn child(&self, slot: usize) -> &I {
+        &self.children[slot].inner
+    }
+
+    fn child_rank(&self, slot: usize) -> usize {
+        self.children[slot].original_index
+    }
+
+    fn child_mut(&mut self, slot: usize) -> &mut I {
+        &mut self.children[slot].inner
+    }
+
+    /// Swap-removes every child at its end out of the active prefix, which reorders the slots.
+    fn children_moved(&mut self) {
+        let mut slot = 0;
+        while slot < self.num_active {
+            if self.children[slot].at_eof() {
+                self.swap_remove_child(slot);
+            } else {
+                slot += 1;
+            }
+        }
+    }
+
+    fn settle_on(&mut self, doc_id: DocId) {
+        if QUICK_EXIT {
+            let backer = self.children[..self.num_active]
+                .iter()
+                .position(|child| child.last_doc_id() == doc_id)
+                .expect("a child stands on the document");
+            self.quick_set_from_child(backer);
+        } else {
+            self.build_aggregate_result(doc_id);
+        }
+    }
 }
 
 impl<'query, S, const QUICK_EXIT: bool> RQESuspendedIterator<'query>

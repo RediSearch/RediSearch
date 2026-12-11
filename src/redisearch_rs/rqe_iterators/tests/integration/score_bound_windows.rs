@@ -767,7 +767,7 @@ pub(crate) fn thresholds() -> impl Strategy<Value = Vec<MinCompetitiveScore>> {
 
 /// Checks that thresholded reads of `tree` keep every document a plain read yields that reaches
 /// the threshold in force while it is passed, and yield only real matches, in increasing order,
-/// then EOF. Only the root may receive the threshold.
+/// then EOF.
 fn check_thresholded_reads(
     tree: &Tree,
     thresholds: &[MinCompetitiveScore],
@@ -788,9 +788,7 @@ pub(crate) fn check_thresholded_reads_with(
     composition: BoundComposition,
     thresholds: &[MinCompetitiveScore],
 ) -> Result<(), TestCaseError> {
-    let mut logs = Vec::new();
-    let mut it = tree.build_with(&mut logs, composition);
-    let is_leaf = matches!(tree, Tree::Leaf(_));
+    let mut it = tree.build_with(&mut Vec::new(), composition);
 
     let mut previous: DocId = 0;
     for call in 0.. {
@@ -825,12 +823,6 @@ pub(crate) fn check_thresholded_reads_with(
         previous = doc;
     }
     prop_assert!(it.read().expect("read failed").is_none(), "EOF is terminal");
-
-    let thresholded = logs
-        .iter()
-        .filter(|log| log.borrow().thresholded_reads > 0)
-        .count();
-    prop_assert!(thresholded <= usize::from(is_leaf));
     Ok(())
 }
 

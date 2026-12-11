@@ -29,6 +29,9 @@ use crate::{
     utils::blocked::{Block, Blocked, drain_above, tree},
 };
 
+/// More stops than any test drain needs; reaching it means retried calls are not progressing.
+const MAX_STOPS: usize = 10_000;
+
 /// A deadline that passes at its `after`-th check.
 pub(crate) struct ExpiresAfter {
     checks: u32,
@@ -67,7 +70,14 @@ pub(crate) fn drain_with_stops<'index>(
         match it.read_with_threshold(min_competitive_score, &mut ExpiresAfter::new(after)) {
             Ok(Some(r)) => docs.push(r.doc_id),
             Ok(None) => return (docs, stops),
-            Err(RQEIteratorError::Stopped) => stops += 1,
+            Err(RQEIteratorError::Stopped) => {
+                stops += 1;
+                // Each stopped call must still move something on, or the retries never end.
+                assert!(
+                    stops <= MAX_STOPS,
+                    "{stops} stops: a stopped call made no progress"
+                );
+            }
             Err(error) => panic!("read failed: {error:?}"),
         }
     }

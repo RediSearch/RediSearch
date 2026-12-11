@@ -858,6 +858,46 @@ where
         self.is_eof = true;
     }
 
+    fn child_slots(&self) -> usize {
+        self.children.len()
+    }
+
+    fn child(&self, slot: usize) -> &I {
+        &self.children[slot]
+    }
+
+    fn child_rank(&self, slot: usize) -> usize {
+        slot
+    }
+
+    fn child_mut(&mut self, slot: usize) -> &mut I {
+        &mut self.children[slot]
+    }
+
+    /// Slots are indices into the children, which never move, so only the heap is rebuilt.
+    fn children_moved(&mut self) {
+        self.rebuild_heap();
+        self.num_active = self.heap.len();
+    }
+
+    fn settle_on(&mut self, doc_id: DocId) {
+        debug_assert_eq!(
+            self.heap.peek().map(|min| min.doc_id),
+            Some(doc_id),
+            "a union settles on its first live child's document",
+        );
+        if QUICK_EXIT {
+            let backer = self
+                .heap
+                .peek()
+                .expect("a child stands on the document")
+                .child_idx;
+            self.quick_set_from_child(backer);
+        } else {
+            self.build_aggregate_result(doc_id);
+        }
+    }
+
     /// Walks the heap array best-first, so visiting `k` children costs `O(k log k)` rather than a
     /// rescan of every child per position.
     ///

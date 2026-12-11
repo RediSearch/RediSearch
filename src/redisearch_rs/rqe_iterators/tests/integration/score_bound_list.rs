@@ -18,6 +18,7 @@ use rqe_iterators::{
     c2rust::CRQEIterator,
     score_bound::{BoundComposition, MinCompetitiveScore},
     union_opaque::build_union,
+    utils::NoTimeoutChecker,
 };
 
 use crate::utils::blocked::{Block, Blocked, BlockedLog, drain_above};
@@ -185,8 +186,8 @@ fn intersection_rejects_a_target_by_a_lagging_childs_list_bound() {
 #[test]
 fn full_unions_pivot_past_an_earlier_block_end_by_its_childs_list_bound() {
     for case in FULL_UNIONS {
-        // Before 15 only `a` can match, and its list bound alone cannot reach 3, so the pivot
-        // walk goes past the end of its first block.
+        // Before 15 only `a` can match, and its list bound alone cannot reach 3, so `a` is weak
+        // and is first moved onto `b`'s first document, past the end of its own first block.
         let (a, a_log) = leaf(blocks_of_four(1..=20, 1.0));
         let (b, _) = leaf(vec![Block::uniform(15..=20, 2.5)]);
         let mut it = (case.build)(vec![a, b]);
@@ -197,9 +198,7 @@ fn full_unions_pivot_past_an_earlier_block_end_by_its_childs_list_bound() {
             "{}",
             case.name
         );
-        let mut expected = vec![1];
-        expected.extend(15..=20);
-        assert_eq!(visited(&a_log), expected, "{}", case.name);
+        assert_eq!(visited(&a_log), ids(15..=20), "{}", case.name);
     }
 }
 
@@ -291,6 +290,51 @@ fn full_unions_end_once_the_children_left_cannot_reach_the_threshold() {
             case.name
         );
         assert!(it.at_eof(), "{}", case.name);
-        assert_eq!(visited(&b_log), ids(1..=6), "{}", case.name);
+        // `b` cannot reach 3.5 alone, so it never moves past the last document `a` proposes.
+        assert_eq!(visited(&b_log), ids(1..=5), "{}", case.name);
+    }
+}
+
+/****************************** MaxScore ******************************/
+
+#[test]
+fn full_unions_leave_weak_children_behind_a_candidate_the_others_rule_out() {
+    for case in FULL_UNIONS {
+        // `weak` cannot reach 3 alone. Document 10 cannot reach it either, `strong` scoring 1
+        // there, so `weak` is only moved onto document 20.
+        let (strong, _) = leaf(vec![Block::tight(&[(10, 1.0), (20, 5.0)])]);
+        let (weak, weak_log) = leaf(vec![Block::uniform(1..=30, 1.0)]);
+        let mut it = (case.build)(vec![strong, weak]);
+        let doc = it
+            .read_with_threshold(min_competitive(3.0), &mut NoTimeoutChecker)
+            .expect("read failed")
+            .map(|r| r.doc_id);
+        assert_eq!(doc, Some(20), "{}", case.name);
+        assert_eq!(visited(&weak_log), [20], "{}", case.name);
+    }
+}
+
+#[test]
+fn full_unions_split_their_children_afresh_as_the_threshold_rises() {
+    for case in FULL_UNIONS {
+        let (strong, _) = leaf(vec![Block::tight(&[(1, 4.0), (10, 4.0)])]);
+        let (middle, middle_log) = leaf(vec![Block::tight(&[
+            (1, 2.0),
+            (2, 2.0),
+            (3, 2.0),
+            (11, 2.0),
+        ])]);
+        let (low, _) = leaf(vec![Block::tight(&[(1, 2.0), (12, 2.0)])]);
+        let mut it = (case.build)(vec![strong, middle, low]);
+        let mut read = |theta| {
+            it.read_with_threshold(min_competitive(theta), &mut NoTimeoutChecker)
+                .expect("read failed")
+                .map(|r| r.doc_id)
+        };
+        // Under 3 only one of the two children bounded by 2 is weak; under 5 both are, so
+        // `middle` proposes no candidate and its documents 2 and 3 are never visited.
+        assert_eq!(read(3.0), Some(1), "{}", case.name);
+        assert_eq!(read(5.0), None, "{}", case.name);
+        assert_eq!(visited(&middle_log), [1, 11], "{}", case.name);
     }
 }

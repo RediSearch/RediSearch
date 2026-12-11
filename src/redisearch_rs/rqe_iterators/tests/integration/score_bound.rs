@@ -200,21 +200,28 @@ fn default_read_with_threshold_is_read() {
     }
 }
 
-/// Children get plain reads: the threshold bounds the composite's score, not theirs.
+/// An intersection child is moved with the threshold less what its siblings can add at most.
 #[test]
-fn composites_do_not_pass_the_threshold_on() {
-    let leaf = Blocked::single([1, 2], 1.0);
-    let log = leaf.log();
-    let mut and = Intersection::new(vec![leaf], 1.0, false);
+fn intersection_children_get_the_residual_threshold() {
+    let strong = Blocked::new(vec![Block::tight(&[(1, 1.0), (2, 3.0)])]).with_list_bound(1.0);
+    let weak = Blocked::new(vec![Block::tight(&[(1, 1.0), (2, 1.0)])]).with_list_bound(0.0);
+    let (strong_log, weak_log) = (strong.log(), weak.log());
+    let mut and = Intersection::new(vec![strong, weak], 1.0, false);
     let doc = and
-        .read_with_threshold(min_score(0.5), &mut NoTimeoutChecker)
+        .read_with_threshold(min_score(3.0), &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id);
-    assert_eq!(doc, Some(1));
-    assert_eq!(log.borrow().thresholded_reads, 0);
-    assert_eq!(log.borrow().last_threshold, None);
+    assert_eq!(doc, Some(2));
+    // 3 less the weak child's list bound of 1; the strong one's is 3 plus a slack of 1.
+    assert_eq!(strong_log.borrow().last_threshold, Some(min_score(2.0)));
+    // 3 less the strong child's list bound of 4 leaves nothing to pass over by.
+    assert_eq!(weak_log.borrow().last_threshold, None);
+}
 
-    let leaf = Blocked::single([3], 1.0);
+/// A union child that can reach the threshold on its own is read as usual.
+#[test]
+fn union_children_that_reach_the_threshold_alone_get_plain_reads() {
+    let leaf = Blocked::single([3], 1.0).with_list_bound(0.0);
     let log = leaf.log();
     let mut or = UnionFullFlat::new(vec![leaf]);
     let doc = or
