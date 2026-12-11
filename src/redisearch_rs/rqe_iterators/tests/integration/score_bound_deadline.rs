@@ -255,3 +255,48 @@ proptest! {
         prop_assert_eq!(stopped, unstopped);
     }
 }
+
+/// A MaxScore walk that stops after moving the child its last document stood on leaves the union
+/// on that document with no child backing it; suspending and resuming it there must still keep
+/// the documents left.
+#[test]
+fn a_union_suspended_after_a_stopped_max_score_walk_resumes_its_drain() {
+    use rqe_iterators::{RQESuspendedIterator, ResumeOutcome};
+
+    macro_rules! check {
+        ($union:ident) => {{
+            let strong = Blocked::new(vec![Block::uniform(1..=2, 5.0)]).with_list_bound(0.0);
+            let weak = Blocked::new(vec![Block::uniform([10], 1.0)]).with_list_bound(0.0);
+            let mut union = Box::new($union::new(vec![strong, weak]));
+            let theta = min_competitive(3.0);
+            let name = stringify!($union);
+
+            let first = union
+                .read_with_threshold(theta, &mut NoTimeoutChecker)
+                .unwrap();
+            assert_eq!(first.map(|r| r.doc_id), Some(1), "{name}");
+            // The walk moves the strong child onto 2 before its first deadline check.
+            let stopped = union.read_with_threshold(theta, &mut ExpiresAfter::new(1));
+            assert!(matches!(stopped, Err(RQEIteratorError::Stopped)), "{name}");
+
+            let mock_ctx = MockContext::new(0, 0);
+            let guard = mock_ctx.spec_read();
+            // A union that moved on resume stands on a document it has not yielded yet, which
+            // the caller emits in place of a read.
+            let (mut resumed, mut docs) =
+                match union.suspend().resume(&guard).expect("resume failed") {
+                    ResumeOutcome::Ok(it) => (it, vec![]),
+                    ResumeOutcome::Moved(mut it) => {
+                        let doc = it.current().expect("a moved union stands on a document");
+                        let doc = doc.doc_id;
+                        (it, vec![doc])
+                    }
+                    ResumeOutcome::Aborted => panic!("{name}: resume aborted the union"),
+                };
+            docs.extend(drain_above(&mut *resumed, theta));
+            assert_eq!(docs, vec![2], "{name}");
+        }};
+    }
+    check!(UnionFullFlat);
+    check!(UnionFullHeap);
+}

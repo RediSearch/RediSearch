@@ -350,6 +350,13 @@ pub(crate) trait PivotingUnion<'index>: RQEIterator<'index> {
     /// they ran to their end, after which a slot may hold another child.
     fn children_moved(&mut self);
 
+    /// Records that a MaxScore walk stopped after moving children on their own, so the
+    /// children backing the document the union still stands on may have moved past it. A
+    /// resume then settles the union forward, onto where its children stand, instead of
+    /// rebuilding its result on that document. Cleared by [`settle_on`](Self::settle_on) and
+    /// a rewind.
+    fn mark_children_ahead(&mut self);
+
     /// Stands the union on `doc_id` and publishes its result there. Called after
     /// [`children_moved`](Self::children_moved), with every live child at or past `doc_id` and
     /// at least one on it.
@@ -795,6 +802,9 @@ where
             timeout,
         );
         union.children_moved();
+        if walked.is_err() {
+            union.mark_children_ahead();
+        }
         let Some(candidate) = walked? else {
             union.finish();
             return Ok(MaxScoreRead::Ended);

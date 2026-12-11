@@ -72,6 +72,11 @@ pub struct RawUnionHeap<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     ///
     /// [`MaxScoreLanes`]: crate::composite::MaxScoreLanes
     max_score_lanes: crate::composite::MaxScoreLanes,
+    /// Whether a stopped MaxScore walk may have moved the children backing the document the
+    /// union still stands on past it; see [`PivotingUnion::mark_children_ahead`].
+    ///
+    /// [`PivotingUnion::mark_children_ahead`]: crate::composite::PivotingUnion::mark_children_ahead
+    children_ahead: bool,
     /// Min-heap of `(doc_id, child_index)`.
     heap: DocIdMinHeap,
     /// Scratch for [`PivotingUnion::visit_live_children_in_order`]: the heap slots next in line,
@@ -110,6 +115,7 @@ const _: () = {
     assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
     assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
     assert!(offset_of!(A, max_score_lanes) == offset_of!(S, max_score_lanes));
+    assert!(offset_of!(A, children_ahead) == offset_of!(S, children_ahead));
     assert!(offset_of!(A, heap) == offset_of!(S, heap));
     assert!(offset_of!(A, pivot_frontier) == offset_of!(S, pivot_frontier));
     assert!(size_of::<A>() == size_of::<S>());
@@ -218,6 +224,7 @@ where
                 bound_composition: BoundComposition::Conservative,
                 list_bound: Default::default(),
                 max_score_lanes: Default::default(),
+                children_ahead: false,
                 heap: DocIdMinHeap::new(),
                 pivot_frontier: None,
             };
@@ -232,6 +239,7 @@ where
             bound_composition: BoundComposition::Conservative,
             list_bound: Default::default(),
             max_score_lanes: Default::default(),
+            children_ahead: false,
             heap: DocIdMinHeap::with_capacity(num_children),
             pivot_frontier: None,
         }
@@ -748,6 +756,7 @@ where
         self.num_active = self.children.len();
         self.list_bound.clear();
         self.max_score_lanes.clear();
+        self.children_ahead = false;
         self.result.reset_aggregate();
         self.children.iter_mut().for_each(|c| c.rewind());
         self.heap.clear();
@@ -908,7 +917,12 @@ where
         self.num_active = self.heap.len();
     }
 
+    fn mark_children_ahead(&mut self) {
+        self.children_ahead = true;
+    }
+
     fn settle_on(&mut self, doc_id: DocId) {
+        self.children_ahead = false;
         debug_assert_eq!(
             self.heap.peek().map(|min| min.doc_id),
             Some(doc_id),
@@ -1295,16 +1309,20 @@ where
             // unbacked one aborts rather than describe nothing. Only a child
             // breaking `Unchanged`'s promise to hold its position can get here.
             let rebuilt = rebuilt.expect("the aggregate is rebuilt whenever no child changed");
-            debug_assert_ne!(
-                rebuilt,
-                RebuildOutcome::Unbacked,
+            if rebuilt != RebuildOutcome::Unbacked {
+                return Ok(ResumeOutcome::Ok(active));
+            }
+            // A stopped MaxScore walk may have moved the children past the document the union
+            // stands on: settle forward, as when a child moved on resume.
+            debug_assert!(
+                active.children_ahead,
                 "a union whose children all resumed unchanged cannot lose its aggregate",
             );
-            if rebuilt == RebuildOutcome::Unbacked {
+            if !active.children_ahead {
                 return Ok(ResumeOutcome::Aborted);
             }
-            return Ok(ResumeOutcome::Ok(active));
         }
+        active.children_ahead = false;
 
         // Compaction over an aborted child invalidated the heap's `child_idx` entries and
         // `num_active`, so rebuild both from the survivors before settling.
@@ -1340,6 +1358,7 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             bound_composition: self.bound_composition,
             list_bound: Default::default(),
             max_score_lanes: Default::default(),
+            children_ahead: false,
             heap: self.heap,
             pivot_frontier: self.pivot_frontier,
         }
