@@ -198,9 +198,11 @@ fn a_union_asks_its_children_for_their_list_bounds_a_few_times_per_drain() {
             case.name
         );
         let most = logs.iter().map(|log| log.borrow().list_bound_reads).max();
-        // Once per halving of the live children, and once per pivot walk that visits it.
+        // A few times per halving of the live children: each fold the union keeps is taken again
+        // then. A union that asked on every read would ask about once per document.
+        let few = 3 * CHILDREN.ilog2() as usize;
         assert!(
-            most <= Some(16),
+            most <= Some(few),
             "{}: a child was asked {most:?} times",
             case.name
         );
