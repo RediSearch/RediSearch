@@ -102,6 +102,9 @@ typedef enum {
  *
  * Score is the original user score as inserted to the index
  */
+/* The largest value `RSDocumentMetadata.maxTermFreq` and `.docLen` hold. */
+#define RS_DOC_NORM_MAX ((1u << 24) - 1)
+
 typedef struct RSDocumentMetadata_s {
   t_docId id;
 
