@@ -13,8 +13,8 @@
 //! The leaves are [`ScoredLeaf`]s, laid out in blocks with per-block score maxima, as the disk
 //! term reader is. Each scenario runs twice: with every leaf reporting its list bound
 //! ([`RQEIterator::max_score`]), and with every leaf hiding it, which leaves the composites as
-//! they were before list bounds existed. Scenarios are named after the shape that favours score
-//! skipping or works against it.
+//! they were before list bounds existed. Scenarios are named after whether their shape favours
+//! score skipping, works against it, or is a typical query that does neither on purpose.
 //!
 //! Comparing algorithms between branches, run the same scenarios on both, e.g.
 //! `cargo bench --bench score_skipping -- --save-baseline before` on the parent branch, then
@@ -494,6 +494,22 @@ fn scenarios() -> Vec<Scenario> {
                     Term::new(20_000, 6.0),
                     Term::new(400_000, 1.0),
                     Term::new(400_000, 1.0),
+                ],
+            )),
+        },
+        // Typical: four terms whose weights spread from rare to common, as BM25 gives them,
+        // under a moderate K. Built to favour neither side; its own seed keeps the other
+        // scenarios' data the same.
+        Scenario {
+            name: "typical/or_four_terms_mixed_idf",
+            k: 100,
+            query: Query::Or(terms(
+                &mut StdRng::seed_from_u64(RNG_SEED + 1),
+                &[
+                    Term::new(20_000, 3.9),
+                    Term::new(50_000, 3.0),
+                    Term::new(100_000, 2.3),
+                    Term::new(200_000, 1.6),
                 ],
             )),
         },
