@@ -1332,24 +1332,16 @@ run_rust_valgrind_tests() {
     echo "The valgrind test target is only supported on Linux"
     HAS_FAILURES=1
     return 0
-  else
-    # Run cargo valgrind with the appropriate filter
-    VALGRINDFLAGS=--suppressions=$PWD/valgrind.supp \
-        RUSTFLAGS="${RUSTFLAGS}" \
-        cargo valgrind test \
-        --profile=$RUST_PROFILE \
-        --workspace $TEST_FILTER \
-        -- --nocapture
   fi
 
-  # Check test results
-  RUST_TEST_RESULT=$?
-  if [[ $RUST_TEST_RESULT -eq 0 ]]; then
-    echo "Rust Valgrind test passed!"
-  else
-    echo "Some Rust valgrind tests failed. Check the test logs above for details."
-    HAS_FAILURES=1
-  fi
+  # Runs each test binary under cargo-valgrind, one per core. A failure exits
+  # build.sh through set -e.
+  VALGRINDFLAGS="--suppressions=$RUST_DIR/valgrind.supp" \
+      RUSTFLAGS="${RUSTFLAGS}" \
+      "$ROOT/sbin/rust-valgrind-tests" \
+      --profile="$RUST_PROFILE" \
+      --workspace $TEST_FILTER
+  echo "Rust Valgrind test passed!"
 }
 
 #-----------------------------------------------------------------------------
