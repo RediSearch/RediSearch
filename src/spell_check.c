@@ -333,9 +333,9 @@ static int validateTermLenCallback(QueryNode *n, QueryNode *orig, void *arg) {
   uint32_t minTermLen = *(uint32_t *)((void **)arg)[0];
   QueryError *status = ((void **)arg)[1];
   if (n->type == QN_TOKEN && n->tn.len < minTermLen) {
-    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_ATTR,
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
                                   "Term is shorter than the minimum length for spell checking "
-                                  "(see MINPREFIX)",
+                                  "(MINPREFIX)",
                                   ": '%.*s' has fewer than %u characters", (int)n->tn.len,
                                   n->tn.str, minTermLen);
     return 0;
