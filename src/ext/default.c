@@ -71,11 +71,8 @@ static double tfidfRecursive(const RSIndexResult *r, const RSDocumentMetadata *d
   if (r->data.tag == RSResultData_Term) {
     const RSQueryTerm *term = IndexResult_QueryTermRef(r);
     double idf = term ? QueryTerm_GetIDF(term) : 0;
-    // The norms saturate at RS_DOC_NORM_MAX, so the frequency does too: TF / norm then never
-    // exceeds 1, which lets score skipping bound a term by its weight and IDF alone.
-    uint32_t freq = r->freq < RS_DOC_NORM_MAX ? r->freq : RS_DOC_NORM_MAX;
-    double res = r->weight * ((double)freq) * idf;
-    EXPLAIN(scrExp, "(TFIDF %.2f = Weight %.2f * TF %d * IDF %.2f)", res, r->weight, freq, idf);
+    double res = r->weight * ((double)r->freq) * idf;
+    EXPLAIN(scrExp, "(TFIDF %.2f = Weight %.2f * TF %d * IDF %.2f)", res, r->weight, r->freq, idf);
     return res;
   }
   if (r->data.tag & (RSResultData_Intersection | RSResultData_Union | RSResultData_HybridMetric)) {
