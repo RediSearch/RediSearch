@@ -417,8 +417,8 @@ static void Indexes_ScanAndReindexTask(IndexesScanner *scanner) {
   } else {
     RedisModule_Log(ctx, "notice", "Scanning index %s in background", scanner->spec_name_for_logs);
   }
-  if (globalDebugCtx.debugMode) {
-    // If we are in debug mode, we need to use the debug scanner function
+  if (scanner->isDebug) {
+    // The callback requires a DebugIndexesScanner, even if debug mode changed after queueing.
     scanner_func = (RedisModuleScanCB)DebugIndexes_ScanProc;
 
     // If background indexing paused, wait until it is resumed
