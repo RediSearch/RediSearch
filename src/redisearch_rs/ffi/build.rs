@@ -444,16 +444,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
-        path: "src/slot_ranges.h",
-        fns: &[
-            "SlotRangesArray_Serialize",
-            "SlotRangesArray_Deserialize",
-            "SlotRangeArray_ContainsSlot",
-        ],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/spec.h",
         fns: &[
             "IndexSpec_AcquireWriteLock",
@@ -754,6 +744,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "value_ffi.h",
     // The forward index includes the varint writer declarations.
     "varint_ffi.h",
+    // `src/doc_table.h` calls `SlotRangeArray_ContainsSlot` from a static inline accessor.
+    "slots_tracker_ffi.h",
 ];
 
 /// Types defined in Rust (re-exported from their owning crate in

@@ -19,7 +19,6 @@
 #include "param.h"
 #include "result_processor.h"
 #include "util/misc.h"
-#include "slot_ranges.h"
 #include "slots_tracker_ffi.h"
 #include "hybrid/vector_query_utils.h"
 #include "vector_index.h"

@@ -17,6 +17,7 @@ tracing.workspace = true
 redis-module.workspace = true
 workspace_hack.workspace = true
 libc.workspace = true
+over_aligned_alloc.workspace = true
 
 [build-dependencies]
 cc.workspace = true

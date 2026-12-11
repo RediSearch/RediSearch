@@ -14,7 +14,7 @@ workspace_hack.workspace = true
 
 [dev-dependencies]
 # Crate required to invoke C symbols
-redisearch_rs = { path = "../redisearch_rs" }
+redisearch_rs = { path = "../redisearch_rs", features = ["mock_allocator"] }
 redis_mock.workspace = true
 
 [target.'cfg(miri)'.dependencies]

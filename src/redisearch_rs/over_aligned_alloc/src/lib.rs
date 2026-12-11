@@ -97,7 +97,9 @@ impl<A> OverAligned<A> {
         if cfg!(debug_assertions) && !base.addr().is_multiple_of(MAX_INNER_ALIGN) {
             invariant_violated();
         }
-        let aligned = (base.addr() + HEADER_SIZE).next_multiple_of(layout.align());
+        // Box may narrow the returned pointer's provenance to its payload. Expose
+        // the backing allocation so deallocation can still reach its header.
+        let aligned = (base.expose_provenance() + HEADER_SIZE).next_multiple_of(layout.align());
         let offset = aligned - base.addr();
         if cfg!(debug_assertions) && !(HEADER_SIZE..=layout.align()).contains(&offset) {
             invariant_violated();
@@ -118,11 +120,12 @@ impl<A> OverAligned<A> {
     ///
     /// # Safety
     ///
-    /// `block` must have been returned by [`Self::place`].
-    const unsafe fn header(block: *mut u8) -> *mut *mut u8 {
-        // SAFETY: `place` reserved at least HEADER_SIZE bytes below `block`
-        // within the same inner allocation.
-        unsafe { block.cast::<*mut u8>().sub(1) }
+    /// 1. `block` must have been returned by [`Self::place`] and remain allocated.
+    unsafe fn header(block: *mut u8) -> *mut *mut u8 {
+        // Use the backing allocation's exposed provenance rather than the
+        // payload-only provenance that Box may pass to dealloc. Also expose the
+        // payload's current provenance so freeing the whole block preserves it.
+        ptr::with_exposed_provenance_mut(block.expose_provenance() - HEADER_SIZE)
     }
 }
 
@@ -180,6 +183,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for OverAligned<A> {
         let header = unsafe { Self::header(block) };
         // SAFETY: `place` stored the inner block's address in this slot.
         let base = unsafe { header.read() };
+        // Recover the provenance exposed for both the header and the payload;
+        // the original base pointer may predate Box's unique payload borrow.
+        let base = ptr::with_exposed_provenance_mut(base.addr());
         // SAFETY: `base` was allocated by the inner allocator with `padded`.
         unsafe { self.0.dealloc(base, padded) }
     }

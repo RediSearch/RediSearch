@@ -72,7 +72,7 @@
 #include "search_ctx.h"
 #include "search_disk_api.h"
 #include "search_options.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "spec.h"
 #include "stopwords.h"
 #include "util/arr/arr.h"

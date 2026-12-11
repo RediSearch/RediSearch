@@ -7,4 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+// Exercise the adapter through Box as well as direct GlobalAlloc calls.
+#[global_allocator]
+static ALLOCATOR: over_aligned_alloc::OverAligned<std::alloc::System> =
+    over_aligned_alloc::OverAligned(std::alloc::System);
+
 mod over_aligned;
