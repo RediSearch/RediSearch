@@ -78,6 +78,8 @@ pub(crate) struct BlockedLog {
     /// `None` if the leaf never received one.
     pub(crate) last_threshold: Option<MinCompetitiveScore>,
     pub(crate) skip_tos: usize,
+    /// How many times its [`max_score`](RQEIterator::max_score) was asked for.
+    pub(crate) list_bound_reads: usize,
     /// Every document the leaf positioned on, in order. A document in a block that a skip jumped
     /// over, or that a skip inside a block stepped over, is not visited.
     pub(crate) visited: Vec<DocId>,
@@ -98,6 +100,9 @@ pub(crate) struct Blocked<'index> {
     /// Index into `entries` of the next document to position on, or [`past_end_cursor`].
     next: usize,
     reports_blocks: bool,
+    /// [`RQEIterator::max_score`]: [`f64::INFINITY`] unless set by
+    /// [`with_list_bound`](Self::with_list_bound).
+    list_bound: f64,
     /// One term position per document, in id order, when the leaf yields term results.
     positions: Option<Vec<u8>>,
     result: RSIndexResult<'index>,
@@ -122,6 +127,7 @@ impl Blocked<'_> {
             entries,
             next: 0,
             reports_blocks: true,
+            list_bound: f64::INFINITY,
             positions: None,
             result: RSIndexResult::build_virt().build(),
             log: Rc::default(),
@@ -136,6 +142,23 @@ impl Blocked<'_> {
     /// The same leaf, but reporting no block boundary, as a leaf without block metadata does.
     pub(crate) const fn without_block_bounds(mut self) -> Self {
         self.reports_blocks = false;
+        self
+    }
+
+    /// The same leaf, reporting `slack` above its largest block maximum as its
+    /// [`max_score`](RQEIterator::max_score), as a bound derived from the scorer's formula is
+    /// looser than the leaf's scores.
+    pub(crate) fn with_list_bound(mut self, slack: f64) -> Self {
+        assert!(
+            slack >= 0.0,
+            "a list bound never falls below a score it bounds"
+        );
+        let largest = self
+            .blocks
+            .iter()
+            .map(|block| block.max_score)
+            .fold(0.0, f64::max);
+        self.list_bound = largest + slack;
         self
     }
 
@@ -267,6 +290,10 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
         if self.past_end() {
             return Ok(None);
         }
+        if can_drop(self.list_bound, min_competitive_score) {
+            self.next = past_end_cursor(self.entries.len());
+            return Ok(None);
+        }
         let mut at = self.next;
         while at < self.entries.len() {
             let (b, i) = self.entries[at];
@@ -324,6 +351,11 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
             max_score: self.blocks[b].max_score,
         })
     }
+
+    fn max_score(&self) -> f64 {
+        self.log.borrow_mut().list_bound_reads += 1;
+        self.list_bound
+    }
 }
 
 /// Suspended counterpart of [`Blocked`], layout-identical to it: the leaf holds no index data, so
@@ -334,6 +366,7 @@ pub(crate) struct BlockedSuspended {
     entries: Vec<(usize, usize)>,
     next: usize,
     reports_blocks: bool,
+    list_bound: f64,
     positions: Option<Vec<u8>>,
     result: RSIndexResult<'static>,
     log: Rc<RefCell<BlockedLog>>,
@@ -353,6 +386,7 @@ const _: () = {
     assert!(offset_of!(A, positions) == offset_of!(S, positions));
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, log) == offset_of!(S, log));
+    assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
 
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
@@ -429,6 +463,9 @@ pub(crate) fn drain_above<'index>(
 pub(crate) struct LeafSpec {
     pub(crate) blocks: Vec<Block>,
     pub(crate) reports_blocks: bool,
+    /// The slack of the leaf's [`list bound`](Blocked::with_list_bound) over its largest block
+    /// maximum, or `None` for a leaf that reports none.
+    pub(crate) list_slack: Option<f64>,
 }
 
 /// A query tree over [`Blocked`] leaves, from which both the iterator and the score of every
@@ -482,7 +519,10 @@ impl Tree {
         match self {
             Self::Weighted(weight, inner) => inner.build_weighted(logs, composition, *weight),
             Self::Leaf(spec) => {
-                let leaf = Blocked::new(spec.blocks.clone());
+                let mut leaf = Blocked::new(spec.blocks.clone());
+                if let Some(slack) = spec.list_slack {
+                    leaf = leaf.with_list_bound(slack);
+                }
                 logs.push(leaf.log());
                 if spec.reports_blocks {
                     TypeErasedRQEIterator::boxed(leaf)
@@ -553,6 +593,7 @@ impl Tree {
                     })
                     .collect(),
                 reports_blocks: spec.reports_blocks,
+                list_slack: spec.list_slack,
             }),
             Self::And(children) => {
                 Self::And(children.iter().map(Self::with_document_scores).collect())
@@ -735,30 +776,36 @@ pub(crate) fn leaf_spec(max_doc_id: DocId, max_docs: usize) -> impl Strategy<Val
         0u8..=8,
         any::<u64>(),
         proptest::bool::weighted(0.85),
+        prop_oneof![1 => Just(None), 2 => Just(Some(0.0)), 1 => Just(Some(1.5))],
     )
-        .prop_map(|(docs, shape, constant, splits, reports_blocks)| {
-            let mut blocks: Vec<Vec<(DocId, f64)>> = vec![Vec::new()];
-            for (i, (doc, (raw, pick))) in docs.into_iter().enumerate() {
-                if splits & (1 << (i % 64)) != 0 && !blocks.last().expect("non-empty").is_empty() {
-                    blocks.push(Vec::new());
+        .prop_map(
+            |(docs, shape, constant, splits, reports_blocks, list_slack)| {
+                let mut blocks: Vec<Vec<(DocId, f64)>> = vec![Vec::new()];
+                for (i, (doc, (raw, pick))) in docs.into_iter().enumerate() {
+                    if splits & (1 << (i % 64)) != 0
+                        && !blocks.last().expect("non-empty").is_empty()
+                    {
+                        blocks.push(Vec::new());
+                    }
+                    let score = f64::from(shape.halves(raw, pick, constant)) * 0.5;
+                    blocks.last_mut().expect("non-empty").push((doc, score));
                 }
-                let score = f64::from(shape.halves(raw, pick, constant)) * 0.5;
-                blocks.last_mut().expect("non-empty").push((doc, score));
-            }
-            let blocks = blocks
-                .iter()
-                .enumerate()
-                .map(|(i, docs)| {
-                    let tight = Block::tight(docs);
-                    let slack = if i % 3 == 2 { 0.75 } else { 0.0 };
-                    Block::loose(docs, tight.max_score + slack)
+                let blocks = blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, docs)| {
+                        let tight = Block::tight(docs);
+                        let slack = if i % 3 == 2 { 0.75 } else { 0.0 };
+                        Block::loose(docs, tight.max_score + slack)
+                    })
+                    .collect();
+                Tree::Leaf(LeafSpec {
+                    blocks,
+                    reports_blocks,
+                    list_slack,
                 })
-                .collect();
-            Tree::Leaf(LeafSpec {
-                blocks,
-                reports_blocks,
-            })
-        })
+            },
+        )
 }
 
 /// A random tree of intersections and unions, up to two composite levels deep, over leaves drawn

@@ -12,7 +12,7 @@
 //! [`resume`](crate::RQESuspendedIterator::resume), which transitions a `Vec` of children in
 //! place and re-narrows an aggregate that borrows from them.
 
-use std::{marker::PhantomData, ops::ControlFlow};
+use std::{cell::Cell, marker::PhantomData, ops::ControlFlow};
 
 use index_result::{RSIndexResult, RawBorrowedAggregateResult};
 use ref_mode::Suspended;
@@ -127,6 +127,70 @@ where
     fold.bound(weight)
 }
 
+/// [`RQEIterator::max_score`] of a composite of weight `weight` over `children`, which `matching`
+/// of them match.
+pub(crate) fn combined_list_bound<'index, 'c, I>(
+    children: impl IntoIterator<Item = &'c I>,
+    weight: f64,
+    composition: BoundComposition,
+    matching: Matching,
+) -> f64
+where
+    I: RQEIterator<'index> + 'c,
+{
+    let mut fold = BoundFold::new(composition, matching);
+    for child in children {
+        fold.add(child.max_score());
+    }
+    fold.bound(weight)
+}
+
+/// A union's [`RQEIterator::max_score`], kept between calls so a thresholded read, which asks
+/// for it every time, does not fold every child's list bound again.
+///
+/// It is refolded only once at most half of the children live when it was folded are still
+/// live, so the folds of a whole query cost as much as two over every child. Until then it
+/// still counts the children that ran out since, which bounds what is left from above.
+#[derive(Debug)]
+pub(crate) struct ListBoundCache {
+    bound: Cell<f64>,
+    /// How many children were live when [`bound`](Self::bound) was folded, or
+    /// [`Self::EMPTY`] when it is not.
+    live: Cell<usize>,
+}
+
+impl Default for ListBoundCache {
+    fn default() -> Self {
+        Self {
+            bound: Cell::new(f64::INFINITY),
+            live: Cell::new(Self::EMPTY),
+        }
+    }
+}
+
+impl ListBoundCache {
+    const EMPTY: usize = usize::MAX;
+
+    /// The bound of a union with `live` children still live, from `fold` when the one kept does
+    /// not do.
+    pub(crate) fn get(&self, live: usize, fold: impl FnOnce() -> f64) -> f64 {
+        let folded_at = self.live.get();
+        if folded_at != Self::EMPTY && live <= folded_at && live * 2 > folded_at {
+            return self.bound.get();
+        }
+        let bound = fold();
+        self.bound.set(bound);
+        self.live.set(live);
+        bound
+    }
+
+    /// Forgets the bound kept, once the union's children may bound more than when it was
+    /// folded: after a rewind, or a resume that may have replaced them.
+    pub(crate) fn clear(&self) {
+        self.live.set(Self::EMPTY);
+    }
+}
+
 /// [`RQEIterator::current_block_bound`] of a composite of weight `weight` over the documents of
 /// its children's current blocks, which `matching` of `children` match: `None` unless there is
 /// a child and every one reports a block.
@@ -168,6 +232,10 @@ pub(crate) trait PivotingUnion<'index>: RQEIterator<'index> {
 
     /// How the union combines its children's bounds.
     fn bound_composition(&self) -> BoundComposition;
+
+    /// Ends the union where it stands, without moving its children, once no document it could
+    /// still yield can reach the threshold.
+    fn finish(&mut self);
 
     /// Calls `visit` on every [live child](Self::live_children) in order of
     /// [`last_doc_id`](RQEIterator::last_doc_id), ties in any order, until `visit` breaks.
@@ -215,10 +283,13 @@ enum PivotStep {
     Read,
     /// No document before the target can reach the threshold.
     SkipTo(DocId),
+    /// No document the union can still yield can reach the threshold.
+    Exhausted,
 }
 
 /// Chooses where `union`, searching from `start`, moves next, Block-Max WAND style, from its
-/// children's block bounds alone.
+/// children's block bounds and, where those don't reach, their
+/// [`max_score`](RQEIterator::max_score)s.
 ///
 /// A child can first match at its `from`: its position, or `start` when it stands earlier (a
 /// quick-exit union returns on the first child that matches, leaving the others behind or not
@@ -226,14 +297,15 @@ enum PivotStep {
 /// its score is bounded by their block maxima, folded as the union's [`BoundComposition`] folds
 /// a bound on documents some of them match ([`BoundFold`]), as long as `d` lies inside every one
 /// of their blocks. A child's block bounds it from `from` only when the block reaches `from`;
-/// otherwise the child is unbounded.
+/// otherwise its [`max_score`](RQEIterator::max_score) does.
 ///
 /// The walk visits the children's `from`s in increasing order
 /// ([`PivotingUnion::visit_live_children_in_order`]), adding each child once, when its `from` is
 /// reached. The pivot is the first `from` at which the fold reaches the threshold: no document
 /// before it can. The fold only covers documents up to the earliest block end among the children
-/// added so far, and a `from` past it ends the walk: past that end the earlier children's next
-/// blocks are unknown, so the skip stops there.
+/// added so far. Past that end the earlier children's next blocks are unknown, so the walk goes
+/// on with every child added so far bounded by its [`max_score`](RQEIterator::max_score), and
+/// stops at that end only when those bounds reach the threshold.
 fn pivot_step<'index, U>(
     union: &mut U,
     start: DocId,
@@ -253,6 +325,8 @@ where
         }
     };
     let mut fold = BoundFold::new(union.bound_composition(), Matching::Some);
+    // The same children, each bounded by its `max_score`, which holds past any block end.
+    let mut list_fold = fold;
     let mut window_end = DocId::MAX;
     // The `from` of the children added so far, all of which share it until the walk moves on.
     let mut at = None;
@@ -273,32 +347,46 @@ where
                 return ControlFlow::Break(());
             }
             if from > window_end {
-                return ControlFlow::Break(());
+                // Only the children added so far can match a document between the window's end
+                // and `from`, and their lists bound it.
+                if reaches(list_fold) {
+                    decided = Some(
+                        window_end
+                            .checked_add(1)
+                            .map_or(PivotStep::Read, PivotStep::SkipTo),
+                    );
+                    return ControlFlow::Break(());
+                }
+                fold = list_fold;
+                window_end = DocId::MAX;
             }
         }
         at = Some(from);
+        let list = child.max_score();
+        list_fold.add(list);
         match child.current_block_bound() {
             Some(block) if block.covers(from) => {
                 fold.add(block.max_score);
                 window_end = window_end.min(block.last_doc_id);
             }
-            _ => fold.add(f64::INFINITY),
+            _ => fold.add(list),
         }
         ControlFlow::Continue(())
     });
     if let Some(step) = decided {
         return step;
     }
-    // The walk ran out of children with the last `from` unchecked, or stopped at the window's end
-    // with it already checked, in which case the fold still cannot reach the threshold.
+    // The walk ran out of children with the last `from` unchecked.
     if let Some(last) = at
         && reaches(fold)
     {
         return pivot_at(last);
     }
-    // Nothing up to the window's end can reach the threshold. A window that never closed (no
-    // live child) or that closes at the last id leaves nothing to skip to, and a plain read then
-    // finds what follows.
+    // Nothing up to the window's end can reach the threshold, and past it every child is bounded
+    // by its list. A union with no live child has nothing left either.
+    if window_end == DocId::MAX || !reaches(list_fold) {
+        return PivotStep::Exhausted;
+    }
     window_end
         .checked_add(1)
         .map_or(PivotStep::Read, PivotStep::SkipTo)
@@ -307,10 +395,13 @@ where
 /// [`RQEIterator::read_with_threshold`] of a union that yields in doc-id order, built on its own
 /// [`read`](RQEIterator::read) and [`skip_to`](RQEIterator::skip_to).
 ///
-/// Before each move it chooses a pivot from its children's block bounds ([`pivot_step`]) and
+/// Before each move it chooses a pivot from its children's bounds ([`pivot_step`]) and
 /// skips straight to it, so the children behind the pivot jump over documents that cannot reach
 /// the threshold without reading them. A document it lands on whose own bound cannot reach the
 /// threshold is dropped.
+///
+/// The union ends without moving its children once its [`max_score`](RQEIterator::max_score),
+/// or its pivot walk, shows no document left can reach the threshold.
 ///
 /// Polls `timeout` before each move. Every document up to where the union stands is decided
 /// by then, so a stopped read resumes from there.
@@ -322,6 +413,10 @@ pub(crate) fn union_read_with_threshold<'union, 'index, U>(
 where
     U: PivotingUnion<'index>,
 {
+    if !union.at_eof() && score_bound::can_drop(union.max_score(), min_competitive_score) {
+        union.finish();
+        return Ok(None);
+    }
     loop {
         if union.at_eof() {
             return Ok(None);
@@ -334,6 +429,10 @@ where
         let found = match step {
             PivotStep::SkipTo(target) => union.skip_to(target)?.is_some(),
             PivotStep::Read => union.read()?.is_some(),
+            PivotStep::Exhausted => {
+                union.finish();
+                return Ok(None);
+            }
         };
         if !found {
             return Ok(None);

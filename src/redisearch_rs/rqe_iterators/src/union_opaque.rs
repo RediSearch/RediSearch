@@ -408,6 +408,10 @@ where
         delegate_variant_ref!(self, current_block_bound)
     }
 
+    fn max_score(&self) -> f64 {
+        delegate_variant_ref!(self, max_score)
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,

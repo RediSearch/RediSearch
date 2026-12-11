@@ -263,6 +263,7 @@ where
                 CurrentBlockBound: Some(current_block_bound::<I>),
                 ReadWithThreshold: Some(read_with_threshold::<I>),
                 IntersectionSortWeight: Some(intersection_sort_weight::<I>),
+                MaxScore: Some(max_score::<I>),
             },
             state: WrapperState::Active(Box::new(inner)),
         });
@@ -656,6 +657,20 @@ extern "C" fn current_max_score<'index, I: RQEIterator<'index> + 'index>(
         )
     };
     wrapper.state.active_ref().current_max_score()
+}
+
+extern "C" fn max_score<'index, I: RQEIterator<'index> + 'index>(
+    base: *const QueryIterator,
+) -> f64 {
+    debug_assert!(base.is_aligned());
+    // SAFETY: 1. and 2. by invariant 1. of [`RQEIteratorWrapper`]. 3. C frees the iterator
+    // before the index data it borrows.
+    let wrapper = unsafe {
+        RQEIteratorWrapper::<'index, I>::ref_from_header_ptr(
+            NonNull::new(base.cast_mut()).expect("`base` must not be null"),
+        )
+    };
+    wrapper.state.active_ref().max_score()
 }
 
 /// Panics while the iterator is suspended, like [`num_estimated`]: an intersection reads its

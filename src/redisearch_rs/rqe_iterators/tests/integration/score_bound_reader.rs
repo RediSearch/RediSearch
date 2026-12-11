@@ -52,6 +52,9 @@ struct BlockedReader {
     /// Whether [`next_record_with_threshold`](IndexReader::next_record_with_threshold) passes
     /// over blocks from their bound, rather than dropping record by record.
     skips_blocks: bool,
+    /// [`IndexReader::max_score`]: [`f64::INFINITY`] unless set by
+    /// [`with_list_bound`](Self::with_list_bound).
+    list_bound: f64,
     /// `(block, index)` of the record last read.
     last: Option<(usize, usize)>,
     /// `(block, index)` of the record the next read decodes.
@@ -68,6 +71,7 @@ impl BlockedReader {
             blocks,
             masks: BTreeMap::new(),
             skips_blocks: true,
+            list_bound: f64::INFINITY,
             last: None,
             next: (0, 0),
             log: Rc::default(),
@@ -77,6 +81,11 @@ impl BlockedReader {
 
     const fn decoding_every_record(mut self) -> Self {
         self.skips_blocks = false;
+        self
+    }
+
+    const fn with_list_bound(mut self, list_bound: f64) -> Self {
+        self.list_bound = list_bound;
         self
     }
 
@@ -189,6 +198,10 @@ impl<'index> IndexReader<'index> for BlockedReader {
             last_doc_id: self.block_last_doc_id(block),
             max_score: self.blocks[block].max_score,
         })
+    }
+
+    fn max_score(&self) -> f64 {
+        self.list_bound
     }
 
     fn next_record_with_threshold(
@@ -338,6 +351,35 @@ fn hooks_report_the_reader_bounds() {
 
     while it.read().unwrap().is_some() {}
     assert_eq!(it.current_block_bound(), None, "exhausted");
+}
+
+#[test]
+fn a_leaf_reports_its_readers_list_bound_through_a_mask() {
+    let reader = BlockedReader::new(weak_strong_weak()).with_list_bound(5.0);
+    assert_eq!(iterator(reader).max_score(), 5.0);
+    let reader = BlockedReader::new(weak_strong_weak()).with_list_bound(5.0);
+    assert_eq!(
+        iterator(FilterMaskReader::new(0b10, reader)).max_score(),
+        5.0
+    );
+    assert_eq!(
+        iterator(BlockedReader::new(weak_strong_weak())).max_score(),
+        f64::INFINITY
+    );
+}
+
+#[test]
+fn a_leaf_ends_without_decoding_when_its_list_bound_is_below_the_threshold() {
+    let reader = BlockedReader::new(weak_strong_weak()).with_list_bound(5.0);
+    let log = reader.log();
+    let mut it = iterator(reader);
+    assert_eq!(drain_above(&mut it, threshold(5.5)), Vec::<DocId>::new());
+    assert!(it.at_eof());
+    assert!(log.borrow().decoded.is_empty());
+
+    // A bound equal to the threshold may still be reached.
+    let reader = BlockedReader::new(weak_strong_weak()).with_list_bound(5.0);
+    assert_eq!(drain_above(&mut iterator(reader), threshold(5.0)), [3]);
 }
 
 /// Composites read the hooks after every move they make on a leaf, not only after a read.

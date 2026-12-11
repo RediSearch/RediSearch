@@ -397,12 +397,38 @@ where
         }
     }
 
+    /// Bound on every document from `target` on that all children can match, up to the earliest
+    /// end among the children's blocks that reach `target`: each such child contributes its block
+    /// maximum, every other one its [`max_score`](RQEIterator::max_score). With no such block the
+    /// window runs to the last id. Folded by [`BoundFold`] as a bound on a document every child
+    /// matches.
+    ///
+    /// `target` must be the furthest any child stands, so a block that reaches it covers the
+    /// whole window.
+    fn window_bound(&self, target: DocId) -> BlockBound {
+        let mut fold = BoundFold::new(self.bound_composition, Matching::Every);
+        let mut last_doc_id = DocId::MAX;
+        for child in &self.children {
+            match child.current_block_bound() {
+                Some(block) if block.covers(target) => {
+                    fold.add(block.max_score);
+                    last_doc_id = last_doc_id.min(block.last_doc_id);
+                }
+                _ => fold.add(child.max_score()),
+            }
+        }
+        BlockBound {
+            last_doc_id,
+            max_score: fold.bound(self.result.weight),
+        }
+    }
+
     /// Upper bound on the score of `target`, should every child match it, from what the children
     /// already hold: a child on `target` contributes its own
     /// [`current_max_score`](RQEIterator::current_max_score), one behind it the maximum of the
-    /// block it stands in, provided that block reaches `target`. A child whose block does not
-    /// reach `target`, or that reports none, is unbounded. Folded by [`BoundFold`] as a bound on
-    /// a document every child matches.
+    /// block it stands in, provided that block reaches `target`, and its
+    /// [`max_score`](RQEIterator::max_score) otherwise. Folded by [`BoundFold`] as a bound on a
+    /// document every child matches.
     ///
     /// `target` must be the furthest any child stands, as in
     /// [`read_above_threshold`](Self::read_above_threshold).
@@ -420,7 +446,7 @@ where
             {
                 block.max_score
             } else {
-                f64::INFINITY
+                child.max_score()
             });
         }
         fold.bound(self.result.weight)
@@ -431,14 +457,16 @@ where
     ///
     /// Aligns the children as [`find_consensus`](Self::find_consensus) does, except that before
     /// each step it runs two checks, each of which moves only the first child:
-    /// - The window from the alignment target up to the earliest end among the children's blocks:
-    ///   every document there that all children can match is bounded by the sum of their block
-    ///   bounds, so when that sum cannot reach the threshold the first child jumps past the window.
+    /// - The window from the alignment target up to the earliest end among the children's blocks
+    ///   that reach it, by [`window_bound`](Self::window_bound): when it cannot reach the
+    ///   threshold the first child jumps past the window, and the intersection ends if no block
+    ///   closes it.
     /// - The target itself, by [`target_bound`](Self::target_bound): when the children already on
-    ///   it and the blocks of the others cannot reach the threshold, the first child moves past it
-    ///   and the others are not moved onto it.
+    ///   it and the blocks or list bounds of the others cannot reach the threshold, the first child
+    ///   moves past it and the others are not moved onto it.
     ///
-    /// An agreed document whose own bound cannot reach the threshold is dropped.
+    /// An agreed document whose own bound cannot reach the threshold is dropped, and the whole
+    /// intersection ends when its [`max_score`](RQEIterator::max_score) cannot.
     ///
     /// Polls `timeout` before each step. When it stops, it keeps the target in
     /// [`resume_target`](Self::resume_target).
@@ -447,6 +475,11 @@ where
         min_competitive_score: MinCompetitiveScore,
         timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<DocId>, RQEIteratorError> {
+        // Checked once per call: the threshold only changes between calls.
+        if score_bound::can_drop(self.max_score(), min_competitive_score) {
+            self.is_eof = true;
+            return Ok(None);
+        }
         let Some(mut target) = self.next_target()? else {
             return Ok(None);
         };
@@ -455,19 +488,12 @@ where
                 self.resume_target = Some(target);
                 return Err(stopped);
             }
-            // `target` is the furthest any child stands, so every child's block covers the
-            // window that starts there.
-            if let Some(BlockBound { last_doc_id, .. }) = combined_block_bound(
-                &self.children,
-                self.result.weight,
-                self.bound_composition,
-                Matching::Every,
-            )
-            .filter(|window| {
-                window.covers(target)
-                    && score_bound::can_drop(window.max_score, min_competitive_score)
-            }) && let Some(past_window) = last_doc_id.checked_add(1)
-            {
+            let window = self.window_bound(target);
+            if score_bound::can_drop(window.max_score, min_competitive_score) {
+                let Some(past_window) = window.last_doc_id.checked_add(1) else {
+                    self.is_eof = true;
+                    return Ok(None);
+                };
                 match self.children[0].skip_to(past_window)? {
                     Some(SkipToOutcome::Found(r) | SkipToOutcome::NotFound(r)) => {
                         target = r.doc_id;
@@ -825,6 +851,15 @@ where
             return None;
         }
         combined_block_bound(
+            &self.children,
+            self.result.weight,
+            self.bound_composition,
+            Matching::Every,
+        )
+    }
+
+    fn max_score(&self) -> f64 {
+        crate::composite::combined_list_bound(
             &self.children,
             self.result.weight,
             self.bound_composition,

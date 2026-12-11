@@ -604,6 +604,10 @@ impl<'index, I: RQEIterator<'index>> RQEIterator<'index> for ContractChecker<I> 
         self.inner.current_block_bound()
     }
 
+    fn max_score(&self) -> f64 {
+        self.inner.max_score()
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: rqe_iterators::score_bound::MinCompetitiveScore,
