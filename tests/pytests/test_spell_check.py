@@ -209,9 +209,9 @@ def testSpellCheckResultsOrder(env):
     env.expect('ft.spellcheck', 'idx', 'Elioh Hilh').equal(exp)
 
 def testSpellCheckDictReleadRDB(env):
-    env.expect('FT.DICTADD test 1 2 3').equal(3)
+    env.expect('FT.DICTADD test 111 222 333').equal(3)
     for _ in env.reloadingIterator():
-        env.expect('FT.DICTDUMP test').equal(['1', '2', '3'])
+        env.expect('FT.DICTDUMP test').equal(['111', '222', '333'])
 
 def testSpellCheckIssue437(env):
     env.cmd('ft.create', 'incidents', 'ON', 'HASH', 'SCHEMA', 'report', 'text')
@@ -252,3 +252,43 @@ def test_spell_check_with_params(env:Env):
     res1 = env.cmd('ft.spellcheck', 'idx', '%hell%', 'DIALECT', '2')
     res2 = env.cmd('ft.spellcheck', 'idx', '%$tok%', 'PARAMS', '2', 'tok', 'hell', 'DIALECT', '2')
     compare_lists(env, res1, res2)
+
+def testSpellCheckRejectsTermShorterThanMinPrefix(env):
+    """A query term shorter than MINPREFIX fails with a clear error instead of getting suggestions."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'body', 'TEXT').ok()
+    env.expect('FT.DICTADD', 'dict', 'qy', 'qzy', 'wqy').equal(3)
+    with env.getClusterConnectionIfNeeded() as conn:
+        conn.execute_command('HSET', '{spellcheck}:1', 'body', 'controlword')
+    waitForIndex(env, 'idx')
+
+    # MINPREFIX defaults to 2: a single character is rejected.
+    env.expect('FT.SPELLCHECK', 'idx', 'x', 'TERMS', 'INCLUDE', 'dict').error().contains(
+        'shorter than the minimum length').contains('MINPREFIX')
+    # One short term fails the whole query, even next to a valid one.
+    env.expect('FT.SPELLCHECK', 'idx', 'controlwrd x').error().contains('shorter than the minimum length')
+    # A term of exactly MINPREFIX characters is still spell-checked.
+    env.expect('FT.SPELLCHECK', 'idx', 'qx', 'TERMS', 'INCLUDE', 'dict').equal(
+        [['TERM', 'qx', [['0', 'qy']]]])
+
+def testSpellCheckMinPrefixIsConfigurable(env):
+    """The minimum follows MINPREFIX."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'body', 'TEXT').ok()
+    with env.getClusterConnectionIfNeeded() as conn:
+        conn.execute_command('HSET', '{spellcheck}:1', 'body', 'controlword')
+    waitForIndex(env, 'idx')
+
+    run_command_on_all_shards(env, config_cmd(), 'SET', 'MINPREFIX', 4)
+    try:
+        env.expect('FT.SPELLCHECK', 'idx', 'qzx').error().contains('shorter than the minimum length')
+        env.expect('FT.SPELLCHECK', 'idx', 'qzxy').equal([['TERM', 'qzxy', []]])
+    finally:
+        run_command_on_all_shards(env, config_cmd(), 'SET', 'MINPREFIX', 2)
+
+def testDictAddRejectsTermShorterThanMinPrefix(env):
+    """FT.DICTADD fails with a clear error, adding nothing, if any term is shorter than MINPREFIX."""
+    env.expect('FT.DICTADD', 'dict', 'abc', 'x').error().contains(
+        'shorter than the minimum length').contains('MINPREFIX')
+    # The valid term in the rejected command was not added either.
+    env.expect('FT.DICTDUMP', 'dict').equal([])
+    # A term of exactly MINPREFIX characters is accepted.
+    env.expect('FT.DICTADD', 'dict', 'ab').equal(1)

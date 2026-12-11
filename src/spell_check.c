@@ -329,6 +329,29 @@ static bool SpellCheck_CheckTermDictsExistance(SpellCheckCtx *scCtx) {
   return true;
 }
 
+static int validateTermLenCallback(QueryNode *n, QueryNode *orig, void *arg) {
+  uint32_t minTermLen = *(uint32_t *)((void **)arg)[0];
+  QueryError *status = ((void **)arg)[1];
+  if (n->type == QN_TOKEN && n->tn.len < minTermLen) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_BAD_ATTR,
+                                  "Term is shorter than the minimum length for spell checking "
+                                  "(see MINPREFIX)",
+                                  ": '%.*s' has fewer than %u characters", (int)n->tn.len,
+                                  n->tn.str, minTermLen);
+    return 0;
+  }
+  return 1;
+}
+
+int SpellCheck_ValidateTermLengths(QueryAST *q, uint32_t minTermLen, QueryError *status) {
+  if (!q->root) {
+    return REDISMODULE_OK;
+  }
+  void *args[2] = {&minTermLen, status};
+  return QueryNode_ForEach(q->root, validateTermLenCallback, args, 1) ? REDISMODULE_OK
+                                                                      : REDISMODULE_ERR;
+}
+
 static int forEachCallback(QueryNode *n, QueryNode *orig, void *arg) {
   SpellCheckCtx *scCtx = arg;
   if (n->type == QN_TOKEN &&

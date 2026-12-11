@@ -694,9 +694,9 @@ def test_dictdump():
     env.cmd('FT.create', 'idx2', "PREFIX", 1, "doc",
             "SCHEMA", "f1", "TEXT", "f2", "TEXT", "f3", "TEXT")
 
-    env.cmd("FT.DICTADD", "dict1", "foo", "1", "bar", "2")
+    env.cmd("FT.DICTADD", "dict1", "foo", "11", "bar", "22")
     # Normalize output type across RESP2/RESP3 (server may return a list or set).
-    env.expect("FT.DICTDUMP", "dict1").noError().apply(lambda x: set(x)).equal({'1', '2', 'bar', 'foo'})
+    env.expect("FT.DICTDUMP", "dict1").noError().apply(lambda x: set(x)).equal({'11', '22', 'bar', 'foo'})
 
 def testSpellCheckIssue437():
     env = Env(protocol=3)

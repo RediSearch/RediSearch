@@ -114,7 +114,8 @@ def testNulConsumedAsContinuationByte(env):
 
 def testLoneNulNotAdded(env):
     # A term that decodes to zero runes is silently dropped (reply 0, no error).
-    env.expect('ft.dictadd', 'dict', b'\x00').equal(0)
+    # Two NULs clear MINPREFIX by byte length but still decode to nothing.
+    env.expect('ft.dictadd', 'dict', b'\x00\x00').equal(0)
     env.expect('ft.dictdump', 'dict').equal([])
 
 def testOverlongNulTruncates(env):
@@ -193,8 +194,8 @@ def testMultibyteTermLengthGateIsBytes(env):
 
 def testEmptyTermNotAdded(env):
     # Zero-length input is the lower end of the same silent-drop surface: the
-    # trie rejects an empty key, DICTADD reports 0 added rather than an error.
-    env.expect('ft.dictadd', 'dict', '').equal(0)
+    # MINPREFIX rejects it before the trie sees it, so DICTADD replies with an error.
+    env.expect('ft.dictadd', 'dict', '').error().contains('shorter than the minimum length')
     env.expect('ft.dictdump', 'dict').equal([])
 
 
@@ -277,14 +278,14 @@ def testSpellCheckIncludeSurfacesMangledEntry(env):
     env.assertEqual(res, [['TERM', 'abc', [['0', '!bc']]]])
 
 def testSpellCheckIncludeSurrogateMakesReplyInvalidUtf8(env):
-    # A lone-surrogate dictionary entry (rune 0xD800, one edit away from any
-    # single-char query term) is re-encoded verbatim into the FT.SPELLCHECK
+    # A dictionary entry holding a lone surrogate (rune 0xD800 after 'a', one edit
+    # away from the query term 'ax') is re-encoded verbatim into the FT.SPELLCHECK
     # reply: like DICTDUMP, the reply itself becomes invalid UTF-8.
     env.cmd('ft.create', 'idx', 'ON', 'HASH', 'SCHEMA', 't', 'TEXT')
-    env.cmd('ft.dictadd', 'dict', b'\xed\xa0\x80')
-    res = env.cmd('ft.spellcheck', 'idx', 'x', 'TERMS', 'INCLUDE', 'dict',
+    env.cmd('ft.dictadd', 'dict', b'a\xed\xa0\x80')
+    res = env.cmd('ft.spellcheck', 'idx', 'ax', 'TERMS', 'INCLUDE', 'dict',
                   **{NEVER_DECODE: []})
-    env.assertEqual(res, [[b'TERM', b'x', [[b'0', b'\xed\xa0\x80']]]])
+    env.assertEqual(res, [[b'TERM', b'ax', [[b'0', b'a\xed\xa0\x80']]]])
 
 def testSpellCheckExcludeMatchesNulTruncatedEntry(env):
     # DICTADD b'foo\x00bar' stores 'foo'. The EXCLUDE lookup is an exact
