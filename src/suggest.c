@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <strings.h>
 
+#include "config.h"
 #include "redisearch.h"
 #include "rmutil/util.h"
 #include "rmutil/args.h"
@@ -309,6 +310,15 @@ int RSSuggestGetCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
   const char *s = RedisModule_StringPtrLen(argv[2], &len);
   if (len > TRIE_MAX_PREFIX * sizeof(rune)) {
     return RedisModule_ReplyWithError(ctx, "Invalid query length");
+  }
+  // A prefix shorter than MINPREFIX would expand over too much of the trie.
+  uint32_t minPrefix = RSGlobalConfig.iteratorsConfigParams.minTermPrefix;
+  if (len < minPrefix) {
+    return RedisModule_ReplyWithErrorFormat(
+        ctx,
+        "Prefix is shorter than the minimum length (MINPREFIX): '%.*s' has fewer than %u "
+        "characters",
+        (int)len, s, minPrefix);
   }
 
   SuggestOptions options = {.numResults = 5};

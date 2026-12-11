@@ -252,3 +252,34 @@ def test_spell_check_with_params(env:Env):
     res1 = env.cmd('ft.spellcheck', 'idx', '%hell%', 'DIALECT', '2')
     res2 = env.cmd('ft.spellcheck', 'idx', '%$tok%', 'PARAMS', '2', 'tok', 'hell', 'DIALECT', '2')
     compare_lists(env, res1, res2)
+
+def testSpellCheckRejectsTermShorterThanMinPrefix(env):
+    """A query term shorter than MINPREFIX fails with a clear error instead of getting suggestions."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'body', 'TEXT').ok()
+    env.expect('FT.DICTADD', 'dict', 'y', 'qy', 'qzy').equal(3)
+    with env.getClusterConnectionIfNeeded() as conn:
+        conn.execute_command('HSET', '{spellcheck}:1', 'body', 'controlword')
+    waitForIndex(env, 'idx')
+
+    # MINPREFIX defaults to 2: a single character is rejected.
+    env.expect('FT.SPELLCHECK', 'idx', 'x', 'TERMS', 'INCLUDE', 'dict').error().contains(
+        'shorter than the minimum length').contains('MINPREFIX')
+    # One short term fails the whole query, even next to a valid one.
+    env.expect('FT.SPELLCHECK', 'idx', 'controlwrd x').error().contains('shorter than the minimum length')
+    # A term of exactly MINPREFIX characters is still spell-checked.
+    env.expect('FT.SPELLCHECK', 'idx', 'qx', 'TERMS', 'INCLUDE', 'dict').equal(
+        [['TERM', 'qx', [['0', 'qy']]]])
+
+def testSpellCheckMinPrefixIsConfigurable(env):
+    """The minimum follows MINPREFIX."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', 'body', 'TEXT').ok()
+    with env.getClusterConnectionIfNeeded() as conn:
+        conn.execute_command('HSET', '{spellcheck}:1', 'body', 'controlword')
+    waitForIndex(env, 'idx')
+
+    run_command_on_all_shards(env, config_cmd(), 'SET', 'MINPREFIX', 4)
+    try:
+        env.expect('FT.SPELLCHECK', 'idx', 'qzx').error().contains('shorter than the minimum length')
+        env.expect('FT.SPELLCHECK', 'idx', 'qzxy').equal([['TERM', 'qzxy', []]])
+    finally:
+        run_command_on_all_shards(env, config_cmd(), 'SET', 'MINPREFIX', 2)

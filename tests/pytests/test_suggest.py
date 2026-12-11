@@ -146,7 +146,7 @@ def testIssue_866(env):
         env.assertEqual(res, 2)
         res = conn.execute_command('ft.sugdel', 'sug', 'test')
         env.assertEqual(res, 0)
-        res = conn.execute_command('ft.sugget', 'sug', '')
+        res = conn.execute_command('ft.sugget', 'sug', 'te')
         env.assertEqual(res, ['test123', 'test456'])
 
 def testSuggestMax(env):
@@ -240,19 +240,19 @@ def testSuggestTrimDropsTail(env):
     skipOnCrdtEnv(env)
     conn = env.getClusterConnectionIfNeeded()
 
-    env.assertEqual(1, conn.execute_command('FT.SUGADD', 'sug', 'ha', '100'))
-    env.assertEqual(2, conn.execute_command('FT.SUGADD', 'sug', 'hb', '1'))
-    env.assertEqual(3, conn.execute_command('FT.SUGADD', 'sug', 'hc', '1'))
-    env.assertEqual(4, conn.execute_command('FT.SUGADD', 'sug', 'hd', '1'))
-    env.assertEqual(5, conn.execute_command('FT.SUGADD', 'sug', 'he', '1'))
+    env.assertEqual(1, conn.execute_command('FT.SUGADD', 'sug', 'hxa', '100'))
+    env.assertEqual(2, conn.execute_command('FT.SUGADD', 'sug', 'hxb', '1'))
+    env.assertEqual(3, conn.execute_command('FT.SUGADD', 'sug', 'hxc', '1'))
+    env.assertEqual(4, conn.execute_command('FT.SUGADD', 'sug', 'hxd', '1'))
+    env.assertEqual(5, conn.execute_command('FT.SUGADD', 'sug', 'hxe', '1'))
 
-    res = conn.execute_command('FT.SUGGET', 'sug', 'h', 'MAX', '10', 'TRIM')
-    env.assertEqual(res, ['ha'])
+    res = conn.execute_command('FT.SUGGET', 'sug', 'hx', 'MAX', '10', 'TRIM')
+    env.assertEqual(res, ['hxa'])
 
     # Server must still be alive and the trie intact: a follow-up SUGGET
     # without TRIM still returns the full set.
-    res = conn.execute_command('FT.SUGGET', 'sug', 'h', 'MAX', '10')
-    env.assertEqual(sorted(res), ['ha', 'hb', 'hc', 'hd', 'he'])
+    res = conn.execute_command('FT.SUGGET', 'sug', 'hx', 'MAX', '10')
+    env.assertEqual(sorted(res), ['hxa', 'hxb', 'hxc', 'hxd', 'hxe'])
 
 def testWrongType(env):
     skipOnCrdtEnv(env)
@@ -411,3 +411,25 @@ def testSuggestSplitKeepsHigherScoreFirst(env):
 
     res = conn.execute_command('FT.SUGGET', 'sug', 'bc', 'MAX', '1')
     env.assertEqual(res, ['bczzzzzzzz'])
+
+def testSugGetRejectsPrefixShorterThanMinPrefix(env):
+    """FT.SUGGET fails with a clear error when the prefix is shorter than MINPREFIX."""
+    skipOnCrdtEnv(env)
+    conn = env.getClusterConnectionIfNeeded()
+    env.assertEqual(1, conn.execute_command('FT.SUGADD', 'sug', 'hello', '1'))
+
+    # MINPREFIX defaults to 2: an empty or single-character prefix is rejected, with or without FUZZY.
+    for args in (('h',), ('',), ('h', 'FUZZY')):
+        with env.assertResponseError(contained='Prefix is shorter than the minimum length (MINPREFIX)'):
+            conn.execute_command('FT.SUGGET', 'sug', *args)
+    # A prefix of exactly MINPREFIX characters still returns suggestions.
+    env.assertEqual(conn.execute_command('FT.SUGGET', 'sug', 'he'), ['hello'])
+
+    # The minimum follows MINPREFIX.
+    run_command_on_all_shards(env, config_cmd(), 'SET', 'MINPREFIX', 4)
+    try:
+        with env.assertResponseError(contained='MINPREFIX'):
+            conn.execute_command('FT.SUGGET', 'sug', 'hel')
+        env.assertEqual(conn.execute_command('FT.SUGGET', 'sug', 'hell'), ['hello'])
+    finally:
+        run_command_on_all_shards(env, config_cmd(), 'SET', 'MINPREFIX', 2)
