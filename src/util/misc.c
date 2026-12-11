@@ -25,7 +25,7 @@ bool MainThread_Is(void) {
 }
 
 void GenericAofRewrite_DisabledHandler(RedisModuleIO *aof, RedisModuleString *key, void *value) {
-  RedisModule_Log(RedisModule_GetContextFromIO(aof), "error",
+  RedisModule_Log(RedisModule_GetContextFromIO(aof), "warning",
                   "Requested AOF, but this is unsupported for this module");
   abort();
 }

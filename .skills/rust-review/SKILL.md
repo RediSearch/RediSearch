@@ -244,9 +244,14 @@ Check every row explicitly:
 | Parse, don't validate: build the validated type once, when the value is constructed | Re-validating on every use, e.g. `validate().expect(…)` in a read loop |
 | C ABI types and `extern "C"` items only in the `c_entrypoint/*_ffi` crate | ABI types or `extern` declarations in the pure crate |
 | An exported C ABI symbol has a production C caller | Exports kept only for C/C++ tests |
+| `f64::total_cmp` for ordering floats | `partial_cmp(..).unwrap_or(Ordering::Equal)`, which is not transitive with NaN and breaks sorts and heaps |
+| Every file under `tests/` reachable through `mod` from a test target (`tests/*.rs`, `tests/*/main.rs` or a `[[test]] path`) | Test files Cargo never compiles, so they never run |
+| A `const` assertion of size, alignment and offsets for a Rust struct that mirrors a C layout or backs a transmute | A comment claiming the layouts match |
+| `assert!` (not `debug_assert!`) on inputs before calling a VecSim function that throws | Letting a C++ exception unwind into Rust in release builds |
+| Global config (`RSGlobalConfig`) read once at the FFI entry point and passed down | Reading it inside query evaluation or iterator constructors |
 | Lifetime names that say what the borrow is tied to, e.g. `'index`, `'query`, `'spec`; `'a` only when nothing more specific exists | `'a`, `'b`, … on items whose lifetimes have a nameable owner, or several bare letters the reader must match up by hand |
 
-Every row is a rule, including those partly enforced by [`port-c-module`](../port-c-module/SKILL.md)'s Clippy lints.
+Every row is a rule, including those partly enforced by [`port-c-module`](../port-c-module/SKILL.md)'s Clippy lints. `.github/scripts/check_review_rules.py` enforces the `total_cmp` and test-registration rows.
 
 ### 4. Porting-mode checks (only when porting mode = true)
 
