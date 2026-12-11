@@ -304,7 +304,6 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// it knows how to bound; a composite only when every child does, since a single unbounded
     /// child makes the composed bound infinite.
     fn reports_score_bounds(&self) -> bool {
-        // TODO(MOD-21193): disk leaves report bounds from their scoring context.
         false
     }
 
