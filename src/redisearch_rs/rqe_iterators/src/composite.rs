@@ -12,7 +12,7 @@
 //! [`resume`](crate::RQESuspendedIterator::resume), which transitions a `Vec` of children in
 //! place and re-narrows an aggregate that borrows from them.
 
-use std::{marker::PhantomData, ops::ControlFlow};
+use std::{cell::Cell, marker::PhantomData, ops::ControlFlow};
 
 use index_result::{RSIndexResult, RawBorrowedAggregateResult};
 use ref_mode::Suspended;
@@ -225,6 +225,52 @@ where
         fold.add(child.max_score());
     }
     fold.bound(weight)
+}
+
+/// A union's [`RQEIterator::max_score`], kept between calls so a thresholded read, which asks
+/// for it every time, does not fold every child's list bound again.
+///
+/// It is refolded only once at most half of the children live when it was folded are still
+/// live, so the folds of a whole query cost as much as two over every child. Until then it
+/// still counts the children that ran out since, which bounds what is left from above.
+#[derive(Debug)]
+pub(crate) struct ListBoundCache {
+    bound: Cell<f64>,
+    /// How many children were live when [`bound`](Self::bound) was folded, or
+    /// [`Self::EMPTY`] when it is not.
+    live: Cell<usize>,
+}
+
+impl Default for ListBoundCache {
+    fn default() -> Self {
+        Self {
+            bound: Cell::new(f64::INFINITY),
+            live: Cell::new(Self::EMPTY),
+        }
+    }
+}
+
+impl ListBoundCache {
+    const EMPTY: usize = usize::MAX;
+
+    /// The bound of a union with `live` children still live, from `fold` when the one kept does
+    /// not do.
+    pub(crate) fn get(&self, live: usize, fold: impl FnOnce() -> f64) -> f64 {
+        let folded_at = self.live.get();
+        if folded_at != Self::EMPTY && live <= folded_at && live * 2 > folded_at {
+            return self.bound.get();
+        }
+        let bound = fold();
+        self.bound.set(bound);
+        self.live.set(live);
+        bound
+    }
+
+    /// Forgets the bound kept, once the union's children may bound more than when it was
+    /// folded: after a rewind, or a resume that may have replaced them.
+    pub(crate) fn clear(&self) {
+        self.live.set(Self::EMPTY);
+    }
 }
 
 /// [`RQEIterator::current_block_bound`] of a composite of weight `weight` over the documents of

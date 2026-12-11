@@ -64,6 +64,10 @@ pub struct RawUnionHeap<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     result: RawIndexResult<'query, Rf>,
     /// How this composite combines its children's bounds; see [`BoundComposition`].
     bound_composition: BoundComposition,
+    /// Its [`max_score`](RQEIterator::max_score); see [`ListBoundCache`].
+    ///
+    /// [`ListBoundCache`]: crate::composite::ListBoundCache
+    list_bound: crate::composite::ListBoundCache,
     /// Min-heap of `(doc_id, child_index)`.
     heap: DocIdMinHeap,
     /// Scratch for [`PivotingUnion::visit_live_children_in_order`]: the heap slots next in line,
@@ -100,6 +104,7 @@ const _: () = {
     assert!(offset_of!(A, is_eof) == offset_of!(S, is_eof));
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
+    assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
     assert!(offset_of!(A, heap) == offset_of!(S, heap));
     assert!(offset_of!(A, pivot_frontier) == offset_of!(S, pivot_frontier));
     assert!(size_of::<A>() == size_of::<S>());
@@ -206,6 +211,7 @@ where
                 is_eof: true,
                 result: RSIndexResult::build_union(0).build(),
                 bound_composition: BoundComposition::Conservative,
+                list_bound: Default::default(),
                 heap: DocIdMinHeap::new(),
                 pivot_frontier: None,
             };
@@ -218,6 +224,7 @@ where
             is_eof: false,
             result: RSIndexResult::build_union(num_children).build(),
             bound_composition: BoundComposition::Conservative,
+            list_bound: Default::default(),
             heap: DocIdMinHeap::with_capacity(num_children),
             pivot_frontier: None,
         }
@@ -732,6 +739,7 @@ where
     fn rewind(&mut self) {
         self.is_eof = self.children.is_empty();
         self.num_active = self.children.len();
+        self.list_bound.clear();
         self.result.reset_aggregate();
         self.children.iter_mut().for_each(|c| c.rewind());
         self.heap.clear();
@@ -815,12 +823,14 @@ where
 
     fn max_score(&self) -> f64 {
         // A child at its end yields nothing more, so only the live ones bound what is left.
-        crate::composite::combined_list_bound(
-            crate::composite::PivotingUnion::live_children(self),
-            crate::composite::PivotingUnion::score_weight(self),
-            self.bound_composition,
-            crate::composite::Matching::Some,
-        )
+        self.list_bound.get(self.num_active, || {
+            crate::composite::combined_list_bound(
+                crate::composite::PivotingUnion::live_children(self),
+                crate::composite::PivotingUnion::score_weight(self),
+                self.bound_composition,
+                crate::composite::Matching::Some,
+            )
+        })
     }
 
     fn read_with_threshold(
@@ -1243,6 +1253,7 @@ where
         // below that reads it either rebuilds it first or is gated on `is_eof`,
         // and `rewind` clears it.)
         active.num_active = active.num_active.min(active.children.len());
+        active.list_bound.clear();
 
         // A spent union stays spent whatever its children report. Its aborted
         // children stay gone after a `rewind`. Pinned by
@@ -1308,6 +1319,7 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             is_eof: self.is_eof,
             result: self.result,
             bound_composition: self.bound_composition,
+            list_bound: Default::default(),
             heap: self.heap,
             pivot_frontier: self.pivot_frontier,
         }
