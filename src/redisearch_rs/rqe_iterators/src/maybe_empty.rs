@@ -9,6 +9,7 @@
 
 //! Helper wrapping either [`Empty`] or the provided [`RQEIterator`].
 
+use crate::utils::TimeoutContext;
 use std::ptr::NonNull;
 
 use index_result::RSIndexResult;
@@ -237,10 +238,13 @@ where
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         match &mut self.0 {
-            MaybeEmptyOption::None(empty) => empty.read_with_threshold(min_competitive_score),
-            MaybeEmptyOption::Some(it) => it.read_with_threshold(min_competitive_score),
+            MaybeEmptyOption::None(empty) => {
+                empty.read_with_threshold(min_competitive_score, timeout)
+            }
+            MaybeEmptyOption::Some(it) => it.read_with_threshold(min_competitive_score, timeout),
         }
     }
 }

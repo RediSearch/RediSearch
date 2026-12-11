@@ -10,6 +10,7 @@
 //! Window skipping in [`RQEIterator::read_with_threshold`] of the composites, driven over
 //! [`Blocked`] leaves.
 
+use rqe_iterators::utils::NoTimeoutChecker;
 use std::{cell::RefCell, rc::Rc};
 
 use proptest::prelude::*;
@@ -779,7 +780,7 @@ fn check_thresholded_reads(
     for call in 0.. {
         let min = thresholds[call.min(thresholds.len() - 1)];
         let yielded = it
-            .read_with_threshold(min)
+            .read_with_threshold(min, &mut NoTimeoutChecker)
             .expect("read failed")
             .map(|r| r.doc_id);
         // Every document passed during this call that reaches `min` must be the one returned.
@@ -873,7 +874,10 @@ fn trace_union(
             it.rewind();
         }
         let min = thresholds[call.min(thresholds.len() - 1)];
-        match it.read_with_threshold(min).expect("read failed") {
+        match it
+            .read_with_threshold(min, &mut NoTimeoutChecker)
+            .expect("read failed")
+        {
             Some(r) => docs.push(r.doc_id),
             None => break,
         }
@@ -923,12 +927,12 @@ fn quick_heap_union_does_not_count_a_child_already_at_eof() {
     ];
     let mut it = UnionQuickHeap::new(children);
 
-    it.read_with_threshold(min_competitive(0.5))
+    it.read_with_threshold(min_competitive(0.5), &mut NoTimeoutChecker)
         .expect("read failed");
     assert_eq!(it.num_children_active(), 2, "after the first read");
 
     it.rewind();
-    it.read_with_threshold(min_competitive(0.5))
+    it.read_with_threshold(min_competitive(0.5), &mut NoTimeoutChecker)
         .expect("read failed");
     assert_eq!(it.num_children_active(), 2, "after a rewind");
 }

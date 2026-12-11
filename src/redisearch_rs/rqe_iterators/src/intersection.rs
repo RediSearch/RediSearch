@@ -13,6 +13,7 @@
 //! - `max_slop`: Maximum allowed slop between term positions (`None` = no constraint)
 //! - `in_order`: Require terms to appear in order
 
+use crate::utils::TimeoutContext;
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
     SkipToOutcome,
@@ -69,6 +70,10 @@ pub struct RawIntersection<'query, Rf: Ref, I> {
     in_order: bool,
     /// Aggregate result combining children's results, reused to avoid allocations.
     result: RawIndexResult<'query, Rf>,
+    /// The alignment target a [`read_with_threshold`](RQEIterator::read_with_threshold) stood on
+    /// when the deadline stopped it: no document before it matches every child, and it is not
+    /// decided yet. The next read starts there instead of moving the first child past it.
+    resume_target: Option<DocId>,
 }
 
 /// Alias for an [`Active`] [`RawIntersection`] — the only instantiation
@@ -94,6 +99,7 @@ const _: () = {
     assert!(offset_of!(A, max_slop) == offset_of!(S, max_slop));
     assert!(offset_of!(A, in_order) == offset_of!(S, in_order));
     assert!(offset_of!(A, result) == offset_of!(S, result));
+    assert!(offset_of!(A, resume_target) == offset_of!(S, resume_target));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -246,6 +252,7 @@ where
                 max_slop,
                 in_order,
                 result: RSIndexResult::build_intersect(0).weight(weight).build(),
+                resume_target: None,
             };
         };
         let num_children = children.len();
@@ -259,6 +266,7 @@ where
             result: RSIndexResult::build_intersect(num_children)
                 .weight(weight)
                 .build(),
+            resume_target: None,
         }
     }
 
@@ -329,6 +337,15 @@ where
                 self.is_eof = true;
                 Ok(None)
             }
+        }
+    }
+
+    /// Where the next read starts aligning: the [`resume_target`](Self::resume_target) a stopped
+    /// thresholded read left, or else the first child's next document.
+    fn next_target(&mut self) -> Result<Option<DocId>, RQEIteratorError> {
+        match self.resume_target.take() {
+            Some(target) => Ok(Some(target)),
+            None => self.read_from_first_child(),
         }
     }
 
@@ -413,14 +430,22 @@ where
     ///   and the others are not moved onto it.
     ///
     /// An agreed document whose own bound cannot reach the threshold is dropped.
+    ///
+    /// Polls `timeout` before each step. When it stops, it keeps the target in
+    /// [`resume_target`](Self::resume_target).
     fn read_above_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<DocId>, RQEIteratorError> {
-        let Some(mut target) = self.read_from_first_child()? else {
+        let Some(mut target) = self.next_target()? else {
             return Ok(None);
         };
         loop {
+            if let Err(stopped) = timeout.check_timeout() {
+                self.resume_target = Some(target);
+                return Err(stopped);
+            }
             // `target` is the furthest any child stands, so every child's block covers the
             // window that starts there.
             if let Some(BlockBound { last_doc_id, .. }) =
@@ -651,7 +676,7 @@ where
             return Ok(None);
         }
 
-        let Some(target) = self.read_from_first_child()? else {
+        let Some(target) = self.next_target()? else {
             return Ok(None);
         };
         // FIXME: consider using function pointers to remove runtime checks for each reads.
@@ -676,13 +701,19 @@ where
         &mut self,
         doc_id: DocId,
     ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        // A stopped thresholded read left a child on its pending target, which no child may seek
+        // back from, so the seek aligns from there at least.
+        let start = self
+            .resume_target
+            .take()
+            .map_or(doc_id, |pending| pending.max(doc_id));
         if self.is_eof {
             return Ok(None);
         }
         // FIXME: consider using function pointers to remove runtime checks for each reads.
         if self.needs_relevancy_check() {
             // Try to agree on the requested doc_id first.
-            match self.find_consensus(doc_id)? {
+            match self.find_consensus(start)? {
                 Some(found_id) => {
                     self.build_aggregate_result(found_id);
                     let self_current_is_relevant = self.current_is_relevant();
@@ -711,7 +742,7 @@ where
                 None => Ok(None),
             }
         } else {
-            match self.find_consensus(doc_id)? {
+            match self.find_consensus(start)? {
                 Some(found_id) => {
                     self.build_aggregate_result(found_id);
                     self.last_doc_id = found_id;
@@ -729,6 +760,7 @@ where
     fn rewind(&mut self) {
         self.last_doc_id = 0;
         self.result.doc_id = 0;
+        self.resume_target = None;
         self.is_eof = self.children.is_empty();
         if let Some(agg) = self.result.as_aggregate_mut() {
             agg.reset();
@@ -781,12 +813,13 @@ where
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         if self.is_eof {
             return Ok(None);
         }
         Ok(self
-            .read_above_threshold(min_competitive_score)?
+            .read_above_threshold(min_competitive_score, timeout)?
             .map(|_| &mut self.result))
     }
 }
@@ -1063,6 +1096,7 @@ impl<'index> crate::interop::ProfileChildren<'index>
             max_slop: self.max_slop,
             in_order: self.in_order,
             result: self.result,
+            resume_target: self.resume_target,
         }
     }
 }

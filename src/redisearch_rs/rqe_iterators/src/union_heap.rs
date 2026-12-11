@@ -9,6 +9,7 @@
 
 //! Heap variant of the union iterator with O(log n) min-finding.
 
+use crate::utils::TimeoutContext;
 use index_result::{RSIndexResult, RawBorrowedAggregateResult, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
 use rqe_core::DocId;
@@ -796,8 +797,9 @@ where
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        crate::composite::union_read_with_threshold(self, min_competitive_score)
+        crate::composite::union_read_with_threshold(self, min_competitive_score, timeout)
     }
 }
 

@@ -7,8 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+use crate::utils::TimeoutContext;
 use ffi::IndexFlags;
-use std::ptr::NonNull;
+use std::{cell::Cell, ptr::NonNull};
 
 use index_result::{RSIndexResult, RawIndexResult, RawOffsetSlice, RawTermRecord};
 use index_spec::IndexSpecReadGuard;
@@ -119,6 +120,7 @@ type ReadWithThresholdImpl<'query, RA, E> =
     for<'s> fn(
         &'s mut InvIndIterator<'query, RA, E>,
         MinCompetitiveScore,
+        &mut dyn TimeoutContext,
     ) -> Result<Option<&'s mut RSIndexResult<'query>>, RQEIteratorError>;
 
 /// Dispatch pointer backing [`RQEIterator::skip_to`], frozen at the active
@@ -303,46 +305,62 @@ where
     fn read_with_threshold_as<const SKIP_MULTI: bool, const CHECK_EXPIRATION: bool>(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        self.read_filtered::<SKIP_MULTI, CHECK_EXPIRATION>(Some(min_competitive_score))
+        self.read_filtered::<SKIP_MULTI, CHECK_EXPIRATION>(Some((min_competitive_score, timeout)))
     }
 
     /// Yields the next record, skipping a repeat of the last document when `SKIP_MULTI` and an
     /// expired one when `CHECK_EXPIRATION`. The filters are const parameters so each
     /// combination compiles to its own loop, without per-record branches on them. With a
-    /// `threshold`, the reader drops what cannot reach it.
+    /// `threshold`, the reader drops what cannot reach it and the read stops with
+    /// [`RQEIteratorError::Stopped`] once the timeout fires.
     #[inline(always)]
     fn read_filtered<const SKIP_MULTI: bool, const CHECK_EXPIRATION: bool>(
         &mut self,
-        threshold: Option<MinCompetitiveScore>,
+        threshold: Option<(MinCompetitiveScore, &mut dyn TimeoutContext)>,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         if self.at_eos {
             return Ok(None);
         }
 
+        let (min_competitive_score, mut timeout) = threshold.unzip();
+        // A stop leaves the reader where a later call resumes, so it must not end the iterator.
+        let stopped = Cell::new(false);
+        let mut should_stop = || {
+            stopped.set(timeout.as_mut().is_some_and(|t| t.check_timeout().is_err()));
+            stopped.get()
+        };
         loop {
-            let found = match threshold {
+            let found = match min_competitive_score {
                 None => self.reader.next_record(&mut self.result)?,
-                Some(min) => self
-                    .reader
-                    .next_record_with_threshold(&mut self.result, min)?,
+                Some(min) => self.reader.next_record_with_threshold(
+                    &mut self.result,
+                    min,
+                    &mut should_stop,
+                )?,
             };
             if !found {
                 break;
             }
-            if SKIP_MULTI && self.last_doc_id == self.result.doc_id {
+            if (SKIP_MULTI && self.last_doc_id == self.result.doc_id)
+                || (CHECK_EXPIRATION && self.is_current_doc_expired())
+            {
+                if should_stop() {
+                    break;
+                }
                 continue;
             }
-            if CHECK_EXPIRATION && self.is_current_doc_expired() {
-                continue;
-            }
-            if let Some(min) = threshold {
+            if let Some(min) = min_competitive_score {
                 debug_assert!(!can_drop(self.reader.current_record_max_score(), min));
             }
             self.last_doc_id = self.result.doc_id;
             return Ok(Some(&mut self.result));
         }
 
+        if stopped.get() {
+            return Err(RQEIteratorError::Stopped);
+        }
         self.at_eos = true;
         Ok(None)
     }
@@ -545,12 +563,13 @@ where
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         debug_assert!(
             !(self.reader.has_duplicates() && self.reader.reports_score_bounds()),
             "a reader that reports score bounds must yield each document once"
         );
-        (self.read_with_threshold_impl)(self, min_competitive_score)
+        (self.read_with_threshold_impl)(self, min_competitive_score, timeout)
     }
 }
 // ---- Suspend / Resume ------------------------------------------------------
