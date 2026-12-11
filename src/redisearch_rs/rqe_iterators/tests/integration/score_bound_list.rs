@@ -209,6 +209,27 @@ fn a_union_asks_its_children_for_their_list_bounds_a_few_times_per_drain() {
     }
 }
 
+/// An intersection works out its children's residual thresholds once per thresholded read, not
+/// on every child move, so each child is asked for its list bound a few times per read rather
+/// than once per move of any sibling.
+#[test]
+fn an_intersection_asks_its_children_for_their_list_bounds_a_few_times_per_read() {
+    const CHILDREN: usize = 8;
+    const DOCS: DocId = 50;
+    let (children, logs): (Vec<_>, Vec<_>) = (0..CHILDREN)
+        .map(|_| leaf(vec![Block::uniform(1..=DOCS, 1.0)]))
+        .unzip();
+    let mut it = Intersection::new(children, 1.0, false);
+    assert_eq!(drain_above(&mut it, min_competitive(0.5)), ids(1..=DOCS));
+    // The read that ends the drain asks too.
+    let reads = DOCS as usize + 1;
+    let most = logs.iter().map(|log| log.borrow().list_bound_reads).max();
+    assert!(
+        most <= Some(3 * reads),
+        "a child was asked {most:?} times over {reads} reads"
+    );
+}
+
 #[test]
 fn a_union_drops_the_list_bound_of_a_child_at_its_end() {
     for case in FULL_UNIONS {

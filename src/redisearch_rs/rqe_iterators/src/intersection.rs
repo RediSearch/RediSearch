@@ -77,6 +77,12 @@ pub struct RawIntersection<'query, Rf: Ref, I> {
     resume_target: Option<DocId>,
     /// How this composite combines its children's bounds; see [`BoundComposition`].
     bound_composition: BoundComposition,
+    /// Scratch for [`take_residuals`](Intersection::take_residuals): the sums of the children's
+    /// list bounds before and after each child.
+    others: Vec<[f64; 2]>,
+    /// Each child's [`child_threshold`](Intersection::child_threshold) for the thresholded call
+    /// running, from [`take_residuals`](Intersection::take_residuals).
+    residuals: Vec<Option<MinCompetitiveScore>>,
 }
 
 /// Alias for an [`Active`] [`RawIntersection`] — the only instantiation
@@ -103,6 +109,8 @@ const _: () = {
     assert!(offset_of!(A, in_order) == offset_of!(S, in_order));
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, resume_target) == offset_of!(S, resume_target));
+    assert!(offset_of!(A, others) == offset_of!(S, others));
+    assert!(offset_of!(A, residuals) == offset_of!(S, residuals));
     assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
@@ -265,6 +273,8 @@ where
                 result: RSIndexResult::build_intersect(0).weight(weight).build(),
                 resume_target: None,
                 bound_composition: BoundComposition::Conservative,
+                others: Vec::new(),
+                residuals: Vec::new(),
             };
         };
         let num_children = children.len();
@@ -280,6 +290,8 @@ where
                 .build(),
             resume_target: None,
             bound_composition: BoundComposition::Conservative,
+            others: Vec::new(),
+            residuals: Vec::new(),
         }
     }
 
@@ -362,24 +374,49 @@ where
         }
     }
 
-    /// The threshold child `idx` moves with for the intersection to reach
-    /// `min_competitive_score`: its [`residual_threshold`] against the other children's
-    /// [`max_score`](RQEIterator::max_score)s, or `None` for a plain move.
+    /// Works out, once per thresholded call, the threshold each child moves with for the
+    /// intersection to reach `min_competitive_score`: its [`residual_threshold`] against the
+    /// other children's [`max_score`](RQEIterator::max_score)s, which
+    /// [`child_threshold`](Self::child_threshold) then looks up.
+    ///
+    /// The others' bounds are summed before and after each child, not subtracted from a total,
+    /// which an infinite bound would turn into NaN. The children's list bounds only fall while
+    /// the call runs, so residuals taken at its start stay at or below the ones it could take
+    /// later.
+    fn take_residuals(&mut self, min_competitive_score: MinCompetitiveScore) {
+        self.others.clear();
+        let mut before = 0.0;
+        for child in &self.children {
+            let bound = child.max_score();
+            let bound = if bound.is_nan() { f64::INFINITY } else { bound };
+            // The child's own bound waits in the second slot for the pass back.
+            self.others.push([before, bound]);
+            before += bound;
+        }
+        let mut after = 0.0;
+        for others in self.others.iter_mut().rev() {
+            let bound = others[1];
+            others[1] = after;
+            after += bound;
+        }
+        let (composition, weight) = (self.bound_composition, self.result.weight);
+        self.residuals.clear();
+        self.residuals.extend(
+            self.others.iter().map(|&others| {
+                residual_threshold(composition, weight, min_competitive_score, others)
+            }),
+        );
+    }
+
+    /// The threshold child `idx` moves with in the thresholded call running, as
+    /// [`take_residuals`](Self::take_residuals) worked it out, or `None` for a plain move.
     fn child_threshold(
         &self,
         idx: usize,
         min_competitive_score: Option<MinCompetitiveScore>,
     ) -> Option<MinCompetitiveScore> {
-        residual_threshold(
-            self.bound_composition,
-            self.result.weight,
-            min_competitive_score?,
-            self.children
-                .iter()
-                .enumerate()
-                .filter(|&(other, _)| other != idx)
-                .map(|(_, child)| child.max_score()),
-        )
+        min_competitive_score?;
+        self.residuals.get(idx).copied().flatten()
     }
 
     /// Tries to get all children to agree on the target doc_id, each passing over the documents
@@ -514,6 +551,7 @@ where
             self.is_eof = true;
             return Ok(None);
         }
+        self.take_residuals(min_competitive_score);
         let target = match self.resume_target.take() {
             Some(target) => target,
             None => match self.move_first_child(None, min_competitive_score)? {
@@ -536,6 +574,7 @@ where
             self.is_eof = true;
             return Ok(None);
         }
+        self.take_residuals(min_competitive_score);
         // A stopped read left children up to its target, which none may seek back from.
         let target = self
             .resume_target
@@ -1248,6 +1287,8 @@ impl<'index> crate::interop::ProfileChildren<'index>
             result: self.result,
             resume_target: self.resume_target,
             bound_composition: self.bound_composition,
+            others: Vec::new(),
+            residuals: Vec::new(),
         }
     }
 }
