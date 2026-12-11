@@ -332,13 +332,6 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   REPLY_KVINT("num_records", num_records);
   REPLY_KVNUM("inverted_sz_mb", inverted_size / (float)0x100000);
   REPLY_KVNUM("vector_index_sz_mb", vector_indexes_size / (float)0x100000);
-  // Only indexes with a sparse field report it, so FT.INFO of every other index is unchanged
-  // while the feature is unstable (SPARSE_VECTOR_UNSTABLE_ERR). Already counted in
-  // `inverted_sz_mb`: sparse posting lists are inverted indexes.
-  if (sp->flags & Index_HasSparseVec) {
-    REPLY_KVNUM("sparse_vector_index_sz_mb",
-                IndexSpec_GetSparseVectorIndexesStats(sp).memory / (float)0x100000);
-  }
   REPLY_KVINT("total_inverted_index_blocks", total_ii_blocks);
   REPLY_KVNUM("offset_vectors_sz_mb", offset_vecs_size / (float)0x100000);
   REPLY_KVNUM("doc_table_size_mb", doc_table_size / (float)0x100000);
@@ -346,43 +339,6 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   REPLY_KVNUM("key_table_size_mb", key_table_size / (float)0x100000);
   REPLY_KVNUM("tag_overhead_sz_mb", tags_overhead / (float)0x100000);
   REPLY_KVNUM("text_overhead_sz_mb", text_overhead / (float)0x100000);
-  if (isDisk) {
-    CachedIndexMetrics resources = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
-    TextResourceMetrics text = resources.text;
-    REPLY_KVMAP("column_families");
-    REPLY_KVMAP("doc_table");
-    REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
-    REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
-    REPLY_MAP_END;
-    REPLY_KVMAP("text");
-    REPLY_KVINT("memtable_bytes", text.memtable_bytes);
-    REPLY_KVINT("storage_bytes", text.storage_bytes);
-    REPLY_MAP_END;
-    REPLY_KVMAP("tag");
-    REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
-    REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
-    REPLY_MAP_END;
-    REPLY_KVMAP("missing");
-    REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
-    REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
-    REPLY_MAP_END;
-    REPLY_KVMAP("numeric");
-    REPLY_KVINT("memtable_bytes", resources.numeric.memtable_bytes);
-    REPLY_KVINT("storage_bytes", resources.numeric.storage_bytes);
-    REPLY_MAP_END;
-    REPLY_KVMAP("geo");
-    REPLY_KVINT("memtable_bytes", resources.geo.memtable_bytes);
-    REPLY_KVINT("storage_bytes", resources.geo.storage_bytes);
-    REPLY_MAP_END;
-    REPLY_KVMAP("vector");
-    REPLY_KVINT("frontend_ram_bytes", vector_stats.ram.frontend_ram_bytes);
-    REPLY_KVINT("backend_ram_bytes", vector_stats.ram.backend_ram_bytes);
-    REPLY_KVINT("management_ram_bytes", vector_stats.ram.management_ram_bytes);
-    REPLY_KVINT("memtable_bytes", resources.vector.memtable_bytes);
-    REPLY_KVINT("storage_bytes", resources.vector.storage_bytes);
-    REPLY_MAP_END;
-    REPLY_MAP_END;
-  }
   REPLY_KVNUM("total_index_memory_sz_mb", total_memory / (float)0x100000);
   REPLY_KVNUM("geoshapes_sz_mb", geoshapes_size / (float)0x100000);
   REPLY_KVNUM("records_per_doc_avg",
@@ -422,6 +378,15 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
 
   Cursors_RenderStats(&g_CursorsList, &g_CursorsListCoord, sp, reply);
 
+  CachedIndexMetrics resources = {0};
+  if (isDisk) {
+    resources = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
+  }
+  SparseVectorIndexStats sparse_stats = {0};
+  if (sp->flags & Index_HasSparseVec) {
+    sparse_stats = IndexSpec_GetSparseVectorIndexesStats(sp);
+  }
+
   // Unlock spec
   IndexSpec_Unlock(sctx->spec);
 
@@ -453,6 +418,50 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     FieldSpecInfo_Clear(&info);
   }
   REPLY_ARRAY_END; // >Field statistics
+
+  // Only indexes with a sparse field report it, so FT.INFO of every other index is unchanged
+  // while the feature is unstable (SPARSE_VECTOR_UNSTABLE_ERR). Already counted in
+  // `inverted_sz_mb`: sparse posting lists are inverted indexes.
+  if (sp->flags & Index_HasSparseVec) {
+    REPLY_KVNUM("sparse_vector_index_sz_mb",
+                sparse_stats.memory / (float)0x100000);
+  }
+  if (isDisk) {
+    TextResourceMetrics text = resources.text;
+    REPLY_KVMAP("column_families");
+    REPLY_KVMAP("text");
+    REPLY_KVINT("memtable_bytes", text.memtable_bytes);
+    REPLY_KVINT("storage_bytes", text.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("doc_table");
+    REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("missing");
+    REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("tag");
+    REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("numeric");
+    REPLY_KVINT("memtable_bytes", resources.numeric.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.numeric.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("geo");
+    REPLY_KVINT("memtable_bytes", resources.geo.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.geo.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("vector");
+    REPLY_KVINT("frontend_ram_bytes", vector_stats.ram.frontend_ram_bytes);
+    REPLY_KVINT("backend_ram_bytes", vector_stats.ram.backend_ram_bytes);
+    REPLY_KVINT("management_ram_bytes", vector_stats.ram.management_ram_bytes);
+    REPLY_KVINT("memtable_bytes", resources.vector.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.vector.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_MAP_END;
+  }
 
   RedisModule_Reply_MapEnd(reply); // top
 }
