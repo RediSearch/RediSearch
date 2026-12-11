@@ -26,6 +26,7 @@ members = [
     "numeric_filter",
     "numeric_filter_bencher",
     "numeric_range_tree",
+    "offset_vector_bencher",
     "phonetic_manager",
     "phonetic_manager_bencher",
     "sparse_vector_index",
