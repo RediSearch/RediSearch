@@ -16,6 +16,7 @@ use rqe_core::DocId;
 use rqe_iterators::{
     Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap,
     c2rust::CRQEIterator,
+    interop::{RQEIteratorWrapper, patch_vtable},
     score_bound::{BoundComposition, MinCompetitiveScore},
     union_opaque::build_union,
 };
@@ -132,6 +133,39 @@ fn composites_fold_their_childrens_list_bounds_as_their_composition_does() {
             case.name
         );
     }
+}
+
+/// A C header may leave `MaxScore` NULL, as zero-initialised headers do; its list bound is then
+/// unknown, so a union over it keeps every document that child yields.
+#[test]
+fn a_c_header_without_the_list_bound_callback_reports_none() {
+    let c_leaf_without_list_bound = |leaf: Blocked<'static>| {
+        let ptr = RQEIteratorWrapper::boxed_new(leaf);
+        // SAFETY: `ptr` was just produced by a wrapper constructor and is not aliased.
+        unsafe { patch_vtable(ptr, |h| h.MaxScore = None) };
+        // SAFETY: `boxed_new` returns a uniquely-owned header with every required callback
+        // set, and `MaxScore` is optional.
+        unsafe { CRQEIterator::new(ptr) }
+    };
+    let strong = || leaf(vec![Block::uniform(1..=4, 3.0)]).0;
+    assert_eq!(
+        c_leaf_without_list_bound(strong()).max_score(),
+        f64::INFINITY
+    );
+
+    let children = || {
+        let weak = CRQEIterator::from_rust_leaf(leaf(vec![Block::uniform(5..=8, 1.0)]).0);
+        vec![c_leaf_without_list_bound(strong()), weak]
+    };
+    let theta = min_competitive(2.0);
+    assert_eq!(
+        drain_above(&mut UnionFullFlat::new(children()), theta),
+        ids(1..=4)
+    );
+    assert_eq!(
+        drain_above(&mut UnionFullHeap::new(children()), theta),
+        ids(1..=4)
+    );
 }
 
 #[test]

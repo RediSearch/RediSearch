@@ -115,8 +115,8 @@ pub trait IndexReader<'index> {
     /// Upper bound on the final score of the record last read and of every one the reader can
     /// still return, or [`f64::INFINITY`] when unknown.
     ///
-    /// Holds whether or not the reader is positioned, never rises while the reader lives, and
-    /// must not cost I/O.
+    /// Holds whether or not the reader is positioned, never rises until the reader is rewound,
+    /// and must not cost I/O.
     fn max_score(&self) -> f64 {
         f64::INFINITY
     }
