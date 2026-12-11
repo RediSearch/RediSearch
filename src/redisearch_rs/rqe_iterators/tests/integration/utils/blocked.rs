@@ -383,6 +383,7 @@ const _: () = {
     assert!(offset_of!(A, positions) == offset_of!(S, positions));
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, log) == offset_of!(S, log));
+    assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
 
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());

@@ -349,7 +349,8 @@ enum PivotStep {
 }
 
 /// Chooses where `union`, searching from `start`, moves next, Block-Max WAND style, from its
-/// children's block bounds alone.
+/// children's block bounds and, where those don't reach, their
+/// [`max_score`](RQEIterator::max_score)s.
 ///
 /// A child can first match at its `from`: its position, or `start` when it stands earlier (a
 /// quick-exit union returns on the first child that matches, leaving the others behind or not
@@ -477,7 +478,7 @@ where
 /// While some of its children cannot reach the threshold even together ([`MaxScoreLanes`]), it
 /// takes MaxScore steps ([`max_score_walk`]): only the others propose candidates, and the weak
 /// children are moved onto a candidate only while it can still reach the threshold. Otherwise
-/// it chooses a pivot from its children's block bounds before each move ([`pivot_step`]) and
+/// it chooses a pivot from its children's bounds before each move ([`pivot_step`]) and
 /// skips straight to it, so the children behind the pivot jump over documents that cannot reach
 /// the threshold without reading them. A document it lands on whose own bound cannot reach the
 /// threshold is dropped.
