@@ -12,7 +12,9 @@
 //! [`resume`](crate::RQESuspendedIterator::resume), which transitions a `Vec` of children in
 //! place and re-narrows an aggregate that borrows from them.
 
-use std::{cell::Cell, marker::PhantomData, ops::ControlFlow};
+use std::{
+    cell::Cell, cmp::Reverse, collections::BinaryHeap, marker::PhantomData, ops::ControlFlow,
+};
 
 use index_result::{RSIndexResult, RawBorrowedAggregateResult};
 use ref_mode::Suspended;
@@ -826,6 +828,69 @@ struct MaxScoreScratch {
     behind: Vec<usize>,
     /// `unprobed[k]`: the fold of the bounds of `behind[k..]` on the candidate.
     unprobed: Vec<BoundFold>,
+    /// Where the live children stand, in order, for [`essential_candidate`]'s pivot.
+    positions: Positions,
+}
+
+/// The positions of a union's live children while a [`max_score_walk`] moves them on their own,
+/// so its pivot visits them in order without rescanning every child per position.
+///
+/// The union's own order, if it keeps one, is stale until
+/// [`children_moved`](PivotingUnion::children_moved). This one takes in each move as it happens,
+/// by a fresh entry for the child; the entry it had is dropped once it comes up stale.
+#[derive(Default)]
+struct Positions {
+    /// `(position, slot)`, including stale entries of children that moved since.
+    heap: BinaryHeap<Reverse<(DocId, usize)>>,
+    /// The entries a visit took off the heap, to put back.
+    visited: Vec<(DocId, usize)>,
+}
+
+impl Positions {
+    /// Takes the positions of the live children of `union`.
+    fn build<'index, U: PivotingUnion<'index>>(&mut self, union: &U) {
+        let mut entries = std::mem::take(&mut self.heap).into_vec();
+        entries.clear();
+        entries.extend(
+            (0..union.child_slots())
+                .filter(|&slot| !union.child(slot).at_eof())
+                .map(|slot| Reverse((union.child(slot).last_doc_id(), slot))),
+        );
+        self.heap = BinaryHeap::from(entries);
+    }
+
+    /// Takes in a move of the child of `union` in `slot`.
+    fn moved<'index, U: PivotingUnion<'index>>(&mut self, union: &U, slot: usize) {
+        let child = union.child(slot);
+        if !child.at_eof() {
+            self.heap.push(Reverse((child.last_doc_id(), slot)));
+        }
+    }
+
+    /// Calls `visit` on the live children of `union` in order of position, as
+    /// [`PivotingUnion::visit_live_children_in_order`] does, until it breaks.
+    fn visit_in_order<'index, U: PivotingUnion<'index>>(
+        &mut self,
+        union: &U,
+        visit: &mut dyn FnMut(&U::Child) -> ControlFlow<()>,
+    ) {
+        self.visited.clear();
+        while let Some(Reverse((at, slot))) = self.heap.pop() {
+            let child = union.child(slot);
+            // Equal entries pop one after the other, so a repeated one is the one just visited.
+            if child.at_eof()
+                || child.last_doc_id() != at
+                || self.visited.last() == Some(&(at, slot))
+            {
+                continue;
+            }
+            self.visited.push((at, slot));
+            if visit(child).is_break() {
+                break;
+            }
+        }
+        self.heap.extend(self.visited.drain(..).map(Reverse));
+    }
 }
 
 /// Finds the next document after where `union` stands that may reach `min_competitive_score`,
@@ -867,7 +932,15 @@ where
     let Some(start) = union.last_doc_id().checked_add(1) else {
         return Ok(None);
     };
-    let mut next = essential_candidate(union, lanes, weak, start, min_competitive_score)?;
+    scratch.positions.build(union);
+    let mut next = essential_candidate(
+        union,
+        lanes,
+        weak,
+        &mut scratch.positions,
+        start,
+        min_competitive_score,
+    )?;
     loop {
         // Polled only after a move, so a stopped call has always moved some child on, and the
         // next one starts past every candidate this one rejected.
@@ -924,10 +997,12 @@ where
         while kept && k < scratch.behind.len() {
             let i = scratch.behind[k];
             let threshold = lanes.threshold(i, composition, weight, min_competitive_score);
-            let child = union.child_mut(lanes.lanes[i].slot);
+            let slot = lanes.lanes[i].slot;
+            let child = union.child_mut(slot);
             if move_child(child, candidate, threshold)? == Some(candidate) {
                 known.add(child.current_max_score());
             }
+            scratch.positions.moved(union, slot);
             k += 1;
             kept = reaches(known, scratch.unprobed[k]);
         }
@@ -935,7 +1010,14 @@ where
             return Ok(Some(candidate));
         }
         next = match candidate.checked_add(1) {
-            Some(past) => essential_candidate(union, lanes, weak, past, min_competitive_score)?,
+            Some(past) => essential_candidate(
+                union,
+                lanes,
+                weak,
+                &mut scratch.positions,
+                past,
+                min_competitive_score,
+            )?,
             None => None,
         };
     }
@@ -952,6 +1034,7 @@ fn essential_candidate<'index, U>(
     union: &mut U,
     lanes: &MaxScoreLanes,
     weak: usize,
+    positions: &mut Positions,
     start: DocId,
     min_competitive_score: MinCompetitiveScore,
 ) -> Result<Option<DocId>, RQEIteratorError>
@@ -963,14 +1046,7 @@ where
     let step = {
         let union = &*union;
         pivot_over(composition, weight, start, min_competitive_score, |visit| {
-            visit_in_order_by_rescan(
-                || {
-                    (0..union.child_slots())
-                        .map(|slot| union.child(slot))
-                        .filter(|child| !child.at_eof())
-                },
-                visit,
-            );
+            positions.visit_in_order(union, visit);
         })
     };
     let target = match step {
@@ -984,9 +1060,12 @@ where
             continue;
         }
         let threshold = lanes.threshold(i, composition, weight, min_competitive_score);
-        let child = union.child_mut(lanes.lanes[i].slot);
+        let slot = lanes.lanes[i].slot;
+        let child = union.child_mut(slot);
         let at = if child.last_doc_id() < target {
-            match move_child(child, target, threshold)? {
+            let moved = move_child(child, target, threshold)?;
+            positions.moved(union, slot);
+            match moved {
                 Some(at) => at,
                 None => continue,
             }
