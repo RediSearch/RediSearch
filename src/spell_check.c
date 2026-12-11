@@ -28,9 +28,21 @@
 #include "trie/trie_node.h"
 #include "util/arr/arr.h"
 
+#define SPELL_CHECK_MIN_TERM_LEN 3
+
 /** Forward declaration **/
 static bool SpellCheck_IsTermExistsInTrie(Trie *t, const char *term, size_t len, double *outScore);
 
+/** Return the number of UTF-8 characters **/
+static size_t SpellCheck_CharLen(const char *s,size_t len) {
+  size_t cnt = 0;
+  for(size_t i = 0;i < len; i++) {
+    if(((unsigned char)s[i] & 0xC0) != 0x80) {
+      cnt++;
+    }
+  }
+  return cnt;
+}
 
 int SpellCheckCandidate_Compare(const void *val1, const void *val2) {
   const SpellCheckCandidate **a = (const SpellCheckCandidate **)val1;
@@ -264,6 +276,12 @@ static bool SpellCheck_ReplyTermCandidates(SpellCheckCtx *scCtx, char *term, siz
       RedisModule_Reply_ArrayEnd(reply);
     }
     return true;
+  }
+
+  // Terms shorter than SPELL_CHECK_MIN_TERM_LEN chars are never treated as
+  // misspelled, so no candidates arre looked up or returned for them.
+  if(SpellCheck_CharLen(term,len) < SPELL_CHECK_MIN_TERM_LEN) {
+    return false;
   }
 
   // searching the term on the exclude list, if its there we just return false
