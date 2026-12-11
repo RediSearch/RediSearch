@@ -61,14 +61,23 @@ struct Posting {
     visited: Cell<u64>,
 }
 
-/// A term to generate: how many documents it matches, from which id range, and its highest
-/// score. Most of its documents score low and one in twenty scores high, as term frequency does.
+/// Which of a [`Term`]'s documents score high; the rest score low.
+#[derive(Clone, Copy)]
+enum Spread {
+    /// One document in twenty, as term frequency does.
+    Bursty,
+    /// Every document of one block in fifty, as a term concentrated in runs of documents does.
+    HotBlocks,
+}
+
+/// A term to generate: how many documents it matches, from which id range, and its scores.
 #[derive(Clone, Copy)]
 struct Term {
     df: u64,
     /// The highest score the term gives a document, and its list bound.
     idf: f64,
     ids: (DocId, DocId),
+    spread: Spread,
 }
 
 impl Term {
@@ -77,11 +86,17 @@ impl Term {
             df,
             idf,
             ids: (1, NUM_DOCS),
+            spread: Spread::Bursty,
         }
     }
 
     const fn in_ids(mut self, first: DocId, last: DocId) -> Self {
         self.ids = (first, last);
+        self
+    }
+
+    const fn hot_blocks(mut self) -> Self {
+        self.spread = Spread::HotBlocks;
         self
     }
 
@@ -91,8 +106,12 @@ impl Term {
         let ids: Vec<DocId> = (first..=last).filter(|_| rng.random_bool(p)).collect();
         let steps = (self.idf / SCORE_STEP) as u32;
         let scores: Vec<f64> = (0..ids.len())
-            .map(|_| {
-                let fraction = if rng.random_bool(0.05) {
+            .map(|i| {
+                let hot = match self.spread {
+                    Spread::Bursty => rng.random_bool(0.05),
+                    Spread::HotBlocks => (i / BLOCK_SIZE).is_multiple_of(50),
+                };
+                let fraction = if hot {
                     rng.random_range(0.5..=1.0)
                 } else {
                     rng.random_range(0.1..=0.4)
@@ -497,6 +516,54 @@ fn scenarios() -> Vec<Scenario> {
                     })
                     .collect(),
             ),
+        },
+        // Favourable: one strong term among many weak ones. The weak children together cannot
+        // reach the threshold, so MaxScore rejects a strong document scoring too low without
+        // moving them, where Block-Max WAND moves every one onto it first.
+        Scenario {
+            name: "favourable/or_one_strong_many_weak",
+            k: 10,
+            query: Query::Or(terms(
+                rng,
+                &[
+                    Term::new(20_000, 6.0),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                    Term::new(200_000, 0.5),
+                ],
+            )),
+        },
+        // Favourable: terms whose high scores sit in a few blocks. Each child reads with the
+        // threshold less what the other can add, so it skips its low blocks itself.
+        Scenario {
+            name: "favourable/and_hot_blocks",
+            k: 10,
+            query: Query::And(terms(
+                rng,
+                &[
+                    Term::new(400_000, 1.5).hot_blocks(),
+                    Term::new(400_000, 1.5).hot_blocks(),
+                ],
+            )),
+        },
+        // Favourable: an intersection that cannot reach the threshold on its own, under a union
+        // with a strong term. MaxScore moves it only onto a strong document that could still
+        // reach the threshold with it.
+        Scenario {
+            name: "favourable/or_nested_weak_and",
+            k: 10,
+            query: Query::Or(vec![
+                Query::Term(Term::new(5_000, 6.0).generate(rng)),
+                Query::And(terms(
+                    rng,
+                    &[Term::new(300_000, 1.0), Term::new(300_000, 1.0)],
+                )),
+            ]),
         },
     ]
 }
