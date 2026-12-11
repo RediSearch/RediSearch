@@ -117,8 +117,7 @@ fn thresholded_run(
     k: usize,
     scores: &BTreeMap<DocId, f64>,
 ) -> Run {
-    let mut logs = Vec::new();
-    let mut it = tree.build_with(&mut logs, composition);
+    let mut it = tree.build_with(&mut Vec::new(), composition);
     let mut heap = TopK::new(k);
     let mut accepted = Vec::new();
     let mut previous: DocId = 0;
@@ -159,14 +158,6 @@ fn thresholded_run(
         previous = doc;
     }
     assert!(it.read().expect("read failed").is_none(), "EOF is terminal");
-    let thresholded = logs
-        .iter()
-        .filter(|log| log.borrow().thresholded_reads > 0)
-        .count();
-    assert!(
-        thresholded <= usize::from(matches!(tree, Tree::Leaf(_))),
-        "only the root may receive the threshold",
-    );
     Run {
         accepted,
         top: heap.sorted(),

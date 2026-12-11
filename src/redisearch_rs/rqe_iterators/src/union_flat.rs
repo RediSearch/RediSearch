@@ -152,6 +152,15 @@ pub struct RawUnionFlat<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     ///
     /// [`ListBoundCache`]: crate::composite::ListBoundCache
     list_bound: crate::composite::ListBoundCache,
+    /// Its children split for MaxScore; see [`MaxScoreLanes`].
+    ///
+    /// [`MaxScoreLanes`]: crate::composite::MaxScoreLanes
+    max_score_lanes: crate::composite::MaxScoreLanes,
+    /// Whether a stopped MaxScore walk may have moved the children backing the document the
+    /// union still stands on past it; see [`PivotingUnion::mark_children_ahead`].
+    ///
+    /// [`PivotingUnion::mark_children_ahead`]: crate::composite::PivotingUnion::mark_children_ahead
+    children_ahead: bool,
 }
 
 /// Alias for an [`Active`] [`RawUnionFlat`] — the only instantiation with an
@@ -180,6 +189,8 @@ const _: () = {
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
     assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
+    assert!(offset_of!(A, max_score_lanes) == offset_of!(S, max_score_lanes));
+    assert!(offset_of!(A, children_ahead) == offset_of!(S, children_ahead));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -251,6 +262,8 @@ where
                 result: RSIndexResult::build_union(0).build(),
                 bound_composition: BoundComposition::Conservative,
                 list_bound: Default::default(),
+                max_score_lanes: Default::default(),
+                children_ahead: false,
             };
         }
 
@@ -262,6 +275,8 @@ where
             result: RSIndexResult::build_union(num_children).build(),
             bound_composition: BoundComposition::Conservative,
             list_bound: Default::default(),
+            max_score_lanes: Default::default(),
+            children_ahead: false,
         }
     }
 
@@ -894,6 +909,8 @@ where
 
         self.num_active = self.children.len();
         self.list_bound.clear();
+        self.max_score_lanes.clear();
+        self.children_ahead = false;
         self.is_eof = self.children.is_empty();
         self.result.reset_aggregate();
         self.children.iter_mut().for_each(|c| c.rewind());
@@ -942,7 +959,9 @@ where
             self.children
                 .iter()
                 .map(|child| &child.inner)
-                .filter(|child| child.last_doc_id() == doc_id),
+                // A child that ran out may still stand on the document (see
+                // `RQEIterator::skip_to_with_threshold`) without matching it.
+                .filter(|child| !child.at_eof() && child.last_doc_id() == doc_id),
             self.result.weight,
             self.bound_composition,
         )
@@ -1009,6 +1028,61 @@ where
 
     fn finish(&mut self) {
         self.is_eof = true;
+    }
+
+    const STABLE_SLOTS: bool = false;
+
+    fn live_count(&self) -> usize {
+        self.num_active
+    }
+
+    fn max_score_lanes(&mut self) -> &mut crate::composite::MaxScoreLanes {
+        &mut self.max_score_lanes
+    }
+
+    fn child_slots(&self) -> usize {
+        self.num_active
+    }
+
+    fn child(&self, slot: usize) -> &I {
+        &self.children[slot].inner
+    }
+
+    fn child_rank(&self, slot: usize) -> usize {
+        self.children[slot].original_index
+    }
+
+    fn child_mut(&mut self, slot: usize) -> &mut I {
+        &mut self.children[slot].inner
+    }
+
+    /// Swap-removes every child at its end out of the active prefix, which reorders the slots.
+    fn children_moved(&mut self) {
+        let mut slot = 0;
+        while slot < self.num_active {
+            if self.children[slot].at_eof() {
+                self.swap_remove_child(slot);
+            } else {
+                slot += 1;
+            }
+        }
+    }
+
+    fn mark_children_ahead(&mut self) {
+        self.children_ahead = true;
+    }
+
+    fn settle_on(&mut self, doc_id: DocId) {
+        self.children_ahead = false;
+        if QUICK_EXIT {
+            let backer = self.children[..self.num_active]
+                .iter()
+                .position(|child| child.last_doc_id() == doc_id)
+                .expect("a child stands on the document");
+            self.quick_set_from_child(backer);
+        } else {
+            self.build_aggregate_result(doc_id);
+        }
     }
 }
 
@@ -1204,6 +1278,7 @@ where
         // Aborted children shrank the vec; the active region cannot outgrow it.
         active.num_active = active.num_active.min(active.children.len());
         active.list_bound.clear();
+        active.max_score_lanes.clear();
 
         // A spent union stays spent whatever its children report. Its aborted
         // children stay gone after a `rewind`. Pinned by
@@ -1226,16 +1301,20 @@ where
             // unbacked one aborts rather than describe nothing. Only a child
             // breaking `Unchanged`'s promise to hold its position can get here.
             let rebuilt = rebuilt.expect("the aggregate is rebuilt whenever no child changed");
-            debug_assert_ne!(
-                rebuilt,
-                RebuildOutcome::Unbacked,
+            if rebuilt != RebuildOutcome::Unbacked {
+                return Ok(ResumeOutcome::Ok(active));
+            }
+            // A stopped MaxScore walk may have moved the children past the document the union
+            // stands on: settle forward, as when a child moved on resume.
+            debug_assert!(
+                active.children_ahead,
                 "a union whose children all resumed unchanged cannot lose its aggregate",
             );
-            if rebuilt == RebuildOutcome::Unbacked {
+            if !active.children_ahead {
                 return Ok(ResumeOutcome::Aborted);
             }
-            return Ok(ResumeOutcome::Ok(active));
         }
+        active.children_ahead = false;
 
         // Compaction over an aborted child moved survivors between the active region and
         // the parked tail, so re-admit all of them; the settle re-parks the exhausted ones.
@@ -1272,6 +1351,8 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             result: self.result,
             bound_composition: self.bound_composition,
             list_bound: Default::default(),
+            max_score_lanes: Default::default(),
+            children_ahead: false,
         }
     }
 }

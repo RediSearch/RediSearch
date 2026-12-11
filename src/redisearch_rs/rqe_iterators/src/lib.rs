@@ -377,24 +377,65 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// [report bounds](Self::reports_score_bounds), which is never given a threshold; one that
     /// does must override this.
     ///
-    /// The caller passes the threshold its own score is measured against, so a composite must not
-    /// hand it to its children, whose scores are only part of its own: [`Intersection`] and
-    /// [`Union`] read their children with plain [`read`](Self::read) and
-    /// [`skip_to`](Self::skip_to), and skip documents their children's
-    /// [`current_block_bound`](Self::current_block_bound)s show cannot reach the threshold: the
-    /// intersection whole windows, the union up to a Block-Max WAND pivot.
-    /// [`skip_to`](Self::skip_to) has no thresholded form.
+    /// The caller passes the threshold its own score is measured against. A composite hands each
+    /// child the residual: the score that child must reach for the composite to reach the
+    /// threshold, whatever its other children add. [`Union`] also skips documents its children's
+    /// bounds show cannot reach the threshold, by a Block-Max WAND pivot or, once some children
+    /// cannot reach it on their own, by MaxScore; [`Intersection`] by whole windows of blocks.
     ///
     /// One call can pass over many documents between the caller's own deadline checks, so an
     /// implementation that loops calls [`TimeoutContext::check_timeout`] on `timeout` once per
     /// step and returns its [`RQEIteratorError::Stopped`]. It stops between steps, so a later
-    /// call resumes where it stood.
+    /// call resumes where it stood. A composite moves its children with a `timeout` that never
+    /// fires and polls its own between their moves: a child stopped halfway through a move holds
+    /// a result that no longer matches its position.
+    ///
+    /// Every document passed over stays dropped for the rest of the query: a later move,
+    /// thresholded or not, may resume past it, since the query's threshold only rises.
     fn read_with_threshold(
         &mut self,
         _min_competitive_score: score_bound::MinCompetitiveScore,
         _timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         self.read()
+    }
+
+    /// [`skip_to`](Self::skip_to), except that the iterator may move past documents whose
+    /// [`current_max_score`](Self::current_max_score) is below `min_competitive_score`, as
+    /// [`read_with_threshold`](Self::read_with_threshold) does, `doc_id` included. Reports
+    /// [`SkipToOutcome::Found`] only when it lands on `doc_id`.
+    ///
+    /// The default skips to `doc_id` and, when the document it lands on cannot reach the
+    /// threshold, reads on with [`read_with_threshold`](Self::read_with_threshold): correct for
+    /// every iterator, and as cheap as a dedicated form for one that cannot skip by bound
+    /// further than a thresholded read does.
+    ///
+    /// Unlike [`skip_to`](Self::skip_to), a call that carries no result may leave
+    /// [`last_doc_id`](Self::last_doc_id) on `doc_id`: the default lands there and then reads
+    /// past the end, or stops. After `Ok(None)` only [`at_eof`](Self::at_eof) is promised, so a
+    /// caller that pairs a child's position with its result checks `at_eof` first.
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        let found = match self.skip_to(doc_id)? {
+            None => return Ok(None),
+            Some(outcome) => matches!(outcome, SkipToOutcome::Found(_)),
+        };
+        if score_bound::can_drop(self.current_max_score(), min_competitive_score) {
+            return Ok(self
+                .read_with_threshold(min_competitive_score, timeout)?
+                .map(SkipToOutcome::NotFound));
+        }
+        Ok(self.current().map(|result| {
+            if found {
+                SkipToOutcome::Found(result)
+            } else {
+                SkipToOutcome::NotFound(result)
+            }
+        }))
     }
 }
 

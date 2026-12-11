@@ -419,6 +419,21 @@ where
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         delegate_variant_ref_mut!(self, read_with_threshold, min_competitive_score, timeout)
     }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        delegate_variant_ref_mut!(
+            self,
+            skip_to_with_threshold,
+            doc_id,
+            min_competitive_score,
+            timeout
+        )
+    }
 }
 
 impl<'query, Rf: Ref, I> ProfilePrint for RawUnionOpaque<'query, Rf, I>
