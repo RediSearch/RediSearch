@@ -224,7 +224,7 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
       return false;
     }
     bool visible;
-    if (tryCachedCount(self, docId, &visible)) {
+    if (self->cachedCount && tryCachedCount(self, docId, &visible)) {
       *dmd = NULL;
       return visible;
     }
@@ -284,7 +284,7 @@ static bool countNeedsKey(const RPQueryIterator *self) {
 }
 
 static bool tryCachedCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
-  if (!self->cachedCount || countNeedsKey(self) ||
+  if (countNeedsKey(self) ||
       !SearchDisk_GetCachedVisibility(self->sctx, docId, visible)) {
     return false;
   }
@@ -336,7 +336,7 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     }
 
     bool visible;
-    if (tryCachedCount(self, docId, &visible)) {
+    if (self->cachedCount && tryCachedCount(self, docId, &visible)) {
       if (visible) {
         *cachedId = docId;
         break;
@@ -648,8 +648,9 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
 
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
     t_docId cachedId = 0;
-    const bool hasReady = self->async.readyResultsIndex < array_len(self->async.readyResults);
-    if (!self->cachedCount || !hasReady) {
+    const bool hasReady = self->cachedCount &&
+                          self->async.readyResultsIndex < array_len(self->async.readyResults);
+    if (!hasReady) {
       int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &cachedId);
       if (refillResult == RS_RESULT_STOPPED) {
         return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
