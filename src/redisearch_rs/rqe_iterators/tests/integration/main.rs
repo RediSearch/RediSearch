@@ -25,6 +25,7 @@ mod profile;
 #[cfg(not(miri))]
 mod profile_print;
 mod score_bound;
+mod score_bound_composition;
 mod score_bound_deadline;
 mod score_bound_reader;
 mod score_bound_topk;

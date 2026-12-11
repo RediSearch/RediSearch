@@ -56,7 +56,14 @@ pub(crate) fn eval<'index>(
         })
         .collect();
 
-    let iter = build_union(children, quick_exit, min_union_iter_heap, node_type, weight);
+    let iter = build_union(
+        children,
+        quick_exit,
+        min_union_iter_heap,
+        node_type,
+        weight,
+        crate::bound_composition(ctx, config),
+    );
 
     Evaluated::RustCompound(iter)
 }
