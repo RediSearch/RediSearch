@@ -13,14 +13,18 @@
 
 extern "C" {
 #include "info/info_redis/info_redis.h"
+#include "info/field_spec_info.h"
 #include "search_disk.h"
+#include "tag_index.h"
 extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <map>
@@ -137,7 +141,7 @@ class InfoSectionsTest : public ::testing::Test {
     };
     api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
       ++cachedCollections;
-      return CachedIndexMetrics{4321, 55, 9, {0, 0}};
+      return CachedIndexMetrics{4321, 123, 55, 9, {0, 0}};
     };
     api.metrics.stopMetrics = [](RedisSearchDisk *) {};
     api.metrics.activateTarget = [](RedisSearchDiskIndexSpec *) {};
@@ -363,3 +367,85 @@ TEST_F(InfoSectionsTest, RegistrationFailureIsReported) {
 }
 
 }  // namespace
+
+TEST_F(InfoSectionsTest, DiskResourceTotalsUseIndependentMaxima) {
+  std::array args = {"SCHEMA", "title", "TEXT", "category", "TAG", "embedding", "VECTOR",
+                     "FLAT",   "6",     "TYPE", "FLOAT32",  "DIM", "4",         "DISTANCE_METRIC",
+                     "L2"};
+  QueryError err = QueryError_Default();
+  StrongRef other{};
+  {
+    // These specs use opaque disk identities, not real storage opened by the parser.
+    Restore<bool> restoreFlex{isFlex};
+    isFlex = false;
+    other = IndexSpec_ParseC(nullptr, "info_resources_other", args.data(), args.size(), &err);
+  }
+  auto *otherSpec = static_cast<IndexSpec *>(StrongRef_Get(other));
+  ASSERT_NE(otherSpec, nullptr);
+  Spec_AddToDict(other.rm);
+  auto removeOther = [other](IndexSpec *sp) {
+    sp->diskSpec = nullptr;
+    Indexes_RemoveSpecFromGlobals(other, false);
+  };
+  std::unique_ptr<IndexSpec, decltype(removeOther)> otherCleanup(otherSpec, removeOther);
+  IndexSpec_AddTerm(spec, "alpha", 5);
+  IndexSpec_AddTerm(otherSpec, "beta", 4);
+  auto *tagIndex = TagIndex_Ensure(&otherSpec->fields[1], nullptr, false);
+  ASSERT_NE(tagIndex, nullptr);
+  std::array<const char *, 1> tags = {"review"};
+  IndexStats stats{};
+  TagIndexIndexCtx tagContext = {nullptr, tags.data(), tags.size(), 1, false, &stats};
+  ASSERT_TRUE(TagIndex_Index(nullptr, tagIndex, &tagContext));
+  auto *vectorIndex = openVectorIndex(RSDummyContext, &otherSpec->fields[2], CREATE_INDEX);
+  ASSERT_NE(vectorIndex, nullptr);
+  std::array<float, 4> vector = {1, 2, 3, 4};
+  ASSERT_EQ(VecSimIndex_AddVector(vectorIndex, vector.data(), 1), 1);
+  otherSpec->diskSpec = static_cast<RedisSearchDiskIndexSpec *>(static_cast<void *>(otherSpec));
+  constexpr uint64_t firstPhysicalRam = 1'000'000;
+  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *index) {
+    const auto *sp = static_cast<const IndexSpec *>(static_cast<const void *>(index));
+    CachedIndexMetrics result{};
+    bool first = strcmp(HiddenString_GetUnsafe(sp->specName, nullptr), "info_sections") == 0;
+    result.ram_usage_bytes = first ? firstPhysicalRam : 20;
+    result.disk_usage = first ? 10 : 90;
+    return result;
+  };
+  uint64_t metadata = IndexSpec_collect_text_overhead(spec);
+  uint64_t otherMetadata = IndexSpec_collect_text_overhead(otherSpec);
+  uint64_t tagMetadata = IndexSpec_collect_tags_overhead(otherSpec);
+  uint64_t vectorRam = IndexSpec_VectorIndexesSize(otherSpec);
+  ASSERT_GT(metadata, 0u);
+  ASSERT_GT(otherMetadata, 0u);
+  ASSERT_GT(tagMetadata, 0u);
+  ASSERT_GT(vectorRam, 0u);
+  uint64_t firstRam = firstPhysicalRam + metadata;
+  uint64_t otherRam = 20 + otherMetadata + tagMetadata + vectorRam;
+  ASSERT_GT(firstRam, otherRam);
+  auto info = run({"memory"});
+  EXPECT_EQ(std::stoull(info.fields.at("indexes_ram_bytes")), firstRam + otherRam);
+  EXPECT_EQ(std::stoull(info.fields.at("largest_index_ram_bytes")), firstRam);
+  EXPECT_EQ(info.fields.at("largest_index_storage_bytes"), "90");
+  otherCleanup.reset();
+  info = run({"memory"});
+  EXPECT_EQ(std::stoull(info.fields.at("indexes_ram_bytes")), firstRam);
+  EXPECT_EQ(info.fields.at("largest_index_storage_bytes"), "10");
+}
+
+TEST_F(InfoSectionsTest, RamModeOmitsDiskResourceTotals) {
+  spec->diskSpec = nullptr;
+  isFlex = false;
+  auto info = run({"memory"});
+  EXPECT_EQ(info.fields.count("indexes_ram_bytes"), 0u);
+  EXPECT_EQ(info.fields.count("largest_index_ram_bytes"), 0u);
+  EXPECT_EQ(info.fields.count("largest_index_storage_bytes"), 0u);
+}
+
+TEST_F(InfoSectionsTest, EmptyDiskResourceTotalsAreZero) {
+  spec->diskSpec = nullptr;
+  Indexes_RemoveSpecFromGlobals(ref, false);
+  spec = nullptr;
+  auto info = run({"memory"});
+  EXPECT_EQ(info.fields.at("indexes_ram_bytes"), "0");
+  EXPECT_EQ(info.fields.at("largest_index_ram_bytes"), "0");
+  EXPECT_EQ(info.fields.at("largest_index_storage_bytes"), "0");
+}
