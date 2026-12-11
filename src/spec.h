@@ -949,7 +949,9 @@ char *IndexSpec_FormatObfuscatedName(const HiddenString *specName);
 
 void CleanPool_ThreadPoolStart();
 void CleanPool_ThreadPoolDestroy();
-// Queue high-priority background work, ahead of queued low-priority jobs. Returns 0 on success.
+// Queue high-priority background work, ahead of queued low-priority jobs. Returns 0 on success,
+// and nonzero if the work was not queued: no pool is running (before start, after destroy, or in a
+// fork child), or the pool rejected it. The caller must then run the work itself.
 int CleanPool_AddWork(void (*work)(void *), void *arg);
 // Block until every queued clean-pool job has finished.
 void CleanPool_Wait();
