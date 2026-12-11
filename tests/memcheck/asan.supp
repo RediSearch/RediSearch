@@ -3,3 +3,17 @@
 leak:DetectClusterType
 leak:moduleLoadInternalModules
 leak:moduleOnLoad
+
+# macOS allocates a thread's thread-local storage through dyld on first use and
+# frees it only when the thread exits; Redis's background threads never do.
+# dyld ships without symbols, so only its library name can match.
+leak:libdyld.dylib
+
+# The offset iterators come from per-thread pools that a pthread key destructor
+# frees when the thread exits. Worker threads are detached, so the process can
+# reach the leak check before a finished worker has run its destructors.
+leak:RSOffsetVector_Iterate
+leak:_aggregateResult_iterate
+
+# The C library formats numbers with per-thread scratch state, freed the same way.
+leak:vsnprintf

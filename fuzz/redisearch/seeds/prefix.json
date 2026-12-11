@@ -1,0 +1,27 @@
+{
+  "ops": [
+    { "op": { "op": "command", "argv": ["CONFIG", "SET", "search-on-timeout", "fail"] } },
+    { "op": { "op": "create", "index": "i0", "prefix": "d0:", "fields": [
+      { "name": "f0", "type": "text" },
+      { "name": "f1", "type": "text" }
+    ] } },
+    { "op": { "op": "command", "argv": ["HSET", "d0:0", "f0", "hello"] } },
+    { "op": { "op": "command", "argv": ["HSET", "d0:1", "f0", "hell"] } },
+    { "op": { "op": "command", "argv": ["HSET", "d0:2", "f0", "helmet"] } },
+    { "op": { "op": "command", "argv": ["HSET", "d0:3", "f0", "help"] } },
+    { "op": { "op": "command", "argv": ["HSET", "d0:4", "f0", "world", "f1", "helium"] } },
+    { "op": { "op": "settle" } },
+    { "op": { "op": "query", "index": "i0", "query": { "prefix": { "term": "hel" } },
+      "options": { "no_content": true, "limit": [0, 1000] } } },
+    { "op": { "op": "query", "index": "i0", "query": { "prefix": { "field": "f0", "term": "hel" } },
+      "options": { "no_content": true, "limit": [0, 1000] } } },
+    { "op": { "op": "query", "index": "i0", "query": { "prefix": { "term": "wor" } },
+      "options": { "no_content": true, "limit": [0, 1000] } } },
+    { "op": { "op": "query", "index": "i0", "query": { "prefix": { "term": "zzq" } },
+      "options": { "no_content": true, "limit": [0, 1000] } } },
+    { "op": { "op": "command", "argv": ["CONFIG", "SET", "search-max-prefix-expansions", "2"] } },
+    { "op": { "op": "query", "index": "i0", "query": { "prefix": { "term": "hel" } },
+      "options": { "no_content": true, "limit": [0, 1000] } } },
+    { "op": { "op": "command", "argv": ["FT.PROFILE", "i0", "SEARCH", "QUERY", "hel*", "NOCONTENT"] } }
+  ]
+}
