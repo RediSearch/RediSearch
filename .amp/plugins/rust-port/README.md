@@ -80,7 +80,16 @@ and changed-part diff. A claim under an unreviewed plan is refused. Each
    and review still runs. Once admitted, even on reused evidence, its size is the stage's new
    floor, lowered only by later reviews. A waived revision held back by a failed check or finding
    keeps its waiver; a fix in a new revision needs another. A later revision that passes the
-   floor withdraws the refusal from waiving.
+   floor withdraws the refusal from waiving. Any other gate problem the owner or a maintainer
+   accepts, such as a house rule, the scope or a profile gate, an operator waives with
+   **rust-port: Waive claim gates** in the worker's thread. It offers the problems of the last
+   claim the gates refused, worded as reported, one or all of them, and requires the reason and
+   who approved it. Claiming that exact revision again leaves out only those problems: every
+   other gate, check, review and admission rule still runs, and the reviewers and the stage PR
+   are told what was waived and why. A new revision, even a rebase, needs a new waiver. A refused worker
+   reports an approved exception with `port_blocked`; a stopped job's notification names the
+   operator commands that could unblock it. Waivers cover gates only: a failed check other than
+   a benchmark slowdown, CI, and reviewer findings have no waiver.
 2. **Checks**, in cost-ordered groups, one at a time: every check in a group runs and its failures
    are reported together, stopping before the next group if any failed. Bench runs alone, last;
    then every fixed finding's reproduction. A maintainer who accepts a benchmark slowdown, say to
