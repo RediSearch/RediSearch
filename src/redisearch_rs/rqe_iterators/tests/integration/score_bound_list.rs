@@ -180,6 +180,32 @@ fn a_composite_with_a_child_without_a_list_bound_reports_none() {
     );
 }
 
+/// A union asked for its list bound on every thresholded read keeps it rather than asking each
+/// child again, so a drain asks each child a few times, not once per document.
+#[test]
+fn a_union_asks_its_children_for_their_list_bounds_a_few_times_per_drain() {
+    const CHILDREN: DocId = 64;
+    for case in FULL_UNIONS {
+        let (children, logs): (Vec<_>, Vec<_>) = (1..=CHILDREN)
+            .map(|doc| leaf(vec![Block::uniform([doc], 1.0)]))
+            .unzip();
+        let mut it = (case.build)(children);
+        assert_eq!(
+            drain_above(&mut it, min_competitive(0.5)),
+            ids(1..=CHILDREN),
+            "{}",
+            case.name
+        );
+        let most = logs.iter().map(|log| log.borrow().list_bound_reads).max();
+        // Once per halving of the live children, and once per pivot walk that visits it.
+        assert!(
+            most <= Some(16),
+            "{}: a child was asked {most:?} times",
+            case.name
+        );
+    }
+}
+
 #[test]
 fn a_union_drops_the_list_bound_of_a_child_at_its_end() {
     for case in FULL_UNIONS {

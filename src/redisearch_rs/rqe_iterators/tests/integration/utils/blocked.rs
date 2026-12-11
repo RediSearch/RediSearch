@@ -78,6 +78,8 @@ pub(crate) struct BlockedLog {
     /// `None` if the leaf never received one.
     pub(crate) last_threshold: Option<MinCompetitiveScore>,
     pub(crate) skip_tos: usize,
+    /// How many times its [`max_score`](RQEIterator::max_score) was asked for.
+    pub(crate) list_bound_reads: usize,
     /// Every document the leaf positioned on, in order. A document in a block that a skip jumped
     /// over, or that a skip inside a block stepped over, is not visited.
     pub(crate) visited: Vec<DocId>,
@@ -351,6 +353,7 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
     }
 
     fn max_score(&self) -> f64 {
+        self.log.borrow_mut().list_bound_reads += 1;
         self.list_bound
     }
 }

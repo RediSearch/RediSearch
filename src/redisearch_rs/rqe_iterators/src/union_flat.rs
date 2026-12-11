@@ -148,6 +148,10 @@ pub struct RawUnionFlat<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     result: RawIndexResult<'query, Rf>,
     /// How this composite combines its children's bounds; see [`BoundComposition`].
     bound_composition: BoundComposition,
+    /// Its [`max_score`](RQEIterator::max_score); see [`ListBoundCache`].
+    ///
+    /// [`ListBoundCache`]: crate::composite::ListBoundCache
+    list_bound: crate::composite::ListBoundCache,
 }
 
 /// Alias for an [`Active`] [`RawUnionFlat`] — the only instantiation with an
@@ -175,6 +179,7 @@ const _: () = {
     assert!(offset_of!(A, is_eof) == offset_of!(S, is_eof));
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
+    assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -245,6 +250,7 @@ where
                 is_eof: true,
                 result: RSIndexResult::build_union(0).build(),
                 bound_composition: BoundComposition::Conservative,
+                list_bound: Default::default(),
             };
         }
 
@@ -255,6 +261,7 @@ where
             is_eof: false,
             result: RSIndexResult::build_union(num_children).build(),
             bound_composition: BoundComposition::Conservative,
+            list_bound: Default::default(),
         }
     }
 
@@ -886,6 +893,7 @@ where
         self.children.sort_unstable_by_key(|c| c.original_index);
 
         self.num_active = self.children.len();
+        self.list_bound.clear();
         self.is_eof = self.children.is_empty();
         self.result.reset_aggregate();
         self.children.iter_mut().for_each(|c| c.rewind());
@@ -956,12 +964,14 @@ where
 
     fn max_score(&self) -> f64 {
         // A child at its end yields nothing more, so only the live ones bound what is left.
-        crate::composite::combined_list_bound(
-            crate::composite::PivotingUnion::live_children(self),
-            crate::composite::PivotingUnion::score_weight(self),
-            self.bound_composition,
-            crate::composite::Matching::Some,
-        )
+        self.list_bound.get(self.num_active, || {
+            crate::composite::combined_list_bound(
+                crate::composite::PivotingUnion::live_children(self),
+                crate::composite::PivotingUnion::score_weight(self),
+                self.bound_composition,
+                crate::composite::Matching::Some,
+            )
+        })
     }
 
     fn read_with_threshold(
@@ -1193,6 +1203,7 @@ where
             unsafe { Box::from_raw(raw.cast::<UnionFlat<'a, S::Resumed<'a>, QUICK_EXIT>>()) };
         // Aborted children shrank the vec; the active region cannot outgrow it.
         active.num_active = active.num_active.min(active.children.len());
+        active.list_bound.clear();
 
         // A spent union stays spent whatever its children report. Its aborted
         // children stay gone after a `rewind`. Pinned by
@@ -1260,6 +1271,7 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             is_eof: self.is_eof,
             result: self.result,
             bound_composition: self.bound_composition,
+            list_bound: Default::default(),
         }
     }
 }
