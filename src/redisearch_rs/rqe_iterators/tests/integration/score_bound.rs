@@ -12,7 +12,8 @@
 
 use rqe_core::DocId;
 use rqe_iterators::{
-    Intersection, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
+    Intersection, RQEIterator, SkipToOutcome, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap,
+    UnionQuickFlat,
     c2rust::CRQEIterator,
     id_list::IdListSorted,
     interop::RQEIteratorWrapper,
@@ -326,4 +327,70 @@ fn c_threshold_that_cannot_drop_is_a_plain_read() {
     // SAFETY: `raw` is still a valid, uniquely-owned header; this takes ownership to free it.
     let it = unsafe { CRQEIterator::new(raw) };
     assert_eq!(it.last_doc_id(), 5);
+}
+
+/****************************** skip_to_with_threshold ******************************/
+
+/// A leaf over 3 (score 4), 5 (score 1) and 7 (score 4), each in its own block.
+fn spaced_blocks() -> Blocked<'static> {
+    Blocked::new(vec![
+        Block::uniform([3], 4.0),
+        Block::uniform([5], 1.0),
+        Block::uniform([7], 4.0),
+    ])
+}
+
+fn skip_with_threshold<'index>(
+    it: &mut impl RQEIterator<'index>,
+    doc_id: DocId,
+    theta: f64,
+) -> Option<(bool, DocId)> {
+    it.skip_to_with_threshold(doc_id, min_score(theta), &mut NoTimeoutChecker)
+        .expect("skip failed")
+        .map(|outcome| match outcome {
+            SkipToOutcome::Found(r) => (true, r.doc_id),
+            SkipToOutcome::NotFound(r) => (false, r.doc_id),
+        })
+}
+
+#[test]
+fn a_thresholded_skip_onto_a_competitive_document_finds_it() {
+    assert_eq!(
+        skip_with_threshold(&mut spaced_blocks(), 3, 2.0),
+        Some((true, 3))
+    );
+}
+
+#[test]
+fn a_thresholded_skip_onto_a_dropped_document_lands_on_a_later_one() {
+    assert_eq!(
+        skip_with_threshold(&mut spaced_blocks(), 5, 2.0),
+        Some((false, 7))
+    );
+}
+
+#[test]
+fn a_thresholded_skip_that_drops_the_rest_of_the_list_ends_the_iterator() {
+    let mut it = spaced_blocks();
+    assert_eq!(skip_with_threshold(&mut it, 5, 5.0), None);
+    assert!(it.at_eof());
+}
+
+/// A thresholded skip after a stopped thresholded read resumes from the target that read stood
+/// on, not from the skip's own earlier id.
+#[test]
+fn an_intersection_skips_with_a_threshold_from_the_target_a_stopped_read_left() {
+    let children = (0..2)
+        .map(|_| Blocked::new(vec![Block::uniform(10..=12, 5.0)]))
+        .collect();
+    let mut it = Intersection::new(children, 1.0, false);
+    let stopped = it.read_with_threshold(
+        min_score(3.0),
+        &mut crate::score_bound_deadline::ExpiresAfter::new(1),
+    );
+    assert!(matches!(
+        stopped,
+        Err(rqe_iterators::RQEIteratorError::Stopped)
+    ));
+    assert_eq!(skip_with_threshold(&mut it, 5, 3.0), Some((false, 10)));
 }

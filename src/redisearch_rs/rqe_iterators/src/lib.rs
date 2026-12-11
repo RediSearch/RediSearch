@@ -409,6 +409,11 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// threshold, reads on with [`read_with_threshold`](Self::read_with_threshold): correct for
     /// every iterator, and as cheap as a dedicated form for one that cannot skip by bound
     /// further than a thresholded read does.
+    ///
+    /// Unlike [`skip_to`](Self::skip_to), a call that carries no result may leave
+    /// [`last_doc_id`](Self::last_doc_id) on `doc_id`: the default lands there and then reads
+    /// past the end, or stops. After `Ok(None)` only [`at_eof`](Self::at_eof) is promised, so a
+    /// caller that pairs a child's position with its result checks `at_eof` first.
     fn skip_to_with_threshold(
         &mut self,
         doc_id: DocId,
