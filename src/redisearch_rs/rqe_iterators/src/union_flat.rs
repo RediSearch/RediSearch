@@ -152,6 +152,10 @@ pub struct RawUnionFlat<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     ///
     /// [`ListBoundCache`]: crate::composite::ListBoundCache
     list_bound: crate::composite::ListBoundCache,
+    /// Its children split for MaxScore; see [`MaxScoreLanes`].
+    ///
+    /// [`MaxScoreLanes`]: crate::composite::MaxScoreLanes
+    max_score_lanes: crate::composite::MaxScoreLanes,
 }
 
 /// Alias for an [`Active`] [`RawUnionFlat`] — the only instantiation with an
@@ -180,6 +184,7 @@ const _: () = {
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
     assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
+    assert!(offset_of!(A, max_score_lanes) == offset_of!(S, max_score_lanes));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -251,6 +256,7 @@ where
                 result: RSIndexResult::build_union(0).build(),
                 bound_composition: BoundComposition::Conservative,
                 list_bound: Default::default(),
+                max_score_lanes: Default::default(),
             };
         }
 
@@ -262,6 +268,7 @@ where
             result: RSIndexResult::build_union(num_children).build(),
             bound_composition: BoundComposition::Conservative,
             list_bound: Default::default(),
+            max_score_lanes: Default::default(),
         }
     }
 
@@ -894,6 +901,7 @@ where
 
         self.num_active = self.children.len();
         self.list_bound.clear();
+        self.max_score_lanes.clear();
         self.is_eof = self.children.is_empty();
         self.result.reset_aggregate();
         self.children.iter_mut().for_each(|c| c.rewind());
@@ -1009,6 +1017,16 @@ where
 
     fn finish(&mut self) {
         self.is_eof = true;
+    }
+
+    const STABLE_SLOTS: bool = false;
+
+    fn live_count(&self) -> usize {
+        self.num_active
+    }
+
+    fn max_score_lanes(&mut self) -> &mut crate::composite::MaxScoreLanes {
+        &mut self.max_score_lanes
     }
 
     fn child_slots(&self) -> usize {
@@ -1244,6 +1262,7 @@ where
         // Aborted children shrank the vec; the active region cannot outgrow it.
         active.num_active = active.num_active.min(active.children.len());
         active.list_bound.clear();
+        active.max_score_lanes.clear();
 
         // A spent union stays spent whatever its children report. Its aborted
         // children stay gone after a `rewind`. Pinned by
@@ -1312,6 +1331,7 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             result: self.result,
             bound_composition: self.bound_composition,
             list_bound: Default::default(),
+            max_score_lanes: Default::default(),
         }
     }
 }
