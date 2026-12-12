@@ -157,6 +157,7 @@ mod union {
             min_term_prefix: 2,
             min_stem_length: 4,
             min_union_iter_heap: 20,
+            disk_hybrid_auto: false,
         };
         // SAFETY: `qctx` is a valid, exclusively-owned `QueryEvalCtx`; `cfg`
         // outlives `ctx` below and has the same layout as the C config.
@@ -215,6 +216,7 @@ mod union {
             min_term_prefix: 2,
             min_stem_length: 4,
             min_union_iter_heap: 20,
+            disk_hybrid_auto: false,
         };
         // SAFETY: `qctx` is a valid, exclusively-owned `QueryEvalCtx`; `cfg`
         // outlives `ctx` below and has the same layout as the C config.

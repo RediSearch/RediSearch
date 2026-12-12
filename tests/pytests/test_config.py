@@ -2598,6 +2598,18 @@ def test_flex_search_disk_async_read_pool_size(env):
     env.expect('CONFIG', 'SET', 'search-_disk-async-read-pool-size', '16').ok()
 
 @skip(cluster=True)
+def test_disk_hybrid_auto_config(env):
+    """The disk auto hybrid policy is off by default and can be turned on at runtime"""
+    name = 'search-_disk-hybrid-auto'
+    env.expect('CONFIG', 'GET', name).equal([name, 'no'])
+
+    env.expect('CONFIG', 'SET', name, 'yes').ok()
+    env.expect('CONFIG', 'GET', name).equal([name, 'yes'])
+
+    # RLTest reuses the server across tests, so hand it back at the default
+    env.expect('CONFIG', 'SET', name, 'no').ok()
+
+@skip(cluster=True)
 def test_flex_search_disk_async_read_queue_factor(env):
     """Test search-_disk-async-read-queue-factor validation in Flex mode"""
     env.expect('CONFIG', 'GET', 'search-_disk-async-read-queue-factor')\

@@ -179,6 +179,10 @@ static int VectorQuery_ValidateDiskHybridPolicy(const QueryEvalCtx *q, const Vec
   if (!SearchDisk_IsEnabledForValidation() || vq->type != VECSIM_QT_KNN || child_it == NULL) {
     return REDISMODULE_OK;
   }
+  // With the auto policy on, the iterator picks the mode itself.
+  if (q->config->diskHybridAuto) {
+    return REDISMODULE_OK;
+  }
 
   if (!VectorQuery_HasParam(vq, VECSIM_HYBRID_POLICY, sizeof(VECSIM_HYBRID_POLICY) - 1)) {
     const char *policy = q->reqFlags & QEXEC_F_IS_HYBRID_VECTOR_AGGREGATE_SUBQUERY
@@ -263,7 +267,7 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
       // PARAM_VEC borrows the executing AREQ's held argv, released after the iterator tree.
       return NewVectorTopKIterator(vecsim, vq->knn.vector, blobSize, &qParams, vq->knn.k,
                                    q->opts->flags & Search_CanSkipRichResults, child_it,
-                                   q->sctx->limits, q->sctx, &filterCtx);
+                                   q->sctx->limits, q->sctx, &filterCtx, q->config->diskHybridAuto);
     }
     case VECSIM_QT_RANGE: {
       if (blobSize != vq->range.vecLen) {

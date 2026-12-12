@@ -24,6 +24,9 @@ pub struct IteratorsConfig {
     /// Minimum number of children for a union iterator to use a heap-based
     /// implementation instead of a flat (linear scan) one. Default: 20
     pub min_union_iter_heap: u32,
+    /// Whether a filtered KNN query on a disk HNSW index may run without an
+    /// explicit `HYBRID_POLICY`, its mode chosen by a decision tree. Default: false
+    pub disk_hybrid_auto: bool,
 }
 
 impl Default for IteratorsConfig {
@@ -33,6 +36,7 @@ impl Default for IteratorsConfig {
             min_term_prefix: 2,
             min_stem_length: 4,
             min_union_iter_heap: 20,
+            disk_hybrid_auto: false,
         }
     }
 }

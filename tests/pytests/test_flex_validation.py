@@ -786,6 +786,44 @@ def test_flex_hybrid_rejects_nonblocking_contexts(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
+def test_disk_hybrid_auto_lifts_explicit_policy_requirement(env: Env):
+    """With `search-_disk-hybrid-auto` on, a pre-filtered KNN query on Flex runs without an
+    explicit HYBRID_POLICY; with it off the query is rejected as before."""
+    env.expect(
+        'FT.CREATE', 'idx', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+        't', 'TEXT',
+        'v', 'VECTOR', 'HNSW', '14',
+        'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
+        'M', '16', 'EF_CONSTRUCTION', '100', 'EF_RUNTIME', '10', 'RERANK', 'TRUE',
+    ).ok()
+    conn = getConnectionByEnv(env)
+    for doc_id, vector, text in (('doc:1', [1.0, 1.0], 'hello'), ('doc:2', [2.0, 2.0], 'hello'),
+                                 ('doc:3', [50.0, 50.0], 'goodbye')):
+        conn.execute_command('HSET', doc_id, 'v', create_np_array_typed(vector, 'FLOAT32').tobytes(), 't', text)
+    query_blob = create_np_array_typed([1.0, 1.0], 'FLOAT32').tobytes()
+    implicit = ['FT.SEARCH', 'idx', '@t:hello=>[KNN 2 @v $b]', 'NOCONTENT', 'PARAMS', '2', 'b', query_blob]
+    pinned = ['FT.SEARCH', 'idx', '@t:hello=>[KNN 2 @v $b HYBRID_POLICY ADHOC_BF]', 'NOCONTENT',
+              'PARAMS', '2', 'b', query_blob]
+
+    env.expect('CONFIG', 'GET', 'search-_disk-hybrid-auto').equal(['search-_disk-hybrid-auto', 'no'])
+    env.expect(*implicit).error().contains('require explicit HYBRID_POLICY')
+
+    env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto', 'yes').ok()
+    try:
+        res = env.cmd(*implicit)
+        env.assertEqual(res[0], 2, message=res)
+        env.assertEqual(set(res[1:]), {'doc:1', 'doc:2'}, message=res)
+        # A policy pinned by the query is still honored.
+        res = env.cmd(*pinned)
+        env.assertEqual(set(res[1:]), {'doc:1', 'doc:2'}, message=res)
+    finally:
+        # RLTest reuses the server across tests, so hand it back at the default
+        env.expect('CONFIG', 'SET', 'search-_disk-hybrid-auto', 'no').ok()
+    env.expect(*implicit).error().contains('require explicit HYBRID_POLICY')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
 def test_disk_vector_query_validation(env: Env):
 
     env.expect(

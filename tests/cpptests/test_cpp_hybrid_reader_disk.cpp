@@ -10,6 +10,8 @@
 // Include C++ VecSim headers before any C headers to get full class definitions.
 #include "vecsim/vec_sim_interface.h"
 #include "vecsim/vec_sim_adhoc_bf_ctx.h"
+#include "vecsim/batch_iterator.h"
+#include "vecsim/query_result_definitions.h"
 #include "vecsim/memory/vecsim_malloc.h"
 
 #include "gtest/gtest.h"
@@ -21,10 +23,13 @@
 #include "redisearch.h"
 #include "util/timeout.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 // vecsimTimeoutCallback is a global function pointer in vector_top_k.c, deliberately kept
@@ -73,12 +78,56 @@ struct MockAdhocBfCtx : public VecSimAdhocBfCtx {
     }
 };
 
+// Serves an index's vectors nearest first, and records the size of every batch asked for.
+struct MockBatchIterator : public VecSimBatchIterator {
+    std::vector<std::pair<double, labelType>> nearestFirst;
+    size_t served = 0;
+    std::vector<size_t> &batchSizes;
+
+    MockBatchIterator(std::shared_ptr<VecSimAllocator> alloc,
+                      const std::map<labelType, double> &distances,
+                      std::vector<size_t> &batchSizes)
+        : VecSimBatchIterator(nullptr, nullptr, std::move(alloc)), batchSizes(batchSizes) {
+        nearestFirst.reserve(distances.size());
+        for (const auto &[label, distance] : distances) {
+            nearestFirst.emplace_back(distance, label);
+        }
+        std::sort(nearestFirst.begin(), nearestFirst.end());
+    }
+
+    VecSimQueryReply *getNextResults(size_t n_res, VecSimQueryReply_Order order) override {
+        batchSizes.push_back(n_res);
+        auto *reply = new VecSimQueryReply(allocator);
+        const size_t end = std::min(nearestFirst.size(), served + n_res);
+        for (; served < end; ++served) {
+            reply->results.push_back(
+                VecSimQueryResult{nearestFirst[served].second, nearestFirst[served].first});
+        }
+        if (order == BY_ID) {
+            std::sort(reply->results.begin(), reply->results.end(),
+                      [](const VecSimQueryResult &a, const VecSimQueryResult &b) {
+                          return a.id < b.id;
+                      });
+        }
+        return reply;
+    }
+
+    bool isDepleted() override { return served >= nearestFirst.size(); }
+    void reset() override { served = 0; }
+};
+
 // Minimal VecSimIndexInterface implementation for the disk path.
-// Only newAdhocBfCtx, indexSize and basicInfo need real implementations; all other methods
-// are stubs.
+// Only newAdhocBfCtx, newBatchIterator, indexSize and basicInfo need real implementations; all
+// other methods are stubs.
 struct MockDiskVecSimIndex : public VecSimIndexInterface {
     std::map<labelType, double> sq8Distances;
     std::map<labelType, double> exactDistances;
+    // The answer of this index's own hybrid-policy heuristic.
+    bool prefersAdHoc = true;
+    // The size this index reports, when it should differ from the number of vectors it can score.
+    std::optional<size_t> reportedSize;
+    // The size of every batch served, in order. Empty when the query never ran a batch.
+    mutable std::vector<size_t> batchSizes;
 
     MockDiskVecSimIndex(std::shared_ptr<VecSimAllocator> alloc,
                         std::map<labelType, double> sq8,
@@ -92,7 +141,7 @@ struct MockDiskVecSimIndex : public VecSimIndexInterface {
         return new (alloc) MockAdhocBfCtx(alloc, sq8Distances, exactDistances);
     }
 
-    size_t indexSize() const override { return sq8Distances.size(); }
+    size_t indexSize() const override { return reportedSize.value_or(sq8Distances.size()); }
 
     // isDisk routes the query onto the disk adhoc-BF path; type and dim must describe the
     // query blob the tests pass, which the iterator validates against this metadata.
@@ -123,9 +172,10 @@ struct MockDiskVecSimIndex : public VecSimIndexInterface {
     VecSimIndexStatsInfo statisticInfo() const override { return VecSimIndexStatsInfo{}; }
     VecSimDebugInfoIterator *debugInfoIterator() const override { return nullptr; }
     VecSimBatchIterator *newBatchIterator(const void *, VecSimQueryParams *) const override {
-        return nullptr;
+        auto alloc = VecSimAllocator::newVecsimAllocator();
+        return new (alloc) MockBatchIterator(alloc, sq8Distances, batchSizes);
     }
-    bool preferAdHocSearch(size_t, size_t, bool) const override { return true; }
+    bool preferAdHocSearch(size_t, size_t, bool) const override { return prefersAdHoc; }
     void setLastSearchMode(VecSearchMode) override {}
     void runGC() override {}
     void acquireSharedLocks() override {}
@@ -162,13 +212,23 @@ protected:
     std::unique_ptr<MockQueryEvalCtx> mockCtx;
     void SetUp() override { mockCtx = std::make_unique<MockQueryEvalCtx>(100, 10); }
 
-    // Creates a vector top-k iterator forced into ADHOC_BF / disk mode.
+    // A query that pins no policy, with the disk auto policy on. The index's own heuristic asks
+    // for batches, so a query that ends up in ad-hoc brute force was sent there by the tree.
+    struct AutoPolicy {
+        // The size the index reports; the number of vectors it can score when unset.
+        std::optional<size_t> indexSize;
+        // A batch size pinned by the query; 0 leaves it to the engine.
+        size_t batchSize = 0;
+    };
+
+    // Creates a disk vector top-k iterator: forced into ADHOC_BF, or routed by `autoPolicy`.
     TestHybrid makeIterator(std::map<labelType, double> sq8,
                             std::map<labelType, double> exact,
                             std::vector<t_docId> docIds,
                             size_t k,
                             t_fieldIndex filterFieldIndex = RS_INVALID_FIELD_INDEX,
-                            bool rerank = false) {
+                            bool rerank = false,
+                            std::optional<AutoPolicy> autoPolicy = std::nullopt) {
         auto alloc = VecSimAllocator::newVecsimAllocator();
         auto *index = new (alloc) MockDiskVecSimIndex(alloc, std::move(sq8), std::move(exact));
 
@@ -176,6 +236,12 @@ protected:
 
         VecSimQueryParams qParams = {};
         qParams.searchMode = HYBRID_ADHOC_BF;
+        if (autoPolicy) {
+            index->prefersAdHoc = false;
+            index->reportedSize = autoPolicy->indexSize;
+            qParams.searchMode = EMPTY_MODE;
+            qParams.batchSize = autoPolicy->batchSize;
+        }
         qParams.hnswDiskRuntimeParams.shouldRerank = rerank ? VecSimBool_TRUE : VecSimBool_UNSET;
 
         FieldMaskOrIndex fmi = {.index_tag = FieldMaskOrIndex_Index,
@@ -186,8 +252,20 @@ protected:
         QueryIterator *iter = NewVectorTopKIterator(
             (VecSimIndex *)index, queryVec.data(), sizeof(queryVec), &qParams, k,
             /*can_trim_deep_results*/ true, &child->base, mockCtx->sctx.limits,
-            &mockCtx->sctx, &filterCtx);
+            &mockCtx->sctx, &filterCtx, /*disk_hybrid_auto*/ autoPolicy.has_value());
         return {index, iter, child};
+    }
+
+    TestHybrid makeAutoIterator(std::map<labelType, double> sq8,
+                                std::vector<t_docId> docIds,
+                                size_t k,
+                                std::optional<size_t> indexSize = std::nullopt,
+                                size_t batchSize = 0) {
+        AutoPolicy autoPolicy;
+        autoPolicy.indexSize = indexSize;
+        autoPolicy.batchSize = batchSize;
+        return makeIterator(std::move(sq8), {}, std::move(docIds), k, RS_INVALID_FIELD_INDEX,
+                            /*rerank*/ false, autoPolicy);
     }
 
     TestHybrid makeNormalIterator(std::map<labelType, double> sq8,
@@ -214,6 +292,81 @@ protected:
 // ============================================================================
 // Tests
 // ============================================================================
+
+// A filter matching three documents of 10,000 makes the first batch ask for thousands of
+// vectors, so the tree starts in ad-hoc brute force where the index would have run batches.
+TEST_F(HybridReaderDiskTest, AutoPolicyStartsInAdHocForALargeFirstBatch) {
+    std::map<labelType, double> sq8 = {{1, 0.5}, {2, 0.1}, {3, 0.8}};
+    auto [index, it, child] = makeAutoIterator(sq8, {1, 2, 3}, 2, /*indexSize*/ 10000);
+
+    ASSERT_NE(it, nullptr);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)2);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)1);
+    ASSERT_EQ(it->Read(it), ITERATOR_EOF);
+    EXPECT_TRUE(index->batchSizes.empty());
+}
+
+// A filter matching three documents of 30 makes the first batch small, so the tree runs it, and
+// that one batch holds the top-k.
+TEST_F(HybridReaderDiskTest, AutoPolicyRunsASmallFirstBatch) {
+    std::map<labelType, double> sq8 = {{1, 0.5}, {2, 0.1}, {3, 0.8}};
+    auto [index, it, child] = makeAutoIterator(sq8, {1, 2, 3}, 2, /*indexSize*/ 30);
+
+    ASSERT_NE(it, nullptr);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)2);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)1);
+    ASSERT_EQ(it->Read(it), ITERATOR_EOF);
+    EXPECT_EQ(index->batchSizes, (std::vector<size_t>{21}));
+}
+
+// The tree judges the batch the query would really run: the same query starts in ad-hoc brute
+// force once it pins a batch size the tree never runs.
+TEST_F(HybridReaderDiskTest, AutoPolicyJudgesThePinnedBatchSize) {
+    std::map<labelType, double> sq8 = {{1, 0.5}, {2, 0.1}, {3, 0.8}};
+    auto [index, it, child] =
+        makeAutoIterator(sq8, {1, 2, 3}, 2, /*indexSize*/ 30, /*batchSize*/ 2048);
+
+    ASSERT_NE(it, nullptr);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)2);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)1);
+    ASSERT_EQ(it->Read(it), ITERATOR_EOF);
+    EXPECT_TRUE(index->batchSizes.empty());
+}
+
+// A query that starts in batches switches to ad-hoc brute force once batches stop paying.
+// 10,000 vectors, nearest first by label. The filter passes document 300 and the 199 farthest
+// documents, and the query asks for 10:
+// - first batch, 501 vectors: finds document 300, so the estimate of 200 stands;
+// - second batch, 451 vectors: finds nothing, which halves the estimate;
+// - the third batch would be 901 vectors with one result of ten found, which the tree refuses.
+TEST_F(HybridReaderDiskTest, AutoPolicySwitchesToAdHocAfterUnproductiveBatches) {
+    mockCtx = std::make_unique<MockQueryEvalCtx>(10000, 10000);
+    std::map<labelType, double> sq8;
+    for (labelType label = 1; label <= 10000; ++label) {
+        sq8[label] = label * 0.001;
+    }
+    std::vector<t_docId> docIds = {300};
+    for (t_docId docId = 9802; docId <= 10000; ++docId) {
+        docIds.push_back(docId);
+    }
+    auto [index, it, child] = makeAutoIterator(sq8, docIds, 10);
+
+    ASSERT_NE(it, nullptr);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)300);
+    for (t_docId expected = 9802; expected <= 9810; ++expected) {
+        ASSERT_EQ(it->Read(it), ITERATOR_OK);
+        EXPECT_EQ(it->lastDocId, expected);
+    }
+    ASSERT_EQ(it->Read(it), ITERATOR_EOF);
+    EXPECT_EQ(index->batchSizes, (std::vector<size_t>{501, 451}));
+}
 
 // Basic top-k: verify that the k results with the lowest distances are returned in score order.
 TEST_F(HybridReaderDiskTest, BasicTopK) {
