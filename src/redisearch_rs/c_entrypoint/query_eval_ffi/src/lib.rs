@@ -236,11 +236,15 @@ pub unsafe extern "C" fn QueryIteratorTree_IntoResultProcessor(
 /// 2. `optimizer` must point to a [valid] [`QOptimizer`] filled in from the
 ///    parsed query, not accessed through any other pointer for the duration of
 ///    the call. With a sort field, its `fieldName` is a valid NUL-terminated
-///    string and its `nf` is null or [valid].
+///    string, its `nf` is null or [valid], and when `numUnconditionalRanges > 0`
+///    its `unconditionalRanges` is valid for `numUnconditionalRanges` elements.
 /// 3. `ast_root` must point to a [valid] query node.
-/// 4. `sctx` must be the search context `tree` was built with, satisfying
+/// 4. `boundary_tree`, when non-null, must be a tree returned by
+///    [`QAST_Iterate`], not released or profiled yet, whose ownership transfers
+///    unconditionally to this call (it is freed even if optimization fails).
+/// 5. `sctx` must be the search context `tree` was built with, satisfying
 ///    preconditions 1, 2 and 4 of [`QueryIteratorTree::optimize`].
-/// 5. `status` must point to a [valid] [`QueryError`](query_error::QueryError),
+/// 6. `status` must point to a [valid] [`QueryError`](query_error::QueryError),
 ///    not accessed through any other pointer for the duration of the call.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
@@ -249,9 +253,16 @@ pub unsafe extern "C" fn QueryIteratorTree_Optimize(
     mut tree: NonNull<QueryIteratorTree<'static>>,
     mut optimizer: NonNull<QOptimizer>,
     ast_root: NonNull<RSQueryNode>,
+    boundary_tree: *mut QueryIteratorTree<'static>,
     sctx: NonNull<RedisSearchCtx>,
     status: NonNull<OpaqueQueryError>,
 ) -> bool {
+    // Adopt `boundary_tree` up front so every return path drops it cleanly.
+    // SAFETY: precondition 4 guarantees `boundary_tree`, when non-null, is a
+    // uniquely-owned box returned by `QAST_Iterate`.
+    let boundary_tree =
+        NonNull::new(boundary_tree).map(|ptr| unsafe { *Box::from_raw(ptr.as_ptr()) });
+
     // SAFETY: `tree` points to a live tree, not aliased for the call (precondition 1).
     let tree = unsafe { tree.as_mut() };
     // SAFETY: `optimizer` is valid and not aliased for the call (precondition 2).
@@ -259,21 +270,45 @@ pub unsafe extern "C" fn QueryIteratorTree_Optimize(
     // SAFETY: `ast_root` points to a valid query node (precondition 3).
     let ast_root = unsafe { QueryNodeRef::new(ast_root) };
 
+    let unconditional_ranges: Vec<SortFieldBounds> = if optimizer.numUnconditionalRanges > 0 {
+        debug_assert!(!optimizer.unconditionalRanges.is_null());
+        // SAFETY: precondition 2 guarantees `unconditionalRanges` is valid for
+        // `numUnconditionalRanges` elements when `numUnconditionalRanges > 0`.
+        let slice = unsafe {
+            std::slice::from_raw_parts(
+                optimizer.unconditionalRanges,
+                optimizer.numUnconditionalRanges,
+            )
+        };
+        slice
+            .iter()
+            .map(|b| SortFieldBounds {
+                min: b.min,
+                max: b.max,
+                min_inclusive: b.minInclusive,
+                max_inclusive: b.maxInclusive,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // SAFETY: precondition 2.
-    let strategy = unsafe { strategy_from_c(optimizer) };
+    let strategy = unsafe { strategy_from_c(optimizer, &unconditional_ranges) };
     let optimization = IteratorOptimization {
         strategy,
         limit: optimizer.limit,
     };
 
-    // SAFETY: 1., 2. and 4. by precondition 4. 3. by precondition 1.
-    match unsafe { tree.optimize(&optimization, &ast_root, sctx) } {
+    // SAFETY: 1., 2. and 4. by precondition 5. 3. by precondition 1.
+    // `boundary_tree` satisfies precondition 4.
+    match unsafe { tree.optimize_with_boundary(&optimization, &ast_root, boundary_tree, sctx) } {
         Ok(strategy) => {
             optimizer.type_ = strategy_to_c(strategy);
             true
         }
         Err(err) => {
-            // SAFETY: precondition 5.
+            // SAFETY: precondition 6.
             let status = unsafe { query_error::QueryError::from_opaque_mut_ptr(status.as_ptr()) }
                 .expect("status is non-null");
             let code = match err {
@@ -298,7 +333,10 @@ pub unsafe extern "C" fn QueryIteratorTree_Optimize(
 /// 1. When `optimizer` has a sort field, its `fieldName` is a valid
 ///    NUL-terminated string and its `nf`, if non-null, a valid numeric filter,
 ///    both outliving `'query`.
-unsafe fn strategy_from_c<'query>(optimizer: &'query QOptimizer) -> Strategy<'query> {
+unsafe fn strategy_from_c<'query>(
+    optimizer: &'query QOptimizer,
+    unconditional_ranges: &'query [SortFieldBounds],
+) -> Strategy<'query> {
     let sort_by = || {
         assert!(
             !optimizer.field.is_null(),
@@ -324,6 +362,7 @@ unsafe fn strategy_from_c<'query>(optimizer: &'query QOptimizer) -> Strategy<'qu
             implied_bounds,
             sort_asc_map: optimizer.sortAscMap,
             tie_break_sort_idx,
+            unconditional_ranges,
         }
     };
     match optimizer.type_ {

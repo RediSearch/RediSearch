@@ -18,8 +18,8 @@ use rqe_iterators::{ExpirationChecker, RQEIterator, c2rust::CRQEIterator, utils:
 use top_k::{ChildReduction, ScoreOrdering, TopKHeap, reduce_child};
 
 use crate::{
-    DocValidity, NoTieBreak, NumericOptimizerMode, NumericOrder, NumericRangeIndex,
-    NumericScoreSource, NumericTopKIterator, UnscoredLiveDocsFn, assemble,
+    DocValidity, NoTieBreak, NumericOptimizerMode, NumericOrder, NumericRangeBound,
+    NumericRangeIndex, NumericScoreSource, NumericTopKIterator, UnscoredLiveDocsFn, assemble,
     range_index::FilteredTree, range_iterator::NumericTreeRef, source::estimate_limit,
 };
 
@@ -121,6 +121,7 @@ where
         mode,
         NumericOrder::<NoTieBreak>::single_key(ascending),
         None,
+        None,
         validity,
         expiration,
         timeout,
@@ -129,9 +130,10 @@ where
 }
 
 /// Like [`new_numeric_top_k`], with an explicit [`ScoreOrdering`] (for
-/// multi-key tie-breaks and direction-aware doc-id tie-breaking) and optional
+/// multi-key tie-breaks and direction-aware doc-id tie-breaking), optional
 /// `unscored_live_docs` enumerator to collect matches lacking the sort field
-/// when an unbounded walk finishes short of `k`.
+/// when an unbounded walk finishes short of `k`, and optional lifted
+/// keyset-union filter.
 ///
 /// # Errors
 ///
@@ -146,6 +148,7 @@ pub fn new_numeric_top_k_with_order<'index, V, E, T, O>(
     mode: NumericOptimizerMode,
     order: O,
     unscored_live_docs: Option<UnscoredLiveDocsFn>,
+    union_filter: Option<(Box<[NumericRangeBound]>, Option<CRQEIterator>)>,
     validity: V,
     expiration: E,
     timeout: T,
@@ -164,6 +167,7 @@ where
         mode,
         order,
         unscored_live_docs,
+        union_filter,
         validity,
         expiration,
         timeout,
@@ -171,8 +175,9 @@ where
     )
 }
 
-/// Like [`new_numeric_top_k_over`], with an explicit [`ScoreOrdering`] and
-/// optional `unscored_live_docs` enumerator.
+/// Like [`new_numeric_top_k_over`], with an explicit [`ScoreOrdering`],
+/// optional `unscored_live_docs` enumerator, and optional lifted keyset-union
+/// filter.
 ///
 /// # Errors
 ///
@@ -186,6 +191,7 @@ pub fn new_numeric_top_k_over_with_order<'index, V, E, T, R, O>(
     mode: NumericOptimizerMode,
     order: O,
     unscored_live_docs: Option<UnscoredLiveDocsFn>,
+    union_filter: Option<(Box<[NumericRangeBound]>, Option<CRQEIterator>)>,
     validity: V,
     expiration: E,
     timeout: T,
@@ -229,6 +235,10 @@ where
         .with_timeout(timeout);
     let source = match unscored_live_docs {
         Some(live_docs) => source.with_collect_missing(live_docs),
+        None => source,
+    };
+    let source = match union_filter {
+        Some((unconditional, boundary)) => source.with_union_filter(unconditional, boundary),
         None => source,
     };
     Ok(Some(assemble(source, child, heap)))

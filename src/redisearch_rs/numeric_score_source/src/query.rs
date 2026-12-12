@@ -32,9 +32,10 @@ use top_k::ScoreOrdering;
 use value::Value;
 
 use crate::{
-    DiskRangeIndex, DocValidity, HeapReserveError, NumericOptimizerMode, NumericOrder,
-    NumericRangeIndex, NumericTopKIterator, TieBreakComparator, UnscoredLiveDocsFn,
-    new_numeric_top_k_over, new_numeric_top_k_with_order, range_iterator::NumericTreeRef,
+    DiskRangeIndex, DocValidity, HeapReserveError, NoTieBreak, NumericOptimizerMode, NumericOrder,
+    NumericRangeBound, NumericRangeIndex, NumericTopKIterator, TieBreakComparator,
+    UnscoredLiveDocsFn, new_numeric_top_k_over_with_order, new_numeric_top_k_with_order,
+    range_iterator::NumericTreeRef,
 };
 
 /// Multi-key sorting and missing-value parameters for
@@ -169,12 +170,14 @@ pub unsafe fn new_numeric_top_k_query_iterator<'index>(
             child,
             field_filter,
             &sort_spec,
+            None,
         )
     }
 }
 
 /// Like [`new_numeric_top_k_query_iterator`], with multi-key tie-break
-/// comparators and optional missing-value collection configured by `sort_spec`.
+/// comparators, optional missing-value collection configured by `sort_spec`,
+/// and an optional lifted keyset-union filter.
 ///
 /// # Errors
 ///
@@ -195,6 +198,7 @@ pub unsafe fn new_numeric_top_k_query_iterator_with_sort<'index>(
     child: Option<CRQEIterator>,
     field_filter: FieldFilterContext,
     sort_spec: &NumericTopKSortSpec<'_>,
+    union_filter: Option<(Box<[NumericRangeBound]>, Option<CRQEIterator>)>,
 ) -> Result<CRQEIterator, HeapReserveError> {
     // The sort field is a single index, never a mask: no wide-schema flag.
     // SAFETY: guaranteed by 1.
@@ -261,6 +265,7 @@ pub unsafe fn new_numeric_top_k_query_iterator_with_sort<'index>(
         mode,
         order,
         unscored_live_docs,
+        union_filter,
         validity,
         expiration,
         timeout,
@@ -321,6 +326,43 @@ pub unsafe fn new_disk_numeric_top_k_query_iterator(
     child: Option<CRQEIterator>,
     field_filter: FieldFilterContext,
 ) -> Result<CRQEIterator, DiskNumericTopKError> {
+    // SAFETY: precondition 1 forwarded unchanged.
+    unsafe {
+        new_disk_numeric_top_k_query_iterator_with_union(
+            sctx,
+            filter,
+            k,
+            num_docs,
+            mode,
+            child,
+            field_filter,
+            None,
+        )
+    }
+}
+
+/// Like [`new_disk_numeric_top_k_query_iterator`], with an optional lifted
+/// keyset-union filter.
+///
+/// # Errors
+///
+/// Returns [`DiskNumericTopKError`], holding `child`, when the disk backend
+/// cannot provide the field's ranges or the heap's initial reservation fails.
+///
+/// # Safety
+///
+/// Same preconditions as [`new_disk_numeric_top_k_query_iterator`].
+#[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
+pub unsafe fn new_disk_numeric_top_k_query_iterator_with_union(
+    sctx: NonNull<RedisSearchCtx>,
+    filter: NumericFilter,
+    k: usize,
+    num_docs: usize,
+    mode: NumericOptimizerMode,
+    child: Option<CRQEIterator>,
+    field_filter: FieldFilterContext,
+    union_filter: Option<(Box<[NumericRangeBound]>, Option<CRQEIterator>)>,
+) -> Result<CRQEIterator, DiskNumericTopKError> {
     // SAFETY: guaranteed by 1.
     let sctx_ref = unsafe { sctx.as_ref() };
     debug_assert!(!sctx_ref.spec.is_null(), "sctx.spec must be non-null");
@@ -357,8 +399,18 @@ pub unsafe fn new_disk_numeric_top_k_query_iterator(
         unsafe { SearchDiskHandle::new(disk_spec) }.expect("sctx.spec.diskSpec is non-null");
     let validity = move |doc_id| !deletions.doc_id_deleted(doc_id);
 
-    let reduced = new_numeric_top_k_over(
-        ranges, k, num_docs, mode, validity, expiration, timeout, child,
+    let reduced = new_numeric_top_k_over_with_order(
+        ranges,
+        k,
+        num_docs,
+        mode,
+        NumericOrder::<NoTieBreak>::single_key(filter.ascending),
+        None,
+        union_filter,
+        validity,
+        expiration,
+        timeout,
+        child,
     )
     .map_err(DiskNumericTopKError::HeapReserve)?;
     Ok(box_reduced(reduced))

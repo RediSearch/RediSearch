@@ -36,6 +36,10 @@ void QOptimizer_Free(QOptimizer *opt) {
   if (opt->sortbyNode) {
     QueryNode_Free(opt->sortbyNode);
   }
+  if (opt->boundaryNode) {
+    QueryNode_Free(opt->boundaryNode);
+  }
+  rm_free(opt->unconditionalRanges);
   rm_free(opt);
 }
 
@@ -169,6 +173,8 @@ void QOptimizer_Parse(AREQ *req) {
   QOptimizer *opt = req->optimizer;
   RedisSearchCtx *sctx = AREQ_SearchCtx(req);
   opt->sctx = sctx;
+  opt->hasPositionalConstraints =
+      ((req->searchopts.flags & Search_InOrder) != 0) || (req->searchopts.slop >= 0);
 
   // get FieldSpec of sortby field and results limit
   PLN_ArrangeStep *arng = AGPLN_GetArrangeStep(AREQ_AGGPlan(req));
@@ -307,12 +313,28 @@ static void widenToInclude(SortFieldBounds *hull, const SortFieldBounds *range) 
   }
 }
 
+/* Tighten `acc` to the intersection of `acc` and `range`. */
+static void narrowToIntersection(SortFieldBounds *acc, const SortFieldBounds *range) {
+  if (range->min > acc->min) {
+    acc->min = range->min;
+    acc->minInclusive = range->minInclusive;
+  } else if (range->min == acc->min) {
+    acc->minInclusive &= range->minInclusive;
+  }
+  if (range->max < acc->max) {
+    acc->max = range->max;
+    acc->maxInclusive = range->maxInclusive;
+  } else if (range->max == acc->max) {
+    acc->maxInclusive &= range->maxInclusive;
+  }
+}
+
 /* Whether every document matching `node` has its sort field inside some range, and if so, which.
  * The node stays in the tree as the exact filter; the range only bounds the optimizer's walk, so
  * it may be wider than the matches but never narrower. A range on the field bounds itself, an
- * intersection is bounded by any range it contains on the field, and a union by the hull of its
- * branches when each of them is bounded. A union with an unbounded branch, and every other node,
- * bounds nothing. */
+ * intersection is bounded by the intersection of any ranges it contains on the field, and a union
+ * by the hull of its branches when each of them is bounded. A union with an unbounded branch, and
+ * every other node, bounds nothing. */
 static bool impliedSortFieldBounds(const QueryNode *node, t_fieldIndex fieldIndex,
                                    SortFieldBounds *bounds) {
   switch (node->type) {
@@ -328,13 +350,21 @@ static bool impliedSortFieldBounds(const QueryNode *node, t_fieldIndex fieldInde
       return true;
     }
 
-    case QN_PHRASE:  // INTERSECT
+    case QN_PHRASE: {  // INTERSECT
+      bool found = false;
       for (int i = 0; i < QueryNode_NumChildren(node); ++i) {
-        if (impliedSortFieldBounds(node->children[i], fieldIndex, bounds)) {
-          return true;
+        SortFieldBounds childBounds;
+        if (impliedSortFieldBounds(node->children[i], fieldIndex, &childBounds)) {
+          if (!found) {
+            *bounds = childBounds;
+            found = true;
+          } else {
+            narrowToIntersection(bounds, &childBounds);
+          }
         }
       }
-      return false;
+      return found;
+    }
 
     case QN_UNION: {
       if (QueryNode_NumChildren(node) == 0 ||
@@ -356,7 +386,160 @@ static bool impliedSortFieldBounds(const QueryNode *node, t_fieldIndex fieldInde
   }
 }
 
-void QOptimizer_QueryNodes(QueryNode *root, QOptimizer *opt) {
+static bool isPureSortFieldRange(const QueryNode *node, t_fieldIndex fieldIndex) {
+  return node->type == QN_NUMERIC && node->opts.weight == 1 &&
+         node->nn.nf->fieldIndex == fieldIndex;
+}
+
+static int cmpSortFieldBoundsByMin(const void *a, const void *b) {
+  const SortFieldBounds *ba = a;
+  const SortFieldBounds *bb = b;
+  if (ba->min < bb->min) return -1;
+  if (ba->min > bb->min) return 1;
+  if (ba->minInclusive != bb->minInclusive) return ba->minInclusive ? -1 : 1;
+  return 0;
+}
+
+/* Whether the union's branch intervals cover their hull contiguously without gaps.
+ * Disjoint branches such as `@n:[0 0] | @n:[999999 999999]` leave a gap whose values would all
+ * be scanned and rejected if lifted into a single hull walk; keeping the index union lets the
+ * union seek directly across the gap. */
+static bool unionBranchesAreContiguous(const QueryNode *unionNode, t_fieldIndex targetFieldIndex,
+                                       SortFieldBounds *hullOut) {
+  int n = QueryNode_NumChildren(unionNode);
+  if (n == 0) {
+    return false;
+  }
+  SortFieldBounds stackBuf[8];
+  SortFieldBounds *branches = n <= 8 ? stackBuf : rm_malloc((size_t)n * sizeof(*branches));
+  bool ok = true;
+  for (int i = 0; i < n; ++i) {
+    if (!impliedSortFieldBounds(unionNode->children[i], targetFieldIndex, &branches[i])) {
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    qsort(branches, (size_t)n, sizeof(*branches), cmpSortFieldBoundsByMin);
+    double reachMax = branches[0].max;
+    bool reachMaxInc = branches[0].maxInclusive;
+    for (int i = 1; i < n; ++i) {
+      if (branches[i].min > reachMax ||
+          (branches[i].min == reachMax && !branches[i].minInclusive && !reachMaxInc)) {
+        ok = false;
+        break;
+      }
+      if (branches[i].max > reachMax) {
+        reachMax = branches[i].max;
+        reachMaxInc = branches[i].maxInclusive;
+      } else if (branches[i].max == reachMax) {
+        reachMaxInc = reachMaxInc || branches[i].maxInclusive;
+      }
+    }
+    if (ok) {
+      hullOut->min = branches[0].min;
+      hullOut->minInclusive = branches[0].minInclusive;
+      hullOut->max = reachMax;
+      hullOut->maxInclusive = reachMaxInc;
+    }
+  }
+  if (branches != stackBuf) {
+    rm_free(branches);
+  }
+  return ok;
+}
+
+/* Lift a keyset/lexicographic union whose every branch bounds the sort field contiguously (no
+ * gaps) and at least one branch is a pure numeric range on it (such as
+ * `@n:[(c +inf] | (@n:[c c] @m:[(k +inf])`). The pure numeric branches move into
+ * `opt->unconditionalRanges` (checked in O(1) against each walked value), the remaining
+ * conditional branches detach into `opt->boundaryNode`, and the union is removed from the main
+ * query tree so `child` never builds an iterator over the full tail `@n:[(c +inf]`. */
+static bool tryLiftUnion(QueryNode *unionNode, QueryNode *parent, int unionIdx, QueryNode **rootPtr,
+                         t_fieldIndex targetFieldIndex, QOptimizer *opt) {
+  if (unionNode->type != QN_UNION || unionNode->opts.weight != 1) {
+    return false;
+  }
+  SortFieldBounds bounds;
+  if (!unionBranchesAreContiguous(unionNode, targetFieldIndex, &bounds)) {
+    return false;
+  }
+
+  size_t numPure = 0;
+  for (int i = 0; i < QueryNode_NumChildren(unionNode); ++i) {
+    if (isPureSortFieldRange(unionNode->children[i], targetFieldIndex)) {
+      numPure++;
+    }
+  }
+  if (numPure == 0) {
+    return false;
+  }
+
+  opt->unconditionalRanges = rm_malloc(numPure * sizeof(*opt->unconditionalRanges));
+  opt->numUnconditionalRanges = 0;
+  for (int i = QueryNode_NumChildren(unionNode) - 1;
+       i >= 0 && opt->numUnconditionalRanges < numPure; --i) {
+    QueryNode *child = unionNode->children[i];
+    if (isPureSortFieldRange(child, targetFieldIndex)) {
+      const NumericFilter *nf = child->nn.nf;
+      opt->unconditionalRanges[opt->numUnconditionalRanges++] =
+          (SortFieldBounds){.min = nf->min,
+                            .max = nf->max,
+                            .minInclusive = nf->minInclusive,
+                            .maxInclusive = nf->maxInclusive};
+      array_del_fast(unionNode->children, i);
+      QueryNode_Free(child);
+    }
+  }
+
+  // Detach the union from the main query tree.
+  if (parent) {
+    array_del_fast(parent->children, unionIdx);
+    if (QueryNode_NumChildren(parent) == 0) {
+      QueryNode_Free(parent);
+      *rootPtr = NewWildcardNode();
+    }
+  } else {
+    *rootPtr = NewWildcardNode();
+  }
+
+  // Keep only the remaining conditional branches in `opt->boundaryNode`.
+  int remaining = QueryNode_NumChildren(unionNode);
+  if (remaining == 0) {
+    QueryNode_Free(unionNode);
+    opt->boundaryNode = NULL;
+  } else if (remaining == 1) {
+    opt->boundaryNode = unionNode->children[0];
+    array_clear(unionNode->children);
+    QueryNode_Free(unionNode);
+  } else {
+    opt->boundaryNode = unionNode;
+  }
+
+  opt->hasImpliedBounds = true;
+  opt->impliedBounds = bounds;
+  return true;
+}
+
+static bool liftUnionSortRanges(QueryNode **rootPtr, t_fieldIndex targetFieldIndex,
+                                QOptimizer *opt) {
+  QueryNode *root = *rootPtr;
+  if (root->type == QN_UNION) {
+    return tryLiftUnion(root, NULL, -1, rootPtr, targetFieldIndex, opt);
+  }
+  if (root->type == QN_PHRASE && root->opts.weight == 1 && !root->pn.exact &&
+      !opt->hasPositionalConstraints && !root->opts.inOrder && root->opts.maxSlop == -1) {
+    for (int i = 0; i < QueryNode_NumChildren(root); ++i) {
+      if (tryLiftUnion(root->children[i], root, i, rootPtr, targetFieldIndex, opt)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void QOptimizer_QueryNodes(QueryNode **rootPtr, QOptimizer *opt) {
+  QueryNode *root = *rootPtr;
   const FieldSpec *field = opt->field;
   bool isSortby = !!field;
   t_fieldIndex targetFieldIndex = field ? field->index : RS_INVALID_FIELD_INDEX;
@@ -399,13 +582,15 @@ void QOptimizer_QueryNodes(QueryNode *root, QOptimizer *opt) {
     }
   }
 
-  // No range on the sort field could be lifted out of the tree, but the query may still confine
-  // the field to one, such as a keyset cursor's `@n:[(c +inf] | (@n:[c c] ...)`.
+  // No single range on the sort field could be lifted out of the tree, but the query may still
+  // confine the field to one, such as a keyset cursor's `@n:[(c +inf] | (@n:[c c] ...)`.
   // On a field with several values per document the predicates constrain any of them, not the
   // value the document sorts by, so they bound nothing the walk could start from.
-  if (isSortby && !opt->nf && !opt->sortFieldMayHoldManyValues) {
-    opt->hasImpliedBounds = impliedSortFieldBounds(root, targetFieldIndex, &opt->impliedBounds);
+  if (isSortby && !opt->nf && !opt->sortFieldMayHoldManyValues &&
+      !liftUnionSortRanges(rootPtr, targetFieldIndex, opt)) {
+    opt->hasImpliedBounds = impliedSortFieldBounds(*rootPtr, targetFieldIndex, &opt->impliedBounds);
   }
+  root = *rootPtr;
 
   // there is no sorting field and scorer is required - we must check all results
   if ((!isSortby && opt->scorerReq) || (root->type == QN_VECTOR && root->vn.vq->type == VECSIM_QT_KNN)) {

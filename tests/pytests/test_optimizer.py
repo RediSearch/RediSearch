@@ -946,10 +946,93 @@ def testOptimizerWalksRangeImpliedByUnion(env):
                                 aggregate_sorted_keys(env, query, sortby, limit, optimized=False),
                                 message=f'{query} sorted by {sortby}, MAX {limit}')
 
-    optimized = aggregate_profile(env, keyset_after(100, 0, 'ASC', 'ASC'), [('n', 'ASC'), ('m', 'ASC')],
-                                  optimized=True)
-    union = to_dict(to_dict(optimized)['Child iterator'])
-    env.assertLess(union['Number of reading operations'], 2500, message=optimized)
+    # Late cursors in both ASC and DESC: the pure tail is lifted, no UNION child is built,
+    # and the optimizer stays in Query partial range reading only the requested MAX 5 rows.
+    for cursor, m_val, direction in [(100, 0, 'ASC'), (2400, 0, 'ASC'), (100, 1, 'DESC')]:
+        optimized = aggregate_profile(
+            env, keyset_after(cursor, m_val, direction, direction),
+            [('n', direction), ('m', direction)], optimized=True,
+        )
+        opt_dict = to_dict(optimized)
+        env.assertEqual(opt_dict['Type'], 'OPTIMIZER', message=optimized)
+        env.assertNotIn('Child iterator', opt_dict, message=optimized)
+        env.assertEqual(opt_dict['Optimizer mode'], 'Query partial range', message=optimized)
+        env.assertEqual(opt_dict['Number of reading operations'], 5, message=optimized)
+
+
+@skip(cluster=True)
+def testOptimizerLiftedKeysetUnionShapes(env):
+    """Lifted keyset/lexicographic unions match plain WITHCOUNT across:
+    - keyset union with an outer tag filter,
+    - 3-key nested lexicographic cursor,
+    - two-sided bounded lexicographic range (lower + upper boundary branches),
+    - disjoint pure numeric union (no boundary branches at all),
+    - boundary-only / empty-interior pages.
+    """
+    conn = getConnectionByEnv(env)
+    env.cmd('FT.CREATE', 'idx', 'SCHEMA',
+            'a', 'NUMERIC', 'SORTABLE',
+            'b', 'NUMERIC', 'SORTABLE',
+            'c', 'NUMERIC', 'SORTABLE',
+            't', 'TAG')
+
+    pipe = conn.pipeline(transaction=False)
+    for i in range(600):
+        pipe.execute_command('HSET', f'd{i:04d}',
+                             'a', i // 12,
+                             'b', (i // 3) % 4,
+                             'c', i % 3,
+                             't', 'x' if i % 3 == 0 else 'y')
+    pipe.execute()
+
+    cases = [
+        # Outer filter + 2-key keyset cursor (ASC and DESC)
+        ('@t:{x} ( @a:[(10 +inf] | ( @a:[10 10] @b:[(1 +inf] ) )',
+         [('a', 'ASC'), ('b', 'ASC')]),
+        ('@t:{x} ( @a:[-inf (40] | ( @a:[40 40] @b:[-inf (2] ) )',
+         [('a', 'DESC'), ('b', 'DESC')]),
+        # 3-key nested lexicographic cursor
+        ('@a:[(15 +inf] | ( @a:[15 15] ( @b:[(1 +inf] | ( @b:[1 1] @c:[(0 +inf] ) ) )',
+         [('a', 'ASC'), ('b', 'ASC'), ('c', 'ASC')]),
+        ('@a:[-inf (35] | ( @a:[35 35] ( @b:[-inf (2] | ( @b:[2 2] @c:[-inf (2] ) ) )',
+         [('a', 'DESC'), ('b', 'DESC'), ('c', 'DESC')]),
+        # Two-sided bounded lexicographic range: (10, 1) < (a, b) < (25, 2)
+        ('@a:[(10 (25] | ( @a:[10 10] @b:[(1 +inf] ) | ( @a:[25 25] @b:[-inf (2] )',
+         [('a', 'ASC'), ('b', 'ASC')]),
+        ('@a:[(10 (25] | ( @a:[10 10] @b:[(1 +inf] ) | ( @a:[25 25] @b:[-inf (2] )',
+         [('a', 'DESC'), ('b', 'DESC')]),
+        # Disjoint pure numeric union (no conditional boundary branches)
+        ('@a:[2 4] | @a:[45 47]', [('a', 'ASC'), ('b', 'ASC')]),
+        ('@a:[2 4] | @a:[45 47]', [('a', 'DESC'), ('b', 'DESC')]),
+        # Cursor past the end (empty result) and at the very last bucket (boundary-only)
+        ('@a:[(49 +inf] | ( @a:[49 49] @b:[(2 +inf] )', [('a', 'ASC'), ('b', 'ASC')]),
+        ('@a:[(49 +inf] | ( @a:[49 49] @b:[(9 +inf] )', [('a', 'ASC'), ('b', 'ASC')]),
+    ]
+
+    for query, sortby in cases:
+        for limit in (1, 5, 20):
+            env.assertEqual(
+                aggregate_sorted_keys(env, query, sortby, limit, optimized=True),
+                aggregate_sorted_keys(env, query, sortby, limit, optimized=False),
+                message=f'{query} sorted by {sortby}, MAX {limit}',
+            )
+
+    # Outer filter + nested keyset union: the union is lifted out of the intersection, leaving
+    # only the outer TAG filter as Child iterator (no UNION or INTERSECT beneath OPTIMIZER).
+    nested_profile = to_dict(aggregate_profile(
+        env, '@t:{x} ( @a:[(10 +inf] | ( @a:[10 10] @b:[(1 +inf] ) )',
+        [('a', 'ASC'), ('b', 'ASC')], optimized=True,
+    ))
+    env.assertEqual(nested_profile['Type'], 'OPTIMIZER', message=nested_profile)
+    env.assertEqual(to_dict(nested_profile['Child iterator'])['Type'], 'TAG', message=nested_profile)
+
+    # Disjoint pure numeric union: must NOT be lifted, retaining an indexed UNION child.
+    disjoint_profile = to_dict(aggregate_profile(
+        env, '@a:[2 4] | @a:[45 47]',
+        [('a', 'ASC'), ('b', 'ASC')], optimized=True,
+    ))
+    env.assertEqual(disjoint_profile['Type'], 'OPTIMIZER', message=disjoint_profile)
+    env.assertEqual(to_dict(disjoint_profile['Child iterator'])['Type'], 'UNION', message=disjoint_profile)
 
 
 @skip(cluster=True)
@@ -1454,3 +1537,43 @@ def testLoadedTieBreakKeyJsonGuard(env):
                 'SORTBY', '4', '@n', 'ASC', '@s', direction, 'MAX', '1',
             )
             env.assertEqual(opt[1:], plain[1:], message=f'json {load_args} {direction}')
+
+
+def testNestedUnionWithPositionalConstraintsNotLifted(env):
+    ''' Nested union inside a positional query (SLOP 0 INORDER) must keep positional join '''
+    conn = getConnectionByEnv(env)
+    env.cmd('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE', 't', 'TEXT')
+    conn.execute_command('HSET', 'wrong_order', 'n', 0, 't', 'bar foo')
+    conn.execute_command('HSET', 'right_order', 'n', 0, 't', 'foo bar')
+    conn.execute_command('HSET', 'tail_doc', 'n', 5, 't', 'foo')
+    for direction in ('ASC', 'DESC'):
+        plain = conn.execute_command(
+            'FT.SEARCH', 'idx', 'foo (@n:[(0 +inf] | (@n:[0 0] bar))',
+            'SLOP', '0', 'INORDER', 'SORTBY', 'n', direction,
+            'LIMIT', '0', '10', 'NOCONTENT', 'WITHCOUNT',
+        )
+        opt = conn.execute_command(
+            'FT.SEARCH', 'idx', 'foo (@n:[(0 +inf] | (@n:[0 0] bar))',
+            'SLOP', '0', 'INORDER', 'SORTBY', 'n', direction,
+            'LIMIT', '0', '10', 'NOCONTENT', 'WITHOUTCOUNT',
+        )
+        env.assertNotIn('wrong_order', plain[1:])
+        env.assertEqual(opt[1:], plain[1:])
+
+
+def testDisjointPureUnionNotLifted(env):
+    ''' Disjoint pure numeric ranges (@n:[0 0] | @n:[1000 1000]) match WITHCOUNT without lifting '''
+    conn = getConnectionByEnv(env)
+    env.cmd('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE')
+    for i in range(0, 1001, 10):
+        conn.execute_command('HSET', f'd:{i}', 'n', i)
+    for direction in ('ASC', 'DESC'):
+        plain = conn.execute_command(
+            'FT.SEARCH', 'idx', '@n:[0 0] | @n:[1000 1000]',
+            'SORTBY', 'n', direction, 'LIMIT', '0', '5', 'NOCONTENT', 'WITHCOUNT',
+        )
+        opt = conn.execute_command(
+            'FT.SEARCH', 'idx', '@n:[0 0] | @n:[1000 1000]',
+            'SORTBY', 'n', direction, 'LIMIT', '0', '5', 'NOCONTENT', 'WITHOUTCOUNT',
+        )
+        env.assertEqual(opt[1:], plain[1:])

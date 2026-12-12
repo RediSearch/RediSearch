@@ -18,8 +18,8 @@ use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use inverted_index::NumericFilter;
 use numeric_range_tree::NumericRangeTree;
 use numeric_score_source::{
-    DiskNumericTopKError, NumericOptimizerMode, NumericTopKSortSpec,
-    new_disk_numeric_top_k_query_iterator, new_numeric_top_k_query_iterator_with_sort,
+    DiskNumericTopKError, NumericOptimizerMode, NumericRangeBound, NumericTopKSortSpec,
+    new_disk_numeric_top_k_query_iterator_with_union, new_numeric_top_k_query_iterator_with_sort,
     range_iterator::NumericTreeRef,
 };
 use query_types::QueryNodeType;
@@ -79,6 +79,8 @@ pub struct NumericSortBy<'query> {
     pub sort_asc_map: u64,
     /// Sorting-vector slot indices for tie-break keys following the primary key.
     pub tie_break_sort_idx: &'query [i16],
+    /// Pure numeric range branches lifted out of a keyset/lexicographic union.
+    pub unconditional_ranges: &'query [SortFieldBounds],
 }
 
 /// What the query optimizer decided from the parsed query.
@@ -101,7 +103,7 @@ pub enum OptimizeError {
     DiskRanges(String),
 }
 
-impl QueryIteratorTree<'_> {
+impl<'index> QueryIteratorTree<'index> {
     /// Rewrite the tree for `optimization`, returning the strategy it settles
     /// on.
     ///
@@ -153,7 +155,33 @@ impl QueryIteratorTree<'_> {
         ast_root: &QueryNodeRef,
         sctx: NonNull<ffi::RedisSearchCtx>,
     ) -> Result<Strategy<'query>, OptimizeError> {
+        // SAFETY: preconditions 1.-4. forwarded unchanged.
+        unsafe { self.optimize_with_boundary(optimization, ast_root, None, sctx) }
+    }
+
+    /// Like [`Self::optimize`], adopting an optional `boundary_tree` compiled
+    /// from the conditional branches of a lifted keyset/lexicographic union.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::optimize`].
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::optimize`]; `boundary_tree`, when `Some`,
+    /// must also have been built against `sctx` and not yet been profiled.
+    pub unsafe fn optimize_with_boundary<'query>(
+        &mut self,
+        optimization: &IteratorOptimization<'query>,
+        ast_root: &QueryNodeRef,
+        boundary_tree: Option<QueryIteratorTree<'index>>,
+        sctx: NonNull<ffi::RedisSearchCtx>,
+    ) -> Result<Strategy<'query>, OptimizeError> {
         self.debug_assert_not_profiled();
+        let boundary_iter = boundary_tree.map(|tree| {
+            tree.debug_assert_not_profiled();
+            tree.root
+        });
         // SAFETY: 1.
         let spec = unsafe { sctx.as_ref() }.spec;
         // SAFETY: 1.
@@ -170,7 +198,14 @@ impl QueryIteratorTree<'_> {
                     if !spec.diskSpec.is_null() {
                         // SAFETY: forwarded from 1., 2. and 4.
                         unsafe {
-                            self.optimize_disk_numeric_query(&sort_by, ast_root, limit, sctx, spec)
+                            self.optimize_disk_numeric_query(
+                                &sort_by,
+                                ast_root,
+                                limit,
+                                boundary_iter,
+                                sctx,
+                                spec,
+                            )
                         }?;
                     // A loading clause's decorator reports its union's type,
                     // but is not one.
@@ -192,6 +227,7 @@ impl QueryIteratorTree<'_> {
                             &sort_by,
                             limit,
                             NumericOptimizerMode::PartialRange,
+                            boundary_iter,
                             sctx,
                             spec,
                         )
@@ -205,6 +241,7 @@ impl QueryIteratorTree<'_> {
                         &sort_by,
                         limit,
                         NumericOptimizerMode::Hybrid,
+                        boundary_iter,
                         sctx,
                         spec,
                     )
@@ -237,6 +274,7 @@ impl QueryIteratorTree<'_> {
         sort_by: &NumericSortBy,
         ast_root: &QueryNodeRef,
         limit: usize,
+        boundary_iter: Option<CRQEIterator>,
         sctx: NonNull<ffi::RedisSearchCtx>,
         spec: &ffi::IndexSpec,
     ) -> Result<(), OptimizeError> {
@@ -248,14 +286,24 @@ impl QueryIteratorTree<'_> {
         {
             let range = *nf;
             // SAFETY: forwarded from 1., 2. and 4.
-            let top_k =
-                unsafe { numeric_top_k(sort_by, Some(&range), limit, mode, sctx, spec, None) }
-                    .map_err(|(err, _)| err)?;
+            let top_k = unsafe {
+                numeric_top_k(
+                    sort_by,
+                    Some(&range),
+                    limit,
+                    mode,
+                    boundary_iter,
+                    sctx,
+                    spec,
+                    None,
+                )
+            }
+            .map_err(|(err, _)| err)?;
             self.set_root(top_k);
             return Ok(());
         }
         // SAFETY: forwarded from 1., 2. and 4.
-        unsafe { self.wrap_in_numeric_top_k(sort_by, limit, mode, sctx, spec) }
+        unsafe { self.wrap_in_numeric_top_k(sort_by, limit, mode, boundary_iter, sctx, spec) }
     }
 
     /// Make the root the filter of a numeric top-k over `sort_by`, which
@@ -273,6 +321,7 @@ impl QueryIteratorTree<'_> {
         sort_by: &NumericSortBy,
         limit: usize,
         mode: NumericOptimizerMode,
+        boundary_iter: Option<CRQEIterator>,
         sctx: NonNull<ffi::RedisSearchCtx>,
         spec: &ffi::IndexSpec,
     ) -> Result<(), OptimizeError> {
@@ -281,8 +330,18 @@ impl QueryIteratorTree<'_> {
         let placeholder = CRQEIterator::from_rust_leaf(Empty);
         let root = std::mem::replace(&mut self.root, placeholder);
         // SAFETY: forwarded from 1., 2. and 4.
-        match unsafe { numeric_top_k(sort_by, sort_by.range, limit, mode, sctx, spec, Some(root)) }
-        {
+        match unsafe {
+            numeric_top_k(
+                sort_by,
+                sort_by.range,
+                limit,
+                mode,
+                boundary_iter,
+                sctx,
+                spec,
+                Some(root),
+            )
+        } {
             Ok(top_k) => {
                 self.set_root(top_k);
                 Ok(())
@@ -312,11 +371,16 @@ impl QueryIteratorTree<'_> {
 ///
 /// 1., 2. and 4. of [`QueryIteratorTree::optimize`], with `spec` being
 /// `sctx`'s spec.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per optimizer input"
+)]
 unsafe fn numeric_top_k(
     sort_by: &NumericSortBy,
     range: Option<&NumericFilter>,
     limit: usize,
     mode: NumericOptimizerMode,
+    boundary_iter: Option<CRQEIterator>,
     sctx: NonNull<ffi::RedisSearchCtx>,
     spec: &ffi::IndexSpec,
     child: Option<CRQEIterator>,
@@ -349,6 +413,19 @@ unsafe fn numeric_top_k(
         field: FieldMaskOrIndex::Index(field_index),
         predicate: FieldExpirationPredicate::Default,
     };
+    let union_filter = (!sort_by.unconditional_ranges.is_empty()).then(|| {
+        let unconditional: Box<[NumericRangeBound]> = sort_by
+            .unconditional_ranges
+            .iter()
+            .map(|b| NumericRangeBound {
+                min: b.min,
+                max: b.max,
+                min_inclusive: b.min_inclusive,
+                max_inclusive: b.max_inclusive,
+            })
+            .collect();
+        (unconditional, boundary_iter)
+    });
 
     if !spec.diskSpec.is_null() {
         // A disk spec keeps no in-memory doc table, so the scoring stats carry
@@ -356,7 +433,7 @@ unsafe fn numeric_top_k(
         let num_docs = spec.stats.scoring.numDocuments;
         // SAFETY: 1. by 1.
         let top_k = unsafe {
-            new_disk_numeric_top_k_query_iterator(
+            new_disk_numeric_top_k_query_iterator_with_union(
                 sctx,
                 filter,
                 limit,
@@ -364,6 +441,7 @@ unsafe fn numeric_top_k(
                 mode,
                 child,
                 field_filter,
+                union_filter,
             )
         };
         return top_k.map_err(|err| match err {
@@ -412,6 +490,7 @@ unsafe fn numeric_top_k(
             child,
             field_filter,
             &sort_spec,
+            union_filter,
         )
     }
     .map_err(|err| (OptimizeError::HeapReserve, err.child))
