@@ -43,8 +43,8 @@ extern "C" {
  * NewAddDocumentCtx().
  *
  * Once the new context has been received, call AddDocumentCtx_Preprocess() to
- * tokenize and parse the fields; it only touches the context, so it does not
- * need the spec lock. Then, holding the spec write lock, call
+ * tokenize and parse the fields; it needs the GIL but not the spec lock. Then,
+ * holding the spec write lock, call
  * AddDocumentCtx_Submit() to write the document into the index. You may free
  * the RSAddDocumentCtx structure by calling AddDocumentCtx_Free().
  *
@@ -415,15 +415,17 @@ RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *base, QueryError *s
  * Run each field's preprocessor: tokenize text into the forward index, split tags, parse
  * numeric, geo and vector values, and fill the sorting vector.
  *
- * Writes only to `aCtx` and its document, and reads only the spec's schema, so the caller
- * holds the GIL but need not hold the spec lock. Index readers can then run while a wide
- * document is tokenized.
+ * The caller must hold the GIL and must not hold the spec lock. The work writes to `aCtx`
+ * and its document, and reads the spec's schema, its stopword list and the global
+ * configuration. All of these change only under the GIL, so index readers on worker
+ * threads can run meanwhile. `NewAddDocumentCtx`, which precedes this call, also updates
+ * the spec's synonym-map copy and uses global pools that only the GIL protects. Neither
+ * function is safe to call without the GIL.
  *
- * Returns `REDISMODULE_ERR` if a field failed to preprocess; the error is in `aCtx->status`
- * and is recorded on the spec by `AddDocumentCtx_Submit`. Either way, call
- * `AddDocumentCtx_Submit` next.
+ * A field that fails to preprocess leaves its error in `aCtx->status`;
+ * `AddDocumentCtx_Submit` records it on the spec. Always call `AddDocumentCtx_Submit` next.
  */
-int AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options);
+void AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options);
 
 /**
  * Write a document preprocessed by `AddDocumentCtx_Preprocess` into the index, or, if its

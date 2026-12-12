@@ -962,7 +962,9 @@ void IndexerBulkApply(RSAddDocumentCtx *aCtx, const DocumentField *field,
   }
 }
 
-int AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
+void AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
+  // Preprocessing exists to run outside the spec lock; see the declaration.
+  IndexSpec_AssertLockNotHeld();
   aCtx->options = options;
 
   // We actually modify (!) the strings in the document, so we always require
@@ -985,7 +987,7 @@ int AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint
       if (pp(aCtx, sctx, ff, fs, fdata, &aCtx->status) != 0) {
         // The error is recorded on the spec by AddDocumentCtx_Submit, under the write lock.
         aCtx->preprocessFailedField = fs->index;
-        return REDISMODULE_ERR;
+        return;
       }
       if (!(fs->options & FieldSpec_Dynamic)) {
         // Non-dynamic fields are only indexed as a single type.
@@ -994,10 +996,12 @@ int AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint
       }
     }
   }
-  return REDISMODULE_OK;
 }
 
 void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx) {
+  RS_LOG_ASSERT(aCtx->sctx, "AddDocumentCtx_Preprocess must run before AddDocumentCtx_Submit");
+  RS_LOG_ASSERT(IndexSpec_IsLocked(aCtx->spec) && !IndexSpec_IsReadLocked(aCtx->spec),
+                "AddDocumentCtx_Submit requires the spec write lock");
   Document *doc = aCtx->doc;
 
   if (aCtx->preprocessFailedField != RS_INVALID_FIELD_INDEX) {

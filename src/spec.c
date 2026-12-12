@@ -4346,10 +4346,21 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
   IndexSpec_IncrActiveWrites(spec);
 
   // Building the context and preprocessing the fields (tokenizing, parsing, filling the sorting
-  // vector) read only the schema and write only to `aCtx` and `doc`, so they run before taking
-  // the write lock and do not block index readers. The schema cannot change meanwhile: it is
-  // only altered under the GIL, which this caller holds until the document is submitted.
+  // vector) run before taking the write lock, so they do not block index readers. They touch
+  // the document, the schema, the synonym map and global pools, which are guarded by the GIL
+  // rather than the spec lock; this caller holds the GIL until the document is submitted.
   RSAddDocumentCtx *aCtx = NewAddDocumentCtx(spec, &doc, &status);
+  if (!aCtx) {
+    // The document does not fit the schema (a field given twice, or a type the schema does not
+    // declare). Handle it as a document that failed to load: record the error and drop the old
+    // version from the index.
+    IndexSpec_DecrActiveWrites(spec);
+    IndexError_AddQueryError(&spec->stats.indexError, &status, doc.docKey);
+    IndexSpec_DeleteDoc(spec, ctx, key, openKey);
+    QueryError_ClearError(&status);
+    Document_Free(&doc);
+    return REDISMODULE_ERR;
+  }
   aCtx->stateFlags |= ACTX_F_NOFREEDOC;
   // Reuse the caller's open key handle for the DocIdMeta update, if provided.
   aCtx->disk.openKey = openKey;
