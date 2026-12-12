@@ -206,8 +206,10 @@ void RPQueryIterator_GetCandidateCounts(ResultProcessor *rp, uint64_t *discarded
 /**
  * Enable async metadata reads when supported and configured; otherwise keep synchronous reads.
  * Call once after attaching the processor to its query context, before execution.
+ * With countOnly, downstream stages may consume only doc IDs and totalResults. Cached
+ * rows can lack metadata and IndexResult and can arrive out of doc-ID order.
  */
-void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
+void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp, bool countOnly);
 
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in
