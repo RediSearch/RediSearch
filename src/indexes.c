@@ -674,7 +674,7 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
         continue;
       }
       const FieldSpec *fs = &spec->fields[j];
-      if (RSGlobalConfig.optimizePartialUpdate && spec->originalHashSchema && !spec->smap &&
+      if (RSGlobalConfig.optimizePartialUpdate && !spec->smap &&
           isSortOnlyField(fs)) {
         action |= IndexUpdate_Sort;
         continue;

@@ -1381,3 +1381,18 @@ def testVectorSortAndMetadataUpdate(env):
                'WITHSCORES', 'WITHPAYLOADS', 'NOCONTENT').equal([1, 'a', '0.75', 'new'])
     conn.execute_command('HSET', 'a', 'rank', 4, 'v', b'invalid')
     env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'b'])
+
+
+@skip(cluster=True)
+def testSortOnlyUpdateAfterAlterSkipInitialScan(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'rank', 'NUMERIC', 'SORTABLE', 'NOINDEX').ok()
+    env.cmd('HSET', 'a', 'rank', 1, 'title', 'hello')
+    env.cmd('HSET', 'b', 'rank', 2)
+    first = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+    env.expect('FT.ALTER', 'idx', 'SKIPINITIALSCAN', 'SCHEMA', 'ADD', 'title', 'TEXT').ok()
+    env.cmd('HSET', 'a', 'rank', 3)
+    env.expect('FT.SEARCH', 'idx', '*', 'SORTBY', 'rank', 'NOCONTENT').equal([2, 'b', 'a'])
+    env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.expect('FT.SEARCH', 'idx', '@title:hello', 'NOCONTENT').equal([0])
+    env.cmd('HSET', 'a', 'title', 'hello again')
+    env.expect('FT.SEARCH', 'idx', '@title:hello', 'NOCONTENT').equal([1, 'a'])
