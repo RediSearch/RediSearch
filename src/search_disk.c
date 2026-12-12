@@ -622,9 +622,8 @@ bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const Redi
 }
 
 void SearchDisk_ReleaseMetadataRead(void *guard, t_docId docId) {
-  if (disk && disk->docTable.releaseMetadataRead) {
-    disk->docTable.releaseMetadataRead(guard, docId);
-  }
+  RS_ASSERT(guard && disk && disk->docTable.releaseMetadataRead);
+  disk->docTable.releaseMetadataRead(guard, docId);
 }
 
 bool SearchDisk_DocIdDeleted(RedisSearchDiskIndexSpec *handle, t_docId docId) {

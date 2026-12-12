@@ -87,6 +87,14 @@ TEST_F(DocTableSlotsTest, PutStoresClusterSlot) {
   }
 }
 
+TEST_F(DocTableSlotsTest, PutMasksDiskReadGuardFlag) {
+  RSDocumentMetadata *dmd =
+      DocTable_Put(&dt, "key", 3, 1.0, Document_HasDiskReadGuard, nullptr, 0, DocumentType_Hash);
+  ASSERT_NE(dmd, nullptr);
+  EXPECT_EQ(dmd->flags & Document_HasDiskReadGuard, 0u);
+  DMD_Return(dmd);
+}
+
 TEST_F(DocTableSlotsTest, IsEmptyTracksDocs) {
   EXPECT_TRUE(DocTable_IsEmpty(&dt));
   t_docId id = put("{a}1");
