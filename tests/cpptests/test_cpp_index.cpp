@@ -1806,6 +1806,110 @@ TEST_F(IndexTest, testDiskHnswForwardsOptionalSq8TrainingWithoutChangingSchema) 
 }
 
 namespace {
+// Parses an HNSW vector field with the disk-required parameters plus `extra`; RERANK is disk-only.
+StrongRef ParseSq4Field(const char *type, bool rerank, std::vector<const char *> extra,
+                        QueryError *err) {
+  std::vector<const char *> args = {"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR",
+                                    "HNSW", nullptr, "TYPE", type, "DIM", "4", "DISTANCE_METRIC",
+                                    "L2", "M", "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10"};
+  if (rerank) {
+    args.insert(args.end(), {"RERANK", "TRUE"});
+  }
+  args.insert(args.end(), extra.begin(), extra.end());
+  const std::string count = std::to_string(args.size() - 8);
+  args[7] = count.c_str();
+  return IndexSpec_ParseC(nullptr, "idx_sq4", args.data(), args.size(), err);
+}
+}  // namespace
+
+TEST_F(IndexTest, testDiskHnswSq4AdmissionAndTrainingThreshold) {
+  SimulateInFlexGuard flexGuard;
+  struct RestoreSq4Gate {
+    bool previous = RSGlobalConfig.diskSq4Enabled;
+    ~RestoreSq4Gate() {
+      RSGlobalConfig.diskSq4Enabled = previous;
+    }
+  } restoreSq4Gate;
+
+  QueryError err = QueryError_Default();
+  RSGlobalConfig.diskSq4Enabled = false;
+  StrongRef ref = ParseSq4Field("FLOAT32", true, {"COMPRESSION", "SQ4"}, &err);
+  SpecCleanupGuard gatedCleanup(ref);
+  EXPECT_EQ(StrongRef_Get(ref), nullptr);
+  ASSERT_TRUE(QueryError_HasError(&err));
+  EXPECT_STREQ(QueryError_GetUserError(&err),
+               "SEARCH_QUERY_BAD Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
+               "only after all nodes have upgraded");
+  QueryError_ClearError(&err);
+
+  RSGlobalConfig.diskSq4Enabled = true;
+  struct {
+    const char *threshold;
+    size_t expectedThreshold;
+  } cases[] = {{nullptr, HNSW_QUANT_DEFAULT_TRAINING_THRESHOLD}, {"0", 0}, {"32", 32}};
+  for (const auto &testCase : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "threshold=" << (testCase.threshold ? testCase.threshold : "omitted"));
+    std::vector<const char *> extra = {"COMPRESSION", "SQ4"};
+    if (testCase.threshold) {
+      extra.insert(extra.end(), {"TRAINING_THRESHOLD", testCase.threshold});
+    }
+    StrongRef sq4 = ParseSq4Field("FLOAT32", true, extra, &err);
+    SpecCleanupGuard cleanup(sq4);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    auto *spec = static_cast<IndexSpec *>(StrongRef_Get(sq4));
+    ASSERT_NE(spec, nullptr);
+    auto *field = &spec->fields[0];
+    auto *primary = field->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+    EXPECT_EQ(primary->algoParams.hnswParams.quantType, VecSimQuant_SQ4);
+    EXPECT_EQ(field->vectorOpts.vecSimParams.algoParams.tieredParams.specificParams
+                  .tieredHnswParams.QuantNormalizationSetSize,
+              testCase.expectedThreshold);
+
+    // The disk index receives the quantization type and the threshold unchanged.
+    static size_t forwardedThreshold;
+    static VecSimQuantType forwardedQuant;
+    forwardedThreshold = SIZE_MAX;
+    forwardedQuant = VecSimQuant_NONE;
+    RedisSearchDiskAPI api{};
+    api.vector.createVectorIndex = [](RedisModuleCtx *, RedisSearchDiskIndexSpec *,
+                                      const VecSimParamsDisk *params) -> void * {
+      const auto &tiered = params->indexParams->algoParams.tieredParams;
+      forwardedThreshold = tiered.specificParams.tieredHnswDiskParams.QuantNormalizationSetSize;
+      forwardedQuant = tiered.primaryIndexParams->algoParams.hnswParams.quantType;
+      return nullptr;
+    };
+    auto *savedDisk = disk;
+    disk = &api;
+    field->vectorOpts.diskCtx.storage = reinterpret_cast<RedisSearchDiskIndexSpec *>(field);
+    EXPECT_EQ(openVectorIndex(RSDummyContext, field, CREATE_INDEX), nullptr);
+    EXPECT_EQ(forwardedThreshold, testCase.expectedThreshold);
+    EXPECT_EQ(forwardedQuant, VecSimQuant_SQ4);
+    field->vectorOpts.diskCtx.storage = nullptr;
+    disk = savedDisk;
+  }
+
+  StrongRef fp16 = ParseSq4Field("FLOAT16", true, {"COMPRESSION", "SQ4"}, &err);
+  SpecCleanupGuard fp16Cleanup(fp16);
+  EXPECT_EQ(StrongRef_Get(fp16), nullptr);
+  ASSERT_TRUE(QueryError_HasError(&err));
+  EXPECT_STREQ(QueryError_GetUserError(&err),
+               "SEARCH_QUERY_BAD COMPRESSION SQ4 is only supported for FLOAT32 vector types");
+  QueryError_ClearError(&err);
+}
+
+TEST_F(IndexTest, testRamHnswRejectsSq4Compression) {
+  QueryError err = QueryError_Default();
+  StrongRef ref = ParseSq4Field("FLOAT32", false, {"COMPRESSION", "SQ4"}, &err);
+  SpecCleanupGuard cleanup(ref);
+  EXPECT_EQ(StrongRef_Get(ref), nullptr);
+  ASSERT_TRUE(QueryError_HasError(&err));
+  EXPECT_STREQ(QueryError_GetUserError(&err),
+               "SEARCH_QUERY_BAD COMPRESSION SQ4 is only supported for disk-based vector indexes");
+  QueryError_ClearError(&err);
+}
+
+namespace {
 struct KeyMapTestCleanup {
   DocTable *table;
   DocTableKeyMapIterator *iterator = nullptr;

@@ -600,6 +600,8 @@ static int parseVectorField_GetHnswQuantType(ArgsCursor *ac, VecSimQuantType *qu
   }
   if (STR_EQCASE(quantTypeStr, len, VECSIM_SQ8)) {
     *quantType = VecSimQuant_SQ8;
+  } else if (STR_EQCASE(quantTypeStr, len, VECSIM_SQ4)) {
+    *quantType = VecSimQuant_SQ4;
   } else if (STR_EQCASE(quantTypeStr, len, VECSIM_TQ2)) {
     *quantType = VecSimQuant_TQ2;
   } else if (STR_EQCASE(quantTypeStr, len, VECSIM_TQ3)) {
@@ -926,6 +928,18 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
                         "COMPRESSION is only supported for FLOAT32 and FLOAT16 vector types");
     return 0;
   }
+  if (hnswParams->quantType == VecSimQuant_SQ4) {
+    if (hnswParams->type != VecSimType_FLOAT32) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "COMPRESSION SQ4 is only supported for FLOAT32 vector types");
+      return 0;
+    }
+    if (!isSpecOnDiskForValidation(sp)) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "COMPRESSION SQ4 is only supported for disk-based vector indexes");
+      return 0;
+    }
+  }
   if (hnswParams->quantType == VecSimQuant_NONE && trainingThresholdSet) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         "TRAINING_THRESHOLD is irrelevant when compression was not requested");
@@ -946,6 +960,12 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
     if (hnswParams->quantType == VecSimQuant_SQ8 && !RSGlobalConfig.diskSq8Enabled) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                           "Disk COMPRESSION SQ8 is disabled; enable search-disk-sq8-enabled "
+                          "only after all nodes have upgraded");
+      return 0;
+    }
+    if (hnswParams->quantType == VecSimQuant_SQ4 && !RSGlobalConfig.diskSq4Enabled) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
                           "only after all nodes have upgraded");
       return 0;
     }

@@ -145,10 +145,10 @@ VecSimIndex *openVectorIndex(RedisModuleCtx *ctx, FieldSpec *fieldSpec, bool cre
       // FieldSpec keeps RAM-shaped tiered parameters for persistence; the disk member differs.
       size_t trainingThreshold =
           tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize;
+      const VecSimQuantType quantType =
+          tieredParams->primaryIndexParams->algoParams.hnswParams.quantType;
       tieredParams->specificParams.tieredHnswDiskParams.QuantNormalizationSetSize =
-          tieredParams->primaryIndexParams->algoParams.hnswParams.quantType == VecSimQuant_SQ8
-              ? trainingThreshold
-              : 0;
+          quantType == VecSimQuant_SQ8 || quantType == VecSimQuant_SQ4 ? trainingThreshold : 0;
       // Disk path - create disk-based HNSW index
       VecSimParamsDisk diskParams = {
           .indexParams = &diskIndexParams,
@@ -437,6 +437,8 @@ const char *VecSimHnswCompression_ToString(VecSimQuantType quantType) {
       return VECSIM_NO_COMPRESSION;
     case VecSimQuant_SQ8:
       return VECSIM_SQ8;
+    case VecSimQuant_SQ4:
+      return VECSIM_SQ4;
     case VecSimQuant_TQ2:
       return VECSIM_TQ2;
     case VecSimQuant_TQ3:
@@ -562,8 +564,11 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
            (params->metric == VecSimMetric_IP || params->metric == VecSimMetric_Cosine) &&
            params->dim % HNSW_TQ_DIM_MULTIPLE == 0;
   }
-  return params->quantType == VecSimQuant_SQ8 && isSupportedHnswQuantDataType(params->type) &&
-         isSupportedHnswQuantMetric(params->metric);
+  const bool supportedType = params->quantType == VecSimQuant_SQ4
+                                 ? params->type == VecSimType_FLOAT32
+                                 : params->quantType == VecSimQuant_SQ8 &&
+                                       isSupportedHnswQuantDataType(params->type);
+  return supportedType && isSupportedHnswQuantMetric(params->metric);
 }
 
 // Takes the wire value so a value wider than the enum cannot narrow into a valid one.
@@ -621,7 +626,8 @@ static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, 
         uint64_t quantType = LoadUnsigned_IOError(rdb, goto fail);
         uint64_t trainingThreshold = LoadUnsigned_IOError(rdb, goto fail);
         if ((quantType != VecSimQuant_NONE && quantType != VecSimQuant_SQ8 &&
-             quantType != VecSimQuant_TQ2 && quantType != VecSimQuant_TQ3) ||
+             quantType != VecSimQuant_SQ4 && quantType != VecSimQuant_TQ2 &&
+             quantType != VecSimQuant_TQ3) ||
             trainingThreshold > HNSW_QUANT_MAX_TRAINING_THRESHOLD) {
           goto invalidQuantParams;
         }
