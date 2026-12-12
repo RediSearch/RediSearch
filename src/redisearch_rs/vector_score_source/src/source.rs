@@ -265,12 +265,17 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
-    /// Returns the estimated size of the next batch.
+    /// Returns the size to request for the next batch, never above the index
+    /// size.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
-        if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {
-            return fixed;
-        }
         let index_size = self.index_size();
+        // An index cannot return more than it holds, and a backend may reserve
+        // result memory for the full requested size up front. `max(1)` keeps
+        // the size non-zero for an empty index.
+        let cap = index_size.max(1);
+        if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {
+            return NonZeroUsize::new(fixed.get().min(cap)).unwrap();
+        }
         // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
         // the ratio in floating point first to keep the product from overflowing
         // `usize` before the divide brings it back down.
@@ -279,7 +284,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         // Saturating cast clamps an oversized estimate into `usize`; `+ 1`
         // guarantees a non-zero size.
         let estimate = (estimate as usize).saturating_add(1);
-        NonZeroUsize::new(estimate).unwrap()
+        NonZeroUsize::new(estimate.min(cap)).unwrap()
     }
 }
 
@@ -904,6 +909,29 @@ mod tests {
             (7, 0),
             "a constant size is its own maximum, recorded at the first iteration"
         );
+    }
+
+    /// Both a pinned `BATCH_SIZE` and the dynamic estimate are bounded by the
+    /// index size, while sizes within it are left untouched.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_is_bounded_by_index_size() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        assert_eq!(source.index_size(), 20);
+
+        source.fixed_batch_size = 1_000_000;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 20;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 7;
+        assert_eq!(source.compute_next_batch_size().get(), 7);
+
+        // A tiny filter estimate drives the dynamic size far above the index size.
+        source.fixed_batch_size = 0;
+        source.k_remaining = 1_000_000;
+        source.child_num_estimated = 1;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
     }
 
     /// A zero seeded child estimate means no doc can match: `next_batch` must
