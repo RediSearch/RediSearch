@@ -82,6 +82,14 @@ static inline bool QueryMemory_Checkpoint(QueryRequestLimits *limits) {
 bool QueryMemory_CheckpointExtern(QueryRequestLimits *limits);
 
 /**
+ * Reads memory now and returns whether it is at or above REDIS_MEMORY_OOM_RATIO, ignoring any
+ * stop already requested. Counts no checkpoint call, requests no stop, and ignores AT_CALL
+ * pressure (a forced ratio is honoured). False under ON_OOM IGNORE. Any thread, with or without
+ * the GIL.
+ */
+bool QueryMemory_IsOverLimit(void);
+
+/**
  * The non-amortized checkpoint: reads memory on every call and touches no
  * counter, like QueryRequestLimits_IsTimedOutExact. Reports an already
  * requested memory stop, and requests one on pressure. For sites that are rare
