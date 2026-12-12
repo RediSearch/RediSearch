@@ -382,7 +382,8 @@ def test_restored_index_names_keep_interior_nul(env: Env):
     env.expect('DEBUG', 'RELOAD').ok()
     env.expect('FT.ALIASDEL', aliases[1]).error().contains('Alias does not exist')
     # A primary's FT.ALIASDEL replicates as this.
-    env.expect('_FT._ALIASDELIFX', aliases[0]).ok()
+    prefix = 'FT' if RS_TEST_ENTERPRISE else '_FT'
+    env.expect(f'{prefix}._ALIASDELIFX', aliases[0]).ok()
     env.expect('FT.ALIASDEL', aliases[0]).error().contains('Alias does not exist')
 
     env.expect('FT.DROPINDEX', 'idx').error().contains('Index not found')
@@ -390,5 +391,5 @@ def test_restored_index_names_keep_interior_nul(env: Env):
     # FT._LIST replies with names cut at the NUL, so only the count tells them apart.
     env.assertEqual(len(env.cmd('FT._LIST')), 1)
     # A primary's FT.DROPINDEX replicates as this; it replies OK even when nothing is found.
-    env.expect('_FT._DROPINDEXIFX', names[1]).ok()
+    env.expect(f'{prefix}._DROPINDEXIFX', names[1]).ok()
     env.expect('FT._LIST').equal([])
