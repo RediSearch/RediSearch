@@ -90,6 +90,7 @@ typedef struct DocumentField {
   RSValue *multisv; // sortable value for multi value (pre-calculated during ingestion)
   FieldVarType unionType;
   FieldType indexAs;
+  t_fieldIndex schemaIndex;  // Set by the schema loaders for indexing.
 } DocumentField;
 
 typedef struct Document {
@@ -317,9 +318,6 @@ typedef struct RSAddDocumentCtx {
   struct RSByteOffsetsBuilder *byteOffsets;
   VarintVectorWriter *offsetsWriter;
 
-  // Information about each field in the document. This is read from the spec
-  // and cached, so that we can look it up without holding the GIL
-  FieldSpec *fspecs;
   RSTokenizer *tokenizer;
 
   // New flags to assign to the document
@@ -379,20 +377,12 @@ static inline ChangedFieldInd AddDocumentCtx_FieldChange(const RSAddDocumentCtx 
 bool AddDocumentCtx_ShouldRelabelField(const RSAddDocumentCtx *aCtx, t_fieldIndex f_idx);
 
 /**
- * Creates a new context used for adding documents. Once created, call
- * Document_AddToIndexes on it.
- *
- * - client is a blocked client which will be used as the context for this
- *   operation.
- * - sp is the index that this document will be added to
- * - base is the document to be indexed. The context will take ownership of the
- *   document's contents (but not the structure itself). Thus, you should not
- *   call Document_Free on the document after a successful return of this
- *   function.
- *
- * When done, call AddDocumentCtx_Free
+ * Create an indexing context for a document loaded from sp. Its fields must carry their
+ * schema indices in strictly increasing order and their corresponding schema types.
+ * The caller must keep sp and its schema valid through AddDocumentCtx_Free. Cleanup frees
+ * the document contents unless the caller sets ACTX_F_NOFREEDOC.
  */
-RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *base, QueryError *status);
+RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc);
 
 /**
  * At this point the context will take over from the caller, and handle sending

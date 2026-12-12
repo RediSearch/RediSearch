@@ -218,6 +218,14 @@ TEST_F(JSONPathIndexingTest, schemaFieldsLoadThroughUpdatesAndAlter) {
   Document_Free(&loaded);
   QueryError_ClearError(&loadError);
 
+  doc.erase("$.price");
+  Document sparse = {};
+  Document_Init(&sparse, keyName, 1, DEFAULT_LANGUAGE, DocumentType_Json);
+  ASSERT_EQ(Document_LoadSchemaFieldJson(&sparse, &sctx, key, &loadError), REDISMODULE_OK);
+  ASSERT_EQ(sparse.numFields, 1);
+  EXPECT_EQ(sparse.fields[0].schemaIndex, 2);
+  Document_Free(&sparse);
+
   // The existing paths survived document updates and ALTER without another compile per load.
   EXPECT_EQ(parses, 3);
   EXPECT_EQ(stringGets, 0);

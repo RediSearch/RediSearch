@@ -146,8 +146,7 @@ static const FieldIndexerData *fieldValue(const RSAddDocumentCtx *aCtx,
                                                   const t_fieldIndex f_idx) {
   const Document *doc = aCtx->doc;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
-    if (!fs->fieldName || fs->index != f_idx) continue;
+    if (doc->fields[ii].schemaIndex != f_idx) continue;
     const FieldIndexerData *fdata = aCtx->fdatas + ii;
     return fdata->isNull ? NULL : fdata;
   }
@@ -405,7 +404,7 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
   if (!aCtx->fieldChanges || !aCtx->oldDocId) return;
   const Document *doc = aCtx->doc;
   for (size_t ii = fromField; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     const bool isVector = fs->types == INDEXFLD_T_VECTOR;
     const bool isGeometry = fs->types & INDEXFLD_T_GEOMETRY;
     if (!(isVector || isGeometry) || aCtx->fieldChanges[fs->index] != ChangedFieldInd_VerifiedNo) {
@@ -446,7 +445,7 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 
   const Document *doc = aCtx->doc;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     FieldIndexerData *fdata = aCtx->fdatas + ii;
     if (fs->types == INDEXFLD_T_FULLTEXT || !FieldSpec_IsIndexable(fs) || fdata->isNull) {
       continue;
