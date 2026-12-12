@@ -125,16 +125,20 @@ ResultProcessor *QueryIteratorTree_IntoResultProcessor(struct QueryIteratorTree 
  * 2. `optimizer` must point to a [valid] [`QOptimizer`] filled in from the
  *    parsed query, not accessed through any other pointer for the duration of
  *    the call. With a sort field, its `fieldName` is a valid NUL-terminated
- *    string and its `nf` is null or [valid].
+ *    string, its `nf` is null or [valid], and when `numUnconditionalRanges > 0`
+ *    its `unconditionalRanges` is valid for `numUnconditionalRanges` elements.
  * 3. `ast_root` must point to a [valid] query node.
- * 4. `sctx` must be the search context `tree` was built with, satisfying
+ * 4. `boundary_tree`, when non-null, must be a tree returned by
+ *    [`QAST_Iterate`], not released or profiled yet, whose ownership transfers
+ *    unconditionally to this call (it is freed even if optimization fails).
+ * 5. `sctx` must be the search context `tree` was built with, satisfying
  *    preconditions 1, 2 and 4 of [`QueryIteratorTree::optimize`].
- * 5. `status` must point to a [valid] [`QueryError`](query_error::QueryError),
+ * 6. `status` must point to a [valid] [`QueryError`](query_error::QueryError),
  *    not accessed through any other pointer for the duration of the call.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  */
-bool QueryIteratorTree_Optimize(struct QueryIteratorTree *tree, QOptimizer *optimizer, RSQueryNode *ast_root, RedisSearchCtx *sctx, struct QueryError *status);
+bool QueryIteratorTree_Optimize(struct QueryIteratorTree *tree, QOptimizer *optimizer, RSQueryNode *ast_root, struct QueryIteratorTree *boundary_tree, RedisSearchCtx *sctx, struct QueryError *status);
 
 /**
  * Profile `tree` in place, via [`QueryIteratorTree::into_profiled`].

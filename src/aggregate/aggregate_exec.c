@@ -1519,7 +1519,19 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
 
   // check possible optimization after creation of QueryIterator tree
   if (IsOptimized(req)) {
-    if (!QueryIteratorTree_Optimize(req->iteratorTree, req->optimizer, ast->root, sctx, status)) {
+    QueryIteratorTree *boundaryTree = NULL;
+    if (req->optimizer->boundaryNode && !QueryError_HasError(status)) {
+      QueryNode *savedRoot = ast->root;
+      ast->root = req->optimizer->boundaryNode;
+      boundaryTree = QAST_Iterate(ast, opts, sctx, AREQ_RequestFlags(req), status);
+      ast->root = savedRoot;
+      if (QueryError_HasError(status)) {
+        QueryIteratorTree_Free(boundaryTree);
+        return REDISMODULE_ERR;
+      }
+    }
+    if (!QueryIteratorTree_Optimize(req->iteratorTree, req->optimizer, ast->root, boundaryTree,
+                                    sctx, status)) {
       return REDISMODULE_ERR;
     }
   }

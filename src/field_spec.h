@@ -161,6 +161,12 @@ typedef struct FieldSpec {
 
   // Owned indexing path; NULL for HASH, invalid paths, and snapshots.
   JSONPath compiledPath;
+
+  // Set once any document is indexed under this numeric field via the array / multi-value path
+  // (`fdata->isMulti`), including arrays with a single or zero numeric postings such as
+  // `[null, 10]` or `[null]` where the sorting vector compares the first element rather than the
+  // numeric range-tree posting. Runtime-only: rebuilt from keyspace on RDB load alongside `tree`.
+  bool hasNonScalarValues;
 } FieldSpec;
 
 #define FIELD_IS(f, t) (((f)->types) & (t))
