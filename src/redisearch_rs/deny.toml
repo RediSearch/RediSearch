@@ -31,3 +31,8 @@ allow = [
 ]
 # Workspace packages will be ignored.
 private = { ignore = true }
+exceptions = [
+    # Needed to build tree-sitter for the `port_graph` tool. Remove once tree-sitter
+    # drops its unused serde_json build-dependency (still present in 0.27.2).
+    { allow = ["Zlib"], crate = "foldhash@0.2.0" },
+]
