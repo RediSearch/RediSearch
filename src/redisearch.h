@@ -89,6 +89,7 @@ typedef enum {
              // loading. May be used UN-ATOMICALLY
   Document_HasPayloadSlot =
       0x40,  // RAM allocation includes the trailing pointer, even without a payload.
+  Document_HasDiskReadGuard = 0x80,  // Owns a disk metadata read guard until DMD_Free.
 } RSDocumentFlags;
 
 #define hasPayload(x) (x & Document_HasPayload)
@@ -136,7 +137,10 @@ typedef struct RSDocumentMetadata_s {
   RSSortingVector sortVector;
   /* Offsets of all terms in the document (in bytes). Used by highlighter */
   struct RSByteOffsets *byteOffsets;
-  struct RSDocumentMetadata_s *nextInChain;
+  union {
+    struct RSDocumentMetadata_s *nextInChain;
+    void *diskReadGuard;
+  };
 
   /* Optional user payload. Must remain last for DocTable_Put's lean alloc. */
   RSPayload *payload;

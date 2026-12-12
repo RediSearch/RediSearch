@@ -186,6 +186,9 @@ typedef struct DiskGCRunStats {
   // the disk implementation. Keeping it in this struct lets every per-cycle
   // counter be populated in one place on the disk side.
   size_t cycle_time_ms;
+  // This cycle successfully compacted the full doc-table column family,
+  // including its bottommost files.
+  bool doc_table_compacted;
 } DiskGCRunStats;
 
 typedef struct SearchDiskResourceConfig {
@@ -735,11 +738,12 @@ typedef struct IndexDiskAPI {
    * Backs FT.DEBUG GC_FORCEINVOKE ... COMPACT_ALL. Blocks until done.
    *
    * @param index Pointer to the disk index
+   * @param docTableCompacted The preceding cycle's DiskGCRunStats.doc_table_compacted.
    * @return true on success, false if the compaction was cancelled (e.g. inside
    *         a consistency window). A failed compaction aborts the process, as in
    *         `runGC`.
    */
-  bool (*compactNonGcStorage)(RedisSearchDiskIndexSpec *index);
+  bool (*compactNonGcStorage)(RedisSearchDiskIndexSpec *index, bool docTableCompacted);
 
   /**
    * @brief Pause background flush and compaction work on the index's database.
@@ -931,11 +935,19 @@ typedef struct DocTableDiskAPI {
   bool (*isDocIdDeleted)(RedisSearchDiskIndexSpec* handle, t_docId docId);
 
   /**
+   * Releases a guard transferred to an RSDocumentMetadata on a successful read.
+   * The metadata can outlive both its query view and the index handle. Release may
+   * run concurrently on query workers without the Redis or index spec lock.
+   */
+  void (*releaseMetadataRead)(void *guard, t_docId docId);
+
+  /**
    * @brief Gets document metadata by document ID
    *
    * @param handle Handle to the document table
    * @param docId Document ID
-   * @param dmd Pointer to the document metadata structure to populate
+   * @param dmd Pointer to the document metadata structure to populate. Transfer
+   *            ownership of a read guard to it only on success.
    * @param allocate_key Callback to allocate memory for the key
    * @param expiration_point Current time for expiration check, or NULL to skip expiration check.
    * @param view Optional per-query read view, or NULL to read outside any query.
