@@ -179,6 +179,7 @@ const fn ascending(range: Option<&NumericFilter>) -> NumericSortBy<'_> {
         implied_bounds: None,
         sort_asc_map: 1,
         tie_break_sort_idx: &[],
+        unconditional_ranges: &[],
     }
 }
 
