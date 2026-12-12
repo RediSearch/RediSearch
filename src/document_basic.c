@@ -154,9 +154,20 @@ void Document_LoadHashFieldExpiration(RedisModuleKey *k, const FieldSpec *field,
 }
 
 // Repeated lookups rescan compact hashes. One scan step visits the whole listpack,
-// while large hash tables return a partial cursor and keep using individual lookups.
+// so confirm the encoding before Redis materializes any scan values.
 #define HASH_SCAN_MIN_SCHEMA_FIELDS 128
 #define HASH_SCAN_MAX_FIELDS_PER_SCHEMA_FIELD 2
+
+static bool isListpackHash(RedisModuleCtx *ctx, RedisModuleString *name) {
+  RedisModuleCallReply *reply = RedisModule_Call(ctx, "OBJECT", "cs", "ENCODING", name);
+  if (!reply) return false;
+  size_t len;
+  const char *encoding = RedisModule_CallReplyStringPtr(reply, &len);
+  bool compact = RedisModule_CallReplyType(reply) == REDISMODULE_REPLY_STRING && encoding &&
+                 len == sizeof("listpack") - 1 && memcmp(encoding, "listpack", len) == 0;
+  RedisModule_FreeCallReply(reply);
+  return compact;
+}
 
 static void collectHashField(RedisModuleKey *key, RedisModuleString *field,
                              RedisModuleString *value, void *data) {
@@ -179,8 +190,7 @@ static void freeScannedHash(RedisModuleDict *values) {
 }
 
 static RedisModuleDict *scanCompactHash(RedisModuleKey *key, size_t schemaFields) {
-  if (schemaFields < HASH_SCAN_MIN_SCHEMA_FIELDS || isCrdt || SearchDisk_IsEnabled() ||
-      RedisModule_ValueLength(key) > HASH_SCAN_MAX_FIELDS_PER_SCHEMA_FIELD * schemaFields ||
+  if (RedisModule_ValueLength(key) > HASH_SCAN_MAX_FIELDS_PER_SCHEMA_FIELD * schemaFields ||
       !RedisModule_HashFieldMinExpire ||
       RedisModule_HashFieldMinExpire(key) != REDISMODULE_NO_EXPIRE) {
     return NULL;
@@ -206,6 +216,10 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
   // key callback). Opening the same key a second time while the caller's handle is
   // still live is unsafe, so borrow it here. The caller retains ownership, so a
   // borrowed handle must not be closed below.
+  // Query the encoding before opening a handle. A scan callback already owns its handle.
+  bool scanListpack = !openKey && spec->numFields >= HASH_SCAN_MIN_SCHEMA_FIELDS && !isCrdt &&
+                      !SearchDisk_IsEnabled() && RedisModule_CreateDict &&
+                      isListpackHash(sctx->redisCtx, doc->docKey);
   RedisModuleKey *k = openKey ? openKey
                               : RedisModule_OpenKey(sctx->redisCtx, doc->docKey,
                                                     DOCUMENT_OPEN_KEY_INDEXING_FLAGS);
@@ -242,7 +256,7 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
   hasExpireTimeOnFields = spec->monitorFieldExpiration && RedisModule_HashFieldMinExpire(k) != REDISMODULE_NO_EXPIRE;
   // Load indexed fields from the document
   doc->fields = rm_calloc(nitems, sizeof(*doc->fields));
-  scanned = scanCompactHash(k, nitems);
+  scanned = scanListpack ? scanCompactHash(k, nitems) : NULL;
   for (size_t ii = 0; ii < spec->numFields; ++ii) {
     FieldSpec *field = &spec->fields[ii];
     RedisModuleString *v = NULL;
