@@ -98,14 +98,25 @@ static bool oomStopKeepsBufferedRows(const QueryRequestLimits *limits, RSOomPoli
          !QueryRequestLimits_IsBlockedClientTimedOut(limits);
 }
 
+// Whether an OOM stop taken earlier ends the rows that stages still hold: only while memory is
+// over the limit, read afresh since the stop flag stays set.
+static bool heldRowsOverLimit(const QueryRequestLimits *limits, RSOomPolicy oomPolicy) {
+  return QueryRequestLimits_IsMemoryStopped(limits) && oomStopKeepsBufferedRows(limits, oomPolicy) &&
+         !QueryRequestLimits_IsTimedOutExact(limits) && QueryMemory_IsOverLimit();
+}
+
 bool PipelineRead_ShouldStop(QueryProcessingCtx *qctx, int *rc) {
   QueryRequestLimits *limits = qctx->limits;
+  // Read apart from the checkpoint's own load: nothing else sets the request's stop while the
+  // reply loop runs.
+  const bool stoppedBefore = QueryRequestLimits_IsMemoryStopped(limits);
   if (!QueryMemory_Checkpoint(limits)) {
     return false;
   }
   // Held rows read nothing upstream, so no per-row check there sees a clock deadline: this one
   // ends the drain on it.
-  if (oomStopKeepsBufferedRows(limits, qctx->oomPolicy) && !QueryRequestLimits_IsTimedOut(limits)) {
+  if (stoppedBefore && oomStopKeepsBufferedRows(limits, qctx->oomPolicy) &&
+      !QueryRequestLimits_IsTimedOut(limits) && !QueryMemory_IsOverLimit()) {
     RP_EndRowSourceOnStop(qctx);
     return false;
   }
@@ -190,9 +201,17 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
  }
 
  void startPipelineCommon(CommonPipelineCtx *ctx, ResultProcessor *rp, SearchResult ***results, SearchResult *r, int *rc) {
+   // The loops check memory only from the second row of a read on, so a read that starts under a
+   // standing stop is cut here (a cursor read of one row would otherwise never be).
+   const bool cutBeforeFirstRow = heldRowsOverLimit(ctx->limits, ctx->oomPolicy);
    if (ctx->limits->timeout.config.timeoutPolicy != TimeoutPolicy_Return || ctx->oomPolicy == OomPolicy_Fail) {
      // Aggregate all results before populating the response
-     *results = AggregateResults(rp, ctx->areq, rc);
+     if (cutBeforeFirstRow) {
+       *results = array_new(SearchResult *, 0);
+       *rc = RS_RESULT_STOPPED;
+     } else {
+       *results = AggregateResults(rp, ctx->areq, rc);
+     }
      // Check timeout after aggregation; a memory stop raised while filling the limit ends it the
      // same way, except under ON_OOM RETURN, where the held rows keep coming over the next reads.
      if (QueryRequestLimits_IsTimedOutExact(ctx->limits) ||
@@ -202,7 +221,7 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
      }
    } else {
      // Send the results received from the pipeline as they come (no need to aggregate)
-     *rc = rp->Next(rp, r);
+     *rc = cutBeforeFirstRow ? RS_RESULT_STOPPED : rp->Next(rp, r);
    }
  }
 

@@ -1550,3 +1550,42 @@ def test_high_cardinality_groupby_stops_for_memory():
                 expect_clean_end(env, coord)
     finally:
         allShards_change_oom_policy(env, 'return')
+
+
+@skip(cluster=False)
+def test_aggregate_sorter_reply_loop_stop_resp3():
+    """A coordinator SORTBY holds every shard row when its reply loop reads memory. A stop found by
+    that loop ends the reply with the sorted rows already written and the coordinator OOM warning,
+    where it used to reply them all with no warning; ON_OOM IGNORE replies them all. The stop is
+    placed on the loop's third read, from a call count taken on an unpressured run."""
+    env = Env(protocol=3)
+    skipIfNoEnableAssert(env)
+    create_index(env)
+    coord = env.getConnection(1)
+    query = ('FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@n', 'SORTBY', 2, '@n', 'ASC', 'MAX',
+             N_DOCS, 'TIMEOUT', 100000)
+    debug = lambda *args: coord.execute_command(debug_cmd(), 'MEMORY_PRESSURE', *args)
+    try:
+        debug('AT_CALL', 1 << 40)
+        coord.execute_command(*query)
+        calls = debug('STATUS')[5]
+        debug('RESET')
+        # The reply loop reads memory before each row after the first; one more call follows it.
+        k = 3
+        at_call = calls - N_DOCS + k
+        errors, warnings = coord_oom_counters(coord)
+        debug('AT_CALL', at_call)
+        res = coord.execute_command(*query)
+        debug('RESET')
+        env.assertEqual([r['extra_attributes']['n'] for r in res['results']],
+                        [str(i) for i in range(k)], message=res)
+        env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+        env.assertEqual(coord_oom_counters(coord), (errors, warnings + 1))
+
+        set_policies(env, 'RETURN', 'ignore')
+        debug('AT_CALL', at_call)
+        res = coord.execute_command(*query)
+        env.assertEqual(len(res['results']), N_DOCS, message=res)
+    finally:
+        debug('RESET')
+        reset_policies(env)

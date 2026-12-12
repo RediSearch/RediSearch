@@ -64,10 +64,11 @@ bool StoredResults_StopBeforeReply(struct QueryRequestLimits *limits, RSOomPolic
  * Per-row memory stop check of the loops that read a pipeline's rows (the inline reply loops and
  * AggregateResults), on `qctx`'s limits. The reply grows the client output buffer, which only the
  * memory ratio sees, so this is a reply loop's only memory check. On true `rc` is
- * RS_RESULT_STOPPED, mapped by the caller (ApplyOomStop). An OOM stop under ON_OOM RETURN does not
- * end the loop: the rows the stages already hold still come, `qctx`'s row source is ended
- * (RP_EndRowSourceOnStop), and the clock deadline is read here since those rows read nothing
- * upstream.
+ * RS_RESULT_STOPPED, mapped by the caller (ApplyOomStop). An OOM stop under ON_OOM RETURN that an
+ * upstream stage took before this call ends the loop only while memory is still over the limit
+ * (QueryMemory_IsOverLimit, read per row): once it is back under, the rows the stages already hold
+ * still come, `qctx`'s row source is ended (RP_EndRowSourceOnStop), and the clock deadline is read
+ * here since those rows read nothing upstream. A stop first found by this call ends the loop.
  */
 bool PipelineRead_ShouldStop(struct QueryProcessingCtx *qctx, int *rc);
 
