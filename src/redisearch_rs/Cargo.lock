@@ -191,13 +191,20 @@ dependencies = [
 name = "byte_offsets_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "byte_offsets",
  "criterion",
- "ffi",
- "libc",
- "redis_mock",
- "redisearch_rs",
+ "varint",
+ "workspace_hack",
+]
+
+[[package]]
+name = "byte_offsets_ffi"
+version = "0.0.1"
+dependencies = [
+ "byte_offsets",
+ "c_ffi_utils",
+ "cheadergen",
+ "redis-module",
  "varint",
  "workspace_hack",
 ]
@@ -1243,6 +1250,7 @@ dependencies = [
  "cheadergen",
  "enumflags2",
  "ffi",
+ "proptest",
  "query_term",
  "ref_mode",
  "rqe_core",
@@ -1820,6 +1828,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "offset_vector_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "index_result",
+ "redis_mock",
+ "redisearch_rs",
+ "varint",
+ "workspace_hack",
 ]
 
 [[package]]
@@ -2452,6 +2474,7 @@ name = "redisearch_rs"
 version = "0.0.1"
 dependencies = [
  "buffer",
+ "byte_offsets_ffi",
  "cndict_loader_ffi",
  "deleted_docs_ffi",
  "doc_key_map_ffi",
@@ -2845,6 +2868,7 @@ name = "rqe_wildcard"
 version = "0.0.1"
 dependencies = [
  "build_utils",
+ "byte_offsets_ffi",
  "cndict_loader_ffi",
  "criterion",
  "deleted_docs_ffi",
@@ -3213,11 +3237,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slot_ranges_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "redis_mock",
+ "redisearch_rs",
+ "slots_tracker",
+ "workspace_hack",
+]
+
+[[package]]
 name = "slots_tracker"
 version = "0.0.1"
 dependencies = [
  "cheadergen",
+ "proptest",
  "workspace_hack",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4129,7 +4168,6 @@ dependencies = [
  "ffi",
  "index_result",
  "inverted_index",
- "ref_mode",
  "workspace_hack",
 ]
 

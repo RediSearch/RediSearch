@@ -26,6 +26,7 @@ members = [
     "numeric_filter",
     "numeric_filter_bencher",
     "numeric_range_tree",
+    "offset_vector_bencher",
     "phonetic_manager",
     "phonetic_manager_bencher",
     "sparse_vector_index",
@@ -50,6 +51,7 @@ members = [
     "rqe_iterators_bencher",
     "rqe_iterators_test_utils",
     "search_result",
+    "slot_ranges_bencher",
     "slots_tracker",
     "sorting_vector",
     "spellcheck_dictionary",
@@ -299,6 +301,7 @@ walkdir = "2"
 wildcard_cloudflare = { package = "wildcard", version = "0.3.0" }
 wyhash = "0.5"
 xxhash-rust = "0.8"
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
 [workspace.dependencies.redis-module]
 git = "https://github.com/RedisLabsModules/redismodule-rs.git"

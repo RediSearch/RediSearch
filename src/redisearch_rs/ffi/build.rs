@@ -183,17 +183,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
-        path: "src/byte_offsets.h",
-        fns: &[
-            "LoadByteOffsets",
-            "RSByteOffsets_Free",
-            "RSByteOffset_Iterate",
-            "RSByteOffsetIterator_Next",
-        ],
-        types: &["RSByteOffsetIterator"],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/config.h",
         fns: &[],
         types: &[],
@@ -362,9 +351,9 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/redisearch.h",
-        fns: &[],
+        fns: &["RSIndexResult_IterateOffsets"],
         types: &["RSToken"],
-        vars: &["BAD_POINTER_ADDR"],
+        vars: &["BAD_POINTER_ADDR", "RS_OFFSETVECTOR_EOF"],
     },
     HeaderAllowlist {
         path: "src/doc_id_meta.h",
@@ -452,6 +441,16 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/search_options.h",
         fns: &[],
         types: &["RSSearchFlags"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/slot_ranges.h",
+        fns: &[
+            "SlotRangesArray_Serialize",
+            "SlotRangesArray_Deserialize",
+            "SlotRangeArray_ContainsSlot",
+        ],
+        types: &[],
         vars: &[],
     },
     HeaderAllowlist {
@@ -688,8 +687,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `SparseMetric` is stored by value in `FieldSpec.sparseVecOpts`
     // (src/field_spec.h) — the full enum definition is required.
     "sparse_vector_index.h",
-    // `RSOffsetVector` is embedded by value in `RSByteOffsets`
-    // (src/byte_offsets.h) — the struct body is required.
+    // `src/forward_index.h` returns `AddRecordOutcome` by value.
     "inverted_index.h",
     // Required by `inverted_index.h`.
     "index_result_rs.h",
@@ -754,9 +752,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "tokenize.h",
     // `aggregate.h` includes `value_ffi.h`.
     "value_ffi.h",
-    // `src/byte_offsets.h` defines `static inline` functions that call
-    // `NewVarintVectorWriter` / `VVW_Free` / `VVW_Write`. The whole file is
-    // small (one opaque type + a handful of functions).
+    // The forward index includes the varint writer declarations.
     "varint_ffi.h",
 ];
 

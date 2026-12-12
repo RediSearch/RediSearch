@@ -128,7 +128,7 @@ test('each group is judged by the ratio of its Rust and C medians', async () => 
   });
   assert.equal(
     (await judgeBenchmarks([dir], 0, 5)).problem,
-    'is too slow compared with C: geo/radius 1.20x. Optimize the Rust and claim again.',
+    'is too slow compared with C: geo/radius 1.20x. Profile the slow groups, optimize the Rust and claim again.',
   );
   const { problem, report, measurements } = await judgeBenchmarks([dir], 0, 25);
   assert.equal(problem, undefined);

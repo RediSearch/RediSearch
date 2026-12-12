@@ -152,7 +152,7 @@ export async function judgeBenchmarks(
   return {
     measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
     problem: slow.length
-      ? `is too slow compared with C: ${slow.join(', ')}. Optimize the Rust and claim again.`
+      ? `is too slow compared with C: ${slow.join(', ')}. Profile the slow groups, optimize the Rust and claim again.`
       : undefined,
     report: `### Microbenchmark results
 
