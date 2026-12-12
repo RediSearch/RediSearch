@@ -32,7 +32,7 @@
 #include "module.h"
 #include "util/workers.h"
 #include "vecsim/vec_sim.h"
-#include "byte_offsets.h"
+#include "byte_offsets_ffi.h"
 #include "doc_table.h"
 #include "geometry_index.h"
 #include "geometry/geometry_api.h"
@@ -380,8 +380,7 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
     }
 
     if (aCtx->byteOffsets) {
-      ByteOffsetWriter_Move(&aCtx->offsetsWriter, aCtx->byteOffsets);
-      DocTable_SetByteOffsets(md, aCtx->byteOffsets);
+      DocTable_SetByteOffsets(md, ByteOffsetWriter_Move(&aCtx->offsetsWriter, aCtx->byteOffsets));
       aCtx->byteOffsets = NULL;
     }
     Document* doc = aCtx->doc;

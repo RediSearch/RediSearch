@@ -10,32 +10,22 @@
 #include "query_optimizer.h"
 
 #include <string.h>
-#include <math.h>
 
-#include "iterators_ffi.h"
-#include "query_eval_ffi.h"
 #include "aggregate/aggregate_plan.h"
-#include "field.h"
 #include "field_spec.h"
 #include "index_loading.h"
+#include "iterators_ffi.h"
 #include "numeric_range_tree_ffi.h"
-#include "numeric_score_source.h"
-#include "obfuscation/hidden.h"
-#include "query_error.h"
-#include "query_error_ffi.h"
 #include "query_internal.h"
 #include "query_types.h"
+#include "redis_index.h"
 #include "redismodule.h"
 #include "result_processor.h"
-#include "result_processor_ffi.h"
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
-#include "rqe_iterator_type.h"
 #include "spec.h"
 #include "util/arr/arr.h"
 #include "vector_index.h"
-#include "numeric_filter.h"
-#include "redis_index.h"
 
 
 QOptimizer *QOptimizer_New() {
@@ -191,10 +181,11 @@ void QOptimizer_Parse(AREQ *req) {
       const char *name = arng->sortKeys[0];
       const FieldSpec *field = IndexSpec_GetFieldWithLength(sctx->spec, name, strlen(name));
       bool isMultiKey = array_len(arng->sortKeys) > 1;
+      bool isDisk = sctx->spec->diskSpec != NULL;
       bool isNumericField = field && field->types == INDEXFLD_T_NUMERIC;
       bool mayHoldMany = isNumericField && fieldMayHoldManyValues(sctx->spec, field);
       if (isNumericField &&
-          !(isMultiKey && mayHoldMany) &&
+          !(isMultiKey && (mayHoldMany || isDisk)) &&
           !stepsBeforeCanReshapeRows(AREQ_AGGPlan(req), sctx->spec, arng) &&
           resolveTieBreakKeys(opt, sctx->spec, arng)) {
         opt->field = field;
@@ -442,152 +433,6 @@ void QOptimizer_QueryNodes(QueryNode *root, QOptimizer *opt) {
       return;
     }
   }
-}
-
-// creates an intersect from root and numeric
-static void updateRootIter(AREQ *req, QueryIterator *root, QueryIterator *new) {
-  if (root->type == INTERSECT_ITERATOR) {
-    AddIntersectionIteratorChild(root, new);
-  } else {
-    QueryIterator **its = rm_malloc(2 * sizeof(*its));
-    its[0] = root;
-    its[1] = new;
-    // use slop==-1 and inOrder==0 since not applicable
-    // use weight 1 since we checked at `checkQueryTypes`
-    QueryIteratorTree_SetRoot(req->iteratorTree, NewIntersectionIterator(its, 2, -1, 0, 1));
-  }
-}
-
-// The strategy the profile reports for `qOpt`. Only the two strategies that
-// reach the numeric top-k iterator are representable; every other optimizer type
-// builds a different plan and never gets here.
-static NumericOptimizerMode numericOptimizerMode(const QOptimizer *qOpt) {
-  return qOpt->type == Q_OPT_HYBRID ? NUMERIC_OPTIMIZER_MODE_HYBRID
-                                    : NUMERIC_OPTIMIZER_MODE_PARTIAL_RANGE;
-}
-
-// Build a Rust numeric top-k iterator for the sort field. Opens the field's
-// numeric range tree and hands the residual query (`root`) to the Rust reducer as
-// the filter child. Returns NULL when the heap for OFFSET/LIMIT cannot be
-// reserved, leaving `root` with the caller.
-static QueryIterator *newNumericTopKFromOptimizer(QOptimizer *qOpt, QueryIterator *root) {
-  IndexSpec *spec = qOpt->sctx->spec;
-  const FieldSpec *field =
-      IndexSpec_GetFieldWithLength(spec, qOpt->fieldName, strlen(qOpt->fieldName));
-  const NumericRangeTree *tree = openNumericOrGeoIndex(spec, (FieldSpec *)field, DONT_CREATE_INDEX);
-  if (!tree) {
-    // No numeric index for the field, so no document has a value for it. A range lifted out of
-    // the query (or implied by a union) matches nothing; otherwise the query alone decides the
-    // matches, which all tie on the field, so it runs unoptimized.
-    bool requiresValue = (qOpt->nf != NULL) || qOpt->hasImpliedBounds;
-    if (!requiresValue) {
-      return root;
-    }
-    root->Free(root);
-    return NewEmptyIterator();
-  }
-
-  // With no explicit numeric range, scan either the range the query implies (e.g. a keyset union)
-  // or the whole field.
-  NumericFilter syntheticRange =
-      qOpt->hasImpliedBounds
-          ? (NumericFilter){.fieldIndex = field->index,
-                            .min = qOpt->impliedBounds.min,
-                            .max = qOpt->impliedBounds.max,
-                            .minInclusive = qOpt->impliedBounds.minInclusive,
-                            .maxInclusive = qOpt->impliedBounds.maxInclusive,
-                            .ascending = qOpt->asc}
-          : (NumericFilter){.fieldIndex = field->index,
-                            .min = -INFINITY,
-                            .max = INFINITY,
-                            .minInclusive = true,
-                            .maxInclusive = true,
-                            .ascending = qOpt->asc};
-  const NumericFilter *nf = qOpt->nf ? qOpt->nf : &syntheticRange;
-  FieldFilterContext filterCtx = {
-      .field = {.index_tag = FieldMaskOrIndex_Index, .index = field->index},
-      .predicate = FIELD_EXPIRATION_PREDICATE_DEFAULT};
-  // Only an unbounded walk over the whole field can leave matches without a sort value unvisited.
-  NumericTopKSortSpec sortSpec = {
-      .sort_asc_map = qOpt->sortAscMap,
-      .tie_break_sort_idx = qOpt->numTieBreakKeys ? qOpt->tieBreakSortIdx : NULL,
-      .num_tie_break_keys = qOpt->numTieBreakKeys,
-      .collect_missing = (qOpt->nf == NULL) && !qOpt->hasImpliedBounds,
-  };
-  return NewNumericTopKIterator(tree, nf, qOpt->limit, spec->docs.size, numericOptimizerMode(qOpt),
-                                root, qOpt->sctx, &filterCtx, &sortSpec);
-}
-
-// wraps root with a numeric top-k iterator, leaving root in place if that fails
-static int setOptimizerRoot(AREQ *req, QOptimizer *opt, QueryIterator *root, QueryError *status) {
-  QueryIterator *optimized = newNumericTopKFromOptimizer(opt, root);
-  if (!optimized) {
-    QueryError_SetError(status, QUERY_ERROR_CODE_LIMIT, "OFFSET/LIMIT too large for optimizer allocation");
-    return REDISMODULE_ERR;
-  }
-  QueryIteratorTree_SetRoot(req->iteratorTree, optimized);
-  return REDISMODULE_OK;
-}
-
-int QOptimizer_Iterators(AREQ *req, QOptimizer *opt, QueryError *status) {
-  IndexSpec *spec = AREQ_SearchCtx(req)->spec;
-  QueryIterator *root = QueryIteratorTree_Root(req->iteratorTree);
-
-  // The numeric top-k iterator and the Q_OPT_UNDECIDED numeric fallback both rely on
-  // the RAM DocTable / NumericRangeTree. AREQ_Compile rejects the queries that
-  // would set QEXEC_OPTIMIZE on disk specs (DIALECT 4 and WITHOUTCOUNT), so this
-  // function should never be entered for them.
-  RS_ASSERT(!spec->diskSpec);
-
-  switch (opt->type) {
-    case Q_OPT_HYBRID:
-      RS_ABORT("cannot be decided earlier");
-
-    // Nothing to do here
-    case Q_OPT_NO_SORTER:
-    case Q_OPT_NONE:
-    case Q_OPT_FILTER:
-      return REDISMODULE_OK;
-
-    // limit range to number of required LIMIT
-    case Q_OPT_PARTIAL_RANGE: {
-      if (root->type == WILDCARD_ITERATOR) {
-        if (setOptimizerRoot(req, opt, root, status) != REDISMODULE_OK) {
-          return REDISMODULE_ERR;
-        }
-      } else if (req->ast.root->type == QN_NUMERIC) {
-        // trim the union numeric iterator to have the minimal number of ranges
-        // A loading clause's decorator reports its union's type, but is not one.
-        if (root->type == UNION_ITERATOR && !IndexLoading_NodeLoads(req->ast.root)) {
-          TrimUnionIterator(root, opt->limit, opt->asc);
-        }
-      } else {
-        if (setOptimizerRoot(req, opt, root, status) != REDISMODULE_OK) {
-          return REDISMODULE_ERR;
-        }
-      }
-      return REDISMODULE_OK;
-    }
-    case Q_OPT_UNDECIDED: {
-      if (!opt->field) {
-        // TODO: For now set to NONE. Maybe add use of FILTER
-        opt->type = Q_OPT_NONE;
-        // Read `fieldIndex` rather than deriving it from a FieldSpec* captured earlier,
-        // which could already be freed by now.
-        FieldFilterContext filterCtx = {.field = {.index_tag = FieldMaskOrIndex_Index, .index = opt->sortbyNode->nn.nf->fieldIndex}, .predicate = FIELD_EXPIRATION_PREDICATE_DEFAULT};
-        QueryIterator *numericIter = NewNumericFilterIterator(AREQ_SearchCtx(req), opt->sortbyNode->nn.nf, INDEXFLD_T_NUMERIC,
-                                                              &req->ast.config, &filterCtx);
-        updateRootIter(req, root, numericIter);
-        return REDISMODULE_OK;
-      }
-      opt->type = Q_OPT_HYBRID;
-      // replace root with a numeric top-k iterator
-      if (setOptimizerRoot(req, opt, root, status) != REDISMODULE_OK) {
-        return REDISMODULE_ERR;
-      }
-    }
-  }
-  return REDISMODULE_OK;
 }
 
 void QOptimizer_UpdateTotalResults(AREQ *req) {

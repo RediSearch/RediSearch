@@ -12,15 +12,12 @@
 use std::ptr::NonNull;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     id_list::{IdList, RawIdList, SuspendedIdList},
-    interop::RQEIteratorWrapper,
-    metric_lazy::{MetricLazySortedById, MetricLazySortedByScore},
     profile_print::{ProfilePrint, ProfilePrintCtx},
     utils::OwnedSlice,
 };
-use ffi::QueryIterator;
 use index_result::RSIndexResult;
 use index_spec::IndexSpecReadGuard;
 use ref_mode::{Active, Ref, Suspended};
@@ -195,6 +192,20 @@ impl<'query, Rf: Ref, const SORTED_BY_ID: bool> RawMetric<'query, Rf, SORTED_BY_
 }
 
 impl<'index, const SORTED_BY_ID: bool> RQEIterator<'index> for Metric<'index, SORTED_BY_ID> {
+    type Suspended = SuspendedMetric<'index, SORTED_BY_ID>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let active = NonNull::new(Box::into_raw(self)).expect("Box pointers are non-null");
+
+        // SAFETY: `suspend_in_place`'s contract is met — `active` is aligned and
+        // initialized (it just came from a `Box`), and unaliased (this function owns `self`).
+        let suspended_ptr = unsafe { Metric::<'index, SORTED_BY_ID>::suspend_in_place(active) };
+
+        // SAFETY: `suspended_ptr` reuses the same allocation from `Box::into_raw` above, so the
+        // address is unchanged and every field is now valid at the suspended type.
+        unsafe { Box::from_raw(suspended_ptr.as_ptr()) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         self.base.current()
@@ -336,22 +347,6 @@ impl<'index, const SORTED_BY_ID: bool> Metric<'index, SORTED_BY_ID> {
     }
 }
 
-impl<'index, const SORTED_BY_ID: bool> RQEIteratorBoxed<'index> for Metric<'index, SORTED_BY_ID> {
-    type Suspended = SuspendedMetric<'index, SORTED_BY_ID>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let active = NonNull::new(Box::into_raw(self)).expect("Box pointers are non-null");
-
-        // SAFETY: `suspend_in_place`'s contract is met — `active` is aligned and
-        // initialized (it just came from a `Box`), and unaliased (this function owns `self`).
-        let suspended_ptr = unsafe { Metric::<'index, SORTED_BY_ID>::suspend_in_place(active) };
-
-        // SAFETY: `suspended_ptr` reuses the same allocation from `Box::into_raw` above, so the
-        // address is unchanged and every field is now valid at the suspended type.
-        unsafe { Box::from_raw(suspended_ptr.as_ptr()) }
-    }
-}
-
 impl<'query, const SORTED_BY_ID: bool> SuspendedMetric<'query, SORTED_BY_ID> {
     /// Resume the suspended metric at `slot` in place, promoting its wrapped
     /// [`base`](Self::base) id list to `Active<'a>` without moving the allocation.
@@ -443,154 +438,5 @@ impl<'query, const SORTED_BY_ID: bool> RQESuspendedIterator<'query>
 
     fn num_estimated(&self) -> usize {
         self.base.num_estimated()
-    }
-}
-
-/// A metric iterator's own [`RLookupKey`] slot, whatever its sortedness and
-/// laziness.
-///
-/// The four metric flavours are distinct Rust types behind one C-ABI header, so
-/// reaching the slot means dispatching on the header's
-/// [`type_`](QueryIterator::type_).
-///
-/// # Safety
-///
-/// 1. `header` points to a live iterator built by
-///    [`RQEIteratorWrapper::boxed_new`] whose type tag names the type it
-///    actually wraps. Being a *metric* iterator is not required — that is the
-///    run-time check under [Panics](#panics) — but honesty is. The tag is what
-///    the downcast below keys off, and the wrapper copies it from the safe
-///    [`RQEIterator::type_`], so an iterator reporting a flavour it is not
-///    would be downcast to a type it is not, and its `inner` read as that type.
-///    Every iterator in this crate reports honestly.
-/// 2. The caller holds that iterator exclusively for the duration of the call.
-/// 3. `'index` must not outlive the storage the slot's key borrows. A
-///    [`NonNull<QueryIterator>`] carries no lifetime, so — as for
-///    [`std::slice::from_raw_parts`] — there is nothing here to infer one from
-///    and the caller picks it. The choice is not cosmetic: [`RLookupKey`] owns
-///    its name as a `Cow<'index, CStr>` behind the safe [`name`] accessor, so
-///    `'static` over a query-local key hands out a `Cow<'static, CStr>` that
-///    still borrows it, and safe code can then outlive the storage. A caller
-///    with no lifetime to offer — C, across the FFI shim — should discard it by
-///    casting to the erased [`ffi::RLookupKey`] header rather than naming
-///    `'static`.
-///
-/// The returned pointer aliases the iterator's own slot, so it is valid only
-/// for as long as the iterator itself, and writes through it must not be
-/// interleaved with use of the iterator.
-///
-/// [`name`]: RLookupKey::name
-///
-/// # Panics
-///
-/// Panics unless `header` wraps one of [`MetricSortedById`],
-/// [`MetricSortedByScore`], [`MetricLazySortedById`] or
-/// [`MetricLazySortedByScore`] — the four flavours that own a key slot.
-// TODO: this API should use proper Rust types instead of QueryIterator once top-k has been ported
-// to Rust (MOD-17755).
-pub unsafe fn own_key_ref<'index>(
-    header: NonNull<QueryIterator>,
-) -> NonNull<*mut RLookupKey<'index>> {
-    // SAFETY: safe thanks to 1.
-    let iterator_type = unsafe { header.as_ref().type_ };
-
-    match iterator_type {
-        IteratorType::MetricSortedById => {
-            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
-            let wrapper =
-                unsafe { RQEIteratorWrapper::<MetricSortedById>::mut_ref_from_header_ptr(header) };
-            NonNull::from(wrapper.inner_mut().key_mut_ref())
-        }
-        IteratorType::MetricSortedByScore => {
-            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
-            let wrapper = unsafe {
-                RQEIteratorWrapper::<MetricSortedByScore>::mut_ref_from_header_ptr(header)
-            };
-            NonNull::from(wrapper.inner_mut().key_mut_ref())
-        }
-        IteratorType::MetricLazySortedById => {
-            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
-            let wrapper = unsafe {
-                RQEIteratorWrapper::<MetricLazySortedById>::mut_ref_from_header_ptr(header)
-            };
-            NonNull::from(wrapper.inner_mut().key_mut_ref())
-        }
-        IteratorType::MetricLazySortedByScore => {
-            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. by 3.
-            let wrapper = unsafe {
-                RQEIteratorWrapper::<MetricLazySortedByScore>::mut_ref_from_header_ptr(header)
-            };
-            NonNull::from(wrapper.inner_mut().key_mut_ref())
-        }
-        _ => unreachable!(
-            "expected a metric iterator, either sorted by ID or Score (metric value): unexpected type: {iterator_type}"
-        ),
-    }
-}
-
-/// Give a metric iterator the [`RLookupKeyHandle`] it invalidates when freed,
-/// dispatching on the header exactly as [`own_key_ref`] does.
-///
-/// # Safety
-///
-/// 1. `header` points to a live iterator whose type tag is honest, exactly as
-///    for [`own_key_ref`] — metric-ness is a run-time check here too, not a
-///    pre-condition.
-/// 2. The caller holds that iterator exclusively for the duration of the call.
-/// 3. The conditions of [`KeyHandleSlot::set`], with the iterator as the slot's
-///    owner. The iterator clears the validity flag of the handle it holds when
-///    it is dropped or the handle is replaced, and clears the previous handle's
-///    flag during this call when `handle` differs from it. Freeing a handle
-///    while the iterator still holds it is a use-after-free at a distance.
-///
-/// # Panics
-///
-/// Panics on any header [`own_key_ref`] would panic on.
-pub unsafe fn set_key_handle(
-    header: NonNull<QueryIterator>,
-    handle: Option<NonNull<RLookupKeyHandle<'_>>>,
-) {
-    // SAFETY: safe thanks to 1.
-    let iterator_type = unsafe { header.as_ref().type_ };
-
-    match iterator_type {
-        IteratorType::MetricSortedById => {
-            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
-            // borrow ends within this call, while 1 keeps the iterator alive.
-            let wrapper =
-                unsafe { RQEIteratorWrapper::<MetricSortedById>::mut_ref_from_header_ptr(header) };
-            // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
-            unsafe { wrapper.inner_mut().set_handle(handle) };
-        }
-        IteratorType::MetricSortedByScore => {
-            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
-            // borrow ends within this call, while 1 keeps the iterator alive.
-            let wrapper = unsafe {
-                RQEIteratorWrapper::<MetricSortedByScore>::mut_ref_from_header_ptr(header)
-            };
-            // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
-            unsafe { wrapper.inner_mut().set_handle(handle) };
-        }
-        IteratorType::MetricLazySortedById => {
-            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
-            // borrow ends within this call, while 1 keeps the iterator alive.
-            let wrapper = unsafe {
-                RQEIteratorWrapper::<MetricLazySortedById>::mut_ref_from_header_ptr(header)
-            };
-            // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
-            unsafe { wrapper.inner_mut().set_handle(handle) };
-        }
-        IteratorType::MetricLazySortedByScore => {
-            // SAFETY: 1. and 2. by 1, the type tag naming this arm's type; 3. by 2; 4. the
-            // borrow ends within this call, while 1 keeps the iterator alive.
-            let wrapper = unsafe {
-                RQEIteratorWrapper::<MetricLazySortedByScore>::mut_ref_from_header_ptr(header)
-            };
-            // SAFETY: (3) covers `set_handle`'s (1), (2) and (3).
-            unsafe { wrapper.inner_mut().set_handle(handle) };
-        }
-        _ => unreachable!(
-            "expected a metric iterator, either sorted by ID or Score (metric value): unexpected type: {iterator_type}"
-        ),
     }
 }

@@ -14,15 +14,20 @@
 //! `union_flat`, `union_heap` and `union_trimmed`. What *is* its own is the
 //! transition: a per-variant walk that rewrites the payload in place, followed
 //! by a whole-box cast, plus a bespoke `free_shell` deallocation for the case
-//! where the payload was consumed. Those are what these tests exercise.
+//! where the payload was consumed. Those are what these tests exercise, along
+//! with [`trim_union_iterator`], which swaps the variant in place.
 
-use std::ffi::CStr;
+use std::{ffi::CStr, ptr::NonNull};
 
+use ffi::QueryIterator;
 use query_types::QueryNodeType;
 use rqe_iterators::{
-    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionOpaque, UnionQuickFlat,
-    UnionQuickHeap, UnionVariant,
+    RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
+    UnionFullFlat, UnionFullHeap, UnionOpaque, UnionQuickFlat, UnionQuickHeap, UnionVariant,
+    c2rust::CRQEIterator,
+    id_list::IdListSorted,
+    interop::RQEIteratorWrapper,
+    union_opaque::{build_union, trim_union_iterator},
 };
 use rqe_iterators_test_utils::{MockContext, ResumeOutcomeExt, revalidate_via_resume};
 
@@ -322,4 +327,69 @@ fn query_string_survives_the_cycle() {
         Some(std::ptr::from_ref(q_str)),
     );
     assert_eq!(active.query_node_type, QueryNodeType::Prefix);
+}
+
+/// The weight [`trimmed`] builds its unions with.
+const UNION_WEIGHT: f64 = 2.0;
+
+/// A union over `num_children` single-document children, as the numeric
+/// evaluator builds it, trimmed for a `LIMIT` of 1 in ascending order.
+fn trimmed(num_children: u64) -> CRQEIterator {
+    let children = (1..=num_children)
+        .map(|doc_id| {
+            let child = RQEIteratorWrapper::boxed_new(IdListSorted::new(vec![doc_id]));
+            // SAFETY: 1. and 2. `boxed_new` returns a valid header that the
+            // handle takes sole ownership of. 3. and 4. It installs every
+            // required callback, each safe to call through that handle.
+            unsafe { CRQEIterator::new(child) }
+        })
+        .collect();
+    let union: NonNull<QueryIterator> =
+        build_union(children, false, 20, QueryNodeType::Union, UNION_WEIGHT);
+    // SAFETY: 1. `build_union` boxes a live `UnionOpaque` over `CRQEIterator`
+    // children through `RQEIteratorWrapper::boxed_new`. 2. Nothing else holds
+    // `union` yet. 3. It was never suspended, and its children own their data.
+    unsafe { trim_union_iterator(union, 1, true) };
+    // SAFETY: 1. and 2. `build_union` returned a valid header that the handle
+    // takes sole ownership of. 3. and 4. Its `RQEIteratorWrapper` installs every
+    // required callback, each safe to call through that handle.
+    unsafe { CRQEIterator::new(union) }
+}
+
+/// Whether `union` switched to the trimmed variant.
+fn is_trimmed(union: &CRQEIterator) -> bool {
+    // SAFETY: 1. `trimmed` built the header through
+    // `RQEIteratorWrapper::boxed_new`. 2. It wraps a `UnionOpaque` over
+    // `CRQEIterator` children. 3. Its children own their index data, which
+    // lives as long as the union.
+    let wrapper = unsafe {
+        RQEIteratorWrapper::<UnionOpaque<'_, CRQEIterator>>::ref_from_header_ptr(union.as_raw())
+    };
+    matches!(wrapper.inner().variant, UnionVariant::Trimmed(_))
+}
+
+#[test]
+fn trim_union_iterator_trims_three_children_or_more() {
+    assert!(is_trimmed(&trimmed(3)));
+    assert!(is_trimmed(&trimmed(5)));
+}
+
+#[test]
+fn trim_union_iterator_keeps_fewer_than_three_children_sorted() {
+    assert!(!is_trimmed(&trimmed(2)));
+}
+
+#[test]
+fn trim_union_iterator_keeps_the_weight_and_points_the_header_at_the_new_result() {
+    let mut union = trimmed(3);
+    // SAFETY: the header's `current` points to the trimmed variant's live
+    // result, which `trim_union_iterator` re-synced.
+    let current = unsafe { union.current.as_ref() }.expect("the union has a result");
+    assert_eq!(current.weight, UNION_WEIGHT);
+
+    let result = union
+        .read()
+        .expect("the read succeeds")
+        .expect("a document");
+    assert_eq!(result.weight, UNION_WEIGHT);
 }

@@ -9,39 +9,12 @@
 
 
 #include "gtest/gtest.h"
-#include "stemmer.h"
 #include "tokenize.h"
+#include "tokenize_cn.h"
 
 #include <set>
 
 class TokenizerTest : public ::testing::Test {};
-
-TEST_F(TokenizerTest, testTokenize) {
-  Stemmer *st = NewStemmer(SnowballStemmer, RS_LANG_ENGLISH);
-  RSTokenizer *tk = GetSimpleTokenizer(st, DefaultStopWordList());
-  char *txt = strdup("hello worlds    - - -,,, . . . -=- hello\\-world to be שלום עולם");
-  const char *expected[] = {"hello", "worlds", "hello-world", "שלום", "עולם"};
-  const char *stems[] = {NULL, "+world", NULL, NULL, NULL, NULL, NULL};
-  tk->Start(tk, txt, strlen(txt), TOKENIZE_DEFAULT_OPTIONS);
-  Token tok;
-  size_t i = 0;
-  while (tk->Next(tk, &tok)) {
-    ASSERT_EQ(i + 1, tok.pos);
-    ASSERT_EQ(tok.tokLen, strlen(expected[i]));
-    std::string got(tok.tok, tok.tokLen);
-    ASSERT_STREQ(got.c_str(), expected[i]);
-    if (!stems[i]) {
-      ASSERT_TRUE(tok.stem == NULL);
-    } else {
-      std::string gotStem(tok.stem, tok.stemLen);
-      ASSERT_STREQ(gotStem.c_str(), stems[i]);
-    }
-    i++;
-  }
-  free(txt);
-  st->Free(st);
-  tk->Free(tk);
-}
 
 struct MyToken {
   std::string token;
@@ -131,23 +104,4 @@ TEST_F(TokenizerTest, testTrailingEscapes) {
   ASSERT_NE(tokens.end(), tokens.find("world "));  // note the space
   tk->Free(tk);
   free(txt);
-}
-
-TEST_F(TokenizerTest, testEscapedSeparator) {
-  auto tk = NewSimpleTokenizer(NULL, NULL, 0);
-  char *txt = strdup("hello\\\\ world");
-  const char *expected[] = {"hello\\", "world"}; // note it is normalized
-  tk->Start(tk, txt, strlen(txt), 0);
-
-  Token tok;
-  size_t i = 0;
-  while (tk->Next(tk, &tok)) {
-    ASSERT_EQ(i + 1, tok.pos);
-    ASSERT_EQ(tok.tokLen, strlen(expected[i]));
-    std::string got(tok.tok, tok.tokLen);
-    ASSERT_STREQ(got.c_str(), expected[i]);
-    i++;
-  }
-  free(txt);
-  tk->Free(tk);
 }

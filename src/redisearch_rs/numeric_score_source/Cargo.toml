@@ -14,7 +14,9 @@ unittest = []
 build_utils.workspace = true
 
 [dependencies]
-cheadergen.workspace = true
+document_metadata.workspace = true
+ffi.workspace = true
+field.workspace = true
 index_result.workspace = true
 inverted_index.workspace = true
 numeric_range_tree.workspace = true
@@ -22,7 +24,10 @@ redis_reply.workspace = true
 rqe_core.workspace = true
 rqe_iterator_type.workspace = true
 rqe_iterators.workspace = true
+search_disk.workspace = true
+sorting_vector.workspace = true
 top_k.workspace = true
+value.workspace = true
 workspace_hack.workspace = true
 
 [dev-dependencies]
@@ -33,3 +38,4 @@ redis_mock.workspace = true
 redisearch_rs = {workspace = true, features = ["mock_allocator"]}
 rqe_iterators = {workspace = true, features = ["unittest"]}
 rqe_iterators_test_utils.workspace = true
+slots_tracker.workspace = true
