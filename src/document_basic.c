@@ -6,6 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
 */
+#include "util/charbuf.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -155,7 +156,6 @@ void Document_LoadHashFieldExpiration(RedisModuleKey *k, const FieldSpec *field,
 
 // Repeated lookups rescan compact hashes. One scan step visits the whole listpack,
 // so confirm the encoding before Redis materializes any scan values.
-#define HASH_SCAN_MIN_SCHEMA_FIELDS 128
 #define HASH_SCAN_MAX_FIELDS_PER_SCHEMA_FIELD 2
 
 static bool isListpackHash(RedisModuleCtx *ctx, RedisModuleString *name) {
@@ -169,43 +169,44 @@ static bool isListpackHash(RedisModuleCtx *ctx, RedisModuleString *name) {
   return compact;
 }
 
+typedef struct {
+  const IndexSpecCache *schema;
+  DocumentField *slots;
+} HashScanCtx;
+
 static void collectHashField(RedisModuleKey *key, RedisModuleString *field,
                              RedisModuleString *value, void *data) {
-  RedisModuleDict *values = data;
-  RedisModuleString *held = RedisModule_HoldString(NULL, value);
-  if (RedisModule_DictSet(values, field, held) != REDISMODULE_OK) {
-    RedisModule_FreeString(NULL, held);
-  }
-}
-
-static void freeScannedHash(RedisModuleDict *values) {
-  RedisModuleDictIter *it = RedisModule_DictIteratorStartC(values, "^", NULL, 0);
+  HashScanCtx *scan = data;
   size_t len;
-  void *value;
-  while (RedisModule_DictNextC(it, &len, &value)) {
-    RedisModule_FreeString(NULL, value);
+  const char *path = RedisModule_StringPtrLen(field, &len);
+  CharBuf lookup = {.buf = (char *)path, .len = len};
+  dictEntry *entry = dictFind(scan->schema->hashPaths, &lookup);
+  if (!entry) return;
+  for (size_t pos = dictGetUnsignedIntegerVal(entry); pos;
+       pos = scan->schema->nextHashAlias[pos - 1]) {
+    DocumentField *slot = &scan->slots[pos - 1];
+    if (!slot->text) slot->text = RedisModule_CreateStringFromString(NULL, value);
   }
-  RedisModule_DictIteratorStop(it);
-  RedisModule_FreeDict(NULL, values);
 }
 
-static RedisModuleDict *scanCompactHash(RedisModuleKey *key, size_t schemaFields) {
-  if (RedisModule_ValueLength(key) > HASH_SCAN_MAX_FIELDS_PER_SCHEMA_FIELD * schemaFields ||
+static bool scanCompactHash(RedisModuleKey *key, const IndexSpecCache *schema,
+                            DocumentField *slots) {
+  if (RedisModule_ValueLength(key) > HASH_SCAN_MAX_FIELDS_PER_SCHEMA_FIELD * schema->nfields ||
       !RedisModule_HashFieldMinExpire ||
-      RedisModule_HashFieldMinExpire(key) != REDISMODULE_NO_EXPIRE) {
-    return NULL;
-  }
-
-  RedisModuleDict *values = RedisModule_CreateDict(NULL);
+      RedisModule_HashFieldMinExpire(key) != REDISMODULE_NO_EXPIRE)
+    return false;
+  HashScanCtx scan = {.schema = schema, .slots = slots};
   RedisModuleScanCursor *cursor = RedisModule_ScanCursorCreate();
   errno = 0;
-  bool complete = !RedisModule_ScanKey(key, cursor, collectHashField, values) && errno == 0;
+  bool complete = !RedisModule_ScanKey(key, cursor, collectHashField, &scan) && errno == 0;
   RedisModule_ScanCursorDestroy(cursor);
   if (!complete) {
-    freeScannedHash(values);
-    return NULL;
+    for (size_t i = 0; i < schema->nfields; ++i) {
+      if (slots[i].text) RedisModule_FreeString(NULL, slots[i].text);
+      slots[i].text = NULL;
+    }
   }
-  return values;
+  return complete;
 }
 
 int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModuleKey *openKey,
@@ -217,8 +218,8 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
   // still live is unsafe, so borrow it here. The caller retains ownership, so a
   // borrowed handle must not be closed below.
   // Query the encoding before opening a handle. A scan callback already owns its handle.
-  bool scanListpack = !openKey && spec->numFields >= HASH_SCAN_MIN_SCHEMA_FIELDS && !isCrdt &&
-                      !SearchDisk_IsEnabled() && RedisModule_CreateDict &&
+  bool scanListpack = !openKey && spec->spcache && spec->spcache->hashPaths && !isCrdt &&
+                      !SearchDisk_IsEnabled() && RedisModule_ScanKey &&
                       isListpackHash(sctx->redisCtx, doc->docKey);
   RedisModuleKey *k = openKey ? openKey
                               : RedisModule_OpenKey(sctx->redisCtx, doc->docKey,
@@ -228,7 +229,7 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
   SchemaRule *rule = NULL;
   RedisModuleString *payload_rms = NULL;
   const char *keyname = NULL;
-  RedisModuleDict *scanned = NULL;
+  bool scanned = false;
   bool hasExpireTimeOnFields = false;
 
   // This is possible if the key has expired for example in previous redis API calls in this notification flow.
@@ -256,14 +257,14 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
   hasExpireTimeOnFields = spec->monitorFieldExpiration && RedisModule_HashFieldMinExpire(k) != REDISMODULE_NO_EXPIRE;
   // Load indexed fields from the document
   doc->fields = rm_calloc(nitems, sizeof(*doc->fields));
-  scanned = scanListpack ? scanCompactHash(k, nitems) : NULL;
+  scanned = scanListpack && scanCompactHash(k, spec->spcache, doc->fields);
   for (size_t ii = 0; ii < spec->numFields; ++ii) {
     FieldSpec *field = &spec->fields[ii];
     RedisModuleString *v = NULL;
-    const char *path = HiddenString_GetUnsafe(field->fieldPath, NULL);
     if (scanned) {
-      v = RedisModule_DictGetC(scanned, (void *)path, strlen(path), NULL);
+      v = doc->fields[ii].text;
     } else {
+      const char *path = HiddenString_GetUnsafe(field->fieldPath, NULL);
       RedisModule_HashGet(k, REDISMODULE_HASH_CFIELDS, path, &v, NULL);
     }
     if (v == NULL) {
@@ -277,14 +278,11 @@ int Document_LoadSchemaFieldHash(Document *doc, RedisSearchCtx *sctx, RedisModul
     size_t oix = doc->numFields++;
     doc->fields[oix].docFieldName = HiddenString_Duplicate(field->fieldName);
     // on crdt the return value might be the underline value, we must copy it!!!
-    doc->fields[oix].text = RedisModule_CreateStringFromString(sctx->redisCtx, v);
+    doc->fields[oix].text = scanned ? v : RedisModule_CreateStringFromString(sctx->redisCtx, v);
     doc->fields[oix].unionType = FLD_VAR_T_RMS;
     if (!scanned) {
       RedisModule_FreeString(sctx->redisCtx, v);
     }
-  }
-  if (scanned) {
-    freeScannedHash(scanned);
   }
 
   if (spec->monitorDocumentExpiration) {

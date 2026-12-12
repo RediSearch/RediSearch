@@ -1302,3 +1302,18 @@ def testWideHashWithAliasedFields(env):
     env.assertEqual(sorted(hits[1:]), ['compact', 'expanded'])
     conn.execute_command('HDEL', 'compact', 'v')
     env.expect('FT.SEARCH', 'wide', query, 'NOCONTENT', 'DIALECT', 2).equal([1, 'expanded'])
+
+
+@skip(cluster=True)
+def testWideHashLookupAfterAlterAndReload(env):
+    schema = [arg for i in range(127) for arg in (f'n{i}', 'NUMERIC')]
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', *schema).ok()
+    env.cmd('HSET', 'doc', 'v', 'blue', 'n126', 1)
+    env.expect('FT.ALTER', 'idx', 'SKIPINITIALSCAN', 'SCHEMA', 'ADD',
+               'v', 'AS', 'words', 'TEXT', 'v', 'AS', 'labels', 'TAG').ok()
+    for _ in env.reloadingIterator():
+        env.cmd('HSET', 'doc', 'v', 'green')
+        env.expect('FT.SEARCH', 'idx', '@words:green @labels:{green} @n126:[1 1]',
+                   'NOCONTENT').equal([1, 'doc'])
+        env.cmd('HDEL', 'doc', 'v')
+        env.expect('FT.SEARCH', 'idx', '@labels:{green}', 'NOCONTENT').equal([0])

@@ -481,6 +481,9 @@ typedef struct IndexSpecCache {
   char *lang_field;
   char *score_field;
   char *payload_field;
+  // Hash path to one-based schema position, with remaining aliases linked by position.
+  dict *hashPaths;
+  uint16_t *nextHashAlias;
 } IndexSpecCache;
 
 /**

@@ -2197,6 +2197,8 @@ static void IndexSpecCache_Free(IndexSpecCache *c) {
     }
     HiddenString_Free(c->fields[ii].fieldPath, true);
   }
+  if (c->hashPaths) dictRelease(c->hashPaths);
+  rm_free(c->nextHashAlias);
   rm_free(c->fields);
   rm_free(c->lang_field);
   rm_free(c->score_field);
@@ -2213,13 +2215,38 @@ void IndexSpecCache_Decref(IndexSpecCache *c) {
   }
 }
 
-// Copy the rule's special-field names into the cache (a fresh cache holds
+#define HASH_SCAN_MIN_SCHEMA_FIELDS 128
+
+static dictType hashPathDictType = {
+    .hashFunction = CharBuf_HashFunction,
+    .keyDup = CharBuf_KeyDup,
+    .keyCompare = CharBuf_KeyCompare,
+    .keyDestructor = CharBuf_KeyDestructor,
+};
+
+// Populate rule-dependent lookups and special-field names (a fresh cache holds
 // NULLs). The RDB loaders build the cache before the rule loads and call this
 // afterwards — the cache is not yet shared at that point, so the patch does
 // not violate its published-immutable contract.
-static void IndexSpecCache_CopyRuleFields(IndexSpecCache *c, const struct SchemaRule *rule) {
+static void IndexSpecCache_ApplyRule(IndexSpecCache *c, const struct SchemaRule *rule) {
   if (!rule) {
     return;
+  }
+  if (rule->type == DocumentType_Hash && c->nfields >= HASH_SCAN_MIN_SCHEMA_FIELDS) {
+    c->hashPaths = dictCreate(&hashPathDictType, NULL);
+    dictExpand(c->hashPaths, c->nfields);
+    c->nextHashAlias = rm_calloc(c->nfields, sizeof(*c->nextHashAlias));
+    for (size_t i = 0; i < c->nfields; ++i) {
+      const char *path = HiddenString_GetUnsafe(c->fields[i].fieldPath, NULL);
+      CharBuf key = {.buf = (char *)path, .len = strlen(path)};
+      dictEntry *existing;
+      dictEntry *entry = dictAddRaw(c->hashPaths, &key, &existing);
+      if (!entry) {
+        entry = existing;
+        c->nextHashAlias[i] = dictGetUnsignedIntegerVal(entry);
+      }
+      dictSetUnsignedIntegerVal(entry, i + 1);
+    }
   }
   c->lang_field = rule->lang_field ? rm_strdup(rule->lang_field) : NULL;
   c->score_field = rule->score_field ? rm_strdup(rule->score_field) : NULL;
@@ -2229,7 +2256,6 @@ static void IndexSpecCache_CopyRuleFields(IndexSpecCache *c, const struct Schema
 // Assuming the spec is properly locked before calling this function.
 static IndexSpecCache *IndexSpec_BuildSpecCache(const IndexSpec *spec) {
   IndexSpecCache *ret = rm_calloc(1, sizeof(*ret));
-  IndexSpecCache_CopyRuleFields(ret, spec->rule);
   ret->nfields = spec->numFields;
   ret->fields = rm_malloc(sizeof(*ret->fields) * ret->nfields);
   ret->refcount = 1;
@@ -2249,6 +2275,7 @@ static IndexSpecCache *IndexSpec_BuildSpecCache(const IndexSpec *spec) {
       field->fieldPath = field->fieldName;
     }
   }
+  IndexSpecCache_ApplyRule(ret, spec->rule);
   return ret;
 }
 
@@ -3733,7 +3760,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     compileLoadedJsonPaths(sp);
   }
   // The cache was built before the rule loaded; fill in its rule names.
-  IndexSpecCache_CopyRuleFields(sp->spcache, sp->rule);
+  IndexSpecCache_ApplyRule(sp->spcache, sp->rule);
 
   if (sp->flags & Index_HasCustomStopwords) {
     sp->stopwords = StopWordList_RdbLoad(rdb, encver);
@@ -4040,7 +4067,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
     compileLoadedJsonPaths(sp);
   }
   // The cache was built before the rule was created; fill in its rule names.
-  IndexSpecCache_CopyRuleFields(sp->spcache, sp->rule);
+  IndexSpecCache_ApplyRule(sp->spcache, sp->rule);
 
   IndexSpec_StartGC(spec_ref, sp, GCPolicy_Fork);
   // Initialize the spec's cursor-related fields.
