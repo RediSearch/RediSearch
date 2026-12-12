@@ -40,6 +40,18 @@ extern "C" {
 #include <chrono>
 #include <climits>
 
+#ifdef ENABLE_ASSERT
+extern "C" {
+// From debug_commands.h, which C++ cannot include: it uses C11 atomic types.
+bool SyncPoint_Arm(const char *name);
+void SyncPoint_Signal(const char *name);
+bool SyncPoint_IsWaiting(const char *name);
+void SyncPoint_ClearAll(void);
+}
+// SYNC_POINT_GC_TASK_START in debug_commands.h. A mismatch fails the test, as the run never parks.
+static constexpr const char *GC_TASK_START = "GCTaskStart";
+#endif
+
 /**
  * The following tests purpose is to make sure the garbage collection is working properly,
  * without causing any data corruption or loss.
@@ -741,16 +753,17 @@ namespace {
 // A job the test can hold on a GC-pool thread, following the MarkAndWait pattern in
 // test_cpp_thpool.cpp: spin on an atomic rather than block on the pool's own synchronization.
 struct ParkedGCJob {
-  std::atomic<bool> running{false};
+  enum class State { Queued, Running, Done };
+  std::atomic<State> state{State::Queued};
   std::atomic<bool> hold{true};
 
   static void Run(void *p) {
     ParkedGCJob *job = static_cast<ParkedGCJob *>(p);
-    job->running = true;
+    job->state = State::Running;
     while (job->hold) {
       std::this_thread::sleep_for(std::chrono::microseconds(1));
     }
-    job->running = false;
+    job->state = State::Done;  // Run's last access: the job may be freed once it is set
   }
 };
 }  // namespace
@@ -766,7 +779,7 @@ TEST_F(IndexGCTest, testWaitForPauseTimesOutWhileAJobRuns) {
     ParkedGCJob &job;
     ~Cleanup() {
       job.hold = false;
-      while (job.running) {
+      while (job.state != ParkedGCJob::State::Done) {
         std::this_thread::sleep_for(std::chrono::microseconds(1));
       }
       GC_ThreadPoolResume();
@@ -774,10 +787,9 @@ TEST_F(IndexGCTest, testWaitForPauseTimesOutWhileAJobRuns) {
   } cleanup{job};
 
   GC_ThreadPoolAddJobForTests(ParkedGCJob::Run, &job);
-  // Wait for Run itself, not for the in-progress count: the pool increments that when it pulls
-  // the job, so a worker descheduled before its first statement would let Cleanup see
-  // running == false and destroy `job` under it on an early ASSERT return.
-  while (!job.running) {
+  // The pause must find the job on a thread: a still-queued job never starts,
+  // leaving nothing to time out on and Cleanup waiting for a Done that never comes.
+  while (job.state != ParkedGCJob::State::Running) {
     std::this_thread::sleep_for(std::chrono::microseconds(1));
   }
 
@@ -940,3 +952,156 @@ TEST(GCTimerPeriod, OnlyForkAddsJitterToTheSuppliedDelay) {
 
   RSGlobalConfig.gcConfigParams.gcPolicy = savedPolicy;
 }
+
+/**
+ * GCContext_HasQueuedTask: a run counts from the moment it is put on the GC pool until a worker
+ * picks it up.
+ */
+class QueuedGCTaskTest : public ThreadGCTest {
+ protected:
+  GCContext *gc = nullptr;
+  std::vector<std::unique_ptr<ParkedGCJob>> parked;
+
+  void SetUp() override {
+    ThreadGCTest::SetUp();
+    gc = get_spec(ism)->gc;
+    GCContext_StopFutureRuns(gc);  // StartNow requires a stopped GC
+  }
+
+  // Unblocks everything a failed ASSERT may have left held before waiting for the run: a run
+  // queued on a paused pool would otherwise never finish, and execute after the spec is freed.
+  void TearDown() override {
+#ifdef ENABLE_ASSERT
+    SyncPoint_ClearAll();
+#endif
+    GC_ThreadPoolResume();
+    releaseWorkers();
+    // A queued run still holds the context, and the spec is freed right after this.
+    EXPECT_TRUE(RS::WaitForCondition(
+        [this] { return !(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING); }, 5, 1000));
+    ThreadGCTest::TearDown();
+  }
+
+  // Holds every thread of the GC pool, so a run submitted meanwhile stays queued. The pool is not
+  // resized: a shrink is itself a job, and would race the run under test.
+  void parkWorkers() {
+    const size_t threads = GC_ThreadPoolNumThreads();
+    ASSERT_GT(threads, (size_t)0);
+    for (size_t i = 0; i < threads; ++i) {
+      parked.push_back(std::make_unique<ParkedGCJob>());
+      GC_ThreadPoolAddJobForTests(ParkedGCJob::Run, parked.back().get());
+    }
+    for (const auto &job : parked) {
+      ASSERT_TRUE(RS::WaitForCondition([&job] { return job->state == ParkedGCJob::State::Running; },
+                                       5, 1000));
+    }
+  }
+
+  void releaseWorkers() {
+    for (const auto &job : parked) job->hold = false;
+    for (auto &job : parked) {
+      if (!RS::WaitForCondition([&job] { return job->state == ParkedGCJob::State::Done; }, 5,
+                                1000)) {
+        ADD_FAILURE() << "a parked job did not finish";
+        job.release();  // the pool may still run it: leak it rather than free it under the pool
+      }
+    }
+    parked.clear();
+  }
+
+  static GCForcedRun forcedRun() {
+    return GCForcedRun_New(GC_FORCED_RUN_DEFAULT_WAIT_MS, GC_FORCED_RUN_RETRY_INTERVAL_MS);
+  }
+};
+
+TEST_F(QueuedGCTaskTest, testQueuedRunIsCountedUntilAWorkerPicksItUp) {
+  ASSERT_FALSE(GCContext_HasQueuedTask(gc));
+  parkWorkers();
+
+  GCContext_StartNow(gc);
+  ASSERT_TRUE(GCContext_HasQueuedTask(gc));
+  ASSERT_TRUE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);  // queued implies pending
+  GCContext_StopFutureRuns(gc);
+  ASSERT_TRUE(GCContext_HasQueuedTask(gc));  // stopping cancels future runs, not a queued one
+
+#ifdef ENABLE_ASSERT
+  ASSERT_TRUE(SyncPoint_Arm(GC_TASK_START));
+  releaseWorkers();
+  ASSERT_TRUE(RS::WaitForCondition([] { return SyncPoint_IsWaiting(GC_TASK_START); }, 5, 1000));
+  ASSERT_FALSE(GCContext_HasQueuedTask(gc));  // picked up: executing, not queued
+  SyncPoint_Signal(GC_TASK_START);
+#else
+  releaseWorkers();
+  ASSERT_TRUE(RS::WaitForCondition([this] { return !GCContext_HasQueuedTask(gc); }, 5, 1000));
+#endif
+}
+
+TEST_F(QueuedGCTaskTest, testForcedRunIsCountedLikeAScheduledOne) {
+  parkWorkers();
+
+  ASSERT_EQ(GCContext_ForceBGInvoke(gc, forcedRun()), GC_FORCED_RUN_OK);
+  ASSERT_TRUE(GCContext_HasQueuedTask(gc));
+
+  // A second request while the first is queued is refused, and must not clear the bit.
+  ASSERT_EQ(GCContext_ForceBGInvoke(gc, forcedRun()), GC_FORCED_RUN_BUSY);
+  ASSERT_TRUE(GCContext_HasQueuedTask(gc));
+
+  releaseWorkers();
+  ASSERT_TRUE(RS::WaitForCondition([this] { return !GCContext_HasQueuedTask(gc); }, 5, 1000));
+}
+
+// A run queued before a consistency window stays queued through it, in the order the window uses:
+// the pool is paused first, then scheduling.
+TEST_F(QueuedGCTaskTest, testRunQueuedBeforeAConsistencyWindowStaysCountedThroughIt) {
+  parkWorkers();
+  GCContext_StartNow(gc);
+  ASSERT_TRUE(GCContext_HasQueuedTask(gc));
+
+  GC_ThreadPoolPause();
+  GCContext_PauseScheduling(gc);
+  releaseWorkers();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));  // a free thread, were it allowed
+  ASSERT_TRUE(GCContext_HasQueuedTask(gc));
+
+  GCContext_ResumeScheduling(gc);
+  GC_ThreadPoolResume();
+  ASSERT_TRUE(RS::WaitForCondition([this] { return !GCContext_HasQueuedTask(gc); }, 5, 1000));
+}
+
+#ifdef ENABLE_ASSERT
+// A request refused because a run is executing must not set the bit, or INFO would report a task
+// that was never queued.
+TEST_F(QueuedGCTaskTest, testRejectedRequestWhileExecutingDoesNotSetTheQueuedBit) {
+  ASSERT_TRUE(SyncPoint_Arm(GC_TASK_START));
+  ASSERT_EQ(GCContext_ForceBGInvoke(gc, forcedRun()), GC_FORCED_RUN_OK);
+  ASSERT_TRUE(RS::WaitForCondition([] { return SyncPoint_IsWaiting(GC_TASK_START); }, 5, 1000));
+  ASSERT_FALSE(GCContext_HasQueuedTask(gc));
+
+  ASSERT_EQ(GCContext_ForceBGInvoke(gc, forcedRun()), GC_FORCED_RUN_BUSY);
+  ASSERT_FALSE(GCContext_HasQueuedTask(gc));
+
+  GCContext_StartNow(gc);  // the periodic path declines the same way
+  ASSERT_FALSE(GCContext_HasQueuedTask(gc));
+
+  SyncPoint_Signal(GC_TASK_START);
+}
+
+// A failed submit, periodic or forced, must leave neither bit behind.
+TEST_F(QueuedGCTaskTest, testFailedSubmitLeavesNothingBehind) {
+  GC_FailNextSubmitForTests();
+  GCContext_StartNow(gc);
+  ASSERT_FALSE(GCContext_HasQueuedTask(gc));
+  ASSERT_FALSE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);
+  GCContext_StopFutureRuns(gc);  // StartNow enabled the GC before the failure
+
+  GC_FailNextSubmitForTests();
+  ASSERT_EQ(GCContext_ForceBGInvoke(gc, forcedRun()), GC_FORCED_RUN_FAILED);
+  ASSERT_FALSE(GCContext_HasQueuedTask(gc));
+  ASSERT_FALSE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);
+
+  // Queued, so neither a stale RUN_PENDING nor an unused injected failure is left over.
+  parkWorkers();
+  ASSERT_EQ(GCContext_ForceBGInvoke(gc, forcedRun()), GC_FORCED_RUN_OK);
+  ASSERT_TRUE(GCContext_HasQueuedTask(gc));
+}
+#endif  // ENABLE_ASSERT

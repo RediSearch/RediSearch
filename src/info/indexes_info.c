@@ -79,6 +79,10 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
       InfoGCStats gcStats;
       GCContext_GetStats(sp->gc, &gcStats);
       InfoGCStats_Add(&info.gc_stats, &gcStats);
+      // One queued run per index at most, so counting indexes counts tasks.
+      if (sp->gc->diskGC && GCContext_HasQueuedTask(sp->gc)) {
+        info.pending_gc_task_count++;
+      }
     }
 
     // Index
