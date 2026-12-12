@@ -428,7 +428,8 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
 }
 
 // Fields indexed per hold of the spec write lock while a new key is indexed. Releasing the lock
-// lets queries run between batches; batching keeps the unlock/relock cost small.
+// lets queries run between batches; batching keeps the unlock/relock cost small. The text
+// fields are written together by `indexText`, and all count toward the batch it ends.
 #define FIELDS_PER_WRITE_LOCK_HOLD 10
 
 // Releases and retakes the spec write lock every FIELDS_PER_WRITE_LOCK_HOLD fields, so a wide
@@ -469,18 +470,6 @@ static void WriteLockYield_Account(WriteLockYield *yield, IndexSpec *spec, uint3
   }
 #endif
   IndexSpec_LockWrite(spec);
-}
-
-// Number of document fields `indexText` writes, which it does in one pass.
-static uint32_t numTextFields(const RSAddDocumentCtx *aCtx) {
-  uint32_t n = 0;
-  for (size_t ii = 0; ii < aCtx->doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
-    if (fs->fieldName && (fs->types & INDEXFLD_T_FULLTEXT) && FieldSpec_IsIndexable(fs)) {
-      ++n;
-    }
-  }
-  return n;
 }
 
 /**
@@ -637,7 +626,7 @@ static void indexDocumentMemory(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
 
   if (aCtx->fwIdx && !(aCtx->stateFlags & ACTX_F_ERRORED)) {
     indexText(aCtx, ctx);
-    WriteLockYield_Account(&yield, spec, numTextFields(aCtx));
+    WriteLockYield_Account(&yield, spec, aCtx->numTextFields);
   }
   bulkIndexFields(aCtx, ctx, &yield);
   writeExistingDocs(aCtx, ctx);
