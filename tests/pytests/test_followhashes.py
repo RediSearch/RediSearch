@@ -1359,3 +1359,25 @@ def testBatchSortOnlyHashUpdate(env):
     env.assertNotEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
     env.cmd('HSET', 'a', 'label', 'new', 'rank', 'invalid')
     env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'b'])
+
+
+@skip(cluster=True)
+def testVectorSortAndMetadataUpdate(env):
+    from struct import pack
+    env.expect('FT.CREATE', 'idx', 'SCORE_FIELD', 'score', 'PAYLOAD_FIELD', 'payload',
+               'SCHEMA', 'rank', 'NUMERIC', 'SORTABLE', 'NOINDEX', 'v', 'VECTOR', 'FLAT',
+               6, 'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    zero, one = pack('ff', 0, 0), pack('ff', 1, 1)
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'a', 'rank', 1, 'v', zero, 'score', '0.1', 'payload', 'old')
+    conn.execute_command('HSET', 'b', 'rank', 2, 'v', zero)
+    first = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+    conn.execute_command('HSET', 'a', 'rank', 3, 'v', one, 'score', '0.75', 'payload', 'new')
+    env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.expect('FT.SEARCH', 'idx', '*', 'SORTBY', 'rank', 'NOCONTENT').equal([2, 'b', 'a'])
+    env.expect('FT.SEARCH', 'idx', '*=>[KNN 1 @v $q AS d]', 'PARAMS', 2, 'q', one,
+               'RETURN', 1, 'd', 'DIALECT', 2).equal([1, 'a', ['d', '0']])
+    env.expect('FT.SEARCH', 'idx', '*', 'INKEYS', 1, 'a', 'SCORER', 'DOCSCORE',
+               'WITHSCORES', 'WITHPAYLOADS', 'NOCONTENT').equal([1, 'a', '0.75', 'new'])
+    conn.execute_command('HSET', 'a', 'rank', 4, 'v', b'invalid')
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'b'])
