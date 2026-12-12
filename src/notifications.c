@@ -602,6 +602,8 @@ void ClusterSlotMigrationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64
       RedisModule_Log(RSDummyContext, "notice", "Got ASM migrate module propagate event.");
       // We need to propagate all auxiliary data (schemas and dictionaries)
       // If a new type implement `aux_save` and `aux_load` (of any version) we MUST propagate it here too.
+      // ft_reqcap is exempt: it is recomputed from the propagated schemas on the next save,
+      // and disk mode (the only writer) has no ASM.
 
       RedisModule_Log(RSDummyContext, "notice", "Propagating %zu schemas.", Indexes_Count());
       Indexes_Propagate(ctx);
