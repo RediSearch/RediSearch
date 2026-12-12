@@ -2814,6 +2814,7 @@ FieldSpec *IndexSpec_CreateField(IndexSpec *sp, const char *name, const char *pa
       break;
     case DocumentType_Json:
       fs->compiledPath = japi->pathParseNoErrorMsg(HiddenString_GetUnsafe(fs->fieldPath, NULL));
+      fs->multiValue = fs->compiledPath && !japi->pathIsSingle(fs->compiledPath);
       fs->tagOpts.tagSep = TAG_FIELD_DEFAULT_JSON_SEP;
       break;
     case DocumentType_Unsupported:
@@ -3632,9 +3633,14 @@ void IndexSpec_RdbLoadDiscard(StrongRef spec_ref) {
 
 // RDB stores path strings, so recreate runtime handles after the rule identifies JSON fields.
 static void compileLoadedJsonPaths(IndexSpec *sp) {
+  RS_LOG_ASSERT(sp->spcache && sp->spcache->nfields == sp->numFields,
+                "the spec cache is built before the paths are compiled");
   for (size_t i = 0; i < sp->numFields; ++i) {
     FieldSpec *fs = &sp->fields[i];
     fs->compiledPath = japi->pathParseNoErrorMsg(HiddenString_GetUnsafe(fs->fieldPath, NULL));
+    fs->multiValue = fs->compiledPath && !japi->pathIsSingle(fs->compiledPath);
+    // The cache copied the fields before this.
+    sp->spcache->fields[i].multiValue = fs->multiValue;
   }
 }
 
