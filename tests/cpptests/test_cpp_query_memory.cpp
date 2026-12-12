@@ -16,11 +16,13 @@
 #include "common.h"
 #include "config.h"
 #include "iterators/vector_top_k.h"
+#include "module.h"
 #include "query_error.h"
 #include "query_memory.h"
 #include "query_request.h"
 #include "redismodule.h"
 #include "result_processor.h"
+#include "spec.h"
 
 // aggregate_exec_common.h is not C++-clean; the signature is restated here.
 extern "C" int ApplyOomStop(const QueryRequestLimits *limits, RSOomPolicy oomPolicy,
@@ -64,6 +66,32 @@ class QueryMemoryTest : public ::testing::Test {
   decltype(RedisModule_GetUsedMemoryRatioEstimate) previousApi_;
   RSOomPolicy previousPolicy_;
 };
+
+float fakeStateRatio = 0;
+float FakeGetUsedMemoryRatio() { return fakeStateRatio; }
+
+// The maxmemory-state ratio counts the flash quota on Flex, so a full quota must not refuse
+// queries while RAM is fine.
+TEST_F(QueryMemoryTest, EntryGuardReadsTheRamEstimateOnFlex) {
+  const auto previousRatio = RedisModule_GetUsedMemoryRatio;
+  const bool previousFlex = isFlex;
+  RedisModule_GetUsedMemoryRatio = FakeGetUsedMemoryRatio;
+  RSGlobalConfig.requestConfigParams.oomPolicy = OomPolicy_Fail;
+
+  fakeStateRatio = 2.0f;
+  fakeRatio = 0.1f;
+  isFlex = false;
+  EXPECT_TRUE(QueryMemoryGuard(nullptr));
+  isFlex = true;
+  EXPECT_FALSE(QueryMemoryGuard(nullptr));
+
+  fakeStateRatio = 0;
+  fakeRatio = 1.0f;
+  EXPECT_TRUE(QueryMemoryGuard(nullptr));
+
+  isFlex = previousFlex;
+  RedisModule_GetUsedMemoryRatio = previousRatio;
+}
 
 TEST_F(QueryMemoryTest, ReadsMemoryOncePerInterval) {
   ASSERT_EQ(QueryMemory_GetRatioReadInterval(), QUERY_MEMORY_RATIO_READ_INTERVAL);
