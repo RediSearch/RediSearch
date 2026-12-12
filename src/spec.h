@@ -326,6 +326,10 @@ typedef struct IndexSpec {
   dict *keysDict;                 // Inverted indexes dictionary of all TEXT terms
 
   DocTable docs;                  // Contains metadata of all documents
+  // Doc-id of the new document being indexed with the write lock released between batches of
+  // fields, or 0. Queries discard it as a deleted candidate until it is complete. Indexing holds
+  // the GIL, so at most one document is partially indexed at a time. Use the accessors below.
+  t_docId partiallyIndexedDocId;
 
   StopWordList *stopwords;        // List of stopwords for TEXT fields
 
@@ -443,6 +447,15 @@ static inline void IndexSpec_DecrActiveWrites(IndexSpec *sp) {
 }
 static inline uint32_t IndexSpec_GetActiveWrites(IndexSpec *sp) {
   return __atomic_load_n(&sp->stats.activeWrites, __ATOMIC_RELAXED);
+}
+
+// Set and cleared under the spec write lock and read under the read lock, which orders the
+// accesses; atomic so a reader never sees a torn doc-id.
+static inline t_docId IndexSpec_GetPartiallyIndexedDocId(const IndexSpec *sp) {
+  return __atomic_load_n(&sp->partiallyIndexedDocId, __ATOMIC_RELAXED);
+}
+static inline void IndexSpec_SetPartiallyIndexedDocId(IndexSpec *sp, t_docId docId) {
+  __atomic_store_n(&sp->partiallyIndexedDocId, docId, __ATOMIC_RELAXED);
 }
 
 // Report deletions to the GC without touching it: once the index is dropped, the GC can free itself

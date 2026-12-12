@@ -4629,6 +4629,9 @@ void IndexSpec_LockRead(IndexSpec *sp) {
   RS_ASSERT_ALWAYS(rehashPaused);
   lock_state.spec = sp;
   lock_state.state = SPEC_LOCK_READ;
+#ifdef ENABLE_ASSERT
+  SpecReadLocks_Incr();
+#endif
 }
 
 int IndexSpec_TryLockRead(IndexSpec *sp) {
@@ -4640,6 +4643,9 @@ int IndexSpec_TryLockRead(IndexSpec *sp) {
   RS_ASSERT_ALWAYS(rehashPaused);
   lock_state.spec = sp;
   lock_state.state = SPEC_LOCK_READ;
+#ifdef ENABLE_ASSERT
+  SpecReadLocks_Incr();
+#endif
   return REDISMODULE_OK;
 }
 

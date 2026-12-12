@@ -448,6 +448,16 @@ uint32_t PendingSpecWriters_Get(void) {
   return atomic_load_explicit(&g_pendingSpecWriters, memory_order_relaxed);
 }
 
+static _Atomic uint32_t g_specReadLocks = 0;
+
+void SpecReadLocks_Incr(void) {
+  atomic_fetch_add_explicit(&g_specReadLocks, 1, memory_order_relaxed);
+}
+
+uint32_t SpecReadLocks_Get(void) {
+  return atomic_load_explicit(&g_specReadLocks, memory_order_relaxed);
+}
+
 // Global hybrid store cursors debug context (for HREQ cursor storage only)
 static HybridStoreCursorsDebugCtx globalHybridStoreCursorsDebugCtx = {0};
 
