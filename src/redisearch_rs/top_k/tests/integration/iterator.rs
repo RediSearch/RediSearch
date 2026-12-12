@@ -990,6 +990,48 @@ fn timed_out_collection_serves_its_hits_even_if_the_deadline_clears() {
     assert!(it.at_eof());
 }
 
+/// A memory stop while intersecting a batch aborts collection, and the iterator serves the hits
+/// the heap already holds, as for a timeout; the pipeline above it ends on the stop.
+#[test]
+fn batches_memory_stop_mid_intersection_serves_the_hits_so_far() {
+    let source = MockScoreSource::new(
+        vec![vec![(1, 0.1), (2, 0.2), (3, 0.3), (4, 0.4)]],
+        vec![],
+        |_, _| BatchStrategy::Continue,
+    )
+    .with_memory_stop_after(3);
+    let mut it = ContractChecker::new_unordered(TopKIterator::new(
+        source,
+        make_child(vec![1, 2, 3, 4]),
+        NonZeroUsize::new(10).unwrap(),
+        Ascending,
+    ));
+
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+
+    let doc_ids: Vec<_> = std::iter::from_fn(|| it.read().unwrap().map(|r| r.doc_id)).collect();
+    assert_eq!(doc_ids, vec![1, 2]);
+}
+
+/// Collection that ends before the amortized checks fire still reads memory once before the heap
+/// is drained, which copies it.
+#[test]
+fn batches_memory_stop_is_read_before_the_heap_is_drained() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.1), (2, 0.2)]], vec![], |_, _| {
+        BatchStrategy::Continue
+    })
+    // Two intersection checks, then the one before finalizing.
+    .with_memory_stop_after(3);
+    let mut it = ContractChecker::new_unordered(TopKIterator::new(
+        source,
+        make_child(vec![1, 2]),
+        NonZeroUsize::new(10).unwrap(),
+        Ascending,
+    ));
+
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+}
+
 #[test]
 fn strategy_stop_stops_after_first_batch() {
     let source = MockScoreSource::new(

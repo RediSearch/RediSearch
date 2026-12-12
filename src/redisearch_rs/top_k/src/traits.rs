@@ -320,7 +320,8 @@ pub trait ScoreSource {
     fn check_timeout(&mut self) -> Result<(), RQEIteratorError>;
 
     /// Amortized memory checkpoint, polled once per document of the adhoc-BF
-    /// scan next to [`check_timeout`](Self::check_timeout).
+    /// scan and once per candidate a batch intersects with the filter child,
+    /// next to [`check_timeout`](Self::check_timeout).
     ///
     /// Kept apart from the timeout poll so the cheap deadline check keeps its
     /// own cadence while the costlier memory read is amortized by the
@@ -331,10 +332,10 @@ pub trait ScoreSource {
         Ok(())
     }
 
-    /// Unamortized [`check_memory`](Self::check_memory), called once when the
-    /// adhoc-BF scan ends, because rerank and finalization copy the heap and
-    /// a scan shorter than the amortization interval would otherwise never
-    /// read memory. The default never stops.
+    /// Unamortized [`check_memory`](Self::check_memory), called once when an
+    /// adhoc-BF scan or a batch collection ends, because rerank and
+    /// finalization copy the heap and a collection shorter than the
+    /// amortization interval would otherwise never read memory. The default never stops.
     fn check_memory_now(&mut self) -> Result<(), RQEIteratorError> {
         Ok(())
     }

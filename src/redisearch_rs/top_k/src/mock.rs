@@ -99,6 +99,12 @@ pub struct MockScoreSource {
     timeout_once_at: Option<usize>,
     /// Count of [`ScoreSource::check_timeout`] calls so far.
     n_timeout_checks: usize,
+    /// Number of [`ScoreSource::check_memory`] and [`ScoreSource::check_memory_now`]
+    /// calls after which they start reporting a memory stop. `None` (default)
+    /// never stops.
+    memory_stop_after_n_checks: Option<usize>,
+    /// Count of memory checks so far.
+    n_memory_checks: usize,
     /// Returned by [`ScoreSource::yields_child_record`]. `true` by default.
     yields_child_record: bool,
     /// Returned by [`ScoreSource::can_collect_after_lock_release`]. `false` by
@@ -142,6 +148,8 @@ impl MockScoreSource {
             timeout_after_n_checks: None,
             timeout_once_at: None,
             n_timeout_checks: 0,
+            memory_stop_after_n_checks: None,
+            n_memory_checks: 0,
             yields_child_record: true,
             can_collect_after_lock_release: false,
         }
@@ -205,6 +213,14 @@ impl MockScoreSource {
     /// scan can be followed by a clean retry.
     pub fn with_timeout_once_at(mut self, n: usize) -> Self {
         self.timeout_once_at = Some(n);
+        self
+    }
+
+    /// Make [`ScoreSource::check_memory`] and [`ScoreSource::check_memory_now`]
+    /// report a memory stop from their `n`-th call onward (1-based), counted
+    /// together.
+    pub fn with_memory_stop_after(mut self, n: usize) -> Self {
+        self.memory_stop_after_n_checks = Some(n);
         self
     }
 }
@@ -293,6 +309,21 @@ impl ScoreSource for MockScoreSource {
             return Err(RQEIteratorError::Stopped);
         }
         Ok(())
+    }
+
+    fn check_memory(&mut self) -> Result<(), RQEIteratorError> {
+        self.n_memory_checks += 1;
+        if self
+            .memory_stop_after_n_checks
+            .is_some_and(|n| self.n_memory_checks >= n)
+        {
+            return Err(RQEIteratorError::Stopped);
+        }
+        Ok(())
+    }
+
+    fn check_memory_now(&mut self) -> Result<(), RQEIteratorError> {
+        self.check_memory()
     }
 
     fn should_rerank(&self) -> bool {

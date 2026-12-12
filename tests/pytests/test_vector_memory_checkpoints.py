@@ -271,6 +271,39 @@ def test_knn_batches_stop_for_oom(env):
         set_workers(env, 0)
 
 
+# The docs the filter keeps; one batch holds every doc, so they all enter the heap in one fill.
+FILL_MATCHES = 20
+
+
+def _single_batch_knn(first, last):
+    """A KNN over the docs numbered `first` to `last`, whose single batch holds every doc."""
+    return ['FT.SEARCH', 'hidx',
+            f'(@n:[{first} {last}])=>[KNN {FILL_MATCHES} @v $b HYBRID_POLICY BATCHES '
+            f'BATCH_SIZE {N_DOCS}]', 'PARAMS', 2, 'b', _vec(QUERY_VALUE), 'NOCONTENT',
+            'LIMIT', 0, FILL_MATCHES]
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_knn_batches_stop_for_oom_while_filling_the_heap(env):
+    """A filtered KNN whose one batch holds every doc reads memory once per document it
+    intersects with the filter, and once more before the heap is drained, so a stop inside the
+    fill replies ON_OOM FAIL the OOM error and RETURN the OOM warning with nothing: the heap
+    held the only hits, and they are not served."""
+    _create_indexed_hash_index(env)
+
+    def calls(query):
+        return _vector_calls(env, query, '*')[0][0]
+
+    query = _single_batch_knn(1, FILL_MATCHES)
+    total = calls(query)
+    # Each further match adds one call, so the last FILL_MATCHES + 1 calls are the fill's.
+    env.assertEqual(calls(_single_batch_knn(1, 2 * FILL_MATCHES)), total + FILL_MATCHES)
+    before_fill = total - FILL_MATCHES - 1
+    for at_call in (before_fill + 1, before_fill + FILL_MATCHES, before_fill + FILL_MATCHES + 1):
+        _expect_stopped_by_policy(env, query, FILL_MATCHES, [at_call])
+
+
 @skip(cluster=False, min_shards=2)
 @env_spec(protocol=3)
 def test_knn_batches_stop_for_oom_on_shards(env):
