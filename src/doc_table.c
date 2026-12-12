@@ -229,7 +229,7 @@ static inline void DocTable_Set(DocTable *t, t_docId docId, RSDocumentMetadata *
   DMDChain *chain = &t->buckets[bucket];
   dmd->ref_count = 1; // Index reference
 
-  // Adding the dmd to the chain
+  RS_ASSERT(!(dmd->flags & Document_HasDiskReadGuard));
   dmd->nextInChain = chain->root;
   chain->root = dmd;
   if (t->keyMap) {
@@ -401,7 +401,7 @@ RSDocumentMetadata *DocTable_Put(DocTable *t, const char *s, size_t n, double sc
   dmd->keyPtr = keyPtr;
   dmd->slot = keySlot(s, n);
   dmd->score = score;
-  dmd->flags = flags;
+  dmd->flags = flags & ~Document_HasDiskReadGuard;
   dmd->maxTermFreq = 1;
   dmd->id = docId;
   dmd->sortVector = RSSortingVector_Empty();
@@ -623,7 +623,8 @@ int DocTable_LegacyRdbLoad(DocTable *t, RedisModuleIO *rdb, int encver) {
     dmd->slot = keySlot(tmpPtr, len);
     RedisModule_Free(tmpPtr);
 
-    dmd->flags = RedisModule_LoadUnsigned(rdb) | Document_HasPayloadSlot;
+    dmd->flags =
+        (RedisModule_LoadUnsigned(rdb) & ~Document_HasDiskReadGuard) | Document_HasPayloadSlot;
     dmd->maxTermFreq = 1;
     dmd->docLen = 1;
     if (encver > 1) {
