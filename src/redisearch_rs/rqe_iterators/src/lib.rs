@@ -58,6 +58,7 @@ pub mod optional_reducer;
 pub mod profile;
 pub mod profile_print;
 pub mod resume_outcome;
+pub mod score_batch;
 pub mod score_bound;
 pub mod union;
 mod union_flat;
