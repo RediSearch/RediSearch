@@ -193,9 +193,7 @@ typedef struct DiskGCRunStats {
 typedef struct SearchDiskResourceConfig {
   size_t memoryLimitBytes;
   size_t maxMemoryPercentage;
-  size_t minMemoryBudgetPercentage;
-  size_t wbmBudgetPerIndexMB;
-  int maxOpenFiles;
+  size_t sstReaderPoolSize;
 } SearchDiskResourceConfig;
 
 /** A schema field borrowed by the index-open APIs. */
@@ -213,9 +211,9 @@ typedef struct BasicDiskAPI {
   /**
    * @brief Open the disk storage context
    * @param ctx Redis module context
-   * @param resourceConfig Resource limits. The shared cache capacity uses the maximum-memory
-   *        percentage. The shared WBM target is the per-index budget multiplied by the current
-   *        live logical-index count, bounded by the minimum WBM budget and maximum-memory cap.
+   * @param resourceConfig Resource limits. The maximum-memory percentage of the memory limit
+   *        is one budget: the shared cache capacity, to which the shared WBM charges the
+   *        write buffers.
    * @param logObfuscation true to enable obfuscation, false to disable
    * @param dropReadCache When true, hints the OS to evict pages after reading
    * @param useDirectReads When true, opens files with O_DIRECT to bypass the OS page cache
@@ -381,14 +379,15 @@ typedef struct BasicDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param memoryLimitBytes Current bigredis-max-ram value in bytes
-   * @param logicalIndexCount Current logical disk-index count
-   * @return true if all derived capacities were applied
+   * @param maxMemoryPercentage Current search-disk-cache-limit-percentage value
+   * @return true if all derived capacities were applied. false if the values were rejected, in
+   *         which case no capacity changed.
    */
   bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes,
-                            size_t logicalIndexCount);
+                            size_t maxMemoryPercentage);
 
   /**
-   * @brief Charge one index against the search-disk-max-open-files cap, requesting more
+   * @brief Charge one index against the open-files reservation, requesting more
    * of the process's RLIMIT_NOFILE headroom from Redis if the current grant is insufficient.
    *
    * Real admission check: used only for new-index creation, from SearchDisk_CanCreateIndex.
@@ -410,7 +409,7 @@ typedef struct BasicDiskAPI {
   /**
    * Reserve FD headroom for unopened RDB indexes in addition to live disk handles.
    * Does not charge an index or leave a pending create reservation. Successful opens
-   * account for their own caps; an aborted load leaves reusable headroom.
+   * charge the reservation themselves; an aborted load leaves reusable headroom.
    * Must run on the main thread before SST loading is committed.
    */
   bool (*reserveRestoreOpenFiles)(RedisSearchDisk *disk, size_t unopenedIndexCount);
@@ -846,6 +845,11 @@ typedef struct IndexDiskAPI {
    */
   QueryIterator *(*newMissingIterator)(RedisSearchDiskIndexSpec *index, t_fieldIndex fieldIndex,
                                        RedisSearchDiskQueryView *view, QueryError *status);
+
+  /** GC worker only. Reports whether a column family compacted by runGC has
+   * reached the backend's L0 file threshold.
+   */
+  bool (*gcL0Pressure)(RedisSearchDiskIndexSpec *index);
 } IndexDiskAPI;
 
 /** Disk index operations supporting slot migration. */
@@ -1190,10 +1194,10 @@ typedef struct PerFieldTextDiskMetrics {
 } PerFieldTextDiskMetrics;
 
 /**
- * @brief Per-field disk metrics for a TAG, NUMERIC, GEO, or VECTOR field.
+ * @brief Per-field disk metrics for a TAG, NUMERIC, or GEO field.
  *
  * Each of these field types owns its own column family (`tag_<index>`,
- * `numeric_<index>`, `geo_<index>`, `vector_<index>`), so per-field metrics are read directly
+ * `numeric_<index>`, `geo_<index>`), so per-field metrics are read directly
  * from that field's CF. No new counters are maintained for this type; the
  * values come from the storage layer's per-CF statistics on demand.
  */
@@ -1202,6 +1206,11 @@ typedef struct PerFieldCfDiskMetrics {
   uint64_t total_bytes;        // field's byte footprint: estimated live (uncompacted) size of its CF
   uint64_t estimate_num_keys;  // estimated number of keys in the field's CF
 } PerFieldCfDiskMetrics;
+
+typedef struct TagResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} TagResourceMetrics;
 
 typedef struct TextResourceMetrics {
   uint64_t memtable_bytes;
@@ -1218,20 +1227,41 @@ typedef struct MissingResourceMetrics {
   uint64_t storage_bytes;
 } MissingResourceMetrics;
 
+typedef struct NumericResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} NumericResourceMetrics;
+
+typedef struct GeoResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} GeoResourceMetrics;
+
+typedef struct VectorResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
+} VectorResourceMetrics;
+
 /* Numeric cached values; reading these never collects native properties. */
 typedef struct CachedIndexMetrics {
   uint64_t memory;
   uint64_t disk_usage;
   uint64_t blocks;
   TextResourceMetrics text;
+  TagResourceMetrics tag;
   DocTableResourceMetrics doc_table;
   MissingResourceMetrics missing;
+  NumericResourceMetrics numeric;
+  GeoResourceMetrics geo;
+  VectorResourceMetrics vector;
 } CachedIndexMetrics;
 
 /* Search-owned totals across local indexes for INFO output. */
 typedef struct IndexInfoTotals {
   uint64_t text_ram_metadata_bytes;
+  uint64_t tag_ram_metadata_bytes;
   uint64_t num_docs;
+  VecSimMemoryBreakdown vector_ram;
 } IndexInfoTotals;
 
 typedef struct MetricsDiskAPI {
@@ -1346,8 +1376,7 @@ typedef struct MetricsDiskAPI {
    * These field types each own their own column family (`tag_<index>`,
    * `numeric_<index>`, `geo_<index>`), named with the field's unique `fieldIndex`. The disk
    * side resolves the field's CF from `fieldIndex` and reads its per-CF
-   * statistics. VECTOR fields are keyed by name instead — use
-   * `getVectorFieldMetrics`.
+   * statistics.
    *
    * Data-only: performs no Redis reply formatting. Returns `{ .available =
    * false }` for an unknown index, an unsupported field type, or when no CF
@@ -1359,27 +1388,6 @@ typedef struct MetricsDiskAPI {
    */
   PerFieldCfDiskMetrics (*getCfFieldMetrics)(const RedisSearchDiskIndexSpec *index,
                                              t_fieldIndex fieldIndex);
-
-  /**
-   * @brief Get per-field disk metrics for a VECTOR field.
-   *
-   * A vector field's column family is named `vector_<fieldName>`, so — unlike
-   * TAG/NUMERIC fields — its CF is keyed by the field name, not the numeric
-   * field index. The name passed here must be the same raw field name used when
-   * the vector index storage was created/bound (`VecSimParamsDisk`'s disk
-   * context `indexName`).
-   *
-   * Data-only: performs no Redis reply formatting. Returns `{ .available =
-   * false }` for an unknown name or when no CF data is available, without
-   * crashing.
-   *
-   * @param index        Pointer to the index spec
-   * @param fieldName    Raw vector field name identifying the field's CF
-   * @param fieldNameLen Length of `fieldName` in bytes
-   * @return Per-field column-family metrics
-   */
-  PerFieldCfDiskMetrics (*getVectorFieldMetrics)(const RedisSearchDiskIndexSpec *index,
-                                                 const char *fieldName, size_t fieldNameLen);
 
   /**
    * @brief Debug: storage-engine level and block-cache stats for every column family of

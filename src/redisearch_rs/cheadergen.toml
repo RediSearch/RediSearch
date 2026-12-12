@@ -41,11 +41,26 @@ header_name = "language"
 [package.toksep_ffi]
 header_name = "toksep"
 
+[package.tokenize_ffi]
+header_name = "tokenize"
+
+[header.tokenize]
+includes = ["rmalloc.h", "stemmer.h", "stopwords.h"]
+trailer = """
+#define Token_Destroy(t) do { \\
+  rm_free((t)->phoneticsPrimary); \\
+  rm_free((t)->allocatedTok); \\
+} while (0)
+"""
+
 [package.stopwords_ffi]
 header_name = "stopwords"
 
 [package.stemmer_ffi]
 header_name = "stemmer"
+
+[package.phonetic_manager_ffi]
+header_name = "phonetic_manager"
 
 [c]
 cpp_compat = true
@@ -70,6 +85,12 @@ typedef uint64_t t_fieldMask;
 """
 
 [header.field]
+
+[header.geo_ffi]
+includes = ["rmutil/args.h"]
+after_includes = """
+typedef struct FieldSpec FieldSpec;
+"""
 
 [header.language]
 # Hand-written because cheadergen cannot export an enum-typed constant. It must name
@@ -148,6 +169,8 @@ after_includes = """
 // Rust type name `RSQueryNode` as a bare reference, so we surface a matching
 // typedef here for the C compiler.
 typedef struct RSQueryNode RSQueryNode;
+// Declared rather than included: `query_optimizer.h` defines it.
+typedef struct QOptimizer QOptimizer;
 """
 
 [header.module_init_ffi]
@@ -403,10 +426,10 @@ typedef struct timespec timespec;
 includes = ["redismodule.h"]
 
 [header.types_ffi]
-# Pull in `inverted_index.h` so consumers see the full `NumericFilter`
-# body (embedded by value in `LegacyNumericFilter` and friends on the C
-# side).
 includes = ["inverted_index.h"]
+
+[header.numeric_filter_ffi]
+includes = ["inverted_index.h", "obfuscation/hidden.h", "query_error_ffi.h", "rmutil/args.h"]
 
 [header.numeric_range_tree_ffi]
 includes = ["redisearch.h", "redismodule.h"]
@@ -468,3 +491,6 @@ after_includes = """
 // `TimeToLiveTable` is opaque on the C side — only passed by pointer.
 typedef struct TimeToLiveTable TimeToLiveTable;
 """
+
+[header.cndict_loader_ffi]
+includes = ["friso/friso.h"]

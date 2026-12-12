@@ -17,6 +17,7 @@
 #include "vecsim/types/sq4.h"
 #include "vecsim/quantization/turboquant_components.h"
 
+#include <cmath>
 #include <type_traits>
 
 using bfloat16 = vecsim_types::bfloat16;
@@ -412,6 +413,12 @@ static bool InitializeParams(std::ifstream &source_params, HNSWParams &params,
                 source_params.read(reinterpret_cast<char *>(meanVector.data()),
                                    params.dim * sizeof(float));
             }
+        }
+    }
+    if (version >= HNSWSerializer::EncodingVersion::V6) {
+        Serializer::readBinaryPOD(source_params, params.alpha);
+        if (!source_params || !std::isfinite(params.alpha) || params.alpha <= 0) {
+            return false;
         }
     }
     return true;

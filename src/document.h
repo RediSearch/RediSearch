@@ -12,12 +12,13 @@
 #include "redismodule.h"
 #include "search_ctx.h"
 #include "redisearch.h"
-#include "tokenize.h"
 #include "concurrent_ctx.h"
-#include "byte_offsets.h"
 #include "rmutil/args.h"
 #include "json.h"
 #include "ttl_table.h"
+
+typedef struct RSTokenizer RSTokenizer;
+typedef struct VarintVectorWriter VarintVectorWriter;
 
 // Forward declaration of the C-side write-batch wrapper (defined in search_disk.h).
 // Forward-declared here to avoid pulling the entire disk-API surface into document.h.
@@ -327,8 +328,8 @@ typedef struct RSAddDocumentCtx {
 
   // Byte offsets for highlighting. If term offsets are stored, this contains
   // the field byte offset for each term.
-  RSByteOffsets *byteOffsets;
-  ByteOffsetWriter offsetsWriter;
+  struct RSByteOffsetsBuilder *byteOffsets;
+  VarintVectorWriter *offsetsWriter;
 
   // Information about each field in the document. This is read from the spec
   // and cached, so that we can look it up without holding the GIL

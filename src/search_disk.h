@@ -72,11 +72,12 @@ void SearchDisk_UpdateLogObfuscation();
 // Basic API wrappers
 
 /**
- * @brief Return whether one more disk index fits the configured write-buffer budget and the
- * search-disk-max-open-files cap.
+ * @brief Return whether one more disk index fits the write-buffer budget and the open-files
+ * reservation.
  *
- * Applies only to new index creation. On success, charges the FD cap immediately; call
- * SearchDisk_ReleaseCreateFailure if the index does not end up opening.
+ * Applies only to new index creation. On success, charges the index against the open-files
+ * reservation immediately; call SearchDisk_ReleaseCreateFailure if the index does not end up
+ * opening.
  *
  * @param status Receives the reason creation was rejected.
  */
@@ -386,6 +387,9 @@ bool SearchDisk_GetDocumentLength(RedisSearchDiskIndexSpec *handle, t_docId docI
  */
 DiskGCRunResult SearchDisk_RunGC(RedisSearchDiskIndexSpec *index, DiskGCRunStats *stats);
 
+/** See IndexDiskAPI.gcL0Pressure. */
+bool SearchDisk_GCL0Pressure(RedisSearchDiskIndexSpec *index);
+
 /**
  * @brief Create an IndexIterator for a term in the inverted index
  *
@@ -694,8 +698,8 @@ bool SearchDisk_IsEnabledForValidation();
  * @brief Check if a disk JSON index supports multi-value fields of the given type:
  * dynamic JSONPaths and JSON arrays at a single path.
  *
- * VECTOR must stay false here: an array at a single path is a vector's blob,
- * and multi-value vectors need their own disk support.
+ * For VECTOR, an array at a single path is one vector; a dynamic path supplies
+ * multiple vectors.
  *
  * @param types The field's type
  * @return true if multi-value is supported for the type, false otherwise
@@ -903,8 +907,7 @@ PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskInde
  * @brief Get per-field disk metrics for a TAG or NUMERIC field.
  *
  * These field types each own a dedicated column family named with the field's
- * unique `fieldIndex`; the metrics are read from that CF. VECTOR fields are
- * keyed by name instead — use `SearchDisk_GetVectorFieldMetrics`.
+ * unique `fieldIndex`; the metrics are read from that CF.
  *
  * Requires initialized SearchDisk and non-null index (RS_ASSERT); the disk API
  * is always present for a disk-backed index. The returned struct's `available`
@@ -917,26 +920,6 @@ PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskInde
  */
 PerFieldCfDiskMetrics SearchDisk_GetCfFieldMetrics(const RedisSearchDiskIndexSpec* index,
                                                    t_fieldIndex fieldIndex);
-
-/**
- * @brief Get per-field disk metrics for a VECTOR field.
- *
- * A vector field's column family is named `vector_<fieldName>`, so its CF is
- * keyed by the field name rather than the numeric field index. Pass the same
- * raw field name used to create/bind the vector index storage.
- *
- * Requires initialized SearchDisk and non-null index (RS_ASSERT); the disk API
- * is always present for a disk-backed index. The returned struct's `available`
- * flag is a data-level signal: false for an unknown name or when no CF data
- * exists.
- *
- * @param index        Pointer to the disk index spec
- * @param fieldName    Raw vector field name identifying the field's column family
- * @param fieldNameLen Length of `fieldName` in bytes
- * @return Per-field column-family metrics; `available` is false when no data exists
- */
-PerFieldCfDiskMetrics SearchDisk_GetVectorFieldMetrics(const RedisSearchDiskIndexSpec* index,
-                                                       const char* fieldName, size_t fieldNameLen);
 
 /**
  * @brief Get the total disk usage for a disk index
@@ -1035,6 +1018,17 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate);
  * @param memoryLimitBytes Current bigredis-max-ram value in bytes
  */
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
+
+/**
+ * @brief Update the Search disk resource limits to the current search-disk-cache-limit-percentage.
+ *
+ * Call only when SearchDisk_IsInitialized().
+ *
+ * @param reason Set to a static string that gives the reason, when the result is false
+ * @return false if the registered disk indexes do not fit the new maximum memory, or if the disk
+ *         backend rejected the value. The limits are then unchanged.
+ */
+bool SearchDisk_UpdateCacheLimitPercentage(const char **reason);
 
 // ---------------------------------------------------------------------------
 // Fork × compaction debug coordinator (FT.DEBUG REPL_COMPACTION_COORDINATOR)

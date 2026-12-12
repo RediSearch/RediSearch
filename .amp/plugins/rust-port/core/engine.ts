@@ -24,7 +24,15 @@
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { readLog, runChecks, testRan, type CheckEnv, type CheckResult } from './checks.ts';
+import {
+  fails,
+  readLog,
+  runChecks,
+  slowdown,
+  testRan,
+  type CheckEnv,
+  type CheckResult,
+} from './checks.ts';
 import {
   confirmProposals,
   performanceVerdict,
@@ -32,7 +40,8 @@ import {
   runReproduction,
   withPatch,
 } from './confirm.ts';
-import { diffStat, parseDiff, patchId, sizeClass, type Size } from './diff.ts';
+import { diffStat, parseDiff, patchId } from './diff.ts';
+import { countTokens, measureSize, sizeBand, sizeLimits, sizePressure } from './size.ts';
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
@@ -41,10 +50,11 @@ import {
   budget,
   closeFinding,
   done,
-  evidenceKey,
+  evidenceFor,
   formatFindings,
   hash,
   isAdmitted,
+  stagePlanHash,
   needsApproval,
   newState,
   outstanding,
@@ -52,12 +62,15 @@ import {
   previousStage,
   proposeDismissal,
   settleDispute,
+  sizeGranted,
   unchanged,
   progressMark,
   replaceFindings,
   repliesDue,
   repliesOwed,
   RETRO,
+  pendingWaiver,
+  growthFloor,
   reviewedEvidence,
   runReport,
   stopReason,
@@ -67,12 +80,20 @@ import {
   type Evidence,
   type FileRef,
   type Finding,
+  type GateWaiver,
   type Measurement,
   type NewFinding,
   type Retro,
   type State,
 } from './job.ts';
-import { citedTests, pullRequest, validatePlan, type Plan } from './plan.ts';
+import {
+  citedTests,
+  planChange,
+  pullRequest,
+  validatePlan,
+  type Amendment,
+  type Plan,
+} from './plan.ts';
 import type { Forge, Host, Profile, Stage, Vcs } from './ports.ts';
 import { checkRefs } from './refs.ts';
 import { disputeBrief, validateVerdict, reviewPlan, reviewStage, type Review } from './review.ts';
@@ -132,8 +153,6 @@ export interface EngineOptions<X> {
   host: Host;
   vcs: Vcs;
   forge: (repository: string) => Forge;
-  /** The documents the worker follows, in order. */
-  policy: string[];
   log: (message: string) => void;
   /** Called with the job's summary whenever its state is saved. */
   saved?: (summary: string) => void;
@@ -146,20 +165,71 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const stages = profile.stages.map((s) => s.name);
   const { toolName: tool } = host;
   const prefix = `[${profile.name}]`;
-  const quoted = o.policy.map((p) => `\`${p}\``);
-  const policy =
-    quoted.length > 1 ? `${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}` : quoted[0];
-  const follow = `Follow ${policy}`;
+  const guidance = (skill: string) => `Load ${profile.name}:${skill}.`;
   // The job's stage order is the profile's: every plan is recorded in it, and a state written
   // before that rule is brought into it when loaded.
   const inStageOrder = (plan: Plan<X>) => {
     plan.stages = Object.fromEntries(stages.map((s) => [s, plan.stages[s]]));
   };
-  const { debug, load, loadQuietly, save, enqueue, withOwnedJob } = stateFile<X>({
-    ...{ dir: o.dir, name: profile.name, log: o.log },
-    prepare: (state) => inStageOrder(state.job.plan),
+  const { debug, load, loadQuietly, save, enqueue } = stateFile<X>({
+    ...{ dir: o.dir, log: o.log },
+    prepare: (state) => {
+      inStageOrder(state.job.plan);
+      // Whole-plan evidence from a running job also proves each prefix of that same plan.
+      for (const stage of stages) {
+        const admission = state.job.admitted[stage];
+        if (admission?.plan === state.job.planHash)
+          admission.plan = stagePlanHash(state.job, stage);
+      }
+      for (const evidence of state.evidence)
+        if (evidence.plan === state.job.planHash)
+          evidence.plan = stagePlanHash(state.job, evidence.stage);
+    },
     saved: (state) => o.saved?.(summary(state)),
   });
+
+  /** Initial plans and amendments pass the same local, remote and project checks. */
+  async function checkPlan(plan: Plan<X>, fresh: boolean, recorded?: Plan<X>): Promise<string> {
+    const errors = validatePlan(plan, profile);
+    if (errors.length) throw new Error(errors.join('\n'));
+    inStageOrder(plan);
+    errors.push(
+      ...(await o.forge(plan.repository).checkRemote({
+        remote: plan.remote,
+        branches: stages.map((s) => `${plan.branchPrefix}-${s}`),
+        fresh,
+      })),
+    );
+    const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+    errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base, recorded })) ?? []));
+    if (errors.length) throw new Error(errors.join('\n'));
+    return base;
+  }
+
+  /** Failed operations retain role threads, but never an unreviewed plan or evidence. */
+  async function withState<T>(state: State<X>, fn: () => Promise<T>): Promise<T> {
+    try {
+      const result = await fn();
+      await save(state);
+      return result;
+    } catch (error) {
+      const recorded = await load();
+      if (recorded && hash(recorded.job.reviewers) !== hash(state.job.reviewers)) {
+        recorded.job.reviewers = state.job.reviewers;
+        await save(recorded);
+      }
+      throw error;
+    }
+  }
+
+  function withOwnedJob<T>(name: string, thread: string, fn: (state: State<X>) => Promise<T>) {
+    return enqueue(name, async () => {
+      const state = await load();
+      if (state?.job.owner !== thread)
+        throw new Error(`This thread does not own a ${profile.name} job`);
+      return withState(state, () => fn(state));
+    });
+  }
 
   // ## The worker's operations
   //
@@ -168,7 +238,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
   const operations: Operation[] = [
     {
       name: 'plan',
-      description: `Record or amend the plan ${policy} describe. Blocks while reviewers challenge its design, whose findings it returns. Amending invalidates every admission and keeps the budget.`,
+      description: `${guidance('planning')} Record the plan once. Blocks for design review and returns findings. Use amend for later changes.`,
       schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
       run: (input, thread, signal) =>
         enqueue(tool('plan'), async () => {
@@ -176,36 +246,85 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           const recorded = await load();
           if (recorded && recorded.job.owner !== thread)
             throw new Error('Another thread owns the job');
-          const errors = validatePlan(plan, profile);
-          let base = '';
-          if (!errors.length) {
-            inStageOrder(plan);
-            const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
-            const remote = { remote: plan.remote, branches, fresh: !recorded };
-            errors.push(...(await o.forge(plan.repository).checkRemote(remote)));
-            base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-            errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
+          if (recorded) throw new Error('A plan is recorded; amend it.');
+          const base = await checkPlan(plan, true);
+          const state = newState(thread, plan);
+          for (const path of new Set(profile.sizeSources(plan))) {
+            const text = await vcs.readFileAt(base, path);
+            if (text === undefined) throw new Error(`The module source ${path} is missing`);
+            state.job.sourceTokens += await countTokens(text, path);
           }
-          if (errors.length) throw new Error(errors.join('\n'));
-          const state = recorded ?? newState(thread, plan);
+          await reviewDesign(state, base, signal);
+          await save(state);
+          return newFindingsMessage(state, `${summary(state)} ${guidance('claiming')}`);
+        }),
+    },
+    {
+      name: 'amend',
+      description: `${guidance('planning')} Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.`,
+      schema: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string' },
+          header: { type: 'object' },
+          stages: {
+            type: 'object',
+            properties: Object.fromEntries(stages.map((s) => [s, { type: 'object' }])),
+            additionalProperties: false,
+          },
+        },
+        required: ['reason'],
+      },
+      run: (input, thread, signal) =>
+        withOwnedJob(tool('amend'), thread, async (state) => {
+          const { job } = state;
+          const {
+            reason,
+            header,
+            stages: replacements,
+          } = input as {
+            reason: string;
+            header?: Omit<Plan<X>, 'stages'>;
+            stages?: Plan<X>['stages'];
+          };
+          if (typeof reason !== 'string' || !reason.trim() || /[\r\n]/.test(reason))
+            throw new Error('Give a one-line amendment reason');
+          if (replacements && Object.keys(replacements).some((s) => !stages.includes(s)))
+            throw new Error(`stages must name only ${stages.join(', ')}`);
+          if (header && 'stages' in header) throw new Error('header excludes stages');
+          const { stages: oldStages, ...oldHeader } = job.plan;
+          const plan = {
+            ...(header ?? oldHeader),
+            stages: { ...oldStages, ...replacements },
+          } as Plan<X>;
+          const base = await checkPlan(plan, false, job.plan);
           const where = (p: Plan) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
-          const moved = hash(where(state.job.plan)) !== hash(where(plan));
-          if (Object.keys(state.job.prs).length && moved)
+          if (Object.keys(job.prs).length && hash(where(job.plan)) !== hash(where(plan)))
             throw new Error(
               'The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed',
             );
-          state.job.plan = plan;
-          state.job.planHash = hash(plan);
-          // Recording the same plan again only reviews it if it never was, as for an older job.
-          if (state.job.planReviewed !== state.job.planHash)
-            await reviewDesign(state, base, signal);
+          const amendment = planChange(job.plan, plan, reason.trim());
+          if (!amendment.parts.length) throw new Error('No plan parts changed');
+          job.plan = plan;
+          job.amendments = [...(job.amendments ?? []), amendment];
+          await reviewDesign(state, base, signal, amendment);
+          // Newly raised plan findings can require an otherwise-kept stage to be claimed again.
+          for (const f of outstanding(state).filter((f) => f.source === 'plan' && f.blocking))
+            delete job.admitted[f.stage];
+          // A forge outage must not lose an already-reviewed amendment.
           await save(state);
-          return newFindingsMessage(state, `${follow}. ${summary(state)}`);
+          for (const stage of stages.filter((s) => job.prs[s]))
+            await publish(state, stage, job.prs[stage]!.head);
+          const surviving = stages.filter((s) => isAdmitted(job, s));
+          return newFindingsMessage(
+            state,
+            `Amended ${amendment.parts.join(', ')} (${reason.trim()}). Kept: ${surviving.join(', ') || 'none'}. Claim again: ${stages.filter((s) => !isAdmitted(job, s)).join(', ') || 'none'}. ${summary(state)}`,
+          );
         }),
     },
     {
       name: 'claim',
-      description: `Claim that a committed, checked-out revision completes a stage. Blocks while checks and the stage's reviewers run, opens or updates the stage PR on admission, and returns new findings.`,
+      description: `${guidance('claiming')} Claim a committed, checked-out stage revision. Blocks for checks and review; publishes on admission and returns findings.`,
       schema: {
         type: 'object',
         properties: {
@@ -235,8 +354,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'close',
-      description:
-        "Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. A no-change of a confirmed reviewer finding blocks while its reviewer decides; if the reviewer rejects it, the finding waits for a human's ruling. Failed checks and CI close themselves.",
+      description: `${guidance('resolving-findings')} Close a reviewer finding or comment with evidence. A confirmed finding's no-change needs reviewer acceptance or a human ruling. Checks and CI close themselves.`,
       schema: {
         type: 'object',
         properties: {
@@ -244,8 +362,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           resolution: { type: 'string', enum: ['fixed', 'no-change'] },
           reason: {
             type: 'string',
-            description:
-              'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
+            description: 'Required for no-change and review threads: a short plain-line reply.',
           },
           evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
           performance: {
@@ -291,7 +408,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'retro',
-      description: `Once every stage is admitted, nothing is outstanding and CI is green, record the postmortem ${policy} describe, each item citing evidence. It finishes the job.`,
+      description: `${guidance('retrospecting')} Record an evidence-backed postmortem after all stages are admitted, findings closed and CI green. Finishes the job.`,
       schema: { type: 'object', properties: RETRO_SCHEMA, required: Object.keys(RETRO) },
       run: (input, thread) =>
         withOwnedJob(tool('retro'), thread, async (state) => {
@@ -316,12 +433,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     },
     {
       name: 'findings',
-      description: 'List every outstanding finding.',
+      description: `${guidance('resolving-findings')} List every outstanding finding.`,
       schema: { type: 'object', properties: {} },
       run: (_, thread) =>
         withOwnedJob(tool('findings'), thread, async (state) => {
           const listed = formatFindings(outstanding(state), tool('close'));
-          return `${summary(state)}\n\n${listed || 'No outstanding findings.'}`;
+          return `${summary(state)}\n\n${listed ? `${guidance('resolving-findings')}\n${listed}` : 'No outstanding findings.'}`;
         }),
     },
   ];
@@ -337,7 +454,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     return enqueue('start', async () => {
       const state = (await load())!;
       await collectFeedback(state).catch((e) => debug(`forge feedback collection failed: ${e}`));
-      const content = newFindingsMessage(state, `${prefix} ${follow}. ${summary(state)}`);
+      const content = newFindingsMessage(state, `${prefix} ${summary(state)}`);
       await save(state);
       return content;
     });
@@ -390,7 +507,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       await save(state);
       return {
         continue: done(state)
-          ? `Every stage is admitted, nothing is outstanding and CI is green. Write the retrospective with ${tool('retro')} as ${policy} describe: a self-critical postmortem about the next iteration, not a recap.`
+          ? `Every stage is admitted, findings closed and CI green. ${guidance('retrospecting')} Write the retrospective with ${tool('retro')}.`
           : `Continue the ${profile.name} job.`,
       };
     });
@@ -406,64 +523,138 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const errors = validatePlan(job.plan, profile);
     if (errors.length)
       throw new Error(
-        `The saved plan is no longer valid; amend it with ${tool('plan')} before claiming:\n${errors.join('\n')}`,
+        `The saved plan is no longer valid; amend it with ${tool('amend')} before claiming:\n${errors.join('\n')}`,
       );
     delete job.blocked;
-    if (job.planReviewed !== job.planHash)
+    if (job.planHash !== hash(job.plan))
       throw new Error(
-        `The plan has not been reviewed: call ${tool('plan')} with it again, which reviews it, before claiming`,
+        `The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`,
       );
+    if (job.merged?.[stage])
+      throw new Error(`${stage} merged as PR #${job.merged[stage].number}; claim the next stage`);
     const candidate = await vcs.resolveRevision(revision);
     if ((await vcs.currentRevision()) !== candidate)
       throw new Error(`Check out ${candidate} before claiming it`);
-    const base = await stageBase(state, stage, candidate);
+    const portBase = await vcs.mergeBase(
+      candidate,
+      await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch),
+    );
+    const base = await stageBase(state, stage, candidate, portBase);
     const claimed = { root, vcs, profile, state, stage, base, candidate };
-    const { problems, size } = await checkClaim(claimed);
-    if (problems.length)
-      throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}`);
+    const measured = await measureSize(vcs, profile, portBase, candidate);
+    const { largest } = measured;
+    // Merged stages are upstream now, but still count, so a merge neither frees room nor resets it.
+    const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
+    const own = (await measureSize(vcs, profile, base, candidate)).tokens;
+    // An operator's waiver lets through only the exact problem it names, and only at this revision.
+    const gateWaiver = (problem: string) =>
+      job.gateWaivers.find(
+        (w) => w.stage === stage && w.candidate === candidate && w.problem === problem,
+      );
+    const gatesWaived: GateWaiver[] = [];
+    const problems: string[] = [];
+    for (const problem of await checkClaim({ ...claimed, waived: (p) => !!gateWaiver(p) })) {
+      const w = gateWaiver(problem);
+      if (w) gatesWaived.push(w);
+      else problems.push(problem);
+    }
+    if (gatesWaived.length)
+      debug(`${stage} ${candidate} passes waived gates: ${gatesWaived.map((w) => w.problem)}`);
+    if (problems.length) job.gateRefusal = { stage, candidate, problems: [...problems] };
+    else if (job.gateRefusal?.stage === stage) delete job.gateRefusal;
+    const gated = problems.length;
+    // Evidence recorded before stage sizes were kept is measured from its own revisions, and kept
+    // only once measured: one whose revisions are gone counts with the port's size until then.
+    for (const e of reviewedEvidence(state, stage))
+      if (e.stageTokens === undefined)
+        try {
+          e.stageTokens = (await measureSize(vcs, profile, e.base, e.candidate)).tokens;
+        } catch (error) {
+          debug(`${stage} at ${e.candidate} cannot be measured alone, so counts whole: ${error}`);
+        }
+    const floor = growthFloor(state, stage);
+    const waiver = own > floor ? pendingWaiver(job, stage, candidate) : undefined;
+    if (own > floor && !waiver) {
+      job.floorRefusal = { stage, candidate, tokens: own, floor };
+      problems.push(
+        'this fix adds code to a reviewed stage. pay for it by deleting as much as you add',
+      );
+    } else {
+      if (own > floor)
+        debug(`${stage} ${candidate} grows past its floor of ${floor} under an operator waiver`);
+      // A later revision of the stage got past the floor, so the refused one is not worth waiving.
+      if (job.floorRefusal?.stage === stage) delete job.floorRefusal;
+    }
+    const granted = sizeGranted(job);
+    const band = sizeBand(tokens, job.sourceTokens, granted);
+    const prior = job.pressure;
+    const repeats = prior?.band === band ? prior.repeats + 1 : 0;
+    job.pressure = { band, repeats, stage, tokens };
+    const pressure = sizePressure(largest, band, repeats);
+    debug(
+      `size ${stage} ${candidate}: ${JSON.stringify({ tokens, own, floor, largest, source: job.sourceTokens, granted, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`,
+    );
+    if (band === 'far' && prior?.band !== 'far')
+      await host
+        .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
+        .catch((e) => debug(`size notification failed: ${e}`));
+    await save(state);
+    if (problems.length) {
+      const waivable = gated
+        ? `\n\nFix these unless the plan's owner or a maintainer approved one as an exception; then report which, and who approved it, with ${tool('blocked')}. Only an operator can waive a gate, for this exact revision, with ${profile.name}: Waive claim gates.`
+        : '';
+      throw new Error(
+        `${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${waivable}${pressure ? `\n\n${pressure}` : ''}`,
+      );
+    }
 
-    // Evidence is bound to stage, candidate, base and plan; changing any misses.
-    const key = evidenceKey(stage, { candidate, base, plan: job.planHash });
+    const admission = { candidate, base, plan: stagePlanHash(job, stage) };
+    let evidence = evidenceFor(state, stage, admission);
     // A stage that changes nothing has nothing to check or review, and opens no PR.
     const empty = candidate === base;
     if (empty) debug(`${stage} changes nothing, so it is skipped`);
-    else if (state.evidence[key] && passed(state.evidence[key])) debug('reusing passing evidence');
+    else if (evidence && passed(evidence)) debug('reusing passing evidence');
     else {
       const reason = stopReason(job);
       if (reason)
         throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-      const assessment = assess(state, stage, candidate, base, size, signal);
-      const { evidence, findings } = await assessment.finally(discardCheckChanges);
+      const size = { tokens, own };
+      const assessment = assess(state, stage, candidate, base, size, gatesWaived, signal);
+      const result = await assessment.finally(discardCheckChanges);
       if ((await vcs.currentRevision().catch(() => '')) !== candidate)
         throw new Error('The checkout changed during assessment; its evidence was discarded');
       job.used++;
-      // Only failed evidence is assessed again; keeping it lets the run record count every attempt.
-      if (state.evidence[key]) state.evidence[`${key}#${job.used}`] = state.evidence[key];
-      state.evidence[key] = evidence;
+      evidence = result.evidence;
+      state.evidence.push(evidence);
+      // A waived slowdown failed again: its finding closes as waived, never as passed.
+      for (const c of evidence.checks.filter((c) => c.waived))
+        for (const f of outstanding(state))
+          if (f.stage === stage && f.key === checkKey(stage, c))
+            f.closed = { resolution: 'waived', reason: c.waived!.reason, approvedBy: c.waived!.by };
       replaceFindings(state, stage, 'check', await checkFailures(evidence));
-      addFindings(state, findings);
+      addFindings(state, result.findings);
       // Saved before the forge is asked, so a forge failure cannot lose the evidence.
       await save(state);
     }
     await collectFeedback(state);
 
     const holding = outstanding(state).filter((f) => blocksAdmission(f, stage));
-    const admitted = (empty || passed(state.evidence[key])) && !holding.length;
+    const admitted = (empty || passed(evidence!)) && !holding.length;
     debug(
       `${stage} ${admitted ? 'admitted' : 'not admitted'}, held by [${holding.map((f) => f.id)}]`,
     );
     if (admitted) {
       // Recorded first, so the PR's run record shows it; a failed publication throws, and a
       // failed call saves nothing.
-      job.admitted[stage] = { candidate, base, plan: job.planHash };
+      job.admitted[stage] = admission;
+      // The operator accepted this size: it is the stage's floor from now on, however admitted.
+      if (waiver) waiver.applied = { tokens: own, evidence: state.evidence.length };
       await publish(state, stage, candidate);
     }
-    const big = sizeClass(size.lines);
     return newFindingsMessage(
       state,
       `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
-        `It adds ${size.lines} lines in ${size.files} files, ${size.code} net lines of code.` +
-        (big ? ` ${big.label}: ${big.note}` : ''),
+        pressure,
     );
   }
 
@@ -472,51 +663,110 @@ export function engine<X extends object>(o: EngineOptions<X>) {
    * an amendment, asks the same threads again. Their findings replace the open ones of the last
    * plan review: one a reviewer no longer raises closes.
    */
-  async function reviewDesign(state: State<X>, base: string, signal: AbortSignal) {
+  async function reviewDesign(
+    state: State<X>,
+    base: string,
+    signal: AbortSignal,
+    amendment?: Amendment,
+  ) {
     const { job } = state;
     const timeoutMs = ASSESSMENT_MINUTES * 60_000;
     const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
     const reviews = await reviewPlan(host, {
-      ...{ plan: job.plan, profile, owner: job.owner, prior: job.planReviewers },
+      ...{ plan: job.plan, profile, owner: job.owner },
+      threads: (job.reviewers ??= {}),
+      findings: Object.values(state.findings),
+      amendment,
       ...{ signal: stop, timeoutMs, debug },
     });
     stop.throwIfAborted();
     const findings = await planFindings(root, reviews, {
-      ...{ base, stages, link: host.threadUrl, debug },
+      ...{ base, link: host.threadUrl, debug },
     });
     for (const stage of stages) {
       const raised = findings.filter((f) => f.stage === stage);
       replaceFindings(state, stage, 'plan', raised);
     }
-    job.planReviewers = reviews.map((r) => ({ reviewer: r.label, thread: r.thread }));
-    job.planReviewed = job.planHash;
+    job.planHash = hash(job.plan);
   }
 
   /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
-  async function stageBase(state: State<X>, stage: Stage, candidate: string): Promise<string> {
-    const { plan, admitted } = state.job;
+  async function stageBase(
+    state: State<X>,
+    stage: Stage,
+    candidate: string,
+    portBase: string,
+  ): Promise<string> {
+    const { admitted } = state.job;
     const prev = previousStage(state.job, stage);
-    if (!prev) return vcs.mergeBase(candidate, await vcs.fetchBranch(plan.remote, plan.baseBranch));
+    if (!prev) return portBase;
     if (!isAdmitted(state.job, prev)) throw new Error(`Get ${prev} admitted before ${stage}`);
-    const base = admitted[prev]!.candidate;
-    if ((await vcs.mergeBase(base, candidate).catch(() => '')) !== base)
-      throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base}`);
-    return base;
+    // A skipped stage holds nothing, so the next one stands where it would: on the stage before
+    // it, or on the base branch wherever it is now, so a rebase needs no claim of the skipped one.
+    if (unchanged(state.job, prev)) return stageBase(state, prev, candidate, portBase);
+    const base = admitted[prev]?.candidate;
+    if (base && (await descends(candidate, base))) return base;
+    // A squash or rebase merge brings the admitted revision in as another commit; the stage then
+    // stands on the base branch that carries it.
+    if (await mergedInto(state, prev, portBase)) return portBase;
+    throw new Error(
+      `${candidate} does not descend from the admitted ${prev} revision ${base ?? state.job.merged?.[prev]?.commit}, nor from a merge of its PR into ${state.job.plan.baseBranch}`,
+    );
+  }
+
+  const descends = async (revision: string, ancestor: string) =>
+    (await vcs.mergeBase(ancestor, revision).catch(() => '')) === ancestor;
+
+  /**
+   * Whether `stage`'s PR merged exactly its admitted revision, by a commit `portBase` carries.
+   * The forge's answer is recorded, with the size the stage carried, the first time it holds.
+   */
+  async function mergedInto(state: State<X>, stage: Stage, portBase: string): Promise<boolean> {
+    const { job } = state;
+    const recorded = job.merged?.[stage];
+    if (recorded) return descends(portBase, recorded.commit);
+    const pr = job.prs[stage];
+    const admission = job.admitted[stage]!;
+    if (!pr) return false;
+    const pull = await o.forge(job.plan.repository).pull(pr.number);
+    if (!pull.merged) return false;
+    // Anything pushed to the PR after admission merged unreviewed, so it does not count.
+    if (pull.head !== admission.candidate) {
+      debug(`PR #${pr.number} merged ${pull.head}, not the admitted ${admission.candidate}`);
+      return false;
+    }
+    if (!(await descends(portBase, pull.merged))) return false;
+    // Without its size the stages after it would gain the room it took.
+    const evidence = evidenceFor(state, stage, admission);
+    if (!evidence) throw new Error(`No evidence is recorded for the admitted ${stage}`);
+    const { tokens } = evidence;
+    job.merged = { ...job.merged, [stage]: { number: pr.number, commit: pull.merged, tokens } };
+    debug(`${stage} merged as PR #${pr.number} in ${pull.merged}`);
+    return true;
+  }
+
+  /** The size the latest merged stage before `stage` carried into `portBase`, which still counts. */
+  async function mergedTokens(state: State<X>, stage: Stage, portBase: string) {
+    for (const s of stages.slice(0, stages.indexOf(stage)).reverse()) {
+      const merge = state.job.merged?.[s];
+      if (merge && (await descends(portBase, merge.commit))) return merge.tokens;
+    }
+    return 0;
   }
 
   /**
    * Runs the stage's checks, re-runs the reproductions of its fixed findings, and, if all pass,
-   * the reviewers: fresh ones on the first review under the plan, then the same threads asked
-   * about the change since. A rebase that leaves the patch unchanged keeps its reviews. A reviewer
-   * that fails twice, or a cancelled claim, throws and records nothing, because that says nothing
-   * about the candidate.
+   * the job's reviewers, asked about the change since their previous review. A rebase that leaves
+   * the patch unchanged keeps its reviews. A failed reviewer or cancelled claim records no
+   * evidence, because that says nothing about the candidate.
    */
   async function assess(
     state: State<X>,
     stage: Stage,
     candidate: string,
     base: string,
-    size: Size,
+    size: { tokens: number; own: number },
+    gatesWaived: GateWaiver[],
     signal: AbortSignal,
   ) {
     const { job } = state;
@@ -533,6 +783,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const env: CheckEnv = {
       ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
       vars: { ...profile.checkEnv, CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
+      waive: (c) => {
+        const w = job.benchWaivers.find(
+          (w) => w.stage === stage && w.candidate === candidate && w.command === c.command,
+        );
+        return w && { by: w.by, at: w.at, reason: w.reason };
+      },
     };
     const planned = job.plan.stages[stage].checks;
     const checks: CheckResult[] = await runChecks(env, planned);
@@ -544,7 +800,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       });
     // A failed check already rejects the candidate, and the checks after it ran none of their
     // tests, so neither the cited tests nor the fixes' reproductions are looked at.
-    const rejected = checks.some((c) => c.problem);
+    const rejected = checks.some(fails);
     if (!rejected) {
       const logs = (await Promise.all(checks.map((c) => readLog(c.log)))).join('\n');
       const unrun = citedTests(job.plan, stage).filter((t) => !testRan(logs, t.name));
@@ -565,8 +821,10 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     }
 
     const earlier = reviewedEvidence(state, stage);
-    const failing = checks.some((c) => c.problem);
-    const same = failing ? undefined : earlier.find((e) => e.patch === patch);
+    const failing = checks.some(fails);
+    const same = failing
+      ? undefined
+      : earlier.find((e) => e.patch === patch && e.plan === stagePlanHash(job, stage));
     const prior = earlier.at(-1);
     let reviews: Review[] = [];
     if (same) debug(`reusing the reviews of ${same.candidate}, whose patch is the same`);
@@ -577,17 +835,29 @@ export function engine<X extends object>(o: EngineOptions<X>) {
         await writeFile(delta, await vcs.diff(prior!.candidate, candidate, { renames: true }));
       reviews = await reviewStage(host, {
         ...{ plan: job.plan, profile, stage, owner: job.owner },
+        threads: (job.reviewers ??= {}),
+        findings: Object.values(state.findings),
         ...{ candidate, base, diff, delta, prior },
-        ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
-        notes: profile.describeChange?.(parseDiff(text)),
+        amendments: job.amendments?.slice(prior?.amendments ?? 0),
+        stat: diffStat(parseDiff(text)),
+        notes:
+          [
+            profile.describeChange?.(parseDiff(text)),
+            gatesWaived.length &&
+              `An operator waived these gates for this revision; a finding that only restates one is no finding:\n${gatesWaived.map((w) => `- ${w.problem} (${w.by}: ${w.reason})`).join('\n')}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n') || undefined,
+        waived: checks.filter((c) => c.waived),
         ...{ signal: stop, timeoutMs, debug },
       });
     }
     cancel.throwIfAborted();
     const evidence: Evidence = {
-      ...{ stage, candidate, base, plan: job.planHash, patch, checks, size },
-      reviewers:
-        same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
+      ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks },
+      ...{ tokens: size.tokens, stageTokens: size.own },
+      amendments: job.amendments?.length,
+      reviewers: same?.reviewers ?? reviews.map((r) => r.thread),
     };
     const findings = await confirmProposals(env, profile, reviews, {
       ...{ stage, candidate, tests: planned.flat().filter((c) => c.kind === 'test') },
@@ -598,25 +868,32 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     return { evidence, findings };
   }
 
-  /** Failed checks, as findings that only a later passing assessment closes. */
+  /**
+   * Failed checks, as findings that only a later passing assessment, or the operator's waiver of
+   * the same revision's slowdown, closes.
+   */
   async function checkFailures(evidence: Evidence): Promise<NewFinding[]> {
     const { stage, candidate } = evidence;
     return Promise.all(
-      evidence.checks
-        .filter((c) => c.problem)
-        .map(async (c) => {
-          const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
-          return {
-            ...{ key: `check:${stage}:${c.kind}:${c.command}`, source: 'check' as const, stage },
-            ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
-            body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', tail]
-              .filter(Boolean)
-              .join('\n'),
-            links: [],
-          };
-        }),
+      evidence.checks.filter(fails).map(async (c) => {
+        const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
+        const waivable =
+          slowdown(c) &&
+          `Only an operator can accept this slowdown for this exact revision, with ${profile.name}: Waive a benchmark regression; if a maintainer accepted it, report that with ${tool('blocked')}.`;
+        return {
+          ...{ key: checkKey(stage, c), source: 'check' as const, stage },
+          ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
+          body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', waivable, tail]
+            .filter(Boolean)
+            .join('\n'),
+          links: [],
+        };
+      }),
     );
   }
+
+  /** What identifies a check's failure across claims of its stage. */
+  const checkKey = (stage: Stage, c: CheckResult) => `check:${stage}:${c.kind}:${c.command}`;
 
   /**
    * Puts back what an assessment changed or created, such as the sources `cargo mutants
@@ -640,12 +917,29 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     if (unchanged(job, stage)) return void debug(`${stage} changes nothing, so it has no PR`);
     const prev = stages
       .slice(0, stages.indexOf(stage))
-      .findLast((s) => job.prs[s] && !unchanged(job, s));
-    const evidence = state.evidence[evidenceKey(stage, job.admitted[stage]!)];
-    const reports = evidence?.checks.flatMap((c) => c.report || []).join('\n\n') ?? '';
+      .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
+    const admission = job.admitted[stage];
+    const evidence = admission && evidenceFor(state, stage, admission);
+    const gates = job.gateWaivers
+      .filter((w) => w.stage === stage && w.candidate === candidate)
+      .map((w) => `**Gate waived.** ${w.problem} ${w.by} waived it on ${w.at}: ${w.reason}`);
+    const reports = [
+      ...gates,
+      ...(evidence?.checks ?? []).flatMap((c) => [
+        c.waived &&
+          `**Benchmark regression waived.** \`${c.command}\` failed: ${c.problem} ${c.waived.by} waived it on ${c.waived.at}: ${c.waived.reason}`,
+        c.report,
+      ]),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    const overBudget =
+      evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
     const forge = o.forge(job.plan.repository);
+    const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
     job.prs[stage] = await forge.publish({
-      ...pullRequest(job.plan, profile, stage, runReport(state), reports),
+      ...pr,
+      body: overBudget ? `**Over budget — human size review required.**\n\n${pr.body}` : pr.body,
       ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
       base: prev ? branch(prev) : job.plan.baseBranch,
     });
@@ -675,7 +969,8 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       return escalate(
         `the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`,
       );
-    const thread = f.reviewer?.thread;
+    const reviewer = f.reviewer;
+    const thread = reviewer && (state.job.reviewers?.[reviewer.role] ?? reviewer.thread);
     if (!thread) return escalate('no reviewer thread is on record for it');
     let verdict;
     try {
@@ -792,9 +1087,12 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       );
       pending ||= feedback.pending;
       addFindings(state, comments);
-      // CI still running on a new head has not passed yet, so its finding stays open.
+      // CI still running on a new head has not passed yet, so its finding stays open. A conflict
+      // is known now, whatever CI says, so it stays open only while the forge still reports it.
       const running = feedback.pending
-        ? outstanding(state).filter((f) => f.stage === stage && f.source === 'ci')
+        ? outstanding(state).filter(
+            (f) => f.stage === stage && f.source === 'ci' && !f.key.startsWith('conflict:'),
+          )
         : [];
       replaceFindings(state, stage, 'ci', [...ci, ...running]);
     }
@@ -829,7 +1127,7 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const { job } = state;
     const reason = stopReason(job);
     const listed = stages.map((s) =>
-      `${s} ${isAdmitted(job, s) ? 'admitted' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim(),
+      `${s} ${isAdmitted(job, s) ? 'admitted' : job.admitted[s] && job.admitted[s]!.plan !== stagePlanHash(job, s) ? 'pending (plan amended)' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim(),
     );
     return `${reason ? `stopped: ${reason}. ` : ''}${listed.join('; ')}. ${job.used}/${budget(job)} assessments.`;
   }
@@ -840,7 +1138,11 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const total = outstanding(state).length;
     debug(`delivering [${fresh.map((f) => f.id)}], ${total} outstanding`);
     const findings = `Findings: ${fresh.length} new, ${total} outstanding (${tool('findings')} lists all).`;
-    return [`${headline} ${findings}`, formatFindings(fresh, tool('close'))]
+    return [
+      `${headline} ${findings}`,
+      fresh.length ? guidance('resolving-findings') : '',
+      formatFindings(fresh, tool('close')),
+    ]
       .filter(Boolean)
       .join('\n\n');
   }
@@ -892,12 +1194,204 @@ export function engine<X extends object>(o: EngineOptions<X>) {
           .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
       }),
 
+    /**
+     * An operator's acceptance of the head someone pushed to `stage`'s open PR as the one the job
+     * published, so publication may replace it. The stage is not admitted at that head.
+     */
+    adopt: (stage: Stage, by: string) =>
+      enqueue(`adopt ${stage}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        const pr = state.job.prs[stage];
+        if (!pr) throw new Error(`${stage} has no PR`);
+        const pull = await o.forge(state.job.plan.repository).pull(pr.number);
+        if (pull.merged) throw new Error(`PR #${pr.number} merged; there is nothing to adopt`);
+        if (pull.head === pr.head)
+          throw new Error(`PR #${pr.number} is still at the published ${pr.head}`);
+        const at = new Date().toISOString();
+        const adopted = { stage, head: pull.head, replaced: pr.head, at, by };
+        state.job.adopted = [...(state.job.adopted ?? []), adopted];
+        pr.head = pull.head;
+        // The PR now carries unassessed code, so the stage, and those built on it, need a claim.
+        delete state.job.admitted[stage];
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} adopted ${pull.head}, pushed to PR #${pr.number} outside the plugin, as the ${stage} PR's head. It is not admitted: claim ${stage} again.`,
+          )
+          .catch((e) => debug(`telling the worker of the adopted ${stage} head failed: ${e}`));
+        return pull.head;
+      }),
+
     /** Grants an operator's further assessments; false when there is no job. */
     grant: (amount: number, by: string) =>
       enqueue(`grant ${amount}`, async () => {
         const state = await load();
         if (!state) return false;
         state.job.grants.push({ amount, at: new Date().toISOString(), by });
+        await save(state);
+        return true;
+      }),
+
+    /**
+     * The size measurements an operator weighs before a size grant, which the worker never sees;
+     * undefined when there is no job.
+     */
+    async sizeSummary(): Promise<string | undefined> {
+      const state = await loadQuietly();
+      if (!state) return;
+      const { job } = state;
+      const granted = sizeGranted(job);
+      const limits = sizeLimits(job.sourceTokens, granted);
+      const latest = job.pressure;
+      const grants = job.sizeGrants.length;
+      return [
+        latest
+          ? `The last claim (${latest.stage}) grew the port by ${latest.tokens} tokens: ${sizeBand(latest.tokens, job.sourceTokens, granted)}.`
+          : 'No claim was measured yet.',
+        `The C has ${job.sourceTokens} tokens; ${granted} were granted in ${grants} grant${grants === 1 ? '' : 's'}.`,
+        `Limits: quiet up to ${limits.quiet}, large up to ${limits.large}, over up to ${limits.over}, far beyond.`,
+      ].join('\n');
+    },
+
+    /** The last claim the growth floor refused, as an operator weighs waiving it. */
+    async floorRefusal(): Promise<
+      { stage: Stage; candidate: string; details: string } | undefined
+    > {
+      const refusal = (await loadQuietly())?.job.floorRefusal;
+      if (!refusal) return;
+      const { stage, candidate, tokens, floor } = refusal;
+      return {
+        ...{ stage, candidate },
+        details: `${stage} at ${candidate} grows the stage to ${tokens} tokens; its floor is ${floor}. A waiver lets this exact revision past the floor once; every other gate, check and review still runs, and once it is admitted, its size becomes the new floor.`,
+      };
+    },
+
+    /** Waives the growth floor for one revision of `stage`, and tells the worker to claim it. */
+    waiveFloor: (stage: Stage, candidate: string, by: string) =>
+      enqueue(`waive the floor of ${stage} at ${candidate}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        state.job.floorWaivers.push({ stage, candidate, at: new Date().toISOString(), by });
+        // Another refusal recorded while the operator decided stays to be waived on its own.
+        const refusal = state.job.floorRefusal;
+        if (refusal?.stage === stage && refusal.candidate === candidate)
+          delete state.job.floorRefusal;
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} waived the growth floor for ${stage} at ${candidate}: claim it again.`,
+          )
+          .catch((e) => debug(`telling the worker of the floor waiver failed: ${e}`));
+      }),
+
+    /**
+     * The latest claim of a stage that failed only on benchmark slowdowns no operator waived, as an
+     * operator weighs waiving them; undefined when there is none. A later claim of the stage
+     * withdraws it, whatever its outcome.
+     */
+    async benchRefusal(): Promise<
+      { stage: Stage; candidate: string; command: string; problem: string } | undefined
+    > {
+      const state = await loadQuietly();
+      if (!state) return;
+      const latest = stages
+        .map((s) => state.evidence.findLastIndex((e) => e.stage === s))
+        .filter((i) => i >= 0)
+        .sort((a, b) => b - a)
+        .map((i) => state.evidence[i]);
+      for (const { stage, candidate, checks } of latest) {
+        const failed = checks.filter(fails);
+        if (!failed.length || !failed.every(slowdown)) continue;
+        const { command, problem } = failed[0];
+        const waived = state.job.benchWaivers.some(
+          (w) => w.stage === stage && w.candidate === candidate && w.command === command,
+        );
+        if (!waived) return { stage, candidate, command, problem: problem! };
+      }
+    },
+
+    /**
+     * Records an operator's waiver of the benchmark slowdown of `command` at one revision of
+     * `stage`, and tells the worker to claim it again, when its every check runs again.
+     */
+    waiveBench: (
+      o: { stage: Stage; candidate: string; command: string; problem: string },
+      reason: string,
+      by: string,
+    ) =>
+      enqueue(`waive the ${o.stage} benchmark regression at ${o.candidate}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        if (!reason.trim()) throw new Error('A benchmark waiver needs the reason it is accepted');
+        state.job.benchWaivers.push({
+          ...o,
+          reason: reason.trim(),
+          at: new Date().toISOString(),
+          by,
+        });
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} waived the benchmark regression of ${o.stage} at ${o.candidate} (${reason.trim()}): claim it again. Every check and review still runs; the waiver covers only this revision's slowdown in \`${o.command}\`.`,
+          )
+          .catch((e) => debug(`telling the worker of the benchmark waiver failed: ${e}`));
+      }),
+
+    /**
+     * The gate problems of the last claim the gates refused, as an operator weighs waiving them;
+     * undefined when there is none. A later claim of the stage replaces it, whatever its outcome.
+     */
+    async gateRefusal(): Promise<
+      { stage: Stage; candidate: string; problems: string[]; details: string } | undefined
+    > {
+      const refusal = (await loadQuietly())?.job.gateRefusal;
+      if (!refusal) return;
+      return {
+        ...refusal,
+        details: `${refusal.stage} at ${refusal.candidate} was refused before assessment:\n- ${refusal.problems.join('\n- ')}\n\nA waiver lets this exact revision past the problems you choose, recorded with your reason on its PR and in the reviewers' brief. Claiming it again runs every other gate, check and review. A new revision, even a rebase, needs a new waiver.`,
+      };
+    },
+
+    /**
+     * Records an operator's waiver of `problems`, each exactly as the last gate refusal of one
+     * revision of `stage` reported it, and tells the worker to claim it again.
+     */
+    waiveGates: (stage: Stage, candidate: string, problems: string[], reason: string, by: string) =>
+      enqueue(`waive ${problems.length} gates of ${stage} at ${candidate}`, async () => {
+        const state = await load();
+        if (!state) throw new Error(`No ${profile.name} job`);
+        if (!reason.trim()) throw new Error('A gate waiver needs the reason it is accepted');
+        const refusal = state.job.gateRefusal;
+        const refused = refusal?.stage === stage && refusal.candidate === candidate;
+        const unknown = problems.filter((p) => !refused || !refusal.problems.includes(p));
+        if (!problems.length || unknown.length)
+          throw new Error(
+            `Only a problem the last refusal of ${stage} at ${candidate} reported can be waived${unknown.length ? `, not: ${unknown.join('; ')}` : ''}`,
+          );
+        const at = new Date().toISOString();
+        for (const problem of problems)
+          state.job.gateWaivers.push({ stage, candidate, problem, reason: reason.trim(), at, by });
+        refusal!.problems = refusal!.problems.filter((p) => !problems.includes(p));
+        if (!refusal!.problems.length) delete state.job.gateRefusal;
+        await save(state);
+        await host
+          .sendMessage(
+            state.job.owner,
+            `${prefix} ${by} waived these gates for ${stage} at ${candidate} (${reason.trim()}):\n- ${problems.join('\n- ')}\n\nClaim it again. Every other gate, check and review still runs; the waiver covers only this revision.`,
+          )
+          .catch((e) => debug(`telling the worker of the gate waiver failed: ${e}`));
+      }),
+
+    /** Grants an operator's further size allowance, in tokens; false when there is no job. */
+    grantSize: (tokens: number, by: string) =>
+      enqueue(`grant ${tokens} size tokens`, async () => {
+        const state = await load();
+        if (!state) return false;
+        state.job.sizeGrants.push({ tokens, at: new Date().toISOString(), by });
         await save(state);
         return true;
       }),

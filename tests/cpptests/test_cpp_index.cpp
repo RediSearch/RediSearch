@@ -27,7 +27,7 @@ extern "C" {
 extern RedisSearchDiskAPI *disk;
 }
 #include "iterators_ffi.h"
-#include "metrics_ffi.h"
+#include "yielded_values_ffi.h"
 #include "query_term_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "util/arr.h"
@@ -65,14 +65,6 @@ static RSQueryTerm *makeTestQueryTerm() {
   return NewQueryTerm(&tok, 1);
 }
 
-static RSOffsetVector offsetsFromVVW(const VarintVectorWriter *vvw) {
-  RSOffsetVector ret = {0};
-  char *data = (char *) VVW_GetByteData(vvw);
-  uint32_t len = VVW_GetByteLength(vvw);
-  RSOffsetVector_SetData(&ret, data, len);
-  return ret;
-}
-
 TEST_F(IndexTest, testVarint) {
   VarintVectorWriter *vw = NewVarintVectorWriter(8);
   uint32_t expected[5] = {10, 1000, 1020, 10000, 10020};
@@ -83,7 +75,10 @@ TEST_F(IndexTest, testVarint) {
   // VVW_Write(vw, 100);
   VVW_Truncate(vw);
 
-  RSOffsetVector vec = offsetsFromVVW(vw);
+  const RSOffsetSlice vec = {
+      .data = const_cast<uint8_t*>(VVW_GetByteData(vw)),
+      .len = static_cast<uint32_t>(VVW_GetByteLength(vw)),
+  };
   RSOffsetIterator it = RSOffsetVector_Iterate(&vec, NULL);
   int x = 0;
   uint32_t n = 0;
@@ -663,7 +658,7 @@ TEST_F(IndexTest, testMetric_VectorRange) {
     ASSERT_EQ(h->docId, lowest_id + count);
     double exp_dist = VecSimIndex_GetDistanceFrom_Unsafe(index, h->docId, query_normalized);
     ASSERT_EQ(IndexResult_NumValue(h), exp_dist);
-    ASSERT_EQ(MetricsVec_AsSlice(&h->metrics).data[0].value, exp_dist);
+    ASSERT_EQ(YieldedValues_AsSlice(&h->yieldedValues).data[0].value, exp_dist);
     count++;
   }
   ASSERT_EQ(count, n_expected_res);
@@ -682,13 +677,13 @@ TEST_F(IndexTest, testMetric_VectorRange) {
   ASSERT_EQ(vecIt->lastDocId, lowest_id + 10);
   double exp_dist = VecSimIndex_GetDistanceFrom_Unsafe(index, vecIt->lastDocId, query_normalized);
   ASSERT_EQ(IndexResult_NumValue(vecIt->current), exp_dist);
-  ASSERT_EQ(MetricsVec_AsSlice(&vecIt->current->metrics).data[0].value, exp_dist);
+  ASSERT_EQ(YieldedValues_AsSlice(&vecIt->current->yieldedValues).data[0].value, exp_dist);
 
   ASSERT_EQ(vecIt->SkipTo(vecIt, n-1), ITERATOR_OK);
   ASSERT_EQ(vecIt->lastDocId, n-1);
   exp_dist = VecSimIndex_GetDistanceFrom_Unsafe(index, vecIt->lastDocId, query_normalized);
   ASSERT_EQ(IndexResult_NumValue(vecIt->current), exp_dist);
-  ASSERT_EQ(MetricsVec_AsSlice(&vecIt->current->metrics).data[0].value, exp_dist);
+  ASSERT_EQ(YieldedValues_AsSlice(&vecIt->current->yieldedValues).data[0].value, exp_dist);
 
   // Invalid SkipTo
   ASSERT_EQ(vecIt->SkipTo(vecIt, n+1), ITERATOR_EOF);

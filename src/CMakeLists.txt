@@ -26,11 +26,11 @@ add_custom_target(generate_command_info ALL DEPENDS ${COMMAND_OUTPUT_H} ${COMMAN
 
 #----------------------------------------------------------------------------------------------
 # Add subdirectories for dependencies (from deps/)
+add_subdirectory(${root}/deps/fast_float ${CMAKE_CURRENT_BINARY_DIR}/fast_float)
 add_subdirectory(${root}/deps/rmutil ${CMAKE_CURRENT_BINARY_DIR}/rmutil)
 add_subdirectory(${root}/deps/friso ${CMAKE_CURRENT_BINARY_DIR}/friso)
 include(${root}/cmake/snowball.cmake)
 add_subdirectory(${root}/deps/phonetics ${CMAKE_CURRENT_BINARY_DIR}/phonetics)
-add_subdirectory(${root}/deps/fast_float ${CMAKE_CURRENT_BINARY_DIR}/fast_float)
 
 # Configure libuv options
 set(LIBUV_BUILD_TESTS OFF CACHE BOOL "Build libuv tests" FORCE)
@@ -100,7 +100,6 @@ file(GLOB SOURCES CONFIGURE_DEPENDS
 
     "${root}/deps/cndict/cndict_data.c"
     "${root}/deps/libnu/*.c"
-    "${root}/deps/miniz/*.c"
     "${root}/deps/fast_float/*.c"
     "${root}/deps/thpool/*.c")
 

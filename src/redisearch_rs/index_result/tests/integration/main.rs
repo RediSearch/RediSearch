@@ -8,4 +8,5 @@
 */
 
 mod aggregate;
+mod offset_iter;
 mod to_owned;

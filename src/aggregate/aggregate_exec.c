@@ -1519,7 +1519,7 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
 
   // check possible optimization after creation of QueryIterator tree
   if (IsOptimized(req)) {
-    if (QOptimizer_Iterators(req, req->optimizer, status) != REDISMODULE_OK) {
+    if (!QueryIteratorTree_Optimize(req->iteratorTree, req->optimizer, ast->root, sctx, status)) {
       return REDISMODULE_ERR;
     }
   }
