@@ -649,7 +649,7 @@ typedef enum {
 static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ctx,
                                              RedisModuleString *key,
                                              RedisModuleString **changedFields,
-                                             size_t numChangedFields, int *sortIdx) {
+                                             size_t numChangedFields, const FieldSpec **sortField) {
   if (!changedFields || spec->diskSpec || spec->rule->filter_exp) {
     return IndexUpdate_Full;
   }
@@ -673,10 +673,12 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
       }
       const FieldSpec *fs = &spec->fields[j];
       if (numChangedFields == 1 && RSGlobalConfig.optimizePartialUpdate &&
-          spec->originalHashSchema && !spec->smap && fs->types == INDEXFLD_T_NUMERIC &&
+          spec->originalHashSchema && !spec->smap &&
+          (fs->types == INDEXFLD_T_NUMERIC || fs->types == INDEXFLD_T_TAG ||
+           fs->types == INDEXFLD_T_FULLTEXT || fs->types == INDEXFLD_T_GEO) &&
           FieldSpec_IsSortable(fs) && !FieldSpec_IsIndexable(fs) && !FieldSpec_IndexesMissing(fs)) {
         if (action != IndexUpdate_Skip || isSchemaVectorField) return IndexUpdate_Full;
-        *sortIdx = fs->sortIdx;
+        *sortField = fs;
         action = IndexUpdate_SortOnly;
         continue;
       }
@@ -767,31 +769,52 @@ static bool checkDmdUpdateHash(const IndexSpec *spec, uint64_t docId, RSDocument
 }
 
 static bool updateHashSortValue(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *keyName,
-                                RedisModuleString *field, int sortIdx) {
+                                RedisModuleString *field, const FieldSpec *fs) {
   if (RS_AtomicBoolLoadRelaxed(&spec->scan_failed_OOM)) return false;
   RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, DOCUMENT_OPEN_KEY_INDEXING_FLAGS);
   RedisModuleString *value = NULL;
   uint64_t docId;
   double number;
+  QueryError status = QueryError_Default();
+  const size_t sortIdx = fs->sortIdx;
   bool updated = false;
   if (checkKeyUpdateHash(spec, key, &docId)) {
     RedisModule_HashGet(key, 0, field, &value, NULL);
-    if (value && RedisModule_StringToDouble(value, &number) == REDISMODULE_OK) {
+    if (!value) goto cleanup;
+    size_t len;
+    const char *str = RedisModule_StringPtrLen(value, &len);
+    if (fs->types == INDEXFLD_T_GEO &&
+        Document_ParseGeoHash(str, len, &number, &status) != REDISMODULE_OK)
+      goto cleanup;
+    if (fs->types != INDEXFLD_T_NUMERIC ||
+        RedisModule_StringToDouble(value, &number) == REDISMODULE_OK) {
       IndexSpec_LockWrite(spec);
       RSDocumentMetadata *dmd = (RSDocumentMetadata *)DocTable_Borrow(&spec->docs, docId);
       if (checkDmdUpdateHash(spec, docId, dmd) && dmd->sortVector.ptr &&
           (size_t)sortIdx < RSSortingVector_Length(&dmd->sortVector) &&
-          RSSortingVector_Get(&dmd->sortVector, sortIdx) &&
-          RSValue_IsNumber(RSSortingVector_Get(&dmd->sortVector, sortIdx))) {
+          RSSortingVector_Get(&dmd->sortVector, sortIdx)) {
+        RSValue *old = RSSortingVector_Get(&dmd->sortVector, sortIdx);
         IndexSpec_IncrActiveWrites(spec);
-        RSSortingVector_PutNum(&dmd->sortVector, sortIdx, number);
+        if (fs->types == INDEXFLD_T_NUMERIC && RSValue_IsNumber(old)) {
+          RSSortingVector_PutNum(&dmd->sortVector, sortIdx, number);
+          updated = true;
+        } else if (fs->types != INDEXFLD_T_NUMERIC && RSValue_IsString(old)) {
+          size_t oldLen, newLen;
+          RSValue_StringPtrLen(old, &oldLen);
+          updated = Document_PutSortString(&dmd->sortVector, fs, str, &status);
+          if (updated) {
+            RSValue_StringPtrLen(RSSortingVector_Get(&dmd->sortVector, sortIdx), &newLen);
+            spec->docs.sortablesSize = spec->docs.sortablesSize - oldLen + newLen;
+          }
+        }
         IndexSpec_DecrActiveWrites(spec);
-        updated = true;
       }
       DMD_Return(dmd);
       IndexSpec_Unlock(spec);
     }
   }
+cleanup:
+  QueryError_ClearError(&status);
   if (value) RedisModule_FreeString(ctx, value);
   if (key) RedisModule_CloseKey(key);
   return updated;
@@ -962,11 +985,11 @@ void Indexes_UpdateMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStrin
     SpecOpCtx *specOp = specs->specsOps + i;
 
     if (specOp->op == SpecOp_Add) {
-      int sortIdx = -1;
+      const FieldSpec *sortField = NULL;
       IndexUpdateAction action =
-          getHashUpdateAction(specOp->spec, ctx, key, changedFields, numChangedFields, &sortIdx);
+          getHashUpdateAction(specOp->spec, ctx, key, changedFields, numChangedFields, &sortField);
       if (action == IndexUpdate_SortOnly &&
-          updateHashSortValue(specOp->spec, ctx, key, changedFields[0], sortIdx))
+          updateHashSortValue(specOp->spec, ctx, key, changedFields[0], sortField))
         continue;
       if (action == IndexUpdate_Skip) {
         continue;

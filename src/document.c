@@ -343,6 +343,15 @@ static void writeByteOffsets(ForwardIndexTokenizerCtx *tokCtx, const Token *tokI
 
 #define FIELD_PREPROCESSOR FIELD_HANDLER
 
+bool Document_PutSortString(RSSortingVector *sv, const FieldSpec *fs, const char *str,
+                            QueryError *status) {
+  if (fs->options & FieldSpec_UNF) {
+    RSSortingVector_PutStr(sv, fs->sortIdx, str);
+    return true;
+  }
+  return RSSortingVector_PutStrNormalize(sv, fs->sortIdx, str, status);
+}
+
 FIELD_PREPROCESSOR(fulltextPreprocessor) {
   switch (field->unionType) {
     // JSON NULL value is ignored
@@ -366,14 +375,7 @@ FIELD_PREPROCESSOR(fulltextPreprocessor) {
 
   if (FieldSpec_IsSortable(fs)) {
     if (field->unionType != FLD_VAR_T_ARRAY) {
-      bool is_normalized = (fs->options & FieldSpec_UNF) != 0;
-      if (is_normalized) {
-          RSSortingVector_PutStr(&aCtx->sv, fs->sortIdx, c);
-      } else {
-          if (!RSSortingVector_PutStrNormalize(&aCtx->sv, fs->sortIdx, c, status)) {
-              return -1;
-          }
-      }
+      if (!Document_PutSortString(&aCtx->sv, fs, c, status)) return -1;
     } else if (field->multisv) {
       RSSortingVector_PutRSVal(&aCtx->sv, fs->sortIdx, field->multisv);
       field->multisv = NULL;
@@ -708,6 +710,20 @@ FIELD_BULK_INDEXER(sparseVectorIndexer) {
   return 0;
 }
 
+int Document_ParseGeoHash(const char *str, size_t len, double *hash, QueryError *status) {
+  double lon, lat;
+  if (parseGeo((const uint8_t *)str, len, &lon, &lat, status) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
+  *hash = encodeGeo(lon, lat);
+  if (*hash == INVALID_GEOHASH) {
+    QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_GEO_COORDINATES_INVALID,
+                                  "Invalid geo coordinates", ": %f, %f", lon, lat);
+    return REDISMODULE_ERR;
+  }
+  return REDISMODULE_OK;
+}
+
 FIELD_PREPROCESSOR(geoPreprocessor) {
   size_t len;
   double lon, lat;
@@ -756,16 +772,9 @@ FIELD_PREPROCESSOR(geoPreprocessor) {
     RS_ASSERT(fdata->arrNumeric == NULL);
   } else if (str_count == 1) {
     str = DocumentField_GetValueCStr(field, &len);
-    if (parseGeo((const uint8_t *)str, len, &lon, &lat, status) != REDISMODULE_OK) {
+    if (Document_ParseGeoHash(str, len, &fdata->numeric, status) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
-    geohash = encodeGeo(lon, lat);
-    if (geohash == INVALID_GEOHASH) {
-      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_GEO_COORDINATES_INVALID, "Invalid geo coordinates", ": %f, %f",
-                        lon, lat);
-      return REDISMODULE_ERR;
-    }
-    fdata->numeric = geohash;
   } else if (str_count > 1) {
     fdata->isMulti = 1;
     arrayof(double) arr = array_new(double, str_count);
@@ -792,14 +801,7 @@ FIELD_PREPROCESSOR(geoPreprocessor) {
 
   if (str && FieldSpec_IsSortable(fs)) {
     if (field->unionType != FLD_VAR_T_ARRAY) {
-      bool is_normalized = (fs->options & FieldSpec_UNF) != 0;
-      if (is_normalized) {
-          RSSortingVector_PutStr(&aCtx->sv, fs->sortIdx, str);
-      } else {
-          if (!RSSortingVector_PutStrNormalize(&aCtx->sv, fs->sortIdx, str, status)) {
-              return -1;
-          }
-      }
+      if (!Document_PutSortString(&aCtx->sv, fs, str, status)) return -1;
     } else if (field->multisv) {
       RSSortingVector_PutRSVal(&aCtx->sv, fs->sortIdx, field->multisv);
       field->multisv = NULL;
@@ -814,14 +816,7 @@ FIELD_PREPROCESSOR(tagPreprocessor) {
       if (field->unionType != FLD_VAR_T_ARRAY) {
         size_t fl;
         const char *str = DocumentField_GetValueCStr(field, &fl);
-        bool is_normalized = (fs->options & FieldSpec_UNF) != 0;
-        if (is_normalized) {
-            RSSortingVector_PutStr(&aCtx->sv, fs->sortIdx, str);
-        } else {
-            if (!RSSortingVector_PutStrNormalize(&aCtx->sv, fs->sortIdx, str, status)) {
-                return -1;
-            }
-        }
+        if (!Document_PutSortString(&aCtx->sv, fs, str, status)) return -1;
       } else if (field->multisv) {
         RSSortingVector_PutRSVal(&aCtx->sv, fs->sortIdx, field->multisv);
         field->multisv = NULL;
