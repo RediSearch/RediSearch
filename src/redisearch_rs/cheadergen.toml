@@ -434,6 +434,11 @@ includes = ["inverted_index.h", "obfuscation/hidden.h", "query_error_ffi.h", "rm
 [header.numeric_range_tree_ffi]
 includes = ["redisearch.h", "redismodule.h"]
 
+[header.offset_vector_ffi]
+after_includes = """
+struct RSQueryTerm;
+"""
+
 [header.search_result_ffi]
 includes = ["redisearch.h", "score_explain.h"]
 

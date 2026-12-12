@@ -219,19 +219,6 @@ typedef void (*RSFreeFunction)(void *);
  * Scoring Function API
  **************************************/
 
-/* RS_OFFSETVECTOR_EOF is returned from an RSOffsetIterator when calling next and reaching the end.
- * When calling the iterator you should check for this return value */
-#define RS_OFFSETVECTOR_EOF UINT32_MAX
-
-/* RSOffsetIterator is an interface for iterating offset vectors of aggregate and token records */
-typedef struct RSOffsetIterator {
-  void *ctx;
-  uint32_t (*Next)(void *ctx, const RSQueryTerm **term);
-  void (*Rewind)(void *ctx);
-  void (*Free)(void *ctx);
-} RSOffsetIterator;
-
-
 /* A virtual record represents a record that doesn't have a term or an aggregate, like numeric
  * records */
 typedef struct {
@@ -243,10 +230,7 @@ typedef struct {
 
 #pragma pack()
 
-RSOffsetIterator RSOffsetVector_Iterate(const RSOffsetVector *v, const RSQueryTerm *t);
-
-/* Iterate an offset vector. The iterator object is allocated on the heap and needs to be freed */
-RSOffsetIterator RSIndexResult_IterateOffsets(const RSIndexResult *res);
+#include "offset_vector_ffi.h"
 
 int RSIndexResult_HasOffsets(const RSIndexResult *res);
 

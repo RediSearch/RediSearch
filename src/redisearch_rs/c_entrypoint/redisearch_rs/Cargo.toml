@@ -67,6 +67,7 @@ trie_rdb_ffi = { path = "../trie_rdb_ffi" }
 ttl_table_ffi = { path = "../ttl_table_ffi" }
 types_ffi = { path = "../types_ffi" }
 numeric_range_tree_ffi = { path = "../numeric_range_tree_ffi" }
+offset_vector_ffi = { path = "../offset_vector_ffi" }
 over_aligned_alloc = { workspace = true }
 varint_ffi = { path = "../varint_ffi" }
 value_ffi = { path = "../value_ffi" }

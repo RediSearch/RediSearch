@@ -1834,13 +1834,19 @@ dependencies = [
 name = "offset_vector_bencher"
 version = "0.0.1"
 dependencies = [
- "build_utils",
  "criterion",
- "ffi",
  "index_result",
- "redis_mock",
- "redisearch_rs",
  "varint",
+ "workspace_hack",
+]
+
+[[package]]
+name = "offset_vector_ffi"
+version = "0.0.1"
+dependencies = [
+ "cheadergen",
+ "index_result",
+ "query_term",
  "workspace_hack",
 ]
 
@@ -2487,6 +2493,7 @@ dependencies = [
  "module_init_ffi",
  "numeric_filter_ffi",
  "numeric_range_tree_ffi",
+ "offset_vector_ffi",
  "over_aligned_alloc",
  "phonetic_manager_ffi",
  "quantile_ffi",
@@ -2884,6 +2891,7 @@ dependencies = [
  "module_init_ffi",
  "numeric_filter_ffi",
  "numeric_range_tree_ffi",
+ "offset_vector_ffi",
  "phonetic_manager_ffi",
  "proptest",
  "quantile_ffi",

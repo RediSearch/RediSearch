@@ -392,21 +392,6 @@ bool NumericFilter_Match(const struct NumericFilter *filter, double value);
 void RSOffsetVector_CopyData(RSOffsetVector *dest, const RSOffsetSlice *src);
 
 /**
- * Retrieve the offsets array from an offset vector.
- *
- * Set the array length into the `len` pointer.
- * The returned array is borrowed and should not be modified.
- *
- * # Safety
- *
- * The following invariants must be upheld when calling this function:
- * - `offsets` must point to a valid offset vector (either [`RSOffsetSlice`] or [`RSOffsetVector`])
- *   and cannot be NULL.
- * - `len` cannot be NULL and must point to an allocated memory big enough to hold an u32.
- */
-const char *RSOffsetVector_GetData(const RSOffsetSlice *offsets, uint32_t *len);
-
-/**
  * Retrieve the number of offsets in an offset vector.
  *
  * # Safety

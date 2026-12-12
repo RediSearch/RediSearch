@@ -9,7 +9,7 @@
 
 //! This module contains pure Rust types that we want to expose to C code.
 
-use std::{ffi::c_char, ptr};
+use std::ptr;
 
 use index_result::{
     RSAggregateResult, RSIndexResult, RSOffsetSlice, RSOffsetVector, RSQueryTerm, RSTermRecord,
@@ -594,36 +594,6 @@ pub unsafe extern "C" fn AggregateResult_GetRecordsSlice(
 pub struct AggregateRecordsSlice {
     pub ptr: *const *const RSIndexResult<'static>,
     pub len: usize,
-}
-
-/// Retrieve the offsets array from an offset vector.
-///
-/// Set the array length into the `len` pointer.
-/// The returned array is borrowed and should not be modified.
-///
-/// # Safety
-///
-/// The following invariants must be upheld when calling this function:
-/// - `offsets` must point to a valid offset vector (either [`RSOffsetSlice`] or [`RSOffsetVector`])
-///   and cannot be NULL.
-/// - `len` cannot be NULL and must point to an allocated memory big enough to hold an u32.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn RSOffsetVector_GetData(
-    offsets: *const RSOffsetSlice,
-    len: *mut u32,
-) -> *const c_char {
-    debug_assert!(!offsets.is_null(), "offsets must not be null");
-    debug_assert!(!len.is_null(), "len must not be null");
-
-    // SAFETY: Caller is to ensure `offsets` is non-null and point to a valid offset vector.
-    let offsets = unsafe { &*offsets };
-
-    // SAFETY: Caller is to ensure `len` is non-null and point to a valid u32 memory.
-    unsafe { len.write(offsets.len) };
-    offsets
-        .data
-        .map_or(ptr::null(), |p| p.as_raw())
-        .cast::<c_char>()
 }
 
 /// Copy the data from one offset vector to another.

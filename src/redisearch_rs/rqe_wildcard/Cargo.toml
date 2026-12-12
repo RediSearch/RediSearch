@@ -54,6 +54,7 @@ yielded_values_ffi = { path = "../c_entrypoint/yielded_values_ffi" }
 module_init_ffi = { path = "../c_entrypoint/module_init_ffi" }
 numeric_filter_ffi = { path = "../c_entrypoint/numeric_filter_ffi" }
 numeric_range_tree_ffi = { path = "../c_entrypoint/numeric_range_tree_ffi" }
+offset_vector_ffi = { path = "../c_entrypoint/offset_vector_ffi" }
 phonetic_manager_ffi = { path = "../c_entrypoint/phonetic_manager_ffi" }
 quantile_ffi = { path = "../c_entrypoint/quantile_ffi" }
 query_error_ffi = { path = "../c_entrypoint/query_error_ffi" }
