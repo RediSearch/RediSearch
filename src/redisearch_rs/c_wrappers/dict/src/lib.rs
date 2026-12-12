@@ -19,40 +19,44 @@ use std::slice;
 use hidden_string::HiddenString;
 use inverted_index::opaque::InvertedIndex;
 
-/// Describes a `Dict` type defined by a `ffi::dictType` with conversion
-/// functions for keys and values.
+pub mod value_set;
+
+/// Describes the keys owned by a C [`ffi::dictType`].
 ///
 /// # Safety
 ///
-/// Implementers must ensure that:
-/// - [`as_ptr`](Self::as_ptr) returns a pointer to a valid, live
-///   `ffi::dictType` whose callbacks are consistent with `K` and `V`.
-/// - [`with_key_ptr`](Self::with_key_ptr) produces a pointer the `dictType`
-///   can manage (e.g. copy via `keyDup`), valid for the whole closure call.
-/// - [`key_from_ptr`](Self::key_from_ptr) correctly reconstructs a key from
-///   the raw pointer stored by the dict.
-/// - the `dictType`'s `valDestructor` frees a value as a `Box<V>` — the dict
-///   takes ownership on insert and drops it on removal.
-pub unsafe trait DictType {
-    /// Key type used for insertion and returned during iteration. `'a` is the
-    /// dict-borrow lifetime, tying iterated keys to the underlying dict storage.
+/// [`Self::as_ptr`] must identify a live static descriptor. Its key callbacks
+/// must retain inserted keys and release them when the dictionary drops them.
+/// [`Self::key_from_ptr`] must return an owned key or a borrow tied to the dictionary.
+pub unsafe trait DictKeys {
+    /// Key returned during iteration.
     type K<'a>;
-    /// The stored value. Owned by the dict as a `Box<V>` and freed by the
-    /// `dictType`'s `valDestructor`.
-    type V;
 
-    /// Return a pointer to the static C `dictType` for this configuration.
+    /// The descriptor used to create this dictionary.
     fn as_ptr() -> *mut ffi::dictType;
 
-    /// Hand `key` to `f` as the raw pointer the dict's callbacks expect.
-    fn with_key_ptr<R>(key: Self::K<'_>, f: impl FnOnce(*mut c_void) -> R) -> R;
-
-    /// Reconstruct a key from the raw pointer stored in a dict entry.
+    /// Reads a key held by the dictionary.
     ///
     /// # Safety
     ///
-    /// `ptr` must be a valid pointer to a key consistent with `K`, valid for `'a`.
+    /// `ptr` must be a non-null key from a dictionary created with [`Self::as_ptr`].
+    /// The key must remain live during conversion and throughout any returned borrow.
     unsafe fn key_from_ptr<'a>(ptr: *mut c_void) -> Self::K<'a>;
+}
+
+/// Describes a [`Dict`] with boxed values.
+///
+/// # Safety
+///
+/// The descriptor must release stored values as [`Box<Self::V>`]. The pointer
+/// passed to the closure in [`Self::with_key_ptr`] must match the key callbacks
+/// and remain valid throughout the call.
+pub unsafe trait DictType: DictKeys {
+    /// Value owned by the dictionary.
+    type V;
+
+    /// Borrows the key for a dictionary operation.
+    fn with_key_ptr<R>(key: Self::K<'_>, f: impl FnOnce(*mut c_void) -> R) -> R;
 }
 
 /// [`DictType`] marker for the spec's `missing.indexes`.
@@ -60,20 +64,13 @@ pub struct MissingFieldDictType;
 
 // SAFETY:
 // - missingFieldDictType is a valid static ffi::dictType whose callbacks are
-//   compatible with HiddenString keys and Box<InvertedIndex> values.
+//   compatible with HiddenString keys.
 // - keyDup copies the HiddenString so callers may free the original after insert.
-// - valDestructor is InvIndFreeCb → InvertedIndex_Free, which calls
-//   drop(Box::from_raw(ptr)), matching the `Box<V>` ownership the trait assumes.
-unsafe impl DictType for MissingFieldDictType {
+unsafe impl DictKeys for MissingFieldDictType {
     type K<'a> = &'a HiddenString;
-    type V = InvertedIndex;
 
     fn as_ptr() -> *mut ffi::dictType {
         &raw mut ffi::missingFieldDictType
-    }
-
-    fn with_key_ptr<R>(key: Self::K<'_>, f: impl FnOnce(*mut c_void) -> R) -> R {
-        f(key.as_ptr().cast_mut().cast())
     }
 
     unsafe fn key_from_ptr<'a>(ptr: *mut c_void) -> Self::K<'a> {
@@ -82,38 +79,30 @@ unsafe impl DictType for MissingFieldDictType {
     }
 }
 
+// SAFETY: The descriptor frees the boxed index with InvertedIndex_Free.
+unsafe impl DictType for MissingFieldDictType {
+    type V = InvertedIndex;
+
+    fn with_key_ptr<R>(key: Self::K<'_>, f: impl FnOnce(*mut c_void) -> R) -> R {
+        f(key.as_ptr().cast_mut().cast())
+    }
+}
+
 /// [`DictType`] marker for the spec's `keysDict`.
 pub struct KeysDictType;
 
 // SAFETY:
 // - `invIdxDictType` is the static `ffi::dictType` this marker describes, and
-//   its callbacks are compatible with `CharBuf`-wrapped byte keys and
-//   `Box<InvertedIndex>` values.
+//   its callbacks are compatible with CharBuf-wrapped byte keys.
 // - `with_key_ptr` passes a `CharBuf` that lives for the whole call, and
 //   `CharBuf_KeyDup` copies both the struct and the bytes on insert, so the
 //   dict never retains a borrow of the caller's slice.
 // - `key_from_ptr` reads back the `CharBuf` the dict stored.
-// - valDestructor is `InvIndFreeCb` → `InvertedIndex_Free`, which drops a
-//   `Box`, matching the `Box<V>` ownership the trait assumes.
-unsafe impl DictType for KeysDictType {
+unsafe impl DictKeys for KeysDictType {
     type K<'a> = &'a [u8];
-    type V = InvertedIndex;
 
     fn as_ptr() -> *mut ffi::dictType {
         &raw mut ffi::invIdxDictType
-    }
-
-    fn with_key_ptr<R>(key: Self::K<'_>, f: impl FnOnce(*mut c_void) -> R) -> R {
-        // `CharBuf_HashFunction` forwards the length to a C function that accepts an `int`.
-        assert!(
-            key.len() <= std::ffi::c_int::MAX as usize,
-            "dictionary key length must fit in c_int"
-        );
-        let mut key = ffi::CharBuf {
-            buf: key.as_ptr().cast_mut().cast::<c_char>(),
-            len: key.len(),
-        };
-        f((&raw mut key).cast())
     }
 
     unsafe fn key_from_ptr<'a>(ptr: *mut c_void) -> Self::K<'a> {
@@ -130,11 +119,27 @@ unsafe impl DictType for KeysDictType {
     }
 }
 
+// SAFETY: The descriptor frees the boxed index with InvertedIndex_Free.
+unsafe impl DictType for KeysDictType {
+    type V = InvertedIndex;
+
+    fn with_key_ptr<R>(key: Self::K<'_>, f: impl FnOnce(*mut c_void) -> R) -> R {
+        // `CharBuf_HashFunction` forwards the length to a C function that accepts an `int`.
+        assert!(
+            key.len() <= std::ffi::c_int::MAX as usize,
+            "dictionary key length must fit in c_int"
+        );
+        let mut key = ffi::CharBuf {
+            buf: key.as_ptr().cast_mut().cast::<c_char>(),
+            len: key.len(),
+        };
+        f((&raw mut key).cast())
+    }
+}
+
 /// A safe wrapper around a C [`ffi::dict`].
 ///
-/// `DT` is a [`DictType`] marker that fixes the key type ([`DictType::K`]),
-/// stored value type ([`DictType::V`]), and the underlying C `dictType`
-/// callbacks.
+/// `DT` fixes the key type ([`DictKeys::K`]) and the underlying C callbacks.
 ///
 /// Obtained from a raw `*const`/`*mut ffi::dict` via [`Dict::from_raw`] /
 /// [`Dict::from_raw_mut`]. For an owned dict that is released on drop, use
@@ -149,12 +154,12 @@ unsafe impl DictType for KeysDictType {
 /// under the aliasing model; keeping it race-free is [`Dict::from_raw`]'s
 /// clause 2.
 #[repr(transparent)]
-pub struct Dict<DT: DictType> {
+pub struct Dict<DT: DictKeys> {
     inner: UnsafeCell<ffi::dict>,
     _phantom: PhantomData<DT>,
 }
 
-impl<DT: DictType> Dict<DT> {
+impl<DT: DictKeys> Dict<DT> {
     /// Borrow a [`Dict`] from a raw const pointer.
     ///
     /// # Safety
@@ -195,7 +200,9 @@ impl<DT: DictType> Dict<DT> {
     pub const fn as_mut_ptr(&mut self) -> *mut ffi::dict {
         self.inner.get()
     }
+}
 
+impl<DT: DictType> Dict<DT> {
     /// Insert a key–value pair into this dict.
     ///
     /// Returns `Ok(())` when the entry was added. Returns `Err(val)` when the
@@ -270,11 +277,12 @@ impl<DT: DictType> Dict<DT> {
         });
         status == ffi::DICT_OK as c_int
     }
+}
 
+impl<DT: DictKeys> Dict<DT> {
     /// Iterate over all entries in this dict.
     ///
-    /// Each entry is yielded as a [`DictEntryRef`] whose [`DictEntryRef::key`] and
-    /// [`DictEntryRef::val`] return the typed key and value directly.
+    /// Each [`DictEntryRef`] provides a typed key and, for maps, a typed value.
     ///
     /// The iterator holds a C-side iterator object and releases it on drop,
     /// so it is safe to abandon iteration early.
@@ -298,12 +306,12 @@ impl<DT: DictType> Dict<DT> {
 ///
 /// For a non-owning wrapper around an existing C dict pointer, use [`Dict`]
 /// directly via [`Dict::from_raw`] or [`Dict::from_raw_mut`].
-pub struct OwnedDict<DT: DictType> {
+pub struct OwnedDict<DT: DictKeys> {
     ptr: NonNull<ffi::dict>,
     _phantom: PhantomData<DT>,
 }
 
-impl<DT: DictType> OwnedDict<DT> {
+impl<DT: DictKeys> OwnedDict<DT> {
     /// Allocate a new C dict for the configuration described by `DT`.
     pub fn create() -> Self {
         // SAFETY: DT::as_ptr() is guaranteed by the unsafe DictType impl to
@@ -321,7 +329,7 @@ impl<DT: DictType> OwnedDict<DT> {
     }
 }
 
-impl<DT: DictType> Deref for OwnedDict<DT> {
+impl<DT: DictKeys> Deref for OwnedDict<DT> {
     type Target = Dict<DT>;
 
     fn deref(&self) -> &Dict<DT> {
@@ -331,14 +339,14 @@ impl<DT: DictType> Deref for OwnedDict<DT> {
     }
 }
 
-impl<DT: DictType> DerefMut for OwnedDict<DT> {
+impl<DT: DictKeys> DerefMut for OwnedDict<DT> {
     fn deref_mut(&mut self) -> &mut Dict<DT> {
         // SAFETY: `self.ptr` is a valid dict (1) and the only existing reference (2).
         unsafe { Dict::from_raw_mut(self.ptr.as_ptr()) }
     }
 }
 
-impl<DT: DictType> Drop for OwnedDict<DT> {
+impl<DT: DictKeys> Drop for OwnedDict<DT> {
     fn drop(&mut self) {
         // SAFETY: self.ptr was obtained from RS_dictCreate and has not been
         // released yet.
@@ -353,12 +361,12 @@ impl<DT: DictType> Drop for OwnedDict<DT> {
 /// Wraps [`ffi::RS_dictGetSafeIterator`] / [`ffi::RS_dictNext`] /
 /// [`ffi::RS_dictReleaseIterator`] and releases the underlying C iterator on
 /// drop.
-pub struct DictIterator<'dict, DT: DictType> {
+pub struct DictIterator<'dict, DT: DictKeys> {
     iter: *mut ffi::dictIterator,
     _phantom: PhantomData<(&'dict (), DT)>,
 }
 
-impl<'dict, DT: DictType> DictIterator<'dict, DT> {
+impl<'dict, DT: DictKeys> DictIterator<'dict, DT> {
     /// Create an iterator directly from a raw `dict*`.
     ///
     /// # Safety
@@ -375,7 +383,7 @@ impl<'dict, DT: DictType> DictIterator<'dict, DT> {
     }
 }
 
-impl<'dict, DT: DictType> Iterator for DictIterator<'dict, DT> {
+impl<'dict, DT: DictKeys> Iterator for DictIterator<'dict, DT> {
     type Item = DictEntryRef<'dict, DT>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -391,7 +399,7 @@ impl<'dict, DT: DictType> Iterator for DictIterator<'dict, DT> {
     }
 }
 
-impl<DT: DictType> Drop for DictIterator<'_, DT> {
+impl<DT: DictKeys> Drop for DictIterator<'_, DT> {
     fn drop(&mut self) {
         // SAFETY: self.iter is a valid iterator obtained during construction.
         unsafe { ffi::RS_dictReleaseIterator(self.iter) };
@@ -401,12 +409,12 @@ impl<DT: DictType> Drop for DictIterator<'_, DT> {
 /// A single entry in a [`Dict`], yielded by [`DictIterator`].
 ///
 /// `'dict` is the lifetime of the underlying dict data.
-pub struct DictEntryRef<'dict, DT: DictType> {
+pub struct DictEntryRef<'dict, DT: DictKeys> {
     entry: *mut ffi::dictEntry,
     _phantom: PhantomData<(&'dict (), DT)>,
 }
 
-impl<'dict, DT: DictType> DictEntryRef<'dict, DT> {
+impl<'dict, DT: DictKeys> DictEntryRef<'dict, DT> {
     /// Wrap a raw `dictEntry*` as a [`DictEntryRef`].
     ///
     /// # Safety
@@ -430,7 +438,9 @@ impl<'dict, DT: DictType> DictEntryRef<'dict, DT> {
         // created via &Dict — a shared borrow that excludes any &mut Dict.
         unsafe { DT::key_from_ptr(ptr) }
     }
+}
 
+impl<'dict, DT: DictType> DictEntryRef<'dict, DT> {
     /// Return the value of this entry as a borrow from the dict.
     pub fn val(&self) -> &'dict DT::V {
         // SAFETY: self.entry is a valid non-null dictEntry*.
