@@ -1287,3 +1287,17 @@ def testDocIndexedInTwoIndexes():
     env.expect('FT.SEARCH idx1 foo').equal([0])
 
     env.expect('FT.DROPINDEX idx1 DD').ok()
+
+
+@skip(cluster=True)
+def testNumericSortOnlyUpdate(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT', 'rank', 'NUMERIC',
+               'SORTABLE', 'NOINDEX').ok()
+    env.cmd('HSET', 'a', 'body', 'hello', 'rank', '1')
+    env.cmd('HSET', 'b', 'body', 'hello', 'rank', '2')
+    first = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+    env.cmd('HSET', 'a', 'rank', '3')
+    env.expect('FT.SEARCH', 'idx', 'hello', 'SORTBY', 'rank', 'NOCONTENT').equal([2, 'b', 'a'])
+    env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.cmd('HSET', 'a', 'rank', 'invalid')
+    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'b'])

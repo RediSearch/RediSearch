@@ -339,6 +339,7 @@ typedef struct IndexSpec {
   // can be true even if scanner == NULL, in case of a scan being cancelled
   // in favor on a newer, pending scan
   bool scan_in_progress;
+  bool originalHashSchema;  // A full update may discover fields added after document creation.
   // Background indexing failed due to Out Of Memory. Written under the GIL;
   // read by query workers capturing the warning snapshot — hence atomic.
   RS_Atomic(bool) scan_failed_OOM;

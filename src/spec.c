@@ -1935,7 +1935,9 @@ int IndexSpec_AddFields(StrongRef spec_ref, IndexSpec *sp, RedisModuleCtx *ctx, 
                         QueryError *status) {
   setMemoryInfo(ctx);
 
-  return IndexSpec_AddFieldsInternal(sp, spec_ref, ctx, ac, status, 0);
+  int added = IndexSpec_AddFieldsInternal(sp, spec_ref, ctx, ac, status, 0);
+  if (added) sp->originalHashSchema = false;
+  return added;
 }
 
 bool IndexSpec_IsCoherent(IndexSpec *spec, RedisModuleString **prefixes, size_t n_prefixes) {
@@ -2111,6 +2113,8 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
   if (!IndexSpec_AddFieldsInternal(spec, spec_ref, ctx, ac, status, 1)) {
     goto failure;
   }
+
+  spec->originalHashSchema = true;
 
   // Store on disk if we're on Flex.
   if (isSpecOnDisk(spec)) {
