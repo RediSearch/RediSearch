@@ -9,13 +9,12 @@
 
 //! [`DiskRangeIndex`] — a [`NumericRangeIndex`] over an on-disk numeric field.
 
-use index_result::RSIndexResult;
 use inverted_index::NumericFilter;
 use numeric_range_tree::{RangeWindow, WindowCursor};
 use rqe_core::DocId;
 use rqe_iterators::{
-    RQEIterator, RQEIteratorError, SkipToOutcome, TypeErasedRQEIterator,
-    disk_numeric_ranges::{DiskNumericRange, DiskNumericRanges},
+    RQEIteratorError,
+    disk_numeric_ranges::{DiskNumericBatch, DiskNumericRange, DiskNumericRanges},
 };
 use top_k::ScoreBatch;
 
@@ -81,28 +80,16 @@ impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
     }
 }
 
-/// A [`ScoreBatch`] reading a disk numeric reader, scoring each document by its
-/// numeric value.
-pub struct DiskScoreBatch<'index>(TypeErasedRQEIterator<'index>);
-
-impl DiskScoreBatch<'_> {
-    fn scored(result: &RSIndexResult<'_>) -> (DocId, f64) {
-        let score = result
-            .as_numeric()
-            .expect("`DiskNumericRanges::open` yields numeric results");
-        (result.doc_id, score)
-    }
-}
+/// The [`ScoreBatch`] of a [`DiskRangeIndex`], scoring each document by the
+/// value its provider's reader yields for it.
+pub struct DiskScoreBatch<'index>(Box<dyn DiskNumericBatch + 'index>);
 
 impl ScoreBatch for DiskScoreBatch<'_> {
     fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
-        Ok(self.0.read()?.map(|result| Self::scored(result)))
+        self.0.next()
     }
 
     fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
-        debug_assert!(target > self.0.last_doc_id(), "skip_to must move forward");
-        Ok(self.0.skip_to(target)?.map(|outcome| match outcome {
-            SkipToOutcome::Found(result) | SkipToOutcome::NotFound(result) => Self::scored(result),
-        }))
+        self.0.skip_to(target)
     }
 }

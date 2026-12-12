@@ -24,7 +24,7 @@ use rqe_core::FieldIndex;
 use rqe_iterators::{
     IteratorType, QueryError, SEARCH_ENTERPRISE_ITERATORS, SearchEnterpriseIterators,
     TypeErasedRQEIterator,
-    disk_numeric_ranges::{DiskNumericRange, DiskNumericRanges},
+    disk_numeric_ranges::{DiskNumericBatch, DiskNumericRange, DiskNumericRanges},
     id_list::IdListSorted,
 };
 
@@ -172,7 +172,7 @@ impl<'index> DiskNumericRanges<'index> for NoRanges {
     fn open(
         &mut self,
         _ranges: &[DiskNumericRange],
-    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn DiskNumericBatch + 'index>, Box<dyn std::error::Error>> {
         unreachable!("building the top-k reads no range")
     }
 

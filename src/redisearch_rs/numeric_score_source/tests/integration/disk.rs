@@ -26,9 +26,8 @@ use redis_reply::MapBuilder;
 use rqe_core::DocId;
 use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
-    Empty, IdList, RQEIterator, RQEIteratorError, SkipToOutcome, TypeErasedRQEIterator,
-    disk_numeric_ranges::{DiskNumericRange, DiskNumericRanges},
-    profile_print::{ProfilePrint, ProfilePrintCtx},
+    IdList, RQEIterator, RQEIteratorError,
+    disk_numeric_ranges::{DiskNumericBatch, DiskNumericRange, DiskNumericRanges},
 };
 
 /// A disk numeric field as value-ordered, disjoint buckets of `(doc_id, value)`
@@ -119,7 +118,7 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
     fn open(
         &mut self,
         ranges: &[DiskNumericRange],
-    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn DiskNumericBatch + 'index>, Box<dyn std::error::Error>> {
         self.opened_buckets
             .set(self.opened_buckets.get() + ranges.len());
         let filter = &self.filter;
@@ -134,9 +133,10 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
                 }
             }
         }
-        Ok(TypeErasedRQEIterator::boxed(VecNumeric::new(
-            best.into_iter().collect(),
-        )))
+        Ok(Box::new(VecNumeric {
+            records: best.into_iter().collect(),
+            pos: 0,
+        }))
     }
 
     fn revision(&self) -> u64 {
@@ -144,100 +144,28 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
     }
 }
 
-/// A doc-id-ordered iterator over fixed `(doc_id, value)` numeric records.
-struct VecNumeric<'index> {
+/// A doc-id-ordered batch over fixed `(doc_id, value)` records.
+struct VecNumeric {
     records: Vec<(DocId, f64)>,
     pos: usize,
-    result: RSIndexResult<'index>,
-    at_eof: bool,
 }
 
-impl<'index> VecNumeric<'index> {
-    fn new(records: Vec<(DocId, f64)>) -> Self {
-        Self {
-            records,
-            pos: 0,
-            result: RSIndexResult::build_numeric(0.0).build(),
-            at_eof: false,
-        }
+impl DiskNumericBatch for VecNumeric {
+    fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        let record = self.records.get(self.pos).copied();
+        self.pos += record.is_some() as usize;
+        Ok(record)
     }
 
-    fn load(&mut self) -> Option<&mut RSIndexResult<'index>> {
-        let Some(&(doc_id, value)) = self.records.get(self.pos) else {
-            self.at_eof = true;
-            return None;
-        };
-        self.pos += 1;
-        self.result = RSIndexResult::build_numeric(value).doc_id(doc_id).build();
-        Some(&mut self.result)
-    }
-}
-
-impl<'index> RQEIterator<'index> for VecNumeric<'index> {
-    type Suspended = Empty;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        unreachable!("disk readers are never suspended")
-    }
-
-    fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
-        Some(&mut self.result)
-    }
-
-    fn read(&mut self) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        Ok(self.load())
-    }
-
-    fn skip_to(
-        &mut self,
-        doc_id: DocId,
-    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+    fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
         while self
             .records
             .get(self.pos)
-            .is_some_and(|&(id, _)| id < doc_id)
+            .is_some_and(|&(id, _)| id < target)
         {
             self.pos += 1;
         }
-        Ok(self.load().map(|result| {
-            if result.doc_id == doc_id {
-                SkipToOutcome::Found(result)
-            } else {
-                SkipToOutcome::NotFound(result)
-            }
-        }))
-    }
-
-    fn rewind(&mut self) {
-        self.pos = 0;
-        self.at_eof = false;
-        self.result = RSIndexResult::build_numeric(0.0).build();
-    }
-
-    fn num_estimated(&self) -> usize {
-        self.records.len()
-    }
-
-    fn last_doc_id(&self) -> DocId {
-        self.result.doc_id
-    }
-
-    fn at_eof(&self) -> bool {
-        self.at_eof
-    }
-
-    fn type_(&self) -> IteratorType {
-        IteratorType::Mock
-    }
-
-    fn intersection_sort_weight(&self, _prioritize_union_children: bool) -> f64 {
-        1.0
-    }
-}
-
-impl ProfilePrint for VecNumeric<'_> {
-    fn print_profile(&self, map: &mut MapBuilder<'_>, _ctx: &mut ProfilePrintCtx<'_>) {
-        map.kv_simple_string(c"Type", c"MOCK");
+        self.next()
     }
 }
 
