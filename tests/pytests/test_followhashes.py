@@ -1287,3 +1287,18 @@ def testDocIndexedInTwoIndexes():
     env.expect('FT.SEARCH idx1 foo').equal([0])
 
     env.expect('FT.DROPINDEX idx1 DD').ok()
+
+
+def testWideHashWithAliasedFields(env):
+    conn = getConnectionByEnv(env)
+    padding = [arg for i in range(128) for arg in (f'n{i}', 'NUMERIC')]
+    env.expect('FT.CREATE', 'wide', 'SCHEMA', 'v', 'AS', 'words', 'TEXT',
+               'v', 'AS', 'labels', 'TAG', *padding).ok()
+    for key, extra in [('compact', 'short'), ('expanded', 'x' * 1024)]:
+        conn.execute_command('HSET', key, 'n127', '17', 'extra', extra, 'v', 'aqua,blue')
+    query = '@words:aqua @labels:{blue} @n127:[17 17]'
+    hits = env.cmd('FT.SEARCH', 'wide', query, 'NOCONTENT', 'DIALECT', 2)
+    env.assertEqual(hits[0], 2)
+    env.assertEqual(sorted(hits[1:]), ['compact', 'expanded'])
+    conn.execute_command('HDEL', 'compact', 'v')
+    env.expect('FT.SEARCH', 'wide', query, 'NOCONTENT', 'DIALECT', 2).equal([1, 'expanded'])
