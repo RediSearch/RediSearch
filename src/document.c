@@ -179,6 +179,7 @@ RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *doc, QueryError *st
   aCtx->spec = sp;
   aCtx->disk.batch = NULL;
   aCtx->oldDocId = 0;
+  aCtx->preprocessFailedField = RS_INVALID_FIELD_INDEX;
   aCtx->disk.oldDocLen = 0;
   aCtx->disk.docLen = 0;
   aCtx->disk.openKey = NULL;
@@ -239,16 +240,6 @@ void AddDocumentCtx_Finish(RSAddDocumentCtx *aCtx) {
 
 // How many bytes in a document to warrant it being tokenized in a separate thread
 #define SELF_EXEC_THRESHOLD 1024
-
-void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
-  aCtx->options = options;
-
-  // We actually modify (!) the strings in the document, so we always require
-  // ownership
-  Document_MakeStringsOwner(aCtx->doc);
-  aCtx->sctx = sctx;
-  Document_AddToIndexes(aCtx, sctx);
-}
 
 void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx) {
   // Free preprocessed data; this is the only reliable place to do it.
@@ -971,10 +962,15 @@ void IndexerBulkApply(RSAddDocumentCtx *aCtx, const DocumentField *field,
   }
 }
 
-int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
-  Document *doc = aCtx->doc;
-  int ourRv = REDISMODULE_OK;
+int AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
+  aCtx->options = options;
 
+  // We actually modify (!) the strings in the document, so we always require
+  // ownership
+  Document_MakeStringsOwner(aCtx->doc);
+  aCtx->sctx = sctx;
+
+  Document *doc = aCtx->doc;
   for (size_t i = 0; i < doc->numFields; i++) {
     const FieldSpec *fs = aCtx->fspecs + i;
     DocumentField *ff = doc->fields + i;
@@ -987,10 +983,9 @@ int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 
       PreprocessorFunc pp = preprocessorMap[ii];
       if (pp(aCtx, sctx, ff, fs, fdata, &aCtx->status) != 0) {
-        IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
-        FieldSpec_AddQueryError(&aCtx->spec->fields[fs->index], &aCtx->status, doc->docKey);
-        ourRv = REDISMODULE_ERR;
-        goto cleanup;
+        // The error is recorded on the spec by AddDocumentCtx_Submit, under the write lock.
+        aCtx->preprocessFailedField = fs->index;
+        return REDISMODULE_ERR;
       }
       if (!(fs->options & FieldSpec_Dynamic)) {
         // Non-dynamic fields are only indexed as a single type.
@@ -999,24 +994,28 @@ int Document_AddToIndexes(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
       }
     }
   }
+  return REDISMODULE_OK;
+}
 
-  if (IndexDocument(aCtx) != 0) {
-    ourRv = REDISMODULE_ERR;
-    goto cleanup;
+void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx) {
+  Document *doc = aCtx->doc;
+
+  if (aCtx->preprocessFailedField != RS_INVALID_FIELD_INDEX) {
+    IndexError_AddQueryError(&aCtx->spec->stats.indexError, &aCtx->status, doc->docKey);
+    FieldSpec_AddQueryError(&aCtx->spec->fields[aCtx->preprocessFailedField], &aCtx->status,
+                            doc->docKey);
+  } else if (IndexDocument(aCtx) == 0) {
+    return;
   }
 
-cleanup:
-  if (ourRv != REDISMODULE_OK) {
-    // if a document did not load properly, it is deleted
-    // to prevent mismatch of index and hash. Reuse the caller's pinned handle
-    // (set by the async scan path) so cleanup does not reopen the key by name —
-    // inside the async scan the key is not addressable by name.
-    IndexSpec_DeleteDoc_Unsafe(aCtx->spec, RSDummyContext, doc->docKey, aCtx->disk.openKey);
+  // if a document did not load properly, it is deleted
+  // to prevent mismatch of index and hash. Reuse the caller's pinned handle
+  // (set by the async scan path) so cleanup does not reopen the key by name —
+  // inside the async scan the key is not addressable by name.
+  IndexSpec_DeleteDoc_Unsafe(aCtx->spec, RSDummyContext, doc->docKey, aCtx->disk.openKey);
 
-    QueryError_SetCode(&aCtx->status, QUERY_ERROR_CODE_GENERIC);
-    AddDocumentCtx_Finish(aCtx);
-  }
-  return ourRv;
+  QueryError_SetCode(&aCtx->status, QUERY_ERROR_CODE_GENERIC);
+  AddDocumentCtx_Finish(aCtx);
 }
 
 /* Evaluate an IF expression (e.g. IF "@foo == 'bar'") against a document, by getting the properties

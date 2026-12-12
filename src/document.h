@@ -42,11 +42,11 @@ extern "C" {
  * document has been prepared, acquire a new RSAddDocumentCtx() by calling
  * NewAddDocumentCtx().
  *
- * Once the new context has been received, call Document_AddToIndexes(). This
- * will start tokenizing the documents, and should be called in a separate
- * thread. This function will tokenize the document and send a reply back to
- * the client. You may free the RSAddDocumentCtx structure by calling
- * AddDocumentCtx_Free().
+ * Once the new context has been received, call AddDocumentCtx_Preprocess() to
+ * tokenize and parse the fields; it only touches the context, so it does not
+ * need the spec lock. Then, holding the spec write lock, call
+ * AddDocumentCtx_Submit() to write the document into the index. You may free
+ * the RSAddDocumentCtx structure by calling AddDocumentCtx_Free().
  *
  * See document.c for the internals.
  */
@@ -353,6 +353,9 @@ typedef struct RSAddDocumentCtx {
   /** The doc-id this key mapped to before this update, or 0 if it was not
    *  indexed. */
   t_docId oldDocId;
+  /** Schema index of the field whose preprocessor failed, or `RS_INVALID_FIELD_INDEX`. Set by
+   *  `AddDocumentCtx_Preprocess`; `AddDocumentCtx_Submit` reports it under the write lock. */
+  t_fieldIndex preprocessFailedField;
   QueryError status;     // Error message is placed here if there is an error during processing
   uint32_t totalTokens;  // Number of tokens, used for offset vector
   uint32_t specFlags;    // Cached index flags
@@ -394,7 +397,7 @@ bool AddDocumentCtx_ShouldRelabelField(const RSAddDocumentCtx *aCtx, t_fieldInde
 
 /**
  * Creates a new context used for adding documents. Once created, call
- * Document_AddToIndexes on it.
+ * AddDocumentCtx_Preprocess and then AddDocumentCtx_Submit on it.
  *
  * - client is a blocked client which will be used as the context for this
  *   operation.
@@ -409,28 +412,32 @@ bool AddDocumentCtx_ShouldRelabelField(const RSAddDocumentCtx *aCtx, t_fieldInde
 RSAddDocumentCtx *NewAddDocumentCtx(IndexSpec *sp, Document *base, QueryError *status);
 
 /**
- * At this point the context will take over from the caller, and handle sending
- * the replies and so on.
+ * Run each field's preprocessor: tokenize text into the forward index, split tags, parse
+ * numeric, geo and vector values, and fill the sorting vector.
+ *
+ * Writes only to `aCtx` and its document, and reads only the spec's schema, so the caller
+ * holds the GIL but need not hold the spec lock. Index readers can then run while a wide
+ * document is tokenized.
+ *
+ * Returns `REDISMODULE_ERR` if a field failed to preprocess; the error is in `aCtx->status`
+ * and is recorded on the spec by `AddDocumentCtx_Submit`. Either way, call
+ * `AddDocumentCtx_Submit` next.
  */
-void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options);
+int AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options);
+
+/**
+ * Write a document preprocessed by `AddDocumentCtx_Preprocess` into the index, or, if its
+ * preprocessing failed, record the error and delete the document's old version. The caller
+ * holds the spec write lock. The context takes over from the caller and is finished here.
+ */
+void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx);
 
 /**
  * Indicate that processing is finished on the current document
  */
 void AddDocumentCtx_Finish(RSAddDocumentCtx *aCtx);
 /**
- * This function will tokenize the document and add the resultant tokens to
- * the relevant inverted indexes. This function should be called from a
- * worker thread (see ConcurrentSearch functions).
- *
- *
- * When this function completes, it will send the reply to the client and
- * unblock the client passed when the context was first created.
- */
-int Document_AddToIndexes(RSAddDocumentCtx *ctx, RedisSearchCtx *sctx);
-
-/**
- * Free the AddDocumentCtx. Should be done once AddToIndexes() completes; or
+ * Free the AddDocumentCtx. Should be done once AddDocumentCtx_Submit() completes; or
  * when the client is unblocked.
  */
 void AddDocumentCtx_Free(RSAddDocumentCtx *aCtx);
