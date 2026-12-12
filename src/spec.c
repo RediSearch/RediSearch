@@ -4343,15 +4343,25 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
 
   unsigned int numOps = doc.numFields != 0 ? doc.numFields: 1;
   IndexerYieldWhileLoading(ctx, numOps, REDISMODULE_YIELD_FLAG_CLIENTS);
-  IndexSpec_LockWrite(sctx.spec);
   IndexSpec_IncrActiveWrites(spec);
 
+  // Building the context and preprocessing the fields (tokenizing, parsing, filling the sorting
+  // vector) run before taking the write lock, so they do not block index readers. They touch
+  // the document, the schema, the synonym map and global pools, which are guarded by the GIL
+  // rather than the spec lock; this caller holds the GIL until the document is submitted.
   RSAddDocumentCtx *aCtx = NewAddDocumentCtx(spec, &doc, &status);
+  // NewAddDocumentCtx rejects a field given twice or typed outside the schema. The loaders above
+  // build `doc` from the schema, one entry per schema field and with the schema's types, so
+  // neither can happen here.
+  RS_LOG_ASSERT(aCtx, "a document loaded from the schema must fit the schema");
   aCtx->stateFlags |= ACTX_F_NOFREEDOC;
   // Reuse the caller's open key handle for the DocIdMeta update, if provided.
   aCtx->disk.openKey = openKey;
   AddDocumentCtx_MarkForRelabel(aCtx, spec, changedFields, numChangedFields, alterAddedFieldsStart);
-  AddDocumentCtx_Submit(aCtx, &sctx, DOCUMENT_ADD_REPLACE);
+  AddDocumentCtx_Preprocess(aCtx, &sctx, DOCUMENT_ADD_REPLACE);
+
+  IndexSpec_LockWrite(sctx.spec);
+  AddDocumentCtx_Submit(aCtx);
 
   Document_Free(&doc);
 
