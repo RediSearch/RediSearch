@@ -15,19 +15,17 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 
-use index_result::RSIndexResult;
 use inverted_index::NumericFilter;
 use numeric_range_tree::{RangeCoverage, RangeWindow};
 use numeric_score_source::{
     DiskRangeIndex, NumericRangeIndex, NumericScoreSource, new_numeric_top_k_filtered,
     new_numeric_top_k_unfiltered,
 };
-use redis_reply::MapBuilder;
 use rqe_core::DocId;
-use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
     IdList, RQEIterator, RQEIteratorError,
-    disk_numeric_ranges::{DiskNumericBatch, DiskNumericRange, DiskNumericRanges},
+    disk_numeric_ranges::{DiskNumericRange, DiskNumericRanges},
+    score_batch::ScoreBatch,
 };
 
 /// A disk numeric field as value-ordered, disjoint buckets of `(doc_id, value)`
@@ -118,7 +116,7 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
     fn open(
         &mut self,
         ranges: &[DiskNumericRange],
-    ) -> Result<Box<dyn DiskNumericBatch + 'index>, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn ScoreBatch + 'index>, Box<dyn std::error::Error>> {
         self.opened_buckets
             .set(self.opened_buckets.get() + ranges.len());
         let filter = &self.filter;
@@ -136,6 +134,7 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
         Ok(Box::new(VecNumeric {
             records: best.into_iter().collect(),
             pos: 0,
+            last: 0,
         }))
     }
 
@@ -148,16 +147,22 @@ impl<'index> DiskNumericRanges<'index> for MockDiskRanges {
 struct VecNumeric {
     records: Vec<(DocId, f64)>,
     pos: usize,
+    /// The doc id yielded last.
+    last: DocId,
 }
 
-impl DiskNumericBatch for VecNumeric {
+impl ScoreBatch for VecNumeric {
     fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
         let record = self.records.get(self.pos).copied();
-        self.pos += record.is_some() as usize;
+        if let Some((doc_id, _)) = record {
+            self.pos += 1;
+            self.last = doc_id;
+        }
         Ok(record)
     }
 
     fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
+        assert!(target > self.last, "skip_to must move forward");
         while self
             .records
             .get(self.pos)

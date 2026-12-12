@@ -11,10 +11,9 @@
 
 use inverted_index::NumericFilter;
 use numeric_range_tree::{RangeWindow, WindowCursor};
-use rqe_core::DocId;
 use rqe_iterators::{
     RQEIteratorError,
-    disk_numeric_ranges::{DiskNumericBatch, DiskNumericRange, DiskNumericRanges},
+    disk_numeric_ranges::{DiskNumericRange, DiskNumericRanges},
 };
 use top_k::ScoreBatch;
 
@@ -34,7 +33,7 @@ impl<'index> DiskRangeIndex<'index> {
 
 impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
     type Range = DiskNumericRange;
-    type Batch = DiskScoreBatch<'index>;
+    type Batch = Box<dyn ScoreBatch + 'index>;
 
     fn filter(&self) -> &NumericFilter {
         self.0.filter()
@@ -68,28 +67,12 @@ impl<'index> NumericRangeIndex<'index> for DiskRangeIndex<'index> {
         // within one reader (`DiskNumericRanges::open`).
         _multivalued: bool,
     ) -> Result<Self::Batch, RQEIteratorError> {
-        let reader = self
-            .0
+        self.0
             .open(ranges)
-            .map_err(|err| RQEIteratorError::IoError(std::io::Error::other(err.to_string())))?;
-        Ok(DiskScoreBatch(reader))
+            .map_err(|err| RQEIteratorError::IoError(std::io::Error::other(err.to_string())))
     }
 
     fn revision(&self) -> u64 {
         self.0.revision()
-    }
-}
-
-/// The [`ScoreBatch`] of a [`DiskRangeIndex`], scoring each document by the
-/// value its provider's reader yields for it.
-pub struct DiskScoreBatch<'index>(Box<dyn DiskNumericBatch + 'index>);
-
-impl ScoreBatch for DiskScoreBatch<'_> {
-    fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
-        self.0.next()
-    }
-
-    fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError> {
-        self.0.skip_to(target)
     }
 }

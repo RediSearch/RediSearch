@@ -15,41 +15,9 @@ use index_result::RSIndexResult;
 use rqe_core::DocId;
 use rqe_iterator_type::IteratorType;
 use rqe_iterators::RQEIteratorError;
+pub use rqe_iterators::score_batch::ScoreBatch;
 
 use crate::heap::ScoredResult;
-/// A forward iterator over a single score-ordered batch of `(doc_id, score)` pairs.
-///
-/// Batches are produced by [`ScoreSource::next_batch`] and consumed by the
-/// [`TopKIterator`]'s intersection engine.  Doc IDs within a batch must be
-/// **strictly increasing**.
-///
-/// A batch that returns `Err` is spent: it may have consumed entries it did not
-/// yield, so it must be dropped rather than read again.
-///
-/// # Obligation: independent of the index on the Unfiltered path
-///
-/// A batch from [`all_results_unfiltered_batch`](ScoreSource::all_results_unfiltered_batch)
-/// must own everything it yields and hold no reference or pointer into the
-/// index, neither for [`next`](Self::next) nor for its own `Drop`. On the
-/// [`Unfiltered`](crate::TopKMode::Unfiltered) path the [`TopKIterator`] keeps
-/// its in-progress batch across a suspend/resume cycle, while the index lock is
-/// released, and nothing at either boundary inspects or rebuilds it. A batch
-/// from [`next_batch`](ScoreSource::next_batch) is consumed within a single
-/// collection, so it may read the index.
-///
-/// [`TopKIterator`]: crate::TopKIterator
-pub trait ScoreBatch {
-    /// Advance to the next `(doc_id, score)` pair.
-    ///
-    /// Returns `Ok(None)` when the batch is exhausted.
-    fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError>;
-
-    /// Skip forward to the first pair whose `doc_id >= target`.
-    ///
-    /// `target` must be past the last yielded doc id, as with every iterator's
-    /// `skip_to`. Returns `Ok(None)` if no such pair exists in this batch.
-    fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError>;
-}
 
 /// Decision returned by [`ScoreSource::batch_strategy`] after each batch,
 /// telling [`TopKIterator`] how to proceed in Batches mode.
@@ -124,6 +92,16 @@ pub trait ScoreSource {
     /// mode. Implementations that can answer the full query in one call (e.g.
     /// `VecSimIndex_TopKQuery`) should override this; the default delegates to
     /// [`next_batch`](Self::next_batch).
+    ///
+    /// # Obligation: a batch independent of the index
+    ///
+    /// The returned batch must own everything it yields and hold no reference
+    /// or pointer into the index, neither for [`ScoreBatch::next`] nor for its
+    /// own `Drop`. The [`TopKIterator`] keeps its in-progress batch across a
+    /// suspend/resume cycle, while the index lock is released, and nothing at
+    /// either boundary inspects or rebuilds it. A batch from
+    /// [`next_batch`](Self::next_batch) is consumed within a single
+    /// collection, so it may read the index.
     ///
     /// [`TopKIterator`]: crate::TopKIterator
     fn all_results_unfiltered_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {

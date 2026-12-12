@@ -13,12 +13,11 @@
 
 use inverted_index::NumericFilter;
 use numeric_range_tree::RangeCoverage;
-use rqe_core::DocId;
 
 #[cfg(doc)]
 use numeric_range_tree::{NumericRangeTree, RangeWindow, WindowCursor};
 
-use crate::RQEIteratorError;
+use crate::score_batch::ScoreBatch;
 
 /// One value range of an on-disk numeric field, as handed out by
 /// [`DiskNumericRanges::find`].
@@ -36,23 +35,6 @@ pub struct DiskNumericRange {
     pub num_docs: usize,
     /// Whether the filter the range was found for admits all of its values.
     pub coverage: RangeCoverage,
-}
-
-/// A doc-id-ordered reader over a run of ranges, as handed out by
-/// [`DiskNumericRanges::open`].
-///
-/// Yields each document at most once, with its best value among the entries of
-/// those ranges that the filter admits, in the filter's sort order.
-pub trait DiskNumericBatch {
-    /// Advance to the next `(doc_id, value)` pair, or `Ok(None)` once the
-    /// batch is exhausted.
-    fn next(&mut self) -> Result<Option<(DocId, f64)>, RQEIteratorError>;
-
-    /// Skip forward to the first pair whose `doc_id >= target`, or `Ok(None)`
-    /// if the batch holds none.
-    ///
-    /// `target` must be past the last yielded doc id.
-    fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError>;
 }
 
 /// Value-ordered access to one numeric field of an on-disk index, for the
@@ -92,11 +74,13 @@ pub trait DiskNumericRanges<'index> {
     /// Open a reader over the entries of `ranges` that the filter admits.
     ///
     /// `ranges` is a consecutive run of one [`find`](Self::find) result, as
-    /// windowed by the optimizer.
+    /// windowed by the optimizer. The batch yields each document at most
+    /// once, scored by its best value among those entries, where the filter's
+    /// `ascending` flag decides which value is best.
     fn open(
         &mut self,
         ranges: &[DiskNumericRange],
-    ) -> Result<Box<dyn DiskNumericBatch + 'index>, Box<dyn std::error::Error>>;
+    ) -> Result<Box<dyn ScoreBatch + 'index>, Box<dyn std::error::Error>>;
 
     /// A value that changes whenever previously returned [`DiskNumericRange`]s
     /// stop resolving to the same entries, such as after a range split.
