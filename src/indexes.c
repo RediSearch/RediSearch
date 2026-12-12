@@ -649,7 +649,7 @@ typedef enum {
 static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ctx,
                                              RedisModuleString *key,
                                              RedisModuleString **changedFields,
-                                             size_t numChangedFields, const FieldSpec **sortField) {
+                                             size_t numChangedFields) {
   if (!changedFields || spec->diskSpec || spec->rule->filter_exp) {
     return IndexUpdate_Full;
   }
@@ -663,44 +663,33 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
   for (size_t i = 0; i < numChangedFields; ++i) {
     size_t length = 0;
     const char *field = RedisModule_StringPtrLen(changedFields[i], &length);
-    bool isSchemaVectorField = false;
-    // A single Hash path can be mapped to more than one schema field (`v AS vv VECTOR ...,
-    // v AS txt TEXT` is an explicitly supported configuration). One non-vector mapping forces
-    // a full reindex immediately, regardless of how many other mappings are vector fields.
+
+    // Check every alias before deciding which index updates this write requires.
     for (size_t j = 0; j < spec->numFields; ++j) {
       if (!FieldSpec_PathEquals(&spec->fields[j], field, length)) {
         continue;
       }
       const FieldSpec *fs = &spec->fields[j];
-      if (numChangedFields == 1 && RSGlobalConfig.optimizePartialUpdate &&
-          spec->originalHashSchema && !spec->smap &&
+      if (RSGlobalConfig.optimizePartialUpdate && spec->originalHashSchema && !spec->smap &&
           (fs->types == INDEXFLD_T_NUMERIC || fs->types == INDEXFLD_T_TAG ||
            fs->types == INDEXFLD_T_FULLTEXT || fs->types == INDEXFLD_T_GEO) &&
           FieldSpec_IsSortable(fs) && !FieldSpec_IsIndexable(fs) && !FieldSpec_IndexesMissing(fs)) {
-        if (action != IndexUpdate_Skip || isSchemaVectorField) return IndexUpdate_Full;
-        *sortField = fs;
-        action = IndexUpdate_SortOnly;
+        action |= IndexUpdate_SortOnly;
         continue;
       }
-      if (action == IndexUpdate_SortOnly) return IndexUpdate_Full;
-      isSchemaVectorField = true;
+
       if (!RSGlobalConfig.optimizePartialUpdate ||
           !FIELD_IS(&spec->fields[j], INDEXFLD_T_VECTOR) ||
           FieldSpec_IndexesMissing(&spec->fields[j])) {
         return IndexUpdate_Full;
       }
+      action |= IndexUpdate_VectorOnly;
     }
     // LANGUAGE_FIELD can name a path that is *also* a vector schema field: language affects
     // TEXT tokenization independently of whether this path is a vector, so it must still force
     // a full reindex even when every schema mapping above was vector-only.
     if (ruleFieldEquals(spec->rule->lang_field, field, length)) {
       return IndexUpdate_Full;
-    }
-    if (action == IndexUpdate_SortOnly) {
-      return ruleFieldEquals(spec->rule->score_field, field, length) ||
-                     ruleFieldEquals(spec->rule->payload_field, field, length)
-                 ? IndexUpdate_Full
-                 : action;
     }
     // SCORE_FIELD/PAYLOAD_FIELD can likewise name a path that is also a vector schema field:
     // both bits compose, so a shared path takes the metadata-update fast path AND the
@@ -711,11 +700,11 @@ static IndexUpdateAction getHashUpdateAction(IndexSpec *spec, RedisModuleCtx *ct
     if (ruleFieldEquals(spec->rule->payload_field, field, length)) {
       action |= IndexUpdate_Payload;
     }
-    if (isSchemaVectorField) {
-      action |= IndexUpdate_VectorOnly;
-    }
   }
 
+  if (action & IndexUpdate_SortOnly) {
+    return action == IndexUpdate_SortOnly ? action : IndexUpdate_Full;
+  }
   if (action & IndexUpdate_MetadataMask) {
     // The metadata writer (and the vector-field writer, if IndexUpdate_VectorOnly also rode
     // along) checks existence under its own write lock.
@@ -768,55 +757,81 @@ static bool checkDmdUpdateHash(const IndexSpec *spec, uint64_t docId, RSDocument
   return true;
 }
 
-static bool updateHashSortValue(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *keyName,
-                                RedisModuleString *field, const FieldSpec *fs) {
+static bool stageHashSortValue(RSSortingVector *staged, const FieldSpec *fs,
+                               RedisModuleString *value, QueryError *status) {
+  double number;
+  if (fs->types == INDEXFLD_T_NUMERIC) {
+    if (RedisModule_StringToDouble(value, &number) != REDISMODULE_OK) return false;
+    RSSortingVector_PutNum(staged, fs->sortIdx, number);
+    return true;
+  }
+  size_t len;
+  const char *str = RedisModule_StringPtrLen(value, &len);
+  if (fs->types == INDEXFLD_T_GEO &&
+      Document_ParseGeoHash(str, len, &number, status) != REDISMODULE_OK)
+    return false;
+  return Document_PutSortString(staged, fs, str, status);
+}
+
+static bool updateHashSortValues(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleString *keyName,
+                                 RedisModuleString **fields, size_t count) {
   if (RS_AtomicBoolLoadRelaxed(&spec->scan_failed_OOM)) return false;
   RedisModuleKey *key = RedisModule_OpenKey(ctx, keyName, DOCUMENT_OPEN_KEY_INDEXING_FLAGS);
-  RedisModuleString *value = NULL;
   uint64_t docId;
-  double number;
-  QueryError status = QueryError_Default();
-  const size_t sortIdx = fs->sortIdx;
-  bool updated = false;
-  if (checkKeyUpdateHash(spec, key, &docId)) {
-    RedisModule_HashGet(key, 0, field, &value, NULL);
-    if (!value) goto cleanup;
-    size_t len;
-    const char *str = RedisModule_StringPtrLen(value, &len);
-    if (fs->types == INDEXFLD_T_GEO &&
-        Document_ParseGeoHash(str, len, &number, &status) != REDISMODULE_OK)
-      goto cleanup;
-    if (fs->types != INDEXFLD_T_NUMERIC ||
-        RedisModule_StringToDouble(value, &number) == REDISMODULE_OK) {
-      IndexSpec_LockWrite(spec);
-      RSDocumentMetadata *dmd = (RSDocumentMetadata *)DocTable_Borrow(&spec->docs, docId);
-      if (checkDmdUpdateHash(spec, docId, dmd) && dmd->sortVector.ptr &&
-          (size_t)sortIdx < RSSortingVector_Length(&dmd->sortVector) &&
-          RSSortingVector_Get(&dmd->sortVector, sortIdx)) {
-        RSValue *old = RSSortingVector_Get(&dmd->sortVector, sortIdx);
-        IndexSpec_IncrActiveWrites(spec);
-        if (fs->types == INDEXFLD_T_NUMERIC && RSValue_IsNumber(old)) {
-          RSSortingVector_PutNum(&dmd->sortVector, sortIdx, number);
-          updated = true;
-        } else if (fs->types != INDEXFLD_T_NUMERIC && RSValue_IsString(old)) {
-          size_t oldLen, newLen;
-          RSValue_StringPtrLen(old, &oldLen);
-          updated = Document_PutSortString(&dmd->sortVector, fs, str, &status);
-          if (updated) {
-            RSValue_StringPtrLen(RSSortingVector_Get(&dmd->sortVector, sortIdx), &newLen);
-            spec->docs.sortablesSize = spec->docs.sortablesSize - oldLen + newLen;
-          }
-        }
-        IndexSpec_DecrActiveWrites(spec);
-      }
-      DMD_Return(dmd);
-      IndexSpec_Unlock(spec);
-    }
+  if (!checkKeyUpdateHash(spec, key, &docId)) {
+    if (key) RedisModule_CloseKey(key);
+    return false;
   }
+
+  bool updated = false;
+  QueryError status = QueryError_Default();
+  RSSortingVector staged = RSSortingVector_Empty();
+  IndexSpec_LockWrite(spec);
+  RSDocumentMetadata *dmd = (RSDocumentMetadata *)DocTable_Borrow(&spec->docs, docId);
+  if (!checkDmdUpdateHash(spec, docId, dmd) || !dmd->sortVector.ptr) goto cleanup;
+  staged = RSSortingVector_New(spec->numSortableFields);
+  for (size_t i = 0; i < count; ++i) {
+    size_t len;
+    const char *path = RedisModule_StringPtrLen(fields[i], &len);
+    RedisModuleString *value = NULL;
+    for (size_t j = 0; j < spec->numFields; ++j) {
+      const FieldSpec *fs = &spec->fields[j];
+      if (!FieldSpec_PathEquals(fs, path, len)) continue;
+      if (!value) RedisModule_HashGet(key, 0, fields[i], &value, NULL);
+      RSValue *old = (size_t)fs->sortIdx < RSSortingVector_Length(&dmd->sortVector)
+                         ? RSSortingVector_Get(&dmd->sortVector, fs->sortIdx)
+                         : NULL;
+      if (!value || !old ||
+          !(fs->types == INDEXFLD_T_NUMERIC ? RSValue_IsNumber(old) : RSValue_IsString(old)) ||
+          !stageHashSortValue(&staged, fs, value, &status)) {
+        if (value) RedisModule_FreeString(ctx, value);
+        goto cleanup;
+      }
+    }
+    if (value) RedisModule_FreeString(ctx, value);
+  }
+
+  // Every changed slot has passed validation. Publish all replacements under the same lock.
+  IndexSpec_IncrActiveWrites(spec);
+  for (size_t i = 0; i < RSSortingVector_Length(&staged); ++i) {
+    RSValue *next = RSSortingVector_Get(&staged, i);
+    if (RSValue_IsNull(next)) continue;
+    if (RSValue_IsString(next)) {
+      size_t before, after;
+      RSValue_StringPtrLen(RSSortingVector_Get(&dmd->sortVector, i), &before);
+      RSValue_StringPtrLen(next, &after);
+      spec->docs.sortablesSize = spec->docs.sortablesSize - before + after;
+    }
+    RSSortingVector_PutRSVal(&dmd->sortVector, i, RSValue_IncrRef(next));
+  }
+  IndexSpec_DecrActiveWrites(spec);
+  updated = true;
 cleanup:
+  RSSortingVector_ClearAndDeAlloc(&staged);
+  DMD_Return(dmd);
+  IndexSpec_Unlock(spec);
   QueryError_ClearError(&status);
-  if (value) RedisModule_FreeString(ctx, value);
-  if (key) RedisModule_CloseKey(key);
+  RedisModule_CloseKey(key);
   return updated;
 }
 
@@ -985,11 +1000,10 @@ void Indexes_UpdateMatchingWithSchemaRules(RedisModuleCtx *ctx, RedisModuleStrin
     SpecOpCtx *specOp = specs->specsOps + i;
 
     if (specOp->op == SpecOp_Add) {
-      const FieldSpec *sortField = NULL;
       IndexUpdateAction action =
-          getHashUpdateAction(specOp->spec, ctx, key, changedFields, numChangedFields, &sortField);
+          getHashUpdateAction(specOp->spec, ctx, key, changedFields, numChangedFields);
       if (action == IndexUpdate_SortOnly &&
-          updateHashSortValue(specOp->spec, ctx, key, changedFields[0], sortField))
+          updateHashSortValues(specOp->spec, ctx, key, changedFields, numChangedFields))
         continue;
       if (action == IndexUpdate_Skip) {
         continue;

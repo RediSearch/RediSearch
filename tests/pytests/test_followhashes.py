@@ -1339,3 +1339,23 @@ def testSortOnlyFieldWithIndexedAlias(env):
     env.cmd('HSET', 'a', 's', 'second')
     env.expect('FT.SEARCH', 'idx', '@searchable:{first}', 'NOCONTENT').equal([0])
     env.expect('FT.SEARCH', 'idx', '@searchable:{second}', 'NOCONTENT').equal([1, 'a'])
+
+
+@skip(cluster=True)
+def testBatchSortOnlyHashUpdate(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT',
+               'rank', 'NUMERIC', 'SORTABLE', 'NOINDEX',
+               'label', 'AS', 'folded', 'TAG', 'SORTABLE', 'NOINDEX',
+               'label', 'AS', 'raw', 'TEXT', 'SORTABLE', 'UNF', 'NOINDEX').ok()
+    env.cmd('HSET', 'a', 'body', 'hello', 'rank', 1, 'label', 'aa')
+    env.cmd('HSET', 'b', 'body', 'hello', 'rank', 2, 'label', 'mm')
+    first = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+    env.cmd('HSET', 'a', 'other', 7, 'rank', 0, 'label', 'ZZ', 'rank', 3)
+    for field, order in [('rank', ['b', 'a']), ('folded', ['b', 'a']), ('raw', ['a', 'b'])]:
+        env.expect('FT.SEARCH', 'idx', 'hello', 'SORTBY', field, 'NOCONTENT').equal([2, *order])
+    env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.cmd('HSET', 'a', 'rank', 4, 'body', 'updated')
+    env.expect('FT.SEARCH', 'idx', 'updated', 'NOCONTENT').equal([1, 'a'])
+    env.assertNotEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.cmd('HSET', 'a', 'label', 'new', 'rank', 'invalid')
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'b'])
