@@ -1287,3 +1287,112 @@ def testDocIndexedInTwoIndexes():
     env.expect('FT.SEARCH idx1 foo').equal([0])
 
     env.expect('FT.DROPINDEX idx1 DD').ok()
+
+
+@skip(cluster=True)
+def testNumericSortOnlyUpdate(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT', 'rank', 'NUMERIC',
+               'SORTABLE', 'NOINDEX').ok()
+    env.cmd('HSET', 'a', 'body', 'hello', 'rank', '1')
+    env.cmd('HSET', 'b', 'body', 'hello', 'rank', '2')
+    first = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+    env.cmd('HSET', 'a', 'rank', '3')
+    env.expect('FT.SEARCH', 'idx', 'hello', 'SORTBY', 'rank', 'NOCONTENT').equal([2, 'b', 'a'])
+    env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.cmd('HSET', 'a', 'rank', 'invalid')
+    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'b'])
+
+
+@skip(cluster=True)
+def testStringSortOnlyUpdates(env):
+    for field_type, options, initial, middle, replacement, order in [
+        ('TEXT', [], 'aa', 'mm', 'ZZZZ', ['b', 'a']),
+        ('TEXT', ['UNF'], 'aa', 'mm', 'ZZZZ', ['a', 'b']),
+        ('TAG', [], 'aa', 'mm', 'ZZZZ,second', ['b', 'a']),
+        ('GEO', [], '1,1', '2,2', '30,30', ['b', 'a']),
+    ]:
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT', 's', field_type,
+                   'SORTABLE', *options, 'NOINDEX').ok()
+        env.cmd('HSET', 'a', 'body', 'hello', 's', initial)
+        env.cmd('HSET', 'b', 'body', 'hello', 's', middle)
+        def memory():
+            return float(index_info(env, 'idx')['sortable_values_size_mb'])
+        before = memory()
+        doc_id = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+        env.cmd('HSET', 'a', 's', replacement)
+        env.expect('FT.SEARCH', 'idx', 'hello', 'SORTBY', 's', 'NOCONTENT').equal([2, *order])
+        env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), doc_id)
+        env.assertGreater(memory(), before)
+        env.cmd('HSET', 'a', 's', initial)
+        env.assertEqual(memory(), before)
+        if field_type == 'GEO':
+            env.cmd('HSET', 'a', 's', '200,200')
+            env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'b'])
+        env.expect('FT.DROPINDEX', 'idx', 'DD').ok()
+
+
+@skip(cluster=True)
+def testSortOnlyFieldWithIndexedAlias(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 's', 'AS', 'sort', 'TEXT', 'SORTABLE',
+               'NOINDEX', 's', 'AS', 'searchable', 'TAG').ok()
+    env.cmd('HSET', 'a', 's', 'first')
+    env.cmd('HSET', 'a', 's', 'second')
+    env.expect('FT.SEARCH', 'idx', '@searchable:{first}', 'NOCONTENT').equal([0])
+    env.expect('FT.SEARCH', 'idx', '@searchable:{second}', 'NOCONTENT').equal([1, 'a'])
+
+
+@skip(cluster=True)
+def testBatchSortOnlyHashUpdate(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT',
+               'rank', 'NUMERIC', 'SORTABLE', 'NOINDEX',
+               'label', 'AS', 'folded', 'TAG', 'SORTABLE', 'NOINDEX',
+               'label', 'AS', 'raw', 'TEXT', 'SORTABLE', 'UNF', 'NOINDEX').ok()
+    env.cmd('HSET', 'a', 'body', 'hello', 'rank', 1, 'label', 'aa')
+    env.cmd('HSET', 'b', 'body', 'hello', 'rank', 2, 'label', 'mm')
+    first = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+    env.cmd('HSET', 'a', 'other', 7, 'rank', 0, 'label', 'ZZ', 'rank', 3)
+    for field, order in [('rank', ['b', 'a']), ('folded', ['b', 'a']), ('raw', ['a', 'b'])]:
+        env.expect('FT.SEARCH', 'idx', 'hello', 'SORTBY', field, 'NOCONTENT').equal([2, *order])
+    env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.cmd('HSET', 'a', 'rank', 4, 'body', 'updated')
+    env.expect('FT.SEARCH', 'idx', 'updated', 'NOCONTENT').equal([1, 'a'])
+    env.assertNotEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.cmd('HSET', 'a', 'label', 'new', 'rank', 'invalid')
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'b'])
+
+
+@skip(cluster=True)
+def testVectorSortAndMetadataUpdate(env):
+    from struct import pack
+    env.expect('FT.CREATE', 'idx', 'SCORE_FIELD', 'score', 'PAYLOAD_FIELD', 'payload',
+               'SCHEMA', 'rank', 'NUMERIC', 'SORTABLE', 'NOINDEX', 'v', 'VECTOR', 'FLAT',
+               6, 'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    zero, one = pack('ff', 0, 0), pack('ff', 1, 1)
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'a', 'rank', 1, 'v', zero, 'score', '0.1', 'payload', 'old')
+    conn.execute_command('HSET', 'b', 'rank', 2, 'v', zero)
+    first = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+    conn.execute_command('HSET', 'a', 'rank', 3, 'v', one, 'score', '0.75', 'payload', 'new')
+    env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.expect('FT.SEARCH', 'idx', '*', 'SORTBY', 'rank', 'NOCONTENT').equal([2, 'b', 'a'])
+    env.expect('FT.SEARCH', 'idx', '*=>[KNN 1 @v $q AS d]', 'PARAMS', 2, 'q', one,
+               'RETURN', 1, 'd', 'DIALECT', 2).equal([1, 'a', ['d', '0']])
+    env.expect('FT.SEARCH', 'idx', '*', 'INKEYS', 1, 'a', 'SCORER', 'DOCSCORE',
+               'WITHSCORES', 'WITHPAYLOADS', 'NOCONTENT').equal([1, 'a', '0.75', 'new'])
+    conn.execute_command('HSET', 'a', 'rank', 4, 'v', b'invalid')
+    env.expect('FT.SEARCH', 'idx', '*', 'NOCONTENT').equal([1, 'b'])
+
+
+@skip(cluster=True)
+def testSortOnlyUpdateAfterAlterSkipInitialScan(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'rank', 'NUMERIC', 'SORTABLE', 'NOINDEX').ok()
+    env.cmd('HSET', 'a', 'rank', 1, 'title', 'hello')
+    env.cmd('HSET', 'b', 'rank', 2)
+    first = env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a')
+    env.expect('FT.ALTER', 'idx', 'SKIPINITIALSCAN', 'SCHEMA', 'ADD', 'title', 'TEXT').ok()
+    env.cmd('HSET', 'a', 'rank', 3)
+    env.expect('FT.SEARCH', 'idx', '*', 'SORTBY', 'rank', 'NOCONTENT').equal([2, 'b', 'a'])
+    env.assertEqual(env.cmd(debug_cmd(), 'DOCIDTOID', 'idx', 'a'), first)
+    env.expect('FT.SEARCH', 'idx', '@title:hello', 'NOCONTENT').equal([0])
+    env.cmd('HSET', 'a', 'title', 'hello again')
+    env.expect('FT.SEARCH', 'idx', '@title:hello', 'NOCONTENT').equal([1, 'a'])
