@@ -344,6 +344,7 @@ typedef struct RSAddDocumentCtx {
   t_fieldIndex preprocessFailedField;
   QueryError status;     // Error message is placed here if there is an error during processing
   uint32_t totalTokens;  // Number of tokens, used for offset vector
+  uint32_t numTextFields;  // Document fields indexed as TEXT, all written in one pass
   uint32_t specFlags;    // Cached index flags
   uint8_t options;       // Indexing options - i.e. DOCUMENT_ADD_xxx
   uint8_t stateFlags;    // Indexing state, ACTX_F_xxx

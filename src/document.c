@@ -138,6 +138,8 @@ static int AddDocumentCtx_SetDocument(RSAddDocumentCtx *aCtx, IndexSpec *sp) {
     }
   }
 
+  aCtx->numTextFields = numTextIndexable;
+
   if ((aCtx->stateFlags & ACTX_F_SORTABLES) && RSSortingVector_Length(&aCtx->sv) == 0) {
     aCtx->sv = RSSortingVector_New(sp->numSortableFields);
   }

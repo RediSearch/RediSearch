@@ -1396,3 +1396,54 @@ def test_retained_reader_serializes_old_payload_during_metadata_update():
         env.assertEqual(result, [1, 'doc:1', old_score, old_payload, ['title', 'hello']])
         env.expect(*query).equal([1, 'doc:1', new_score, new_payload, ['title', 'hello']])
         old_score, old_payload = new_score, new_payload
+
+
+
+@skip(cluster=True)
+def test_partially_indexed_doc_is_not_a_result():
+    """A new key with more than ten fields is indexed with the spec write lock released between
+    batches of fields. A query that runs in such a gap must not return the document before all
+    its fields are written.
+
+    The query parks before taking the spec read lock; the writer releases it from its first lock
+    gap, after the ten TEXT fields are written and before the TAG fields, and waits until the
+    query holds the read lock. Every complete document has both, so a query for the text
+    without the first tag can only match the partially indexed one."""
+    env = initEnv()
+    skipIfNoEnableAssert(env)
+    schema = []
+    doc = []
+    for i in range(10):
+        schema += [f't{i}', 'TEXT']
+        doc += [f't{i}', 'some words']
+    for i in range(5):
+        schema += [f'g{i}', 'TAG']
+        doc += [f'g{i}', 'x']
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', *schema).ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc:0', *doc)
+
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', 'BeforeSpecLock').ok()
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', 'IndexerWriteLockGap').ok()
+    query_result = []
+    t_query = threading.Thread(
+        target=call_and_store,
+        args=(env.getConnection().execute_command,
+              ['FT.SEARCH', 'idx', '@t0:words -@g0:{x}', 'NOCONTENT'], query_result),
+        daemon=True)
+    t_query.start()
+    try:
+        wait_for_condition(
+            lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', 'BeforeSpecLock') == 1, {}),
+            'query did not park before the spec read lock')
+        # Returns once the document is complete; the query ran inside its first lock gap.
+        conn.execute_command('HSET', 'doc:1', *doc)
+        t_query.join(timeout=30)
+        env.assertFalse(t_query.is_alive())
+        env.assertEqual(
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', 'IndexerWriteLockGap'), 1)
+    finally:
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+
+    env.assertEqual(query_result, [[0]])
+    env.expect('FT.SEARCH', 'idx', '@t0:words @g4:{x}', 'NOCONTENT').equal([2, 'doc:0', 'doc:1'])
