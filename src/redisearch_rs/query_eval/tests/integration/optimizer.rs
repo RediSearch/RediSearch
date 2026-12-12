@@ -266,3 +266,103 @@ fn a_non_numeric_sort_field_is_rejected() {
     };
     let _ = fixture.optimize(Strategy::PartialRange(sort_by));
 }
+
+#[test]
+fn optimize_with_boundary_filters_lifted_keyset_union() {
+    use query_eval::SortFieldBounds;
+
+    // Docs 1..=6 with scores 1.0..=6.0. Implied hull is [2, 5], unconditional tail is (2, 5],
+    // and boundary matches only doc 2 (not doc 1 or anything else outside (2, 5]).
+    let mut fixture = OptimizerFixture::new(6, QueryNodeType::Wildcard);
+    let mut boundary_node = MockQueryNode::new(QueryNodeType::Numeric);
+    let mut boundary_filter = fixture.filter(2.0, 2.0);
+    boundary_node.set_numeric_filter(&mut *boundary_filter as *mut NumericFilter);
+    // SAFETY: `boundary_node` is a valid numeric node referencing `boundary_filter`.
+    let boundary_tree = QueryIteratorTree::new(
+        &mut fixture.ctx,
+        unsafe { QueryNodeMut::new(boundary_node.as_non_null()) },
+        Config::default(),
+    );
+    // SAFETY: `fixture` (and its `TestContext`/`QueryEvalContext`) outlives `boundary_tree`
+    // and `tree` for the remainder of this test.
+    let boundary_tree = unsafe { boundary_tree.erase_lifetime() };
+
+    let unconditional = [SortFieldBounds {
+        min: 2.0,
+        max: 5.0,
+        min_inclusive: false,
+        max_inclusive: true,
+    }];
+    let sort_by = NumericSortBy {
+        implied_bounds: Some(SortFieldBounds {
+            min: 2.0,
+            max: 5.0,
+            min_inclusive: true,
+            max_inclusive: true,
+        }),
+        unconditional_ranges: &unconditional,
+        ..ascending(None)
+    };
+    let sctx = fixture.context.sctx;
+    // SAFETY: `fixture.node` is a valid wildcard node.
+    let ast_root = unsafe { QueryNodeRef::new(fixture.node.as_non_null()) };
+    let optimization = IteratorOptimization {
+        strategy: Strategy::PartialRange(sort_by),
+        limit: 10,
+    };
+    // SAFETY: `fixture` outlives `tree` for the remainder of this test.
+    let mut tree = unsafe { fixture.tree().erase_lifetime() };
+    // SAFETY: 1.–4. hold for `OptimizerFixture`; 5. `boundary_tree` was just built against `sctx`
+    // and is unprofiled.
+    let settled = unsafe {
+        tree.optimize_with_boundary(&optimization, &ast_root, Some(boundary_tree), sctx)
+            .expect("optimize_with_boundary succeeds")
+    };
+    assert!(matches!(settled, Strategy::PartialRange(_)));
+    assert_eq!(read_all(tree), [2, 3, 4, 5]);
+}
+
+#[test]
+fn optimize_with_boundary_does_not_drop_union_filter_on_numeric_root() {
+    use query_eval::SortFieldBounds;
+
+    // A numeric root that would otherwise enter the `trim_union_iterator` fast path must still
+    // wrap in a numeric top-k when `unconditional_ranges` or `boundary_tree` is supplied.
+    let mut fixture = OptimizerFixture::new(1000, QueryNodeType::Numeric);
+    let unconditional = [SortFieldBounds {
+        min: 995.0,
+        max: 1000.0,
+        min_inclusive: true,
+        max_inclusive: true,
+    }];
+    let sort_by = NumericSortBy {
+        implied_bounds: Some(SortFieldBounds {
+            min: 1.0,
+            max: 1000.0,
+            min_inclusive: true,
+            max_inclusive: true,
+        }),
+        unconditional_ranges: &unconditional,
+        ..ascending(None)
+    };
+    let sctx = fixture.context.sctx;
+    // SAFETY: `fixture.node` is a valid numeric node.
+    let ast_root = unsafe { QueryNodeRef::new(fixture.node.as_non_null()) };
+    let optimization = IteratorOptimization {
+        strategy: Strategy::PartialRange(sort_by),
+        limit: 10,
+    };
+    let mut tree = fixture.tree();
+    // SAFETY: 1.–4. hold for `OptimizerFixture`; 5. `boundary_tree` is `None`.
+    let settled = unsafe {
+        tree.optimize_with_boundary(&optimization, &ast_root, None, sctx)
+            .expect("optimize_with_boundary succeeds")
+    };
+    assert!(matches!(settled, Strategy::PartialRange(_)));
+    // SAFETY: `tree` owns its live root.
+    assert_eq!(
+        unsafe { tree.root_ptr().as_ref() }.type_,
+        IteratorType::Optimus
+    );
+    assert_eq!(read_all(tree), [995, 996, 997, 998, 999, 1000]);
+}

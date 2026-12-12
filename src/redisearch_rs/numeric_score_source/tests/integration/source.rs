@@ -1427,3 +1427,235 @@ fn changed_tree_preserves_buffered_results_but_prevents_recollection() {
     it.rewind();
     assert!(it.read().unwrap().is_none());
 }
+
+fn lifted_union_top_k(tree: &NumericRangeTree, k: usize) -> NumericTopKIterator<'_> {
+    use numeric_score_source::NumericRangeBound;
+
+    let unconditional = Box::new([NumericRangeBound {
+        min: 10.0,
+        max: f64::INFINITY,
+        min_inclusive: false,
+        max_inclusive: true,
+    }]);
+    let boundary = Some(CRQEIterator::from_rust_leaf(IdList::<true>::new(vec![
+        1u64,
+    ])));
+    let source = NumericScoreSource::unfiltered(tree, full_range(true))
+        .with_union_filter(unconditional, boundary);
+    new_numeric_top_k_unfiltered(source, NonZeroUsize::new(k).unwrap())
+}
+
+#[test]
+fn union_filter_preserves_boundary_across_rewind() {
+    // Doc 1 and doc 2 both sit on the boundary (score 10.0), but only doc 1 matches
+    // the boundary filter; docs 3 and 4 sit in the unconditional tail (10.0, +inf].
+    let tree = tree_from(&[(1, 10.0), (2, 10.0), (3, 20.0), (4, 30.0)]);
+    let mut it = lifted_union_top_k(&tree, 4);
+
+    let expected = vec![(1, 10.0), (3, 20.0), (4, 30.0)];
+    assert_eq!(drain_top_k(&mut it), expected);
+
+    // Rewind after finish_collection() must still find the conditional boundary doc 1.
+    it.rewind();
+    assert_eq!(drain_top_k(&mut it), expected);
+}
+
+#[test]
+fn union_filter_aborts_resume_after_suspend_before_collection() {
+    let mock_ctx = MockContext::new(0, 0);
+    let tree = tree_from(&[(1, 10.0), (2, 10.0), (3, 20.0), (4, 30.0)]);
+    let it = Box::new(lifted_union_top_k(&tree, 4));
+    let guard = mock_ctx.spec_read();
+
+    // Suspending before the first read releases the boundary iterator; even though the
+    // numeric tree itself is unchanged, resume must abort rather than silently dropping
+    // conditional boundary matches.
+    assert!(matches!(
+        it.suspend().resume(&guard).unwrap(),
+        ResumeOutcome::Aborted
+    ));
+}
+
+#[test]
+fn union_filter_preserves_buffered_results_across_suspend_but_prevents_recollection() {
+    let mock_ctx = MockContext::new(0, 0);
+    let tree = tree_from(&[(1, 10.0), (2, 10.0), (3, 20.0), (4, 30.0)]);
+    let mut it = Box::new(lifted_union_top_k(&tree, 4));
+    let guard = mock_ctx.spec_read();
+
+    assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
+    let ResumeOutcome::Ok(mut it) = it.suspend().resume(&guard).unwrap() else {
+        panic!("buffered results should survive suspension");
+    };
+    assert_eq!(drain_top_k(&mut it), vec![(3, 20.0), (4, 30.0)]);
+
+    // After suspension released the boundary iterator, rewinding must not re-collect
+    // without it.
+    it.rewind();
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
+fn numeric_range_bound_contains_handles_nan_infinity_and_endpoints() {
+    use numeric_score_source::NumericRangeBound;
+
+    let open = NumericRangeBound {
+        min: 10.0,
+        max: 20.0,
+        min_inclusive: false,
+        max_inclusive: false,
+    };
+    assert!(!open.contains(10.0));
+    assert!(open.contains(15.0));
+    assert!(!open.contains(20.0));
+    assert!(!open.contains(f64::NAN));
+    assert!(!open.contains(f64::NEG_INFINITY));
+    assert!(!open.contains(f64::INFINITY));
+
+    let closed_zero = NumericRangeBound {
+        min: -0.0,
+        max: 0.0,
+        min_inclusive: true,
+        max_inclusive: true,
+    };
+    assert!(closed_zero.contains(0.0));
+    assert!(closed_zero.contains(-0.0));
+
+    let unbounded_hi = NumericRangeBound {
+        min: 10.0,
+        max: f64::INFINITY,
+        min_inclusive: false,
+        max_inclusive: true,
+    };
+    assert!(unbounded_hi.contains(f64::INFINITY));
+    assert!(!unbounded_hi.contains(10.0));
+    assert!(!unbounded_hi.contains(f64::NAN));
+
+    // A NaN endpoint must never match any finite or infinite value.
+    for bound in [
+        NumericRangeBound {
+            min: f64::NAN,
+            max: f64::INFINITY,
+            min_inclusive: true,
+            max_inclusive: true,
+        },
+        NumericRangeBound {
+            min: f64::NEG_INFINITY,
+            max: f64::NAN,
+            min_inclusive: true,
+            max_inclusive: true,
+        },
+    ] {
+        for v in [f64::NEG_INFINITY, -1.0, 0.0, 1.0, f64::INFINITY, f64::NAN] {
+            assert!(!bound.contains(v), "bound={bound:?} v={v}");
+        }
+    }
+}
+
+#[test]
+fn union_filter_queries_boundary_for_doc_id_zero() {
+    use numeric_score_source::NumericRangeBound;
+
+    // Doc 0 sits on the boundary (score 10.0) and is NOT in the boundary iterator.
+    // Starting in `BeforeStart` (instead of comparing against `boundary.last_doc_id() == 0`)
+    // ensures doc 0 is checked against `boundary` rather than falsely admitted.
+    let tree = tree_from(&[(0, 10.0), (1, 10.0), (2, 20.0)]);
+    let unconditional = Box::new([NumericRangeBound {
+        min: 10.0,
+        max: f64::INFINITY,
+        min_inclusive: false,
+        max_inclusive: true,
+    }]);
+    let boundary = Some(CRQEIterator::from_rust_leaf(IdList::<true>::new(vec![
+        1u64,
+    ])));
+    let source = NumericScoreSource::unfiltered(&tree, full_range(true))
+        .with_union_filter(unconditional, boundary);
+    let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(4).unwrap());
+
+    assert_eq!(drain_top_k(&mut it), vec![(1, 10.0), (2, 20.0)]);
+}
+
+#[test]
+fn union_filter_expands_unfiltered_window_past_rejected_boundary_leaf() {
+    use numeric_score_source::NumericRangeBound;
+
+    // 40 docs at the boundary score (10.0) followed by 30 unconditional tail docs (11.0..=40.0)
+    // force multiple leaves; only doc 5 passes the boundary filter, so the initial k=5 window
+    // under-delivers and must expand into the unconditional tail without skipping or duplicating.
+    let mut pairs: Vec<(DocId, f64)> = (1..=40).map(|id| (id, 10.0)).collect();
+    pairs.extend((41..=70).map(|id| (id, (id - 30) as f64)));
+    let tree = tree_from(&pairs);
+    assert!(
+        tree.find(&full_range(true)).len() >= 2,
+        "expected boundary and tail to span multiple leaves"
+    );
+
+    let unconditional = Box::new([NumericRangeBound {
+        min: 10.0,
+        max: f64::INFINITY,
+        min_inclusive: false,
+        max_inclusive: true,
+    }]);
+    let boundary = Some(CRQEIterator::from_rust_leaf(IdList::<true>::new(vec![
+        5u64,
+    ])));
+    let source = NumericScoreSource::unfiltered(&tree, full_range(true))
+        .with_union_filter(unconditional, boundary);
+
+    let (got, expansions) = drain_with_expansions(source, 5);
+    assert!(expansions >= 1, "expected window expansion into tail");
+    assert_eq!(
+        got,
+        vec![(5, 10.0), (41, 11.0), (42, 12.0), (43, 13.0), (44, 14.0)]
+    );
+}
+
+#[test]
+fn union_filter_with_empty_boundary_remains_resumable_before_collection() {
+    use numeric_score_source::NumericRangeBound;
+    use rqe_iterators::Empty;
+
+    let mock_ctx = MockContext::new(0, 0);
+    let tree = tree_from(&[(1, 10.0), (2, 20.0), (3, 30.0)]);
+    let unconditional = Box::new([NumericRangeBound {
+        min: 10.0,
+        max: f64::INFINITY,
+        min_inclusive: false,
+        max_inclusive: true,
+    }]);
+    let source = NumericScoreSource::unfiltered(&tree, full_range(true))
+        .with_union_filter(unconditional, Some(CRQEIterator::from_rust_leaf(Empty)));
+    let it = Box::new(new_numeric_top_k_unfiltered(
+        source,
+        NonZeroUsize::new(3).unwrap(),
+    ));
+    let guard = mock_ctx.spec_read();
+
+    // An Empty boundary holds no index handles, so suspending before collection
+    // does not invalidate the union filter.
+    let ResumeOutcome::Ok(mut it) = it.suspend().resume(&guard).unwrap() else {
+        panic!("empty boundary should remain resumable before collection");
+    };
+    assert_eq!(drain_top_k(&mut it), vec![(2, 20.0), (3, 30.0)]);
+}
+
+#[test]
+fn union_filter_propagates_stopped_from_boundary_skip_to() {
+    use numeric_score_source::NumericRangeBound;
+    use rqe_iterators::not::Not;
+
+    let tree = tree_from(&[(1, 10.0), (2, 20.0)]);
+    let unconditional = Box::new([NumericRangeBound {
+        min: 10.0,
+        max: f64::INFINITY,
+        min_inclusive: false,
+        max_inclusive: true,
+    }]);
+    let boundary = Not::new(IdList::<true>::new(vec![]), 10, 1.0, TimeoutOnce::new(0));
+    let source = NumericScoreSource::unfiltered(&tree, full_range(true))
+        .with_union_filter(unconditional, Some(CRQEIterator::from_rust_leaf(boundary)));
+    let mut it = new_numeric_top_k_unfiltered(source, NonZeroUsize::new(2).unwrap());
+
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+}

@@ -567,3 +567,78 @@ def testSecondaryNonScalarJsonErrorPreserved(env):
             'LOAD', '1', '@__key', 'SORTBY', '4', '@n', 'ASC', key, 'ASC', 'MAX', '1',
         )
         env.assertEqual(opt[1:], plain[1:], message=f'scalar control {key}')
+
+
+@skip(no_json=True, cluster=True)
+def testScalarJsonLiftedKeysetUnionAndReload(env):
+    """Scalar JSON indexes lift keyset unions (no UNION child in FT.PROFILE) both before and
+    after DEBUG RELOAD, and fall back safely once an array-valued doc is indexed (persisted
+    across DEBUG RELOAD)."""
+    conn = getConnectionByEnv(env)
+    env.expect(
+        'FT.CREATE', 'idx_jku', 'ON', 'JSON', 'PREFIX', '1', 'jku:',
+        'SCHEMA', '$.a', 'AS', 'a', 'NUMERIC', 'SORTABLE',
+        '$.b', 'AS', 'b', 'NUMERIC', 'SORTABLE',
+        '$.t', 'AS', 't', 'TAG',
+    ).ok()
+    for i in range(60):
+        conn.execute_command(
+            'JSON.SET', f'jku:{i:03d}', '$',
+            json.dumps({'a': i // 4, 'b': i % 4, 't': 'x' if i % 2 == 0 else 'y'}),
+        )
+
+    queries = [
+        ('@a:[(5 +inf] | (@a:[5 5] @b:[(1 +inf])', 'ASC', 'ASC',
+         ['jku:022', 'jku:023', 'jku:024', 'jku:025', 'jku:026']),
+        ('@t:{x} (@a:[(5 +inf] | (@a:[5 5] @b:[(1 +inf]))', 'ASC', 'ASC',
+         ['jku:022', 'jku:024', 'jku:026', 'jku:028', 'jku:030']),
+        ('@a:[-inf (10] | (@a:[10 10] @b:[-inf (2])', 'DESC', 'DESC',
+         ['jku:041', 'jku:040', 'jku:039', 'jku:038', 'jku:037']),
+    ]
+
+    for stage in ('before_reload', 'after_reload'):
+        for q, a_dir, b_dir, expected in queries:
+            for dialect in ('2', '4'):
+                plain = env.cmd(
+                    'FT.AGGREGATE', 'idx_jku', q, 'WITHCOUNT', 'DIALECT', dialect,
+                    'SORTBY', '4', '@a', a_dir, '@b', b_dir, 'MAX', '5', 'LOAD', '1', '@__key',
+                )
+                opt = env.cmd(
+                    'FT.AGGREGATE', 'idx_jku', q, 'WITHOUTCOUNT', 'DIALECT', dialect,
+                    'SORTBY', '4', '@a', a_dir, '@b', b_dir, 'MAX', '5', 'LOAD', '1', '@__key',
+                )
+                opt_keys = [row[row.index('__key') + 1] for row in opt[1:]]
+                plain_keys = [row[row.index('__key') + 1] for row in plain[1:]]
+                env.assertEqual(opt_keys, expected, message=f'{stage} D{dialect} {q}')
+                env.assertEqual(opt_keys, plain_keys, message=f'{stage} D{dialect} parity {q}')
+        prof = env.cmd(
+            'FT.PROFILE', 'idx_jku', 'AGGREGATE', 'QUERY', queries[0][0], 'WITHOUTCOUNT',
+            'DIALECT', '4', 'SORTBY', '4', '@a', 'ASC', '@b', 'ASC', 'MAX', '5',
+        )
+        opt_dict = to_dict(to_dict(prof[1][1][0])['Iterators profile'])
+        env.assertEqual(opt_dict['Type'], 'OPTIMIZER', message=f'{stage}: {opt_dict}')
+        env.assertNotIn('Child iterator', opt_dict, message=f'{stage}: {opt_dict}')
+        if stage == 'before_reload':
+            env.dumpAndReload()
+
+    # Once any doc stores an array for `a`, lifting/multi-key optimization disables cleanly and
+    # matches plain WITHCOUNT both before and after reload.
+    conn.execute_command('JSON.SET', 'jku:arr', '$', '{"a":[20,1],"b":0,"t":"x"}')
+    for stage in ('arr_before_reload', 'arr_after_reload'):
+        prof = env.cmd(
+            'FT.PROFILE', 'idx_jku', 'AGGREGATE', 'QUERY', queries[0][0], 'WITHOUTCOUNT',
+            'DIALECT', '4', 'SORTBY', '4', '@a', 'ASC', '@b', 'ASC', 'MAX', '5',
+        )
+        env.assertNotIn('OPTIMIZER', str(prof[1]), message=f'{stage}: {prof}')
+        for q, a_dir, b_dir, _ in queries:
+            plain = env.cmd(
+                'FT.AGGREGATE', 'idx_jku', q, 'WITHCOUNT', 'DIALECT', '4',
+                'SORTBY', '4', '@a', a_dir, '@b', b_dir, 'MAX', '5', 'LOAD', '1', '@__key',
+            )
+            opt = env.cmd(
+                'FT.AGGREGATE', 'idx_jku', q, 'WITHOUTCOUNT', 'DIALECT', '4',
+                'SORTBY', '4', '@a', a_dir, '@b', b_dir, 'MAX', '5', 'LOAD', '1', '@__key',
+            )
+            env.assertEqual(opt[1:], plain[1:], message=f'{stage} {q}')
+        if stage == 'arr_before_reload':
+            env.dumpAndReload()

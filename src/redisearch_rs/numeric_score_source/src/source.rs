@@ -22,7 +22,8 @@ use numeric_range_tree::RangeWindow;
 use rqe_core::DocId;
 use rqe_iterator_type::IteratorType;
 use rqe_iterators::{
-    ExpirationChecker, NoOpChecker, RQEIteratorError,
+    ExpirationChecker, NoOpChecker, RQEIterator, RQEIteratorError, SkipToOutcome,
+    c2rust::CRQEIterator,
     utils::{NoTimeoutChecker, TimeoutContext},
 };
 use top_k::{BatchStrategy, Offer, ScoreSource};
@@ -58,6 +59,138 @@ impl DocValidity for AllValid {
     #[inline(always)]
     fn is_valid(&self, _doc_id: DocId) -> bool {
         true
+    }
+}
+
+/// A numeric interval with open or closed endpoints, representing one pure
+/// numeric branch lifted out of a keyset/lexicographic union.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NumericRangeBound {
+    /// Lower bound of the interval.
+    pub min: f64,
+    /// Upper bound of the interval.
+    pub max: f64,
+    /// Whether `min` is inclusive.
+    pub min_inclusive: bool,
+    /// Whether `max` is inclusive.
+    pub max_inclusive: bool,
+}
+
+impl NumericRangeBound {
+    /// Whether `v` lies inside this interval.
+    ///
+    /// Returns `false` if `v` or either endpoint is `NaN`.
+    #[inline]
+    pub fn contains(&self, v: f64) -> bool {
+        let above_min = if self.min_inclusive {
+            v >= self.min
+        } else {
+            v > self.min
+        };
+        let below_max = if self.max_inclusive {
+            v <= self.max
+        } else {
+            v < self.max
+        };
+        above_min && below_max
+    }
+}
+
+/// Cursor position of a live lifted-union boundary iterator within the current
+/// doc-ID-ordered batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryPosition {
+    /// Not yet positioned in the current batch (fresh or just rewound).
+    BeforeStart,
+    /// Positioned at the doc ID returned by the last `skip_to` call.
+    At(DocId),
+    /// Reached EOF for the current batch.
+    Exhausted,
+}
+
+/// Lifecycle state of the conditional boundary iterator for a lifted union.
+enum BoundaryState {
+    /// No boundary iterator (e.g. the compiled boundary reduced to empty).
+    None,
+    /// Live boundary iterator holding index handles under the spec read lock.
+    Live {
+        iter: CRQEIterator,
+        position: BoundaryPosition,
+    },
+    /// The boundary iterator was dropped at a lock release; collection cannot
+    /// run against it again.
+    Released,
+}
+
+/// Residual filter for a lifted keyset/lexicographic union.
+///
+/// Any walked document whose sort value lies inside one of `unconditional`
+/// matches immediately in O(1); other documents (e.g. on the cursor boundary
+/// `a == a0`) must match `boundary`.
+struct UnionBoundaryFilter {
+    unconditional: Box<[NumericRangeBound]>,
+    boundary: BoundaryState,
+}
+
+impl UnionBoundaryFilter {
+    fn new(unconditional: Box<[NumericRangeBound]>, boundary: Option<CRQEIterator>) -> Self {
+        let boundary = match boundary {
+            Some(iter) if iter.type_() != IteratorType::Empty => BoundaryState::Live {
+                iter,
+                position: BoundaryPosition::BeforeStart,
+            },
+            _ => BoundaryState::None,
+        };
+        Self {
+            unconditional,
+            boundary,
+        }
+    }
+
+    fn rewind_boundary(&mut self) {
+        if let BoundaryState::Live { iter, position } = &mut self.boundary {
+            iter.rewind();
+            *position = BoundaryPosition::BeforeStart;
+        }
+    }
+
+    fn release_handles(&mut self) {
+        if matches!(self.boundary, BoundaryState::Live { .. }) {
+            self.boundary = BoundaryState::Released;
+        }
+    }
+
+    fn is_released(&self) -> bool {
+        matches!(self.boundary, BoundaryState::Released)
+    }
+
+    fn matches(&mut self, doc_id: DocId, score: f64) -> Result<bool, RQEIteratorError> {
+        if self.unconditional.iter().any(|r| r.contains(score)) {
+            return Ok(true);
+        }
+        let BoundaryState::Live { iter, position } = &mut self.boundary else {
+            return Ok(false);
+        };
+        match *position {
+            BoundaryPosition::Exhausted => Ok(false),
+            BoundaryPosition::At(pos) if pos >= doc_id => Ok(pos == doc_id),
+            BoundaryPosition::BeforeStart | BoundaryPosition::At(_) => {
+                match iter.skip_to(doc_id)? {
+                    Some(SkipToOutcome::Found(r)) => {
+                        *position = BoundaryPosition::At(r.doc_id);
+                        Ok(true)
+                    }
+                    Some(SkipToOutcome::NotFound(r)) => {
+                        *position = BoundaryPosition::At(r.doc_id);
+                        Ok(false)
+                    }
+                    None => {
+                        *position = BoundaryPosition::Exhausted;
+                        Ok(false)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -197,6 +330,9 @@ struct NumericScan<'index, R: NumericRangeIndex<'index>> {
     /// finishes with `heap.len() < k`. For unfiltered (elided wildcard) walks,
     /// this enumerates live unscored document IDs directly from the doc table.
     unscored_live_docs: Option<UnscoredLiveDocsFn>,
+    /// Residual filter when pure numeric branches of a keyset union were lifted
+    /// out of the main query tree.
+    union_filter: Option<UnionBoundaryFilter>,
 }
 
 impl<'index> NumericScoreSource<'index> {
@@ -250,6 +386,7 @@ impl<'index, R: NumericRangeIndex<'index>>
                 num_iterations: 0,
                 optimizer_mode: NumericOptimizerMode::PartialRange,
                 unscored_live_docs: None,
+                union_filter: None,
             },
             validity: AllValid,
             expiration: NoOpChecker,
@@ -321,6 +458,17 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: Numeric
     /// enumerate live unscored document IDs when no filter child is present.
     pub fn with_collect_missing(mut self, live_docs: UnscoredLiveDocsFn) -> Self {
         self.scan.unscored_live_docs = Some(live_docs);
+        self
+    }
+
+    /// Attach a lifted keyset-union filter: values in `unconditional` match in
+    /// O(1), while values outside them must match `boundary`.
+    pub fn with_union_filter(
+        mut self,
+        unconditional: Box<[NumericRangeBound]>,
+        boundary: Option<CRQEIterator>,
+    ) -> Self {
+        self.scan.union_filter = Some(UnionBoundaryFilter::new(unconditional, boundary));
         self
     }
 
@@ -424,7 +572,15 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: Numeric
     type Batch = R::Batch;
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
-        self.scan.ranges.next_n(self.scan.range_batch_size)
+        let batch = self.scan.ranges.next_n(self.scan.range_batch_size)?;
+        if batch.is_some()
+            && let Some(ref mut uf) = self.scan.union_filter
+        {
+            // Each batch yields doc IDs in ascending order, independent of the
+            // previous batch's doc-ID range, so align `boundary` to the start.
+            uf.rewind_boundary();
+        }
+        Ok(batch)
     }
 
     fn all_results_unfiltered_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
@@ -433,6 +589,11 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: Numeric
 
     fn accept_candidate(&mut self, doc_id: DocId, score: f64) -> Result<bool, RQEIteratorError> {
         self.timeout.check_timeout()?;
+        if let Some(ref mut uf) = self.scan.union_filter
+            && !uf.matches(doc_id, score)?
+        {
+            return Ok(false);
+        }
         // Drop stale entries pre-heap so they never displace a live document from
         // the bounded top-k: document deletion and field-level TTL, the two the
         // range tree only sheds at GC time. Missing-value candidates (`score.is_nan()`)
@@ -463,10 +624,24 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: Numeric
 
     fn release_index_handles(&mut self) {
         self.scan.ranges.release_index_handles();
+        if let Some(ref mut uf) = self.scan.union_filter {
+            uf.release_handles();
+        }
+    }
+
+    fn finish_collection(&mut self) {
+        // Keep `uf.boundary` intact so an outer `rewind()` can re-run
+        // collection with the boundary filter still in place; `Drop` and
+        // `release_index_handles` free it when done or suspended.
     }
 
     fn can_collect_after_lock_release(&self) -> bool {
         self.scan.ranges.can_collect_after_lock_release()
+            && !self
+                .scan
+                .union_filter
+                .as_ref()
+                .is_some_and(UnionBoundaryFilter::is_released)
     }
 
     fn collects_unscored_on_shortfall(&self) -> bool {
@@ -517,6 +692,9 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: Numeric
         scan.heap_old_size = 0;
         scan.ranges.forget_retained();
         scan.ranges.refind(scan.initial_window);
+        if let Some(ref mut uf) = scan.union_filter {
+            uf.rewind_boundary();
+        }
     }
 
     fn build_result<'r>(&self, doc_id: DocId, score: f64) -> RSIndexResult<'r>
