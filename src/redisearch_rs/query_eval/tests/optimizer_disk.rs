@@ -26,6 +26,7 @@ use rqe_iterators::{
     TypeErasedRQEIterator,
     disk_numeric_ranges::{DiskNumericRange, DiskNumericRanges},
     id_list::IdListSorted,
+    score_batch::ScoreBatch,
 };
 
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
@@ -172,7 +173,7 @@ impl<'index> DiskNumericRanges<'index> for NoRanges {
     fn open(
         &mut self,
         _ranges: &[DiskNumericRange],
-    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn ScoreBatch + 'index>, Box<dyn std::error::Error>> {
         unreachable!("building the top-k reads no range")
     }
 
