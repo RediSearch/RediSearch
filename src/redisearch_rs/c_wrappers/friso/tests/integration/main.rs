@@ -12,15 +12,24 @@
 
 use cndict_loader::Record;
 use friso::Dictionary;
-use std::{ffi::CStr, slice, sync::Once};
+use std::{
+    ffi::{CStr, CString},
+    slice,
+    sync::Once,
+};
+use tokenize_cn::Segments;
 
 extern crate redisearch_rs;
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
 /// Initialize the mock API once before parallel tests allocate native strings.
-fn dictionary() -> Dictionary {
+fn init_redis() {
     static INIT: Once = Once::new();
     INIT.call_once(redis_mock::init_redis_module_mock);
+}
+
+fn dictionary() -> Dictionary {
+    init_redis();
     Dictionary::default()
 }
 
@@ -125,4 +134,62 @@ fn loads_builtin_words_frequencies_and_synonyms() {
         entry(&dictionary, 11, c"decimal").1,
         Some(vec![c"decimals", c"fraction"])
     );
+}
+
+#[test]
+fn replacing_a_released_document_restarts_segmentation() {
+    init_redis();
+    let mut task = friso::Task::new(None);
+    let old = CString::new("alpha beta").unwrap();
+    // SAFETY: 1. The CString is live through both the bind and the source borrow below.
+    unsafe { task.bind(old.as_ptr().cast_mut()) };
+    {
+        // SAFETY: 1. The previous bind points to the live and unchanged CString.
+        let mut source = unsafe { task.source() };
+        assert_eq!(source.next().unwrap().raw, 0..5);
+    }
+    drop(old);
+    let new = c"那時";
+    // SAFETY: 1. The new CStr is static; replacing the binding does not read the old pointer.
+    unsafe { task.bind(new.as_ptr().cast_mut()) };
+    // SAFETY: 1. The new binding points into the unchanged static CStr.
+    let mut source = unsafe { task.source() };
+    assert_eq!(source.next().unwrap().raw, 0..6);
+    assert_eq!(source.word(), "那时".as_bytes());
+    assert!(source.next().is_none());
+}
+
+#[test]
+fn keeps_mixed_letter_digit_terms_unsplit() {
+    init_redis();
+    let mut task = friso::Task::new(None);
+    let text = c"qq2013";
+    // SAFETY: 1. The CStr is live through the bind and source borrow.
+    unsafe { task.bind(text.as_ptr().cast_mut()) };
+    // SAFETY: 1. The bound CStr remains live and unchanged during the scan.
+    let mut source = unsafe { task.source() };
+    assert_eq!(source.next().unwrap().raw, 0..6);
+    assert_eq!(source.word(), b"qq2013");
+    assert!(source.next().is_none());
+}
+
+#[test]
+fn ignores_incomplete_utf8_at_the_end_of_input() {
+    init_redis();
+    let mut task = friso::Task::new(None);
+    for character in ['é', '猫', '🐈'] {
+        let mut buffer = [0; 4];
+        let encoded = character.encode_utf8(&mut buffer).as_bytes();
+        for tail in 1..encoded.len() {
+            let input = CString::new([b"hello ", &encoded[..tail]].concat()).unwrap();
+            // SAFETY: 1. The CString remains initialized and unchanged during this scan.
+            unsafe { task.bind(input.as_ptr().cast_mut()) };
+            // SAFETY: 1. The CString remains live through the source borrow.
+            let mut source = unsafe { task.source() };
+            assert_eq!(source.next().unwrap().raw, 0..5, "{character}: {tail}");
+            assert_eq!(source.word(), b"hello");
+            assert!(source.next().is_none(), "{character}: {tail}");
+            assert_eq!(source.advance(0), b"hello ".len(), "{character}: {tail}");
+        }
+    }
 }

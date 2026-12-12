@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Ownership of Friso dictionaries and their copied embedded records.
+//! Ownership of Friso dictionaries, configuration and segmentation tasks.
 
 #![warn(
     clippy::unwrap_used,
@@ -25,6 +25,10 @@
 
 use cndict_loader::{LoadError, Record};
 use std::{mem::ManuallyDrop, ptr::NonNull, slice};
+
+mod segmentation;
+
+pub use segmentation::{Source, Task};
 
 /// An owned native dictionary. Dropping it frees every inserted term and synonym.
 pub struct Dictionary(NonNull<ffi::friso_hash_t>);

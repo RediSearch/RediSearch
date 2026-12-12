@@ -875,6 +875,7 @@ dependencies = [
  "redis-module",
  "redis_mock",
  "redisearch_rs",
+ "tokenize_cn",
  "workspace_hack",
 ]
 
@@ -3775,6 +3776,29 @@ dependencies = [
  "stemmer",
  "stopwords",
  "tokenize",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_cn"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "toksep",
+ "workspace_hack",
+]
+
+[[package]]
+name = "tokenize_cn_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "ffi",
+ "friso",
+ "redis_mock",
+ "redisearch_rs",
+ "tokenize_cn",
  "workspace_hack",
 ]
 
