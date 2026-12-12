@@ -31,6 +31,13 @@ use vecsim::{
 
 use crate::score_batch::VecSimScoreBatch;
 
+/// Largest batch a disk FLAT scan may request from VecSim.
+///
+/// It is the batch iterator's largest window, so one refill serves a call. The reply
+/// is O(request), so an uncapped re-estimate (833K results on a 1M index) would
+/// otherwise read and hold most of the index at once.
+const DISK_FLAT_MAX_BATCH_SIZE: usize = 131_072;
+
 /// Adhoc-BF path selection and the scan-scoped state owned by each path.
 ///
 /// State inside a variant is live only between
@@ -82,6 +89,10 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// Fixed batch size; `0` means compute dynamically per batch. Immutable
     /// after construction.
     fixed_batch_size: usize,
+    /// Upper bound on any batch request: [`DISK_FLAT_MAX_BATCH_SIZE`] on disk
+    /// FLAT, unbounded elsewhere. Applies to computed and pinned sizes alike.
+    /// Immutable after construction.
+    batch_size_cap: usize,
     /// Seed for [`child_num_estimated`](Self::child_num_estimated); restored
     /// on rewind. Immutable after construction.
     initial_child_num_estimated: usize,
@@ -175,6 +186,14 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         let query_vector = unsafe { QueryVector::new(index, query_vector) };
         let is_disk = index.is_disk();
         let should_rerank = index.disk_rerank(&query_params) == Some(true);
+        let batch_size_cap = if index.is_disk_flat() {
+            DISK_FLAT_MAX_BATCH_SIZE
+        } else {
+            usize::MAX
+        };
+        // A pinned BATCH_SIZE skips re-estimation, so cap it here: the rest of the
+        // source then sees the size that is actually requested.
+        let fixed_batch_size = fixed_batch_size.min(batch_size_cap);
         let adhoc_state = if is_disk {
             AdhocPathState::Disk { ctx: None }
         } else {
@@ -193,6 +212,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             should_rerank,
             batch_iter: None,
             fixed_batch_size,
+            batch_size_cap,
             num_iterations: 0,
             max_batch_size: 0,
             max_batch_iteration: 0,
@@ -276,11 +296,20 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         // `usize` before the divide brings it back down.
         let child_est = self.child_num_estimated.max(1);
         let estimate = self.k_remaining as f64 * (index_size as f64 / child_est as f64);
-        // Saturating cast clamps an oversized estimate into `usize`; `+ 1`
-        // guarantees a non-zero size.
-        let estimate = (estimate as usize).saturating_add(1);
-        NonZeroUsize::new(estimate).unwrap()
+        capped_batch_size(estimate, self.batch_size_cap)
     }
+}
+
+/// Convert a batch-size estimate into a request of at most `cap` results (`cap >= 1`).
+///
+/// The clamp happens in floating point, before the integer conversion, so an
+/// infinite or NaN estimate (a division by zero upstream) lands on the cap instead
+/// of 0 or `usize::MAX`: `f64::min` returns the non-NaN operand.
+fn capped_batch_size(estimate: f64, cap: usize) -> NonZeroUsize {
+    let estimate = estimate.min(cap as f64);
+    // `+ 1` guarantees a non-zero size; the final `min` keeps it within the cap.
+    let size = (estimate as usize).saturating_add(1).min(cap);
+    NonZeroUsize::new(size).expect("cap is at least 1")
 }
 
 impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> {
@@ -676,7 +705,7 @@ mod tests {
 
     use ffi::QueryRequestLimits;
 
-    use super::refine_child_estimated;
+    use super::{DISK_FLAT_MAX_BATCH_SIZE, capped_batch_size, refine_child_estimated};
     use crate::{
         VectorScoreSource,
         test_utils::{TestIndex, uniform_blob},
@@ -878,6 +907,47 @@ mod tests {
             index.timeout_ptr(),
             "VecSim must be handed the same timeout storage"
         );
+    }
+
+    /// The cap bounds every estimate, including the degenerate ones: an infinite or
+    /// NaN estimate (division by zero) lands on the cap, and a small one is untouched.
+    #[test]
+    fn capped_batch_size_bounds_every_estimate() {
+        let cap = DISK_FLAT_MAX_BATCH_SIZE;
+        for estimate in [f64::INFINITY, f64::NAN, 833_000.0, 1e300, cap as f64] {
+            assert_eq!(capped_batch_size(estimate, cap).get(), cap, "{estimate}");
+        }
+        assert_eq!(capped_batch_size(0.0, cap).get(), 1);
+        assert_eq!(capped_batch_size(41.0, cap).get(), 42);
+        assert_eq!(
+            capped_batch_size(f64::INFINITY, usize::MAX).get(),
+            usize::MAX
+        );
+    }
+
+    /// The source applies its cap to the computed size.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn computed_batch_size_respects_cap() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        assert_eq!(source.batch_size_cap, usize::MAX, "RAM index is uncapped");
+        assert_eq!(source.compute_next_batch_size().get(), 4);
+        source.batch_size_cap = 2;
+        assert_eq!(source.compute_next_batch_size().get(), 2);
+    }
+
+    /// A RAM index is not a disk FLAT index, so the batch cap stays off and
+    /// `disk_rerank` reports no disk setting, for either algorithm.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn ram_indexes_are_not_disk_flat() {
+        for index in [TestIndex::flat(4, 1), TestIndex::hnsw(4, 1)] {
+            let source = flat_source(&index, 1, 4);
+            assert!(!source.index.is_disk_flat());
+            assert_eq!(source.index.disk_rerank(&source.query_params), None);
+            assert_eq!(source.batch_size_cap, usize::MAX);
+        }
     }
 
     /// A pinned `BATCH_SIZE` overrides the dynamic estimate: every batch

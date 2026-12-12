@@ -1340,6 +1340,19 @@ static bool validateJsonFieldPath(const IndexSpec *sp, const FieldSpec *fs, Quer
   return false;
 }
 
+// Admission rules of a FLAT vector field on a disk index. The element types match disk HNSW's
+// (FLOAT64 stays behind the disk FLOAT64 config, see validateDiskFloat64Admission), and
+// multi-value vectors are accepted.
+static int parseVectorField_validate_disk_flat(const BFParams *bfParams, QueryError *status) {
+  if (bfParams->type != VecSimType_FLOAT32 && bfParams->type != VecSimType_FLOAT16 &&
+      bfParams->type != VecSimType_FLOAT64) {
+    QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
+      "Disk FLAT index does not support %s vector type", VecSimType_ToString(bfParams->type));
+    return 0;
+  }
+  return 1;
+}
+
 static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, ArgsCursor *ac,
                             QueryError *status) {
   // this is a vector field
@@ -1374,19 +1387,17 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
   fs->vectorOpts.vecSimParams.logCtx = logCtx;
 
   if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_BF)) {
-    // Disk mode does not support FLAT algorithm
-    if (isSpecOnDiskForValidation(sp)) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-        "Disk index does not support FLAT algorithm");
-      rm_free(logCtx);
-      fs->vectorOpts.vecSimParams.logCtx = NULL;  // Prevent double-free in cleanup
-      return 0;
-    }
     fs->vectorOpts.vecSimParams.algo = VecSimAlgo_BF;
     fs->vectorOpts.vecSimParams.algoParams.bfParams.initialCapacity = SIZE_MAX;
     fs->vectorOpts.vecSimParams.algoParams.bfParams.blockSize = 0;
     fs->vectorOpts.vecSimParams.algoParams.bfParams.multi = multi;
     result = parseVectorField_flat(fs, &fs->vectorOpts.vecSimParams, ac, status);
+    // The disk FLAT index stores FP32, FP16 and FP64 vectors, single or multi-value. It takes no
+    // COMPRESSION or RERANK, which parseVectorField_flat already rejects as unknown FLAT parameters.
+    if (result && isSpecOnDiskForValidation(sp)) {
+      result = parseVectorField_validate_disk_flat(&fs->vectorOpts.vecSimParams.algoParams.bfParams,
+                                                   status);
+    }
   } else if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_HNSW)) {
     fs->vectorOpts.vecSimParams.algo = VecSimAlgo_TIERED;
     TieredIndexParams *tieredParams = &fs->vectorOpts.vecSimParams.algoParams.tieredParams;
@@ -1732,10 +1743,21 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
   if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
     return 1;
   }
-
-  const VecSimParams *primary =
-      fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
-  if (primary->algoParams.hnswParams.type != VecSimType_FLOAT64) {
+  // The element type is in the primary HNSW index of a tiered field, and in the parameters of a
+  // FLAT field, which are not tiered.
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  VecSimType type;
+  switch (params->algo) {
+    case VecSimAlgo_TIERED:
+      type = params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.type;
+      break;
+    case VecSimAlgo_BF:
+      type = params->algoParams.bfParams.type;
+      break;
+    default:
+      return 1;
+  }
+  if (type != VecSimType_FLOAT64) {
     return 1;
   }
 
@@ -3436,12 +3458,13 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
 
 // Point a disk-backed vector field's diskCtx at the open sp->diskSpec.
 static void IndexSpec_PopulateVectorDiskParams(IndexSpec *sp, FieldSpec *fs) {
-  // Only HNSW indexes support disk mode (tiered with HNSW primary)
-  VecSimParams *params = &fs->vectorOpts.vecSimParams;
-  RS_ASSERT(params->algo == VecSimAlgo_TIERED);
-
-  VecSimParams *primaryParams = params->algoParams.tieredParams.primaryIndexParams;
-  RS_ASSERT(primaryParams && primaryParams->algo == VecSimAlgo_HNSWLIB);
+  // Disk mode supports FLAT, and HNSW as a tiered index with an HNSW primary.
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  RS_ASSERT(params->algo == VecSimAlgo_BF || params->algo == VecSimAlgo_TIERED);
+  if (params->algo == VecSimAlgo_TIERED) {
+    const VecSimParams *primaryParams = params->algoParams.tieredParams.primaryIndexParams;
+    RS_ASSERT(primaryParams && primaryParams->algo == VecSimAlgo_HNSWLIB);
+  }
 
   size_t nameLen;
   const char *namePtr = HiddenString_GetUnsafe(fs->fieldName, &nameLen);

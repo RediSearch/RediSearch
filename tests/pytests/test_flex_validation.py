@@ -1300,3 +1300,167 @@ def test_ram_float64_ignores_disk_admission(env):
     env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
     env.expect('FT.CREATE', 'ram_fp64', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
                'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_flat_create_validation(env):
+    """FLAT is accepted on a disk index for FP32 and FP16, and for FP64 once it is enabled."""
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    for data_type in ('FLOAT32', 'FLOAT16', 'FLOAT64'):
+        for metric in ('L2', 'IP', 'COSINE'):
+            params = ['TYPE', data_type, 'DIM', 4, 'DISTANCE_METRIC', metric]
+            env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                       'v', 'VECTOR', 'FLAT', len(params), *params).ok()
+            env.expect('FT.DROPINDEX', 'flat').ok()
+
+    base = ['DIM', 4, 'DISTANCE_METRIC', 'L2']
+    for data_type in ('BFLOAT16', 'INT8', 'UINT8'):
+        params = ['TYPE', data_type, *base]
+        env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
+                       'Disk FLAT index does not support')
+    # FLAT has no RERANK and no COMPRESSION; the disk gate must not add either.
+    for extra in (['RERANK', 'TRUE'], ['COMPRESSION', 'SQ8']):
+        params = ['TYPE', 'FLOAT32', *base, *extra]
+        env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'FLAT', len(params), *params).error()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(False)
+def test_ram_flat_create_is_unchanged(env):
+    """Without Flex, FLAT keeps accepting every element type."""
+    for data_type in ('FLOAT32', 'FLOAT64', 'FLOAT16'):
+        params = ['TYPE', data_type, 'DIM', 4, 'DISTANCE_METRIC', 'L2']
+        env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'FLAT', len(params), *params).ok()
+        env.expect('FT.DROPINDEX', 'flat').ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True, module_args='WORKERS 2')
+def test_flex_disk_flat_vector_search_rejects_nonblocking_contexts(env):
+    """KNN, RANGE and hybrid searches on a disk FLAT field, with and without NOCONTENT, are rejected
+    from MULTI/EXEC and Lua, and run on a worker from an ordinary client."""
+    params = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT',
+               'v', 'VECTOR', 'FLAT', len(params), *params).ok()
+    blob = create_np_array_typed([1.0, 0.0], 'FLOAT32').tobytes()
+    env.expect('HSET', 'doc:1', 't', 'hello', 'v', blob).equal(2)
+
+    queries = {
+        'knn': '*=>[KNN 1 @v $b]',
+        'range': '@v:[VECTOR_RANGE 10 $b]',
+        'hybrid': '(@t:hello)=>[KNN 1 @v $b HYBRID_POLICY BATCHES]',
+    }
+    error = ('SEARCH_FLEX_UNSUPPORTED_ARGUMENT FT.SEARCH on a disk FLAT vector field in a context '
+             'that cannot block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: '
+             'disk FLAT vector queries need worker execution')
+    option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
+    previous = env.cmd('CONFIG', 'GET', option)[1]
+    try:
+        env.expect('CONFIG', 'SET', option, 'yes').ok()
+        for name, query in queries.items():
+            for nocontent in (["RETURN", 1, "t"], ["NOCONTENT"]):
+                command = ['FT.SEARCH', 'idx', query, *nocontent, 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+                label = f'{name} {nocontent}'
+                # An ordinary client runs on a worker.
+                env.assertEqual(env.cmd(*command)[0], 1, message=label)
+                with env.getConnection().pipeline(transaction=True) as pipeline:
+                    pipeline.execute_command(*command)
+                    responses = pipeline.execute(raise_on_error=False)
+                env.assertEqual(len(responses), 1, message=label)
+                env.assertContains(error, str(responses[0]), message=label)
+                env.expect('EVAL', 'return redis.call(unpack(ARGV))', 0, *command) \
+                    .error().contains(error)
+    finally:
+        env.expect('CONFIG', 'SET', option, previous).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True, module_args='WORKERS 2')
+def test_flex_disk_hnsw_vector_search_still_runs_in_nonblocking_contexts(env):
+    """The FLAT rejection must not catch HNSW: a NOCONTENT KNN still runs inline."""
+    params = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2', 'M', 16,
+              'EF_CONSTRUCTION', 100, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', len(params), *params).ok()
+    blob = create_np_array_typed([1.0, 0.0], 'FLOAT32').tobytes()
+    env.expect('HSET', 'doc:1', 'v', blob).equal(1)
+    command = ['FT.SEARCH', 'idx', '*=>[KNN 1 @v $b]', 'NOCONTENT', 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+    option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
+    previous = env.cmd('CONFIG', 'GET', option)[1]
+    try:
+        env.expect('CONFIG', 'SET', option, 'yes').ok()
+        with env.getConnection().pipeline(transaction=True) as pipeline:
+            pipeline.execute_command(*command)
+            responses = pipeline.execute(raise_on_error=False)
+        env.assertEqual(responses[0][0], 1)
+    finally:
+        env.expect('CONFIG', 'SET', option, previous).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_flat_float64_admission_gate(env):
+    """A disk FLAT FLOAT64 field follows the disk FLOAT64 config like HNSW: rejected while it is
+    off, accepted once it is on. FLOAT32 is unaffected."""
+    base = ['DIM', 4, 'DISTANCE_METRIC', 'L2']
+    fp32 = ['TYPE', 'FLOAT32', *base]
+    fp64 = ['TYPE', 'FLOAT64', *base]
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+    env.expect('FT.CREATE', 'flat32', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'FLAT', len(fp32), *fp32).ok()
+    env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'FLAT', len(fp64), *fp64).error().contains('Disk FLOAT64 is disabled')
+    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'FLAT', len(fp64), *fp64).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_flex_disk_flat_accepts_multi_value_vectors(env):
+    """A disk FLAT field accepts a multi-value JSONPath, like disk HNSW."""
+    params = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    env.expect('FT.CREATE', 'multi', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vecs[*]', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params).ok()
+    env.expect('FT.CREATE', 'single', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vec', 'AS', 'vec', 'VECTOR', 'FLAT', len(params), *params).ok()
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True, module_args='WORKERS 2')
+def test_flex_disk_flat_rejection_targets_only_flat_vector_nodes(env):
+    """The inline rejection follows the vector field the query searches, wherever it sits in the
+    query tree: it rejects a FLAT search nested in a union, and lets text-only searches and searches
+    of an HNSW field in the same index run inline."""
+    flat = ['TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    hnsw = [*flat, 'M', 16, 'EF_CONSTRUCTION', 100, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT',
+               'flatv', 'VECTOR', 'FLAT', len(flat), *flat,
+               'hnswv', 'VECTOR', 'HNSW', len(hnsw), *hnsw).ok()
+    blob = create_np_array_typed([1.0, 0.0], 'FLOAT32').tobytes()
+    env.expect('HSET', 'doc:1', 't', 'hello', 'flatv', blob, 'hnswv', blob).equal(3)
+
+    option = 'search-_fallback-to-main-thread-when-block-client-unavailable'
+    previous = env.cmd('CONFIG', 'GET', option)[1]
+
+    def run_in_multi(query):
+        command = ['FT.SEARCH', 'idx', query, 'NOCONTENT', 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+        with env.getConnection().pipeline(transaction=True) as pipeline:
+            pipeline.execute_command(*command)
+            return pipeline.execute(raise_on_error=False)[0]
+
+    try:
+        env.expect('CONFIG', 'SET', option, 'yes').ok()
+        rejected = ['@t:hello | @flatv:[VECTOR_RANGE 10 $b]',
+                    '@t:hello @flatv:[VECTOR_RANGE 10 $b]']
+        for query in rejected:
+            env.assertContains('disk FLAT vector queries need worker execution',
+                               str(run_in_multi(query)), message=query)
+        for query in ['@t:hello', '*=>[KNN 1 @hnswv $b]', '@t:hello | @hnswv:[VECTOR_RANGE 10 $b]']:
+            result = run_in_multi(query)
+            env.assertEqual(result[0], 1, message=f'{query}: {result}')
+    finally:
+        env.expect('CONFIG', 'SET', option, previous).ok()
