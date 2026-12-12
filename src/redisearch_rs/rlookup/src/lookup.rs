@@ -32,6 +32,7 @@ use std::{
     ptr::NonNull,
 };
 
+pub use all_values::is_all_values_request;
 pub use key::{GET_KEY_FLAGS, RLookupKey, RLookupKeyFlag, RLookupKeyFlags, TRANSIENT_FLAGS};
 pub use key_list::{Cursor, CursorMut, Iter, IterMut};
 
@@ -49,6 +50,13 @@ pub enum RLookupOption {
     /// later calls to GetKey in read mode to create a key (from the schema) even if it is not sortable
     #[cheadergen(rename = "RLOOKUP_OPT_ALLLOADED")]
     AllLoaded = 0x02,
+
+    /// Lets [`RLookup::get_key_all_values`] hand out all-values keys that the
+    /// shards load. Set on an FT.AGGREGATE coordinator's lookup, which has no
+    /// documents, when the coordinator runs the GROUPBY rather than merging the
+    /// shards' groups.
+    #[cheadergen(rename = "RLOOKUP_OPT_ALLVALUESFROMSHARDS")]
+    AllValuesFromShards = 0x04,
 }
 
 /// Helper type to represent a set of [`RLookupOption`]s.
