@@ -1802,8 +1802,8 @@ TEST_F(DiskSlotTrimTest, BackendClearedReplacementIdUsesFreshDocumentAccountingA
   RedisModule_CloseKey(key);
   ASSERT_EQ(DocIdMeta_Set(RSDummyContext, doc.docKey, spec->specId, 42, DOCID_META_DOCLEN_UNKNOWN),
             REDISMODULE_OK);
-  QueryError error = QueryError_Default();
-  auto *ctx = NewAddDocumentCtx(spec, &doc, &error);
+  doc.fields[0].schemaIndex = spec->fields[0].index;
+  auto *ctx = NewAddDocumentCtx(spec, &doc);
   ASSERT_NE(ctx, nullptr);
   ctx->stateFlags |= ACTX_F_NOFREEDOC;
   ctx->fdatas[0].vector = reinterpret_cast<const char *>(vector);

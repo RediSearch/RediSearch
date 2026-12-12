@@ -14,6 +14,22 @@ def validate_spec_invidx_info(env, expected_reply, msg, depth=0):
 
     return dict_debug_output
 
+def test_update_hash_with_sparse_schema_and_aliases(env):
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA',
+               'missing', 'TEXT', 'value', 'AS', 'price', 'NUMERIC',
+               'optional', 'TAG', 'value', 'AS', 'label', 'TAG').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc', 'value', '10', 'optional', 'present')
+    env.expect('FT.SEARCH', 'idx', '@price:[10 10] @label:{10} @optional:{present}',
+               'NOCONTENT', 'DIALECT', 2).equal([1, 'doc'])
+
+    conn.execute_command('HDEL', 'doc', 'optional')
+    conn.execute_command('HSET', 'doc', 'value', '20')
+    env.expect('FT.SEARCH', 'idx', '@price:[20 20] @label:{20}',
+               'NOCONTENT', 'DIALECT', 2).equal([1, 'doc'])
+    env.expect('FT.SEARCH', 'idx', '@label:{10}', 'NOCONTENT', 'DIALECT', 2).equal([0])
+
+
 def test_lazy_index_creation(env):
     env = Env(moduleArgs='DEFAULT_DIALECT 2')
 

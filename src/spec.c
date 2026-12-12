@@ -4259,12 +4259,11 @@ static void AddDocumentCtx_MarkForRelabel(RSAddDocumentCtx *aCtx, const IndexSpe
 
   const Document *doc = aCtx->doc;
   for (size_t ii = 0; ii < doc->numFields; ++ii) {
-    const FieldSpec *fs = aCtx->fspecs + ii;
+    const FieldSpec *fs = &aCtx->spec->fields[doc->fields[ii].schemaIndex];
     const FieldType as = doc->fields[ii].indexAs;
     const bool alterGeometry =
         (as & INDEXFLD_T_GEOMETRY) && alterAddedFieldsStart != RS_INVALID_FIELD_INDEX;
-    if (!fs->fieldName || !FieldSpec_IsIndexable(fs) ||
-        !((as & INDEXFLD_T_VECTOR) || alterGeometry)) {
+    if (!FieldSpec_IsIndexable(fs) || !((as & INDEXFLD_T_VECTOR) || alterGeometry)) {
       continue;
     }
     ChangedFieldInd mark = ChangedFieldInd_Unverified;
@@ -4346,7 +4345,7 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
   IndexSpec_LockWrite(sctx.spec);
   IndexSpec_IncrActiveWrites(spec);
 
-  RSAddDocumentCtx *aCtx = NewAddDocumentCtx(spec, &doc, &status);
+  RSAddDocumentCtx *aCtx = NewAddDocumentCtx(spec, &doc);
   aCtx->stateFlags |= ACTX_F_NOFREEDOC;
   // Reuse the caller's open key handle for the DocIdMeta update, if provided.
   aCtx->disk.openKey = openKey;
