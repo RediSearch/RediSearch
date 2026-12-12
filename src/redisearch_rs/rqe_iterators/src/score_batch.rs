@@ -12,6 +12,8 @@
 
 use rqe_core::DocId;
 
+#[cfg(doc)]
+use crate::RQEIterator;
 use crate::RQEIteratorError;
 
 /// A forward iterator over a single batch of `(doc_id, score)` pairs.
@@ -28,8 +30,9 @@ pub trait ScoreBatch {
 
     /// Skip forward to the first pair whose `doc_id >= target`.
     ///
-    /// `target` must be past the last yielded doc id, as with every iterator's
-    /// `skip_to`. Returns `Ok(None)` if no such pair exists in this batch.
+    /// `target` must be past the last yielded doc id, as with
+    /// [`RQEIterator::skip_to`]. Returns `Ok(None)` if no such pair exists in
+    /// this batch.
     fn skip_to(&mut self, target: DocId) -> Result<Option<(DocId, f64)>, RQEIteratorError>;
 }
 

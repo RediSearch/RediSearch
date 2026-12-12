@@ -71,12 +71,13 @@ pub trait DiskNumericRanges<'index> {
     /// a top-k slot.
     fn has_multivalued_docs(&self) -> bool;
 
-    /// Open a reader over the entries of `ranges` that the filter admits.
+    /// Open a [`ScoreBatch`] over the entries of `ranges` that the filter
+    /// admits.
     ///
     /// `ranges` is a consecutive run of one [`find`](Self::find) result, as
     /// windowed by the optimizer. The batch yields each document at most
-    /// once, scored by its best value among those entries, where the filter's
-    /// `ascending` flag decides which value is best.
+    /// once, in doc-id order, scored by its best value among those entries,
+    /// where the filter's `ascending` flag decides which value is best.
     fn open(
         &mut self,
         ranges: &[DiskNumericRange],
