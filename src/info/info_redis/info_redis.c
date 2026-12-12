@@ -26,6 +26,7 @@
 #include "query_request.h"
 #include "info/info_redis/threads/main_thread.h"
 #include "search_disk.h"
+#include "disk_asm_import_rebuild.h"
 #include "spec.h"
 #include "indexes.h"
 #include "indexes_scanner.h"
@@ -159,6 +160,9 @@ void RS_moduleInfoFunc(RedisModuleInfoCtx *ctx, int for_crash_report) {
         .vector_ram = total_info.disk_vector_ram,
     };
     SearchDisk_OutputInfoMetrics(ctx, &totals);
+  }
+  if (SearchDisk_IsEnabled() && RedisModule_InfoAddSection(ctx, "disk_asm_import") == REDISMODULE_OK) {
+    DiskASM_ImportRebuild_AddInfo(ctx);
   }
 
   // Active operations
