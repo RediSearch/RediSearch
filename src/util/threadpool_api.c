@@ -9,6 +9,9 @@
 
 #include "threadpool_api.h"
 
+#ifdef ENABLE_ASSERT
+#include "debug_commands.h"
+#endif
 #include "rmalloc.h"
 #include "spec.h"
 #include "redismodule.h"
@@ -16,6 +19,9 @@
 #include "util/references.h"
 
 static void ThreadPoolAPI_Execute(void *ctx) {
+#ifdef ENABLE_ASSERT
+  SyncPoint_Wait("BeforeVectorIndexJob");
+#endif
   ThreadPoolAPI_AsyncIndexJob *job = ctx;
   StrongRef spec_ref = IndexSpecRef_Promote(job->spec_ref);
 

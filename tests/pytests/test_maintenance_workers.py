@@ -508,13 +508,29 @@ def test_shrink_while_paused_is_deferred():
     # must neither wait on the paused pool nor shrink it.
     env.expect(debug_cmd(), 'WORKERS', 'PAUSE').ok()
     env.expect('DEBUG', 'RELOAD').ok()
-    env.assertGreater(_pending(_stats(env)), 0)
+    env.assertGreater(_pending(_stats(env)), 4)
     env.assertEqual(getWorkersThpoolNumThreads(env), 4)
-    # On resume, all of the load's workers drain the rebuild before the pool shrinks to the floor.
-    pipe = getConnectionByEnv(env).pipeline(transaction=True)
-    pipe.execute_command(debug_cmd(), 'WORKERS', 'RESUME')
-    pipe.execute_command(debug_cmd(), 'WORKERS', 'N_THREADS')
-    env.assertEqual(pipe.execute(), ['OK', 4])
+    if isEnableAssertEnabled(env):
+        # Park each worker on its first vector job so more rebuild work stays queued through RESUME.
+        point = 'BeforeVectorIndexJob'
+        env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', point).ok()
+        try:
+            pipe = getConnectionByEnv(env).pipeline(transaction=True)
+            pipe.execute_command(debug_cmd(), 'WORKERS', 'RESUME')
+            pipe.execute_command(debug_cmd(), 'WORKERS', 'N_THREADS')
+            pipe.execute_command(debug_cmd(), 'WORKERS', 'STATS')
+            resumed, n_threads, stats = pipe.execute()
+            env.assertEqual(resumed, 'OK')
+            env.assertEqual(n_threads, 4)
+            stats = to_dict(stats)
+            env.assertGreater(_pending(stats), 0, message=stats)
+            wait_for_condition(
+                lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', point) == 4, {}),
+                'All four workers should reach their first vector rebuild job', timeout=5)
+        finally:
+            env.expect(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point).ok()
+    else:
+        env.expect(debug_cmd(), 'WORKERS', 'RESUME').ok()
     _wait_for_pool_size(env, 1)
     _converge(env, len(docs))
     _assert_query_results(env, docs, {})
