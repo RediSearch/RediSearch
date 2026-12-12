@@ -7,6 +7,9 @@
 
 import redis
 import random
+import socketserver
+import ssl
+import subprocess
 import time
 import unittest
 from common import *
@@ -4839,6 +4842,108 @@ def test_with_tls():
               tlsPassphrase=passphrase)
 
     common_with_auth(env)
+
+@skip(cluster=False)
+def test_coordinator_tls_expected_peer_name():
+    """Check peer-name matching and rejection before AUTH, including reconnects."""
+    def create_certificates(directory):
+        def openssl(*args):
+            subprocess.run(['openssl', *args], cwd=directory, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                '-subj', '/CN=Test CA', '-keyout', 'ca.key', '-out', 'ca.crt')
+        openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=cluster.test',
+                '-keyout', 'redis.key', '-out', 'redis.csr')
+        with open(os.path.join(directory, 'extensions'), 'w') as extensions:
+            extensions.write('subjectAltName=DNS:cluster.test\n')
+        openssl('x509', '-req', '-in', 'redis.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
+                '-CAcreateserial', '-days', '1', '-extfile', 'extensions', '-out', 'redis.crt')
+        return [os.path.join(directory, name) for name in ('redis.crt', 'redis.key', 'ca.crt')]
+
+
+    @contextmanager
+    def tls_peer(cert, key):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        outcomes = []
+        changed = threading.Condition()
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                outcome = 'no AUTH'
+                self.request.settimeout(5)
+                try:
+                    with context.wrap_socket(self.request, server_side=True) as connection:
+                        with connection.makefile('rb') as stream:
+                            # Read only the command name; never retain or report credentials.
+                            if stream.readline().startswith(b'*'):
+                                length = stream.readline()
+                                if length.startswith(b'$'):
+                                    command = stream.read(int(length[1:]))
+                                    outcome = 'AUTH' if command.upper() == b'AUTH' else 'other command'
+                except ssl.SSLError:
+                    outcome = 'TLS rejected'
+                except OSError:
+                    outcome = 'connection error'
+                finally:
+                    with changed:
+                        outcomes.append(outcome)
+                        changed.notify_all()
+
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        with Server(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                yield server.server_address[1], outcomes, changed
+            finally:
+                server.shutdown()
+                thread.join()
+
+    with tempfile.TemporaryDirectory() as directory:
+        cert, key, ca = create_certificates(directory)
+        env = Env(useTLS=True, tlsCertFile=cert, tlsKeyFile=key, tlsCaCertFile=ca,
+                  moduleArgs='CONN_PER_SHARD 1')
+        try:
+            if not env.cmd('CONFIG', 'GET', 'tls-expected-peer-name'):
+                env.skip()
+            for shard in range(1, env.shardsCount + 1):
+                connection = env.getConnection(shard)
+                verify_shard_init(connection)
+                connection.execute_command('CONFIG', 'SET', 'tls-expected-peer-name', 'cluster.test')
+            for shard in range(1, env.shardsCount + 1):
+                env.getConnection(shard).execute_command('CLIENT', 'KILL', 'TYPE', 'normal', 'SKIPME', 'yes')
+            verify_shard_init(env.getConnection())
+            for shard in range(1, env.shardsCount + 1):
+                connection = env.getConnection(shard)
+                connection.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+                connection.execute_command('_FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT')
+            env.expect('FT.SEARCH', 'idx', '*').equal([0])
+            env.expect(debug_cmd(), 'PAUSE_TOPOLOGY_UPDATER').ok()
+            env.expect(config_cmd(), 'SET', 'TOPOLOGY_VALIDATION_TIMEOUT', 1).ok()
+
+            for names, expected in [('', 'AUTH'), ('cluster.test', 'AUTH'),
+                                    ('other.test  cluster.test', 'AUTH'),
+                                    ('  other.test  cluster.test  ', 'AUTH'),
+                                    ('other.test', 'TLS rejected')]:
+                env.expect('CONFIG', 'SET', 'tls-expected-peer-name', names).ok()
+                with tls_peer(cert, key) as (port, outcomes, changed):
+                    connection = env.getConnection()
+                    connection.execute_command('DEBUG', 'MARK-INTERNAL-CLIENT')
+                    connection.execute_command(
+                        'SEARCH.CLUSTERSET', 'MYID', '1', 'RANGES', '1',
+                        'SHARD', '1', 'SLOTRANGE', '0', '16383',
+                        'ADDR', f'127.0.0.1:{port}', 'MASTER')
+                    # One connection per shard: closing each accepted connection also tests reconnects.
+                    with changed:
+                        env.assertTrue(changed.wait_for(lambda: len(outcomes) >= 2, timeout=15),
+                                       message=f'No repeated TLS attempts for {names!r}: {outcomes}')
+                        env.assertEqual(set(outcomes), {expected}, message=f'policy={names!r}')
+        finally:
+            env.stop()
 
 # TODO: enable macos+san once https://redislabs.atlassian.net/browse/RED-176581 is fixed
 @skip(cluster=False, macos=True, asan=True)
