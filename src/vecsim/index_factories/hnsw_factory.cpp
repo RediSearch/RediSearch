@@ -15,10 +15,13 @@
 #include "vecsim/types/bfloat16.h"
 #include "vecsim/types/float16.h"
 #include "vecsim/types/sq4.h"
+#include "vecsim/types/sq8_fp64.h"
 #include "vecsim/quantization/turboquant_components.h"
 
+#include <climits>
 #include <cmath>
 #include <type_traits>
+#include <utility>
 
 using bfloat16 = vecsim_types::bfloat16;
 using float16 = vecsim_types::float16;
@@ -339,6 +342,38 @@ size_t EstimateElementSize(const HNSWParams *params, bool with_mean) {
      * (vecsim_stl::vector) Those edges' memory *is omitted completely* from this estimation.
      */
     return size_meta_data + size_total_data_per_element;
+}
+
+// Sizes FLOAT64 as sq8_fp64 and every other type as SQ8. The Enterprise backend may store SQ4,
+// which this over-estimates; FT.CREATE cannot request SQ4 on disk.
+static size_t EstimateDiskStoredDataSize(const HNSWParams *params, bool with_mean) {
+    const bool is_l2 = params->metric == VecSimMetric_L2;
+    if (params->type == VecSimType_FLOAT64) {
+        return is_l2 ? vecsim_types::sq8_fp64::storage_bytes_count<VecSimMetric_L2>(params->dim)
+                     : vecsim_types::sq8_fp64::storage_bytes_count<VecSimMetric_IP>(params->dim);
+    }
+
+    return is_l2 ? GetQuantizedStoredDataSize<VecSimMetric_L2>(params->dim, with_mean)
+                 : GetQuantizedStoredDataSize<VecSimMetric_IP>(params->dim, with_mean);
+}
+
+// One bucket pointer, one node (link pointer and value) and, for multi-value, the ids array.
+static size_t EstimateDiskLabelMapEntrySize(bool multi) {
+    const size_t allocation_overhead = VecSimAllocator::getAllocationOverheadSize();
+    const size_t bucket_and_link = sizeof(void *) + sizeof(void *);
+    if (multi) {
+        return bucket_and_link + sizeof(std::pair<const labelType, vecsim_stl::vector<idType>>) +
+               allocation_overhead + sizeof(idType) + allocation_overhead;
+    }
+
+    return bucket_and_link + sizeof(std::pair<const labelType, idType>) + allocation_overhead;
+}
+
+size_t EstimateDiskBackendElementSize(const HNSWParams *params, bool with_mean) {
+    const size_t metadata_bytes = (kDiskElementMetadataBits + CHAR_BIT - 1) / CHAR_BIT;
+
+    return EstimateDiskStoredDataSize(params, with_mean) + metadata_bytes +
+           sizeof(vecsim_stl::one_byte_mutex) + EstimateDiskLabelMapEntrySize(params->multi);
 }
 
 #ifdef BUILD_TESTS

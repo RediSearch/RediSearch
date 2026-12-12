@@ -55,6 +55,7 @@ extern RedisSearchDiskAPI *disk;
 #include <chrono>
 #include <iostream>
 #include <string>
+#include <cstdarg>
 
 class IndexTest : public ::testing::Test {};
 
@@ -1383,6 +1384,51 @@ struct SimulateInFlexGuard {
   }
 };
 
+// Restores RSGlobalConfig.vssMaxResize (the block memory limit, in bytes) on scope exit.
+struct RestoreVssMaxResizeGuard {
+  unsigned prev = RSGlobalConfig.vssMaxResize;
+  RestoreVssMaxResizeGuard() = default;
+  RestoreVssMaxResizeGuard(const RestoreVssMaxResizeGuard &) = delete;
+  RestoreVssMaxResizeGuard &operator=(const RestoreVssMaxResizeGuard &) = delete;
+  ~RestoreVssMaxResizeGuard();
+};
+
+RestoreVssMaxResizeGuard::~RestoreVssMaxResizeGuard() {
+  RSGlobalConfig.vssMaxResize = prev;
+}
+
+// Keeps the last RedisModule_Log message and restores the logger on scope exit.
+struct CaptureLogGuard {
+  using LogFn = void (*)(RedisModuleCtx *, const char *, const char *, ...);
+  static std::string last;
+  LogFn prev = RedisModule_Log;
+  CaptureLogGuard();
+  CaptureLogGuard(const CaptureLogGuard &) = delete;
+  CaptureLogGuard &operator=(const CaptureLogGuard &) = delete;
+  ~CaptureLogGuard();
+  static void capture(RedisModuleCtx *, const char *, const char *fmt, ...)
+      __attribute__((format(printf, 3, 4)));
+};
+
+std::string CaptureLogGuard::last;
+
+CaptureLogGuard::CaptureLogGuard() {
+  RedisModule_Log = capture;
+}
+
+CaptureLogGuard::~CaptureLogGuard() {
+  RedisModule_Log = prev;
+}
+
+void CaptureLogGuard::capture(RedisModuleCtx *, const char *, const char *fmt, ...) {
+  std::array<char, BUFSIZ> buffer;
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buffer.data(), buffer.size(), fmt, args);
+  va_end(args);
+  last = buffer.data();
+}
+
 // Consumes the parsed spec's StrongRef on scope exit (via
 // Indexes_RemoveSpecFromGlobals), so the spec/prefix globals are cleaned up even
 // if an ASSERT_* aborts the test body. The StrongRef_Get check skips removal
@@ -1690,6 +1736,104 @@ TEST_F(IndexTest, testDiskHnswAcceptsFloat64) {
   ASSERT_EQ(prim->algo, VecSimAlgo_HNSWLIB);
   ASSERT_EQ(prim->algoParams.hnswParams.type, VecSimType_FLOAT64);
   ASSERT_EQ(f->vectorOpts.expBlobSize, dim * 8);
+}
+
+// Parses a one-field FLOAT32 L2 HNSW schema; RERANK is disk-only.
+static StrongRef parseHnswBlockSizeSchema(size_t dim, bool onDisk, QueryError *err) {
+  const std::string dimStr = std::to_string(dim);
+  std::vector<const char *> args = {"ON",   "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR",
+                                    "HNSW", nullptr};
+  const size_t countIdx = args.size() - 1;
+  args.insert(args.end(), {"TYPE", "FLOAT32", "DIM", dimStr.c_str(), "DISTANCE_METRIC", "L2", "M",
+                           "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10"});
+  if (onDisk) {
+    args.insert(args.end(), {"RERANK", "TRUE"});
+  }
+  const std::string count = std::to_string(args.size() - countIdx - 1);
+  args[countIdx] = count.c_str();
+  return IndexSpec_ParseC(nullptr, "idx_block_size", args.data(), args.size(), err);
+}
+
+static const VecSimParams *primaryParams(const VecSimParams &params) {
+  return params.algo == VecSimAlgo_TIERED ? params.algoParams.tieredParams.primaryIndexParams
+                                          : &params;
+}
+
+TEST_F(IndexTest, testDiskHnswBlockSizeUsesDiskEstimate) {
+  RestoreVssMaxResizeGuard restoreLimit;
+  constexpr unsigned limitBytes = 1024;
+  const size_t dim = 4;
+  RSGlobalConfig.vssMaxResize = limitBytes;
+
+  {
+    SimulateInFlexGuard flexGuard;
+    QueryError err = QueryError_Default();
+    const StrongRef ref = parseHnswBlockSizeSchema(dim, true, &err);
+    SpecCleanupGuard cleanup(ref);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    const auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    const VecSimParams &params = spec->fields[0].vectorOpts.vecSimParams;
+    const VecSimParams *primary = primaryParams(params);
+    const size_t blockSize = primary->algoParams.hnswParams.blockSize;
+
+    EXPECT_EQ(blockSize, limitBytes / VecSimIndex_EstimateDiskResizeElementSize(&params));
+    EXPECT_NE(blockSize, limitBytes / VecSimIndex_EstimateElementSize(primary));
+    EXPECT_LT(blockSize, DEFAULT_BLOCK_SIZE);
+  }
+  {
+    QueryError err = QueryError_Default();
+    const StrongRef ref = parseHnswBlockSizeSchema(dim, false, &err);
+    SpecCleanupGuard cleanup(ref);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    const auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    const VecSimParams *primary = primaryParams(spec->fields[0].vectorOpts.vecSimParams);
+
+    EXPECT_EQ(primary->algoParams.hnswParams.blockSize,
+              limitBytes / VecSimIndex_EstimateElementSize(primary));
+  }
+}
+
+TEST_F(IndexTest, testDiskHnswLogShowsBackendAndResizeBytes) {
+  RestoreVssMaxResizeGuard restoreLimit;
+  CaptureLogGuard logGuard;
+  const size_t dim = 768;
+  RSGlobalConfig.vssMaxResize = DEFAULT_BLOCK_SIZE * dim * sizeof(float);
+
+  {
+    SimulateInFlexGuard flexGuard;
+    QueryError err = QueryError_Default();
+    const StrongRef ref = parseHnswBlockSizeSchema(dim, true, &err);
+    SpecCleanupGuard cleanup(ref);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    const auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    const VecSimParams &params = spec->fields[0].vectorOpts.vecSimParams;
+    const size_t backend = VecSimIndex_EstimateDiskBackendElementSize(&params);
+    const size_t resize = VecSimIndex_EstimateDiskResizeElementSize(&params);
+    const size_t blockSize = primaryParams(params)->algoParams.hnswParams.blockSize;
+
+    ASSERT_LT(backend, resize);
+    EXPECT_EQ(CaptureLogGuard::last,
+              "Creating vector index of type HNSW. RAM for a block of " +
+                  std::to_string(blockSize) + " vectors: " + std::to_string(blockSize * resize) +
+                  "B (disk backend: " + std::to_string(backend) +
+                  "B per vector, shared resize budget: " + std::to_string(resize) +
+                  "B per vector)");
+  }
+  {
+    QueryError err = QueryError_Default();
+    const StrongRef ref = parseHnswBlockSizeSchema(dim, false, &err);
+    SpecCleanupGuard cleanup(ref);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    const auto *spec = static_cast<IndexSpec *>(StrongRef_Get(ref));
+    const VecSimParams *primary = primaryParams(spec->fields[0].vectorOpts.vecSimParams);
+    const size_t blockSize = primary->algoParams.hnswParams.blockSize;
+    const size_t blockBytes = VecSimIndex_EstimateInitialSize(primary) +
+                              VecSimIndex_EstimateElementSize(primary) * blockSize;
+
+    EXPECT_EQ(CaptureLogGuard::last,
+              "Creating vector index of type HNSW. Required memory for a block of " +
+                  std::to_string(blockSize) + " vectors: " + std::to_string(blockBytes) + "B");
+  }
 }
 
 TEST_F(IndexTest, testDiskHnswForwardsOptionalSq8TrainingWithoutChangingSchema) {

@@ -653,7 +653,9 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
     estimateParams = params;
   }
   // BLOCK_SIZE is deprecated and not respected when set by user as of INDEX_VECSIM_SVS_VAMANA_VERSION.
-  size_t elementSize = VecSimIndex_EstimateElementSize(estimateParams);
+  const bool onDisk = SearchDisk_IsEnabledForValidation();
+  const size_t elementSize = onDisk ? VecSimIndex_EstimateDiskResizeElementSize(params)
+                                    : VecSimIndex_EstimateElementSize(estimateParams);
   // Calculating max block size (in # of vectors), according to memory limits
   size_t maxBlockSize = BLOCK_MEMORY_LIMIT / elementSize;
   hnswParams->blockSize = MIN(DEFAULT_BLOCK_SIZE, maxBlockSize);
@@ -663,6 +665,16 @@ static int parseVectorField_validate_hnsw(VecSimParams *params, QueryError *stat
                                   elementSize, BLOCK_MEMORY_LIMIT);
     return 0;
   }
+
+  if (onDisk) {
+    RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_NOTICE,
+                    "Creating vector index of type HNSW. RAM for a block of %zu vectors: %zuB "
+                    "(disk backend: %zuB per vector, shared resize budget: %zuB per vector)",
+                    hnswParams->blockSize, elementSize * hnswParams->blockSize,
+                    VecSimIndex_EstimateDiskBackendElementSize(params), elementSize);
+    return 1;
+  }
+
   size_t index_size_estimation = VecSimIndex_EstimateInitialSize(estimateParams);
   index_size_estimation += elementSize * hnswParams->blockSize;
 

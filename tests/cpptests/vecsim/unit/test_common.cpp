@@ -26,9 +26,12 @@
 #include "mock_thread_pool.h"
 #include "tests_utils.h"
 #include "vecsim/index_factories/tiered_factory.h"
+#include "vecsim/index_factories/brute_force_factory.h"
 #include "vecsim/spaces/spaces.h"
 #include "vecsim/types/bfloat16.h"
 #include "vecsim/types/float16.h"
+#include "vecsim/types/sq8.h"
+#include "vecsim/types/sq8_fp64.h"
 
 #include "timeout_guard.h"
 
@@ -1343,4 +1346,175 @@ TEST(UtilsTests, testMockThreadPool) {
     };
 
     EXPECT_EXIT(TestBody(), ::testing::ExitedWithCode(0), "Success");
+}
+
+namespace {
+
+constexpr size_t kDiskTestLargeDim = 768;
+constexpr size_t kDiskTestSmallDim = 4;
+constexpr size_t kDiskTestM = 16;
+constexpr size_t kDiskTestTrainingThreshold = 10;
+
+// Expectations of the disk backend terms; the map terms pin the libstdc++ node layout (flag bits
+// fit in one extra byte).
+constexpr size_t kExpectedMetadataBytes = sizeof(labelType) + sizeof(uint16_t) + 1;
+constexpr size_t kExpectedLockBytes = sizeof(vecsim_stl::one_byte_mutex);
+
+size_t ExpectedSingleMapBytes() {
+    return sizeof(void *) + sizeof(void *) + sizeof(std::pair<const labelType, idType>) +
+           VecSimAllocator::getAllocationOverheadSize();
+}
+
+size_t ExpectedMultiMapBytes() {
+    return sizeof(void *) + sizeof(void *) +
+           sizeof(std::pair<const labelType, vecsim_stl::vector<idType>>) +
+           VecSimAllocator::getAllocationOverheadSize() + sizeof(idType) +
+           VecSimAllocator::getAllocationOverheadSize();
+}
+
+HNSWParams DiskTestHnswParams(size_t dim, VecSimMetric metric, bool multi) {
+    return HNSWParams{
+        .type = VecSimType_FLOAT32, .dim = dim, .metric = metric, .multi = multi, .M = kDiskTestM};
+}
+
+// Tiered params over `primary`; the threshold is the disk QuantNormalizationSetSize.
+TieredIndexParams DiskTestTieredParams(VecSimParams &primary, size_t training_threshold) {
+    return TieredIndexParams{
+        .primaryIndexParams = &primary,
+        .specificParams = {TieredHNSWParams{.QuantNormalizationSetSize = training_threshold}}};
+}
+
+} // namespace
+
+TEST(DiskElementSizeEstimation, BackendSingle) {
+    const HNSWParams params = DiskTestHnswParams(kDiskTestLargeDim, VecSimMetric_Cosine, false);
+
+    const size_t stored =
+        vecsim_types::sq8::storage_bytes_count<VecSimMetric_IP>(kDiskTestLargeDim);
+    const size_t expected =
+        stored + kExpectedMetadataBytes + kExpectedLockBytes + ExpectedSingleMapBytes();
+
+    ASSERT_EQ(HNSWFactory::EstimateDiskBackendElementSize(&params, false), expected);
+    ASSERT_LT(expected, HNSWFactory::EstimateElementSize(&params));
+}
+
+TEST(DiskElementSizeEstimation, BackendMultiAddsIdsArray) {
+    const HNSWParams single = DiskTestHnswParams(kDiskTestLargeDim, VecSimMetric_L2, false);
+    const HNSWParams multi = DiskTestHnswParams(kDiskTestLargeDim, VecSimMetric_L2, true);
+
+    const size_t stored =
+        vecsim_types::sq8::storage_bytes_count<VecSimMetric_L2>(kDiskTestLargeDim);
+    const size_t expected_multi =
+        stored + kExpectedMetadataBytes + kExpectedLockBytes + ExpectedMultiMapBytes();
+
+    ASSERT_EQ(HNSWFactory::EstimateDiskBackendElementSize(&multi, false), expected_multi);
+    ASSERT_EQ(HNSWFactory::EstimateDiskBackendElementSize(&multi, false) -
+                  HNSWFactory::EstimateDiskBackendElementSize(&single, false),
+              ExpectedMultiMapBytes() - ExpectedSingleMapBytes());
+}
+
+TEST(DiskElementSizeEstimation, BackendMeanOnlyForInnerProduct) {
+    const HNSWParams ip = DiskTestHnswParams(kDiskTestSmallDim, VecSimMetric_IP, false);
+    const HNSWParams cosine = DiskTestHnswParams(kDiskTestSmallDim, VecSimMetric_Cosine, false);
+    const HNSWParams l2 = DiskTestHnswParams(kDiskTestSmallDim, VecSimMetric_L2, false);
+
+    ASSERT_EQ(HNSWFactory::EstimateDiskBackendElementSize(&ip, true),
+              HNSWFactory::EstimateDiskBackendElementSize(&ip, false) + sizeof(float));
+    ASSERT_EQ(HNSWFactory::EstimateDiskBackendElementSize(&cosine, true),
+              HNSWFactory::EstimateDiskBackendElementSize(&cosine, false) + sizeof(float));
+    ASSERT_EQ(HNSWFactory::EstimateDiskBackendElementSize(&l2, true),
+              HNSWFactory::EstimateDiskBackendElementSize(&l2, false));
+}
+
+TEST(DiskElementSizeEstimation, BackendFloat64UsesSq8Fp64) {
+    HNSWParams params = DiskTestHnswParams(kDiskTestLargeDim, VecSimMetric_IP, false);
+    params.type = VecSimType_FLOAT64;
+
+    const size_t stored =
+        vecsim_types::sq8_fp64::storage_bytes_count<VecSimMetric_IP>(kDiskTestLargeDim);
+    const size_t expected =
+        stored + kExpectedMetadataBytes + kExpectedLockBytes + ExpectedSingleMapBytes();
+
+    ASSERT_EQ(HNSWFactory::EstimateDiskBackendElementSize(&params, false), expected);
+    ASSERT_EQ(HNSWFactory::EstimateDiskBackendElementSize(&params, true), expected);
+}
+
+TEST(DiskElementSizeEstimation, TieredLargeDimFrontendWinsResize) {
+    VecSimParams primary =
+        CreateParams(DiskTestHnswParams(kDiskTestLargeDim, VecSimMetric_Cosine, false));
+    const VecSimParams params = CreateParams(DiskTestTieredParams(primary, 0));
+
+    const BFParams bf_params = {
+        .type = VecSimType_FLOAT32, .dim = kDiskTestLargeDim, .metric = VecSimMetric_Cosine};
+    const size_t backend = VecSimIndex_EstimateDiskBackendElementSize(&params);
+    const size_t resize = VecSimIndex_EstimateDiskResizeElementSize(&params);
+
+    ASSERT_EQ(resize, BruteForceFactory::EstimateElementSize(&bf_params));
+    ASSERT_EQ(backend,
+              HNSWFactory::EstimateDiskBackendElementSize(&primary.algoParams.hnswParams, false));
+    ASSERT_LT(backend, resize);
+}
+
+TEST(DiskElementSizeEstimation, TieredSmallDimBackendWinsResize) {
+    VecSimParams primary =
+        CreateParams(DiskTestHnswParams(kDiskTestSmallDim, VecSimMetric_L2, false));
+    const VecSimParams params = CreateParams(DiskTestTieredParams(primary, 0));
+
+    const BFParams bf_params = {
+        .type = VecSimType_FLOAT32, .dim = kDiskTestSmallDim, .metric = VecSimMetric_L2};
+    const size_t backend = VecSimIndex_EstimateDiskBackendElementSize(&params);
+
+    ASSERT_GT(backend, BruteForceFactory::EstimateElementSize(&bf_params));
+    ASSERT_EQ(VecSimIndex_EstimateDiskResizeElementSize(&params), backend);
+}
+
+TEST(DiskElementSizeEstimation, TieredTrainingAddsMeanSlot) {
+    HNSWParams hnsw_params = DiskTestHnswParams(kDiskTestSmallDim, VecSimMetric_Cosine, false);
+    hnsw_params.quantType = VecSimQuant_SQ8;
+    VecSimParams primary = CreateParams(hnsw_params);
+    const VecSimParams untrained = CreateParams(DiskTestTieredParams(primary, 0));
+    const VecSimParams trained =
+        CreateParams(DiskTestTieredParams(primary, kDiskTestTrainingThreshold));
+
+    ASSERT_EQ(VecSimIndex_EstimateDiskBackendElementSize(&trained),
+              VecSimIndex_EstimateDiskBackendElementSize(&untrained) + sizeof(float));
+
+    // Only SQ8 trains: with no quantization the threshold is ignored.
+    primary.algoParams.hnswParams.quantType = VecSimQuant_NONE;
+    ASSERT_EQ(VecSimIndex_EstimateDiskBackendElementSize(&trained),
+              VecSimIndex_EstimateDiskBackendElementSize(&untrained));
+}
+
+TEST(DiskElementSizeEstimation, QuantParamsDoNotTrain) {
+    const std::vector<float> mean(kDiskTestSmallDim);
+    HNSWParams hnsw_params = DiskTestHnswParams(kDiskTestSmallDim, VecSimMetric_IP, false);
+    hnsw_params.quantType = VecSimQuant_SQ8;
+    hnsw_params.quantParams = mean.data();
+    VecSimParams primary = CreateParams(hnsw_params);
+    const VecSimParams params = CreateParams(DiskTestTieredParams(primary, 0));
+
+    ASSERT_EQ(VecSimIndex_EstimateDiskBackendElementSize(&params),
+              HNSWFactory::EstimateDiskBackendElementSize(&hnsw_params, false));
+}
+
+TEST(DiskElementSizeEstimation, PlainHnswBackendEqualsResize) {
+    const VecSimParams params =
+        CreateParams(DiskTestHnswParams(kDiskTestLargeDim, VecSimMetric_L2, true));
+
+    const size_t expected =
+        HNSWFactory::EstimateDiskBackendElementSize(&params.algoParams.hnswParams, false);
+
+    ASSERT_EQ(VecSimIndex_EstimateDiskBackendElementSize(&params), expected);
+    ASSERT_EQ(VecSimIndex_EstimateDiskResizeElementSize(&params), expected);
+}
+
+TEST(DiskElementSizeEstimation, NonHnswFallsBackToElementEstimate) {
+    const BFParams bf_params = {
+        .type = VecSimType_FLOAT32, .dim = kDiskTestLargeDim, .metric = VecSimMetric_L2};
+    const VecSimParams params = CreateParams(bf_params);
+
+    ASSERT_EQ(VecSimIndex_EstimateDiskBackendElementSize(&params),
+              VecSimIndex_EstimateElementSize(&params));
+    ASSERT_EQ(VecSimIndex_EstimateDiskResizeElementSize(&params),
+              VecSimIndex_EstimateElementSize(&params));
 }

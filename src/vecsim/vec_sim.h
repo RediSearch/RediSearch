@@ -52,6 +52,30 @@ size_t VecSimIndex_EstimateInitialSize(const VecSimParams *params);
 size_t VecSimIndex_EstimateElementSize(const VecSimParams *params);
 
 /**
+ * @brief Estimates the RAM bytes per vector of the Enterprise disk HNSW backend alone: compressed
+ * vector, per-id metadata, node lock and label map entry. The map and metadata terms are estimates
+ * (libstdc++ node layout). For a tiered index the frontend flat buffer is not included. Non-HNSW
+ * indexes return VecSimIndex_EstimateElementSize. Every HNSW type is sized as SQ8 (FLOAT64 as
+ * sq8_fp64) whatever the quantization; SQ4 is sized as SQ8. SQ8 training adds one per-vector mean
+ * metadata slot for IP and Cosine only (L2 and FLOAT64 add none).
+ * @param params the schema index configurations, shaped as FT.CREATE and RDB load build them: for
+ * a tiered index the tieredHnswParams member is populated (it holds the SQ8 training threshold).
+ * @return The estimated disk backend bytes per vector.
+ */
+size_t VecSimIndex_EstimateDiskBackendElementSize(const VecSimParams *params);
+
+/**
+ * @brief The disk counterpart of VecSimIndex_EstimateElementSize: the bytes per vector that size a
+ * block shared by both tiers. For a tiered HNSW index it is the larger of the disk backend
+ * estimate and the frontend flat buffer estimate; otherwise it equals the disk backend estimate.
+ * Supported types and quantization are those of VecSimIndex_EstimateDiskBackendElementSize.
+ * @param params the schema index configurations, shaped as for that function (tieredHnswParams
+ * populated for a tiered index).
+ * @return The estimated single vector memory consumption used to size a block.
+ */
+size_t VecSimIndex_EstimateDiskResizeElementSize(const VecSimParams *params);
+
+/**
  * @brief Release an index and its internal data.
  * @param index the index to release.
  */

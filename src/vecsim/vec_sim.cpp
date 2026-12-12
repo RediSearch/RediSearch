@@ -330,6 +330,14 @@ extern "C" size_t VecSimIndex_EstimateElementSize(const VecSimParams *params) {
     return VecSimFactory::EstimateElementSize(params);
 }
 
+extern "C" size_t VecSimIndex_EstimateDiskBackendElementSize(const VecSimParams *params) {
+    return VecSimFactory::EstimateDiskBackendElementSize(params);
+}
+
+extern "C" size_t VecSimIndex_EstimateDiskResizeElementSize(const VecSimParams *params) {
+    return VecSimFactory::EstimateDiskResizeElementSize(params);
+}
+
 extern "C" void VecSim_Normalize(void *blob, size_t dim, VecSimType type) {
     if (type == VecSimType_FLOAT32) {
         spaces::GetNormalizeFunc<float>()(blob, dim);
