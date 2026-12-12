@@ -1781,6 +1781,7 @@ name = "numeric_score_source"
 version = "0.0.1"
 dependencies = [
  "build_utils",
+ "document_metadata",
  "ffi",
  "field",
  "index_result",
@@ -1797,7 +1798,9 @@ dependencies = [
  "rqe_iterators_test_utils",
  "search_disk",
  "slots_tracker",
+ "sorting_vector",
  "top_k",
+ "value",
  "workspace_hack",
 ]
 

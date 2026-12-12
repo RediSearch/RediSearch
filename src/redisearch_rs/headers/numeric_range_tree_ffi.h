@@ -79,6 +79,17 @@ void NumericRangeTree_DebugSummary(struct RedisModuleCtx *ctx, const struct Nume
 void NumericRangeTree_Free(struct NumericRangeTree *t);
 
 /**
+ * Whether any document in `t` has been indexed under more than one numeric
+ * value (e.g. a JSON array field).
+ *
+ * # Safety
+ *
+ * 1. `t` must be NULL (returns `false`) or point to a valid
+ *    [`NumericRangeTree`] under the index spec lock.
+ */
+bool NumericRangeTree_HasMultivaluedDocs(const struct NumericRangeTree *t);
+
+/**
  * Trim empty leaves from the tree (garbage collection).
  *
  * Removes leaf nodes that have no documents and prunes the tree structure

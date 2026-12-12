@@ -119,6 +119,24 @@ pub unsafe extern "C" fn NumericRangeTree_TrimEmptyLeaves(
     tree.trim_empty_leaves()
 }
 
+/// Whether any document in `t` has been indexed under more than one numeric
+/// value (e.g. a JSON array field).
+///
+/// # Safety
+///
+/// 1. `t` must be NULL (returns `false`) or point to a valid
+///    [`NumericRangeTree`] under the index spec lock.
+#[unsafe(no_mangle)]
+pub const unsafe extern "C" fn NumericRangeTree_HasMultivaluedDocs(
+    t: *const NumericRangeTree,
+) -> bool {
+    // SAFETY: guaranteed by 1.
+    let Some(tree) = (unsafe { t.as_ref() }) else {
+        return false;
+    };
+    tree.has_multivalued_docs()
+}
+
 // ============================================================================
 // Size constants for memory overhead calculations
 // ============================================================================

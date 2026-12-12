@@ -20,7 +20,8 @@ use inverted_index::NumericFilter;
 use query_error::{QueryErrorCode, opaque::OpaqueQueryError};
 use query_eval::{
     Config, DocIdCoverage, IteratorOptimization, NumericSortBy, OptimizeError, QueryEvalContext,
-    QueryIteratorTree, QueryNodeMut, QueryNodeRef, Strategy, scorers::BuiltInScorer,
+    QueryIteratorTree, QueryNodeMut, QueryNodeRef, SortFieldBounds, Strategy,
+    scorers::BuiltInScorer,
 };
 use rqe_iterators::IteratorsConfig;
 use slots_tracker::SlotRangeArray;
@@ -309,10 +310,20 @@ unsafe fn strategy_from_c<'query>(optimizer: &'query QOptimizer) -> Strategy<'qu
         // SAFETY: `nf` is null or a valid numeric filter outliving `'query`
         // (1.), and `ffi::NumericFilter` is generated from `NumericFilter`.
         let range = unsafe { optimizer.nf.cast::<NumericFilter>().as_ref() };
+        let implied_bounds = optimizer.hasImpliedBounds.then_some(SortFieldBounds {
+            min: optimizer.impliedBounds.min,
+            max: optimizer.impliedBounds.max,
+            min_inclusive: optimizer.impliedBounds.minInclusive,
+            max_inclusive: optimizer.impliedBounds.maxInclusive,
+        });
+        let tie_break_sort_idx = &optimizer.tieBreakSortIdx[..optimizer.numTieBreakKeys];
         NumericSortBy {
             field_name: field_name.to_bytes(),
             ascending: optimizer.asc,
             range,
+            implied_bounds,
+            sort_asc_map: optimizer.sortAscMap,
+            tie_break_sort_idx,
         }
     };
     match optimizer.type_ {

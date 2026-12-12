@@ -586,7 +586,8 @@ static int numericIndexer(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const Fie
     return indexNumericOnDiskBatch(aCtx, ctx, fs, fdata, fieldType, status);
   }
 
-  NumericRangeTree *rt = openNumericOrGeoIndex(ctx->spec, &ctx->spec->fields[fs->index], CREATE_INDEX);
+  FieldSpec *liveField = &ctx->spec->fields[fs->index];
+  NumericRangeTree *rt = openNumericOrGeoIndex(ctx->spec, liveField, CREATE_INDEX);
   if (!rt) {
     QueryError_SetError(status, QUERY_ERROR_CODE_GENERIC, "Could not open numeric index for indexing");
     return -1;
@@ -603,6 +604,9 @@ static int numericIndexer(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const Fie
     ctx->spec->stats.numRecords += rv.num_records_delta;
     IndexStats_BlockCountAdd(&ctx->spec->stats, rv.block_count_delta);
   } else {
+    if (fieldType == INDEXFLD_T_NUMERIC) {
+      liveField->hasNonScalarValues = true;
+    }
     for (uint32_t i = 0; i < array_len(fdata->arrNumeric); ++i) {
       double numval = fdata->arrNumeric[i];
       AddResult rv =
