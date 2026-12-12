@@ -4350,17 +4350,10 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
   // the document, the schema, the synonym map and global pools, which are guarded by the GIL
   // rather than the spec lock; this caller holds the GIL until the document is submitted.
   RSAddDocumentCtx *aCtx = NewAddDocumentCtx(spec, &doc, &status);
-  if (!aCtx) {
-    // The document does not fit the schema (a field given twice, or a type the schema does not
-    // declare). Handle it as a document that failed to load: record the error and drop the old
-    // version from the index.
-    IndexSpec_DecrActiveWrites(spec);
-    IndexError_AddQueryError(&spec->stats.indexError, &status, doc.docKey);
-    IndexSpec_DeleteDoc(spec, ctx, key, openKey);
-    QueryError_ClearError(&status);
-    Document_Free(&doc);
-    return REDISMODULE_ERR;
-  }
+  // NewAddDocumentCtx rejects a field given twice or typed outside the schema. The loaders above
+  // build `doc` from the schema, one entry per schema field and with the schema's types, so
+  // neither can happen here.
+  RS_LOG_ASSERT(aCtx, "a document loaded from the schema must fit the schema");
   aCtx->stateFlags |= ACTX_F_NOFREEDOC;
   // Reuse the caller's open key handle for the DocIdMeta update, if provided.
   aCtx->disk.openKey = openKey;

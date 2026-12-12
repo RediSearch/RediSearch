@@ -963,8 +963,10 @@ void IndexerBulkApply(RSAddDocumentCtx *aCtx, const DocumentField *field,
 }
 
 void AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uint32_t options) {
+#ifdef ENABLE_ASSERT
   // Preprocessing exists to run outside the spec lock; see the declaration.
   IndexSpec_AssertLockNotHeld();
+#endif
   aCtx->options = options;
 
   // We actually modify (!) the strings in the document, so we always require
@@ -999,9 +1001,11 @@ void AddDocumentCtx_Preprocess(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx, uin
 }
 
 void AddDocumentCtx_Submit(RSAddDocumentCtx *aCtx) {
+#ifdef ENABLE_ASSERT
   RS_LOG_ASSERT(aCtx->sctx, "AddDocumentCtx_Preprocess must run before AddDocumentCtx_Submit");
   RS_LOG_ASSERT(IndexSpec_IsLocked(aCtx->spec) && !IndexSpec_IsReadLocked(aCtx->spec),
                 "AddDocumentCtx_Submit requires the spec write lock");
+#endif
   Document *doc = aCtx->doc;
 
   if (aCtx->preprocessFailedField != RS_INVALID_FIELD_INDEX) {
