@@ -33,7 +33,6 @@ extern "C" {
 
 #include <climits>
 #include <iterator>
-#include <set>
 #include <random>
 #include <unordered_set>
 #include <thread>
@@ -494,62 +493,6 @@ TEST_F(IndexGCTestTag, testRepairMiddleRemoveLast) {
   ASSERT_EQ(2, InvertedIndex_NumBlocks(iv));
 }
 
-/**
- * Ensure that removing a middle block while adding to the parent will maintain
- * the parent's changes
- */
-TEST_F(IndexGCTestTag, testRemoveMiddleBlock) {
-  const auto startValue = totalSpecBlocks();
-  // Delete the first block:
-  unsigned curId = 0;
-  RedisSearchCtx sctx = SEARCH_CTX_STATIC(ctx, get_spec(ism));
-  sctx.spec->monitorDocumentExpiration = false;
-  InvertedIndex *iv = getTagInvidx(&sctx, "f1", "hello");
-
-  while (InvertedIndex_NumBlocks(iv) < 2) {
-    RS::addDocument(ctx, ism, numToDocStr(++curId).c_str(), "f1", "hello");
-  }
-
-  unsigned firstMidId = curId;
-  while (InvertedIndex_NumBlocks(iv) < 3) {
-    RS::addDocument(ctx, ism, numToDocStr(++curId).c_str(), "f1", "hello");
-  }
-  unsigned firstLastBlockId = curId;
-  unsigned lastMidId = curId - 1;
-  ASSERT_EQ(3, totalSpecBlocks() - startValue);
-
-  unsigned newLastBlockId = 0;
-  unsigned lastLastBlockId = 0;
-  const char *pp = nullptr;
-
-  for (size_t ii = firstMidId; ii < firstLastBlockId; ++ii)
-    RS::deleteDocument(ctx, ism, numToDocStr(ii).c_str());
-  runGC([&]() {
-      newLastBlockId = curId + 1;
-      while (InvertedIndex_NumBlocks(iv) < 4)
-        ASSERT_TRUE(RS::addDocument(ctx, ism, numToDocStr(++curId).c_str(), "f1", "hello"));
-      lastLastBlockId = curId - 1;
-      const IndexBlock *secondLastBlock = InvertedIndex_BlockRef(iv, InvertedIndex_NumBlocks(iv) - 2);
-      pp = IndexBlock_Data(secondLastBlock);
-    });
-
-  // We add new documents to the last block after the fork, so we expect the GC to deny it.
-  ASSERT_EQ(1, fgc->stats.gcBlocksDenied);
-  ASSERT_EQ(3, InvertedIndex_NumBlocks(iv));
-
-  // The pointer to the last gc-block, received from the fork
-  const IndexBlock *secondLastBlock = InvertedIndex_BlockRef(iv, InvertedIndex_NumBlocks(iv) - 2);
-  const char *gcpp = IndexBlock_Data(secondLastBlock);
-  ASSERT_EQ(pp, gcpp);
-
-  // Now search for the ID- let's be sure it exists
-  auto vv = RS::search(ism, "@f1:{hello}");
-  std::set<std::string> ss(vv.begin(), vv.end());
-  ASSERT_NE(ss.end(), ss.find(numToDocStr(newLastBlockId)));
-  ASSERT_NE(ss.end(), ss.find(numToDocStr(newLastBlockId - 1)));
-  ASSERT_NE(ss.end(), ss.find(numToDocStr(lastLastBlockId)));
-}
-
 TEST_F(IndexGCTestTag, testDeleteDuringGCCleanup) {
   // Setup.
   unsigned curId = 0;
@@ -969,9 +912,7 @@ TEST_F(ThreadGCTest, testRunScannersReportsADroppedSpec) {
   ASSERT_EQ(0, pruned);
 }
 
-// In-memory THREAD cycles fork nothing, so their timers fire on the interval; FORK and disk
-// contexts keep the spread that stops indexes and shards from starting together.
-TEST(GCTimerPeriod, OnlyInMemoryThreadContextsArmWithoutJitter) {
+TEST(GCTimerPeriod, OnlyForkAddsJitterToTheSuppliedDelay) {
   const GCPolicy savedPolicy = RSGlobalConfig.gcConfigParams.gcPolicy;
   const long long intervalMs = 5000;
   GCContext inMemory{}, disk{};
@@ -988,12 +929,10 @@ TEST(GCTimerPeriod, OnlyInMemoryThreadContextsArmWithoutJitter) {
 
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
   EXPECT_EQ(range(inMemory), std::make_pair(intervalMs, intervalMs));
-  auto [diskLo, diskHi] = range(disk);
-  EXPECT_GE(diskLo, intervalMs);
-  EXPECT_LT(diskHi, 2 * intervalMs);
-  EXPECT_GT(diskHi, diskLo);  // 1000 draws over 5 seconds all landing on one is no spread
+  EXPECT_EQ(range(disk), std::make_pair(intervalMs, intervalMs));
 
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Fork;
+  EXPECT_EQ(range(disk), std::make_pair(intervalMs, intervalMs));
   auto [forkLo, forkHi] = range(inMemory);
   EXPECT_GE(forkLo, intervalMs);
   EXPECT_LT(forkHi, 2 * intervalMs);

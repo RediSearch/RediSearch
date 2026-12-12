@@ -13,6 +13,7 @@
 //! for setting up test environments.
 
 pub mod contract_checker;
+pub mod memory_pressure;
 #[expect(clippy::undocumented_unsafe_blocks)]
 #[expect(clippy::multiple_unsafe_ops_per_block)]
 pub mod mock_context;
@@ -24,15 +25,27 @@ pub mod test_context;
 
 pub use contract_checker::ContractChecker;
 use index_spec::IndexSpecReadGuard;
+pub use memory_pressure::FakeMemoryPressure;
 pub use mock_context::MockContext;
 pub use mock_expiration::MockExpirationChecker;
 pub use profile_capture::{assert_suspended_prints_as_active, capture_profile, profile_of};
+use rlookup::RLookupKeyHandle;
 use rqe_core::DocId;
 use rqe_iterators::{
     RQEIterator, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
     TypeErasedRQESuspendedIterator,
 };
 pub use test_context::{DocIdEncoding, GlobalGuard, TestContext, with_c_globals_locked};
+
+/// A detached [`RLookupKeyHandle`] marked valid, for asserting that an
+/// iterator clears [`is_valid`](RLookupKeyHandle::is_valid) when it lets go of
+/// it.
+pub const fn valid_key_handle<'index>() -> RLookupKeyHandle<'index> {
+    RLookupKeyHandle {
+        key_ptr: std::ptr::null_mut(),
+        is_valid: true,
+    }
+}
 
 /// Drive `it` from its current position to exhaustion, asserting that it
 /// upholds the contract on [`current`](RQEIterator::current) and
@@ -247,10 +260,9 @@ pub fn revalidate_via_resume_across<'index>(
     let previous_last_doc_id = it.last_doc_id();
     let was_positioned = it.current().is_some();
 
-    let suspended =
-        <TypeErasedRQEIterator<'index> as rqe_iterators::RQEIteratorBoxed<'index>>::suspend(
-            Box::new(it),
-        );
+    let suspended = <TypeErasedRQEIterator<'index> as rqe_iterators::RQEIterator<'index>>::suspend(
+        Box::new(it),
+    );
     // `resume` re-reads/seeks the index to restore position and can fail with
     // an `RQEIteratorError` (e.g. timeout); propagate it like the production path.
     while_suspended();

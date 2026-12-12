@@ -16,12 +16,12 @@ use std::ptr::NonNull;
 
 use crate::composite::FreeSuspendedShell;
 use crate::union::{
-    RebuildOutcome, SettleOutcome, rebuild_borrowed_entries, restore_gathered_metrics,
+    RebuildOutcome, SettleOutcome, rebuild_borrowed_entries, restore_gathered_yielded_values,
     result_is_borrowed_union,
 };
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place},
 };
 use index_spec::IndexSpecReadGuard;
@@ -129,7 +129,7 @@ where
 ///    [`RawIndexResult`], so `RawUnionFlat<Active, I>` and
 ///    `RawUnionFlat<Suspended, I::Suspended>` are layout-identical given that
 ///    each child `I` and its `I::Suspended` are. This is what lets
-///    [`suspend`](RQEIteratorBoxed::suspend) / [`resume`](RQESuspendedIterator::resume)
+///    [`suspend`](RQEIterator::suspend) / [`resume`](RQESuspendedIterator::resume)
 ///    reuse the union's allocation and its children buffer across the cycle.
 #[repr(C)]
 pub struct RawUnionFlat<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
@@ -162,7 +162,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawUnionFlat<'static, Active<'static>, AChild, false>;
     type S = RawUnionFlat<'static, Suspended, SChild, false>;
     assert!(offset_of!(A, children) == offset_of!(S, children));
@@ -273,9 +273,9 @@ where
         &mut self,
         original_last_doc_id: DocId,
     ) -> Result<SettleOutcome, RQEIteratorError> {
-        // A move to another document publishes that document's metrics, drained
+        // A move to another document publishes that document's yielded values, drained
         // afresh by the rebuild; staying put has to restore these.
-        let gathered = std::mem::take(&mut self.result.metrics);
+        let gathered = std::mem::take(&mut self.result.yielded_values);
 
         // Only a child that has run past its last result is dropped: one that has
         // merely returned its final document still owes it, and dropping it would
@@ -347,7 +347,7 @@ where
                     "staying put must leave the position untouched",
                 );
 
-                restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+                restore_gathered_yielded_values::<QUICK_EXIT>(&mut self.result, gathered);
                 return Ok(SettleOutcome::Unchanged);
             }
 
@@ -383,7 +383,10 @@ where
                                 "staying put must leave the position untouched",
                             );
 
-                            restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+                            restore_gathered_yielded_values::<QUICK_EXIT>(
+                                &mut self.result,
+                                gathered,
+                            );
                             return Ok(SettleOutcome::Unchanged);
                         }
                         i += 1;
@@ -432,7 +435,7 @@ where
         }
 
         if self.last_doc_id() == original_last_doc_id {
-            restore_gathered_metrics::<QUICK_EXIT>(&mut self.result, gathered);
+            restore_gathered_yielded_values::<QUICK_EXIT>(&mut self.result, gathered);
             return Ok(SettleOutcome::Unchanged);
         }
 
@@ -459,14 +462,14 @@ where
     fn add_child_to_result(&mut self, child_idx: usize) {
         let child = &mut self.children[child_idx];
         if let Some(child_result) = child.current() {
-            let drained_metrics = std::mem::take(&mut child_result.metrics);
+            let drained_yielded_values = std::mem::take(&mut child_result.yielded_values);
             let child_ptr: *const RSIndexResult<'index> = child_result;
             // SAFETY: We need a raw pointer to decouple the borrow of the child's
             // result from `&mut self.result`. This is sound because:
             // 1. `self.children[i]` and `self.result` are disjoint fields — no aliasing.
             // 2. The child is owned by `self`, so the 'index data remains valid.
             let child_ref = unsafe { &*child_ptr };
-            self.result.push_borrowed(child_ref, drained_metrics);
+            self.result.push_borrowed(child_ref, drained_yielded_values);
         }
     }
 }
@@ -582,14 +585,14 @@ where
             if child.last_doc_id() == min_id
                 && let Some(child_result) = child.current()
             {
-                let drained_metrics = std::mem::take(&mut child_result.metrics);
+                let drained_yielded_values = std::mem::take(&mut child_result.yielded_values);
                 let child_ptr: *const RSIndexResult<'index> = child_result;
                 // SAFETY: We need a raw pointer to decouple the borrow of the child's
                 // result from `&mut self.result`. This is sound because:
                 // 1. `self.children[i]` and `self.result` are disjoint fields — no aliasing.
                 // 2. The child is owned by `self`, so the 'index data remains valid.
                 let child_ref = unsafe { &*child_ptr };
-                self.result.push_borrowed(child_ref, drained_metrics);
+                self.result.push_borrowed(child_ref, drained_yielded_values);
             }
         }
     }
@@ -806,6 +809,30 @@ impl<'index, I, const QUICK_EXIT: bool> RQEIterator<'index> for UnionFlat<'index
 where
     I: RQEIterator<'index>,
 {
+    type Suspended = RawUnionFlat<'index, Suspended, I::Suspended, QUICK_EXIT>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let inner_of = |elem: NonNull<IndexedChild<I>>| {
+            // SAFETY: `suspend_children_in_place` passes a valid element.
+            let inner = unsafe { &raw mut (*elem.as_ptr()).inner };
+            NonNull::new(inner).expect("child slot is non-null")
+        };
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned for
+        // the rest of this function.
+        let children = unsafe { NonNull::from(&mut (*raw).children) };
+        // SAFETY: 1. `children` is valid and unaliased, as above. 2. `inner_of`
+        // projects each element onto its child. 3. The cast below relabels
+        // every slot as `I::Suspended`.
+        unsafe { crate::boxed::suspend_children_in_place(children, inner_of) };
+        // SAFETY: `RawUnionFlat` is `#[repr(C)]` over `Vec<IndexedChild<I>>`
+        // (now byte-rewritten with `I::Suspended` payloads) and
+        // `result: RawIndexResult<Rf>` (layout-compatible via `SharedPtr`).
+        unsafe {
+            Box::from_raw(raw as *mut RawUnionFlat<'index, Suspended, I::Suspended, QUICK_EXIT>)
+        }
+    }
+
     #[inline]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         (!self.is_eof).then_some(&mut self.result)
@@ -877,35 +904,65 @@ where
             1.0
         }
     }
+
+    fn reports_score_bounds(&self) -> bool {
+        crate::composite::all_report_score_bounds(self.children.iter().map(|child| &child.inner))
+    }
+
+    fn current_max_score(&self) -> f64 {
+        if self.is_eof {
+            return f64::INFINITY;
+        }
+        // A superset of the children in the aggregate result: a quick-exit union keeps only the
+        // first one, and the bound only loosens.
+        let doc_id = self.last_doc_id();
+        crate::composite::summed_max_score(
+            self.children
+                .iter()
+                .map(|child| &child.inner)
+                .filter(|child| child.last_doc_id() == doc_id),
+            self.result.weight,
+        )
+    }
+
+    fn current_block_bound(&self) -> Option<crate::score_bound::BlockBound> {
+        if self.is_eof || self.last_doc_id() == 0 {
+            return None;
+        }
+        // The same children the pivot reads, so an enclosing window and this union's own pivot
+        // agree on which children bound the block.
+        crate::composite::summed_block_bound(
+            crate::composite::PivotingUnion::live_children(self),
+            crate::composite::PivotingUnion::score_weight(self),
+        )
+    }
+
+    fn read_with_threshold(
+        &mut self,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+    ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
+        crate::composite::union_read_with_threshold(self, min_competitive_score)
+    }
 }
 
-impl<'index, I, const QUICK_EXIT: bool> RQEIteratorBoxed<'index>
+impl<'index, I, const QUICK_EXIT: bool> crate::composite::PivotingUnion<'index>
     for UnionFlat<'index, I, QUICK_EXIT>
 where
-    I: RQEIteratorBoxed<'index>,
+    I: RQEIterator<'index>,
 {
-    type Suspended = RawUnionFlat<'index, Suspended, I::Suspended, QUICK_EXIT>;
+    type Child = I;
 
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let inner_of = |elem: NonNull<IndexedChild<I>>| {
-            // SAFETY: `suspend_children_in_place` passes a valid element.
-            let inner = unsafe { &raw mut (*elem.as_ptr()).inner };
-            NonNull::new(inner).expect("child slot is non-null")
-        };
-        let raw = Box::into_raw(self);
-        // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned for
-        // the rest of this function.
-        let children = unsafe { NonNull::from(&mut (*raw).children) };
-        // SAFETY: 1. `children` is valid and unaliased, as above. 2. `inner_of`
-        // projects each element onto its child. 3. The cast below relabels
-        // every slot as `I::Suspended`.
-        unsafe { crate::boxed::suspend_children_in_place(children, inner_of) };
-        // SAFETY: `RawUnionFlat` is `#[repr(C)]` over `Vec<IndexedChild<I>>`
-        // (now byte-rewritten with `I::Suspended` payloads) and
-        // `result: RawIndexResult<Rf>` (layout-compatible via `SharedPtr`).
-        unsafe {
-            Box::from_raw(raw as *mut RawUnionFlat<'index, Suspended, I::Suspended, QUICK_EXIT>)
-        }
+    fn live_children<'a>(&'a self) -> impl Iterator<Item = &'a I>
+    where
+        I: 'a,
+    {
+        self.children[..self.num_active]
+            .iter()
+            .map(|child| &child.inner)
+    }
+
+    fn score_weight(&self) -> f64 {
+        self.result.weight
     }
 }
 

@@ -234,6 +234,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
                 "training_threshold",
                 algo_params.tieredParams.specificParams.tieredHnswParams.QuantNormalizationSetSize);
           }
+          REPLY_KVNUM("alpha", hnsw_params.alpha);
           if (fs->vectorOpts.diskCtx.indexName) {
             REPLY_KVSTR("rerank", fs->vectorOpts.diskCtx.rerank ? "true" : "false");
           }
@@ -308,8 +309,8 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   // index is stored on disk, so their memory must always be reported.
   // VecSim_GetSharedMemory() returns process-wide vector-related allocations not
   // tied to any single index (e.g. the shared SVS thread pool singleton).
-  size_t vector_indexes_size = IndexSpec_VectorIndexesSize(specForOpeningIndexes) +
-                               VecSim_GetSharedMemory();
+  VectorIndexStats vector_stats = IndexSpec_GetVectorIndexesStats(specForOpeningIndexes);
+  size_t vector_indexes_size = vector_stats.memory + VecSim_GetSharedMemory();
   // FT.INFO reports the per-spec block count. `INFO modules` aggregates the same per-spec
   // counter across all specs in `IndexesInfo_TotalInfo`.
   size_t total_ii_blocks = IndexSpec_TotalBlockCount(sp);
@@ -357,9 +358,28 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("memtable_bytes", text.memtable_bytes);
     REPLY_KVINT("storage_bytes", text.storage_bytes);
     REPLY_MAP_END;
+    REPLY_KVMAP("tag");
+    REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
+    REPLY_MAP_END;
     REPLY_KVMAP("missing");
     REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.missing.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("numeric");
+    REPLY_KVINT("memtable_bytes", resources.numeric.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.numeric.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("geo");
+    REPLY_KVINT("memtable_bytes", resources.geo.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.geo.storage_bytes);
+    REPLY_MAP_END;
+    REPLY_KVMAP("vector");
+    REPLY_KVINT("frontend_ram_bytes", vector_stats.ram.frontend_ram_bytes);
+    REPLY_KVINT("backend_ram_bytes", vector_stats.ram.backend_ram_bytes);
+    REPLY_KVINT("management_ram_bytes", vector_stats.ram.management_ram_bytes);
+    REPLY_KVINT("memtable_bytes", resources.vector.memtable_bytes);
+    REPLY_KVINT("storage_bytes", resources.vector.storage_bytes);
     REPLY_MAP_END;
     REPLY_MAP_END;
   }

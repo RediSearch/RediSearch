@@ -20,10 +20,17 @@ use std::{
 };
 
 use hidden_string::HiddenString;
-use query::MetricRequestId;
+use query::YieldRequestId;
 use query_error::QueryErrorCode;
 use query_types::QueryNodeFlags;
-use rqe_iterators::{IteratorType, c2rust::CRQEIterator, metric};
+use rlookup::{RLookupKey, RLookupKeyHandle};
+use rqe_iterators::{
+    IteratorType,
+    c2rust::CRQEIterator,
+    interop::RQEIteratorWrapper,
+    metric_lazy::{MetricLazySortedById, MetricLazySortedByScore},
+};
+use vector_score_source::VectorTopKIterator;
 
 use crate::{Config, Evaluated, QueryEvalContext, QueryNodeMut, eval_node};
 
@@ -31,7 +38,7 @@ use crate::{Config, Evaluated, QueryEvalContext, QueryNodeMut, eval_node};
 /// by a child subquery (a *hybrid* query).
 ///
 /// The similarity search itself stays in C: this resolves the field the
-/// distance is yielded under, reserves the metric request that binds it to a
+/// distance is yielded under, reserves the yield request that binds it to a
 /// lookup key, evaluates the optional child, and asks
 /// [`NewVectorIterator`](ffi::NewVectorIterator) for the iterator.
 pub(crate) fn eval<'index>(
@@ -50,7 +57,7 @@ pub(crate) fn eval<'index>(
 
     // Reserved before the child is evaluated, so that a nested vector node
     // lands *after* this one in the array. Paths out of here that never build
-    // an iterator simply leave it unbound — see `add_metric_request`.
+    // an iterator simply leave it unbound — see `add_yield_request`.
     let request_id = (!vq.scoreField.is_null()).then(|| {
         let is_internal = node
             .opts()
@@ -60,8 +67,8 @@ pub(crate) fn eval<'index>(
         // NUL-terminated string the parser or the distance-field move left on
         // the query. The request borrows it rather than owning it, and its
         // owner is the vector query — hence the AST, which outlives the
-        // metric-request array.
-        unsafe { ctx.add_metric_request(vq.scoreField, is_internal) }
+        // yield-request array.
+        unsafe { ctx.add_yield_request(vq.scoreField, is_internal) }
     });
 
     debug_assert!(
@@ -101,7 +108,7 @@ pub(crate) fn eval<'index>(
     };
 
     if let Some(id) = request_id {
-        bind_metric_request(ctx, id, it);
+        bind_yield_request(ctx, id, it);
     }
     Some(Evaluated::C(it))
 }
@@ -224,56 +231,85 @@ fn default_score_field(field: &ffi::FieldSpec) -> CString {
     CString::new(default).expect("no interior NUL: the name is read up to its first one")
 }
 
-/// Point the metric request `id` reserved at the freshly built iterator's
-/// own-key slot, and give the iterator the back-reference it uses to invalidate
-/// the handle when it is freed.
+/// Bind the yield request `id` to the freshly built iterator's own-key slot,
+/// and hand the iterator the handle it invalidates when freed.
 ///
-/// A no-op for iterator types that yield no metric — the range branch can
-/// return a plain empty iterator, for instance — which drops `id` and leaves
-/// the request unbound.
-fn bind_metric_request(
+/// Iterators that yield no value leave the request unbound.
+fn bind_yield_request(
     ctx: &mut QueryEvalContext,
-    id: MetricRequestId,
+    id: YieldRequestId,
     it: NonNull<ffi::QueryIterator>,
 ) {
     // SAFETY: `it` is a valid iterator freshly returned by `NewVectorIterator`.
     let iterator_type = unsafe { it.as_ref() }.type_;
 
-    // Neither accessor can infer the key's borrow — both reach it through a
-    // type-erased header — and `bind_metric_request_key` leaves it free too, so
-    // nothing constrains the lifetime inferred here. It is discharged by
-    // discarding it: the key leaves this function only as a raw pointer, handed
-    // straight back to the iterator that owns the slot, so no `RLookupKey`
-    // reference — nor any borrow its safe accessors hand out — is ever formed at
-    // that lifetime.
+    // `NewVectorIterator` returns a type-erased header, so the iterator is
+    // recovered by downcasting on its type tag.
+    //
+    // SAFETY (every downcast below): (1) `it` was boxed by
+    // `RQEIteratorWrapper::boxed_new` or `boxed_new_compound`. (2) It holds the
+    // type its tag names: `Hybrid` is always a `VectorTopKIterator` with the
+    // default type parameters. (3) Nothing else holds it yet. (4) The unbound
+    // `'index` is discarded, see `bind_key`.
+    //
+    // SAFETY (every `set_handle` below): (1) the AST owns `handle` and
+    // outlives the iterator. (2) The iterator is fresh, so has no previous
+    // handle. (3) Only this iterator writes the handle's `is_valid`.
     match iterator_type {
         IteratorType::Hybrid => {
-            // SAFETY: the discriminant says this is a vector top-k iterator, and
-            // we hold it exclusively.
-            let own_key = unsafe { vector_score_source::interop::own_key_ref(it) };
-            // SAFETY: `id` was reserved by `add_metric_request` on this same
-            // context; `own_key` points into the iterator, which outlives the
-            // handle (it clears the handle's validity flag when freed).
-            let handle = unsafe { ctx.bind_metric_request_key(id, own_key) };
-            // SAFETY: as above, and `handle` is a valid handle that lives as
-            // long as the AST.
-            unsafe { vector_score_source::interop::set_key_handle(it, Some(handle)) };
+            // SAFETY: (1)-(4) above.
+            let wrapper = unsafe {
+                RQEIteratorWrapper::<VectorTopKIterator<'_>>::mut_ref_from_header_ptr(it)
+            };
+            let source = wrapper.inner_mut().source_mut();
+            let handle = bind_key(ctx, id, source.key_mut_ref());
+            // SAFETY: (1)-(3) above.
+            unsafe { source.set_handle(Some(handle)) };
         }
-        IteratorType::MetricSortedById
-        | IteratorType::MetricSortedByScore
-        | IteratorType::MetricLazySortedById
-        | IteratorType::MetricLazySortedByScore => {
-            // SAFETY: the discriminant says this is one of the metric
-            // iterators, built by a metric constructor, and we hold it
-            // exclusively; the borrow it is typed with is discarded rather
-            // than relied upon, as above.
-            let own_key = unsafe { metric::own_key_ref(it) };
-            // SAFETY: as above.
-            let handle = unsafe { ctx.bind_metric_request_key(id, own_key.as_ptr()) };
-            // SAFETY: as above.
-            unsafe { metric::set_key_handle(it, Some(handle)) };
+        IteratorType::MetricLazySortedById => {
+            // SAFETY: (1)-(4) above.
+            let wrapper = unsafe {
+                RQEIteratorWrapper::<MetricLazySortedById<'_>>::mut_ref_from_header_ptr(it)
+            };
+            let handle = bind_key(ctx, id, wrapper.inner_mut().key_mut_ref());
+            // SAFETY: (1)-(3) above.
+            unsafe { wrapper.inner_mut().set_handle(Some(handle)) };
         }
-        // Every other type yields no metric to bind.
-        _ => {}
+        IteratorType::MetricLazySortedByScore => {
+            // SAFETY: (1)-(4) above.
+            let wrapper = unsafe {
+                RQEIteratorWrapper::<MetricLazySortedByScore<'_>>::mut_ref_from_header_ptr(it)
+            };
+            let handle = bind_key(ctx, id, wrapper.inner_mut().key_mut_ref());
+            // SAFETY: (1)-(3) above.
+            unsafe { wrapper.inner_mut().set_handle(Some(handle)) };
+        }
+        // No key slot to bind.
+        IteratorType::Empty | IteratorType::IdListSorted | IteratorType::IdListUnsorted => {}
+        // An unhandled yielding type would silently drop its value.
+        other => debug_assert!(
+            false,
+            "vector iterator of unexpected type {other} cannot bind its yield request"
+        ),
     }
+}
+
+/// Bind the yield request `id` to the iterator key slot `own_key`, returning
+/// the handle the iterator must install.
+///
+/// `'index` comes from an unchecked downcast, so nothing constrains it. It is
+/// harmless because the key only leaves as a raw pointer: no [`RLookupKey`]
+/// reference is ever formed at that lifetime.
+fn bind_key<'index>(
+    ctx: &mut QueryEvalContext,
+    id: YieldRequestId,
+    own_key: &mut *mut RLookupKey<'index>,
+) -> NonNull<RLookupKeyHandle<'index>> {
+    // SAFETY: (1) `id` was reserved by `add_yield_request` on this context.
+    // (2) `own_key` lives in the heap-allocated iterator, which clears the
+    // handle's `is_valid` when freed, so pipeline construction never writes to
+    // a dead slot. (3) Every caller installs the returned handle on that
+    // iterator. (4) The AST, which owns the yield requests, outlives the
+    // iterator tree.
+    unsafe { ctx.bind_yield_request_key(id, own_key) }
 }

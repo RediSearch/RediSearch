@@ -10,6 +10,19 @@ from includes import *
 from common import getConnectionByEnv, toSortedFlatList, waitForIndex, skip
 
 
+@skip(cluster=True)
+def testPhoneticsUsesNormalizedUnicodeGrowth(env):
+    """Phonetic indexing uses the full lowercase expansion, not a raw document prefix."""
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH',
+               'SCHEMA', 'text', 'TEXT', 'PHONETIC', 'dm:en').ok()
+    conn = getConnectionByEnv(env)
+    for text in ['İSmith', 'lead İSmith next']:
+        conn.execute_command('HSET', 'doc1', 'text', text)
+        env.expect('FT.SEARCH', 'idx', 'Smith', 'NOCONTENT').equal([0])
+        env.expect('FT.SEARCH', 'idx', 'İSmith', 'NOCONTENT').equal([1, 'doc1'])
+        env.expect('FT.SEARCH', 'idx', 'i\u0307Smith', 'NOCONTENT').equal([1, 'doc1'])
+
+
 def testBasicPoneticCase(env):
     env.assertOk(env.cmd('ft.create', 'idx', 'ON', 'HASH',
                          'schema', 'text', 'TEXT', 'PHONETIC', 'dm:en', 'SORTABLE'))

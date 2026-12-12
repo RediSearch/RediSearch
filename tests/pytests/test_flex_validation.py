@@ -6,6 +6,7 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 from common import *
+import json
 import threading
 
 
@@ -174,30 +175,56 @@ def test_on_json_is_supported(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_disk_json_rejects_multi_value_vector_jsonpath(env):
-    """Test that disk validation rejects a dynamic JSONPath for a VECTOR field"""
-    # A field rejected after an accepted one leaves no index behind.
+def test_disk_json_rejected_field_leaves_no_index(env):
+    """Test that a field rejected after an accepted one leaves no index behind"""
     env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
                '$.a[*]', 'AS', 't', 'TEXT',
-               '$.a[*]', 'AS', 'vec', 'VECTOR', 'HNSW', '14',
+               '$.b[', 'AS', 'vec', 'VECTOR', 'HNSW', '14',
                'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
                'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE') \
-        .error().contains('Disk index does not support multi-value vectors')
+        .error().contains('Invalid JSONPath')
     env.expect('FT.INFO', 'idx').error().contains('Index not found')
 
-    # The vector parser rejects a dynamic path before the JSONPath check runs.
-    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
-               '$.vec[*]', 'AS', 'vec', 'VECTOR', 'HNSW', '14',
-               'TYPE', 'FLOAT32', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
-               'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE') \
-        .error().contains('Disk index does not support multi-value vectors')
-    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
-    env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
-               '$.vec[*]', 'AS', 'vec', 'VECTOR', 'HNSW', '14',
-               'TYPE', 'FLOAT64', 'DIM', '2', 'DISTANCE_METRIC', 'L2',
-               'M', '16', 'EF_CONSTRUCTION', '200', 'EF_RUNTIME', '10', 'RERANK', 'TRUE') \
-        .error().contains('Disk index does not support multi-value vectors')
-    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
+def test_disk_json_accepts_multi_value_vectors(env):
+    """Test that disk validation accepts multi-value VECTOR fields and scores each document by
+    its closest vector, but rejects malformed paths and fails to index nested arrays at a
+    single-value path"""
+    query_vec = [9, 9]
+    docs = {1: [[2, 2], [1, 1]], 2: [[8, 8], [9, 9]]}
+
+    def closest_l2(vecs):
+        return min(sum((q - v) ** 2 for q, v in zip(query_vec, vec)) for vec in vecs)
+
+    def vector_field(data_type):
+        params = ['TYPE', data_type, 'DIM', len(query_vec), 'DISTANCE_METRIC', 'L2',
+                  'M', 16, 'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+        return ['VECTOR', 'HNSW', len(params), *params]
+
+    env.expect('FT.CREATE', 'idx_bad', 'ON', 'JSON', 'SKIPINITIALSCAN', 'SCHEMA',
+               '$.vecs[', 'AS', 'vec', *vector_field('FLOAT32')).error().contains('Invalid JSONPath')
+    env.expect('FT.INFO', 'idx_bad').error().contains('Index not found')
+
+    for data_type in ('FLOAT32', 'FLOAT16'):
+        idx = f'idx_{data_type}'
+        prefix = f'{data_type}:'
+        env.expect('FT.CREATE', idx, 'ON', 'JSON', 'SKIPINITIALSCAN', 'PREFIX', '1', prefix,
+                   'SCHEMA', '$.vecs[*]', 'AS', 'vec', *vector_field(data_type)).ok()
+        for key, vecs in docs.items():
+            env.expect('JSON.SET', f'{prefix}{key}', '$', json.dumps({'vecs': vecs})).ok()
+        env.assertEqual(int(index_errors(env, idx)['indexing failures']), 0)
+        query = create_np_array_typed(query_vec, data_type).tobytes()
+        env.expect('FT.SEARCH', idx, f'*=>[KNN {len(docs) + 1} @vec $blob AS dist]',
+                   'PARAMS', '2', 'blob', query, 'SORTBY', 'dist', 'RETURN', '1', 'dist',
+                   'DIALECT', '2').equal([len(docs), f'{prefix}2', ['dist', str(closest_l2(docs[2]))],
+                                        f'{prefix}1', ['dist', str(closest_l2(docs[1]))]])
+
+    env.expect('FT.CREATE', 'idx_single', 'ON', 'JSON', 'SKIPINITIALSCAN', 'PREFIX', '1', 'single:',
+               'SCHEMA', '$.vec', 'AS', 'vec', *vector_field('FLOAT32')).ok()
+    env.expect('JSON.SET', 'single:1', '$', json.dumps({'vec': docs[1]})).ok()
+    env.assertEqual(int(index_errors(env, 'idx_single')['indexing failures']), 1)
 
 
 @skip(cluster=True)
@@ -491,6 +518,18 @@ def test_flex_disk_hnsw_optional_compression_and_training(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
+def test_flex_disk_hnsw_rejects_turbo_quant(env):
+    base = ['TYPE', 'FLOAT32', 'DIM', 64, 'DISTANCE_METRIC', 'IP',
+            'M', 16, 'EF_CONSTRUCTION', 200, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    for compression in ('TQ2', 'TQ3'):
+        params = [*base, 'COMPRESSION', compression]
+        env.expect('FT.CREATE', 'tq', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'HNSW', len(params), *params).error().contains(
+                       'Disk index does not support COMPRESSION TQ2 or TQ3')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(True)
 def test_flex_disk_hnsw_rerank_value(env):
     env.expect(
         'FT.CREATE', 'idx_ok', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
@@ -616,6 +655,17 @@ def test_flex_disk_hnsw_float16(env):
             'EF_RUNTIME', '10',
             'RERANK', 'TRUE',
         ).error().contains('Disk index does not support')
+
+
+@skip(cluster=True)
+@with_simulate_in_flex(False)
+def test_ram_hnsw_alpha_validation(env):
+    args = ['TYPE', 'FLOAT32', 'DIM', 4, 'DISTANCE_METRIC', 'L2']
+    for value in ('0', '-1', 'nan', 'inf', 'abc'):
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', 8,
+                   *args, 'ALPHA', value).error().contains('ALPHA must be a finite positive number')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', 10,
+               *args, 'ALPHA', 0.5, 'ALPHA', 2).error().contains('Duplicate ALPHA parameter')
 
 
 @skip(cluster=True)
@@ -1042,52 +1092,18 @@ def test_flex_blocks_summarize_argument(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_blocks_dialect_4(env):
-    """Test that DIALECT 4 is blocked in Redis Flex while dialects 1-3 work.
-
-    DIALECT 4 enables the query optimizer (QEXEC_OPTIMIZE) by default, which
-    relies on RAM-only structures (DocTable / NumericRangeTree) that disk specs
-    do not populate, so it is unsupported on disk (MOD-15997).
-    """
+def test_flex_allows_query_optimizer(env):
+    """The query optimizer's entry points pass Flex validation: DIALECT 4, given
+    explicitly or as the configured default, and WITHOUTCOUNT."""
     _create_flex_search(env)
 
-    # Dialects 1-3 still return the document on a disk index.
-    for dialect in (1, 2, 3):
+    for dialect in (1, 2, 3, 4):
         env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'DIALECT', str(dialect)) \
             .equal([1, 'doc:1'])
-
-    # DIALECT 4 is rejected.
-    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'DIALECT', '4') \
-        .error().contains('DIALECT 4 is not supported in Redis Flex')
-
-
-@skip(cluster=True)
-@with_simulate_in_flex(True)
-def test_flex_blocks_withoutcount_argument(env):
-    """Test that WITHOUTCOUNT is blocked in Redis Flex.
-
-    WITHOUTCOUNT explicitly enables the query optimizer (QEXEC_OPTIMIZE), which
-    is unsupported on disk for the same reason as DIALECT 4 (MOD-15997).
-    """
-    _create_flex_search(env)
-
-    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'WITHOUTCOUNT') \
-        .error().contains('WITHOUTCOUNT is not supported in Redis Flex')
-
-
-@skip(cluster=True)
-@with_simulate_in_flex(True)
-def test_flex_blocks_configured_default_dialect_4(env):
-    """Test that a configured default of DIALECT 4 is also blocked in Redis Flex.
-
-    When the query omits an explicit DIALECT it inherits search-default-dialect,
-    so a default of 4 must be rejected too (MOD-15997).
-    """
-    _create_flex_search(env)
+    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT', 'WITHOUTCOUNT').equal([1, 'doc:1'])
 
     env.expect('CONFIG', 'SET', 'search-default-dialect', '4').ok()
-    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT') \
-        .error().contains('DIALECT 4 is not supported in Redis Flex')
+    env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'doc:1'])
 
 
 @skip(cluster=True)

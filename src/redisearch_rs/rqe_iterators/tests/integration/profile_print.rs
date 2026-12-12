@@ -380,7 +380,7 @@ fn union_prints_children_surviving_a_removed_sibling() {
     use crate::utils::{Mock, MockResumeResult};
     use query_types::QueryNodeType;
     use rqe_iterators::union_opaque::UnionOpaque;
-    use rqe_iterators::{RQEIteratorBoxed, RQESuspendedIterator, ResumeOutcome};
+    use rqe_iterators::{RQESuspendedIterator, ResumeOutcome};
 
     let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
     let first: Mock<'_, 2> = Mock::new([10, 20]);
@@ -454,7 +454,7 @@ fn union_prints_children_in_insertion_order_after_one_runs_out() {
 fn bare_union_variant_print() {
     fn profile<I>(it: I) -> ReplyValue
     where
-        I: rqe_iterators::RQEIteratorBoxed<'static> + ProfilePrint,
+        I: rqe_iterators::RQEIterator<'static>,
     {
         assert_suspended_prints_as_active(Box::new(it))
     }
@@ -862,10 +862,12 @@ fn missing_with_field() {
 fn make_numeric_variant<'a>(
     idx: &'a numeric_range_tree::NumericIndex,
     ctx: &'a rqe_iterators_test_utils::MockContext,
-    filter: Option<&'a inverted_index::NumericFilter>,
+    radius: Option<geo::RadiusFilter>,
     range_min: f64,
     range_max: f64,
 ) -> rqe_iterators::NumericIteratorVariant<'a> {
+    use rqe_iterators::NumericIteratorVariant;
+
     let checker = unsafe {
         rqe_iterators::FieldExpirationChecker::new(
             ctx.sctx(),
@@ -876,16 +878,15 @@ fn make_numeric_variant<'a>(
             0,
         )
     };
-    // SAFETY: nothing writes to the index while the iterator lives.
-    unsafe {
-        rqe_iterators::NumericIteratorVariant::new(
-            idx.reader(),
-            filter,
-            checker,
-            None,
-            range_min,
-            range_max,
-        )
+    let reader = idx.reader();
+    if let Some(radius) = radius {
+        // SAFETY: nothing writes to the index while the iterator lives.
+        unsafe {
+            NumericIteratorVariant::new_geo(reader, radius, checker, None, range_min, range_max)
+        }
+    } else {
+        // SAFETY: nothing writes to the index while the iterator lives.
+        unsafe { NumericIteratorVariant::new(reader, None, checker, None, range_min, range_max) }
     }
 }
 
@@ -925,23 +926,8 @@ fn numeric_variant_geo() {
     let se_score = se_hash.bits as f64;
     let nw_score = nw_hash.bits as f64;
 
-    let geo_filter = ffi::GeoFilter {
-        fieldIndex: rqe_core::RS_INVALID_FIELD_INDEX,
-        lat: 0.0,
-        lon: 0.0,
-        radius: 1.0,
-        unitType: ffi::GeoDistance_GEO_DISTANCE_M,
-        numericFilters: std::ptr::null_mut(),
-    };
-    let filter = inverted_index::NumericFilter {
-        geo_filter: &geo_filter as *const _ as *const _,
-        min: f64::NEG_INFINITY,
-        max: f64::INFINITY,
-        min_inclusive: true,
-        max_inclusive: true,
-        ..Default::default()
-    };
-    let iter = make_numeric_variant(&idx, &ctx, Some(&filter), se_score, nw_score);
+    let radius = geo::RadiusFilter::new(0.0, 0.0, 1.0, Some(geo::DistanceUnit::Metres)).unwrap();
+    let iter = make_numeric_variant(&idx, &ctx, Some(radius), se_score, nw_score);
 
     let reply = assert_suspended_prints_as_active(Box::new(iter));
     insta::assert_debug_snapshot!(reply);
@@ -951,8 +937,6 @@ fn numeric_variant_geo() {
 /// profile is the backend's, before and after a suspend.
 #[test]
 fn disk_wildcard_prints_its_backend() {
-    use rqe_iterators::RQEIteratorBoxed;
-
     let mut replier = init();
     let backend = rqe_iterators::id_list::IdListSorted::new(vec![1, 2, 3]);
     let expected = print(&mut replier, &backend, false);
