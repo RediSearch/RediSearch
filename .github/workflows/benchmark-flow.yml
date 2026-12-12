@@ -270,6 +270,8 @@ jobs:
           COMPARISON_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
           BASELINE_BRANCH: ${{ inputs.base_branch || github.event.pull_request.base.ref }}
           PULL_REQUEST: ${{ github.event.number }}
+          HAS_RESET_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'bench:reset') }}
+          GH_TOKEN: ${{ secrets.PERFORMANCE_GH_TOKEN }}
           PERFORMANCE_RTS_HOST: ${{ secrets.PERFORMANCE_RTS_HOST }}
           PERFORMANCE_RTS_PORT: ${{ secrets.PERFORMANCE_RTS_PORT }}
           PERFORMANCE_RTS_AUTH: ${{ secrets.PERFORMANCE_RTS_AUTH }}
@@ -295,6 +297,12 @@ jobs:
         # script: a PR author controls their own branch name, so interpolating it
         # into a shell command lets them inject arbitrary code.
         #
+        # The PR is compared using the median of its last 20 runs, like the
+        # baseline, rather than its latest run only, which is too noisy. Runs
+        # from before the 'bench:reset' label was last added are left out, so
+        # the comparison only covers the current code after a change expected
+        # to impact performance; remove and add the label again to reset again.
+        #
         # Retried because redisbench-admin does not retry its GitHub API calls,
         # so a transient GitHub 5xx while upserting the PR comment fails the
         # job after the benchmarks themselves succeeded. compare only exits
@@ -304,6 +312,17 @@ jobs:
         with:
           max_retries: 3
           command: |
+            COMPARISON_FROM=()
+            if [ "$HAS_RESET_LABEL" = "true" ]; then
+              RESET_AT=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST/events" \
+                  --jq '.[] | select(.event == "labeled" and .label.name == "bench:reset") | .created_at' \
+                  | tail -n 1)
+              if [ -n "$RESET_AT" ]; then
+                COMPARISON_FROM=(--comparison_from_timestamp "$(( $(date -d "$RESET_AT" +%s) * 1000 ))")
+              else
+                echo "::warning::Couldn't find when the bench:reset label was added, comparing all the PR runs"
+              fi
+            fi
             redisbench-admin compare \
                 --defaults_filename ./tests/benchmarks/defaults.yml \
                 --comparison-branch "$COMPARISON_BRANCH" \
@@ -314,4 +333,6 @@ jobs:
                 --redistimeseries_host "$PERFORMANCE_RTS_HOST" \
                 --redistimeseries_port "$PERFORMANCE_RTS_PORT" \
                 --redistimeseries_pass "$PERFORMANCE_RTS_AUTH" \
-                --last_n_baseline 20
+                --last_n_baseline 20 \
+                --last_n_comparison 20 \
+                "${COMPARISON_FROM[@]}"
