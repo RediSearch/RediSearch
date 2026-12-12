@@ -114,6 +114,14 @@ static inline uint32_t HREQ_RequestFlags(HybridRequest *hreq) {
   return hreq->reqflags;
 }
 
+/**
+ * Whether this request is the internal one a shard runs for a coordinator. The tail's own flags
+ * never carry QEXEC_F_INTERNAL; the subqueries' do.
+ */
+static inline bool HREQ_IsInternal(const HybridRequest *hreq) {
+  return IsInternal(hreq->requests[0]);
+}
+
 #ifdef __cplusplus
 }
 #endif

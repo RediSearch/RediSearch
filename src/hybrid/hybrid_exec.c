@@ -687,7 +687,7 @@ void HREQ_ReplyOrStoreError(HybridRequest *hreq, RedisModuleCtx *ctx, QueryError
                                     IsInternal(hreq), IsProfile(hreq));
     QueryError_ClearError(status);
   } else {
-    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(status), 1, !IsInternal(hreq));
+    QueryErrorsGlobalStats_UpdateError(QueryError_GetCode(status), 1, !HREQ_IsInternal(hreq));
     QueryError_ReplyAndClear(ctx, status);
   }
 }
@@ -891,6 +891,10 @@ static inline void replyWithCursors(RedisModuleCtx *replyCtx, HybridRequest *hre
     if (HybridRequest_HasMemoryStoppedSubquery(hreq)) {
       QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1,
                                              SHARD_ERR_WARN);
+      // The cursor reads must not count this stop again.
+      for (size_t i = 0; i < hreq->nrequests; i++) {
+        hreq->requests[i]->stateflags |= QEXEC_S_OOM_WARNING_COUNTED;
+      }
       RedisModule_Reply_SimpleString(reply, QUERY_WOOM_SHARD);
     }
     for (size_t i = 0; i < hreq->nrequests; i++) {
@@ -1217,7 +1221,7 @@ static int HybridQueryTimeoutFailCallback(RedisModuleCtx *ctx, RedisModuleString
   // Signal timeout to background thread
   QueryRequestLimits_MarkTimedOut(&hreq->base.limits);
   HybridRequest_PropagateTimeoutToSubqueries(hreq);
-  const bool coordinator = !IsInternal(hreq->requests[0]);
+  const bool coordinator = !HREQ_IsInternal(hreq);
   recordHREQTimeoutStage(hreq, /*isError=*/true, coordinator);
 
   // Reply with timeout error
@@ -1247,7 +1251,7 @@ static int HybridQueryTimeoutReturnStrictCallback(RedisModuleCtx *ctx, RedisModu
   // Signal timeout to the worker and to all subquery depleters.
   QueryRequestLimits_MarkTimedOut(&hreq->base.limits);
   HybridRequest_PropagateTimeoutToSubqueries(hreq);
-  recordHREQTimeoutStage(hreq, /*isError=*/false, !IsInternal(hreq->requests[0]));
+  recordHREQTimeoutStage(hreq, /*isError=*/false, !HREQ_IsInternal(hreq));
 
   if (HybridRequest_TryClaimAggregateResults(hreq)) {
     // The worker has not reached the tail aggregation phase yet.
@@ -1294,7 +1298,7 @@ static int HybridQueryCursorTimeoutReturnStrictCallback(RedisModuleCtx *ctx, Red
   HybridRequest_PropagateTimeoutToSubqueries(hreq);
   // Record at the stage the deadline caught the request (REPLY once the cursors
   // were published, QUEUE/PIPELINE before that).
-  recordHREQTimeoutStage(hreq, /*isError=*/false, !IsInternal(hreq->requests[0]));
+  recordHREQTimeoutStage(hreq, /*isError=*/false, !HREQ_IsInternal(hreq));
 
   common_hybrid_query_reply_empty(ctx, QUERY_ERROR_CODE_TIMED_OUT, true, IsProfile(hreq));
 

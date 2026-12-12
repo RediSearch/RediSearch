@@ -132,6 +132,8 @@ typedef enum {
    * was capped to the limit. Surfaced as a RESP3 warning by the reply
    * emitters. */
   QEXEC_S_MAX_TIMEOUT_CAPPED = 0x10,
+  /* A shard's FT.HYBRID subquery whose memory stop is already in the OOM warning counter. */
+  QEXEC_S_OOM_WARNING_COUNTED = 0x20,
 } QEStateFlags;
 
 

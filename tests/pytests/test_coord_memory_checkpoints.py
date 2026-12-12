@@ -15,6 +15,9 @@ import threading
 
 from common import *
 from redis import ResponseError
+from test_info_modules import (
+    OOM_ERROR_SHARD_METRIC, OOM_WARNING_SHARD_METRIC, WARN_ERR_SECTION, info_modules_to_dict,
+)
 from test_query_memory_checkpoints import coord_oom_counters
 from test_query_oom import COORD_OOM_WARNING, OOM_QUERY_ERROR, SHARD_OOM_WARNING
 
@@ -1493,6 +1496,115 @@ def test_hybrid_subquery_stream_stop():
             expect_clean_end(env, coord)
     finally:
         allShards_change_oom_policy(env, 'return')
+
+
+def shard_oom_counters(conn):
+    section = info_modules_to_dict(conn)[WARN_ERR_SECTION]
+    return int(section[OOM_ERROR_SHARD_METRIC]), int(section[OOM_WARNING_SHARD_METRIC])
+
+
+@skip(cluster=False)
+def test_hybrid_oom_counters_by_role():
+    """A clustered FT.HYBRID stopped for memory on two of the three shards counts the stop once in
+    the coordinator section, on the coordinator's process only, and once in the shard section of
+    each process whose shard stopped: the internal request a shard runs for the coordinator is
+    never a coordinator-side stop. Without and with workers, under ON_OOM FAIL and RETURN."""
+    env = Env(protocol=3)
+    skipIfNoEnableAssert(env)
+    env.expect('FT.CREATE', 'hidx', 'SCHEMA', 'name', 'TEXT',
+               'v', 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    conn = getConnectionByEnv(env)
+    for i in range(300):
+        conn.execute_command('HSET', f'h{i}', 'name', 'hello',
+                             'v', np.array([i, 0], dtype=np.float32).tobytes())
+    query = ('FT.HYBRID', 'hidx', 'SEARCH', 'hello', 'VSIM', '@v', '$b', 'KNN', 2, 'K', 50,
+             'COMBINE', 'RRF', 2, 'WINDOW', 50, 'PARAMS', 2, 'b',
+             np.zeros(2, dtype=np.float32).tobytes())
+    coord = env.getConnection(1)
+    stoppers = [env.getConnection(i) for i in range(2, env.shardsCount + 1)]
+    try:
+        for workers, oom_policy in itertools.product((0, 2), ('fail', 'return')):
+            set_workers(env, workers)
+            allShards_change_oom_policy(env, oom_policy)
+            case = (workers, oom_policy)
+            before = [(coord_oom_counters(c), shard_oom_counters(c)) for c in [coord] + stoppers]
+            for c in stoppers:
+                c.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 5)
+            try:
+                res = coord.execute_command(*query)
+            except ResponseError as e:
+                res = e
+            finally:
+                for c in stoppers:
+                    c.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+            is_fail = oom_policy == 'fail'
+            env.assertEqual(isinstance(res, ResponseError), is_fail, message=(case, res))
+            if is_fail:
+                env.assertContains(OOM_QUERY_ERROR, str(res), message=case)
+            else:
+                env.assertContains(COORD_OOM_WARNING, res['warnings'], message=(case, res))
+            moved = (1, 0) if is_fail else (0, 1)
+            env.assertEqual(coord_oom_counters(coord),
+                            tuple(a + b for a, b in zip(before[0][0], moved)), message=case)
+            env.assertEqual(shard_oom_counters(coord), before[0][1], message=case)
+            for c, (coord_before, shard_before) in zip(stoppers, before[1:]):
+                # A shard may count its stop after the coordinator replied; a counter that never
+                # moves ends the wait and fails the comparison below.
+                deadline = time.time() + 10
+                while shard_oom_counters(c) == shard_before and time.time() < deadline:
+                    time.sleep(0.05)
+                env.assertEqual(coord_oom_counters(c), coord_before, message=case)
+                env.assertEqual(shard_oom_counters(c),
+                                tuple(a + b for a, b in zip(shard_before, moved)), message=case)
+            expect_clean_end(env, coord)
+    finally:
+        set_workers(env, 0)
+        allShards_change_oom_policy(env, 'return')
+
+
+@skip(cluster=False)
+def test_hybrid_oom_counted_when_the_stop_happens_in_a_cursor_read():
+    """A shard of an FT.HYBRID that first meets memory pressure while the coordinator reads its
+    subquery cursors, after its cursor mapping was replied without a stop, counts that stop once in
+    its shard section. ON_TIMEOUT RETURN-STRICT with workers replays the buffered rows at reply
+    time, where a cursor read checks memory per row."""
+    env = Env(protocol=3)
+    skipIfNoEnableAssert(env)
+    env.expect('FT.CREATE', 'hidx', 'SCHEMA', 'name', 'TEXT',
+               'v', 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2').ok()
+    conn = getConnectionByEnv(env)
+    for i in range(HYBRID_DOCS):
+        conn.execute_command('HSET', f'h{i}', 'name', 'hello',
+                             'v', np.array([i, 0], dtype=np.float32).tobytes())
+    coord = env.getConnection(1)
+    stopper = env.getConnection(2)
+    set_workers(env, 2)
+    set_policies(env, 'RETURN-STRICT', 'return')
+    before = shard_oom_counters(stopper)
+    pause = (debug_cmd(), 'QUERY_CONTROLLER')
+    stopper.execute_command(*pause, 'SET_PAUSE_AFTER_HYBRID_STORE_CURSORS', 'true')
+    try:
+        thread, result = run_in_thread(coord, HYBRID_LARGE_WINDOW)
+        wait_for_condition(
+            lambda: (stopper.execute_command(*pause, 'GET_IS_HYBRID_STORE_CURSORS_PAUSED') == 1, {}),
+            'Timeout waiting for the stopper to publish its cursors')
+        # The stopper has published its cursors without a stop. Its reads buffer each chunk (a
+        # checkpoint per row) and then replay it (another per row), so this call falls in a replay.
+        stopper.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'AT_CALL', 3000)
+        stopper.execute_command(*pause, 'SET_HYBRID_STORE_CURSORS_RESUME')
+        thread.join(timeout=30)
+        env.assertFalse(thread.is_alive())
+    finally:
+        stopper.execute_command(debug_cmd(), 'MEMORY_PRESSURE', 'RESET')
+        stopper.execute_command(*pause, 'SET_PAUSE_AFTER_HYBRID_STORE_CURSORS', 'false')
+        set_workers(env, 0)
+        reset_policies(env)
+    env.assertFalse(isinstance(result[0], Exception), message=result)
+    deadline = time.time() + 10
+    while shard_oom_counters(stopper) == before and time.time() < deadline:
+        time.sleep(0.05)
+    env.assertEqual(shard_oom_counters(stopper), (before[0], before[1] + 1), message=result)
+    expect_clean_end(env, coord)
 
 
 @skip(cluster=False)
