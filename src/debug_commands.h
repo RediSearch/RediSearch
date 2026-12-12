@@ -264,6 +264,16 @@ void PendingSpecWriters_Incr(void);
 void PendingSpecWriters_Decr(void);
 uint32_t PendingSpecWriters_Get(void);
 
+// Process-wide count of spec read locks acquired. Lets a writer parked in a test sync point
+// observe that a query has taken the read lock, without relying on the main thread.
+void SpecReadLocks_Incr(void);
+uint32_t SpecReadLocks_Get(void);
+
+// Sync point a new-key write parks at in its first spec write-lock gap. It first releases
+// queries parked at SYNC_POINT_BEFORE_SPEC_LOCK, waits until one has taken the read lock, then
+// disarms itself, so the query runs while the document is partially indexed.
+#define SYNC_POINT_INDEXER_WRITE_LOCK_GAP "IndexerWriteLockGap"
+
 // Struct used for debugging hybrid cursor storage ONLY (pause before/after cursor creation)
 // Separate from StoreResultsDebugCtx to allow independent control
 typedef struct HybridStoreCursorsDebugCtx {
