@@ -36,7 +36,7 @@ Recheck remote heads and required checks immediately before landing.
   The agreed route is for the contributor to sign for Search. Keep the required
   check; no signature sharing or administrative signature transfer is planned.
 - [x] History-preserving landing: the import landed on master on 2026-11-16 as
-  merge commit `8f090d5e14`, with history preserved. The ancestry check passes:
+  merge commit `8f090d5e14`, with VecSim history preserved. The ancestry check passes:
   `eefc4e7a0` is an ancestor of master.
 - [ ] Confirm ownership and disposition of open legacy work with component owners.
   The legacy repository has 64 open PRs: 49 target `main`, six target numbered
