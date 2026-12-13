@@ -2917,6 +2917,11 @@ static bool hybridMergerStoreUpstreamResult(RPHybridMerger *self, SearchResult *
    *r = SearchResult_New();
    ResultProcessor *upstream = self->upstreams[upstreamIndex];
    while (consumed < maxResults && (rc = upstream->Next(upstream, r)) == RS_RESULT_OK) {
+       // A depleter yields its first row only after it finished, so ending the merge here leaves
+       // no depleter thread running; the rest of the window is freed with the depleters.
+       if (QueryMemory_Checkpoint(self->sctx->limits)) {
+         break;
+       }
        double score = SearchResult_GetScore(r);
        consumed++;
        if (self->hybridScoringCtx->scoringType == HYBRID_SCORING_RRF) {
@@ -3023,6 +3028,13 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
     return RS_RESULT_STOPPED;
   }
 
+  const bool memStopped = QueryRequestLimits_IsMemoryStopped(self->sctx->limits);
+  if (memStopped) {
+    // Fusing part of the window is not a prefix of the full result: the merge replies no rows,
+    // and its entries are freed now.
+    dictEmpty(self->hybridResults, NULL);
+  }
+
   // Initialize iterator for yield phase
   self->iterator = dictGetIterator(self->hybridResults);
 
@@ -3034,7 +3046,9 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
 
   // Switch to yield phase
   rp->Next = RPHybridMerger_Yield;
-  return rp->Next(rp, r);
+  // The stop ended the merge, an empty one included, so Yield's end of merge must not turn a stop
+  // that lands after the last row into the reply's outcome.
+  return memStopped ? RS_RESULT_STOPPED : rp->Next(rp, r);
  }
 
  /* Free function for RPHybridMerger */
