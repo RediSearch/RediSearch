@@ -306,12 +306,11 @@ static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *v
 }
 
 static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd) {
-  RSDocumentMetadata row = { .ref_count = 1, .sortVector = RSSortingVector_Empty() };
+  RSDocumentMetadata row = { .id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty() };
   bool visible;
   if (keySlotValidation(self) ||
       !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible) ||
       keySlotValidation(self)) {
-    sdsfree(row.keyPtr);
     // Preserve iterator order if subsequent rows have to enter the async read pool.
     self->residentRows = false;
     return false;
@@ -1117,9 +1116,10 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     return;
   }
 
-  // Full RAM reads return key and scalars together. Cursors also join at admission
-  // so no parked cursor holds a pinned doc-table iterator.
-  if (cursor || (sctx->spec->flags & Index_DiskDocTableRamFull)) {
+  // Full RAM joins at admission. Cursor pauses cannot retain a key view, and
+  // strict timeout drains need the worker to have already obtained the keys.
+  if (cursor || qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict ||
+      (sctx->spec->flags & Index_DiskDocTableRamFull)) {
     return;
   }
 
