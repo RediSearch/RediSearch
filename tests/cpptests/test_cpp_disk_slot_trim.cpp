@@ -1305,7 +1305,62 @@ TEST_F(DiskSlotTrimTest, RejectedRequeueRetainsAppliedProgressUntilCronRetry) {
   EXPECT_EQ(state.applyCalls, 2u);
   EXPECT_EQ(pendingDeletes(), 6u);
 }
+
 #endif
+
+TEST_F(DiskSlotTrimTest, RejectedResidentMetadataAbortsReplacement) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  const float vector[] = {1, 2};
+  Document doc{};
+  const char *keyName = "trimmed:resident";
+  Document_Init(&doc, RedisModule_CreateString(nullptr, keyName, strlen(keyName)), 1,
+                RS_LANG_ENGLISH, DocumentType_Hash);
+  doc.flags = DOCUMENT_F_OWNSTRINGS;
+  Document_AddFieldC(&doc, "v", reinterpret_cast<const char *>(vector), sizeof(vector),
+                     INDEXFLD_T_VECTOR);
+  auto *key = RedisModule_OpenKey(RSDummyContext, doc.docKey, REDISMODULE_WRITE);
+  auto *value =
+      RedisModule_CreateString(nullptr, reinterpret_cast<const char *>(vector), sizeof(vector));
+  RedisModule_HashSet(key, REDISMODULE_HASH_CFIELDS, "v", value, nullptr);
+  RedisModule_FreeString(nullptr, value);
+  RedisModule_CloseKey(key);
+  ASSERT_EQ(DocIdMeta_Set(RSDummyContext, doc.docKey, spec->specId, 42, 7), REDISMODULE_OK);
+  QueryError error = QueryError_Default();
+  auto *ctx = NewAddDocumentCtx(spec, &doc, &error);
+  ASSERT_NE(ctx, nullptr);
+  ctx->stateFlags |= ACTX_F_NOFREEDOC;
+  RedisSearchCtx search{};
+  search.redisCtx = RSDummyContext;
+  search.spec = spec;
+  api.docTable.putDocument = [](RedisSearchDiskIndexSpec *, SearchDiskWriteBatchHandle *,
+                                const char *, size_t, float, uint32_t, uint32_t, uint32_t,
+                                uint32_t *, t_expirationTimePoint, t_docId *oldId, uint32_t) {
+    EXPECT_EQ(*oldId, 42u);
+    return t_docId{0};
+  };
+  api.index.commitWriteBatch = [](SearchDiskWriteBatchHandle *) {
+    ADD_FAILURE() << "A rejected document must not commit";
+    return false;
+  };
+  const auto aborted = state.batchesAborted;
+  const auto errors = IndexError_ErrorCount(&spec->stats.indexError);
+  const auto docs = spec->stats.scoring.numDocuments;
+  const auto docLen = spec->stats.scoring.totalDocsLen;
+  DiskIndexer_StageDocument(ctx, &search);
+  EXPECT_TRUE(ctx->stateFlags & ACTX_F_ERRORED);
+  EXPECT_EQ(ctx->doc->docId, 0u);
+  DiskIndexer_IndexDocument(ctx, &search);
+  EXPECT_EQ(state.batchesAborted, aborted + 1);
+  EXPECT_EQ(IndexError_ErrorCount(&spec->stats.indexError), errors + 1);
+  EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&ctx->status), "Could not stage document metadata"));
+  EXPECT_EQ(spec->stats.scoring.numDocuments, docs);
+  EXPECT_EQ(spec->stats.scoring.totalDocsLen, docLen);
+  uint64_t mapped = 0;
+  ASSERT_EQ(DocIdMeta_Get(RSDummyContext, doc.docKey, spec->specId, &mapped), REDISMODULE_OK);
+  EXPECT_EQ(mapped, 42u);
+  AddDocumentCtx_Free(ctx);
+  Document_Free(&doc);
+}
 
 TEST_F(DiskSlotTrimTest, StorageFailureWaitsForCronBeforeRetrying) {
   startCleanPool();

@@ -87,12 +87,17 @@ void DiskIndexer_StageDocument(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
         aCtx->disk.docLen, &oldLen, aCtx->doc->docExpirationTime, &aCtx->oldDocId, oldDocLen)
     : 0;
 
-  // `SearchDisk_CreateWriteBatch` / `SearchDisk_PutDocument` failure
-  // (typically OOM / disk-init failure) is treated as fatal: by the time
-  // we are here the disk module is in an unrecoverable state, and the
-  // alternative — best-effort cleanup of a partially-staged batch — can
-  // itself fail and leave permanent in-memory / on-disk divergence.
-  // Crash so the server restarts from a well-defined state.
+  // Resident allocation can fail before commit. The batch abort leaves the
+  // previously published document intact.
+  if (docId == 0 && aCtx->disk.batch && (spec->flags & Index_DiskDocTableRamSlim)) {
+    QueryError_SetError(&aCtx->status, QUERY_ERROR_CODE_GENERIC,
+                        "Could not stage document metadata");
+    IndexError_AddQueryError(&spec->stats.indexError, &aCtx->status, aCtx->doc->docKey);
+    aCtx->stateFlags |= ACTX_F_ERRORED;
+    return;
+  }
+
+  // Batch-open failures and legacy staging errors retain their fatal contract.
   RS_LOG_ASSERT_FMT_ALWAYS(docId != 0, "Disk staging failed: %s",
                            aCtx->disk.batch ? "SearchDisk_PutDocument returned 0"
                                             : "SearchDisk_CreateWriteBatch returned NULL");
@@ -168,8 +173,6 @@ static void bulkStageFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
  */
 static bool commitDocument(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
   if (aCtx->stateFlags & ACTX_F_ERRORED) {
-    // `DiskIndexer_StageDocument` crashes via `RS_LOG_ASSERT_FMT_ALWAYS` on
-    // batch-open / staging failure, so reaching here implies the batch is non-NULL.
     SearchDisk_AbortWriteBatch(aCtx->disk.batch);
     // `bulkStageFields` records the originating field error in stats and then
     // clears `aCtx->status`, so by the time we get here `aCtx->status` may be

@@ -259,6 +259,10 @@ arrayof(FieldSpec *) IndexSpec_GetFieldsByMask(const IndexSpec *sp, t_fieldMask 
 //---------------------------------------------------------------------------------------------
 
 // Forward declaration
+static bool supportsResidentDocTable(void) {
+  return SearchDisk_IsEnabled() && SearchDisk_SupportsResidentDocTable();
+}
+
 static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
                                            ArgsCursor *ac_in, QueryError *status);
 static void IndexSpec_BindFieldsStorage(IndexSpec *sp);
@@ -1996,6 +2000,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   size_t dummy2;
   int rc = AC_OK;
   ACArgSpec *errarg = NULL;
+  bool hasDocTable = false;
   ACArgSpec flex_argopts[] = {
     {.name = "ON", .target = &options->rule.type, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = "PREFIX", .target = &options->prefixes, .type = AC_ARGTYPE_SUBARGS},
@@ -2030,7 +2035,27 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {.name = NULL}
   };
   ACArgSpec *argopts = flex ? flex_argopts : non_flex_argopts;
-  rc = AC_ParseArgSpec(ac, argopts, &errarg);
+  // The option table overwrites repeated values. Check the persisted mode once at its boundary.
+  while ((rc = AC_ParseArgSpec(ac, argopts, &errarg)) == AC_ERR_ENOENT &&
+         flex && AC_AdvanceIfMatch(ac, "DOCTABLE")) {
+    if (hasDocTable) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE may only be specified once");
+      return REDISMODULE_ERR;
+    }
+    hasDocTable = true;
+    const char *mode;
+    size_t modeLen;
+    if (AC_GetString(ac, &mode, &modeLen, 0) != AC_OK) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK or RAM_SLIM");
+      return REDISMODULE_ERR;
+    }
+    if (modeLen == sizeof("RAM_SLIM") - 1 && !strncasecmp(mode, "RAM_SLIM", modeLen)) {
+      options->flags |= Index_DiskDocTableRamSlim;
+    } else if (modeLen != sizeof("DISK") - 1 || strncasecmp(mode, "DISK", modeLen)) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "DOCTABLE requires DISK or RAM_SLIM");
+      return REDISMODULE_ERR;
+    }
+  }
   if (rc == AC_ERR_ENOENT && flex) {
     const char *arg;
     AC_GetString(ac, &arg, NULL, AC_F_NOADVANCE);
@@ -2071,6 +2096,11 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
   ArgsCursor *rule_prefixes = &options.prefixes;
   ArgsCursor *acStopwords = &options.stopwords;
   if (rc != REDISMODULE_OK) {
+    goto failure;
+  }
+  if ((spec->flags & Index_DiskDocTableRamSlim) &&
+      !supportsResidentDocTable()) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE RAM_SLIM requires a compatible Flex backend");
     goto failure;
   }
   if (spec->flags & Index_Temporary) {
@@ -3672,6 +3702,13 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   RedisModule_Free(rawName);
 
   flags = (IndexFlags)LoadUnsigned_IOError(rdb, goto cleanup_name);
+  flags = IndexSpec_NormalizeDocTableMode(flags, encver);
+  if ((flags & Index_DiskDocTableRamSlim) &&
+      !supportsResidentDocTable()) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
+                        "Cannot restore DOCTABLE RAM_SLIM without a compatible Flex backend");
+    goto cleanup_name;
+  }
   if (flags & Index_StoreNumeric) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Invalid index storage flags");
     goto cleanup_name;
@@ -3919,7 +3956,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
   sp->specName = NewHiddenString(legacyName, strlen(legacyName), true);
   sp->obfuscatedName = IndexSpec_FormatObfuscatedName(sp->specName);
   RedisModule_Free(legacyName);
-  sp->flags = (IndexFlags)RedisModule_LoadUnsigned(rdb);
+  sp->flags = (IndexFlags)RedisModule_LoadUnsigned(rdb) & ~Index_DiskDocTableRamSlim;
   if (sp->flags & Index_StoreNumeric) {
     RedisModule_LogIOError(rdb, "warning", "RDB Load: Invalid index storage flags");
     StrongRef_Release(spec_ref);
