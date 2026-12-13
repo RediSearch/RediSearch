@@ -542,11 +542,14 @@ class BufferedDiskQuery {
     processor = sorter;
   }
 
-  void sortAndResolveKeys(size_t limit) {
+  ResultProcessorType sortAndResolveKeys(size_t limit, bool allowDeferredKeys = true,
+                                         RSTimeoutPolicy timeoutPolicy = TimeoutPolicy_Return) {
     processing.resultLimit = limit;
+    processing.timeoutPolicy = timeoutPolicy;
     QITR_PushRP(&processing, RPSorter_NewByScore(limit, nullptr, true));
-    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false, true);
+    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false, allowDeferredKeys);
     processor = processing.endProc;
+    return processor->type;
   }
 
   void normalizeScores() {
@@ -820,6 +823,36 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
   EXPECT_EQ(resolved, selected);
   EXPECT_EQ(admitted.size(), 6);
   EXPECT_EQ(pool.adds, 0);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerWhenRequired) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *, bool *) {
+        ADD_FAILURE() << "This query must read joined metadata at admission";
+        return false;
+      };
+
+  BufferedDiskQuery inlineQuery(ctx, spec, view());
+  EXPECT_EQ(inlineQuery.sortAndResolveKeys(2, false), RP_SORTER);
+  EXPECT_EQ(inlineQuery.remaining().size(), 2);
+  EXPECT_EQ(pool.adds, 6);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerUnderStrictTimeout) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *, bool *) {
+        ADD_FAILURE() << "A strict timeout drain needs keys at admission";
+        return false;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  EXPECT_EQ(query.sortAndResolveKeys(2, true, TimeoutPolicy_ReturnStrict), RP_SORTER);
+  EXPECT_EQ(query.remaining().size(), 2);
+  EXPECT_EQ(pool.adds, 6);
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverProfilesWithoutEnteringTimeoutDrain) {
