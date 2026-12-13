@@ -123,7 +123,7 @@ When you know earlier findings, review only the delta, confirm fixes, and do not
 
 ### Enforced review rules
 
-`python3 .github/scripts/check_review_rules.py` runs in the lint job. It fails on these patterns; each message names the fix. Diff checks look only at lines added since the base. An exception goes on the offending line: `review-rules: allow <check-id> until YYYY-MM-DD: <reason>`, approved in review.
+`python3 .github/scripts/check_review_rules.py` runs in CI as the `Review rules` job of `task-lint.yml`. It fails on these patterns; each message names the fix. Diff checks look only at lines added since the base. An exception goes on the offending line: `review-rules: allow <check-id> until YYYY-MM-DD: <reason>`, approved in review.
 
 | Check | Rule | Skill |
 | --- | --- | --- |
