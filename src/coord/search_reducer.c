@@ -131,7 +131,12 @@ static int cmp_results(const void *p1, const void *p2, const void *udata) {
     if ((r1->sortKey || r2->sortKey)) {
       // Sort by numeric sorting keys
       if (r1->sortKeyNum != HUGE_VAL && r2->sortKeyNum != HUGE_VAL) {
-        double diff = r2->sortKeyNum - r1->sortKeyNum;
+        // NaN has no ordering, so it ranks last regardless of asc/desc, like a missing key.
+        bool nan1 = isnan(r1->sortKeyNum), nan2 = isnan(r2->sortKeyNum);
+        if (nan1 != nan2) {
+          return nan1 ? 1 : -1;
+        }
+        double diff = nan1 ? 0 : r2->sortKeyNum - r1->sortKeyNum;
         cmp = diff < 0 ? -1 : (diff > 0 ? 1 : 0);
       } else if (r1->sortKey && r2->sortKey) {
 
@@ -384,6 +389,11 @@ static int cmp_scored_results(const void *p1, const void *p2, const void *udata)
   const scoredSearchResultWrapper *s2 = p2;
   double score1 = s1->score;
   double score2 = s2->score;
+  // A NaN distance has no ordering, so it ranks after every finite one.
+  bool nan1 = isnan(score1), nan2 = isnan(score2);
+  if (nan1 != nan2) {
+    return nan1 ? 1 : -1;
+  }
   if (score1 < score2) {
     return -1;
   } else if (score1 > score2) {
