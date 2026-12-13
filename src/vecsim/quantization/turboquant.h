@@ -10,6 +10,7 @@
 
 #include "vecsim/quantization/turboquant_rotation.h"
 #include "vecsim/spaces/IP_space.h"
+#include "vecsim/utils/alignment.h"
 #include "vecsim/utils/vecsim_stl.h"
 #include <algorithm>
 #include <cassert>
@@ -122,16 +123,6 @@ class TurboQuant {
         }
     }
 
-    static float readFloat(const unsigned char *bytes, size_t coordinate) {
-        float value;
-        std::memcpy(&value, bytes + coordinate * sizeof(value), sizeof(value));
-        return value;
-    }
-    static double readDouble(const unsigned char *bytes) {
-        double value;
-        std::memcpy(&value, bytes, sizeof(value));
-        return value;
-    }
     static void writeDouble(unsigned char *bytes, double value) {
         std::memcpy(bytes, &value, sizeof(value));
     }
@@ -211,7 +202,7 @@ public:
         // Even the sum of squared differences of finite FP32 values fits in FP64.
         double squared_norm = 0, input_mean_dot = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            const double value = readFloat(input_bytes, i);
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
             const double residual = value - bias_mean_[i];
             squared_norm += residual * residual;
             input_mean_dot += value * bias_mean_[i];
@@ -226,8 +217,8 @@ public:
         const double inv_norm = 1.0 / norm;
         vecsim_stl::vector<float> unit(dim_, allocator_);
         for (size_t i = 0; i < dim_; ++i) {
-            unit[i] =
-                static_cast<float>((double(readFloat(input_bytes, i)) - bias_mean_[i]) * inv_norm);
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            unit[i] = static_cast<float>((value - bias_mean_[i]) * inv_norm);
         }
         std::memset(bytes, 0, storageBytes());
         {
@@ -255,7 +246,8 @@ public:
         auto *output = static_cast<float *>(query);
         double mean_ip = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            mean_ip += double(bias_mean_[i]) * readFloat(input_bytes, i);
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            mean_ip += bias_mean_[i] * value;
         }
         const double projection =
             bias_mean_norm_squared_ == 0 ? 0 : mean_ip / bias_mean_norm_squared_;
@@ -263,13 +255,13 @@ public:
         // to the mean, scaled to keep the FP32 transform and packed dot bounded.
         double query_scale = 0;
         for (size_t i = 0; i < dim_; ++i) {
-            query_scale = std::max(
-                query_scale, std::abs(readFloat(input_bytes, i) - projection * bias_mean_[i]));
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            query_scale = std::max(query_scale, std::abs(value - projection * bias_mean_[i]));
         }
         const double inv_scale = query_scale == 0 ? 0 : 1.0 / query_scale;
         for (size_t i = 0; i < dim_; ++i) {
-            output[i] = static_cast<float>(
-                (readFloat(input_bytes, i) - projection * bias_mean_[i]) * inv_scale);
+            const double value = load_unaligned<float>(input_bytes + i * sizeof(float));
+            output[i] = static_cast<float>((value - projection * bias_mean_[i]) * inv_scale);
         }
         vecsim_stl::vector<float> scratch(dim_, allocator_);
         rotation_.apply(output, output, scratch.data());
@@ -283,12 +275,12 @@ public:
         const auto *bytes = static_cast<const unsigned char *>(stored);
         const auto *query_bytes = static_cast<const unsigned char *>(query);
         const auto *trailer = query_bytes + dim_ * sizeof(float);
-        const double query_scale = readDouble(trailer);
-        const double scale = readDouble(bytes + code_bytes_);
+        const double query_scale = load_unaligned<double>(trailer);
+        const double scale = load_unaligned<double>(bytes + code_bytes_);
         const double residual_ip =
             scale * query_scale * kernels_.query(bytes, query_bytes, centroids_.data(), dim_);
-        const double projection = readDouble(trailer + sizeof(double));
-        const double input_mean_ip = readDouble(bytes + code_bytes_ + sizeof(double));
+        const double projection = load_unaligned<double>(trailer + sizeof(double));
+        const double input_mean_ip = load_unaligned<double>(bytes + code_bytes_ + sizeof(double));
         return distanceFromInnerProduct(residual_ip + projection * input_mean_ip);
     }
 
@@ -296,10 +288,10 @@ public:
     float storedDistance(const void *a, const void *b) const {
         const auto *bytes_a = static_cast<const unsigned char *>(a);
         const auto *bytes_b = static_cast<const unsigned char *>(b);
-        const double scale_a = readDouble(bytes_a + code_bytes_);
-        const double scale_b = readDouble(bytes_b + code_bytes_);
-        const double input_mean_a = readDouble(bytes_a + code_bytes_ + sizeof(double));
-        const double input_mean_b = readDouble(bytes_b + code_bytes_ + sizeof(double));
+        const double scale_a = load_unaligned<double>(bytes_a + code_bytes_);
+        const double scale_b = load_unaligned<double>(bytes_b + code_bytes_);
+        const double input_mean_a = load_unaligned<double>(bytes_a + code_bytes_ + sizeof(double));
+        const double input_mean_b = load_unaligned<double>(bytes_b + code_bytes_ + sizeof(double));
         if (scale_a == 0 || scale_b == 0) {
             return distanceFromInnerProduct(scale_a == 0 ? input_mean_b : input_mean_a);
         }
