@@ -298,6 +298,12 @@ TEST_F(RdbMockTest, testDocTableModeUsesOnlyItsOwnEncoding) {
             INDEX_DEFAULT_FLAGS);
   EXPECT_EQ(IndexSpec_NormalizeDocTableMode(flags, INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION),
             flags);
+  EXPECT_EQ(IndexSpec_NormalizeDocTableMode(Index_DiskDocTableRamFull,
+                                           INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION),
+            Index_DocIdsOnly);
+  EXPECT_EQ(IndexSpec_NormalizeDocTableMode(Index_DiskDocTableRamFull,
+                                           INDEX_DISK_DOC_TABLE_FULL_RAM_VERSION),
+            Index_DiskDocTableRamFull);
 }
 
 TEST_F(RdbMockTest, testIndexSpecRdbDocTableMode) {

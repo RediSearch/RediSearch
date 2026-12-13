@@ -864,8 +864,8 @@ void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
-  if (!sctx->spec->diskSpec || !SearchDisk_IsAsyncIOSupported() ||
-      !SearchDisk_GetAsyncIOEnabled()) {
+  if (!sctx->spec->diskSpec || (sctx->spec->flags & Index_DiskDocTableRamFull) ||
+      !SearchDisk_IsAsyncIOSupported() || !SearchDisk_GetAsyncIOEnabled()) {
     return;
   }
 
