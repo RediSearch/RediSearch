@@ -1304,6 +1304,7 @@ def test_ram_float64_ignores_disk_admission(env):
 
 @with_simulate_in_flex(True)
 def test_resident_doc_table_requires_backend_capability(env):
-    env.expect('FT.CREATE', 'resident', 'DOCTABLE', 'RAM_SLIM',
-               'SCHEMA', 'value', 'TEXT').error().contains('compatible Flex backend')
+    for mode in ('RAM_SLIM', 'RAM_FULL'):
+        env.expect('FT.CREATE', 'resident', 'DOCTABLE', mode,
+                   'SCHEMA', 'value', 'TEXT').error().contains('compatible Flex backend')
     env.expect('FT.CREATE', 'disk', 'DOCTABLE', 'DISK', 'SCHEMA', 'value', 'TEXT').ok()

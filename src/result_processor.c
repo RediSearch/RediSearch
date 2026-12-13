@@ -1066,7 +1066,8 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     return;
   }
 
-  // A plan that needs every candidate's key keeps its existing batched disk reads.
+  // If the first consumer needs every key, join at admission. RAM_SLIM batches disk reads;
+  // RAM_FULL obtains the key and scalars from RAM in one lookup.
   bool reducesRows = false;
   for (ResultProcessor *rp = *keyInput; rp && rp != qctx->rootProc; rp = rp->upstream) {
     if (rp->type == RP_SORTER || rp->type == RP_PAGER_LIMITER || rp->type == RP_FILTER) {
