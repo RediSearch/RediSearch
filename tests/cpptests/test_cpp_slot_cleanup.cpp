@@ -827,6 +827,6 @@ TEST(CleanPoolAddWork, RejectsWorkWithoutAPoolAndAcceptsItOnceStarted) {
 TEST(CleanPoolAddWork, RejectsWorkInAForkChild) {
   CleanPool_ThreadPoolStart();
   std::atomic<int> ran{0};
-  EXPECT_EXIT(exit(CleanPool_AddWork(markRan, &ran) != 0 ? 0 : 1), ::testing::ExitedWithCode(0),
-              "");
+  EXPECT_EXIT(RedisModule_ExitFromChild(CleanPool_AddWork(markRan, &ran) != 0 ? 0 : 1),
+              ::testing::ExitedWithCode(0), "");
 }
