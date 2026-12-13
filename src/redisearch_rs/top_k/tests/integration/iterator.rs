@@ -1013,10 +1013,9 @@ fn batches_memory_stop_mid_intersection_serves_the_hits_so_far() {
     assert_eq!(doc_ids, vec![1, 2]);
 }
 
-/// Collection that ends before the amortized checks fire still reads memory once before the heap
-/// is drained, which copies it.
+/// Collection that ends before the amortized checks fire still reads memory once more as it ends.
 #[test]
-fn batches_memory_stop_is_read_before_the_heap_is_drained() {
+fn batches_read_memory_once_more_when_collection_ends() {
     let source = MockScoreSource::new(vec![vec![(1, 0.1), (2, 0.2)]], vec![], |_, _| {
         BatchStrategy::Continue
     })

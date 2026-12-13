@@ -287,8 +287,9 @@ def _single_batch_knn(first, last):
 @env_spec(protocol=3)
 def test_knn_batches_stop_for_oom_while_filling_the_heap(env):
     """A filtered KNN whose one batch holds every doc reads memory once per document it
-    intersects with the filter, and once more before the heap is drained, so a stop inside the
-    fill replies ON_OOM FAIL the OOM error and RETURN the OOM warning with nothing: the heap
+    intersects with the filter, so a stop at the first or last of them, or at the read that
+    closes the collection (pinned by batch_memory.rs, as this position is the last call either
+    way), replies ON_OOM FAIL the OOM error and RETURN the OOM warning with nothing: the heap
     held the only hits, and they are not served."""
     _create_indexed_hash_index(env)
 

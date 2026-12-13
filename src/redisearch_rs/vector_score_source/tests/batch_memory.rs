@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! The memory check between the batches of a filtered vector top-k, in a test binary of its own
+//! The memory checks of the batches of a filtered vector top-k, in a test binary of its own
 //! because the forced memory ratio is process-global. It assumes VecSim's stop callback is its
 //! default no-op, as nothing here registers `RS_VecSimShouldStop`; otherwise the forced ratio
 //! would stop the first batch inside VecSim.
@@ -15,6 +15,7 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ffi::{QueryMemory_GetCheckpointCalls, QueryMemory_SetPressureAtCall};
 use rqe_core::DocId;
 use rqe_iterators::{NoOpChecker, RQEIterator, RQEIteratorError, TypeErasedRQEIterator};
 use top_k::{Ascending, ScoreSource, TopKIterator, TopKMode};
@@ -107,11 +108,31 @@ fn a_top_k_filled_by_its_first_batch_stops_for_oom_before_yielding() {
         TopKMode::Batches,
     );
 
-    // The exact read before the heap is drained catches pressure that arrived within the batch,
-    // which the amortized per-candidate read has not reached yet.
+    // The batch matches fewer docs than the read interval, so only the closing exact read sees
+    // the pressure.
     assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
     assert_eq!(it.metrics().num_batches, 1);
     assert!(memory_stopped(&index));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn a_top_k_filled_by_its_first_batch_takes_no_further_batch() {
+    let index = TestIndex::flat(N, DIM);
+    let _ratio = ForcedMemoryRatio::set(0.0);
+    let source = index.source(uniform_blob(N as f32, DIM), N, K, N / 2);
+    let mut it = TopKIterator::new_with_mode(
+        source,
+        Some(make_child((2..=N as DocId).step_by(2).collect())),
+        NonZeroUsize::new(K).unwrap(),
+        asc(),
+        TopKMode::Batches,
+    );
+
+    let expected: Vec<DocId> = (0..K as DocId).map(|i| N as DocId - 2 * i).collect();
+    assert_eq!(collect_ids(&mut it), expected);
+    assert_eq!(it.metrics().num_batches, 1);
+    assert!(!memory_stopped(&index));
 }
 
 #[test]
@@ -133,6 +154,32 @@ fn a_filter_exhausted_by_its_first_batch_stops_for_oom_before_yielding() {
     assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
     assert_eq!(it.metrics().num_batches, 1);
     assert!(memory_stopped(&index));
+}
+
+/// With memory pressure armed out of reach, a first batch that ends the collection reads memory
+/// once per match plus once as it ends, and takes no read or batch beyond that.
+#[test]
+#[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+fn a_collection_ended_by_its_first_batch_reads_memory_per_match_and_once_more() {
+    let index = TestIndex::flat(N, DIM);
+    let _ratio = ForcedMemoryRatio::set(0.0);
+    let few: DocId = 5;
+    let source = index.source(uniform_blob(N as f32, DIM), N, K, few as usize);
+    let mut it = TopKIterator::new_with_mode(
+        source,
+        Some(make_child((1..=few).collect())),
+        NonZeroUsize::new(K).unwrap(),
+        asc(),
+        TopKMode::ForcedBatches,
+    );
+    // SAFETY: plain stores and loads of process-global test state, reset by the guard's drop.
+    unsafe { QueryMemory_SetPressureAtCall(u64::MAX) };
+
+    assert_eq!(collect_ids(&mut it).len(), few as usize);
+    assert_eq!(it.metrics().num_batches, 1);
+    // SAFETY: see above.
+    assert_eq!(unsafe { QueryMemory_GetCheckpointCalls() }, few as u64 + 1);
+    assert!(!memory_stopped(&index));
 }
 
 /// An adhoc scan over the docs `1..=FILTERED` with a k that exceeds them, so it ends by exhausting
