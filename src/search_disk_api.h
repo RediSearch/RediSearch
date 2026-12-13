@@ -1082,7 +1082,8 @@ typedef struct DocTableDiskAPI {
                              t_docId docId, const t_expirationTimePoint* now, bool pinKey,
                              RSDocumentMetadata* dmd, AllocateKeyCallback allocateKey, bool* visible);
 
-  /** Resolves the keys of admitted rows using their binding in view. Called on a query worker. */
+  /** Resolves the keys of admitted rows using their binding in view, on a query worker.
+   *  Any keys installed before a failure still belong to their caller-owned rows. */
   bool (*resolveDocumentKeys)(RedisSearchDiskIndexSpec* index, RedisSearchDiskQueryView* view,
                               RSDocumentMetadata* const* rows, size_t count,
                               AllocateKeyCallback allocateKey);

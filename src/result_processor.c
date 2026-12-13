@@ -1095,7 +1095,7 @@ static bool requiresDocumentKey(const ResultProcessor *rp) {
 }
 
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
-                                           bool needsKeyAtOutput, bool countOnly) {
+                                           bool needsKeyAtOutput, bool countOnly, bool cursor) {
   if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
       !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & INDEX_RESIDENT_DOC_TABLE)) {
     return;
@@ -1117,8 +1117,13 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     return;
   }
 
-  // If the first consumer needs every key, join at admission. RAM_SLIM batches disk reads;
-  // RAM_FULL obtains the key and scalars from RAM in one lookup.
+  // Full RAM reads return key and scalars together. Cursors also join at admission
+  // so no parked cursor holds a pinned doc-table iterator.
+  if (cursor || (sctx->spec->flags & Index_DiskDocTableRamFull)) {
+    return;
+  }
+
+  // A plan that needs every candidate's key keeps its existing batched disk reads.
   bool reducesRows = false;
   for (ResultProcessor *rp = *keyInput; rp && rp != qctx->rootProc; rp = rp->upstream) {
     if (rp->type == RP_SORTER || rp->type == RP_PAGER_LIMITER || rp->type == RP_FILTER) {
