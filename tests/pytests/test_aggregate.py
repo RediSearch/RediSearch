@@ -1339,6 +1339,24 @@ def testLoadPosition(env):
                    'LOAD', '1', 't2').error().contains('not loaded nor in pipeline')
 
 
+@skip(cluster=True)
+def testQuantileStream(env):
+    """QUANTILE skips non-numeric values and reads both scalar and array inputs."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'value', 'TEXT').ok()
+    for i, value in enumerate(['1', '3', '7', '9', 'not-a-number']):
+        conn.execute_command('HSET', f'doc{i}', 'value', value)
+    scalar = ['FT.AGGREGATE', 'idx', '*', 'LOAD', 1, '@value']
+    array = scalar + ['GROUPBY', 0, 'REDUCE', 'TOLIST', 1, '@value', 'AS', 'value']
+    for prefix in [scalar, array]:
+        quantile = prefix + ['GROUPBY', 0, 'REDUCE', 'QUANTILE', 3, '@value']
+        for q, expected in [(0, '1'), (0.5, '3'), (1, '9')]:
+            env.expect(*quantile, q, 500, 'AS', 'q').equal([1, ['q', expected]])
+        for q in [-0.1, 1.1]:
+            env.expect(*quantile, q, 2).error().contains('Percentage must be between 0.0 and 1.0')
+        env.expect(*quantile, 0.5, 0).error().contains('Invalid resolution')
+
+
 def testAggregateGroup0Field(env):
     conn = getConnectionByEnv(env)
     env.cmd('ft.create', 'idx', 'ON', 'HASH', 'SCHEMA', 'num', 'NUMERIC', 'SORTABLE')
@@ -1841,6 +1859,17 @@ def testAggregateBadLoadArgs(env):
     # before the pipeline gets a chance to validate them.
     env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '2', '@title', 'AS').error() \
         .contains("LOAD path AS name - must be accompanied with NAME")
+    for alias in ('AS', 'as', 'As'):
+        env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '3', '@title', 'AS', alias).error() \
+            .contains("Alias for LOAD cannot be `AS`")
+
+def testAggregateLoadAliasWithASPrefix(env):
+    """Tests that a LOAD alias merely starting with `AS` is not mistaken for the reserved `AS`"""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', '{doc}:1', 'title', 'hello')
+    env.expect('FT.AGGREGATE', 'idx', '*', 'LOAD', '3', '@title', 'AS', 'AS_title').equal(
+        [1, ['AS_title', 'hello']])
 
 def testeAggregateBadApplyFunction(env):
     """Tests that we get a proper error message when passing a bad function to APPLY"""

@@ -15,8 +15,8 @@ use index_result::{RSIndexResult, RSResultKind, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
     maybe_empty::MaybeEmpty,
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -82,7 +82,7 @@ const _: () = {
     use crate::utils::NoTimeoutChecker;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawNot<'static, Active<'static>, AChild, NoTimeoutChecker>;
     type S = RawNot<'static, Suspended, SChild, NoTimeoutChecker>;
     assert!(offset_of!(A, child) == offset_of!(S, child));
@@ -161,8 +161,37 @@ impl<'query, Rf: Ref, I, TC> RawNot<'query, Rf, I, TC> {
 impl<'index, I, TC> RQEIterator<'index> for Not<'index, I, TC>
 where
     I: RQEIterator<'index>,
-    TC: TimeoutContext,
+    TC: TimeoutContext + 'static,
 {
+    type Suspended = RawNot<'index, Suspended, I::Suspended, TC>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Transition the child in place. A whole-box cast alone is *not* enough
+        // for a type-erased child: its active and suspended forms carry different
+        // `dyn` vtables, so the transition must be dispatched through the child's
+        // own `suspend` — which `suspend_child_slot_in_place` does (a no-op
+        // whole-box cast for concrete children, a vtable swap for erased ones).
+        // The slot is a `MaybeEmpty<I>`, itself an `RQEIterator` that walks
+        // its own `Some(I)` arm.
+        //
+        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
+        // exclusively owned); `&raw mut` forms a field pointer to `child`.
+        let child = unsafe { &raw mut (*raw).child };
+        // SAFETY: `child` is a field pointer derived from the non-null `raw`, so it is non-null too.
+        let child = unsafe { NonNull::new_unchecked(child) };
+        // SAFETY: `child` points at a valid, owned `MaybeEmpty<I>`; the helper
+        // dispatches its `suspend` and reinitialises the slot as a valid
+        // `MaybeEmpty<I::Suspended>`.
+        unsafe { suspend_child_slot_in_place(child) };
+        // SAFETY: the child slot now holds its `Suspended` form;
+        // `result: RawIndexResult<Rf>` is layout-compatible across `Rf`, and the
+        // remaining fields are `Rf`-free — so the allocation is a valid suspended
+        // `RawNot`, layout-identical to the active form by invariant 1 (const
+        // proof above). `Box::from_raw` reuses the same heap allocation.
+        unsafe { Box::from_raw(raw as *mut RawNot<'index, Suspended, I::Suspended, TC>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.past_end {
@@ -317,76 +346,12 @@ where
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // Get child status
-        match self.child.revalidate(spec)? {
-            RQEValidateStatus::Aborted => {
-                self.child = MaybeEmpty::new_empty();
-                Ok(RQEValidateStatus::Ok)
-            }
-            RQEValidateStatus::Moved { .. } => {
-                // Invariant: after read/skip_to, child is always ahead of NOT's position (or at EOF).
-                // Moved means child moved forward (can't move backward), so our doc remains valid.
-                // Special case: both at initial state (doc_id = 0) is also valid.
-                debug_assert!(
-                    self.child.at_eof()
-                        || self.child.last_doc_id() > self.last_doc_id()
-                        || (self.child.last_doc_id() == 0 && self.last_doc_id() == 0)
-                );
-                Ok(RQEValidateStatus::Ok)
-            }
-            RQEValidateStatus::Ok => {
-                // Child did not move - we did not move
-                Ok(RQEValidateStatus::Ok)
-            }
-        }
-    }
-
-    #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::Not
     }
 
     fn intersection_sort_weight(&self, _prioritize_union_children: bool) -> f64 {
         1.0
-    }
-}
-
-impl<'index, I, TC> RQEIteratorBoxed<'index> for Not<'index, I, TC>
-where
-    I: RQEIteratorBoxed<'index>,
-    TC: TimeoutContext + 'static,
-{
-    type Suspended = RawNot<'index, Suspended, I::Suspended, TC>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Transition the child in place. A whole-box cast alone is *not* enough
-        // for a type-erased child: its active and suspended forms carry different
-        // `dyn` vtables, so the transition must be dispatched through the child's
-        // own `suspend` — which `suspend_child_slot_in_place` does (a no-op
-        // whole-box cast for concrete children, a vtable swap for erased ones).
-        // The slot is a `MaybeEmpty<I>`, itself an `RQEIteratorBoxed` that walks
-        // its own `Some(I)` arm.
-        //
-        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
-        // exclusively owned); `&raw mut` forms a field pointer to `child`.
-        let child = unsafe { &raw mut (*raw).child };
-        // SAFETY: `child` is a field pointer derived from the non-null `raw`, so it is non-null too.
-        let child = unsafe { NonNull::new_unchecked(child) };
-        // SAFETY: `child` points at a valid, owned `MaybeEmpty<I>`; the helper
-        // dispatches its `suspend` and reinitialises the slot as a valid
-        // `MaybeEmpty<I::Suspended>`.
-        unsafe { suspend_child_slot_in_place(child) };
-        // SAFETY: the child slot now holds its `Suspended` form;
-        // `result: RawIndexResult<Rf>` is layout-compatible across `Rf`, and the
-        // remaining fields are `Rf`-free — so the allocation is a valid suspended
-        // `RawNot`, layout-identical to the active form by invariant 1 (const
-        // proof above). `Box::from_raw` reuses the same heap allocation.
-        unsafe { Box::from_raw(raw as *mut RawNot<'index, Suspended, I::Suspended, TC>) }
     }
 }
 
@@ -441,7 +406,7 @@ where
             Ok(ResumeSlotOutcome::Unchanged) => false,
             Ok(ResumeSlotOutcome::Moved) => true,
             Ok(ResumeSlotOutcome::Aborted) => {
-                // Mirror `revalidate`: `NOT (aborted)` collapses to "NOT empty".
+                // `NOT (aborted)` collapses to "NOT empty": every document matches.
                 // The consumed slot is reinitialised with the `I`-free empty arm,
                 // typed as the *resumed* slot the reinterpretation below expects.
                 // SAFETY: the slot is uninitialised and exclusively owned;
@@ -496,7 +461,7 @@ where
             // valid: read/skip_to always leave the child ahead of us or at EOF, and
             // both still sitting at 0 is the fresh-iterator case. Asserted after the
             // reinterpretation because only there is the child slot typed as an
-            // active iterator; the same check guards `revalidate`'s `Moved` arm.
+            // active iterator.
             debug_assert!(
                 active.child.at_eof()
                     || RQEIterator::last_doc_id(&active.child) > active.last_doc_id()
@@ -504,9 +469,9 @@ where
             );
         }
 
-        // Mirror `revalidate`, which reports `Ok` in all three child outcomes: a
-        // child move doesn't shift NOT's position (NOT keeps its own cursor), and
-        // an aborted child was absorbed above.
+        // `Ok` in all three child outcomes: a child move doesn't shift NOT's
+        // position (NOT keeps its own cursor), and an aborted child was absorbed
+        // above.
         Ok(ResumeOutcome::Ok(active))
     }
 

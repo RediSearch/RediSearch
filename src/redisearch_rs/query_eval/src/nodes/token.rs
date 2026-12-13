@@ -110,7 +110,7 @@ fn open_term_reader<'index>(
         )
     };
 
-    Some(Evaluated::RustLeaf(Box::new(iter)))
+    Some(Evaluated::rust_leaf(iter))
 }
 
 /// Search-on-disk evaluation of a `QN_TOKEN` node.

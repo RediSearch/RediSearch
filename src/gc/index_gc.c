@@ -47,16 +47,11 @@ void IndexGC_TakeDeferredDeletes(IndexGC *gc, IndexSpec *sp) {
 // copy of the absolute threshold; under THREAD the wait also grows with the index, by the global
 // ratio. The absolute threshold is checked first, so an idle index never takes the lock.
 static bool belowCleanThreshold(IndexSpec *sp, size_t deleted, size_t threshold) {
-  const size_t ppm = RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm;
-  if (deleted < threshold || !threadPolicyEnabled() || !ppm) {
+  if (!threadPolicyEnabled()) {
     return deleted < threshold;
   }
-  IndexSpec_LockRead(sp);
-  const size_t docs = sp->stats.scoring.numDocuments;
-  IndexSpec_Unlock(sp);
-  // Split so the product cannot overflow.
-  const size_t scale = GC_CLEAN_RATIO_PPM_SCALE;
-  return deleted < docs / scale * ppm + docs % scale * ppm / scale;
+  return !GC_MeetsCleanThreshold(sp, deleted, threshold,
+                                 RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {

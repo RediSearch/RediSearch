@@ -12,56 +12,100 @@
 
 use std::io::Cursor;
 
+use query_term::RSQueryTerm;
+
 use super::super::result_data::RawResultData;
 use super::RSIndexResult;
 
-/// A lazy iterator over the term-position offsets stored inside an [`RSIndexResult`].
-///
-/// - [`OffsetIter::Empty`]: EOF immediately (virtual / numeric / metric results).
-/// - [`OffsetIter::Term`]: reads varint delta-encoded `u32` positions from the raw bytes.
-/// - [`OffsetIter::Merge`]: k-way merge of child iterators (used when a child of the
-///   intersection is itself a union, e.g. for stemmed or synonym expansions).
-enum OffsetIter<'a> {
-    Empty,
-    Term {
-        /// Reader over the raw varint-encoded offset bytes for this term.
-        cursor: Cursor<&'a [u8]>,
-        /// Accumulated position; each varint read is a delta added to this.
-        last: u32,
-    },
-    Merge {
-        /// One iterator per child result (e.g. each variant of a union/synonym expansion).
-        children: Vec<OffsetIter<'a>>,
-        /// One look-ahead position per child: `Some(pos)` = next unconsumed
-        /// offset from that child, `None` = child has reached EOF.
-        positions: Vec<Option<u32>>,
-    },
+/// A matched token position and its optional query term.
+#[derive(Clone, Copy)]
+pub struct PositionedTerm<'result> {
+    /// Absolute token position in the document.
+    pub position: u32,
+    /// Query term recorded at this position, if the result carries one.
+    pub term: Option<&'result RSQueryTerm>,
 }
 
-impl OffsetIter<'_> {
-    /// Returns the next position in ascending order, or `None` at EOF.
-    fn next_offset(&mut self) -> Option<u32> {
+/// Iterates over token positions and their matching query terms in an [`RSIndexResult`].
+///
+/// Positions are yielded in ascending order, with ties resolved in child order.
+/// Hybrid results stream their children. Virtual, numeric, metric, and sparse-score
+/// results contribute no offsets.
+pub struct OffsetIterator<'result> {
+    /// Current position in the result's offset stream.
+    inner: OffsetIter<'result>,
+}
+
+impl<'result> OffsetIterator<'result> {
+    /// Start reading the offsets of `result` from the beginning.
+    pub fn new(result: &'result RSIndexResult<'result>) -> Self {
+        Self {
+            inner: iterate_offsets(result, HybridPolicy::Stream),
+        }
+    }
+}
+
+impl<'result> Iterator for OffsetIterator<'result> {
+    type Item = PositionedTerm<'result>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next_match()
+    }
+}
+
+/// Decode a term's deltas or lazily merge an aggregate's child streams.
+enum OffsetIter<'result> {
+    /// A result that contributes no offsets.
+    Empty,
+    /// The offset stream for a single term result.
+    Term {
+        /// Reader over the raw varint-encoded offset bytes for this term.
+        cursor: Cursor<&'result [u8]>,
+        /// Accumulated position; each varint read is a delta added to this.
+        last: u32,
+        /// Query term associated with every position in this stream, if present.
+        term: Option<&'result RSQueryTerm>,
+    },
+    /// Streams of an aggregate's children, in child order.
+    Merge(Vec<MergeChild<'result>>),
+}
+
+/// A child stream and its buffered next match.
+struct MergeChild<'result> {
+    /// Stream positioned immediately after the buffered match.
+    iter: OffsetIter<'result>,
+    /// Next match to yield, or `None` if the stream is exhausted.
+    peek: Option<PositionedTerm<'result>>,
+}
+
+impl<'result> MergeChild<'result> {
+    /// Buffer the first match so the merge can compare children without advancing them.
+    fn new(mut iter: OffsetIter<'result>) -> Self {
+        let peek = iter.next_match();
+        Self { iter, peek }
+    }
+}
+
+impl<'result> OffsetIter<'result> {
+    fn next_match(&mut self) -> Option<PositionedTerm<'result>> {
         match self {
             OffsetIter::Empty => None,
-            OffsetIter::Term { cursor, last } => {
+            OffsetIter::Term { cursor, last, term } => {
                 // Each stored value is a delta; accumulate to recover the absolute position.
                 let delta: u32 = varint::read(cursor).ok()?;
                 *last = last.wrapping_add(delta);
-                Some(*last)
+                Some(PositionedTerm {
+                    position: *last,
+                    term: *term,
+                })
             }
-            OffsetIter::Merge {
-                children,
-                positions,
-            } => {
-                // Find the child whose look-ahead position is smallest.
-                let (min_idx, min_val) = positions
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, opt)| opt.map(|v| (i, v)))
-                    .min_by_key(|&(_, v)| v)?;
-                // Advance that child and refresh the look-ahead slot.
-                positions[min_idx] = children[min_idx].next_offset();
-                Some(min_val)
+            OffsetIter::Merge(children) => {
+                let (child, next) = children
+                    .iter_mut()
+                    .filter_map(|child| child.peek.map(|next| (child, next)))
+                    .min_by_key(|(_, next)| next.position)?;
+                child.peek = child.iter.next_match();
+                Some(next)
             }
         }
     }
@@ -86,45 +130,47 @@ fn has_offsets(result: &RSIndexResult) -> bool {
     }
 }
 
-/// Creates an [`OffsetIter`] that yields every position recorded for `result`.
-///
-/// - Term → varint delta decoder over the raw offset bytes.
-/// - Intersection / Union with 1 child → recurse into that child directly.
-/// - Intersection / Union with N children → k-way merge of child iterators.
-/// - Everything else → [`OffsetIter::Empty`].
-fn iterate_offsets<'a>(result: &'a RSIndexResult) -> OffsetIter<'a> {
+/// Phrase proximity skips hybrid children; scoring and highlighting stream them.
+#[derive(Clone, Copy)]
+enum HybridPolicy {
+    /// Include offsets from hybrid children.
+    Stream,
+    /// Treat hybrid results as having no offsets.
+    Skip,
+}
+
+/// Decode term positions or merge aggregate children; other results yield no offsets.
+fn iterate_offsets<'result>(
+    result: &'result RSIndexResult<'result>,
+    hybrid: HybridPolicy,
+) -> OffsetIter<'result> {
     match &result.data {
         RawResultData::Term(rec) => OffsetIter::Term {
             cursor: Cursor::new(rec.offsets()),
             last: 0,
+            term: rec.query_term(),
         },
+        RawResultData::HybridMetric(_) if matches!(hybrid, HybridPolicy::Skip) => OffsetIter::Empty,
+        RawResultData::Intersection(agg)
+        | RawResultData::Union(agg)
+        | RawResultData::HybridMetric(agg) => {
+            let n = agg.len();
+            if n == 1
+                && let Some(child) = agg.get(0)
+            {
+                return iterate_offsets(child, hybrid);
+            }
+            OffsetIter::Merge(
+                (0..n)
+                    .filter_map(|i| agg.get(i))
+                    .map(|child| MergeChild::new(iterate_offsets(child, hybrid)))
+                    .collect(),
+            )
+        }
         RawResultData::Virtual
         | RawResultData::Numeric(_)
         | RawResultData::Metric(_)
-        | RawResultData::SparseScore(_)
-        | RawResultData::HybridMetric(_) => OffsetIter::Empty,
-        RawResultData::Intersection(agg) | RawResultData::Union(agg) => {
-            let n = agg.len();
-            if n == 1 {
-                // optimisation: single child → delegate directly.
-                return match agg.get(0) {
-                    Some(child) => iterate_offsets(child),
-                    None => OffsetIter::Empty,
-                };
-            }
-            // Eagerly advance each child iterator so the first offset is ready
-            // before any comparison begins.
-            let mut children: Vec<OffsetIter<'a>> = (0..n)
-                .filter_map(|i| agg.get(i))
-                .map(iterate_offsets)
-                .collect();
-            let positions: Vec<Option<u32>> =
-                children.iter_mut().map(|c| c.next_offset()).collect();
-            OffsetIter::Merge {
-                children,
-                positions,
-            }
-        }
+        | RawResultData::SparseScore(_) => OffsetIter::Empty,
     }
 }
 
@@ -144,8 +190,8 @@ fn within_range_in_order(iters: &mut [OffsetIter<'_>], max_slop: u32) -> bool {
         for i in 0..n {
             // Always advance child 0; reuse the stored position for the others.
             let mut pos = if i == 0 {
-                match iters[0].next_offset() {
-                    Some(p) => p,
+                match iters[0].next_match() {
+                    Some(next) => next.position,
                     None => return false,
                 }
             } else {
@@ -155,8 +201,8 @@ fn within_range_in_order(iters: &mut [OffsetIter<'_>], max_slop: u32) -> bool {
 
             // Advance child i until its position is ≥ last_pos (enforce ordering).
             while pos < last_pos {
-                match iters[i].next_offset() {
-                    Some(p) => pos = p,
+                match iters[i].next_match() {
+                    Some(next) => pos = next.position,
                     None => return false,
                 }
             }
@@ -186,13 +232,15 @@ fn within_range_unordered(iters: &mut [OffsetIter<'_>], max_slop: u32) -> bool {
 
     // Prime: read the first position from each iterator.
     // If any iterator starts at EOF, no within-range match is possible.
-    let Some(mut positions): Option<Vec<u32>> =
-        iters.iter_mut().map(|it| it.next_offset()).collect()
+    let Some(mut positions): Option<Vec<u32>> = iters
+        .iter_mut()
+        .map(|it| it.next_match().map(|next| next.position))
+        .collect()
     else {
         return false;
     };
 
-    let (mut max_pos, _) = array_max(&positions);
+    let mut max_pos = positions.iter().copied().max().unwrap_or(0);
 
     loop {
         let (min_pos, min_idx) = array_min(&positions);
@@ -207,13 +255,11 @@ fn within_range_unordered(iters: &mut [OffsetIter<'_>], max_slop: u32) -> bool {
         }
 
         // Advance the iterator at the minimum position.
-        let Some(new_pos) = iters[min_idx].next_offset() else {
+        let Some(next) = iters[min_idx].next_match() else {
             break; // One iterator reached EOF; no more candidates.
         };
-        positions[min_idx] = new_pos;
-        if new_pos > max_pos {
-            max_pos = new_pos;
-        }
+        positions[min_idx] = next.position;
+        max_pos = max_pos.max(next.position);
     }
 
     false
@@ -227,16 +273,6 @@ fn array_min(arr: &[u32]) -> (u32, usize) {
         .min_by_key(|(_, v)| *v)
         .map(|(i, v)| (*v, i))
         .unwrap_or((u32::MAX, 0))
-}
-
-/// Returns `(max_value, max_index)`. On equal values the last index wins.
-#[inline]
-fn array_max(arr: &[u32]) -> (u32, usize) {
-    arr.iter()
-        .enumerate()
-        .fold((0u32, 0usize), |(max_v, max_i), (i, &v)| {
-            if v >= max_v { (v, i) } else { (max_v, max_i) }
-        })
 }
 
 /// Returns `true` when the term positions recorded in `ir` satisfy the given
@@ -259,8 +295,8 @@ fn array_max(arr: &[u32]) -> (u32, usize) {
 /// `max_slop.is_some() || in_order` must hold.  If neither is set, the result
 /// is trivially `true` for every input and the call is pointless; callers are
 /// expected to short-circuit that case before invoking this function.
-pub(super) fn is_within_range<'a>(
-    ir: &'a RSIndexResult,
+pub(super) fn is_within_range<'result>(
+    ir: &'result RSIndexResult<'result>,
     max_slop: Option<u32>,
     in_order: bool,
 ) -> bool {
@@ -279,10 +315,10 @@ pub(super) fn is_within_range<'a>(
         return true;
     }
 
-    let mut iters: Vec<OffsetIter<'a>> = (0..agg.len())
+    let mut iters: Vec<OffsetIter<'result>> = (0..agg.len())
         .filter_map(|i| agg.get(i))
         .filter(|child| has_offsets(child))
-        .map(iterate_offsets)
+        .map(|child| iterate_offsets(child, HybridPolicy::Skip))
         .collect();
 
     if iters.len() <= 1 {
@@ -302,6 +338,12 @@ pub(super) fn is_within_range<'a>(
 mod tests {
     use super::*;
 
+    impl OffsetIter<'_> {
+        fn next_offset(&mut self) -> Option<u32> {
+            self.next_match().map(|next| next.position)
+        }
+    }
+
     // ── Offset-iterator helpers ───────────────────────────────────────────────
 
     /// Build a `OffsetIter::Term` backed by a `'static` byte slice.
@@ -311,6 +353,7 @@ mod tests {
         OffsetIter::Term {
             cursor: Cursor::new(bytes),
             last: 0,
+            term: None,
         }
     }
 
@@ -398,12 +441,7 @@ mod tests {
     // ── OffsetIter::Merge ─────────────────────────────────────────────────────
 
     fn make_merge(children: Vec<OffsetIter<'static>>) -> OffsetIter<'static> {
-        let mut children = children;
-        let positions: Vec<Option<u32>> = children.iter_mut().map(|c| c.next_offset()).collect();
-        OffsetIter::Merge {
-            children,
-            positions,
-        }
+        OffsetIter::Merge(children.into_iter().map(MergeChild::new).collect())
     }
 
     #[test]
@@ -483,7 +521,7 @@ mod tests {
             field_mask: 0,
             freq: 0,
             data: wrap(crate::RawAggregateResult::Owned(agg)),
-            metrics: crate::MetricsVec::new(),
+            yielded_values: crate::YieldedValues::new(),
             weight: 0.0,
             has_field_expiration: false,
         }
@@ -547,14 +585,14 @@ mod tests {
             field_mask: 0,
             freq: 0,
             data: RawResultData::Union(RawAggregateResult::Owned(agg)),
-            metrics: crate::MetricsVec::new(),
+            yielded_values: crate::YieldedValues::new(),
             weight: 0.0,
             has_field_expiration: false,
         };
 
         // With n == 1, iterate_offsets delegates directly to the child,
         // so positions must match OFFSETS decoded as varint deltas.
-        let mut it = iterate_offsets(&union_ir);
+        let mut it = iterate_offsets(&union_ir, HybridPolicy::Skip);
         assert_eq!(it.next_offset(), Some(2));
         assert_eq!(it.next_offset(), Some(5));
         assert_eq!(it.next_offset(), Some(10));

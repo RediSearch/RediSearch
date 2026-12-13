@@ -978,6 +978,21 @@ def testPrefix(env):
         env.expect('ft.search', 'idx', 'const* -term*', 'nocontent').equal([0])
         env.expect('ft.search', 'idx', 'constant term9*', 'nocontent').equal([0])
 
+def testBinaryPrefixScanMatchesNotifications(env):
+    # Keys written after FT.CREATE are routed by keyspace notifications; keys that already exist
+    # are found by the background scan. Both must apply a binary prefix byte-for-byte.
+    conn = getConnectionByEnv(env)
+    keys = ['tenant:\x00:a1', 'tenant:\x00:b', 'tenant:x']
+
+    env.expect('FT.CREATE', 'after', 'PREFIX', 1, 'tenant:\x00:a', 'SCHEMA', 't', 'TEXT').ok()
+    for key in keys:
+        conn.execute_command('HSET', key, 't', 'hello')
+    env.expect('FT.SEARCH', 'after', '*', 'NOCONTENT').equal([1, 'tenant:\x00:a1'])
+
+    env.expect('FT.CREATE', 'before', 'PREFIX', 1, 'tenant:\x00:a', 'SCHEMA', 't', 'TEXT').ok()
+    waitForIndex(env, 'before')
+    env.expect('FT.SEARCH', 'before', '*', 'NOCONTENT').equal([1, 'tenant:\x00:a1'])
+
 def testPrefixNodeCaseSensitive(env):
 
     conn = getConnectionByEnv(env)
@@ -3964,6 +3979,32 @@ def test_alias_list(env):
     # Wrong arity - too many arguments
     env.expect('ft.aliaslist', 'idx', 'extra').error().contains('wrong number of arguments')
 
+@skip(cluster=True)
+def test_alias_delete_preserves_case_distinct_alias(env):
+    """Deleting one spelling preserves the other in lookup and persistence."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'Alias', 'idx').ok()
+    env.expect('FT.ALIASADD', 'alias', 'idx').ok()
+    env.expect('FT.ALIASDEL', 'alias').ok()
+
+    for _ in env.reloadingIterator():
+        env.expect('FT.ALIASLIST', 'idx').equal(['Alias'])
+        env.expect('FT.SEARCH', 'Alias', '*').equal([0])
+        env.expect('FT.SEARCH', 'alias', '*').error().contains('Index not found')
+
+
+def test_alias_update_preserves_case_distinct_alias(env):
+    """Moving an alias leaves the other spelling on its original index."""
+    env.expect('FT.CREATE', 'source', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.CREATE', 'target', 'SCHEMA', 'title', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'Alias', 'source').ok()
+    env.expect('FT.ALIASADD', 'alias', 'source').ok()
+    env.expect('FT.ALIASUPDATE', 'alias', 'target').ok()
+    for conn in shardsConnections(env):
+        env.assertEqual(conn.execute_command('FT.ALIASLIST', 'source'), ['Alias'])
+        env.assertEqual(conn.execute_command('FT.ALIASLIST', 'target'), ['alias'])
+
+
 def testEmptyDoc(env):
     conn = getConnectionByEnv(env)
     env.expect('FT.CREATE idx SCHEMA t TEXT').ok()
@@ -5075,6 +5116,14 @@ def testLegacyNumericFilterRejectsPositiveOverflow(env):
 
     env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '+inf', 'NOCONTENT').equal([1, 'doc'])
     env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '1e999', 'NOCONTENT').error().contains('Bad upper range: 1e999')
+
+@skip(cluster=True)
+def testInvalidLegacyFilterAfterValidFilter(env):
+    """A malformed second FILTER rejects the request after an earlier filter was accepted."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
+    env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '10',
+               'FILTER', 'n', '2', '(bad').error().contains('Bad upper range: bad')
+    env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '10', 'NOCONTENT').equal([0])
 
 def _test_MOD9174(env):
     """Tests MOD-9174 - in which we crashed/raised an error since the shard

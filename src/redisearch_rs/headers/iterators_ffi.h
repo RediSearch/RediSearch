@@ -14,7 +14,6 @@
 #include "query.h"
 #include "vecsim/vec_sim.h"
 #include "field.h"
-#include "numeric_score_source.h"
 #include "query_types.h"
 #include "rqe_core.h"
 #include "rqe_iterators.h"
@@ -86,36 +85,6 @@ typedef struct RedisModuleCtx RedisModuleCtx;
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
-
-/**
- * Append a new child iterator to the intersection.
- *
- * Transfers ownership of `child` to the intersection. Updates the estimated result count
- * if the new child has a lower estimate than the current minimum.
- *
- * # Note
- *
- * Unlike the constructor, this method does **not** re-sort the child list after insertion.
- *
- * # Safety
- *
- * 1. `header` must be a valid non-null pointer created via [`NewIntersectionIterator()`].
- * 2. `child` must be a valid non-null pointer to a `QueryIterator`, not aliased.
- */
-void AddIntersectionIteratorChild(QueryIterator *header, QueryIterator *child);
-
-/**
- * Frees the `numericFilters` array that
- * [`build_geo_numeric_filters`](rqe_iterators::build_geo_numeric_filters) populated on a
- * [`GeoFilter`](ffi::GeoFilter), together with the per-range `NumericFilter`s it owns.
- *
- * The array is allocated in Rust, so it must be released with the Rust allocator.
- *
- * # Safety
- *
- * The safety contract of [`free_geo_numeric_filters`] applies.
- */
-void GeoFilter_FreeNumericFilters(NumericFilter * *filters);
 
 /**
  * Profile-wrap an iterator and its entire subtree.
@@ -226,8 +195,9 @@ QueryIterator *NewIntersectionIterator(QueryIterator * *its, size_t num, int32_t
  *
  * 1. `idx` must be a valid pointer to a [`DocIdsOnly`] or [`RawDocIdsOnly`]
  *    [`InvertedIndex`](ffi::InvertedIndex) and cannot be NULL.
- * 2. `idx` must remain valid between [`revalidate()`](rqe_iterators::RQEIterator::revalidate) calls, since the revalidation
- *    mechanism detects when the index has been replaced via [`TagIndex`](ffi::TagIndex) `TrieMap` lookup.
+ * 2. `idx` must remain valid while the iterator is not suspended. While suspended,
+ *    the index may be freed or replaced; resume detects that through a
+ *    [`TagIndex`](ffi::TagIndex) `TrieMap` lookup, without dereferencing `idx`.
  * 3. `tag_idx` must be a valid pointer to a [`TagIndex`](ffi::TagIndex) and cannot be NULL.
  * 4. `tag_idx` and `tag_idx.values` must remain valid for the lifetime of the returned
  *    iterator.
@@ -259,9 +229,9 @@ QueryIterator *NewInvIndIterator_TagQuery(const InvertedIndex *idx, const TagInd
  * The following invariants must be upheld when calling this function:
  *
  * 1. `idx` must be a valid pointer to a term `InvertedIndex` and cannot be NULL.
- * 2. `idx` must remain valid between `revalidate()` calls, since the revalidation
- *    mechanism detects when the index has been replaced via `Redis_OpenInvertedIndex()`
- *    pointer comparison.
+ * 2. `idx` must remain valid while the iterator is not suspended. While suspended,
+ *    the index may be freed or replaced; resume detects that by comparing
+ *    `Redis_OpenInvertedIndex()`'s result against `idx`, without dereferencing it.
  * 3. `sctx` must be a valid pointer to a `RedisSearchCtx` and cannot be NULL.
  * 4. `sctx` and `sctx.spec` must remain valid for the lifetime of the returned iterator.
  * 5. `term` must be a valid pointer to a heap-allocated `RSQueryTerm` (e.g. created by
@@ -369,45 +339,6 @@ QueryIterator *NewNotIterator(QueryIterator *child, t_docId max_doc_id, double w
 QueryIterator *NewNumericFilterIterator(const RedisSearchCtx *ctx, const struct NumericFilter *flt, FieldType _for_type, const struct IteratorsConfig *config, const struct FieldFilterContext *filter_ctx);
 
 /**
- * Construct a numeric top-k iterator and expose it as a C [`QueryIterator`].
- *
- * This call can reduce to an `Empty` iterator (`k == 0`, or a child that can
- * never match). It returns `NULL` when the heap's initial, capped reservation
- * fails, leaving `child` owned by the caller.
- *
- * Pass `child = NULL` for a plain `SORTBY numeric` range scan; pass a valid
- * owning child iterator for a filtered query, whose selectivity sizes the
- * initial value-window and drives the expand-and-retry path.
- *
- * `filter` is read once to copy the numeric range parameters, including the
- * sort direction; it is not retained after this call. `mode` is the
- * [`NumericOptimizerMode`] the query plan chose.
- *
- * Documents the doc table no longer shows (deleted, or hidden by a pending slot
- * deletion) are dropped before they can take a top-k slot.
- *
- * # Safety
- *
- * 1. `tree` is non-null and satisfies [`NumericTreeRef::from_raw`]'s safety
- *    requirements for the returned iterator's lifetime, including owner-derived
- *    provenance if the tree may be mutated.
- * 2. `filter` is non-null and [valid] for a [`NumericFilter`] for the duration
- *    of this call.
- * 3. `child`, when non-null, is a [valid], owning `QueryIterator *` with every
- *    callback populated.
- * 4. `sctx` is non-null and [valid] for a [`RedisSearchCtx`] with a [valid]
- *    `spec`, both outliving the returned iterator at a stable address. The request
- *    timeout reached through `sctx.limits` must also remain valid at a stable address
- *    until the iterator is dropped. Timeout source changes and deadline writes may
- *    happen only between probes; only the blocked-client flag may change concurrently.
- * 5. `filter_ctx` is non-null and [valid] for a [`FieldFilterContext`] for the
- *    duration of this call.
- *
- * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
- */
-QueryIterator *NewNumericTopKIterator(const struct NumericRangeTree *tree, const struct NumericFilter *filter, size_t k, size_t num_docs, enum NumericOptimizerMode mode, QueryIterator *child, const RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx);
-
-/**
  * Creates a new iterator over a list of sorted document IDs.
  *
  * # Safety
@@ -444,8 +375,8 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * Construct a vector top-k iterator and expose it as a C [`QueryIterator`].
  *
  * This call can reduce to an `Empty` iterator, whose `type_` is
- * [`IteratorType::Empty`] rather than [`IteratorType::Hybrid`]. The accessors in
- * [`vector_score_source::interop`] must not be called on such a handle.
+ * [`IteratorType::Empty`] rather than [`IteratorType::Hybrid`]. Only a
+ * [`IteratorType::Hybrid`] handle may be downcast to a [`VectorTopKIterator`].
  *
  * Pass `child = NULL` for a pure KNN query; pass a valid owning child iterator
  * for a hybrid (filtered) query.
@@ -479,6 +410,7 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  * [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty
  * [`IteratorType::Hybrid`]: rqe_iterators::IteratorType::Hybrid
+ * [`VectorTopKIterator`]: vector_score_source::VectorTopKIterator
  */
 QueryIterator *NewVectorTopKIterator(VecSimIndex *index, const void *query_vector, size_t vector_byte_len, const VecSimQueryParams *query_params, size_t k, bool can_trim_deep_results, QueryIterator *child, QueryRequestLimits *timeout, RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx);
 
@@ -531,17 +463,6 @@ bool RQEIterators_GetMockRevalidateTimeout(void);
  * `VECSIM_MOCK_TIMEOUT` one it mirrors, so a test that enables it must disable it again.
  */
 void RQEIterators_SetMockRevalidateTimeout(bool enabled);
-
-/**
- * Trims a union iterator for the LIMIT optimizer, then switches to unsorted
- * sequential read mode.
- *
- * # Safety
- *
- * 1. `it` must be a valid non-null pointer to a non-reduced union iterator
- *    created via [`NewUnionIterator`].
- */
-void TrimUnionIterator(QueryIterator *it, size_t limit, bool asc);
 
 /**
  *
