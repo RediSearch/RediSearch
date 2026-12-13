@@ -2891,7 +2891,7 @@ int bit(t_fieldMask id) {
 static int FieldSpec_RdbLoadCompat8(RedisModuleIO *rdb, FieldSpec *f, int encver) {
   char* name = NULL;
   size_t len = 0;
-  LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+  LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
   f->fieldName = NewHiddenString(name, len, false);
   // These encodings predate field paths; a field without one uses its name, as elsewhere.
   f->fieldPath = f->fieldName;
@@ -2999,7 +2999,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   char* name = NULL;
   size_t len = 0;
   uint64_t types = 0;
-  LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+  LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
   if (memchr(name, '\0', len)) {
     rm_free(name);
     goto fail;
@@ -3008,7 +3008,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
   f->fieldPath = f->fieldName;
   if (encver >= INDEX_JSON_VERSION) {
     if (LoadUnsigned_IOError(rdb, goto fail) == 1) {
-      LoadStringBufferAlloc_IOErrors(rdb, name, &len, true, goto fail);
+      LoadStringBufferAlloc_IOErrors(rdb, name, &len, goto fail);
       if (memchr(name, '\0', len)) {
         rm_free(name);
         goto fail;
