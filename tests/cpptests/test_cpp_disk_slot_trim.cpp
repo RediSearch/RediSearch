@@ -1306,6 +1306,8 @@ TEST_F(DiskSlotTrimTest, RejectedRequeueRetainsAppliedProgressUntilCronRetry) {
   EXPECT_EQ(pendingDeletes(), 6u);
 }
 
+#endif
+
 TEST_F(DiskSlotTrimTest, RejectedResidentMetadataAbortsReplacement) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   const float vector[] = {1, 2};
@@ -1359,7 +1361,6 @@ TEST_F(DiskSlotTrimTest, RejectedResidentMetadataAbortsReplacement) {
   AddDocumentCtx_Free(ctx);
   Document_Free(&doc);
 }
-#endif
 
 TEST_F(DiskSlotTrimTest, StorageFailureWaitsForCronBeforeRetrying) {
   startCleanPool();
