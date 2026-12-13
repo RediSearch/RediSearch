@@ -121,6 +121,9 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// Highest doc id a candidate may have to take a heap slot. Set by
     /// [`with_max_doc_id`](Self::with_max_doc_id).
     max_doc_id: DocId,
+    /// Doc id of a document still being indexed, which may not take a heap slot, or 0. Set by
+    /// [`with_excluded_doc_id`](Self::with_excluded_doc_id).
+    excluded_doc_id: DocId,
 
     /// Score key for this iterator's yielded value. The yielded values loader writes
     /// through the address returned by [`key_mut_ref`](Self::key_mut_ref). Boxed so
@@ -202,6 +205,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             expiration,
             unfiltered_consumed: false,
             max_doc_id: DocId::MAX,
+            excluded_doc_id: 0,
             own_key: Box::new(ptr::null_mut()),
             key_handle: KeyHandleSlot::new(),
         }
@@ -211,6 +215,14 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     /// caller's view of the index cannot take one of the k places.
     pub fn with_max_doc_id(mut self, max_doc_id: DocId) -> Self {
         self.max_doc_id = max_doc_id;
+        self
+    }
+
+    /// Reject `doc_id` as a candidate, so a document whose fields are still being indexed cannot
+    /// take one of the k places; 0 rejects nothing. The single-shot unfiltered query asks
+    /// VecSim for one result more, so the reply still holds k others when it includes `doc_id`.
+    pub fn with_excluded_doc_id(mut self, doc_id: DocId) -> Self {
+        self.excluded_doc_id = doc_id;
         self
     }
 
@@ -295,11 +307,16 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
             return Ok(None);
         }
         self.query_params.stopCtx = self.stop_ctx_ptr();
+        // The reply is yielded as is, without a heap. With a document excluded, ask for one more
+        // result so the reply still holds k others if it includes that document; the batch then
+        // skips it and caps the rest at k.
+        let excluded = self.excluded_doc_id;
+        let requested = if excluded != 0 { self.k + 1 } else { self.k };
         let reply = self
             .index
             .top_k_query(
                 &self.query_vector,
-                self.k,
+                requested,
                 &mut self.query_params,
                 ReplyOrder::ByScore,
             )
@@ -308,9 +325,14 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         // with the flag still clear, so a retry re-issues the query instead of
         // taking the fast path and returning EOF.
         self.unfiltered_consumed = true;
-        Ok(reply
-            .and_then(|r| r.into_results())
-            .map(VecSimScoreBatch::new))
+        let k = self.k;
+        Ok(reply.and_then(|r| r.into_results()).map(|results| {
+            if excluded != 0 {
+                VecSimScoreBatch::with_cap(results, excluded, k)
+            } else {
+                VecSimScoreBatch::new(results)
+            }
+        }))
     }
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
@@ -386,7 +408,7 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     }
 
     fn accept_candidate(&mut self, doc_id: DocId, _score: f64) -> Result<bool, RQEIteratorError> {
-        Ok(doc_id <= self.max_doc_id)
+        Ok(doc_id <= self.max_doc_id && doc_id != self.excluded_doc_id)
     }
 
     fn lookup_score(&mut self, doc_id: DocId) -> Option<f64> {

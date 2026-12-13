@@ -38,7 +38,8 @@ use crate::without_skip_to;
 /// carrying just the vector score instead of a deep copy of the child's scoring
 /// subtree. It has no effect on a pure KNN query, which is metric-only anyway.
 ///
-/// A set `sctx->maxVisibleDocId` keeps later documents out of the k results.
+/// A set `sctx->maxVisibleDocId` keeps later documents out of the k results, and so does the
+/// spec's partially indexed document, if any.
 ///
 /// # Safety
 ///
@@ -106,6 +107,13 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
         0 => DocId::MAX,
         bound => bound,
     };
+    // A document whose fields are still being indexed must not take one of the k places. The
+    // spec write lock is held whenever this id changes, and the caller holds the read lock, so
+    // it is stable while the iterator is built.
+    // SAFETY: guaranteed by 6.
+    let spec_ptr = unsafe { sctx_nn.as_ref() }.spec;
+    // SAFETY: guaranteed by 6.
+    let excluded_doc_id = unsafe { &*spec_ptr }.partiallyIndexedDocId;
     // SAFETY: `index`, `query_vector`, and `timeout` are guaranteed by 1, 2, and 7.
     let reduced = unsafe {
         new_vector_top_k(
@@ -118,6 +126,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
             checker,
             child,
             max_doc_id,
+            excluded_doc_id,
         )
     };
     box_reduced(reduced)

@@ -35,7 +35,8 @@ pub enum NewVectorTopK<'index, E: ExpirationChecker> {
 /// Build the vector top-k iterator for the given query, applying the child
 /// reduction and choosing the unfiltered or filtered construction accordingly.
 ///
-/// `max_doc_id` is passed to [`VectorScoreSource::with_max_doc_id`].
+/// `max_doc_id` is passed to [`VectorScoreSource::with_max_doc_id`], and `excluded_doc_id` to
+/// [`VectorScoreSource::with_excluded_doc_id`].
 ///
 /// # Safety
 ///
@@ -54,6 +55,7 @@ pub unsafe fn new_vector_top_k<'index, E>(
     expiration: E,
     child: Option<CRQEIterator>,
     max_doc_id: DocId,
+    excluded_doc_id: DocId,
 ) -> NewVectorTopK<'index, E>
 where
     E: ExpirationChecker + 'index,
@@ -84,7 +86,8 @@ where
                     expiration,
                 )
             }
-            .with_max_doc_id(max_doc_id);
+            .with_max_doc_id(max_doc_id)
+            .with_excluded_doc_id(excluded_doc_id);
             NewVectorTopK::Unfiltered(new_vector_top_k_unfiltered(source, k))
         }
         ChildReduction::Filtered(child) => {
@@ -103,7 +106,8 @@ where
                     expiration,
                 )
             }
-            .with_max_doc_id(max_doc_id);
+            .with_max_doc_id(max_doc_id)
+            .with_excluded_doc_id(excluded_doc_id);
             NewVectorTopK::Filtered(new_vector_top_k_filtered(
                 source,
                 child,

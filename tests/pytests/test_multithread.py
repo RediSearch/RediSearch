@@ -1447,3 +1447,55 @@ def test_partially_indexed_doc_is_not_a_result():
 
     env.assertEqual(query_result, [[0]])
     env.expect('FT.SEARCH', 'idx', '@t0:words @g4:{x}', 'NOCONTENT').equal([2, 'doc:0', 'doc:1'])
+
+
+@skip(cluster=True)
+def test_knn_returns_k_while_a_doc_is_partially_indexed():
+    """A KNN query running while a new key is partially indexed must still return k results.
+    The partially indexed document may already have its vector written; it must not take one of
+    the k places and then be discarded, leaving the reply short.
+
+    Same handshake as test_partially_indexed_doc_is_not_a_result: the query runs inside the
+    writer's first lock gap, after the VECTOR field and the first nine TAG fields are written.
+    The new document's vector is the nearest to the query."""
+    env = initEnv()
+    skipIfNoEnableAssert(env)
+    schema = ['v', 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2, 'DISTANCE_METRIC', 'L2']
+    tags = []
+    for i in range(12):
+        schema += [f'g{i}', 'TAG']
+        tags += [f'g{i}', 'x']
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'SCHEMA', *schema).ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc:0', 'v', np.array([10, 10], dtype=np.float32).tobytes(),
+                         *tags)
+    conn.execute_command('HSET', 'doc:1', 'v', np.array([20, 20], dtype=np.float32).tobytes(),
+                         *tags)
+    query_vec = np.array([0, 0], dtype=np.float32).tobytes()
+
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', 'BeforeSpecLock').ok()
+    env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', 'IndexerWriteLockGap').ok()
+    query_result = []
+    t_query = threading.Thread(
+        target=call_and_store,
+        args=(env.getConnection().execute_command,
+              ['FT.SEARCH', 'idx', '*=>[KNN 2 @v $vec]', 'PARAMS', 2, 'vec', query_vec,
+               'SORTBY', '__v_score', 'NOCONTENT', 'DIALECT', 2], query_result),
+        daemon=True)
+    t_query.start()
+    try:
+        wait_for_condition(
+            lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', 'BeforeSpecLock') == 1, {}),
+            'query did not park before the spec read lock')
+        conn.execute_command('HSET', 'doc:2', 'v', np.array([1, 1], dtype=np.float32).tobytes(),
+                             *tags)
+        t_query.join(timeout=30)
+        env.assertFalse(t_query.is_alive())
+        env.assertEqual(
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'HIT_COUNT', 'IndexerWriteLockGap'), 1)
+    finally:
+        env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+
+    env.assertEqual(query_result, [[2, 'doc:0', 'doc:1']])
+    env.expect('FT.SEARCH', 'idx', '*=>[KNN 2 @v $vec]', 'PARAMS', 2, 'vec', query_vec,
+               'SORTBY', '__v_score', 'NOCONTENT', 'DIALECT', 2).equal([2, 'doc:2', 'doc:0'])
