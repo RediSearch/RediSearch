@@ -137,8 +137,9 @@ BASE_REF_RE = re.compile(r"[\w.][\w./-]*")
 
 
 def git(root: Path, *args: str) -> str:
+    # The root is the working directory, not an argument, so it cannot parse as a git option.
     return subprocess.run(
-        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+        ["git", *args], cwd=root, check=True, capture_output=True, text=True
     ).stdout
 
 
