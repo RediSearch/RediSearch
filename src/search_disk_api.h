@@ -1219,6 +1219,8 @@ typedef struct TextResourceMetrics {
 typedef struct DocTableResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
+  uint64_t resident_metadata_bytes;
+  uint64_t resident_documents;
 } DocTableResourceMetrics;
 
 typedef struct MissingResourceMetrics {
