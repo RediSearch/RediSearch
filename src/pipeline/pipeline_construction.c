@@ -861,12 +861,14 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
     }
   }
 
-  ResultProcessor *root = pipeline->qctx.rootProc;
-  ResultProcessor *terminal = pipeline->qctx.endProc;
-  if (root && root->type == RP_INDEX && terminal && terminal->upstream == root &&
-      (terminal->type == RP_COUNTER ||
-       (terminal->type == RP_GROUP && isGlobalCount(pln)))) {
-    RPQueryIterator_EnableResidentCount(root);
+  {
+    ResultProcessor *root = pipeline->qctx.rootProc;
+    ResultProcessor *terminal = pipeline->qctx.endProc;
+    if (root && root->type == RP_INDEX && terminal && terminal->upstream == root &&
+        (terminal->type == RP_COUNTER ||
+         (terminal->type == RP_GROUP && isGlobalCount(pln)))) {
+      RPQueryIterator_EnableResidentCount(root);
+    }
   }
 
   // In profile mode, we need to add RP_Profile before each RP
