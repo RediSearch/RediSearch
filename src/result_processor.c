@@ -279,17 +279,23 @@ static bool querySlotsNeedValidation(const RPQueryIterator *self) {
          __atomic_load_n(&key_space_version, __ATOMIC_RELAXED) != self->keySpaceVersion;
 }
 
-static bool countNeedsKey(const RPQueryIterator *self) {
-  return isTrimming || querySlotsNeedValidation(self);
+enum KeySlotValidation {
+  ValidateShardingRange = 1 << 0,
+  ValidateQuerySlots = 1 << 1,
+};
+
+static unsigned keySlotValidation(const RPQueryIterator *self) {
+  return (isTrimming && RedisModule_ShardingGetKeySlot ? ValidateShardingRange : 0) |
+         (querySlotsNeedValidation(self) ? ValidateQuerySlots : 0);
 }
 
 static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *visible) {
-  if (countNeedsKey(self) ||
+  if (keySlotValidation(self) ||
       !SearchDisk_GetResidentVisibility(self->sctx, docId, visible)) {
     return false;
   }
   // Migration or the keyspace version may change while visibility is looked up.
-  return !countNeedsKey(self);
+  return !keySlotValidation(self);
 }
 
 static void countResidentDocument(ResultProcessor *base, SearchResult *res, t_docId docId) {
@@ -368,8 +374,8 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
     return false;
   }
 
-  // Check trimming (sharding migration)
-  if (isTrimming && RedisModule_ShardingGetKeySlot) {
+  const unsigned validation = keySlotValidation(self);
+  if (validation & ValidateShardingRange) {
     RedisModuleString *key = RedisModule_CreateString(NULL, dmd->keyPtr, sdslen(dmd->keyPtr));
     int slot = RedisModule_ShardingGetKeySlot(key);
     RedisModule_FreeString(NULL, key);
@@ -380,8 +386,7 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
     }
   }
 
-  // Check query slots (internal command filtering)
-  if (querySlotsNeedValidation(self)) {
+  if (validation & ValidateQuerySlots) {
     // Disk DMDs do not carry the slot (see SearchDisk_GetDocumentMetadata), so hash their key.
     const uint16_t slot = self->sctx->spec->diskSpec ? RedisModule_ClusterKeySlotC(dmd->keyPtr, sdslen(dmd->keyPtr)) : dmd->slot;
     if (!SlotRangeArray_ContainsSlot(self->querySlots, slot)) {
@@ -648,8 +653,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
 
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
     t_docId residentId = 0;
-    const bool hasReady = self->residentCount &&
-                          self->async.readyResultsIndex < array_len(self->async.readyResults);
+    const bool hasReady = self->residentCount && IndexResultAsyncRead_HasReadyResults(&self->async);
     if (!hasReady) {
       int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &residentId);
       if (refillResult == RS_RESULT_STOPPED) {
@@ -661,7 +665,6 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
 
     if (residentId) {
-      RS_ASSERT(!hasReady);
       // Ready disk reads are consumed on the next call even if resident candidates remain.
       if (!DLLIST_IS_EMPTY(&self->async.pendingResults)) {
         IndexResultAsyncRead_Poll(&self->async, 0, &sctx->currentTime);
@@ -804,13 +807,21 @@ ResultProcessor *RPQueryIterator_New(QueryIterator *root,
   return &ret->base;
 }
 
+void RPQueryIterator_EnableResidentCount(ResultProcessor *rp) {
+  RS_ASSERT(rp->type == RP_INDEX);
+  RPQueryIterator *self = (RPQueryIterator *)rp;
+  const IndexSpec *spec = self->sctx->spec;
+  self->residentCount = spec->diskSpec && (spec->flags & Index_DiskDocTableRamSlim);
+}
+
 void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp, bool countOnly) {
   RS_ASSERT(rp->type == RP_INDEX && rp->parent);
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
-  self->residentCount = countOnly && sctx->spec->diskSpec &&
-                      (sctx->spec->flags & Index_DiskDocTableRamSlim);
+  if (countOnly) {
+    RPQueryIterator_EnableResidentCount(rp);
+  }
   if (!sctx->spec->diskSpec || !SearchDisk_IsAsyncIOSupported() ||
       !SearchDisk_GetAsyncIOEnabled()) {
     return;

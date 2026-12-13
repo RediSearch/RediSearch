@@ -512,16 +512,6 @@ static bool isGlobalCount(const AGGPlan *plan) {
          AC_NumRemaining(&group->reducers[0].args) == 0;
 }
 
-static bool isSearchCountPlan(const AGGPlan *plan) {
-  for (const DLLIST_node *node = plan->steps.next; node != &plan->steps; node = node->next) {
-    const PLN_BaseStep *step = DLLIST_ITEM(node, PLN_BaseStep, llnodePln);
-    if (step->type != PLN_T_ROOT && step->type != PLN_T_ARRANGE) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /**
  * Builds the document search and scoring pipeline that executes queries against the index.
  * This creates the initial pipeline components that find matching documents and calculate
@@ -555,13 +545,7 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
   ResultProcessor *rpUpstream = NULL;
   pipeline->qctx.rootProc = pipeline->qctx.endProc = rp;
   PUSH_RP();
-  const bool countOnly = !params->ast->yieldRequests &&
-                         !(params->common.reqflags &
-                           (QEXEC_F_SEND_SCORES | QEXEC_F_SEND_SCORES_AS_FIELD)) &&
-                         ((IsSearch(&params->common) && IsCount(&params->common) &&
-                           isSearchCountPlan(&pipeline->ap)) ||
-                          (IsAggregate(&params->common) && isGlobalCount(&pipeline->ap)));
-  RPQueryIterator_ConfigureAsyncIO(rpUpstream, countOnly);
+  RPQueryIterator_ConfigureAsyncIO(rpUpstream, false);
 
   // Load the values the iterators yielded into each row, under their RLookup keys.
   // We need this RP only if yieldRequests is not empty.
@@ -875,6 +859,14 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
     if (buildOutputPipeline(pipeline, params, loadFlags, status, forceLoad, outStateFlags) != REDISMODULE_OK) {
       goto error;
     }
+  }
+
+  ResultProcessor *root = pipeline->qctx.rootProc;
+  ResultProcessor *terminal = pipeline->qctx.endProc;
+  if (root && root->type == RP_INDEX && terminal && terminal->upstream == root &&
+      (terminal->type == RP_COUNTER ||
+       (terminal->type == RP_GROUP && isGlobalCount(pln)))) {
+    RPQueryIterator_EnableResidentCount(root);
   }
 
   // In profile mode, we need to add RP_Profile before each RP
