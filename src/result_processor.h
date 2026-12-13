@@ -219,7 +219,7 @@ void RPQueryIterator_EnableResidentCount(ResultProcessor *rp);
 
 /** Select RAM admission and place a resolver before the first key consumer. */
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
-                                           bool needsKeyAtOutput, bool countOnly, bool cursor);
+                                           bool needsKeyAtOutput, bool countOnly, bool allowDeferredKeys);
 
 /**
  * For profiled queries only: write accumulated metadata completion-wait time to out_ns in

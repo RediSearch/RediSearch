@@ -545,7 +545,7 @@ class BufferedDiskQuery {
   void sortAndResolveKeys(size_t limit) {
     processing.resultLimit = limit;
     QITR_PushRP(&processing, RPSorter_NewByScore(limit, nullptr, true));
-    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false, false);
+    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false, true);
     processor = processing.endProc;
   }
 
