@@ -20,6 +20,7 @@ use rqe_iterators::{
     index_load::IndexLoad,
     score_bound::{BlockBound, MinCompetitiveScore},
     union_opaque::build_union,
+    utils::NoTimeoutChecker,
 };
 use rqe_iterators_test_utils::{
     ContractChecker, MockContext, ResumeOutcomeExt, revalidate_via_resume,
@@ -145,7 +146,14 @@ fn value_comes_from_the_aggregate_child_that_matched() {
         CRQEIterator::from_rust_leaf(Mock::new_with_values([1, 3], [10.0, 30.0])),
         CRQEIterator::from_rust_leaf(Mock::new_with_values([2], [20.0])),
     ];
-    let union = build_union(leaves, true, 20, QueryNodeType::Numeric, 1.0);
+    let union = build_union(
+        leaves,
+        true,
+        20,
+        QueryNodeType::Numeric,
+        1.0,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
     let mut it = IndexLoad::new(unsafe { CRQEIterator::new(union) });
     bind(&mut it, &mut key);
@@ -314,10 +322,17 @@ fn forwards_score_bounds_to_the_child() {
 
     let threshold = MinCompetitiveScore::new(4.5).expect("a finite threshold applies");
     assert_eq!(
-        it.read_with_threshold(threshold).unwrap().unwrap().doc_id,
+        it.read_with_threshold(threshold, &mut NoTimeoutChecker)
+            .unwrap()
+            .unwrap()
+            .doc_id,
         2
     );
-    assert!(it.read_with_threshold(threshold).unwrap().is_none());
+    assert!(
+        it.read_with_threshold(threshold, &mut NoTimeoutChecker)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// A C-ABI parent sees through the decorator to its child's sort weight: here
@@ -329,7 +344,14 @@ fn intersection_sort_weight_through_the_c_abi() {
         CRQEIterator::from_rust_leaf(Mock::new([2])),
         CRQEIterator::from_rust_leaf(Mock::new([3])),
     ];
-    let union = build_union(leaves, false, 20, QueryNodeType::Union, 1.0);
+    let union = build_union(
+        leaves,
+        false,
+        20,
+        QueryNodeType::Union,
+        1.0,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
     let child = unsafe { CRQEIterator::new(union) };
     let decorator = IndexLoad::new(child);
@@ -397,7 +419,10 @@ fn read_with_threshold_attaches() {
     bind(&mut it, &mut key);
 
     let threshold = MinCompetitiveScore::new(1.0).expect("a finite threshold applies");
-    let result = it.read_with_threshold(threshold).unwrap().unwrap();
+    let result = it
+        .read_with_threshold(threshold, &mut NoTimeoutChecker)
+        .unwrap()
+        .unwrap();
     assert_eq!(sole_yielded_value(result), (fake_key_ptr(&key), 5.0));
 }
 
@@ -416,7 +441,14 @@ fn union_over_loading_child(key: &mut FakeKey, sibling_outcome: MockResumeResult
     // SAFETY: (1)–(4) `boxed_new` returns a valid, owning iterator handle.
     let loading = unsafe { CRQEIterator::new(index_load::boxed_new(loading)) };
     let children = vec![loading, CRQEIterator::from_rust_leaf(sibling)];
-    let union = build_union(children, false, 20, QueryNodeType::Union, 1.0);
+    let union = build_union(
+        children,
+        false,
+        20,
+        QueryNodeType::Union,
+        1.0,
+        rqe_iterators::score_bound::BoundComposition::Conservative,
+    );
     // SAFETY: (1)–(4) `build_union` returns a valid, owning iterator handle.
     unsafe { CRQEIterator::new(union) }
 }

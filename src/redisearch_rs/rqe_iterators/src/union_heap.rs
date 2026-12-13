@@ -9,6 +9,8 @@
 
 //! Heap variant of the union iterator with O(log n) min-finding.
 
+use crate::score_bound::BoundComposition;
+use crate::utils::TimeoutContext;
 use index_result::{RSIndexResult, RawBorrowedAggregateResult, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
 use rqe_core::DocId;
@@ -60,6 +62,21 @@ pub struct RawUnionHeap<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     is_eof: bool,
     /// Reused across calls to avoid allocations.
     result: RawIndexResult<'query, Rf>,
+    /// How this composite combines its children's bounds; see [`BoundComposition`].
+    bound_composition: BoundComposition,
+    /// Its [`max_score`](RQEIterator::max_score); see [`ListBoundCache`].
+    ///
+    /// [`ListBoundCache`]: crate::composite::ListBoundCache
+    list_bound: crate::composite::ListBoundCache,
+    /// Its children split for MaxScore; see [`MaxScoreLanes`].
+    ///
+    /// [`MaxScoreLanes`]: crate::composite::MaxScoreLanes
+    max_score_lanes: crate::composite::MaxScoreLanes,
+    /// Whether a stopped MaxScore walk may have moved the children backing the document the
+    /// union still stands on past it; see [`PivotingUnion::mark_children_ahead`].
+    ///
+    /// [`PivotingUnion::mark_children_ahead`]: crate::composite::PivotingUnion::mark_children_ahead
+    children_ahead: bool,
     /// Min-heap of `(doc_id, child_index)`.
     heap: DocIdMinHeap,
     /// Scratch for [`PivotingUnion::visit_live_children_in_order`]: the heap slots next in line,
@@ -95,6 +112,10 @@ const _: () = {
     assert!(offset_of!(A, num_active) == offset_of!(S, num_active));
     assert!(offset_of!(A, is_eof) == offset_of!(S, is_eof));
     assert!(offset_of!(A, result) == offset_of!(S, result));
+    assert!(offset_of!(A, bound_composition) == offset_of!(S, bound_composition));
+    assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
+    assert!(offset_of!(A, max_score_lanes) == offset_of!(S, max_score_lanes));
+    assert!(offset_of!(A, children_ahead) == offset_of!(S, children_ahead));
     assert!(offset_of!(A, heap) == offset_of!(S, heap));
     assert!(offset_of!(A, pivot_frontier) == offset_of!(S, pivot_frontier));
     assert!(size_of::<A>() == size_of::<S>());
@@ -179,6 +200,13 @@ impl<'index, I, const QUICK_EXIT: bool> UnionHeap<'index, I, QUICK_EXIT>
 where
     I: RQEIterator<'index>,
 {
+    /// This composite, combining its children's bounds as `composition` does.
+    #[must_use]
+    pub const fn with_bound_composition(mut self, composition: BoundComposition) -> Self {
+        self.bound_composition = composition;
+        self
+    }
+
     /// Creates a new heap union iterator. If `children` is empty, returns an
     /// iterator immediately at EOF.
     #[must_use]
@@ -193,6 +221,10 @@ where
                 num_active: 0,
                 is_eof: true,
                 result: RSIndexResult::build_union(0).build(),
+                bound_composition: BoundComposition::Conservative,
+                list_bound: Default::default(),
+                max_score_lanes: Default::default(),
+                children_ahead: false,
                 heap: DocIdMinHeap::new(),
                 pivot_frontier: None,
             };
@@ -204,6 +236,10 @@ where
             num_active: num_children,
             is_eof: false,
             result: RSIndexResult::build_union(num_children).build(),
+            bound_composition: BoundComposition::Conservative,
+            list_bound: Default::default(),
+            max_score_lanes: Default::default(),
+            children_ahead: false,
             heap: DocIdMinHeap::with_capacity(num_children),
             pivot_frontier: None,
         }
@@ -718,6 +754,9 @@ where
     fn rewind(&mut self) {
         self.is_eof = self.children.is_empty();
         self.num_active = self.children.len();
+        self.list_bound.clear();
+        self.max_score_lanes.clear();
+        self.children_ahead = false;
         self.result.reset_aggregate();
         self.children.iter_mut().for_each(|c| c.rewind());
         self.heap.clear();
@@ -765,19 +804,25 @@ where
         // child: `union_read_with_threshold` asks once per candidate. A quick-exit union can
         // leave children behind it, below that minimum, and so takes the scan.
         if !QUICK_EXIT && self.heap.peek().is_some_and(|min| min.doc_id == doc_id) {
-            let mut sum = 0.0;
+            let mut fold = crate::composite::BoundFold::new(
+                self.bound_composition,
+                crate::composite::Matching::Every,
+            );
             for_each_contributor(self.heap.as_slice(), doc_id, |child_idx| {
-                sum += self.children[child_idx].current_max_score();
+                fold.add(self.children[child_idx].current_max_score());
             });
-            return crate::composite::scale_by_weight(sum, self.result.weight);
+            return fold.bound(self.result.weight);
         }
-        // A superset of the children in the aggregate result: a quick-exit union keeps only the
-        // first one, and the bound only loosens.
-        crate::composite::summed_max_score(
+        // Every child on the document matches it, so each bounds its score, whichever of them a
+        // quick-exit union keeps in its aggregate result.
+        crate::composite::combined_max_score(
             self.children
                 .iter()
-                .filter(|child| child.last_doc_id() == doc_id),
+                // A child that ran out may still stand on the document (see
+                // `RQEIterator::skip_to_with_threshold`) without matching it.
+                .filter(|child| !child.at_eof() && child.last_doc_id() == doc_id),
             self.result.weight,
+            self.bound_composition,
         )
     }
 
@@ -787,17 +832,32 @@ where
         }
         // The same children the pivot reads, so an enclosing window and this union's own pivot
         // agree on which children bound the block.
-        crate::composite::summed_block_bound(
+        crate::composite::combined_block_bound(
             crate::composite::PivotingUnion::live_children(self),
             crate::composite::PivotingUnion::score_weight(self),
+            self.bound_composition,
+            crate::composite::Matching::Some,
         )
+    }
+
+    fn max_score(&self) -> f64 {
+        // A child at its end yields nothing more, so only the live ones bound what is left.
+        self.list_bound.get(self.num_active, || {
+            crate::composite::combined_list_bound(
+                crate::composite::PivotingUnion::live_children(self),
+                crate::composite::PivotingUnion::score_weight(self),
+                self.bound_composition,
+                crate::composite::Matching::Some,
+            )
+        })
     }
 
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        crate::composite::union_read_with_threshold(self, min_competitive_score)
+        crate::composite::union_read_with_threshold(self, min_competitive_score, timeout)
     }
 }
 
@@ -817,6 +877,69 @@ where
 
     fn score_weight(&self) -> f64 {
         self.result.weight
+    }
+
+    fn bound_composition(&self) -> BoundComposition {
+        self.bound_composition
+    }
+
+    fn finish(&mut self) {
+        self.is_eof = true;
+    }
+
+    const STABLE_SLOTS: bool = true;
+
+    fn live_count(&self) -> usize {
+        self.num_active
+    }
+
+    fn max_score_lanes(&mut self) -> &mut crate::composite::MaxScoreLanes {
+        &mut self.max_score_lanes
+    }
+
+    fn child_slots(&self) -> usize {
+        self.children.len()
+    }
+
+    fn child(&self, slot: usize) -> &I {
+        &self.children[slot]
+    }
+
+    fn child_rank(&self, slot: usize) -> usize {
+        slot
+    }
+
+    fn child_mut(&mut self, slot: usize) -> &mut I {
+        &mut self.children[slot]
+    }
+
+    /// Slots are indices into the children, which never move, so only the heap is rebuilt.
+    fn children_moved(&mut self) {
+        self.rebuild_heap();
+        self.num_active = self.heap.len();
+    }
+
+    fn mark_children_ahead(&mut self) {
+        self.children_ahead = true;
+    }
+
+    fn settle_on(&mut self, doc_id: DocId) {
+        self.children_ahead = false;
+        debug_assert_eq!(
+            self.heap.peek().map(|min| min.doc_id),
+            Some(doc_id),
+            "a union settles on its first live child's document",
+        );
+        if QUICK_EXIT {
+            let backer = self
+                .heap
+                .peek()
+                .expect("a child stands on the document")
+                .child_idx;
+            self.quick_set_from_child(backer);
+        } else {
+            self.build_aggregate_result(doc_id);
+        }
     }
 
     /// Walks the heap array best-first, so visiting `k` children costs `O(k log k)` rather than a
@@ -1164,6 +1287,8 @@ where
         // below that reads it either rebuilds it first or is gated on `is_eof`,
         // and `rewind` clears it.)
         active.num_active = active.num_active.min(active.children.len());
+        active.list_bound.clear();
+        active.max_score_lanes.clear();
 
         // A spent union stays spent whatever its children report. Its aborted
         // children stay gone after a `rewind`. Pinned by
@@ -1186,16 +1311,20 @@ where
             // unbacked one aborts rather than describe nothing. Only a child
             // breaking `Unchanged`'s promise to hold its position can get here.
             let rebuilt = rebuilt.expect("the aggregate is rebuilt whenever no child changed");
-            debug_assert_ne!(
-                rebuilt,
-                RebuildOutcome::Unbacked,
+            if rebuilt != RebuildOutcome::Unbacked {
+                return Ok(ResumeOutcome::Ok(active));
+            }
+            // A stopped MaxScore walk may have moved the children past the document the union
+            // stands on: settle forward, as when a child moved on resume.
+            debug_assert!(
+                active.children_ahead,
                 "a union whose children all resumed unchanged cannot lose its aggregate",
             );
-            if rebuilt == RebuildOutcome::Unbacked {
+            if !active.children_ahead {
                 return Ok(ResumeOutcome::Aborted);
             }
-            return Ok(ResumeOutcome::Ok(active));
         }
+        active.children_ahead = false;
 
         // Compaction over an aborted child invalidated the heap's `child_idx` entries and
         // `num_active`, so rebuild both from the survivors before settling.
@@ -1228,6 +1357,10 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             num_active: self.num_active,
             is_eof: self.is_eof,
             result: self.result,
+            bound_composition: self.bound_composition,
+            list_bound: Default::default(),
+            max_score_lanes: Default::default(),
+            children_ahead: false,
             heap: self.heap,
             pivot_frontier: self.pivot_frontier,
         }

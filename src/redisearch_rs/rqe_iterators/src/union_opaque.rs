@@ -21,6 +21,8 @@
 //! and call methods such as [`UnionOpaque::num_children_active`] directly,
 //! without going through a C FFI trampoline.
 
+use crate::score_bound::BoundComposition;
+use crate::utils::TimeoutContext;
 use std::ffi::CStr;
 use std::ptr::NonNull;
 
@@ -406,11 +408,31 @@ where
         delegate_variant_ref!(self, current_block_bound)
     }
 
+    fn max_score(&self) -> f64 {
+        delegate_variant_ref!(self, max_score)
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
-        delegate_variant_ref_mut!(self, read_with_threshold, min_competitive_score)
+        delegate_variant_ref_mut!(self, read_with_threshold, min_competitive_score, timeout)
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        delegate_variant_ref_mut!(
+            self,
+            skip_to_with_threshold,
+            doc_id,
+            min_competitive_score,
+            timeout
+        )
     }
 }
 
@@ -550,6 +572,7 @@ pub fn build_union(
     min_union_iter_heap: usize,
     type_: QueryNodeType,
     weight: f64,
+    composition: BoundComposition,
 ) -> NonNull<QueryIterator> {
     // SAFETY: `q_str` is `None`, so no borrow is stored in the returned
     // iterator; the `build_union_with_q_str` precondition is vacuously satisfied.
@@ -561,6 +584,7 @@ pub fn build_union(
             type_,
             None,
             weight,
+            composition,
         )
     }
 }
@@ -596,6 +620,7 @@ pub unsafe fn build_union_with_q_str(
     type_: QueryNodeType,
     q_str: &CStr,
     weight: f64,
+    composition: BoundComposition,
 ) -> NonNull<QueryIterator> {
     // SAFETY: the caller guarantees `q_str` outlives the returned iterator.
     unsafe {
@@ -606,6 +631,7 @@ pub unsafe fn build_union_with_q_str(
             type_,
             Some(q_str),
             weight,
+            composition,
         )
     }
 }
@@ -623,16 +649,25 @@ unsafe fn build_union_with_q_str_opt(
     type_: QueryNodeType,
     q_str: Option<&CStr>,
     weight: f64,
+    composition: BoundComposition,
 ) -> NonNull<QueryIterator> {
     use crate::union_reducer::{NewUnionIterator, new_union_iterator};
 
     let variant = match new_union_iterator(children, quick_exit, min_union_iter_heap) {
         NewUnionIterator::ReducedEmpty(empty) => return RQEIteratorWrapper::boxed_new(empty),
         NewUnionIterator::ReducedSingle(child) => return child.into_raw(),
-        NewUnionIterator::Flat(flat) => UnionVariant::FlatFull(flat),
-        NewUnionIterator::FlatQuick(flat) => UnionVariant::FlatQuick(flat),
-        NewUnionIterator::Heap(heap) => UnionVariant::HeapFull(heap),
-        NewUnionIterator::HeapQuick(heap) => UnionVariant::HeapQuick(heap),
+        NewUnionIterator::Flat(flat) => {
+            UnionVariant::FlatFull(flat.with_bound_composition(composition))
+        }
+        NewUnionIterator::FlatQuick(flat) => {
+            UnionVariant::FlatQuick(flat.with_bound_composition(composition))
+        }
+        NewUnionIterator::Heap(heap) => {
+            UnionVariant::HeapFull(heap.with_bound_composition(composition))
+        }
+        NewUnionIterator::HeapQuick(heap) => {
+            UnionVariant::HeapQuick(heap.with_bound_composition(composition))
+        }
     };
 
     let mut dispatch = UnionOpaque {

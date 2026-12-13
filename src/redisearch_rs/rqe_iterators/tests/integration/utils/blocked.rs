@@ -16,6 +16,8 @@ use index_result::{RSIndexResult, RSOffsetSlice};
 use index_spec::IndexSpecReadGuard;
 use proptest::prelude::*;
 use rqe_core::{DocId, RS_FIELDMASK_ALL};
+use rqe_iterators::score_bound::BoundComposition;
+use rqe_iterators::utils::{NoTimeoutChecker, TimeoutContext};
 use rqe_iterators::{
     Intersection, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
     SkipToOutcome, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap, UnionQuickFlat,
@@ -76,6 +78,8 @@ pub(crate) struct BlockedLog {
     /// `None` if the leaf never received one.
     pub(crate) last_threshold: Option<MinCompetitiveScore>,
     pub(crate) skip_tos: usize,
+    /// How many times its [`max_score`](RQEIterator::max_score) was asked for.
+    pub(crate) list_bound_reads: usize,
     /// Every document the leaf positioned on, in order. A document in a block that a skip jumped
     /// over, or that a skip inside a block stepped over, is not visited.
     pub(crate) visited: Vec<DocId>,
@@ -96,6 +100,9 @@ pub(crate) struct Blocked<'index> {
     /// Index into `entries` of the next document to position on, or [`past_end_cursor`].
     next: usize,
     reports_blocks: bool,
+    /// [`RQEIterator::max_score`]: [`f64::INFINITY`] unless set by
+    /// [`with_list_bound`](Self::with_list_bound).
+    list_bound: f64,
     /// One term position per document, in id order, when the leaf yields term results.
     positions: Option<Vec<u8>>,
     result: RSIndexResult<'index>,
@@ -120,6 +127,7 @@ impl Blocked<'_> {
             entries,
             next: 0,
             reports_blocks: true,
+            list_bound: f64::INFINITY,
             positions: None,
             result: RSIndexResult::build_virt().build(),
             log: Rc::default(),
@@ -134,6 +142,23 @@ impl Blocked<'_> {
     /// The same leaf, but reporting no block boundary, as a leaf without block metadata does.
     pub(crate) const fn without_block_bounds(mut self) -> Self {
         self.reports_blocks = false;
+        self
+    }
+
+    /// The same leaf, reporting `slack` above its largest block maximum as its
+    /// [`max_score`](RQEIterator::max_score), as a bound derived from the scorer's formula is
+    /// looser than the leaf's scores.
+    pub(crate) fn with_list_bound(mut self, slack: f64) -> Self {
+        assert!(
+            slack >= 0.0,
+            "a list bound never falls below a score it bounds"
+        );
+        let largest = self
+            .blocks
+            .iter()
+            .map(|block| block.max_score)
+            .fold(0.0, f64::max);
+        self.list_bound = largest + slack;
         self
     }
 
@@ -255,6 +280,7 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
     fn read_with_threshold(
         &mut self,
         min_competitive_score: MinCompetitiveScore,
+        _timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         {
             let mut log = self.log.borrow_mut();
@@ -262,6 +288,10 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
             log.last_threshold = Some(min_competitive_score);
         }
         if self.past_end() {
+            return Ok(None);
+        }
+        if can_drop(self.list_bound, min_competitive_score) {
+            self.next = past_end_cursor(self.entries.len());
             return Ok(None);
         }
         let mut at = self.next;
@@ -321,6 +351,11 @@ impl<'index> RQEIterator<'index> for Blocked<'index> {
             max_score: self.blocks[b].max_score,
         })
     }
+
+    fn max_score(&self) -> f64 {
+        self.log.borrow_mut().list_bound_reads += 1;
+        self.list_bound
+    }
 }
 
 /// Suspended counterpart of [`Blocked`], layout-identical to it: the leaf holds no index data, so
@@ -331,6 +366,7 @@ pub(crate) struct BlockedSuspended {
     entries: Vec<(usize, usize)>,
     next: usize,
     reports_blocks: bool,
+    list_bound: f64,
     positions: Option<Vec<u8>>,
     result: RSIndexResult<'static>,
     log: Rc<RefCell<BlockedLog>>,
@@ -350,6 +386,7 @@ const _: () = {
     assert!(offset_of!(A, positions) == offset_of!(S, positions));
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, log) == offset_of!(S, log));
+    assert!(offset_of!(A, list_bound) == offset_of!(S, list_bound));
 
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
@@ -397,19 +434,20 @@ impl ProfilePrint for Blocked<'_> {
 }
 
 /// Drains `it` under `min_competitive_score`, as the index result processor reads a query root,
-/// checking that nothing comes back below it.
+/// checking, as it does, that every document comes back with a bound reaching the threshold. A
+/// NaN bound fails that check, though [`can_drop`] keeps it.
 pub(crate) fn drain_above<'index>(
     it: &mut impl RQEIterator<'index>,
     min_competitive_score: MinCompetitiveScore,
 ) -> Vec<DocId> {
     let mut docs = Vec::new();
     while let Some(doc) = it
-        .read_with_threshold(min_competitive_score)
+        .read_with_threshold(min_competitive_score, &mut NoTimeoutChecker)
         .expect("read failed")
         .map(|r| r.doc_id)
     {
         assert!(
-            !can_drop(it.current_max_score(), min_competitive_score),
+            it.current_max_score() >= min_competitive_score.get(),
             "doc {doc} came back with bound {} below {min_competitive_score:?}",
             it.current_max_score(),
         );
@@ -425,6 +463,9 @@ pub(crate) fn drain_above<'index>(
 pub(crate) struct LeafSpec {
     pub(crate) blocks: Vec<Block>,
     pub(crate) reports_blocks: bool,
+    /// The slack of the leaf's [`list bound`](Blocked::with_list_bound) over its largest block
+    /// maximum, or `None` for a leaf that reports none.
+    pub(crate) list_slack: Option<f64>,
 }
 
 /// A query tree over [`Blocked`] leaves, from which both the iterator and the score of every
@@ -439,17 +480,49 @@ pub(crate) enum Tree {
         /// A quick-exit union, which scores a document by one of the children that match it.
         quick_exit: bool,
     },
+    /// An intersection or union whose score is scaled by a weight other than 1.
+    Weighted(f64, Box<Tree>),
+}
+
+/// The score a scorer that ignores the query tree (`DOCSCORE`) gives `doc`, the same under every
+/// leaf that matches it.
+pub(crate) fn document_score(doc: DocId) -> f64 {
+    ((doc * 7) % 17) as f64 * 0.5
 }
 
 impl Tree {
-    /// Builds the iterator, collecting the logs of its leaves.
+    /// [`Self::build_with`] the composition of a composite built without knowing the scorer.
     pub(crate) fn build(
         &self,
         logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
     ) -> TypeErasedRQEIterator<'static> {
+        self.build_with(logs, BoundComposition::Conservative)
+    }
+
+    /// Builds the iterator, its composites combining bounds as `composition` does, collecting the
+    /// logs of its leaves.
+    pub(crate) fn build_with(
+        &self,
+        logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
+        composition: BoundComposition,
+    ) -> TypeErasedRQEIterator<'static> {
+        self.build_weighted(logs, composition, 1.0)
+    }
+
+    /// [`Self::build_with`], the root's score scaled by `weight`.
+    fn build_weighted(
+        &self,
+        logs: &mut Vec<Rc<RefCell<BlockedLog>>>,
+        composition: BoundComposition,
+        weight: f64,
+    ) -> TypeErasedRQEIterator<'static> {
         match self {
+            Self::Weighted(weight, inner) => inner.build_weighted(logs, composition, *weight),
             Self::Leaf(spec) => {
-                let leaf = Blocked::new(spec.blocks.clone());
+                let mut leaf = Blocked::new(spec.blocks.clone());
+                if let Some(slack) = spec.list_slack {
+                    leaf = leaf.with_list_bound(slack);
+                }
                 logs.push(leaf.log());
                 if spec.reports_blocks {
                     TypeErasedRQEIterator::boxed(leaf)
@@ -457,25 +530,95 @@ impl Tree {
                     TypeErasedRQEIterator::boxed(leaf.without_block_bounds())
                 }
             }
-            Self::And(children) => TypeErasedRQEIterator::boxed(Intersection::new(
-                children.iter().map(|child| child.build(logs)).collect(),
-                1.0,
-                false,
-            )),
+            Self::And(children) => TypeErasedRQEIterator::boxed(
+                Intersection::new(
+                    children
+                        .iter()
+                        .map(|child| child.build_with(logs, composition))
+                        .collect(),
+                    weight,
+                    false,
+                )
+                .with_bound_composition(composition),
+            ),
             Self::Or {
                 children,
                 heap,
                 quick_exit,
             } => {
-                let children: Vec<_> = children.iter().map(|child| child.build(logs)).collect();
-                match (*heap, *quick_exit) {
-                    (true, false) => TypeErasedRQEIterator::boxed(UnionFullHeap::new(children)),
-                    (false, false) => TypeErasedRQEIterator::boxed(UnionFullFlat::new(children)),
-                    (true, true) => TypeErasedRQEIterator::boxed(UnionQuickHeap::new(children)),
-                    (false, true) => TypeErasedRQEIterator::boxed(UnionQuickFlat::new(children)),
-                }
+                let children: Vec<_> = children
+                    .iter()
+                    .map(|child| child.build_with(logs, composition))
+                    .collect();
+                let mut union: TypeErasedRQEIterator<'static> = match (*heap, *quick_exit) {
+                    (true, false) => TypeErasedRQEIterator::boxed(
+                        UnionFullHeap::new(children).with_bound_composition(composition),
+                    ),
+                    (false, false) => TypeErasedRQEIterator::boxed(
+                        UnionFullFlat::new(children).with_bound_composition(composition),
+                    ),
+                    (true, true) => TypeErasedRQEIterator::boxed(
+                        UnionQuickHeap::new(children).with_bound_composition(composition),
+                    ),
+                    (false, true) => TypeErasedRQEIterator::boxed(
+                        UnionQuickFlat::new(children).with_bound_composition(composition),
+                    ),
+                };
+                // The query builder sets every node's weight; a union's result starts at 0.
+                union
+                    .current()
+                    .expect("an unread union over children holds a result")
+                    .weight = weight;
+                union
             }
         }
+    }
+
+    /// The same tree with every leaf scoring each document by [`document_score`], as a scorer
+    /// that ignores the tree does. Each block keeps the slack its maximum had over its scores.
+    pub(crate) fn with_document_scores(&self) -> Self {
+        match self {
+            Self::Leaf(spec) => Self::Leaf(LeafSpec {
+                blocks: spec
+                    .blocks
+                    .iter()
+                    .map(|block| {
+                        let slack = block.max_score - Block::tight(&block.docs).max_score;
+                        let docs: Vec<_> = block
+                            .docs
+                            .iter()
+                            .map(|&(doc, _)| (doc, document_score(doc)))
+                            .collect();
+                        Block::loose(&docs, Block::tight(&docs).max_score + slack)
+                    })
+                    .collect(),
+                reports_blocks: spec.reports_blocks,
+                list_slack: spec.list_slack,
+            }),
+            Self::And(children) => {
+                Self::And(children.iter().map(Self::with_document_scores).collect())
+            }
+            Self::Weighted(weight, inner) => {
+                Self::Weighted(*weight, Box::new(inner.with_document_scores()))
+            }
+            Self::Or {
+                children,
+                heap,
+                quick_exit,
+            } => Self::Or {
+                children: children.iter().map(Self::with_document_scores).collect(),
+                heap: *heap,
+                quick_exit: *quick_exit,
+            },
+        }
+    }
+
+    /// The score a scorer that ignores the tree gives each document the tree matches.
+    pub(crate) fn document_scores(&self) -> BTreeMap<DocId, f64> {
+        self.scores()
+            .into_keys()
+            .map(|doc| (doc, document_score(doc)))
+            .collect()
     }
 
     /// The score of every matching document, as the composites define it at weight 1: an
@@ -522,6 +665,78 @@ impl Tree {
                 }
                 scores
             }
+            Self::Weighted(weight, inner) => inner
+                .scores()
+                .into_iter()
+                .map(|(doc, score)| (doc, score * weight))
+                .collect(),
+        }
+    }
+
+    /// The same tree with each intersection and union weighted, by weights `seed` picks, as a
+    /// summing scorer scales a node's score.
+    pub(crate) fn with_weights(&self, seed: u64) -> Self {
+        const WEIGHTS: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
+        let weighted = |tree: Self, seed: u64| {
+            Self::Weighted(
+                WEIGHTS[(seed % WEIGHTS.len() as u64) as usize],
+                Box::new(tree),
+            )
+        };
+        let child_seed = |i: usize| seed.rotate_left(7).wrapping_add(i as u64 * 0x9e37_79b9);
+        match self {
+            Self::Leaf(_) => self.clone(),
+            Self::And(children) => weighted(
+                Self::And(
+                    (0..)
+                        .zip(children)
+                        .map(|(i, child)| child.with_weights(child_seed(i)))
+                        .collect(),
+                ),
+                seed,
+            ),
+            Self::Or {
+                children,
+                heap,
+                quick_exit,
+            } => weighted(
+                Self::Or {
+                    children: (0..)
+                        .zip(children)
+                        .map(|(i, child)| child.with_weights(child_seed(i)))
+                        .collect(),
+                    heap: *heap,
+                    quick_exit: *quick_exit,
+                },
+                seed,
+            ),
+            Self::Weighted(weight, inner) => {
+                Self::Weighted(*weight, Box::new(inner.with_weights(seed)))
+            }
+        }
+    }
+}
+
+/// How a [`leaf_spec`] leaf spreads its scores.
+#[derive(Debug, Clone, Copy)]
+enum ScoreShape {
+    /// Every score from 0 to 4 alike.
+    Uniform,
+    /// Mostly low scores and a rare high one, as a term's BM25 scores tend to be.
+    Skewed,
+    /// One score for every document, so every competitive document ties the threshold.
+    Constant,
+}
+
+impl ScoreShape {
+    /// The score, in halves, of a document drawn `raw` and `pick` in `0..=8`, for a leaf whose
+    /// constant score is `constant`.
+    const fn halves(self, raw: u8, pick: u8, constant: u8) -> u8 {
+        match self {
+            Self::Uniform => raw,
+            Self::Skewed if pick == 0 => 6 + raw % 3,
+            Self::Skewed => raw % 3,
+            Self::Constant => constant,
         }
     }
 }
@@ -530,35 +745,67 @@ impl Tree {
 /// Scores are multiples of a power of two, so sums are exact in `f64` and no tie is broken
 /// differently by rounding in two runs over the same tree. Every third block reports a maximum
 /// looser than its scores, as a quantized one does.
+///
+/// Two leaves in three instead hold each of the lowest quarter of the ids at odds of 4 in 5, and
+/// nothing above it, so they overlap densely and an intersection over them matches enough
+/// documents to fill a top-K heap.
 pub(crate) fn leaf_spec(max_doc_id: DocId, max_docs: usize) -> impl Strategy<Value = Tree> {
-    let docs = proptest::collection::btree_map(1..=max_doc_id, 0u8..=8, 1..=max_docs);
-    (docs, any::<u64>(), proptest::bool::weighted(0.85)).prop_map(
-        |(docs, splits, reports_blocks)| {
-            let mut blocks: Vec<Vec<(DocId, f64)>> = vec![Vec::new()];
-            for (i, (doc, score)) in docs.into_iter().enumerate() {
-                if splits & (1 << (i % 64)) != 0 && !blocks.last().expect("non-empty").is_empty() {
-                    blocks.push(Vec::new());
-                }
-                blocks
-                    .last_mut()
-                    .expect("non-empty")
-                    .push((doc, f64::from(score) * 0.5));
-            }
-            let blocks = blocks
-                .iter()
-                .enumerate()
-                .map(|(i, docs)| {
-                    let tight = Block::tight(docs);
-                    let slack = if i % 3 == 2 { 0.75 } else { 0.0 };
-                    Block::loose(docs, tight.max_score + slack)
-                })
-                .collect();
-            Tree::Leaf(LeafSpec {
-                blocks,
-                reports_blocks,
-            })
-        },
+    let hot_ids = max_doc_id / 4;
+    let all = proptest::collection::btree_map(1..=max_doc_id, (0u8..=8, 0u8..=8), 1..=max_docs);
+    let hot = proptest::collection::vec(
+        (proptest::bool::weighted(0.8), 0u8..=8, 0u8..=8),
+        usize::try_from(hot_ids.max(1)).expect("ids fit in usize"),
     )
+    .prop_map(|ids| {
+        let mut docs: BTreeMap<_, _> = (1..)
+            .zip(ids)
+            .filter_map(|(doc, (kept, raw, pick))| kept.then_some((doc, (raw, pick))))
+            .collect();
+        docs.entry(1).or_insert((0, 0));
+        docs
+    });
+    let docs = prop_oneof![1 => all, 2 => hot];
+    let shape = prop_oneof![
+        Just(ScoreShape::Uniform),
+        Just(ScoreShape::Skewed),
+        Just(ScoreShape::Constant),
+    ];
+    (
+        docs,
+        shape,
+        0u8..=8,
+        any::<u64>(),
+        proptest::bool::weighted(0.85),
+        prop_oneof![1 => Just(None), 2 => Just(Some(0.0)), 1 => Just(Some(1.5))],
+    )
+        .prop_map(
+            |(docs, shape, constant, splits, reports_blocks, list_slack)| {
+                let mut blocks: Vec<Vec<(DocId, f64)>> = vec![Vec::new()];
+                for (i, (doc, (raw, pick))) in docs.into_iter().enumerate() {
+                    if splits & (1 << (i % 64)) != 0
+                        && !blocks.last().expect("non-empty").is_empty()
+                    {
+                        blocks.push(Vec::new());
+                    }
+                    let score = f64::from(shape.halves(raw, pick, constant)) * 0.5;
+                    blocks.last_mut().expect("non-empty").push((doc, score));
+                }
+                let blocks = blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, docs)| {
+                        let tight = Block::tight(docs);
+                        let slack = if i % 3 == 2 { 0.75 } else { 0.0 };
+                        Block::loose(docs, tight.max_score + slack)
+                    })
+                    .collect();
+                Tree::Leaf(LeafSpec {
+                    blocks,
+                    reports_blocks,
+                    list_slack,
+                })
+            },
+        )
 }
 
 /// A random tree of intersections and unions, up to two composite levels deep, over leaves drawn
@@ -569,7 +816,17 @@ pub(crate) fn tree(
     max_docs: usize,
     quick_exit_unions: bool,
 ) -> impl Strategy<Value = Tree> {
-    leaf_spec(max_doc_id, max_docs).prop_recursive(2, 8, 3, move |inner| {
+    tree_of_depth(max_doc_id, max_docs, quick_exit_unions, 2)
+}
+
+/// [`tree`], up to `depth` composite levels deep.
+pub(crate) fn tree_of_depth(
+    max_doc_id: DocId,
+    max_docs: usize,
+    quick_exit_unions: bool,
+    depth: u32,
+) -> impl Strategy<Value = Tree> {
+    leaf_spec(max_doc_id, max_docs).prop_recursive(depth, 4 * depth, 3, move |inner| {
         let quick_exit = if quick_exit_unions {
             any::<bool>().boxed()
         } else {

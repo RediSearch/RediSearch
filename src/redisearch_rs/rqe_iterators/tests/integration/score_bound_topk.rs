@@ -12,17 +12,21 @@
 //! [`RQEIterator::read_with_threshold`]: plain reads until its heap is full, then the heap minimum
 //! as the threshold. Both runs must accept the same candidates into the heap, in the same order,
 //! and end with the same top K.
+//!
+//! The trees are scored and bounded once for each [`BoundComposition`], as the scorer family it
+//! serves scores them.
 
+use rqe_iterators::utils::NoTimeoutChecker;
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 use rqe_core::DocId;
 use rqe_iterators::{
     RQEIterator,
-    score_bound::{MinCompetitiveScore, can_drop},
+    score_bound::{BoundComposition, MinCompetitiveScore, can_drop},
 };
 
-use crate::utils::blocked::{Tree, tree};
+use crate::utils::blocked::{Tree, tree_of_depth};
 
 /// A heap of the best `k` `(doc, score)` pairs, ordered as the score sorter orders them: higher
 /// score first, and between equal scores the lower doc id. Documents arrive in increasing id
@@ -90,8 +94,8 @@ struct Run {
 }
 
 /// Runs the sorter with plain reads only.
-fn plain_run(tree: &Tree, k: usize) -> Run {
-    let mut it = tree.build(&mut Vec::new());
+fn plain_run(tree: &Tree, composition: BoundComposition, k: usize) -> Run {
+    let mut it = tree.build_with(&mut Vec::new(), composition);
     let mut heap = TopK::new(k);
     let mut accepted = Vec::new();
     while let Some(doc) = it.read().expect("read failed").map(|r| r.doc_id) {
@@ -107,16 +111,20 @@ fn plain_run(tree: &Tree, k: usize) -> Run {
 }
 
 /// Runs the sorter the way `pullCandidate` does, checking every read against the exact scores.
-fn thresholded_run(tree: &Tree, k: usize, scores: &BTreeMap<DocId, f64>) -> Run {
-    let mut logs = Vec::new();
-    let mut it = tree.build(&mut logs);
+fn thresholded_run(
+    tree: &Tree,
+    composition: BoundComposition,
+    k: usize,
+    scores: &BTreeMap<DocId, f64>,
+) -> Run {
+    let mut it = tree.build_with(&mut Vec::new(), composition);
     let mut heap = TopK::new(k);
     let mut accepted = Vec::new();
     let mut previous: DocId = 0;
     loop {
         let threshold = heap.theta().and_then(min_competitive);
         let yielded = match threshold {
-            Some(min) => it.read_with_threshold(min),
+            Some(min) => it.read_with_threshold(min, &mut NoTimeoutChecker),
             None => it.read(),
         }
         .expect("read failed")
@@ -150,32 +158,45 @@ fn thresholded_run(tree: &Tree, k: usize, scores: &BTreeMap<DocId, f64>) -> Run 
         previous = doc;
     }
     assert!(it.read().expect("read failed").is_none(), "EOF is terminal");
-    let thresholded = logs
-        .iter()
-        .filter(|log| log.borrow().thresholded_reads > 0)
-        .count();
-    assert!(
-        thresholded <= usize::from(matches!(tree, Tree::Leaf(_))),
-        "only the root may receive the threshold",
-    );
     Run {
         accepted,
         top: heap.sorted(),
     }
 }
 
+/// A tree, the composition its composites combine bounds by, and the exact score of every match,
+/// for each scorer family the compositions serve.
+fn scored_tree() -> impl Strategy<Value = (Tree, BoundComposition, BTreeMap<DocId, f64>)> {
+    let tree = || tree_of_depth(400, 120, false, 3);
+    prop_oneof![
+        tree().prop_map(|tree| {
+            let scores = tree.scores();
+            (tree, BoundComposition::Conservative, scores)
+        }),
+        (tree(), any::<u64>()).prop_map(|(tree, seed)| {
+            let tree = tree.with_weights(seed);
+            let scores = tree.scores();
+            (tree, BoundComposition::WeightedSum, scores)
+        }),
+        tree().prop_map(|tree| {
+            let tree = tree.with_document_scores();
+            let scores = tree.document_scores();
+            (tree, BoundComposition::DocumentScore, scores)
+        }),
+    ]
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(ProptestConfig::with_cases(2048))]
 
     #[test]
-    #[cfg_attr(miri, ignore = "Hundreds of random trees: too slow under Miri")]
+    #[cfg_attr(miri, ignore = "Thousands of random trees: too slow under Miri")]
     fn thresholded_top_k_matches_plain_top_k(
-        tree in tree(400, 120, false),
-        k in prop::sample::select(vec![1usize, 2, 3, 5, 10, 50]),
+        (tree, composition, scores) in scored_tree(),
+        k in prop::sample::select(vec![1usize, 2, 3, 5, 10, 50, 200]),
     ) {
-        let scores = tree.scores();
-        let plain = plain_run(&tree, k);
-        let thresholded = thresholded_run(&tree, k, &scores);
+        let plain = plain_run(&tree, composition, k);
+        let thresholded = thresholded_run(&tree, composition, k, &scores);
 
         // The oracle's top K, independent of either run.
         let mut expected: Vec<_> = scores.into_iter().collect();

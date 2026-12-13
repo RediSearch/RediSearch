@@ -160,10 +160,12 @@ static inline __attribute__((always_inline)) void recordCandidate(RPQueryIterato
  * sorter raises it between pulls; until it is positive there is none. Every candidate read with a
  * threshold is already competitive: `ReadWithThreshold` never yields a document whose
  * `CurrentMaxScore` is below it, so this only asserts it. Documents the iterators skip are never
- * seen here and are not counted in `totalResults`.
+ * seen here and are not counted in `totalResults`. The iterators poll `limits` while they skip,
+ * since one call can pass over many documents between the caller's own deadline checks.
  */
 static inline __attribute__((always_inline)) IteratorStatus
-readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *qctx) {
+readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *qctx,
+              QueryRequestLimits *limits) {
   if (!withThreshold) {
     return it->Read(it);
   }
@@ -172,7 +174,7 @@ readCandidate(QueryIterator *it, bool withThreshold, const QueryProcessingCtx *q
   if (!(minCompetitiveScore > 0)) {
     return it->Read(it);
   }
-  const IteratorStatus rc = it->ReadWithThreshold(it, minCompetitiveScore);
+  const IteratorStatus rc = it->ReadWithThreshold(it, minCompetitiveScore, limits);
   RS_ASSERT(rc != ITERATOR_OK || it->CurrentMaxScore(it) >= minCompetitiveScore);
   // TODO(MOD-21193): once the metadata of a candidate is read, compare its exact score with the
   // threshold to count reads caused by bound quantization.
@@ -288,7 +290,7 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
       return RS_RESULT_STOPPED;
     }
 
-    IteratorStatus rc = readCandidate(it, withThreshold, self->base.parent);
+    IteratorStatus rc = readCandidate(it, withThreshold, self->base.parent, sctx->limits);
     if (rc == ITERATOR_EOF) {
       break;
     } else if (rc == ITERATOR_STOPPED) {
@@ -529,7 +531,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
     }
 
     if (!needToValidateCurrent) {
-      IteratorStatus rc = readCandidate(it, withThreshold, base->parent);
+      IteratorStatus rc = readCandidate(it, withThreshold, base->parent, sctx->limits);
       switch (rc) {
         case ITERATOR_EOF:
           return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_EOF);
@@ -1007,6 +1009,10 @@ typedef struct {
 
   ScoreThresholdMode scoreThreshold;
 
+  // For a field sorter whose only, descending key is the score the scorer writes, that key: the
+  // heap is then ordered by the score, so its minimum is a threshold too.
+  const RLookupKey *scoreFieldKey;
+
   // Whether the stop warning needs to be propagated down the downstream
   bool stopped;
 } RPSorter;
@@ -1097,13 +1103,18 @@ static bool keepsScoreThreshold(const ResultProcessor *rp) {
  * through processors that keep it valid. A RAM root reports no bounds, so its index processor
  * never reads it and the sorter does not publish it at all.
  */
-static bool chainKeepsScoreThreshold(const ResultProcessor *rp) {
+static bool chainKeepsScoreThreshold(const ResultProcessor *rp, const RLookupKey *scoreFieldKey) {
+  // A field sorter's key must be the one the scorer in the chain writes.
+  bool sortedByScore = !scoreFieldKey;
   for (; rp && rp->type != RP_INDEX; rp = rp->upstream) {
     if (!keepsScoreThreshold(rp)) {
       return false;
     }
+    if (rp->type == RP_SCORER && ((const RPScorer *)rp)->scoreKey == scoreFieldKey) {
+      sortedByScore = true;
+    }
   }
-  return rp && ((const RPQueryIterator *)rp)->readsScoreThreshold;
+  return sortedByScore && rp && ((const RPQueryIterator *)rp)->readsScoreThreshold;
 }
 
 /**
@@ -1116,7 +1127,8 @@ static inline int pullCandidate(RPSorter *self) {
   if (self->scoreThreshold != ScoreThreshold_Off && self->pq->count == self->maxResults) {
     if (self->scoreThreshold == ScoreThreshold_Undecided) {
       self->scoreThreshold =
-          chainKeepsScoreThreshold(upstream) ? ScoreThreshold_Publish : ScoreThreshold_Off;
+          chainKeepsScoreThreshold(upstream, self->scoreFieldKey) ? ScoreThreshold_Publish
+                                                                  : ScoreThreshold_Off;
     }
     if (self->scoreThreshold == ScoreThreshold_Publish) {
       self->base.parent->minCompetitiveScore = SearchResult_GetScore(mmh_peek_min(self->pq));
@@ -1262,6 +1274,15 @@ ResultProcessor *RPSorter_NewByFields(size_t maxresults, const RLookupKey **keys
   ret->base.Free = rpsortFree;
   ret->base.type = RP_SORTER;
   return &ret->base;
+}
+
+void RPSorter_PublishScoreFieldThreshold(ResultProcessor *rp, const RLookupKey *scoreKey) {
+  RS_ASSERT(rp->type == RP_SORTER);
+  RPSorter *self = (RPSorter *)rp;
+  RS_ASSERT(self->fieldcmp.nkeys == 1 && self->fieldcmp.keys[0] == scoreKey &&
+            !SORTASCMAP_GETASC(self->fieldcmp.ascendMap, 0));
+  self->scoreFieldKey = scoreKey;
+  self->scoreThreshold = ScoreThreshold_Undecided;
 }
 
 ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreTieBreakKey,

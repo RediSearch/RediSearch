@@ -9,6 +9,7 @@
 
 //! Helper wrapping either [`Empty`] or the provided [`RQEIterator`].
 
+use crate::utils::TimeoutContext;
 use std::ptr::NonNull;
 
 use index_result::RSIndexResult;
@@ -234,13 +235,39 @@ where
         }
     }
 
+    fn max_score(&self) -> f64 {
+        match &self.0 {
+            MaybeEmptyOption::None(empty) => empty.max_score(),
+            MaybeEmptyOption::Some(it) => it.max_score(),
+        }
+    }
+
     fn read_with_threshold(
         &mut self,
         min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         match &mut self.0 {
-            MaybeEmptyOption::None(empty) => empty.read_with_threshold(min_competitive_score),
-            MaybeEmptyOption::Some(it) => it.read_with_threshold(min_competitive_score),
+            MaybeEmptyOption::None(empty) => {
+                empty.read_with_threshold(min_competitive_score, timeout)
+            }
+            MaybeEmptyOption::Some(it) => it.read_with_threshold(min_competitive_score, timeout),
+        }
+    }
+
+    fn skip_to_with_threshold(
+        &mut self,
+        doc_id: DocId,
+        min_competitive_score: crate::score_bound::MinCompetitiveScore,
+        timeout: &mut dyn TimeoutContext,
+    ) -> Result<Option<SkipToOutcome<'_, 'index>>, RQEIteratorError> {
+        match &mut self.0 {
+            MaybeEmptyOption::None(empty) => {
+                empty.skip_to_with_threshold(doc_id, min_competitive_score, timeout)
+            }
+            MaybeEmptyOption::Some(it) => {
+                it.skip_to_with_threshold(doc_id, min_competitive_score, timeout)
+            }
         }
     }
 }

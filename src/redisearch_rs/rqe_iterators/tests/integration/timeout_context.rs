@@ -21,7 +21,7 @@ use rqe_iterators::utils::{
 use rqe_iterators_test_utils::MockContext;
 
 /// Overwrite the deadline owned by `ctx`'s request timeout.
-fn set_deadline(ctx: &MockContext, secs_from_now: i64) {
+pub(crate) fn set_deadline(ctx: &MockContext, secs_from_now: i64) {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
