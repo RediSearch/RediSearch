@@ -17,7 +17,7 @@ use numeric_range_tree::RangeCoverage;
 #[cfg(doc)]
 use numeric_range_tree::{NumericRangeTree, RangeWindow, WindowCursor};
 
-use crate::TypeErasedRQEIterator;
+use crate::score_batch::ScoreBatch;
 
 /// One value range of an on-disk numeric field, as handed out by
 /// [`DiskNumericRanges::find`].
@@ -71,16 +71,17 @@ pub trait DiskNumericRanges<'index> {
     /// a top-k slot.
     fn has_multivalued_docs(&self) -> bool;
 
-    /// Open a reader over the entries of `ranges` that the filter admits.
+    /// Open a [`ScoreBatch`] over the entries of `ranges` that the filter
+    /// admits.
     ///
     /// `ranges` is a consecutive run of one [`find`](Self::find) result, as
-    /// windowed by the optimizer. The reader yields each document at most once, in doc-id order,
-    /// as a numeric result carrying the document's best value among those
-    /// entries in the filter's sort order.
+    /// windowed by the optimizer. The batch yields each document at most
+    /// once, in doc-id order, scored by its best value among those entries,
+    /// where the filter's `ascending` flag decides which value is best.
     fn open(
         &mut self,
         ranges: &[DiskNumericRange],
-    ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
+    ) -> Result<Box<dyn ScoreBatch + 'index>, Box<dyn std::error::Error>>;
 
     /// A value that changes whenever previously returned [`DiskNumericRange`]s
     /// stop resolving to the same entries, such as after a range split.
