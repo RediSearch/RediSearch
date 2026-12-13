@@ -123,9 +123,6 @@ class TurboQuant {
         }
     }
 
-    static void writeDouble(unsigned char *bytes, double value) {
-        std::memcpy(bytes, &value, sizeof(value));
-    }
     void writeCode(unsigned char *bytes, size_t coordinate, unsigned code) const {
         const size_t start = coordinate * bits_;
         for (unsigned bit = 0; bit < bits_; ++bit) {
@@ -217,7 +214,7 @@ public:
         auto *bytes = static_cast<unsigned char *>(stored);
         if (squared_norm == 0) {
             std::memset(bytes, 0, storageBytes());
-            writeDouble(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
+            store_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
             return;
         }
         const double norm = std::sqrt(squared_norm);
@@ -243,8 +240,8 @@ public:
             writeCode(bytes, row, code);
             unit_code_dot += double(rotated) * centroids_[code];
         }
-        writeDouble(bytes + storedFieldOffset(SCALE), norm / unit_code_dot);
-        writeDouble(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
+        store_unaligned<double>(bytes + storedFieldOffset(SCALE), norm / unit_code_dot);
+        store_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
     }
 
     // The output buffer is FP32-aligned. Input and the FP64 trailer are read as bytes.
@@ -273,8 +270,8 @@ public:
         vecsim_stl::vector<float> scratch(dim_, allocator_);
         rotation_.apply(output, output, scratch.data());
         auto *trailer = reinterpret_cast<unsigned char *>(output + dim_);
-        writeDouble(trailer + QUERY_SCALE * sizeof(double), query_scale);
-        writeDouble(trailer + PROJECTION * sizeof(double), projection);
+        store_unaligned<double>(trailer + QUERY_SCALE * sizeof(double), query_scale);
+        store_unaligned<double>(trailer + PROJECTION * sizeof(double), projection);
     }
 
     // Residual reconstruction and the exact mean term are both linear in the query.

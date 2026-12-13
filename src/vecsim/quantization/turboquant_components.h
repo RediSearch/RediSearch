@@ -19,9 +19,7 @@
 
 namespace vecsim::quantization {
 
-inline bool isTurboQuant(VecSimQuantType type) {
-    return type == VecSimQuant_TQ2 || type == VecSimQuant_TQ3;
-}
+inline bool isTurboQuant(VecSimQuantType type) { return VecSim_IsTurboQuant(type); }
 inline unsigned turboQuantBits(VecSimQuantType type) {
     assert(isTurboQuant(type));
     return type == VecSimQuant_TQ2 ? 2 : 3;
