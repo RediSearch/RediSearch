@@ -1202,6 +1202,40 @@ def test_hideUserDataFromLogs(env):
     env.assertEqual(value, 0)
 
 
+# A value given at startup raises no config-change event, so the module has to read it on load.
+@skip(cluster=True, enterprise=True)
+def test_hideUserDataFromLogs_setAtStartup():
+    env = Env(redisConfigFile=redis_config_file({'hide-user-data-from-log': 'yes'}))
+    env.assertEqual(env.cmd(debug_cmd(), 'GET_HIDE_USER_DATA_FROM_LOGS'), 1)
+
+
+# VecSim logs through a per-field callback that prefixes the field name.
+@skip(cluster=True, enterprise=True)
+def test_hideUserDataFromLogs_vecsimLogs():
+    env = Env(freshEnv=True)
+    # Set at runtime: RLTest's --log-level overrides a config-file value.
+    env.expect('CONFIG', 'SET', 'loglevel', 'verbose').ok()
+    vector = create_np_array_typed([1.0, 2.0]).tobytes()
+
+    def index_one_vector(index, field):
+        env.expect('FT.CREATE', index, 'PREFIX', 1, f'{index}:', 'SCHEMA',
+                   field, 'VECTOR', 'FLAT', 6, 'TYPE', 'FLOAT32', 'DIM', 2,
+                   'DISTANCE_METRIC', 'L2').ok()
+        # The first vector grows the empty FLAT index, which VecSim logs.
+        env.cmd('HSET', f'{index}:1', field, vector)
+
+    env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'yes').ok()
+    index_one_vector('idx_hidden', 'SECRETVEC')
+    env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'no').ok()
+    index_one_vector('idx_visible', 'VISIBLEVEC')
+
+    with open(log_file_path(env), encoding='utf-8', errors='replace') as f:
+        log = f.read()
+    env.assertNotContains('SECRETVEC', log)
+    env.assertContains("vector index 'Field@0' - Resizing FLAT index", log)
+    env.assertContains("vector index 'VISIBLEVEC' - Resizing FLAT index", log)
+
+
 def testIndexObfuscatedInfo(env: Env):
     # we create more indexes to cover the found case in the code (it should break from the loop)
     env.expect('FT.CREATE', 'first', 'SCHEMA', 'name', 'TEXT').ok()

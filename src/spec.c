@@ -1398,6 +1398,7 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
   }
   VecSimLogCtx *logCtx = rm_new(VecSimLogCtx);
   logCtx->index_field_name = HiddenString_GetUnsafe(fs->fieldName, NULL);
+  logCtx->field_index = fs->index;
   fs->vectorOpts.vecSimParams.logCtx = logCtx;
 
   if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_BF)) {
@@ -3124,15 +3125,20 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     }
     if (encver >= INDEX_HNSW_QUANT_VERSION) {
       if (VecSim_RdbLoad_v5(rdb, &f->vectorOpts.vecSimParams, sp_ref,
-                            HiddenString_GetUnsafe(f->fieldName, NULL)) != REDISMODULE_OK) {
+                            HiddenString_GetUnsafe(f->fieldName, NULL),
+                            f->index) != REDISMODULE_OK) {
         goto fail;
       }
     } else if (encver >= INDEX_VECSIM_SVS_VAMANA_VERSION) {
-      if (VecSim_RdbLoad_v4(rdb, &f->vectorOpts.vecSimParams, sp_ref, HiddenString_GetUnsafe(f->fieldName, NULL)) != REDISMODULE_OK) {
+      if (VecSim_RdbLoad_v4(rdb, &f->vectorOpts.vecSimParams, sp_ref,
+                            HiddenString_GetUnsafe(f->fieldName, NULL),
+                            f->index) != REDISMODULE_OK) {
         goto fail;
       }
     } else if (encver >= INDEX_VECSIM_TIERED_VERSION) {
-      if (VecSim_RdbLoad_v3(rdb, &f->vectorOpts.vecSimParams, sp_ref, HiddenString_GetUnsafe(f->fieldName, NULL)) != REDISMODULE_OK) {
+      if (VecSim_RdbLoad_v3(rdb, &f->vectorOpts.vecSimParams, sp_ref,
+                            HiddenString_GetUnsafe(f->fieldName, NULL),
+                            f->index) != REDISMODULE_OK) {
         goto fail;
       }
     } else {
@@ -3149,6 +3155,7 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
       // index to a tiered index.
       VecSimLogCtx *logCtx = rm_new(VecSimLogCtx);
       logCtx->index_field_name = HiddenString_GetUnsafe(f->fieldName, NULL);
+      logCtx->field_index = f->index;
       f->vectorOpts.vecSimParams.logCtx = logCtx;
       if (f->vectorOpts.vecSimParams.algo == VecSimAlgo_HNSWLIB) {
         VecSimParams hnswParams = f->vectorOpts.vecSimParams;
