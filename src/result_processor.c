@@ -1002,30 +1002,81 @@ static void rpscoreFree(ResultProcessor *rp) {
   rm_free(self);
 }
 
+enum { DOCUMENT_KEY_BATCH_SIZE = 32 };
+
 typedef struct {
   ResultProcessor base;
   RedisSearchCtx *sctx;
+  SearchResult *rows;
+  size_t read;
+  size_t len;
+  int upstreamStatus;
 } RPDocumentKeyResolver;
+
+static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
+  RSDocumentMetadata *dmd = (RSDocumentMetadata *)SearchResult_GetDocumentMetadata(result);
+  return dmd && !dmd->keyPtr ? dmd : NULL;
+}
 
 static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
   RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
-  int rc = base->upstream->Next(base->upstream, result);
-  if (rc != RS_RESULT_OK) {
-    return rc;
+  if (self->read == self->len) {
+    self->read = self->len = 0;
+    // Report a stop after yielding prefetched rows so the upstream can be drained on retry.
+    if (self->upstreamStatus != RS_RESULT_OK) {
+      int status = self->upstreamStatus;
+      self->upstreamStatus = RS_RESULT_OK;
+      return status;
+    }
+    int rc = base->upstream->Next(base->upstream, result);
+    if (rc != RS_RESULT_OK || !missingDocumentKey(result)) {
+      return rc;
+    }
+
+    if (!self->rows) {
+      self->rows = rm_calloc(DOCUMENT_KEY_BATCH_SIZE, sizeof(*self->rows));
+    }
+    const uint32_t savedLimit = base->parent->resultLimit;
+    const size_t limit = MAX(1, MIN(savedLimit, DOCUMENT_KEY_BATCH_SIZE));
+    RSDocumentMetadata *missing[DOCUMENT_KEY_BATCH_SIZE];
+    size_t numMissing = 0;
+    do {
+      SearchResult_BufferIndexResult(base, result);
+      self->rows[self->len++] = *result;
+      RSDocumentMetadata *dmd = missingDocumentKey(result);
+      if (dmd) {
+        missing[numMissing++] = dmd;
+      }
+      *result = SearchResult_New();
+      if (self->len == limit) {
+        break;
+      }
+      base->parent->resultLimit = savedLimit - self->len;
+      self->upstreamStatus = base->upstream->Next(base->upstream, result);
+    } while (self->upstreamStatus == RS_RESULT_OK);
+    base->parent->resultLimit = savedLimit;
+
+    if (self->upstreamStatus == RS_RESULT_ERROR) {
+      return RS_RESULT_ERROR;
+    }
+    if (!SearchDisk_ResolveDocumentKeys(self->sctx, missing, numMissing)) {
+      QueryError_SetError(base->parent->err, QUERY_ERROR_CODE_GENERIC,
+                          "Could not resolve the keys of admitted documents");
+      return RS_RESULT_ERROR;
+    }
   }
-  // Disk metadata is owned by the result. A grouped row may have no document.
-  RSDocumentMetadata *dmd = (RSDocumentMetadata *)SearchResult_GetDocumentMetadata(result);
-  if (dmd && !dmd->keyPtr && !SearchDisk_ResolveDocumentKey(self->sctx, dmd)) {
-    QueryError_SetError(base->parent->err, QUERY_ERROR_CODE_GENERIC,
-                        "Could not resolve the key of an admitted document");
-    SearchResult_Clear(result);
-    return RS_RESULT_ERROR;
-  }
+
+  SearchResult_Override(result, &self->rows[self->read++]);
   return RS_RESULT_OK;
 }
 
 static void freeDocumentKeyResolver(ResultProcessor *base) {
-  rm_free(base);
+  RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
+  for (size_t i = self->read; i < self->len; ++i) {
+    SearchResult_Destroy(&self->rows[i]);
+  }
+  rm_free(self->rows);
+  rm_free(self);
 }
 
 static bool requiresDocumentKey(const ResultProcessor *rp) {
