@@ -52,7 +52,7 @@ Taken from 43 kept threads across 21 PRs on `.github/`, `.install/`, `.skills/` 
 | 3, 8 | static analysis | zizmor `artipacked` and `ref-version-mismatch`, already gated in `task-zizmor.yml`; keep them off the ignore list | enforced |
 | 4 | architecture | Review-workflow tokens without push or review-submit scope | — |
 | 5 | architecture | One shared review-prompt include used by every AI review workflow | — |
-| 6 | architecture | Outputs of `generate-matrix.yml` / `task-get-config.yml` consumed rather than re-declared | — |
+| 6 | architecture | Outputs of `generate-matrix.yml` / `task-get-config.yml` consumed rather than redeclared | — |
 | 7 | static analysis | CI grep over `.install/*.sh`: bare `apk add`, `brew install`, `dnf install`, `apt-get install`, `yum install` outside the helper definitions | **7** (install_aws.sh:16, install_llvm.sh ×6), each needs review |
 | 9 | architecture | One shared sanitizer-report step keyed on `log_path` files | — |
 | 10, 12 | docs | Judgment | — |
