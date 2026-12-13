@@ -26,22 +26,21 @@ extern "C" {
 /* Internal definition of the disk GC context (each disk index has one). */
 typedef struct DiskGC {
   WeakRef index;
-  RS_Atomic(size_t) intervalSec;
-  // Tracks only writes since last GC run (no updates)
-  RS_Atomic(size_t) writesFromLastRun;
-  // Delete notifications used to decide when another cycle is eligible.
-  RS_Atomic(size_t) deletesFromLastRun;
-  // Update notifications used to decide when another cycle is eligible.
-  RS_Atomic(size_t) updatesFromLastRun;
-  // Eligibility counters reset per attempt; this contribution survives until the
-  // corresponding IDs are reclaimed or the collector is destroyed.
+  // Immutable random seed used to spread checks across indexes.
+  uint64_t intervalJitterSeed;
+  // Configuration captured on the main thread before dispatch.
+  size_t cleanThreshold;
+  size_t cleanRatioPpm;
+  // Committed document inserts, updates, and deletes awaiting a successful postings pass.
+  RS_Atomic(size_t) numChanges;
+  // Includes obsolete IDs until the backend retires their markers.
   RS_Atomic(size_t) logicallyDeleted;
 
   // Cumulative bytes freed across all GC attempts on this index.
   // Signed to match `InfoGCStats::totalCollectedBytes` / fork-GC semantics
   // (some compaction strategies may transiently allocate more than they free).
   RS_Atomic(ssize_t) totalCollectedBytes;
-  // Number of GC attempts that returned, including retry outcomes.
+  // Number of GC attempts that returned, including interrupted ones.
   RS_Atomic(size_t) totalCycles;
   // Sum of wall-clock attempt durations in milliseconds.
   RS_Atomic(size_t) totalTimeMs;

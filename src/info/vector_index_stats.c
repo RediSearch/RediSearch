@@ -53,6 +53,9 @@ void VectorIndexStats_Agg(VectorIndexStats *first, const VectorIndexStats *secon
     first->marked_deleted += second->marked_deleted;
     first->direct_hnsw_insertions += second->direct_hnsw_insertions;
     first->flat_buffer_size += second->flat_buffer_size;
+    first->ram.frontend_ram_bytes += second->ram.frontend_ram_bytes;
+    first->ram.backend_ram_bytes += second->ram.backend_ram_bytes;
+    first->ram.management_ram_bytes += second->ram.management_ram_bytes;
 }
 
 size_t VectorIndexStats_GetMemory(const VectorIndexStats *stats){

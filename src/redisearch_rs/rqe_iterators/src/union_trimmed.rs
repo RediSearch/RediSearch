@@ -50,8 +50,7 @@ use ref_mode::{Active, Ref, Suspended};
 use rqe_core::DocId;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome, SkipToOutcome,
 };
 use index_spec::IndexSpecReadGuard;
 
@@ -72,7 +71,6 @@ use index_spec::IndexSpecReadGuard;
 /// - [`skip_to`](RQEIterator::skip_to): children are drained sequentially
 ///   (not in doc-id order), so skipping to a specific doc-id has no
 ///   meaningful semantics.
-/// - [`revalidate`](RQEIterator::revalidate): see *Suspend and resume*.
 ///
 /// # Suspend and resume
 ///
@@ -80,12 +78,11 @@ use index_spec::IndexSpecReadGuard;
 /// never reads it after releasing the lock. It has no position to re-derive
 /// anyway, since it yields out of doc-id order.
 ///
-/// [`suspend`](RQEIteratorBoxed::suspend) is supported for the lock release
+/// [`suspend`](RQEIterator::suspend) is supported for the lock release
 /// that ends the drain. [`resume`](RQESuspendedIterator::resume) always reports
 /// [`Aborted`](ResumeOutcome::Aborted), as a panic would abort the server across
 /// the C ABI. Aborting an undrained union would silently truncate the results,
 /// so a resume debug-asserts that the union is at EOF.
-/// [`revalidate`](RQEIterator::revalidate) still panics.
 ///
 /// # Type Parameters
 ///
@@ -124,7 +121,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawUnionTrimmed<'static, Active<'static>, AChild>;
     type S = RawUnionTrimmed<'static, Suspended, SChild>;
     assert!(offset_of!(A, children) == offset_of!(S, children));
@@ -267,6 +264,28 @@ impl<'index, I> RQEIterator<'index> for UnionTrimmed<'index, I>
 where
     I: RQEIterator<'index>,
 {
+    type Suspended = RawUnionTrimmed<'index, Suspended, I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        const {
+            crate::boxed::assert_layout_compatible::<Self, Self::Suspended>();
+        };
+        let raw = Box::into_raw(self);
+        // Children outside the trimmed window are suspended too: the whole
+        // buffer is relabelled below.
+        //
+        // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned for
+        // the rest of this function.
+        let children = unsafe { std::ptr::NonNull::from(&mut (*raw).children) };
+        // SAFETY: 1. `children` is valid and unaliased, as above. 2. Each
+        // element is the child itself. 3. The cast below relabels every slot as
+        // `I::Suspended`.
+        unsafe { crate::boxed::suspend_children_in_place(children, |child| child) };
+        // SAFETY: every child slot now holds its suspended counterpart, and the
+        // two instantiations are layout-identical (both `const` proofs).
+        unsafe { Box::from_raw(raw as *mut RawUnionTrimmed<'index, Suspended, I::Suspended>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         (!self.at_eof()).then_some(&mut self.result)
@@ -281,12 +300,12 @@ where
             match child.read()? {
                 Some(child_result) => {
                     self.result.doc_id = child_result.doc_id;
-                    let drained_metrics = std::mem::take(&mut child_result.metrics);
+                    let drained_yielded_values = std::mem::take(&mut child_result.yielded_values);
                     let child_ptr: *const RSIndexResult<'index> = child_result;
                     // SAFETY: child_result and self.result are disjoint fields — no aliasing.
                     // The child is owned by self, so the 'index data remains valid.
                     let child_ref = unsafe { &*child_ptr };
-                    self.result.push_borrowed(child_ref, drained_metrics);
+                    self.result.push_borrowed(child_ref, drained_yielded_values);
                     return Ok(Some(&mut self.result));
                 }
                 None => {
@@ -311,28 +330,6 @@ where
         // immediately rather than silently returning wrong results.
         unreachable!(
             "skip_to is not supported on UnionTrimmed — documents are not yielded in doc-id order"
-        );
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        _spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // Revalidation is unreachable for trimmed unions in practice:
-        //
-        // `TrimUnionIterator` is only called for `Q_OPT_PARTIAL_RANGE`, which
-        // requires SORTBY on a numeric field. SORTBY always inserts an
-        // `RPSorter` into the result-processor pipeline, and `RPSorter` is an
-        // accumulator — it drains *all* upstream results (via `rpQueryItNext`)
-        // before emitting any rows. That drain happens entirely within the
-        // first `sendChunk` call while the spec read-lock is held
-        // (`IndexSpec_IsLocked(sctx->spec)`), so `handleSpecLockAndRevalidate`
-        // short-circuits and never calls `Revalidate`. Subsequent cursor reads
-        // only pull from the sorter's buffer; `rpQueryItNext` is not called
-        // again.
-        unreachable!(
-            "revalidate is not supported on UnionTrimmed — trimmed unions are not subject to GC"
         );
     }
 
@@ -373,33 +370,6 @@ where
         } else {
             1.0
         }
-    }
-}
-
-impl<'index, I> RQEIteratorBoxed<'index> for UnionTrimmed<'index, I>
-where
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = RawUnionTrimmed<'index, Suspended, I::Suspended>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        const {
-            crate::boxed::assert_layout_compatible::<Self, Self::Suspended>();
-        };
-        let raw = Box::into_raw(self);
-        // Children outside the trimmed window are suspended too: the whole
-        // buffer is relabelled below.
-        //
-        // SAFETY: `raw` came from `Box::into_raw` and is exclusively owned for
-        // the rest of this function.
-        let children = unsafe { std::ptr::NonNull::from(&mut (*raw).children) };
-        // SAFETY: 1. `children` is valid and unaliased, as above. 2. Each
-        // element is the child itself. 3. The cast below relabels every slot as
-        // `I::Suspended`.
-        unsafe { crate::boxed::suspend_children_in_place(children, |child| child) };
-        // SAFETY: every child slot now holds its suspended counterpart, and the
-        // two instantiations are layout-identical (both `const` proofs).
-        unsafe { Box::from_raw(raw as *mut RawUnionTrimmed<'index, Suspended, I::Suspended>) }
     }
 }
 

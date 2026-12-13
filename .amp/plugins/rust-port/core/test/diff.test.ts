@@ -8,16 +8,8 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import {
-  blankOnlyFiles,
-  measureSize,
-  filesOutside,
-  parseDiff,
-  patchId,
-  sizeClass,
-} from '../diff.ts';
+import { blankOnlyFiles, filesOutside, parseDiff, patchId } from '../diff.ts';
 
-const KINDS = { classify: (p: string) => (/(^|\/)tests\//.test(p) ? 'test' : 'source') } as const;
 const read = (diff: string) =>
   parseDiff(diff).map(({ path, added, removed }) => ({ path, added, removed }));
 const paths = (diff: string) => parseDiff(diff).map((f) => f.path);
@@ -106,22 +98,6 @@ index ${at}..${at + 1} 100644
 `;
   assert.equal(patchId(diff(1, 'new();')), patchId(diff(40, 'new();')));
   assert.notEqual(patchId(diff(1, 'new();')), patchId(diff(1, 'new(); ')));
-});
-
-test('deleting code lowers net code and counts nothing towards the size classes', () => {
-  const files = [
-    { path: 'src/ffi/geo.rs', added: ['}'], removed: Array(105).fill('fn old() {}') },
-    { path: 'tests/geo.rs', added: ['assert!(x);'], removed: [] },
-    { path: 'README.md', added: ['words'], removed: [] },
-  ];
-  assert.deepEqual(measureSize(files, KINDS), { lines: 2, code: -104, files: 2 });
-});
-
-test('size classes push back from 250 added lines on, and only XL blocks', () => {
-  assert.deepEqual(
-    [10, 250, 251, 500, 501, 1000, 1001].map((n) => sizeClass(n)?.label),
-    [undefined, undefined, 'M', 'M', 'L', 'L', 'XL'],
-  );
 });
 
 test('a path is outside the scope unless a listed file or directory holds it', () => {

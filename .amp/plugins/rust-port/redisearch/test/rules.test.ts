@@ -60,6 +60,35 @@ test('allocation, errors, allocators, test names and C ABI items follow the hous
     assert.deepEqual(rules(path, '', after), expected, after);
 });
 
+test('tests may call the Redis allocator, and the Friso wrapper bind its strdup once', () => {
+  const crate = (name: string, body: string, before?: string) =>
+    rules(
+      `src/redisearch_rs/c_wrappers/${name}/src/lib.rs`,
+      before === undefined ? undefined : `#![warn(${CRATE_LINTS.join(', ')})]\n${before}`,
+      `#![warn(${CRATE_LINTS.join(', ')})]\n${body}`,
+    );
+  const strdup = 'let dup = unsafe { redis_module::raw::RedisModule_Strdup }.expect("init");\n';
+  assert.deepEqual(crate('friso', strdup), []);
+  assert.deepEqual(crate('friso', strdup + strdup), ['calls the Redis']);
+  assert.deepEqual(crate('friso', strdup + strdup, strdup), ['calls the Redis']);
+  assert.deepEqual(crate('friso', `${strdup}RedisModule_Alloc;\n`), ['calls the Redis']);
+  for (const name of ['Alloc', 'Calloc', 'Realloc', 'TryAlloc', 'TryCalloc', 'TryRealloc'])
+    assert.deepEqual(crate('friso', `RedisModule_${name};\n`), ['calls the Redis'], name);
+  assert.deepEqual(crate('other', strdup), ['calls the Redis']);
+  // Names in comments and strings are not references.
+  assert.deepEqual(crate('friso', `// SAFETY: RedisModule_Strdup is set.\n${strdup}`), []);
+  assert.deepEqual(
+    crate('other', '// RedisModule_Alloc\nconst S: &str = "RedisModule_Alloc";\n'),
+    [],
+  );
+  assert.deepEqual(crate('friso', `// RedisModule_Strdup\nunsafe { RedisModule_Calloc };\n`), [
+    'calls the Redis',
+  ]);
+  const inline = `fn f() {}\n#[cfg(test)]\nmod tests { fn t() { RedisModule_Alloc; ${strdup} } }\n`;
+  assert.deepEqual(crate('other', inline), []);
+  assert.deepEqual(crate('friso', strdup + inline), []);
+});
+
 test('a new crate opts into the lints the workspace does not enable yet, and none drops one', () => {
   const root = 'src/redisearch_rs/quantile/src/lib.rs';
   const block = `#![warn(${CRATE_LINTS.join(', ')})]`;

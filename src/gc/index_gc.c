@@ -46,18 +46,7 @@ void IndexGC_TakeDeferredDeletes(IndexGC *gc, IndexSpec *sp) {
 // Whether a scheduled cycle should wait for more deletions. The absolute threshold is checked
 // first, so an index below a nonzero threshold never takes the lock.
 static bool belowCleanBar(IndexSpec *sp, size_t deleted, IndexGCCleanBar bar) {
-  if (deleted < bar.threshold) {
-    return true;
-  }
-  if (!bar.ratioPpm) {
-    return false;
-  }
-  IndexSpec_LockRead(sp);
-  const size_t docs = sp->stats.scoring.numDocuments;
-  IndexSpec_Unlock(sp);
-  // Split so the product cannot overflow.
-  const size_t scale = GC_CLEAN_RATIO_PPM_SCALE;
-  return deleted < docs / scale * bar.ratioPpm + docs % scale * bar.ratioPpm / scale;
+  return !GC_MeetsCleanThreshold(sp, deleted, bar.threshold, bar.ratioPpm);
 }
 
 bool IndexGC_RunCycle(IndexGC *gc, GCForcedRun *forced, const IndexGCHook *hook) {

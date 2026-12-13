@@ -18,7 +18,7 @@ import { parseDiff } from './diff.ts';
 import { hash, type NewFinding, type Repro } from './job.ts';
 import type { Profile, Stage } from './ports.ts';
 import { resolveLocation, checkRefs } from './refs.ts';
-import { runnerList, type Proposal, type Review } from './review.ts';
+import { reviewerLabel, runnerList, type Proposal, type Review } from './review.ts';
 
 /** Deletions tried per assessment; each runs the stage's test checks. */
 const MAX_DELETIONS = 3;
@@ -50,13 +50,13 @@ export function toFinding(
     stage: o.stage,
     revision: o.candidate,
     blocking: o.blocking,
-    title: `${r.label} · ${p.location}`,
+    title: `${reviewerLabel(r.stage, r.role)} · ${p.location}`,
     body: [`Problem: ${p.scenario}`, `Fix: ${p.correction}`, `Evidence: ${o.verdict}`, o.proof]
       .filter(Boolean)
       .join('\n'),
     repro: o.repro,
     deletion: o.deletion,
-    reviewer: { label: r.label, thread: r.thread },
+    reviewer: { role: r.role, thread: r.thread },
     links: o.link ? [o.link] : [],
   };
 }
@@ -73,7 +73,7 @@ const no = (outcome: string): Trial => ({ confirmed: false, outcome });
 export async function withPatch(
   run: CheckEnv,
   patch: string,
-  checks: Check[],
+  checks: Check[][],
 ): Promise<CheckResult[] | string> {
   const text = patch.endsWith('\n') ? patch : `${patch}\n`;
   if (!(await run.vcs.applyPatch(text))) return 'its patch does not apply';
@@ -93,8 +93,8 @@ export async function runReproduction(run: CheckEnv, repro: Repro, kind: string)
   const text = await readFile(join(run.root, repro.path), 'utf8').catch(() => undefined);
   const present = text !== undefined && added.length > 0 && added.every((l) => text.includes(l));
   return present
-    ? (await runChecks(run, check))[0]
-    : withPatch(run, repro.patch, check).then((r) => (typeof r === 'string' ? r : r[0]));
+    ? (await runChecks(run, [check]))[0]
+    : withPatch(run, repro.patch, [check]).then((r) => (typeof r === 'string' ? r : r[0]));
 }
 
 /**
@@ -113,7 +113,7 @@ async function confirmReproduction(
     return no(`its patch must add ${repro.path} and touch only test sources`);
   if (!rules.isTestCommand(repro.command))
     return no(`its command must be one of ${runnerList(rules)}`);
-  const [before] = await runChecks(run, [{ kind: `repro-${n}-before`, command: repro.command }]);
+  const [before] = await runChecks(run, [[{ kind: `repro-${n}-before`, command: repro.command }]]);
   if (before.exitCode !== 0) return no(`its command fails without the test (${before.log})`);
   const after = await runReproduction(run, repro, `repro-${n}`);
   if (typeof after === 'string') return no(after);
@@ -162,7 +162,7 @@ async function confirmDeletion(
   if (net <= 0 || (await deletesTests(rules, patch, read)))
     return no('its patch must remove more than it adds, outside tests');
   const checks = tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` }));
-  const results = await withPatch(run, patch, checks);
+  const results = await withPatch(run, patch, [checks]);
   if (typeof results === 'string') return no(results);
   const failed = results.find((r) => r.problem);
   if (failed) return no(`\`${failed.command}\` fails without it`);
@@ -190,7 +190,8 @@ async function heldProposals(
       : refs === 'cited' && !p.refs.length
         ? ['it cites nothing']
         : await checkRefs(root, p.refs);
-    if (problems.length) debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
+    if (problems.length)
+      debug(`${reviewerLabel(r.stage, r.role)}: dropped ${p.location}: ${problems.join('; ')}`);
     else held.push(p);
   }
   return held;
@@ -218,9 +219,9 @@ export async function confirmProposals(
       if (earlier !== undefined && findings[earlier].blocking) continue;
       let result: Trial | undefined;
       if (p.repro) result = await confirmReproduction(run, rules, p.repro, ++n);
-      else if (p.deletion && deletions++ < MAX_DELETIONS)
+      else if (!r.fresh && p.deletion && deletions++ < MAX_DELETIONS)
         result = await confirmDeletion(run, rules, p.deletion.patch, o.tests, ++n);
-      const rule = p.refs.find((ref) => rules.classify(ref.path) === 'rule');
+      const rule = !r.fresh && p.refs.find((ref) => rules.classify(ref.path) === 'rule');
       const blocking = !!result?.confirmed || !!rule;
       const verdict = result?.confirmed
         ? result.outcome
@@ -232,7 +233,7 @@ export async function confirmProposals(
         proof: result?.confirmed ? result.proof : undefined,
         repro: result?.confirmed ? p.repro : undefined,
         deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
-        link: r.thread && o.link(r.thread),
+        link: o.link(r.thread),
       });
       if (earlier === undefined) kept.set(id, findings.push(finding) - 1);
       else if (blocking) findings[earlier] = finding;
@@ -254,16 +255,14 @@ export function performanceVerdict(
 }
 
 /**
- * Turns plan review proposals into findings on the stage each names, or the reviewer's first
- * stage. They cannot be tried, since nothing is built, so every one with a location and scenario
- * whose references hold blocks: a stage built to a wrong plan is still wrong.
+ * Plan findings name their stage when read. They cannot be tried, since nothing is built,
+ * so every one whose references hold blocks: a stage built to a wrong plan is still wrong.
  */
 export async function planFindings(
   root: string,
   reviews: Review[],
   o: {
     base: string;
-    stages: Stage[];
     link: (thread: string) => string;
     debug: (m: string) => void;
   },
@@ -271,15 +270,13 @@ export async function planFindings(
   const findings: NewFinding[] = [];
   for (const r of reviews)
     for (const p of await heldProposals(root, r, o.debug, 'uncited')) {
-      const stage = o.stages.includes(p.stage!)
-        ? p.stage!
-        : (r.reviewer.stages?.[0] ?? o.stages[0]);
+      const stage = p.stage!;
       const verdict = 'raised on the plan before implementation; an amendment is reviewed again';
       findings.push({
         ...toFinding(r, p, { stage, candidate: o.base, blocking: true, verdict }),
         key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
         source: 'plan',
-        links: r.thread ? [o.link(r.thread)] : [],
+        links: [o.link(r.thread)],
       });
     }
   return findings;

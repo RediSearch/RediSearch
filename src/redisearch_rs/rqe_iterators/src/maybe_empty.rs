@@ -16,8 +16,8 @@ use index_spec::IndexSpecReadGuard;
 use rqe_core::DocId;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place},
     empty::Empty,
 };
@@ -30,7 +30,7 @@ use crate::{
 ///    `#[repr(C)]` over the `#[repr(C)]` [`MaybeEmptyOption`], so `MaybeEmpty<I>`
 ///    and `MaybeEmpty<I::Suspended>` are layout-identical given that the `Some`
 ///    payload `I` and its `I::Suspended` are. This is what lets
-///    [`suspend`](RQEIteratorBoxed::suspend) / [`resume`](RQESuspendedIterator::resume)
+///    [`suspend`](RQEIterator::suspend) / [`resume`](RQESuspendedIterator::resume)
 ///    reinterpret the owning `Box` in place. Proven by the `const _` block below.
 #[repr(C)]
 pub struct MaybeEmpty<I>(MaybeEmptyOption<I>);
@@ -44,7 +44,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     assert!(size_of::<MaybeEmpty<AChild>>() == size_of::<MaybeEmpty<SChild>>());
     assert!(align_of::<MaybeEmpty<AChild>>() == align_of::<MaybeEmpty<SChild>>());
 };
@@ -86,14 +86,6 @@ where
             MaybeEmptyOption::Some(it) => MaybeEmpty(MaybeEmptyOption::Some(f(it))),
         }
     }
-
-    /// Consume the iterator, if there is any, and return if so.
-    pub fn take_iterator(&mut self) -> Option<I> {
-        if let MaybeEmptyOption::Some(iterator) = std::mem::take(&mut self.0) {
-            return Some(iterator);
-        }
-        None
-    }
 }
 
 impl<'index, I> Default for MaybeEmpty<I>
@@ -112,16 +104,35 @@ enum MaybeEmptyOption<I> {
     Some(I),
 }
 
-impl<I> Default for MaybeEmptyOption<I> {
-    fn default() -> Self {
-        MaybeEmptyOption::None(Empty)
-    }
-}
-
 impl<'index, I> RQEIterator<'index> for MaybeEmpty<I>
 where
     I: RQEIterator<'index>,
 {
+    type Suspended = MaybeEmpty<I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Walk the `Some(I)` arm if present — dispatches via the trait so
+        // dyn-erased `I` correctly transitions its vtable. The `None(Empty)`
+        // arm needs no suspend (Empty is a unit struct with no state).
+        //
+        // SAFETY: `raw` came from `Box::into_raw`, exclusively owned and
+        // valid, so the inner enum slot is reachable.
+        let inner: &mut MaybeEmptyOption<I> = unsafe { &mut (*raw).0 };
+        if let MaybeEmptyOption::Some(it) = inner {
+            // SAFETY: `it` is a valid `&mut I` aliased to nothing else;
+            // the function leaves the slot in a valid `I::Suspended` state.
+            unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) };
+        }
+        // SAFETY: the `Some` child (if any) now holds `I::Suspended` and
+        // `None(Empty)` is `I`-free, so the allocation is a valid
+        // `MaybeEmpty<I::Suspended>` — layout-identical to the active form by
+        // invariant 1 on `MaybeEmpty` (const proof above), with the child slot's
+        // `I`/`I::Suspended` size/alignment match statically enforced by
+        // `suspend_child_slot_in_place`. `Box::from_raw` reuses the allocation.
+        unsafe { Box::from_raw(raw as *mut MaybeEmpty<I::Suspended>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         match &mut self.0 {
@@ -146,17 +157,6 @@ where
         match &mut self.0 {
             MaybeEmptyOption::None(empty) => empty.skip_to(doc_id),
             MaybeEmptyOption::Some(it) => it.skip_to(doc_id),
-        }
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        match &mut self.0 {
-            MaybeEmptyOption::None(empty) => empty.revalidate(spec),
-            MaybeEmptyOption::Some(it) => it.revalidate(spec),
         }
     }
 
@@ -242,36 +242,6 @@ where
             MaybeEmptyOption::None(empty) => empty.read_with_threshold(min_competitive_score),
             MaybeEmptyOption::Some(it) => it.read_with_threshold(min_competitive_score),
         }
-    }
-}
-
-impl<'index, I> RQEIteratorBoxed<'index> for MaybeEmpty<I>
-where
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = MaybeEmpty<I::Suspended>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Walk the `Some(I)` arm if present — dispatches via the trait so
-        // dyn-erased `I` correctly transitions its vtable. The `None(Empty)`
-        // arm needs no suspend (Empty is a unit struct with no state).
-        //
-        // SAFETY: `raw` came from `Box::into_raw`, exclusively owned and
-        // valid, so the inner enum slot is reachable.
-        let inner: &mut MaybeEmptyOption<I> = unsafe { &mut (*raw).0 };
-        if let MaybeEmptyOption::Some(it) = inner {
-            // SAFETY: `it` is a valid `&mut I` aliased to nothing else;
-            // the function leaves the slot in a valid `I::Suspended` state.
-            unsafe { crate::boxed::suspend_child_slot_in_place(NonNull::from(it)) };
-        }
-        // SAFETY: the `Some` child (if any) now holds `I::Suspended` and
-        // `None(Empty)` is `I`-free, so the allocation is a valid
-        // `MaybeEmpty<I::Suspended>` — layout-identical to the active form by
-        // invariant 1 on `MaybeEmpty` (const proof above), with the child slot's
-        // `I`/`I::Suspended` size/alignment match statically enforced by
-        // `suspend_child_slot_in_place`. `Box::from_raw` reuses the allocation.
-        unsafe { Box::from_raw(raw as *mut MaybeEmpty<I::Suspended>) }
     }
 }
 
