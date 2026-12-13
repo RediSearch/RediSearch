@@ -170,11 +170,12 @@ def test_build_checkpoint_stop_ends_the_cursor(env):
 TANH = ('SCORER', 'BM25STD.TANH', 'BM25STD_TANH_FACTOR', 4)
 
 
-def run_parked_at_safe_loader(env, query, at_call, ratio_while_parked=None):
+def run_parked_at_safe_loader(env, query, at_call, ratio_while_parked=None,
+                              sync_point='BeforeSafeLoaderGILLock'):
     """Runs `query` with workers so that a safe loader buffers rows, with the `at_call`-th checkpoint
     call reporting pressure while it buffers. Once the loader has buffered, and before it loads the
-    rows, memory is forced to `ratio_while_parked` (still under pressure) when given."""
-    sync_point = 'BeforeSafeLoaderGILLock'
+    rows, memory is forced to `ratio_while_parked` (still under pressure) when given. `sync_point`
+    moves the park, e.g. to 'BeforeSafeLoaderExitGIL', after the load."""
     env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
     env.cmd(debug_cmd(), 'SYNC_POINT', 'ARM', sync_point)
     memory_pressure(env, 'AT_CALL', at_call)
@@ -1018,10 +1019,10 @@ def test_loader_drains_a_held_sorter_prefix_across_cursor_reads(env):
 
 def check_held_prefix_cut_under_pressure(env, k, count):
     """A sorter holding `k` rows is read `count` rows at a time with memory over the limit from the
-    first FT.CURSOR READ, which the query that made the cursor never saw. Without workers the plain
-    loader has no buffer to cut and replies every held row; with workers the reply is the prefix of
-    them that the query that made the cursor replied (`min(count, k)` rows), the last read carries
-    the warning and the cursor ends."""
+    first FT.CURSOR READ, which the query that made the cursor never saw. With or without workers
+    that read ends before its first row, so the reply is the prefix of the held rows that the query
+    that made the cursor replied (`min(count, k)` rows), the last read carries the warning and the
+    cursor ends."""
     query = ('FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@n', 'DESC', 'MAX', N_DOCS,
              'LOAD', 1, '@t', 'WITHCURSOR', 'COUNT', count)
     for workers in worker_counts(env):
@@ -1042,8 +1043,8 @@ def check_held_prefix_cut_under_pressure(env, k, count):
             memory_pressure(env, 'RESET')
         held = [f'hello{i}' for i in reversed(range(k))]
         got = [r['extra_attributes']['t'] for r in rows]
-        env.assertEqual(got, held if workers == 0 else held[:min(count, k)],
-                        message=(workers, rows))
+        env.assertEqual(got, held[:min(count, k)], message=(workers, rows))
+        env.assertEqual(len(warnings), 2, message=(workers, warnings))
         env.assertEqual(warnings[-1], [COORD_OOM_WARNING], message=(workers, warnings))
 
 
@@ -1051,8 +1052,8 @@ def check_held_prefix_cut_under_pressure(env, k, count):
 @env_spec(protocol=3)
 def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
     """Same as above, but the pressure stays on through the cursor reads, so memory is still over
-    the limit when the loader loads the rows the sorter holds: the loader cuts them rather than
-    loading wide fields past the limit. It holds under every ON_TIMEOUT policy."""
+    the limit when each read starts: the read ends before its first row, with or without workers,
+    rather than loading wide fields past the limit. It holds under every ON_TIMEOUT policy."""
     for _ in timeout_policies(env):
         env.flush()
         create_index(env)
@@ -1062,8 +1063,8 @@ def test_loader_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
 @skip(cluster=True)
 @env_spec(protocol=3)
 def test_loader_load_phase_cuts_a_held_sorter_prefix_under_sustained_pressure(env):
-    """Same as above, but each read buffers several held rows, so the load loop has more than one
-    row to cut: with workers the first read under pressure cuts them all and the cursor ends there."""
+    """Same as above, but each read would buffer several held rows: the first read under pressure
+    ends before its first row, cuts them all, and the cursor ends there."""
     create_index(env)
     check_held_prefix_cut_under_pressure(env, k=7, count=3)
 
@@ -1345,3 +1346,128 @@ def test_pipeline_stop_counts_once_per_query(env):
         env.assertEqual(coord_oom_counters(env), (errors + 1, warnings + 1))
     finally:
         memory_pressure(env, 'RESET')
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_stop_cuts_the_rows_a_safe_loader_holds(env):
+    """With workers the safe loader has buffered and loaded every row before the reply loop reads
+    the first one. A stop found by the reply loop's own checkpoint does not reply those rows: each
+    adds its expressions and its reply to the memory that stopped the query. The reply is the rows
+    already written plus the OOM warning, under every timeout policy, counted once; ON_OOM FAIL
+    replies the OOM error."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        for policy in timeout_policies(env):
+            # The buffer and the load check memory per row, then the reply loop before each row
+            # after the first.
+            for k in (1, 4):
+                at_call = BUILD_CHECKPOINTS + 2 * N_DOCS + k
+                errors, warnings = coord_oom_counters(env)
+                res = run_at_call(env, at_call, *LOADED_AGGREGATE)
+                env.assertEqual(loaded_values(res), hellos(range(k)), message=(policy, k, res))
+                env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=(policy, k, res))
+                env.assertGreaterEqual(res['total_results'], k, message=(policy, k, res))
+                env.assertLessEqual(res['total_results'], N_DOCS, message=(policy, k, res))
+                env.assertEqual(coord_oom_counters(env), (errors, warnings + 1))
+
+                with oom_policy(env, 'fail'):
+                    expect_oom_error_at_call(env, at_call, *LOADED_AGGREGATE)
+                with oom_policy(env, 'ignore'):
+                    res = run_at_call(env, at_call, *LOADED_AGGREGATE)
+                    env.assertEqual(loaded_values(res), hellos(range(N_DOCS)),
+                                    message=(policy, k, res))
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_stop_ends_the_cursor(env):
+    """A stop found by the reply loop of a cursor read replies the rows written so far with the OOM
+    warning and ends the cursor, instead of replying the whole read and leaving the stop to the next one."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        count, k = 8, 3
+        memory_pressure(env, 'AT_CALL', BUILD_CHECKPOINTS + 2 * count + k)
+        try:
+            res, cursor = env.cmd(*LOADED_AGGREGATE, 'WITHCURSOR', 'COUNT', count)
+        finally:
+            memory_pressure(env, 'RESET')
+        env.assertEqual(loaded_values(res), hellos(range(k)), message=res)
+        env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+        env.assertEqual(cursor, 0)
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_stop_replies_a_prefix_of_the_sorted_rows(env):
+    """A stop found by the reply loop while it drains a filled sorter replies the sorted prefix
+    already written, with the OOM warning. A stop the sorter took itself still replies its whole
+    heap (test_sorter_stop_yields_its_sorted_prefix)."""
+    create_index(env)
+    k = 4
+    res = run_at_call(env, BUILD_CHECKPOINTS + N_DOCS + k, *SORTED_AGGREGATE)
+    env.assertEqual([r['extra_attributes']['n'] for r in res['results']],
+                    [str(i) for i in reversed(range(N_DOCS - k, N_DOCS))], message=res)
+    env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+    with oom_policy(env, 'ignore'):
+        res = run_at_call(env, BUILD_CHECKPOINTS + N_DOCS + k, *SORTED_AGGREGATE)
+        env.assertEqual(len(res['results']), N_DOCS, message=res)
+
+
+@skip(cluster=True)
+@env_spec(protocol=2)
+def test_reply_loop_stop_in_resp2(env):
+    """RESP2 has no warning channel: the reply is the rows written so far, short and silent."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        k = 4
+        res = run_at_call(env, BUILD_CHECKPOINTS + 2 * N_DOCS + k, *LOADED_AGGREGATE)
+        env.assertEqual(len(res) - 1, k, message=res)
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_stop_cuts_ft_search_rows_a_safe_loader_holds(env):
+    """FT.SEARCH sorts by score before it loads, so its loader's calls start a sorter's N_DOCS
+    later. A stop found by the reply loop replies the rows already written."""
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        k = 3
+        res = run_at_call(env, BUILD_CHECKPOINTS + 3 * N_DOCS + k, *LOADED_SEARCH)
+        env.assertEqual(len(res['results']), k, message=res)
+        env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=res)
+    finally:
+        set_workers(env, 0)
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_reply_loop_cuts_the_rows_a_safe_loader_holds_while_memory_stays_over(env):
+    """A stop taken in the safe loader's load leaves its loaded rows held for the reply. While memory
+    is still over the limit after the load, the reply ends after the first row with the OOM
+    warning, as the stop's own cut does; once memory has recovered every held row comes, with the
+    warning."""
+    skipIfNoEnableAssert(env)
+    create_index(env)
+    set_workers(env, 2)
+    try:
+        loaded = 6
+        # The buffer checkpoints once per row, then the load once per row: the next call stops it.
+        at_call = BUILD_CHECKPOINTS + N_DOCS + loaded + 1
+        for ratio, rows in (('1.5', 1), (None, loaded)):
+            res = run_parked_at_safe_loader(env, LOADED_AGGREGATE, at_call, ratio,
+                                            sync_point='BeforeSafeLoaderExitGIL')
+            env.assertEqual(loaded_values(res), hellos(range(rows)), message=(ratio, res))
+            env.assertEqual(res['warning'], [COORD_OOM_WARNING], message=(ratio, res))
+    finally:
+        set_workers(env, 0)
