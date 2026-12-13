@@ -713,9 +713,10 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
 TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   firstDiskDocDeleted = true;
-  api.docTable.getResidentVisibility =
+  api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
-         const t_expirationTimePoint *, bool *visible) {
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         AllocateKeyCallback, bool *visible) {
         EXPECT_NE(id, 1);
         *visible = id == 3;
         return id <= 3;
@@ -732,9 +733,10 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
 
 TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDuringRead) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
-  api.docTable.getResidentVisibility =
+  api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
-         const t_expirationTimePoint *, bool *visible) {
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         AllocateKeyCallback, bool *visible) {
         EXPECT_EQ(id, 1);
         __atomic_add_fetch(&key_space_version, 1, __ATOMIC_RELAXED);
         *visible = false;
@@ -759,9 +761,10 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDurin
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   pool.deletedIds = {1};
-  api.docTable.getResidentVisibility =
+  api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
-         const t_expirationTimePoint *, bool *visible) {
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         AllocateKeyCallback, bool *visible) {
         EXPECT_NE(id, 1);
         *visible = id == 4 || id == 5;
         return id == 3 || *visible;

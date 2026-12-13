@@ -1073,16 +1073,10 @@ typedef struct DocTableDiskAPI {
   uint64_t (*asyncReadPoolGetAsyncWaitTime)(RedisSearchDiskAsyncReadPool pool);
 
   /**
-   * Checks the query view, live deletion and trim state, and expiry at expirationPoint
-   * without I/O. A true return sets visible. A false return requires the disk path.
-   */
-  bool (*getResidentVisibility)(RedisSearchDiskIndexSpec *handle, RedisSearchDiskQueryView *view,
-                              t_docId docId, const t_expirationTimePoint *expirationPoint,
-                              bool *visible);
-  /**
    * Returns whether resident metadata answers admission for docId. When it does,
    * visible specifies whether the row exists. With pinKey, a visible row binds
    * its key in view for resolveDocumentKey or sets an owned key in dmd.
+   * A count may omit dmd to test visibility without materializing metadata.
    */
   bool (*getResidentMetadata)(RedisSearchDiskIndexSpec* index, RedisSearchDiskQueryView* view,
                              t_docId docId, const t_expirationTimePoint* now, bool pinKey,
