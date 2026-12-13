@@ -729,9 +729,9 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsAfterKeyspaceChange) {
         return false;
       };
   auto slotFn = RedisModule_ClusterKeySlotC;
-  RedisModule_ClusterKeySlotC = [](const char *key, int length) {
-    EXPECT_GE(length, 3);
-    return key[1] == 'a' ? static_cast<int>(SLOT_A) : 0;
+  RedisModule_ClusterKeySlotC = [](const char *key, size_t length) -> unsigned int {
+    EXPECT_GE(length, 3u);
+    return key[1] == 'a' ? SLOT_A : 0u;
   };
   auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
   slots->num_ranges = 1;
