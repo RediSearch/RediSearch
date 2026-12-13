@@ -257,7 +257,7 @@ static inline void debugCheckAndPauseAfterAggregateResult(AREQ *areq) {}
 
    ResultProcessor *rp = end;
    while (rp->type == RP_PROFILE || rp->type == RP_PAGER_LIMITER ||
-          rp->type == RP_VECTOR_NORMALIZER || rp->type == RP_DOCUMENT_KEY_RESOLVER) {
+          rp->type == RP_VECTOR_NORMALIZER) {
      rp = rp->upstream;
      RS_ASSERT(rp);
    }

@@ -822,7 +822,7 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
   EXPECT_EQ(pool.adds, 0);
 }
 
-TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverSupportsProfileAndTimeoutDrain) {
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverProfilesWithoutEnteringTimeoutDrain) {
   ResultProcessor root = {};
   root.type = RP_INDEX;
   ResultProcessor sorter = {};
@@ -835,9 +835,9 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverSupportsProfileAndTimeout
   auto *qctx = AREQ_QueryProcessingCtx(&request);
   qctx->rootProc = &root;
   qctx->endProc = &resolver;
-  EXPECT_TRUE(pipelineCanYieldPartialResults(&request));
-  sorter.type = RP_FILTER;
   EXPECT_FALSE(pipelineCanYieldPartialResults(&request));
+  qctx->endProc = &sorter;
+  EXPECT_TRUE(pipelineCanYieldPartialResults(&request));
 
   auto *profile = RPProfile_New(&resolver, qctx);
   resolver.upstream = nullptr;
