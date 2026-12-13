@@ -287,7 +287,8 @@ public:
         const double residual_ip =
             scale * query_scale * kernels_.query(bytes, query_bytes, centroids_.data(), dim_);
         const double projection = load_unaligned<double>(trailer + PROJECTION * sizeof(double));
-        const double input_mean_ip = load_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP));
+        const double input_mean_ip =
+            load_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP));
         return distanceFromInnerProduct(residual_ip + projection * input_mean_ip);
     }
 
@@ -297,8 +298,10 @@ public:
         const auto *bytes_b = static_cast<const unsigned char *>(b);
         const double scale_a = load_unaligned<double>(bytes_a + storedFieldOffset(SCALE));
         const double scale_b = load_unaligned<double>(bytes_b + storedFieldOffset(SCALE));
-        const double input_mean_a = load_unaligned<double>(bytes_a + storedFieldOffset(INPUT_MEAN_IP));
-        const double input_mean_b = load_unaligned<double>(bytes_b + storedFieldOffset(INPUT_MEAN_IP));
+        const double input_mean_a =
+            load_unaligned<double>(bytes_a + storedFieldOffset(INPUT_MEAN_IP));
+        const double input_mean_b =
+            load_unaligned<double>(bytes_b + storedFieldOffset(INPUT_MEAN_IP));
         if (scale_a == 0 || scale_b == 0) {
             return distanceFromInnerProduct(scale_a == 0 ? input_mean_b : input_mean_a);
         }
