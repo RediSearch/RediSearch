@@ -334,7 +334,7 @@ by slot migration, and an older binary can't load the RDB.
 - **THEN** the new `idx` SHALL have no overrides
 
 #### Scenario: Older RDB
-- **WHEN** a node loads an RDB written with index encoding version 31 or lower
+- **WHEN** a node loads an RDB written with index encoding version 32 or lower
 - **THEN** every index SHALL load with no overrides
 
 #### Scenario: Setting from a newer version
@@ -371,7 +371,8 @@ allowlisted name the index's GC reads on this node (under THREAD,
 `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` and (T5)
 `search-gc-clean-ratio-ppm`; under FORK, `search-fork-gc-run-interval`,
 `search-fork-gc-clean-threshold` and (T5) `search-fork-gc-clean-ratio-ppm`; on a disk
-index, `search-fork-gc-run-interval` and `search-fork-gc-clean-threshold`), and every
+index, `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` and (T5)
+`search-gc-clean-ratio-ppm`), and every
 other allowlisted name the index has a value for. Each SHALL be a map with `override`
 (the index's own value, or null when it follows the global) and `effective` (the value
 in use: the index's value or the global's), both integers, intervals in seconds. A name
@@ -399,4 +400,6 @@ SHALL report the section of whichever shard replies first. On a node started wit
 
 #### Scenario: Disk index (T5)
 - **WHEN** the node runs Redis Flex
-- **THEN** FT.INFO of a disk index SHALL have no clean ratio name in `gc_settings`
+- **THEN** FT.INFO of a disk index SHALL report `search-gc-clean-ratio-ppm` with
+  `override` null and `effective` the global value
+- **AND** it SHALL have no `search-fork-gc-clean-ratio-ppm`

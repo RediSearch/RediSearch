@@ -58,21 +58,21 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       `IndexGC_RunIntervalSec` returns the global value when the index is gone
 - [ ] 2.2 Route every read of the scheduling interval and the clean threshold, under
       both policies, through the lookup by the name the policy reads; under THREAD keep
-      the global clean ratio on top of the effective threshold; disk GC keeps its cached
-      `intervalSec` and its own reads, and the other settings, including the retry
+      the global clean ratio on top of the effective threshold; disk GC keeps its own
+      reads of the THREAD globals, and the other settings, including the retry
       interval and the `reap_child_blocking` timeout, stay global
 - [ ] 2.3 New `GCCallbacks.onQueueRun` hook, called in `GCContext_QueueRun` after it
       claims `GC_SCHED_RUN_PENDING` and before `add_work`, that copies the effective
       threshold into `IndexGC` and leaves the copy as it is when the index is gone;
       `IndexGC_RunCycle` checks only the copy
-- [ ] 2.4 Bump `INDEX_CURRENT_VERSION` to 32; save the override block as a count plus
-      `(setting id, string-buffer value)` pairs, with the table's ids (1 and 2 for the
-      FORK interval and threshold, 3 and 4 for THREAD's); on load skip unknown ids of
-      any value size with one notice per load, and fail on a truncated block or a known
-      id whose value has the wrong size, is outside its range or is given twice
-- [x] 2.5 Confirm what an old binary does with a version-32 RDB: it fails to load it;
-      an older shard that receives an index by slot migration drops its overrides
-      (both seen on the bench VM)
+- [ ] 2.4 Bump `INDEX_CURRENT_VERSION` to 33 (master took 32); save the override block as
+      a count plus `(setting id, string-buffer value)` pairs, with the table's ids (1 and
+      2 for the FORK interval and threshold, 3 and 4 for THREAD's); on load skip unknown
+      ids of any value size with one notice per load, and fail on a truncated block or a
+      known id whose value has the wrong size, is outside its range or is given twice
+- [x] 2.5 Confirm what an old binary does with a version-33 RDB (checked at 32): it fails
+      to load it; an older shard that receives an index by slot migration drops its
+      overrides (both seen on the bench VM)
 - [ ] 2.6 C++ unit tests: the allowlist table and the name lookup; the threshold check
       with a per-index threshold under both policies, including 0, and an unset value
       following a changed global; the other policy's names having no effect; the ratio
@@ -81,7 +81,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       `QueueRun` returning early while a run holds the context; the interval lookup
       returning the global value for an unlinked index; RDB round trip with no
       override, one, and values for both policies' names, plus threshold 0; overrides on
-      a spec without a GC context; loads of versions 29, 30 and 31; a block with an
+      a spec without a GC context; loads of versions 29 to 32; a block with an
       unknown setting id; each load failure in 2.4; the unset state on every
       construction path (create, RDB load, legacy load, deserialize)
 - [ ] 2.7 Flow test (`ENABLE_ASSERT`): park a run at `SYNC_POINT_GC_TASK_START`, change
@@ -147,27 +147,28 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 - [ ] 5.3 The queue-time copy holds the effective ratio, read by the name the policy
       reads, next to the threshold; the check applies the ratio rule from the copy under
       both policies, so FORK gains it and THREAD stops reading the global at the check
-- [ ] 5.4 The ratio names in FT.INFO `gc_settings`, left out on a disk index
+- [ ] 5.4 The ratio names in FT.INFO `gc_settings`; on a disk index,
+      `search-gc-clean-ratio-ppm`, which disk GC reads
 - [ ] 5.5 C++ unit tests: the ratio rule under both policies, each policy reading only its
       own ratio name, a ratio of 0, an empty index, threshold 0 with a ratio, values near
       the overflow limit, a ratio change applying to the next queued run; RDB round trip
       with the ratio set and cleared with `DEFAULT`, and a stored ratio above 1,000,000
       failing the load
 - [ ] 5.6 Flow tests: the T5 scenarios in the spec delta under both policies, global
-      inheritance, `DEFAULT`, range errors, FT.INFO in RESP2 and RESP3, and no ratio name
-      on a disk index
+      inheritance, `DEFAULT`, range errors, FT.INFO in RESP2 and RESP3, and
+      `search-gc-clean-ratio-ppm` on a disk index
 
 ## 6. Flex: `FT.ALTER ... CONFIG` on disk indexes, phase 2 ([MOD-21052](https://redislabs.atlassian.net/browse/MOD-21052))
 
 - [ ] 6.1 Remove `DiskDisabledCmd` from `FT.ALTER` and `_FT._ALTERIFNX`, on the shards
       and on the coordinator; on Flex reject every action except `CONFIG` in the handler
       and, for both commands, on the coordinator before fan-out
-- [ ] 6.2 `disk_gc.c`: drop the cached `intervalSec`; its timer plan uses the lookup for
-      `search-fork-gc-run-interval`
-- [ ] 6.3 Set the queue-time copy callback for disk GC, with
-      `search-fork-gc-clean-threshold`; `periodicCb` checks only the copy
-- [ ] 6.4 If 5 has shipped and the disk team agrees: the ratio with disk's change count
-      and document count, and `search-fork-gc-clean-ratio-ppm` in a disk index's FT.INFO
+- [ ] 6.2 `disk_gc.c`: its `nextTimer` callback uses the lookup for
+      `search-thread-gc-run-interval`
+- [ ] 6.3 Disk GC's `prepareRun` reads `search-thread-gc-clean-threshold` through the
+      lookup
+- [ ] 6.4 If 5 has shipped: `prepareRun` reads `search-gc-clean-ratio-ppm` through the
+      lookup
 - [ ] 6.5 Unit tests for the disk callbacks; the existing disk GC tests pass
 - [ ] 6.6 Flex flow tests: the command and the `SCHEMA ADD` rejection on shards and the
       coordinator, inheritance and `DEFAULT`, timer restart, threshold counting writes,
@@ -200,6 +201,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 ## 9. Backport to 8.8-rse, after 1–5 merge on master (`design.md`, Release lines)
 
 - [ ] 9.1 Decide the RDB format the backport saves: the line is at version 29 and lacks
-      format 30 (disk TAG dictionaries), which version 32 implies for disk indexes with
-      TAG fields; format 31 writes nothing for its indexes
+      format 30 (disk TAG dictionaries), which version 33 implies for disk indexes with
+      TAG fields, and format 32 (HNSW alpha), written for every HNSW vector field; format
+      31 writes nothing for its indexes
 - [ ] 9.2 Port 1–5 onto the line

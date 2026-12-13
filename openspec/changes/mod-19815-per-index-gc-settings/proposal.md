@@ -89,9 +89,9 @@ FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
 - `FT.ALTER ... CONFIG` is rejected on TEMPORARY indexes, which have no GC, and on Flex
   nodes, as every `FT.ALTER` is there today, until task 6. It is accepted and stored on
   nodes started with `search-no-gc`, where it has no effect.
-- The index encoding version changes to 32. Overrides are saved as a list of tagged
+- The index encoding version changes to 33. Overrides are saved as a list of tagged
   entries, so later settings need no further version bump. Use the command only once
-  every node is upgraded: an older binary can't load a version-32 RDB, and an older
+  every node is upgraded: an older binary can't load a version-33 RDB, and an older
   shard drops the overrides of an index it receives by slot migration (see `design.md`,
   Edge cases).
 - The error for an unknown `FT.ALTER` action names both `SCHEMA` and `CONFIG`.
@@ -107,8 +107,8 @@ Designed here (`design.md`, Phase 2) and shipped after tasks 0–5:
 
 - Disk (Flex) indexes, task 6 ([MOD-21052](https://redislabs.atlassian.net/browse/MOD-21052)).
   `FT.ALTER <index> CONFIG SET` works on Flex with the same names, ranges, inheritance and
-  FT.INFO; disk GC reads `search-fork-gc-run-interval` and
-  `search-fork-gc-clean-threshold`, so those apply. `SCHEMA ADD` stays rejected there.
+  FT.INFO; disk GC reads `search-thread-gc-run-interval`,
+  `search-thread-gc-clean-threshold` and `search-gc-clean-ratio-ppm`, so those apply. `SCHEMA ADD` stays rejected there.
   Disk GC compacts in-process instead of forking, and its threshold counts writes as well
   as deletes and updates, as the global setting does on disk today.
 - GC options in `FT.CREATE`, task 7

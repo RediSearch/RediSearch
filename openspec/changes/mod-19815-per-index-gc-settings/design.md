@@ -25,8 +25,12 @@ is pending Product sign-off (decision 13).
   | THREAD | `search-thread-gc-run-interval` (7 s) | `search-thread-gc-clean-threshold` (100) | `search-gc-clean-ratio-ppm` (1000) | none |
   | FORK | `search-fork-gc-run-interval` (30 s) | `search-fork-gc-clean-threshold` (100) | none | `search-fork-gc-retry-interval` (5 s) |
 
-  `search-gc-clean-ratio-ppm` is a module config with no `FT.CONFIG` alias. Disk GC reads
-  the `search-fork-gc-*` interval and threshold, with disk defaults.
+  `search-gc-clean-ratio-ppm` is a module config with no `FT.CONFIG` alias. Since
+  [#12344](https://github.com/RediSearch/RediSearch/pull/12344)
+  ([MOD-19279](https://redislabs.atlassian.net/browse/MOD-19279)), disk GC reads the THREAD
+  names, `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` and
+  `search-gc-clean-ratio-ppm`, with Flex defaults. Before it, disk GC read the
+  `search-fork-gc-*` interval and threshold and ignored the ratio.
 - `GCContext` owns one timer. When it fires, the main thread queues a run on the GC pool
   and sets `GC_SCHED_RUN_PENDING`; with `AvoidReplicaTraffic` it re-arms instead. When
   the run ends, the GC thread copies `getIntervalMs` into `pendingIntervalMs` and posts
@@ -35,8 +39,10 @@ is pending Product sign-off (decision 13).
   [MOD-21201](https://redislabs.atlassian.net/browse/MOD-21201)), and
   `GC_IntervalSecToMs` caps them at `GC_MAX_INTERVAL_SEC`. `GC_SCHED_PAUSED` (disk
   consistency window) and `enabled` also block arming.
-- `GCContext_NextPeriodMs` arms FORK and disk timers for `interval + rand() % interval`,
-  so the real period runs from the interval to almost twice the interval. In-memory
+- `GCContext_NextPeriodMs` arms FORK timers for `interval + rand() % interval`, so the
+  real period runs from the interval to almost twice the interval. Disk GC adds its own
+  offset instead: a per-index random offset of up to half the interval, fixed while the
+  setting is unchanged. In-memory
   THREAD timers arm for the interval exactly: a THREAD cycle forks nothing, and the pool
   already bounds how many run at once.
 - `IndexGC_RunCycle` returns early while the counted deletes and updates are below the
@@ -77,11 +83,11 @@ it, so a later per-index setting is one more row:
 
 | Name | Read by | Range | RDB id |
 | --- | --- | --- | --- |
-| `search-fork-gc-run-interval` | FORK; disk (task 6) | 1 to 2^63−1 s | 1 |
-| `search-fork-gc-clean-threshold` | FORK; disk (task 6) | 0 to 2^63−1 | 2 |
-| `search-thread-gc-run-interval` | THREAD | 1 to `GC_MAX_INTERVAL_SEC` s | 3 |
-| `search-thread-gc-clean-threshold` | THREAD | 0 to 2^63−1 | 4 |
-| `search-gc-clean-ratio-ppm` (T5) | THREAD | 0 to 1,000,000 | 5 |
+| `search-fork-gc-run-interval` | FORK | 1 to 2^63−1 s | 1 |
+| `search-fork-gc-clean-threshold` | FORK | 0 to 2^63−1 | 2 |
+| `search-thread-gc-run-interval` | THREAD; disk (task 6) | 1 to `GC_MAX_INTERVAL_SEC` s | 3 |
+| `search-thread-gc-clean-threshold` | THREAD; disk (task 6) | 0 to 2^63−1 | 4 |
+| `search-gc-clean-ratio-ppm` (T5) | THREAD; disk (task 6) | 0 to 1,000,000 | 5 |
 | `search-fork-gc-clean-ratio-ppm` (T5) | FORK | 0 to 1,000,000 | 6 |
 
 - Each range is the one `CONFIG SET` accepts for the name, so a value is valid per index
@@ -116,12 +122,13 @@ it, so a later per-index setting is one more row:
   one-shot is still pending relies on the timer that one-shot arms to find the drop and
   free the context (`GCContext_BeginDrop`); not arming would leak the context and its
   logically deleted count.
-- Disk GC keeps reading the globals it reads today and ignores the clean ratio.
+- Disk GC keeps reading the globals: the THREAD names' interval, threshold and ratio.
   `FT.ALTER` is disabled on disk nodes (`DiskDisabledCmd`, on shards and the
   coordinator), so its indexes never have overrides. Disk GC has its own scheduling and
-  threshold code in `disk_gc.c`: it keeps its own `intervalSec`, refreshed only after a
-  run that passed the threshold, and its threshold counts writes as well as deletes and
-  updates. Per-index settings for disk are task 6 (see Phase 2).
+  threshold code in `disk_gc.c`. It reads the interval each time it arms, copies the
+  threshold and ratio in its `prepareRun` callback when a check is queued, and counts
+  writes as well as deletes and updates; L0 file pressure also admits a pass. Per-index
+  settings for disk are task 6 (see Phase 2).
 - Overrides are stored whether or not the node has a `GCContext`, and are not part of
   `schemaFingerprint`.
 - No atomics, and no index lock for the overrides. They are written only on the main
@@ -131,8 +138,9 @@ it, so a later per-index setting is one more row:
 
 ## Persistence (T2)
 
-- `INDEX_CURRENT_VERSION` goes from 31 to 32 (`INDEX_GC_SETTINGS_VERSION`); master
-  took 30 (`INDEX_SST_TAG_VALUES_VERSION`) and 31 (`INDEX_SPARSE_VECTOR_VERSION`). The
+- `INDEX_CURRENT_VERSION` goes from 32 to 33 (`INDEX_GC_SETTINGS_VERSION`); master
+  took 30 (`INDEX_SST_TAG_VALUES_VERSION`), 31 (`INDEX_SPARSE_VECTOR_VERSION`) and 32
+  (`INDEX_VECTOR_ALPHA_VERSION`). The
   override block is appended at the end of the spec record in `IndexSpec_RdbSave`,
   after the conditional disk block, and is written for every index. The load side
   reads it at the same position, after its own disk-block condition.
@@ -151,10 +159,10 @@ it, so a later per-index setting is one more row:
   RDB, the unknown setting is dropped.
 - The load fails as corrupt when the block is truncated, or a known id has a value that
   is not 8 bytes, has a value outside its row's range, or appears twice.
-- Encodings below 32 load with every override unset.
+- Encodings below 33 load with every override unset.
 - Specs are module aux data, and Redis does not reject an aux encoding version above the
-  module's own. An older binary fails to load a version-32 RDB; T2 confirmed this on the
-  bench VM, and it goes into the release notes.
+  module's own. An older binary fails to load a version-33 RDB; T2 confirmed this on the
+  bench VM (at version 32, before master took it), and it goes into the release notes.
 - Slot migration needs nothing new. Overrides reach every shard through the
   coordinator's fan-out, and `_FT._RESTOREIFNX` keeps the target's own copy of an index
   that already exists. Only an index the target doesn't have yet is created from the
@@ -164,13 +172,15 @@ it, so a later per-index setting is one more row:
 
 ## Release lines
 
-- **Master first.** T1–T5 land on master, where the GC block is version 32, after
-  versions 30 and 31.
+- **Master first.** T1–T5 land on master, where the GC block is version 33, after
+  versions 30 to 32.
 - **Then 8.8-rse**, once T1–T5 are merged on master (task 9).
 - **Known format constraint for 8.8-rse.** It is at encoding version 29 and lacks
   format 30, the disk TAG dictionaries (`INDEX_SST_TAG_VALUES_VERSION`, from master's
-  MOD-14129 change), which master's version 32 implies for disk indexes with TAG fields.
-  Format 31, sparse vectors, writes nothing for its indexes. Which format the backport
+  MOD-14129 change), which master's version 33 implies for disk indexes with TAG fields,
+  and format 32 (`INDEX_VECTOR_ALPHA_VERSION`), which writes an HNSW alpha for every HNSW
+  vector field, RAM indexes included. Format 31, sparse vectors, writes nothing for its
+  indexes. Which format the backport
   saves is decided at backport time.
 
 ## Scheduler (T1)
@@ -192,14 +202,16 @@ Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
   thread. A `nextTimer` callback returns a plan, the timer kind (run interval or retry)
   and its interval, from the scheduling state and the effective interval. This fixes
   defect 3 and removes `pendingIntervalMs`.
-- `GCContext_NextPeriodMs` keeps today's jitter rules, drawn on each arm: FORK and disk
-  from the interval to almost twice the interval, in-memory THREAD none.
+- `GCContext_NextPeriodMs` keeps today's jitter rules: FORK drawn on each arm, from the
+  interval to almost twice the interval; disk its fixed per-index offset of up to half
+  the interval; in-memory THREAD none.
 - Delays saturate instead of overflowing, and GC arms no timer for longer than `INT_MAX`
   ms. Redis serves every module timer from one event, `moduleTimerHandler`, which
   returns the time to the earliest module timer as an `int`, so one timer waits at most
   `INT_MAX` ms. A longer interval, global or per index, is armed for `INT_MAX` ms, so
-  GC runs at least about every 24.86 days. Under FORK and on disk the jittered delay is
-  capped the same way, so an interval above about 12.4 days loses part of its jitter.
+  GC runs at least about every 24.86 days. The jittered delay is capped the same way,
+  so under FORK an interval above about 12.4 days, and on disk one above about 16.6
+  days, loses part of its jitter.
   This fixes defect 2. Only TEMPORARY index expiry keeps re-arming in steps toward its
   real deadline (#12236), because its deadline is the index's lifetime, not a schedule.
 - `GCContext` records the plan each timer was armed with (`armedPlan`), with the
@@ -231,9 +243,11 @@ Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
   next fires, at most about 24.86 days later, or at once through `FT.ALTER ... CONFIG
   SET` for that index (`GCContext_OnIntervalChanged`). No step state is kept, so nothing
   between fires re-reads the interval.
-- Disk GC shares this code, so it gets the same arming, jitter and cap with the global
-  interval. Its cycle logic is unchanged, including where it refreshes its own
-  `intervalSec`, until task 6 (Phase 2). The existing disk GC tests must keep passing.
+- Disk GC shares this code, so it gets the same arming and cap with the global
+  interval. Its interval callback becomes a `nextTimer` callback that returns the same
+  delay as before, the interval plus its per-index offset. Its cycle logic is unchanged
+  until task 6 (Phase 2). The existing disk GC tests must keep passing, ported to
+  `nextTimer`.
 
 ## Threshold check (T2)
 
@@ -242,7 +256,8 @@ Implemented in [#12234](https://github.com/RediSearch/RediSearch/pull/12234)
 - Inside `GCContext_QueueRun`, after it claims `GC_SCHED_RUN_PENDING` and before it
   hands the run to the pool, a new callback, `GCCallbacks.onQueueRun`, copies the
   effective threshold into a plain `IndexGC.cleanThreshold` field. Disk GC leaves the
-  callback unset. The pool hand-off, which takes a mutex, makes the copy visible to the
+  callback unset; its own `prepareRun` callback already copies its threshold and ratio
+  when a check is queued. The pool hand-off, which takes a mutex, makes the copy visible to the
   GC thread, and `IndexGC_RunCycle`'s check reads only that copy. This also removes
   today's unsynchronized read of the global threshold on the GC thread. Until T5 the
   clean ratio is still read from its global at the check.
@@ -299,8 +314,9 @@ consistent.
   threshold change.
 - RDB ids 5 and 6, with no version bump, since older loaders skip them. A stored ratio
   above 1,000,000 fails the load.
-- The ratio names appear in FT.INFO `gc_settings`. Disk GC ignores the ratio, so a disk
-  index's FT.INFO leaves them out.
+- The ratio names appear in FT.INFO `gc_settings`. Disk GC reads the global
+  `search-gc-clean-ratio-ppm` since [#12344](https://github.com/RediSearch/RediSearch/pull/12344), so a disk
+  index's FT.INFO lists that name. Whichever of T4 and T5 merges second adds it.
 
 ## Command (T3)
 
@@ -385,9 +401,10 @@ FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
   `gc_stats`.
 - Present for every index except TEMPORARY indexes, whether or not the node runs GC.
   FT.INFO of a TEMPORARY index is unchanged. On a disk index the names are disk GC's,
-  `search-fork-gc-run-interval` and `search-fork-gc-clean-threshold`, with `effective`
-  the global value disk GC reads; the ratio is left out, because disk GC ignores it, and
-  task 6 adds it if disk adopts the ratio.
+  `search-thread-gc-run-interval`, `search-thread-gc-clean-threshold` and (T5)
+  `search-gc-clean-ratio-ppm`, with `effective` the global value disk GC reads. Before
+  [#12344](https://github.com/RediSearch/RediSearch/pull/12344) disk GC read the fork pair and ignored the
+  ratio.
 - It can't go in `index_options` (a flat list of flags) or `gc_stats` (missing without a
   `GCContext`, and summed by the coordinator).
 - The coordinator drops top-level keys it doesn't know, so T4 adds `gc_settings` to its
@@ -418,7 +435,7 @@ FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
   the override; under `panic` the replica stops. In a partly upgraded cluster the
   coordinator returns an error, and upgraded shards keep the change. An older shard
   that receives an index by slot migration drops its overrides silently, and an older
-  binary can't load a version-32 RDB (see Persistence). Until the upgrade completes,
+  binary can't load a version-33 RDB (see Persistence). Until the upgrade completes,
   only GC timing differs between shards; queries are unaffected. Re-running after the
   upgrade makes all shards agree. Known gap: the coordinator's FT.INFO shows the first
   shard's values, so a mismatch shows only in each shard's own FT.INFO.
@@ -507,8 +524,8 @@ The spec delta describes the recommended answer to each.
   a per-index threshold under THREAD; the queue-time copy (including a dropped index
   with an armed timer, `GCContext_FinishDrop`, and `QueueRun` returning early while a
   run holds the context); the interval lookup returning the global value for an
-  unlinked index; RDB round trip at version 32 with values for both policies' names,
-  and loads of versions 29, 30 and 31; a block with an unknown setting id of any value
+  unlinked index; RDB round trip at version 33 with values for both policies' names,
+  and loads of versions 29 to 32; a block with an unknown setting id of any value
   size loading with that setting skipped and one notice; and each load failure: a
   truncated block, a known id with a value of the wrong size, outside its range, or
   given twice.
@@ -549,32 +566,33 @@ GC policy and the self-service guardrail on the Confluence page stay unscheduled
 ### Flex: `FT.ALTER ... CONFIG` on disk indexes (task 6)
 
 - Users see the same command, names, ranges, inheritance, `DEFAULT` and FT.INFO as on
-  RAM indexes. Disk GC reads `search-fork-gc-run-interval` and
-  `search-fork-gc-clean-threshold`, so an index's values of those apply. `SCHEMA ADD`
+  RAM indexes. Disk GC reads `search-thread-gc-run-interval`,
+  `search-thread-gc-clean-threshold` and `search-gc-clean-ratio-ppm`, so an index's values
+  of those apply. `SCHEMA ADD`
   stays rejected on Flex.
 - Disk GC compacts in-process on the shard's single GC thread instead of forking, so
   the fork-slot warning doesn't apply; an index that compacts often delays GC for the
   other indexes on the shard. Its threshold counts writes, deletes and updates, as the
-  global setting does on disk today, and threshold 0 compacts every interval even when
-  nothing changed.
+  global setting does on disk today. A count-based pass needs at least one change, so
+  threshold 0 doesn't compact an idle index; L0 file pressure also admits a pass.
 - Command: remove `DiskDisabledCmd` from `FT.ALTER` and `_FT._ALTERIFNX`, both on the
   shards and on the coordinator. On Flex, the handler rejects every action except
   `CONFIG`, and the coordinator rejects before fan-out in both commands, with "FT.ALTER
   SCHEMA ADD is not supported in Redis Flex".
-- Interval: `disk_gc.c` drops its cached `intervalSec`, and its timer plan uses the
-  lookup, read on the main thread when the timer is armed (T1). Disk then picks up a
-  changed interval at its next arm, not only after a run that passed the threshold.
-- Threshold: disk GC sets the queue-time copy callback, and `periodicCb` checks only
-  that copy, which removes its unsynchronized read of the global on the GC thread.
+- Interval: `disk_gc.c` already reads the interval on the main thread when the timer is
+  armed ([#12344](https://github.com/RediSearch/RediSearch/pull/12344) dropped the cached `intervalSec`); its
+  `nextTimer` callback uses the lookup instead of the global.
+- Threshold: disk GC's `prepareRun` already copies the threshold when a check is queued,
+  and `periodicCb` checks only that copy; it reads the threshold through the lookup
+  instead of the global.
 - `GCContext_OnIntervalChanged` already does nothing while `GC_SCHED_PAUSED`; resuming
   arms with the effective interval.
 - Persistence: none. The override block is written for every index after the disk
   block, so Flex indexes already carry it. Tests cover loading with and without
   `REDISMODULE_CTX_FLAGS_SST_RDB`.
-- Clean ratio (if T5 ships): the same rule with `search-fork-gc-clean-ratio-ppm`, disk's
-  change count (writes included) and its document count, read under the spec read
-  lock. Open for the disk team; if a share of changes isn't a useful compaction
-  trigger, disk ignores the ratio.
+- Clean ratio (if T5 ships): disk GC already applies `search-gc-clean-ratio-ppm`
+  ([#12344](https://github.com/RediSearch/RediSearch/pull/12344)), with its change count (writes included) and
+  document count; `prepareRun` reads it through the lookup instead of the global.
 - Tests: the existing disk GC tests, unit tests for the disk callbacks, and Flex flow
   tests for the command and the `SCHEMA ADD` rejection on shards and the coordinator,
   inheritance, timer restart, threshold counting, FT.INFO, RDB round trip and
