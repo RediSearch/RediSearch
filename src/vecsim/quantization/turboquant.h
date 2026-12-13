@@ -132,6 +132,8 @@ class TurboQuant {
             bytes[(start + bit) / 8] |= ((code >> bit) & 1U) << ((start + bit) % 8);
         }
     }
+    // field is a StoredField, declared later in the class.
+    size_t storedFieldOffset(size_t field) const { return code_bytes_ + field * sizeof(double); }
     static float distanceFromInnerProduct(double inner) {
         constexpr double limit = std::numeric_limits<float>::max();
         return static_cast<float>(std::clamp(1.0 - inner, -limit, limit));
@@ -148,7 +150,7 @@ public:
                std::span<const float> mean)
         : allocator_(std::move(allocator)), dim_(validatedDim(allocator_, dim, bits, mean)),
           bits_(bits), kernels_(spaces::GetTurboQuantKernels(bits)),
-          code_bytes_((dim_ * bits_ + 7) / 8), rotation_(allocator_),
+          code_bytes_(codeBytes(dim_, bits_)), rotation_(allocator_),
           centroids_(size_t{1} << bits_, allocator_), bias_mean_(dim_, allocator_) {
         initializeRotation(seed);
         initializeCentroids();
@@ -184,12 +186,17 @@ public:
         }
         std::ranges::copy(centers, centroids_.begin());
     }
-    // Packed codes followed by an FP64 scale and the FP64 input-to-mean inner product.
+    // FP64 fields after the packed codes of a stored vector, in this order.
+    enum StoredField : size_t { SCALE, INPUT_MEAN_IP, STORED_FIELD_COUNT };
+    // FP64 fields after the FP32 coordinates of a prepared query, in this order.
+    enum QueryField : size_t { QUERY_SCALE, PROJECTION, QUERY_FIELD_COUNT };
+
+    static size_t codeBytes(size_t dim, unsigned bits) { return (dim * bits + 7) / 8; }
     static size_t storageBytes(size_t dim, unsigned bits) {
-        return (dim * bits + 7) / 8 + 2 * sizeof(double);
+        return codeBytes(dim, bits) + STORED_FIELD_COUNT * sizeof(double);
     }
     size_t storageBytes() const { return storageBytes(dim_, bits_); }
-    size_t queryBytes() const { return dim_ * sizeof(float) + 2 * sizeof(double); }
+    size_t queryBytes() const { return dim_ * sizeof(float) + QUERY_FIELD_COUNT * sizeof(double); }
     // Rotation, centroids and mean, each in its own allocation(s).
     static size_t sharedDataBytes(size_t dim, unsigned bits) {
         return TurboQuantRotation::sharedBytesFor(dim) +
@@ -210,7 +217,7 @@ public:
         auto *bytes = static_cast<unsigned char *>(stored);
         if (squared_norm == 0) {
             std::memset(bytes, 0, storageBytes());
-            writeDouble(bytes + code_bytes_ + sizeof(double), input_mean_dot);
+            writeDouble(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
             return;
         }
         const double norm = std::sqrt(squared_norm);
@@ -236,8 +243,8 @@ public:
             writeCode(bytes, row, code);
             unit_code_dot += double(rotated) * centroids_[code];
         }
-        writeDouble(bytes + code_bytes_, norm / unit_code_dot);
-        writeDouble(bytes + code_bytes_ + sizeof(double), input_mean_dot);
+        writeDouble(bytes + storedFieldOffset(SCALE), norm / unit_code_dot);
+        writeDouble(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
     }
 
     // The output buffer is FP32-aligned. Input and the FP64 trailer are read as bytes.
@@ -266,8 +273,8 @@ public:
         vecsim_stl::vector<float> scratch(dim_, allocator_);
         rotation_.apply(output, output, scratch.data());
         auto *trailer = reinterpret_cast<unsigned char *>(output + dim_);
-        writeDouble(trailer, query_scale);
-        writeDouble(trailer + sizeof(double), projection);
+        writeDouble(trailer + QUERY_SCALE * sizeof(double), query_scale);
+        writeDouble(trailer + PROJECTION * sizeof(double), projection);
     }
 
     // Residual reconstruction and the exact mean term are both linear in the query.
@@ -275,12 +282,12 @@ public:
         const auto *bytes = static_cast<const unsigned char *>(stored);
         const auto *query_bytes = static_cast<const unsigned char *>(query);
         const auto *trailer = query_bytes + dim_ * sizeof(float);
-        const double query_scale = load_unaligned<double>(trailer);
-        const double scale = load_unaligned<double>(bytes + code_bytes_);
+        const double query_scale = load_unaligned<double>(trailer + QUERY_SCALE * sizeof(double));
+        const double scale = load_unaligned<double>(bytes + storedFieldOffset(SCALE));
         const double residual_ip =
             scale * query_scale * kernels_.query(bytes, query_bytes, centroids_.data(), dim_);
-        const double projection = load_unaligned<double>(trailer + sizeof(double));
-        const double input_mean_ip = load_unaligned<double>(bytes + code_bytes_ + sizeof(double));
+        const double projection = load_unaligned<double>(trailer + PROJECTION * sizeof(double));
+        const double input_mean_ip = load_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP));
         return distanceFromInnerProduct(residual_ip + projection * input_mean_ip);
     }
 
@@ -288,10 +295,10 @@ public:
     float storedDistance(const void *a, const void *b) const {
         const auto *bytes_a = static_cast<const unsigned char *>(a);
         const auto *bytes_b = static_cast<const unsigned char *>(b);
-        const double scale_a = load_unaligned<double>(bytes_a + code_bytes_);
-        const double scale_b = load_unaligned<double>(bytes_b + code_bytes_);
-        const double input_mean_a = load_unaligned<double>(bytes_a + code_bytes_ + sizeof(double));
-        const double input_mean_b = load_unaligned<double>(bytes_b + code_bytes_ + sizeof(double));
+        const double scale_a = load_unaligned<double>(bytes_a + storedFieldOffset(SCALE));
+        const double scale_b = load_unaligned<double>(bytes_b + storedFieldOffset(SCALE));
+        const double input_mean_a = load_unaligned<double>(bytes_a + storedFieldOffset(INPUT_MEAN_IP));
+        const double input_mean_b = load_unaligned<double>(bytes_b + storedFieldOffset(INPUT_MEAN_IP));
         if (scale_a == 0 || scale_b == 0) {
             return distanceFromInnerProduct(scale_a == 0 ? input_mean_b : input_mean_a);
         }
