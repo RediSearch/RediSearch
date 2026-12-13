@@ -869,8 +869,9 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
     const bool sendsKeys = ((requestFlags & QEXEC_F_IS_SEARCH) && !(requestFlags & QEXEC_F_NOROWS)) ||
         IsHybridSearchSubquery(&params->common) || IsHybridVectorSubquery(&params->common);
     if (sctx) {
-      const bool cursor = (requestFlags & QEXEC_F_IS_CURSOR) != 0;
-      RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeys, countOnly, cursor);
+      const bool allowDeferredKeys =
+          (requestFlags & (QEXEC_F_RUN_IN_BACKGROUND | QEXEC_F_IS_CURSOR)) == QEXEC_F_RUN_IN_BACKGROUND;
+      RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeys, countOnly, allowDeferredKeys);
     }
   }
 

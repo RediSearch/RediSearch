@@ -1094,7 +1094,7 @@ static bool requiresDocumentKey(const ResultProcessor *rp) {
 }
 
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
-                                           bool needsKeyAtOutput, bool countOnly, bool cursor) {
+                                           bool needsKeyAtOutput, bool countOnly, bool allowDeferredKeys) {
   if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
       !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & Index_DiskDocTableRamSlim)) {
     return;
@@ -1116,9 +1116,9 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
     return;
   }
 
-  // Cursor pauses cannot retain the key view. Strict timeout drains run on the
-  // main thread and need rows whose keys the worker has already read.
-  if (cursor || qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict) {
+  // Inline execution and strict timeout drains must not run the deferred disk reader.
+  // Cursor pauses must not retain the key view.
+  if (!allowDeferredKeys || qctx->timeoutPolicy == TimeoutPolicy_ReturnStrict) {
     return;
   }
 
