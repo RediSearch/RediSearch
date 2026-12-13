@@ -430,7 +430,10 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   if (!spec->diskRegistered) {
     return;
   }
-  disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec);
+  // Full sync can replace this database's path as soon as the old indexes are detached.
+  spec->closeDiskInline =
+      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_REPLICA_IS_TRANSFERRING) != 0;
+  disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec, spec->closeDiskInline);
   spec->diskRegistered = false;
 }
 

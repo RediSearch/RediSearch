@@ -2546,9 +2546,8 @@ void IndexSpec_Free(IndexSpec *spec) {
     }
   }
 
-  // Free unlinked index spec on a second thread. On disk this includes closing the index
-  // database, which can wait on flushes and readers, so it must not run on the main thread.
-  if (RSGlobalConfig.freeResourcesThread == false) {
+  // A full sync on a replica can replace the files immediately after detaching the index.
+  if (spec->closeDiskInline || !RSGlobalConfig.freeResourcesThread) {
     IndexSpec_FreeUnlinkedData(spec);
   } else {
     redisearch_thpool_add_work(cleanPool, (redisearch_thpool_proc)IndexSpec_FreeUnlinkedDataBg,
