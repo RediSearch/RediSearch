@@ -40,4 +40,8 @@ typedef enum {
   Index_HasSparseVec = 0x100000,  // Index has at least one sparse vector field
   // Store authoritative non-key doc-table metadata in Search memory.
   Index_DiskDocTableRamSlim = 0x400000,
+  // Store the complete Flex doc table, including keys, in Search memory.
+  Index_DiskDocTableRamFull = 0x800000,
 } IndexFlags;
+
+#define INDEX_RESIDENT_DOC_TABLE (Index_DiskDocTableRamSlim | Index_DiskDocTableRamFull)
