@@ -624,9 +624,11 @@ bool SearchDisk_GetResidentMetadata(const RedisSearchCtx *sctx, t_docId docId, b
                                              &sctx->currentTime, pinKey, dmd, &sdsnewlen, visible);
 }
 
-bool SearchDisk_ResolveDocumentKey(const RedisSearchCtx *sctx, RSDocumentMetadata *dmd) {
-    return disk->docTable.resolveDocumentKey &&
-           disk->docTable.resolveDocumentKey(sctx->diskQueryView, dmd->id, dmd, &sdsnewlen);
+bool SearchDisk_ResolveDocumentKeys(const RedisSearchCtx *sctx, RSDocumentMetadata *const *rows,
+                                    size_t count) {
+    return disk->docTable.resolveDocumentKeys &&
+           disk->docTable.resolveDocumentKeys(sctx->spec->diskSpec, sctx->diskQueryView, rows,
+                                            count, &sdsnewlen);
 }
 
 

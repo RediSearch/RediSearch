@@ -543,6 +543,7 @@ class BufferedDiskQuery {
   }
 
   void sortAndResolveKeys(size_t limit) {
+    processing.resultLimit = limit;
     QITR_PushRP(&processing, RPSorter_NewByScore(limit, nullptr, true));
     RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false);
     processor = processing.endProc;
@@ -801,11 +802,14 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
         *visible = true;
         return true;
       };
-  api.docTable.resolveDocumentKey =
-      [](RedisSearchDiskQueryView *, t_docId id, RSDocumentMetadata *row,
-         AllocateKeyCallback allocate) {
-        resolved.push_back(id);
-        row->keyPtr = allocate("key", 3);
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *rows, size_t count, AllocateKeyCallback allocate) {
+        EXPECT_EQ(count, 2);
+        for (size_t i = 0; i < count; ++i) {
+          resolved.push_back(rows[i]->id);
+          rows[i]->keyPtr = allocate("key", 3);
+        }
         return true;
       };
 

@@ -1075,16 +1075,17 @@ typedef struct DocTableDiskAPI {
   /**
    * Returns whether resident metadata answers admission for docId. When it does,
    * visible specifies whether the row exists. With pinKey, a visible row binds
-   * its key in view for resolveDocumentKey or sets an owned key in dmd.
+   * its key in view for resolveDocumentKeys or sets an owned key in dmd.
    * A count may omit dmd to test visibility without materializing metadata.
    */
   bool (*getResidentMetadata)(RedisSearchDiskIndexSpec* index, RedisSearchDiskQueryView* view,
                              t_docId docId, const t_expirationTimePoint* now, bool pinKey,
                              RSDocumentMetadata* dmd, AllocateKeyCallback allocateKey, bool* visible);
 
-  /** Resolves a previously admitted row using the key binding held by view. */
-  bool (*resolveDocumentKey)(RedisSearchDiskQueryView* view, t_docId docId,
-                             RSDocumentMetadata* dmd, AllocateKeyCallback allocateKey);
+  /** Resolves the keys of admitted rows using their binding in view. Called on a query worker. */
+  bool (*resolveDocumentKeys)(RedisSearchDiskIndexSpec* index, RedisSearchDiskQueryView* view,
+                              RSDocumentMetadata* const* rows, size_t count,
+                              AllocateKeyCallback allocateKey);
 } DocTableDiskAPI;
 
 typedef struct VectorDiskAPI {

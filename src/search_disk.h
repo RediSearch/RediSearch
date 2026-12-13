@@ -514,8 +514,9 @@ bool SearchDisk_GetResidentVisibility(const RedisSearchCtx *sctx, t_docId docId,
 bool SearchDisk_GetResidentMetadata(const RedisSearchCtx *sctx, t_docId docId, bool pinKey,
                                     RSDocumentMetadata *dmd, bool *visible);
 
-/** Materializes the key of a row admitted through SearchDisk_GetResidentMetadata. */
-bool SearchDisk_ResolveDocumentKey(const RedisSearchCtx *sctx, RSDocumentMetadata *dmd);
+/** Materializes keys for rows admitted through SearchDisk_GetResidentMetadata. */
+bool SearchDisk_ResolveDocumentKeys(const RedisSearchCtx *sctx, RSDocumentMetadata *const *rows,
+                                    size_t count);
 
 /**
  * @brief Check if a document ID is deleted
