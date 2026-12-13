@@ -22,6 +22,7 @@
 #include "vecsim/vec_sim.h"
 
 extern "C" {
+#include "asm_state_machine.h"
 #include "vector_index.h"
 #include "redis_index.h"
 #include "search_disk.h"
@@ -733,6 +734,7 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDurin
         *visible = false;
         return true;
       };
+  const auto keySpaceVersion = __atomic_load_n(&key_space_version, __ATOMIC_RELAXED);
   auto slotFn = RedisModule_ClusterKeySlotC;
   RedisModule_ClusterKeySlotC = [](const char *key, size_t length) -> unsigned int {
     EXPECT_GE(length, 3u);
@@ -745,6 +747,7 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDurin
   EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
   EXPECT_EQ(query.totalResults(), 5);
   RedisModule_ClusterKeySlotC = slotFn;
+  __atomic_store_n(&key_space_version, keySpaceVersion, __ATOMIC_RELAXED);
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce) {
