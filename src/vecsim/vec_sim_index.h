@@ -22,7 +22,9 @@
 
 #include <atomic>
 #include <cassert>
+#include <cmath>
 #include <functional>
+#include <limits>
 
 /**
  * @brief Struct for initializing an abstract index class.
@@ -178,7 +180,7 @@ public:
      * @return the distance between the vectors.
      */
     DistType calcDistance(const void *vector_data1, const void *vector_data2) const {
-        return storedDistanceDispatch(vector_data1, vector_data2, this->dim);
+        return nanAsFarthest(storedDistanceDispatch(vector_data1, vector_data2, this->dim));
     }
 
     /**
@@ -191,7 +193,21 @@ public:
      * @return the distance between the candidate and the query.
      */
     DistType calcDistanceForQuery(const void *candidate_vector, const void *query_vector) const {
-        return queryDistanceDispatch(candidate_vector, query_vector, this->dim);
+        return nanAsFarthest(queryDistanceDispatch(candidate_vector, query_vector, this->dim));
+    }
+
+    /**
+     * @brief Map a NaN distance to +infinity.
+     *
+     * A vector with NaN components (or a zero vector under cosine) has a NaN distance to
+     * everything. NaN compares false against every value, which breaks the ordering of the
+     * top-k heaps: once a NaN becomes a heap's bound, no further candidate can beat it, so
+     * brute force keeps whatever it scanned first and HNSW stops improving its results. As
+     * +infinity, such a vector is simply the farthest, and only appears in results when there
+     * are not enough finite candidates.
+     */
+    static DistType nanAsFarthest(DistType dist) {
+        return std::isnan(dist) ? std::numeric_limits<DistType>::infinity() : dist;
     }
 
     /**

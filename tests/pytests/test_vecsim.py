@@ -3151,3 +3151,56 @@ def test_knn_large_k_grows_reducer_heaps(env):
     env.assertEqual(n_values, sorted(n_values))
     # Not asserted: that these are the K nearest. With SORTBY on another field the coordinator ranks
     # the KNN heap by the sort key instead of the distance, which predates the heap growth.
+
+
+def testKnnNaNVectorRanksFarthest(env):
+    """A vector with a NaN component is the farthest candidate in KNN.
+
+    Its distance to any query is NaN, which used to break VecSim's top-k
+    heap: FLAT kept whatever it scanned first and HNSW let the NaN vector
+    take a true neighbour's slot (GitHub #12933). It now counts as +inf, so
+    the true neighbours are returned, and it only appears when K exceeds the
+    number of finite candidates.
+    """
+    conn = getConnectionByEnv(env)
+    n = 200
+    query = np.zeros(4, dtype=np.float32).tobytes()
+    for algo in ['FLAT', 'HNSW']:
+        idx = f'idx_{algo}'
+        env.expect('FT.CREATE', idx, 'PREFIX', '1', f'{algo}:', 'SCHEMA', 'v', 'VECTOR', algo, '6',
+                   'TYPE', 'FLOAT32', 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
+        # The NaN vector is inserted first, so it is in the top-k before any finite candidate.
+        conn.execute_command('HSET', f'{algo}:nan', 'v',
+                             np.array([np.nan, 0, 0, 0], dtype=np.float32).tobytes())
+        # Doc i is at L2 (squared) distance (n - i)^2 from the query: the nearest is the last one.
+        for i in range(n):
+            conn.execute_command('HSET', f'{algo}:{i}', 'v',
+                                 np.array([n - i, 0, 0, 0], dtype=np.float32).tobytes())
+
+        res = env.cmd('FT.SEARCH', idx, '*=>[KNN 3 @v $B AS d]', 'PARAMS', '2', 'B', query,
+                      'SORTBY', 'd', 'RETURN', '1', 'd')
+        env.assertEqual(res, [3, f'{algo}:{n - 1}', ['d', '1'], f'{algo}:{n - 2}', ['d', '4'],
+                              f'{algo}:{n - 3}', ['d', '9']], message=algo)
+
+        # With K above the number of finite vectors, the NaN one comes back as the farthest.
+        for order, pos in [('ASC', -1), ('DESC', 0)]:
+            res = env.cmd('FT.SEARCH', idx, f'*=>[KNN {n + 1} @v $B AS d]', 'PARAMS', '2', 'B', query,
+                          'SORTBY', 'd', order, 'RETURN', '1', 'd', 'LIMIT', '0', n + 1)
+            ids = res[1::2]
+            env.assertEqual(len(ids), n + 1, message=(algo, order))
+            env.assertEqual(ids[pos], f'{algo}:nan', message=(algo, order))
+            env.assertEqual(res[2::2][pos], ['d', 'inf'], message=(algo, order))
+
+
+def testKnnCosineZeroVectorRanksFarthest(env):
+    """Under COSINE, a zero vector has a NaN distance; KNN ranks it farthest (GitHub #12933)."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
+               'TYPE', 'FLOAT16', 'DIM', '4', 'DISTANCE_METRIC', 'COSINE').ok()
+    for key, vec in [('a:1', [1, 0, 0, 0]), ('a:2', [0, 0, 0, 0]), ('a:3', [1, 0.5, 0, 0])]:
+        conn.execute_command('HSET', key, 'v', np.array(vec, dtype=np.float16).tobytes())
+    query = np.array([1, 0, 0, 0], dtype=np.float16).tobytes()
+    res = env.cmd('FT.SEARCH', 'idx', '*=>[KNN 3 @v $B AS d]', 'PARAMS', '2', 'B', query,
+                  'SORTBY', 'd', 'ASC', 'RETURN', '1', 'd')
+    env.assertEqual(res[1::2], ['a:1', 'a:3', 'a:2'], message=res)
+    env.assertEqual(res[-1], ['d', 'inf'], message=res)

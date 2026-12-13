@@ -15,6 +15,7 @@
 #include "cpu_features_macros.h"
 #include <array>
 #include <cmath>
+#include <limits>
 
 template <typename index_type_t>
 class BruteForceTest : public ::testing::Test {
@@ -2029,6 +2030,46 @@ TYPED_TEST(BruteForceTest, updateVectorsRejectsSeveralVectorsInSingle) {
         GenerateVector<TEST_DATA_T>(expected, dim, i);
         ASSERT_EQ(VecSimIndex_GetDistanceFrom_Unsafe(index, i, expected), 0) << "label " << i;
     }
+
+    VecSimIndex_Free(index);
+}
+
+// A vector with a NaN component has a NaN distance to every query. It must rank as the farthest
+// candidate instead of breaking the top-k heap, which would otherwise hide the true neighbors.
+TYPED_TEST(BruteForceTest, brute_force_nan_vector_ranks_farthest) {
+    size_t dim = 4;
+    size_t n = 100;
+    size_t nan_label = n;
+
+    BFParams params = {.dim = dim, .metric = VecSimMetric_L2};
+    VecSimIndex *index = this->CreateNewIndex(params);
+
+    // Insert the NaN vector first, so it is in the top-k before any finite candidate.
+    TEST_DATA_T nan_vec[] = {std::numeric_limits<TEST_DATA_T>::quiet_NaN(), 0, 0, 0};
+    VecSimIndex_AddVector(index, nan_vec, nan_label);
+    for (size_t i = 0; i < n; i++) {
+        GenerateAndAddVector<TEST_DATA_T>(index, dim, i, i);
+    }
+    ASSERT_EQ(VecSimIndex_IndexSize(index), n + 1);
+
+    // The nearest neighbors of {n-1, ...} are n-1, n-2, n-3, in that order.
+    TEST_DATA_T query[] = {TEST_DATA_T(n - 1), TEST_DATA_T(n - 1), TEST_DATA_T(n - 1),
+                           TEST_DATA_T(n - 1)};
+    runTopKSearchTest(index, query, 3, [&](size_t id, double score, size_t res_index) {
+        ASSERT_EQ(id, n - 1 - res_index);
+        ASSERT_TRUE(std::isfinite(score));
+    });
+
+    // Asking for every vector returns the NaN one last, with an infinite distance.
+    runTopKSearchTest(index, query, n + 1, [&](size_t id, double score, size_t res_index) {
+        if (res_index == n) {
+            ASSERT_EQ(id, nan_label);
+            ASSERT_TRUE(std::isinf(score));
+        } else {
+            ASSERT_NE(id, nan_label);
+            ASSERT_TRUE(std::isfinite(score));
+        }
+    });
 
     VecSimIndex_Free(index);
 }
