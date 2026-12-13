@@ -49,6 +49,7 @@ extern RedisSearchDiskAPI *disk;
 #include <algorithm>
 #include <array>
 #include <iterator>  // std::size
+#include <functional>
 #include <vector>
 #include <cstdint>
 #include <random>
@@ -1558,10 +1559,12 @@ static StrongRef parseDiskFloat64(RedisModuleCtx *ctx, QueryError *error,
   return IndexSpec_ParseC(ctx, "idx_fp64_gate", args.data(), args.size(), error);
 }
 
-TEST_F(IndexTest, testDiskFloat64AdmissionContexts) {
-  SimulateInFlexGuard flexGuard;
-  Float64AdmissionGuard guard(false);
-  RSGlobalConfig.diskSq8Enabled = true;
+// Runs `parse` in every replication/AOF context with its admission gate off: replicas and AOF
+// replay must accept what the primary admitted, while client requests are rejected with
+// `expectedError`.
+static void ExpectAdmissionByContext(
+    const std::function<StrongRef(RedisModuleCtx *, QueryError *)> &parse,
+    const char *expectedError) {
   static int contextFlags;
   static unsigned long long clientId;
   RedisModule_GetContextFlags = [](RedisModuleCtx *) { return contextFlags; };
@@ -1587,17 +1590,25 @@ TEST_F(IndexTest, testDiskFloat64AdmissionContexts) {
     clientId = test.id;
     RedisModule_GetClientId = test.clientApi ? +[](RedisModuleCtx *) { return clientId; } : nullptr;
     QueryError error = QueryError_Default();
-    const StrongRef ref = parseDiskFloat64(test.context ? RSDummyContext : nullptr, &error);
+    const StrongRef ref = parse(test.context ? RSDummyContext : nullptr, &error);
     SpecCleanupGuard cleanup(ref);
     EXPECT_EQ(StrongRef_Get(ref) != nullptr, test.allowed);
     if (!test.allowed) {
       ASSERT_TRUE(QueryError_HasError(&error));
-      EXPECT_STREQ(QueryError_GetUserError(&error),
-                   "SEARCH_QUERY_BAD Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
-                   "only after all receivers support it");
+      EXPECT_STREQ(QueryError_GetUserError(&error), expectedError);
     }
     QueryError_ClearError(&error);
   }
+}
+
+TEST_F(IndexTest, testDiskFloat64AdmissionContexts) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  RSGlobalConfig.diskSq8Enabled = true;
+  ExpectAdmissionByContext(
+      [](RedisModuleCtx *ctx, QueryError *error) { return parseDiskFloat64(ctx, error); },
+      "SEARCH_QUERY_BAD Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
+      "only after all receivers support it");
 }
 
 TEST_F(IndexTest, testDiskFloat64AdmissionRollsBackFields) {
@@ -1907,43 +1918,12 @@ TEST_F(IndexTest, testDiskSq4AdmissionContexts) {
   SimulateInFlexGuard flexGuard;
   Float64AdmissionGuard guard(false);
   RSGlobalConfig.diskSq4Enabled = false;
-  static int contextFlags;
-  static unsigned long long clientId;
-  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return contextFlags; };
-  struct AdmissionCase {
-    bool context;
-    int flags;
-    unsigned long long id;
-    bool clientApi;
-    bool allowed;
-  };
-  const std::vector<AdmissionCase> cases = {
-      {false, 0, 1, true, false},
-      {true, 0, 1, false, false},
-      {true, REDISMODULE_CTX_FLAGS_AOF, 1, true, false},
-      {true, REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_SLAVE, 1, true, false},
-      {true, REDISMODULE_CTX_FLAGS_ASYNC_LOADING, 1, true, false},
-      {true, REDISMODULE_CTX_FLAGS_REPLICATED, 1, false, true},
-      {true, 0, UINT64_MAX, true, true},
-  };
-  for (const auto &test : cases) {
-    SCOPED_TRACE(::testing::Message() << test.context << ", " << test.flags << ", " << test.id);
-    contextFlags = test.flags;
-    clientId = test.id;
-    RedisModule_GetClientId = test.clientApi ? +[](RedisModuleCtx *) { return clientId; } : nullptr;
-    QueryError error = QueryError_Default();
-    const StrongRef ref = ParseSq4Field("FLOAT32", true, {"COMPRESSION", "SQ4"}, &error,
-                                        test.context ? RSDummyContext : nullptr);
-    SpecCleanupGuard cleanup(ref);
-    EXPECT_EQ(StrongRef_Get(ref) != nullptr, test.allowed);
-    if (!test.allowed) {
-      ASSERT_TRUE(QueryError_HasError(&error));
-      EXPECT_STREQ(QueryError_GetUserError(&error),
-                   "SEARCH_QUERY_BAD Disk COMPRESSION SQ4 is disabled; enable "
-                   "search-disk-sq4-enabled only after all nodes have upgraded");
-    }
-    QueryError_ClearError(&error);
-  }
+  ExpectAdmissionByContext(
+      [](RedisModuleCtx *ctx, QueryError *error) {
+        return ParseSq4Field("FLOAT32", true, {"COMPRESSION", "SQ4"}, error, ctx);
+      },
+      "SEARCH_QUERY_BAD Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
+      "only after all nodes have upgraded");
 }
 
 TEST_F(IndexTest, testRamHnswRejectsSq4Compression) {
