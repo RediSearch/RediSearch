@@ -56,12 +56,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &[],
         vars: &[],
     },
-    HeaderAllowlist {
-        path: "src/cndict_loader.h",
-        fns: &["ChineseDictLoad"],
-        types: &[],
-        vars: &[],
-    },
     // `c_entrypoint/tokenize_ffi`: pools of reusable tokenizers.
     HeaderAllowlist {
         path: "src/util/mempool/mempool.h",
@@ -146,9 +140,14 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "deps/rmutil/args.h",
-        fns: &["AC_GetStringNC"],
-        types: &["ArgsCursor", "ACType"],
-        vars: &[],
+        fns: &[
+            "AC_GetStringNC",
+            "AC_GetString",
+            "AC_GetDouble",
+            "AC_Advance",
+        ],
+        types: &["ArgsCursor", "ACType", "ACStatus"],
+        vars: &["AC_F_NOADVANCE"],
     },
     HeaderAllowlist {
         path: "deps/snowball/include/libstemmer.h",
@@ -227,17 +226,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
-        path: "src/geo_index.h",
-        fns: &[
-            "GeoFilter_Free",
-            "GeoFilter_Validate",
-            "NewGeoFilter",
-            "isWithinRadius",
-        ],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/geometry/geometry_api.h",
         fns: &["GeometryApi_Get"],
         types: &["GeometryApi"],
@@ -288,12 +276,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["RedisJSONAPI_MIN_API_VER", "japi", "japi_ver"],
     },
     HeaderAllowlist {
-        path: "src/numeric_filter.h",
-        fns: &["NewNumericFilter", "NumericFilter_Free"],
-        types: &[],
-        vars: &[],
-    },
-    HeaderAllowlist {
         path: "src/obfuscation/hidden.h",
         fns: &[
             "HiddenString_CompareC",
@@ -326,6 +308,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/query_memory.h",
         fns: &[
+            "QueryMemory_GetCheckpointCalls",
             "QueryMemory_ResetFakePressure",
             "QueryMemory_SetForcedRatio",
             "QueryMemory_SetPressureAtCall",
@@ -356,6 +339,12 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     HeaderAllowlist {
+        path: "src/query_optimizer.h",
+        fns: &[],
+        types: &["QOptimizer"],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/redis_index.h",
         fns: &["Redis_OpenInvertedIndex", "Redis_OpenReaderIndex"],
         types: &[],
@@ -363,9 +352,9 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/redisearch.h",
-        fns: &[],
+        fns: &["RSIndexResult_IterateOffsets"],
         types: &["RSToken"],
-        vars: &["BAD_POINTER_ADDR"],
+        vars: &["BAD_POINTER_ADDR", "RS_OFFSETVECTOR_EOF"],
     },
     HeaderAllowlist {
         path: "src/doc_id_meta.h",
@@ -405,7 +394,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/search_disk.h",
-        fns: &["SearchDisk_GetMaxDocId"],
+        fns: &["SearchDisk_GetMaxDocId", "SearchDisk_DocIdDeleted"],
         types: &[],
         vars: &[],
     },
@@ -453,6 +442,16 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/search_options.h",
         fns: &[],
         types: &["RSSearchFlags"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/slot_ranges.h",
+        fns: &[
+            "SlotRangesArray_Serialize",
+            "SlotRangesArray_Deserialize",
+            "SlotRangeArray_ContainsSlot",
+        ],
+        types: &[],
         vars: &[],
     },
     HeaderAllowlist {
@@ -689,8 +688,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `SparseMetric` is stored by value in `FieldSpec.sparseVecOpts`
     // (src/field_spec.h) — the full enum definition is required.
     "sparse_vector_index.h",
-    // `RSOffsetVector` is embedded by value in `RSByteOffsets`
-    // (src/byte_offsets.h) — the struct body is required.
+    // `src/forward_index.h` returns `AddRecordOutcome` by value.
     "inverted_index.h",
     // Required by `inverted_index.h`.
     "index_result_rs.h",
@@ -702,6 +700,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "language.h",
     // `src/redisearch.h` and `src/tokenize.h` include it for `Stemmer` and `STEM_PREFIX`.
     "stemmer.h",
+    // `search_options.h` supplies the filter declarations to the v1 query parser.
+    "numeric_filter_ffi.h",
     // `QEFlags` is included by `src/aggregate/aggregate.h`.
     "query_flags.h",
     // `QueryNodeType` is taken by value in `src/query_node.h`. `src/ext/default.h`
@@ -709,7 +709,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // (`BM25_STD_SCORER_NAME`, `DEFAULT_EXPANDER_NAME`, ...), whose single source
     // of truth is the Rust `query_types` crate.
     "query_types.h",
-    // `geo_index.h` includes `geo_ffi.h` for the Rust geo function declarations.
+    // `search_options.h` uses the generated GEO filter layouts.
     "geo_ffi.h",
     // `src/field_spec.h`, `src/info/index_error.h`, and `src/util/timeout.h`
     // contain `static inline` functions calling `QueryError_GetDisplayableError`
@@ -753,9 +753,7 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "tokenize.h",
     // `aggregate.h` includes `value_ffi.h`.
     "value_ffi.h",
-    // `src/byte_offsets.h` defines `static inline` functions that call
-    // `NewVarintVectorWriter` / `VVW_Free` / `VVW_Write`. The whole file is
-    // small (one opaque type + a handful of functions).
+    // The forward index includes the varint writer declarations.
     "varint_ffi.h",
 ];
 

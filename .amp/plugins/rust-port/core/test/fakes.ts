@@ -41,6 +41,8 @@ export function fakeForge() {
   const linked: Parameters<Forge['linkStack']>[0][] = [];
   const feedback = new Map<number, { findings: NewFinding[]; pending: boolean }>();
   const remotes: Parameters<Forge['checkRemote']>[0][] = [];
+  /** Each PR's head and merge, as the forge reports them; a PR not listed is at its publication. */
+  const pulls = new Map<number, { head: string; merged?: string }>();
   const forge: Forge = {
     checkRemote: async (o) => (remotes.push(o), []),
     async publish(o) {
@@ -50,10 +52,12 @@ export function fakeForge() {
     },
     linkStack: async (o) => void linked.push(o),
     fetchFeedback: async ({ number }) => feedback.get(number) ?? { findings: [], pending: false },
+    pull: async (number) =>
+      pulls.get(number) ?? { head: published.findLast((p) => p.number === number)!.candidate },
     replyToComment: async () => 1,
     resolveThread: async () => {},
   };
-  return { forge, published, linked, feedback, remotes };
+  return { forge, published, linked, feedback, remotes, pulls };
 }
 
 /** Two stages, `a` and `b`, each needing a test check, reviewed by one reviewer. */

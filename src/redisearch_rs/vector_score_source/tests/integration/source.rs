@@ -468,7 +468,7 @@ fn attach_yielded_score_appends_when_absent() {
     let index = build_hnsw_index(3);
     let mut source = make_source(&index, 3, 3, 3);
     let mut own = make_key();
-    *source.own_key = (&mut own as *mut RLookupKey).cast();
+    *source.key_mut_ref() = (&mut own as *mut RLookupKey).cast();
 
     let foreign = make_key();
     let mut result = RSIndexResult::build_virt().doc_id(1).build();
@@ -504,7 +504,7 @@ fn attach_yielded_score_overwrites_in_place() {
     let index = build_hnsw_index(3);
     let mut source = make_source(&index, 3, 3, 3);
     let mut own = make_key();
-    *source.own_key = (&mut own as *mut RLookupKey).cast();
+    *source.key_mut_ref() = (&mut own as *mut RLookupKey).cast();
 
     let mut result = RSIndexResult::build_virt().doc_id(1).build();
     result.yielded_values.push_with_key(&own, 1.0);
@@ -526,8 +526,8 @@ fn attach_yielded_score_overwrites_in_place() {
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn attach_yielded_score_without_key_is_noop() {
     let index = build_hnsw_index(3);
-    let source = make_source(&index, 3, 3, 3);
-    assert!(source.own_key.is_null(), "no key wired by default");
+    let mut source = make_source(&index, 3, 3, 3);
+    assert!(source.key_mut_ref().is_null(), "no key wired by default");
 
     let mut result = RSIndexResult::build_virt().doc_id(1).build();
     source.attach_yielded_score(&mut result, 42.0);
@@ -553,7 +553,7 @@ fn trimmed_shared_key_yields(mode: TopKMode) -> Vec<(t_docId, f64, Option<f64>)>
     let lookup_key = make_key();
 
     let mut source = make_source(&index, n, k, n);
-    *source.own_key = (&lookup_key as *const RLookupKey).cast_mut().cast();
+    *source.key_mut_ref() = (&lookup_key as *const RLookupKey).cast_mut().cast();
 
     let mut child_result = RSIndexResult::build_metric(0.0).doc_id(0).build();
     child_result

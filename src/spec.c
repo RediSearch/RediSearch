@@ -291,6 +291,11 @@ arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
   return fields;
 }
 
+bool IsReplayedCommand(RedisModuleCtx *ctx) {
+  return (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_REPLICATED) ||
+         (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)));
+}
+
 /* Check if Redis is currently loading from RDB. Our thread starts before RDB loading is finished */
 int isRdbLoading(RedisModuleCtx *ctx) {
   long long isLoading = 0;
@@ -841,6 +846,18 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
         return 0;
       }
       trainingThresholdSet = true;
+    } else if (AC_AdvanceIfMatch(&subAc, VECSIM_ALPHA)) {
+      double *alpha = &hnswParams->alpha;
+      if (*alpha != 0) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "Duplicate ALPHA parameter");
+        return 0;
+      }
+      if (AC_IsAtEnd(&subAc) || AC_GetDouble(&subAc, alpha, 0) != AC_OK || !isfinite(*alpha) ||
+          *alpha <= 0) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                            "ALPHA must be a finite positive number");
+        return 0;
+      }
     } else if (AC_AdvanceIfMatch(&subAc, VECSIM_RERANK)) {
       if (!isSpecOnDiskForValidation(sp)) {
         QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
@@ -1407,6 +1424,9 @@ static int parseVectorField(IndexSpec *sp, StrongRef sp_ref, FieldSpec *fs, Args
     result = parseVectorField_hnsw(sp, fs, ac, status, &rerank);
     // The rest of diskCtx is filled in when the field's storage is opened.
     fs->vectorOpts.diskCtx.rerank = rerank;
+    if (params->algoParams.hnswParams.alpha == 0) {
+      params->algoParams.hnswParams.alpha = HNSW_DEFAULT_ALPHA;
+    }
   } else if (STR_EQCASE(algStr, len, VECSIM_ALGORITHM_SVS)) {
     // Disk mode does not support SVS algorithm
     if (isSpecOnDiskForValidation(sp)) {
@@ -1721,17 +1741,6 @@ static void IndexSpec_TrackIndexMissingField(IndexSpec *sp, const FieldSpec *fs)
   }
 }
 
-// True when `ctx` is a replica applying a primary's command or an AOF replay: both must accept
-// what the primary already admitted, whatever their own admission gates say.
-static bool isReplicatedOrAofContext(RedisModuleCtx *ctx) {
-  if (!ctx) {
-    return false;
-  }
-  const int flags = RedisModule_GetContextFlags(ctx);
-  return (flags & REDISMODULE_CTX_FLAGS_REPLICATED) ||
-         (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)));
-}
-
 static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
                                         QueryError *status) {
   if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
@@ -1744,7 +1753,7 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
     return 1;
   }
 
-  if (isReplicatedOrAofContext(ctx)) {
+  if (ctx && IsReplayedCommand(ctx)) {
     return 1;
   }
 
@@ -1768,7 +1777,7 @@ static int validateDiskSq4Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
     return 1;
   }
 
-  if (isReplicatedOrAofContext(ctx)) {
+  if (ctx && IsReplayedCommand(ctx)) {
     return 1;
   }
 
@@ -2979,6 +2988,7 @@ static void FieldSpec_RdbSave(RedisModuleIO *rdb, FieldSpec *f, int contextFlags
     if (f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
         f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo == VecSimAlgo_HNSWLIB) {
       RedisModule_SaveUnsigned(rdb, f->vectorOpts.diskCtx.rerank ? 1 : 0);
+      RedisModule_SaveDouble(rdb, f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.alpha);
     }
     // Disk-backed vector fields ride their in-memory state inline with the field's RDB encoding so the
     // load path can deserialize it directly into an unbound VecSimIndex and
@@ -3139,12 +3149,18 @@ static int FieldSpec_RdbLoad(RedisModuleIO *rdb, FieldSpec *f, StrongRef sp_ref,
     }
     // RERANK byte was added in INDEX_VECTOR_RERANK_VERSION for every
     // TIERED+HNSWLIB field. Older RDBs and non-HNSW fields default to TRUE.
-    if (encver >= INDEX_VECTOR_RERANK_VERSION &&
-        f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
+    f->vectorOpts.diskCtx.rerank = true;
+    if (f->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
         f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algo == VecSimAlgo_HNSWLIB) {
-      f->vectorOpts.diskCtx.rerank = LoadUnsigned_IOError(rdb, goto fail) != 0;
-    } else {
-      f->vectorOpts.diskCtx.rerank = true;
+      HNSWParams *params = &f->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams;
+      params->alpha = HNSW_DEFAULT_ALPHA;
+      if (encver >= INDEX_VECTOR_RERANK_VERSION) {
+        f->vectorOpts.diskCtx.rerank = LoadUnsigned_IOError(rdb, goto fail) != 0;
+      }
+      if (encver >= INDEX_VECTOR_ALPHA_VERSION) {
+        params->alpha = LoadDouble_IOError(rdb, goto fail);
+        if (!isfinite(params->alpha) || params->alpha <= 0) goto fail;
+      }
     }
     // Disk-backed vector field's in-memory state rides inline with the
     // field's RDB encoding. We deserialize directly into a freshly-created
@@ -3476,18 +3492,11 @@ static void IndexSpec_PopulateVectorDiskParams(IndexSpec *sp, FieldSpec *fs) {
     rm_free((void *)fs->vectorOpts.diskCtx.indexName);
   }
 
-  // Preserve rerank set by parseVectorField or FieldSpec_RdbLoad — runtime
-  // fields below are repopulated from the freshly opened disk handle.
-  const bool rerank = fs->vectorOpts.diskCtx.rerank;
-  fs->vectorOpts.diskCtx = (VecSimDiskContext){
-      .storage = sp->diskSpec,
-      .indexName = rm_strndup(namePtr, nameLen),
-      .indexNameLen = nameLen,
-      // The disk storage layer keys this field's data by the value it finds
-      // here, so it has to stay stable for the life of the index.
-      .userData = fs->index,
-      .rerank = rerank,
-  };
+  fs->vectorOpts.diskCtx.storage = sp->diskSpec;
+  fs->vectorOpts.diskCtx.indexName = rm_strndup(namePtr, nameLen);
+  fs->vectorOpts.diskCtx.indexNameLen = nameLen;
+  // The disk storage layer keys this field's data by its stable field index.
+  fs->vectorOpts.diskCtx.userData = fs->index;
 }
 
 // Point each field's in-memory handle (vector diskCtx, TAG disk index) at the
@@ -3670,6 +3679,16 @@ static void compileLoadedJsonPaths(IndexSpec *sp) {
   }
 }
 
+// Index names and aliases are saved with their terminating NUL, and their length is the saved one
+// minus that NUL: they may hold interior NULs, so strlen would cut them short.
+static bool savedNameLength(const char *buf, size_t *len) {
+  if (*len == 0 || buf[*len - 1] != '\0') {
+    return false;
+  }
+  --*len;
+  return true;
+}
+
 IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryError *status) {
   IndexSpec *sp = NULL;
   StrongRef spec_ref = {0};
@@ -3684,8 +3703,12 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   bool loadDiskSpec = false;
   bool loadTagDictionaries = false;
 
-  rawName = LoadStringBuffer_IOError(rdb, NULL, goto cleanup_no_index);
-  len = strlen(rawName);
+  rawName = LoadStringBuffer_IOError(rdb, &len, goto cleanup_no_index);
+  if (!savedNameLength(rawName, &len)) {
+    RedisModule_Free(rawName);
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index name is not NUL-terminated");
+    goto cleanup_no_index;
+  }
   specName = NewHiddenString(rawName, len, true);
   RedisModule_Free(rawName);
 
@@ -3774,8 +3797,14 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     // Aux data replayed from several source shards loads the same index repeatedly, and each
     // repeat finds its aliases already registered, so this error path is routine.
     QueryError _status = QueryError_Default();
-    char *s = LoadStringBuffer_IOError(rdb, NULL, goto cleanup);
-    HiddenString* alias = NewHiddenString(s, strlen(s), false);
+    size_t aliasLen = 0;
+    char *s = LoadStringBuffer_IOError(rdb, &aliasLen, goto cleanup);
+    if (!savedNameLength(s, &aliasLen)) {
+      RedisModule_Free(s);
+      QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Index alias is not NUL-terminated");
+      goto cleanup;
+    }
+    HiddenString* alias = NewHiddenString(s, aliasLen, false);
     int rc = IndexAlias_Add(alias, spec_ref, 0, &_status);
     HiddenString_Free(alias, false);
     RedisModule_Free(s);
@@ -4117,6 +4146,7 @@ static void fingerprintVectorParams(Sha1Context *hash, const VecSimParams *param
       Sha1_UpdateU64(hash, p->metric);
       Sha1_UpdateU64(hash, p->multi);
       Sha1_UpdateU64(hash, p->M);
+      Sha1_UpdateDouble(hash, p->alpha);
       Sha1_UpdateU64(hash, p->efConstruction);
       Sha1_UpdateU64(hash, p->efRuntime);
       Sha1_UpdateDouble(hash, p->epsilon);

@@ -5,7 +5,9 @@ name: Common Flow for Build
 # Reusable workflow that performs setup, builds the RediSearch module (and
 # coordinator binaries) with `make build TESTS=1`, and uploads the contents of
 # `bin/` as a workflow artifact. Downstream test workflows
-# (`task-test-unit.yml`, `task-test-flow.yml`) consume that artifact.
+# (`task-test-unit.yml`, `task-test-flow.yml`) consume that artifact. The Rust
+# tests are not built here: `task-test-rust.yml` compiles and runs them in
+# parallel with this build.
 #
 # Only RediSearch is built here. The two external binaries the flow tests need —
 # redis-server and the RedisJSON module — are produced by `task-build-redis.yml`
@@ -191,31 +193,25 @@ jobs:
           install-script: 'true'
           rust-cache: 'true'
           rust-cache-key: ${{ inputs.platform }}-${{ inputs.architecture }}-${{ inputs.san }}-${{ inputs.coverage && 'cov' || '' }}
-          # task-build produces the nextest archive (ARCHIVE_RUST_TESTS=1), which
-          # needs cargo-nextest / cargo-llvm-cov from install_rust_deps.sh.
+          # Installs the nightly's rust-src component, which the SAN=address
+          # build's -Zbuild-std needs. The prebuilt image already has it, but
+          # without this a sanitizer build on a runner without that image (a
+          # fork PR, or a failed image build) fails.
           rust-test-deps: 'true'
           github-token: ${{ github.token }}
           python-test-deps: 'true'
           sanitizer-setup: 'true'
 
-      - name: Build (incl. Rust nextest archive)
-        # `make build TESTS=1` builds redisearch.so + C test binaries; with
-        # ARCHIVE_RUST_TESTS=1 the same build.sh invocation also produces the
-        # nextest archive at $RUST_TEST_ARCHIVE_PATH right after the build,
-        # while the cargo target dir is hot. See
-        # https://nexte.st/docs/ci-features/archiving/.
+      - name: Build
+        # `make build TESTS=1` builds redisearch.so + C test binaries.
         env:
           SAN: ${{ inputs.san }}
           COV: ${{ inputs.coverage && 1 || 0 }}
           ENABLE_ASSERT: 1
-          ARCHIVE_RUST_TESTS: 1
           # Skip the Rust → C FFI header regeneration here; freshness is enforced
           # only in the lint job. Building with stale headers would otherwise mask
           # a missing `make generate-rust-headers` commit.
           REDISEARCH_GENERATE_HEADERS: "0"
-          # cargo nextest archive bundles libzstd into its own binary, so this
-          # works regardless of whether the zstd CLI is installed on the runner.
-          RUST_TEST_ARCHIVE_PATH: ${{ github.workspace }}/nextest-archive.tar.zst
         run: make build TESTS=1
       - name: Validate glibc version
         if: runner.os == 'Linux'
@@ -244,9 +240,9 @@ jobs:
         # We therefore drop:
         #   * *.o / *.obj / *.a (except libredisearch_all.a) — linker inputs
         #     already baked into the .so / test binaries.
-        #   * bin/redisearch_rs/ — the Rust workspace target/. The nextest
-        #     archive carries everything Rust tests need, and shipping target/
-        #     across machines doesn't actually save cargo recompile time.
+        #   * bin/redisearch_rs/ — the Rust workspace target/. The Rust tests
+        #     compile in their own job, and shipping target/ across machines
+        #     doesn't actually save cargo recompile time.
         #   * bin/**/_deps/ — vendored library sources (eve, spdlog, fmt,
         #     tomlplusplus, googletest, googlebench, …) and their CMake
         #     fetch/build/subbuild dirs. Already linked into our outputs;
@@ -273,7 +269,7 @@ jobs:
           EXCLUDES=$(mktemp)
           {
             # Rust workspace target/ — cached by Swatinem, never shipped in the
-            # artifact (the nextest archive carries the test binaries).
+            # artifact.
             echo 'bin/redisearch_rs'
             # C-side intermediates: object files + static archives (except the
             # aggregated libredisearch_all.a that the Rust workspace links to).
@@ -297,8 +293,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ inputs.artifact-name }}
-          path: |
-            bin.tar.gz
-            nextest-archive.tar.zst
+          path: bin.tar.gz
           if-no-files-found: error
           retention-days: 1
+

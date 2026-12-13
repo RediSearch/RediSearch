@@ -39,11 +39,23 @@ authoritative and may be wrong.
 
 ## Step 2: Measure the change
 
-Count changed lines (additions plus deletions) without generated files and test data, because
-the size limits exclude them. In RediSearch, generated files include
-`src/redisearch_rs/headers/*.h`, `Cargo.lock`, `src/query_parser/v2/parser.c` (from
-`parser.y`), and `src/aggregate/expr/lexer.c` and other Ragel output (from `.rl`). Report both
-numbers: the raw total and the counted total.
+The page's size limits don't all count lines the same way, so measure three numbers and report
+all three:
+- **Raw:** additions plus deletions.
+- **Counted:** raw without generated files and test data, for the T1 limit and the split
+  guideline. In RediSearch, generated files include `src/redisearch_rs/headers/*.h`,
+  `Cargo.lock`, `src/query_parser/v2/parser.c` (from `parser.y`), and
+  `src/aggregate/expr/lexer.c` and other Ragel output (from `.rl`).
+- **Code:** for the small-fix limit, only lines in product source (C, C++, Rust). Tests, test
+  mocks and support crates (`redis_mock`, `mock/`, `mock.rs`, `mock_*.rs`, `*_test_utils/`,
+  `*_bencher/`, `tracing_assert/`), inline Rust test modules (`#[cfg(test)] mod`), comments,
+  blank lines, and vendored `deps/` don't count.
+
+The small-fix limit is soft: a code owner can accept a fix above it and say why. You can't see
+that acceptance, so a fix over the limit doesn't qualify for a small-fix route in your verdict.
+Give the tier it gets without the route, and say that a code owner can still accept it.
+The page says the limit keeps features and refactors out of the route, so a change that is
+mostly a feature or a refactor doesn't belong in the route at any size.
 
 Also note which modules the PR touches. "Inside one module" is part of the T1 test.
 
@@ -75,7 +87,20 @@ limits), apply it to every file, including files on no list. Small diffs often f
 Read the PR description and commit messages for the reason behind the change, because authors
 often state the concurrency reason there and not in the code. Phrases like "without the spec
 read lock", "outlive a lock release", "dangling", "another thread", or a new `unsafe` block
-justified by lock state all mean the change is about shared state, whatever its size.
+justified by lock state send you to check the code for shared state. They don't decide the tier:
+the change is T3 when it adds or reorders a lock or changes what threads share, whatever its
+size.
+
+The general rule covers shared logic and behavior other code relies on. A fix that only makes
+one code path do what is already defined (documented behavior, an existing test, or what the
+sibling path or the original C code does) follows the normal tier rules, unless it touches a
+listed T3 path. Concurrency is on that list, so a fix that adds or reorders a lock stays T3 even
+when the sibling path already takes that lock. Name what defines the behavior when you apply
+this, because "already defined" is the claim a reviewer will check.
+
+For `INFO` and other reported metrics, apply the page's contract definition. Renaming,
+removing, or redefining a field is a contract change. Fixing a counter to match its documented
+meaning is a bug fix.
 
 ## Step 4: Check the T2 triggers
 
@@ -85,7 +110,8 @@ These raise a PR to at least T2 whatever its size:
 - It changes agent instruction files: `.skills/`, `.claude/`, `AGENTS.md`, `CLAUDE.md`,
   `.cursor/`, `.github/copilot-instructions.md`, `.amp/` policy and prompt files, and similar
   files. Markdown here is still T2.
-- It changes features or behavior in query, indexing, result-processing, or cluster code.
+- It changes features or behavior in query, indexing, result-processing, or cluster code, unless
+  it is a T1 small fix (see Step 6).
 
 ## Step 5: Check the experimental exception
 
@@ -118,9 +144,20 @@ the PR's current `risk:` label, if it has one. An author's label can be raised b
 lowered, so if the label is higher than your result, keep the label and say that the author
 chose it.
 
-When two rows of the tier table both match and the page doesn't say which wins (for example,
-a 40-line bug fix in result-processing code fits both T1's size test and T2's "behavior
-change"), pick the higher tier and name the gap in the page.
+A fix in query, indexing, result-processing, or cluster code can be a T1 small fix rather than
+a T2 behavior change. Check each condition the page sets, and say which ones the PR meets:
+- It is within the small-fix limit, in code lines.
+- It adds a regression test that fails on the base commit. Name the test. If you can't tell
+  that it fails on base, say so; don't assume it does.
+- It acts only on an error or breach path, meaning code that runs only when an operation fails
+  or hits a limit. Name the condition that guards the changed code.
+- It changes no contract. Fewer rows after a stop, under a policy that already promises a
+  partial reply, is not a contract change.
+
+If any of them fails, the fix is T2 or higher.
+
+When two rows of the tier table both match and the page doesn't say which wins, pick the higher
+tier and name the gap in the page.
 
 Also note when the page requires an approved design first: a T3 change, a new feature, a new
 user-visible command or option, or a contract change between repos. Note too when the PR is
@@ -148,3 +185,6 @@ This skill also runs in CI when a PR's author adds the `review-tier` label
 (`.github/workflows/event-review-tier.yml`). The workflow fetches the procedure page and the PR
 for the session, and `.github/scripts/review_tier.py` computes a floor tier from the diff that
 the session may raise but not lower. The workflow then sets the label and posts the comment.
+The script also reports the raw, counted, and code line totals from Step 2. Its code count is
+an estimate, because it finds inline Rust test modules from the diff alone, so check it against
+the hunks when a PR is near the small-fix limit.

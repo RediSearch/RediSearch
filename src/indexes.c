@@ -107,6 +107,13 @@ IndexSpec *Indexes_CreateNewSpec(RedisModuleCtx *ctx, RedisModuleString **argv, 
                              QueryError *status) {
   size_t rawSpecNameLen = 0;
   const char *rawSpecName = RedisModule_StringPtrLen(argv[1], &rawSpecNameLen);
+  // Index lookups take the name as a C string, so a name holding a NUL could never be reached.
+  // Older versions accepted such names, so a replay of their FT.CREATE must still succeed.
+  if (memchr(rawSpecName, '\0', rawSpecNameLen) && !IsReplayedCommand(ctx)) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                        "Index name must not contain NUL bytes");
+    return NULL;
+  }
   if (checkIfSpecExists(rawSpecName, rawSpecNameLen)) {
     QueryError_SetCode(status, QUERY_ERROR_CODE_INDEX_EXISTS);
     return NULL;
@@ -192,13 +199,18 @@ void Indexes_RemoveSpecFromGlobals(StrongRef spec_ref, bool removeActive) {
 // StrongRef is a borrow; NULL payload if the index does not exist).
 StrongRef Indexes_LoadIndexSpecUnsafeEx(IndexLoadOptions *options) {
   const char *ixname = NULL;
+  size_t ixlen = 0;
   if (options->flags & INDEXSPEC_LOAD_KEY_RSTRING) {
-    ixname = RedisModule_StringPtrLen(options->nameR, NULL);
+    ixname = RedisModule_StringPtrLen(options->nameR, &ixlen);
+    if (!(options->flags & INDEXSPEC_LOAD_EXACT_NAME)) {
+      ixlen = strlen(ixname);
+    }
   } else {
     ixname = options->nameC;
+    ixlen = strlen(ixname);
   }
 
-  HiddenString *specNameOrAlias = NewHiddenString(ixname, strlen(ixname), false);
+  HiddenString *specNameOrAlias = NewHiddenString(ixname, ixlen, false);
   StrongRef spec_ref = {dictFetchValue(specDict_g, specNameOrAlias)};
   IndexSpec *sp = StrongRef_Get(spec_ref);
   if (!sp && !(options->flags & INDEXSPEC_LOAD_NOALIAS)) {

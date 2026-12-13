@@ -17,14 +17,6 @@ redis_mock::mock_or_stub_missing_redis_c_symbols!();
 fn loading(c: &mut Criterion) {
     redis_mock::init_redis_module_mock();
     let mut group = c.benchmark_group("builtin_dictionary");
-    group.bench_function("c", |b| {
-        b.iter(|| {
-            let dictionary = Dictionary::default();
-            // SAFETY: 1. Default creates an initialized native dictionary using the mock allocator
-            // initialized above. 2. This iteration holds its only handle until loading returns.
-            black_box(unsafe { ffi::ChineseDictLoad(dictionary.as_ptr()) });
-        })
-    });
     group.bench_function("rust", |b| {
         b.iter(|| {
             let mut dictionary = Dictionary::default();

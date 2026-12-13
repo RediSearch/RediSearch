@@ -293,7 +293,7 @@ export default async function (amp: PluginAPI) {
   });
 
   const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
-  for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting'])
+  for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting', 'profiling'])
     await amp.registerSkill({ path: `skills/${name}`, listed: false });
   const worker = amp.createAgent({
     name: WORKER,
@@ -357,6 +357,102 @@ export default async function (amp: PluginAPI) {
   });
 
   command(
+    'grant-size',
+    'Grant size budget',
+    'Operator-only allowance of more tokens before size pressure',
+    async (ctx) => {
+      const summary = await port.sizeSummary();
+      if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+      const tokens = Number(
+        await ctx.ui.input({
+          title: 'Raise every size limit by how many tokens?',
+          helpText: summary,
+          requireHuman: true,
+        }),
+      );
+      if (Number.isInteger(tokens) && tokens > 0)
+        await port.grantSize(tokens, amp.system.user?.email ?? 'unknown');
+    },
+  );
+
+  command(
+    'waive-floor',
+    'Waive the growth floor',
+    'Operator-only: let one refused revision of a reviewed stage grow',
+    async (ctx) => {
+      const refusal = await port.floorRefusal();
+      if (!refusal) return ctx.ui.notify('No claim was refused by the growth floor');
+      const WAIVE = `Waive it for ${refusal.stage} at ${refusal.candidate.slice(0, 10)}`;
+      const choice = await ctx.ui.select({
+        title: 'Waive the growth floor?',
+        message: refusal.details,
+        options: [WAIVE, 'Keep the floor'],
+        requireHuman: true,
+      });
+      if (choice === WAIVE)
+        await port.waiveFloor(
+          refusal.stage,
+          refusal.candidate,
+          amp.system.user?.email ?? 'unknown',
+        );
+    },
+  );
+
+  command(
+    'waive-bench',
+    'Waive a benchmark regression',
+    "Operator-only: accept one revision's benchmark slowdown, with the reason, so its claim goes on",
+    async (ctx) => {
+      const refusal = await port.benchRefusal();
+      if (!refusal) return ctx.ui.notify('No claim is held back only by a benchmark slowdown');
+      const { stage, candidate, command, problem } = refusal;
+      const WAIVE = `Waive it for ${stage} at ${candidate.slice(0, 10)}`;
+      const choice = await ctx.ui.select({
+        title: 'Waive the benchmark regression?',
+        message: `${stage} at ${candidate}: \`${command}\` failed: ${problem}\n\nA waiver lets this exact revision's slowdown in this check through, recorded as a failure with your reason on its PR. Claiming it again runs every check, the cited tests, reproductions and reviewers; any other failure still holds it back. A new revision needs a new waiver.`,
+        options: [WAIVE, 'Keep the benchmark gate'],
+        requireHuman: true,
+      });
+      if (choice !== WAIVE) return;
+      const reason = await ctx.ui.input({
+        title: 'Why is this regression accepted?',
+        helpText: 'Recorded with the waiver and shown on the stage PR.',
+        requireHuman: true,
+      });
+      if (!reason?.trim()) return ctx.ui.notify('No reason given, so nothing was waived');
+      await port.waiveBench(refusal, reason, amp.system.user?.email ?? 'unknown');
+    },
+  );
+
+  command(
+    'waive-gates',
+    'Waive claim gates',
+    'Operator-only: let one refused revision past gate problems an owner or maintainer accepted, with the reason',
+    async (ctx) => {
+      const refusal = await port.gateRefusal();
+      if (!refusal) return ctx.ui.notify('No claim was refused by a gate');
+      const { stage, candidate, problems, details } = refusal;
+      const ALL = `All ${problems.length} problems`;
+      const KEEP = 'Keep the gates';
+      const choice = await ctx.ui.select({
+        title: `Waive which gate of ${stage} at ${candidate.slice(0, 10)}?`,
+        message: details,
+        options: [...(problems.length > 1 ? [ALL] : []), ...problems, KEEP],
+        requireHuman: true,
+      });
+      if (!choice || choice === KEEP) return;
+      const reason = await ctx.ui.input({
+        title: 'Why is this accepted, and who approved it?',
+        helpText: 'Recorded with the waiver, shown to reviewers and on the stage PR.',
+        requireHuman: true,
+      });
+      if (!reason?.trim()) return ctx.ui.notify('No reason given, so nothing was waived');
+      const chosen = choice === ALL ? problems : [choice];
+      await port.waiveGates(stage, candidate, chosen, reason, amp.system.user?.email ?? 'unknown');
+    },
+  );
+
+  command(
     'settle',
     'Settle a disputed finding',
     'Operator-only ruling on a no-change a reviewer rejected or could not judge',
@@ -383,6 +479,25 @@ export default async function (amp: PluginAPI) {
     },
   );
 
+  command(
+    'adopt',
+    'Adopt a PR head pushed outside the plugin',
+    'Operator-only acceptance of a stage PR head someone else pushed, so publication may replace it',
+    async (ctx) => {
+      const summary = await port.summary();
+      if (!summary) return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+      const stage = await ctx.ui.select({
+        title: "Which stage's pushed PR head becomes its published one? It still needs a claim.",
+        message: summary,
+        options: profile.stages.map((s) => s.name),
+        requireHuman: true,
+      });
+      if (!stage) return;
+      const head = await port.adopt(stage, amp.system.user?.email ?? 'an operator');
+      await ctx.ui.notify(`Recorded: the ${stage} PR's head ${head} is adopted.`);
+    },
+  );
+
   amp.on('agent.start', async (event) => {
     const { definition } = await amp.threads.get(event.thread.id).agent();
     const content = await port.startTurn(event.thread.id);
@@ -397,10 +512,17 @@ export default async function (amp: PluginAPI) {
     if (event.status !== 'done') return;
     const next = await port.endTurn(event.thread.id);
     if (next && 'stop' in next) {
-      const settle = (await port.disputes()).length
-        ? ` Rule with ${profile.name}: Settle a disputed finding.`
+      // What an operator may decide, so a stop names the command that unblocks it.
+      const decisions = [
+        (await port.disputes()).length && 'Settle a disputed finding',
+        (await port.gateRefusal()) && 'Waive claim gates',
+        (await port.floorRefusal()) && 'Waive the growth floor',
+        (await port.benchRefusal()) && 'Waive a benchmark regression',
+      ].filter(Boolean);
+      const hint = decisions.length
+        ? ` Operator commands: ${decisions.map((d) => `${profile.name}: ${d}`).join(', ')}.`
         : '';
-      return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${settle}`).catch(() => {});
+      return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${hint}`).catch(() => {});
     }
     // The progress check is the bound; Amp's default cap of 5 would stop a healthy job.
     if (next) return { action: 'continue', userMessage: next.continue, maxContinuations: 1000 };

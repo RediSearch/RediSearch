@@ -244,6 +244,7 @@ test('the worker mode exposes only port work, loads phase skills, and guards its
     { path: 'skills/claiming', listed: false },
     { path: 'skills/resolving-findings', listed: false },
     { path: 'skills/retrospecting', listed: false },
+    { path: 'skills/profiling', listed: false },
   ]);
   await handlers['agent.start']({ thread: { id: 'T-worker' } });
   await handlers['agent.start']({ thread: { id: 'T-operator' } });

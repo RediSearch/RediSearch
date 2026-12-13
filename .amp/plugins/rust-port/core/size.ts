@@ -101,12 +101,21 @@ export async function measureSize(
   };
 }
 
-/** Accepted-port quartiles, tightened one step, with boilerplate room for tiny modules. */
-export function sizeBand(tokens: number, sourceTokens: number): Band {
-  if (tokens <= FIXED_BASE + 3.48 * sourceTokens) return 'quiet';
-  if (tokens <= FIXED_BASE + 5.55 * sourceTokens) return 'large';
-  if (tokens <= FIXED_BASE + 8.22 * sourceTokens) return 'over';
-  return 'far';
+// Accepted-port quartiles, tightened one step: the C tokens each band below `far` allows.
+const RATIOS = { quiet: 3.48, large: 5.55, over: 8.22 } as const;
+
+/**
+ * The most tokens each band below `far` holds: boilerplate room for tiny modules, the C's share,
+ * and every token operators granted, which raises all limits alike.
+ */
+export function sizeLimits(sourceTokens: number, granted = 0) {
+  const limit = (band: keyof typeof RATIOS) => FIXED_BASE + granted + RATIOS[band] * sourceTokens;
+  return { quiet: limit('quiet'), large: limit('large'), over: limit('over') };
+}
+
+export function sizeBand(tokens: number, sourceTokens: number, granted = 0): Band {
+  const limits = sizeLimits(sourceTokens, granted);
+  return (['quiet', 'large', 'over'] as const).find((band) => tokens <= limits[band]) ?? 'far';
 }
 
 /** Maintainer-editable wording, increasingly sharp on consecutive claims in the same band. */
