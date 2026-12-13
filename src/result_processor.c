@@ -21,6 +21,7 @@
 #include "value_ffi.h"
 #include "result_processor.h"
 #include "extension.h"
+#include "ext/default.h"
 #include "result_processor_ffi.h"
 #include "sorting_vector_ffi.h"
 #include "rlookup.h"
@@ -128,6 +129,8 @@ typedef struct {
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
   bool residentCount;
+  bool residentRows;
+  bool residentKeyBinding;
 #ifdef ENABLE_ASSERT
   bool firstRead;  // Debug only: tracks if this is the first read for sync point testing
 #endif
@@ -198,6 +201,7 @@ void QITR_SuspendRootIterator(QueryProcessingCtx *qctx) {
 }
 
 static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *visible);
+static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd);
 
 /****
  * getDocumentMetadata - get the document metadata for the current document from the iterator.
@@ -227,6 +231,9 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
     if (self->residentCount && tryResidentCount(self, docId, &visible)) {
       *dmd = NULL;
       return visible;
+    }
+    if (self->residentRows && tryResidentRow(self, docId, dmd)) {
+      return *dmd != NULL;
     }
     RSDocumentMetadata *diskDmd = (RSDocumentMetadata *)rm_calloc(1, sizeof(RSDocumentMetadata));
     diskDmd->sortVector = RSSortingVector_Empty();
@@ -298,6 +305,31 @@ static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *v
   return !keySlotValidation(self);
 }
 
+static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd) {
+  RSDocumentMetadata row = { .ref_count = 1, .sortVector = RSSortingVector_Empty() };
+  bool visible;
+  if (keySlotValidation(self) ||
+      !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible) ||
+      keySlotValidation(self)) {
+    sdsfree(row.keyPtr);
+    // Preserve iterator order if subsequent rows have to enter the async read pool.
+    self->residentRows = false;
+    return false;
+  }
+  *dmd = NULL;
+  if (visible) {
+    RSDocumentMetadata *owned = rm_malloc(sizeof(*owned));
+    *owned = row;
+    *dmd = owned;
+  }
+  return true;
+}
+
+typedef struct {
+  t_docId id;
+  const RSDocumentMetadata *dmd;
+} ResidentRow;
+
 static void countResidentDocument(ResultProcessor *base, SearchResult *res, t_docId docId) {
   base->parent->totalResults++;
   SearchResult_SetDocId(res, docId);
@@ -311,7 +343,7 @@ static void countResidentDocument(ResultProcessor *base, SearchResult *res, t_do
 static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQueryIterator *self,
                                                                           bool withThreshold,
                                                                           bool isProfiled,
-                                                                          t_docId *residentId) {
+                                                                          ResidentRow *resident) {
   QueryIterator *it = self->iterator;
   RedisSearchCtx *sctx = self->sctx;
 
@@ -344,7 +376,16 @@ static inline __attribute__((always_inline)) int refillQueueUsingIterator(RPQuer
     bool visible;
     if (self->residentCount && tryResidentCount(self, docId, &visible)) {
       if (visible) {
-        *residentId = docId;
+        resident->id = docId;
+        break;
+      }
+      continue;
+    }
+
+    const RSDocumentMetadata *dmd;
+    if (self->residentRows && tryResidentRow(self, docId, &dmd)) {
+      if (dmd) {
+        *resident = (ResidentRow){ .id = docId, .dmd = dmd };
         break;
       }
       continue;
@@ -599,7 +640,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcess
       return RS_RESULT_OK;
     }
 
-    if (!validateDmdSlot(self, dmd)) {
+    if (!self->residentRows && !validateDmdSlot(self, dmd)) {
       DMD_Return(dmd);
       continue;
     }
@@ -652,10 +693,10 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     }
 
     // Step 1: Refill the IndexResult queue if needed (cheap iterator reads)
-    t_docId residentId = 0;
+    ResidentRow resident = {0};
     const bool hasReady = self->residentCount && IndexResultAsyncRead_HasReadyResults(&self->async);
     if (!hasReady) {
-      int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &residentId);
+      int refillResult = refillQueueUsingIterator(self, withThreshold, isProfiled, &resident);
       if (refillResult == RS_RESULT_STOPPED) {
         return UnlockSpec_and_ReturnRPResult(it, sctx, RS_RESULT_STOPPED);
       }
@@ -664,12 +705,16 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     // Step 1b: Submit any queued results to async pool (keep pipeline full)
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
 
-    if (residentId) {
+    if (resident.id) {
       // Ready disk reads are consumed on the next call even if resident candidates remain.
       if (!DLLIST_IS_EMPTY(&self->async.pendingResults)) {
         IndexResultAsyncRead_Poll(&self->async, 0, &sctx->currentTime);
       }
-      countResidentDocument(base, res, residentId);
+      if (resident.dmd) {
+        setSearchResult(base, res, it->current, resident.dmd);
+      } else {
+        countResidentDocument(base, res, resident.id);
+      }
       return RS_RESULT_OK;
     }
 
@@ -955,6 +1000,95 @@ static void rpscoreFree(ResultProcessor *rp) {
   rm_free(self->scorerCtx.scrExp);
   self->scorerCtx.scrExp = NULL;
   rm_free(self);
+}
+
+typedef struct {
+  ResultProcessor base;
+  RedisSearchCtx *sctx;
+} RPDocumentKeyResolver;
+
+static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
+  RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
+  int rc = base->upstream->Next(base->upstream, result);
+  if (rc != RS_RESULT_OK) {
+    return rc;
+  }
+  // Disk metadata is owned by the result. A grouped row may have no document.
+  RSDocumentMetadata *dmd = (RSDocumentMetadata *)SearchResult_GetDocumentMetadata(result);
+  if (dmd && !dmd->keyPtr && !SearchDisk_ResolveDocumentKey(self->sctx, dmd)) {
+    QueryError_SetError(base->parent->err, QUERY_ERROR_CODE_GENERIC,
+                        "Could not resolve the key of an admitted document");
+    SearchResult_Clear(result);
+    return RS_RESULT_ERROR;
+  }
+  return RS_RESULT_OK;
+}
+
+static void freeDocumentKeyResolver(ResultProcessor *base) {
+  rm_free(base);
+}
+
+static bool requiresDocumentKey(const ResultProcessor *rp) {
+  switch (rp->type) {
+    case RP_LOADER:
+    case RP_SAFE_LOADER:
+    case RP_DISK_ASYNC_LOADER:
+    case RP_KEY_NAME_LOADER:
+    case RP_HIGHLIGHTER:
+      return true;
+    case RP_SCORER:
+      return !DefaultScorer_IsKeyIndependent(((const RPScorer *)rp)->scorer);
+    default:
+      return false;
+  }
+}
+
+void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
+                                           bool needsKeyAtOutput, bool countOnly) {
+  if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
+      !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & Index_DiskDocTableRamSlim)) {
+    return;
+  }
+  if (countOnly) {
+    RPQueryIterator_EnableResidentCount(qctx->rootProc);
+    return;
+  }
+
+  ResultProcessor **keyInput = needsKeyAtOutput ? &qctx->endProc : NULL;
+  for (ResultProcessor *rp = qctx->endProc; rp && rp != qctx->rootProc; rp = rp->upstream) {
+    if (requiresDocumentKey(rp)) {
+      keyInput = &rp->upstream;
+    }
+  }
+
+  if (!keyInput) {
+    ((RPQueryIterator *)qctx->rootProc)->residentRows = true;
+    return;
+  }
+
+  // A plan that needs every candidate's key keeps its existing batched disk reads.
+  bool reducesRows = false;
+  for (ResultProcessor *rp = *keyInput; rp && rp != qctx->rootProc; rp = rp->upstream) {
+    if (rp->type == RP_SORTER || rp->type == RP_PAGER_LIMITER || rp->type == RP_FILTER) {
+      reducesRows = true;
+      break;
+    }
+  }
+  if (!reducesRows) {
+    return;
+  }
+
+  RPDocumentKeyResolver *resolver = rm_calloc(1, sizeof(*resolver));
+  resolver->sctx = sctx;
+  resolver->base.parent = qctx;
+  resolver->base.upstream = *keyInput;
+  resolver->base.type = RP_DOCUMENT_KEY_RESOLVER;
+  resolver->base.Next = resolveDocumentKeyNext;
+  resolver->base.Free = freeDocumentKeyResolver;
+  *keyInput = &resolver->base;
+  RPQueryIterator *root = (RPQueryIterator *)qctx->rootProc;
+  root->residentRows = true;
+  root->residentKeyBinding = true;
 }
 
 /* Create a new scorer by name. If the name is not found in the scorer registry, we use the default
@@ -2147,7 +2281,7 @@ static char *RPTypeLookup[RP_MAX] = {"Index",   "Loader",    "Threadsafe-Loader"
                                      "Grouper", "Projector", "Filter",            "Profile",
                                      "Network", "Metrics Applier", "Key Name Loader", "Score Max Normalizer",
                                      "Vector Normalizer", "Hybrid Merger", "Threadsafe-Depleter", "Depleter",
-                                     "Disk Async Loader"};
+                                     "Disk Async Loader", "Document Key Resolver"};
 
 const char *RPTypeToString(ResultProcessorType type) {
   RS_LOG_ASSERT(type >= 0 && type < RP_MAX, "enum is out of range");

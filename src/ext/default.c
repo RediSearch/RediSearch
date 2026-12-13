@@ -782,6 +782,12 @@ void DefaultExpanderFree(void *p) {
 }
 
 /* Register the default extension */
+bool DefaultScorer_IsKeyIndependent(RSScoringFunction scorer) {
+  return scorer == BM25Scorer || scorer == BM25StdScorer || scorer == BM25StdTanhScorer ||
+         scorer == DocScoreScorer || scorer == TFIDFScorer || scorer == TFIDFNormDocLenScorer ||
+         scorer == DisMaxScorer || scorer == SparseScorer;
+}
+
 int DefaultExtensionInit(RSExtensionCtx *ctx) {
 
   /* TF-IDF scorer */

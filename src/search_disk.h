@@ -510,6 +510,13 @@ bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const Redi
  */
 bool SearchDisk_GetResidentVisibility(const RedisSearchCtx *sctx, t_docId docId, bool *visible);
 
+/** Admits from resident scalars or requests an ordinary disk read by returning false. */
+bool SearchDisk_GetResidentMetadata(const RedisSearchCtx *sctx, t_docId docId, bool pinKey,
+                                    RSDocumentMetadata *dmd, bool *visible);
+
+/** Materializes the key of a row admitted through SearchDisk_GetResidentMetadata. */
+bool SearchDisk_ResolveDocumentKey(const RedisSearchCtx *sctx, RSDocumentMetadata *dmd);
+
 /**
  * @brief Check if a document ID is deleted
  *

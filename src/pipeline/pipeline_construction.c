@@ -864,10 +864,12 @@ int Pipeline_BuildAggregationPart(Pipeline *pipeline, const AggregationPipelineP
   {
     ResultProcessor *root = pipeline->qctx.rootProc;
     ResultProcessor *terminal = pipeline->qctx.endProc;
-    if (root && root->type == RP_INDEX && terminal && terminal->upstream == root &&
-        (terminal->type == RP_COUNTER ||
-         (terminal->type == RP_GROUP && isGlobalCount(pln)))) {
-      RPQueryIterator_EnableResidentCount(root);
+    const bool countOnly = root && terminal && terminal->upstream == root &&
+        (terminal->type == RP_COUNTER || (terminal->type == RP_GROUP && isGlobalCount(pln)));
+    const bool sendsKeys = ((requestFlags & QEXEC_F_IS_SEARCH) && !(requestFlags & QEXEC_F_NOROWS)) ||
+        IsHybridSearchSubquery(&params->common) || IsHybridVectorSubquery(&params->common);
+    if (sctx) {
+      RPQueryIterator_ConfigureResidentRows(&pipeline->qctx, sctx, sendsKeys, countOnly);
     }
   }
 
