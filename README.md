@@ -42,7 +42,7 @@ The [RediSearch documentation](https://redis.io/docs/latest/develop/ai/search-an
 * The [RediSearch quick start](https://redis.io/docs/latest/develop/get-started/document-database/)
 * The [RediSearch command reference](https://redis.io/docs/latest/commands/?group=search)
 * References on features such as [aggregations](https://redis.io/docs/latest/develop/ai/search-and-query/advanced-concepts/aggregations/), [highlights](https://redis.io/docs/latest/develop/ai/search-and-query/advanced-concepts/highlight/), [stemming](https://redis.io/docs/latest/develop/ai/search-and-query/advanced-concepts/stemming/), and [spelling correction](https://redis.io/docs/latest/develop/ai/search-and-query/advanced-concepts/spellcheck/).
-* [Vector search] (https://redis.io/docs/latest/develop/interact/search-and-query/query/vector-search/)
+* [Vector search](https://redis.io/docs/latest/develop/interact/search-and-query/query/vector-search/)
 
 ## Questions?
 
@@ -67,7 +67,7 @@ Got questions? Join us in [#redisearch on the Redis Discord](https://discord.gg/
 * Retrieve full documents, selected fields, or only the document IDs
 * Sorting results (for example, by creation date)
 * Geoshape indexing
-* Vector similarity search - KNN, filtered KNN and range query
+* Vector similarity search - KNN, filtered KNN and range query. The VecSim vector similarity library is maintained in this repository under `src/vecsim/` (see [VecSim repository migration](docs/design/vecsim-repository-migration.md))
 
 ## Cluster support
 

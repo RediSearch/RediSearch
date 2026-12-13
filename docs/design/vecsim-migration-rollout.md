@@ -35,12 +35,9 @@ Recheck remote heads and required checks immediately before landing.
   `bc0b5785c4e338001e111eed5383abbb5432dfc8a7cd34f85649d8c9f3ecd35b`.
   The agreed route is for the contributor to sign for Search. Keep the required
   check; no signature sharing or administrative signature transfer is planned.
-- [ ] A repository maintainer must handle the history-preserving landing
-  exception. Effective master
-  rules require one approval, last-push approval, `pr-validation`, `license/cla`,
-  squash-only PR merges, and a squash merge queue. There are no configured bypass
-  actors. Repository-level merge-commit availability does not override these rules.
-  Preserve review and CLA requirements; do not squash or rebase this import.
+- [x] History-preserving landing: the import landed on master on 2026-11-16 as
+  merge commit `8f090d5e14`, with history preserved. The ancestry check passes:
+  `eefc4e7a0` is an ancestor of master.
 - [ ] Confirm ownership and disposition of open legacy work with component owners.
   The legacy repository has 64 open PRs: 49 target `main`, six target numbered
   branches (`8.4`, `8.2`, `0.7`, `0.6`), and nine target feature branches.
@@ -118,8 +115,8 @@ Advance validation of the RSE main candidate completed locally:
 - Product flows and the upgrade test used local Flex `7200aae1cca9`, older than
   the current CI pin `61974430b3b7`; this does not replace validation on that runtime.
 
-1. Land Search with preserved history and verify the original VecSim commit is
-   an ancestor of the resulting master commit.
+1. Done: landed as `8f090d5e14` with preserved history; `eefc4e7a0` is an
+   ancestor of master.
 2. Bump RSE main to that landed Search commit together with the include/build
    adaptations. The prepared adoption candidate uses the migration PR revision
    for advance validation; replace that pin with the landed commit before merge.
