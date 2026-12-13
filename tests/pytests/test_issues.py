@@ -1215,26 +1215,30 @@ def test_unsafe_simpleString_values():
   unsafe_value = 'unsafe\r\nvalue'
   escape = lambda s: s.replace('\r', '\\r').replace('\n', '\\n')
 
-  # Test creating an index with unsafe name
-  env.expect('FT.CREATE', unsafe_index, 'PREFIX', '1', unsafe_value, 'SCHEMA', 't', 'TEXT').ok()
+  # Clients can no longer create an index with an unsafe name. Such names that arrive from older
+  # data are covered by test_restored_blank_and_control_char_names_still_work in test_index.py.
+  env.expect('FT.CREATE', unsafe_index, 'PREFIX', '1', unsafe_value, 'SCHEMA', 't', 'TEXT') \
+    .error().contains('Index name must not contain control characters')
+  index = 'idx'
+  env.expect('FT.CREATE', index, 'PREFIX', '1', unsafe_value, 'SCHEMA', 't', 'TEXT').ok()
   # Normalize output type across RESP2/RESP3 (server may return a list or set).
-  env.expect('FT._LIST').apply(lambda x: set(x)).equal({escape(unsafe_index)})
-  info = index_info(env, unsafe_index)
-  env.assertEqual(info['index_name'], escape(unsafe_index))
+  env.expect('FT._LIST').apply(lambda x: set(x)).equal({index})
+  info = index_info(env, index)
+  env.assertEqual(info['index_name'], index)
   env.assertEqual(info['index_definition']['prefixes'], [escape(unsafe_value)])
 
   # Test creating a field with unsafe name (and a tag field with unsafe separator)
-  env.expect('FT.ALTER', unsafe_index, 'SCHEMA', 'ADD', unsafe_field, 'TAG', 'SEPARATOR', '\n').ok()
-  tag_info = index_info(env, unsafe_index)['attributes'][-1]
+  env.expect('FT.ALTER', index, 'SCHEMA', 'ADD', unsafe_field, 'TAG', 'SEPARATOR', '\n').ok()
+  tag_info = index_info(env, index)['attributes'][-1]
   expected = {'identifier': escape(unsafe_field), 'attribute': escape(unsafe_field), 'SEPARATOR': '\\n'}
   [env.assertEqual(tag_info[k], v, message=k) for k, v in expected.items()]
 
   # Test indexing failure report
-  env.expect('FT.ALTER', unsafe_index, 'SCHEMA', 'ADD', 'numval', 'NUMERIC').ok()
+  env.expect('FT.ALTER', index, 'SCHEMA', 'ADD', 'numval', 'NUMERIC').ok()
   with env.getClusterConnectionIfNeeded() as conn:
     conn.execute_command('HSET', unsafe_value, 'numval', unsafe_value)
 
-  error_info = index_info(env, unsafe_index)['Index Errors']
+  error_info = index_info(env, index)['Index Errors']
   env.assertEqual(error_info['indexing failures'], 1)
   env.assertContains(escape(unsafe_value), error_info['last indexing error'])
   env.assertEqual(error_info['last indexing error key'], unsafe_value) # key is not escaped
@@ -1246,10 +1250,10 @@ def test_unsafe_simpleString_values():
   get_results = lambda resp3_reply: resp3_reply['results']
 
   expected = [{'id': unsafe_value, 'extra_attributes': {unsafe_field: 'tag\r1\ntag\r2'}, 'values': []}]
-  env.expect('FT.SEARCH', unsafe_index, '*', 'SORTBY', unsafe_field, 'RETURN', 1, unsafe_field).apply(get_results).equal(expected)
+  env.expect('FT.SEARCH', index, '*', 'SORTBY', unsafe_field, 'RETURN', 1, unsafe_field).apply(get_results).equal(expected)
 
   expected = [{'id': unsafe_value, 'values': []}]
-  env.expect('FT.SEARCH', unsafe_index, '*', 'SORTBY', unsafe_field, 'RETURN', 0).apply(get_results).equal(expected)
+  env.expect('FT.SEARCH', index, '*', 'SORTBY', unsafe_field, 'RETURN', 0).apply(get_results).equal(expected)
 
 
 def test_mod_7463(env: Env):

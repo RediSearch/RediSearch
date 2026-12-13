@@ -580,6 +580,34 @@ int isRdbLoading(RedisModuleCtx *ctx);
 // the replica or the restarted server silently loses what the original command created.
 bool IsReplayedCommand(RedisModuleCtx *ctx);
 
+// Why a name is refused as a new index name or alias.
+typedef enum {
+  INDEX_NAME_OK = 0,
+  // Holds a NUL byte: lookups take the name as a C string, so it could never be reached.
+  INDEX_NAME_HAS_NUL,
+  // Holds an ASCII control byte (0x01-0x1F or 0x7F), which corrupts logs and plain-text output.
+  INDEX_NAME_HAS_CONTROL_CHAR,
+  // Is empty or made only of ASCII spaces (0x20), so it is hard to refer to and easy to mistype.
+  INDEX_NAME_BLANK,
+} IndexNameCheck;
+
+// What a name being created is used as, so its error says which one broke the rule.
+typedef enum {
+  INDEX_NAME_KIND_INDEX,
+  INDEX_NAME_KIND_ALIAS,
+} IndexNameKind;
+
+// Classify `name` (`len` bytes, not NUL-terminated) as a new index name or alias. A NUL byte is
+// reported before a control byte, and both before a blank name. Bytes 0x80 and above are
+// accepted, so UTF-8 and other binary names keep working.
+IndexNameCheck IndexName_Check(const char *name, size_t len);
+
+// Check a name that FT.CREATE, FT.ALIASADD or FT.ALIASUPDATE is about to create. Returns false and
+// sets `status` to a fixed message naming the broken rule when the name is refused. A replayed
+// command (see IsReplayedCommand) is never refused, since older versions accepted such names.
+bool IndexName_ValidateNew(RedisModuleCtx *ctx, RedisModuleString *name, IndexNameKind kind,
+                           QueryError *status);
+
 /* Build a new index spec from redis arguments and start its GC. Does NOT add it
  * to the global registry or start the initial scan - the caller-facing
  * Indexes_CreateNewSpec (indexes.h) wraps those registry concerns around this call.
