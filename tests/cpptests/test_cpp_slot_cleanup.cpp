@@ -8,6 +8,9 @@
 */
 
 #include "gtest/gtest.h"
+extern "C" {
+#include "reply.h"
+}
 #include "redismock/redismock.h"
 #include "redismock/util.h"
 
@@ -22,6 +25,10 @@
 #include "vecsim/vec_sim.h"
 
 extern "C" {
+#include "aggregate/aggregate.h"
+#include "aggregate/aggregate_exec_common.h"
+#include "asm_state_machine.h"
+#include "profile/profile.h"
 #include "vector_index.h"
 #include "redis_index.h"
 #include "search_disk.h"
@@ -500,15 +507,19 @@ class BufferedDiskQuery {
 
  public:
   BufferedDiskQuery(RedisModuleCtx *ctx, IndexSpec *spec, RedisSearchDiskQueryView *view,
-                    bool profiled = false)
+                    bool profiled = false, bool countOnly = false,
+                    RedisModuleSlotRangeArray *slots = nullptr)
       : result(SearchResult_New()) {
     sctx.redisCtx = ctx;
     sctx.spec = spec;
     sctx.diskQueryView = view;
     processing.isProfile = profiled;
-    processor = RPQueryIterator_New(&iterator.base, nullptr, 0, &sctx, profiled, false, false);
+    processor = RPQueryIterator_New(&iterator.base, slots, __atomic_load_n(&key_space_version, __ATOMIC_RELAXED), &sctx, profiled, false, false);
     QITR_PushRP(&processing, processor);
     RPQueryIterator_ConfigureAsyncIO(processor);
+    if (countOnly) {
+      RPQueryIterator_EnableResidentCount(processor);
+    }
   }
 
   void mergeHybrid() {
@@ -531,6 +542,16 @@ class BufferedDiskQuery {
     processor = sorter;
   }
 
+  ResultProcessorType sortAndResolveKeys(size_t limit, bool allowDeferredKeys = true,
+                                         RSTimeoutPolicy timeoutPolicy = TimeoutPolicy_Return) {
+    processing.resultLimit = limit;
+    processing.timeoutPolicy = timeoutPolicy;
+    QITR_PushRP(&processing, RPSorter_NewByScore(limit, nullptr, true));
+    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false, allowDeferredKeys);
+    processor = processing.endProc;
+    return processor->type;
+  }
+
   void normalizeScores() {
     processor = RPMaxScoreNormalizer_New(nullptr);
     QITR_PushRP(activeProcessing, processor);
@@ -540,6 +561,10 @@ class BufferedDiskQuery {
     std::pair<uint64_t, uint64_t> counts;
     RPQueryIterator_GetCandidateCounts(processor, &counts.first, &counts.second);
     return counts;
+  }
+
+  size_t totalResults() const {
+    return processing.totalResults;
   }
 
   uint32_t skipped() const {
@@ -694,6 +719,171 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
 };
 
 }  // namespace
+
+TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  firstDiskDocDeleted = true;
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         bool *visible) {
+        EXPECT_NE(id, 1);
+        *visible = id == 3;
+        return id <= 3;
+      };
+  std::vector<t_docId> diskReads;
+  onDiskMetadataRead = [&](IndexSpec *, t_docId id) { diskReads.push_back(id); };
+
+  BufferedDiskQuery query(ctx, spec, nullptr, true, true);
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{3, 4, 5, 6}));
+  EXPECT_EQ(diskReads, (std::vector<t_docId>{4, 5, 6}));
+  EXPECT_EQ(query.totalResults(), 4);
+  EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
+}
+
+TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDuringRead) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         bool *visible) {
+        EXPECT_EQ(id, 1);
+        __atomic_add_fetch(&key_space_version, 1, __ATOMIC_RELAXED);
+        *visible = false;
+        return true;
+      };
+  const auto keySpaceVersion = __atomic_load_n(&key_space_version, __ATOMIC_RELAXED);
+  auto slotFn = RedisModule_ClusterKeySlotC;
+  RedisModule_ClusterKeySlotC = [](const char *key, size_t length) -> unsigned int {
+    EXPECT_GE(length, 3u);
+    return key[1] == 'a' ? SLOT_A : 0u;
+  };
+  auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
+  slots->num_ranges = 1;
+  slots->ranges[0] = {SLOT_A, SLOT_A};
+  BufferedDiskQuery query(ctx, spec, nullptr, true, true, slots);
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
+  EXPECT_EQ(query.totalResults(), 5);
+  RedisModule_ClusterKeySlotC = slotFn;
+  __atomic_store_n(&key_space_version, keySpaceVersion, __ATOMIC_RELAXED);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  pool.deletedIds = {1};
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *,
+         bool *visible) {
+        EXPECT_NE(id, 1);
+        *visible = id == 4 || id == 5;
+        return id == 3 || *visible;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view(), true, true);
+  auto ids = query.remaining();
+  std::sort(ids.begin(), ids.end());
+  EXPECT_EQ(ids, (std::vector<t_docId>{2, 4, 5, 6}));
+  EXPECT_EQ(pool.adds, 2);
+  EXPECT_EQ(query.totalResults(), 4);
+  EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  static std::vector<t_docId> admitted;
+  static std::vector<t_docId> resolved;
+  admitted.clear();
+  resolved.clear();
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool pinKey, RSDocumentMetadata *row,
+         bool *visible) {
+        EXPECT_TRUE(pinKey);
+        admitted.push_back(id);
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKeys =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *,
+         RSDocumentMetadata *const *rows, size_t count, AllocateKeyCallback allocate) {
+        EXPECT_EQ(count, 2);
+        for (size_t i = 0; i < count; ++i) {
+          resolved.push_back(rows[i]->id);
+          rows[i]->keyPtr = allocate("key", 3);
+        }
+        return true;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  query.sortAndResolveKeys(2);
+  const auto selected = query.remaining();
+  EXPECT_EQ(selected.size(), 2);
+  EXPECT_EQ(resolved, selected);
+  EXPECT_EQ(admitted.size(), 6);
+  EXPECT_EQ(pool.adds, 0);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerWhenRequired) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *, bool *) {
+        ADD_FAILURE() << "This query must read joined metadata at admission";
+        return false;
+      };
+
+  BufferedDiskQuery inlineQuery(ctx, spec, view());
+  EXPECT_EQ(inlineQuery.sortAndResolveKeys(2, false), RP_SORTER);
+  EXPECT_EQ(inlineQuery.remaining().size(), 2);
+  EXPECT_EQ(pool.adds, 6);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverKeepsKeysEagerUnderStrictTimeout) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
+         const t_expirationTimePoint *, bool, RSDocumentMetadata *, bool *) {
+        ADD_FAILURE() << "A strict timeout drain needs keys at admission";
+        return false;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  EXPECT_EQ(query.sortAndResolveKeys(2, true, TimeoutPolicy_ReturnStrict), RP_SORTER);
+  EXPECT_EQ(query.remaining().size(), 2);
+  EXPECT_EQ(pool.adds, 6);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverProfilesWithoutEnteringTimeoutDrain) {
+  ResultProcessor root = {};
+  root.type = RP_INDEX;
+  ResultProcessor sorter = {};
+  sorter.type = RP_SORTER;
+  sorter.upstream = &root;
+  ResultProcessor resolver = {};
+  resolver.type = RP_DOCUMENT_KEY_RESOLVER;
+  resolver.upstream = &sorter;
+  AREQ request = {};
+  auto *qctx = AREQ_QueryProcessingCtx(&request);
+  qctx->rootProc = &root;
+  qctx->endProc = &resolver;
+  EXPECT_FALSE(pipelineCanYieldPartialResults(&request));
+  qctx->endProc = &sorter;
+  EXPECT_TRUE(pipelineCanYieldPartialResults(&request));
+
+  auto *profile = RPProfile_New(&resolver, qctx);
+  resolver.upstream = nullptr;
+  RedisModule_Reply reply = RedisModule_NewReply(ctx);
+  RedisModule_Reply_Array(&reply);
+  Profile_PrintResultProcessors(&reply, profile, false);
+  RedisModule_Reply_ArrayEnd(&reply);
+#ifdef ENABLE_ASSERT
+  EXPECT_NE(nullptr, strstr(reply.json, "Document Key Resolver"));
+#endif
+  RedisModule_EndReply(&reply);
+  profile->Free(profile);
+}
 
 TEST_F(DiskSlotAsyncVisibilityTest, DeliveredMetadataSurvivesTrimBeforeConsumption) {
   {

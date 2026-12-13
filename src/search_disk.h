@@ -505,6 +505,20 @@ t_docId SearchDisk_PutDocument(RedisSearchDiskIndexSpec *handle, SearchDiskWrite
 bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const RedisSearchCtx *sctx, t_docId docId, RSDocumentMetadata *dmd, struct timespec *current_time, DiskReadFailureReason *failure_reason);
 
 /**
+ * Resolve docId's visibility in the current query view without I/O.
+ * On true, visible receives the answer. On false, use the ordinary metadata read.
+ */
+bool SearchDisk_GetResidentVisibility(const RedisSearchCtx *sctx, t_docId docId, bool *visible);
+
+/** Admits from resident scalars or requests an ordinary disk read by returning false. */
+bool SearchDisk_GetResidentMetadata(const RedisSearchCtx *sctx, t_docId docId, bool pinKey,
+                                    RSDocumentMetadata *dmd, bool *visible);
+
+/** Materializes keys for rows admitted through SearchDisk_GetResidentMetadata. */
+bool SearchDisk_ResolveDocumentKeys(const RedisSearchCtx *sctx, RSDocumentMetadata *const *rows,
+                                    size_t count);
+
+/**
  * @brief Check if a document ID is deleted
  *
  * The storage layer tracks deletions outside the per-query read view, so this

@@ -108,6 +108,8 @@ void IndexResultAsyncRead_Free(IndexResultAsyncReadState *state);
  */
 uint16_t IndexResultAsyncRead_RefillPool(IndexResultAsyncReadState *state);
 
+bool IndexResultAsyncRead_HasReadyResults(const IndexResultAsyncReadState *state);
+
 /**
  * Poll for completed async reads
  *
