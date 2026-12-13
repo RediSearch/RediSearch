@@ -1095,7 +1095,7 @@ static bool requiresDocumentKey(const ResultProcessor *rp) {
 }
 
 void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearchCtx *sctx,
-                                           bool needsKeyAtOutput, bool countOnly) {
+                                           bool needsKeyAtOutput, bool countOnly, bool cursor) {
   if (!qctx->rootProc || qctx->rootProc->type != RP_INDEX ||
       !sctx->spec || !sctx->spec->diskSpec || !(sctx->spec->flags & Index_DiskDocTableRamSlim)) {
     return;
@@ -1114,6 +1114,11 @@ void RPQueryIterator_ConfigureResidentRows(QueryProcessingCtx *qctx, RedisSearch
 
   if (!keyInput) {
     ((RPQueryIterator *)qctx->rootProc)->residentRows = true;
+    return;
+  }
+
+  // A parked cursor must not retain a pinned doc-table iterator between chunks.
+  if (cursor) {
     return;
   }
 
