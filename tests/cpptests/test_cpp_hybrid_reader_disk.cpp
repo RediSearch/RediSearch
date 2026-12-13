@@ -212,8 +212,8 @@ protected:
     std::unique_ptr<MockQueryEvalCtx> mockCtx;
     void SetUp() override { mockCtx = std::make_unique<MockQueryEvalCtx>(100, 10); }
 
-    // A query that pins no policy, with the disk auto policy on. The index's own heuristic asks
-    // for batches, so a query that ends up in ad-hoc brute force was sent there by the tree.
+    // A query that pins no policy. The index's own heuristic asks for batches, so a query that
+    // ends up in ad-hoc brute force was sent there by the tree.
     struct AutoPolicy {
         // The size the index reports; the number of vectors it can score when unset.
         std::optional<size_t> indexSize;
@@ -252,7 +252,7 @@ protected:
         QueryIterator *iter = NewVectorTopKIterator(
             (VecSimIndex *)index, queryVec.data(), sizeof(queryVec), &qParams, k,
             /*can_trim_deep_results*/ true, &child->base, mockCtx->sctx.limits,
-            &mockCtx->sctx, &filterCtx, /*disk_hybrid_auto*/ autoPolicy.has_value());
+            &mockCtx->sctx, &filterCtx);
         return {index, iter, child};
     }
 

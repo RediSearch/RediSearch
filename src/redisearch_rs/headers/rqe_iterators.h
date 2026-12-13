@@ -38,11 +38,6 @@ typedef struct IteratorsConfig {
    * implementation instead of a flat (linear scan) one. Default: 20
    */
   uint32_t minUnionIterHeap;
-  /**
-   * Whether a filtered KNN query on a disk HNSW index may run without an
-   * explicit `HYBRID_POLICY`, its mode chosen by a decision tree. Default: false
-   */
-  bool diskHybridAuto;
 } IteratorsConfig;
 
 /**
