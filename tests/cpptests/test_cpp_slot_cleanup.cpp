@@ -500,13 +500,14 @@ class BufferedDiskQuery {
 
  public:
   BufferedDiskQuery(RedisModuleCtx *ctx, IndexSpec *spec, RedisSearchDiskQueryView *view,
-                    bool profiled = false, bool countOnly = false)
+                    bool profiled = false, bool countOnly = false,
+                    RedisModuleSlotRangeArray *slots = nullptr)
       : result(SearchResult_New()) {
     sctx.redisCtx = ctx;
     sctx.spec = spec;
     sctx.diskQueryView = view;
     processing.isProfile = profiled;
-    processor = RPQueryIterator_New(&iterator.base, nullptr, 0, &sctx, profiled, false, false);
+    processor = RPQueryIterator_New(&iterator.base, slots, __atomic_load_n(&key_space_version, __ATOMIC_RELAXED), &sctx, profiled, false, false);
     QITR_PushRP(&processing, processor);
     RPQueryIterator_ConfigureAsyncIO(processor, countOnly);
   }
@@ -699,7 +700,7 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
 
 }  // namespace
 
-TEST_F(DiskSlotVisibilityTest, SynchronousCountUsesCacheAndFallsBackOnMiss) {
+TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   firstDiskDocDeleted = true;
   api.docTable.getResidentVisibility =
@@ -719,7 +720,30 @@ TEST_F(DiskSlotVisibilityTest, SynchronousCountUsesCacheAndFallsBackOnMiss) {
   EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
 }
 
-TEST_F(DiskSlotAsyncVisibilityTest, CachedCountsDeliverPendingReadsExactlyOnce) {
+TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsAfterKeyspaceChange) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  api.docTable.getResidentVisibility =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
+         const t_expirationTimePoint *, bool *) {
+        ADD_FAILURE() << "Changed ownership requires the key";
+        return false;
+      };
+  auto slotFn = RedisModule_ClusterKeySlotC;
+  RedisModule_ClusterKeySlotC = [](const char *key, int length) {
+    EXPECT_GE(length, 3);
+    return key[1] == 'a' ? static_cast<int>(SLOT_A) : 0;
+  };
+  auto *slots = static_cast<RedisModuleSlotRangeArray *>(rm_malloc(SlotRangeArray_SizeOf(1)));
+  slots->num_ranges = 1;
+  slots->ranges[0] = {SLOT_A, SLOT_A};
+  BufferedDiskQuery query(ctx, spec, nullptr, true, true, slots);
+  __atomic_add_fetch(&key_space_version, 1, __ATOMIC_RELAXED);
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
+  EXPECT_EQ(query.totalResults(), 5);
+  RedisModule_ClusterKeySlotC = slotFn;
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   pool.deletedIds = {1};
   api.docTable.getResidentVisibility =

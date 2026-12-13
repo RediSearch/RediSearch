@@ -108,6 +108,8 @@ void IndexResultAsyncRead_Free(IndexResultAsyncReadState *state);
  */
 uint16_t IndexResultAsyncRead_RefillPool(IndexResultAsyncReadState *state);
 
+bool IndexResultAsyncRead_HasReadyResults(const IndexResultAsyncReadState *state);
+
 /**
  * Poll for completed async reads
  *
@@ -120,8 +122,6 @@ uint16_t IndexResultAsyncRead_RefillPool(IndexResultAsyncReadState *state);
  * @param expiration_point Current time for expiration check.
  * @return Number of pending async reads still in progress
  */
-bool IndexResultAsyncRead_HasReadyResults(const IndexResultAsyncReadState *state);
-
 size_t IndexResultAsyncRead_Poll(IndexResultAsyncReadState *state, uint32_t timeout_ms, const t_expirationTimePoint *expiration_point);
 
 /**
