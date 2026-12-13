@@ -814,14 +814,11 @@ void RPQueryIterator_EnableResidentCount(ResultProcessor *rp) {
   self->residentCount = spec->diskSpec && (spec->flags & Index_DiskDocTableRamSlim);
 }
 
-void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp, bool countOnly) {
+void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp) {
   RS_ASSERT(rp->type == RP_INDEX && rp->parent);
   RPQueryIterator *self = (RPQueryIterator *)rp;
   RS_ASSERT(!self->async.asyncPool);
   RedisSearchCtx *sctx = self->sctx;
-  if (countOnly) {
-    RPQueryIterator_EnableResidentCount(rp);
-  }
   if (!sctx->spec->diskSpec || !SearchDisk_IsAsyncIOSupported() ||
       !SearchDisk_GetAsyncIOEnabled()) {
     return;

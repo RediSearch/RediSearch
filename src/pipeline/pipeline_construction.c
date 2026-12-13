@@ -545,7 +545,7 @@ void Pipeline_BuildQueryPart(Pipeline *pipeline, QueryPipelineParams *params, Qu
   ResultProcessor *rpUpstream = NULL;
   pipeline->qctx.rootProc = pipeline->qctx.endProc = rp;
   PUSH_RP();
-  RPQueryIterator_ConfigureAsyncIO(rpUpstream, false);
+  RPQueryIterator_ConfigureAsyncIO(rpUpstream);
 
   // Load the values the iterators yielded into each row, under their RLookup keys.
   // We need this RP only if yieldRequests is not empty.

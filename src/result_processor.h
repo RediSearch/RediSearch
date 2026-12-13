@@ -209,7 +209,7 @@ void RPQueryIterator_GetCandidateCounts(ResultProcessor *rp, uint64_t *discarded
  * With countOnly, downstream stages may consume only doc IDs and totalResults. Cached
  * rows can lack metadata and IndexResult and can arrive out of doc-ID order.
  */
-void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp, bool countOnly);
+void RPQueryIterator_ConfigureAsyncIO(ResultProcessor *rp);
 void RPQueryIterator_EnableResidentCount(ResultProcessor *rp);
 
 /**
