@@ -80,6 +80,8 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
   REPLY_KVSTR("key_type", DocumentType_ToString(rule->type));
   if (sp->flags & Index_DiskDocTableRamSlim) {
     REPLY_KVSTR("doc_table_storage", "RAM_SLIM");
+  } else if (sp->flags & Index_DiskDocTableRamFull) {
+    REPLY_KVSTR("doc_table_storage", "RAM_FULL");
   }
 
   int num_prefixes = array_len(rule->prefixes);
@@ -356,7 +358,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVMAP("doc_table");
     REPLY_KVINT("memtable_bytes", resources.doc_table.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.doc_table.storage_bytes);
-    if (sp->flags & Index_DiskDocTableRamSlim) {
+    if (sp->flags & INDEX_RESIDENT_DOC_TABLE) {
       REPLY_KVINT("resident_metadata_bytes", resources.doc_table.resident_metadata_bytes);
       REPLY_KVINT("resident_documents", resources.doc_table.resident_documents);
     }

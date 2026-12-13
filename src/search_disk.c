@@ -182,6 +182,11 @@ bool SearchDisk_SupportsResidentDocTable(void) {
 }
 
 __attribute__((weak))
+bool SearchDisk_SupportsFullRamDocTable(void) {
+  return false;
+}
+
+__attribute__((weak))
 void SearchDisk_SetAPI() {
   // Default to no implementation. SearchEnterprise should implement this to correctly set globals
   // of API implementations. Eg setting the `SEARCH_ENTERPRISE_ITERATORS` Rust global to allow
