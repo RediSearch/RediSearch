@@ -118,6 +118,33 @@ class ReviewRulesTests(unittest.TestCase):
         )
         self.assertEqual(repo.checks(), [])
 
+    def test_inline_module_scopes_resolve_nested_files(self) -> None:
+        crate = "src/redisearch_rs/k"
+        repo = self.repo(
+            {
+                f"{crate}/Cargo.toml": '[package]\nname = "k"\n',
+                # Braces in strings, char literals and comments must not end the inline scope.
+                f"{crate}/tests/top.rs": 'mod suite {\n    // }\n    const S: &str = "}";\n'
+                "    const C: char = '}';\n    mod case;\n    mod deeper { mod leaf; }\n}\n"
+                "mod after;\n",
+                f"{crate}/tests/suite/case.rs": "#[test]\nfn t() {}\n",
+                f"{crate}/tests/suite/deeper/leaf.rs": "#[test]\nfn t() {}\n",
+                f"{crate}/tests/after.rs": "#[test]\nfn t() {}\n",
+                f"{crate}/tests/case.rs": "#[test]\nfn t() {}\n",
+            }
+        )
+        # tests/case.rs is its own target; nothing under tests/suite/ is left unreached.
+        self.assertEqual(repo.checks(), [])
+        repo.write({f"{crate}/tests/suite/orphan.rs": "#[test]\nfn t() {}\n"})
+        self.assertEqual(
+            repo.checks(), [("rust-test-unregistered", f"{crate}/tests/suite/orphan.rs", 1)]
+        )
+
+    def test_base_ref_that_parses_as_an_option_is_refused(self) -> None:
+        repo = self.repo({"README": "x\n"})
+        with self.assertRaises(SystemExit):
+            rules.run(repo.root, "--output=/tmp/x", TODAY)
+
     def test_ticket_ids_fail_only_on_added_lines(self) -> None:
         repo = self.repo({"src/a.c": "// Old note about MOD-1234.\n"})
         repo.write(

@@ -123,10 +123,17 @@ PATTERN_CHECKS = (
 PROMPT_DIR = ".github/codex/prompts"
 RUST_ROOT = "src/redisearch_rs"
 TEST_PATH_RE = re.compile(r'^\s*path\s*=\s*"([^"]+)"', re.M)
-MOD_DECL_RE = re.compile(
-    r'^[ \t]*(?:#\[path\s*=\s*"(?P<path>[^"]+)"\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*;',
-    re.M,
+# Module declarations and the braces that scope inline ones. Comments, strings and brace char
+# literals match their own alternatives first, so braces inside them are not counted.
+MOD_TOKEN_RE = re.compile(
+    r'(?:#\[path\s*=\s*"(?P<path>[^"]+)"\]\s*)?(?:pub(?:\([^)]*\))?\s+)?'
+    r"\bmod\s+(?P<name>\w+)\s*(?P<end>[;{])"
+    r'|//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"'
+    r"|'[{}]'"
+    r"|(?P<open>\{)|(?P<close>\})",
+    re.S,
 )
+BASE_REF_RE = re.compile(r"[\w.][\w./-]*")
 
 
 def git(root: Path, *args: str) -> str:
@@ -230,11 +237,33 @@ def check_prompts_untrusted(root: Path, today: datetime.date) -> list[Finding]:
     return findings
 
 
-def _module_files(parent: PurePosixPath, decl: re.Match[str], is_dir_owner: bool) -> list[str]:
-    if decl.group("path"):
-        return [str(parent.parent / decl.group("path"))]
+def module_declarations(text: str) -> list[tuple[tuple[str, ...], str | None, str]]:
+    """Each `mod name;` in `text` as (enclosing inline modules, #[path] value, name)."""
+    decls, inline, depth = [], [], 0
+    for m in MOD_TOKEN_RE.finditer(text):
+        if m.group("end") == ";":
+            decls.append((tuple(name for name, _ in inline), m.group("path"), m.group("name")))
+        elif m.group("end") == "{":
+            depth += 1
+            inline.append((m.group("name"), depth))
+        elif m.group("open"):
+            depth += 1
+        elif m.group("close"):
+            if inline and inline[-1][1] == depth:
+                inline.pop()
+            depth -= 1
+    return decls
+
+
+def _module_files(
+    parent: PurePosixPath, inline: tuple[str, ...], path: str | None, name: str, is_dir_owner: bool
+) -> list[str]:
     base = parent.parent if is_dir_owner else parent.parent / parent.stem
-    name = decl.group("name")
+    if path:
+        # A top-level #[path] is relative to the file's directory, one inside inline modules
+        # to the directory those modules would own.
+        return [str((base if inline else parent.parent).joinpath(*inline, path))]
+    base = base.joinpath(*inline)
     return [str(base / f"{name}.rs"), str(base / name / "mod.rs")]
 
 
@@ -275,8 +304,8 @@ def check_rust_tests_registered(root: Path, today: datetime.date) -> list[Findin
         while stack:
             current = PurePosixPath(stack.pop())
             is_owner = str(current) in targets or current.name == "mod.rs"
-            for decl in MOD_DECL_RE.finditer(read(root, str(current))):
-                for candidate in _module_files(current, decl, is_owner):
+            for inline, path, name in module_declarations(read(root, str(current))):
+                for candidate in _module_files(current, inline, path, name, is_owner):
                     candidate = str(PurePosixPath(*PurePosixPath(candidate).parts))
                     if candidate in files and candidate not in reached:
                         reached.add(candidate)
@@ -302,10 +331,13 @@ def check_rust_tests_registered(root: Path, today: datetime.date) -> list[Findin
 
 def resolve_base(root: Path, base_ref: str) -> str | None:
     if base_ref:
+        # The ref reaches git as an argument: refuse anything that could parse as an option.
+        if not BASE_REF_RE.fullmatch(base_ref):
+            raise SystemExit(f"--base-ref {base_ref!r} is not a ref name or commit id")
         try:
-            git(root, "cat-file", "-e", f"{base_ref}^{{commit}}")
+            git(root, "cat-file", "-e", "--end-of-options", f"{base_ref}^{{commit}}")
         except subprocess.CalledProcessError:
-            git(root, "fetch", "--no-tags", "--depth=1", "origin", base_ref)
+            git(root, "fetch", "--no-tags", "--depth=1", "--end-of-options", "origin", base_ref)
         return base_ref
     try:
         return git(root, "merge-base", "HEAD", "origin/master").strip()
