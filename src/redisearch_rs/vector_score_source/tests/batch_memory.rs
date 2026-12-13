@@ -15,7 +15,7 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ffi::{QueryMemory_GetCheckpointCalls, QueryMemory_SetPressureAtCall};
+use ffi::QueryMemory_GetCheckpointCalls;
 use rqe_core::DocId;
 use rqe_iterators::{NoOpChecker, RQEIterator, RQEIteratorError, TypeErasedRQEIterator};
 use rqe_iterators_test_utils::FakeMemoryPressure;
@@ -118,7 +118,7 @@ fn a_top_k_filled_by_its_first_batch_stops_for_oom_before_yielding() {
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn a_top_k_filled_by_its_first_batch_takes_no_further_batch() {
     let index = TestIndex::flat(N, DIM);
-    let _ratio = ForcedMemoryRatio::set(0.0);
+    let _pressure = FakeMemoryPressure::at_checkpoint(u64::MAX);
     let source = index.source(uniform_blob(N as f32, DIM), N, K, N / 2);
     let mut it = TopKIterator::new_with_mode(
         source,
@@ -161,7 +161,7 @@ fn a_filter_exhausted_by_its_first_batch_stops_for_oom_before_yielding() {
 #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
 fn a_collection_ended_by_its_first_batch_reads_memory_per_match_and_once_more() {
     let index = TestIndex::flat(N, DIM);
-    let _ratio = ForcedMemoryRatio::set(0.0);
+    let _pressure = FakeMemoryPressure::at_checkpoint(u64::MAX);
     let few: DocId = 5;
     let source = index.source(uniform_blob(N as f32, DIM), N, K, few as usize);
     let mut it = TopKIterator::new_with_mode(
@@ -171,12 +171,10 @@ fn a_collection_ended_by_its_first_batch_reads_memory_per_match_and_once_more() 
         asc(),
         TopKMode::ForcedBatches,
     );
-    // SAFETY: plain stores and loads of process-global test state, reset by the guard's drop.
-    unsafe { QueryMemory_SetPressureAtCall(u64::MAX) };
 
     assert_eq!(collect_ids(&mut it).len(), few as usize);
     assert_eq!(it.metrics().num_batches, 1);
-    // SAFETY: see above.
+    // SAFETY: a plain load of process-wide test state.
     assert_eq!(unsafe { QueryMemory_GetCheckpointCalls() }, few as u64 + 1);
     assert!(!memory_stopped(&index));
 }
