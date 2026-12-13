@@ -604,9 +604,6 @@ static int numericIndexer(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx, const Fie
     ctx->spec->stats.numRecords += rv.num_records_delta;
     IndexStats_BlockCountAdd(&ctx->spec->stats, rv.block_count_delta);
   } else {
-    if (fieldType == INDEXFLD_T_NUMERIC) {
-      liveField->hasNonScalarValues = true;
-    }
     for (uint32_t i = 0; i < array_len(fdata->arrNumeric); ++i) {
       double numval = fdata->arrNumeric[i];
       AddResult rv =

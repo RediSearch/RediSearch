@@ -1454,3 +1454,32 @@ def testLoadedTieBreakKeyJsonGuard(env):
                 'SORTBY', '4', '@n', 'ASC', '@s', direction, 'MAX', '1',
             )
             env.assertEqual(opt[1:], plain[1:], message=f'json {load_args} {direction}')
+
+
+@skip(cluster=False)
+def testMultiKeySortAcrossShards():
+    ''' Multi-key SORTBY merges rows across 3 shards for *, range, and keyset union queries '''
+    env = Env(shardsCount=3, protocol=2)
+    conn = getConnectionByEnv(env)
+    env.cmd('FT.CREATE', 'idx', 'SCHEMA',
+            'created', 'NUMERIC', 'SORTABLE', 'id', 'NUMERIC', 'SORTABLE')
+    tags = list(distinct_shard_tags(conn))  # one hash tag per shard
+    docs = [(i // 3, i) for i in range(300)]  # (created, id)
+    for created, i in docs:
+        # doc i lives on shard i % 3, so every shard holds part of the top 10
+        conn.execute_command('HSET', f'{{{tags[i % 3]}}}:{i}', 'created', created, 'id', i)
+
+    queries = [
+        ('*', lambda d: True),
+        ('@created:[(50 +inf]', lambda d: d[0] > 50),
+        ('(@created:[(50 +inf]) | (@created:[50 50] @id:[(150 +inf])',
+         lambda d: d[0] > 50 or (d[0] == 50 and d[1] > 150)),
+    ]
+    for query, matches in queries:
+        for order, reverse in (('ASC', False), ('DESC', True)):
+            expected = [i for _, i in sorted(filter(matches, docs), reverse=reverse)[:10]]
+            for flag in (['WITHOUTCOUNT'], ['WITHCOUNT'], ['DIALECT', 4]):
+                res = env.cmd('FT.AGGREGATE', 'idx', query, *flag, 'LOAD', 1, '@id',
+                              'SORTBY', 4, '@created', order, '@id', order, 'MAX', 10)
+                ids = [int(row[row.index('id') + 1]) for row in res[1:]]
+                env.assertEqual(ids, expected, message=f'{query} {order} {flag}')

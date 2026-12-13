@@ -14,11 +14,9 @@
 #include "aggregate/aggregate_plan.h"
 #include "field_spec.h"
 #include "index_loading.h"
-#include "iterators_ffi.h"
 #include "numeric_range_tree_ffi.h"
 #include "query_internal.h"
 #include "query_types.h"
-#include "redis_index.h"
 #include "redismodule.h"
 #include "result_processor.h"
 #include "rmalloc.h"
@@ -49,16 +47,41 @@ static bool planHasSortKeys(const AGGPlan *pln) {
   return false;
 }
 
+/* Whether any indexed document may hold array or multi-value entries for `field`.
+ * On HASH indexes every field holds at most one scalar value. On disk-backed JSON indexes
+ * `hasNonScalarValues` is not persisted across disk reload and there is no in-memory numeric tree,
+ * so treat them conservatively as multi-valued. On in-memory JSON indexes, `assignDocId` sets
+ * `field->hasNonScalarValues` whenever any document stores an array (`FLD_VAR_T_ARRAY`) under the
+ * field (indexed or `NOINDEX`), including arrays with a single or zero numeric postings such as
+ * `[null, 10]` or `[null]`. For numeric fields we also check `field->tree`'s multivalue flag
+ * directly through a const pointer under the spec read lock (never reopening it via the mutable
+ * `openNumericOrGeoIndex` API). */
+static bool fieldMayHoldManyValues(const IndexSpec *spec, const FieldSpec *field) {
+  if (!isSpecJson(spec) || !field) {
+    return false;
+  }
+  if (spec->diskSpec != NULL || field->hasNonScalarValues) {
+    return true;
+  }
+  if (field->types != INDEXFLD_T_NUMERIC) {
+    return false;
+  }
+  const NumericRangeTree *tree = field->tree;
+  return tree != NULL && NumericRangeTree_HasMultivaluedDocs(tree);
+}
+
 /* Resolve the sort keys after the first to the sorting-vector slots the optimizer's heap reads
  * them from. The heap only keeps `limit` results, so among results tied on the numeric key it must
- * keep the ones the sorter would rank first; it can only do so for keys in the sorting vector. */
+ * keep the ones the sorter would rank first; it can only do so for keys in the sorting vector.
+ * Non-scalar JSON tie-break keys are excluded so mixed-type comparisons stay in the ordinary
+ * sorter and preserve its `QueryError` reporting (e.g. `Error converting string`). */
 static bool resolveTieBreakKeys(QOptimizer *opt, const IndexSpec *spec,
                                 const PLN_ArrangeStep *arng) {
   size_t numKeys = array_len(arng->sortKeys);
   for (size_t i = 1; i < numKeys; i++) {
     const char *name = arng->sortKeys[i];
     const FieldSpec *field = IndexSpec_GetFieldWithLength(spec, name, strlen(name));
-    if (!field || !FieldSpec_IsSortable(field)) {
+    if (!field || !FieldSpec_IsSortable(field) || fieldMayHoldManyValues(spec, field)) {
       return false;
     }
     opt->tieBreakSortIdx[i - 1] = field->sortIdx;
@@ -144,25 +167,6 @@ static bool stepsBeforeCanReshapeRows(const AGGPlan *pln, const IndexSpec *spec,
     }
   }
   return false;
-}
-
-/* Whether any indexed document holds array or multi-value numeric entries for `field`.
- * On HASH indexes every numeric field holds at most one scalar value. On JSON indexes any path
- * (including `$.n`) can select an array or multi-match result for some doc, including arrays that
- * emit only one or zero numeric postings (such as `[null, 10]` or `[null]`, where nulls are skipped
- * in the numeric tree while the sorting vector compares the first element). Checking both
- * `field->hasNonScalarValues` and `NumericRangeTree_HasMultivaluedDocs` keeps scalar JSON indexes
- * optimized while guarding every non-scalar array/multi-value shape. */
-static bool fieldMayHoldManyValues(const IndexSpec *spec, const FieldSpec *field) {
-  if (!isSpecJson(spec) || !field || field->types != INDEXFLD_T_NUMERIC) {
-    return false;
-  }
-  if (field->hasNonScalarValues) {
-    return true;
-  }
-  const NumericRangeTree *tree =
-      openNumericOrGeoIndex((IndexSpec *)spec, (FieldSpec *)field, DONT_CREATE_INDEX);
-  return tree != NULL && NumericRangeTree_HasMultivaluedDocs(tree);
 }
 
 void QOptimizer_Parse(AREQ *req) {

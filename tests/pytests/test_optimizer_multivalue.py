@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 
 import json
+import threading
 from includes import *
 from common import *
+from RLTest import Env
 
 # A multivalue numeric field stores one range-tree entry per value, so a doc id
 # can repeat with different scores. These tests pin how the numeric SORTBY
@@ -432,3 +434,136 @@ def testNullLeadingJsonArrayFallsBackInMultiKeySort(env):
             'LOAD', '1', '@__key',
         )
         env.assertEqual(opt[1:], plain[1:], message=f'scalar_null {direction}')
+
+
+@skip(no_json=True, cluster=True)
+def testNonScalarJsonMutationBeforeSpecLock():
+    """A JSON field turning non-scalar between request parsing and the worker's spec read lock
+    must disable multi-key numeric pruning so WITHOUTCOUNT still matches WITHCOUNT."""
+    env = Env(moduleArgs='WORKERS 1 TIMEOUT 0')
+    try:
+        skipIfNoEnableAssert(env)
+        env.expect(
+            'FT.CREATE', 'idx', 'ON', 'JSON', 'PREFIX', '1', 'bsl:',
+            'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+            '$.m', 'AS', 'm', 'NUMERIC', 'SORTABLE',
+        ).ok()
+        env.cmd('JSON.SET', 'bsl:a', '$', '{"n":10,"m":0}')
+        env.cmd('JSON.SET', 'bsl:b', '$', '{"n":5,"m":0}')
+
+        point = 'BeforeSpecLock'
+        env.expect(debug_cmd(), 'SYNC_POINT', 'ARM', point).ok()
+        results = []
+        conn = env.getConnection()
+
+        def run_query():
+            try:
+                results.append(conn.execute_command(
+                    'FT.AGGREGATE', 'idx', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+                    'LOAD', '1', '@__key', 'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '1',
+                ))
+            except Exception as exc:
+                results.append(exc)
+
+        thread = threading.Thread(target=run_query, daemon=True)
+        thread.start()
+        try:
+            wait_for_condition(
+                lambda: (env.cmd(debug_cmd(), 'SYNC_POINT', 'IS_WAITING', point) == 1, {}),
+                'query did not reach BeforeSpecLock',
+            )
+            # Mutate the scalar numeric values into arrays before the worker locks the spec.
+            env.cmd('JSON.SET', 'bsl:a', '$', '{"n":[null,10],"m":0}')
+            env.cmd('JSON.SET', 'bsl:b', '$', '{"n":[5],"m":0}')
+        finally:
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point)
+            thread.join(timeout=10)
+            env.cmd(debug_cmd(), 'SYNC_POINT', 'CLEAR')
+
+        env.assertFalse(thread.is_alive(), message='query thread did not finish')
+        env.assertEqual(len(results), 1)
+        env.assertFalse(isinstance(results[0], Exception), message=repr(results[0]))
+
+        plain = env.cmd(
+            'FT.AGGREGATE', 'idx', '*', 'WITHCOUNT', 'DIALECT', '3',
+            'LOAD', '1', '@__key', 'SORTBY', '4', '@n', 'ASC', '@m', 'ASC', 'MAX', '1',
+        )
+        env.assertEqual(results[0][1:], plain[1:], message='BeforeSpecLock mutation parity')
+    finally:
+        env.stop()
+
+
+@skip(no_json=True, cluster=True)
+def testSecondaryNonScalarJsonErrorPreserved(env):
+    """Non-scalar JSON secondary numeric sort keys (wildcard `$.s[*]`, NOINDEX `$.s[*]`, and direct
+    `$.s` mixing array and scalar values) must fall back to the ordinary sorter so WITHOUTCOUNT
+    preserves the same 'Error converting string' failure as WITHCOUNT, while scalar JSON secondary
+    keys stay optimized."""
+    conn = getConnectionByEnv(env)
+
+    # Indexed wildcard NUMERIC secondary key mixing [null, 10] (Trio) and [5] (scalar Number).
+    env.expect(
+        'FT.CREATE', 'idx_sec_num', 'ON', 'JSON', 'PREFIX', '1', 'sn:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.s[*]', 'AS', 's', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    conn.execute_command('JSON.SET', 'sn:a', '$', '{"n":0,"s":[null,10]}')
+    conn.execute_command('JSON.SET', 'sn:b', '$', '{"n":0,"s":[5]}')
+    for mode in ('WITHCOUNT', 'WITHOUTCOUNT'):
+        env.expect(
+            'FT.AGGREGATE', 'idx_sec_num', '*', mode, 'DIALECT', '3',
+            'SORTBY', '4', '@n', 'ASC', '@s', 'ASC', 'MAX', '1',
+        ).error().contains('Error converting string')
+
+    # NOINDEX wildcard NUMERIC secondary key with the same mixed values.
+    env.expect(
+        'FT.CREATE', 'idx_sec_ni', 'ON', 'JSON', 'PREFIX', '1', 'sni:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.s[*]', 'AS', 's', 'NUMERIC', 'SORTABLE', 'NOINDEX',
+    ).ok()
+    conn.execute_command('JSON.SET', 'sni:a', '$', '{"n":0,"s":[null,10]}')
+    conn.execute_command('JSON.SET', 'sni:b', '$', '{"n":0,"s":[5]}')
+    for mode in ('WITHCOUNT', 'WITHOUTCOUNT'):
+        env.expect(
+            'FT.AGGREGATE', 'idx_sec_ni', '*', mode, 'DIALECT', '3',
+            'SORTBY', '4', '@n', 'ASC', '@s', 'ASC', 'MAX', '1',
+        ).error().contains('Error converting string')
+
+    # Direct-path NUMERIC secondary key mixing array [null, 10] and scalar 5.
+    env.expect(
+        'FT.CREATE', 'idx_sec_dir', 'ON', 'JSON', 'PREFIX', '1', 'sd:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.s', 'AS', 's', 'NUMERIC', 'SORTABLE',
+    ).ok()
+    conn.execute_command('JSON.SET', 'sd:a', '$', '{"n":0,"s":[null,10]}')
+    conn.execute_command('JSON.SET', 'sd:b', '$', '{"n":0,"s":5}')
+    for mode in ('WITHCOUNT', 'WITHOUTCOUNT'):
+        env.expect(
+            'FT.AGGREGATE', 'idx_sec_dir', '*', mode, 'DIALECT', '3',
+            'SORTBY', '4', '@n', 'ASC', '@s', 'ASC', 'MAX', '1',
+        ).error().contains('Error converting string')
+
+    # Control: scalar JSON secondary NUMERIC and TAG keys stay optimized and match plain.
+    env.expect(
+        'FT.CREATE', 'idx_sec_ok', 'ON', 'JSON', 'PREFIX', '1', 'sok:',
+        'SCHEMA', '$.n', 'AS', 'n', 'NUMERIC', 'SORTABLE',
+        '$.s', 'AS', 's', 'NUMERIC', 'SORTABLE',
+        '$.t', 'AS', 't', 'TAG', 'SORTABLE',
+    ).ok()
+    conn.execute_command('JSON.SET', 'sok:a', '$', '{"n":0,"s":10,"t":"b"}')
+    conn.execute_command('JSON.SET', 'sok:b', '$', '{"n":0,"s":5,"t":"a"}')
+    for key in ('@s', '@t'):
+        prof = env.cmd(
+            'FT.PROFILE', 'idx_sec_ok', 'AGGREGATE', 'QUERY', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+            'SORTBY', '4', '@n', 'ASC', key, 'ASC', 'MAX', '1',
+        )
+        env.assertIn('OPTIMIZER', str(prof[1]), message=f'{key}: {prof}')
+        plain = env.cmd(
+            'FT.AGGREGATE', 'idx_sec_ok', '*', 'WITHCOUNT', 'DIALECT', '3',
+            'LOAD', '1', '@__key', 'SORTBY', '4', '@n', 'ASC', key, 'ASC', 'MAX', '1',
+        )
+        opt = env.cmd(
+            'FT.AGGREGATE', 'idx_sec_ok', '*', 'WITHOUTCOUNT', 'DIALECT', '3',
+            'LOAD', '1', '@__key', 'SORTBY', '4', '@n', 'ASC', key, 'ASC', 'MAX', '1',
+        )
+        env.assertEqual(opt[1:], plain[1:], message=f'scalar control {key}')

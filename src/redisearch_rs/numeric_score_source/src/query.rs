@@ -68,9 +68,15 @@ unsafe impl Send for DocTableTieBreaker {}
 impl DocTableTieBreaker {
     fn sort_key_value(dmd: &OwnedDocumentMetadata, sort_idx: i16) -> Option<&Value> {
         let idx = usize::try_from(sort_idx).ok()?;
-        // SAFETY: `ffi::RSSortingVector` and `sorting_vector::RSSortingVector`
-        // have identical layout (the C type is generated from the Rust type).
-        let sv = unsafe { &*(&raw const dmd.sortVector).cast::<RSSortingVector>() };
+        // SAFETY: `dmd.sortVector` is initialized within `dmd`, and `ffi::RSSortingVector`
+        // and `sorting_vector::RSSortingVector` have identical layout (the C type is generated
+        // from the Rust type).
+        let sv = unsafe {
+            (&raw const dmd.sortVector)
+                .cast::<RSSortingVector>()
+                .as_ref()
+        }
+        .expect("dmd.sortVector is non-null");
         let val = sv.get(idx)?;
         if matches!(&**val, Value::Null) {
             None
@@ -87,11 +93,18 @@ impl TieBreakComparator for DocTableTieBreaker {
         };
         // SAFETY: `self.docs` is valid for the lifetime of the iterator and
         // `cmp_tie_break` is only called during collection under the read lock.
-        let dmd_a = NonNull::new(unsafe { DocTable_Borrow(self.docs, a) }.cast_mut())
-            .map(|p| unsafe { OwnedDocumentMetadata::from_raw(p) });
-        // SAFETY: as above.
-        let dmd_b = NonNull::new(unsafe { DocTable_Borrow(self.docs, b) }.cast_mut())
-            .map(|p| unsafe { OwnedDocumentMetadata::from_raw(p) });
+        let dmd_a = NonNull::new(unsafe { DocTable_Borrow(self.docs, a) }.cast_mut()).map(|p| {
+            // SAFETY: `DocTable_Borrow` returned a live owned borrow of a document metadata
+            // entry, which `OwnedDocumentMetadata` releases on drop.
+            unsafe { OwnedDocumentMetadata::from_raw(p) }
+        });
+        // SAFETY: `self.docs` is valid for the lifetime of the iterator and
+        // `cmp_tie_break` is only called during collection under the read lock.
+        let dmd_b = NonNull::new(unsafe { DocTable_Borrow(self.docs, b) }.cast_mut()).map(|p| {
+            // SAFETY: `DocTable_Borrow` returned a live owned borrow of a document metadata
+            // entry, which `OwnedDocumentMetadata` releases on drop.
+            unsafe { OwnedDocumentMetadata::from_raw(p) }
+        });
 
         for (i, &sort_idx) in keys.iter().enumerate() {
             let val_a = dmd_a
@@ -105,6 +118,9 @@ impl TieBreakComparator for DocTableTieBreaker {
                 (Some(_), None) => return Ordering::Less,
                 (None, Some(_)) => return Ordering::Greater,
                 (Some(va), Some(vb)) => {
+                    // `resolveTieBreakKeys` excludes non-scalar JSON tie-break keys, so every
+                    // tie-break slot holds homogeneous scalar values and cannot trigger a
+                    // number-to-string conversion error.
                     let ord = value::comparison::compare_with_query_error(va, vb, None);
                     if ord != Ordering::Equal {
                         let ascending = (self.sort_asc_map & (1u64 << (i + 1))) != 0;
@@ -157,7 +173,7 @@ pub unsafe fn new_numeric_top_k_query_iterator<'index>(
         tie_break_sort_idx: &[],
         collect_missing: false,
     };
-    // SAFETY: preconditions 1 and 2 forwarded unchanged.
+    // SAFETY: 1. by 1. 2. by 2.
     unsafe {
         new_numeric_top_k_query_iterator_with_sort(
             sctx,
@@ -183,7 +199,8 @@ pub unsafe fn new_numeric_top_k_query_iterator<'index>(
 ///
 /// # Safety
 ///
-/// Same preconditions as [`new_numeric_top_k_query_iterator`].
+/// 1. `sctx` satisfies precondition 1 of [`new_numeric_top_k_query_iterator`].
+/// 2. `tree` satisfies precondition 2 of [`new_numeric_top_k_query_iterator`].
 #[expect(clippy::too_many_arguments, reason = "one parameter per query input")]
 pub unsafe fn new_numeric_top_k_query_iterator_with_sort<'index>(
     sctx: NonNull<RedisSearchCtx>,
