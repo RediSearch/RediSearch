@@ -308,9 +308,9 @@ static bool tryResidentCount(const RPQueryIterator *self, t_docId docId, bool *v
 static bool tryResidentRow(RPQueryIterator *self, t_docId docId, const RSDocumentMetadata **dmd) {
   RSDocumentMetadata row = { .id = docId, .ref_count = 1, .sortVector = RSSortingVector_Empty() };
   bool visible;
-  if (keySlotValidation(self) ||
-      !SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible) ||
-      keySlotValidation(self)) {
+  const bool admitted = !keySlotValidation(self) &&
+      SearchDisk_GetResidentMetadata(self->sctx, docId, self->residentKeyBinding, &row, &visible);
+  if (!admitted || keySlotValidation(self)) {
     // Preserve iterator order if subsequent rows have to enter the async read pool.
     self->residentRows = false;
     return false;
@@ -704,7 +704,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
     // Step 1b: Submit any queued results to async pool (keep pipeline full)
     const uint16_t submitted = IndexResultAsyncRead_RefillPool(&self->async);
 
-    if (resident.id) {
+    if (resident.dmd || resident.id) {
       // Ready disk reads are consumed on the next call even if resident candidates remain.
       if (!DLLIST_IS_EMPTY(&self->async.pendingResults)) {
         IndexResultAsyncRead_Poll(&self->async, 0, &sctx->currentTime);
@@ -1020,7 +1020,8 @@ static RSDocumentMetadata *missingDocumentKey(SearchResult *result) {
 static int resolveDocumentKeyNext(ResultProcessor *base, SearchResult *result) {
   RPDocumentKeyResolver *self = (RPDocumentKeyResolver *)base;
   if (self->read == self->len) {
-    self->read = self->len = 0;
+    self->read = 0;
+    self->len = 0;
     // Report a stop after yielding prefetched rows so the upstream can be drained on retry.
     if (self->upstreamStatus != RS_RESULT_OK) {
       int status = self->upstreamStatus;
