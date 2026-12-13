@@ -4363,11 +4363,13 @@ static int indexSpecUpdateDoc(IndexSpec *spec, RedisModuleCtx *ctx, RedisModuleS
   IndexSpec_LockWrite(sctx.spec);
   AddDocumentCtx_Submit(aCtx);
 
-  Document_Free(&doc);
-
   spec->stats.totalIndexTime += rs_wall_clock_elapsed_ns(&startDocTime);
   IndexSpec_DecrActiveWrites(spec);
   IndexSpec_Unlock(sctx.spec);
+
+  // The document owns everything it frees: the doc table copied the payload and took the field
+  // expirations, so the index no longer refers to it and the lock is not needed.
+  Document_Free(&doc);
   return REDISMODULE_OK;
 }
 
