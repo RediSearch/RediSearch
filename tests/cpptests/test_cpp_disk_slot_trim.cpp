@@ -1341,6 +1341,7 @@ TEST_F(DiskSlotTrimTest, RejectedResidentMetadataAbortsReplacement) {
     return false;
   };
   const auto aborted = state.batchesAborted;
+  const auto errors = IndexError_ErrorCount(&spec->stats.indexError);
   const auto docs = spec->stats.scoring.numDocuments;
   const auto docLen = spec->stats.scoring.totalDocsLen;
   DiskIndexer_StageDocument(ctx, &search);
@@ -1348,6 +1349,7 @@ TEST_F(DiskSlotTrimTest, RejectedResidentMetadataAbortsReplacement) {
   EXPECT_EQ(ctx->doc->docId, 0u);
   DiskIndexer_IndexDocument(ctx, &search);
   EXPECT_EQ(state.batchesAborted, aborted + 1);
+  EXPECT_EQ(IndexError_ErrorCount(&spec->stats.indexError), errors + 1);
   EXPECT_NE(nullptr, strstr(QueryError_GetUserError(&ctx->status), "Could not stage document metadata"));
   EXPECT_EQ(spec->stats.scoring.numDocuments, docs);
   EXPECT_EQ(spec->stats.scoring.totalDocsLen, docLen);
