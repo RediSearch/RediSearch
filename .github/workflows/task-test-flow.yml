@@ -336,9 +336,10 @@ jobs:
             exit 1
           fi
       # Enumerate the suite (LIST=1 => RLTest --collect-only, one "<file>:<test>"
-      # spec per line). Needed to shard and as the input to flaky filtering.
-      # Runs whenever we shard (shard-total > 1) OR can filter (internal PRs); a
-      # fork PR with a single shard skips it and lets RLTest discover the suite.
+      # spec per line) and, when sharded, keep this job's round-robin slice.
+      # The output feeds flaky filtering. Runs whenever we shard
+      # (shard-total > 1) OR can filter (internal PRs); a fork PR with a single
+      # shard skips it and lets RLTest discover the suite.
       - name: Enumerate tests
         id: enumerate
         if: ${{ inputs.shard-total > 1 || env.IS_FORK_PR != 'true' }}
@@ -355,6 +356,8 @@ jobs:
           # bin/ was restored from the build artifact; skip build.sh's build step.
           SKIP_BUILD: 1
           CLEAR_LOGS: 0
+          SHARD_INDEX: ${{ inputs.shard-index }}
+          SHARD_TOTAL: ${{ inputs.shard-total }}
         run: |
           set -euo pipefail
           LIST_RAW="$RUNNER_TEMP/all-tests.raw"
@@ -376,7 +379,22 @@ jobs:
           total=$(wc -l < "$ALL_SPECS")
           [ "$total" -gt 0 ] || { echo "No test specs enumerated from LIST=1 output:"; tail -50 "$LIST_RAW"; exit 1; }
           echo "Enumerated $total test spec(s)."
-          echo "specs=$ALL_SPECS" >> "$GITHUB_OUTPUT"
+          # Shard before flaky filtering: the sorted enumeration is the same in
+          # every shard, but each shard queries the flaky DB on its own, and a
+          # failed lookup falls back to the unfiltered list. Slicing a filtered
+          # list would then misalign the shards, running some tests twice and
+          # others nowhere.
+          if [ "$SHARD_TOTAL" -gt 1 ]; then
+            SHARD_SPECS="$RUNNER_TEMP/shard-specs.txt"
+            awk -v n="$SHARD_TOTAL" -v k="$SHARD_INDEX" '(NR-1) % n == (k-1)' "$ALL_SPECS" > "$SHARD_SPECS"
+            count=$(wc -l < "$SHARD_SPECS")
+            echo "Shard $SHARD_INDEX/$SHARD_TOTAL selected $count of $total test(s):"
+            cat "$SHARD_SPECS"
+            [ "$count" -gt 0 ] || { echo "Empty shard — check shard-index/shard-total"; exit 1; }
+            echo "specs=$SHARD_SPECS" >> "$GITHUB_OUTPUT"
+          else
+            echo "specs=$ALL_SPECS" >> "$GITHUB_OUTPUT"
+          fi
 
       # Drop known-flaky tests (active marks in the flaky DB) for internal PRs so
       # they don't fail otherwise-good PRs. continue-on-error + an empty result
@@ -397,15 +415,13 @@ jobs:
           output: ${{ runner.temp }}/run-specs.txt
           ci-common-ref: 47d296844ebbfab8d6923a8d57deadd1aacc9f29 # v1
 
-      # Pick the run list (flaky-filtered if available, else the full
-      # enumeration) and, when sharded, hand this job its round-robin slice via
+      # Pick the run list (flaky-filtered if available, else this job's
+      # enumerated list, already sliced when sharded) and hand it over via
       # TESTFILE (read by runtests.sh, passed to RLTest as -f). Leaving TESTFILE
       # unset makes RLTest discover the full suite (unsharded fork fallback).
       - name: Select test list
         if: ${{ inputs.shard-total > 1 || (env.IS_FORK_PR != 'true' && steps.enumerate.outputs.specs) }}
         env:
-          SHARD_INDEX: ${{ inputs.shard-index }}
-          SHARD_TOTAL: ${{ inputs.shard-total }}
           FILTERED: ${{ steps.flaky.outputs.testfile }}
           ENUMERATED: ${{ steps.enumerate.outputs.specs }}
         run: |
@@ -420,18 +436,8 @@ jobs:
             echo "No explicit test list; RLTest will discover the full suite."
             exit 0
           fi
-          if [ "$SHARD_TOTAL" -gt 1 ]; then
-            SHARD_FILE="$RUNNER_TEMP/shard-tests.txt"
-            awk -v n="$SHARD_TOTAL" -v k="$SHARD_INDEX" '(NR-1) % n == (k-1)' "$SOURCE" > "$SHARD_FILE"
-            count=$(wc -l < "$SHARD_FILE")
-            echo "Shard $SHARD_INDEX/$SHARD_TOTAL selected $count of $(wc -l < "$SOURCE") test(s):"
-            cat "$SHARD_FILE"
-            [ "$count" -gt 0 ] || { echo "Empty shard — check shard-index/shard-total"; exit 1; }
-            # TESTFILE is read by runtests.sh and passed to RLTest as `-f`.
-            echo "TESTFILE=$SHARD_FILE" >> "$GITHUB_ENV"
-          else
-            echo "TESTFILE=$SOURCE" >> "$GITHUB_ENV"
-          fi
+          # TESTFILE is read by runtests.sh and passed to RLTest as `-f`.
+          echo "TESTFILE=$SOURCE" >> "$GITHUB_ENV"
 
       - name: Flow tests (standalone)
         timeout-minutes: ${{ fromJSON(inputs.test-timeout) }}

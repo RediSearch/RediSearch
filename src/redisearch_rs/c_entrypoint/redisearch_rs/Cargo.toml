@@ -32,6 +32,8 @@ walkdir.workspace = true
 
 [dependencies]
 buffer = { workspace = true }
+byte_offsets_ffi = { path = "../byte_offsets_ffi" }
+cndict_loader_ffi = { path = "../cndict_loader_ffi" }
 deleted_docs_ffi = { path = "../deleted_docs_ffi" }
 fnv_ffi = { path = "../fnv_ffi" }
 index_gc_ffi = { path = "../index_gc_ffi" }
@@ -40,7 +42,10 @@ inverted_index_ffi = { path = "../inverted_index_ffi" }
 doc_key_map_ffi = { path = "../doc_key_map_ffi" }
 iterators_ffi = { path = "../iterators_ffi" }
 language_ffi = { path = "../language_ffi" }
-metrics_ffi = { path = "../metrics_ffi" }
+yielded_values_ffi = { path = "../yielded_values_ffi" }
+phonetic_manager_ffi = { path = "../phonetic_manager_ffi" }
+numeric_filter_ffi = { path = "../numeric_filter_ffi" }
+quantile_ffi = { path = "../quantile_ffi" }
 query_error_ffi = { path = "../query_error_ffi" }
 query_term_ffi = { path = "../query_term_ffi" }
 reducers_ffi = { path = "../reducers_ffi" }
@@ -55,6 +60,7 @@ stopwords_ffi = { path = "../stopwords_ffi" }
 string_utils_ffi = { path = "../string_utils_ffi" }
 term_dictionary_ffi = { path = "../term_dictionary_ffi" }
 term_suffix_index_ffi = { path = "../term_suffix_index_ffi" }
+tokenize_ffi = { path = "../tokenize_ffi" }
 toksep_ffi = { path = "../toksep_ffi" }
 triemap_ffi = { path = "../triemap_ffi" }
 trie_rdb_ffi = { path = "../trie_rdb_ffi" }

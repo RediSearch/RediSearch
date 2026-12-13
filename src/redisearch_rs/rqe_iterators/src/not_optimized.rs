@@ -15,8 +15,8 @@ use index_result::{RSIndexResult, RSResultKind, RawIndexResult};
 use ref_mode::{Active, Ref, Suspended};
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome, WildcardIterator,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome, WildcardIterator,
     boxed::suspend_child_slot_in_place,
     maybe_empty::MaybeEmpty,
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -98,7 +98,7 @@ const _: () = {
     use crate::utils::NoTimeoutChecker;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawNotOptimized<'static, Active<'static>, AChild, AChild, NoTimeoutChecker>;
     type S = RawNotOptimized<'static, Suspended, SChild, SChild, NoTimeoutChecker>;
     assert!(offset_of!(A, wcii) == offset_of!(S, wcii));
@@ -263,11 +263,50 @@ where
 
 impl<'index, W, I, TC> RQEIterator<'index> for NotOptimized<'index, W, I, TC>
 where
-    // Marker enforced at construction (`new`); only generic methods used here.
     W: RQEIterator<'index>,
     I: RQEIterator<'index>,
-    TC: TimeoutContext,
+    TC: TimeoutContext + 'index + 'static,
 {
+    type Suspended = RawNotOptimized<'index, Suspended, W::Suspended, I::Suspended, TC>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Dispatch each sub-iterator's own `suspend` in place. A whole-box cast
+        // alone is *not* enough: for a type-erased `wcii`/`child` the active and
+        // suspended forms carry different `dyn` vtables, so the transition must
+        // be dispatched through the child's own `suspend` (a no-op cast for
+        // concrete children, a vtable swap for erased ones). `child` is a
+        // `MaybeEmpty<I>`, itself an `RQEIterator` that walks its own
+        // `Some(I)` arm.
+        //
+        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
+        // exclusively owned); `&raw mut` forms a field pointer to `wcii`.
+        let wcii = unsafe { &raw mut (*raw).wcii };
+        // SAFETY: `wcii` is a field pointer derived from the non-null `raw`, so it is non-null too.
+        let wcii = unsafe { NonNull::new_unchecked(wcii) };
+        // SAFETY: `wcii` points at a valid, owned `W`; the helper dispatches its
+        // `suspend` and reinitialises the slot as a valid `W::Suspended`.
+        unsafe { suspend_child_slot_in_place(wcii) };
+        // SAFETY: `&raw mut` forms a field pointer to `child`.
+        let child = unsafe { &raw mut (*raw).child };
+        // SAFETY: `child` is a field pointer derived from the non-null `raw`, so it is non-null too.
+        let child = unsafe { NonNull::new_unchecked(child) };
+        // SAFETY: `child` points at a valid, owned `MaybeEmpty<I>`; the helper
+        // dispatches its `suspend` and reinitialises the slot as a valid
+        // `MaybeEmpty<I::Suspended>`.
+        unsafe { suspend_child_slot_in_place(child) };
+        // SAFETY: both sub-iterators now hold their `Suspended` forms;
+        // `result: RawIndexResult<Rf>` is layout-compatible across `Rf`, and the
+        // remaining fields are `Rf`-free — so the allocation is a valid suspended
+        // `RawNotOptimized`, layout-identical to the active form by invariant 1
+        // (const proof above). `Box::from_raw` reuses the same heap allocation.
+        unsafe {
+            Box::from_raw(
+                raw as *mut RawNotOptimized<'index, Suspended, W::Suspended, I::Suspended, TC>,
+            )
+        }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.past_end {
@@ -370,150 +409,12 @@ where
     }
 
     #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        // 1. Revalidate the wildcard iterator first.
-        let wcii_status = self.wcii.revalidate(spec)?;
-        if matches!(wcii_status, RQEValidateStatus::Aborted) {
-            return Ok(RQEValidateStatus::Aborted);
-        }
-
-        // 2. Revalidate the child iterator.
-        let child_aborted = matches!(self.child.revalidate(spec)?, RQEValidateStatus::Aborted);
-        if child_aborted {
-            // When child is aborted, NOT becomes "NOT nothing" = everything
-            // from the wildcard iterator.
-            self.child = MaybeEmpty::new_empty();
-        }
-
-        // 3. If the wildcard moved, sync state.
-        if matches!(wcii_status, RQEValidateStatus::Moved { .. }) {
-            // Latched, never assigned: exhaustion is terminal, and this iterator's own
-            // reasons for reaching it — the `max_doc_id` window closing, which `skip_to`
-            // records with the wildcard still live on a document — outlive whatever the
-            // wildcard now answers. Assigning would drop them.
-            self.past_end |= self.wcii.at_eof();
-            // Track whether we land on a valid NOT result. Starts true
-            // when wcii is not at EOF (we have a candidate position).
-            //
-            // A wildcard that revalidated onto a document past `max_doc_id` has
-            // nothing left inside this iterator's range, so it is not a candidate
-            // — the third place the bound has to be applied, alongside the read
-            // loop and `skip_to`, because each publishes a wildcard position of
-            // its own. Without it, a concurrent index change could hand a native
-            // parent `Moved { current: Some(_) }` with an out-of-range id.
-            let mut have_valid_pos = !self.past_end && self.wcii.last_doc_id() <= self.max_doc_id;
-            if have_valid_pos {
-                self.result.doc_id = self.wcii.last_doc_id();
-
-                // If child is behind, skip it forward — the only thing that makes
-                // the membership test below mean anything.
-                //
-                // A failure here must not be swallowed. The contract forbids a
-                // skip that carries no result from leaving the child's position
-                // *on* the target, exactly so a parent cannot mistake it for a
-                // hit — so the test below would read the failure as "not in the
-                // child" and publish a document this iterator exists to exclude.
-                // Undecided is not the same as absent.
-                if self.child.last_doc_id() < self.result.doc_id {
-                    let _ = self.child.skip_to(self.result.doc_id)?;
-                }
-
-                // If child landed on the same position, the current
-                // result is in the child and invalid for NOT. Advance to
-                // the next valid position.
-                if self.child.last_doc_id() == self.result.doc_id {
-                    // A failing scan leaves nothing to report, and neither answer
-                    // available here would be true: `Moved { current: None }` says
-                    // exhausted, which every composite acts on — `Intersection`
-                    // ends, `OptionalOptimized` latches `past_end`, both unions drop
-                    // the child — so a later `read` finding a document would be
-                    // resurrecting past a parent that has already written this
-                    // iterator off. The error goes to the caller instead, which
-                    // aborts the iterator rather than trusting a position that does
-                    // not exist. Same trade `UnionFlat` makes when catching up a
-                    // lagging child fails.
-                    have_valid_pos = self.read_inner()?;
-                }
-            }
-
-            // Keep the has-current state in step with what we are about to
-            // report: a `Moved { current: None }` must leave `current()` — and
-            // `at_eof()`, its negation — agreeing with it, rather than handing
-            // back the stale pre-revalidation result.
-            if !have_valid_pos {
-                self.past_end = true;
-            }
-
-            Ok(RQEValidateStatus::Moved {
-                current: if have_valid_pos {
-                    Some(&mut self.result)
-                } else {
-                    None
-                },
-            })
-        } else {
-            Ok(RQEValidateStatus::Ok)
-        }
-    }
-
-    #[inline(always)]
     fn type_(&self) -> IteratorType {
         IteratorType::NotOptimized
     }
 
     fn intersection_sort_weight(&self, _prioritize_union_children: bool) -> f64 {
         1.0
-    }
-}
-
-impl<'index, W, I, TC> RQEIteratorBoxed<'index> for NotOptimized<'index, W, I, TC>
-where
-    // Marker enforced at construction (`new`), not on the suspend/resume path.
-    W: RQEIteratorBoxed<'index>,
-    I: RQEIteratorBoxed<'index>,
-    TC: TimeoutContext + 'index + 'static,
-{
-    type Suspended = RawNotOptimized<'index, Suspended, W::Suspended, I::Suspended, TC>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Dispatch each sub-iterator's own `suspend` in place. A whole-box cast
-        // alone is *not* enough: for a type-erased `wcii`/`child` the active and
-        // suspended forms carry different `dyn` vtables, so the transition must
-        // be dispatched through the child's own `suspend` (a no-op cast for
-        // concrete children, a vtable swap for erased ones). `child` is a
-        // `MaybeEmpty<I>`, itself an `RQEIteratorBoxed` that walks its own
-        // `Some(I)` arm.
-        //
-        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
-        // exclusively owned); `&raw mut` forms a field pointer to `wcii`.
-        let wcii = unsafe { &raw mut (*raw).wcii };
-        // SAFETY: `wcii` is a field pointer derived from the non-null `raw`, so it is non-null too.
-        let wcii = unsafe { NonNull::new_unchecked(wcii) };
-        // SAFETY: `wcii` points at a valid, owned `W`; the helper dispatches its
-        // `suspend` and reinitialises the slot as a valid `W::Suspended`.
-        unsafe { suspend_child_slot_in_place(wcii) };
-        // SAFETY: `&raw mut` forms a field pointer to `child`.
-        let child = unsafe { &raw mut (*raw).child };
-        // SAFETY: `child` is a field pointer derived from the non-null `raw`, so it is non-null too.
-        let child = unsafe { NonNull::new_unchecked(child) };
-        // SAFETY: `child` points at a valid, owned `MaybeEmpty<I>`; the helper
-        // dispatches its `suspend` and reinitialises the slot as a valid
-        // `MaybeEmpty<I::Suspended>`.
-        unsafe { suspend_child_slot_in_place(child) };
-        // SAFETY: both sub-iterators now hold their `Suspended` forms;
-        // `result: RawIndexResult<Rf>` is layout-compatible across `Rf`, and the
-        // remaining fields are `Rf`-free — so the allocation is a valid suspended
-        // `RawNotOptimized`, layout-identical to the active form by invariant 1
-        // (const proof above). `Box::from_raw` reuses the same heap allocation.
-        unsafe {
-            Box::from_raw(
-                raw as *mut RawNotOptimized<'index, Suspended, W::Suspended, I::Suspended, TC>,
-            )
-        }
     }
 }
 
@@ -608,19 +509,19 @@ where
         let shell = FreeSuspendedShell { raw };
 
         // Resume the wildcard base and act on its outcome *before* the child is
-        // touched, as `revalidate` does: if the base is unrecoverable there is
+        // touched: if the base is unrecoverable there is
         // nothing left to enumerate the complement over, so the whole iterator
         // aborts and the child is never driven at all. The still-suspended
         // `child` local drops by ownership on that early return. (`wcii` being a
         // wildcard is enforced at construction, not by the bounds here — see the
-        // [`RQEIteratorBoxed`] impl above.)
+        // [`RQEIterator`] impl above.)
         let (wcii, wcii_moved) = match Box::new(wcii).resume(guard)? {
             ResumeOutcome::Aborted => return Ok(ResumeOutcome::Aborted),
             ResumeOutcome::Ok(w) => (w, false),
             ResumeOutcome::Moved(w) => (w, true),
         };
-        // An aborted query child collapses to `Empty` (mirroring the legacy
-        // behaviour); a moved child doesn't shift NOT's cursor.
+        // An aborted query child collapses to `Empty` — "NOT nothing" is every
+        // document of the wildcard; a moved child doesn't shift NOT's cursor.
         let child: Box<MaybeEmpty<IS::Resumed<'a>>> = match Box::new(child).resume(guard)? {
             ResumeOutcome::Aborted => Box::new(MaybeEmpty::new_empty()),
             ResumeOutcome::Ok(c) | ResumeOutcome::Moved(c) => c,
@@ -667,35 +568,30 @@ where
         };
 
         if wcii_moved {
-            // Latched, never assigned, as in `revalidate` — which owns the reasoning
-            // for why this iterator's own path to exhaustion outlives whatever the
-            // wildcard now answers. That it must survive the cycle at all is
-            // `RQEIterator::at_eof`'s rule.
+            // Latched, never assigned: exhaustion is terminal (see
+            // `RQEIterator::at_eof`), and `skip_to` may have reached it through
+            // `max_doc_id` with the wildcard still live.
             active.past_end |= active.wcii.at_eof();
-            // Bounded, as in `revalidate`: a wildcard that came back on a document
-            // beyond `max_doc_id` is out of this iterator's range, so there is no
-            // valid position to publish.
+            // A wildcard beyond `max_doc_id` leaves no valid position to publish,
+            // as in the read loop and `skip_to`.
             let mut have_valid_pos =
                 !active.past_end && active.wcii.last_doc_id() <= active.max_doc_id;
             if have_valid_pos {
                 active.result.doc_id = active.wcii.last_doc_id();
-                // Catching the child up is the only thing that makes the
-                // membership test below mean anything, so a failure here must
-                // reach the caller rather than be read as "not in the child" —
-                // see `revalidate`, which spells out why undecided is not absent.
+                // The membership test below needs the child caught up, so a failure
+                // here must reach the caller: read as "not in the child", it would
+                // publish a document this iterator exists to exclude.
                 if active.child.last_doc_id() < active.result.doc_id {
                     let _ = active.child.skip_to(active.result.doc_id)?;
                 }
                 if active.child.last_doc_id() == active.result.doc_id {
-                    // Likewise for a failing scan: neither outcome available here
-                    // would be true, and reporting `Moved` with no position says
-                    // "exhausted" to a parent that acts on it. See `revalidate`.
+                    // Likewise for a failing scan: `Moved` with no position would
+                    // say "exhausted", and parents act on that irreversibly.
                     have_valid_pos = active.read_inner()?;
                 }
             }
-            // Mirrors `revalidate`: no valid position means the iterator has run past
-            // its end. Discarding this (as this path used to) left
-            // `current()`/`at_eof()` disagreeing with the outcome just reported.
+            // No valid position means past the end, so `current()`/`at_eof()`
+            // agree with the `Moved` below.
             if !have_valid_pos {
                 active.past_end = true;
             }
@@ -718,7 +614,7 @@ where
 impl<'index, W, TC> crate::interop::ProfileChildren<'index>
     for NotOptimized<'index, W, crate::c2rust::CRQEIterator, TC>
 where
-    W: crate::RQEIteratorBoxed<'index> + 'index,
+    W: crate::RQEIterator<'index> + 'index,
     TC: TimeoutContext + 'static,
 {
     fn profile_children(self) -> Self {

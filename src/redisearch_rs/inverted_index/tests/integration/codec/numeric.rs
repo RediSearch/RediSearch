@@ -745,7 +745,16 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
             let (record, delta, value) = handmade_decimal(delta_bytes, mantissa_bytes);
             // Every length from the record alone to enough for the widest load. The trailing
             // bytes are all ones, so any of them leaking into a field changes the result.
-            for trailing in 0..=16 {
+            // Under Miri keep every field width, but only the empty/full tail and both
+            // sides of the 16-byte load boundary (the header is read separately).
+            let first_full_window = 17 - record.len();
+            for trailing in (0..=16).filter(|&n| {
+                !cfg!(miri)
+                    || n == 0
+                    || n == 16
+                    || n == first_full_window
+                    || n + 1 == first_full_window
+            }) {
                 let mut buf = record.clone();
                 buf.resize(record.len() + trailing, 0xff);
                 let mut cursor = Cursor::new(buf.as_slice());
@@ -753,17 +762,16 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
                 let decoded =
                     Numeric::decode_new(&mut cursor, base).expect("to decode numeric record");
 
-                let case = format!(
+                assert_eq!(
+                    (
+                        decoded.doc_id,
+                        decoded.as_numeric().unwrap().to_bits(),
+                        cursor.position(),
+                    ),
+                    (base + delta, value.to_bits(), record.len() as u64),
                     "delta bytes: {delta_bytes}, mantissa bytes: {mantissa_bytes}, \
                      trailing bytes: {trailing}"
                 );
-                assert_eq!(decoded.doc_id, base + delta, "{case}");
-                assert_eq!(
-                    decoded.as_numeric().unwrap().to_bits(),
-                    value.to_bits(),
-                    "{case}"
-                );
-                assert_eq!(cursor.position(), record.len() as u64, "{case}");
             }
         }
     }
