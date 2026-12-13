@@ -483,9 +483,16 @@ public:
         return this->frontendIndex->indexCapacity() + this->backendIndex->indexCapacity();
     }
 
-    virtual inline uint64_t getAllocationSize() const override {
-        return this->allocator->getAllocationSize() + this->backendIndex->getAllocationSize() +
-               this->frontendIndex->getAllocationSize();
+    VecSimMemoryBreakdown allocationBreakdown() const {
+        return {
+            .frontend_ram_bytes = this->frontendIndex->getAllocationSize(),
+            .backend_ram_bytes = this->backendIndex->getAllocationSize(),
+            .management_ram_bytes = this->allocator->getAllocationSize(),
+        };
+    }
+    uint64_t getAllocationSize() const override {
+        const auto memory = allocationBreakdown();
+        return memory.frontend_ram_bytes + memory.backend_ram_bytes + memory.management_ram_bytes;
     }
     virtual size_t getNumMarkedDeleted() const = 0;
     size_t indexLabelCount() const override;
@@ -654,11 +661,14 @@ VecSimTieredIndex<DataType, DistType>::rangeQueryImp(const void *queryBlob, doub
 
 template <typename DataType, typename DistType>
 VecSimIndexStatsInfo VecSimTieredIndex<DataType, DistType>::statisticInfo() const {
+    const auto memory = allocationBreakdown();
     auto stats = VecSimIndexStatsInfo{
-        .memory = this->getAllocationSize(),
+        .memory =
+            memory.frontend_ram_bytes + memory.backend_ram_bytes + memory.management_ram_bytes,
         .numberOfMarkedDeleted = this->getNumMarkedDeleted(),
         .directHNSWInsertions = 0, // Base tiered index returns 0; TieredHNSWIndex overrides
         .flatBufferSize = this->frontendIndex->indexSize(),
+        .memoryBreakdown = memory,
     };
 
     return stats;

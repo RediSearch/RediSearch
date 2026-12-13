@@ -9,9 +9,7 @@
 
 //! This module contains pure Rust types that we want to expose to C code.
 
-use ref_mode::{SharedPtr, Suspended};
-
-use std::{ffi::c_char, mem, ptr};
+use std::{ffi::c_char, ptr};
 
 use index_result::{
     RSAggregateResult, RSIndexResult, RSOffsetSlice, RSOffsetVector, RSQueryTerm, RSTermRecord,
@@ -628,67 +626,9 @@ pub unsafe extern "C" fn RSOffsetVector_GetData(
         .cast::<c_char>()
 }
 
-/// Set the offsets array on an offset vector.
-///
-/// The vector will borrow the passed array so it's up to the caller to
-/// ensure it stays alive during its lifetime.
-///
-/// # Safety
-///
-/// The following invariants must be upheld when calling this function:
-/// - `offsets` must point to a valid offset vector (either [`RSOffsetSlice`] or [`RSOffsetVector`])
-///   and cannot be NULL.
-/// - `data` must point to an array of `len` offsets.
-/// - if `data` is NULL then `len` should be 0.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn RSOffsetVector_SetData(
-    offsets: *mut RSOffsetSlice,
-    data: *const c_char,
-    len: u32,
-) {
-    debug_assert!(!offsets.is_null(), "offsets must not be null");
-    debug_assert!(
-        !data.is_null() || len == 0,
-        "data must not be null if len is higher than 0"
-    );
-
-    // SAFETY: Caller is to ensure `offsets` is non-null and point to a valid offset vector.
-    let offsets = unsafe { &mut *offsets };
-
-    // SAFETY: Caller guarantees `data` points to a valid array of `len` bytes
-    // for the lifetime of the offset slice (or `data` is null and `len == 0`).
-    offsets.data = std::ptr::NonNull::new(data.cast::<u8>() as *mut u8).map(|nn| {
-        // SAFETY: caller guarantees the buffer is alive and unaliased
-        // for reads for the lifetime of `offsets`.
-        unsafe { SharedPtr::<Suspended, _>::from_non_null(nn).into_active() }
-    });
-    offsets.len = len;
-}
-
-/// Free the data inside an offset vector.
-///
-/// # Safety
-///
-/// The following invariants must be upheld when calling this function:
-/// - `offsets` must point to a valid [`RSOffsetVector`] and cannot be NULL.
-/// - The data pointer of `offsets` had been allocated via the global allocator
-///   and points to an array matching the length of `offsets`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn RSOffsetVector_FreeData(offsets: *mut RSOffsetVector) {
-    debug_assert!(!offsets.is_null(), "offsets must not be null");
-
-    // SAFETY: Caller is to ensure `offsets` is non-null and point to a valid RSOffsetVector.
-    let offsets = unsafe { &mut *offsets };
-
-    // Replace with empty; the old value is dropped, freeing the data.
-    let old = mem::replace(offsets, RSOffsetVector::empty());
-    drop(old);
-}
-
 /// Copy the data from one offset vector to another.
 ///
-/// Deep copies the data array from `src` to `dest`.
-/// It's up to the caller to free the copied array using [`RSOffsetVector_FreeData`].
+/// Deep copies the data array from `src` to `dest`, which owns the copy.
 ///
 /// # Safety
 ///

@@ -29,6 +29,7 @@ extern "C" {
 
 // HNSW default parameters
 #define HNSW_DEFAULT_M       16
+#define HNSW_DEFAULT_ALPHA   1.0
 #define HNSW_DEFAULT_EF_C    200
 #define HNSW_DEFAULT_EF_RT   10
 #define HNSW_DEFAULT_EPSILON 0.01
@@ -200,6 +201,7 @@ typedef struct {
     // construction.
     // L2 centering keeps queries in FLOAT32, including when the input type is FLOAT16.
     const void *quantParams;
+    double alpha; // Neighbor pruning multiplier. Zero selects HNSW_DEFAULT_ALPHA.
 } HNSWParams;
 
 typedef struct {
@@ -404,6 +406,12 @@ typedef struct {
     size_t dim;          // Vector size (dimension).
 } VecSimIndexBasicInfo;
 
+typedef struct {
+    uint64_t frontend_ram_bytes;
+    uint64_t backend_ram_bytes;
+    uint64_t management_ram_bytes;
+} VecSimMemoryBreakdown;
+
 /**
  * Index info for statistics - a thin and efficient (no locks, no calculations) info. Can be used in
  * production without worrying about performance
@@ -418,6 +426,7 @@ typedef struct {
     size_t directHNSWInsertions;  // Count of vectors inserted directly into HNSW by main thread
                                   // (bypassing flat buffer). Tiered HNSW only.
     size_t flatBufferSize;        // Current flat buffer size. Tiered indexes only.
+    VecSimMemoryBreakdown memoryBreakdown;
 } VecSimIndexStatsInfo;
 
 typedef struct {

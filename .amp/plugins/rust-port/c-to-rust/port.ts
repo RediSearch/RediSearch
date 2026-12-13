@@ -9,6 +9,7 @@
 
 /** What a port of a C module to Rust adds: plan fields, the swap's completeness, its reviewers. */
 import { readFile } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import { filesOutside, type FileChange } from '../core/diff.ts';
 import { citedTests, type Plan, type Test } from '../core/plan.ts';
@@ -19,6 +20,12 @@ import { blockBodies, namedForArtifact, withoutTests, type Layout } from './rust
 
 const SOURCES = /\.(c|h|cpp|cc|hpp|rs)$/;
 const C_TESTS = /\.(c|cpp|cc)$/;
+
+/** What a port's FFI crate may do; anything else is behavior, which belongs in the pure crate. */
+export const FFI_DUTIES =
+  'convert between C and Rust types, errors and status codes included, check pointers, read ' +
+  'globals and configuration to pass them as arguments, own and free resources, hold a ' +
+  'pure-crate value between callbacks, and write outputs';
 
 export interface PortPlan {
   /** The C files being ported; the swap deletes them, headers included. */
@@ -32,22 +39,76 @@ export interface PortPlan {
   replacedTests: { path: string; name: string; by: Pick<Test, 'path' | 'name'> }[];
 }
 
+/** A crate's root, before the first `src`, `tests` or `benches` directory Cargo looks for. */
+const CRATE_ROOT = /^(.*?\/)(?:src|tests|benches)\//;
+
 /**
- * Functions a C header declares: a name with a return type before it, either type words or a
- * macro call on the same line such as `arrayof(char**)`. Column-zero macro calls such as
- * `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs and static functions are skipped.
+ * The root directories of the pure crate the `rust` stage writes: the crates of the pure contract
+ * tests cited at it within its paths, however finely those paths divide the crate. Benchers and
+ * other crates it changes are not that crate.
  */
-export function headerFunctions(header: string): string[] {
+export function pureCrateDirs(
+  plan: Plan<PortPlan>,
+  rust: Stage,
+  layout: Pick<Layout, 'isPure'>,
+): string[] {
+  const paths = plan.stages[rust]?.paths ?? [];
+  const roots = (plan.contract ?? [])
+    .flatMap((c) => c?.tests ?? [])
+    .filter(
+      (t) =>
+        t?.stage === rust && layout.isPure(t.path ?? '') && !filesOutside([t.path], paths).length,
+    )
+    // A test outside Cargo's layout stands for the directory holding it.
+    .map((t) => CRATE_ROOT.exec(t.path)?.[1] ?? t.path.replace(/[^/]*$/, ''));
+  return [...new Set(roots)];
+}
+
+/**
+ * The prototypes in C code: a name with a return type before it, either type words or a macro
+ * call on the same line such as `arrayof(char**)`, and the code from its opening parenthesis.
+ * Column-zero macro calls such as `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs
+ * and static functions are skipped.
+ */
+function prototypes(text: string) {
   // Comments become blank space, keeping lines, so prose in them never reads as a prototype.
   // `extern` is dropped, so a variable typed by a macro call, `extern arrayof(int*) x;`, does
   // not read as a function named for its macro.
-  const code = header
+  const code = text
     .replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, ' '))
     .replace(/\/\/[^\n]*/g, '')
     .replace(/^extern\s+/gm, '');
   const pattern =
     /^(?!typedef\b|static\b|#|\/\/|\/?\*|\s)(?:\w+\([^()]*\)(?:[ \t]*|[ \t]*\n[ \t]+)|(?:[\w*]+[\s*]+)+)(\w+)\s*\(/gm;
-  return [...code.matchAll(pattern)].map((m) => m[1]);
+  return [...code.matchAll(pattern)].map((m) => ({
+    name: m[1],
+    rest: code.slice(m.index + m[0].length - 1),
+  }));
+}
+
+/** Functions a C header declares. */
+export const headerFunctions = (header: string): string[] => prototypes(header).map((p) => p.name);
+
+/**
+ * Functions a C source defines with external linkage: prototypes whose parameter list a body
+ * follows. A forward declaration of a function defined elsewhere is not one of them.
+ */
+export function sourceFunctions(source: string): string[] {
+  const defined = ({ rest }: { rest: string }) => {
+    let depth = 0;
+    for (const [i, c] of [...rest].entries()) {
+      depth += c === '(' ? 1 : c === ')' ? -1 : 0;
+      if (!depth) return /^\s*\{/.test(rest.slice(i + 1));
+    }
+    return false;
+  };
+  return [
+    ...new Set(
+      prototypes(source)
+        .filter(defined)
+        .map((p) => p.name),
+    ),
+  ];
 }
 
 /**
@@ -65,21 +126,35 @@ export function cTests(text: string): string[] {
 }
 
 /**
- * What a port's plan gets wrong: a module without sources and headers, symbols missing or
- * invented against the headers on the base branch, replaced tests the base branch lacks, outside
- * the swap's paths or covered by no cited test, tests named for their artifact, filtered
- * benchmarks, missing Cargo tools, and paths spanning several crates.
+ * What a port's plan gets wrong: a module without sources, symbols missing or invented against
+ * its headers on the base branch, or its sources when it has no headers of its own, replaced
+ * tests the base branch lacks, outside the swap's paths or covered by no cited test, contract
+ * behavior the pure crate does not implement by the Rust stage, tests named for their artifact,
+ * filtered benchmarks, missing Cargo tools, and paths spanning several crates.
  */
 export async function checkPortPlan(
   plan: Plan<PortPlan>,
   stages: Profile<PortPlan>['stages'],
-  o: { root: string; vcs: Vcs; base: string; workspace: string },
+  o: {
+    root: string;
+    vcs: Vcs;
+    base: string;
+    workspace: string;
+    layout: Pick<Layout, 'isPure' | 'isTest'>;
+    recorded?: Plan<PortPlan>;
+  },
 ): Promise<string[]> {
   const errors: string[] = [];
   const nonblank = (v: unknown) => typeof v === 'string' && v.trim();
-  if (!plan.module?.some((p) => p?.endsWith?.('.c')) || !plan.module.some((p) => p.endsWith('.h')))
-    errors.push('module needs the C files being ported: sources and headers');
-  if (!plan.symbols?.length) errors.push('symbols needs every function the headers declare');
+  // A module whose functions a shared header declares lists only its sources: the swap deletes
+  // the module, and the shared header stays.
+  if (
+    !Array.isArray(plan.module) ||
+    !plan.module.every(nonblank) ||
+    !plan.module.some((p) => p.endsWith('.c'))
+  )
+    errors.push('module needs the C files being ported: its sources and any headers of its own');
+  if (!plan.symbols?.length) errors.push('symbols needs every function the module declares');
   for (const [i, s] of (plan.symbols ?? []).entries())
     if (
       !nonblank(s?.c) ||
@@ -102,6 +177,51 @@ export async function checkPortPlan(
     else if (filesOutside([r.path], plan.stages[swap]?.paths ?? []).length)
       errors.push(`replacedTests[${i}]: ${swap} may not change ${r.path}; add it to its paths`);
   }
+  // The stage before the swap writes the Rust; the swap only exports it. A behavior is therefore
+  // implemented, and tested, in the pure crate that stage writes, unless only the C ABI can
+  // observe it. Items an amendment leaves unchanged were admitted under the rules of their time,
+  // unless it moves the crate the Rust stage writes, which their tests may no longer be in.
+  const rust = stages.at(-2)?.name;
+  const rustPaths = (rust && plan.stages[rust]?.paths) || [];
+  const sameCrate =
+    rust !== undefined && isDeepStrictEqual(o.recorded?.stages?.[rust]?.paths, rustPaths);
+  for (const [i, c] of (plan.contract ?? []).entries()) {
+    if (!rust || (sameCrate && o.recorded?.contract?.some((r) => isDeepStrictEqual(r, c))))
+      continue;
+    if (c?.boundary !== undefined) {
+      if (!nonblank(c.boundary))
+        errors.push(`contract[${i}] boundary needs the reason only the C ABI can observe it`);
+      continue;
+    }
+    const inPureCrate = (t: Test) =>
+      t?.stage === rust &&
+      o.layout.isPure(t.path ?? '') &&
+      !filesOutside([t.path], rustPaths).length;
+    if (!c?.tests?.some(inPureCrate))
+      errors.push(
+        `contract[${i}] needs a test cited at ${rust} in the pure crate it writes: the pure ` +
+          `crate implements every behavior and the FFI crate may only ${FFI_DUTIES}; set ` +
+          'boundary, with the reason, only when the C ABI alone can observe it',
+      );
+  }
+  // The swap only exports the pure crate, so it may change that crate's tests and benches and
+  // nothing else of it. A plan already recorded so keeps its swap paths until it amends them.
+  const swapPaths = plan.stages[swap]?.paths ?? [];
+  const keptSwap = sameCrate && isDeepStrictEqual(o.recorded?.stages?.[swap]?.paths, swapPaths);
+  if (rust && !keptSwap) {
+    const crates = pureCrateDirs(plan, rust, o.layout);
+    for (const path of swapPaths) {
+      const dir = path.replace(/\/*$/, '/');
+      const crate = crates.find(
+        (c) => c.startsWith(dir) || (dir.startsWith(c) && !o.layout.isTest(dir)),
+      );
+      if (crate)
+        errors.push(
+          `${swap} paths include ${path}, in the pure crate ${crate} that ${rust} writes: ` +
+            `the ${swap} may change only its tests and benches; change the rest in ${rust}`,
+        );
+    }
+  }
   for (const t of cited.filter((t) => namedForArtifact(t.name)))
     errors.push(
       `${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`,
@@ -115,11 +235,15 @@ export async function checkPortPlan(
   if (errors.length) return errors;
 
   errors.push(...(await missingCargoTools(o.root, o.workspace)));
+  // Without headers of its own, the module's functions are those its sources define externally.
   const declared = new Set<string>();
-  for (const path of plan.module.filter((p) => p.endsWith('.h'))) {
-    const header = await o.vcs.readFileAt(o.base, path);
-    if (header === undefined) errors.push(`${path} is not on ${plan.baseBranch}`);
-    else for (const name of headerFunctions(header)) declared.add(name);
+  const headers = plan.module.filter((p) => p.endsWith('.h'));
+  for (const path of headers.length ? headers : plan.module.filter((p) => p.endsWith('.c'))) {
+    const text = await o.vcs.readFileAt(o.base, path);
+    if (text === undefined) errors.push(`${path} is not on ${plan.baseBranch}`);
+    else
+      for (const name of (headers.length ? headerFunctions : sourceFunctions)(text))
+        declared.add(name);
   }
   const mapped = new Set(plan.symbols.map((s) => s.c));
   const unmapped = [...declared].filter((name) => !mapped.has(name));
@@ -153,7 +277,8 @@ ${(plan.replacedTests ?? []).map((r) => `- \`${r.path}::${r.name}\`: by \`${r.by
 /**
  * What the swap leaves undone: a Rust replacement or generated export missing, a module file or
  * replaced test left, a C test deleted that the plan does not replace, an export no production
- * code calls, or Rust outside the FFI crate without a mutants check.
+ * code calls, production code of the pure crate the stage before it writes, or other Rust outside
+ * the FFI crate without a mutants check.
  * A C definition left elsewhere fails to link against the Rust export of its name. The candidate
  * is the clean checkout at `root`.
  */
@@ -164,6 +289,8 @@ export async function checkSwap(
     vcs: Vcs;
     plan: Plan<PortPlan>;
     stage: Stage;
+    /** The stage before the swap, which writes the pure crate. */
+    rust: Stage;
     candidate: string;
     files: FileChange[];
   },
@@ -171,8 +298,22 @@ export async function checkSwap(
   const problems: string[] = [];
   const tracked = await o.vcs.listFiles(o.candidate);
   const read = fileReader(o.root);
-  // Exports are not mutation candidates, but other Rust the swap adds is.
-  const pure = o.files.map((f) => f.path).filter((f) => layout.isPure(f) && !layout.isTest(f));
+  // The stage before the swap writes the pure crate, which reviewers of that PR expect to read in
+  // full; the swap only exports it, so it may change the crate's tests and benches alone.
+  const crates = pureCrateDirs(o.plan, o.rust, layout);
+  const changed = o.files.map((f) => f.path).filter((f) => !layout.isTest(f));
+  const misplaced = changed.filter((f) => crates.some((c) => f.startsWith(c)));
+  if (misplaced.length)
+    problems.push(
+      `${o.stage} changes the pure crate ${o.rust} writes (${misplaced.join(', ')}): move these ` +
+        `changes into the ${o.rust} commit, claim ${o.rust} again, then rebase ${o.stage} onto it`,
+    );
+  // Exports are not mutation candidates, but other Rust the swap adds is. Deleted lines, imports
+  // and linkage, such as a removed build script or an `extern crate`, give it nothing to mutate.
+  const pure = o.files
+    .filter((f) => changed.includes(f.path) && layout.isPure(f.path) && addsCode(f.added))
+    .map((f) => f.path)
+    .filter((f) => !misplaced.includes(f));
   if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
     problems.push(
       `${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`,
@@ -217,6 +358,20 @@ export async function checkSwap(
 }
 
 /**
+ * Whether added Rust lines hold anything but comments, attributes, `use`, `extern crate` and
+ * `mod` declarations: code cargo mutants could mutate. A macro call counts, since it may expand
+ * to code.
+ */
+function addsCode(added: string[]): boolean {
+  const rest = added
+    .join('\n')
+    .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')
+    .replace(/#!?\[[^\]]*\]/g, '')
+    .replace(/\b(pub(\([^)]*\))?\s+)?(use|extern\s+crate)\b[^;]*;|\bmod\s+\w+\s*;/g, '');
+  return /\S/.test(rest);
+}
+
+/**
  * The C and C++ tests a diff deletes: definitions it removes and does not add back, as a
  * rewritten one would be. Only the swap may delete them, each listed in `replacedTests`.
  */
@@ -254,14 +409,22 @@ async function filesMatching(paths: string[], read: Read, pattern: RegExp) {
 /**
  * Whether the crate a Rust path starts with defines each item after it, so `geo::RadiusFilter::new`
  * needs `fn new` in a file of the `geo` crate that implements `RadiusFilter`, not any `fn new`.
+ * A bare name is the C symbol it replaces, which production Rust of the workspace exports.
  */
 async function definesRust(layout: Layout, tracked: string[], read: Read, path: string) {
   const [crate, ...items] = path.split('::');
+  if (!items.length) {
+    const exported = new RegExp(`#\\[(unsafe\\()?no_mangle\\)?\\][^{;]*?\\bfn\\s+${crate}\\b`);
+    for (const f of tracked)
+      if (f.startsWith(layout.workspace) && f.endsWith('.rs') && !layout.isTest(f))
+        if (exported.test(withoutTests(await read(f)))) return true;
+    return false;
+  }
   const manifests = tracked.filter(
     (f) => f.startsWith(layout.workspace) && f.endsWith('Cargo.toml'),
   );
   const [manifest] = await filesMatching(manifests, read, new RegExp(`^name = "${crate}"`, 'm'));
-  if (!manifest || !items.length) return false;
+  if (!manifest) return false;
   const dir = manifest.replace(/Cargo\.toml$/, '');
   const inCrate = tracked.filter((f) => f.startsWith(dir));
   const files = (pattern: string) => filesMatching(inCrate, read, wholeWord(pattern));
@@ -336,6 +499,7 @@ export const portReviewers = (guides: string, ruleFiles: string, stages: Stage[]
   {
     name: 'Correctness',
     stages,
+    fresh: [stages.at(-1)!],
     instructions: `Review correctness against the plan: its contract, its divergences from C, what
 replaces each C function, the stage's deliverable and the recorded interfaces. C behavior the
 contract does not list may change, provided the plan lists the divergence.
@@ -371,14 +535,22 @@ ${guides}, checking the diff against each rule rather than waiting for one to st
 line of the rule a finding breaks, in ${ruleFiles}. Matters of taste cite no rule.
 A property test must state an invariant the implementation does not spell out, such as a round
 trip, an ordering, or agreement with a simpler model. One that restates the implementation's
-expression proves nothing: give it a deletion patch.`,
+expression proves nothing: give it a deletion patch.
+The FFI crate may only ${FFI_DUTIES}. Any other branch, loop or computed value there is behavior
+in the wrong crate: name the pure-crate function it belongs in. FFI tests that assert such
+behavior through the C callbacks move with it.`,
     plan: `Challenge where the code will live:
 - Benchmarks, tests and production use one reusable, safe implementation. A benchmark or test
   that sets up the C or a foreign resource by hand, with its own unsafe calls, duplicates what
   production needs and leaves the production path untested: a finding.
-- Pure logic stays in the pure crate, free of C types; creating, calling and releasing C lives in
-  one safe wrapper at the C boundary. Moving ownership into the pure crate, or a trait with a
-  single implementation standing in for a backend, is a finding: use the concrete type.
+- Behavior lives in the pure crate. For each contract item, name the pure-crate function that
+  implements it. The FFI crate may only ${FFI_DUTIES}. A plan that gives the FFI crate a decision
+  on options, thresholds or data, other state such as counters or cursors, or calls into another
+  crate's logic, is a finding, even when \`structure\` or \`interfaces\` assigns it there. So is a
+  \`boundary\` contract item whose behavior a pure-crate test could observe.
+- Creating, calling and releasing C lives in one safe wrapper at the C boundary. Moving ownership
+  into the pure crate, or a trait with a single implementation standing in for a backend, is a
+  finding: use the concrete type.
 - Every deferral, something a stage leaves to a later one, says why it cannot be done earlier,
   and the PR body of the stage that defers it names what is deferred and to which stage. An
   unjustified deferral, or one a PR body hides, is a finding.`,

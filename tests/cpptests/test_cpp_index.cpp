@@ -65,14 +65,6 @@ static RSQueryTerm *makeTestQueryTerm() {
   return NewQueryTerm(&tok, 1);
 }
 
-static RSOffsetVector offsetsFromVVW(const VarintVectorWriter *vvw) {
-  RSOffsetVector ret = {0};
-  char *data = (char *) VVW_GetByteData(vvw);
-  uint32_t len = VVW_GetByteLength(vvw);
-  RSOffsetVector_SetData(&ret, data, len);
-  return ret;
-}
-
 TEST_F(IndexTest, testVarint) {
   VarintVectorWriter *vw = NewVarintVectorWriter(8);
   uint32_t expected[5] = {10, 1000, 1020, 10000, 10020};
@@ -83,7 +75,10 @@ TEST_F(IndexTest, testVarint) {
   // VVW_Write(vw, 100);
   VVW_Truncate(vw);
 
-  RSOffsetVector vec = offsetsFromVVW(vw);
+  const RSOffsetSlice vec = {
+      .data = const_cast<uint8_t*>(VVW_GetByteData(vw)),
+      .len = static_cast<uint32_t>(VVW_GetByteLength(vw)),
+  };
   RSOffsetIterator it = RSOffsetVector_Iterate(&vec, NULL);
   int x = 0;
   uint32_t n = 0;

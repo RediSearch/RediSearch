@@ -40,7 +40,18 @@ export interface CheckResult extends Check {
    * performance claim is measured by.
    */
   measurements?: Record<string, number>;
+  /** The operator who let this failed check's {@link slowdown} through, and why; it still failed. */
+  waived?: { by: string; at: string; reason: string };
 }
+
+/** Whether a check holds its stage back: it failed, and no operator waived the failure. */
+export const fails = (c: CheckResult) => !!c.problem && !c.waived;
+
+/**
+ * Whether a check failed only because a benchmark judge found Rust too slow: it measured every
+ * benchmark, so the failure is a regression an operator may waive, not a broken run.
+ */
+export const slowdown = (c: CheckResult) => c.kind === 'bench' && !!c.problem && !!c.measurements;
 
 /** Where checks and trials run: the checkout, a directory for their logs, and the claim's signal and environment. */
 export interface CheckEnv {
@@ -53,6 +64,8 @@ export interface CheckEnv {
   plan: Plan<any>;
   judges: Record<string, Judge<any>>;
   debug: (message: string) => void;
+  /** The operator's waiver of a failed check's slowdown, if one covers it. */
+  waive?: (result: CheckResult) => CheckResult['waived'];
 }
 
 export const readLog = async (path: string) =>
@@ -84,11 +97,15 @@ export async function runChecks(run: CheckEnv, groups: Check[][]): Promise<Check
                 plan,
               });
       Object.assign(result, verdict);
+      if (slowdown(result)) {
+        const waived = run.waive?.(result);
+        if (waived) result.waived = waived;
+      }
       run.debug(
-        `check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`,
+        `check \`${check.command}\` ${result.problem ?? 'passed'}${result.waived ? ` (waived by ${result.waived.by})` : ''} in ${result.ms}ms: ${log}`,
       );
       results.push(result);
-      failed ||= !!result.problem;
+      failed ||= fails(result);
     }
     if (failed) break;
   }

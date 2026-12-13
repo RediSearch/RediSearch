@@ -294,39 +294,49 @@ def _write_legacy_spec_body_rdb(env, body, encver, key=b'idx:idx'):
 
 @skip(cluster=True, asan=True)
 def testLegacySpecWithByteOffsetsLoads():
-    """The fixture itself, and byte offsets that fill their blob exactly, load and upgrade."""
-    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc')
-    skipOnExistingEnv(env)
-    offsets = _byte_offsets([(0, 1, 1)], b'\x05')
-    _write_legacy_spec_rdb(env, _legacy_doc(DOCUMENT_HAS_OFFSET_VECTOR, _module_string(offsets)))
-    env.start()
-    env.assertEqual(index_info(env, 'idx')['index_name'], 'idx')
+    """Legacy offsets load and upgrade with either populated or empty byte data."""
+    for name, offsets in (
+        ('one offset', _byte_offsets([(0, 1, 1)], b'\x05')),
+        ('empty field', _byte_offsets([(0, 1, 0)], b'')),
+    ):
+        # Upgrading a legacy spec requires a fresh server with UPGRADE_INDEX enabled.
+        env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc', freshEnv=True)
+        skipOnExistingEnv(env)
+        _write_legacy_spec_rdb(env, _legacy_doc(DOCUMENT_HAS_OFFSET_VECTOR, _module_string(offsets)))
+        env.start()
+        env.assertEqual(index_info(env, 'idx')['index_name'], 'idx', message=name)
+        env.stop()
 
 
 @skip(cluster=True, asan=True)
 def testLegacySpecWithTruncatedByteOffsetsFailsToLoad():
-    """Byte offsets whose length prefix claims more data than the blob holds must fail the load
-    cleanly. The parser used to trust the prefix: it allocated the claimed length and copied it from
-    the end of the blob, crashing the server."""
-    env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc')
-    skipOnExistingEnv(env)
-    offsets = _byte_offsets([], b'', data_len=0x7FFFFFFF)
-    log_path = _write_legacy_spec_rdb(
-        env, _legacy_doc(DOCUMENT_HAS_OFFSET_VECTOR, _module_string(offsets)))
+    """Truncated counts, field records, lengths and byte data fail loading without a crash."""
+    for name, offsets in (
+        ('missing count', b''),
+        ('short field record', b'\x01\x00\x00\x00\x00\x01'),
+        ('short data length', b'\x00\x00\x00\x00'),
+        ('short data', _byte_offsets([], b'', data_len=0x7FFFFFFF)),
+    ):
+        # Each failed startup needs its own server and log to distinguish load failure from a crash.
+        env = Env(moduleArgs='UPGRADE_INDEX idx; PREFIX 1 doc', freshEnv=True)
+        skipOnExistingEnv(env)
+        log_path = _write_legacy_spec_rdb(
+            env, _legacy_doc(DOCUMENT_HAS_OFFSET_VECTOR, _module_string(offsets)))
 
-    # Give the server time to fail during the load before RLTest's readiness probe races with it.
-    env.envRunner.startupGraceSecs = 1
-    try:
-        env.start()
-    except Exception as e:
-        env.assertContains('Redis server is dead', str(e))
-    env.assertFalse(env.isUp())
+        # Give the server time to fail before RLTest's readiness probe races with it.
+        env.envRunner.startupGraceSecs = 1
+        try:
+            env.start()
+        except Exception as e:
+            env.assertContains('Redis server is dead', str(e), message=name)
+        env.assertFalse(env.isUp(), message=name)
 
-    with open(log_path) as f:
-        log = f.read()
-    # Redis writes a bug report for both a signal and a failed assertion.
-    env.assertNotContains('REDIS BUG REPORT', log, message=log[-4000:])
-    env.assertContains('truncated byte offsets for doc id 1', log)
+        with open(log_path) as f:
+            log = f.read()
+        # Redis writes a bug report for both a signal and a failed assertion.
+        env.assertNotContains('REDIS BUG REPORT', log, message=f'{name}: {log[-4000:]}')
+        env.assertContains('truncated byte offsets for doc id 1', log, message=name)
+        env.stop()
 
 
 @skip(cluster=True)

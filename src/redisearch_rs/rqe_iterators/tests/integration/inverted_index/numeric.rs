@@ -404,9 +404,15 @@ fn numeric_no_range_tree_resume() {
         .expect_ok();
 }
 
-/// A [`GeoFilter`] with a non-null address so `is_numeric_filter()` returns `false`.
-/// `numericFilters` is null — tests using this stub must not reach code paths
-/// that dereference it.
+fn geo_radius(metres: f64) -> geo::RadiusFilter {
+    let filter = GeoFilter {
+        radius: metres,
+        ..geo_filter_stub()
+    };
+    rqe_iterators::validate_geo_radius(&filter, &mut Default::default()).unwrap()
+}
+
+/// A valid [`GeoFilter`] with no attached numeric ranges.
 pub fn geo_filter_stub() -> GeoFilter {
     GeoFilter {
         fieldIndex: RS_INVALID_FIELD_INDEX,
@@ -469,6 +475,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
     }
@@ -493,6 +500,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
 
@@ -517,6 +525,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
 
@@ -531,12 +540,11 @@ mod from_tree {
 
     #[test]
     fn filtered_when_range_partially_overlaps_filter_bounds() {
-        // Range [1, 15] extends outside the filter [5, 10], so per-record checks are needed.
         let tree = build_tree(&[(1, 1.0), (2, 8.0), (3, 15.0)]);
         let ctx = MockContext::new(0, 0);
         let filter = NumericFilter {
             min: 5.0,
-            max: 10.0,
+            max: 16.0,
             min_inclusive: true,
             max_inclusive: true,
             ..Default::default()
@@ -550,6 +558,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
 
@@ -566,25 +575,17 @@ mod from_tree {
     fn geo_variant_for_geo_filter() {
         let tree = build_tree(&[(1, 1.0)]);
         let ctx = MockContext::new(0, 0);
-        let geo_filter = super::geo_filter_stub();
-        let filter = NumericFilter {
-            geo_filter: &geo_filter as *const _ as *const _,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            min_inclusive: true,
-            max_inclusive: true,
-            ..Default::default()
-        };
+        let filter = passthrough_filter();
         let field_ctx = make_field_ctx();
 
         // SAFETY: `ctx` keeps sctx/spec alive past `iters`; field is Index.
-        // `geo_filter` is stack-allocated and outlives `filter`.
         let iters = unsafe {
             NumericIteratorVariant::from_tree(
                 std::ptr::NonNull::from(&tree),
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                Some(super::geo_radius(1.0)),
             )
         };
 
@@ -611,6 +612,7 @@ mod from_tree {
                 ctx.sctx(),
                 &filter,
                 &field_ctx,
+                None,
             )
         };
 
@@ -643,6 +645,7 @@ mod from_tree {
                 ctx.sctx(),
                 filter,
                 &field_ctx,
+                None,
             )
         };
         assert!(!iters.is_empty());
@@ -689,13 +692,7 @@ mod from_tree {
     }
 }
 
-/// Tests for [`rqe_iterators::NumericIteratorVariant`] variant selection logic.
-///
-/// These tests verify that [`NumericIteratorVariant::new`] selects the correct
-/// concrete reader variant based on the provided filter:
-/// - `None` → [`NumericIteratorVariant::Unfiltered`]
-/// - `Some(f)` where `f.is_numeric_filter()` → [`NumericIteratorVariant::Filtered`]
-/// - `Some(f)` where `!f.is_numeric_filter()` → [`NumericIteratorVariant::Geo`]
+/// Tests for numeric reader selection with and without a filter.
 mod variant {
     use ffi::IndexFlags_Index_StoreNumeric;
     use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
@@ -784,37 +781,6 @@ mod variant {
         assert_eq!(variant.range_max(), 5.0);
         assert_eq!(variant.flags(), IndexFlags_Index_StoreNumeric);
     }
-
-    #[test]
-    /// Non-null `geo_filter` → `Geo` variant; accessors reflect construction parameters.
-    fn variant_geo() {
-        let ctx = MockContext::new(0, 0);
-        let idx = make_index();
-        let geo_filter = super::geo_filter_stub();
-        // A non-null geo_filter pointer makes is_numeric_filter() return false.
-        let filter = NumericFilter {
-            geo_filter: &geo_filter as *const _ as *const _,
-            ..Default::default()
-        };
-        // SAFETY: nothing writes to the index while the iterator lives.
-        let variant = unsafe {
-            NumericIteratorVariant::new(
-                idx.reader(),
-                Some(&filter),
-                make_expiration_checker(&ctx),
-                None,
-                1.0,
-                5.0,
-            )
-        };
-        assert!(
-            matches!(variant, NumericIteratorVariant::Geo(_)),
-            "expected Geo variant for geo filter"
-        );
-        assert_eq!(variant.range_min(), 1.0);
-        assert_eq!(variant.range_max(), 5.0);
-        assert_eq!(variant.flags(), IndexFlags_Index_StoreNumeric);
-    }
 }
 
 /// Suspend/resume coverage for `NumericIteratorVariant` — the `RQEIterator`
@@ -841,11 +807,11 @@ mod variant {
 mod variant_resume {
     use std::ptr::{self, NonNull};
 
-    use ffi::{GeoFilter, IndexFlags_Index_StoreNumeric};
+    use ffi::IndexFlags_Index_StoreNumeric;
     use index_result::RSIndexResult;
     use inverted_index::{DecodedBy, Encoder, InvertedIndex, NumericFilter, RepairContext};
     use numeric_range_tree::{NodeIndex, NumericIndex, NumericIndexReader, NumericRangeTree};
-    use rqe_core::{DocId, RS_INVALID_FIELD_INDEX};
+    use rqe_core::DocId;
     use rqe_iterators::{
         NumericIteratorVariant, RQEIterator, RQESuspendedIterator, RangeSource, ResumeOutcome,
     };
@@ -886,29 +852,11 @@ mod variant_resume {
         }
     }
 
-    /// Encode a WGS-84 point the way the geo indexer does, so `isWithinRadius`
-    /// decodes the stored value back to `(lon, lat)`.
+    /// Encode a WGS-84 point the way the geo indexer does.
     fn geo_score(lon: f64, lat: f64) -> f64 {
         let coords =
             geo::hash::WGS84Coordinates::from_f64(lon, lat).expect("coordinates must be in bounds");
         geo::hash::encode_wgs84(coords, geo::hash::GEO_STEP_MAX).bits as f64
-    }
-
-    /// A [`GeoFilter`] centred on the null island, with a radius that accepts the
-    /// points a fraction of a degree away that the fixtures below use — and
-    /// rejects the deliberate outlier in
-    /// [`geo_moved_after_current_document_deleted`]. Unlike
-    /// [`super::geo_filter_stub`] this one is meant to be *matched against*, not
-    /// just to select the `Geo` arm.
-    fn wide_geo_filter() -> GeoFilter {
-        GeoFilter {
-            fieldIndex: RS_INVALID_FIELD_INDEX,
-            lat: 0.0,
-            lon: 0.0,
-            radius: 1_000_000.0,
-            unitType: ffi::GeoDistance_GEO_DISTANCE_M,
-            numericFilters: ptr::null_mut(),
-        }
     }
 
     /// Remove `doc_id` from `idx` through a GC scan+apply cycle, the same way
@@ -1169,84 +1117,10 @@ mod variant_resume {
     }
 
     #[test]
-    /// `Geo` survives a suspend/resume cycle.
-    ///
-    /// This one deliberately round-trips *before* the first read, so it can run
-    /// under Miri: `FilterGeoReader`'s radius check calls the C `isWithinRadius`,
-    /// which Miri cannot execute. The post-read continuation is covered by
-    /// [`geo_round_trip_after_read`].
-    fn geo_round_trip() {
-        let ctx = MockContext::new(0, 0);
-        let geo_filter = super::geo_filter_stub();
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
-        let idx = make_index(&[(1, 1.0), (3, 3.0)]);
-
-        // SAFETY: nothing writes to the index while the iterator lives.
-        let variant = unsafe {
-            NumericIteratorVariant::new(
-                idx.reader(),
-                Some(&filter),
-                make_expiration_checker(&ctx),
-                None,
-                1.0,
-                5.0,
-            )
-        };
-        assert!(
-            matches!(&variant, NumericIteratorVariant::Geo(_)),
-            "a geo filter must select the Geo arm"
-        );
-
-        let flags = variant.flags();
-        let num_estimated = variant.num_estimated();
-
-        let active = Box::new(variant);
-        let address = ptr::from_ref(&*active).addr();
-
-        let suspended = active.suspend();
-        assert_eq!(ptr::from_ref(&*suspended).addr(), address);
-        // Nothing was read yet, so the position is still the initial one.
-        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), 0);
-        assert_eq!(
-            RQESuspendedIterator::num_estimated(&*suspended),
-            num_estimated
-        );
-        assert_eq!(suspended.range_min(), 1.0);
-        assert_eq!(suspended.range_max(), 5.0);
-        assert_eq!(suspended.flags(), flags);
-
-        let guard = ctx.spec_read();
-        let active = match suspended.resume(&guard).expect("resume failed") {
-            ResumeOutcome::Ok(it) => it,
-            ResumeOutcome::Moved(_) => panic!("an untouched index cannot move the iterator"),
-            ResumeOutcome::Aborted => panic!("an untouched index cannot abort the iterator"),
-        };
-        assert_eq!(ptr::from_ref(&*active).addr(), address);
-        assert!(
-            matches!(&*active, NumericIteratorVariant::Geo(_)),
-            "the resumed value must be the same arm it was suspended from"
-        );
-        assert_eq!(active.flags(), flags);
-    }
-
-    #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "FilterGeoReader's radius check calls the C `isWithinRadius`, which Miri cannot \
-                  execute"
-    )]
     /// A positioned `Geo` iterator resumes onto the same arm and keeps reading
     /// where an uninterrupted run would have.
     fn geo_round_trip_after_read() {
         let ctx = MockContext::new(0, 0);
-        let geo_filter = wide_geo_filter();
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
         let idx = make_index(&[
             (1, geo_score(0.0, 0.0)),
             (3, geo_score(0.1, 0.1)),
@@ -1254,16 +1128,17 @@ mod variant_resume {
         ]);
 
         // SAFETY: nothing writes to the index while the iterator lives.
-        let mut variant = unsafe {
-            NumericIteratorVariant::new(
+        let mut variant = Box::new(unsafe {
+            NumericIteratorVariant::new_geo(
                 idx.reader(),
-                Some(&filter),
+                super::geo_radius(1_000_000.0),
                 make_expiration_checker(&ctx),
                 None,
                 1.0,
                 5.0,
             )
-        };
+        });
+        let address = ptr::from_ref(&*variant).addr();
         assert_eq!(
             variant
                 .read()
@@ -1272,10 +1147,12 @@ mod variant_resume {
                 .doc_id,
             1
         );
-        let last_doc_id = variant.last_doc_id();
-
-        let suspended = Box::new(variant).suspend();
-        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), last_doc_id);
+        let suspended = variant.suspend();
+        assert_eq!(ptr::from_ref(&*suspended).addr(), address);
+        assert_eq!(RQESuspendedIterator::last_doc_id(&*suspended), 1);
+        assert_eq!(RQESuspendedIterator::num_estimated(&*suspended), 3);
+        assert_eq!((suspended.range_min(), suspended.range_max()), (1.0, 5.0));
+        assert_eq!(suspended.flags(), IndexFlags_Index_StoreNumeric);
 
         let guard = ctx.spec_read();
         let mut active = match suspended.resume(&guard).expect("resume failed") {
@@ -1283,7 +1160,9 @@ mod variant_resume {
             ResumeOutcome::Moved(_) => panic!("an untouched index cannot move the iterator"),
             ResumeOutcome::Aborted => panic!("an untouched index cannot abort the iterator"),
         };
+        assert_eq!(ptr::from_ref(&*active).addr(), address);
         assert!(matches!(&*active, NumericIteratorVariant::Geo(_)));
+        assert_eq!(active.flags(), IndexFlags_Index_StoreNumeric);
         assert_eq!(
             active
                 .read()
@@ -1386,24 +1265,16 @@ mod variant_resume {
     }
 
     #[test]
-    /// The `Geo` arm aborts — and deallocates — cleanly. Its payload is the
-    /// largest of the three, since `FilterGeoReader` owns a boxed `GeoFilter` the
-    /// other two readers do not have, so it is the arm a mis-sized deallocation
-    /// or a leaked `Box` would show up on first.
+    /// The `Geo` arm aborts and deallocates cleanly after a tree revision changes.
     fn geo_aborts_after_range_tree_modified() {
         let tree = TreeFixture::new(&[(1, 1.0), (3, 3.0)]);
         let ctx = MockContext::new(0, 0);
-        let geo_filter = super::geo_filter_stub();
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
 
         // SAFETY: `tree.source()` locates the range `tree.reader()` reads.
         let variant = unsafe {
-            NumericIteratorVariant::new(
+            NumericIteratorVariant::new_geo(
                 tree.reader(),
-                Some(&filter),
+                super::geo_radius(1.0),
                 make_expiration_checker(&ctx),
                 Some(tree.source()),
                 1.0,
@@ -1618,11 +1489,6 @@ mod variant_resume {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "FilterGeoReader's radius check calls the C `isWithinRadius`, which Miri \
-                  cannot execute"
-    )]
     /// `Geo` moves over a point outside the radius — the geo twin of
     /// [`filtered_moved_after_current_document_deleted`], and worth its own test
     /// for the same reason: `FilterGeoReader::seek_record` has its own
@@ -1630,11 +1496,6 @@ mod variant_resume {
     /// in place while it runs.
     fn geo_moved_after_current_document_deleted() {
         let ctx = MockContext::new(0, 0);
-        let geo_filter = wide_geo_filter();
-        let filter = NumericFilter {
-            geo_filter: ptr::from_ref(&geo_filter).cast(),
-            ..Default::default()
-        };
         // Doc 5 sits some 3000km from the filter's centre — outside its radius —
         // so the re-seek aimed at the deleted doc 3 has to skip it.
         // Owned by hand: the iterator must keep reading the range while GC
@@ -1649,9 +1510,9 @@ mod variant_resume {
 
         // SAFETY: `tree.source()` locates the range `tree.reader()` reads.
         let mut variant = unsafe {
-            NumericIteratorVariant::new(
+            NumericIteratorVariant::new_geo(
                 tree.reader(),
-                Some(&filter),
+                super::geo_radius(1_000_000.0),
                 make_expiration_checker(&ctx),
                 Some(tree.source()),
                 1.0,

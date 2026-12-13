@@ -26,6 +26,7 @@ use ffi::{IndexFlags, IndexFlags_Index_WideSchema};
 use hidden_string::HiddenString;
 use inverted_index::opaque::InvertedIndex;
 use rqe_core::{DocId, FieldMask};
+use slots_tracker::{SlotRange, SlotRangeArray};
 
 /// Global counter for generating unique index names across tests.
 static INDEX_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -320,6 +321,59 @@ impl TestContext {
         unsafe { (*dmd).ref_count -= 1 };
 
         id
+    }
+
+    /// Remove `doc_id` from the spec's [`DocTable`](ffi::DocTable), but not
+    /// from the inverted indexes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the doc table holds no document `doc_id`.
+    pub fn delete_document(&self, doc_id: DocId) {
+        // SAFETY: `self.spec` is a valid, exclusively-owned `IndexSpec`, so
+        // `&spec.docs` is a valid `DocTable`.
+        let removed =
+            unsafe { ffi::DocTable_DeleteById(ptr::addr_of_mut!((*self.spec).docs), doc_id) };
+        let removed = NonNull::new(removed).expect("the document is in the doc table");
+        // SAFETY: `DocTable_DeleteById` hands over the last reference.
+        unsafe { ffi::DMD_Free(removed.as_ptr()) };
+    }
+
+    /// Add a pending slot deletion for `range`, hiding the documents the
+    /// spec's [`DocTable`](ffi::DocTable) holds in those slots. Documents added
+    /// afterwards stay visible.
+    pub fn add_pending_slot_deletion(&self, range: SlotRange) {
+        /// A [`SlotRangeArray`] with its one flexible-array element.
+        #[repr(C)]
+        struct SingleSlotRangeArray {
+            header: SlotRangeArray,
+            range: SlotRange,
+        }
+
+        let slots = SingleSlotRangeArray {
+            header: SlotRangeArray {
+                num_ranges: 1,
+                ranges: [],
+            },
+            range,
+        };
+        // SAFETY: `self.spec` is a valid, exclusively-owned `IndexSpec`, so
+        // `&spec.docs` is a valid `DocTable`. The call copies `slots`, and the
+        // doc table frees the returned node.
+        unsafe {
+            ffi::DocTable_AddPendingDeletion(
+                ptr::addr_of_mut!((*self.spec).docs),
+                (&raw const slots).cast(),
+            )
+        };
+    }
+
+    /// Whether the spec's [`DocTable`](ffi::DocTable) holds `doc_id` and no
+    /// pending slot deletion hides it.
+    pub fn is_visible(&self, doc_id: DocId) -> bool {
+        // SAFETY: `self.spec` is a valid `IndexSpec`, so `&spec.docs` is a
+        // valid `DocTable`.
+        unsafe { ffi::DocTable_IsVisible(ptr::addr_of!((*self.spec).docs), doc_id) }
     }
 
     /// Create a new [`TestContext`] with a numeric inverted index having the given records.
