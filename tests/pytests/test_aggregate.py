@@ -1882,6 +1882,23 @@ def testeAggregateBadApplyFunction(env):
         .contains("Unknown function name 'unexisting_function'")
 
 
+def testAggregateManyReplyFields(env):
+    """Tests that FT.AGGREGATE replies with every field of a row that has many
+    APPLY fields, in order."""
+    n_fields = 200
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    conn = getConnectionByEnv(env)
+    conn.execute_command('HSET', 'doc:1', 't', 'x')
+
+    apply_args = []
+    expected_row = []
+    for i in range(n_fields):
+        apply_args += ['APPLY', str(i), 'AS', f'f{i}']
+        expected_row += [f'f{i}', str(i)]
+
+    res = env.cmd('FT.AGGREGATE', 'idx', '*', *apply_args)
+    env.assertEqual(res, [1, expected_row])
+
 def testWithoutCountWithSortBy(env):
     """Tests that we sort correctly when using WITHOUTCOUNT and SORTBY"""
     env.cmd('FT.CREATE', 'idx', 'SCHEMA',
