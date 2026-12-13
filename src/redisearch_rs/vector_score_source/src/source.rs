@@ -265,21 +265,24 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
-    /// Returns the estimated size of the next batch.
+    /// Returns the size to request for the next batch, capped at the index
+    /// size and never below 1.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
-        if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {
-            return fixed;
-        }
-        let index_size = self.index_size();
-        // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
-        // the ratio in floating point first to keep the product from overflowing
-        // `usize` before the divide brings it back down.
-        let child_est = self.child_num_estimated.max(1);
-        let estimate = self.k_remaining as f64 * (index_size as f64 / child_est as f64);
-        // Saturating cast clamps an oversized estimate into `usize`; `+ 1`
-        // guarantees a non-zero size.
-        let estimate = (estimate as usize).saturating_add(1);
-        NonZeroUsize::new(estimate).unwrap()
+        let requested = if self.fixed_batch_size != 0 {
+            self.fixed_batch_size
+        } else {
+            // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
+            // the ratio in floating point first to keep the product from overflowing
+            // `usize` before the divide brings it back down.
+            let child_est = self.child_num_estimated.max(1);
+            let estimate = self.k_remaining as f64 * (self.index_size() as f64 / child_est as f64);
+            // Saturating cast clamps an oversized estimate into `usize`.
+            (estimate as usize).saturating_add(1)
+        };
+        // An index cannot return more than it holds, and a backend may reserve
+        // result memory for the full requested size up front. The floor keeps
+        // the size non-zero for an empty index.
+        NonZeroUsize::new(requested.min(self.index_size())).unwrap_or(NonZeroUsize::MIN)
     }
 }
 
@@ -881,7 +884,7 @@ mod tests {
     }
 
     /// A pinned `BATCH_SIZE` overrides the dynamic estimate: every batch
-    /// requests exactly that size, whatever the child estimate does, and the
+    /// requests exactly that size (up to the index size), whatever the child estimate does, and the
     /// profile metrics report it at the first iteration.
     #[test]
     #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
@@ -903,6 +906,45 @@ mod tests {
             (source.max_batch_size, source.max_batch_iteration),
             (7, 0),
             "a constant size is its own maximum, recorded at the first iteration"
+        );
+    }
+
+    /// Both a pinned `BATCH_SIZE` and the dynamic estimate are bounded by the
+    /// index size, while sizes within it are left untouched.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_is_bounded_by_index_size() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        assert_eq!(source.index_size(), 20);
+
+        source.fixed_batch_size = 1_000_000;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 20;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 7;
+        assert_eq!(source.compute_next_batch_size().get(), 7);
+
+        // A tiny filter estimate drives the dynamic size far above the index size.
+        source.fixed_batch_size = 0;
+        source.k_remaining = 1_000_000;
+        source.child_num_estimated = 1;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+    }
+
+    /// The floor on the batch size keeps it non-zero for an empty index, e.g.
+    /// one emptied between cursor reads.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_floor_on_empty_index() {
+        let index = TestIndex::flat(0, 1);
+        let mut source = flat_source(&index, 3, 0);
+        source.fixed_batch_size = 1_000_000;
+
+        assert_eq!(
+            source.compute_next_batch_size().get(),
+            1,
+            "an empty index still requests a non-zero batch"
         );
     }
 
