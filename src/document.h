@@ -108,15 +108,6 @@ typedef struct Document {
 } Document;
 
 /**
- * Document should decrement the reference count to the contained strings. Used
- * when the user does not want to retain his own reference to them. It effectively
- * "steals" a reference.
- *
- * This only applies to _values_; not keys. Used internally by the C API
- */
-#define DOCUMENT_F_OWNREFS 0x01
-
-/**
  * Indicates that the document owns a reference to the field contents,
  * the language string, and the payload.
  *
@@ -208,11 +199,6 @@ void Document_Init(Document *doc, RedisModuleString *docKey, double score, RSLan
  * Make the document the owner of the strings it contains
  */
 void Document_MakeStringsOwner(Document *doc);
-
-/**
- * Make the document object steal references to the document's strings.
- */
-void Document_MakeRefOwner(Document *doc);
 
 /**
  * Clear the document of its fields. This does not free the document
