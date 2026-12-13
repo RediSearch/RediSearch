@@ -509,7 +509,10 @@ class BufferedDiskQuery {
     processing.isProfile = profiled;
     processor = RPQueryIterator_New(&iterator.base, slots, __atomic_load_n(&key_space_version, __ATOMIC_RELAXED), &sctx, profiled, false, false);
     QITR_PushRP(&processing, processor);
-    RPQueryIterator_ConfigureAsyncIO(processor, countOnly);
+    RPQueryIterator_ConfigureAsyncIO(processor);
+    if (countOnly) {
+      RPQueryIterator_EnableResidentCount(processor);
+    }
   }
 
   void mergeHybrid() {
