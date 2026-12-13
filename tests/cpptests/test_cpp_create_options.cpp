@@ -87,8 +87,8 @@ TEST_F(CreateOptionsTest, FlexDocTablePlacement) {
 
   ASSERT_EQ(REDISMODULE_OK, parse({"DOCTABLE", "DISK", "SCHEMA"}, true));
   EXPECT_EQ(INDEX_DEFAULT_FLAGS, options.flags);
-  EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE", "DISK"}));
-  EXPECT_STREQ("SEARCH_QUERY_BAD DOCTABLE requires a Flex index", QueryError_GetUserError(&error));
+  EXPECT_EQ(REDISMODULE_OK, parse({"DOCTABLE", "DISK"}));
+  EXPECT_STREQ("DOCTABLE", AC_GetStringNC(&cursor, nullptr));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE"}, true));
   EXPECT_STREQ("SEARCH_PARSE_ARGS DOCTABLE requires DISK or RAM_SLIM", QueryError_GetUserError(&error));
   EXPECT_EQ(REDISMODULE_ERR, parse({"DOCTABLE", "RAM"}, true));
