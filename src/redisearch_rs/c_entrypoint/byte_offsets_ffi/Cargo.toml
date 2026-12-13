@@ -1,0 +1,17 @@
+[package]
+name = "byte_offsets_ffi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+byte_offsets.workspace = true
+c_ffi_utils.workspace = true
+cheadergen.workspace = true
+redis-module.workspace = true
+varint.workspace = true
+workspace_hack.workspace = true

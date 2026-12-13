@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import {
   checkPortPlan,
   cTests,
+  FFI_DUTIES,
   describePortPlan,
   headerFunctions,
   type PortPlan,
@@ -62,18 +63,37 @@ const p: Plan<PortPlan> = {
 };
 const vcs = {
   readFileAt: async (_: string, path: string) =>
-    path === 'geo.h' ? 'void Geo_Free(void);' : 'TEST_F(GeoTest, units) { radius(); }',
+    path === 'geo.h'
+      ? 'void Geo_Free(void);'
+      : path === 'offsets.c'
+        ? `int Offsets_Next(void);
+int Acl_Check(int user);
+static int step(void) { return 1; }
+int Offsets_Next(void) {
+  if (Acl_Check(step())) {
+    return 1;
+  }
+  return 0;
+}`
+        : 'TEST_F(GeoTest, units) { radius(); }',
   listFiles: async () => [],
 } as unknown as Vcs;
-const errors = async (field: 'symbols' | 'replacedTests', value: unknown) =>
-  (
-    await checkPortPlan({ ...p, [field]: value } as Plan<PortPlan>, profile.stages, {
-      root: '.',
-      vcs,
-      base: 'base',
-      workspace: 'missing',
-    })
-  ).filter((e) => e.startsWith(field));
+/** The fake plan's stages are `a`, writing the Rust in `a/`, then `b`, the swap in `b/`. */
+const layout = {
+  isPure: (path: string) => !path.startsWith('b/'),
+  isTest: (path: string) => /(^|\/)tests\//.test(path),
+};
+const check = (plan: Plan<PortPlan>, recorded?: Plan<PortPlan>) =>
+  checkPortPlan(plan, profile.stages, {
+    root: '.',
+    vcs,
+    base: 'base',
+    workspace: 'missing',
+    layout,
+    recorded,
+  });
+const errors = async (field: 'symbols' | 'replacedTests' | 'contract', value: unknown) =>
+  (await check({ ...p, [field]: value } as Plan<PortPlan>)).filter((e) => e.startsWith(field));
 
 test('every declared function needs a replacement or an explicit retirement reason', async () => {
   assert.deepEqual(await errors('symbols', [retired]), []);
@@ -89,6 +109,125 @@ test('every declared function needs a replacement or an explicit retirement reas
   assert.deepEqual(await errors('symbols', [{ ...retired, c: 'Unknown' }]), [
     'symbols leaves out Geo_Free',
     'symbols names undeclared Unknown',
+  ]);
+});
+
+test('a module declared by a shared header lists its sources, whose external functions it maps', async () => {
+  const next = { c: 'Offsets_Next', rust: 'offsets::next' };
+  const module = (module: unknown, symbols: PortPlan['symbols'] = [next]) =>
+    check({ ...p, module, symbols } as Plan<PortPlan>).then((e) =>
+      e.filter((e) => /^(module|symbols)/.test(e)),
+    );
+  assert.deepEqual(await module(['offsets.c']), []);
+  // Static helpers and functions only declared, which another module defines, are not its own.
+  for (const c of ['step', 'Acl_Check'])
+    assert.deepEqual(await module(['offsets.c'], [next, { c, rust: 'offsets::other' }]), [
+      `symbols names undeclared ${c}`,
+    ]);
+  // Its own header, when it has one, declares the module's functions.
+  assert.deepEqual(await module(['offsets.c', 'geo.h'], [retired]), []);
+  for (const invalid of [
+    [],
+    ['geo.h'],
+    ['offsets.c', ''],
+    ['offsets.c', 3],
+    { sources: ['offsets.c'], headers: [] },
+    undefined,
+  ])
+    assert.deepEqual(
+      await module(invalid),
+      ['module needs the C files being ported: its sources and any headers of its own'],
+      JSON.stringify(invalid),
+    );
+});
+
+test('contract behavior is tested in the pure crate the Rust stage writes, unless only the ABI shows it', async () => {
+  const pure = { path: 'a/t.txt', name: 'pins', stage: 'a' };
+  const missing = [
+    'contract[0] needs a test cited at a in the pure crate it writes: the pure crate implements ' +
+      `every behavior and the FFI crate may only ${FFI_DUTIES}; set boundary, with the reason, ` +
+      'only when the C ABI alone can observe it',
+  ];
+  for (const tests of [[pure], [{ ...pure, path: 'b/ffi.rs', stage: 'b' }, pure]])
+    assert.deepEqual(
+      await errors('contract', [{ behavior: 'b', tests }]),
+      [],
+      JSON.stringify(tests),
+    );
+  for (const tests of [
+    [{ ...pure, stage: 'b' }],
+    [{ ...pure, path: 'b/ffi.rs' }],
+    // Pure, but another crate than the one the Rust stage writes.
+    [{ ...pure, path: 'c/other.rs' }],
+  ])
+    assert.deepEqual(
+      await errors('contract', [{ behavior: 'b', tests }]),
+      missing,
+      JSON.stringify(tests),
+    );
+  const ffi = [{ path: 'b/ffi.rs', name: 'frees', stage: 'b' }];
+  assert.deepEqual(
+    await errors('contract', [{ behavior: 'b', tests: ffi, boundary: 'C frees the token.' }]),
+    [],
+  );
+  for (const boundary of [' ', null, true])
+    assert.deepEqual(await errors('contract', [{ behavior: 'b', tests: ffi, boundary }]), [
+      'contract[0] boundary needs the reason only the C ABI can observe it',
+    ]);
+});
+
+test('an amendment is held to the pure-crate rule only for the contract items it changes', async () => {
+  const kept = { behavior: 'kept', tests: [{ path: 'b/ffi.rs', name: 'frees', stage: 'b' }] };
+  const recorded = { ...p, contract: [kept] };
+  const contract = (plan: Plan<PortPlan>, before?: Plan<PortPlan>) =>
+    check(plan, before).then((e) => e.filter((x) => x.startsWith('contract')));
+  assert.deepEqual(await contract(recorded, recorded), []);
+  assert.equal((await contract(recorded)).length, 1);
+  // Moving the crate the Rust stage writes re-checks kept items: their tests may be outside it.
+  const pure = { behavior: 'pure', tests: [{ path: 'a/t.txt', name: 'pins', stage: 'a' }] };
+  const before = { ...p, contract: [pure] };
+  const moved = { ...before, stages: { ...p.stages, a: { ...p.stages.a, paths: ['a/new/'] } } };
+  assert.deepEqual(await contract(moved, before), [
+    'contract[0] needs a test cited at a in the pure crate it writes: the pure crate implements ' +
+      `every behavior and the FFI crate may only ${FFI_DUTIES}; set boundary, with the reason, ` +
+      'only when the C ABI alone can observe it',
+  ]);
+  const changed = { ...kept, behavior: 'changed' };
+  assert.deepEqual(
+    (await contract({ ...p, contract: [kept, changed] }, recorded)).map((e) => e.split(':')[0]),
+    ['contract[1] needs a test cited at a in the pure crate it writes'],
+  );
+});
+
+test('the swap may list only the tests of the pure crate the Rust stage writes', async () => {
+  const swapPaths = (paths: string[]) => ({
+    ...p,
+    replacedTests: [],
+    stages: { ...p.stages, b: { ...p.stages.b, paths } },
+  });
+  const misplaced = (plan: Plan<PortPlan>, recorded?: Plan<PortPlan>) =>
+    check(plan, recorded).then((e) => e.filter((x) => x.startsWith('b paths')));
+  assert.deepEqual(await misplaced(swapPaths(['b/', 'a/tests/'])), []);
+  assert.deepEqual(await misplaced(swapPaths(['b/', 'a/src/', 'a/'])), [
+    'b paths include a/src/, in the pure crate a/ that a writes: the b may change only its tests and benches; change the rest in a',
+    'b paths include a/, in the pure crate a/ that a writes: the b may change only its tests and benches; change the rest in a',
+  ]);
+  // A plan recorded before the rule keeps its swap paths until an amendment changes them.
+  const recorded = swapPaths(['b/', 'a/']);
+  assert.deepEqual(await misplaced(recorded, recorded), []);
+  assert.equal((await misplaced(swapPaths(['b/', 'a/', 'c/']), recorded)).length, 1);
+  // A Rust stage listing parts of a Cargo crate still writes the whole crate.
+  const split = {
+    ...p,
+    replacedTests: [],
+    contract: [{ behavior: 'b', tests: [{ path: 'a/tests/t.rs', name: 'pins', stage: 'a' }] }],
+    stages: {
+      a: { ...p.stages.a, paths: ['a/src/', 'a/tests/'] },
+      b: { ...p.stages.b, paths: ['b/', 'a/tests/', 'a/src/'] },
+    },
+  };
+  assert.deepEqual(await misplaced(split), [
+    'b paths include a/src/, in the pure crate a/ that a writes: the b may change only its tests and benches; change the rest in a',
   ]);
 });
 

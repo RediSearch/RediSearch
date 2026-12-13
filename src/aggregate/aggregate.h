@@ -186,6 +186,11 @@ typedef struct AREQ {
   // Finalized by AREQ_Compile and retained across cursor reads.
   bool internalRespSchema;
 
+  // Selected per dispatch for FAIL workers. The worker encodes the reply
+  // with no reply callback, the blocked-client timer owns the deadline, and the cycle end
+  // finalizes the pending cursor.
+  bool encodeReplyInBackground;
+
   /** Profile variables */
   ProfileClocks profileClocks;
 
@@ -446,7 +451,9 @@ int AREQ_StartCursor(AREQ *r, RedisModule_Reply *reply, StrongRef spec_ref, Quer
  * the idle list, or free it when `free_it`. Inside a blocked-client cycle the
  * disposition is only recorded and executed by QueryRequest_EndCycle on the
  * main thread, so the cursor stays unreachable to other clients until the
- * cycle fully ended. Outside a cycle it executes immediately. */
+ * cycle fully ended. Outside a cycle it executes immediately.
+ * A background FAIL cycle that timed out frees the cursor whatever was recorded
+ * here; see CursorInfo. */
 void AREQ_CursorEndOfCycle(AREQ *req, struct Cursor *cursor, bool free_it);
 
 int RSCursorReadCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);

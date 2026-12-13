@@ -74,6 +74,19 @@ config_accessors! {
     /// configuration, which the module tracks through the config-change event rather than
     /// through `FT.CONFIG`.
     hide_user_data_from_log() -> bool = hideUserDataFromLog;
+
+    /// The shortest normalized term, in bytes, that gets a phonetic expansion when indexed
+    /// (`MIN_PHONETIC_TERM_LEN`).
+    min_phonetic_term_len() -> usize = minPhoneticTermLen;
+}
+
+/// The shortest normalized term, in bytes, that gets a stem expansion when indexed
+/// (`MINSTEMLEN`).
+#[inline]
+pub fn min_stem_length() -> u32 {
+    // SAFETY: see this module's *Safety of these reads*. The field is nested, which the
+    // accessor macro does not express, but it is a `Copy` integer read out by value.
+    unsafe { ffi::RSGlobalConfig.iteratorsConfigParams.minStemLength }
 }
 
 /// The name of the configured default scorer (`DEFAULT_SCORER`), or [`None`] when unset.

@@ -26,6 +26,7 @@ use ffi::{IndexFlags, IndexFlags_Index_WideSchema};
 use hidden_string::HiddenString;
 use inverted_index::opaque::InvertedIndex;
 use rqe_core::{DocId, FieldMask};
+use slots_tracker::{SlotRange, SlotRangeArray};
 
 /// Global counter for generating unique index names across tests.
 static INDEX_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -234,7 +235,7 @@ impl TestContext {
     /// The `QueryEvalCtx` is lazily allocated on the first call and freed when
     /// the [`TestContext`] is dropped. Besides the real `sctx` and `docTable`,
     /// every pointer field that the `QueryEvalContext::new` safety contract
-    /// requires to be non-null (`opts`, `status`, `metricRequestsP`, `config`)
+    /// requires to be non-null (`opts`, `status`, `yieldRequestsP`, `config`)
     /// is backed by a valid, owned allocation, so the returned context is sound
     /// to wrap even for evaluation paths that read those fields.
     pub fn qctx(&self) -> ptr::NonNull<ffi::QueryEvalCtx> {
@@ -254,11 +255,11 @@ impl TestContext {
                 assert!(!opts.is_null(), "allocation failed");
 
                 let status = Box::into_raw(Box::new(QueryError::default()));
-                // A valid pointer to an empty (null) `MetricRequest` list head.
-                // Evaluating a node that yields a metric grows the list in
+                // A valid pointer to an empty (null) `YieldRequest` list head.
+                // Evaluating a node that yields a value grows the list in
                 // place; `QctxAlloc`'s teardown reclaims whatever it left.
-                let metric_requests_p =
-                    Box::into_raw(Box::new(ptr::null_mut::<rlookup::MetricRequest<'static>>()));
+                let yield_requests_p =
+                    Box::into_raw(Box::new(ptr::null_mut::<rlookup::YieldRequest<'static>>()));
                 let config = Box::into_raw(Box::new(IteratorsConfig::default()));
 
                 // `sctx` and `spec.docs` are real and outlive the
@@ -270,14 +271,14 @@ impl TestContext {
                 (*qctx).status = status
                     .cast::<query_error::opaque::OpaqueQueryError>()
                     .cast::<ffi::QueryError>();
-                (*qctx).metricRequestsP = metric_requests_p.cast();
+                (*qctx).yieldRequestsP = yield_requests_p.cast();
                 (*qctx).config = config.cast();
 
                 QctxAlloc {
                     qctx,
                     opts,
                     status,
-                    metric_requests_p,
+                    yield_requests_p,
                     config,
                 }
             }
@@ -320,6 +321,59 @@ impl TestContext {
         unsafe { (*dmd).ref_count -= 1 };
 
         id
+    }
+
+    /// Remove `doc_id` from the spec's [`DocTable`](ffi::DocTable), but not
+    /// from the inverted indexes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the doc table holds no document `doc_id`.
+    pub fn delete_document(&self, doc_id: DocId) {
+        // SAFETY: `self.spec` is a valid, exclusively-owned `IndexSpec`, so
+        // `&spec.docs` is a valid `DocTable`.
+        let removed =
+            unsafe { ffi::DocTable_DeleteById(ptr::addr_of_mut!((*self.spec).docs), doc_id) };
+        let removed = NonNull::new(removed).expect("the document is in the doc table");
+        // SAFETY: `DocTable_DeleteById` hands over the last reference.
+        unsafe { ffi::DMD_Free(removed.as_ptr()) };
+    }
+
+    /// Add a pending slot deletion for `range`, hiding the documents the
+    /// spec's [`DocTable`](ffi::DocTable) holds in those slots. Documents added
+    /// afterwards stay visible.
+    pub fn add_pending_slot_deletion(&self, range: SlotRange) {
+        /// A [`SlotRangeArray`] with its one flexible-array element.
+        #[repr(C)]
+        struct SingleSlotRangeArray {
+            header: SlotRangeArray,
+            range: SlotRange,
+        }
+
+        let slots = SingleSlotRangeArray {
+            header: SlotRangeArray {
+                num_ranges: 1,
+                ranges: [],
+            },
+            range,
+        };
+        // SAFETY: `self.spec` is a valid, exclusively-owned `IndexSpec`, so
+        // `&spec.docs` is a valid `DocTable`. The call copies `slots`, and the
+        // doc table frees the returned node.
+        unsafe {
+            ffi::DocTable_AddPendingDeletion(
+                ptr::addr_of_mut!((*self.spec).docs),
+                (&raw const slots).cast(),
+            )
+        };
+    }
+
+    /// Whether the spec's [`DocTable`](ffi::DocTable) holds `doc_id` and no
+    /// pending slot deletion hides it.
+    pub fn is_visible(&self, doc_id: DocId) -> bool {
+        // SAFETY: `self.spec` is a valid `IndexSpec`, so `&spec.docs` is a
+        // valid `DocTable`.
+        unsafe { ffi::DocTable_IsVisible(ptr::addr_of!((*self.spec).docs), doc_id) }
     }
 
     /// Create a new [`TestContext`] with a numeric inverted index having the given records.
@@ -1392,13 +1446,13 @@ impl TestContext {
 /// The `QueryEvalContext::new` safety contract requires every pointer field of
 /// the `QueryEvalCtx` to be valid and non-null, so the fields that the
 /// [`TestContext`]'s real `sctx`/`spec` don't already provide (`opts`,
-/// `status`, `metricRequestsP`, `config`) get their own backing allocations
+/// `status`, `yieldRequestsP`, `config`) get their own backing allocations
 /// here. All of them are released when the bundle is dropped.
 struct QctxAlloc {
     qctx: *mut ffi::QueryEvalCtx,
     opts: *mut ffi::RSSearchOptions,
     status: *mut QueryError,
-    metric_requests_p: *mut *mut rlookup::MetricRequest<'static>,
+    yield_requests_p: *mut *mut rlookup::YieldRequest<'static>,
     config: *mut IteratorsConfig,
 }
 
@@ -1411,11 +1465,11 @@ impl Drop for QctxAlloc {
         unsafe {
             drop(Box::from_raw(self.config));
             // The list itself belongs to whatever was evaluated through this
-            // context, not to the allocation above: a node that yields a metric
+            // context, not to the allocation above: a node that yields a value
             // appends an entry, and an iterator that was actually built leaves
             // an owned key handle on it. Both are reclaimed here, as the query
             // AST's teardown does in production.
-            let head = *self.metric_requests_p;
+            let head = *self.yield_requests_p;
             if !head.is_null() {
                 for i in 0..ffi::array_len_func(head.cast()) as usize {
                     let handle = (*head.add(i)).key_handle;
@@ -1425,7 +1479,7 @@ impl Drop for QctxAlloc {
                 }
                 ffi::array_free(head.cast());
             }
-            drop(Box::from_raw(self.metric_requests_p));
+            drop(Box::from_raw(self.yield_requests_p));
             drop(Box::from_raw(self.status));
             dealloc(self.opts.cast(), Layout::new::<ffi::RSSearchOptions>());
             dealloc(self.qctx.cast(), Layout::new::<ffi::QueryEvalCtx>());
