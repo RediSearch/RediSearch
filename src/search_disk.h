@@ -27,6 +27,9 @@ bool SearchDisk_HasAPI();
 __attribute__((weak))
 RedisSearchDiskAPI *SearchDisk_GetAPI();
 
+/// Whether the linked disk backend supports authoritative RAM doc-table rows.
+bool SearchDisk_SupportsResidentDocTable(void);
+
 __attribute__((weak))
 void SearchDisk_SetAPI();
 

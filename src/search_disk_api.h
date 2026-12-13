@@ -241,9 +241,8 @@ typedef struct BasicDiskAPI {
    * @param specId Index incarnation ID used to derive the storage path
    * @param type Document type
    * @param deleteBeforeOpen If true, delete any existing data before opening
-   * @param flags The index's `IndexSpec::flags`, including its requested disk doc-table mode.
-   * Also selects which per-posting data TEXT
-   *              postings store (`Index_StoreTermOffsets`, `Index_StoreFieldFlags`).
+   * @param flags Index flags selecting TEXT posting fields and the doc-table layout.
+   *              A backend must reject a requested storage mode it cannot support.
    * @param fields Borrowed schema declarations, used to open CFs with their final options.
    * @param numFields Number of declarations in fields.
    * @param callbacks Callback table for applying compaction delta updates during GC.

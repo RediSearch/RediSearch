@@ -2033,11 +2033,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   ACArgSpec *argopts = flex ? flex_argopts : non_flex_argopts;
   // The option table overwrites repeated values. Check the persisted mode once at its boundary.
   while ((rc = AC_ParseArgSpec(ac, argopts, &errarg)) == AC_ERR_ENOENT &&
-         AC_AdvanceIfMatch(ac, "DOCTABLE")) {
-    if (!flex) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE requires a Flex index");
-      return REDISMODULE_ERR;
-    }
+         flex && AC_AdvanceIfMatch(ac, "DOCTABLE")) {
     if (hasDocTable) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE may only be specified once");
       return REDISMODULE_ERR;
@@ -2096,6 +2092,11 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
   ArgsCursor *rule_prefixes = &options.prefixes;
   ArgsCursor *acStopwords = &options.stopwords;
   if (rc != REDISMODULE_OK) {
+    goto failure;
+  }
+  if ((spec->flags & Index_DiskDocTableRamSlim) &&
+      (!SearchDisk_IsEnabled() || !SearchDisk_SupportsResidentDocTable())) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE RAM_SLIM requires a compatible Flex backend");
     goto failure;
   }
   if (spec->flags & Index_Temporary) {
@@ -3699,6 +3700,12 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   flags = (IndexFlags)LoadUnsigned_IOError(rdb, goto cleanup_name);
   if (encver < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION) {
     flags &= ~Index_DiskDocTableRamSlim;
+  }
+  if ((flags & Index_DiskDocTableRamSlim) &&
+      (!SearchDisk_IsEnabled() || !SearchDisk_SupportsResidentDocTable())) {
+    QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
+                        "Cannot restore DOCTABLE RAM_SLIM without a compatible Flex backend");
+    goto cleanup_name;
   }
   if (flags & Index_StoreNumeric) {
     QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "Invalid index storage flags");
