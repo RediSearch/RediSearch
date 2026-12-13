@@ -22,10 +22,12 @@ IDs remain usable with `git show`, independently of rename detection in blame.
 
 The import landed on master on 2026-11-16 through
 [PR #12329](https://github.com/RediSearch/RediSearch/pull/12329) as merge commit
-`8f090d5e14ac9a41242814137d3af2271ba73cfe`, with history preserved: VecSim's
-history is the merge's second-parent ancestry, and nothing was squashed or
-rebased. The original VecSim commit is an ancestor of master, so the following
-check succeeds:
+`8f090d5e14ac9a41242814137d3af2271ba73cfe`, with history preserved. Its second
+parent is the import merge `0c749b7958590cabb86d45a83608f974296e7691`, whose
+second parent is VecSim `eefc4e7a0feb608f3e2e50e7e5050d1f44bdec9e`, so VecSim's
+history is second-parent ancestry. Nothing was squashed or rebased. The
+original VecSim commit is an ancestor of master, so the following check
+succeeds:
 
 ```sh
 git merge-base --is-ancestor eefc4e7a0feb608f3e2e50e7e5050d1f44bdec9e origin/master

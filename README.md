@@ -67,7 +67,7 @@ Got questions? Join us in [#redisearch on the Redis Discord](https://discord.gg/
 * Retrieve full documents, selected fields, or only the document IDs
 * Sorting results (for example, by creation date)
 * Geoshape indexing
-* Vector similarity search - KNN, filtered KNN and range query. The VecSim vector similarity library is maintained in this repository under `src/vecsim/` (see [VecSim repository migration](docs/design/vecsim-repository-migration.md))
+* Vector similarity search - KNN, filtered KNN and range query (powered by the VecSim vector similarity library, maintained in this repository under `src/vecsim/`; see [VecSim repository migration](docs/design/vecsim-repository-migration.md))
 
 ## Cluster support
 
