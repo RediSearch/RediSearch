@@ -36,8 +36,9 @@ def calculate_l2_distance_normalized(vec1_bytes, vec2_bytes, data_type):
         return 1.0 / (1.0 + distance)
 
     # Convert bytes back to numpy arrays
-    vec1 = np.frombuffer(vec1_bytes, dtype=data_type.lower())
-    vec2 = np.frombuffer(vec2_bytes, dtype=data_type.lower())
+    # Compute in float64: INT8/UINT8 arithmetic would wrap around.
+    vec1 = np.frombuffer(vec1_bytes, dtype=data_type.lower()).astype(np.float64)
+    vec2 = np.frombuffer(vec2_bytes, dtype=data_type.lower()).astype(np.float64)
 
     return VectorNorm_L2(np.linalg.norm(vec1 - vec2)**2)
 
@@ -47,8 +48,9 @@ def calculate_cosine_distance_normalized(vec1_bytes, vec2_bytes, data_type):
         return (1.0 + (1.0 - cosine_distance)) / 2.0
 
     # Convert bytes back to numpy arrays
-    vec1 = np.frombuffer(vec1_bytes, dtype=data_type.lower())
-    vec2 = np.frombuffer(vec2_bytes, dtype=data_type.lower())
+    # Compute in float64: INT8/UINT8 arithmetic would wrap around.
+    vec1 = np.frombuffer(vec1_bytes, dtype=data_type.lower()).astype(np.float64)
+    vec2 = np.frombuffer(vec2_bytes, dtype=data_type.lower()).astype(np.float64)
 
     return VectorNorm_Cosine(scipy.spatial.distance.cosine(vec1, vec2))
 
@@ -58,8 +60,9 @@ def calculate_ip_distance_normalized(vec1_bytes, vec2_bytes, data_type):
         return (1.0 + dot_product) / 2.0
 
     # Convert bytes back to numpy arrays
-    vec1 = np.frombuffer(vec1_bytes, dtype=data_type.lower())
-    vec2 = np.frombuffer(vec2_bytes, dtype=data_type.lower())
+    # Compute in float64: INT8/UINT8 arithmetic would wrap around.
+    vec1 = np.frombuffer(vec1_bytes, dtype=data_type.lower()).astype(np.float64)
+    vec2 = np.frombuffer(vec2_bytes, dtype=data_type.lower()).astype(np.float64)
 
     # IP distance is 1 - dot_product
     return VectorNorm_IP(1.0 - np.dot(vec1, vec2))
@@ -125,7 +128,9 @@ class TestHybridVectorNormalizer:
         """Generalized test scenario for any algorithm, data type, and metric combination"""
         env = Env()
         test_data = self.setup_index(env, algorithm, data_type, metric, index_command)
-        query_vector = np.array([0.5, 0.5], dtype=data_type.lower()).tobytes()
+        # Integer types would truncate 0.5 to a zero vector, which COSINE rejects as a query.
+        query_values = [1, 1] if data_type in ('INT8', 'UINT8') else [0.5, 0.5]
+        query_vector = np.array(query_values, dtype=data_type.lower()).tobytes()
 
         for vector_query in [['KNN', '2', 'K', '10'], ['RANGE', '2', 'RADIUS', '10']]:
             response = env.cmd('FT.HYBRID', 'idx', 'SEARCH', 'green', 'VSIM', '@embedding', '$BLOB',
