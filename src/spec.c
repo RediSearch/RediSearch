@@ -2067,6 +2067,10 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
       return REDISMODULE_ERR;
     }
   }
+  // This benchmark build defaults newly created Flex indexes to RAM_SLIM.
+  if (flex && !hasDocTable && supportsResidentDocTable()) {
+    options->flags |= Index_DiskDocTableRamSlim;
+  }
   if ((options->flags & Index_WideSchema) && !(options->flags & Index_StoreFieldFlags)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         SPEC_SCHEMA_EXPANDABLE_STR " cannot be used with " SPEC_NOFIELDS_STR);
