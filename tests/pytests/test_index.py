@@ -393,3 +393,174 @@ def test_restored_index_names_keep_interior_nul(env: Env):
     # A primary's FT.DROPINDEX replicates as this; it replies OK even when nothing is found.
     env.expect(f'{prefix}._DROPINDEXIFX', names[1]).ok()
     env.expect('FT._LIST').equal([])
+
+# Names a client can no longer create as an index name or alias (MOD-17580), grouped by the
+# rule they break, and names around them that stay accepted.
+BLANK_NAMES = ['', ' ', '   ']
+CONTROL_CHAR_NAMES = ['idx\r\ntail', 'a\tb', '\x1b[31m', 'x\x7f', '\x01', '\x1f', '\n', ' \t ']
+ACCEPTED_NAMES = [' idx', 'idx ', 'my idx', 'índice', '索引', b'\xff\xfe']
+BLANK_RULE = 'must not be empty or contain only spaces'
+CONTROL_CHAR_RULE = 'must not contain control characters'
+# The error code that prefixes each of these errors.
+PARSE_ARGS = 'SEARCH_PARSE_ARGS'
+REJECTED_NAMES = [(name, BLANK_RULE) for name in BLANK_NAMES] + \
+                 [(name, CONTROL_CHAR_RULE) for name in CONTROL_CHAR_NAMES]
+
+def test_index_names_reject_blank_and_control_chars(env: Env):
+    """
+    FT.CREATE refuses an index name that is empty, made only of spaces, or holds
+    an ASCII control byte (0x01-0x1F or 0x7F), with an error that names the
+    broken rule, and no shard creates the index.
+    """
+    for name, rule in REJECTED_NAMES:
+        env.expect('FT.CREATE', name, 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA', 't', 'TEXT') \
+            .error().equal(f'{PARSE_ARGS} Index name {rule}')
+    # A NUL byte is still reported as such, even next to a control byte.
+    env.expect('FT.CREATE', 'a\x01\x00', 'SCHEMA', 't', 'TEXT').error() \
+        .equal(f'{PARSE_ARGS} Index name must not contain NUL bytes')
+    for shard_list in run_command_on_all_shards(env, 'FT._LIST'):
+        env.assertEqual(shard_list, [])
+
+def test_aliases_reject_blank_and_control_chars(env: Env):
+    """
+    FT.ALIASADD and FT.ALIASUPDATE refuse an alias that is empty, made only of
+    spaces, or holds an ASCII control byte, before looking up the target, and
+    leave every alias where it was.
+    """
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.CREATE', 'idx2', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'al', 'idx2').ok()
+    for name, rule in REJECTED_NAMES:
+        env.expect('FT.ALIASADD', name, 'idx').error().equal(f'{PARSE_ARGS} Alias {rule}')
+        env.expect('FT.ALIASUPDATE', name, 'idx').error().equal(f'{PARSE_ARGS} Alias {rule}')
+    env.expect('FT.ALIASUPDATE', 'a\x01\x00', 'idx').error() \
+        .equal(f'{PARSE_ARGS} Alias must not contain NUL bytes')
+    # The alias is checked before its target is looked up, also on the coordinator, which would
+    # otherwise reply that the target does not exist.
+    for cmd in ('FT.ALIASADD', 'FT.ALIASUPDATE'):
+        env.expect(cmd, '   ', 'no_such_idx').error().equal(f'{PARSE_ARGS} Alias {BLANK_RULE}')
+        # A wrong arity is still reported as such.
+        env.expect(cmd, '   ', 'idx', 'extra').error().contains('wrong number of arguments')
+    # No shard gained an alias, and the existing one did not move.
+    for aliases in run_command_on_all_shards(env, 'FT.ALIASLIST', 'idx'):
+        env.assertEqual(aliases, [])
+    for aliases in run_command_on_all_shards(env, 'FT.ALIASLIST', 'idx2'):
+        env.assertEqual(aliases, ['al'])
+
+def test_index_names_and_aliases_accept_spaced_and_non_ascii(env: Env):
+    """
+    Names with spaces around or inside other text, UTF-8 names, and bytes 0x80
+    and above that are not valid UTF-8, stay accepted as index names and as
+    aliases.
+    """
+    env.expect('FT.CREATE', 'target', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.CREATE', 'target2', 'SCHEMA', 't', 'TEXT').ok()
+    for name in ACCEPTED_NAMES:
+        env.expect('FT.CREATE', name, 'SCHEMA', 't', 'TEXT').ok()
+        env.expect('FT.SEARCH', name, '*').equal([0])
+        env.expect('FT.DROPINDEX', name).ok()
+        # The same name as an alias, added, moved and removed.
+        env.expect('FT.ALIASADD', name, 'target').ok()
+        env.expect('FT.SEARCH', name, '*').equal([0])
+        env.expect('FT.ALIASUPDATE', name, 'target2').ok()
+        # Raw bytes, since one of the names is not valid UTF-8.
+        for con in env.getOSSMasterNodesConnectionList():
+            aliases = con.execute_command('FT.ALIASLIST', 'target2', NEVER_DECODE=True)
+            expected = name if isinstance(name, bytes) else name.encode()
+            env.assertEqual(aliases, [expected])
+        env.expect('FT.ALIASDEL', name).ok()
+    for shard_list in run_command_on_all_shards(env, 'FT._LIST'):
+        env.assertEqual(sorted(shard_list), ['target', 'target2'])
+
+def _shard_calls(env, command):
+    """How many times the shards ran `command`, as INFO COMMANDSTATS counts it."""
+    total = 0
+    for con in env.getOSSMasterNodesConnectionList():
+        stats = {k.lower(): v for k, v in con.execute_command('INFO', 'COMMANDSTATS').items()}
+        entry = stats.get(f'cmdstat_{command.lower()}', {})
+        total += entry.get('calls', 0) + entry.get('rejected_calls', 0)
+    return total
+
+@skip(cluster=False)
+def test_coordinator_rejects_new_names_before_fanout(env: Env):
+    """
+    In a cluster the coordinator refuses a bad index name or alias itself, so
+    the command never reaches a shard.
+    """
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'al', 'idx').ok()
+    env.expect('FT.ALIASUPDATE', 'al', 'idx').ok()
+    shard_commands = ['_FT.CREATE', '_FT.ALIASADD', '_FT.ALIASUPDATE']
+    before = {cmd: _shard_calls(env, cmd) for cmd in shard_commands}
+    # The accepted commands above reached the shards, so the counts below can tell.
+    for cmd, calls in before.items():
+        env.assertGreater(calls, 0, message=cmd)
+
+    for name, rule in REJECTED_NAMES:
+        env.expect('FT.CREATE', name, 'SCHEMA', 't', 'TEXT').error() \
+            .equal(f'{PARSE_ARGS} Index name {rule}')
+        env.expect('FT.ALIASADD', name, 'idx').error().equal(f'{PARSE_ARGS} Alias {rule}')
+        env.expect('FT.ALIASUPDATE', name, 'idx').error().equal(f'{PARSE_ARGS} Alias {rule}')
+    for cmd, calls in before.items():
+        env.assertEqual(_shard_calls(env, cmd), calls, message=cmd)
+
+@skip(cluster=True)
+def test_restored_blank_and_control_char_names_still_work(env: Env):
+    """
+    Index names and aliases that are blank or hold control bytes can no longer
+    be created by a client, but may still arrive in persisted data. A restored
+    schema and an RDB reload keep them, they answer by their exact name, and an
+    FT.ALIASUPDATE that names such an alias is refused without removing or
+    moving it.
+    """
+    env.cmd('DEBUG', 'MARK-INTERNAL-CLIENT')
+    # Placeholders have the restored names' lengths, so the dumped strings' length prefixes stay
+    # valid.
+    names = [(b'zq1', b'   '), (b'zq2zq', b'id\r\nx')]
+    aliases = [(b'zqa', b'a\tb'), (b'zqbb', b'    ')]
+    payloads = []
+    for i, (placeholder, _) in enumerate(names):
+        env.expect('FT.CREATE', placeholder, 'SCHEMA', 't', 'TEXT').ok()
+        renames = [names[i]]
+        if i == 0:
+            # Both aliases go on the first index.
+            for alias_placeholder, _ in aliases:
+                env.expect('FT.ALIASADD', alias_placeholder, placeholder).ok()
+            renames += aliases
+        dump, encode = env.cmd(debug_cmd(), 'DUMP_SCHEMA', placeholder, NEVER_DECODE=True)
+        for before, after in renames:
+            env.assertEqual(dump.count(before + b'\x00'), 1)
+            dump = dump.replace(before + b'\x00', after + b'\x00')
+        payloads.append((encode, dump))
+        env.expect('FT.DROPINDEX', placeholder).ok()
+
+    for encode, dump in payloads:
+        env.expect('_FT._RESTOREIFNX', 'SCHEMA', encode, dump).ok()
+    first, second = names[0][1], names[1][1]
+    tab_alias, blank_alias = aliases[0][1], aliases[1][1]
+
+    for _ in range(2):
+        # FT._LIST and FT.INFO print the names as simple strings, which escape CR and LF.
+        env.assertEqual(sorted(env.cmd('FT._LIST')), sorted(['   ', 'id\\r\\nx']))
+        env.assertEqual(index_info(env, second)['index_name'], 'id\\r\\nx')
+        env.assertEqual(sorted(env.cmd('FT.ALIASLIST', first)),
+                        sorted([tab_alias.decode(), blank_alias.decode()]))
+        for name in (first, second, tab_alias, blank_alias):
+            env.expect('FT.SEARCH', name, '*').equal([0])
+        # The names also survive an RDB reload.
+        env.expect('DEBUG', 'RELOAD').ok()
+
+    # Refused before the old alias is removed, so both stay on the first index.
+    env.expect('FT.ALIASUPDATE', tab_alias, second).error() \
+        .equal(f'{PARSE_ARGS} Alias {CONTROL_CHAR_RULE}')
+    env.expect('FT.ALIASUPDATE', blank_alias, second).error() \
+        .equal(f'{PARSE_ARGS} Alias {BLANK_RULE}')
+    env.assertEqual(sorted(env.cmd('FT.ALIASLIST', first)),
+                    sorted([tab_alias.decode(), blank_alias.decode()]))
+    env.assertEqual(env.cmd('FT.ALIASLIST', second), [])
+
+    env.expect('FT.ALIASDEL', tab_alias).ok()
+    env.expect('FT.ALIASDEL', blank_alias).ok()
+    env.expect('FT.DROPINDEX', first).ok()
+    env.expect('FT.DROPINDEX', second).ok()
+    env.expect('FT._LIST').equal([])
