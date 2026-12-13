@@ -1516,6 +1516,7 @@ class Float64AdmissionGuard {
  private:
   bool previousGate = RSGlobalConfig.diskFloat64Enabled;
   bool previousSq8 = RSGlobalConfig.diskSq8Enabled;
+  bool previousSq4 = RSGlobalConfig.diskSq4Enabled;
   decltype(RedisModule_GetContextFlags) previousFlags = RedisModule_GetContextFlags;
   decltype(RedisModule_GetClientId) previousClientId = RedisModule_GetClientId;
 };
@@ -1527,6 +1528,7 @@ Float64AdmissionGuard::Float64AdmissionGuard(bool enabled) {
 Float64AdmissionGuard::~Float64AdmissionGuard() {
   RSGlobalConfig.diskFloat64Enabled = previousGate;
   RSGlobalConfig.diskSq8Enabled = previousSq8;
+  RSGlobalConfig.diskSq4Enabled = previousSq4;
   RedisModule_GetContextFlags = previousFlags;
   RedisModule_GetClientId = previousClientId;
 }
@@ -1813,7 +1815,7 @@ TEST_F(IndexTest, testDiskHnswForwardsOptionalSq8TrainingWithoutChangingSchema) 
 namespace {
 // Parses an HNSW vector field with the disk-required parameters plus `extra`; RERANK is disk-only.
 StrongRef ParseSq4Field(const char *type, bool rerank, std::vector<const char *> extra,
-                        QueryError *err) {
+                        QueryError *err, RedisModuleCtx *ctx = nullptr) {
   std::vector<const char *> args = {"ON", "HASH", "SKIPINITIALSCAN", "SCHEMA", "v", "VECTOR",
                                     "HNSW", nullptr, "TYPE", type, "DIM", "4", "DISTANCE_METRIC",
                                     "L2", "M", "16", "EF_CONSTRUCTION", "200", "EF_RUNTIME", "10"};
@@ -1823,7 +1825,7 @@ StrongRef ParseSq4Field(const char *type, bool rerank, std::vector<const char *>
   args.insert(args.end(), extra.begin(), extra.end());
   const std::string count = std::to_string(args.size() - 8);
   args[7] = count.c_str();
-  return IndexSpec_ParseC(nullptr, "idx_sq4", args.data(), args.size(), err);
+  return IndexSpec_ParseC(ctx, "idx_sq4", args.data(), args.size(), err);
 }
 }  // namespace
 
@@ -1901,6 +1903,52 @@ TEST_F(IndexTest, testDiskHnswSq4AdmissionAndTrainingThreshold) {
   EXPECT_STREQ(QueryError_GetUserError(&err),
                "SEARCH_QUERY_BAD COMPRESSION SQ4 is only supported for FLOAT32 vector types");
   QueryError_ClearError(&err);
+}
+
+
+// The SQ4 gate applies to new client requests only; replicas and AOF replay re-run the parser
+// for an index the primary already admitted.
+TEST_F(IndexTest, testDiskSq4AdmissionContexts) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  RSGlobalConfig.diskSq4Enabled = false;
+  static int contextFlags;
+  static unsigned long long clientId;
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return contextFlags; };
+  struct AdmissionCase {
+    bool context;
+    int flags;
+    unsigned long long id;
+    bool clientApi;
+    bool allowed;
+  };
+  const std::vector<AdmissionCase> cases = {
+      {false, 0, 1, true, false},
+      {true, 0, 1, false, false},
+      {true, REDISMODULE_CTX_FLAGS_AOF, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_SLAVE, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_ASYNC_LOADING, 1, true, false},
+      {true, REDISMODULE_CTX_FLAGS_REPLICATED, 1, false, true},
+      {true, 0, UINT64_MAX, true, true},
+  };
+  for (const auto &test : cases) {
+    SCOPED_TRACE(::testing::Message() << test.context << ", " << test.flags << ", " << test.id);
+    contextFlags = test.flags;
+    clientId = test.id;
+    RedisModule_GetClientId = test.clientApi ? +[](RedisModuleCtx *) { return clientId; } : nullptr;
+    QueryError error = QueryError_Default();
+    const StrongRef ref = ParseSq4Field("FLOAT32", true, {"COMPRESSION", "SQ4"}, &error,
+                                        test.context ? RSDummyContext : nullptr);
+    SpecCleanupGuard cleanup(ref);
+    EXPECT_EQ(StrongRef_Get(ref) != nullptr, test.allowed);
+    if (!test.allowed) {
+      ASSERT_TRUE(QueryError_HasError(&error));
+      EXPECT_STREQ(QueryError_GetUserError(&error),
+                   "SEARCH_QUERY_BAD Disk COMPRESSION SQ4 is disabled; enable "
+                   "search-disk-sq4-enabled only after all nodes have upgraded");
+    }
+    QueryError_ClearError(&error);
+  }
 }
 
 TEST_F(IndexTest, testRamHnswRejectsSq4Compression) {

@@ -946,12 +946,6 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
                           "only after all nodes have upgraded");
       return 0;
     }
-    if (hnswParams->quantType == VecSimQuant_SQ4 && !RSGlobalConfig.diskSq4Enabled) {
-      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
-                          "Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
-                          "only after all nodes have upgraded");
-      return 0;
-    }
     if (hnswParams->type != VecSimType_FLOAT32 && hnswParams->type != VecSimType_FLOAT16 &&
         hnswParams->type != VecSimType_FLOAT64) {
       const char *typeName = VecSimType_ToString(hnswParams->type);
@@ -1727,6 +1721,17 @@ static void IndexSpec_TrackIndexMissingField(IndexSpec *sp, const FieldSpec *fs)
   }
 }
 
+// True when `ctx` is a replica applying a primary's command or an AOF replay: both must accept
+// what the primary already admitted, whatever their own admission gates say.
+static bool isReplicatedOrAofContext(RedisModuleCtx *ctx) {
+  if (!ctx) {
+    return false;
+  }
+  const int flags = RedisModule_GetContextFlags(ctx);
+  return (flags & REDISMODULE_CTX_FLAGS_REPLICATED) ||
+         (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)));
+}
+
 static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
                                         QueryError *status) {
   if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
@@ -1739,17 +1744,37 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
     return 1;
   }
 
-  if (ctx) {
-    const int flags = RedisModule_GetContextFlags(ctx);
-    if ((flags & REDISMODULE_CTX_FLAGS_REPLICATED) ||
-        (RedisModule_GetClientId && RedisModule_IsAOFClient(RedisModule_GetClientId(ctx)))) {
-      return 1;
-    }
+  if (isReplicatedOrAofContext(ctx)) {
+    return 1;
   }
 
   QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                       "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
                       "only after all receivers support it");
+  return 0;
+}
+
+// Gates new client requests only: FT.CREATE is re-run on replicas and during AOF replay, which
+// must accept an index the primary already admitted.
+static int validateDiskSq4Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
+                                    QueryError *status) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskSq4Enabled) {
+    return 1;
+  }
+
+  const VecSimParams *primary =
+      fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+  if (primary->algoParams.hnswParams.quantType != VecSimQuant_SQ4) {
+    return 1;
+  }
+
+  if (isReplicatedOrAofContext(ctx)) {
+    return 1;
+  }
+
+  QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                      "Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
+                      "only after all nodes have upgraded");
   return 0;
 }
 
@@ -1817,6 +1842,9 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
     if (isSpecOnDiskForValidation(sp))
     {
       if (!validateDiskFloat64Admission(ctx, fs, status)) {
+        goto reset;
+      }
+      if (!validateDiskSq4Admission(ctx, fs, status)) {
         goto reset;
       }
       if (!validateDiskJsonPath(sp, fs, status)) {
