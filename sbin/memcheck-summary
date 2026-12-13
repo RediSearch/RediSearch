@@ -99,6 +99,8 @@ sanitizer_flow_summary() {
 		echo "${NOCOLOR}"
 		E=1
 	fi
+	# TSAN_OPTIONS sets exitcode=0, so a race only fails the run through this check.
+	tsan_check
 }
 
 #----------------------------------------------------------------------------------------------
