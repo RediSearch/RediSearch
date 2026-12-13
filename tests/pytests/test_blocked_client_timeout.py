@@ -6835,6 +6835,9 @@ class TestShardTimeout:
             env.expect(debug_cmd(), 'SYNC_POINT', 'SIGNAL', point).ok()
             t_query.join(timeout=10)
             env.expect('CONFIG', 'SET', ON_TIMEOUT_CONFIG, prev_policy).ok()
+            # The client can finish while the worker is still parked. Let it leave
+            # before the next test re-arms the same reply boundary.
+            _wait_for_background_fail_workers(env)
 
     def _test_fail_timeout_before_store_impl(self, query_args, cmd_name=None):
         self._test_fail_timeout_reply_boundary_impl(query_args, True, cmd_name)

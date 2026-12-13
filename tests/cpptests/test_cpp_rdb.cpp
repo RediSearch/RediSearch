@@ -2233,3 +2233,117 @@ TEST_F(RdbMockTest, DiskTagCountsRestoreSuffixBeforeStorageBinding) {
   EXPECT_EQ(TrieMapIterator_Next(iter, &key, &len, &count), 0);
   TrieMapIterator_Free(iter);
 }
+
+// A HiddenString whose buffer holds one more non-NUL byte past its length, so that saving it (which
+// writes length + 1 bytes) produces the unterminated string a malformed RDB can carry.
+template <size_t N>
+static HiddenString *unterminatedForSave(const char (&bytes)[N]) {
+  // Copies all of bytes, then rewraps that copy one byte shorter.
+  HiddenString *full = NewHiddenString(bytes, N - 1, true);
+  const char *buf = HiddenString_GetUnsafe(full, nullptr);
+  HiddenString_Free(full, false);
+  // The caller frees it with tookOwnership = true, releasing buf.
+  return NewHiddenString(buf, N - 2, false);
+}
+
+// Saves a spec whose name or second alias is unterminated, then expects the load to fail without
+// leaving the spec or the alias it registered before the failure behind.
+static void expectUnterminatedLoadFails(bool unterminatedName) {
+  const char *args[] = {"ON", "HASH", "SCHEMA", "title", "TEXT"};
+  QueryError err = QueryError_Default();
+  StrongRef ref = IndexSpec_ParseC(nullptr, "unterminated_idx", args, std::size(args), &err);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  const size_t specsBefore = Indexes_Count();
+  IndexSpec *spec = (IndexSpec *)StrongRef_Get(ref);
+  HiddenString *first = NewHiddenString("first_alias", strlen("first_alias"), false);
+  HiddenString *second = NewHiddenString("ab", 2, false);
+  ASSERT_EQ(REDISMODULE_OK, IndexAlias_Add(first, ref, 0, &err));
+  ASSERT_EQ(REDISMODULE_OK, IndexAlias_Add(second, ref, 0, &err));
+  if (unterminatedName) {
+    HiddenString_Free(spec->specName, true);
+    spec->specName = unterminatedForSave("idxX");
+  } else {
+    // Same bytes as the registered alias, so unregistering it below still finds it.
+    HiddenString_Free(spec->aliases[1], true);
+    spec->aliases[1] = unterminatedForSave("abX");
+  }
+
+  RedisModuleIO *io = RMCK_CreateRdbIO();
+  std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> ioPtr(io, &RMCK_FreeRdbIO);
+  RMCK_SaveUnsigned(io, 1);
+  IndexSpec_RdbSave(io, spec, 0);
+  ASSERT_EQ(0, RMCK_IsIOError(io));
+  Indexes_RemoveSpecFromGlobals(ref, false);
+  io->read_pos = 0;
+
+  EXPECT_EQ(REDISMODULE_ERR,
+            Indexes_RdbLoad(io, INDEX_CURRENT_VERSION, REDISMODULE_AUX_BEFORE_RDB));
+  EXPECT_EQ(specsBefore, Indexes_Count());
+  EXPECT_EQ(nullptr, IndexAlias_Get(first).rm);
+  EXPECT_EQ(nullptr, IndexAlias_Get(second).rm);
+  HiddenString_Free(first, false);
+  HiddenString_Free(second, false);
+}
+
+// Index names and aliases load with the length they were saved with, minus their terminator. Names
+// created before interior NULs were rejected therefore keep all of their bytes, so two that differ
+// only after the NUL stay distinct, and a name or alias saved without a terminator fails the load.
+TEST_F(RdbMockTest, testRdbLoadUsesSavedNameAndAliasLengths) {
+  static constexpr char names[2][6] = {"idx\0A", "idx\0B"};
+  static constexpr char aliases[2][5] = {"al\0A", "al\0B"};
+  const size_t nameLen = sizeof(names[0]) - 1;
+  const size_t aliasLen = sizeof(aliases[0]) - 1;
+  const char *args[] = {"ON", "HASH", "SCHEMA", "title", "TEXT"};
+
+  // Earlier tests in the same process may leave specs registered.
+  const size_t specsBefore = Indexes_Count();
+  RedisModuleIO *io = RMCK_CreateRdbIO();
+  std::unique_ptr<RedisModuleIO, void (*)(RedisModuleIO *)> ioPtr(io, &RMCK_FreeRdbIO);
+  RMCK_SaveUnsigned(io, std::size(names));
+  for (size_t i = 0; i < std::size(names); i++) {
+    QueryError err = QueryError_Default();
+    StrongRef ref = IndexSpec_ParseC(nullptr, "placeholder", args, std::size(args), &err);
+    ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+    IndexSpec *spec = (IndexSpec *)StrongRef_Get(ref);
+    HiddenString_Free(spec->specName, true);
+    spec->specName = NewHiddenString(names[i], nameLen, true);
+    HiddenString *alias = NewHiddenString(aliases[i], aliasLen, false);
+    ASSERT_EQ(REDISMODULE_OK, IndexAlias_Add(alias, ref, 0, &err))
+        << QueryError_GetUserError(&err);
+    HiddenString_Free(alias, false);
+    IndexSpec_RdbSave(io, spec, 0);
+    ASSERT_EQ(0, RMCK_IsIOError(io));
+    // Unregisters the alias too, so the load below can register it again.
+    Indexes_RemoveSpecFromGlobals(ref, false);
+  }
+  io->read_pos = 0;
+
+  ASSERT_EQ(REDISMODULE_OK, Indexes_RdbLoad(io, INDEX_CURRENT_VERSION, REDISMODULE_AUX_BEFORE_RDB));
+  EXPECT_EQ(0, RMCK_IsIOError(io));
+  ASSERT_EQ(specsBefore + std::size(names), Indexes_Count())
+      << "a spec was not loaded under its full name";
+
+  StrongRef loadedRefs[std::size(names)] = {};
+  for (size_t i = 0; i < std::size(names); i++) {
+    HiddenString *name = NewHiddenString(names[i], nameLen, false);
+    HiddenString *alias = NewHiddenString(aliases[i], aliasLen, false);
+    StrongRef ref = {(RefManager *)dictFetchValue(specDict_g, name)};
+    IndexSpec *spec = (IndexSpec *)StrongRef_Get(ref);
+    ASSERT_NE(nullptr, spec) << "spec " << i << " was not loaded under its full name";
+    size_t loadedLen = 0;
+    const char *loaded = HiddenString_GetUnsafe(spec->specName, &loadedLen);
+    EXPECT_EQ(std::string(names[i], nameLen), std::string(loaded, loadedLen));
+    EXPECT_EQ(ref.rm, IndexAlias_Get(alias).rm) << "alias " << i;
+    HiddenString_Free(name, false);
+    HiddenString_Free(alias, false);
+    loadedRefs[i] = ref;
+  }
+  EXPECT_NE(0, HiddenString_Compare(((IndexSpec *)StrongRef_Get(loadedRefs[0]))->specName,
+                                    ((IndexSpec *)StrongRef_Get(loadedRefs[1]))->specName));
+  for (StrongRef ref : loadedRefs) {
+    Indexes_RemoveSpecFromGlobals(ref, false);
+  }
+
+  expectUnterminatedLoadFails(true);
+  expectUnterminatedLoadFails(false);
+}

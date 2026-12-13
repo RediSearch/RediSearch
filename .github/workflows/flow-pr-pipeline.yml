@@ -11,14 +11,14 @@ name: PR Pipeline (one job-type)
 #
 # The three binaries the flow tests need are produced by three concurrent jobs —
 # the RediSearch module (build), redis-server (build-redis) and the RedisJSON
-# module (build-rejson) — each uploading its own artifact. The unit tests need
-# only the first, so they start as soon as it lands. The VecSim unit tests need
-# none of them (VecSim has its own component build), so they start alongside the
-# builds.
+# module (build-rejson) — each uploading its own artifact. The C/C++ unit tests
+# need only the first, so they start as soon as it lands. The Rust tests and the
+# VecSim unit tests need none of them (each compiles what it needs itself), so
+# they start alongside the builds.
 #
 # MIRI is NOT part of this pipeline. It's dispatched as its own top-level job
-# (task-rust-standalone-tests.yml) from event-pull_request.yml because it can't share the
-# nextest archive and would otherwise gate the other test jobs.
+# (task-rust-standalone-tests.yml) from event-pull_request.yml so it doesn't
+# gate the other test jobs.
 
 on:
   workflow_call:
@@ -55,7 +55,7 @@ on:
         default: ''
       skip-unit-tests:
         description: >-
-          Skip test-unit and test-vecsim-unit. Set by the caller when it already knows the change set can't
+          Skip test-unit, test-rust and test-vecsim-unit. Set by the caller when it already knows the change set can't
           affect it (e.g. only Python flow test files changed).
         type: boolean
         default: false
@@ -217,6 +217,34 @@ jobs:
       image: ${{ needs.build-image.outputs.image }}
       image-built: ${{ needs.build-image.outputs.succeeded }}
 
+  test-rust:
+    name: ${{ inputs.job-type }} (Rust)
+    needs: [get-config, build-image]
+    # Compiles its own test binaries, so it starts alongside the module build
+    # instead of after it. Same build-image guard as `build` above.
+    if: ${{ !inputs.skip-unit-tests && !cancelled() && needs.get-config.result == 'success' && (needs.build-image.result == 'success' || needs.build-image.result == 'skipped') }}
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+      actions: write
+    uses: ./.github/workflows/task-test-rust.yml
+    secrets: inherit
+    with:
+      platform: ${{ inputs.platform }}
+      architecture: ${{ inputs.architecture }}
+      coverage: ${{ inputs.job-type == 'coverage' }}
+      san: ${{ inputs.job-type == 'sanitize' && 'address' || '' }}
+      test-timeout: ${{ inputs.test-timeout }}
+      name: ${{ needs.get-config.outputs.name }}
+      container: ${{ needs.get-config.outputs.container }}
+      env: ${{ needs.get-config.outputs.env }}
+      install-mode: ${{ needs.get-config.outputs.install_mode }}
+      setup-script: ${{ needs.get-config.outputs.setup_script }}
+      post-setup-script: ${{ needs.get-config.outputs.post_setup_script }}
+      image: ${{ needs.build-image.outputs.image }}
+      image-built: ${{ needs.build-image.outputs.succeeded }}
+
   test-vecsim-unit:
     name: ${{ inputs.job-type }} (VecSim Unit)
     needs: [get-config, build-image]
@@ -242,9 +270,19 @@ jobs:
       image-built: ${{ needs.build-image.outputs.succeeded }}
 
   test-flow-standalone:
-    name: ${{ inputs.job-type }} (Standalone)
+    name: ${{ inputs.job-type }} (Standalone${{ strategy.job-total > 1 && format(' {0}/{1}', matrix.shard, strategy.job-total) || '' }})
     needs: [get-config, build-image, build, build-redis, build-rejson]
     if: ${{ !inputs.skip-flow-tests && !cancelled() && needs.build.result == 'success' && needs.build-redis.result == 'success' && needs.build-rejson.result == 'success' && (needs.build-image.result == 'success' || needs.build-image.result == 'skipped') }}
+    # Under ASan the standalone suite takes about twice as long as a
+    # coordinator shard, so sanitize splits it across shards too. Like the
+    # coordinator shards, the split is per test, not per file: tests from one
+    # file can run on different shards. basic-test and coverage stay unsharded;
+    # the coverage shard count feeds codecov.notify.after_n_builds in
+    # .github/codecov.yml.
+    strategy:
+      matrix:
+        shard: ${{ fromJSON(inputs.job-type == 'sanitize' && '[1, 2]' || '[1]') }}
+      fail-fast: false
     permissions:
       contents: read
       packages: write
@@ -258,6 +296,9 @@ jobs:
       redis-ref: ${{ inputs.redis-ref }}
       test-config: ${{ inputs.test-config }}
       test-mode: standalone
+      shard-index: ${{ matrix.shard }}
+      # Derived from the matrix so the total can never drift from the shard list.
+      shard-total: ${{ strategy.job-total }}
       coverage: ${{ inputs.job-type == 'coverage' }}
       san: ${{ inputs.job-type == 'sanitize' && 'address' || '' }}
       rejson-branch: ${{ inputs.rejson-branch }}

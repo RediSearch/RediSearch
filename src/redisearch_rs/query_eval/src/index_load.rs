@@ -90,7 +90,7 @@ pub(crate) fn yield_request_idx(request: YieldRequestId) -> u32 {
 }
 
 /// Whether `node` itself loads a value.
-fn loads(node: &QueryNodeRef) -> bool {
+pub(crate) fn loads(node: &QueryNodeRef) -> bool {
     node.opts().flags.contains(QueryNodeFlags::LoadsValueAs)
 }
 

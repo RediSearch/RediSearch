@@ -19,9 +19,9 @@ HNSWIndex<DataType, DistType>::HNSWIndex(std::ifstream &input, const HNSWParams 
                                          const IndexComponents<DataType, DistType> &components,
                                          HNSWSerializer::EncodingVersion version)
     : VecSimIndexAbstract<DataType, DistType>(abstractInitParams, components),
-      HNSWSerializer(version), epsilon(params->epsilon), graphDataBlocks(this->allocator),
-      elementLocks(this->allocator), idToMetaData(this->allocator),
-      visitedNodesHandlerPool(0, this->allocator) {
+      HNSWSerializer(version), alpha(params->alpha ? params->alpha : HNSW_DEFAULT_ALPHA),
+      epsilon(params->epsilon), graphDataBlocks(this->allocator), elementLocks(this->allocator),
+      idToMetaData(this->allocator), visitedNodesHandlerPool(0, this->allocator) {
 
     this->restoreIndexFields(input);
     this->fieldsValidation();
@@ -46,6 +46,8 @@ HNSWSerializer::EncodingVersion HNSWIndex<DataType, DistType>::getWriteVersion()
     // TQ2/TQ3 state is not serialized. Checked here, before saveIndex opens the file.
     if (vecsim::quantization::GetTurboQuantCodec(this->getIndexCalculator()))
         throw std::runtime_error("TQ2/TQ3 indexes do not support serialization");
+    if (alpha != HNSW_DEFAULT_ALPHA)
+        return HNSWSerializer::EncodingVersion::V6;
     return this->isQuantized ? HNSWSerializer::EncodingVersion::V5
                              : HNSWSerializer::EncodingVersion::V4;
 }
@@ -267,8 +269,10 @@ void HNSWIndex<DataType, DistType>::saveIndexFields(std::ofstream &output) const
                                                // capacity
 
     // V5 fields: scalar quantization support (between factory params and index build params)
-    if (this->quantType != VecSimQuant_NONE) {
+    if (this->isQuantized || alpha != HNSW_DEFAULT_ALPHA) {
         writeBinaryPOD(output, this->quantType);
+    }
+    if (this->quantType != VecSimQuant_NONE) {
         // Write mean vector (dim floats). Empty vector means no mean (zero-mean quantization).
         bool hasMean = !this->serializedMeanVector.empty();
         writeBinaryPOD(output, hasMean);
@@ -276,6 +280,10 @@ void HNSWIndex<DataType, DistType>::saveIndexFields(std::ofstream &output) const
             output.write(reinterpret_cast<const char *>(this->serializedMeanVector.data()),
                          this->dim * sizeof(float));
         }
+    }
+
+    if (alpha != HNSW_DEFAULT_ALPHA) {
+        writeBinaryPOD(output, alpha);
     }
 
     // Save index build parameters

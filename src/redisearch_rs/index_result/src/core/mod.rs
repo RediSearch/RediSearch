@@ -11,6 +11,8 @@ mod proximity;
 
 use std::ptr::{self, NonNull};
 
+pub use proximity::{OffsetIterator, PositionedTerm};
+
 use super::aggregate::RawAggregateResult;
 use super::kind::RSResultKind;
 use super::offsets::{RSOffsetVector, RawOffsetSlice};

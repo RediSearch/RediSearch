@@ -11,6 +11,8 @@ Also load [`docs-guidelines`](../docs-guidelines/SKILL.md).
 
 - Link to each concept's canonical explanation rather than repeating it.
 - Intra-doc link every Rust symbol, including constants; never copy a constant's value into another item's docs. Prefer private-item links to duplication; add `#[allow(rustdoc::private_intra_doc_links)]` where needed.
+- Give every struct field and enum variant a short `///` doc, private ones included. Say what it
+  holds or means, not its type.
 - In a `# Safety` section, link the word `valid` to std's pointer-validity rules: write it as
   `[valid]` and put this reference definition at the end of the doc block —
   ```text

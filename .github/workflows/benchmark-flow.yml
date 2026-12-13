@@ -233,6 +233,13 @@ jobs:
         run: |
           # Unique per concurrent shard, else they'd share one unlocked terraform state.
           SETUP_NAME_SUFIX="${ARCH}-${ALLOWED_SETUPS}-${BENCHMARK_GLOB_FAMILY%%\**}-m${BENCHMARK_RUNNER_GROUP_M_ID}-r${GITHUB_RUN_ID}"
+          if [[ "$ARCH" == x86_64 && "$ALLOWED_SETUPS" == oss-cluster-02-primaries &&
+                "$BENCHMARK_GLOB_FAMILY" == 'search*.yml' &&
+                "$BENCHMARK_RUNNER_GROUP_M_ID/$BENCHMARK_RUNNER_GROUP_TOTAL" == 1/3 ]]; then
+            python3 -u diagnostics/collect.py --run-id "$GITHUB_RUN_ID" --sha "$GITHUB_SHA_RESOLVED" &
+            diagnostic_pid=$!
+            trap 'kill -TERM "$diagnostic_pid" 2>/dev/null || true; wait "$diagnostic_pid" || true' EXIT
+          fi
           redisbench-admin run-remote \
               --module_path "../../$MODULE_PATH" \
               --required-module search \

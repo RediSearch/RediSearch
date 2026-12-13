@@ -21,7 +21,7 @@ use ffi::{
     VecSearchMode, VecSearchMode_HYBRID_BATCHES, VecSimIndex, VecSimQueryParams,
 };
 use index_result::RSIndexResult;
-use rlookup::{KeyHandleSlot, RLookupKey};
+use rlookup::{KeyHandleSlot, RLookupKey, RLookupKeyHandle};
 use rqe_core::DocId;
 use rqe_iterators::{ExpirationChecker, RQEIteratorError};
 use top_k::{BatchStrategy, ScoreSource, ScoredResult};
@@ -123,19 +123,15 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     max_doc_id: DocId,
 
     /// Score key for this iterator's yielded value. The yielded values loader writes
-    /// through the address returned by [`interop::own_key_ref`]. Boxed so that
-    /// address stays stable across iterator moves (e.g. the rebox performed
+    /// through the address returned by [`key_mut_ref`](Self::key_mut_ref). Boxed so
+    /// that address stays stable across iterator moves (e.g. the rebox performed
     /// during `FT.PROFILE`), keeping the key handle valid. Holds a null pointer
     /// until the loader sets it.
-    ///
-    /// [`interop::own_key_ref`]: crate::interop::own_key_ref
-    pub own_key: Box<*mut RLookupKey<'index>>,
+    own_key: Box<*mut RLookupKey<'index>>,
     /// Back-reference to the handle that points to [`own_key`](Self::own_key),
     /// so dropping this source, or replacing the handle, marks the key slot
-    /// dead. Empty until [`interop::set_key_handle`] installs one.
-    ///
-    /// [`interop::set_key_handle`]: crate::interop::set_key_handle
-    pub key_handle: KeyHandleSlot<'index>,
+    /// dead. Empty until [`set_handle`](Self::set_handle) installs one.
+    key_handle: KeyHandleSlot<'index>,
 }
 
 // SAFETY: VectorScoreSource is used from a single thread (the query execution
@@ -216,6 +212,32 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     pub fn with_max_doc_id(mut self, max_doc_id: DocId) -> Self {
         self.max_doc_id = max_doc_id;
         self
+    }
+
+    /// Return the slot holding this source's vector-score [`RLookupKey`],
+    /// initially null. Its address survives moves of the source.
+    pub fn key_mut_ref(&mut self) -> &mut *mut RLookupKey<'index> {
+        &mut self.own_key
+    }
+
+    /// Attach the [`RLookupKeyHandle`] tracking the
+    /// [`key_mut_ref`](Self::key_mut_ref) slot, invalidating any different
+    /// previously attached handle. [`None`] detaches it.
+    ///
+    /// # Safety
+    ///
+    /// 1. `key_handle` is [`None`], or points to an initialized [`RLookupKeyHandle`]
+    ///    that remains alive until this source is dropped or the handle is
+    ///    replaced.
+    /// 2. The `is_valid` field of the previously attached handle, if it differs
+    ///    from `key_handle`, must be writable exclusively during this call.
+    /// 3. The `is_valid` field of `key_handle` must be writable exclusively whenever
+    ///    this source invalidates it: when the source is dropped or the handle
+    ///    is replaced.
+    pub unsafe fn set_handle(&mut self, key_handle: Option<NonNull<RLookupKeyHandle<'index>>>) {
+        // SAFETY: (1), (2) and (3) are [`KeyHandleSlot::set`]'s (1), (2) and (3) for
+        // the slot this source owns.
+        unsafe { self.key_handle.set(key_handle) };
     }
 
     /// Return the request-owned timeout as the opaque context expected by VecSim.
