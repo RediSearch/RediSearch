@@ -671,6 +671,9 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         if !self.heap.is_full() && self.source.collects_unscored_on_shortfall() {
             self.collect_unscored()?;
         }
+        // Reached only on a clean exit (EOF or `Stop`); a stopped collection
+        // propagates earlier. See `ScoreSource::check_memory_now`.
+        self.source.check_memory_now()?;
         self.finalize_collection();
         Ok(())
     }
@@ -1355,6 +1358,9 @@ fn intersect_batch_with_child<'index, C: RQEIterator<'index>, O: ScoreOrdering>(
     loop {
         match batch_doc.cmp(&child_doc) {
             Ordering::Equal => {
+                // Each retained entry holds a captured child record, so memory
+                // grows with the intersection; see `ScoreSource::check_memory`.
+                source.check_memory()?;
                 // Capture the matching child data only if the heap retains it,
                 // before advancing past it, so the yield phase can return it
                 // without re-reading the child. A discarded match skips the copy.
