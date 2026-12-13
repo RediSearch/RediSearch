@@ -210,6 +210,13 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
 
 #define INDEX_CURRENT_VERSION 33
 #define INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION 33
+
+static inline IndexFlags IndexSpec_NormalizeDocTableMode(IndexFlags flags, int version) {
+  return version < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION
+      ? (IndexFlags)(flags & ~Index_DiskDocTableRamSlim)
+      : flags;
+}
+
 #define INDEX_VECTOR_ALPHA_VERSION 32
 #define INDEX_SPARSE_VECTOR_VERSION 31
 #define INDEX_SST_TAG_VALUES_VERSION 30

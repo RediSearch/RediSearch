@@ -1300,3 +1300,10 @@ def test_ram_float64_ignores_disk_admission(env):
     env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
     env.expect('FT.CREATE', 'ram_fp64', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6',
                'TYPE', 'FLOAT64', 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
+
+
+@with_simulate_in_flex(True)
+def test_resident_doc_table_requires_backend_capability(env):
+    env.expect('FT.CREATE', 'resident', 'DOCTABLE', 'RAM_SLIM',
+               'SCHEMA', 'value', 'TEXT').error().contains('compatible Flex backend')
+    env.expect('FT.CREATE', 'disk', 'DOCTABLE', 'DISK', 'SCHEMA', 'value', 'TEXT').ok()
