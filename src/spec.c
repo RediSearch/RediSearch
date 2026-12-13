@@ -1324,8 +1324,8 @@ static bool validateJsonFieldPath(const IndexSpec *sp, const FieldSpec *fs, Quer
 }
 
 // Admission rules of a FLAT vector field on a disk index. The element types match disk HNSW's
-// (FLOAT64 stays behind the disk FLOAT64 config, see validateDiskFloat64Admission), and
-// multi-value vectors are accepted.
+// and multi-value vectors are accepted. FLOAT64 is not behind the disk FLOAT64 config, which
+// gates HNSW only.
 static int parseVectorField_validate_disk_flat(const BFParams *bfParams, QueryError *status) {
   if (bfParams->type != VecSimType_FLOAT32 && bfParams->type != VecSimType_FLOAT16 &&
       bfParams->type != VecSimType_FLOAT64) {
@@ -1723,21 +1723,15 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
   if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskFloat64Enabled) {
     return 1;
   }
-  // The element type is in the primary HNSW index of a tiered field, and in the parameters of a
-  // FLAT field, which are not tiered.
-  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
-  VecSimType type;
-  switch (params->algo) {
-    case VecSimAlgo_TIERED:
-      type = params->algoParams.tieredParams.primaryIndexParams->algoParams.hnswParams.type;
-      break;
-    case VecSimAlgo_BF:
-      type = params->algoParams.bfParams.type;
-      break;
-    default:
-      return 1;
+  // Only a tiered (HNSW) field has a primary index to read below. FLOAT64 is always accepted on a
+  // disk FLAT field, which is not tiered.
+  if (fs->vectorOpts.vecSimParams.algo != VecSimAlgo_TIERED) {
+    return 1;
   }
-  if (type != VecSimType_FLOAT64) {
+
+  const VecSimParams *primary =
+      fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+  if (primary->algoParams.hnswParams.type != VecSimType_FLOAT64) {
     return 1;
   }
 

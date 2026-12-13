@@ -1995,29 +1995,16 @@ static bool queryHasFlatVectorNode(const QueryNode *qn, const IndexSpec *spec) {
  * load fields unless NOCONTENT / RETURN 0 was given without a schema-field
  * SORTBY, so those stay usable in MULTI/Lua.
  *
- * A search over a disk FLAT vector field (KNN, RANGE or hybrid, with or without
- * NOCONTENT) is rejected whatever it loads: FLAT scans every vector, which is a
- * device read the main thread must not wait on, and a hybrid query repeats the scan.
- *
  * Returns REDISMODULE_ERR with `status` set (thread-local spec cleared) when
  * the request must be rejected, REDISMODULE_OK otherwise.
  */
 static int rejectDiskLoaderInlineExecution(AREQ *r, const RedisSearchCtx *sctx,
                                            QueryError *status) {
-  if (!sctx->spec) {
+  if (!sctx->spec || !sctx->spec->diskSpec) {
     return REDISMODULE_OK;
   }
   const char *error = NULL;
-  // Keyed on validation mode, not on `diskSpec`, so simulated Flex (which has no disk spec but
-  // mirrors Flex's admission rules) rejects the same queries as Flex.
-  if (IsSearch(r) && SearchDisk_IsEnabledForValidation() &&
-      queryHasFlatVectorNode(r->ast.root, sctx->spec)) {
-    error = "FT.SEARCH on a disk FLAT vector field in a context that cannot block (MULTI/EXEC "
-            "or Lua scripts) is not supported in Redis Flex: disk FLAT vector queries need "
-            "worker execution";
-  } else if (!sctx->spec->diskSpec) {
-    return REDISMODULE_OK;
-  } else if (IsAggregate(r)) {
+  if (IsAggregate(r)) {
     error = "FT.AGGREGATE in a context that cannot block (MULTI/EXEC or Lua "
             "scripts) is not supported in Redis Flex";
   } else if (IsSearch(r) && searchSortbyNeedsLoader(r, sctx->spec)) {
@@ -2040,6 +2027,35 @@ static int rejectDiskLoaderInlineExecution(AREQ *r, const RedisSearchCtx *sctx,
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
+}
+
+/**
+ * Reject a request that searches a disk FLAT vector field (KNN, RANGE or hybrid, with or without
+ * NOCONTENT) when execution is about to happen inline on the main thread: FLAT scans every
+ * vector, which is a device read the main thread must not wait on, and a hybrid query repeats the
+ * scan.
+ *
+ * Keyed on validation mode, not on `diskSpec`, so simulated Flex (which has no disk spec but
+ * mirrors Flex's admission rules) rejects the same requests as Flex.
+ *
+ * Returns REDISMODULE_ERR with `status` set (thread-local spec cleared) when the request must be
+ * rejected, REDISMODULE_OK otherwise.
+ */
+static int rejectDiskFlatInlineExecution(AREQ *r, const RedisSearchCtx *sctx, QueryError *status) {
+  if (!sctx->spec || !SearchDisk_IsEnabledForValidation() ||
+      !queryHasFlatVectorNode(r->ast.root, sctx->spec)) {
+    return REDISMODULE_OK;
+  }
+  QueryError_SetError(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT,
+                      IsAggregate(r)
+                          ? "FT.AGGREGATE on a disk FLAT vector field in a context that cannot "
+                            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: "
+                            "disk FLAT vector queries need worker execution"
+                          : "FT.SEARCH on a disk FLAT vector field in a context that cannot "
+                            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: "
+                            "disk FLAT vector queries need worker execution");
+  CurrentThread_ClearIndexSpec();
+  return REDISMODULE_ERR;
 }
 
 static int buildPipelineAndExecute(AREQ *r, RedisModuleCtx *ctx, QueryError *status) {
@@ -2096,7 +2112,8 @@ static int buildPipelineAndExecute(AREQ *r, RedisModuleCtx *ctx, QueryError *sta
     // be blocked (MULTI/EXEC, Lua). Flex enforces WORKERS > 0, so a disk
     // request reaching this inline branch is always a non-blockable client —
     // which still happens: any FT.AGGREGATE inside MULTI/EXEC lands here.
-    if (rejectDiskLoaderInlineExecution(r, sctx, status) != REDISMODULE_OK) {
+    if (rejectDiskLoaderInlineExecution(r, sctx, status) != REDISMODULE_OK ||
+        rejectDiskFlatInlineExecution(r, sctx, status) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
 

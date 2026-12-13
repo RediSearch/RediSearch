@@ -165,30 +165,23 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.isDisk
     }
 
-    /// Whether this is a disk FLAT index: vectors on disk, brute-force algorithm.
-    pub fn is_disk_flat(&self) -> bool {
+    /// Whether the disk query in `params` requests reranking of the adhoc-BF
+    /// top-k with exact distances, or `None` if this is not a disk index.
+    ///
+    /// Only an explicitly enabled disk-HNSW preference yields `Some(true)`; a
+    /// disabled or unset one yields `Some(false)`. Disk FLAT scans every vector
+    /// at full precision, so it has nothing to rerank and yields `Some(false)`.
+    pub fn disk_rerank(&self, params: &VecSimQueryParams) -> Option<bool> {
         // SAFETY: `self.inner` upholds its invariant.
         let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
-        info.isDisk && info.algo == VecSimAlgo_VecSimAlgo_BF
-    }
-
-    /// Whether the disk-HNSW query in `params` requests reranking of the
-    /// adhoc-BF top-k with exact distances, or `None` if this is not a disk
-    /// index.
-    ///
-    /// Only an explicitly enabled preference yields `Some(true)`; a disabled or
-    /// unset preference yields `Some(false)`.
-    pub fn disk_rerank(&self, params: &VecSimQueryParams) -> Option<bool> {
-        if !self.is_disk() {
+        if !info.isDisk {
             return None;
         }
-        // Disk FLAT scans every vector at full precision, so there is nothing to
-        // rerank, and it has no `hnswDiskRuntimeParams` to read.
-        if self.is_disk_flat() {
+        if info.algo == VecSimAlgo_VecSimAlgo_BF {
             return Some(false);
         }
-        // SAFETY: `is_disk()` holds, so `hnswDiskRuntimeParams` is the live
-        // variant of the runtime-params union.
+        // SAFETY: the index is on disk and is not FLAT, so it is disk HNSW and
+        // `hnswDiskRuntimeParams` is the live variant of the runtime-params union.
         let raw = unsafe { params.__bindgen_anon_1.hnswDiskRuntimeParams.shouldRerank };
         Some(raw == VecSimBool_VecSimBool_TRUE)
     }

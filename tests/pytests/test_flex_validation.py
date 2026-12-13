@@ -1328,8 +1328,7 @@ def test_ram_float64_ignores_disk_admission(env):
 @skip(cluster=True)
 @with_simulate_in_flex(True)
 def test_flex_disk_flat_create_validation(env):
-    """FLAT is accepted on a disk index for FP32 and FP16, and for FP64 once it is enabled."""
-    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
+    """FLAT is accepted on a disk index for FP32, FP16 and FP64."""
     for data_type in ('FLOAT32', 'FLOAT16', 'FLOAT64'):
         for metric in ('L2', 'IP', 'COSINE'):
             params = ['TYPE', data_type, 'DIM', 4, 'DISTANCE_METRIC', metric]
@@ -1347,14 +1346,15 @@ def test_flex_disk_flat_create_validation(env):
     for extra in (['RERANK', 'TRUE'], ['COMPRESSION', 'SQ8']):
         params = ['TYPE', 'FLOAT32', *base, *extra]
         env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-                   'v', 'VECTOR', 'FLAT', len(params), *params).error()
+                   'v', 'VECTOR', 'FLAT', len(params), *params).error().contains(
+                       'Bad arguments for algorithm FLAT')
 
 
 @skip(cluster=True)
 @with_simulate_in_flex(False)
 def test_ram_flat_create_is_unchanged(env):
     """Without Flex, FLAT keeps accepting every element type."""
-    for data_type in ('FLOAT32', 'FLOAT64', 'FLOAT16'):
+    for data_type in ('FLOAT32', 'FLOAT64', 'FLOAT16', 'BFLOAT16', 'INT8', 'UINT8'):
         params = ['TYPE', data_type, 'DIM', 4, 'DISTANCE_METRIC', 'L2']
         env.expect('FT.CREATE', 'flat', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
                    'v', 'VECTOR', 'FLAT', len(params), *params).ok()
@@ -1397,6 +1397,12 @@ def test_flex_disk_flat_vector_search_rejects_nonblocking_contexts(env):
                 env.assertContains(error, str(responses[0]), message=label)
                 env.expect('EVAL', 'return redis.call(unpack(ARGV))', 0, *command) \
                     .error().contains(error)
+        # FT.AGGREGATE is rejected too, in simulated Flex as in Flex.
+        aggregate = ['FT.AGGREGATE', 'idx', queries['knn'], 'PARAMS', 2, 'b', blob, 'DIALECT', 2]
+        with env.getConnection().pipeline(transaction=True) as pipeline:
+            pipeline.execute_command(*aggregate)
+            responses = pipeline.execute(raise_on_error=False)
+        env.assertContains('disk FLAT vector queries need worker execution', str(responses[0]))
     finally:
         env.expect('CONFIG', 'SET', option, previous).ok()
 
@@ -1425,20 +1431,19 @@ def test_flex_disk_hnsw_vector_search_still_runs_in_nonblocking_contexts(env):
 
 @skip(cluster=True)
 @with_simulate_in_flex(True)
-def test_flex_disk_flat_float64_admission_gate(env):
-    """A disk FLAT FLOAT64 field follows the disk FLOAT64 config like HNSW: rejected while it is
-    off, accepted once it is on. FLOAT32 is unaffected."""
+def test_flex_disk_flat_float64_ignores_disk_float64_config(env):
+    """The disk FLOAT64 config gates HNSW only: FLAT accepts FLOAT64 whether it is on or off."""
     base = ['DIM', 4, 'DISTANCE_METRIC', 'L2']
-    fp32 = ['TYPE', 'FLOAT32', *base]
     fp64 = ['TYPE', 'FLOAT64', *base]
+    hnsw = [*fp64, 'M', 16, 'EF_CONSTRUCTION', 100, 'EF_RUNTIME', 10, 'RERANK', 'TRUE']
+    for config in ('no', 'yes'):
+        env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', config).ok()
+        env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+                   'v', 'VECTOR', 'FLAT', len(fp64), *fp64).ok()
+        env.expect('FT.DROPINDEX', 'flat64').ok()
     env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'no').ok()
-    env.expect('FT.CREATE', 'flat32', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-               'v', 'VECTOR', 'FLAT', len(fp32), *fp32).ok()
-    env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-               'v', 'VECTOR', 'FLAT', len(fp64), *fp64).error().contains('Disk FLOAT64 is disabled')
-    env.expect('CONFIG', 'SET', 'search-disk-float64-enabled', 'yes').ok()
-    env.expect('FT.CREATE', 'flat64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
-               'v', 'VECTOR', 'FLAT', len(fp64), *fp64).ok()
+    env.expect('FT.CREATE', 'hnsw64', 'ON', 'HASH', 'SKIPINITIALSCAN', 'SCHEMA',
+               'v', 'VECTOR', 'HNSW', len(hnsw), *hnsw).error().contains('Disk FLOAT64 is disabled')
 
 
 @skip(cluster=True)
