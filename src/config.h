@@ -268,7 +268,8 @@ typedef struct {
   // Collect storage-engine statistics for disk indexes, reported by FT.DEBUG DISK_STATS.
   // Load-time only: statistics must be attached before each index database opens.
   bool diskStatistics;
-  // Gate admission of new compressed disk fields during rolling upgrades.
+  // Admit new SQ8, TurboQuant and FLOAT64 disk fields only after every node has upgraded;
+  // existing indexes still load.
   bool diskSq8Enabled;
   bool diskTurboQuantEnabled;
   bool diskFloat64Enabled;
