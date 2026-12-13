@@ -281,7 +281,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         match self.heuristic {
             HybridHeuristic::Index => self.index.prefer_adhoc(subset_size, k, true),
             HybridHeuristic::DiskTree => disk_policy::prefers_adhoc(&NextBatch {
-                size: self.batch_size_for(k, subset_size),
+                size: self.expected_batch_size(k, subset_size),
                 k,
                 found: 0,
             }),
@@ -294,12 +294,12 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     /// Call it once `batch_strategy` has brought
     /// [`k_remaining`](Self::k_remaining) and
     /// [`child_num_estimated`](Self::child_num_estimated) up to date with that
-    /// batch: the decision tree judges the batch they would size next.
+    /// batch: the decision tree judges the batch they call for next.
     fn switches_to_adhoc(&self, heap_count: usize, k: usize) -> bool {
         match self.heuristic {
             HybridHeuristic::Index => self.index.prefer_adhoc(self.child_num_estimated, k, false),
             HybridHeuristic::DiskTree => disk_policy::prefers_adhoc(&NextBatch {
-                size: self.batch_size_for(self.k_remaining, self.child_num_estimated),
+                size: self.expected_batch_size(self.k_remaining, self.child_num_estimated),
                 k,
                 found: heap_count,
             }),
@@ -318,21 +318,24 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     /// Returns the size to request for the next batch, capped at the index
     /// size and never below 1.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
-        let requested = self.batch_size_for(self.k_remaining, self.child_num_estimated);
+        let requested = if self.fixed_batch_size != 0 {
+            self.fixed_batch_size
+        } else {
+            self.expected_batch_size(self.k_remaining, self.child_num_estimated)
+        };
         // An index cannot return more than it holds, and a backend may reserve
         // result memory for the full requested size up front. The floor keeps
         // the size non-zero for an empty index.
         NonZeroUsize::new(requested.min(self.index_size())).unwrap_or(NonZeroUsize::MIN)
     }
 
-    /// Size of the batch a query asks for when it still needs `k_remaining`
-    /// results and `child_est` of the index's vectors pass the filter: the size
-    /// the query pinned, or else one expected to hold those results. Not capped
-    /// at the index size.
-    fn batch_size_for(&self, k_remaining: usize, child_est: usize) -> usize {
-        if self.fixed_batch_size != 0 {
-            return self.fixed_batch_size;
-        }
+    /// Number of vectors a batch has to ask the index for to be expected to
+    /// hold `k_remaining` results, when `child_est` of the index's vectors pass
+    /// the filter.
+    ///
+    /// It follows from the filter alone: neither a pinned `BATCH_SIZE` nor the
+    /// index size bounds it.
+    fn expected_batch_size(&self, k_remaining: usize, child_est: usize) -> usize {
         // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
         // the ratio in floating point first to keep the product from overflowing
         // `usize` before the divide brings it back down.
@@ -999,6 +1002,21 @@ mod tests {
         source.k_remaining = 1_000_000;
         source.child_num_estimated = 1;
         assert_eq!(source.compute_next_batch_size().get(), 20);
+    }
+
+    /// The size the decision tree judges is the same whatever `BATCH_SIZE` the
+    /// query pins, and may exceed the index size.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn expected_batch_size_follows_the_filter_alone() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        // Three results from a filter that two of the twenty vectors pass.
+        assert_eq!(source.expected_batch_size(3, 2), 31);
+
+        source.fixed_batch_size = 7;
+        assert_eq!(source.expected_batch_size(3, 2), 31);
+        assert_eq!(source.compute_next_batch_size().get(), 7);
     }
 
     /// The floor on the batch size keeps it non-zero for an empty index, e.g.

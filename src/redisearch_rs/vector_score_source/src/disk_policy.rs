@@ -16,9 +16,9 @@
 //!
 //! On disk a batch costs far more than proportionally to the number of vectors
 //! it asks for, while ad-hoc brute force costs about the same whenever it
-//! starts. The answer therefore turns on the size of the batch about to run,
-//! which grows as the filter's estimate shrinks and after every batch that
-//! finds little.
+//! starts. The answer therefore turns on the size of the batch the query
+//! calls for next, which grows as the filter's estimate shrinks and after
+//! every batch that finds little.
 //!
 //! The thresholds are constants rather than configuration: a decision-tree
 //! learner fitted them together on measured queries, and changing one alone
@@ -26,11 +26,16 @@
 //!
 //! [`VecSimIndex_PreferAdHocSearch`]: ffi::VecSimIndex_PreferAdHocSearch
 
-/// The batch a filtered KNN query is about to run, and what the batches before
+/// The batch a filtered KNN query calls for next, and what the batches before
 /// it found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NextBatch {
-    /// Vectors the batch would ask the index for.
+    /// Vectors a batch has to ask the index for to be expected to hold the
+    /// results still missing.
+    ///
+    /// This follows from the filter alone. A `BATCH_SIZE` pinned by the query
+    /// sizes the batches that run and has no part in choosing the mode, as
+    /// for a RAM index.
     pub size: usize,
     /// The number of results the query asks for.
     pub k: usize,
@@ -38,12 +43,12 @@ pub struct NextBatch {
     pub found: usize,
 }
 
-/// A batch asking for more vectors than this is never run.
+/// A query never stays in batches for a [`NextBatch::size`] above this.
 const LARGEST_BATCH: usize = 1028;
-/// A batch asking for more vectors than this is run only when the batches
-/// before it found more than [`UNPRODUCTIVE_PERCENT_OF_K`] of the results. A
-/// query that has run no batch has found nothing, so this bounds its first
-/// batch.
+/// A query stays in batches for a [`NextBatch::size`] above this only when
+/// the batches before it found more than [`UNPRODUCTIVE_PERCENT_OF_K`] of the
+/// results. A query that has run no batch has found nothing, so this bounds
+/// its first batch.
 const LARGEST_UNPRODUCTIVE_BATCH: usize = 784;
 /// The percentage of `k` that [`LARGEST_UNPRODUCTIVE_BATCH`] compares with.
 const UNPRODUCTIVE_PERCENT_OF_K: u128 = 11;

@@ -323,12 +323,13 @@ TEST_F(HybridReaderDiskTest, AutoPolicyRunsASmallFirstBatch) {
     EXPECT_EQ(index->batchSizes, (std::vector<size_t>{21}));
 }
 
-// The tree judges the batch the query would really run: the same query starts in ad-hoc brute
-// force once it pins a batch size the tree never runs.
-TEST_F(HybridReaderDiskTest, AutoPolicyJudgesThePinnedBatchSize) {
+// A pinned BATCH_SIZE has no part in choosing the mode. The filter matches three documents of
+// 10,000, which calls for a first batch of thousands of vectors, so the query starts in ad-hoc
+// brute force although the batches it pinned are small enough for the tree to run.
+TEST_F(HybridReaderDiskTest, AutoPolicyIgnoresAPinnedBatchSizeWhenChoosingTheMode) {
     std::map<labelType, double> sq8 = {{1, 0.5}, {2, 0.1}, {3, 0.8}};
     auto [index, it, child] =
-        makeAutoIterator(sq8, {1, 2, 3}, 2, /*indexSize*/ 30, /*batchSize*/ 2048);
+        makeAutoIterator(sq8, {1, 2, 3}, 2, /*indexSize*/ 10000, /*batchSize*/ 100);
 
     ASSERT_NE(it, nullptr);
     ASSERT_EQ(it->Read(it), ITERATOR_OK);
@@ -337,6 +338,31 @@ TEST_F(HybridReaderDiskTest, AutoPolicyJudgesThePinnedBatchSize) {
     EXPECT_EQ(it->lastDocId, (t_docId)1);
     ASSERT_EQ(it->Read(it), ITERATOR_EOF);
     EXPECT_TRUE(index->batchSizes.empty());
+}
+
+// A pinned BATCH_SIZE sizes the batches a query does run. Half of 3,000 vectors pass the filter,
+// which calls for a first batch of five vectors, so the query runs batches, and they have the
+// 2,048 vectors it pinned: a size the tree would refuse had the filter called for it.
+TEST_F(HybridReaderDiskTest, AutoPolicyRunsBatchesOfThePinnedSize) {
+    mockCtx = std::make_unique<MockQueryEvalCtx>(3000, 3000);
+    std::map<labelType, double> sq8;
+    for (labelType label = 1; label <= 3000; ++label) {
+        sq8[label] = label * 0.001;
+    }
+    std::vector<t_docId> docIds;
+    for (t_docId docId = 2; docId <= 3000; docId += 2) {
+        docIds.push_back(docId);
+    }
+    auto [index, it, child] =
+        makeAutoIterator(sq8, docIds, 2, /*indexSize*/ std::nullopt, /*batchSize*/ 2048);
+
+    ASSERT_NE(it, nullptr);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)2);
+    ASSERT_EQ(it->Read(it), ITERATOR_OK);
+    EXPECT_EQ(it->lastDocId, (t_docId)4);
+    ASSERT_EQ(it->Read(it), ITERATOR_EOF);
+    EXPECT_EQ(index->batchSizes, (std::vector<size_t>{2048}));
 }
 
 // A query that starts in batches switches to ad-hoc brute force once batches stop paying.
