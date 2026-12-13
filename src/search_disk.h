@@ -504,7 +504,10 @@ t_docId SearchDisk_PutDocument(RedisSearchDiskIndexSpec *handle, SearchDiskWrite
  */
 bool SearchDisk_GetDocumentMetadata(RedisSearchDiskIndexSpec *handle, const RedisSearchCtx *sctx, t_docId docId, RSDocumentMetadata *dmd, struct timespec *current_time, DiskReadFailureReason *failure_reason);
 
-/** Returns whether the disk backend can answer visibility entirely from RAM. */
+/**
+ * Resolve docId's visibility in the current query view without I/O.
+ * On true, visible receives the answer. On false, use the ordinary metadata read.
+ */
 bool SearchDisk_GetResidentVisibility(const RedisSearchCtx *sctx, t_docId docId, bool *visible);
 
 /**
