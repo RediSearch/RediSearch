@@ -308,6 +308,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/query_memory.h",
         fns: &[
+            "QueryMemory_GetCheckpointCalls",
             "QueryMemory_ResetFakePressure",
             "QueryMemory_SetForcedRatio",
             "QueryMemory_SetPressureAtCall",
