@@ -723,7 +723,7 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
   api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
          const t_expirationTimePoint *, bool, RSDocumentMetadata *,
-         AllocateKeyCallback, bool *visible) {
+         bool *visible) {
         EXPECT_NE(id, 1);
         *visible = id == 3;
         return id <= 3;
@@ -743,7 +743,7 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDurin
   api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
          const t_expirationTimePoint *, bool, RSDocumentMetadata *,
-         AllocateKeyCallback, bool *visible) {
+         bool *visible) {
         EXPECT_EQ(id, 1);
         __atomic_add_fetch(&key_space_version, 1, __ATOMIC_RELAXED);
         *visible = false;
@@ -771,7 +771,7 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce
   api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
          const t_expirationTimePoint *, bool, RSDocumentMetadata *,
-         AllocateKeyCallback, bool *visible) {
+         bool *visible) {
         EXPECT_NE(id, 1);
         *visible = id == 4 || id == 5;
         return id == 3 || *visible;
@@ -795,7 +795,7 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
   api.docTable.getResidentMetadata =
       [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
          const t_expirationTimePoint *, bool pinKey, RSDocumentMetadata *row,
-         AllocateKeyCallback, bool *visible) {
+         bool *visible) {
         EXPECT_TRUE(pinKey);
         admitted.push_back(id);
         row->id = id;
