@@ -64,6 +64,9 @@ TotalIndexesInfo IndexesInfo_TotalInfo() {
       diskMetrics = SearchDisk_CollectInfoIndexMetrics(sp->diskSpec);
       info.text_ram_metadata_bytes += text_overhead;
       info.tag_ram_metadata_bytes += tags_overhead;
+      info.disk_vector_ram.frontend_ram_bytes += vec_info.ram.frontend_ram_bytes;
+      info.disk_vector_ram.backend_ram_bytes += vec_info.ram.backend_ram_bytes;
+      info.disk_vector_ram.management_ram_bytes += vec_info.ram.management_ram_bytes;
     }
     size_t cur_mem = IndexSpec_TotalMemUsageForInfo(sp, tags_overhead, text_overhead,
                                                     vec_info.memory, diskMetrics.memory);

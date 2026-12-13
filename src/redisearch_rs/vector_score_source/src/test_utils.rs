@@ -112,6 +112,7 @@ impl TestIndex {
                     epsilon: 0.0,
                     quantType: VecSimQuantType_VecSimQuant_NONE,
                     quantParams: ptr::null(),
+                    alpha: 0.0,
                 },
             },
             logCtx: ptr::null_mut(),

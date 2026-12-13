@@ -24,7 +24,7 @@
 )]
 
 use cndict_loader::{LoadError, Record};
-use std::{ptr::NonNull, slice};
+use std::{mem::ManuallyDrop, ptr::NonNull, slice};
 
 /// An owned native dictionary. Dropping it frees every inserted term and synonym.
 pub struct Dictionary(NonNull<ffi::friso_hash_t>);
@@ -106,6 +106,24 @@ impl Drop for Dictionary {
         // 2. Drop has exclusive access and releases it and its owned entries exactly once.
         unsafe { ffi::friso_dic_free(self.as_ptr()) };
     }
+}
+
+/// Load the compiled dictionary without taking ownership of the native handle.
+///
+/// # Safety
+/// 1. `pointer` must be non-null, aligned and [valid], returned by friso_dic_new,
+///    initialized and exclusively accessible for the duration of this call.
+///    The caller keeps ownership and must keep the dictionary alive until return.
+/// 2. The Redis allocator must be initialized and remain available during this call.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+pub unsafe fn load_builtin_into(pointer: ffi::friso_dic_t) -> Result<(), LoadError> {
+    // ManuallyDrop prevents freeing the caller's handle on return or unwind.
+    // Preconditions 1 and 2 protect every native access made by load_builtin.
+    let mut dictionary = ManuallyDrop::new(Dictionary(
+        NonNull::new(pointer).expect("dictionary is non-null"),
+    ));
+    dictionary.load_builtin()
 }
 
 /// Borrow the immutable compiled blob and its decompression capacity.

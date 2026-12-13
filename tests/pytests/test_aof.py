@@ -6,9 +6,10 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 from RLTest import Env
+import os
 import random
 from includes import *
-from common import getConnectionByEnv, waitForIndex, toSortedFlatList
+from common import getConnectionByEnv, skip, waitForIndex, toSortedFlatList
 
 
 def aofTestCommon(env, reloadfn):
@@ -117,3 +118,46 @@ def testAofRewriteTags():
 
 def to_dict(r):
     return {r[i]: r[i + 1] for i in range(0, len(r), 2)}
+
+
+def _incr_aof_path(env):
+    conn = env.getConnection()
+    aof_dir = os.path.join(conn.execute_command('CONFIG', 'GET', 'dir')[1],
+                           conn.execute_command('CONFIG', 'GET', 'appenddirname')[1])
+    manifest = conn.execute_command('CONFIG', 'GET', 'appendfilename')[1] + '.manifest'
+    with open(os.path.join(aof_dir, manifest)) as f:
+        # Each line is key/value pairs: file <name> seq <n> type <b|h|i> [startoffset <n>].
+        entries = [dict(zip(line.split()[::2], line.split()[1::2])) for line in f]
+    return os.path.join(aof_dir, [e['file'] for e in entries if e.get('type') == 'i'][-1])
+
+
+@skip(cluster=True)
+def testAofReplayKeepsNulNamedIndexAndAlias():
+    """An AOF written by a version that accepted NUL bytes in index names and aliases must still
+    recreate them on replay, even though clients can no longer create such names."""
+    env = Env(useAof=True)
+    if env.env == 'existing-env':
+        env.skip()
+    env.expect('CONFIG', 'SET', 'appendfsync', 'always').ok()
+    # Same lengths as the NUL names, so swapping them keeps the RESP framing valid.
+    name, alias = b'idx\x00A', b'al\x00A'
+    env.expect('FT.CREATE', 'idx_A', 'ON', 'HASH', 'SCHEMA', 't', 'TEXT').ok()
+    # Alias targets are still looked up only up to a NUL, so older versions could alias only an
+    # index with a plain name.
+    env.expect('FT.CREATE', 'plain', 'ON', 'HASH', 'SCHEMA', 't', 'TEXT').ok()
+    env.expect('FT.ALIASADD', 'al_A', 'plain').ok()
+
+    path = _incr_aof_path(env)
+    with open(path, 'rb') as f:
+        logged = f.read()
+    env.assertEqual(logged.count(b'idx_A'), 1)
+    env.assertEqual(logged.count(b'al_A'), 1)
+    with open(path, 'r+b') as f:
+        f.write(logged.replace(b'idx_A', name).replace(b'al_A', alias))
+
+    env.expect('DEBUG', 'LOADAOF').ok()
+    # FT._LIST prints names only up to the NUL, so check the count instead.
+    env.assertEqual(len(env.cmd('FT._LIST')), 2, message='replayed index was not recreated')
+    env.expect('FT.ALIASDEL', alias).ok()
+    env.expect('FT.DROPINDEX', name).ok()
+    env.expect('FT._LIST').equal(['plain'])
