@@ -1219,8 +1219,8 @@ typedef struct TextResourceMetrics {
 typedef struct DocTableResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
-  uint64_t resident_metadata_bytes;
-  uint64_t resident_documents;
+  uint64_t resident_metadata_bytes;  // Module heap owned by the RAM_SLIM doc table.
+  uint64_t resident_documents;      // Live metadata rows in that table.
 } DocTableResourceMetrics;
 
 typedef struct MissingResourceMetrics {
