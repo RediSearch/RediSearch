@@ -88,6 +88,24 @@ RSSortingVector RSSortingVector_LegacyRdbLoad(struct RedisModuleIO *rdb);
 RSSortingVector RSSortingVector_New(size_t len);
 
 /**
+ * Creates a new string [`RSValue`] holding the case-folded copy of the `len` bytes at `str`,
+ * folded exactly as [`RSSortingVector_PutStrNormalize`] folds before storing.
+ *
+ * Returns a null pointer if the bytes are not valid UTF-8.
+ *
+ * The returned [`RSValue`] is heap-allocated. The caller must ensure it is eventually
+ * passed to `RSValue_DecrRef`. The caller retains ownership of `str`.
+ *
+ * # Safety
+ *
+ * 1. `str` must be a [valid], non-null pointer to a buffer.
+ * 2. `str` must be [valid] for reads of `len` bytes.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+struct RSValue *RSSortingVector_NewFoldedString(const char *str, size_t len);
+
+/**
  * Puts a null at the given index in the sorting vector.  If a out of bounds occurs it returns silently.
  *
  * # Panics

@@ -20,6 +20,16 @@ use value::shared::SHARED_VALUE_CONTENT_SIZE;
 
 mod legacy_rdb;
 
+/// Case-folds `str` the way [`RSSortingVector::try_insert_string_normalize`] does before it
+/// stores a sortable string.
+///
+/// Anything that must order strings like the sorting vector does, such as the coordinator
+/// merging rows that shards already ordered by the folded value, has to fold with this
+/// function so the two cannot drift apart.
+pub fn fold_string(str: &str) -> String {
+    CaseMapper::new().fold_string(str).into_owned()
+}
+
 /// The maximum length of an [`RSSortingVector`] created from C or loaded from a
 /// legacy RDB (see [`RSSortingVector::load_legacy_rdb`]).
 pub const RS_SORTABLES_MAX: usize = 1024;
@@ -139,9 +149,7 @@ impl RSSortingVector {
         idx: usize,
         str: impl AsRef<str>,
     ) -> Result<(), IndexOutOfBounds> {
-        let casemapper = CaseMapper::new();
-
-        let normalized = casemapper.fold_string(str.as_ref()).into_owned();
+        let normalized = fold_string(str.as_ref());
 
         self.try_insert_string(idx, normalized.into_bytes())
     }

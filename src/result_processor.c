@@ -946,6 +946,63 @@ ResultProcessor *RPYieldedValuesLoader_New() {
 }
 
 /*******************************************************************************************************************
+ *  Sort Key Fold Result Processor
+ *
+ * On the coordinator, a sort key that is a non-UNF sortable text/tag field is loaded from the
+ * shards as the raw document string, while the shards ordered (and cut) their rows by the
+ * case-folded value of the sorting vector. This processor adds the folded copy under a hidden key
+ * so the coordinator's sorter can order by it, as the shards did.
+ *******************************************************************************************************************/
+
+typedef struct {
+  ResultProcessor base;
+  size_t nkeys;
+  const RLookupKey **src;
+  const RLookupKey **dst;
+} RPSortKeyFold;
+
+static int rpSortKeyFoldNext(ResultProcessor *base, SearchResult *res) {
+  int rc = base->upstream->Next(base->upstream, res);
+  if (rc != RS_RESULT_OK) {
+    return rc;
+  }
+
+  RPSortKeyFold *self = (RPSortKeyFold *)base;
+  for (size_t i = 0; i < self->nkeys; i++) {
+    const RSValue *v = RLookupRow_Get(self->src[i], SearchResult_GetRowData(res));
+    if (!v) continue;
+    size_t len;
+    const char *str = RSValue_StringPtrLen(v, &len);
+    if (!str) continue;
+    // NULL on invalid UTF-8; the shards could not have indexed such a value as sortable either.
+    RSValue *folded = RSSortingVector_NewFoldedString(str, len);
+    if (!folded) continue;
+    RLookup_WriteOwnKey(self->dst[i], SearchResult_GetRowDataMut(res), folded);
+  }
+  return RS_RESULT_OK;
+}
+
+static void rpSortKeyFoldFree(ResultProcessor *base) {
+  RPSortKeyFold *self = (RPSortKeyFold *)base;
+  rm_free(self->src);
+  rm_free(self->dst);
+  rm_free(self);
+}
+
+ResultProcessor *RPSortKeyFold_New(const RLookupKey **src, const RLookupKey **dst, size_t nkeys) {
+  RPSortKeyFold *ret = rm_calloc(1, sizeof(*ret));
+  ret->nkeys = nkeys;
+  ret->src = rm_malloc(nkeys * sizeof(*src));
+  ret->dst = rm_malloc(nkeys * sizeof(*dst));
+  memcpy(ret->src, src, nkeys * sizeof(*src));
+  memcpy(ret->dst, dst, nkeys * sizeof(*dst));
+  ret->base.Next = rpSortKeyFoldNext;
+  ret->base.Free = rpSortKeyFoldFree;
+  ret->base.type = RP_SORT_KEY_FOLD;
+  return &ret->base;
+}
+
+/*******************************************************************************************************************
  *  Sorting Processor
  *
  * This is where things become a bit complex...
@@ -2086,7 +2143,7 @@ static char *RPTypeLookup[RP_MAX] = {"Index",   "Loader",    "Threadsafe-Loader"
                                      "Grouper", "Projector", "Filter",            "Profile",
                                      "Network", "Metrics Applier", "Key Name Loader", "Score Max Normalizer",
                                      "Vector Normalizer", "Hybrid Merger", "Threadsafe-Depleter", "Depleter",
-                                     "Disk Async Loader"};
+                                     "Disk Async Loader", "Sort Key Fold"};
 
 const char *RPTypeToString(ResultProcessorType type) {
   RS_LOG_ASSERT(type >= 0 && type < RP_MAX, "enum is out of range");

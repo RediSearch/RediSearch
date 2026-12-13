@@ -117,6 +117,11 @@ typedef struct AggregationPipelineParams {
   /** The request's `diskScoreSkippingQuery`, taken when the request was created: whether a score
    *  sorter may pass its heap minimum upstream as a threshold. */
   bool diskScoreSkippingQuery;
+
+  /** Coordinator only: the index, so the sorter can tell which unresolved sort keys the shards
+   *  order by their case-folded sorting-vector value. Read during construction only and not
+   *  retained, so it only has to stay valid for that call. NULL when unavailable: no folding. */
+  const IndexSpec *coordSpec;
 } AggregationPipelineParams;
 
 /**

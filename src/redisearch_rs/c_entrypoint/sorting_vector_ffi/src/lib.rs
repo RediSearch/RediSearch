@@ -16,7 +16,7 @@ use std::ffi::{CStr, c_char};
 use std::slice;
 use value::SharedValue;
 use value_ffi::RSValue;
-use value_ffi::util::into_shared_value;
+use value_ffi::util::{into_rs_value, into_shared_value};
 
 // Verify that the ThinVec<SharedValue, u32> heap header has no padding before data,
 // so the C inline helpers can use a fixed offset of `sizeof(Header<u64>)` = 16 bytes.
@@ -151,6 +151,36 @@ pub unsafe extern "C" fn RSSortingVector_PutStrNormalize(
         });
 
     true
+}
+
+/// Creates a new string [`RSValue`] holding the case-folded copy of the `len` bytes at `str`,
+/// folded exactly as [`RSSortingVector_PutStrNormalize`] folds before storing.
+///
+/// Returns a null pointer if the bytes are not valid UTF-8.
+///
+/// The returned [`RSValue`] is heap-allocated. The caller must ensure it is eventually
+/// passed to `RSValue_DecrRef`. The caller retains ownership of `str`.
+///
+/// # Safety
+///
+/// 1. `str` must be a [valid], non-null pointer to a buffer.
+/// 2. `str` must be [valid] for reads of `len` bytes.
+///
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RSSortingVector_NewFoldedString(
+    str: *const c_char,
+    len: size_t,
+) -> *mut RSValue {
+    // Safety: The caller must ensure `str` is valid for reads of `len` bytes (1., 2.)
+    let bytes = unsafe { slice::from_raw_parts(str.cast::<u8>(), len) };
+
+    let Ok(str) = std::str::from_utf8(bytes) else {
+        return std::ptr::null_mut();
+    };
+
+    let folded = sorting_vector::fold_string(str);
+    into_rs_value(SharedValue::new_string(folded.into_bytes()))
 }
 
 /// Puts a value at the given index in the sorting vector. If a out of bounds occurs it returns silently.

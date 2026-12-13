@@ -858,6 +858,7 @@ static int prepareForExecution(AREQ *r, RedisModuleCtx *ctx, RedisModuleString *
   // The coordinator merges shard-local groups, so allow one configured cap per shard.
   AggregationPipelineParams aggregationParams = AREQ_MakeAggregationPipelineParams(
       r, GroupByLimits_ForCoordinator(RSGlobalConfig.maxAggregateGroups, numShards));
+  aggregationParams.coordSpec = sp;
 
   AREQDIST_UpstreamInfo us = {NULL};
   rc = AREQ_BuildDistributedPipeline(r, &us, &aggregationParams, status);

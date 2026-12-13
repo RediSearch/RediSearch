@@ -2043,3 +2043,60 @@ def testRandomSampleOfAGroupThatFitsReturnsEveryValue(env):
 
     aggregate_with_size(1001).error().contains('Sample size too large')
     aggregate_with_size('abc').error().contains('Bad arguments for <sample size>')
+
+
+def _sortby_text_names():
+    # Mixed case, and a name whose full case fold ("strasse") differs from both its byte order
+    # and from a plain lowercase of it.
+    return ['apple', 'Banana', 'cherry', 'Date', 'elder', 'Fig', 'Straße', 'Strasso', 'Strassz']
+
+def _sortby_text_ranked(names, key):
+    ids = {name: f'id-{i}' for i, name in enumerate(names, 1)}
+    return [ids[name] for name in sorted(names, key=key)]
+
+def testSortbyFoldedTextAndTag(env):
+    """SORTBY on a default (non-UNF) SORTABLE TEXT or TAG field orders by the case-folded value
+    and pages consistently, on standalone and on a cluster, where all the documents sit on one
+    shard so that the shard's MAX cut and the coordinator's merge must agree. A UNF field and an
+    explicitly loaded field keep the raw byte order."""
+    _check_sortby_folded_text_and_tag(env, '{t}:')
+
+def testSortbyFoldedTextAndTagSpreadAcrossShards(env):
+    """Same as testSortbyFoldedTextAndTag, with the documents spread over the shards of a cluster."""
+    _check_sortby_folded_text_and_tag(env, '')
+
+def _check_sortby_folded_text_and_tag(env, key_infix):
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'PREFIX', 1, 'doc:', 'SCHEMA',
+               'id', 'TAG', 'SORTABLE', 'name', 'TAG', 'CASESENSITIVE',
+               'name_text', 'TEXT', 'SORTABLE',
+               'name_tag', 'TAG', 'SORTABLE',
+               'name_unf', 'TEXT', 'SORTABLE', 'UNF').ok()
+    names = _sortby_text_names()
+    for i, name in enumerate(names, 1):
+        conn.execute_command('HSET', f'doc:{key_infix}{i}', 'id', f'id-{i}', 'name', name,
+                             'name_text', name, 'name_tag', name, 'name_unf', name)
+
+    def ids(sort_field, direction='ASC', max_=100, offset=0, num=100, pre=()):
+        res = env.cmd('FT.AGGREGATE', 'idx', '*', *pre, 'SORTBY', 4, sort_field, direction,
+                      '@id', 'ASC', 'MAX', max_, 'LOAD', 1, '@id', 'LIMIT', offset, num)
+        return [to_dict(row)['id'] for row in res[1:]]
+
+    folded = _sortby_text_ranked(names, str.casefold)
+    raw = _sortby_text_ranked(names, lambda name: name.encode())
+    env.assertNotEqual(folded, raw)
+
+    for field in ('@name_text', '@name_tag'):
+        env.assertEqual(ids(field), folded, message=field)
+        env.assertEqual(ids(field, 'DESC'), folded[::-1], message=field)
+        # The shard cuts at MAX by the same order the coordinator merges by, so pages tile.
+        # LIMIT must be no larger than MAX: a larger LIMIT replaces MAX as the cut.
+        env.assertEqual(ids(field, max_=3, num=3), folded[:3], message=field)
+        env.assertEqual(ids(field, max_=6, offset=3, num=3), folded[3:6], message=field)
+        env.assertEqual(ids(field, 'DESC', max_=3, num=3), folded[::-1][:3], message=field)
+
+    # UNF keeps the raw order.
+    env.assertEqual(ids('@name_unf'), raw)
+    env.assertEqual(ids('@name_unf', max_=3, num=3), raw[:3])
+    # A key loaded before the sort is the raw document value on both modes.
+    env.assertEqual(ids('@name_text', pre=('LOAD', 1, '@name_text')), raw)
