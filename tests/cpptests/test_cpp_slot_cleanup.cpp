@@ -536,6 +536,12 @@ class BufferedDiskQuery {
     processor = sorter;
   }
 
+  void sortAndResolveKeys(size_t limit) {
+    QITR_PushRP(&processing, RPSorter_NewByScore(limit, nullptr, true));
+    RPQueryIterator_ConfigureResidentRows(&processing, &sctx, true, false);
+    processor = processing.endProc;
+  }
+
   void normalizeScores() {
     processor = RPMaxScoreNormalizer_New(nullptr);
     QITR_PushRP(activeProcessing, processor);
@@ -768,6 +774,39 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentCountsDeliverPendingReadsExactlyOnce
   EXPECT_EQ(pool.adds, 2);
   EXPECT_EQ(query.totalResults(), 4);
   EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  static std::vector<t_docId> admitted;
+  static std::vector<t_docId> resolved;
+  admitted.clear();
+  resolved.clear();
+  api.docTable.getResidentMetadata =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool pinKey, RSDocumentMetadata *row,
+         AllocateKeyCallback, bool *visible) {
+        EXPECT_TRUE(pinKey);
+        admitted.push_back(id);
+        row->id = id;
+        *visible = true;
+        return true;
+      };
+  api.docTable.resolveDocumentKey =
+      [](RedisSearchDiskQueryView *, t_docId id, RSDocumentMetadata *row,
+         AllocateKeyCallback allocate) {
+        resolved.push_back(id);
+        row->keyPtr = allocate("key", 3);
+        return true;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view());
+  query.sortAndResolveKeys(2);
+  const auto selected = query.remaining();
+  EXPECT_EQ(selected.size(), 2);
+  EXPECT_EQ(resolved, selected);
+  EXPECT_EQ(admitted.size(), 6);
+  EXPECT_EQ(pool.adds, 0);
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, DeliveredMetadataSurvivesTrimBeforeConsumption) {
