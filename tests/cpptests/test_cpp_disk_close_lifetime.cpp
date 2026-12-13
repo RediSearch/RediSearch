@@ -109,7 +109,7 @@ TEST_F(DiskCloseLifetimeTest, ShutdownClosesIdleIndexWhileAReferenceKeepsBusyInd
     static int unregistered = 0;
     api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) { ++marked; };
     api.basic.closeIndexOnMainThread = [](RedisModuleCtx *, RedisSearchDisk *,
-                                         RedisSearchDiskIndexSpec *) {
+                                         RedisSearchDiskIndexSpec *, bool) {
       EXPECT_EQ(marked, 2);
       ++unregistered;
     };

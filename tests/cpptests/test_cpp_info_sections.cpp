@@ -338,7 +338,7 @@ TEST_F(InfoSectionsTest, ProductionCreateAndDropPublishCachedUsage) {
   };
   api.metrics.getCachedTotalDiskUsage = [](RedisSearchDisk *) { return total; };
   api.basic.closeIndexOnMainThread = [](RedisModuleCtx *, RedisSearchDisk *,
-                                        RedisSearchDiskIndexSpec *) { total -= 17; };
+                                        RedisSearchDiskIndexSpec *, bool) { total -= 17; };
   api.basic.closeIndexSpec = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {};
   api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) {};
 
