@@ -19,7 +19,7 @@
 #include "debug_commands.h" // IWYU pragma: keep
 #endif
 
-#include "geo_index.h"
+#include "geo_ffi.h"
 #include "query.h"
 #include "doc_id_meta.h"
 #include "config.h"
@@ -32,7 +32,7 @@
 #include "extension.h"
 #include "hiredis/sds.h"
 #include "tag_index.h"
-#include "numeric_filter.h"
+#include "numeric_filter_ffi.h"
 #include "util/strconv.h"
 #include "rmutil/rm_assert.h"
 #include "query_internal.h"
@@ -670,17 +670,17 @@ void QAST_Destroy(QueryAST *q) {
   QueryNode_Free(q->root);
   q->root = NULL;
 
-  // Free the key handles in metric requests
-  if (q->metricRequests) {
-    for (size_t i = 0; i < array_len(q->metricRequests); i++) {
-      if (q->metricRequests[i].key_handle) {
-        rm_free(q->metricRequests[i].key_handle);
+  // Free the key handles in yield requests
+  if (q->yieldRequests) {
+    for (size_t i = 0; i < array_len(q->yieldRequests); i++) {
+      if (q->yieldRequests[i].key_handle) {
+        rm_free(q->yieldRequests[i].key_handle);
       }
     }
   }
 
-  array_free(q->metricRequests);
-  q->metricRequests = NULL;
+  array_free(q->yieldRequests);
+  q->yieldRequests = NULL;
   q->numTokens = 0;
   q->numParams = 0;
   rm_free(q->query);
@@ -1105,6 +1105,7 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
     case QN_GEO: {
       const GeoFilter *gf = qs->gn.gf;
       const FieldSpec *geoFs = spec->fields + gf->fieldIndex;
+      RS_LOG_ASSERT(gf->unitType != GEO_DISTANCE_INVALID, "Cannot format an invalid geo distance unit");
       s = sdscatprintf(s, "GEO %s:{%f,%f --> %f %s}", HiddenString_GetUnsafe(geoFs->fieldName, NULL), gf->lon,
                        gf->lat, gf->radius, GeoDistance_ToString(gf->unitType));
     } break;

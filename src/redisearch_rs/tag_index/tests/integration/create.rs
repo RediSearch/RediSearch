@@ -12,8 +12,6 @@
 //! Ids come from a counter global to the process, whose starting point these
 //! tests can't pin down, so they assert that ids *differ*, never what they are.
 
-use std::ptr::NonNull;
-
 use tag_index::{InMemoryMode, OnDiskMode, TagIndex};
 
 use crate::util::{commit_mem, index_mem};
@@ -33,9 +31,7 @@ fn each_index_gets_its_own_id() {
 #[test]
 fn ids_are_unique_across_storage_modes() {
     let in_memory = TagIndex::<InMemoryMode>::new(false);
-    // SAFETY: this test only drives paths that never dereference the spec, so a
-    // dangling pointer satisfies `new_on_disk` here (see the `disk` module docs).
-    let on_disk = unsafe { TagIndex::<OnDiskMode>::new(NonNull::dangling(), 0, false) };
+    let on_disk = TagIndex::<OnDiskMode>::new(false);
 
     assert_ne!(in_memory.id(), on_disk.id());
 }
@@ -96,13 +92,4 @@ fn mem_usage_accounts_for_the_suffix_trie() {
         with_suffix.mem_usage() > without_suffix.mem_usage(),
         "the suffix trie must add to the reported overhead"
     );
-}
-
-#[test]
-fn new_on_disk_means_disk_mode() {
-    // Type checked
-    // SAFETY: this test only drives paths that never dereference the spec, so a
-    // dangling pointer satisfies `new_on_disk` here (see the `disk` module docs).
-    let _: TagIndex<OnDiskMode> =
-        unsafe { TagIndex::<OnDiskMode>::new(NonNull::dangling(), 0, false) };
 }

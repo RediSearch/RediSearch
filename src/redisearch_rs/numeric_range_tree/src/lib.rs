@@ -90,7 +90,7 @@ pub use tree::{
     TrimEmptyLeavesResult, scan_range_index_gc,
 };
 pub use unique_id::TreeUniqueId;
-pub use window::RangeWindow;
+pub use window::{RangeCoverage, RangeWindow, WindowCursor};
 
 #[cfg(feature = "test-utils")]
 pub mod test_utils;

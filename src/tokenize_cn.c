@@ -11,11 +11,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "tokenize.h"
+#include "tokenize_cn.h"
 #include "toksep.h"
 #include "config.h"
 #include "friso/friso.h"
-#include "cndict_loader.h"
+#include "cndict_loader_ffi.h"
+#include "cndict/cndict_data.h"
 #include "util/minmax.h"
 #include "rmutil/rm_assert.h"
 #include "rmalloc.h"
@@ -51,7 +52,8 @@ static void maybeFrisoInit() {
     }
   } else {
     friso_dic_t dic = friso_dic_new();
-    ChineseDictLoad(dic);
+    int status = ChineseDictLoad(dic);
+    RS_LOG_ASSERT_ALWAYS(status == 0, "Failed to load the compiled Chinese dictionary");
     ChineseDictConfigure(friso_g, config_g);
     friso_set_dic(friso_g, dic);
   }
@@ -242,6 +244,7 @@ RSTokenizer *NewChineseTokenizer(Stemmer *stemmer, StopWordList *stopwords, uint
   cnTokenizer *tokenizer = rm_calloc(1, sizeof(*tokenizer));
   tokenizer->fTask = friso_new_task();
   maybeFrisoInit();
+  tokenizer->base.backend = TokenizerBackend_Chinese;
   tokenizer->base.ctx.options = opts;
   tokenizer->base.ctx.stopwords = stopwords;
   tokenizer->base.Start = cnTokenizer_Start;

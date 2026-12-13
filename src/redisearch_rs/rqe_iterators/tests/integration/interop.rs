@@ -15,20 +15,20 @@
 //! Collapsing the two, as this boundary used to, turns a timed-out query into a successful one.
 
 use ffi::{
-    QueryIterator, ValidateStatus, ValidateStatus_VALIDATE_ABORTED, ValidateStatus_VALIDATE_OK,
-    ValidateStatus_VALIDATE_TIMEOUT,
+    QueryIterator, ValidateStatus, ValidateStatus_VALIDATE_ABORTED, ValidateStatus_VALIDATE_MOVED,
+    ValidateStatus_VALIDATE_OK, ValidateStatus_VALIDATE_TIMEOUT,
 };
 use rqe_core::DocId;
 use rqe_iterators::{
-    RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator, RQEValidateStatus,
-    ResumeOutcome, TypeErasedRQEIterator, c2rust::CRQEIterator, interop::RQEIteratorWrapper,
-    intersection::Intersection, maybe_empty::MaybeEmpty,
+    RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome, TypeErasedRQEIterator,
+    c2rust::CRQEIterator, interop::RQEIteratorWrapper, intersection::Intersection,
+    maybe_empty::MaybeEmpty,
 };
 use rqe_iterators_test_utils::{MockContext, ResumeOutcomeExt, revalidate_via_resume};
 use rstest::rstest;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::utils::{Mock, MockData, MockRevalidateResult, drain_doc_ids};
+use crate::utils::{Mock, MockData, MockResumeResult, drain_doc_ids};
 
 /// Drive the C lock-release protocol on `it`: `Suspend` before the lock is dropped, then
 /// `Revalidate` once it is re-acquired.
@@ -49,10 +49,10 @@ unsafe fn suspend_then_revalidate(
 }
 
 /// Call the C `Revalidate` callback on a Rust iterator lowered to the C ABI, then free it.
-fn revalidate_through_c_abi(outcome: MockRevalidateResult) -> ValidateStatus {
+fn revalidate_through_c_abi(outcome: MockResumeResult) -> ValidateStatus {
     let ctx = MockContext::new(100, 10);
     let mock = Mock::new([1, 2, 3]);
-    mock.data().set_revalidate_result(outcome);
+    mock.data().set_resume_result(outcome);
 
     let it = RQEIteratorWrapper::boxed_new(mock).as_ptr();
     // SAFETY: `sctx` is a valid `RedisSearchCtx` owned by the mock context, and its `spec` is the
@@ -76,16 +76,16 @@ enum ResumeReport {
 /// Drive a full `suspend` → `resume` cycle over a Rust mock lowered to the C ABI, with its
 /// `Revalidate` reporting `outcome`.
 fn resume_through_c_abi(
-    outcome: MockRevalidateResult,
+    outcome: MockResumeResult,
 ) -> (Result<ResumeReport, RQEIteratorError>, MockData) {
     let ctx = MockContext::new(100, 10);
     let guard = ctx.spec_read();
 
     let mock = Mock::new([1, 2, 3]);
     let data = mock.data();
-    mock.data().set_revalidate_result(outcome);
+    mock.data().set_resume_result(outcome);
 
-    let suspended = RQEIteratorBoxed::suspend(Box::new(CRQEIterator::from_rust_leaf(mock)));
+    let suspended = RQEIterator::suspend(Box::new(CRQEIterator::from_rust_leaf(mock)));
     let report = RQESuspendedIterator::resume(suspended, &guard).map(|outcome| match outcome {
         ResumeOutcome::Ok(_) => ResumeReport::Ok,
         ResumeOutcome::Moved(mut it) => {
@@ -97,56 +97,14 @@ fn resume_through_c_abi(
     (report, data)
 }
 
-/// [`resume_through_c_abi`], through the legacy [`RQEIterator::revalidate`] instead.
-fn revalidate_c_iterator(
-    outcome: MockRevalidateResult,
-) -> (Result<ResumeReport, RQEIteratorError>, MockData) {
-    let ctx = MockContext::new(100, 10);
-    let guard = ctx.spec_read();
-
-    let mock = Mock::new([1, 2, 3]);
-    let data = mock.data();
-    mock.data().set_revalidate_result(outcome);
-
-    let mut it = CRQEIterator::from_rust_leaf(mock);
-    let report = it.revalidate(&guard).map(|status| match status {
-        RQEValidateStatus::Ok => ResumeReport::Ok,
-        RQEValidateStatus::Moved { current } => ResumeReport::Moved(current.map(|r| r.doc_id)),
-        RQEValidateStatus::Aborted => ResumeReport::Aborted,
-    });
-
-    (report, data)
-}
-
-/// A comparable [`ResumeReport`]: [`RQEIteratorError`] is not [`PartialEq`].
-#[derive(Debug, PartialEq, Eq)]
-enum FlatReport {
-    Ok,
-    Moved(Option<DocId>),
-    Aborted,
-    TimedOut,
-    IoError,
-}
-
-fn flatten(report: Result<ResumeReport, RQEIteratorError>) -> FlatReport {
-    match report {
-        Ok(ResumeReport::Ok) => FlatReport::Ok,
-        Ok(ResumeReport::Moved(position)) => FlatReport::Moved(position),
-        Ok(ResumeReport::Aborted) => FlatReport::Aborted,
-        Err(RQEIteratorError::Stopped) => FlatReport::TimedOut,
-        Err(RQEIteratorError::IoError(_)) => FlatReport::IoError,
-    }
-}
-
 #[test]
 fn a_resume_that_times_out_is_reported_as_an_error() {
-    let (report, data) = resume_through_c_abi(MockRevalidateResult::TimedOut);
+    let (report, data) = resume_through_c_abi(MockResumeResult::TimedOut);
 
     let err = report.expect_err(
         "`VALIDATE_TIMEOUT` is a first-class status of the C `Revalidate` contract, which every \
          Rust iterator lowered to the C ABI reports and `FT.DEBUG MOCK_REVALIDATE_TIMEOUT` can \
-         force: `resume` must map it to an error like `revalidate` does, not treat it as \
-         unreachable",
+         force: `resume` must map it to an error, not treat it as unreachable",
     );
     assert!(
         matches!(err, RQEIteratorError::Stopped),
@@ -162,7 +120,7 @@ fn a_resume_that_times_out_is_reported_as_an_error() {
 
 #[test]
 fn a_resume_that_fails_to_read_the_index_is_reported_as_an_abort() {
-    let (report, data) = resume_through_c_abi(MockRevalidateResult::IoError);
+    let (report, data) = resume_through_c_abi(MockResumeResult::IoError);
 
     assert_eq!(
         report.expect("an I/O error has no C status of its own, so it arrives as an abort"),
@@ -180,7 +138,7 @@ fn a_resume_that_fails_to_read_the_index_is_reported_as_an_abort() {
 
 #[test]
 fn an_aborted_resume_is_reported_as_an_abort() {
-    let (report, data) = resume_through_c_abi(MockRevalidateResult::Abort);
+    let (report, data) = resume_through_c_abi(MockResumeResult::Abort);
 
     assert_eq!(
         report.expect("an abort is a status, not an error"),
@@ -196,7 +154,7 @@ fn an_aborted_resume_is_reported_as_an_abort() {
 
 #[test]
 fn a_successful_resume_hands_back_the_iterator() {
-    let (report, data) = resume_through_c_abi(MockRevalidateResult::Ok);
+    let (report, data) = resume_through_c_abi(MockResumeResult::Ok);
 
     assert_eq!(
         report.expect("a successful resume is not an error"),
@@ -212,7 +170,7 @@ fn a_successful_resume_hands_back_the_iterator() {
 
 #[test]
 fn a_resume_that_moves_publishes_its_new_position() {
-    let (report, data) = resume_through_c_abi(MockRevalidateResult::Move);
+    let (report, data) = resume_through_c_abi(MockResumeResult::Move);
 
     assert_eq!(
         report.expect("a move is a status, not an error"),
@@ -236,13 +194,12 @@ fn a_resume_that_moves_past_the_end_reports_no_position() {
     let guard = ctx.spec_read();
 
     let mock = Mock::new([1, 2, 3]);
-    mock.data()
-        .set_revalidate_result(MockRevalidateResult::Move);
+    mock.data().set_resume_result(MockResumeResult::Move);
     let mut it = Box::new(CRQEIterator::from_rust_leaf(mock));
     // Exhausted first, so the move has nowhere left to go.
     assert_eq!(drain_doc_ids(&mut *it), vec![1, 2, 3]);
 
-    let suspended = RQEIteratorBoxed::suspend(it);
+    let suspended = RQEIterator::suspend(it);
     let mut resumed = match RQESuspendedIterator::resume(suspended, &guard) {
         Ok(ResumeOutcome::Moved(it)) => it,
         other => panic!(
@@ -272,7 +229,7 @@ fn a_suspended_iterator_reports_the_position_it_was_suspended_at() {
         Some(1)
     );
 
-    let suspended = RQEIteratorBoxed::suspend(it);
+    let suspended = RQEIterator::suspend(it);
 
     assert_eq!(
         RQESuspendedIterator::last_doc_id(&*suspended),
@@ -292,7 +249,7 @@ fn suspend_and_resume_leave_the_iterator_where_c_cached_it() {
     let header = it.as_raw();
     let handle = std::ptr::from_ref(&*it);
 
-    let suspended = RQEIteratorBoxed::suspend(it);
+    let suspended = RQEIterator::suspend(it);
     assert_eq!(
         suspended.as_raw(),
         header,
@@ -320,6 +277,49 @@ fn suspend_and_resume_leave_the_iterator_where_c_cached_it() {
     );
 }
 
+/// An erased iterator lowered to C must keep the wrapper's in-place guarantee
+/// like a concrete one, on every outcome.
+#[rstest]
+#[case::ok(MockResumeResult::Ok, ValidateStatus_VALIDATE_OK)]
+#[case::moved(MockResumeResult::Move, ValidateStatus_VALIDATE_MOVED)]
+#[case::aborted(MockResumeResult::Abort, ValidateStatus_VALIDATE_ABORTED)]
+#[case::timed_out(MockResumeResult::TimedOut, ValidateStatus_VALIDATE_TIMEOUT)]
+fn a_type_erased_iterator_lowered_to_c_resumes_in_place(
+    #[case] outcome: MockResumeResult,
+    #[case] expected: ValidateStatus,
+) {
+    let ctx = MockContext::new(100, 10);
+    let mock = Mock::new([1, 2, 3]);
+    mock.data().set_resume_result(outcome);
+
+    let it = RQEIteratorWrapper::boxed_new(TypeErasedRQEIterator::boxed(mock)).as_ptr();
+    // SAFETY: `sctx` is a valid `RedisSearchCtx` owned by the mock context, and its `spec` is the
+    // spec the iterator is revalidated against. `boxed_new` populates every callback.
+    let status = unsafe { suspend_then_revalidate(it, (*ctx.sctx().as_ptr()).spec) };
+    // SAFETY: `it` is the owning pointer returned by `boxed_new` and is not used afterwards.
+    unsafe { ((*it).Free.expect("Free must be populated"))(it) };
+
+    assert_eq!(status, expected);
+}
+
+/// Reusing the outer box of an erased iterator is not enough: C's pointers lead
+/// into the concrete iterator behind it, so a concrete resume that relocates it
+/// must trip the in-place check rather than pass because the outer box stayed.
+/// Driven from Rust, since a panic inside the C callbacks aborts.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the erased iterator resumed into a new allocation")]
+fn a_type_erased_iterator_whose_inner_iterator_relocates_on_resume_is_caught() {
+    let ctx = MockContext::new(100, 10);
+    let mock = Mock::new([1, 2, 3]);
+    mock.data().set_resume_relocates(true);
+
+    let _ = rqe_iterators_test_utils::revalidate_via_resume(
+        TypeErasedRQEIterator::boxed(mock),
+        &ctx.spec_read(),
+    );
+}
+
 /// Number of times [`count_num_estimated_calls`] was invoked.
 static NUM_ESTIMATED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -335,7 +335,7 @@ fn a_suspended_iterator_serves_a_snapshot_rather_than_calling_into_c() {
     let it = Box::new(CRQEIterator::from_rust_leaf(mock));
     let estimate = RQEIterator::num_estimated(&*it);
 
-    let suspended = RQEIteratorBoxed::suspend(it);
+    let suspended = RQEIterator::suspend(it);
     // Calling into C while suspended may read freed index memory; a counter is easier to observe.
     // SAFETY: `suspended` owns the header and no reference into it is live across this call.
     unsafe {
@@ -372,7 +372,7 @@ fn a_c_iterator_resumes_through_the_type_erased_bridge() {
         .expect_ok();
 
     assert_eq!(
-        data.revalidate_count(),
+        data.resume_count(),
         1,
         "the resume must reach the iterator underneath"
     );
@@ -390,8 +390,7 @@ fn a_timed_out_resume_through_the_type_erased_bridge_stays_a_timeout() {
     let guard = ctx.spec_read();
     let mock = Mock::new([1, 2, 3]);
     let data = mock.data();
-    mock.data()
-        .set_revalidate_result(MockRevalidateResult::TimedOut);
+    mock.data().set_resume_result(MockResumeResult::TimedOut);
 
     let it = TypeErasedRQEIterator::new(Box::new(CRQEIterator::from_rust_leaf(mock)));
     let err = revalidate_via_resume(it, &guard)
@@ -409,27 +408,24 @@ fn a_timed_out_resume_through_the_type_erased_bridge_stays_a_timeout() {
     );
 }
 
-#[rstest]
-fn revalidate_and_resume_report_the_same_outcome(
-    #[values(
-        MockRevalidateResult::Ok,
-        MockRevalidateResult::Move,
-        MockRevalidateResult::Abort,
-        MockRevalidateResult::TimedOut,
-        MockRevalidateResult::IoError
-    )]
-    outcome: MockRevalidateResult,
-) {
-    let (legacy, _) = revalidate_c_iterator(outcome);
-    let (resumed, _) = resume_through_c_abi(outcome);
+/// A comparable [`ResumeReport`]: [`RQEIteratorError`] is not [`PartialEq`].
+#[derive(Debug, PartialEq, Eq)]
+enum FlatReport {
+    Ok,
+    Moved(Option<DocId>),
+    Aborted,
+    TimedOut,
+    IoError,
+}
 
-    assert_eq!(
-        flatten(resumed),
-        flatten(legacy),
-        "`resume` supersedes `revalidate` on the same C `Revalidate` callback, so the two have to \
-         agree: while both paths are live, any divergence is a bug in whichever one the caller \
-         happens to take",
-    );
+fn flatten(report: Result<ResumeReport, RQEIteratorError>) -> FlatReport {
+    match report {
+        Ok(ResumeReport::Ok) => FlatReport::Ok,
+        Ok(ResumeReport::Moved(position)) => FlatReport::Moved(position),
+        Ok(ResumeReport::Aborted) => FlatReport::Aborted,
+        Err(RQEIteratorError::Stopped) => FlatReport::TimedOut,
+        Err(RQEIteratorError::IoError(_)) => FlatReport::IoError,
+    }
 }
 
 /// Drive a `suspend` → `resume` cycle over an [`Intersection`] of two lowered mocks, with the
@@ -437,7 +433,7 @@ fn revalidate_and_resume_report_the_same_outcome(
 ///
 /// Not type-erased, so each child is re-typed in place, as in production.
 fn resume_c_intersection(
-    outcome: MockRevalidateResult,
+    outcome: MockResumeResult,
 ) -> (Result<ResumeReport, RQEIteratorError>, [MockData; 2]) {
     let ctx = MockContext::new(100, 10);
     let guard = ctx.spec_read();
@@ -445,7 +441,7 @@ fn resume_c_intersection(
     let first = Mock::new([1, 2, 3]);
     let second = Mock::new([1, 2, 3]);
     let data = [first.data(), second.data()];
-    first.data().set_revalidate_result(outcome);
+    first.data().set_resume_result(outcome);
 
     let mut ii = Box::new(Intersection::new(
         vec![
@@ -460,7 +456,7 @@ fn resume_c_intersection(
         Some(1)
     );
 
-    let suspended = RQEIteratorBoxed::suspend(ii);
+    let suspended = RQEIterator::suspend(ii);
     let report = RQESuspendedIterator::resume(suspended, &guard).map(|outcome| match outcome {
         ResumeOutcome::Ok(_) => ResumeReport::Ok,
         ResumeOutcome::Moved(mut it) => {
@@ -473,13 +469,13 @@ fn resume_c_intersection(
 }
 
 #[rstest]
-#[case::ok(MockRevalidateResult::Ok, FlatReport::Ok)]
+#[case::ok(MockResumeResult::Ok, FlatReport::Ok)]
 // The first child steps from 1 to 2; the intersection re-aligns the second child onto it.
-#[case::moved(MockRevalidateResult::Move, FlatReport::Moved(Some(2)))]
-#[case::aborted(MockRevalidateResult::Abort, FlatReport::Aborted)]
-#[case::timed_out(MockRevalidateResult::TimedOut, FlatReport::TimedOut)]
+#[case::moved(MockResumeResult::Move, FlatReport::Moved(Some(2)))]
+#[case::aborted(MockResumeResult::Abort, FlatReport::Aborted)]
+#[case::timed_out(MockResumeResult::TimedOut, FlatReport::TimedOut)]
 fn an_intersection_of_c_iterators_resumes_with_its_childs_outcome(
-    #[case] outcome: MockRevalidateResult,
+    #[case] outcome: MockResumeResult,
     #[case] expected: FlatReport,
 ) {
     let (report, data) = resume_c_intersection(outcome);
@@ -521,7 +517,7 @@ fn suspending_an_intersection_never_asks_its_c_children_for_an_estimate() {
         };
     }
 
-    let suspended = RQEIteratorBoxed::suspend(ii);
+    let suspended = RQEIterator::suspend(ii);
     assert_eq!(
         CHILD_NUM_ESTIMATED_CALLS.load(Ordering::Relaxed),
         0,
@@ -543,7 +539,7 @@ fn suspending_an_intersection_never_asks_its_c_children_for_an_estimate() {
 #[test]
 fn timed_out_revalidation_is_reported_as_a_timeout() {
     assert_eq!(
-        revalidate_through_c_abi(MockRevalidateResult::TimedOut),
+        revalidate_through_c_abi(MockResumeResult::TimedOut),
         ValidateStatus_VALIDATE_TIMEOUT,
         "a deadline that expires mid-revalidation must reach C as a timeout: reported as an abort, \
          the query ends as if the index were exhausted and the client is handed a truncated result \
@@ -554,7 +550,7 @@ fn timed_out_revalidation_is_reported_as_a_timeout() {
 #[test]
 fn failed_revalidation_is_reported_as_an_abort() {
     assert_eq!(
-        revalidate_through_c_abi(MockRevalidateResult::IoError),
+        revalidate_through_c_abi(MockResumeResult::IoError),
         ValidateStatus_VALIDATE_ABORTED,
         "an I/O error kills the subtree in a query that still has time left, so it stays an abort",
     );
@@ -563,7 +559,7 @@ fn failed_revalidation_is_reported_as_an_abort() {
 #[test]
 fn aborted_revalidation_is_reported_as_an_abort() {
     assert_eq!(
-        revalidate_through_c_abi(MockRevalidateResult::Abort),
+        revalidate_through_c_abi(MockResumeResult::Abort),
         ValidateStatus_VALIDATE_ABORTED,
     );
 }
@@ -571,30 +567,8 @@ fn aborted_revalidation_is_reported_as_an_abort() {
 #[test]
 fn successful_revalidation_is_reported_as_ok() {
     assert_eq!(
-        revalidate_through_c_abi(MockRevalidateResult::Ok),
+        revalidate_through_c_abi(MockResumeResult::Ok),
         ValidateStatus_VALIDATE_OK,
-    );
-}
-
-#[test]
-fn a_c_child_that_times_out_hands_its_rust_parent_an_error() {
-    let ctx = MockContext::new(100, 10);
-    let guard = ctx.spec_read();
-
-    let mock = Mock::new([1, 2, 3]);
-    mock.data()
-        .set_revalidate_result(MockRevalidateResult::TimedOut);
-    // Lowering the mock to the C ABI and adopting it back puts both mappings in the path, so this
-    // covers the round trip: `Err(Stopped)` -> `VALIDATE_TIMEOUT` -> `Err(Stopped)`.
-    let mut child = CRQEIterator::from_rust_leaf(mock);
-
-    let err = child
-        .revalidate(&guard)
-        .expect_err("a timed-out child must surface as an error, not as a status");
-    assert!(
-        matches!(err, RQEIteratorError::Stopped),
-        "expected a timeout, got {err:?}: a Rust composite propagates this to the root of the \
-         tree, exactly as it does for a child that times out during a read or a skip",
     );
 }
 
@@ -605,7 +579,7 @@ fn a_child_timeout_reaches_c_as_a_timeout_through_a_composite() {
     let timing_out = Mock::new([1, 2, 3]);
     timing_out
         .data()
-        .set_revalidate_result(MockRevalidateResult::TimedOut);
+        .set_resume_result(MockResumeResult::TimedOut);
 
     // Children go through the C ABI, as they do in a real query plan, so the child's timeout is
     // mapped twice on its way up: to `VALIDATE_TIMEOUT` and back to an error for the parent.
@@ -650,7 +624,7 @@ fn the_debug_switch_reports_a_timeout_without_consulting_the_iterator() {
 
     assert_eq!(status, ValidateStatus_VALIDATE_TIMEOUT);
     assert_eq!(
-        data.revalidate_count(),
+        data.resume_count(),
         0,
         "the switch stands in for an expired deadline, so it must short-circuit rather than let \
          the iterator revalidate and then discard the outcome",
@@ -774,7 +748,7 @@ fn a_suspended_composite_prints_the_profile_of_its_active_form() {
 #[test]
 fn a_type_erased_suspended_iterator_prints_the_profile_of_the_erased_one() {
     let erased = Box::new(TypeErasedRQEIterator::new(Box::new(Mock::new([1, 2, 3]))));
-    let suspended = RQEIteratorBoxed::suspend(erased);
+    let suspended = RQEIterator::suspend(erased);
 
     let profile = rqe_iterators_test_utils::profile_of(&*suspended);
 
@@ -830,7 +804,7 @@ fn suspending_a_c_iterator_suspends_the_rust_iterator_it_wraps() {
     let mock = Mock::new([1, 2, 3]);
     let data = mock.data();
 
-    let suspended = RQEIteratorBoxed::suspend(Box::new(CRQEIterator::from_rust_leaf(mock)));
+    let suspended = RQEIterator::suspend(Box::new(CRQEIterator::from_rust_leaf(mock)));
     drop(suspended);
 
     assert_eq!(data.drop_count(), 1);
@@ -909,7 +883,7 @@ fn revalidating_an_active_wrapper_runs_a_full_cycle() {
 
     assert_eq!(status, ValidateStatus_VALIDATE_OK);
     assert_eq!(
-        data.revalidate_count(),
+        data.resume_count(),
         1,
         "the iterator must have been resumed"
     );

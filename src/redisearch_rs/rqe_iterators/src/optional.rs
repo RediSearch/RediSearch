@@ -16,8 +16,8 @@ use ref_mode::{Active, Ref, Suspended};
 use std::cmp;
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
-    RQEValidateStatus, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
+    SkipToOutcome,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place, suspend_child_slot_in_place},
     profile_print::{ProfilePrint, ProfilePrintCtx},
 };
@@ -37,10 +37,10 @@ use rqe_core::{DocId, RS_FIELDMASK_ALL};
 ///    its only `Rf`-dependent field is `result: RawIndexResult<Rf>`, which is
 ///    layout-compatible across `Rf` (proven in `index_result`). Given that the
 ///    child `I` and its `I::Suspended` are layout-compatible (the
-///    [`RQEIteratorBoxed`] contract, preserved through the `#[repr(C)]`
+///    [`RQEIterator`] contract, preserved through the `#[repr(C)]`
 ///    [`OptionalChild`] slot), the `Active` and `Suspended` instantiations are
 ///    layout-identical. This is what lets
-///    [`suspend`](RQEIteratorBoxed::suspend) reinterpret the owning `Box` in
+///    [`suspend`](RQEIterator::suspend) reinterpret the owning `Box` in
 ///    place.
 #[repr(C)]
 pub struct RawOptional<'query, Rf: Ref, I> {
@@ -65,7 +65,7 @@ pub struct RawOptional<'query, Rf: Ref, I> {
     /// It is used while it can still produce results. Once exhausted,
     /// the iterator yields virtual results until [`Optional::max_doc_id`] is reached.
     ///
-    /// In case child aborts during [`RQEIterator::revalidate`],
+    /// In case child aborts during [`RQESuspendedIterator::resume`],
     /// this child is turned into [`OptionalChild::Gone`], changed from the
     /// [`OptionalChild::Present`] state it starts at when creating using
     /// [`Optional::new`]. From that point onward all results will be virtual
@@ -95,7 +95,7 @@ pub struct RawOptional<'query, Rf: Ref, I> {
 /// `MaybeEmptyOption` for the same reason.
 #[repr(C)]
 enum OptionalChild<I> {
-    /// Child aborted during [`RQEIterator::revalidate`] (or otherwise gone):
+    /// Child aborted during [`RQESuspendedIterator::resume`] (or otherwise gone):
     /// only virtual results from here on.
     Gone,
     /// Child still producing results.
@@ -156,7 +156,7 @@ const _: () = {
     use crate::Wildcard;
     use std::mem::{align_of, offset_of, size_of};
     type AChild = Wildcard<'static>;
-    type SChild = <Wildcard<'static> as RQEIteratorBoxed<'static>>::Suspended;
+    type SChild = <Wildcard<'static> as RQEIterator<'static>>::Suspended;
     type A = RawOptional<'static, Active<'static>, AChild>;
     type S = RawOptional<'static, Suspended, SChild>;
     assert!(offset_of!(A, max_doc_id) == offset_of!(S, max_doc_id));
@@ -218,6 +218,36 @@ impl<'index, I> RQEIterator<'index> for Optional<'index, I>
 where
     I: RQEIterator<'index>,
 {
+    type Suspended = RawOptional<'index, Suspended, I::Suspended>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // Transition the child in place (if present). A whole-box cast alone is
+        // *not* enough for a type-erased child: its active and suspended forms
+        // carry different `dyn` vtables, so the transition must be dispatched
+        // through the child's own `suspend` — which `suspend_child_slot_in_place`
+        // does (a no-op whole-box cast for concrete children, a vtable swap for
+        // erased ones). A `Gone` child has no payload to transition.
+        //
+        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
+        // exclusively owned). The `&mut` borrow of the child enum is confined to
+        // this `if let`; `c` is the valid, exclusively-owned active child payload.
+        if let OptionalChild::Present(c) = unsafe { &mut (*raw).child } {
+            // SAFETY: `c` points at a valid, exclusively-owned `I`; the helper
+            // reinitialises the slot as a valid `I::Suspended` in place.
+            unsafe { suspend_child_slot_in_place(NonNull::from(c)) };
+        }
+        // SAFETY: the `Present` child (if any) now holds `I::Suspended` and `Gone`
+        // has no payload, so the allocation is a valid
+        // `RawOptional<Suspended, I::Suspended>`: layout-identical to the active
+        // form by invariant 1 on `RawOptional` (const proof above) —
+        // `result: RawIndexResult<Rf>` is layout-compatible across `Rf`, and the
+        // child slot's `I`/`I::Suspended` size/alignment match is statically
+        // enforced by `suspend_child_slot_in_place`. `Box::from_raw` reuses the
+        // same allocation, so the box address is preserved.
+        unsafe { Box::from_raw(raw as *mut RawOptional<'index, Suspended, I::Suspended>) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         if self.past_end {
@@ -313,40 +343,6 @@ where
         Ok(Some(SkipToOutcome::Found(&mut self.result)))
     }
 
-    fn revalidate(
-        &mut self,
-        spec: &IndexSpecReadGuard,
-    ) -> Result<RQEValidateStatus<'_, 'index>, RQEIteratorError> {
-        let Some(child) = self.child.as_mut() else {
-            return Ok(RQEValidateStatus::Ok);
-        };
-        let last_child_doc_id = child.last_doc_id();
-
-        // Revalidate the child iterator
-        match child.revalidate(spec)? {
-            // Abort: Handle child validation results (but continue processing)
-            status @ (RQEValidateStatus::Aborted | RQEValidateStatus::Moved { .. }) => {
-                if matches!(status, RQEValidateStatus::Aborted) {
-                    self.child = OptionalChild::Gone; // Drop it so we become fully virtual until max is reached
-                }
-
-                Ok(if last_child_doc_id != self.result.doc_id {
-                    // virtual
-                    RQEValidateStatus::Ok
-                } else {
-                    // was real before abort, re-read to
-                    // prevent returning stale data.
-                    RQEValidateStatus::Moved {
-                        current: self.read()?,
-                    }
-                })
-            }
-            // If the current result is virtual,
-            // or if the child was not moved, we can return VALIDATE_OK
-            RQEValidateStatus::Ok => Ok(RQEValidateStatus::Ok),
-        }
-    }
-
     #[inline(always)]
     fn rewind(&mut self) {
         self.result.doc_id = 0;
@@ -378,41 +374,6 @@ where
 
     fn intersection_sort_weight(&self, _prioritize_union_children: bool) -> f64 {
         1.0
-    }
-}
-
-impl<'index, I> RQEIteratorBoxed<'index> for Optional<'index, I>
-where
-    I: RQEIteratorBoxed<'index>,
-{
-    type Suspended = RawOptional<'index, Suspended, I::Suspended>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // Transition the child in place (if present). A whole-box cast alone is
-        // *not* enough for a type-erased child: its active and suspended forms
-        // carry different `dyn` vtables, so the transition must be dispatched
-        // through the child's own `suspend` — which `suspend_child_slot_in_place`
-        // does (a no-op whole-box cast for concrete children, a vtable swap for
-        // erased ones). A `Gone` child has no payload to transition.
-        //
-        // SAFETY: `raw` came from `Box::into_raw` (non-null, aligned, initialised,
-        // exclusively owned). The `&mut` borrow of the child enum is confined to
-        // this `if let`; `c` is the valid, exclusively-owned active child payload.
-        if let OptionalChild::Present(c) = unsafe { &mut (*raw).child } {
-            // SAFETY: `c` points at a valid, exclusively-owned `I`; the helper
-            // reinitialises the slot as a valid `I::Suspended` in place.
-            unsafe { suspend_child_slot_in_place(NonNull::from(c)) };
-        }
-        // SAFETY: the `Present` child (if any) now holds `I::Suspended` and `Gone`
-        // has no payload, so the allocation is a valid
-        // `RawOptional<Suspended, I::Suspended>`: layout-identical to the active
-        // form by invariant 1 on `RawOptional` (const proof above) —
-        // `result: RawIndexResult<Rf>` is layout-compatible across `Rf`, and the
-        // child slot's `I`/`I::Suspended` size/alignment match is statically
-        // enforced by `suspend_child_slot_in_place`. `Box::from_raw` reuses the
-        // same allocation, so the box address is preserved.
-        unsafe { Box::from_raw(raw as *mut RawOptional<'index, Suspended, I::Suspended>) }
     }
 }
 
@@ -453,7 +414,7 @@ where
         // that `Optional` cannot re-validate (it owns no backing for this
         // sentinel), so we abort the resume rather than risk UB. `kind() ==
         // Virtual` is the whole condition: `data` is the only `Rf`-parametrized
-        // field, so it is all the reinterpretation touches — `metrics` are
+        // field, so it is all the reinterpretation touches — `yielded_values` are
         // `'query`-scoped and `dmd` is a plain `*const` raw pointer in both modes.
         // Checked here, safely via `&self`, before `Box::into_raw` opens the
         // raw-pointer critical section, so a violation just drops `self` (the
@@ -491,8 +452,8 @@ where
             }
         };
 
-        // Mirror `revalidate`: an aborted child is dropped (`Gone`), leaving us
-        // fully virtual — it never aborts the whole `Optional`.
+        // An aborted child is dropped (`Gone`), leaving us fully virtual — it
+        // never aborts the whole `Optional`.
         let (child_disturbed, last_child_doc_id) = match step {
             ChildResume::Absent => (false, 0),
             ChildResume::Active { last, moved } => (moved, last),
@@ -528,21 +489,19 @@ where
         // SAFETY: layout-identical to the suspended form by invariant 1 on
         // `RawOptional` (const proof above). `result` is a virtual sentinel built
         // via `build_virt()` (its `data` is `RawResultData::Virtual`, `dmd` is
-        // null, `metrics` is empty), so it carries no index pointers and its
+        // null, `yielded_values` is empty), so it carries no index pointers and its
         // `Suspended → Active<'a>` re-typing is unconditionally sound; the child
         // slot's `S`/`S::Resumed` size/alignment match is enforced by
         // `resume_child_slot_in_place`; the remaining fields carry no `Rf`.
         // `Box::from_raw` reuses the same allocation.
         let mut active = unsafe { Box::from_raw(raw.cast::<Optional<'a, S::Resumed<'a>>>()) };
 
-        // Mirror `revalidate`: a child that aborted or moved forces a re-read
-        // iff the previous result came from the child (its doc id matches the
-        // aggregate's current doc id) rather than being a virtual sentinel.
+        // A child that aborted or moved forces a re-read iff the previous
+        // result came from the child (its doc id matches the aggregate's current
+        // doc id) rather than being a virtual sentinel.
         //
-        // The re-read's outcome needs no inspection here: if it ran off the end
-        // it set `past_end`, so `current()` reports no current and the `Moved`
-        // below carries the same "nothing left" signal that `revalidate`'s
-        // `Moved { current: None }` did.
+        // The re-read's outcome needs no inspection: running off the end sets
+        // `past_end`, so the `Moved` below carries no current.
         let moved = if child_disturbed && last_child_doc_id == active.result.doc_id {
             active.read()?;
             true

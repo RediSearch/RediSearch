@@ -16,6 +16,29 @@ def initEnv(moduleArgs: str = 'WORKERS 1', **kwargs):
 
 
 @skip(cluster=True)
+def test_safe_loader_upstream_error_cleanup():
+    """An APPLY error must release the scratch result's document metadata reference."""
+    env = initEnv()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT', 'n', 'NUMERIC', 'SORTABLE').ok()
+    getConnectionByEnv(env).execute_command('HSET', 'doc:0', 't', 'hello')
+    env.expect('FT.AGGREGATE', 'idx', '*', 'APPLY', '@n * 2', 'AS', 'doubled',
+               'GROUPBY', 1, '@t', 'REDUCE', 'COUNT', 0, 'AS', 'count').error().contains(
+        'Could not find the value for a parameter name, consider using EXISTS if applicable for n')
+
+
+@skip(cluster=True)
+def test_safe_loader_upstream_eof_cleanup():
+    """A pager reaching EOF must release scratch row storage, checked by LeakSanitizer."""
+    env = initEnv()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'FLAT', 6,
+               'TYPE', 'FLOAT32', 'DIM', 1, 'DISTANCE_METRIC', 'L2').ok()
+    vector = b'\x00\x00\x80\x3f'
+    getConnectionByEnv(env).execute_command('HSET', 'doc:0', 'v', vector)
+    env.expect('FT.SEARCH', 'idx', '*=>[KNN 1 @v $vec]', 'LIMIT', 1, 10,
+               'PARAMS', 2, 'vec', vector, 'DIALECT', 2).equal([1])
+
+
+@skip(cluster=True)
 def test_workers_pause_nowait():
     """Pause dispatch while a query is parked and keep the next query queued until resume."""
     env = initEnv(moduleArgs='WORKERS 1 TIMEOUT 0')
