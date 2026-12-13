@@ -8,6 +8,9 @@
 */
 
 #include "gtest/gtest.h"
+extern "C" {
+#include "reply.h"
+}
 #include "redismock/redismock.h"
 #include "redismock/util.h"
 
