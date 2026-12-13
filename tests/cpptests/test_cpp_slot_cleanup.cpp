@@ -720,13 +720,15 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountCanFallBackToDisk) {
   EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
 }
 
-TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsAfterKeyspaceChange) {
+TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsWhenOwnershipChangesDuringRead) {
   spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
   api.docTable.getResidentVisibility =
-      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId,
-         const t_expirationTimePoint *, bool *) {
-        ADD_FAILURE() << "Changed ownership requires the key";
-        return false;
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool *visible) {
+        EXPECT_EQ(id, 1);
+        __atomic_add_fetch(&key_space_version, 1, __ATOMIC_RELAXED);
+        *visible = false;
+        return true;
       };
   auto slotFn = RedisModule_ClusterKeySlotC;
   RedisModule_ClusterKeySlotC = [](const char *key, size_t length) -> unsigned int {
@@ -737,7 +739,6 @@ TEST_F(DiskSlotVisibilityTest, ResidentCountChecksSlotsAfterKeyspaceChange) {
   slots->num_ranges = 1;
   slots->ranges[0] = {SLOT_A, SLOT_A};
   BufferedDiskQuery query(ctx, spec, nullptr, true, true, slots);
-  __atomic_add_fetch(&key_space_version, 1, __ATOMIC_RELAXED);
   EXPECT_EQ(query.remaining(), (std::vector<t_docId>{1, 3, 4, 5, 6}));
   EXPECT_EQ(query.totalResults(), 5);
   RedisModule_ClusterKeySlotC = slotFn;
