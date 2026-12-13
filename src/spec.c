@@ -259,6 +259,10 @@ arrayof(FieldSpec *) IndexSpec_GetFieldsByMask(const IndexSpec *sp, t_fieldMask 
 //---------------------------------------------------------------------------------------------
 
 // Forward declaration
+static bool supportsResidentDocTable(void) {
+  return SearchDisk_IsEnabled() && SearchDisk_SupportsResidentDocTable();
+}
+
 static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
                                            ArgsCursor *ac_in, QueryError *status);
 static void IndexSpec_BindFieldsStorage(IndexSpec *sp);
@@ -2095,7 +2099,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
     goto failure;
   }
   if ((spec->flags & Index_DiskDocTableRamSlim) &&
-      (!SearchDisk_IsEnabled() || !SearchDisk_SupportsResidentDocTable())) {
+      !supportsResidentDocTable()) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL, "DOCTABLE RAM_SLIM requires a compatible Flex backend");
     goto failure;
   }
@@ -3698,11 +3702,9 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
   RedisModule_Free(rawName);
 
   flags = (IndexFlags)LoadUnsigned_IOError(rdb, goto cleanup_name);
-  if (encver < INDEX_DISK_DOC_TABLE_PLACEMENT_VERSION) {
-    flags &= ~Index_DiskDocTableRamSlim;
-  }
+  flags = IndexSpec_NormalizeDocTableMode(flags, encver);
   if ((flags & Index_DiskDocTableRamSlim) &&
-      (!SearchDisk_IsEnabled() || !SearchDisk_SupportsResidentDocTable())) {
+      !supportsResidentDocTable()) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
                         "Cannot restore DOCTABLE RAM_SLIM without a compatible Flex backend");
     goto cleanup_name;
