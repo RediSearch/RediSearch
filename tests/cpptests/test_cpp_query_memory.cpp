@@ -70,24 +70,22 @@ class QueryMemoryTest : public ::testing::Test {
 float fakeStateRatio = 0;
 float FakeGetUsedMemoryRatio() { return fakeStateRatio; }
 
-// The maxmemory-state ratio counts the flash quota on Flex, so a full quota must not refuse
-// queries while RAM is fine.
-TEST_F(QueryMemoryTest, EntryGuardReadsTheRamEstimateOnFlex) {
+// The entry check reads the RAM estimate on every deployment, not the maxmemory-state ratio.
+TEST_F(QueryMemoryTest, EntryGuardReadsTheRamEstimate) {
   const auto previousRatio = RedisModule_GetUsedMemoryRatio;
   const bool previousFlex = isFlex;
   RedisModule_GetUsedMemoryRatio = FakeGetUsedMemoryRatio;
   RSGlobalConfig.requestConfigParams.oomPolicy = OomPolicy_Fail;
 
-  fakeStateRatio = 2.0f;
-  fakeRatio = 0.1f;
-  isFlex = false;
-  EXPECT_TRUE(QueryMemoryGuard(nullptr));
-  isFlex = true;
-  EXPECT_FALSE(QueryMemoryGuard(nullptr));
-
-  fakeStateRatio = 0;
-  fakeRatio = 1.0f;
-  EXPECT_TRUE(QueryMemoryGuard(nullptr));
+  for (const bool flex : {false, true}) {
+    isFlex = flex;
+    fakeStateRatio = 2.0f;
+    fakeRatio = 0.1f;
+    EXPECT_FALSE(QueryMemoryGuard(nullptr)) << "isFlex=" << flex;
+    fakeStateRatio = 0;
+    fakeRatio = 1.0f;
+    EXPECT_TRUE(QueryMemoryGuard(nullptr)) << "isFlex=" << flex;
+  }
 
   isFlex = previousFlex;
   RedisModule_GetUsedMemoryRatio = previousRatio;
