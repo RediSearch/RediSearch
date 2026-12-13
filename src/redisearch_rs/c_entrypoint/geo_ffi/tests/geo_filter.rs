@@ -14,40 +14,34 @@ use redisearch_rs as _;
 
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
-// Miri cannot run the compiled C used by the cursor or by numeric filter allocation and cleanup.
+#[test]
+fn freeing_a_geo_filter_releases_its_numeric_ranges() {
+    // SAFETY: null requests the default unit without reading any bytes.
+    let filter = unsafe { NewGeoFilter(12.0, 24.0, 2.0, ptr::null(), 0) };
+    // SAFETY: the exact C layout is shared with the owning filter; it is live and exclusive.
+    let view = unsafe { filter.cast::<ffi::GeoFilter>().as_mut() }.unwrap();
+    // SAFETY: the freshly allocated filter has no attached ranges and remains alive.
+    let ranges = unsafe { rqe_iterators::build_geo_numeric_filters(view, 0) }.unwrap();
+    assert!(!ranges.is_empty());
+    drop(ranges);
+
+    // Miri checks that freeing the GEO filter also releases its owned ranges.
+    // SAFETY: this is the original owned allocation, and the ranges are no longer borrowed.
+    unsafe { GeoFilter_Free(filter) };
+}
+
+// Miri cannot run the compiled C used by the legacy cursor tests.
 #[cfg(not(miri))]
 mod linked_c {
-    use std::{
-        cell::Cell,
-        ffi::{CStr, c_void},
-        ptr,
-        sync::Once,
-    };
+    use std::{ffi::CStr, ptr, sync::Once};
 
-    use geo_ffi::{
-        GeoDistance, GeoFilter_Free, GeoFilter_LegacyParse, LegacyGeoFilter, NewGeoFilter,
-    };
+    use geo_ffi::{GeoDistance, GeoFilter_Free, GeoFilter_LegacyParse, LegacyGeoFilter};
     use query_error::{QueryError, QueryErrorCode};
     use redis_module::RedisString;
 
-    thread_local! { static FREES: Cell<usize> = const { Cell::new(0) }; }
-
-    unsafe extern "C" fn count_free(allocation: *mut c_void) {
-        FREES.with(|count| count.set(count.get() + 1));
-        redis_mock::allocator::free_shim(allocation);
-    }
-
-    fn init() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            redis_mock::init_redis_module_mock();
-            // SAFETY: every test using the C allocator has called this Once before C can read it.
-            unsafe { super::RedisModule_Free = count_free };
-        });
-    }
-
     fn with_cursor<T>(args: &[&[u8]], test: impl FnOnce(&mut ffi::ArgsCursor) -> T) -> T {
-        init();
+        static INIT: Once = Once::new();
+        INIT.call_once(redis_mock::init_redis_module_mock);
         let strings: Vec<_> = args
             .iter()
             .map(|arg| RedisString::create_from_slice(ptr::null_mut(), arg))
@@ -72,24 +66,6 @@ mod linked_c {
         assert!(status.is_ok());
         // SAFETY: success initialized the output descriptor.
         unsafe { out.assume_init() }
-    }
-
-    #[test]
-    fn freeing_a_geo_filter_releases_its_numeric_ranges() {
-        init();
-        // SAFETY: null uses the default unit, with no bytes to read (1).
-        let filter = unsafe { NewGeoFilter(12.0, 24.0, 2.0, ptr::null(), 0) };
-        // SAFETY: the exact C layout is shared with the owning filter; it is live and exclusive.
-        let view = unsafe { filter.cast::<ffi::GeoFilter>().as_mut() }.unwrap();
-        // SAFETY: the freshly allocated filter has no attached ranges and remains alive.
-        let count = unsafe { rqe_iterators::build_geo_numeric_filters(view, 0) }
-            .unwrap()
-            .len();
-        assert!(count > 0);
-        FREES.with(|frees| frees.set(0));
-        // SAFETY: this is the original owned allocation, and the ranges are no longer borrowed (1).
-        unsafe { GeoFilter_Free(filter) };
-        assert_eq!(FREES.with(Cell::get), count);
     }
 
     #[test]

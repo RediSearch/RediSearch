@@ -5117,6 +5117,14 @@ def testLegacyNumericFilterRejectsPositiveOverflow(env):
     env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '+inf', 'NOCONTENT').equal([1, 'doc'])
     env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '1e999', 'NOCONTENT').error().contains('Bad upper range: 1e999')
 
+@skip(cluster=True)
+def testInvalidLegacyFilterAfterValidFilter(env):
+    """A malformed second FILTER rejects the request after an earlier filter was accepted."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC').ok()
+    env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '10',
+               'FILTER', 'n', '2', '(bad').error().contains('Bad upper range: bad')
+    env.expect('FT.SEARCH', 'idx', '*', 'FILTER', 'n', '0', '10', 'NOCONTENT').equal([0])
+
 def _test_MOD9174(env):
     """Tests MOD-9174 - in which we crashed/raised an error since the shard
     pipeline was sending an empty result to the coordinator, i.e., a result

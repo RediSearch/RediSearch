@@ -904,8 +904,7 @@ PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskInde
  * @brief Get per-field disk metrics for a TAG or NUMERIC field.
  *
  * These field types each own a dedicated column family named with the field's
- * unique `fieldIndex`; the metrics are read from that CF. VECTOR fields are
- * keyed by name instead — use `SearchDisk_GetVectorFieldMetrics`.
+ * unique `fieldIndex`; the metrics are read from that CF.
  *
  * Requires initialized SearchDisk and non-null index (RS_ASSERT); the disk API
  * is always present for a disk-backed index. The returned struct's `available`
@@ -918,26 +917,6 @@ PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskInde
  */
 PerFieldCfDiskMetrics SearchDisk_GetCfFieldMetrics(const RedisSearchDiskIndexSpec* index,
                                                    t_fieldIndex fieldIndex);
-
-/**
- * @brief Get per-field disk metrics for a VECTOR field.
- *
- * A vector field's column family is named `vector_<fieldName>`, so its CF is
- * keyed by the field name rather than the numeric field index. Pass the same
- * raw field name used to create/bind the vector index storage.
- *
- * Requires initialized SearchDisk and non-null index (RS_ASSERT); the disk API
- * is always present for a disk-backed index. The returned struct's `available`
- * flag is a data-level signal: false for an unknown name or when no CF data
- * exists.
- *
- * @param index        Pointer to the disk index spec
- * @param fieldName    Raw vector field name identifying the field's column family
- * @param fieldNameLen Length of `fieldName` in bytes
- * @return Per-field column-family metrics; `available` is false when no data exists
- */
-PerFieldCfDiskMetrics SearchDisk_GetVectorFieldMetrics(const RedisSearchDiskIndexSpec* index,
-                                                       const char* fieldName, size_t fieldNameLen);
 
 /**
  * @brief Get the total disk usage for a disk index
@@ -1036,6 +1015,17 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate);
  * @param memoryLimitBytes Current bigredis-max-ram value in bytes
  */
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
+
+/**
+ * @brief Update the Search disk resource limits to the current search-disk-cache-limit-percentage.
+ *
+ * Call only when SearchDisk_IsInitialized().
+ *
+ * @param reason Set to a static string that gives the reason, when the result is false
+ * @return false if the registered disk indexes do not fit the new maximum memory, or if the disk
+ *         backend rejected the value. The limits are then unchanged.
+ */
+bool SearchDisk_UpdateCacheLimitPercentage(const char **reason);
 
 // ---------------------------------------------------------------------------
 // Fork × compaction debug coordinator (FT.DEBUG REPL_COMPACTION_COORDINATOR)

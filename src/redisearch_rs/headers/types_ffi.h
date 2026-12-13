@@ -379,8 +379,7 @@ bool NumericFilter_Match(const struct NumericFilter *filter, double value);
 /**
  * Copy the data from one offset vector to another.
  *
- * Deep copies the data array from `src` to `dest`.
- * It's up to the caller to free the copied array using [`RSOffsetVector_FreeData`].
+ * Deep copies the data array from `src` to `dest`, which owns the copy.
  *
  * # Safety
  *
@@ -391,18 +390,6 @@ bool NumericFilter_Match(const struct NumericFilter *filter, double value);
  * - `src` data should point to a valid array of `src.len` offsets.
  */
 void RSOffsetVector_CopyData(RSOffsetVector *dest, const RSOffsetSlice *src);
-
-/**
- * Free the data inside an offset vector.
- *
- * # Safety
- *
- * The following invariants must be upheld when calling this function:
- * - `offsets` must point to a valid [`RSOffsetVector`] and cannot be NULL.
- * - The data pointer of `offsets` had been allocated via the global allocator
- *   and points to an array matching the length of `offsets`.
- */
-void RSOffsetVector_FreeData(RSOffsetVector *offsets);
 
 /**
  * Retrieve the offsets array from an offset vector.
@@ -429,22 +416,6 @@ const char *RSOffsetVector_GetData(const RSOffsetSlice *offsets, uint32_t *len);
  *   and cannot be NULL.
  */
 uint32_t RSOffsetVector_Len(const RSOffsetSlice *offsets);
-
-/**
- * Set the offsets array on an offset vector.
- *
- * The vector will borrow the passed array so it's up to the caller to
- * ensure it stays alive during its lifetime.
- *
- * # Safety
- *
- * The following invariants must be upheld when calling this function:
- * - `offsets` must point to a valid offset vector (either [`RSOffsetSlice`] or [`RSOffsetVector`])
- *   and cannot be NULL.
- * - `data` must point to an array of `len` offsets.
- * - if `data` is NULL then `len` should be 0.
- */
-void RSOffsetVector_SetData(RSOffsetSlice *offsets, const char *data, uint32_t len);
 
 #ifdef __cplusplus
 }  // extern "C"

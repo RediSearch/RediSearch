@@ -690,6 +690,20 @@ static void prepareSendChunkReply_Resp2(AREQ *req, RedisModule_Reply *reply,
       QITR_ReportedTotal(qctx));
 }
 
+// A shard's FT.HYBRID counts a memory stop once per subquery: in the reply that hands out its
+// cursors, or, when the stop first happens while a cursor is read, in that read. Later reads of the
+// cursor report the same stop again.
+static inline bool shouldCountOomWarning(AREQ *req) {
+  if (!IsInternal(req) || !(IsHybridSearchSubquery(req) || IsHybridVectorSubquery(req))) {
+    return true;
+  }
+  if (req->stateflags & QEXEC_S_OOM_WARNING_COUNTED) {
+    return false;
+  }
+  req->stateflags |= QEXEC_S_OOM_WARNING_COUNTED;
+  return true;
+}
+
 /**
  * Tracks warnings in global statistics and profile context.
  */
@@ -705,7 +719,9 @@ static void trackWarnings_Resp2(AREQ *req, QueryProcessingCtx *qctx, int rc) {
     ProfileWarnings_Add(&req->profileCtx.warnings, PROFILE_WARNING_TYPE_TIMEOUT);
   }
   if (QueryError_HasQueryOOMWarning(qctx->err)) {
-    QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    if (shouldCountOomWarning(req)) {
+      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    }
     ProfileWarnings_Add(&req->profileCtx.warnings, PROFILE_WARNING_TYPE_QUERY_OOM);
   }
   if (QueryError_HasReachedMaxPrefixExpansionsWarning(qctx->err)) {
@@ -914,7 +930,9 @@ static void _replyWarnings(AREQ *req, RedisModule_Reply *reply, int rc) {
     ProfileWarnings_Add(&profileCtx->warnings, PROFILE_WARNING_TYPE_BG_SCAN_OOM);
   }
   if (QueryError_HasQueryOOMWarning(qctx->err)) {
-    QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    if (shouldCountOomWarning(req)) {
+      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    }
     // A shard stopped for OOM reports the shard wording, which the coordinator recognizes.
     RedisModule_Reply_SimpleString(reply, IsInternal(req) ? QUERY_WOOM_SHARD : QUERY_WOOM_COORD);
     ProfileWarnings_Add(&profileCtx->warnings, PROFILE_WARNING_TYPE_QUERY_OOM);
@@ -1519,9 +1537,6 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
 
   // check possible optimization after creation of QueryIterator tree
   if (IsOptimized(req)) {
-    // The numeric top-k and the trimmed numeric union read the in-memory DocTable and
-    // NumericRangeTree. AREQ_Compile rejects the queries that would set QEXEC_OPTIMIZE
-    // on disk specs (DIALECT 4 and WITHOUTCOUNT), so the spec is in memory here.
     if (!QueryIteratorTree_Optimize(req->iteratorTree, req->optimizer, ast->root, sctx, status)) {
       return REDISMODULE_ERR;
     }

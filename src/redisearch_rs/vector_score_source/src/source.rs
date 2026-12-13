@@ -288,7 +288,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         match self.heuristic {
             HybridHeuristic::Index => self.index.prefer_adhoc(subset_size, k, true),
             HybridHeuristic::DiskTree => disk_policy::prefers_adhoc(&NextBatch {
-                size: self.batch_size_for(k, subset_size).get(),
+                size: self.batch_size_for(k, subset_size),
                 k,
                 found: 0,
             }),
@@ -306,7 +306,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         match self.heuristic {
             HybridHeuristic::Index => self.index.prefer_adhoc(self.child_num_estimated, k, false),
             HybridHeuristic::DiskTree => disk_policy::prefers_adhoc(&NextBatch {
-                size: self.compute_next_batch_size().get(),
+                size: self.batch_size_for(self.k_remaining, self.child_num_estimated),
                 k,
                 found: heap_count,
             }),
@@ -322,28 +322,31 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
-    /// Returns the estimated size of the next batch.
+    /// Returns the size to request for the next batch, capped at the index
+    /// size and never below 1.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
-        self.batch_size_for(self.k_remaining, self.child_num_estimated)
+        let requested = self.batch_size_for(self.k_remaining, self.child_num_estimated);
+        // An index cannot return more than it holds, and a backend may reserve
+        // result memory for the full requested size up front. The floor keeps
+        // the size non-zero for an empty index.
+        NonZeroUsize::new(requested.min(self.index_size())).unwrap_or(NonZeroUsize::MIN)
     }
 
     /// Size of the batch a query asks for when it still needs `k_remaining`
     /// results and `child_est` of the index's vectors pass the filter: the size
-    /// the query pinned, or else one expected to hold those results.
-    fn batch_size_for(&self, k_remaining: usize, child_est: usize) -> NonZeroUsize {
-        if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {
-            return fixed;
+    /// the query pinned, or else one expected to hold those results. Not capped
+    /// at the index size.
+    fn batch_size_for(&self, k_remaining: usize, child_est: usize) -> usize {
+        if self.fixed_batch_size != 0 {
+            return self.fixed_batch_size;
         }
-        let index_size = self.index_size();
         // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
         // the ratio in floating point first to keep the product from overflowing
         // `usize` before the divide brings it back down.
         let child_est = child_est.max(1);
-        let estimate = k_remaining as f64 * (index_size as f64 / child_est as f64);
-        // Saturating cast clamps an oversized estimate into `usize`; `+ 1`
-        // guarantees a non-zero size.
-        let estimate = (estimate as usize).saturating_add(1);
-        NonZeroUsize::new(estimate).unwrap()
+        let estimate = k_remaining as f64 * (self.index_size() as f64 / child_est as f64);
+        // Saturating cast clamps an oversized estimate into `usize`.
+        (estimate as usize).saturating_add(1)
     }
 }
 
@@ -958,7 +961,7 @@ mod tests {
     }
 
     /// A pinned `BATCH_SIZE` overrides the dynamic estimate: every batch
-    /// requests exactly that size, whatever the child estimate does, and the
+    /// requests exactly that size (up to the index size), whatever the child estimate does, and the
     /// profile metrics report it at the first iteration.
     #[test]
     #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
@@ -980,6 +983,45 @@ mod tests {
             (source.max_batch_size, source.max_batch_iteration),
             (7, 0),
             "a constant size is its own maximum, recorded at the first iteration"
+        );
+    }
+
+    /// Both a pinned `BATCH_SIZE` and the dynamic estimate are bounded by the
+    /// index size, while sizes within it are left untouched.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_is_bounded_by_index_size() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        assert_eq!(source.index_size(), 20);
+
+        source.fixed_batch_size = 1_000_000;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 20;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 7;
+        assert_eq!(source.compute_next_batch_size().get(), 7);
+
+        // A tiny filter estimate drives the dynamic size far above the index size.
+        source.fixed_batch_size = 0;
+        source.k_remaining = 1_000_000;
+        source.child_num_estimated = 1;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+    }
+
+    /// The floor on the batch size keeps it non-zero for an empty index, e.g.
+    /// one emptied between cursor reads.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_floor_on_empty_index() {
+        let index = TestIndex::flat(0, 1);
+        let mut source = flat_source(&index, 3, 0);
+        source.fixed_batch_size = 1_000_000;
+
+        assert_eq!(
+            source.compute_next_batch_size().get(),
+            1,
+            "an empty index still requests a non-zero batch"
         );
     }
 

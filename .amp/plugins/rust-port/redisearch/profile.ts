@@ -267,7 +267,7 @@ export const profile: Profile<PortPlan> = {
   checkClaim: async (o) => [
     ...multiCratePaths(o.plan.stages[o.stage].paths, await o.vcs.listFiles(o.candidate)),
     ...(o.stage === 'swap'
-      ? await checkSwap(layout, o)
+      ? await checkSwap(layout, { ...o, rust: profile.stages.at(-2)!.name })
       : deletedCTests(layout, o.files).map(
           (t) => `${t.path}::${t.name} is deleted; only swap deletes C tests, as replacedTests`,
         )),
