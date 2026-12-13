@@ -239,6 +239,11 @@ def expect_consistent_hybrid_cut(env, res, full, message):
         warnings = hybrid_field(res, 'warnings')
         env.assertTrue(warnings and set(warnings) <= {COORD_OOM_WARNING, SHARD_OOM_WARNING},
                        message=message)
+    elif not env.isCluster():
+        # A stop that lands after the last row leaves a complete reply, which carries no OOM warning.
+        warnings = hybrid_field(res, 'warnings') if 'warnings' in res else []
+        env.assertEqual([w for w in warnings if w in (COORD_OOM_WARNING, SHARD_OOM_WARNING)], [],
+                        message=message)
     if rows == 0:
         env.assertEqual(hybrid_field(res, 'total_results'), 0, message=message)
 

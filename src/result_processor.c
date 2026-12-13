@@ -2949,10 +2949,8 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
   dictEntry *entry = dictNext(self->iterator);
   if (!entry) {
     // No more results to yield
-    // An empty merge ends on a stop too, so the reply carries the OOM outcome.
-    return (RPHybridMerger_TimedOut(self) || QueryRequestLimits_IsMemoryStopped(self->sctx->limits))
-               ? RS_RESULT_STOPPED
-               : RS_RESULT_EOF;
+    int ret = RPHybridMerger_TimedOut(self) ? RS_RESULT_STOPPED : RS_RESULT_EOF;
+    return ret;
   } else if (QueryRequestLimits_IsMemoryStopped(self->sctx->limits) ||
              QueryRequestLimits_IsTimedOut(self->sctx->limits)) {
     // Stopped (a timeout or an OOM stop) before we could yield all results
@@ -3029,7 +3027,8 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
     return RS_RESULT_STOPPED;
   }
 
-  if (QueryRequestLimits_IsMemoryStopped(self->sctx->limits)) {
+  const bool memStopped = QueryRequestLimits_IsMemoryStopped(self->sctx->limits);
+  if (memStopped) {
     // Fusing part of the window is not a prefix of the full result: the merge replies no rows,
     // and its entries are freed now.
     dictEmpty(self->hybridResults, NULL);
@@ -3046,7 +3045,9 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
 
   // Switch to yield phase
   rp->Next = RPHybridMerger_Yield;
-  return rp->Next(rp, r);
+  // The stop ended the merge, an empty one included, so Yield's end of merge must not turn a stop
+  // that lands after the last row into the reply's outcome.
+  return memStopped ? RS_RESULT_STOPPED : rp->Next(rp, r);
  }
 
  /* Free function for RPHybridMerger */
