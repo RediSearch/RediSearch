@@ -22,7 +22,10 @@
 #include "vecsim/vec_sim.h"
 
 extern "C" {
+#include "aggregate/aggregate.h"
+#include "aggregate/aggregate_exec_common.h"
 #include "asm_state_machine.h"
+#include "profile/profile.h"
 #include "vector_index.h"
 #include "redis_index.h"
 #include "search_disk.h"
@@ -810,6 +813,36 @@ TEST_F(DiskSlotAsyncVisibilityTest, ResidentTopKResolvesOnlyReturnedKeys) {
   EXPECT_EQ(resolved, selected);
   EXPECT_EQ(admitted.size(), 6);
   EXPECT_EQ(pool.adds, 0);
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, ResidentKeyResolverSupportsProfileAndTimeoutDrain) {
+  ResultProcessor root = {};
+  root.type = RP_INDEX;
+  ResultProcessor sorter = {};
+  sorter.type = RP_SORTER;
+  sorter.upstream = &root;
+  ResultProcessor resolver = {};
+  resolver.type = RP_DOCUMENT_KEY_RESOLVER;
+  resolver.upstream = &sorter;
+  AREQ request = {};
+  auto *qctx = AREQ_QueryProcessingCtx(&request);
+  qctx->rootProc = &root;
+  qctx->endProc = &resolver;
+  EXPECT_TRUE(pipelineCanYieldPartialResults(&request));
+  sorter.type = RP_FILTER;
+  EXPECT_FALSE(pipelineCanYieldPartialResults(&request));
+
+  auto *profile = RPProfile_New(&resolver, qctx);
+  resolver.upstream = nullptr;
+  RedisModule_Reply reply = RedisModule_NewReply(ctx);
+  RedisModule_Reply_Array(&reply);
+  Profile_PrintResultProcessors(&reply, profile, false);
+  RedisModule_Reply_ArrayEnd(&reply);
+#ifdef ENABLE_ASSERT
+  EXPECT_NE(nullptr, strstr(reply.json, "Document Key Resolver"));
+#endif
+  RedisModule_EndReply(&reply);
+  profile->Free(profile);
 }
 
 TEST_F(DiskSlotAsyncVisibilityTest, DeliveredMetadataSurvivesTrimBeforeConsumption) {
