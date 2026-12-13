@@ -1,0 +1,184 @@
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+*/
+
+use std::{ffi::CStr, ptr};
+
+use geo_ffi::{GeoDistance, GeoDistance_ToString, GeoFilter_Free, NewGeoFilter, encodeGeo};
+use redisearch_rs as _;
+
+redis_mock::mock_or_stub_missing_redis_c_symbols!();
+
+#[test]
+fn freeing_a_geo_filter_releases_its_numeric_ranges() {
+    // SAFETY: null requests the default unit without reading any bytes.
+    let filter = unsafe { NewGeoFilter(12.0, 24.0, 2.0, ptr::null(), 0) };
+    // SAFETY: the exact C layout is shared with the owning filter; it is live and exclusive.
+    let view = unsafe { filter.cast::<ffi::GeoFilter>().as_mut() }.unwrap();
+    // SAFETY: the freshly allocated filter has no attached ranges and remains alive.
+    let ranges = unsafe { rqe_iterators::build_geo_numeric_filters(view, 0) }.unwrap();
+    assert!(!ranges.is_empty());
+    drop(ranges);
+
+    // Miri checks that freeing the GEO filter also releases its owned ranges.
+    // SAFETY: this is the original owned allocation, and the ranges are no longer borrowed.
+    unsafe { GeoFilter_Free(filter) };
+}
+
+// Miri cannot run the compiled C used by the legacy cursor tests.
+#[cfg(not(miri))]
+mod linked_c {
+    use std::{ffi::CStr, ptr, sync::Once};
+
+    use geo_ffi::{GeoDistance, GeoFilter_Free, GeoFilter_LegacyParse, LegacyGeoFilter};
+    use query_error::{QueryError, QueryErrorCode};
+    use redis_module::RedisString;
+
+    fn with_cursor<T>(args: &[&[u8]], test: impl FnOnce(&mut ffi::ArgsCursor) -> T) -> T {
+        static INIT: Once = Once::new();
+        INIT.call_once(redis_mock::init_redis_module_mock);
+        let strings: Vec<_> = args
+            .iter()
+            .map(|arg| RedisString::create_from_slice(ptr::null_mut(), arg))
+            .collect();
+        let mut argv: Vec<_> = strings.iter().map(|arg| arg.inner.cast()).collect();
+        test(&mut ffi::ArgsCursor {
+            objs: argv.as_mut_ptr(),
+            type_: ffi::ACType_AC_TYPE_RSTRING as _,
+            argc: argv.len(),
+            offset: 0,
+        })
+    }
+
+    fn parse_success(cursor: &mut ffi::ArgsCursor, empty: &mut bool) -> LegacyGeoFilter {
+        let mut out = std::mem::MaybeUninit::<LegacyGeoFilter>::uninit();
+        let mut status = QueryError::default();
+        // SAFETY: the caller keeps the arguments alive and the output slot is writable.
+        let code = unsafe {
+            GeoFilter_LegacyParse(out.as_mut_ptr(), cursor, empty, status.as_opaque_mut_ptr())
+        };
+        assert_eq!(code, redis_module::REDISMODULE_OK as i32);
+        assert!(status.is_ok());
+        // SAFETY: success initialized the output descriptor.
+        unsafe { out.assume_init() }
+    }
+
+    #[test]
+    fn legacy_parse_errors_keep_cursor_position_and_private_details() {
+        for (case, args, offset, public, private) in [
+            (
+                "too_few_arguments",
+                &[b"point", b"bad" as &[u8], b"2", b"mi"][..],
+                0,
+                c"GEOFILTER requires 5 arguments",
+                b"SEARCH_PARSE_ARGS GEOFILTER requires 5 arguments" as &[u8],
+            ),
+            (
+                "malformed_lat_is_not_consumed",
+                &[b"point", b"1.5" as &[u8], b"bad", b"2", b"mi"][..],
+                2,
+                c"Bad arguments",
+                b"SEARCH_PARSE_ARGS Bad arguments for <lat>: Could not convert argument to expected type",
+            ),
+            (
+                "unknown_unit_is_consumed",
+                &[b"point", b"1.5" as &[u8], b"3", b"2", b"\xff\0prefix-only"][..],
+                5,
+                c"Unknown distance unit",
+                b"SEARCH_PARSE_ARGS Unknown distance unit \xff",
+            ),
+        ] {
+            with_cursor(args, |cursor| {
+                let untouched = c"untouched".as_ptr();
+                let mut out = LegacyGeoFilter { base: ptr::null_mut(), field: untouched };
+                let mut empty = false;
+                let mut status = QueryError::default();
+                // SAFETY: the initialized arguments and writable out slot live through this call.
+                let code = unsafe { GeoFilter_LegacyParse(&mut out, cursor, &mut empty, status.as_opaque_mut_ptr()) };
+                assert_eq!(code, redis_module::REDISMODULE_ERR as i32, "{case}");
+                assert_eq!(status.code(), QueryErrorCode::ParseArgs, "{case}");
+                assert_eq!(status.public_message(), Some(public), "{case}");
+                assert_eq!(status.private_message().map(CStr::to_bytes), Some(private), "{case}");
+                assert_eq!(cursor.offset, offset, "{case}");
+                assert!(!empty, "{case}");
+                assert_eq!((out.base, out.field), (ptr::null_mut(), untouched), "{case}");
+            });
+        }
+    }
+    #[test]
+    fn legacy_empty_numeric_arguments_preserve_the_sticky_flag() {
+        with_cursor(
+            &[
+                b"point", b"", b"-2.5", b"", b"FT", b"point", b"1", b"2", b"3", b"m",
+            ],
+            |cursor| {
+                let mut empty = false;
+                for expected in [(0.0, -2.5, 0.0), (1.0, 2.0, 3.0)] {
+                    let out = parse_success(cursor, &mut empty);
+                    // SAFETY: the descriptor owns this filter until it is freed below.
+                    let filter = unsafe { out.base.as_ref() }.unwrap();
+                    assert_eq!((filter.lon, filter.lat, filter.radius), expected);
+                    assert!(empty);
+                    // SAFETY: the descriptor still owns the filter and it is no longer borrowed.
+                    unsafe { GeoFilter_Free(out.base) };
+                }
+                assert_eq!(cursor.offset, 10);
+            },
+        );
+    }
+    #[test]
+    fn legacy_parse_transfers_the_filter_allocation() {
+        let base = with_cursor(
+            &[b"point\0suffix", b"12", b"-34", b"0.5", b"Mi\0suffix"],
+            |cursor| {
+                let out = parse_success(cursor, &mut false);
+                // SAFETY: the cursor's Redis string backing this NUL-terminated name is live.
+                assert_eq!(unsafe { CStr::from_ptr(out.field) }, c"point");
+                out.base
+            },
+        );
+        // SAFETY: the allocation lives independently of the descriptor and its borrowed strings.
+        let filter = unsafe { base.as_ref() }.unwrap();
+        assert_eq!((filter.lon, filter.lat, filter.radius), (12.0, -34.0, 0.5));
+        assert!(matches!(filter.unit_type, GeoDistance::GeoDistanceMi));
+        // SAFETY: base is the allocation transferred from out and is no longer borrowed.
+        unsafe { GeoFilter_Free(base) };
+    }
+}
+
+#[test]
+fn inline_construction_defaults_to_kilometres() {
+    // SAFETY: null requests the default unit without reading any bytes.
+    let filter = unsafe { NewGeoFilter(-17.0, 35.0, 2.0, ptr::null(), 0) };
+    // SAFETY: NewGeoFilter returned an initialized, owned allocation.
+    let borrowed = unsafe { filter.as_ref() }.unwrap();
+    assert!(matches!(borrowed.unit_type, GeoDistance::GeoDistanceKm));
+    assert_eq!(borrowed.field_index, rqe_core::RS_INVALID_FIELD_INDEX);
+    // SAFETY: the inline filter is owned here and no longer borrowed.
+    unsafe { GeoFilter_Free(filter) };
+}
+
+#[test]
+fn formatted_units_are_lowercase() {
+    for (unit, name) in [
+        (GeoDistance::GeoDistanceKm, c"km"),
+        (GeoDistance::GeoDistanceM, c"m"),
+        (GeoDistance::GeoDistanceFt, c"ft"),
+        (GeoDistance::GeoDistanceMi, c"mi"),
+    ] {
+        let actual = GeoDistance_ToString(unit);
+        assert!(!actual.is_null());
+        // SAFETY: the formatter returns a static NUL-terminated string.
+        assert_eq!(unsafe { CStr::from_ptr(actual) }, name);
+    }
+}
+
+#[test]
+fn encoding_unindexable_coordinates_returns_the_invalid_sentinel() {
+    assert_eq!(encodeGeo(0.0, 89.0), -1.0);
+}

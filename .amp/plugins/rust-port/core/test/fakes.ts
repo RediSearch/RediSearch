@@ -18,14 +18,19 @@ export function fakeHost(
   const sent: { thread: string; message: string }[] = [];
   const host: Host = {
     threadUrl: (thread) => `https://host/${thread}`,
+    notify: async () => {},
     toolName: (operation) => `port_${operation}`,
+    reviewerTokens: async () => 0,
     async startReviewer(o) {
       const id = `T-${started.length + 1}`;
       started.push({ id, ...o });
       return id;
     },
     sendMessage: async (thread, message) => void sent.push({ thread, message }),
-    ask: async (thread, message) => (sent.push({ thread, message }), reply(thread, message)),
+    ask: async (thread, message, { validate }) => (
+      sent.push({ thread, message }),
+      validate(JSON.parse(reply(thread, message)))
+    ),
   };
   return { host, started, sent };
 }
@@ -36,6 +41,8 @@ export function fakeForge() {
   const linked: Parameters<Forge['linkStack']>[0][] = [];
   const feedback = new Map<number, { findings: NewFinding[]; pending: boolean }>();
   const remotes: Parameters<Forge['checkRemote']>[0][] = [];
+  /** Each PR's head and merge, as the forge reports them; a PR not listed is at its publication. */
+  const pulls = new Map<number, { head: string; merged?: string }>();
   const forge: Forge = {
     checkRemote: async (o) => (remotes.push(o), []),
     async publish(o) {
@@ -45,20 +52,24 @@ export function fakeForge() {
     },
     linkStack: async (o) => void linked.push(o),
     fetchFeedback: async ({ number }) => feedback.get(number) ?? { findings: [], pending: false },
+    pull: async (number) =>
+      pulls.get(number) ?? { head: published.findLast((p) => p.number === number)!.candidate },
     replyToComment: async () => 1,
     resolveThread: async () => {},
   };
-  return { forge, published, linked, feedback, remotes };
+  return { forge, published, linked, feedback, remotes, pulls };
 }
 
 /** Two stages, `a` and `b`, each needing a test check, reviewed by one reviewer. */
 export const profile: Profile = {
   name: 'port',
+  checkGroups: [['test'], ['bench']],
   stages: [
     { name: 'a', checks: { test: [] } },
     { name: 'b', checks: { test: [] } },
   ],
   languages: { from: 'Old', to: 'New' },
+  sizeSources: () => ['module.c', 'module.h'],
   classify: (path) => (/(^|\/)tests\//.test(path) ? 'test' : 'source'),
   disabledTestPattern: /@skip/,
   rules: [],
@@ -85,7 +96,7 @@ export const plan: Plan = {
       {
         deliverable: `${s} deliverable`,
         paths: [`${s}/`],
-        checks: [{ kind: 'test', command: 'echo pins' }],
+        checks: [[{ kind: 'test', command: 'echo pins' }]],
         title: `t ${s}`,
         body: `b ${s}`,
       },

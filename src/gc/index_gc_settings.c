@@ -299,9 +299,9 @@ void IndexGCSettings_ReportSkipped(void) {
   }
 }
 
-// Disk GC reads the FORK globals and ignores the index's values and the policy.
+// Disk GC reads the THREAD globals and ignores the index's values and the policy.
 static bool diskReads(IndexGCSettingKey key) {
-  return key == INDEX_GC_FORK_RUN_INTERVAL || key == INDEX_GC_FORK_CLEAN_THRESHOLD;
+  return key == INDEX_GC_THREAD_RUN_INTERVAL || key == INDEX_GC_THREAD_CLEAN_THRESHOLD;
 }
 
 void IndexGCSettings_RenderInfo(RedisModule_Reply *reply, const IndexGCSettings *settings,

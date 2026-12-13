@@ -98,11 +98,6 @@ void QOptimizer_Parse(AREQ *req);
  **/
 void QOptimizer_QueryNodes(QueryNode *root, QOptimizer *opt);
 
-/* iterate over index iterator, check estimations and performs further
- * optimizations.
- * Returns REDISMODULE_OK on success, REDISMODULE_ERR on failure (allocation overflow). */
-int QOptimizer_Iterators(AREQ *req, QOptimizer *opt, QueryError *status);
-
 /* update total results to number of returned results. */
 void QOptimizer_UpdateTotalResults(AREQ *req);
 

@@ -57,7 +57,7 @@ typedef enum {
   GC_FORCED_RUN_OK = 0,
   // No child process could be created, so nothing was collected.
   GC_FORCED_RUN_NO_FORK,
-  // The disk cycle failed recoverably; pending changes remain eligible for retry.
+  // The disk cycle was interrupted; uncollected IDs remain pending.
   GC_DISK_FORCED_RUN_RETRY_REQUIRED,
   // `compactAll` was asked for but did not complete: the cycle was skipped (e.g. background
   // work was paused before it started), the index disappeared, or compaction was cancelled.
@@ -128,6 +128,8 @@ typedef struct {
 } GCTimerPlan;
 
 typedef struct GCCallbacks {
+  // Optional. Called on the main thread before a pass is published to the worker.
+  void (*prepareRun)(void* gcCtx);
   // Returns true if the GC should be rescheduled, false if the GC should be stopped.
   // `forced` is non-NULL only for a demanded collection, which must really happen: it skips
   // the clean threshold and may wait on resources a scheduled cycle would skip over.
@@ -215,6 +217,8 @@ bool GCContext_GetTimerInfo(const GCContext* gc, GCTimerPlan* plan, long long* r
 // that is not positive. Capped at RS_MAX_TIMER_DELAY_MS, the longest a module timer can wait.
 // `draw` is a random value; a parameter so tests can pin it.
 long long GC_TimerDelayMs(long long intervalMs, unsigned long draw);
+// On the main thread, a pending pass prevents pausing its storage workers.
+bool GCContext_RunPending(const GCContext* gc);
 // Suspend/resume scheduling for a disk consistency window, leaving `enabled` untouched so a
 // GC stopped by a debug command stays stopped across one. Both require the GIL.
 void GCContext_PauseScheduling(GCContext* gc);
@@ -226,6 +230,12 @@ static inline void InfoGCStats_Add(InfoGCStats* dst, const InfoGCStats* src) {
   dst->totalTime += src->totalTime;
 }
 
+struct IndexSpec;
+// Require the fixed threshold and the configured fraction of live documents,
+// rounded down. For example, 1,000 ppm adds a minimum of 1,000 changes for
+// one million live documents. A zero ratio disables the relative threshold.
+// The caller keeps sp alive.
+bool GC_MeetsCleanThreshold(struct IndexSpec* sp, size_t changes, size_t threshold, size_t ppm);
 // The delay, in ms, before the timer `gc` arms for `intervalMs` fires.
 long long GCContext_NextPeriodMs(const GCContext* gc, long long intervalMs);
 

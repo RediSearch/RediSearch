@@ -81,7 +81,7 @@ Use `<LOCAL_ARCH>`, `<LOCAL_PLATFORM>`, and `<OTHER_ARCH>` in the steps below.
 
 ### 5. Validation Progression
 
-Work through these 5 stages in order. Each stage must pass before moving to the next.
+Work through these stages in order; each must pass before the next.
 
 #### Stage 1: Local arch, no LTO — local Docker
 
@@ -165,13 +165,7 @@ git push
 gh workflow run flow-test.yml -r <BRANCH> -f platform=<PLATFORM> -f fail-fast=false
 ```
 
-Find the run ID and watch in the background as in stage 4:
-
-```bash
-gh run list --workflow=flow-test.yml --branch=<BRANCH> --limit 1 --json databaseId --jq '.[0].databaseId'
-```
-
-Use `gh run watch <RUN_ID> -i 60` with `run_in_background: true`.
+Find the run ID and watch in the background as in stage 4.
 
 #### Stage 6: Full regression — CI
 
@@ -181,13 +175,7 @@ Run the workflow for **all** platforms to verify nothing was broken by the new p
 gh workflow run flow-test.yml -r <BRANCH> -f platform=all -f fail-fast=false
 ```
 
-Find the run ID and watch in the background as in stage 4:
-
-```bash
-gh run list --workflow=flow-test.yml --branch=<BRANCH> --limit 1 --json databaseId --jq '.[0].databaseId'
-```
-
-Use `gh run watch <RUN_ID> -i 60` with `run_in_background: true`.
+Find the run ID and watch in the background as in stage 4.
 
 ### 5. Troubleshooting
 
@@ -213,7 +201,7 @@ docker run --rm --platform <LOCAL_PLATFORM> -it <BASE_IMAGE> bash
 
 #### Common Failure Points
 
-**OS detection mismatch**: `install_script.sh` builds a filename from `/etc/os-release` NAME + VERSION_ID (lowercased, spaces/slashes replaced with underscores). If the base image reports differently than expected, it won't find the install script.
+**OS detection mismatch**: verify the step 2 filename against the image's `/etc/os-release`.
 
 **Package renamed or removed**: Packages differ across distro versions. The `gcc:*` images only include `Components: main`. Verify with `apt-cache show <pkg>` or `dnf info <pkg>`.
 
