@@ -47,7 +47,7 @@ impl TestTable {
             .collect();
         for document in documents.iter_mut() {
             let chain = &mut chains[document.id as usize % buckets];
-            document.nextInChain = chain.root;
+            document.__bindgen_anon_1.nextInChain = chain.root;
             chain.root = document;
         }
 

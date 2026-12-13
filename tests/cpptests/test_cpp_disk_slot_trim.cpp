@@ -30,9 +30,11 @@ extern "C" {
 #include "indexer.h"
 #include "vector_compare/vector_compare.h"
 #include "doc_id_meta.h"
+#include "doc_table.h"
 #include "forward_index.h"
 #include "indexer.h"
 #include "search_disk.h"
+#include "sorting_vector_ffi.h"
 #include "vector_index.h"
 #include "geometry_index.h"
 #include "info/global_stats.h"
@@ -845,8 +847,32 @@ TEST_F(DiskSlotTrimTest, ForcedGcFailureReportsRetryInsteadOfSuccess) {
   EXPECT_EQ(collector()->totalCycles.load(), 1u);
 }
 
+TEST_F(DiskSlotTrimTest, MetadataReadGuardIsReleasedByTheLastResultOwner) {
+  struct Release {
+    size_t calls;
+    t_docId docId;
+  } observed{};
+  api.docTable.releaseMetadataRead = [](void *guard, t_docId docId) {
+    auto *release = static_cast<Release *>(guard);
+    ++release->calls;
+    release->docId = docId;
+  };
+
+  auto *dmd = static_cast<RSDocumentMetadata *>(rm_calloc(1, sizeof(RSDocumentMetadata)));
+  dmd->id = 42;
+  dmd->flags = Document_HasDiskReadGuard;
+  dmd->sortVector = RSSortingVector_Empty();
+  dmd->diskReadGuard = &observed;
+  dmd->ref_count = 2;
+  DMD_Return(dmd);
+  EXPECT_EQ(observed.calls, 0u);
+  DMD_Return(dmd);
+  EXPECT_EQ(observed.calls, 1u);
+  EXPECT_EQ(observed.docId, 42u);
+}
+
 TEST_F(DiskSlotTrimTest, CompactAllRequiresSuccessfulGcAndReportsIncompleteCompaction) {
-  api.index.compactNonGcStorage = [](RedisSearchDiskIndexSpec *) {
+  api.index.compactNonGcStorage = [](RedisSearchDiskIndexSpec *, bool) {
     return ++state.nonGcCompactions == 2;
   };
   auto invoke = [&] {
@@ -1508,7 +1534,7 @@ TEST_F(DiskSlotTrimTest, CompactAllRepliesForSuccessCancellationPauseAndIndexDro
   static RedisModuleCmdFunc reply;
   static void *replyData;
   static std::string replyText;
-  static bool compactionAccepted, backendPaused;
+  static bool compactionAccepted, backendPaused, docTableCompacted, forwardedDocTableCompacted;
   static size_t gcCalls, compactions;
   struct RestoreHooks {
     decltype(RedisModule_CreateSubcommand) create = RedisModule_CreateSubcommand;
@@ -1539,6 +1565,7 @@ TEST_F(DiskSlotTrimTest, CompactAllRepliesForSuccessCancellationPauseAndIndexDro
     }
   } restore;
   gcCalls = compactions = 0;
+  docTableCompacted = forwardedDocTableCompacted = false;
   replyData = nullptr;
   RedisModule_GetContextFlagsAll = [] { return 0; };
   RedisModule_CreateSubcommand = [](RedisModuleCommand *, const char *name,
@@ -1565,12 +1592,14 @@ TEST_F(DiskSlotTrimTest, CompactAllRepliesForSuccessCancellationPauseAndIndexDro
     return REDISMODULE_OK;
   };
   RedisModule_ReplyWithError = RedisModule_ReplyWithSimpleString;
-  api.index.runGC = [](RedisSearchDiskIndexSpec *, DiskGCRunStats *) {
+  api.index.runGC = [](RedisSearchDiskIndexSpec *, DiskGCRunStats *stats) {
     ++gcCalls;
+    stats->doc_table_compacted = docTableCompacted;
     return DISK_GC_RUN_OK;
   };
-  api.index.compactNonGcStorage = [](RedisSearchDiskIndexSpec *) {
+  api.index.compactNonGcStorage = [](RedisSearchDiskIndexSpec *, bool gcCompactedDocTable) {
     ++compactions;
+    forwardedDocTableCompacted = gcCompactedDocTable;
     return compactionAccepted;
   };
   api.index.isBackgroundWorkPaused = [](RedisSearchDiskIndexSpec *) { return backendPaused; };
@@ -1604,12 +1633,16 @@ TEST_F(DiskSlotTrimTest, CompactAllRepliesForSuccessCancellationPauseAndIndexDro
     return replyText;
   };
   compactionAccepted = true;
+  docTableCompacted = true;
   EXPECT_EQ(invoke(), "DONE");
   EXPECT_EQ(gcCalls, 1u);
   EXPECT_EQ(compactions, 1u);
+  EXPECT_TRUE(forwardedDocTableCompacted);
   compactionAccepted = false;
+  docTableCompacted = false;
   EXPECT_NE(invoke().find("COMPACT_ALL did not complete"), std::string::npos);
   EXPECT_EQ(compactions, 2u);
+  EXPECT_FALSE(forwardedDocTableCompacted);
   EXPECT_NE(invoke(false, true).find("COMPACT_ALL did not complete"), std::string::npos);
   EXPECT_EQ(gcCalls, 2u);
   EXPECT_EQ(compactions, 2u);
