@@ -2551,7 +2551,8 @@ void IndexSpec_Free(IndexSpec *spec) {
       CleanPool_AddWork(IndexSpec_FreeUnlinkedDataBg, spec) == 0) {
     return;
   }
-  // The background callback can take the GIL to prune metadata. This thread may already hold it.
+  // Free inline without pruning in-memory document metadata, which could
+  // require reacquiring the GIL on a thread that already holds it.
   IndexSpec_FreeUnlinkedData(spec);
 }
 
