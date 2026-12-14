@@ -768,7 +768,8 @@ void MRIteratorCallback_Done(MRIteratorCallbackCtx *ctx, int error) {
   RS_DEBUG_LOG_FMT(
       "depleted(should be false): %d, Pending: (%d), inProcess: %d, itRefCount: %d, channel size: "
       "%zu, target_shard_idx: %hu, target_shard: %s",
-      ctx->cmd.depleted, ctx->it->ctx.pending, ctx->it->ctx.inProcess, ctx->it->ctx.itRefCount,
+      ctx->cmd.depleted, ctx->it->ctx.pending, ctx->it->ctx.inProcess,
+      __atomic_load_n(&ctx->it->ctx.itRefCount, __ATOMIC_RELAXED),
       MRChannel_Size(ctx->it->ctx.chan), MRIteratorCallback_GetShardIdx(ctx),
       ctx->cmd.targetShard ? ctx->cmd.targetShard : "(none)");
   ctx->cmd.depleted = true;
