@@ -17,7 +17,7 @@
 #include "coord/rmr/command.h"
 #include "pipeline/pipeline_construction.h"
 #include "query_error_ffi.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "spec.h"
 
 /**

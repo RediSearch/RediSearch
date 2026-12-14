@@ -507,3 +507,113 @@ void DiskEvents_Register(RedisModuleCtx *ctx, bool shutdownEventHandled) {
   RedisModule_Log(ctx, "notice", "Subscribe to SST replication events");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SSTReplication, SSTReplicationEvent);
 }
+
+#define BIGREDIS_MAX_RAM "bigredis-max-ram"
+
+void DiskEvents_OnConfigChange(RedisModuleCtx *ctx, const char *confName) {
+  if (strcmp(confName, BIGREDIS_MAX_RAM) != 0 || !SearchDisk_IsInitialized()) {
+    return;
+  }
+  long long configured_memory_limit = getRedisConfigNumeric(ctx, BIGREDIS_MAX_RAM, 0);
+  SearchDisk_UpdateMemoryLimit((size_t)configured_memory_limit);
+}
+
+void DiskEvents_OnHideUserDataFromLogsChanged(void) {
+  SearchDisk_UpdateLogObfuscation();
+}
+
+int DiskEvents_ModuleOptions(void) {
+  return SearchDisk_IsEnabled() ? REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM : 0;
+}
+
+// Latched at any LOADING_*_START when an SST load is staged.
+//
+// The SST_RDB context flag is reliably ON when a load starts, but the server may
+// clear it before LOADING_ENDED fires: a hot restart always does, and an SST
+// replication does so once its RDB and SST phases are done, before the final
+// ingestion wait. Latching at start lets the LOADING_ENDED handler run the
+// finish step regardless of the flag's clear-timing.
+static bool g_sstLoadStaged = false;
+
+void DiskEvents_LoadingStarted(bool useSst) {
+  if (useSst) {
+    g_sstLoadStaged = true;
+  }
+}
+
+bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst) {
+  // The server may have cleared the SST_RDB flag before firing this event
+  // (see g_sstLoadStaged), so decide from the latch as well as the flag.
+  *finishSst = useSst || g_sstLoadStaged;
+  g_sstLoadStaged = false;
+  if (!SearchDisk_IsEnabled()) {
+    return false;
+  }
+  if (*finishSst) {
+    Indexes_FinishSSTReplication(ctx);
+  }
+  return true;
+}
+
+void DiskEvents_LoadingFailed(RedisModuleCtx *ctx) {
+  // If the failure happens in the middle of an SST replication round (master
+  // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED.
+  // Tear down anything we staged for the round so the next attempt starts from a
+  // clean slate.
+  // No-op when no specs are staged.
+  g_sstLoadStaged = false;
+  if (SearchDisk_IsEnabled()) {
+    Indexes_AbortSSTReplicationLoading(ctx);
+  }
+}
+
+void DiskEvents_KeyLoaded(RedisModuleCtx *ctx, RedisModuleString *key) {
+  // Without SST the index is rebuilt from the keyspace, so any D-ID the key
+  // arrived with names the saving process's documents. Clearing it here, rather
+  // than dropping it in docIdMetaRDBLoad, keeps that callback faithful for Flex,
+  // which reuses it to read keys back from flash during the load.
+  if (SearchDisk_IsEnabled()) {
+    DocIdMeta_Clear(ctx, key);
+  }
+}
+
+void DiskEvents_KeyRestored(RedisModuleCtx *ctx, RedisModuleString *key) {
+  if (SearchDisk_IsEnabledForValidation()) {
+    DocIdMeta_Clear(ctx, key);
+  }
+}
+
+bool DiskEvents_HandleKeyTtlChange(RedisModuleCtx *ctx, RedisModuleString *key,
+                                   RedisModuleString **changedFields, size_t numChangedFields) {
+  if (!SearchDisk_IsEnabled()) {
+    return false;
+  }
+  // Disk-backed indexes still take the full reindex path until they grow an
+  // equivalent expiration-only fast path.
+  Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields);
+  return true;
+}
+
+bool DiskEvents_HandleHashFieldExpired(RedisModuleCtx *ctx) {
+  if (!SearchDisk_IsEnabled()) {
+    return false;
+  }
+  static bool hexpired_warned = false;
+  if (!hexpired_warned && Indexes_Count() > 0) {
+    RedisModule_Log(ctx, "warning", "HEXPIRED event is not supported on Search when Flex is enabled. Ignoring HEXPIRED on Search");
+    hexpired_warned = true;
+  }
+  return true;
+}
+
+bool DiskEvents_HandleHashFieldTtlChange(RedisModuleCtx *ctx) {
+  if (!SearchDisk_IsEnabled()) {
+    return false;
+  }
+  static bool hpexpire_warned = false;
+  if (!hpexpire_warned && Indexes_Count() > 0) {
+    RedisModule_Log(ctx, "warning", "Field-level expiration is not supported on Search when Flex is enabled. Ignoring HPEXPIRE/HPERSIST on Search");
+    hpexpire_warned = true;
+  }
+  return true;
+}
