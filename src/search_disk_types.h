@@ -198,6 +198,17 @@ typedef struct SearchDiskResourceConfig {
   size_t sstReaderPoolSize;
 } SearchDiskResourceConfig;
 
+/**
+ * Statistics of the document being indexed, passed with each of its terms so the
+ * disk index can bound the score of the term's postings without reading the doc
+ * table. The same values `putDocument` stores for the document.
+ */
+typedef struct SearchDiskDocStats {
+  float score;           // Document score
+  uint32_t maxTermFreq;  // Maximum frequency of any single term in the document
+  uint32_t docLen;       // Sum of the frequencies of all terms in the document
+} SearchDiskDocStats;
+
 /** A schema field borrowed by the index-open APIs. */
 typedef struct SearchDiskField {
   t_fieldIndex fieldIndex;

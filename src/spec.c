@@ -2012,6 +2012,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   size_t dummy2;
   int rc = AC_OK;
   ACArgSpec *errarg = NULL;
+  const char *scoreSkipping = NULL;
   ACArgSpec flex_argopts[] = {
     {.name = "ON", .target = &options->rule.type, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = "PREFIX", .target = &options->prefixes, .type = AC_ARGTYPE_SUBARGS},
@@ -2025,6 +2026,7 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
     {AC_MKUNFLAG(SPEC_NOOFFSETS_STR, &options->flags,
                 Index_StoreTermOffsets | Index_StoreByteOffsets)},
     {AC_MKUNFLAG(SPEC_NOFIELDS_STR, &options->flags, Index_StoreFieldFlags)},
+    {.name = SPEC_SCORE_SKIPPING_STR, .target = &scoreSkipping, .len = &dummy2, .type = AC_ARGTYPE_STRING},
     {.name = NULL}
   };
   ACArgSpec non_flex_argopts[] = {
@@ -2055,6 +2057,16 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   if (rc != AC_OK) {
     if (rc != AC_ERR_ENOENT) {
       QERR_MKBADARGS_AC(status, errarg->name, rc);
+      return REDISMODULE_ERR;
+    }
+  }
+  if (scoreSkipping) {
+    if (!strcasecmp(scoreSkipping, "YES")) {
+      options->flags |= Index_DiskScoreSkipping;
+    } else if (strcasecmp(scoreSkipping, "NO")) {
+      QueryError_SetWithUserDataFmt(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                                    SPEC_SCORE_SKIPPING_STR " must be YES or NO", ", got `%s`",
+                                    scoreSkipping);
       return REDISMODULE_ERR;
     }
   }
