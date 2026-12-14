@@ -177,6 +177,17 @@ def test_tfidf_uses_nearest_offset_from_union_without_memory_pools():
         env.assertEqual(res[2][1][0].rsplit(' / slop ', 1)[-1], str(slop), message=res)
 
 
+@skip(cluster=True)
+def test_tfidf_skips_numeric_filter_between_text_terms(env):
+    """A numeric child between two terms does not contribute a token position."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT', 'NOSTEM', 'n', 'NUMERIC').ok()
+    getConnectionByEnv(env).hset('doc', mapping={'body': 'alpha filler filler filler beta', 'n': 1})
+    res = env.cmd('FT.SEARCH', 'idx', 'alpha @n:[1 1] beta', 'INORDER', 'DIALECT', '2',
+                  'SCORER', 'TFIDF', 'WITHSCORES', 'EXPLAINSCORE', 'NOCONTENT')
+    env.assertEqual(res[:2], [1, 'doc'], message=res)
+    env.assertEqual(res[2][1][0].rsplit(' / slop ', 1)[-1], '4', message=res)
+
+
 def testBM25ScorerExplanation(env):
     env.expect('ft.create', 'idx', 'ON', 'HASH', 'SCORE_FIELD', '__score',
                'schema', 'title', 'text', 'weight', 10, 'body', 'text').ok()

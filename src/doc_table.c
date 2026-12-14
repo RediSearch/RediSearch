@@ -67,9 +67,7 @@ static RSDocumentMetadata *DocTable_GetOwn(const DocTable *t, t_docId docId) {
 
 // Like `DocTable_GetOwn` but also removes the dmd from the doc table
 static RSDocumentMetadata *DocTable_DmdUnchain(DocTable *t, t_docId docId) {
-  if (!DocTable_ValidateDocId(t, docId)) {
-    return NULL;
-  }
+  RS_ASSERT(DocTable_ValidateDocId(t, docId));
   uint32_t bucketIndex = DocTable_GetBucket(t, docId);
   if (bucketIndex >= t->cap) {
     return NULL;
@@ -115,10 +113,8 @@ bool DocTable_Exists(const DocTable *t, t_docId docId) {
   if (ix >= t->cap) {
     return false;
   }
+  RS_ASSERT(t->buckets);
   const DMDChain *chain = t->buckets + ix;
-  if (chain == NULL) {
-    return false;
-  }
   for (const RSDocumentMetadata *md = chain->root; md != NULL; md = md->nextInChain) {
     if (md->id == docId) {
       return !(md->flags & Document_Deleted);

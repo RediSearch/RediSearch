@@ -53,6 +53,8 @@ export interface Job<X = {}> {
   floorWaivers: {
     stage: Stage;
     candidate: string;
+    /** Absent from waivers recorded before floor waivers took a reason. */
+    reason?: string;
     at: string;
     by: string;
     applied?: { tokens: number; evidence: number };
@@ -585,6 +587,10 @@ export function runReport(state: State): string {
     `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
       `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
     `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded', 'waived'])}.`,
+    ...job.floorWaivers.map(
+      (w) =>
+        `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: growth floor waived by ${w.by} on ${w.at}${w.reason ? `: ${w.reason}` : '.'}`,
+    ),
     ...job.benchWaivers.map(
       (w) =>
         `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: benchmark regression waived by ${w.by} on ${w.at}: ${w.reason} The check \`${w.command}\` failed: ${w.problem}`,

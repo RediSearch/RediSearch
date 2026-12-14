@@ -34,6 +34,7 @@ pub use language_ffi as language;
 pub use module_init_ffi as tracing_redismodule;
 pub use numeric_filter_ffi as numeric_filter;
 pub use numeric_range_tree_ffi as numeric_range_tree;
+pub use offset_vector_ffi as offset_vector;
 pub use phonetic_manager_ffi as phonetic_manager;
 pub use quantile_ffi as quantile;
 pub use query_error_ffi as query_error;
