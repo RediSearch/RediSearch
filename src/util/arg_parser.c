@@ -11,6 +11,7 @@
 #include "rmalloc.h"
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <assert.h>
@@ -322,7 +323,13 @@ static int parse_single_arg(ArgParser *parser, ArgDefinition *def) {
             double double_val;
             rv = AC_GetDouble(parser->cursor, &double_val, 0);
             if (rv == AC_OK && def->target) {
-                // Range validation
+                // Range validation. NaN compares false against both bounds, so
+                // reject non-finite values explicitly whenever a range is set.
+                if ((def->options.numeric.has_min || def->options.numeric.has_max) &&
+                    !isfinite(double_val)) {
+                    set_error(parser, "Value must be finite", def->name);
+                    return AC_ERR_ELIMIT;
+                }
                 if (def->options.numeric.has_min && double_val < def->options.numeric.min_double_val) {
                     set_error(parser, "Value below minimum", def->name);
                     return AC_ERR_ELIMIT;
