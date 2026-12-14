@@ -13,6 +13,8 @@ use super::parse_slot_ranges;
 use slots_tracker::{SlotRange, SlotRangeArray, slot_ranges};
 use std::{ffi::c_char, ptr};
 
+const _: () = assert!(align_of::<SlotRangeArray>() <= align_of::<u32>());
+
 /// Internal argument carrying the coordinator's requested slots.
 #[cheadergen::config(export)]
 pub const SLOTS_STR: &str = "_SLOTS_INFO";
@@ -23,11 +25,7 @@ pub(super) fn into_slot_range_array(
 ) -> *mut SlotRangeArray {
     let count = i32::try_from(ranges.len()).expect("range count must fit in the native i32 count");
     let words: Box<[u32]> = std::iter::once(count as u32)
-        .chain(ranges.map(|range| {
-            let [a, b] = range.start.to_ne_bytes();
-            let [c, d] = range.end.to_ne_bytes();
-            u32::from_ne_bytes([a, b, c, d])
-        }))
+        .chain(ranges.map(|range| zerocopy::transmute!(range)))
         .collect();
     Box::into_raw(words).cast()
 }
@@ -39,6 +37,10 @@ pub const extern "C" fn SlotRangeArray_SizeOf(num_ranges: u32) -> usize {
 }
 
 /// Returns an independent native array owned by C and freed with `rm_free`.
+///
+/// # Panics
+///
+/// Panics if `src` is null or its count is negative, aborting at this C boundary.
 ///
 /// # Safety
 ///
@@ -57,6 +59,10 @@ pub unsafe extern "C" fn SlotRangeArray_Clone(src: *const SlotRangeArray) -> *mu
 ///
 /// Its length is [`SlotRangeArray_SizeOf`] applied to the source count.
 ///
+/// # Panics
+///
+/// Panics if `slot_range_array` is null or its count is negative, aborting at this C boundary.
+///
 /// # Safety
 ///
 /// 1. `slot_range_array` must point to an aligned, initialized [`SlotRangeArray`] with a nonnegative count.
@@ -74,7 +80,12 @@ pub unsafe extern "C" fn SlotRangesArray_Serialize(
 
 /// Returns an independent native array owned by C and freed with `rm_free`, or null on malformed input.
 ///
-/// Serialized bytes need no native alignment. A null `buf` with zero `buf_len` is accepted.
+/// Serialized bytes need no native alignment. A null `buf` with zero `buf_len` is not dereferenced;
+/// like any input shorter than the header, it returns null.
+///
+/// # Panics
+///
+/// Panics if the decoded range count exceeds [`i32::MAX`], aborting at this C boundary.
 ///
 /// # Safety
 ///
@@ -102,6 +113,10 @@ pub unsafe extern "C" fn SlotRangesArray_Deserialize(
 }
 
 /// Returns whether any range includes `slot`, including either endpoint.
+///
+/// # Panics
+///
+/// Panics if `slot_ranges` is null or its count is negative, aborting at this C boundary.
 ///
 /// # Safety
 ///

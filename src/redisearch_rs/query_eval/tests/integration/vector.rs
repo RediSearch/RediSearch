@@ -239,7 +239,7 @@ fn module_string(s: &[u8]) -> *mut c_char {
 /// nothing else frees.
 unsafe fn free_module_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        // SAFETY: The caller transfers the live system allocation from module_string.
+        // SAFETY: 1. The caller transfers the live system allocation from module_string.
         unsafe { redis_mock::allocator::free_shim(ptr.cast::<c_void>()) };
     }
 }

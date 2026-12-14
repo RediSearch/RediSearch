@@ -331,7 +331,7 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
 
         #[unsafe(no_mangle)]
         unsafe extern "C" fn rm_free_impl(ptr: *mut std::ffi::c_void) {
-            // SAFETY: Redis callers transfer a live system allocation or null.
+            // SAFETY: 1. Redis callers transfer a live, exclusively owned system allocation or null.
             unsafe { $crate::allocator::free_shim(ptr) }
         }
 

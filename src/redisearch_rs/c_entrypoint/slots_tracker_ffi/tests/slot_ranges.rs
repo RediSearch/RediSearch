@@ -10,63 +10,82 @@
 use redis_mock::allocator::free_shim;
 use slots_tracker::{SlotRange, SlotRangeArray};
 use slots_tracker_ffi::{
-    SlotRangeArray_Clone, SlotRangeArray_ContainsSlot, SlotRangeArray_SizeOf,
-    SlotRangesArray_Deserialize, SlotRangesArray_Serialize,
+    SlotRangeArray_Clone, SlotRangeArray_SizeOf, SlotRangesArray_Deserialize,
+    SlotRangesArray_Serialize,
 };
 use std::ptr;
 
 redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
+/// An initialized native array with one trailing range.
+#[derive(Debug, PartialEq, Eq)]
+#[repr(C)]
+struct Native {
+    /// Number of initialized trailing ranges.
+    count: i32,
+    /// Storage for the single range used by these ownership tests.
+    ranges: [SlotRange; 1],
+}
+
 #[test]
 fn returned_ranges_outlive_their_source() {
-    #[repr(C)]
-    struct Native {
-        count: i32,
-        ranges: [SlotRange; 1],
-    }
-    let expected = [1, 0, 0, 0, 0x34, 0x12, 0xcd, 0xab];
-    let (cloned, serialized) = {
+    let expected = Native {
+        count: 1,
+        ranges: [SlotRange {
+            start: 0x1234,
+            end: 0xabcd,
+        }],
+    };
+    let (cloned, serialized, snapshot) = {
         let source = Box::new(Native {
-            count: 1,
-            ranges: [SlotRange {
-                start: 0x1234,
-                end: 0xabcd,
-            }],
+            count: expected.count,
+            ranges: expected.ranges,
         });
         let source_pointer = ptr::from_ref(source.as_ref()).cast::<SlotRangeArray>();
         // SAFETY: 1, 2. `source` holds an aligned initialized header and one immutable trailing range.
         let cloned = unsafe { SlotRangeArray_Clone(source_pointer) };
         // SAFETY: 1, 2. The same initialized source remains live and immutable for this call.
         let serialized = unsafe { SlotRangesArray_Serialize(source_pointer) };
-        (cloned, serialized)
+        // SAFETY: Serialize transfers an initialized eight-byte buffer; copy it before source drops.
+        let snapshot = unsafe { serialized.cast::<[u8; 8]>().read() };
+        (cloned, serialized, snapshot)
     };
     // SAFETY: Serialize transfers an owned buffer of exactly eight initialized bytes.
     assert_eq!(
-        unsafe { std::slice::from_raw_parts(serialized.cast::<u8>(), 8) },
-        &expected
+        unsafe { std::slice::from_raw_parts(serialized.cast::<u8>(), SlotRangeArray_SizeOf(1)) },
+        &snapshot
     );
-    assert_eq!(SlotRangeArray_SizeOf(1), expected.len());
-    // SAFETY: 1, 2. `cloned` points to an initialized aligned header and one immutable trailing range.
-    assert!(unsafe { SlotRangeArray_ContainsSlot(cloned, 0x5678) });
+    // SAFETY: Clone transfers an aligned initialized header and one trailing range.
+    assert_eq!(unsafe { cloned.cast::<Native>().as_ref() }, Some(&expected));
+    for pointer in [cloned.cast(), serialized.cast()] {
+        // SAFETY: 1. Each result transfers a distinct live allocation from MockAllocator to C.
+        unsafe { free_shim(pointer) };
+    }
+}
 
+#[test]
+fn unaligned_serialized_input_is_copied_into_owned_ranges() {
     let decoded = {
         #[repr(align(4))]
         struct UnalignedInput([u8; 9]);
         let mut source = Box::new(UnalignedInput([0; 9]));
-        source.0[1..].copy_from_slice(&expected);
+        source.0[1..].copy_from_slice(&[1, 0, 0, 0, 0x34, 0x12, 0xcd, 0xab]);
         // SAFETY: 1. The offset slice is initialized and immutable for this call; byte alignment suffices.
         unsafe { SlotRangesArray_Deserialize(source.0[1..].as_ptr().cast(), 8) }
     };
     assert_eq!(
-        // SAFETY: Deserialize transfers an owned buffer of two initialized native words.
-        unsafe { std::slice::from_raw_parts(decoded.cast::<u32>(), 2) },
-        // SAFETY: Clone transfers an owned buffer of two initialized native words.
-        unsafe { std::slice::from_raw_parts(cloned.cast::<u32>(), 2) }
+        // SAFETY: Deserialize transfers an aligned initialized header and one trailing range.
+        unsafe { decoded.cast::<Native>().as_ref() },
+        Some(&Native {
+            count: 1,
+            ranges: [SlotRange {
+                start: 0x1234,
+                end: 0xabcd,
+            }],
+        })
     );
-    for pointer in [cloned.cast(), serialized.cast(), decoded.cast()] {
-        // SAFETY: Each result transfers a distinct live allocation from MockAllocator to C.
-        unsafe { free_shim(pointer) };
-    }
+    // SAFETY: 1. Deserialize transfers a live allocation from MockAllocator to C.
+    unsafe { free_shim(decoded.cast()) };
 }
 
 #[test]

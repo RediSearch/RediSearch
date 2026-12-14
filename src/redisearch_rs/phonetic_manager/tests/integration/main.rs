@@ -36,7 +36,7 @@ extern "C" fn track_free(pointer: *mut c_void) {
     if !pointer.is_null() {
         LIVE.with(|n| n.set(n.get() - 1));
     }
-    // SAFETY: Rust and C return an owned allocation from the mock allocation family, or null.
+    // SAFETY: 1. Rust and C return an owned allocation from the mock allocation family, or null.
     unsafe { redis_mock::allocator::free_shim(pointer) };
 }
 
@@ -56,12 +56,27 @@ mod native {
         ];
         for input in [b"Smith".as_slice(), b"04", b""] {
             for (name, expand) in expansions {
-                let (allocated, live) = (ALLOCATED.with(Cell::get), LIVE.with(Cell::get));
+                let live = LIVE.with(Cell::get);
                 expand(input);
-                // Every backend call allocates its working strings, so this proves the hooks see it.
-                assert!(ALLOCATED.with(Cell::get) > allocated, "{name}: untracked");
                 assert_eq!(LIVE.with(Cell::get), live, "{name}: leaked");
             }
+        }
+    }
+
+    #[test]
+    fn backend_allocations_are_tracked_without_rust_results() {
+        // These short inputs stay inline and produce no codes, so only the C backend allocates.
+        for input in [b"".as_slice(), b"04"] {
+            let allocated = ALLOCATED.with(Cell::get);
+            let primary = expand_primary(input);
+            assert!(ALLOCATED.with(Cell::get) > allocated, "primary: untracked");
+            assert!(primary.is_none());
+
+            let allocated = ALLOCATED.with(Cell::get);
+            let codes = expand_both(input);
+            assert!(ALLOCATED.with(Cell::get) > allocated, "both: untracked");
+            assert!(codes.primary.is_none());
+            assert!(codes.secondary.is_none());
         }
     }
 

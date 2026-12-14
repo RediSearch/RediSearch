@@ -22,7 +22,7 @@ fn rust_buffers_can_be_resized_and_freed_by_redis() {
         unsafe { std::slice::from_raw_parts(pointer, 3) },
         [3, 17, 41]
     );
-    // SAFETY: realloc returned this live libc allocation, exclusively owned here.
+    // SAFETY: 1. realloc returned this live libc allocation, exclusively owned here.
     unsafe { free_shim(pointer.cast()) };
 }
 

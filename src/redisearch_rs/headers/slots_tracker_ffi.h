@@ -41,6 +41,10 @@ extern "C" {
 /**
  * Returns an independent native array owned by C and freed with `rm_free`.
  *
+ * # Panics
+ *
+ * Panics if `src` is null or its count is negative, aborting at this C boundary.
+ *
  * # Safety
  *
  * 1. `src` must point to an aligned, initialized [`SlotRangeArray`] with a nonnegative count.
@@ -52,6 +56,10 @@ struct RedisModuleSlotRangeArray *SlotRangeArray_Clone(const struct RedisModuleS
 
 /**
  * Returns whether any range includes `slot`, including either endpoint.
+ *
+ * # Panics
+ *
+ * Panics if `slot_ranges` is null or its count is negative, aborting at this C boundary.
  *
  * # Safety
  *
@@ -70,7 +78,12 @@ size_t SlotRangeArray_SizeOf(uint32_t num_ranges);
 /**
  * Returns an independent native array owned by C and freed with `rm_free`, or null on malformed input.
  *
- * Serialized bytes need no native alignment. A null `buf` with zero `buf_len` is accepted.
+ * Serialized bytes need no native alignment. A null `buf` with zero `buf_len` is not dereferenced;
+ * like any input shorter than the header, it returns null.
+ *
+ * # Panics
+ *
+ * Panics if the decoded range count exceeds [`i32::MAX`], aborting at this C boundary.
  *
  * # Safety
  *
@@ -86,6 +99,10 @@ struct RedisModuleSlotRangeArray *SlotRangesArray_Deserialize(const char *buf, s
  * Returns an independent little-endian byte buffer owned by C and freed with `rm_free`.
  *
  * Its length is [`SlotRangeArray_SizeOf`] applied to the source count.
+ *
+ * # Panics
+ *
+ * Panics if `slot_range_array` is null or its count is negative, aborting at this C boundary.
  *
  * # Safety
  *

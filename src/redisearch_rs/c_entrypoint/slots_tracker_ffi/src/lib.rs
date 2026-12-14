@@ -146,10 +146,6 @@ fn debug_assert_slice_metadata<T>(pointer: *const T, len: usize) {
 
 /// Borrows a native [`SlotRangeArray`]'s trailing ranges.
 ///
-/// # Panics
-///
-/// Panics if the pointer is null or num_ranges is less than 0.
-///
 /// # Safety
 ///
 /// 1. `ranges` must point to an aligned, initialized [`SlotRangeArray`] with a nonnegative count.

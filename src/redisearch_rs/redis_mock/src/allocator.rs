@@ -43,13 +43,21 @@ unsafe impl std::alloc::GlobalAlloc for MiriRedisAlloc {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, _layout: std::alloc::Layout) {
-        // SAFETY: the caller returns a live allocation from the mock callbacks.
+        // SAFETY: 1. The caller returns a live, exclusively owned allocation from the mock callbacks.
         unsafe { free_shim(pointer.cast()) };
     }
 }
 
 /// Frees a system allocation, including null pointers.
-pub use libc::free as free_shim;
+///
+/// # Safety
+///
+/// 1. `pointer` must be null or a live, exclusively owned allocation from this mock's
+///    system allocation family that is not used afterwards.
+pub unsafe extern "C" fn free_shim(pointer: *mut c_void) {
+    // SAFETY: 1. The caller transfers a live system allocation or null.
+    unsafe { libc::free(pointer) };
+}
 
 /// Allocates system memory, returning null for zero size or allocation failure.
 pub extern "C" fn alloc_shim(size: usize) -> *mut c_void {
@@ -93,7 +101,7 @@ mod tests {
     fn test_normal_allocs() {
         let pointer = alloc_shim(100);
         assert!(!pointer.is_null());
-        // SAFETY: The allocation is live and exclusively owned here.
+        // SAFETY: 1. The allocation is live and exclusively owned here.
         unsafe { free_shim(pointer) };
 
         let pointer = calloc_shim(10, 100);
@@ -104,7 +112,7 @@ mod tests {
                 .iter()
                 .all(|&byte| byte == 0)
         );
-        // SAFETY: The allocation is live and exclusively owned here.
+        // SAFETY: 1. The allocation is live and exclusively owned here.
         unsafe { free_shim(pointer) };
     }
 
@@ -115,13 +123,13 @@ mod tests {
         // SAFETY: 1. The allocation is live and exclusively owned here.
         let pointer = unsafe { realloc_shim(pointer, 64) };
         assert!(!pointer.is_null());
-        // SAFETY: The reallocated buffer is live and exclusively owned here.
+        // SAFETY: 1. The reallocated buffer is live and exclusively owned here.
         unsafe { free_shim(pointer) };
 
         // SAFETY: 1. Null requests a new allocation.
         let pointer = unsafe { realloc_shim(ptr::null_mut(), 100) };
         assert!(!pointer.is_null());
-        // SAFETY: The allocation is live and exclusively owned here.
+        // SAFETY: 1. The allocation is live and exclusively owned here.
         unsafe { free_shim(pointer) };
     }
 
@@ -134,7 +142,7 @@ mod tests {
         assert!(!pointer.is_null());
         // SAFETY: 1. The allocation is live and exclusively owned here.
         assert!(unsafe { realloc_shim(pointer, 0) }.is_null());
-        // SAFETY: free accepts null.
+        // SAFETY: 1. Null is permitted.
         unsafe { free_shim(ptr::null_mut()) };
     }
 }
