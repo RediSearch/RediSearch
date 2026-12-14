@@ -287,13 +287,7 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // document we must copy it
       if (!IS_SST_RDB_LOADING(ctx)) {
         key = RedisModule_CreateStringFromString(ctx, key);
-        // Without SST the index is rebuilt from the keyspace, so any D-ID the key
-        // arrived with names the saving process's documents. Clearing it here, rather
-        // than dropping it in docIdMetaRDBLoad, keeps that callback faithful for Flex,
-        // which reuses it to read keys back from flash during the load.
-        if (SearchDisk_IsEnabled()) {
-          DocIdMeta_Clear(ctx, key);
-        }
+        DiskEvents_KeyLoaded(ctx, key);
         Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields); //TODO: avoid getDocTypeFromString ?
         RedisModule_FreeString(ctx, key);
       }
@@ -310,14 +304,8 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       }
       break;
     case hexpired_cmd:
-      if (!SearchDisk_IsEnabled()) {
+      if (!DiskEvents_SkipHashFieldExpired(ctx)) {
         Indexes_UpdateMatchingWithSchemaRules(ctx, key, DocumentType_Hash, changedFields, numChangedFields);
-      } else {
-        static bool hexpired_warned = false;
-        if (!hexpired_warned && Indexes_Count() > 0) {
-          RedisModule_Log(ctx, "warning", "HEXPIRED event is not supported on Search when Flex is enabled. Ignoring HEXPIRED on Search");
-          hexpired_warned = true;
-        }
       }
       break;
 
@@ -326,11 +314,8 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // EXPIRE/PERSIST only change the key's TTL; the document content,
       // schema-rule filters and inverted indexes are all unaffected. In the
       // in-memory flow we only need to refresh the doc-level expiration on
-      // the matching DMDs. Disk-backed indexes still take the full reindex
-      // path until they grow an equivalent fast path.
-      if (SearchDisk_IsEnabled()) {
-        Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields);
-      } else {
+      // the matching DMDs. Disk-backed indexes take their own path.
+      if (!DiskEvents_HandleKeyTtlChange(ctx, key, changedFields, numChangedFields)) {
         Indexes_UpdateMatchingDocExpiration(ctx, key, getDocTypeFromString(key));
       }
       break;
@@ -342,9 +327,7 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // Optimization option: Open Key once and pass the open key down the stack to Indexes_UpdateMatchingWithSchemaRules.
       // Split of logic would be the risk (Indexes_UpdateMatchingWithSchemaRules is a clear signal on all the notifications that reindex a key)
       // Only processes that register the D-ID rdb_load can receive it (DocIdMeta_Init).
-      if (SearchDisk_IsEnabledForValidation()) {
-        DocIdMeta_Clear(ctx, key);
-      }
+      DiskEvents_KeyRestored(ctx, key);
       Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields);
       break;
     case copy_to_cmd:
@@ -404,14 +387,8 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // HEXPIRE/HPERSIST only change per-field TTL metadata, so refresh the
       // matching specs' TTL tables without re-indexing the document. Disk-
       // backed indexes do not support field-TTL metadata and are skipped.
-      if (!SearchDisk_IsEnabled()) {
+      if (!DiskEvents_SkipHashFieldTtlChange(ctx)) {
         Indexes_UpdateMatchingHashFieldExpiration(ctx, key, getDocTypeFromString(key));
-      } else {
-        static bool hpexpire_warned = false;
-        if (!hpexpire_warned && Indexes_Count() > 0) {
-          RedisModule_Log(ctx, "warning", "Field-level expiration is not supported on Search when Flex is enabled. Ignoring HPEXPIRE/HPERSIST on Search");
-          hpexpire_warned = true;
-        }
       }
       break;
 
