@@ -116,7 +116,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "VecSimIndex_GetDistanceFrom_Unsafe",
             "VecSimIndex_IndexSize",
             "VecSimIndex_New",
-            "VecSimIndex_PreferAdHocSearch",
+            "VecSimIndex_PreferAdHocSearchOverBatch",
             "VecSimIndex_RangeQuery",
             "VecSimIndex_TopKQuery",
             "VecSimParams_GetQueryBlobSize",

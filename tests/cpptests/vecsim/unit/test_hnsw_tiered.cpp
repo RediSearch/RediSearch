@@ -4437,6 +4437,9 @@ TYPED_TEST(HNSWTieredIndexTestBasic, preferAdHocOptimization) {
     }
     // Sanity check. Should choose as flat as it has more vectors.
     ASSERT_EQ(tiered_index->preferAdHocSearch(5, 5, true), flat->preferAdHocSearch(5, 5, true));
+    // The batch-aware question is forwarded to the same index.
+    ASSERT_EQ(tiered_index->preferAdHocSearchOverBatch(5, 5, true, 1000, 0),
+              flat->preferAdHocSearchOverBatch(5, 5, true, 1000, 0));
 
     // Check for preference of tiered with subset (10) smaller than the tiered index size (11),
     // but larger than any of the underlying indexes.
