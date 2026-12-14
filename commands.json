@@ -372,8 +372,8 @@
     ]
   },
   "FT.ALTER": {
-    "summary": "Adds a new field to the index",
-    "complexity": "O(N) where N is the number of keys in the keyspace",
+    "summary": "Adds a new field to the index, or sets the index's own values of garbage collection configs",
+    "complexity": "SCHEMA ADD: O(N) where N is the number of keys in the keyspace. CONFIG SET: O(N) where N is the number of name and value pairs",
     "arguments": [
       {
         "name": "index",
@@ -381,31 +381,77 @@
         "summary": "Specifies the name of the index. The index must be created using `FT.CREATE`."
       },
       {
-        "name": "skipinitialscan",
-        "type": "pure-token",
-        "token": "SKIPINITIALSCAN",
-        "optional": true,
-        "summary": "Skips the initial scan of the database when creating the index."
-      },
-      {
-        "name": "schema",
-        "type": "pure-token",
-        "token": "SCHEMA",
-        "summary": "Defines the fields in the index and their properties, such as type (`TEXT`, `TAG`, `NUMERIC`, etc.)."
-      },
-      {
-        "name": "add",
-        "type": "pure-token",
-        "token": "ADD"
-      },
-      {
-        "name": "field",
-        "type": "string",
-        "summary": "Specifies a field in the index schema with its properties."
-      },
-      {
-        "name": "options",
-        "type": "string"
+        "name": "action",
+        "type": "oneof",
+        "arguments": [
+          {
+            "name": "schema-add",
+            "type": "block",
+            "arguments": [
+              {
+                "name": "skipinitialscan",
+                "type": "pure-token",
+                "token": "SKIPINITIALSCAN",
+                "optional": true,
+                "summary": "Skips the initial scan of the database when creating the index."
+              },
+              {
+                "name": "schema",
+                "type": "pure-token",
+                "token": "SCHEMA",
+                "summary": "Defines the fields in the index and their properties, such as type (`TEXT`, `TAG`, `NUMERIC`, etc.)."
+              },
+              {
+                "name": "add",
+                "type": "pure-token",
+                "token": "ADD"
+              },
+              {
+                "name": "field",
+                "type": "string",
+                "summary": "Specifies a field in the index schema with its properties."
+              },
+              {
+                "name": "options",
+                "type": "string"
+              }
+            ]
+          },
+          {
+            "name": "config-set",
+            "type": "block",
+            "summary": "Sets or clears the index's own values of global garbage collection configs. Takes at least one name and value pair, each name at most once. A value for the other GC policy's name is kept but has no effect.",
+            "arguments": [
+              {
+                "name": "config",
+                "type": "pure-token",
+                "token": "CONFIG"
+              },
+              {
+                "name": "set",
+                "type": "pure-token",
+                "token": "SET"
+              },
+              {
+                "name": "setting",
+                "type": "block",
+                "multiple": true,
+                "arguments": [
+                  {
+                    "name": "name",
+                    "type": "string",
+                    "summary": "A `CONFIG SET` name, matched without regard to case: `search-fork-gc-run-interval`, `search-fork-gc-clean-threshold`, `search-thread-gc-run-interval` or `search-thread-gc-clean-threshold`."
+                  },
+                  {
+                    "name": "value",
+                    "type": "string",
+                    "summary": "An integer in the range `CONFIG SET` accepts for the name, or `DEFAULT` to inherit the global value again."
+                  }
+                ]
+              }
+            ]
+          }
+        ]
       }
     ],
     "since": "1.0.0",
