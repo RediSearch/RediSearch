@@ -166,6 +166,27 @@ enum Child {
     },
 }
 
+/// Parameters of the flat, L2, [`DIM`]-dimensional FLOAT32 index the fixture uses.
+///
+/// A vector field carries these whether or not its index exists yet, as one created by
+/// `FT.CREATE` does: query evaluation reads the field's type, dimension and metric from them.
+fn flat_params(capacity: usize) -> ffi::VecSimParams {
+    ffi::VecSimParams {
+        algo: ffi::VecSimAlgo_VecSimAlgo_BF,
+        algoParams: ffi::AlgoParams {
+            bfParams: ffi::BFParams {
+                type_: ffi::VecSimType_VecSimType_FLOAT32,
+                dim: DIM,
+                metric: ffi::VecSimMetric_VecSimMetric_L2,
+                multi: false,
+                initialCapacity: capacity,
+                blockSize: 0,
+            },
+        },
+        logCtx: std::ptr::null_mut(),
+    }
+}
+
 /// A flat (brute-force) L2 index over `count` vectors, document `i` holding a
 /// vector of [`DIM`] copies of `i`.
 ///
@@ -176,20 +197,7 @@ enum Child {
 /// Flat rather than HNSW because it needs no tuning to be correct at this size,
 /// and the node under test only ever sees the iterator that comes back.
 fn flat_index(count: usize) -> *mut ffi::VecSimIndex {
-    let params = ffi::VecSimParams {
-        algo: ffi::VecSimAlgo_VecSimAlgo_BF,
-        algoParams: ffi::AlgoParams {
-            bfParams: ffi::BFParams {
-                type_: ffi::VecSimType_VecSimType_FLOAT32,
-                dim: DIM,
-                metric: ffi::VecSimMetric_VecSimMetric_L2,
-                multi: false,
-                initialCapacity: count,
-                blockSize: 0,
-            },
-        },
-        logCtx: std::ptr::null_mut(),
-    };
+    let params = flat_params(count);
     // SAFETY: `params` is fully initialised and describes a flat index, whose
     // `bfParams` is the active union member.
     let index = unsafe { ffi::VecSimIndex_New(&params) };
@@ -382,6 +390,9 @@ impl VectorFixture {
             Some(count) => (flat_index(count), vec![count as f32; DIM].into()),
             None => (std::ptr::null_mut(), vec![0.0; DIM].into()),
         };
+        field_spec_mut.__bindgen_anon_1.vectorOpts.vecSimParams =
+            flat_params(opts.indexed_vectors.unwrap_or(0));
+        field_spec_mut.__bindgen_anon_1.vectorOpts.expBlobSize = DIM * size_of::<f32>();
         field_spec_mut.__bindgen_anon_1.vectorOpts.vecSimIndex = index;
 
         let (mut child, filter) = match opts.child {
