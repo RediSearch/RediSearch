@@ -19,7 +19,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome,
+    SkipToOutcome, UpcomingDocIds,
     interop::RQEIteratorWrapper,
     profile_print,
     score_bound::{BlockBound, MinCompetitiveScore},
@@ -64,8 +64,8 @@ pub struct CRQEIterator {
     /// 2. [`Self::header`] is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo`, `ProfileChildren` and
-    ///    `IntersectionSortWeight`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren`,
+    ///    `IntersectionSortWeight` and `UpcomingDocIds`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     header: NonNull<QueryIterator>,
@@ -149,8 +149,8 @@ impl CRQEIterator {
     /// 2. `header` is an owning pointer, in the same way `Box` owns the
     ///    allocated heap data.
     /// 3. All callbacks are defined (i.e. the function pointers are not NULL),
-    ///    with the exception of `SkipTo`, `ProfileChildren` and
-    ///    `IntersectionSortWeight`, which are optional.
+    ///    with the exception of `SkipTo`, `ProfileChildren`,
+    ///    `IntersectionSortWeight` and `UpcomingDocIds`, which are optional.
     /// 4. All callbacks can be safely called, when the right aliasing conditions are
     ///    in place
     pub unsafe fn new(header: NonNull<QueryIterator>) -> Self {
@@ -380,6 +380,17 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         };
         // SAFETY: As in `reports_score_bounds`.
         unsafe { callback(self.header.as_ptr(), prioritize_union_children) }
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        let mut doc_ids = UpcomingDocIds::default();
+        if let Some(callback) = self.UpcomingDocIds {
+            // SAFETY: As in `reports_score_bounds`, and `doc_ids` has the length the callback
+            // writes.
+            unsafe { callback(self.header.as_ptr(), doc_ids.as_mut_ptr()) };
+        }
+        doc_ids
     }
 
     fn reports_score_bounds(&self) -> bool {

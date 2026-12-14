@@ -389,6 +389,14 @@ impl<'a> IndexReader<'a> for NumericIndexReader<'a> {
         }
     }
 
+    #[inline(always)]
+    fn upcoming_doc_id(&self) -> DocId {
+        match self {
+            Self::Uncompressed(r) => r.upcoming_doc_id(),
+            Self::Compressed(r) => r.upcoming_doc_id(),
+        }
+    }
+
     fn has_duplicates(&self) -> bool {
         match self {
             Self::Uncompressed(r) => r.has_duplicates(),

@@ -18,7 +18,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome,
+    SkipToOutcome, UpcomingDocIds,
     expiration_checker::{ExpirationChecker, NoOpChecker},
 };
 
@@ -503,6 +503,11 @@ where
 
     fn num_estimated(&self) -> usize {
         self.reader.unique_docs() as usize
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        [self.reader.upcoming_doc_id(), 0]
     }
 
     fn last_doc_id(&self) -> DocId {

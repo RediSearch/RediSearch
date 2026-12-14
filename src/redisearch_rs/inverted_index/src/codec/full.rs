@@ -139,6 +139,31 @@ impl Decoder for Full {
         RSIndexResult::build_term().build()
     }
 
+    /// A record is four qint values, the delta, frequency, field mask and offsets size, then
+    /// the offsets. The leading byte holds each value's length minus one, two bits apiece.
+    #[inline(always)]
+    fn peek_delta(mut next: &[u8], hops: usize) -> Option<u64> {
+        let mut total = 0;
+        for hop in 0..=hops {
+            let (&leading, rest) = next.split_first()?;
+            let len = |i: usize| ((leading >> (2 * i)) & 0b11) as usize + 1;
+            // One fixed-width load masked down to the value's length, where a copy of a length
+            // only known at run time would stall the load that follows it.
+            let value = |at: usize, len: usize| {
+                let word = u32::from_le_bytes(*rest.get(at..)?.first_chunk()?);
+                Some(u64::from(word & (u32::MAX >> (32 - 8 * len))))
+            };
+            total += value(0, len(0))?;
+            if hop == hops {
+                break;
+            }
+            let offsets_size_at = len(0) + len(1) + len(2);
+            let offsets_size = value(offsets_size_at, len(3))? as usize;
+            next = rest.get(offsets_size_at + len(3) + offsets_size..)?;
+        }
+        Some(total)
+    }
+
     #[inline(always)]
     fn seek<'index>(
         cursor: &mut Cursor<&'index [u8]>,

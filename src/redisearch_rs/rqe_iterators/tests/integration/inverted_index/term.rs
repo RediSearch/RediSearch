@@ -17,7 +17,10 @@ use index_result::{RSIndexResult, RSOffsetSlice};
 use inverted_index::{FilterMaskReader, full::Full, opaque::OpaqueEncoding};
 use query_term::RSQueryTerm;
 use rqe_core::{DocId, FieldMask};
-use rqe_iterators::{IteratorType, NoOpChecker, RQEIterator, inverted_index::Term};
+use rqe_iterators::{
+    IteratorType, NoOpChecker, RQEIterator, TypeErasedRQEIterator, UnionFullFlat,
+    inverted_index::Term,
+};
 use rqe_iterators_test_utils::ContractChecker;
 
 use crate::inverted_index::utils::{BaseTest, RevalidateIndexType, RevalidateTest};
@@ -87,6 +90,53 @@ fn term_type() {
     let test = TermBaseTest::new(10);
     let it = ContractChecker::new(test.create_iterator());
     assert_eq!(it.type_(), IteratorType::InvIdxTerm);
+}
+
+/// The hint names a document a later read yields, across block boundaries, and there is one
+/// until the last few records of the index.
+#[test]
+fn term_upcoming_doc_ids_name_documents_read_later() {
+    let n_docs = if cfg!(miri) { 8 } else { 2500 };
+    let test = TermBaseTest::new(n_docs);
+    assert!(test.test.ii.number_of_blocks() > 1);
+    let mut it = test.create_iterator();
+
+    test.test.read_checking_upcoming_doc_ids(&mut it);
+}
+
+/// Type erasure, which every leaf the query evaluator builds goes through, keeps the hints.
+#[test]
+fn type_erased_term_keeps_its_upcoming_doc_ids() {
+    let test = TermBaseTest::new(if cfg!(miri) { 20 } else { 100 });
+    let mut it = TypeErasedRQEIterator::boxed(test.create_iterator());
+
+    it.read().unwrap().unwrap();
+
+    assert_ne!(it.upcoming_doc_ids(), [0, 0]);
+}
+
+/// A flat union passes on what the child behind its current result expects next.
+#[test]
+fn flat_union_upcoming_doc_ids_name_documents_of_the_child_read_last() {
+    let n_docs = if cfg!(miri) { 8 } else { 300 };
+    let (first, second) = (TermBaseTest::new(n_docs), TermBaseTest::new(n_docs));
+    let doc_ids: Vec<DocId> = first.test.docs_ids_iter().collect();
+    let mut union = UnionFullFlat::new(vec![first.create_iterator(), second.create_iterator()]);
+
+    for (read, &doc_id) in doc_ids.iter().enumerate() {
+        assert_eq!(union.read().unwrap().unwrap().doc_id, doc_id);
+        let [_, next_in_child] = union.upcoming_doc_ids();
+        let later = &doc_ids[read + 1..];
+        if next_in_child == 0 {
+            assert!(
+                later.len() < 16,
+                "no hint with {} records left",
+                later.len()
+            );
+        } else {
+            assert!(later.contains(&next_in_child));
+        }
+    }
 }
 
 #[test]

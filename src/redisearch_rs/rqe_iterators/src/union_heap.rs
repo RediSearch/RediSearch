@@ -22,7 +22,7 @@ use crate::union::{
 use crate::utils::{DocIdMinHeap, HeapEntry};
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome,
+    SkipToOutcome, UpcomingDocIds,
     boxed::{ResumeSlotOutcome, resume_child_slot_in_place},
 };
 use index_spec::IndexSpecReadGuard;
@@ -70,6 +70,9 @@ pub struct RawUnionHeap<'query, Rf: Ref, I, const QUICK_EXIT: bool> {
     ///
     /// [`PivotingUnion::visit_live_children_in_order`]: crate::composite::PivotingUnion::visit_live_children_in_order
     pivot_frontier: Option<BinaryHeap<Reverse<(DocId, usize)>>>,
+    /// The doc id the child advanced last landed on: a document the union yields some reads
+    /// from now, unless a skip takes it past. Feeds [`RQEIterator::upcoming_doc_ids`].
+    landed: DocId,
 }
 
 /// Alias for an [`Active`] [`RawUnionHeap`] — the only instantiation with an
@@ -97,6 +100,7 @@ const _: () = {
     assert!(offset_of!(A, result) == offset_of!(S, result));
     assert!(offset_of!(A, heap) == offset_of!(S, heap));
     assert!(offset_of!(A, pivot_frontier) == offset_of!(S, pivot_frontier));
+    assert!(offset_of!(A, landed) == offset_of!(S, landed));
     assert!(size_of::<A>() == size_of::<S>());
     assert!(align_of::<A>() == align_of::<S>());
 };
@@ -195,6 +199,7 @@ where
                 result: RSIndexResult::build_union(0).build(),
                 heap: DocIdMinHeap::new(),
                 pivot_frontier: None,
+                landed: 0,
             };
         }
 
@@ -206,6 +211,7 @@ where
             result: RSIndexResult::build_union(num_children).build(),
             heap: DocIdMinHeap::with_capacity(num_children),
             pivot_frontier: None,
+            landed: 0,
         }
     }
 
@@ -406,6 +412,7 @@ where
                     }
                 }
                 Some(SkipToOutcome::NotFound(r)) => {
+                    self.landed = r.doc_id;
                     self.heap.replace_root(r.doc_id, root.child_idx);
                 }
                 None => {
@@ -484,6 +491,7 @@ where
 
             let child = &mut self.children[root.child_idx];
             if child.read()?.is_some() {
+                self.landed = child.last_doc_id();
                 self.heap.replace_root(child.last_doc_id(), root.child_idx);
             } else {
                 self.heap.pop();
@@ -721,11 +729,25 @@ where
         self.result.reset_aggregate();
         self.children.iter_mut().for_each(|c| c.rewind());
         self.heap.clear();
+        self.landed = 0;
     }
 
     #[inline(always)]
     fn num_estimated(&self) -> usize {
         self.num_estimated
+    }
+
+    /// Only where the child advanced last landed: with enough children for a heap, each lands
+    /// on a document long before the union gets there, which leaves the time a hint is for.
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        // A landing spot the union has reached or passed is no longer upcoming.
+        let landed = if self.landed > self.result.doc_id {
+            self.landed
+        } else {
+            0
+        };
+        [landed, 0]
     }
 
     #[inline(always)]
@@ -1230,6 +1252,7 @@ impl<'index, const QUICK_EXIT: bool> crate::interop::ProfileChildren<'index>
             result: self.result,
             heap: self.heap,
             pivot_frontier: self.pivot_frontier,
+            landed: self.landed,
         }
     }
 }

@@ -49,7 +49,7 @@ use index_spec::IndexSpecReadGuard;
 use ref_mode::{Active, Suspended};
 
 use crate::{
-    IteratorType, RQEIterator, RQEIteratorError, ResumeOutcome, SkipToOutcome,
+    IteratorType, RQEIterator, RQEIteratorError, ResumeOutcome, SkipToOutcome, UpcomingDocIds,
     profile_print::{ProfilePrint, ProfilePrintCtx},
 };
 
@@ -161,6 +161,8 @@ pub trait RQEDynIterator<'index>: ProfilePrint + 'index {
     fn rewind(&mut self);
     /// Object-safe counterpart of [`RQEIterator::num_estimated`].
     fn num_estimated(&self) -> usize;
+    /// Object-safe counterpart of [`RQEIterator::upcoming_doc_ids`].
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds;
     /// Object-safe counterpart of [`RQEIterator::last_doc_id`].
     fn last_doc_id(&self) -> t_docId;
     /// Object-safe counterpart of [`RQEIterator::at_eof`].
@@ -728,6 +730,11 @@ impl<'index, T: RQEIterator<'index> + 'index> RQEDynIterator<'index> for T {
     }
 
     #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        <T as RQEIterator<'index>>::upcoming_doc_ids(self)
+    }
+
+    #[inline(always)]
     fn last_doc_id(&self) -> t_docId {
         <T as RQEIterator<'index>>::last_doc_id(self)
     }
@@ -851,6 +858,11 @@ impl<'index> RQEIterator<'index> for TypeErasedRQEIterator<'index> {
     #[inline(always)]
     fn num_estimated(&self) -> usize {
         self.0.num_estimated()
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        self.0.upcoming_doc_ids()
     }
 
     #[inline(always)]

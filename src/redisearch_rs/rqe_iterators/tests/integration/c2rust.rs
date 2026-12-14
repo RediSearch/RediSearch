@@ -10,6 +10,8 @@
 //! Tests for [`CRQEIterator`], the shim that lets Rust code drive iterators
 //! exposed through the C iterator API.
 
+use std::ptr::NonNull;
+
 use query_types::QueryNodeType;
 use rqe_iterators::{
     IteratorType, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionOpaque, UnionVariant,
@@ -89,6 +91,49 @@ fn sort_weight_of_header_without_callback() {
     let it = unsafe { CRQEIterator::new(ptr) };
 
     assert_eq!(it.intersection_sort_weight(true), 1.0);
+}
+
+/// A union of two C-wrapped id lists, read up to document 2: its first child has moved on
+/// to document 4 by then.
+fn c_wrapped_union_on_second_document() -> NonNull<ffi::QueryIterator> {
+    let children = [vec![1, 4], vec![2, 5]]
+        .map(|doc_ids| CRQEIterator::from_rust_leaf(IdListSorted::new(doc_ids)))
+        .into();
+    let ptr = build_union(children, false, usize::MAX, QueryNodeType::Union, 1.0);
+    // SAFETY: `build_union` returns a valid header with `Read` populated, and nothing else
+    // uses it during the calls.
+    unsafe {
+        let read = ptr.as_ref().Read.unwrap();
+        read(ptr.as_ptr());
+        read(ptr.as_ptr());
+    }
+    ptr
+}
+
+/// The hints of a C-wrapped iterator are those of the iterator it wraps.
+#[test]
+fn upcoming_doc_ids_of_c_wrapped_union() {
+    let ptr = c_wrapped_union_on_second_document();
+    // SAFETY: `build_union` returns a uniquely-owned header with every
+    // required callback populated.
+    let it = unsafe { CRQEIterator::new(ptr) };
+
+    assert_eq!(it.last_doc_id(), 2);
+    assert_eq!(it.upcoming_doc_ids(), [4, 0]);
+}
+
+/// A header built outside this module may leave `UpcomingDocIds` NULL; such an iterator
+/// has no hints.
+#[test]
+fn upcoming_doc_ids_of_header_without_callback() {
+    let ptr = c_wrapped_union_on_second_document();
+    // SAFETY: `ptr` was just produced by a wrapper constructor and is not aliased.
+    unsafe { rqe_iterators::interop::patch_vtable(ptr, |h| h.UpcomingDocIds = None) };
+    // SAFETY: `build_union` returns a uniquely-owned header with every
+    // required callback populated, and `UpcomingDocIds` is optional.
+    let it = unsafe { CRQEIterator::new(ptr) };
+
+    assert_eq!(it.upcoming_doc_ids(), [0, 0]);
 }
 
 /// With union children prioritised, a type-erased union is weighted by its

@@ -24,7 +24,7 @@ use rqe_core::DocId;
 
 use crate::{
     RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome, SkipToOutcome,
-    profile_print::ProfilePrint, score_bound::MinCompetitiveScore,
+    UpcomingDocIds, profile_print::ProfilePrint, score_bound::MinCompetitiveScore,
 };
 
 /// Exposes a Rust iterator to C through the C iterator vtable.
@@ -262,6 +262,7 @@ where
                 CurrentBlockBound: Some(current_block_bound::<I>),
                 ReadWithThreshold: Some(read_with_threshold::<I>),
                 IntersectionSortWeight: Some(intersection_sort_weight::<I>),
+                UpcomingDocIds: Some(upcoming_doc_ids::<I>),
             },
             state: WrapperState::Active(Box::new(inner)),
         });
@@ -666,6 +667,26 @@ extern "C" fn intersection_sort_weight<'index, I: RQEIterator<'index> + 'index>(
         .state
         .active_ref()
         .intersection_sort_weight(prioritize_union_children)
+}
+
+/// Panics while the iterator is suspended: the hints describe where an active iterator stands.
+extern "C" fn upcoming_doc_ids<'index, I: RQEIterator<'index> + 'index>(
+    base: *const QueryIterator,
+    doc_ids: *mut DocId,
+) {
+    debug_assert!(base.is_aligned());
+    debug_assert!(!doc_ids.is_null());
+    // SAFETY: 1. and 2. by invariant 1. of [`RQEIteratorWrapper`]. 3. C frees the iterator
+    // before the index data it borrows.
+    let wrapper = unsafe {
+        RQEIteratorWrapper::<'index, I>::ref_from_header_ptr(
+            NonNull::new(base.cast_mut()).expect("`base` must not be null"),
+        )
+    };
+    let upcoming = wrapper.state.active_ref().upcoming_doc_ids();
+    // SAFETY: The `UpcomingDocIds` callback is handed an array of `ITERATOR_UPCOMING_DOC_IDS`
+    // doc ids to write to, which is what `UpcomingDocIds` is.
+    unsafe { doc_ids.cast::<UpcomingDocIds>().write(upcoming) };
 }
 
 extern "C" fn current_block_bound<'index, I: RQEIterator<'index> + 'index>(

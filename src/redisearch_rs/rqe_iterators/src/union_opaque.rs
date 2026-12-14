@@ -32,7 +32,7 @@ use rqe_core::DocId;
 
 use crate::{
     IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator, ResumeOutcome,
-    SkipToOutcome, UnionFullFlat,
+    SkipToOutcome, UnionFullFlat, UpcomingDocIds,
     c2rust::CRQEIterator,
     interop::RQEIteratorWrapper,
     profile_print::{ProfilePrint, ProfilePrintCtx},
@@ -373,6 +373,11 @@ where
     #[inline(always)]
     fn num_estimated(&self) -> usize {
         delegate_variant_ref!(self, num_estimated)
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_ids(&self) -> UpcomingDocIds {
+        delegate_variant_ref!(self, upcoming_doc_ids)
     }
 
     #[inline(always)]

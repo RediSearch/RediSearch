@@ -69,6 +69,16 @@ pub trait IndexReader<'index> {
     /// Return the number of unique documents in the underlying index.
     fn unique_docs(&self) -> u64;
 
+    /// The doc id of a record a few [`Self::next_record`] calls ahead, or `0` when the reader
+    /// has no cheap way to tell or has nothing left. Far enough ahead that work started on that
+    /// document now can finish before the reader gets there.
+    ///
+    /// Only a hint: a reader that filters records may name one it goes on to reject.
+    #[inline(always)]
+    fn upcoming_doc_id(&self) -> DocId {
+        0
+    }
+
     /// Returns true if the underlying index has duplicate document IDs.
     fn has_duplicates(&self) -> bool;
 

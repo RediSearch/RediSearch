@@ -23,6 +23,10 @@ use ffi::{IndexFlags, IndexFlags_Index_HasMultiValue};
 use index_result::RSIndexResult;
 use rqe_core::DocId;
 
+/// How many records past the next one [`IndexReader::upcoming_doc_id`] looks: about as many as
+/// are processed in the time a document's metadata takes to load.
+const UPCOMING_RECORD_DISTANCE: usize = 3;
+
 /// Reader that is able to read the records from an [`InvertedIndex`].
 ///
 /// Parameterised over a [`Ref`] mode:
@@ -418,6 +422,25 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
 
     fn unique_docs(&self) -> u64 {
         self.ii.get().unique_docs() as u64
+    }
+
+    #[inline(always)]
+    fn upcoming_doc_id(&self) -> DocId {
+        let ii = self.ii.get();
+        let ahead = self
+            .buf
+            .get()
+            .get(self.buf_pos as usize..)
+            .and_then(|next| D::peek_delta(next, UPCOMING_RECORD_DISTANCE));
+        match ahead {
+            Some(delta) => D::base_id(&ii.blocks[self.current_block_idx], self.last_doc_id) + delta,
+            // Too close to the end of this block, or the codec cannot peek: the following block
+            // is where the reader will be by then.
+            None => ii
+                .blocks
+                .get(self.current_block_idx + 1)
+                .map_or(0, |block| block.first_doc_id),
+        }
     }
 
     fn has_duplicates(&self) -> bool {
