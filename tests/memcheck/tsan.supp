@@ -4,10 +4,6 @@
 # an artifact of what TSan cannot see. Keep entries by function name, and remove each one
 # when its cause is fixed. Real races must stay visible.
 
-# Round-robin IO-thread counter. Non-atomic read-modify-write, but only values below the
-# thread count are stored, so the worst case is a slightly uneven distribution.
-race:MRCluster_AssignRoundRobinIORuntimeIdx
-
 # Thread-pool start handshake: the creator polls a stack flag that the new thread sets once.
 # `num_threads_alive` is atomic, so the ordering holds on the supported platforms.
 race:redisearch_thpool_verify_init
