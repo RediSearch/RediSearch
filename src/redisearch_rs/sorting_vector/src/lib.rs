@@ -30,6 +30,17 @@ pub fn fold_string(str: &str) -> String {
     CaseMapper::new().fold_string(str).into_owned()
 }
 
+/// Folds a sortable value read back from the document, over the extent the indexing path folded.
+///
+/// Indexing hands the sorting vector a C string, so only the bytes before the first NUL are
+/// validated and folded; whatever follows is ignored. Returns [`None`] if that prefix is not
+/// valid UTF-8.
+pub fn fold_sort_value(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let str = std::str::from_utf8(&bytes[..end]).ok()?;
+    Some(fold_string(str))
+}
+
 /// The maximum length of an [`RSSortingVector`] created from C or loaded from a
 /// legacy RDB (see [`RSSortingVector::load_legacy_rdb`]).
 pub const RS_SORTABLES_MAX: usize = 1024;

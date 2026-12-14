@@ -337,21 +337,24 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
         if (sortKeyNeedsFold(params, sortkey)) {
           // Ordering by the raw key would disagree with the shards, which cut their MAX rows by
           // the folded value. Order by a hidden folded copy; the output keeps the raw value.
-          char *foldName;
-          rm_asprintf(&foldName, "__sortkey_fold:%s", keystr);
-          RLookupKey *foldKey =
-              RLookup_GetKey_Write(lk, foldName, RLOOKUP_F_HIDDEN | RLOOKUP_F_NAMEALLOC);
-          bool created = foldKey != NULL;
-          // The same field sorted twice already has its copy.
-          if (!foldKey) foldKey = RLookup_GetKey_Read(lk, foldName, RLOOKUP_F_NOFLAGS);
-          rm_free(foldName);
-          if (foldKey) {
-            if (created) {
+          const RLookupKey *foldKey = NULL;
+          // The same field sorted twice reuses its copy.
+          for (size_t jj = 0; jj < array_len(foldSrc); ++jj) {
+            if (foldSrc[jj] == sortkey) foldKey = foldDst[jj];
+          }
+          if (!foldKey) {
+            char *foldName;
+            rm_asprintf(&foldName, "__sortkey_fold:%s", keystr);
+            // A key of that name that this loop did not create belongs to the query (an alias
+            // or loaded field): Write fails and the key stays unfolded rather than borrow it.
+            foldKey = RLookup_GetKey_Write(lk, foldName, RLOOKUP_F_HIDDEN | RLOOKUP_F_NAMEALLOC);
+            rm_free(foldName);
+            if (foldKey) {
               *array_ensure_tail(&foldSrc, const RLookupKey *) = sortkey;
               *array_ensure_tail(&foldDst, const RLookupKey *) = foldKey;
             }
-            sortkey = foldKey;
           }
+          if (foldKey) sortkey = (RLookupKey *)foldKey;
         }
         sortkeys[ii] = sortkey;
       }

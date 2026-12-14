@@ -156,7 +156,8 @@ pub unsafe extern "C" fn RSSortingVector_PutStrNormalize(
 /// Creates a new string [`RSValue`] holding the case-folded copy of the `len` bytes at `str`,
 /// folded exactly as [`RSSortingVector_PutStrNormalize`] folds before storing.
 ///
-/// Returns a null pointer if the bytes are not valid UTF-8.
+/// Only the bytes before the first NUL are folded, as at indexing time (see
+/// [`sorting_vector::fold_sort_value`]). Returns a null pointer if they are not valid UTF-8.
 ///
 /// The returned [`RSValue`] is heap-allocated. The caller must ensure it is eventually
 /// passed to `RSValue_DecrRef`. The caller retains ownership of `str`.
@@ -175,11 +176,10 @@ pub unsafe extern "C" fn RSSortingVector_NewFoldedString(
     // Safety: The caller must ensure `str` is valid for reads of `len` bytes (1., 2.)
     let bytes = unsafe { slice::from_raw_parts(str.cast::<u8>(), len) };
 
-    let Ok(str) = std::str::from_utf8(bytes) else {
+    let Some(folded) = sorting_vector::fold_sort_value(bytes) else {
         return std::ptr::null_mut();
     };
 
-    let folded = sorting_vector::fold_string(str);
     into_rs_value(SharedValue::new_string(folded.into_bytes()))
 }
 

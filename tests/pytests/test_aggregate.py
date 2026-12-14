@@ -2098,5 +2098,20 @@ def _check_sortby_folded_text_and_tag(env, key_infix):
     # UNF keeps the raw order.
     env.assertEqual(ids('@name_unf'), raw)
     env.assertEqual(ids('@name_unf', max_=3, num=3), raw[:3])
-    # A key loaded before the sort is the raw document value on both modes.
+    # A key loaded before the sort is the raw document value on both modes, including by LOAD *.
     env.assertEqual(ids('@name_text', pre=('LOAD', 1, '@name_text')), raw)
+    env.assertEqual(ids('@name_text', pre=('LOAD', '*')), raw)
+    env.assertEqual(ids('@name_text', max_=3, num=3, pre=('LOAD', '*')), raw[:3])
+
+def testSortbyFoldedValueStopsAtNul(env):
+    """Indexing folds a sortable value only up to its first NUL, so a value whose tail after the NUL
+    is not UTF-8 still sorts by that prefix, on standalone and on a cluster."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'ON', 'HASH', 'PREFIX', 1, 'doc:', 'SCHEMA',
+               'id', 'TAG', 'SORTABLE', 'v', 'TEXT', 'NOINDEX', 'SORTABLE').ok()
+    conn.execute_command('HSET', 'doc:{t}:1', 'id', 'id-b', 'v', b'b')
+    conn.execute_command('HSET', 'doc:{t}:2', 'id', 'id-a', 'v', b'a\x00\xff')
+    # The sort key comes back in the row and is not UTF-8, so the reply must not be decoded.
+    res = conn.execute_command('FT.AGGREGATE', 'idx', '*', 'SORTBY', 2, '@v', 'ASC', 'LOAD', 1,
+                               '@id', 'DIALECT', 2, NEVER_DECODE=True)
+    env.assertEqual([to_dict(row)[b'id'] for row in res[1:]], [b'id-a', b'id-b'])
