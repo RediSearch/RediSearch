@@ -510,12 +510,16 @@ void DiskEvents_Register(RedisModuleCtx *ctx, bool shutdownEventHandled) {
 
 #define BIGREDIS_MAX_RAM "bigredis-max-ram"
 
+#define HIDE_USER_DATA_FROM_LOGS "hide-user-data-from-log"
+
 void DiskEvents_OnConfigChange(RedisModuleCtx *ctx, const char *confName) {
-  if (strcmp(confName, BIGREDIS_MAX_RAM) != 0 || !SearchDisk_IsInitialized()) {
-    return;
+  if (!strcmp(confName, HIDE_USER_DATA_FROM_LOGS)) {
+    // Mirrors RSGlobalConfig.hideUserDataFromLog, which the generic handler has already updated.
+    SearchDisk_UpdateLogObfuscation();
+  } else if (!strcmp(confName, BIGREDIS_MAX_RAM) && SearchDisk_IsInitialized()) {
+    long long configured_memory_limit = getRedisConfigNumeric(ctx, BIGREDIS_MAX_RAM, 0);
+    SearchDisk_UpdateMemoryLimit((size_t)configured_memory_limit);
   }
-  long long configured_memory_limit = getRedisConfigNumeric(ctx, BIGREDIS_MAX_RAM, 0);
-  SearchDisk_UpdateMemoryLimit((size_t)configured_memory_limit);
 }
 
 int DiskEvents_ModuleOptions(void) {
