@@ -57,7 +57,7 @@
 #include "rmalloc.h"
 #include "rqe_core.h"
 #include "score_explain.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_result_rs.h"
 #include "shard_window_ratio.h"
 #include "slot_ranges.h"

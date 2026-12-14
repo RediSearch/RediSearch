@@ -66,7 +66,7 @@
 #include "rmutil/rm_assert.h"
 #include "rs_wall_clock.h"
 #include "rules.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_options.h"
 #include "search_result.h"
 #include "search_result_rs.h"

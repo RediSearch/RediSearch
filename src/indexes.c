@@ -67,7 +67,7 @@
 #include "rlookup_ffi.h"
 #include "rqe_core.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_result_rs.h"
 #include "ttl_table.h"
 #include "ttl_table_rs.h"

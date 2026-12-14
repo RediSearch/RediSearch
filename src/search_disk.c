@@ -8,6 +8,7 @@
 */
 
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "slot_cleanup.h"
 
 #include <pthread.h>

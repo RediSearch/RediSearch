@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "spec.h"
 #include "document.h"
 #include "iterators/iterator_api.h"
@@ -1027,10 +1027,14 @@ void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
  */
 bool SearchDisk_UpdateCacheLimitPercentage(const char **reason);
 
+// VecSimDisk's global consistency lock. Declared here to avoid pulling in the full
+// vecsim header (which depends on C++ types); resolved at link time.
+extern void VecSimDisk_AcquireConsistencyLock(void);
+extern void VecSimDisk_ReleaseConsistencyLock(void);
+
 // ---------------------------------------------------------------------------
 // Fork × compaction debug coordinator (FT.DEBUG REPL_COMPACTION_COORDINATOR)
-// Declared via search_disk_api.h; redeclared here so debug_commands.c only
-// needs to include "search_disk.h". See redisearch_disk/src/compaction/debug.rs
+// Implemented Rust-side (or stubbed in search_disk.c). See redisearch_disk/src/compaction/debug.rs
 // for semantics. Site values must match `compaction::Site`.
 // ---------------------------------------------------------------------------
 
