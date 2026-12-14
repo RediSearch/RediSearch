@@ -2289,6 +2289,23 @@ TEST_F(RdbMockTest, testGCSettingsRoundTripWithoutGCContext) {
   expectSame(sp->gcSettings, loaded->gcSettings);
 }
 
+TEST_F(RdbMockTest, testGCSettingsAtTheirEncoding) {
+  // A release branch that adopts the block skips every format added after it, so a record at the
+  // block's encoding must load the block and none of those formats.
+  static_assert(INDEX_GC_SETTINGS_VERSION < INDEX_SST_TAG_VALUES_VERSION);
+  static_assert(INDEX_GC_SETTINGS_VERSION < INDEX_SPARSE_VECTOR_VERSION);
+  static_assert(INDEX_GC_SETTINGS_VERSION < INDEX_VECTOR_ALPHA_VERSION);
+  GCSpecPtr sp = parseGCSpec("gc_settings_at_block");
+  sp->gcSettings =
+      gcSettingsWith({{INDEX_GC_FORK_RUN_INTERVAL, 7}, {INDEX_GC_THREAD_CLEAN_THRESHOLD, 0}});
+  GCIOPtr io = saveGCSpec(sp.get());
+
+  GCSpecPtr loaded = loadGCSpec(io.get(), INDEX_GC_SETTINGS_VERSION);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(io->read_pos, io->buffer.size());
+  expectSame(sp->gcSettings, loaded->gcSettings);
+}
+
 TEST_F(RdbMockTest, testGCSettingsAbsentBeforeTheirEncoding) {
   // Every encoding below the block's, including the one just before it, ends the record without
   // it. A TEXT-only schema saves the same fields at each of these encodings.
