@@ -426,10 +426,10 @@ typedef struct timespec timespec;
 includes = ["redismodule.h"]
 
 [header.types_ffi]
-# Pull in `inverted_index.h` so consumers see the full `NumericFilter`
-# body (embedded by value in `LegacyNumericFilter` and friends on the C
-# side).
 includes = ["inverted_index.h"]
+
+[header.numeric_filter_ffi]
+includes = ["inverted_index.h", "obfuscation/hidden.h", "query_error_ffi.h", "rmutil/args.h"]
 
 [header.numeric_range_tree_ffi]
 includes = ["redisearch.h", "redismodule.h"]

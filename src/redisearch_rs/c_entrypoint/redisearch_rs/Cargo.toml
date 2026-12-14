@@ -32,6 +32,7 @@ walkdir.workspace = true
 
 [dependencies]
 buffer = { workspace = true }
+byte_offsets_ffi = { path = "../byte_offsets_ffi" }
 cndict_loader_ffi = { path = "../cndict_loader_ffi" }
 deleted_docs_ffi = { path = "../deleted_docs_ffi" }
 fnv_ffi = { path = "../fnv_ffi" }
@@ -43,6 +44,8 @@ iterators_ffi = { path = "../iterators_ffi" }
 language_ffi = { path = "../language_ffi" }
 yielded_values_ffi = { path = "../yielded_values_ffi" }
 phonetic_manager_ffi = { path = "../phonetic_manager_ffi" }
+numeric_filter_ffi = { path = "../numeric_filter_ffi" }
+quantile_ffi = { path = "../quantile_ffi" }
 query_error_ffi = { path = "../query_error_ffi" }
 query_term_ffi = { path = "../query_term_ffi" }
 reducers_ffi = { path = "../reducers_ffi" }

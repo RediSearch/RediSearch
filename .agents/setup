@@ -184,6 +184,34 @@ install_gh_stack() {
 
 run_step "Install gh-stack" install_gh_stack
 
+# Profilers for investigating benchmark results: callgrind and cachegrind
+# count instructions without kernel permissions, perf samples real time when
+# the orb allows it, and cargo-flamegraph renders perf samples. They are
+# optional: a profiler that cannot be installed or run only prints a warning.
+install_profilers() {
+  local package tool version=0.6.15
+
+  for package in valgrind linux-perf; do
+    tool=${package#linux-}
+    command -v "$tool" >/dev/null 2>&1 && continue
+    $install_mode apt-get update -qq &&
+      $install_mode env DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y -qq --no-install-recommends "$package" ||
+      echo "warning: could not install $package" >&2
+  done
+  valgrind --version || echo "warning: valgrind is unavailable" >&2
+  perf --version || echo "warning: perf is unavailable; use callgrind" >&2
+
+  if ! cargo flamegraph --version 2>/dev/null | grep -Fqw "$version"; then
+    cargo binstall --locked --strategies crate-meta-data,compile --no-confirm --force \
+      flamegraph@"$version" ||
+      echo "warning: could not install cargo-flamegraph" >&2
+  fi
+  cargo flamegraph --version || echo "warning: cargo-flamegraph is unavailable" >&2
+}
+
+run_step "Install profilers" install_profilers
+
 link_tool() {
   local name=$1
   local preferred_source=${2:-}
@@ -204,7 +232,7 @@ link_tool() {
   fi
 }
 
-for tool in cargo rustc rustup cargo-nextest cargo-llvm-cov cargo-hakari cargo-mutants cheadergen rustfmt cargo-clippy clippy-driver; do
+for tool in cargo rustc rustup cargo-nextest cargo-llvm-cov cargo-hakari cargo-mutants cargo-flamegraph flamegraph cheadergen rustfmt cargo-clippy clippy-driver; do
   link_tool "$tool" "$HOME/.cargo/bin/$tool"
 done
 link_tool uv "$HOME/.local/bin/uv"

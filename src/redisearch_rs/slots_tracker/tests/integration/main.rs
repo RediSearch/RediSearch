@@ -7,6 +7,4 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-fn main() {
-    build_utils::bind_foreign_c_symbols();
-}
+mod slot_ranges;

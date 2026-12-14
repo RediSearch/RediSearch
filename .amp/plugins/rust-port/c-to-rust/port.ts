@@ -308,8 +308,12 @@ export async function checkSwap(
       `${o.stage} changes the pure crate ${o.rust} writes (${misplaced.join(', ')}): move these ` +
         `changes into the ${o.rust} commit, claim ${o.rust} again, then rebase ${o.stage} onto it`,
     );
-  // Exports are not mutation candidates, but other Rust the swap adds is.
-  const pure = changed.filter((f) => layout.isPure(f) && !misplaced.includes(f));
+  // Exports are not mutation candidates, but other Rust the swap adds is. Deleted lines, imports
+  // and linkage, such as a removed build script or an `extern crate`, give it nothing to mutate.
+  const pure = o.files
+    .filter((f) => changed.includes(f.path) && layout.isPure(f.path) && addsCode(f.added))
+    .map((f) => f.path)
+    .filter((f) => !misplaced.includes(f));
   if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
     problems.push(
       `${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`,
@@ -354,6 +358,20 @@ export async function checkSwap(
 }
 
 /**
+ * Whether added Rust lines hold anything but comments, attributes, `use`, `extern crate` and
+ * `mod` declarations: code cargo mutants could mutate. A macro call counts, since it may expand
+ * to code.
+ */
+function addsCode(added: string[]): boolean {
+  const rest = added
+    .join('\n')
+    .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')
+    .replace(/#!?\[[^\]]*\]/g, '')
+    .replace(/\b(pub(\([^)]*\))?\s+)?(use|extern\s+crate)\b[^;]*;|\bmod\s+\w+\s*;/g, '');
+  return /\S/.test(rest);
+}
+
+/**
  * The C and C++ tests a diff deletes: definitions it removes and does not add back, as a
  * rewritten one would be. Only the swap may delete them, each listed in `replacedTests`.
  */
@@ -391,14 +409,22 @@ async function filesMatching(paths: string[], read: Read, pattern: RegExp) {
 /**
  * Whether the crate a Rust path starts with defines each item after it, so `geo::RadiusFilter::new`
  * needs `fn new` in a file of the `geo` crate that implements `RadiusFilter`, not any `fn new`.
+ * A bare name is the C symbol it replaces, which production Rust of the workspace exports.
  */
 async function definesRust(layout: Layout, tracked: string[], read: Read, path: string) {
   const [crate, ...items] = path.split('::');
+  if (!items.length) {
+    const exported = new RegExp(`#\\[(unsafe\\()?no_mangle\\)?\\][^{;]*?\\bfn\\s+${crate}\\b`);
+    for (const f of tracked)
+      if (f.startsWith(layout.workspace) && f.endsWith('.rs') && !layout.isTest(f))
+        if (exported.test(withoutTests(await read(f)))) return true;
+    return false;
+  }
   const manifests = tracked.filter(
     (f) => f.startsWith(layout.workspace) && f.endsWith('Cargo.toml'),
   );
   const [manifest] = await filesMatching(manifests, read, new RegExp(`^name = "${crate}"`, 'm'));
-  if (!manifest || !items.length) return false;
+  if (!manifest) return false;
   const dir = manifest.replace(/Cargo\.toml$/, '');
   const inCrate = tracked.filter((f) => f.startsWith(dir));
   const files = (pattern: string) => filesMatching(inCrate, read, wholeWord(pattern));

@@ -126,6 +126,38 @@ test('the swap must remove retired exports, and keep replacements however it exp
   assert.deepEqual(await swap(plan, mentioned), []);
 });
 
+test('a replacement named by its C symbol is defined by a Rust export of that name', async () => {
+  const { commit, swap } = await repository();
+  const ffi = 'src/redisearch_rs/c_entrypoint/offsets_ffi/src/lib.rs';
+  const export_ = (name: string) =>
+    `#[unsafe(no_mangle)]\npub unsafe extern "C" fn ${name}(r: *const R) -> I {\n    todo!()\n}\n`;
+  const plan = portPlan({
+    module: ['src/offsets.c'],
+    symbols: [{ c: 'Offsets_Iterate', rust: 'Offsets_Iterate' }],
+    replacedTests: [],
+    stages: { swap: { checks: [] } },
+  });
+  const exported = await commit({
+    [`${layout.headers}offsets_ffi.h`]: 'struct I Offsets_Iterate(const R *r);\n',
+    'src/redisearch_rs/c_entrypoint/offsets_ffi/Cargo.toml': 'name = "offsets_ffi"\n',
+    [ffi]: export_('Offsets_Iterate'),
+  });
+  assert.deepEqual(await swap(plan, exported), []);
+  // A function of that name the crate does not export, or exports only to its tests, is not one.
+  const missing = 'Offsets_Iterate, which replaces Offsets_Iterate, is not defined';
+  const unexported = await commit({
+    [ffi]: 'pub fn Offsets_Iterate() {}\n',
+    'src/redisearch_rs/c_entrypoint/offsets_ffi/tests/exports.rs': export_('Offsets_Iterate'),
+  });
+  assert.deepEqual(await swap(plan, unexported), [missing]);
+  const testOnly = await commit({
+    [ffi]: `#[cfg(test)]\nmod tests {\n${export_('Offsets_Iterate')}}\n`,
+  });
+  assert.deepEqual(await swap(plan, testOnly), [missing]);
+  const other = await commit({ [ffi]: export_('Offsets_IterateAll') });
+  assert.deepEqual(await swap(plan, other), [missing]);
+});
+
 test('the swap deletes exactly the C tests the plan replaces, wherever else their names appear', async () => {
   const { commit, diff, swap } = await repository();
   const cpp = 'tests/cpptests/test_cpp_geo.cpp';
@@ -204,6 +236,35 @@ test('the swap may change the tests of the pure crate the Rust writes, and other
   );
   // The bencher is other Rust: it needs mutation testing, not a move.
   assert.deepEqual((await swap(plan([]), candidate, files)).slice(1), [
+    `swap changes Rust outside its FFI crate (${bencher}src/lib.rs): add a mutants check`,
+  ]);
+});
+
+test('a swap needs a mutants check only for Rust code it adds outside its FFI crate', async () => {
+  const { commit, diff, swap } = await repository();
+  const bencher = 'src/redisearch_rs/geo_bencher/';
+  const base = await commit({
+    [`${bencher}build.rs`]: 'fn main() {\n    build_utils::bind_foreign_c_symbols();\n}\n',
+    [`${bencher}src/lib.rs`]: 'pub fn bench() {}\n',
+  });
+  const plan = portPlan({
+    module: [],
+    symbols: [],
+    replacedTests: [],
+    stages: { swap: { checks: [] } },
+  });
+  const check = async (candidate: string) => swap(plan, candidate, await diff(base, candidate));
+  // Deleting a build script and linking a crate in give cargo mutants nothing to mutate.
+  const linkage = await commit({
+    [`${bencher}build.rs`]: '',
+    [`${bencher}src/lib.rs`]:
+      '// Links the exports.\nextern crate geo_ffi as _;\n#[expect(unused)]\nuse geo::Geo;\npub fn bench() {}\n',
+  });
+  assert.deepEqual(await check(linkage), []);
+  const behavior = await commit({
+    [`${bencher}src/lib.rs`]: 'extern crate geo_ffi as _;\npub fn bench() -> u32 {\n    1\n}\n',
+  });
+  assert.deepEqual(await check(behavior), [
     `swap changes Rust outside its FFI crate (${bencher}src/lib.rs): add a mutants check`,
   ]);
 });
