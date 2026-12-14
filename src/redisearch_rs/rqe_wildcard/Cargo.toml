@@ -41,7 +41,6 @@ wildcard_cloudflare.workspace = true
 # `extern crate` in tests/integration/main.rs) so the linker can
 # resolve those symbols when building the test binary.
 byte_offsets_ffi = { path = "../c_entrypoint/byte_offsets_ffi" }
-cndict_loader_ffi = { path = "../c_entrypoint/cndict_loader_ffi" }
 fnv_ffi = { path = "../c_entrypoint/fnv_ffi" }
 index_gc_ffi = { path = "../c_entrypoint/index_gc_ffi" }
 geo_ffi = { path = "../c_entrypoint/geo_ffi" }

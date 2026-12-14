@@ -85,6 +85,7 @@
 #include "notifications.h"
 #include "aggregate/reply_empty.h"
 #include "module_init_ffi.h"
+#include "tokenize.h"
 #include "asm_state_machine.h"
 #include "vecsim/vec_sim_common.h"
 #include "aggregate/functions/function.h"
@@ -2013,6 +2014,7 @@ void RediSearch_CleanupModule(RedisModuleCtx *ctx) {
   StopWordList_FreeGlobals();
   FunctionRegistry_Free();
   mempool_free_global();
+  ChineseTokenizer_ReleaseQueryEngine();
   IndexAlias_DestroyGlobal(&AliasTable_g);
   freeGlobalAddStrings();
   SchemaPrefixes_Free(SchemaPrefixes_g);
@@ -3959,6 +3961,7 @@ int RedisModule_OnUnload(RedisModuleCtx *ctx) {
   }
 
   SearchDisk_Close(ctx);
+  ChineseTokenizer_ReleaseQueryEngine();
 
   return REDISMODULE_OK;
 }
