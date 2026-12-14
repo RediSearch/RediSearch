@@ -120,6 +120,10 @@ bool QueryMemory_CheckpointExact(QueryRequestLimits *limits) {
   return memoryStops(limits, isPressureAtThisCall());
 }
 
+bool QueryMemory_IsOverLimit(void) {
+  return memoryStops(NULL, false);
+}
+
 int QueryMemory_CheckBeforeExecution(QueryRequestLimits *limits, RSOomPolicy oomPolicy,
                                      QueryError *err) {
   RS_ASSERT(limits);

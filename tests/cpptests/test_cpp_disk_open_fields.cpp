@@ -17,6 +17,7 @@ extern "C" {
 #include "info/info_command.h"
 #include "rules.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "tag_index.h"
 #include "triemap_ffi.h"
 int RegisterDebugCommands(RedisModuleCommand *debugCommand);
