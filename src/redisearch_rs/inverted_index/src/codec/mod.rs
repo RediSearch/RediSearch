@@ -114,6 +114,9 @@ pub trait Decoder {
         None
     }
 
+    /// Whether [`Self::peek_delta`] is implemented, rather than always `None`.
+    const PEEKS_DELTA: bool = false;
+
     /// Like `[Decoder::decode]`, but it returns a new instance of the result instead of filling
     /// an existing one.
     fn decode_new<'index>(

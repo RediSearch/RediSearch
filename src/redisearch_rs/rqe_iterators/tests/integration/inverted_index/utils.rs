@@ -89,6 +89,7 @@ impl<E: Encoder> BaseTest<E> {
     where
         I: RQEIterator<'index>,
     {
+        assert!(it.hints_upcoming_doc_ids());
         for (read, &doc_id) in self.doc_ids.iter().enumerate() {
             assert_eq!(it.read().unwrap().unwrap().doc_id, doc_id);
             let [upcoming, unused] = it.upcoming_doc_ids();

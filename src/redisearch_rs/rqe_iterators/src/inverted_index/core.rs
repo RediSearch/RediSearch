@@ -510,6 +510,11 @@ where
         [self.reader.upcoming_doc_id(), 0]
     }
 
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.reader.hints_upcoming_doc_id()
+    }
+
     fn last_doc_id(&self) -> DocId {
         self.last_doc_id
     }

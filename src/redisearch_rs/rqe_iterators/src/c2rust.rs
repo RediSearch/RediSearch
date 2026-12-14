@@ -393,6 +393,11 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
         doc_ids
     }
 
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.UpcomingDocIds.is_some()
+    }
+
     fn reports_score_bounds(&self) -> bool {
         // SAFETY: Safe thanks to invariant 3. of [`CRQEIterator::header`].
         let callback = unsafe { self.ReportsScoreBounds.unwrap_unchecked() };

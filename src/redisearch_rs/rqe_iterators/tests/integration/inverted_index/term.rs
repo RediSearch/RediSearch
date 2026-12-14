@@ -18,7 +18,7 @@ use inverted_index::{FilterMaskReader, full::Full, opaque::OpaqueEncoding};
 use query_term::RSQueryTerm;
 use rqe_core::{DocId, FieldMask};
 use rqe_iterators::{
-    IteratorType, NoOpChecker, RQEIterator, TypeErasedRQEIterator, UnionFullFlat,
+    IteratorType, NoOpChecker, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap,
     inverted_index::Term,
 };
 use rqe_iterators_test_utils::ContractChecker;
@@ -112,7 +112,22 @@ fn type_erased_term_keeps_its_upcoming_doc_ids() {
 
     it.read().unwrap().unwrap();
 
+    assert!(it.hints_upcoming_doc_ids());
     assert_ne!(it.upcoming_doc_ids(), [0, 0]);
+}
+
+/// One child with hints is enough for a union to hint.
+#[test]
+fn union_with_a_hinting_child_hints() {
+    let test = TermBaseTest::new(10);
+    let children = || {
+        vec![
+            TypeErasedRQEIterator::boxed(test.create_iterator()),
+            TypeErasedRQEIterator::boxed(rqe_iterators::Empty),
+        ]
+    };
+    assert!(UnionFullFlat::new(children()).hints_upcoming_doc_ids());
+    assert!(UnionFullHeap::new(children()).hints_upcoming_doc_ids());
 }
 
 /// A flat union passes on what the child behind its current result expects next.
@@ -122,6 +137,7 @@ fn flat_union_upcoming_doc_ids_name_documents_of_the_child_read_last() {
     let (first, second) = (TermBaseTest::new(n_docs), TermBaseTest::new(n_docs));
     let doc_ids: Vec<DocId> = first.test.docs_ids_iter().collect();
     let mut union = UnionFullFlat::new(vec![first.create_iterator(), second.create_iterator()]);
+    assert!(union.hints_upcoming_doc_ids());
 
     for (read, &doc_id) in doc_ids.iter().enumerate() {
         assert_eq!(union.read().unwrap().unwrap().doc_id, doc_id);

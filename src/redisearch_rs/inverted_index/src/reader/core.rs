@@ -443,6 +443,11 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
         }
     }
 
+    #[inline(always)]
+    fn hints_upcoming_doc_id(&self) -> bool {
+        D::PEEKS_DELTA
+    }
+
     fn has_duplicates(&self) -> bool {
         self.ii.get().flags() & IndexFlags_Index_HasMultiValue > 0
     }

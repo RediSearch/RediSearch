@@ -262,6 +262,15 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
         UpcomingDocIds::default()
     }
 
+    /// Whether [`upcoming_doc_ids`](Self::upcoming_doc_ids) can ever name a doc id.
+    ///
+    /// Fixed when the iterator is built, so callers ask once and skip the per-read call when it
+    /// is `false`: an iterator without hints then costs nothing on the read path.
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        false
+    }
+
     /**************** properties ****************/
 
     /// Returns the last doc id that was read or skipped to.

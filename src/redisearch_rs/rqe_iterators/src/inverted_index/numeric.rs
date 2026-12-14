@@ -356,6 +356,11 @@ where
     }
 
     #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.it.hints_upcoming_doc_ids()
+    }
+
+    #[inline(always)]
     fn last_doc_id(&self) -> DocId {
         self.it.last_doc_id()
     }
@@ -787,6 +792,15 @@ impl<'index> RQEIterator<'index> for NumericIteratorVariant<'index> {
             Self::Unfiltered(iter) => iter.upcoming_doc_ids(),
             Self::Filtered(iter) => iter.upcoming_doc_ids(),
             Self::Geo(iter) => iter.upcoming_doc_ids(),
+        }
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        match self {
+            Self::Unfiltered(iter) => iter.hints_upcoming_doc_ids(),
+            Self::Filtered(iter) => iter.hints_upcoming_doc_ids(),
+            Self::Geo(iter) => iter.hints_upcoming_doc_ids(),
         }
     }
 

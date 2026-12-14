@@ -93,11 +93,34 @@ fn sort_weight_of_header_without_callback() {
     assert_eq!(it.intersection_sort_weight(true), 1.0);
 }
 
+/// Stands in for a leaf with hints: always expects document 9 next.
+extern "C" fn expect_nine(_: *const ffi::QueryIterator, doc_ids: *mut ffi::t_docId) {
+    // SAFETY: `doc_ids` points to the `ITERATOR_UPCOMING_DOC_IDS` slots the callback writes.
+    unsafe {
+        doc_ids
+            .cast::<rqe_iterators::UpcomingDocIds>()
+            .write([9, 0])
+    };
+}
+
 /// A union of two C-wrapped id lists, read up to document 2: its first child has moved on
-/// to document 4 by then.
-fn c_wrapped_union_on_second_document() -> NonNull<ffi::QueryIterator> {
+/// to document 4 by then. With `hinting_leaves`, each leaf expects document 9 next.
+fn c_wrapped_union_on_second_document(hinting_leaves: bool) -> NonNull<ffi::QueryIterator> {
     let children = [vec![1, 4], vec![2, 5]]
-        .map(|doc_ids| CRQEIterator::from_rust_leaf(IdListSorted::new(doc_ids)))
+        .map(|doc_ids| {
+            let leaf = RQEIteratorWrapper::boxed_new(IdListSorted::new(doc_ids));
+            if hinting_leaves {
+                // SAFETY: `leaf` was just produced by a wrapper constructor and is not aliased.
+                unsafe {
+                    rqe_iterators::interop::patch_vtable(leaf, |h| {
+                        h.UpcomingDocIds = Some(expect_nine)
+                    })
+                };
+            }
+            // SAFETY: `boxed_new` returns a uniquely-owned header with every required callback
+            // populated.
+            unsafe { CRQEIterator::new(leaf) }
+        })
         .into();
     let ptr = build_union(children, false, usize::MAX, QueryNodeType::Union, 1.0);
     // SAFETY: `build_union` returns a valid header with `Read` populated, and nothing else
@@ -110,29 +133,47 @@ fn c_wrapped_union_on_second_document() -> NonNull<ffi::QueryIterator> {
     ptr
 }
 
-/// The hints of a C-wrapped iterator are those of the iterator it wraps.
+/// The hints of a C-wrapped iterator are those of the iterator it wraps: here where the first
+/// child landed, then what the child behind the current result expects.
 #[test]
 fn upcoming_doc_ids_of_c_wrapped_union() {
-    let ptr = c_wrapped_union_on_second_document();
+    let ptr = c_wrapped_union_on_second_document(true);
     // SAFETY: `build_union` returns a uniquely-owned header with every
     // required callback populated.
     let it = unsafe { CRQEIterator::new(ptr) };
 
+    assert!(it.hints_upcoming_doc_ids());
     assert_eq!(it.last_doc_id(), 2);
-    assert_eq!(it.upcoming_doc_ids(), [4, 0]);
+    assert_eq!(it.upcoming_doc_ids(), [4, 9]);
+}
+
+/// A union whose children have no hints leaves `UpcomingDocIds` NULL, so that its reads skip
+/// the call, although children landing ahead would give it some.
+#[test]
+fn union_of_leaves_without_hints_has_no_upcoming_doc_ids_callback() {
+    let ptr = c_wrapped_union_on_second_document(false);
+    // SAFETY: `ptr` is a live header that nothing else uses.
+    assert!(unsafe { ptr.as_ref() }.UpcomingDocIds.is_none());
+    // SAFETY: `build_union` returns a uniquely-owned header with every
+    // required callback populated, and `UpcomingDocIds` is optional.
+    let it = unsafe { CRQEIterator::new(ptr) };
+
+    assert!(!it.hints_upcoming_doc_ids());
+    assert_eq!(it.upcoming_doc_ids(), [0, 0]);
 }
 
 /// A header built outside this module may leave `UpcomingDocIds` NULL; such an iterator
 /// has no hints.
 #[test]
 fn upcoming_doc_ids_of_header_without_callback() {
-    let ptr = c_wrapped_union_on_second_document();
+    let ptr = c_wrapped_union_on_second_document(true);
     // SAFETY: `ptr` was just produced by a wrapper constructor and is not aliased.
     unsafe { rqe_iterators::interop::patch_vtable(ptr, |h| h.UpcomingDocIds = None) };
     // SAFETY: `build_union` returns a uniquely-owned header with every
     // required callback populated, and `UpcomingDocIds` is optional.
     let it = unsafe { CRQEIterator::new(ptr) };
 
+    assert!(!it.hints_upcoming_doc_ids());
     assert_eq!(it.upcoming_doc_ids(), [0, 0]);
 }
 

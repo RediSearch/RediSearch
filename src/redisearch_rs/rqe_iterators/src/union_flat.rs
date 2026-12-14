@@ -911,6 +911,14 @@ where
         [landed, next_in_child]
     }
 
+    /// As for [`UnionHeap`](crate::UnionHeap): only when a child hints.
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.children
+            .iter()
+            .any(|child| child.hints_upcoming_doc_ids())
+    }
+
     #[inline(always)]
     fn last_doc_id(&self) -> DocId {
         self.result.doc_id

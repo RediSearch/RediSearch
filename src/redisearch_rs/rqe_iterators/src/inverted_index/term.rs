@@ -231,6 +231,11 @@ where
     }
 
     #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.it.hints_upcoming_doc_ids()
+    }
+
+    #[inline(always)]
     fn last_doc_id(&self) -> DocId {
         self.it.last_doc_id()
     }
@@ -374,6 +379,11 @@ impl<'index> IndexReader<'index> for TermIndexReader<'index> {
     #[inline(always)]
     fn upcoming_doc_id(&self) -> DocId {
         term_ir_dispatch!(self, upcoming_doc_id)
+    }
+
+    #[inline(always)]
+    fn hints_upcoming_doc_id(&self) -> bool {
+        term_ir_dispatch!(self, hints_upcoming_doc_id)
     }
 
     #[inline(always)]

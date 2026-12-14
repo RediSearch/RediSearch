@@ -485,6 +485,8 @@ impl Decoder for Numeric {
         RSIndexResult::build_numeric(0.0).build()
     }
 
+    const PEEKS_DELTA: bool = true;
+
     #[inline(always)]
     fn peek_delta(next: &[u8], hops: usize) -> Option<u64> {
         peek_delta(next, hops)
@@ -510,6 +512,8 @@ impl Decoder for NumericFloatCompression {
     fn base_result<'index>() -> RSIndexResult<'index> {
         RSIndexResult::build_numeric(0.0).build()
     }
+
+    const PEEKS_DELTA: bool = true;
 
     #[inline(always)]
     fn peek_delta(next: &[u8], hops: usize) -> Option<u64> {

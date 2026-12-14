@@ -81,6 +81,17 @@ macro_rules! union_common_tests {
             assert_eq!(union_iter.upcoming_doc_ids(), [0, 0]);
         }
 
+        /// Landing spots alone do not make a union hint: without a child that hints, it has
+        /// none.
+        #[test]
+        fn no_upcoming_doc_ids_without_a_hinting_child() {
+            let union_iter = Union::new(vec![
+                MockVec::new_boxed(vec![1, 4]),
+                MockVec::new_boxed(vec![2, 5]),
+            ]);
+            assert!(!union_iter.hints_upcoming_doc_ids());
+        }
+
         proptest::proptest! {
             /// Whatever mix of reads and skips drives the union, a hint names a document past
             /// the current one that a child holds.

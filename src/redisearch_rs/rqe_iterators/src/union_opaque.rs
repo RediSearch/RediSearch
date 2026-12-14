@@ -381,6 +381,11 @@ where
     }
 
     #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        delegate_variant_ref!(self, hints_upcoming_doc_ids)
+    }
+
+    #[inline(always)]
     fn last_doc_id(&self) -> DocId {
         delegate_variant_ref!(self, last_doc_id)
     }

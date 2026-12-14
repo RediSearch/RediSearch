@@ -79,6 +79,12 @@ pub trait IndexReader<'index> {
         0
     }
 
+    /// Whether [`Self::upcoming_doc_id`] can ever be non-zero. Fixed for the reader's lifetime.
+    #[inline(always)]
+    fn hints_upcoming_doc_id(&self) -> bool {
+        false
+    }
+
     /// Returns true if the underlying index has duplicate document IDs.
     fn has_duplicates(&self) -> bool;
 

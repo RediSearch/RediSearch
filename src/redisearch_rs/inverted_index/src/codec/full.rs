@@ -139,6 +139,8 @@ impl Decoder for Full {
         RSIndexResult::build_term().build()
     }
 
+    const PEEKS_DELTA: bool = true;
+
     /// A record is four qint values, the delta, frequency, field mask and offsets size, then
     /// the offsets. The leading byte holds each value's length minus one, two bits apiece.
     #[inline(always)]

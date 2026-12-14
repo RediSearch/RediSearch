@@ -262,7 +262,10 @@ where
                 CurrentBlockBound: Some(current_block_bound::<I>),
                 ReadWithThreshold: Some(read_with_threshold::<I>),
                 IntersectionSortWeight: Some(intersection_sort_weight::<I>),
-                UpcomingDocIds: Some(upcoming_doc_ids::<I>),
+                // Left NULL for an iterator without hints, so its reads skip the call.
+                UpcomingDocIds: inner
+                    .hints_upcoming_doc_ids()
+                    .then_some(upcoming_doc_ids::<I> as _),
             },
             state: WrapperState::Active(Box::new(inner)),
         });

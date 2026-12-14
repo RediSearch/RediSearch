@@ -750,6 +750,15 @@ where
         [landed, 0]
     }
 
+    /// Only when a child hints: in a dense union, landing spots alone point too few documents
+    /// ahead for a prefetch to pay for the call every read would make.
+    #[inline(always)]
+    fn hints_upcoming_doc_ids(&self) -> bool {
+        self.children
+            .iter()
+            .any(|child| child.hints_upcoming_doc_ids())
+    }
+
     #[inline(always)]
     fn last_doc_id(&self) -> DocId {
         self.result.doc_id
