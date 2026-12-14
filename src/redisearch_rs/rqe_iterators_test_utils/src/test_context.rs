@@ -1474,6 +1474,7 @@ impl Drop for QctxAlloc {
                 for i in 0..ffi::array_len_func(head.cast()) as usize {
                     let handle = (*head.add(i)).key_handle;
                     if !handle.is_null() {
+                        // SAFETY: 1. This entry owns the live mock allocation for its key handle.
                         redis_mock::allocator::free_shim(handle.cast());
                     }
                 }

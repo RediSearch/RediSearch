@@ -45,7 +45,7 @@ def create_vector_index(env: Env, dim, index_name=DEFAULT_INDEX_NAME, field_name
 
 # Will populate the database with hashes doc_name_prefix<doc_id> containing a single vector field
 # @param ret_vec_offset - return the i-th vector that is indexed.
-def populate_with_vectors(env, num_docs, dim, datatype='FLOAT32', field_name=DEFAULT_FIELD_NAME, initial_doc_id=1, doc_name_prefix=DEFAULT_DOC_NAME_PREFIX, normalize=False, ret_vec_offset=0):
+def populate_with_vectors(env, num_docs, dim, datatype='FLOAT32', field_name=DEFAULT_FIELD_NAME, initial_doc_id=1, doc_name_prefix=DEFAULT_DOC_NAME_PREFIX, normalize=False, ret_vec_offset=0, *, extra_fields=()):
     conn = getConnectionByEnv(env)
     p = conn.pipeline(transaction=False)
     ret = None
@@ -53,7 +53,7 @@ def populate_with_vectors(env, num_docs, dim, datatype='FLOAT32', field_name=DEF
         vector = create_random_np_array_typed(dim, datatype, normalize=normalize)
         if i == ret_vec_offset:
             ret = vector
-        p.execute_command('HSET', f'{doc_name_prefix}{initial_doc_id + i}', field_name, vector.tobytes())
+        p.execute_command('HSET', f'{doc_name_prefix}{initial_doc_id + i}', field_name, vector.tobytes(), *extra_fields)
     p.execute()
 
     return ret
@@ -192,53 +192,32 @@ def assert_knn_page_live(env, k, query_vec, deleted_docs, message='',
                     message=f"{message}: deleted docs were returned: {res}")
 
 
-def log_unreachable_results(env, text_filter, k, query_data, dim, data_type, expected_res, actual_res,
-                            doc_vector=None):
-    """Print whether the docs a hybrid query should have returned, but did not, can be found some
-    other way: exact search, unfiltered graph search, larger batches, or their own vector. This
-    tells a lost document apart from a wrong BATCHES iteration. Index and field are 'idx' and 'v',
-    as in execute_hybrid_query."""
-    from common import create_np_array_typed
+def assert_scored_page(env, reply, live, count, *, distance=None, radius=None, rtol=1e-4):
+    """Validate a sorted RESP2 page with the distance first, without issuing another query."""
+    ids = reply[1::2]
+    env.assertEqual(len(reply), 1 + 2 * count)
+    if radius is None:
+        env.assertEqual(reply[0], count)
+    env.assertEqual(len(set(ids)), len(ids), message=str(reply))
+    previous = -np.inf
+    for key, fields in zip(ids, reply[2::2]):
+        env.assertTrue(key in live, message=f"Unexpected label {key}")
+        score = float(fields[1])
+        env.assertTrue(bool(np.isfinite(score) and previous <= score), message=str(reply))
+        if radius is not None:
+            env.assertLessEqual(score, radius)
+        if distance is not None:
+            env.assertTrue(bool(np.isclose(score, distance(key), rtol=rtol, atol=1e-6)),
+                           message=f"Wrong distance for {key}: {score}")
+        previous = score
 
-    def doc_ids(res):
-        return [res[i] for i in range(1, len(res), 2)]
 
-    def search(query, vec, limit):
-        return doc_ids(env.cmd('FT.SEARCH', 'idx', query, 'SORTBY', '__v_score',
-                               'PARAMS', 2, 'vec_param', vec.tobytes(),
-                               'RETURN', 1, '__v_score', 'LIMIT', 0, limit))
+def squared_l2(blob, query, data_type='FLOAT32'):
+    """Compute squared L2 from the bytes actually indexed, including BF16 truncation."""
+    def decode(raw):
+        if data_type == 'BFLOAT16':
+            return (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+        return np.frombuffer(raw, dtype=data_type.lower()).astype(np.float64)
 
-    expected_ids, actual_ids = doc_ids(expected_res), doc_ids(actual_res)
-    missing = [d for d in expected_ids if d not in actual_ids]
-    unexpected = [d for d in actual_ids if d not in expected_ids]
-    out = [f"returned {len(actual_ids)} docs; missing {len(missing)} of the {len(expected_ids)} expected: "
-           f"{missing}; unexpected: {unexpected}"]
-
-    probes = [
-        ("exact search (ADHOC_BF)", f'({text_filter})=>[KNN {k} @v $vec_param HYBRID_POLICY ADHOC_BF]', k),
-        ("unfiltered graph KNN", f'*=>[KNN {k} @v $vec_param]', k),
-        ("BATCHES, BATCH_SIZE 1000", f'({text_filter})=>[KNN {k} @v $vec_param HYBRID_POLICY BATCHES BATCH_SIZE 1000]', k),
-        (f"BATCHES, BATCH_SIZE 10, k={5 * k}", f'({text_filter})=>[KNN {5 * k} @v $vec_param HYBRID_POLICY BATCHES BATCH_SIZE 10]', 5 * k),
-    ]
-    for name, query, limit in probes:
-        ids = search(query, query_data, limit)
-        found = [d for d in missing if d in ids]
-        out.append(f"{name}: finds {len(found)}/{len(missing)} of the missing docs; "
-                   f"first {len(expected_ids)}: {ids[:len(expected_ids)]}")
-
-    # Can the graph reach each missing doc from its own vector?
-    not_found_by_own_vector = []
-    for d in missing:
-        own = doc_vector(d) if doc_vector else create_np_array_typed([int(d)] * dim, data_type)
-        top = search('*=>[KNN 1 @v $vec_param]', own, 1)
-        if top != [d]:
-            not_found_by_own_vector.append((d, top))
-    out.append(f"missing docs NOT found by their own vector (unfiltered KNN 1), as (doc, got): "
-               f"{not_found_by_own_vector}")
-
-    for i, con in enumerate(env.getOSSMasterNodesConnectionList()):
-        tiered = get_tiered_debug_info(con, 'idx', 'v')
-        backend = to_dict(tiered['BACKEND_INDEX'])
-        out.append(f"shard {i}: index size {tiered['INDEX_SIZE']}, flat {to_dict(tiered['FRONTEND_INDEX'])['INDEX_SIZE']}, "
-                   f"backend {backend['INDEX_SIZE']}, backend marked deleted {backend.get('NUMBER_OF_MARKED_DELETED')}")
-    env.debugPrint("reachability of the missing docs:\n    " + "\n    ".join(out), force=True)
+    delta = decode(blob) - decode(query)
+    return np.dot(delta, delta)

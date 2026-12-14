@@ -6,6 +6,7 @@
 # GNU Affero General Public License v3 (AGPLv3).
 
 from common import *
+from vecsim_utils import squared_l2
 from dataclasses import dataclass
 from redis import Redis
 import redis
@@ -1178,14 +1179,14 @@ def test_import_end_drains_with_event_workers():
     env = Env(clusterNodeTimeout=cluster_node_timeout, moduleArgs='WORKERS 0', enableDebugCommand=True)
     dim = 8
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', '6', 'TYPE', 'FLOAT32',
-               'DIM', dim, 'DISTANCE_METRIC', 'L2').ok()
+               'DIM', dim, 'DISTANCE_METRIC', 'L2', 'batch', 'TAG').ok()
     rng = np.random.default_rng(18989)
     vectors = {f'doc-{i}:{{{i}}}': create_np_array_typed(rng.random(dim)).tobytes()
                for i in range(CLUSTER_SLOTS)}
     with env.getClusterConnectionIfNeeded() as con:
         pipe = con.pipeline(transaction=False)
-        for key, vector in vectors.items():
-            pipe.execute_command('HSET', key, 'v', vector)
+        for i, (key, vector) in enumerate(vectors.items()):
+            pipe.execute_command('HSET', key, 'v', vector, 'batch', i // 1024)
         pipe.execute()
     drain_workers(env)
 
@@ -1254,10 +1255,22 @@ def test_import_end_drains_with_event_workers():
             time.sleep(0.1)
     env.assertEqual(getWorkersThpoolNumThreadsFromAllShards(env), [1] * env.shardsCount)
     env.expect('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0).equal([len(vectors)])
-    for key in list(vectors)[::1024]:
+    # Cover all migrated slots, including labels the graph walk never visits.
+    keys = list(vectors)
+    for start in range(0, len(keys), 1024):
+        batch = keys[start:start + 1024]
+        key = batch[0]
+        scan = env.cmd('FT.SEARCH', 'idx',
+                       f'(@batch:{{{start // 1024}}})=>[KNN {len(batch)} @v $b HYBRID_POLICY ADHOC_BF AS score]',
+                       'PARAMS', 2, 'b', vectors[key], 'RETURN', 1, 'score',
+                       'SORTBY', 'score', 'LIMIT', 0, len(batch), 'DIALECT', 2)
+        env.assertEqual(set(scan[1::2]), set(batch))
+        for label, fields in zip(scan[1::2], scan[2::2]):
+            env.assertAlmostEqual(float(fields[1]), squared_l2(vectors[label], vectors[key]), delta=1e-4)
+
         res = env.cmd('FT.SEARCH', 'idx', '*=>[KNN 1 @v $b AS score]', 'PARAMS', 2,
                       'b', vectors[key], 'RETURN', 1, 'score', 'DIALECT', 2)
-        env.assertEqual((res[1], float(res[2][1])), (key, 0.0))
+        env.assertAlmostEqual(float(res[2][1]), squared_l2(vectors[res[1]], vectors[key]), delta=1e-4)
 
 def shard_docs_converge_to_dbsize(env, shards):
     """Wait until every shard's indexes hold exactly the shard's keys, i.e. no trimmed key left a

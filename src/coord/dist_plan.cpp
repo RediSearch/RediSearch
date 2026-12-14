@@ -32,7 +32,7 @@
 #include "rmalloc.h"
 #include "rmutil/args.h"
 #include "rmutil/rm_assert.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "spec.h"
 #include "util/dllist.h"
 #include "util/references.h"

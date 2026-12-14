@@ -31,7 +31,7 @@
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
 #include "index_flags.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
 typedef struct QueryError QueryError;
@@ -83,6 +83,7 @@ struct IndexesScanner;
 #define SPEC_MULTITYPE_STR "MULTITYPE"
 #define SPEC_ASYNC_STR "ASYNC"
 #define SPEC_SKIPINITIALSCAN_STR "SKIPINITIALSCAN"
+#define SPEC_SCORE_SKIPPING_STR "SCORE_SKIPPING"
 #define SPEC_WITHSUFFIXTRIE_STR "WITHSUFFIXTRIE"
 #define SPEC_INDEXEMPTY_STR "INDEXEMPTY"
 #define SPEC_INDEXMISSING_STR "INDEXMISSING"
@@ -210,10 +211,10 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
 #define INDEX_CURRENT_VERSION 33
-#define INDEX_GC_SETTINGS_VERSION 33
-#define INDEX_VECTOR_ALPHA_VERSION 32
-#define INDEX_SPARSE_VECTOR_VERSION 31
-#define INDEX_SST_TAG_VALUES_VERSION 30
+#define INDEX_VECTOR_ALPHA_VERSION 33
+#define INDEX_SPARSE_VECTOR_VERSION 32
+#define INDEX_SST_TAG_VALUES_VERSION 31
+#define INDEX_GC_SETTINGS_VERSION 30
 #define INDEX_SST_SPEC_ID_VERSION 29
 #define INDEX_HNSW_QUANT_VERSION 28
 #define INDEX_VECTOR_RERANK_VERSION 27
