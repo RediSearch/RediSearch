@@ -24,7 +24,8 @@ extern "C" {
 
 /**
  * The query path's single "should I stop?" check for memory pressure, and its
- * only reader of process memory.
+ * main reader of process memory. QueryMemory_IsOverLimit is a second reader: it reads
+ * memory on every call and ignores the checkpoint counter and AT_CALL.
  *
  * Returns true when the query should stop: a memory stop was already
  * requested, or this call found memory at or above REDIS_MEMORY_OOM_RATIO, in which case it
@@ -82,6 +83,14 @@ static inline bool QueryMemory_Checkpoint(QueryRequestLimits *limits) {
 bool QueryMemory_CheckpointExtern(QueryRequestLimits *limits);
 
 /**
+ * Reads memory now and returns whether it is at or above REDIS_MEMORY_OOM_RATIO, ignoring any
+ * stop already requested. Counts no checkpoint call, requests no stop, and ignores AT_CALL
+ * pressure (a forced ratio is honoured). False under ON_OOM IGNORE. Any thread, with or without
+ * the GIL.
+ */
+bool QueryMemory_IsOverLimit(void);
+
+/**
  * The non-amortized checkpoint: reads memory on every call and touches no
  * counter, like QueryRequestLimits_IsTimedOutExact. Reports an already
  * requested memory stop, and requests one on pressure. For sites that are rare
@@ -119,7 +128,7 @@ uint32_t QueryMemory_GetRatioReadInterval(void);
 
 /**
  * Replaces the memory read of every checkpoint and of the query entry guard
- * (QueryMemoryGuard) with `ratio`, whether or not the server has the memory
+ * (QueryMemoryGuard) and of QueryMemory_IsOverLimit with `ratio`, whether or not the server has the memory
  * API. Callers pass a non-negative ratio; QueryMemory_ResetFakePressure restores the real read.
  */
 void QueryMemory_SetForcedRatio(float ratio);

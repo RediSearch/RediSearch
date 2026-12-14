@@ -1,5 +1,7 @@
 # RediSearch Development Guide
 
+For HNSW or SVS tests, apply .skills/vector-tests/SKILL.md when writing or reviewing assertions.
+
 RediSearch is a Redis module for full-text search, secondary indexing, and vector similarity search. C modules are being ported to Rust under `src/redisearch_rs/`. Human contribution instructions: `CONTRIBUTING.md`.
 
 ## Proposing Features and Large Changes

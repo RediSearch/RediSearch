@@ -291,7 +291,7 @@ def test_svs_vector_survives_repeated_numeric_updates():
 
     def knn_ids(blob, k):
         res = env.cmd(
-            'FT.SEARCH', 'idx', f'*=>[KNN {k} @vector $blob AS distance]',
+            'FT.SEARCH', 'idx', f'(@price:[0 +inf])=>[KNN {k} @vector $blob HYBRID_POLICY ADHOC_BF AS distance]',
             'PARAMS', '2', 'blob', blob, 'SORTBY', 'distance', 'ASC',
             'LIMIT', '0', k, 'NOCONTENT', 'DIALECT', '2')
         env.assertEqual(res['total_results'], k, message=res)
@@ -613,11 +613,13 @@ def queries_sanity(test_name, compression_type, data_type, metric, workers):
         index_params.extend(['COMPRESSION', compression_type, 'TRAINING_THRESHOLD', training_threshold])
 
     create_vector_index(env, dim, index_name=index_name, datatype=data_type, metric=metric, alg='SVS-VAMANA',
-                        additional_vec_params=index_params, message=f"datatype: {data_type}, metric: {metric}, compression: {compression_type}")
+                        additional_vec_params=index_params, additional_schema_args=['cohort', 'TAG'],
+                        message=f"datatype: {data_type}, metric: {metric}, compression: {compression_type}")
 
     # add vectors with the same field name so they will be indexed in all indexes
     normalize = metric == 'IP'
-    query = populate_with_vectors(env, dim=dim, num_docs=num_docs, datatype=data_type, normalize=normalize, ret_vec_offset=0)
+    query = populate_with_vectors(env, dim=dim, num_docs=num_docs, datatype=data_type, normalize=normalize,
+                                  extra_fields=('cohort', 'all'))
 
     message = f"datatype: {data_type}, metric: {metric}, index: {index_name}"
     wait_for_background_indexing(env, index_name, DEFAULT_FIELD_NAME, message=message)
@@ -629,8 +631,16 @@ def queries_sanity(test_name, compression_type, data_type, metric, workers):
     knn_res = env.execute_command('FT.SEARCH', index_name, f'*=>[KNN 10 @{DEFAULT_FIELD_NAME} $vec_param]', 'PARAMS', 2, 'vec_param', query.tobytes(), 'sortby', score_title, 'RETURN', 1, score_title)
     cmd_range = f'@{DEFAULT_FIELD_NAME}:[VECTOR_RANGE 10 $b]=>{{$yield_distance_as:{score_title}}}'
     range_res = conn.execute_command('FT.SEARCH', index_name, cmd_range, 'PARAMS', 2, 'b', query.tobytes(), 'sortby', score_title, 'RETURN', 1, score_title)
-    env.assertEqual(knn_res[1], f'doc{1}', message=str(knn_res) + " " + message)
-    env.assertEqual(range_res[1], f'doc{1}', message=message)
+    live = {f'doc{i}' for i in range(1, num_docs + 1)}
+    scan = conn.execute_command('FT.SEARCH', index_name,
+                                f'(@cohort:{{all}})=>[KNN {num_docs} @{DEFAULT_FIELD_NAME} $b HYBRID_POLICY ADHOC_BF]',
+                                'PARAMS', 2, 'b', query.tobytes(), 'NOCONTENT', 'LIMIT', 0, num_docs)
+    env.assertEqual(scan[0], num_docs, message=message)
+    env.assertEqual(set(scan[1:]), live, message=message)
+    assert_scored_page(env, knn_res, live, 10)
+    env.assertGreater(range_res[0], 0, message=message)
+    assert_scored_page(env, range_res, live, min(10, range_res[0]), radius=10)
+
 
 def empty_index(env):
     set_thread_gc_config(env, run_interval='1000000')

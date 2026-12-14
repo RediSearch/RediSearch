@@ -158,7 +158,7 @@ use inverted_index::{
     opaque::InvertedIndex as PostingList, raw_doc_ids_only::RawDocIdsOnly,
 };
 use lending_iterator::LendingIterator as _;
-use query_term::RSQueryTerm;
+use query_term::{RSQueryTerm, YieldTarget};
 use rqe_iterators::{
     FieldExpirationChecker, TypeErasedRQEIterator,
     inverted_index::{Tag as TagIterator, TagLookup},
@@ -482,6 +482,9 @@ impl TagIndex<InMemoryMode> {
     /// Create an iterator over the documents matching `tag`, resolved in the values
     /// trie, or `None` when the tag is absent or holds no documents.
     ///
+    /// `yield_target` is built into the reader's query term (see
+    /// [`RSQueryTerm::yield_target`]), which every hit's term record carries.
+    ///
     /// # Safety
     /// 1. `self` must outlive the returned iterator, and must not be mutated while
     ///    it is in use except under the standard revalidation protocol.
@@ -491,6 +494,7 @@ impl TagIndex<InMemoryMode> {
         &self,
         sctx: NonNull<RedisSearchCtx>,
         tag: Tag<'_>,
+        yield_target: Option<YieldTarget>,
         weight: f64,
         field_index: t_fieldIndex,
         lookup: TrieLookup,
@@ -500,7 +504,7 @@ impl TagIndex<InMemoryMode> {
         if ii.unique_docs() == 0 {
             return None;
         }
-        let term = RSQueryTerm::new_bytes(tag.as_bytes(), 0, 0);
+        let term = RSQueryTerm::new_bytes_with_yield_target(tag.as_bytes(), 0, 0, yield_target);
         let filter_ctx = FieldFilterContext {
             field: FieldMaskOrIndex::Index(field_index),
             predicate: FieldExpirationPredicate::Default,

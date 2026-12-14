@@ -1304,7 +1304,9 @@ void drainGCPool() {
 // Keeps the GC pool paused for the scope, so a queued run stays queued, and lets every queued
 // job finish when the scope ends, however the test exits.
 struct PausedGCPool {
-  PausedGCPool() { GC_ThreadPoolPause(); }
+  PausedGCPool() {
+    GC_ThreadPoolPause();
+  }
   ~PausedGCPool() {
     GC_ThreadPoolResume();
     drainGCPool();
@@ -1321,7 +1323,9 @@ class IndexGCSettingsTest : public IndexGCTestTag {
     RSGlobalConfig.gcConfigParams.gcSettings = savedGlobals;
   }
 
-  IndexGCSettings &settings() { return get_spec(ism)->gcSettings; }
+  IndexGCSettings &settings() {
+    return get_spec(ism)->gcSettings;
+  }
   // The index's value of the setting the policy under test reads, and of the other policy's.
   IndexGCSettingKey key(IndexGCSettingRole role, bool otherPolicy = false) const {
     const bool thread = threadPolicy() != otherPolicy;
@@ -1346,7 +1350,9 @@ class IndexGCSettingsTest : public IndexGCTestTag {
     return settings().overrides[key(INDEX_GC_ROLE_RUN_INTERVAL)];
   }
   // The globals an unset override inherits under the policy the test runs.
-  bool threadPolicy() const { return policy() == GCPolicy_Thread; }
+  bool threadPolicy() const {
+    return policy() == GCPolicy_Thread;
+  }
   size_t &globalThreshold() {
     GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
     return threadPolicy() ? global.threadGcCleanThreshold : global.forkGcCleanThreshold;
@@ -1397,13 +1403,16 @@ class IndexGCSettingsTest : public IndexGCTestTag {
     return gc;
   }
 
-  static void keepObject(void *) {}
+  static void keepObject(void *) {
+  }
 };
 
 class IndexGCSettingsPolicyTest : public IndexGCSettingsTest,
                                   public ::testing::WithParamInterface<GCPolicy> {
  protected:
-  GCPolicy policy() const override { return GetParam(); }
+  GCPolicy policy() const override {
+    return GetParam();
+  }
 };
 
 TEST_P(IndexGCSettingsPolicyTest, testScheduledCycleUsesTheIndexThreshold) {

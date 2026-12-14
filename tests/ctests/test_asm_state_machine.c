@@ -8,7 +8,6 @@
  */
 
 #include "redismodule.h"
-#include "slot_ranges.h"
 #include "rmalloc.h"
 #include "asm_state_machine.h"
 #include "slots_tracker_ffi.h"
