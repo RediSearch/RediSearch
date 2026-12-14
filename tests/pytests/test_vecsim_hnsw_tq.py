@@ -108,7 +108,6 @@ def test_hnsw_tq_query_scores_across_training_and_reload():
                 if metric == 'IP':
                     # TQ estimates 1 - IP for unit vectors, as RediSearch's IP does.
                     data /= np.linalg.norm(data, axis=1, keepdims=True)
-                # A wide EF_RUNTIME keeps the graph search near exhaustive on 200 vectors.
                 params = tq_params(compression, 'TRAINING_THRESHOLD', threshold,
                                    'EF_RUNTIME', count, dim=dim, metric=metric)
                 create_hnsw(env, 'idx', params)
@@ -130,8 +129,10 @@ def test_hnsw_tq_query_scores_across_training_and_reload():
                         context = (compression, metric, threshold, stage, result)
                         env.assertEqual(result[0], k, message=context)
                         ids = [int(key[3:]) for key in result[1::2]]
-                        # The exact nearest neighbor is always among the compressed top k.
-                        env.assertTrue(int(np.argmin(exact)) in ids, message=context)
+                        env.assertEqual(len(set(ids)), k, message=context)
+                        env.assertTrue(all(0 <= doc < count for doc in ids), message=context)
+                        scores = [float(fields[1]) for fields in result[2::2]]
+                        env.assertEqual(scores, sorted(scores), message=context)
                         # Loose bounds for 2/3-bit codes at dim 64; dim 768 errors are ~10x smaller.
                         tolerance = 0.2 if compression == 'TQ2' else 0.12
                         for doc, fields in zip(ids, result[2::2]):

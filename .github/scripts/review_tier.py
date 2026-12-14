@@ -349,6 +349,7 @@ RULES: tuple[Rule, ...] = (
             "src/search_disk.c",
             "src/search_disk.h",
             "src/disk_indexer.c",
+            "src/disk_events.c",
             "src/coord/dist_aggregate.c",
             "src/coord/dist_plan.cpp",
             "src/coord/rpnet.c",
