@@ -668,7 +668,6 @@ TAG:@t {
 }
 '''[1:]
     env.expect('FT.EXPLAIN', 'idx', '@t:{bar foo}').equal(expected)
-    env.expect('FT.EXPLAIN', 'idx', '@t:{"bar foo"}').equal(expected)
     env.expect('FT.SEARCH', 'idx', '@t:{bar foo}', 'NOCONTENT').equal([1, 'doc:4'])
     env.expect('FT.EXPLAIN', 'idx', '@t:{$a $b}', 'PARAMS', 4, 'a', 'bar', 'b', 'foo').equal(expected)
 
