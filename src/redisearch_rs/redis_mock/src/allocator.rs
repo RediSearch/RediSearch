@@ -13,7 +13,7 @@ use std::{ffi::c_void, ptr};
 
 #[cfg(miri)]
 use MiriRedisAlloc as RedisAlloc;
-// Miri cannot read RedisAlloc's extern statics; use direct callbacks below.
+// Miri cannot read RedisAlloc's extern static variables; use direct callbacks below.
 #[cfg(not(miri))]
 use redis_module::alloc::RedisAlloc;
 
@@ -28,10 +28,10 @@ pub type MockAllocator = over_aligned_alloc::OverAligned<RedisAlloc>;
 /// The shared [`MockAllocator`] used by ordinary and failure-injecting test binaries.
 pub const MOCK_ALLOCATOR: MockAllocator = over_aligned_alloc::OverAligned(RedisAlloc);
 
-// Miri cannot read the extern RedisModule_* statics used by RedisAlloc. Call the
+// Miri cannot read the extern RedisModule_* static variables used by RedisAlloc. Call the
 // same mock callbacks directly, retaining production's OverAligned adapter.
 #[cfg(miri)]
-/// The Redis callbacks accessed without extern statics under Miri.
+/// The Redis callbacks accessed without extern static variables under Miri.
 pub struct MiriRedisAlloc;
 
 #[cfg(miri)]
