@@ -1,0 +1,40 @@
+[package]
+name = "doc_table"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Links the C library into the tests; see `build.rs`.
+unittest = []
+
+[build-dependencies]
+build_utils.workspace = true
+
+[dependencies]
+ahash.workspace = true
+deleted_docs.workspace = true
+document.workspace = true
+document_metadata.workspace = true
+ffi.workspace = true
+hashbrown.workspace = true
+rdb_io.workspace = true
+rqe_core.workspace = true
+slots_tracker.workspace = true
+sorting_vector.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ttl_table.workspace = true
+workspace_hack.workspace = true
+
+[dev-dependencies]
+byte_offsets_ffi = { path = "../c_entrypoint/byte_offsets_ffi" }
+doc_table = { path = ".", features = ["unittest"] }
+proptest = { workspace = true, features = ["std"] }
+redis_mock.workspace = true
+tracing-subscriber.workspace = true
+redisearch_rs = { path = "../c_entrypoint/redisearch_rs", features = ["mock_allocator"] }

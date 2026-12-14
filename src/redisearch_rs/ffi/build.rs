@@ -142,7 +142,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "deps/hiredis/sds.h",
-        fns: &["sdscatlen", "sdsnewlen", "sdsfree"],
+        fns: &["sdscatlen", "sdsnewlen", "sdsfree", "sdsAllocSize"],
         types: &[],
         vars: &[],
     },
@@ -213,6 +213,7 @@ const HEADERS: &[HeaderAllowlist] = &[
         fns: &[
             "DMD_Free",
             "DocTable_AddPendingDeletion",
+            "DocTable_Borrow",
             "DocTable_BuildKeyMapBatch",
             "DocTable_DeleteById",
             "DocTable_Exists",

@@ -7,6 +7,10 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+// Only Miri runs this file: native workspace builds link the C bundle, whose DMD_Free
+// collides with the stand-in below; doc_table's record tests cover the native handoff.
+#![cfg(miri)]
+
 use document_metadata::OwnedDocumentMetadata;
 use std::{cell::Cell, ptr::NonNull, rc::Rc};
 

@@ -17,14 +17,12 @@ pub use json::{JsonDocumentFormat, JsonPathCache};
 
 use std::ffi::CStr;
 use std::ops::Deref;
-use std::ptr;
 use std::ptr::NonNull;
 
 use crate::{RLookup, RLookupKey, RLookupKeyFlag, RLookupRow};
 use document_metadata::DocumentMetadata;
 use query_error::QueryErrorCode;
 use redis_module::{RedisString, key::KeyFlags};
-use sorting_vector::RSSortingVector;
 
 const UNDERSCORE_KEY: &CStr = c"__key";
 
@@ -126,7 +124,7 @@ pub struct DocumentLoader<'env, 'a, F: DocumentFormat> {
     dst_row: &'env mut RLookupRow<'a>,
     ctx: NonNull<redis_module::RedisModuleCtx>,
     force_load: bool,
-    dmd: &'a DocumentMetadata,
+    dmd: DocumentMetadata<'a>,
     format: F,
 }
 
@@ -176,20 +174,13 @@ pub trait FieldLoader {
 }
 
 impl<'env, 'a, F: DocumentFormat> DocumentLoader<'env, 'a, F> {
-    pub fn new(
+    pub const fn new(
         dst_row: &'env mut RLookupRow<'a>,
         ctx: NonNull<redis_module::RedisModuleCtx>,
-        dmd: &'a DocumentMetadata,
+        dmd: DocumentMetadata<'a>,
         format: F,
     ) -> Self {
-        // SAFETY: `ffi::RSSortingVector` and `RSSortingVector` share a layout.
-        let sorting_vector = unsafe {
-            ptr::from_ref(&dmd.sortVector)
-                .cast::<RSSortingVector>()
-                .as_ref()
-                .unwrap()
-        };
-        dst_row.set_sorting_vector(Some(sorting_vector));
+        dst_row.set_sorting_vector(Some(dmd.sorting_vector()));
 
         Self {
             dst_row,

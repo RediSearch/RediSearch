@@ -8,6 +8,8 @@ members = [
     "cndict_loader",
     "cndict_loader_bencher",
     "deleted_docs",
+    "doc_table",
+    "doc_table_bencher",
     "document",
     "ffi",
     "field",
@@ -149,6 +151,7 @@ c_trie = { path = "./c_wrappers/c_trie" }
 cndict_loader = { path = "./cndict_loader" }
 document = { path = "./document" }
 dict = { path = "./c_wrappers/dict" }
+doc_table = { path = "./doc_table" }
 document_metadata = { path = "./c_wrappers/document_metadata" }
 fat_array = { path = "./c_wrappers/fat_array" }
 deleted_docs = { path = "./deleted_docs" }

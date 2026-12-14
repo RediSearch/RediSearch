@@ -648,9 +648,51 @@ dependencies = [
 name = "doc_key_map_ffi"
 version = "0.0.1"
 dependencies = [
- "ahash",
- "hashbrown",
+ "doc_table",
  "rqe_core",
+ "workspace_hack",
+]
+
+[[package]]
+name = "doc_table"
+version = "0.0.1"
+dependencies = [
+ "ahash",
+ "build_utils",
+ "byte_offsets_ffi",
+ "deleted_docs",
+ "doc_table",
+ "document",
+ "document_metadata",
+ "ffi",
+ "hashbrown",
+ "proptest",
+ "rdb_io",
+ "redis_mock",
+ "redisearch_rs",
+ "rqe_core",
+ "slots_tracker",
+ "sorting_vector",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+ "ttl_table",
+ "workspace_hack",
+]
+
+[[package]]
+name = "doc_table_bencher"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "criterion",
+ "doc_table",
+ "document",
+ "document_metadata",
+ "ffi",
+ "redis-module",
+ "redis_mock",
+ "redisearch_rs",
  "workspace_hack",
 ]
 
@@ -667,8 +709,14 @@ dependencies = [
 name = "document_metadata"
 version = "0.0.1"
 dependencies = [
+ "bitflags 2.13.0",
+ "byte_offsets_ffi",
+ "document",
  "ffi",
+ "proptest",
  "redis-module",
+ "rqe_core",
+ "sorting_vector",
  "workspace_hack",
 ]
 
@@ -4670,7 +4718,6 @@ dependencies = [
  "miniz_oxide",
  "nix",
  "num-traits 0.2.19",
- "once_cell",
  "ppv-lite86",
  "proc-macro2",
  "quote 1.0.46",
