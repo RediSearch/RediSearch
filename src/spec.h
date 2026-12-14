@@ -30,7 +30,7 @@
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
 #include "index_flags.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
 typedef struct QueryError QueryError;
