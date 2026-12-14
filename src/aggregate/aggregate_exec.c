@@ -66,7 +66,7 @@
 #include "rmutil/rm_assert.h"
 #include "rs_wall_clock.h"
 #include "rules.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_options.h"
 #include "search_result.h"
 #include "search_result_rs.h"
@@ -1983,6 +1983,27 @@ static bool searchSortbyNeedsLoader(AREQ *r, const IndexSpec *spec) {
   return false;
 }
 
+// Whether `qn` or any node below it searches a FLAT vector field. The caller has established that the
+// index is a disk index, where a FLAT field is always a disk FLAT field.
+static bool queryHasFlatVectorNode(const QueryNode *qn, const IndexSpec *spec) {
+  if (!qn) {
+    return false;
+  }
+  if (qn->type == QN_VECTOR) {
+    const t_fieldIndex ix = qn->vn.vq->fieldIndex;
+    if (ix != RS_INVALID_FIELD_INDEX && ix < spec->numFields &&
+        spec->fields[ix].vectorOpts.vecSimParams.algo == VecSimAlgo_BF) {
+      return true;
+    }
+  }
+  for (size_t i = 0; i < QueryNode_NumChildren(qn); i++) {
+    if (queryHasFlatVectorNode(qn->children[i], spec)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Reject disk (flex) requests whose pipeline would carry the async loader when
  * execution is about to happen inline on the main thread: the loader blocks on
@@ -2024,6 +2045,35 @@ static int rejectDiskLoaderInlineExecution(AREQ *r, const RedisSearchCtx *sctx,
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
+}
+
+/**
+ * Reject a request that searches a disk FLAT vector field (KNN, RANGE or hybrid, with or without
+ * NOCONTENT) when execution is about to happen inline on the main thread: FLAT scans every
+ * vector, which is a device read the main thread must not wait on, and a hybrid query repeats the
+ * scan.
+ *
+ * Keyed on validation mode, not on `diskSpec`, so simulated Flex (which has no disk spec but
+ * mirrors Flex's admission rules) rejects the same requests as Flex.
+ *
+ * Returns REDISMODULE_ERR with `status` set (thread-local spec cleared) when the request must be
+ * rejected, REDISMODULE_OK otherwise.
+ */
+static int rejectDiskFlatInlineExecution(AREQ *r, const RedisSearchCtx *sctx, QueryError *status) {
+  if (!sctx->spec || !SearchDisk_IsEnabledForValidation() ||
+      !queryHasFlatVectorNode(r->ast.root, sctx->spec)) {
+    return REDISMODULE_OK;
+  }
+  QueryError_SetError(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT,
+                      IsAggregate(r)
+                          ? "FT.AGGREGATE on a disk FLAT vector field in a context that cannot "
+                            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: "
+                            "disk FLAT vector queries need worker execution"
+                          : "FT.SEARCH on a disk FLAT vector field in a context that cannot "
+                            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: "
+                            "disk FLAT vector queries need worker execution");
+  CurrentThread_ClearIndexSpec();
+  return REDISMODULE_ERR;
 }
 
 static int buildPipelineAndExecute(AREQ *r, RedisModuleCtx *ctx, QueryError *status) {
@@ -2080,7 +2130,8 @@ static int buildPipelineAndExecute(AREQ *r, RedisModuleCtx *ctx, QueryError *sta
     // be blocked (MULTI/EXEC, Lua). Flex enforces WORKERS > 0, so a disk
     // request reaching this inline branch is always a non-blockable client —
     // which still happens: any FT.AGGREGATE inside MULTI/EXEC lands here.
-    if (rejectDiskLoaderInlineExecution(r, sctx, status) != REDISMODULE_OK) {
+    if (rejectDiskLoaderInlineExecution(r, sctx, status) != REDISMODULE_OK ||
+        rejectDiskFlatInlineExecution(r, sctx, status) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
 

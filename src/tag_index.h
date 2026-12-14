@@ -14,7 +14,7 @@
 #include "document.h"
 #include "vector_index.h"
 #include "indexer.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 
 struct InvertedIndex;
 typedef struct TrieMapIterator TrieMapIterator;

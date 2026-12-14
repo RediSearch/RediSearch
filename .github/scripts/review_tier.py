@@ -345,6 +345,7 @@ RULES: tuple[Rule, ...] = (
             "src/vecsim/**/svs_serializer*",
             "src/vecsim/**/utils/serializer.h",
             "src/search_disk_api.h",
+            "src/search_disk_types.h",
             "src/search_disk.c",
             "src/search_disk.h",
             "src/disk_indexer.c",
