@@ -255,9 +255,31 @@ const char *VectorIndex_InvalidBlobReason(const void *blob, size_t dim, VecSimTy
   return NULL;
 }
 
-// Rejects a query vector that would give every candidate a NaN distance.
-static bool validateQueryVector(QueryError *status, const void *vector, size_t dim, VecSimType type,
-                                VecSimMetric metric) {
+// Rejects a query vector that would give every candidate a NaN distance. A vector of the wrong
+// size is left to the size check, which reports it.
+static bool validateQueryVector(QueryError *status, const FieldSpec *fieldSpec,
+                                const VectorQuery *vq) {
+  const char *vector;
+  size_t vecLen;
+  switch (vq->type) {
+    case VECSIM_QT_KNN:
+      vector = vq->knn.vector;
+      vecLen = vq->knn.vecLen;
+      break;
+    case VECSIM_QT_RANGE:
+      vector = vq->range.vector;
+      vecLen = vq->range.vecLen;
+      break;
+    default:
+      return true;
+  }
+  VecSimType type;
+  size_t dim;
+  VecSimMetric metric;
+  VectorField_GetShape(fieldSpec, &type, &dim, &metric);
+  if (!vector || vecLen != dim * VecSimType_sizeof(type)) {
+    return true;
+  }
   const char *reason = VectorIndex_InvalidBlobReason(vector, dim, type, metric);
   if (reason) {
     QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
@@ -273,6 +295,11 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
   // FieldSpec* captured back then could no longer be trusted.
   RS_ASSERT(vq->fieldIndex < ctx->spec->numFields);
   FieldSpec *fieldSpec = ctx->spec->fields + vq->fieldIndex;
+  // Validate before opening the index: it does not exist until a first vector is indexed, and
+  // whether the query errors must not depend on the data.
+  if (!validateQueryVector(q->status, fieldSpec, vq)) {
+    return NULL;
+  }
   VecSimIndex *vecsim = openVectorIndex(ctx->redisCtx, fieldSpec, DONT_CREATE_INDEX);
   if (!vecsim) {
     return NULL;
@@ -300,9 +327,6 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
             q->status, QUERY_ERROR_CODE_INVAL,
             "Error parsing vector similarity query: query vector blob size",
             " (%zu) does not match index's expected size (%zu).", vq->knn.vecLen, blobSize);
-        return NULL;
-      }
-      if (!validateQueryVector(q->status, vq->knn.vector, dim, type, info.metric)) {
         return NULL;
       }
       if (VectorQuery_ValidateDiskHybridPolicy(q, vq, child_it) != REDISMODULE_OK) {
@@ -337,9 +361,6 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
             q->status, QUERY_ERROR_CODE_INVAL,
             "Error parsing vector similarity query: query vector blob size",
             " (%zu) does not match index's expected size (%zu).", vq->range.vecLen, blobSize);
-        return NULL;
-      }
-      if (!validateQueryVector(q->status, vq->range.vector, dim, type, info.metric)) {
         return NULL;
       }
       if (vq->range.radius < 0) {

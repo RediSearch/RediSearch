@@ -23,6 +23,8 @@ from common import (
     skip,
     assertInfoField,
     index_info,
+    index_errors,
+    create_np_array_typed,
     to_dict,
     get_redis_memory_in_mb,
     config_cmd,
@@ -1264,3 +1266,22 @@ def test_delete_during_background_indexing_multi_value():
     deleting a doc has to delete all of its vectors, also when the deletion races a transfer."""
     _delete_docs_racing_transfers(Env(moduleArgs=_RACE_MODULE_ARGS, redisConfigFile=thread_gc_conf(run_interval=1000000)),
                                   vectors_per_doc=5, on_json=True)
+
+
+@skip(cluster=True)
+def test_reject_non_finite_vector(env):
+    """SVS-VAMANA rejects a vector with a NaN or infinite element, like FLAT and HNSW."""
+    conn = getConnectionByEnv(env)
+    for data_type in VECSIM_SVS_DATA_TYPES:
+        idx = f'idx_{data_type}'
+        prefix = f'{data_type}:'
+        env.expect('FT.CREATE', idx, 'PREFIX', '1', prefix, 'SCHEMA', 'v', 'VECTOR', 'SVS-VAMANA',
+                   '6', 'TYPE', data_type, 'DIM', '4', 'DISTANCE_METRIC', 'L2').ok()
+        conn.execute_command('HSET', f'{prefix}ok', 'v',
+                             create_np_array_typed([1, 2, 3, 4], data_type).tobytes())
+        conn.execute_command('HSET', f'{prefix}nan', 'v',
+                             create_np_array_typed([1, np.nan, 3, 4], data_type).tobytes())
+        env.assertEqual(index_info(env, idx)['num_docs'], 1, message=data_type)
+        env.assertEqual(index_errors(env, idx)['last indexing error'],
+                        'SEARCH_QUERY_BAD Could not add vector: vector contains a NaN or '
+                        'infinite value', message=data_type)
