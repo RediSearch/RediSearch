@@ -8,6 +8,7 @@
 */
 
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "slot_cleanup.h"
 
 #include <pthread.h>
@@ -509,10 +510,11 @@ void SearchDisk_FreeWriteBatch(SearchDiskWriteBatchHandle *batch) {
 
 bool SearchDisk_IndexTerm(RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch,
                           const char *term, size_t termLen, t_docId docId, t_fieldMask fieldMask,
-                          uint32_t freq, const uint8_t *offsets, size_t offsetsLen) {
+                          uint32_t freq, SearchDiskDocStats docStats, const uint8_t *offsets,
+                          size_t offsetsLen) {
   RS_ASSERT(disk && index && batch);
-  return disk->index.indexTerm(index, batch, term, termLen, docId, fieldMask, freq, offsets,
-                               offsetsLen);
+  return disk->index.indexTerm(index, batch, term, termLen, docId, fieldMask, freq, docStats,
+                               offsets, offsetsLen);
 }
 
 bool SearchDisk_IndexTags(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const char **values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex) {
@@ -552,9 +554,9 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
     return disk->index.newTermIterator(index, term, fieldMask, weight, numDocs, needsOffsets, sctx->diskQueryView, status);
 }
 
-QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status) {
+QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status) {
     RS_ASSERT(disk && index && sctx && sctx->diskQueryView && tok);
-    return disk->index.newTagIterator(index, tok, fieldIndex, weight, numDocs, sctx->diskQueryView, status);
+    return disk->index.newTagIterator(index, tok, yieldRequestIdx, yieldTagTermValueIdx, fieldIndex, weight, numDocs, sctx->diskQueryView, status);
 }
 
 // Read views pin storage resources until freed, so tests need to see whether any outlived their query.

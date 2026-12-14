@@ -23,7 +23,7 @@
 #include "search_disk.h"
 #include "inverted_index.h"
 #include "reply.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "spec.h"
 
 void FieldSpec_Cleanup(FieldSpec* fs) {

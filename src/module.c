@@ -238,7 +238,11 @@ static inline bool checkEnterpriseACL(RedisModuleCtx *ctx, IndexSpec *sp) {
 // Assumes the GIL is held by the caller
 static inline bool estimateOOM(void) {
   const float forcedRatio = QueryMemory_GetForcedRatio();
-  return forcedRatio >= 0 ? forcedRatio >= REDIS_MEMORY_OOM_RATIO : RedisMemory_isOutOfMemory();
+  if (forcedRatio >= 0) {
+    return forcedRatio >= REDIS_MEMORY_OOM_RATIO;
+  }
+  // Queries build their results in RAM, and this is the ratio the in-query checkpoints read.
+  return RedisMemory_GetUsedMemoryRatioEstimate() >= REDIS_MEMORY_OOM_RATIO;
 }
 
 // OOM guardrail for queries function
@@ -404,6 +408,13 @@ int SpellCheckCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
   // Evaluate parameters in the parsed query AST
   if (QAST_EvalParams(&qast, &opts, dialect, &status) != REDISMODULE_OK) {
+    RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
+    goto end;
+  }
+
+  // Terms shorter than MINPREFIX are rejected up front, before any reply is started.
+  if (SpellCheck_ValidateTermLengths(&qast, RSGlobalConfig.iteratorsConfigParams.minTermPrefix,
+                                     &status) != REDISMODULE_OK) {
     RedisModule_ReplyWithError(ctx, QueryError_GetUserError(&status));
     goto end;
   }
