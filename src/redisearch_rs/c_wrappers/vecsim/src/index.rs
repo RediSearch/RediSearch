@@ -19,7 +19,7 @@ use ffi::{
     VecSimBool_VecSimBool_TRUE, VecSimIndex, VecSimIndex_AdhocBfCtx_Free,
     VecSimIndex_AdhocBfCtx_GetDistanceFrom, VecSimIndex_AdhocBfCtx_GetExactDistances,
     VecSimIndex_AdhocBfCtx_New, VecSimIndex_BasicInfo, VecSimIndex_GetDistanceFrom_Unsafe,
-    VecSimIndex_IndexSize, VecSimIndex_PreferAdHocSearch, VecSimIndex_RangeQuery,
+    VecSimIndex_IndexSize, VecSimIndex_PreferAdHocSearchOverBatch, VecSimIndex_RangeQuery,
     VecSimIndex_TopKQuery, VecSimIndexBasicInfo, VecSimMetric_VecSimMetric_Cosine,
     VecSimParams_GetQueryBlobSize, VecSimQueryParams, VecSimTieredIndex_AcquireSharedLocks,
     VecSimTieredIndex_ReleaseSharedLocks, VecSimType_VecSimType_BFLOAT16,
@@ -181,11 +181,29 @@ impl<'index> IndexRef<'index> {
         Some(raw == VecSimBool_VecSimBool_TRUE)
     }
 
-    /// VecSim heuristic: should adhoc-BF be preferred over batch iteration
-    /// for the given filter-subset size and `k`?
-    pub fn prefer_adhoc(&self, subset_size: usize, k: usize, initial_check: bool) -> bool {
+    /// VecSim heuristic: should adhoc-BF be preferred over running the next
+    /// batch, for the given filter-subset size and `k`?
+    ///
+    /// [`VecSimIndex_PreferAdHocSearchOverBatch`] documents the arguments.
+    pub fn prefer_adhoc_over_batch(
+        &self,
+        subset_size: usize,
+        k: usize,
+        initial_check: bool,
+        next_batch_size: usize,
+        found: usize,
+    ) -> bool {
         // SAFETY: `self.inner` upholds its invariant.
-        unsafe { VecSimIndex_PreferAdHocSearch(self.inner.as_ptr(), subset_size, k, initial_check) }
+        unsafe {
+            VecSimIndex_PreferAdHocSearchOverBatch(
+                self.inner.as_ptr(),
+                subset_size,
+                k,
+                initial_check,
+                next_batch_size,
+                found,
+            )
+        }
     }
 
     /// Run a single-shot top-`k` query.

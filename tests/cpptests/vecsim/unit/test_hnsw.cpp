@@ -1714,6 +1714,12 @@ TYPED_TEST(HNSWTest, preferAdHocOptimization) {
     ASSERT_EQ(VecSimIndex_PreferAdHocSearch(index, 42, 50, true),
               VecSimIndex_PreferAdHocSearch(index, 0, 50, true));
 
+    // An index that does not override the batch-aware question answers it as the plain one.
+    ASSERT_EQ(VecSimIndex_PreferAdHocSearchOverBatch(index, 42, 50, true, 1000, 0),
+              VecSimIndex_PreferAdHocSearch(index, 42, 50, true));
+    ASSERT_EQ(VecSimIndex_PreferAdHocSearchOverBatch(index, 42, 50, false, 1, 49),
+              VecSimIndex_PreferAdHocSearch(index, 42, 50, false));
+
     VecSimIndex_Free(index);
 }
 

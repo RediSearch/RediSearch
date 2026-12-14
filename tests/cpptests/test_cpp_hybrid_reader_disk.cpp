@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -122,8 +123,13 @@ struct MockBatchIterator : public VecSimBatchIterator {
 struct MockDiskVecSimIndex : public VecSimIndexInterface {
     std::map<labelType, double> sq8Distances;
     std::map<labelType, double> exactDistances;
-    // The answer of this index's own hybrid-policy heuristic.
-    bool prefersAdHoc = true;
+    // One call of preferAdHocSearchOverBatch: subsetSize, k, initial_check, nextBatchSize, found.
+    using HeuristicCall = std::tuple<size_t, size_t, bool, size_t, size_t>;
+    // When set, this index prefers ad-hoc brute force exactly when the next batch would request
+    // more vectors than this. Unset, it always prefers ad-hoc brute force.
+    std::optional<size_t> largestBatch;
+    // Every call of preferAdHocSearchOverBatch, in order.
+    mutable std::vector<HeuristicCall> heuristicCalls;
     // The size this index reports, when it should differ from the number of vectors it can score.
     std::optional<size_t> reportedSize;
     // The size of every batch served, in order. Empty when the query never ran a batch.
@@ -175,7 +181,12 @@ struct MockDiskVecSimIndex : public VecSimIndexInterface {
         auto alloc = VecSimAllocator::newVecsimAllocator();
         return new (alloc) MockBatchIterator(alloc, sq8Distances, batchSizes);
     }
-    bool preferAdHocSearch(size_t, size_t, bool) const override { return prefersAdHoc; }
+    bool preferAdHocSearch(size_t, size_t, bool) const override { return true; }
+    bool preferAdHocSearchOverBatch(size_t subsetSize, size_t k, bool initial_check,
+                                    size_t nextBatchSize, size_t found) const override {
+        heuristicCalls.emplace_back(subsetSize, k, initial_check, nextBatchSize, found);
+        return !largestBatch || nextBatchSize > *largestBatch;
+    }
     void setLastSearchMode(VecSearchMode) override {}
     void runGC() override {}
     void acquireSharedLocks() override {}
@@ -212,8 +223,11 @@ protected:
     std::unique_ptr<MockQueryEvalCtx> mockCtx;
     void SetUp() override { mockCtx = std::make_unique<MockQueryEvalCtx>(100, 10); }
 
-    // A query that pins no policy. The index's own heuristic asks for batches, so a query that
-    // ends up in ad-hoc brute force was sent there by the tree.
+    // The largest batch the mock index of an AutoPolicy query runs before it prefers ad-hoc
+    // brute force.
+    static constexpr size_t kLargestBatch = 800;
+
+    // A query that pins no policy, on an index that refuses a batch above kLargestBatch vectors.
     struct AutoPolicy {
         // The size the index reports; the number of vectors it can score when unset.
         std::optional<size_t> indexSize;
@@ -237,7 +251,7 @@ protected:
         VecSimQueryParams qParams = {};
         qParams.searchMode = HYBRID_ADHOC_BF;
         if (autoPolicy) {
-            index->prefersAdHoc = false;
+            index->largestBatch = kLargestBatch;
             index->reportedSize = autoPolicy->indexSize;
             qParams.searchMode = EMPTY_MODE;
             qParams.batchSize = autoPolicy->batchSize;
@@ -293,9 +307,12 @@ protected:
 // Tests
 // ============================================================================
 
-// A filter matching three documents of 10,000 makes the first batch ask for thousands of
-// vectors, so the tree starts in ad-hoc brute force where the index would have run batches.
-TEST_F(HybridReaderDiskTest, AutoPolicyStartsInAdHocForALargeFirstBatch) {
+using HeuristicCall = MockDiskVecSimIndex::HeuristicCall;
+
+// The index is asked before the first batch, and told the batch the filter calls for. Three
+// documents of 10,000 pass the filter, so two results call for 6,667 vectors. The index refuses
+// that batch and the query starts in ad-hoc brute force.
+TEST_F(HybridReaderDiskTest, AutoPolicyStartsInAdHocWhenTheIndexRefusesTheFirstBatch) {
     std::map<labelType, double> sq8 = {{1, 0.5}, {2, 0.1}, {3, 0.8}};
     auto [index, it, child] = makeAutoIterator(sq8, {1, 2, 3}, 2, /*indexSize*/ 10000);
 
@@ -306,11 +323,12 @@ TEST_F(HybridReaderDiskTest, AutoPolicyStartsInAdHocForALargeFirstBatch) {
     EXPECT_EQ(it->lastDocId, (t_docId)1);
     ASSERT_EQ(it->Read(it), ITERATOR_EOF);
     EXPECT_TRUE(index->batchSizes.empty());
+    EXPECT_EQ(index->heuristicCalls, (std::vector<HeuristicCall>{{3, 2, true, 6667, 0}}));
 }
 
-// A filter matching three documents of 30 makes the first batch small, so the tree runs it, and
-// that one batch holds the top-k.
-TEST_F(HybridReaderDiskTest, AutoPolicyRunsASmallFirstBatch) {
+// Three documents of 30 pass the filter, so two results call for 21 vectors. The index accepts
+// that batch, the query runs it, and that one batch holds the top-k.
+TEST_F(HybridReaderDiskTest, AutoPolicyRunsTheFirstBatchWhenTheIndexAcceptsIt) {
     std::map<labelType, double> sq8 = {{1, 0.5}, {2, 0.1}, {3, 0.8}};
     auto [index, it, child] = makeAutoIterator(sq8, {1, 2, 3}, 2, /*indexSize*/ 30);
 
@@ -321,11 +339,12 @@ TEST_F(HybridReaderDiskTest, AutoPolicyRunsASmallFirstBatch) {
     EXPECT_EQ(it->lastDocId, (t_docId)1);
     ASSERT_EQ(it->Read(it), ITERATOR_EOF);
     EXPECT_EQ(index->batchSizes, (std::vector<size_t>{21}));
+    EXPECT_EQ(index->heuristicCalls, (std::vector<HeuristicCall>{{3, 2, true, 21, 0}}));
 }
 
-// A pinned BATCH_SIZE has no part in choosing the mode. The filter matches three documents of
-// 10,000, which calls for a first batch of thousands of vectors, so the query starts in ad-hoc
-// brute force although the batches it pinned are small enough for the tree to run.
+// A pinned BATCH_SIZE has no part in choosing the mode. The filter passes three documents of
+// 10,000, so the index is asked about a batch of 6,667 vectors and refuses it, although the 100
+// vectors the query pinned are a batch it would run.
 TEST_F(HybridReaderDiskTest, AutoPolicyIgnoresAPinnedBatchSizeWhenChoosingTheMode) {
     std::map<labelType, double> sq8 = {{1, 0.5}, {2, 0.1}, {3, 0.8}};
     auto [index, it, child] =
@@ -338,11 +357,13 @@ TEST_F(HybridReaderDiskTest, AutoPolicyIgnoresAPinnedBatchSizeWhenChoosingTheMod
     EXPECT_EQ(it->lastDocId, (t_docId)1);
     ASSERT_EQ(it->Read(it), ITERATOR_EOF);
     EXPECT_TRUE(index->batchSizes.empty());
+    EXPECT_EQ(index->heuristicCalls, (std::vector<HeuristicCall>{{3, 2, true, 6667, 0}}));
 }
 
 // A pinned BATCH_SIZE sizes the batches a query does run. Half of 3,000 vectors pass the filter,
-// which calls for a first batch of five vectors, so the query runs batches, and they have the
-// 2,048 vectors it pinned: a size the tree would refuse had the filter called for it.
+// so the index is asked about a batch of five vectors and accepts it. The batch that runs has
+// the 2,048 vectors the query pinned: a size the index would refuse had the filter called for
+// it.
 TEST_F(HybridReaderDiskTest, AutoPolicyRunsBatchesOfThePinnedSize) {
     mockCtx = std::make_unique<MockQueryEvalCtx>(3000, 3000);
     std::map<labelType, double> sq8;
@@ -363,15 +384,17 @@ TEST_F(HybridReaderDiskTest, AutoPolicyRunsBatchesOfThePinnedSize) {
     EXPECT_EQ(it->lastDocId, (t_docId)4);
     ASSERT_EQ(it->Read(it), ITERATOR_EOF);
     EXPECT_EQ(index->batchSizes, (std::vector<size_t>{2048}));
+    EXPECT_EQ(index->heuristicCalls, (std::vector<HeuristicCall>{{1500, 2, true, 5, 0}}));
 }
 
-// A query that starts in batches switches to ad-hoc brute force once batches stop paying.
+// The index is asked again after every batch that leaves results missing, with the results found
+// so far, and the query switches to ad-hoc brute force when the index refuses the next batch.
 // 10,000 vectors, nearest first by label. The filter passes document 300 and the 199 farthest
 // documents, and the query asks for 10:
 // - first batch, 501 vectors: finds document 300, so the estimate of 200 stands;
 // - second batch, 451 vectors: finds nothing, which halves the estimate;
-// - the third batch would be 901 vectors with one result of ten found, which the tree refuses.
-TEST_F(HybridReaderDiskTest, AutoPolicySwitchesToAdHocAfterUnproductiveBatches) {
+// - the third batch would be 901 vectors, which the index refuses.
+TEST_F(HybridReaderDiskTest, AutoPolicySwitchesToAdHocWhenTheIndexRefusesALaterBatch) {
     mockCtx = std::make_unique<MockQueryEvalCtx>(10000, 10000);
     std::map<labelType, double> sq8;
     for (labelType label = 1; label <= 10000; ++label) {
@@ -392,6 +415,9 @@ TEST_F(HybridReaderDiskTest, AutoPolicySwitchesToAdHocAfterUnproductiveBatches) 
     }
     ASSERT_EQ(it->Read(it), ITERATOR_EOF);
     EXPECT_EQ(index->batchSizes, (std::vector<size_t>{501, 451}));
+    EXPECT_EQ(index->heuristicCalls, (std::vector<HeuristicCall>{{200, 10, true, 501, 0},
+                                                                 {200, 10, false, 451, 1},
+                                                                 {100, 10, false, 901, 1}}));
 }
 
 // Basic top-k: verify that the k results with the lowest distances are returned in score order.

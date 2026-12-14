@@ -29,24 +29,7 @@ use vecsim::{
     AdhocBfCtx, BatchIterator, IndexRef, QueryError, QueryVector, ReplyOrder, SharedLockGuard,
 };
 
-use crate::{
-    disk_policy::{self, NextBatch},
-    score_batch::VecSimScoreBatch,
-};
-
-/// What chooses between batches and adhoc-BF for a filtered query that pins no
-/// `HYBRID_POLICY`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HybridHeuristic {
-    /// The index's own heuristic, [`VecSimIndex_PreferAdHocSearch`]. Used for
-    /// a RAM index.
-    ///
-    /// [`VecSimIndex_PreferAdHocSearch`]: ffi::VecSimIndex_PreferAdHocSearch
-    Index,
-    /// The [`disk_policy`] decision tree. Used for a disk index, the only kind
-    /// it was fitted on.
-    DiskTree,
-}
+use crate::score_batch::VecSimScoreBatch;
 
 /// Adhoc-BF path selection and the scan-scoped state owned by each path.
 ///
@@ -95,9 +78,6 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// distances once collection finishes. Always `false` on the RAM path,
     /// whose scores are already exact. Immutable after construction.
     should_rerank: bool,
-
-    /// Immutable after construction.
-    heuristic: HybridHeuristic,
 
     /// Fixed batch size; `0` means compute dynamically per batch. Immutable
     /// after construction.
@@ -200,11 +180,6 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         } else {
             AdhocPathState::Ram { guard: None }
         };
-        let heuristic = if is_disk {
-            HybridHeuristic::DiskTree
-        } else {
-            HybridHeuristic::Index
-        };
         // `child_num_estimated` is the child's `NumEstimated`, an upper bound
         // that can exceed the index size. Clamp it.
         let child_num_estimated = child_num_estimated.min(index.size());
@@ -216,7 +191,6 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             timeout,
             adhoc_state,
             should_rerank,
-            heuristic,
             batch_iter: None,
             fixed_batch_size,
             num_iterations: 0,
@@ -277,15 +251,13 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     }
 
     /// Whether a query starts in adhoc-BF, given the filter-subset size and k.
+    ///
+    /// The index's heuristic decides. It is told the batch the query would
+    /// start with.
     pub fn starts_in_adhoc(&self, subset_size: usize, k: usize) -> bool {
-        match self.heuristic {
-            HybridHeuristic::Index => self.index.prefer_adhoc(subset_size, k, true),
-            HybridHeuristic::DiskTree => disk_policy::prefers_adhoc(&NextBatch {
-                size: self.expected_batch_size(k, subset_size),
-                k,
-                found: 0,
-            }),
-        }
+        let next_batch_size = self.expected_batch_size(k, subset_size);
+        self.index
+            .prefer_adhoc_over_batch(subset_size, k, true, next_batch_size, 0)
     }
 
     /// Whether a query running in batches switches to adhoc-BF after a batch
@@ -294,16 +266,16 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     /// Call it once `batch_strategy` has brought
     /// [`k_remaining`](Self::k_remaining) and
     /// [`child_num_estimated`](Self::child_num_estimated) up to date with that
-    /// batch: the decision tree judges the batch they call for next.
+    /// batch: the index's heuristic judges the batch they call for next.
     fn switches_to_adhoc(&self, heap_count: usize, k: usize) -> bool {
-        match self.heuristic {
-            HybridHeuristic::Index => self.index.prefer_adhoc(self.child_num_estimated, k, false),
-            HybridHeuristic::DiskTree => disk_policy::prefers_adhoc(&NextBatch {
-                size: self.expected_batch_size(self.k_remaining, self.child_num_estimated),
-                k,
-                found: heap_count,
-            }),
-        }
+        let next_batch_size = self.expected_batch_size(self.k_remaining, self.child_num_estimated);
+        self.index.prefer_adhoc_over_batch(
+            self.child_num_estimated,
+            k,
+            false,
+            next_batch_size,
+            heap_count,
+        )
     }
 
     /// The hybrid search policy the user pinned explicitly via the
@@ -738,7 +710,7 @@ mod tests {
 
     use ffi::QueryRequestLimits;
 
-    use super::{HybridHeuristic, refine_child_estimated};
+    use super::refine_child_estimated;
     use crate::{
         VectorScoreSource,
         test_utils::{TestIndex, uniform_blob},
@@ -771,19 +743,6 @@ mod tests {
         child_est: usize,
     ) -> VectorScoreSource<'_, NoOpChecker> {
         index.source(uniform_blob(0.0, 1), 0, k, child_est)
-    }
-
-    /// A RAM index is left to VecSim's own heuristic, not to the decision tree.
-    #[test]
-    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
-    fn a_ram_index_uses_its_own_heuristic() {
-        let index = TestIndex::flat(3, 1);
-        let source = flat_source(&index, 3, 3);
-
-        assert_eq!(source.heuristic, HybridHeuristic::Index);
-        // VecSim prefers ad-hoc on an index this small; the tree would run the
-        // four-vector batch this query starts with.
-        assert!(source.starts_in_adhoc(3, 3));
     }
 
     /// Entering adhoc must release the batch iterator before acquiring the adhoc
@@ -1004,8 +963,8 @@ mod tests {
         assert_eq!(source.compute_next_batch_size().get(), 20);
     }
 
-    /// The size the decision tree judges is the same whatever `BATCH_SIZE` the
-    /// query pins, and may exceed the index size.
+    /// The batch size handed to the index's heuristic is the same whatever
+    /// `BATCH_SIZE` the query pins, and may exceed the index size.
     #[test]
     #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
     fn expected_batch_size_follows_the_filter_alone() {
