@@ -11,7 +11,7 @@
 #include "gc/disk_gc.h"
 #include "geometry/geometry_api.h"
 #include "slot_cleanup.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>

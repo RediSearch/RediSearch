@@ -16,7 +16,7 @@
 #include "hiredis/sds.h"
 #include "rmutil/rm_assert.h"
 #include "ttl_table.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 typedef struct DocKeyMap DocKeyMap;
 
 #ifdef __cplusplus
