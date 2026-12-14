@@ -175,12 +175,12 @@ def testSurrogateBytesIndexedVerbatim(env):
 def testSurrogateTermSurfacesInSpellCheckReply(env):
     create_index(env)
     # FT.SPELLCHECK suggestions come from spec->terms (no dictionaries
-    # involved): the surrogate term is one edit from 'x', its re-encoded
+    # involved): the surrogate term is one edit from 'ax', its re-encoded
     # bytes hit the inverted index (so it gets a real score), and the reply
     # contains invalid UTF-8.
-    add_doc(env, 'doc1', b'\xed\xa0\x80')
-    res = env.cmd('ft.spellcheck', 'idx', 'x', **{NEVER_DECODE: []})
-    env.assertEqual(res, [[b'TERM', b'x', [[b'1', b'\xed\xa0\x80']]]])
+    add_doc(env, 'doc1', b'a\xed\xa0\x80')
+    res = env.cmd('ft.spellcheck', 'idx', 'ax', **{NEVER_DECODE: []})
+    env.assertEqual(res, [[b'TERM', b'ax', [[b'1', b'a\xed\xa0\x80']]]])
 
 
 # ================= INVALID UTF-8 ABOVE THE BMP ======================
