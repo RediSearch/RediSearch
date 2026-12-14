@@ -1927,6 +1927,21 @@ TEST_F(IndexTest, testDiskSq4AdmissionContexts) {
       "only after all nodes have upgraded");
 }
 
+// A disk FLAT field is not tiered: the SQ4 gate must not read tiered parameters from it.
+TEST_F(IndexTest, testDiskSq4GateIgnoresFlatField) {
+  SimulateInFlexGuard flexGuard;
+  Float64AdmissionGuard guard(false);
+  RSGlobalConfig.diskSq4Enabled = false;
+  const char *args[] = {"ON",   "HASH", "SKIPINITIALSCAN", "SCHEMA", "v",
+                        "VECTOR", "FLAT", "6",              "TYPE",   "FLOAT32",
+                        "DIM",  "4",    "DISTANCE_METRIC", "L2"};
+  QueryError err = QueryError_Default();
+  StrongRef ref = IndexSpec_ParseC(nullptr, "idx_flat_sq4_gate", args, std::size(args), &err);
+  SpecCleanupGuard cleanup(ref);
+  ASSERT_FALSE(QueryError_HasError(&err)) << QueryError_GetUserError(&err);
+  EXPECT_NE(StrongRef_Get(ref), nullptr);
+}
+
 TEST_F(IndexTest, testRamHnswRejectsSq4Compression) {
   QueryError err = QueryError_Default();
   StrongRef ref = ParseSq4Field("FLOAT32", false, {"COMPRESSION", "SQ4"}, &err);

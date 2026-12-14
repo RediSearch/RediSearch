@@ -1786,6 +1786,10 @@ static int validateDiskSq4Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
   if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskSq4Enabled) {
     return 1;
   }
+  // Only a tiered (HNSW) field has a primary index to read below; disk FLAT has no COMPRESSION.
+  if (fs->vectorOpts.vecSimParams.algo != VecSimAlgo_TIERED) {
+    return 1;
+  }
 
   const VecSimParams *primary =
       fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
