@@ -1239,7 +1239,7 @@ class ConditionalExpected:
         return self
 
 def load_vectors_to_redis(env, n_vec, query_vec_index, vec_size, data_type='FLOAT32',
-                          ids_offset=0, seed=10, *, field_name='vector'):
+                          ids_offset=0, seed=10, *, field_name='vector', vectors=None, probe_id=None):
     conn = getConnectionByEnv(env)
     np.random.seed(seed)
     p = conn.pipeline(transaction=False)
@@ -1248,7 +1248,10 @@ def load_vectors_to_redis(env, n_vec, query_vec_index, vec_size, data_type='FLOA
         vector = create_np_array_typed(np.random.rand(vec_size), data_type)
         if i == query_vec_index:
             query_vec = vector
-        p.execute_command('HSET', ids_offset + i, field_name, vector.tobytes())
+        if vectors is not None:
+            vectors[str(ids_offset + i)] = vector.tobytes()
+        extra = ('probe', 'yes') if i == probe_id else ()
+        p.execute_command('HSET', ids_offset + i, field_name, vector.tobytes(), *extra)
     p.execute()
     return query_vec
 

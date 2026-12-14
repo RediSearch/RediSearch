@@ -174,7 +174,8 @@ jobs:
       # Both tools go through build.sh's full flow, including the C build that
       # produces libredisearch_all.a, so sccache keeps the C compile fast across
       # runs. rust-test-deps provides cargo-nextest for `cargo miri nextest run`
-      # and cargo-valgrind for `cargo valgrind test`.
+      # and cargo-valgrind, the runner build.sh runs each valgrind test
+      # binary under.
       - name: Setup build environment
         uses: ./.github/actions/setup-build-env
         with:
@@ -242,8 +243,8 @@ jobs:
 
       - name: Rust tests (valgrind)
         if: inputs.tool == 'valgrind'
-        # build.sh builds the C side first, then runs `cargo valgrind test`,
-        # which reports to the job log only.
+        # build.sh builds the C side first, then runs the Rust test binaries
+        # under cargo-valgrind, one per core, and reports to the job log only.
         timeout-minutes: ${{ fromJSON(inputs.test-timeout) }}
         id: rust_unit_tests_valgrind
         continue-on-error: ${{ !inputs.fail-fast }}
