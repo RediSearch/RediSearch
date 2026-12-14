@@ -16,10 +16,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: redislabsdev/redisearch-ci-common/.github/workflows/fast-track.yml@50c49f54db2fbe6fb7919cdc04d802462def1c2a # v1.0.14
+    uses: redislabsdev/redisearch-ci-common/.github/workflows/fast-track.yml@82e0b4ffd968a6af1bf6cd1125696afafcc75e4a # v1.0.15
     with:
       pr_number: ${{ inputs.pr_number }}
-      ci-common-ref: 50c49f54db2fbe6fb7919cdc04d802462def1c2a # v1.0.14
+      ci-common-ref: 82e0b4ffd968a6af1bf6cd1125696afafcc75e4a # v1.0.15
       # Also approve PRs the review-tier workflow tiered T0 or T1 at their current head.
       review-tiers: T0,T1
     secrets:
