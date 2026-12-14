@@ -165,18 +165,23 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) }.isDisk
     }
 
-    /// Whether the disk-HNSW query in `params` requests reranking of the
-    /// adhoc-BF top-k with exact distances, or `None` if this is not a disk
-    /// index.
+    /// Whether the disk query in `params` requests reranking of the adhoc-BF
+    /// top-k with exact distances, or `None` if this is not a disk index.
     ///
-    /// Only an explicitly enabled preference yields `Some(true)`; a disabled or
-    /// unset preference yields `Some(false)`.
+    /// Only an explicitly enabled disk-HNSW preference yields `Some(true)`; a
+    /// disabled or unset one yields `Some(false)`. Disk FLAT scans every vector
+    /// at full precision, so it has nothing to rerank and yields `Some(false)`.
     pub fn disk_rerank(&self, params: &VecSimQueryParams) -> Option<bool> {
-        if !self.is_disk() {
+        // SAFETY: `self.inner` upholds its invariant.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        if !info.isDisk {
             return None;
         }
-        // SAFETY: `is_disk()` holds, so `hnswDiskRuntimeParams` is the live
-        // variant of the runtime-params union.
+        if info.algo == VecSimAlgo_VecSimAlgo_BF {
+            return Some(false);
+        }
+        // SAFETY: the index is on disk and is not FLAT, so it is disk HNSW and
+        // `hnswDiskRuntimeParams` is the live variant of the runtime-params union.
         let raw = unsafe { params.__bindgen_anon_1.hnswDiskRuntimeParams.shouldRerank };
         Some(raw == VecSimBool_VecSimBool_TRUE)
     }

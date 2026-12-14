@@ -40,7 +40,7 @@
 #include "document_rs.h"
 #include "rmalloc.h"
 #include "rmutil/rm_assert.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "slots_tracker_ffi.h"
 #include "util/dict/dict.h"
 #include "util/references.h"
