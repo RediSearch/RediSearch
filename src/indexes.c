@@ -38,6 +38,7 @@
 #include "dictionary.h"
 #include "rmutil/rm_assert.h"
 #include "notifications.h"
+#include "disk_events.h"
 #include "search_disk.h"
 #include "rmalloc.h"
 #include "config.h"

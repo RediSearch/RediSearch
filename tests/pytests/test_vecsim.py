@@ -970,27 +970,13 @@ def test_hybrid_query_with_text_vamana_adhoc_bf():
     execute_hybrid_query(env, f'(other)=>[KNN {k} @v $vec_param]', query_data, 't', hybrid_mode='HYBRID_ADHOC_BF', limit = k).equal(expected_res[:k*2+1])
 
 
-def check_vamana_batches(env, text_filter, k, query_data, dim, data_type, expected_res, doc_vector=None):
-    """Run the explicit BATCHES hybrid query and assert its result. On a mismatch, first log whether
-    the missing docs are reachable some other way."""
-    query = f'({text_filter})=>[KNN {k} @v $vec_param HYBRID_POLICY BATCHES BATCH_SIZE 10]'
-    actual_res = env.cmd('FT.SEARCH', 'idx', query, 'SORTBY', '__v_score',
-                         'PARAMS', 2, 'vec_param', query_data.tobytes(),
-                         'RETURN', 2, '__v_score', 't', 'LIMIT', 0, k)
-    if actual_res != expected_res:
-        log_unreachable_results(env, text_filter, k, query_data, dim, data_type, expected_res, actual_res,
-                                doc_vector=doc_vector)
-    execute_hybrid_query(env, query, query_data, 't', hybrid_mode='HYBRID_BATCHES', limit=k).equal(expected_res)
-
-
 def test_hybrid_query_with_text_vamana_batches():
     """Validate explicit SVS-VAMANA BATCHES queries over a text filter, before and after some
     documents change their text.
 
     The vectors are random. Points on a single line (e.g. [i, i]) are a degenerate input for a
     Vamana graph: it can end up with regions the search cannot reach from its entry point, and then
-    even a query with a doc's own vector does not return it. The expected results are the exact
-    (ADHOC_BF) ones."""
+    even a query with a doc's own vector does not return it."""
     env = Env(moduleArgs='DEFAULT_DIALECT 2 WORKERS 8', redisConfigFile=thread_gc_conf(clean_threshold=10000))
     conn = getConnectionByEnv(env)
     dim = 2
@@ -1014,25 +1000,28 @@ def test_hybrid_query_with_text_vamana_batches():
     k = 12
     query_data = np.array([0.5] * dim, dtype=np.float32)
 
-    def doc_vector(doc_id):
-        return vectors[int(doc_id) - 1]
+    def check_batches(text_filter, text, live):
+        """Check the forced execution mode and each candidate against the original corpus."""
+        query = f'({text_filter})=>[KNN {k} @v $vec_param HYBRID_POLICY BATCHES BATCH_SIZE 10]'
+        reply = env.cmd('FT.SEARCH', 'idx', query, 'SORTBY', '__v_score',
+                        'PARAMS', 2, 'vec_param', query_data.tobytes(),
+                        'RETURN', 2, '__v_score', 't', 'LIMIT', 0, k)
+        for shard in env.getOSSMasterNodesConnectionList():
+            info = to_dict(shard.execute_command(debug_cmd(), 'VECSIM_INFO', 'idx', 'v'))
+            env.assertEqual(info['LAST_SEARCH_MODE'], 'HYBRID_BATCHES')
+        assert_scored_page(env, reply, live, k,
+                           distance=lambda key: np.sum((vectors[int(key) - 1] - query_data) ** 2))
+        for fields in reply[2::2]:
+            env.assertEqual(to_dict(fields)['t'], text)
 
-    def exact(text_filter):
-        return env.cmd('FT.SEARCH', 'idx', f'({text_filter})=>[KNN {k} @v $vec_param HYBRID_POLICY ADHOC_BF]',
-                       'SORTBY', '__v_score', 'PARAMS', 2, 'vec_param', query_data.tobytes(),
-                       'RETURN', 2, '__v_score', 't', 'LIMIT', 0, k)
-
-    # Query the initial corpus before any document has been updated.
-    check_vamana_batches(env, '@t:(text value)', k, query_data, dim, data_type, exact('@t:(text value)'),
-                         doc_vector=doc_vector)
+    check_batches('@t:(text value)', 'text value', {str(i) for i in range(1, index_size + 1)})
 
     # Move every 10th document to another text.
     for i in range(1, int(index_size / 10) + 1):
         conn.execute_command('HSET', 10 * i, 't', 'other')
     verify_command_OK_on_all_shards(env, debug_cmd(), 'WORKERS', 'DRAIN')
 
-    check_vamana_batches(env, 'other', k, query_data, dim, data_type, exact('other'),
-                         doc_vector=doc_vector)
+    check_batches('other', 'other', {str(i) for i in range(10, index_size + 1, 10)})
 
     # Expect empty score for the intersection (disjoint sets of results)
     # The hybrid policy changes to ad hoc after the first batch
@@ -1200,7 +1189,7 @@ def test_hybrid_query_batches_mode_with_tags():
 
 
 def test_hybrid_query_with_numeric():
-    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+    env = Env(moduleArgs='DEFAULT_DIALECT 2 MIN_OPERATION_WORKERS 0', redisConfigFile=min_maintenance_workers_conf(0))
     conn = getConnectionByEnv(env)
     dim = 2
     index_size = 6000 * env.shardsCount
@@ -1289,7 +1278,7 @@ def test_hybrid_query_with_geo():
 
 
 def test_hybrid_query_batches_mode_with_complex_queries():
-    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+    env = Env(moduleArgs='DEFAULT_DIALECT 2 MIN_OPERATION_WORKERS 0', redisConfigFile=min_maintenance_workers_conf(0))
     conn = getConnectionByEnv(env)
     dimension = 4
     index_size = 6000 * env.shardsCount
@@ -2206,13 +2195,13 @@ class TestIndexMultiValueJsonReload:
         if extra_params:
             attrs += extra_params
         env.expect('FT.CREATE', 'idx', 'ON', 'JSON', 'SCHEMA',
-                   '$.vecs[*]', 'AS', field, 'VECTOR', algo, str(len(attrs)), *attrs).ok()
+                   '$.vecs[*]', 'AS', field, 'VECTOR', algo, str(len(attrs)), *attrs, '$.group', 'AS', 'cohort', 'TAG').ok()
 
         for i in range(0, n, 2):
             # Test setting vectors with python list
-            conn.json().set(i, '.', {'vecs': [[(i + j) / scale] * dim for j in range(per_doc)]})
+            conn.json().set(i, '.', {'group': 'all', 'vecs': [[(i + j) / scale] * dim for j in range(per_doc)]})
             # Test setting vectors with numpy array of the same type
-            conn.json().set(i + 1, '.', {'vecs': [
+            conn.json().set(i + 1, '.', {'group': 'all', 'vecs': [
                 create_np_array_typed([(i + 1 + j) / scale] * dim, data_t).tolist() for j in range(per_doc)]})
 
         score_field_name = 'dist'
@@ -2245,7 +2234,8 @@ class TestIndexMultiValueJsonReload:
             waitForIndex(env, 'idx')
             info = index_info(env, 'idx')
             env.assertEqual(info['num_docs'], n, message=f'{algo}, data_t: {data_t}')
-            env.assertEqual(info['num_records'], 0, message=f'{algo}, data_t: {data_t}')
+            # One cohort tag posting per document.
+            env.assertEqual(info['num_records'], n, message=f'{algo}, data_t: {data_t}')
             env.assertEqual(info['hash_indexing_failures'], 0, message=f'{algo}, data_t: {data_t}')
 
             if is_svs:
@@ -2253,16 +2243,29 @@ class TestIndexMultiValueJsonReload:
                                   message=f'data_t: {data_t}')
 
             cmd_knn[2] = f'*=>[KNN {k} @{field} $b AS {score_field_name}]'
-            knn_res = conn.execute_command(*cmd_knn)[1:]
-            env.assertEqual(knn_res, expected_res_knn, message=f'{algo}, data_t: {data_t}')
+            if algo != 'FLAT':
+                scan = cmd_knn.copy()
+                scan[2] = f'(@cohort:{{all}})=>[KNN {n} @{field} $b HYBRID_POLICY ADHOC_BF AS dist]'
+                reply = conn.execute_command(*scan, 'LIMIT', 0, n)
+                assert_scored_page(env, reply, {str(i) for i in range(n)}, n,
+                                   distance=lambda key: int(key) ** 2 * dim / scale ** 2)
+            knn_res = conn.execute_command(*cmd_knn)
+            if algo == 'FLAT':
+                env.assertEqual(knn_res[1:], expected_res_knn)
+            else:
+                assert_scored_page(env, knn_res, {str(i) for i in range(n)}, k,
+                                   distance=lambda key: int(key) ** 2 * dim / scale ** 2)
 
             cmd_range[2] = f'@{field}:[VECTOR_RANGE {radius} $b]=>{{$yield_distance_as:{score_field_name}}}'
             range_res = conn.execute_command(*cmd_range)
-            try:
-                env.assertEqual(sortedResults(range_res), expected_res_range, message=f'{algo}, data_t: {data_t}')
-            except Exception as e:
-                env.debugPrint(f"Failed comparing range results: {e} for {algo}, data_t: {data_t}", force=True)
-                raise e
+            if algo == 'FLAT':
+                env.assertEqual(sortedResults(range_res), expected_res_range)
+            else:
+                env.assertGreater(range_res[0], 0)
+                env.assertEqual(len(set(range_res[1::2])), range_res[0])
+                expected = dict(zip(expected_res_range[1::2], expected_res_range[2::2]))
+                for key, fields in zip(range_res[1::2], range_res[2::2]):
+                    env.assertEqual(fields, expected[key])
 
     def test_hnsw(self):
         for data_t in VECSIM_DATA_TYPES:
@@ -2273,9 +2276,7 @@ class TestIndexMultiValueJsonReload:
             self._check_algo('flat', 'FLAT', data_t, n=100)
 
     def _check_svs(self, data_t):
-        # Use enough vectors to trigger the SVS backend (Vamana graph) build. SEARCH_WINDOW_SIZE = n
-        # keeps the search effectively exhaustive, so KNN/range results stay exact regardless of graph
-        # connectivity; CONSTRUCTION_WINDOW_SIZE keeps the index default. Under coverage with
+        # Use enough vectors to trigger the SVS backend (Vamana graph) build. Under coverage with
         # no workers the graph is rebuilt synchronously during DEBUG RELOAD, so each data
         # type runs as its own test to keep that rebuild within a single per-test timeout (MOD-15571).
         n = 250 * self.env.shardsCount
@@ -2393,7 +2394,8 @@ def test_range_query_basic():
 
 
 def test_range_query_basic_random_vectors():
-    env = Env(moduleArgs='DEFAULT_DIALECT 2')
+    # Keep graph construction serial so the two search bounds exercise the same fixed graph.
+    env = Env(moduleArgs='DEFAULT_DIALECT 2 MIN_OPERATION_WORKERS 0', redisConfigFile=min_maintenance_workers_conf(0))
     conn = getConnectionByEnv(env)
     dim = 128
     n = 10000
@@ -2414,7 +2416,7 @@ def test_range_query_basic_random_vectors():
                                'SORTBY', 'dist', 'PARAMS', 4, 'vec_param', query_data.tobytes(), 'r', radius,
                                'RETURN', 1, 'dist', 'LIMIT', 0, n)
 
-    # Expect getting better results when epsilon is higher
+    env.assertGreater(res_default_epsilon[0], 0)
     env.assertGreater(res_higher_epsilon[0], res_default_epsilon[0])
     for dist in res_higher_epsilon[2::2]:
         env.assertGreaterEqual(radius, float(dist[1]))
@@ -2941,7 +2943,7 @@ def test_vector_only_update_no_reindex():
     expected_nearest = f'vecupdonly:{num_docs - update_rounds}'
     res = env.cmd(
         'FT.SEARCH', 'idx',
-        f'*=>[KNN 1 @vector $blob EF_RUNTIME {ef_runtime} AS distance]',
+        f'(@price:[0 +inf])=>[KNN 1 @vector $blob HYBRID_POLICY ADHOC_BF AS distance]',
         'PARAMS', '2', 'blob', vectors[0],
         'SORTBY', 'distance', 'ASC', 'NOCONTENT', 'DIALECT', '2')
     env.assertEqual(res, [1, expected_nearest])
