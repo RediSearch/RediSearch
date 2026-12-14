@@ -521,3 +521,43 @@ void DiskEvents_OnConfigChange(RedisModuleCtx *ctx, const char *confName) {
 int DiskEvents_ModuleOptions(void) {
   return SearchDisk_IsEnabled() ? REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM : 0;
 }
+
+// Latched at any LOADING_*_START when an SST load is staged.
+//
+// The SST_RDB context flag is reliably ON when a load starts, but the server may
+// clear it before LOADING_ENDED fires: a hot restart always does, and an SST
+// replication does so once its RDB and SST phases are done, before the final
+// ingestion wait. Latching at start lets the LOADING_ENDED handler run the
+// finish step regardless of the flag's clear-timing.
+static bool g_sstLoadStaged = false;
+
+void DiskEvents_LoadingStarted(bool useSst) {
+  if (useSst) {
+    g_sstLoadStaged = true;
+  }
+}
+
+bool DiskEvents_LoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst) {
+  // The server may have cleared the SST_RDB flag before firing this event
+  // (see g_sstLoadStaged), so decide from the latch as well as the flag.
+  *finishSst = useSst || g_sstLoadStaged;
+  g_sstLoadStaged = false;
+  if (!SearchDisk_IsEnabled()) {
+    return false;
+  }
+  if (*finishSst) {
+    Indexes_FinishSSTReplication(ctx);
+  }
+  return true;
+}
+
+void DiskEvents_LoadingFailed(RedisModuleCtx *ctx) {
+  // If the failure happens in the middle of an SST replication round (master
+  // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED. Tear down anything we
+  // staged for the round so the next attempt starts from a clean slate.
+  // No-op when no specs are staged.
+  g_sstLoadStaged = false;
+  if (SearchDisk_IsEnabled()) {
+    Indexes_AbortSSTReplicationLoading(ctx);
+  }
+}

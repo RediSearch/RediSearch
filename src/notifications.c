@@ -855,15 +855,6 @@ void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
   RedisModule_Log(ctx, "notice", "Enabled role change notification");
 }
 
-// Latched at any LOADING_*_START when an SST load is staged.
-//
-// The SST_RDB context flag is reliably ON when a load starts, but the server may
-// clear it before LOADING_ENDED fires: a hot restart always does, and an SST
-// replication does so once its RDB and SST phases are done, before the final
-// ingestion wait. Latching at start lets the LOADING_ENDED handler run the
-// finish step regardless of the flag's clear-timing.
-static bool g_sstLoadStaged = false;
-
 // This function is called in case the server is started or
 // when the replica is loading the RDB file from the master.
 void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data) {
@@ -873,9 +864,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
   case REDISMODULE_SUBEVENT_LOADING_RDB_START:
   case REDISMODULE_SUBEVENT_LOADING_AOF_START:
   case REDISMODULE_SUBEVENT_LOADING_REPL_START: {
-    if (useSst) {
-      g_sstLoadStaged = true;
-    }
+    DiskEvents_LoadingStarted(useSst);
     // Two orthogonal dimensions here, logged separately:
     //  - source: where the data arrives from (chosen by rdbflags in the
     //    server's loadingFireEvent) — an RDB file, an AOF, or a replication
@@ -909,15 +898,10 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     RedisModule_Log(RSDummyContext, "notice", "LOAD rdb-stream end");
     break;
   case REDISMODULE_SUBEVENT_LOADING_ENDED: {
-    // The server may have cleared the SST_RDB flag before firing this event
-    // (see g_sstLoadStaged), so decide from the latch as well as the flag.
-    bool finishSst = useSst || g_sstLoadStaged;
-    g_sstLoadStaged = false;
-    if (!SearchDisk_IsEnabled()) {
+    bool finishSst = false;
+    if (!DiskEvents_LoadingEnded(ctx, useSst, &finishSst)) {
       // This only handles legacy indices that are not available in disk
       Indexes_EndRDBLoadingEvent(ctx);
-    } else if (finishSst) {
-      Indexes_FinishSSTReplication(ctx);
     }
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
@@ -926,14 +910,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     break;
   }
   case REDISMODULE_SUBEVENT_LOADING_FAILED:
-    // If the failure happens in the middle of an SST replication round (master
-    // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED. Tear down anything we
-    // staged for the round so the next attempt starts from a clean slate.
-    // No-op when no specs are staged.
-    g_sstLoadStaged = false;
-    if (SearchDisk_IsEnabled()) {
-      Indexes_AbortSSTReplicationLoading(ctx);
-    }
+    DiskEvents_LoadingFailed(ctx);
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");

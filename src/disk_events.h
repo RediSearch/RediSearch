@@ -35,6 +35,21 @@ void DiskEvents_Register(RedisModuleCtx *ctx, bool shutdownEventHandled);
  */
 void DiskEvents_OnConfigChange(RedisModuleCtx *ctx, const char *confName);
 
+/**
+ * Loading-event hooks (RDB file, AOF or replication load) for the SST replication round that Flex
+ * can ride on. They keep the "SST load staged" latch, so the generic loading handler needs no
+ * disk state of its own.
+ *
+ * DiskEvents_LoadingStarted: call at any LOADING_*_START.
+ * DiskEvents_LoadingEnded: call at LOADING_ENDED. Returns true when Flex is enabled and so owns
+ *   the end of the load (finishing the SST replication when one was staged); the caller must then
+ *   skip the legacy in-memory end-of-load. *finishSst is set to whether the load reused SST.
+ * DiskEvents_LoadingFailed: call at LOADING_FAILED; tears down anything staged for the round.
+ */
+void DiskEvents_LoadingStarted(bool useSst);
+bool DiskEvents_LoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst);
+void DiskEvents_LoadingFailed(RedisModuleCtx *ctx);
+
 // Extra RedisModule_SetModuleOptions flags Flex needs on top of the generic ones; 0 when disabled.
 int DiskEvents_ModuleOptions(void);
 
