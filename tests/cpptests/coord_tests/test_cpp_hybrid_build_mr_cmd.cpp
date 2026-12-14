@@ -169,23 +169,27 @@ static std::vector<std::string> expectedCombineTokens(const HybridCombineWirePar
   }
   const HybridScoringContext *sc = cp.scoringCtx;
   const bool hasAlias = cp.scoreAlias != nullptr;
+  // WINDOW is omitted when it resolves to 0 (MAXSEARCHRESULTS 0): 0 is outside
+  // the shard-side input range, so the count and tokens reflect its absence.
+  const size_t window = HybridScoringContext_GetWindow(sc);
+  const bool hasWindow = window > 0;
   t.emplace_back("COMBINE");
   if (sc->scoringType == HYBRID_SCORING_RRF) {
     t.emplace_back("RRF");
-    t.push_back(std::to_string(hasAlias ? 6 : 4));
+    t.push_back(std::to_string(2 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0)));
     t.emplace_back("CONSTANT");
     t.push_back(fmtWireDouble(sc->rrfCtx.constant));
-    t.emplace_back("WINDOW");
-    t.push_back(std::to_string(sc->rrfCtx.window));
   } else {
     t.emplace_back("LINEAR");
-    t.push_back(std::to_string(hasAlias ? 8 : 6));
+    t.push_back(std::to_string(4 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0)));
     t.emplace_back("ALPHA");
     t.push_back(fmtWireDouble(sc->linearCtx.linearWeights[0]));
     t.emplace_back("BETA");
     t.push_back(fmtWireDouble(sc->linearCtx.linearWeights[1]));
+  }
+  if (hasWindow) {
     t.emplace_back("WINDOW");
-    t.push_back(std::to_string(sc->linearCtx.window));
+    t.push_back(std::to_string(window));
   }
   if (hasAlias) {
     t.emplace_back("YIELD_SCORE_AS");
@@ -206,6 +210,35 @@ static HybridCombineWireParams linearWireParams(HybridScoringContext *sc, double
   sc->linearCtx.numWeights = 2;
   sc->linearCtx.window = window;
   return HybridCombineWireParams{sc, alias};
+}
+
+// Fill a caller-owned HybridScoringContext for an RRF wire clause. `sc` must
+// outlive the returned params.
+static HybridCombineWireParams rrfWireParams(HybridScoringContext *sc, double constant,
+                                             size_t window, const char *alias = nullptr) {
+  sc->scoringType = HYBRID_SCORING_RRF;
+  sc->rrfCtx.constant = constant;
+  sc->rrfCtx.window = window;
+  return HybridCombineWireParams{sc, alias};
+}
+
+// Extract the reconstructed COMBINE clause tokens from a built MR command. The
+// clause is self-delimiting: COMBINE <method> <count> <count args...>. Returns
+// an empty vector if no COMBINE clause is present.
+static std::vector<std::string> extractReconstructedCombineClause(const MRCommand *xcmd) {
+  std::vector<std::string> out;
+  for (int i = 0; i < xcmd->num; i++) {
+    if (xcmd->lens[i] == strlen("COMBINE") &&
+        strncasecmp(xcmd->strs[i], "COMBINE", xcmd->lens[i]) == 0) {
+      int count = (i + 2 < xcmd->num) ? atoi(xcmd->strs[i + 2]) : 0;
+      int end = i + 3 + count;
+      for (int j = i; j < end && j < xcmd->num; j++) {
+        out.emplace_back(xcmd->strs[j], xcmd->lens[j]);
+      }
+      break;
+    }
+  }
+  return out;
 }
 
 // Advance `ii` past a client-supplied COMBINE clause - COMBINE + method + count
@@ -497,21 +530,37 @@ protected:
         EXPECT_STREQ(xcmd.strs[0], "_FT.HYBRID");
         verifyArgsPreservedWithReconstructedCombine(&xcmd, inputArgs, &shardWireParams.combine);
 
-        for (int i = 0; i < xcmd.num; i++) {
-            if (xcmd.lens[i] == strlen("COMBINE") &&
-                strncasecmp(xcmd.strs[i], "COMBINE", xcmd.lens[i]) == 0) {
-                int count = (i + 2 < xcmd.num) ? atoi(xcmd.strs[i + 2]) : 0;
-                int end = i + 3 + count;
-                for (int j = i; j < end && j < xcmd.num; j++) {
-                    out.emplace_back(xcmd.strs[j], xcmd.lens[j]);
-                }
-                break;
-            }
-        }
+        out = extractReconstructedCombineClause(&xcmd);
 
         MRCommand_Free(&xcmd);
         HybridScoringContext_Free(hybridParams.scoringCtx);
         HybridRequest_Free(hreq);
+        return out;
+    }
+
+    // Build the per-shard MR command from a caller-provided resolved scoring
+    // context, bypassing the parser, and return the reconstructed COMBINE clause.
+    // Pins the wire form of a resolved window of 0 (MAXSEARCHRESULTS 0) without
+    // changing the global configuration.
+    std::vector<std::string> buildAndExtractCombineClauseDirect(
+        const std::vector<const char*>& inputArgs, const HybridCombineWireParams *cp) {
+        std::vector<const char*> argsWithNull = inputArgs;
+        argsWithNull.push_back(nullptr);
+        RMCK::ArgvList args(ctx, argsWithNull.data(), inputArgs.size());
+
+        MRCommand xcmd;
+        int kArgIndex = -1;
+        HybridShardWireParams shardWireParams = {};
+        if (cp) shardWireParams.combine = *cp;
+        HybridRequest_buildMRCommand(args, args.size(), &shardWireParams, &xcmd, nullptr,
+                                     testIndexSpec, &kArgIndex);
+
+        EXPECT_STREQ(xcmd.strs[0], "_FT.HYBRID");
+        verifyArgsPreservedWithReconstructedCombine(&xcmd, inputArgs, cp);
+
+        std::vector<std::string> out = extractReconstructedCombineClause(&xcmd);
+
+        MRCommand_Free(&xcmd);
         return out;
     }
 
@@ -1269,5 +1318,121 @@ TEST_F(HybridBuildMRCommandTest, testCombineInsideParamsNotMistakenForClause) {
         "PARAMS", "4", "BLOB", TEST_BLOB_DATA, "COMBINE", "value"
     });
     std::vector<std::string> expected = {"COMBINE", "RRF", "4", "CONSTANT", "60", "WINDOW", "20"};
+    EXPECT_EQ(clause, expected);
+}
+
+// ----------------------------------------------------------------------------
+// Zero-window coverage (MAXSEARCHRESULTS 0): a resolved K of 0 is never
+// wire-representable (shards reject "K 0" with "Invalid K value"), so it must
+// never be forwarded - not by overwriting an explicit K, and not by
+// synthesizing a clause for a bare VSIM.
+// ----------------------------------------------------------------------------
+
+class HybridBuildMRCommandZeroWindowTest : public HybridBuildMRCommandTest {
+protected:
+    void SetUp() override {
+        HybridBuildMRCommandTest::SetUp();
+        savedMaxSearchResults = RSGlobalConfig.maxSearchResults;
+        RSGlobalConfig.maxSearchResults = 0;
+    }
+
+    void TearDown() override {
+        RSGlobalConfig.maxSearchResults = savedMaxSearchResults;
+        HybridBuildMRCommandTest::TearDown();
+    }
+
+    size_t savedMaxSearchResults = 0;
+};
+
+// Explicit K 100 with a resolved window of 0: the wire carries the client's raw
+// 100, not the capped 0. Forwarding "K 0" would make shards reject a query that
+// returns an empty result set.
+TEST_F(HybridBuildMRCommandZeroWindowTest, testZeroWindowExplicitKForwardsClientValueVerbatim) {
+    ParsedMRCommand pmc;
+    ASSERT_TRUE(parseAndBuildMRCommandForK({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello",
+        "VSIM", "@vector_field", "$BLOB",
+        "KNN", "2", "K", "100",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }, &pmc));
+
+    EXPECT_FALSE(pmc.forwardResolvedKnnK) << "A resolved K of 0 must never be forwarded";
+
+    long long kValue = -1;
+    int kIndex = findKValue(&pmc.xcmd, &kValue);
+    EXPECT_NE(kIndex, -1);
+    EXPECT_EQ(kValue, 100) << "Wire K must stay the client's raw value, not the capped 0";
+
+    MRCommand_Free(&pmc.xcmd);
+}
+
+// A bare VSIM with a resolved window of 0: no KNN clause is synthesized, since
+// that would put an unrepresentable "K 0" on the wire.
+TEST_F(HybridBuildMRCommandZeroWindowTest, testZeroWindowBareVsimSynthesizesNoClause) {
+    ParsedMRCommand pmc;
+    ASSERT_TRUE(parseAndBuildMRCommandForK({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello",
+        "VSIM", "@vector_field", "$BLOB",
+        "PARAMS", "2", "BLOB", TEST_BLOB_DATA
+    }, &pmc));
+
+    EXPECT_FALSE(pmc.forwardResolvedKnnK);
+    EXPECT_EQ(pmc.kArgIndex, -1);
+
+    long long kValue = -1;
+    EXPECT_EQ(findKValue(&pmc.xcmd, &kValue), -1)
+        << "No K token (and no KNN clause) should be synthesized for a zero window";
+
+    MRCommand_Free(&pmc.xcmd);
+}
+
+// A resolved window of 0 is not serialized: 0 is outside the shard-side WINDOW
+// input range [1, maxWindow]. The clause drops WINDOW and shrinks the count.
+TEST_F(HybridBuildMRCommandTest, testCombineRRFZeroWindowOmitsWindow) {
+    HybridScoringContext sc = {};
+    HybridCombineWireParams cp = rrfWireParams(&sc, /*constant=*/50, /*window=*/0);
+    auto clause = buildAndExtractCombineClauseDirect({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", TEST_BLOB_DATA
+    }, &cp);
+    std::vector<std::string> expected = {"COMBINE", "RRF", "2", "CONSTANT", fmtWireDouble(50)};
+    EXPECT_EQ(clause, expected);
+}
+
+// RRF with an alias: WINDOW is dropped but YIELD_SCORE_AS stays counted.
+TEST_F(HybridBuildMRCommandTest, testCombineRRFZeroWindowWithAliasOmitsWindow) {
+    HybridScoringContext sc = {};
+    HybridCombineWireParams cp = rrfWireParams(&sc, /*constant=*/40, /*window=*/0, "s");
+    auto clause = buildAndExtractCombineClauseDirect({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", TEST_BLOB_DATA
+    }, &cp);
+    std::vector<std::string> expected = {
+        "COMBINE", "RRF", "4", "CONSTANT", fmtWireDouble(40), "YIELD_SCORE_AS", "s"};
+    EXPECT_EQ(clause, expected);
+}
+
+TEST_F(HybridBuildMRCommandTest, testCombineLinearZeroWindowOmitsWindow) {
+    HybridScoringContext sc = {};
+    double w[2];
+    HybridCombineWireParams cp = linearWireParams(&sc, w, /*alpha=*/0.4,
+                                                  /*beta=*/0.6, /*window=*/0);
+    auto clause = buildAndExtractCombineClauseDirect({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", TEST_BLOB_DATA
+    }, &cp);
+    std::vector<std::string> expected = {
+        "COMBINE", "LINEAR", "4", "ALPHA", fmtWireDouble(0.4), "BETA", fmtWireDouble(0.6)};
+    EXPECT_EQ(clause, expected);
+}
+
+TEST_F(HybridBuildMRCommandTest, testCombineLinearZeroWindowWithAliasOmitsWindow) {
+    HybridScoringContext sc = {};
+    double w[2];
+    HybridCombineWireParams cp = linearWireParams(&sc, w, /*alpha=*/0.3,
+                                                  /*beta=*/0.7, /*window=*/0, "s");
+    auto clause = buildAndExtractCombineClauseDirect({
+        "FT.HYBRID", "test_idx", "SEARCH", "hello", "VSIM", "@vector_field", TEST_BLOB_DATA
+    }, &cp);
+    std::vector<std::string> expected = {
+        "COMBINE", "LINEAR", "6", "ALPHA", fmtWireDouble(0.3),
+        "BETA", fmtWireDouble(0.7), "YIELD_SCORE_AS", "s"};
     EXPECT_EQ(clause, expected);
 }

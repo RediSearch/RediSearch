@@ -24,6 +24,7 @@
 #include "shard_window_ratio.h"
 #include "rmutil/args.h"
 #include "rmutil/rm_assert.h"
+#include "util/minmax.h"
 #include "hybrid/hybrid_request.h"
 #include "hybrid/hybrid_search_result.h"
 #include "hybrid/parse/hybrid_optional_args.h"
@@ -887,6 +888,16 @@ int parseHybridCommand(RedisModuleCtx *ctx, ArgsCursor *ac,
   };
   if (HybridParseOptionalArgs(&hybridParseCtx, ac, internal) != REDISMODULE_OK) {
     goto error;
+  }
+
+  // No COMBINE clause means the context is the default RRF. Its window never
+  // passed through the COMBINE arg parser, so clamp it to the same limit here.
+  if (!(hybridParseCtx.specifiedArgs & SPECIFIED_ARG_COMBINE)) {
+    RS_ASSERT(hybridParams->scoringCtx->scoringType == HYBRID_SCORING_RRF);
+    const size_t maxWindow = MIN(MAX_HYBRID_WINDOW, maxHybridResults);
+    if (hybridParams->scoringCtx->rrfCtx.window > maxWindow) {
+      hybridParams->scoringCtx->rrfCtx.window = maxWindow;
+    }
   }
 
   // Record whether TIMEOUT was explicitly given, and capture the client's value

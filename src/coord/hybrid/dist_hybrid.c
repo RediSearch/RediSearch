@@ -308,6 +308,11 @@ static void MRCommand_appendVsim(MRCommand *xcmd, RedisModuleString **argv,
 // explicitly with a positive, even argument count and YIELD_SCORE_AS (when
 // present) counted inside the block, so shards of any version parse it and never
 // fall back on their own (possibly different) defaults.
+//
+// WINDOW is omitted when it resolved to 0 (MAXSEARCHRESULTS 0): 0 is outside the
+// shard-side input range [1, maxWindow] and would be rejected. The shard derives
+// the same 0 from its own MAXSEARCHRESULTS, and the tail's MAXSEARCHRESULTS cap
+// keeps the result empty either way. Any positive window is forwarded explicitly.
 static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWireParams *cp) {
   RS_ASSERT(cp != NULL);
   if (!cp->scoringCtx) {
@@ -315,25 +320,24 @@ static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWirePara
   }
   const HybridScoringContext *sc = cp->scoringCtx;
   const bool hasAlias = cp->scoreAlias != NULL;
+  const size_t window = HybridScoringContext_GetWindow(sc);
+  const bool hasWindow = window > 0;
   char numBuf[HYBRID_NUM_BUF_SIZE];
   const size_t numBufSize = sizeof(numBuf);
   int n;
 
   MRCommand_AppendLiteral(xcmd, "COMBINE");
   if (sc->scoringType == HYBRID_SCORING_RRF) {
-    // COMBINE RRF <count> CONSTANT <c> WINDOW <w> [YIELD_SCORE_AS <alias>]
-    n = snprintf(numBuf, numBufSize, "%d", hasAlias ? 6 : 4);
+    // COMBINE RRF <count> CONSTANT <c> [WINDOW <w>] [YIELD_SCORE_AS <alias>]
+    n = snprintf(numBuf, numBufSize, "%d", 2 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0));
     MRCommand_AppendLiteral(xcmd, "RRF");
     MRCommand_Append(xcmd, numBuf, n);
     MRCommand_AppendLiteral(xcmd, "CONSTANT");
     n = snprintf(numBuf, numBufSize, "%.17g", sc->rrfCtx.constant);
     MRCommand_Append(xcmd, numBuf, n);
-    MRCommand_AppendLiteral(xcmd, "WINDOW");
-    n = snprintf(numBuf, numBufSize, "%zu", sc->rrfCtx.window);
-    MRCommand_Append(xcmd, numBuf, n);
   } else {
-    // COMBINE LINEAR <count> ALPHA <a> BETA <b> WINDOW <w> [YIELD_SCORE_AS <alias>]
-    n = snprintf(numBuf, numBufSize, "%d", hasAlias ? 8 : 6);
+    // COMBINE LINEAR <count> ALPHA <a> BETA <b> [WINDOW <w>] [YIELD_SCORE_AS <alias>]
+    n = snprintf(numBuf, numBufSize, "%d", 4 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0));
     MRCommand_AppendLiteral(xcmd, "LINEAR");
     MRCommand_Append(xcmd, numBuf, n);
     MRCommand_AppendLiteral(xcmd, "ALPHA");
@@ -342,8 +346,10 @@ static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWirePara
     MRCommand_AppendLiteral(xcmd, "BETA");
     n = snprintf(numBuf, numBufSize, "%.17g", sc->linearCtx.linearWeights[1]);
     MRCommand_Append(xcmd, numBuf, n);
+  }
+  if (hasWindow) {
     MRCommand_AppendLiteral(xcmd, "WINDOW");
-    n = snprintf(numBuf, numBufSize, "%zu", sc->linearCtx.window);
+    n = snprintf(numBuf, numBufSize, "%zu", window);
     MRCommand_Append(xcmd, numBuf, n);
   }
   if (hasAlias) {
@@ -355,8 +361,8 @@ static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWirePara
 HybridKnnWireParams HybridKnnWireParams_Resolve(const AREQ *vectorRequest) {
   const VectorQuery *vq = (vectorRequest->ast.root && vectorRequest->ast.root->type == QN_VECTOR)
                       ? vectorRequest->ast.root->vn.vq : NULL;
-  // A resolved K of 0 isn't wire-representable (shards reject "K 0"), so
-  // nothing gets forwarded in that case.
+  // A resolved K of 0 (e.g. MAXSEARCHRESULTS 0) isn't wire-representable
+  // (shards reject "K 0"), so nothing gets forwarded in that case.
   const bool forwardResolvedKnnK = vq && vq->type == VECSIM_QT_KNN && vq->knn.k > 0;
   return (HybridKnnWireParams){
       .forwardResolvedKnnK = forwardResolvedKnnK,
