@@ -24,6 +24,7 @@ extern "C" {
 #include "vector_index.h"
 #include "redis_index.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 extern RedisSearchDiskAPI *disk;
 }
 #include "iterators_ffi.h"

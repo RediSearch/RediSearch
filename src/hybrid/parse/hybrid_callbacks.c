@@ -37,7 +37,7 @@
 #include "query_node.h"
 #include "redismodule.h"
 #include "rmutil/args.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "util/arr/arr.h"
 #include "util/dict/dict.h"
 #include "util/references.h"

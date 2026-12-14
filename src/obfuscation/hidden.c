@@ -14,7 +14,7 @@
 
 #include "rmalloc.h"
 #include "redis_index.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 
 typedef struct {
   const char *user;
