@@ -10,7 +10,38 @@
 #include "disk_module.h"
 
 #include "search_disk.h"
+
+#include <string.h>
 #include "slot_cleanup.h"
+
+// Commands Flex does not support, public and internal (underscore-prefixed) forms, and cursor
+// subcommands by full name.
+static const char *const kFlexUnsupportedCommands[] = {
+    "FT.ADD",        "FT.DEL",         "FT.GET",         "FT.MGET",        "FT.SAFEADD",
+    "FT.SUGADD",     "FT.SUGDEL",      "FT.SUGGET",      "FT.SUGLEN",      "FT.SYNADD",
+    "FT.SYNDUMP",    "FT.SYNUPDATE",   "FT.DICTADD",     "FT.DICTDEL",     "FT.DICTDUMP",
+    "FT.ALTER",      "FT._ALTERIFNX",  "FT.SPELLCHECK",  "_FT.DEL",        "_FT.MGET",
+    "_FT.SAFEADD",   "_FT.SYNUPDATE",  "_FT.DICTADD",    "_FT.DICTDEL",    "_FT.ALTER",
+    "_FT._ALTERIFNX", "_FT.SPELLCHECK", "FT.CURSOR|READ", "FT.CURSOR|DEL", "FT.CURSOR|GC",
+};
+
+static int FlexUnsupportedCommandHandler(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  REDISMODULE_NOT_USED(argc);
+  const char *command = RedisModule_StringPtrLen(argv[0], NULL);
+  return RedisModule_ReplyWithErrorFormat(ctx, "%s is not supported in Redis Flex", command);
+}
+
+RedisModuleCmdFunc DiskModule_GateCommand(const char *name, RedisModuleCmdFunc handler) {
+  if (!SearchDisk_IsEnabledForValidation()) {
+    return handler;
+  }
+  for (size_t i = 0; i < sizeof(kFlexUnsupportedCommands) / sizeof(kFlexUnsupportedCommands[0]); i++) {
+    if (!strcmp(name, kFlexUnsupportedCommands[i])) {
+      return &FlexUnsupportedCommandHandler;
+    }
+  }
+  return handler;
+}
 
 bool DiskModule_CheckLoad(RedisModuleCtx *ctx) {
   // Disk-based indexes cannot be enabled after server startup

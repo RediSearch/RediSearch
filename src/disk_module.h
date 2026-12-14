@@ -40,6 +40,15 @@ void DiskModule_BeforeCleanup(void);
  */
 bool DiskModule_RejectUnsupportedDrop(RedisModuleCtx *ctx, bool dropCommand, bool ddArg);
 
+/**
+ * Flex does not support some commands. Returns the handler to register for command `name` (a
+ * command or a "COMMAND|SUBCOMMAND" full name): `handler` itself, or, when the command is one Flex
+ * does not support and Flex is enabled, a handler that replies "<command> is not supported in
+ * Redis Flex". The set of unsupported commands lives here, so a change in what Flex supports does
+ * not touch module.c. Call once, while registering the command.
+ */
+RedisModuleCmdFunc DiskModule_GateCommand(const char *name, RedisModuleCmdFunc handler);
+
 // Close a dropped index's disk side on the main thread and mark it for deletion. No-op for an
 // index with no disk side.
 void DiskModule_DropIndex(RedisModuleCtx *ctx, IndexSpec *sp);
