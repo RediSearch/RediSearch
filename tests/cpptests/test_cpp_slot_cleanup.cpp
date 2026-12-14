@@ -500,7 +500,7 @@ class BufferedDiskQuery {
 
  public:
   BufferedDiskQuery(RedisModuleCtx *ctx, IndexSpec *spec, RedisSearchDiskQueryView *view,
-                    bool profiled = false)
+                    bool profiled = false, bool countOnly = false)
       : result(SearchResult_New()) {
     sctx.redisCtx = ctx;
     sctx.spec = spec;
@@ -508,7 +508,7 @@ class BufferedDiskQuery {
     processing.isProfile = profiled;
     processor = RPQueryIterator_New(&iterator.base, nullptr, 0, &sctx, profiled, false, false);
     QITR_PushRP(&processing, processor);
-    RPQueryIterator_ConfigureAsyncIO(processor);
+    RPQueryIterator_ConfigureAsyncIO(processor, countOnly);
   }
 
   void mergeHybrid() {
@@ -540,6 +540,10 @@ class BufferedDiskQuery {
     std::pair<uint64_t, uint64_t> counts;
     RPQueryIterator_GetCandidateCounts(processor, &counts.first, &counts.second);
     return counts;
+  }
+
+  size_t totalResults() const {
+    return processing.totalResults;
   }
 
   uint32_t skipped() const {
@@ -694,6 +698,46 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
 };
 
 }  // namespace
+
+TEST_F(DiskSlotVisibilityTest, SynchronousCountUsesCacheAndFallsBackOnMiss) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  firstDiskDocDeleted = true;
+  api.docTable.getCachedVisibility =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool *visible) {
+        EXPECT_NE(id, 1);
+        *visible = id == 3;
+        return id <= 3;
+      };
+  std::vector<t_docId> diskReads;
+  onDiskMetadataRead = [&](IndexSpec *, t_docId id) { diskReads.push_back(id); };
+
+  BufferedDiskQuery query(ctx, spec, nullptr, true, true);
+  EXPECT_EQ(query.remaining(), (std::vector<t_docId>{3, 4, 5, 6}));
+  EXPECT_EQ(diskReads, (std::vector<t_docId>{4, 5, 6}));
+  EXPECT_EQ(query.totalResults(), 4);
+  EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
+}
+
+TEST_F(DiskSlotAsyncVisibilityTest, CachedCountsDeliverPendingReadsExactlyOnce) {
+  spec->flags = static_cast<IndexFlags>(spec->flags | Index_DiskDocTableRamSlim);
+  pool.deletedIds = {1};
+  api.docTable.getCachedVisibility =
+      [](RedisSearchDiskIndexSpec *, RedisSearchDiskQueryView *, t_docId id,
+         const t_expirationTimePoint *, bool *visible) {
+        EXPECT_NE(id, 1);
+        *visible = id == 4 || id == 5;
+        return id == 3 || *visible;
+      };
+
+  BufferedDiskQuery query(ctx, spec, view(), true, true);
+  auto ids = query.remaining();
+  std::sort(ids.begin(), ids.end());
+  EXPECT_EQ(ids, (std::vector<t_docId>{2, 4, 5, 6}));
+  EXPECT_EQ(pool.adds, 2);
+  EXPECT_EQ(query.totalResults(), 4);
+  EXPECT_EQ(query.candidateCounts(), (std::pair<uint64_t, uint64_t>{1, 5}));
+}
 
 TEST_F(DiskSlotAsyncVisibilityTest, DeliveredMetadataSurvivesTrimBeforeConsumption) {
   {
