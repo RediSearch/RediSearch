@@ -8,7 +8,7 @@
  */
 #pragma once
 
-// Split out of spec.h so headers spec.h itself includes (e.g. search_disk_api.h)
+// Split out of spec.h so headers spec.h itself includes (e.g. search_disk_types.h)
 // can name the type.
 typedef enum {
   Index_StoreTermOffsets = 0x01,

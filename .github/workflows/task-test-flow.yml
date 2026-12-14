@@ -28,7 +28,7 @@ on:
       redis-ref:
         description: 'Redis git ref to use (e.g. "7.2.3", "unstable", or a commit sha)'
         type: string
-        default: '559d143b4e0409c452f7d229ba420954b6b647a2'
+        default: '8.12.1'
       test-config:
         description: 'Test configuration environment variable (e.g. "CONFIG=tls" or "QUICK=1")'
         required: true
@@ -452,6 +452,8 @@ jobs:
           # RLTest writes failed test ids here (relative -> runtests.sh resolves
           # under $ROOT); consumed by the flaky-record + focused-log steps below.
           FAILEDFILE: .failed_standalone.txt
+          # The pinned Redis exports the memory API; fail if it ever stops doing so.
+          REQUIRE_MEMORY_API: 1
           REJSON: ${{ env.REJSON }}
           REJSON_BRANCH: ${{ inputs.rejson-branch }}
           # rejson.so came from the RedisJSON build job's artifact. Pointing
