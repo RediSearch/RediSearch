@@ -113,14 +113,14 @@ Every `unsafe fn` needs a documented `# Safety` section listing **all** caller p
 Preconditions most often missing:
 - Locks the body relies on: the spec read lock, the GIL.
 - Concurrent C access: which fields C or the main thread may write while Rust holds the
-  pointer (name each one, e.g. both the stop flag and `stopReason`).
+  pointer (name each one, e.g. both `blockedClientTimedOut` and `memory.stopped`).
 - Callbacks: the function pointer is non-null and its `ctx` is valid for it.
 - Retained pointers: what the callee keeps and dereferences later must stay valid at a stable
   address until drop, and wrappers that forward it must forward the requirement.
 - Union access: the tag or field type that selects the member (`FieldSpecType::Tag` before
   `tagOpts`).
 
-A contract that delegates ("same as [`own_key_ref`]") says whether it means all of the
+A contract that delegates ("same as [`key_mut_ref`]") says whether it means all of the
 callee's preconditions and recaps them, so a call site can discharge them by number. A claim
 that some FFI state is "always set" is either a precondition or asserted.
 
