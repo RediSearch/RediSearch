@@ -13,9 +13,11 @@ editing, which is why agents keep getting them wrong.
 1. **Snapshot `RSGlobalConfig` into the request on the main thread; never re-read it during
    parse or execution.** Coordinator parsing can run on a background thread, and `CONFIG SET`
    writes the globals on the main thread. (PRs 10553, 10961, 12354, 12501, 12100, 10877)
-2. **In Rust, read global config once at the FFI entry point and pass it down.** Query
-   evaluation and iterator constructors must not reference `RSGlobalConfig`.
-   (PRs 10241, 10376)
+2. **In Rust, take config from the caller's snapshot and pass it down.** An FFI entry point
+   can run on a worker thread, where even one read of `RSGlobalConfig` races with
+   `CONFIG SET`. Snapshot it on the main thread, as rule 1 does, and pass the snapshot
+   through FFI. Query evaluation and iterator constructors must not reference
+   `RSGlobalConfig`. (PRs 10241, 10376)
 3. **A flag written atomically must be read atomically.** Declare it `_Atomic`. Every
    non-relaxed memory order needs a stated pairing. (PRs 10870, 12388)
 4. **State shared across threads goes under its lock or through atomics.** Plain fields such as
