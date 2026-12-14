@@ -205,8 +205,7 @@ impl DocIdMinHeap {
 
             let right = left + 1;
 
-            // Find the smaller child. Which of the two is smaller is a coin flip, so pick it with
-            // arithmetic rather than a branch the predictor cannot learn.
+            // Find the smaller child.
             let smallest = if right < len {
                 // SAFETY: `right < len` is checked by the enclosing `if`.
                 let right_val = unsafe { self.data.get_unchecked(right).doc_id };
