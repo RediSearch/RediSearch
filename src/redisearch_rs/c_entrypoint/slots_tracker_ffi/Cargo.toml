@@ -17,3 +17,6 @@ workspace = true
 cheadergen.workspace = true
 slots_tracker.workspace = true
 workspace_hack.workspace = true
+
+[dev-dependencies]
+redis_mock.workspace = true

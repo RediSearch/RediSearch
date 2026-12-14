@@ -3246,6 +3246,7 @@ name = "slots_tracker_ffi"
 version = "0.0.1"
 dependencies = [
  "cheadergen",
+ "redis_mock",
  "slots_tracker",
  "workspace_hack",
 ]

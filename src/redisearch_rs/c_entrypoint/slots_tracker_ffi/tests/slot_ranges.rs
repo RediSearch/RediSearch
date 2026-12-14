@@ -7,12 +7,15 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
+use redis_mock::allocator::free_shim;
 use slots_tracker::{SlotRange, SlotRangeArray};
 use slots_tracker_ffi::{
     SlotRangeArray_Clone, SlotRangeArray_ContainsSlot, SlotRangeArray_SizeOf,
     SlotRangesArray_Deserialize, SlotRangesArray_Serialize,
 };
 use std::ptr;
+
+redis_mock::mock_or_stub_missing_redis_c_symbols!();
 
 #[test]
 fn returned_ranges_outlive_their_source() {
@@ -37,15 +40,14 @@ fn returned_ranges_outlive_their_source() {
         let serialized = unsafe { SlotRangesArray_Serialize(source_pointer) };
         (cloned, serialized)
     };
-    // SAFETY: Clone transfers a Box of two initialized native words with exclusive ownership.
-    let cloned = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(cloned.cast::<u32>(), 2)) };
-    // SAFETY: Serialize transfers a Box of exactly eight bytes; it has no other owner.
-    let serialized =
-        unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(serialized.cast::<u8>(), 8)) };
-    assert_eq!(&*serialized, &expected);
+    // SAFETY: Serialize transfers an owned buffer of exactly eight initialized bytes.
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(serialized.cast::<u8>(), 8) },
+        &expected
+    );
     assert_eq!(SlotRangeArray_SizeOf(1), expected.len());
-    // SAFETY: 1, 2. `cloned` owns an initialized aligned header and one immutable trailing range.
-    assert!(unsafe { SlotRangeArray_ContainsSlot(cloned.as_ptr().cast(), 0x5678) });
+    // SAFETY: 1, 2. `cloned` points to an initialized aligned header and one immutable trailing range.
+    assert!(unsafe { SlotRangeArray_ContainsSlot(cloned, 0x5678) });
 
     let decoded = {
         #[repr(align(4))]
@@ -55,9 +57,16 @@ fn returned_ranges_outlive_their_source() {
         // SAFETY: 1. The offset slice is initialized and immutable for this call; byte alignment suffices.
         unsafe { SlotRangesArray_Deserialize(source.0[1..].as_ptr().cast(), 8) }
     };
-    // SAFETY: Deserialize transfers a Box of two initialized native words with exclusive ownership.
-    let decoded = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(decoded.cast::<u32>(), 2)) };
-    assert_eq!(decoded, cloned);
+    assert_eq!(
+        // SAFETY: Deserialize transfers an owned buffer of two initialized native words.
+        unsafe { std::slice::from_raw_parts(decoded.cast::<u32>(), 2) },
+        // SAFETY: Clone transfers an owned buffer of two initialized native words.
+        unsafe { std::slice::from_raw_parts(cloned.cast::<u32>(), 2) }
+    );
+    for pointer in [cloned.cast(), serialized.cast(), decoded.cast()] {
+        // SAFETY: Each result transfers a distinct live allocation from MockAllocator to C.
+        unsafe { free_shim(pointer) };
+    }
 }
 
 #[test]
