@@ -2547,12 +2547,12 @@ void IndexSpec_Free(IndexSpec *spec) {
   }
 
   // A full sync on a replica can replace the files immediately after detaching the index.
-  if (spec->closeDiskInline || !RSGlobalConfig.freeResourcesThread) {
-    IndexSpec_FreeUnlinkedData(spec);
-  } else {
-    redisearch_thpool_add_work(cleanPool, (redisearch_thpool_proc)IndexSpec_FreeUnlinkedDataBg,
-                               spec, THPOOL_PRIORITY_HIGH);
+  if (!spec->closeDiskInline && RSGlobalConfig.freeResourcesThread &&
+      CleanPool_AddWork(IndexSpec_FreeUnlinkedDataBg, spec) == 0) {
+    return;
   }
+  // The background callback can take the GIL to prune metadata. This thread may already hold it.
+  IndexSpec_FreeUnlinkedData(spec);
 }
 
 //---------------------------------------------------------------------------------------------
