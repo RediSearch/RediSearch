@@ -328,8 +328,11 @@ def test_restore_rejects_field_strings_without_terminating_nul(env: Env):
         env.assertTrue(env.isUp(), message=case)
     env.expect('FT._LIST').equal([])
 
-    # The unmodified payload restores, so the rejections above come from the field strings.
-    env.expect('RESTORE', 'good', 0, _dump_payload(conn, 'ft_index0', dump, encver)).ok()
+    # The unmodified payload restores, so the rejections above come from the field strings. A plain
+    # RESTORE of a valid payload would store the index as a key that is never freed.
+    env.cmd('DEBUG', 'MARK-INTERNAL-CLIENT')
+    env.expect('_FT._RESTOREIFNX', 'SCHEMA', encode, dump).ok()
+    env.expect('FT._LIST').equal(['idx'])
 
 @skip(cluster=True)
 def test_forward_index_reuse_after_large_document(env: Env):
