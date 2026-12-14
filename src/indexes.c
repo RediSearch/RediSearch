@@ -453,7 +453,7 @@ static uint64_t requiredCaps(void) {
   uint64_t caps = 0;
   dictIterator *iter = dictGetIterator(specDict_g);
   dictEntry *entry = NULL;
-  while ((entry = dictNext(iter))) {
+  while (caps != REQCAPS_KNOWN && (entry = dictNext(iter))) {
     const IndexSpec *sp = StrongRef_Get(dictGetRef(entry));
     for (uint16_t i = 0; i < sp->numFields; ++i) {
       if (fieldIsMultiVector(&sp->fields[i])) {

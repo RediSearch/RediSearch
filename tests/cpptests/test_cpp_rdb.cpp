@@ -2243,7 +2243,7 @@ constexpr bool kFlat = true;
 // Only a JSON path yields a multi-value vector, so flip the flag on a HASH spec.
 class ScopedVectorSpec {
  public:
-  explicit ScopedVectorSpec(bool multi, bool flat = false);
+  explicit ScopedVectorSpec(bool multi, bool flat = false, const char *name = "reqcaps_idx");
   ~ScopedVectorSpec();
   ScopedVectorSpec(const ScopedVectorSpec &) = delete;
   ScopedVectorSpec &operator=(const ScopedVectorSpec &) = delete;
@@ -2252,13 +2252,13 @@ class ScopedVectorSpec {
   StrongRef ref;
 };
 
-ScopedVectorSpec::ScopedVectorSpec(bool multi, bool flat) {
+ScopedVectorSpec::ScopedVectorSpec(bool multi, bool flat, const char *name) {
   const char *algo = flat ? "FLAT" : "HNSW";
   std::array args = {"ON",   "HASH",    "SCHEMA", "vec", "VECTOR",          algo, "6",
                      "TYPE", "FLOAT32", "DIM",    "4",   "DISTANCE_METRIC", "L2",
                      "t",    "TEXT"};
   QueryError err = QueryError_Default();
-  ref = IndexSpec_ParseC(nullptr, "reqcaps_idx", args.data(), args.size(), &err);
+  ref = IndexSpec_ParseC(nullptr, name, args.data(), args.size(), &err);
   if (QueryError_HasError(&err)) {
     ADD_FAILURE() << QueryError_GetUserError(&err);
     QueryError_ClearError(&err);
@@ -2326,6 +2326,15 @@ TEST_F(RdbMockTest, ReqCapsWrittenForFlexMultiVectorAndAccepted) {
   EXPECT_EQ(REDISMODULE_OK,
             Indexes_ReqCapsAuxLoad(io.get(), REQCAPS_ENCVER, REDISMODULE_AUX_BEFORE_RDB));
   EXPECT_EQ(0, RMCK_IsIOError(io.get()));
+}
+
+TEST_F(RdbMockTest, ReqCapsWrittenOnceForSeveralFlexMultiVectorIndexes) {
+  ScopedVectorSpec first(kMulti, !kFlat, "reqcaps_idx1");
+  ScopedVectorSpec second(kMulti, !kFlat, "reqcaps_idx2");
+  const IoPtr io = SaveReqCaps(true);
+  ASSERT_EQ(io->buffer.size(), sizeof(uint64_t));
+
+  EXPECT_EQ(RMCK_LoadUnsigned(io.get()), REQCAP_DISK_MULTI_VECTOR);
 }
 
 TEST_F(RdbMockTest, ReqCapsRegisterFailsOnDuplicateType) {
