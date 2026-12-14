@@ -33,6 +33,7 @@ extern "C" {
 #include "forward_index.h"
 #include "indexer.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "vector_index.h"
 #include "geometry_index.h"
 #include "info/global_stats.h"
