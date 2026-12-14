@@ -1550,6 +1550,9 @@ static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self, DepleterSyn
     array_append(self->results, r);
     r = rm_calloc(1, sizeof(*r));
   }
+  // A non-OK upstream may still have written to `r` (e.g. a Counter fills and
+  // clears it, which keeps the row's capacity), so destroy rather than just free.
+  SearchResult_Destroy(r);
   rm_free(r);
 
   // Save the last return code from the upstream.
