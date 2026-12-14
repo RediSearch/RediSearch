@@ -1014,6 +1014,7 @@ TYPED_TEST(HNSWTest, hnsw_override) {
     auto verify_res = [&](size_t id, double score, size_t index) {
         ASSERT_TRUE(id == n - 1 - index);
     };
+    ASSERT_NO_FATAL_FAILURE(assertReachableLabels(index));
     runTopKSearchTest(index, query, 300, verify_res);
 
     VecSimIndex_Free(index);

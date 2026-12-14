@@ -570,6 +570,10 @@ void INT8Test::test_override(params_t params) {
         float exp_score = 4 * diff * diff;
         ASSERT_EQ(score, exp_score) << "id: " << id << " score: " << score;
     };
+    // The tiered fixture still holds its vectors in the flat buffer.
+    if (!index->basicInfo().isTiered && index->basicInfo().algo == VecSimAlgo_HNSWLIB) {
+        ASSERT_NO_FATAL_FAILURE(assertReachableLabels(index));
+    }
     runTopKSearchTest(index, query, 300, verify_res);
 }
 

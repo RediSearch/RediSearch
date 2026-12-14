@@ -70,7 +70,7 @@
 #include "rqe_core.h"
 #include "rules.h"
 #include "search_ctx.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_options.h"
 #include "slot_ranges.h"
 #include "spec.h"

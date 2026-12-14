@@ -233,6 +233,23 @@ const RSAggregateResult *IndexResult_AggregateRefUnchecked(const RSIndexResult *
 void IndexResult_AggregateReset(RSIndexResult *result);
 
 /**
+ * Fill the `num_terms` entries of `terms` with the query terms under `result` that a `$as` clause
+ * marked, each at its yield request index, leaving non-null entries alone. See
+ * [`RSIndexResult::collect_loaded_terms`].
+ *
+ * # Safety
+ *
+ * The following invariants must be upheld when calling this function:
+ * - `result` must point to a valid `RSIndexResult` and cannot be NULL.
+ * - `terms` must point to `num_terms` initialised, writable pointers, each NULL or pointing to a
+ *   valid `RSQueryTerm`, that nothing else reads or writes during the call and that do not
+ *   overlap any storage `result` reaches; it may be NULL only when `num_terms` is 0.
+ * - The terms written into `terms` are borrowed from `result`'s records, so they must not be
+ *   used after those records are freed or overwritten.
+ */
+void IndexResult_CollectLoadedTerms(const RSIndexResult *result, const struct RSQueryTerm * *terms, size_t num_terms);
+
+/**
  * Create a deep copy of the results that is totally thread safe. This is very slow so use it with
  * caution.
  *

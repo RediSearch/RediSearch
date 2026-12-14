@@ -402,4 +402,11 @@ typedef struct YieldRequest {
    * with the `HIDDEN` flag).
    */
   bool isInternal;
+  /**
+   * For the request of a TAG clause that loads its matched tag (`$as`),
+   * the number of tag readers the clause tried to open: each reader's term
+   * carries its index below this count, and the pipeline sizes the clause's
+   * value cache by it. `0` for every other request.
+   */
+  uint32_t numTagReaders;
 } YieldRequest;
