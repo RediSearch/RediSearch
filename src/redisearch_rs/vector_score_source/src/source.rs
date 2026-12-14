@@ -883,6 +883,16 @@ mod tests {
         );
     }
 
+    /// A RAM index has no disk rerank setting, for either algorithm.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn ram_indexes_have_no_disk_rerank() {
+        for index in [TestIndex::flat(4, 1), TestIndex::hnsw(4, 1)] {
+            let source = flat_source(&index, 1, 4);
+            assert_eq!(source.index.disk_rerank(&source.query_params), None);
+        }
+    }
+
     /// A pinned `BATCH_SIZE` overrides the dynamic estimate: every batch
     /// requests exactly that size (up to the index size), whatever the child estimate does, and the
     /// profile metrics report it at the first iteration.

@@ -32,7 +32,7 @@
 #include "query_types.h"
 #include "result_processor.h"
 #include "rmutil/rm_assert.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "util/config_macros.h"
 #include "util/dict/dict.h"
 #include "util/references.h"

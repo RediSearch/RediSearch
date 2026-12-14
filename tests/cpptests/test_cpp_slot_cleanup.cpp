@@ -25,6 +25,7 @@ extern "C" {
 #include "vector_index.h"
 #include "redis_index.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "result_processor.h"
 #include "search_result_ffi.h"
 #include "query_request.h"

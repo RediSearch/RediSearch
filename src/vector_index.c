@@ -141,14 +141,18 @@ VecSimIndex *openVectorIndex(RedisModuleCtx *ctx, FieldSpec *fieldSpec, bool cre
   if (!fieldSpec->vectorOpts.vecSimIndex && create_if_missing) {
     if (fieldSpec->vectorOpts.diskCtx.storage) {
       VecSimParams diskIndexParams = fieldSpec->vectorOpts.vecSimParams;
-      TieredIndexParams *tieredParams = &diskIndexParams.algoParams.tieredParams;
-      // FieldSpec keeps RAM-shaped tiered parameters for persistence; the disk member differs.
-      size_t trainingThreshold =
-          tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize;
-      VecSimQuantType quantType = tieredParams->primaryIndexParams->algoParams.hnswParams.quantType;
-      tieredParams->specificParams.tieredHnswDiskParams.QuantNormalizationSetSize =
-          (quantType == VecSimQuant_SQ8 || VecSim_IsTurboQuant(quantType)) ? trainingThreshold : 0;
-      // Disk path - create disk-based HNSW index
+      if (diskIndexParams.algo == VecSimAlgo_TIERED) {
+        TieredIndexParams *tieredParams = &diskIndexParams.algoParams.tieredParams;
+        // FieldSpec keeps RAM-shaped tiered parameters for persistence; the disk member differs.
+        size_t trainingThreshold =
+            tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize;
+        const VecSimQuantType quantType =
+            tieredParams->primaryIndexParams->algoParams.hnswParams.quantType;
+        tieredParams->specificParams.tieredHnswDiskParams.QuantNormalizationSetSize =
+            (quantType == VecSimQuant_SQ8 || VecSim_IsTurboQuant(quantType)) ? trainingThreshold
+                                                                             : 0;
+      }
+      // Disk path - create a disk-based FLAT or HNSW index
       VecSimParamsDisk diskParams = {
           .indexParams = &diskIndexParams,
           .diskContext = &fieldSpec->vectorOpts.diskCtx,
@@ -249,6 +253,7 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
       // On disk (Flex) HNSW, query-time RERANK is an override only. When the query omits
       // it, fall back to the index's create-time RERANK default
       if (fieldSpec->vectorOpts.diskCtx.indexName != NULL &&
+          fieldSpec->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
           qParams.hnswDiskRuntimeParams.shouldRerank == VecSimBool_UNSET) {
         qParams.hnswDiskRuntimeParams.shouldRerank =
             fieldSpec->vectorOpts.diskCtx.rerank ? VecSimBool_TRUE : VecSimBool_FALSE;

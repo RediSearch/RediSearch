@@ -37,6 +37,7 @@ extern "C" {
 #include "triemap_ffi.h"
 #include "tag_index.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "stopwords.h"
 #include "doc_table.h"
 #include "sorting_vector_ffi.h"
