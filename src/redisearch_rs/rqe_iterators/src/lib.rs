@@ -29,13 +29,14 @@ use thiserror::Error;
 use ::inverted_index::{FieldMask, NumericFilter};
 use index_result::{RSIndexResult, RawIndexResult};
 pub use query_error::QueryError;
-use query_term::RSQueryTerm;
+use query_term::{RSQueryTerm, YieldTarget};
 
 pub mod boxed;
 pub mod c2rust;
 mod composite;
 pub mod config;
 pub mod deferred;
+pub mod disk_numeric_ranges;
 pub mod empty;
 pub mod expiration_checker;
 pub mod geo_shape;
@@ -57,6 +58,7 @@ pub mod optional_reducer;
 pub mod profile;
 pub mod profile_print;
 pub mod resume_outcome;
+pub mod score_batch;
 pub mod score_bound;
 pub mod union;
 mod union_flat;
@@ -445,12 +447,19 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over documents matching one tag value at the given field index.
     ///
+    /// `yield_target` follows the contract of `yieldRequestIdx` / `yieldTagTermValueIdx` on
+    /// `IndexDiskAPI`'s `newTagIterator` (`search_disk_api.h`): with one, every hit is a term
+    /// record carrying a query term built from `token` with it, by
+    /// [`RSQueryTerm::new_bytes_with_yield_target`].
+    ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
+    #[expect(clippy::too_many_arguments)]
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         token: &ffi::RSToken,
+        yield_target: Option<YieldTarget>,
         field_index: FieldIndex,
         weight: f64,
         num_docs: usize,
@@ -493,4 +502,26 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         field_index: ffi::t_fieldIndex,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
+
+    /// Value-ordered access to the numeric index at the given field index,
+    /// restricted to `filter`, for the numeric top-k optimizer.
+    ///
+    /// Called under the spec read lock, like the other iterator constructors;
+    /// see [`DiskNumericRanges`](disk_numeric_ranges::DiskNumericRanges) for
+    /// what the provider must capture before the lock is released.
+    ///
+    /// The default reports the optimizer as unsupported, which fails the query
+    /// rather than silently scanning the whole field.
+    fn numeric_ranges_on_disk<'index>(
+        &self,
+        _index: &'index mut ffi::RedisSearchDiskIndexSpec,
+        _field_index: FieldIndex,
+        _filter: &::inverted_index::NumericFilter,
+        _view: NonNull<ffi::RedisSearchDiskQueryView>,
+    ) -> Result<
+        Box<dyn disk_numeric_ranges::DiskNumericRanges<'index> + 'index>,
+        Box<dyn std::error::Error>,
+    > {
+        Err("the numeric top-k optimizer is not supported on disk".into())
+    }
 }

@@ -63,7 +63,19 @@ const p: Plan<PortPlan> = {
 };
 const vcs = {
   readFileAt: async (_: string, path: string) =>
-    path === 'geo.h' ? 'void Geo_Free(void);' : 'TEST_F(GeoTest, units) { radius(); }',
+    path === 'geo.h'
+      ? 'void Geo_Free(void);'
+      : path === 'offsets.c'
+        ? `int Offsets_Next(void);
+int Acl_Check(int user);
+static int step(void) { return 1; }
+int Offsets_Next(void) {
+  if (Acl_Check(step())) {
+    return 1;
+  }
+  return 0;
+}`
+        : 'TEST_F(GeoTest, units) { radius(); }',
   listFiles: async () => [],
 } as unknown as Vcs;
 /** The fake plan's stages are `a`, writing the Rust in `a/`, then `b`, the swap in `b/`. */
@@ -98,6 +110,35 @@ test('every declared function needs a replacement or an explicit retirement reas
     'symbols leaves out Geo_Free',
     'symbols names undeclared Unknown',
   ]);
+});
+
+test('a module declared by a shared header lists its sources, whose external functions it maps', async () => {
+  const next = { c: 'Offsets_Next', rust: 'offsets::next' };
+  const module = (module: unknown, symbols: PortPlan['symbols'] = [next]) =>
+    check({ ...p, module, symbols } as Plan<PortPlan>).then((e) =>
+      e.filter((e) => /^(module|symbols)/.test(e)),
+    );
+  assert.deepEqual(await module(['offsets.c']), []);
+  // Static helpers and functions only declared, which another module defines, are not its own.
+  for (const c of ['step', 'Acl_Check'])
+    assert.deepEqual(await module(['offsets.c'], [next, { c, rust: 'offsets::other' }]), [
+      `symbols names undeclared ${c}`,
+    ]);
+  // Its own header, when it has one, declares the module's functions.
+  assert.deepEqual(await module(['offsets.c', 'geo.h'], [retired]), []);
+  for (const invalid of [
+    [],
+    ['geo.h'],
+    ['offsets.c', ''],
+    ['offsets.c', 3],
+    { sources: ['offsets.c'], headers: [] },
+    undefined,
+  ])
+    assert.deepEqual(
+      await module(invalid),
+      ['module needs the C files being ported: its sources and any headers of its own'],
+      JSON.stringify(invalid),
+    );
 });
 
 test('contract behavior is tested in the pure crate the Rust stage writes, unless only the ABI shows it', async () => {

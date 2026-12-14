@@ -16,6 +16,7 @@ extern "C" {
 #include "info/field_spec_info.h"
 #include "search_disk.h"
 #include "tag_index.h"
+#include "search_disk_api.h"
 extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
@@ -323,7 +324,7 @@ TEST_F(InfoSectionsTest, ProductionCreateAndDropPublishCachedUsage) {
   RSGlobalConfig.gcConfigParams.enableGC = false;
   static uint64_t total;
   total = 0;
-  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t) { return true; };
+  api.basic.updateMemoryLimit = [](RedisSearchDisk *, size_t, size_t) { return true; };
   api.basic.reserveOpenFiles = [](RedisSearchDisk *) { return true; };
   api.basic.releaseOpenFiles = [](RedisSearchDisk *) {};
   api.basic.openIndexSpec = [](RedisModuleCtx *, RedisSearchDisk *, const HiddenString *,

@@ -32,7 +32,7 @@
 #include "extension.h"
 #include "hiredis/sds.h"
 #include "tag_index.h"
-#include "numeric_filter.h"
+#include "numeric_filter_ffi.h"
 #include "util/strconv.h"
 #include "rmutil/rm_assert.h"
 #include "query_internal.h"
@@ -1100,6 +1100,9 @@ static sds QueryNode_DumpSds(sds s, const IndexSpec *spec, const QueryNode *qs, 
       }
       s = doPad(s, depth);
       s = sdscat(s, "}");
+      if (IndexLoading_NodeLoads(qs)) {
+        s = sdscatprintf(s, " => {$as: %s}", qs->opts.distField);
+      }
       break;
     }
     case QN_GEO: {

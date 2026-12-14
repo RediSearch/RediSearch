@@ -66,7 +66,7 @@
 #include "rmutil/rm_assert.h"
 #include "rs_wall_clock.h"
 #include "rules.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_options.h"
 #include "search_result.h"
 #include "search_result_rs.h"
@@ -690,6 +690,20 @@ static void prepareSendChunkReply_Resp2(AREQ *req, RedisModule_Reply *reply,
       QITR_ReportedTotal(qctx));
 }
 
+// A shard's FT.HYBRID counts a memory stop once per subquery: in the reply that hands out its
+// cursors, or, when the stop first happens while a cursor is read, in that read. Later reads of the
+// cursor report the same stop again.
+static inline bool shouldCountOomWarning(AREQ *req) {
+  if (!IsInternal(req) || !(IsHybridSearchSubquery(req) || IsHybridVectorSubquery(req))) {
+    return true;
+  }
+  if (req->stateflags & QEXEC_S_OOM_WARNING_COUNTED) {
+    return false;
+  }
+  req->stateflags |= QEXEC_S_OOM_WARNING_COUNTED;
+  return true;
+}
+
 /**
  * Tracks warnings in global statistics and profile context.
  */
@@ -705,7 +719,9 @@ static void trackWarnings_Resp2(AREQ *req, QueryProcessingCtx *qctx, int rc) {
     ProfileWarnings_Add(&req->profileCtx.warnings, PROFILE_WARNING_TYPE_TIMEOUT);
   }
   if (QueryError_HasQueryOOMWarning(qctx->err)) {
-    QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    if (shouldCountOomWarning(req)) {
+      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    }
     ProfileWarnings_Add(&req->profileCtx.warnings, PROFILE_WARNING_TYPE_QUERY_OOM);
   }
   if (QueryError_HasReachedMaxPrefixExpansionsWarning(qctx->err)) {
@@ -914,7 +930,9 @@ static void _replyWarnings(AREQ *req, RedisModule_Reply *reply, int rc) {
     ProfileWarnings_Add(&profileCtx->warnings, PROFILE_WARNING_TYPE_BG_SCAN_OOM);
   }
   if (QueryError_HasQueryOOMWarning(qctx->err)) {
-    QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    if (shouldCountOomWarning(req)) {
+      QueryWarningsGlobalStats_UpdateWarning(QUERY_WARNING_CODE_OUT_OF_MEMORY_COORD, 1, !IsInternal(req));
+    }
     // A shard stopped for OOM reports the shard wording, which the coordinator recognizes.
     RedisModule_Reply_SimpleString(reply, IsInternal(req) ? QUERY_WOOM_SHARD : QUERY_WOOM_COORD);
     ProfileWarnings_Add(&profileCtx->warnings, PROFILE_WARNING_TYPE_QUERY_OOM);
@@ -1519,9 +1537,6 @@ static int prepareExecutionPlan(AREQ *req, QueryError *status) {
 
   // check possible optimization after creation of QueryIterator tree
   if (IsOptimized(req)) {
-    // The numeric top-k and the trimmed numeric union read the in-memory DocTable and
-    // NumericRangeTree. AREQ_Compile rejects the queries that would set QEXEC_OPTIMIZE
-    // on disk specs (DIALECT 4 and WITHOUTCOUNT), so the spec is in memory here.
     if (!QueryIteratorTree_Optimize(req->iteratorTree, req->optimizer, ast->root, sctx, status)) {
       return REDISMODULE_ERR;
     }
@@ -1968,6 +1983,27 @@ static bool searchSortbyNeedsLoader(AREQ *r, const IndexSpec *spec) {
   return false;
 }
 
+// Whether `qn` or any node below it searches a FLAT vector field. The caller has established that the
+// index is a disk index, where a FLAT field is always a disk FLAT field.
+static bool queryHasFlatVectorNode(const QueryNode *qn, const IndexSpec *spec) {
+  if (!qn) {
+    return false;
+  }
+  if (qn->type == QN_VECTOR) {
+    const t_fieldIndex ix = qn->vn.vq->fieldIndex;
+    if (ix != RS_INVALID_FIELD_INDEX && ix < spec->numFields &&
+        spec->fields[ix].vectorOpts.vecSimParams.algo == VecSimAlgo_BF) {
+      return true;
+    }
+  }
+  for (size_t i = 0; i < QueryNode_NumChildren(qn); i++) {
+    if (queryHasFlatVectorNode(qn->children[i], spec)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Reject disk (flex) requests whose pipeline would carry the async loader when
  * execution is about to happen inline on the main thread: the loader blocks on
@@ -2009,6 +2045,35 @@ static int rejectDiskLoaderInlineExecution(AREQ *r, const RedisSearchCtx *sctx,
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
+}
+
+/**
+ * Reject a request that searches a disk FLAT vector field (KNN, RANGE or hybrid, with or without
+ * NOCONTENT) when execution is about to happen inline on the main thread: FLAT scans every
+ * vector, which is a device read the main thread must not wait on, and a hybrid query repeats the
+ * scan.
+ *
+ * Keyed on validation mode, not on `diskSpec`, so simulated Flex (which has no disk spec but
+ * mirrors Flex's admission rules) rejects the same requests as Flex.
+ *
+ * Returns REDISMODULE_ERR with `status` set (thread-local spec cleared) when the request must be
+ * rejected, REDISMODULE_OK otherwise.
+ */
+static int rejectDiskFlatInlineExecution(AREQ *r, const RedisSearchCtx *sctx, QueryError *status) {
+  if (!sctx->spec || !SearchDisk_IsEnabledForValidation() ||
+      !queryHasFlatVectorNode(r->ast.root, sctx->spec)) {
+    return REDISMODULE_OK;
+  }
+  QueryError_SetError(status, QUERY_ERROR_CODE_FLEX_UNSUPPORTED_ARGUMENT,
+                      IsAggregate(r)
+                          ? "FT.AGGREGATE on a disk FLAT vector field in a context that cannot "
+                            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: "
+                            "disk FLAT vector queries need worker execution"
+                          : "FT.SEARCH on a disk FLAT vector field in a context that cannot "
+                            "block (MULTI/EXEC or Lua scripts) is not supported in Redis Flex: "
+                            "disk FLAT vector queries need worker execution");
+  CurrentThread_ClearIndexSpec();
+  return REDISMODULE_ERR;
 }
 
 static int buildPipelineAndExecute(AREQ *r, RedisModuleCtx *ctx, QueryError *status) {
@@ -2065,7 +2130,8 @@ static int buildPipelineAndExecute(AREQ *r, RedisModuleCtx *ctx, QueryError *sta
     // be blocked (MULTI/EXEC, Lua). Flex enforces WORKERS > 0, so a disk
     // request reaching this inline branch is always a non-blockable client —
     // which still happens: any FT.AGGREGATE inside MULTI/EXEC lands here.
-    if (rejectDiskLoaderInlineExecution(r, sctx, status) != REDISMODULE_OK) {
+    if (rejectDiskLoaderInlineExecution(r, sctx, status) != REDISMODULE_OK ||
+        rejectDiskFlatInlineExecution(r, sctx, status) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
 

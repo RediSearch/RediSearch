@@ -18,6 +18,7 @@
 
 #include "aggregate/aggregate.h"
 #include "types_ffi.h"
+#include "query_term_ffi.h"
 #include "value_ffi.h"
 #include "result_processor.h"
 #include "extension.h"
@@ -57,7 +58,7 @@
 #include "rmalloc.h"
 #include "rqe_core.h"
 #include "score_explain.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_result_rs.h"
 #include "shard_window_ratio.h"
 #include "slot_ranges.h"
@@ -907,12 +908,61 @@ ResultProcessor *RPScorer_New(const ExtScoringFunctionCtx *funcs,
  *  Yielded Values Loader Result Processor
  *
  * It takes results from upstream (should be Index iterator or close; before any RP that need these field),
- * and writes the values their iterators yielded into the row, under each value's key.
+ * and writes the values their iterators yielded into the row, under each value's key. A TAG
+ * clause's value is its reader's query term instead, read off the hit tree: see
+ * `RSQueryTerm::yield_target`.
  *******************************************************************************************************************/
+
+// The values a TAG clause loads, one per tag reader it tried to open, indexed by
+// `YieldTarget::tag_term_value_idx`. Sized once, when the loader is built, by the clause's
+// `YieldRequest.numTagReaders` (the iterator tree, so every reader, is built before the pipeline);
+// each value is built the first time a row carries that reader's term and shared by every later
+// row, so the copies are bounded by the clause's readers, not by the rows.
+typedef struct {
+  RSValue **values;
+  size_t len;
+} TagTermValues;
 
 typedef struct {
   ResultProcessor base;
+  // The key of every yield request's value, by yield request index.
+  const RLookupKey **keys;
+  // Scratch for the marked terms of the current row, by yield request index; cleared every row.
+  const RSQueryTerm **rowTerms;
+  // The values of each TAG clause's terms, by yield request index.
+  TagTermValues *tagTermValues;
+  // The number of the query's yield requests, every one counted (NUMERIC `$as` and vector
+  // distances included); the entries of those that are not TAG clauses stay empty in `rowTerms`
+  // and `tagTermValues`. 0 when no TAG clause loads its value.
+  size_t numYielded;
 } RPYieldedValuesLoader;
+
+/* The value of `term`, which carries a yield target, built on first use; NULL when its index is
+ * out of the clause's range, which only a reader breaking the yield-target contract produces. */
+static RSValue *TagTermValues_Get(TagTermValues *tagTermValues, const RSQueryTerm *term) {
+  const int tagTermValueIdx = QueryTerm_GetYieldTagTermValueIdx(term);
+  if (tagTermValueIdx < 0 || (size_t)tagTermValueIdx >= tagTermValues->len) {
+    RS_LOG_ASSERT(0, "a tag term value index is below its clause's reader count");
+    return NULL;
+  }
+  const size_t idx = (size_t)tagTermValueIdx;
+  if (!tagTermValues->values[idx]) {
+    size_t len;
+    const char *str = QueryTerm_GetStrAndLen(term, &len);
+    tagTermValues->values[idx] = RSValue_NewCopiedString(str, len);
+  } else {
+#ifdef ENABLE_ASSERT
+    // A reader that breaks the yield-target contract (e.g. a disk iterator giving every term the
+    // same index) would silently load another reader's tag.
+    size_t len, cachedLen;
+    const char *str = QueryTerm_GetStrAndLen(term, &len);
+    const char *cached = RSValue_StringPtrLen(tagTermValues->values[idx], &cachedLen);
+    RS_LOG_ASSERT(cachedLen == len && !memcmp(cached, str, len),
+                  "a yield target names one tag for the whole query");
+#endif
+  }
+  return tagTermValues->values[idx];
+}
 
 static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
   int rc;
@@ -928,17 +978,60 @@ static int rpYieldedValuesLoaderNext(ResultProcessor *base, SearchResult *res) {
     RLookup_WriteOwnKey(slice.data[i].key, SearchResult_GetRowDataMut(res), RSValue_NewNumber(slice.data[i].value));
   }
 
+  RPYieldedValuesLoader *self = (RPYieldedValuesLoader *)base;
+  if (self->numYielded) {
+    memset(self->rowTerms, 0, self->numYielded * sizeof(*self->rowTerms));
+    IndexResult_CollectLoadedTerms(SearchResult_GetIndexResult(res), self->rowTerms,
+                                   self->numYielded);
+    for (size_t i = 0; i < self->numYielded; i++) {
+      if (!self->rowTerms[i]) {
+        continue;
+      }
+      RSValue *value = TagTermValues_Get(&self->tagTermValues[i], self->rowTerms[i]);
+      if (!value) {
+        continue;
+      }
+      // The row takes the reference it is given; the loader keeps its own.
+      RLookup_WriteOwnKey(self->keys[i], SearchResult_GetRowDataMut(res), RSValue_IncrRef(value));
+    }
+  }
+
   return rc;
 }
 
 /* Free implementation for RPYieldedValuesLoader */
 static void rpYieldedValuesLoaderFree(ResultProcessor *rp) {
   RPYieldedValuesLoader *self = (RPYieldedValuesLoader *)rp;
+  for (size_t i = 0; i < self->numYielded; i++) {
+    for (size_t j = 0; j < self->tagTermValues[i].len; j++) {
+      if (self->tagTermValues[i].values[j]) {
+        RSValue_DecrRef(self->tagTermValues[i].values[j]);
+      }
+    }
+    rm_free(self->tagTermValues[i].values);
+  }
+  rm_free(self->keys);
+  rm_free(self->rowTerms);
+  rm_free(self->tagTermValues);
   rm_free(self);
 }
 
-ResultProcessor *RPYieldedValuesLoader_New() {
+ResultProcessor *RPYieldedValuesLoader_New(const RLookupKey **keys, const uint32_t *numTagReaders,
+                                           size_t numYielded) {
   RPYieldedValuesLoader *ret = rm_calloc(1, sizeof(*ret));
+  if (numYielded) {
+    ret->keys = rm_malloc(numYielded * sizeof(*keys));
+    memcpy(ret->keys, keys, numYielded * sizeof(*keys));
+    ret->rowTerms = rm_calloc(numYielded, sizeof(*ret->rowTerms));
+    ret->tagTermValues = rm_calloc(numYielded, sizeof(*ret->tagTermValues));
+    for (size_t i = 0; i < numYielded; i++) {
+      if (numTagReaders[i]) {
+        ret->tagTermValues[i].values = rm_calloc(numTagReaders[i], sizeof(RSValue *));
+        ret->tagTermValues[i].len = numTagReaders[i];
+      }
+    }
+    ret->numYielded = numYielded;
+  }
   ret->base.Next = rpYieldedValuesLoaderNext;
   ret->base.Free = rpYieldedValuesLoaderFree;
   ret->base.type = RP_YIELDED_VALUES_LOADER;
@@ -1676,20 +1769,28 @@ static void rpSafeLoader_TruncateBuffer(RPSafeLoader *self, size_t end) {
   self->buffer_results_count = end;
 }
 
+// Whether the load ends before the next buffered row. Once a stop is requested the checkpoint is
+// true on every call, so memory is re-read instead: rows load while it is under the limit and the
+// rest are cut, since wide fields can multiply what stopped the query. This holds for rows an
+// upstream stage held past the stop too: the cut rows are a suffix, so the reply stays a prefix.
+static bool rpSafeLoader_ShouldCut(QueryRequestLimits *limits) {
+  if (!limits) {
+    return false;
+  }
+  return QueryRequestLimits_IsMemoryStopped(limits) ? QueryMemory_IsOverLimit()
+                                                    : QueryMemory_Checkpoint(limits);
+}
+
 static void rpSafeLoader_Load(RPSafeLoader *self) {
   SearchResult *curr_res;
   // The pipeline's request limits, NULL for a pipeline built without a request.
   QueryRequestLimits *limits = self->base_loader.base.parent->limits;
-  // A stop requested while buffering already chose to load the whole buffer (RETURN), and an
-  // upstream hold ends the stream when that stage drains, so only memory found short while loading,
-  // with nothing held upstream, cuts the load.
-  const bool checkMemory = limits && !QueryRequestLimits_IsMemoryStopped(limits);
 
   // iterate the buffer.
   // TODO: implement `GetNextResult` that gets the current block to save calculation time.
   while ((curr_res = GetNextResult(self))) {
     // A timeout never cuts the load: its callback waits for this worker.
-    if (checkMemory && QueryMemory_Checkpoint(limits)) {
+    if (rpSafeLoader_ShouldCut(limits)) {
       // Rows load in order, so the loaded prefix ends here: the yield phase hands it out, then
       // ends on the stop. The rest still matched the query, so they are not counted as skipped.
       self->last_buffered_rc = RS_RESULT_STOPPED;
@@ -1764,9 +1865,11 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
       break;
     }
   }
+  SearchResult_Destroy(&resToBuffer);
   rp->parent->resultLimit = bufferLimit; // Restore the result limit
   // A stop requested by this loader's checkpoint under a RETURN stop policy still ends the query
-  // after this buffer. A stop held upstream ends it when that stage runs out of rows.
+  // after this buffer. A stop held upstream ends it when that stage runs out of rows,
+  // or earlier when rpSafeLoader_Load finds memory still over the limit.
   if (result_status == RS_RESULT_OK && ownStop) {
     result_status = RS_RESULT_STOPPED;
   }
@@ -2916,6 +3019,11 @@ static bool hybridMergerStoreUpstreamResult(RPHybridMerger *self, SearchResult *
    *r = SearchResult_New();
    ResultProcessor *upstream = self->upstreams[upstreamIndex];
    while (consumed < maxResults && (rc = upstream->Next(upstream, r)) == RS_RESULT_OK) {
+       // A depleter yields its first row only after it finished, so ending the merge here leaves
+       // no depleter thread running; the rest of the window is freed with the depleters.
+       if (QueryMemory_Checkpoint(self->sctx->limits)) {
+         break;
+       }
        double score = SearchResult_GetScore(r);
        consumed++;
        if (self->hybridScoringCtx->scoringType == HYBRID_SCORING_RRF) {
@@ -3022,6 +3130,13 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
     return RS_RESULT_STOPPED;
   }
 
+  const bool memStopped = QueryRequestLimits_IsMemoryStopped(self->sctx->limits);
+  if (memStopped) {
+    // Fusing part of the window is not a prefix of the full result: the merge replies no rows,
+    // and its entries are freed now.
+    dictEmpty(self->hybridResults, NULL);
+  }
+
   // Initialize iterator for yield phase
   self->iterator = dictGetIterator(self->hybridResults);
 
@@ -3033,7 +3148,9 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
 
   // Switch to yield phase
   rp->Next = RPHybridMerger_Yield;
-  return rp->Next(rp, r);
+  // The stop ended the merge, an empty one included, so Yield's end of merge must not turn a stop
+  // that lands after the last row into the reply's outcome.
+  return memStopped ? RS_RESULT_STOPPED : rp->Next(rp, r);
  }
 
  /* Free function for RPHybridMerger */

@@ -40,6 +40,7 @@ wildcard_cloudflare.workspace = true
 # libredisearch_c_bundle.a. They must be listed here (and force-linked via
 # `extern crate` in tests/integration/main.rs) so the linker can
 # resolve those symbols when building the test binary.
+byte_offsets_ffi = { path = "../c_entrypoint/byte_offsets_ffi" }
 cndict_loader_ffi = { path = "../c_entrypoint/cndict_loader_ffi" }
 fnv_ffi = { path = "../c_entrypoint/fnv_ffi" }
 index_gc_ffi = { path = "../c_entrypoint/index_gc_ffi" }
@@ -51,8 +52,10 @@ iterators_ffi = { path = "../c_entrypoint/iterators_ffi" }
 language_ffi = { path = "../c_entrypoint/language_ffi" }
 yielded_values_ffi = { path = "../c_entrypoint/yielded_values_ffi" }
 module_init_ffi = { path = "../c_entrypoint/module_init_ffi" }
+numeric_filter_ffi = { path = "../c_entrypoint/numeric_filter_ffi" }
 numeric_range_tree_ffi = { path = "../c_entrypoint/numeric_range_tree_ffi" }
 phonetic_manager_ffi = { path = "../c_entrypoint/phonetic_manager_ffi" }
+quantile_ffi = { path = "../c_entrypoint/quantile_ffi" }
 query_error_ffi = { path = "../c_entrypoint/query_error_ffi" }
 query_eval_ffi = { path = "../c_entrypoint/query_eval_ffi" }
 query_term_ffi = { path = "../c_entrypoint/query_term_ffi" }

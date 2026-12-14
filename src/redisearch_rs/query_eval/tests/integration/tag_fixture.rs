@@ -10,13 +10,16 @@
 // The QN_TAG fixture, textually included by `integration/tag.rs` and by
 // `tag_memory_pressure.rs`, a test binary of its own.
 
-use std::{ffi::CString, ptr};
+use std::{
+    ffi::{CStr, CString},
+    ptr,
+};
 
 use index_result::{RSIndexResult, RawAggregateResult};
 use query::mock::{MockQueryNode, TokenNodeType};
 use query_eval::{Config, EvalResult, QueryEvalContext, QueryNodeMut, eval_node};
 use query_flags::{QEFlag, QEFlags};
-use query_types::QueryNodeType;
+use query_types::{QueryNodeFlags, QueryNodeType};
 use rqe_core::DocId;
 use rqe_iterators::{IteratorsConfig, RQEIterator};
 use rqe_iterators_test_utils::{
@@ -243,6 +246,8 @@ struct TagOptions {
     /// node's real one, fails the same way whatever that real index turns
     /// out to be.
     field_expiration_docs: &'static [DocId],
+    /// The `$as` alias the node loads its matched tag under, if any.
+    alias: Option<&'static CStr>,
 }
 
 // Hand-written, *not* derived: a derived `Default` would give `weight: 0.0` --
@@ -263,6 +268,7 @@ impl Default for TagOptions {
             min_term_prefix: None,
             timeout: Timeout::NoTimeout,
             field_expiration_docs: &[],
+            alias: None,
         }
     }
 }
@@ -679,6 +685,11 @@ impl TagFixture {
         let field_index = unsafe { field_spec.as_ref() }.index;
         node.set_tag_field_index(field_index);
         node.set_children(&child_ptrs);
+        if let Some(alias) = opts.alias {
+            // The evaluator only borrows the alias, which is `'static`.
+            node.opts_mut().dist_field = alias.as_ptr().cast_mut();
+            node.opts_mut().flags |= QueryNodeFlags::LoadsValueAs;
+        }
 
         Self {
             _guard,

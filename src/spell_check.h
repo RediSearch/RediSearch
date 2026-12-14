@@ -51,4 +51,11 @@ void SpellCheck_SendReplyOnTerm(RedisModule_Reply *reply, char *term, size_t len
                                 SpellCheckCandidates *s, uint64_t totalDocNumber);
 void SpellCheck_Reply(SpellCheckCtx *ctx, QueryAST *q);
 
+/**
+ * Checks that every term of the parsed query is at least `minTermLen` bytes long, the same
+ * minimum `MINPREFIX` applies to prefix expansions. On the first shorter term, sets an error
+ * on `status` and returns REDISMODULE_ERR; otherwise returns REDISMODULE_OK.
+ */
+int SpellCheck_ValidateTermLengths(QueryAST *q, uint32_t minTermLen, QueryError *status);
+
 #endif /* SRC_SPELL_CHECK_H_ */
