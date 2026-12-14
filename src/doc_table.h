@@ -13,7 +13,6 @@
 #include "redismodule.h"
 #include "redisearch.h"
 #include "sorting_vector.h"
-#include "byte_offsets.h"
 #include "hiredis/sds.h"
 #include "rmutil/rm_assert.h"
 #include "ttl_table.h"

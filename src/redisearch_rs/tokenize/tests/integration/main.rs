@@ -166,6 +166,7 @@ fn cursor_start_continues_positions_and_reset_restarts_them() {
     let words = StopWordList::new([b"skip".as_slice()]);
     let mut cursor = Cursor::default();
     let mut text = b"SKIP first second".to_vec();
+    assert!(!cursor.is_scanning());
     assert!(
         cursor
             .next(&mut text, Some(&words), None, &CONFIG)
@@ -173,6 +174,7 @@ fn cursor_start_continues_positions_and_reset_restarts_them() {
     );
     cursor.start(Options::default());
     for (expected, raw, position) in [(b"first".as_slice(), 5..10, 1), (b"second", 11..17, 2)] {
+        assert!(cursor.is_scanning());
         let token = cursor.next(&mut text, Some(&words), None, &CONFIG).unwrap();
         assert_eq!(&*token.term.normalized, expected);
         assert_eq!(token.term.raw, raw);
@@ -180,6 +182,7 @@ fn cursor_start_continues_positions_and_reset_restarts_them() {
         assert!(token.stem.is_none());
         assert!(matches!(token.phonetic, PhoneticCode::Unchanged));
     }
+    assert!(!cursor.is_scanning());
     assert!(
         cursor
             .next(&mut text, Some(&words), None, &CONFIG)
@@ -227,6 +230,7 @@ fn position_overflow_stops_scanning_until_reset() {
     assert_eq!(token.position, u32::MAX);
     assert_eq!(&*token.term.normalized, b"last");
     assert!(cursor.next(&mut text, None, None, &CONFIG).is_none());
+    assert!(!cursor.is_scanning());
     assert!(cursor.next(&mut text, None, None, &CONFIG).is_none());
     cursor.reset(Options::default());
     cursor.start(Options::default());

@@ -17,6 +17,8 @@
 // Rust type name `RSQueryNode` as a bare reference, so we surface a matching
 // typedef here for the C compiler.
 typedef struct RSQueryNode RSQueryNode;
+// Declared rather than included: `query_optimizer.h` defines it.
+typedef struct QOptimizer QOptimizer;
 
 
 typedef struct QueryError QueryError;
@@ -54,7 +56,7 @@ extern "C" {
  * # Safety
  *
  * 1. `qast` must be a non-null pointer to a valid [`QueryAST`] whose `root` is
- *    a valid [`RSQueryNode`](ffi::RSQueryNode); it (and its
+ *    a valid [`RSQueryNode`]; it (and its
  *    `yieldRequests`/`config` fields) must stay valid and exclusively borrowed
  *    for the duration of the call. The root's subtree must also satisfy
  *    invariants (4), (5), and (6) of [`QueryNodeMut::new`], since evaluation
@@ -109,6 +111,32 @@ void QueryIteratorTree_Free(struct QueryIteratorTree *tree);
 ResultProcessor *QueryIteratorTree_IntoResultProcessor(struct QueryIteratorTree *tree, const struct RedisModuleSlotRangeArray *query_slots, uint32_t key_space_version, RedisSearchCtx *sctx, bool is_profiled, bool fail_on_revalidate_abort);
 
 /**
+ * Rewrite `tree` for the strategy `optimizer` picked from the parsed query,
+ * via [`QueryIteratorTree::optimize`].
+ *
+ * Records the strategy it settles on in `optimizer`. Returns `false`, with
+ * `status` set and the tree unchanged, when the rewrite fails.
+ *
+ * # Safety
+ *
+ * 1. `tree` must be a tree returned by [`QAST_Iterate`], not released or
+ *    profiled yet, built from the query tree under `ast_root`, and not
+ *    accessed through any other pointer for the duration of the call.
+ * 2. `optimizer` must point to a [valid] [`QOptimizer`] filled in from the
+ *    parsed query, not accessed through any other pointer for the duration of
+ *    the call. With a sort field, its `fieldName` is a valid NUL-terminated
+ *    string and its `nf` is null or [valid].
+ * 3. `ast_root` must point to a [valid] query node.
+ * 4. `sctx` must be the search context `tree` was built with, satisfying
+ *    preconditions 1, 2 and 4 of [`QueryIteratorTree::optimize`].
+ * 5. `status` must point to a [valid] [`QueryError`](query_error::QueryError),
+ *    not accessed through any other pointer for the duration of the call.
+ *
+ * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+ */
+bool QueryIteratorTree_Optimize(struct QueryIteratorTree *tree, QOptimizer *optimizer, RSQueryNode *ast_root, RedisSearchCtx *sctx, struct QueryError *status);
+
+/**
  * Profile `tree` in place, via [`QueryIteratorTree::into_profiled`].
  *
  * # Safety
@@ -123,37 +151,6 @@ ResultProcessor *QueryIteratorTree_IntoResultProcessor(struct QueryIteratorTree 
  * Aborts the process if `tree` has already been profiled.
  */
 void QueryIteratorTree_Profile(struct QueryIteratorTree *tree);
-
-/**
- * Return the root iterator of `tree`, which the tree keeps owning.
- *
- * It stops being the root once [`QueryIteratorTree_SetRoot`] or
- * [`QueryIteratorTree_Profile`] replaces it.
- *
- * # Safety
- *
- * 1. `tree` must be a tree returned by [`QAST_Iterate`] that has not been
- *    released yet.
- */
-QueryIterator *QueryIteratorTree_Root(struct QueryIteratorTree *tree);
-
-/**
- * Replace the root iterator of `tree` with `root`, as
- * [`QueryIteratorTree::replace_root`] does.
- *
- * The previous root is not freed: `root` must take ownership of it, typically
- * as a child, or it leaks.
- *
- * # Safety
- *
- * 1. `tree` must be a tree returned by [`QAST_Iterate`] that has not been
- *    released yet.
- * 2. `tree` must not be accessed through any other pointer, from this or
- *    another thread, for the duration of the call.
- * 3. `root` must satisfy the safety invariants of
- *    [`CRQEIterator::new`](rqe_iterators::c2rust::CRQEIterator::new).
- */
-void QueryIteratorTree_SetRoot(struct QueryIteratorTree *tree, QueryIterator *root);
 
 #ifdef __cplusplus
 }  // extern "C"

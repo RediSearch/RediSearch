@@ -21,7 +21,7 @@ use ffi::{
     VecSearchMode, VecSearchMode_HYBRID_BATCHES, VecSimIndex, VecSimQueryParams,
 };
 use index_result::RSIndexResult;
-use rlookup::{KeyHandleSlot, RLookupKey};
+use rlookup::{KeyHandleSlot, RLookupKey, RLookupKeyHandle};
 use rqe_core::DocId;
 use rqe_iterators::{ExpirationChecker, RQEIteratorError};
 use top_k::{BatchStrategy, ScoreSource, ScoredResult};
@@ -123,19 +123,15 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     max_doc_id: DocId,
 
     /// Score key for this iterator's yielded value. The yielded values loader writes
-    /// through the address returned by [`interop::own_key_ref`]. Boxed so that
-    /// address stays stable across iterator moves (e.g. the rebox performed
+    /// through the address returned by [`key_mut_ref`](Self::key_mut_ref). Boxed so
+    /// that address stays stable across iterator moves (e.g. the rebox performed
     /// during `FT.PROFILE`), keeping the key handle valid. Holds a null pointer
     /// until the loader sets it.
-    ///
-    /// [`interop::own_key_ref`]: crate::interop::own_key_ref
-    pub own_key: Box<*mut RLookupKey<'index>>,
+    own_key: Box<*mut RLookupKey<'index>>,
     /// Back-reference to the handle that points to [`own_key`](Self::own_key),
     /// so dropping this source, or replacing the handle, marks the key slot
-    /// dead. Empty until [`interop::set_key_handle`] installs one.
-    ///
-    /// [`interop::set_key_handle`]: crate::interop::set_key_handle
-    pub key_handle: KeyHandleSlot<'index>,
+    /// dead. Empty until [`set_handle`](Self::set_handle) installs one.
+    key_handle: KeyHandleSlot<'index>,
 }
 
 // SAFETY: VectorScoreSource is used from a single thread (the query execution
@@ -218,6 +214,32 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self
     }
 
+    /// Return the slot holding this source's vector-score [`RLookupKey`],
+    /// initially null. Its address survives moves of the source.
+    pub fn key_mut_ref(&mut self) -> &mut *mut RLookupKey<'index> {
+        &mut self.own_key
+    }
+
+    /// Attach the [`RLookupKeyHandle`] tracking the
+    /// [`key_mut_ref`](Self::key_mut_ref) slot, invalidating any different
+    /// previously attached handle. [`None`] detaches it.
+    ///
+    /// # Safety
+    ///
+    /// 1. `key_handle` is [`None`], or points to an initialized [`RLookupKeyHandle`]
+    ///    that remains alive until this source is dropped or the handle is
+    ///    replaced.
+    /// 2. The `is_valid` field of the previously attached handle, if it differs
+    ///    from `key_handle`, must be writable exclusively during this call.
+    /// 3. The `is_valid` field of `key_handle` must be writable exclusively whenever
+    ///    this source invalidates it: when the source is dropped or the handle
+    ///    is replaced.
+    pub unsafe fn set_handle(&mut self, key_handle: Option<NonNull<RLookupKeyHandle<'index>>>) {
+        // SAFETY: (1), (2) and (3) are [`KeyHandleSlot::set`]'s (1), (2) and (3) for
+        // the slot this source owns.
+        unsafe { self.key_handle.set(key_handle) };
+    }
+
     /// Return the request-owned timeout as the opaque context expected by VecSim.
     fn stop_ctx_ptr(&self) -> *mut c_void {
         self.timeout.as_ptr().cast()
@@ -243,21 +265,24 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
-    /// Returns the estimated size of the next batch.
+    /// Returns the size to request for the next batch, capped at the index
+    /// size and never below 1.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
-        if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {
-            return fixed;
-        }
-        let index_size = self.index_size();
-        // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
-        // the ratio in floating point first to keep the product from overflowing
-        // `usize` before the divide brings it back down.
-        let child_est = self.child_num_estimated.max(1);
-        let estimate = self.k_remaining as f64 * (index_size as f64 / child_est as f64);
-        // Saturating cast clamps an oversized estimate into `usize`; `+ 1`
-        // guarantees a non-zero size.
-        let estimate = (estimate as usize).saturating_add(1);
-        NonZeroUsize::new(estimate).unwrap()
+        let requested = if self.fixed_batch_size != 0 {
+            self.fixed_batch_size
+        } else {
+            // `max(1)` guards the divide; `k_remaining` can reach MAX_KNN_K, so form
+            // the ratio in floating point first to keep the product from overflowing
+            // `usize` before the divide brings it back down.
+            let child_est = self.child_num_estimated.max(1);
+            let estimate = self.k_remaining as f64 * (self.index_size() as f64 / child_est as f64);
+            // Saturating cast clamps an oversized estimate into `usize`.
+            (estimate as usize).saturating_add(1)
+        };
+        // An index cannot return more than it holds, and a backend may reserve
+        // result memory for the full requested size up front. The floor keeps
+        // the size non-zero for an empty index.
+        NonZeroUsize::new(requested.min(self.index_size())).unwrap_or(NonZeroUsize::MIN)
     }
 }
 
@@ -859,7 +884,7 @@ mod tests {
     }
 
     /// A pinned `BATCH_SIZE` overrides the dynamic estimate: every batch
-    /// requests exactly that size, whatever the child estimate does, and the
+    /// requests exactly that size (up to the index size), whatever the child estimate does, and the
     /// profile metrics report it at the first iteration.
     #[test]
     #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
@@ -881,6 +906,45 @@ mod tests {
             (source.max_batch_size, source.max_batch_iteration),
             (7, 0),
             "a constant size is its own maximum, recorded at the first iteration"
+        );
+    }
+
+    /// Both a pinned `BATCH_SIZE` and the dynamic estimate are bounded by the
+    /// index size, while sizes within it are left untouched.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_is_bounded_by_index_size() {
+        let index = TestIndex::flat(20, 1);
+        let mut source = flat_source(&index, 3, 20);
+        assert_eq!(source.index_size(), 20);
+
+        source.fixed_batch_size = 1_000_000;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 20;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+        source.fixed_batch_size = 7;
+        assert_eq!(source.compute_next_batch_size().get(), 7);
+
+        // A tiny filter estimate drives the dynamic size far above the index size.
+        source.fixed_batch_size = 0;
+        source.k_remaining = 1_000_000;
+        source.child_num_estimated = 1;
+        assert_eq!(source.compute_next_batch_size().get(), 20);
+    }
+
+    /// The floor on the batch size keeps it non-zero for an empty index, e.g.
+    /// one emptied between cursor reads.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires C FFI (VecSim)")]
+    fn batch_size_floor_on_empty_index() {
+        let index = TestIndex::flat(0, 1);
+        let mut source = flat_source(&index, 3, 0);
+        source.fixed_batch_size = 1_000_000;
+
+        assert_eq!(
+            source.compute_next_batch_size().get(),
+            1,
+            "an empty index still requests a non-zero batch"
         );
     }
 

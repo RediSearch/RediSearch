@@ -1676,20 +1676,28 @@ static void rpSafeLoader_TruncateBuffer(RPSafeLoader *self, size_t end) {
   self->buffer_results_count = end;
 }
 
+// Whether the load ends before the next buffered row. Once a stop is requested the checkpoint is
+// true on every call, so memory is re-read instead: rows load while it is under the limit and the
+// rest are cut, since wide fields can multiply what stopped the query. This holds for rows an
+// upstream stage held past the stop too: the cut rows are a suffix, so the reply stays a prefix.
+static bool rpSafeLoader_ShouldCut(QueryRequestLimits *limits) {
+  if (!limits) {
+    return false;
+  }
+  return QueryRequestLimits_IsMemoryStopped(limits) ? QueryMemory_IsOverLimit()
+                                                    : QueryMemory_Checkpoint(limits);
+}
+
 static void rpSafeLoader_Load(RPSafeLoader *self) {
   SearchResult *curr_res;
   // The pipeline's request limits, NULL for a pipeline built without a request.
   QueryRequestLimits *limits = self->base_loader.base.parent->limits;
-  // A stop requested while buffering already chose to load the whole buffer (RETURN), and an
-  // upstream hold ends the stream when that stage drains, so only memory found short while loading,
-  // with nothing held upstream, cuts the load.
-  const bool checkMemory = limits && !QueryRequestLimits_IsMemoryStopped(limits);
 
   // iterate the buffer.
   // TODO: implement `GetNextResult` that gets the current block to save calculation time.
   while ((curr_res = GetNextResult(self))) {
     // A timeout never cuts the load: its callback waits for this worker.
-    if (checkMemory && QueryMemory_Checkpoint(limits)) {
+    if (rpSafeLoader_ShouldCut(limits)) {
       // Rows load in order, so the loaded prefix ends here: the yield phase hands it out, then
       // ends on the stop. The rest still matched the query, so they are not counted as skipped.
       self->last_buffered_rc = RS_RESULT_STOPPED;
@@ -1764,9 +1772,11 @@ static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
       break;
     }
   }
+  SearchResult_Destroy(&resToBuffer);
   rp->parent->resultLimit = bufferLimit; // Restore the result limit
   // A stop requested by this loader's checkpoint under a RETURN stop policy still ends the query
-  // after this buffer. A stop held upstream ends it when that stage runs out of rows.
+  // after this buffer. A stop held upstream ends it when that stage runs out of rows,
+  // or earlier when rpSafeLoader_Load finds memory still over the limit.
   if (result_status == RS_RESULT_OK && ownStop) {
     result_status = RS_RESULT_STOPPED;
   }
@@ -2916,6 +2926,11 @@ static bool hybridMergerStoreUpstreamResult(RPHybridMerger *self, SearchResult *
    *r = SearchResult_New();
    ResultProcessor *upstream = self->upstreams[upstreamIndex];
    while (consumed < maxResults && (rc = upstream->Next(upstream, r)) == RS_RESULT_OK) {
+       // A depleter yields its first row only after it finished, so ending the merge here leaves
+       // no depleter thread running; the rest of the window is freed with the depleters.
+       if (QueryMemory_Checkpoint(self->sctx->limits)) {
+         break;
+       }
        double score = SearchResult_GetScore(r);
        consumed++;
        if (self->hybridScoringCtx->scoringType == HYBRID_SCORING_RRF) {
@@ -3022,6 +3037,13 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
     return RS_RESULT_STOPPED;
   }
 
+  const bool memStopped = QueryRequestLimits_IsMemoryStopped(self->sctx->limits);
+  if (memStopped) {
+    // Fusing part of the window is not a prefix of the full result: the merge replies no rows,
+    // and its entries are freed now.
+    dictEmpty(self->hybridResults, NULL);
+  }
+
   // Initialize iterator for yield phase
   self->iterator = dictGetIterator(self->hybridResults);
 
@@ -3033,7 +3055,9 @@ static int RPHybridMerger_Yield(ResultProcessor *rp, SearchResult *r) {
 
   // Switch to yield phase
   rp->Next = RPHybridMerger_Yield;
-  return rp->Next(rp, r);
+  // The stop ended the merge, an empty one included, so Yield's end of merge must not turn a stop
+  // that lands after the last row into the reply's outcome.
+  return memStopped ? RS_RESULT_STOPPED : rp->Next(rp, r);
  }
 
  /* Free function for RPHybridMerger */

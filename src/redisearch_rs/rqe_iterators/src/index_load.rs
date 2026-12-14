@@ -84,7 +84,7 @@ impl<'index, I: RQEIterator<'index>> IndexLoad<'index, I> {
     pub fn new(child: I) -> Self {
         // Reporting the child's type is sound only for types no code casts on by
         // tag. Of the types it wraps, only `Union` is cast by tag, by
-        // `TrimUnionIterator`, whose only caller already skips loading trees.
+        // `trim_union_iterator`, whose only caller already skips loading trees.
         debug_assert!(
             matches!(
                 child.type_(),

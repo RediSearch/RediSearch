@@ -1142,6 +1142,26 @@ def testTagWildcardWithSuffixTrieNoMatch():
     res = env.cmd('FT.SEARCH', 'idx', "@tag:{w'xyznonexistent*'}", 'NOCONTENT')
     env.assertEqual(res, [0])
 
+def testTagWildcardEscapedStarWithAndWithoutSuffixTrie(env):
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'plain', 'SCHEMA', 't', 'TAG').ok()
+    env.expect('FT.CREATE', 'suffix', 'SCHEMA', 't', 'TAG', 'WITHSUFFIXTRIE').ok()
+    conn.execute_command('HSET', '{doc}:literal', 't', 'xfoo*bar')
+    conn.execute_command('HSET', '{doc}:control', 't', 'xfoobar')
+
+    for index in ['plain', 'suffix']:
+        total, *keys = env.cmd('FT.SEARCH', index, r"@t:{w'*foo\**'}", 'NOCONTENT', 'DIALECT', 2)
+        env.assertEqual(total, 2)
+        env.assertEqual(sorted(keys), ['{doc}:control', '{doc}:literal'])
+
+    conn.execute_command('HSET', '{doc}:backslash', 't', r'xfoo\bar')
+    conn.execute_command('HSET', '{doc}:both', 't', r'xfoobar-foo\bar')
+    # TAG normalization and wildcard unescaping each consume one level of escaping.
+    for index, expected in [('plain', ['{doc}:both', '{doc}:control']), ('suffix', ['{doc}:both'])]:
+        total, *keys = env.cmd('FT.SEARCH', index, r"@t:{w'*foo\\\\bar*'}", 'NOCONTENT', 'DIALECT', 2)
+        env.assertEqual(total, len(expected))
+        env.assertEqual(sorted(keys), expected)
+
 @skip(cluster=True)
 def testTagSuffixMaxExpansionsWithSuffixTrie():
     """Tag suffix query on WITHSUFFIXTRIE field hits max prefix expansion
