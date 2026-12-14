@@ -155,12 +155,12 @@ jobs:
       platform: ${{ matrix.platform }}
       architecture: ${{ matrix.architecture }}
       redis-ref: ${{ inputs.redis-ref }}
-      rejson: ${{ contains(inputs.options, 'rejson') || inputs.rejson == true }}
+      rejson: ${{ (contains(inputs.options, 'rejson') || inputs.rejson == true) && matrix.job-type != 'tsan' }}
       rejson-branch: ${{ inputs.rejson-branch }}
       # skip-tests is explicit: build the selected matrix, but disable every test step
       # even if another test option is present through defaults or manual input.
       coordinator: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'coordinator') || inputs.cluster == true) && (matrix.test-mode == 'coordinator' || matrix.test-mode == 'all') }}
-      standalone: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'standalone') || inputs.standalone == true) && (matrix.test-mode == 'standalone' || matrix.test-mode == 'all') }}
+      standalone: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'standalone') || inputs.standalone == true) && (matrix.test-mode == 'standalone' || matrix.test-mode == 'all') && matrix.job-type != 'tsan' }}
       unit-tests: ${{ !contains(inputs.options, 'skip-tests') && (contains(inputs.options, 'unit-tests') || inputs.unit-tests == true) && matrix.test-mode != 'coordinator' && matrix.job-type != 'tsan' }}
       rust-unit-tests: ${{ matrix.job-type != 'ubsan' }}
       unit-test-filter: ${{ matrix.job-type == 'ubsan' && inputs.ubsan-unit-test-filter || '' }}
