@@ -334,7 +334,7 @@ by slot migration, and an older binary can't load the RDB.
 - **THEN** the new `idx` SHALL have no overrides
 
 #### Scenario: Older RDB
-- **WHEN** a node loads an RDB written with index encoding version 32 or lower
+- **WHEN** a node loads an RDB written with index encoding version 29 or lower
 - **THEN** every index SHALL load with no overrides
 
 #### Scenario: Setting from a newer version

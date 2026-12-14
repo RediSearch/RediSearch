@@ -138,10 +138,12 @@ it, so a later per-index setting is one more row:
 
 ## Persistence (T2)
 
-- `INDEX_CURRENT_VERSION` goes from 32 to 33 (`INDEX_GC_SETTINGS_VERSION`); master
-  took 30 (`INDEX_SST_TAG_VALUES_VERSION`), 31 (`INDEX_SPARSE_VECTOR_VERSION`) and 32
-  (`INDEX_VECTOR_ALPHA_VERSION`). The
-  override block is appended at the end of the spec record in `IndexSpec_RdbSave`,
+- The override block is format 30, `INDEX_GC_SETTINGS_VERSION`, which master reserved
+  for it in [#12965](https://github.com/RediSearch/RediSearch/pull/12965), directly
+  above the released 29. `INDEX_CURRENT_VERSION` stays 33. Master's other unreleased
+  formats sit above it: 31 (`INDEX_SST_TAG_VALUES_VERSION`), 32
+  (`INDEX_SPARSE_VECTOR_VERSION`) and 33 (`INDEX_VECTOR_ALPHA_VERSION`). The
+  block is appended at the end of the spec record in `IndexSpec_RdbSave`,
   after the conditional disk block, and is written for every index. The load side
   reads it at the same position, after its own disk-block condition.
 - The block is a count followed by one `(setting id, value)` pair per override that is
@@ -159,10 +161,10 @@ it, so a later per-index setting is one more row:
   RDB, the unknown setting is dropped.
 - The load fails as corrupt when the block is truncated, or a known id has a value that
   is not 8 bytes, has a value outside its row's range, or appears twice.
-- Encodings below 33 load with every override unset.
+- Encodings below 30 load with every override unset.
 - Specs are module aux data, and Redis does not reject an aux encoding version above the
-  module's own. An older binary fails to load a version-33 RDB; T2 confirmed this on the
-  bench VM (at version 32, before master took it), and it goes into the release notes.
+  module's own. An older binary fails to load an RDB whose encoding version is above its
+  own; T2 confirmed this on the bench VM, and it goes into the release notes.
 - Slot migration needs nothing new. Overrides reach every shard through the
   coordinator's fan-out, and `_FT._RESTOREIFNX` keeps the target's own copy of an index
   that already exists. Only an index the target doesn't have yet is created from the
@@ -172,16 +174,15 @@ it, so a later per-index setting is one more row:
 
 ## Release lines
 
-- **Master first.** T1–T5 land on master, where the GC block is version 33, after
-  versions 30 to 32.
+- **Master first.** T1–T5 land on master, where the GC block is version 30 and the
+  current version stays 33.
 - **Then 8.8-rse**, once T1–T5 are merged on master (task 9).
-- **Known format constraint for 8.8-rse.** It is at encoding version 29 and lacks
-  format 30, the disk TAG dictionaries (`INDEX_SST_TAG_VALUES_VERSION`, from master's
-  MOD-14129 change), which master's version 33 implies for disk indexes with TAG fields,
-  and format 32 (`INDEX_VECTOR_ALPHA_VERSION`), which writes an HNSW alpha for every HNSW
-  vector field, RAM indexes included. Format 31, sparse vectors, writes nothing for its
-  indexes. Which format the backport
-  saves is decided at backport time.
+- **Any line that releases at version 30 or above must include the GC block**, since a
+  version implies every format below it.
+- **Format for 8.8-rse.** It is at encoding version 29. The GC block at 30 sits
+  directly above it, so the backport can write 30 without taking the disk TAG
+  dictionaries (31), sparse vectors (32) or the HNSW alpha (33). Whether the backport
+  persists the overrides is decided at backport time.
 
 ## Scheduler (T1)
 
@@ -435,10 +436,11 @@ FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
   the override; under `panic` the replica stops. In a partly upgraded cluster the
   coordinator returns an error, and upgraded shards keep the change. An older shard
   that receives an index by slot migration drops its overrides silently, and an older
-  binary can't load a version-33 RDB (see Persistence). Until the upgrade completes,
-  only GC timing differs between shards; queries are unaffected. Re-running after the
-  upgrade makes all shards agree. Known gap: the coordinator's FT.INFO shows the first
-  shard's values, so a mismatch shows only in each shard's own FT.INFO.
+  binary can't load an RDB above its own encoding version (see Persistence). Until the
+  upgrade completes, only GC timing differs between shards; queries are unaffected.
+  Re-running after the upgrade makes all shards agree. Known gap: the coordinator's
+  FT.INFO shows the first shard's values, so a mismatch shows only in each shard's own
+  FT.INFO.
 - **Very large intervals:** an interval above about 24.86 days, global or per index, is
   armed for `INT_MAX` ms, so GC still runs about every 24.86 days.
 - **Threshold 0 under THREAD:** the ratio still applies, so a large index still waits
@@ -505,7 +507,7 @@ The spec delta describes the recommended answer to each.
    fan-out. The comment above `IndexSpec_RdbSave` asks for schema-defining members to
    be mirrored in the fingerprint; a line next to the new block says it is not one.
 3. **Release lines (settled).** Master first, then a backport to 8.8-rse once T1–T5
-   merge; its RDB format is decided then. See Release lines.
+   merge; whether it persists the overrides is decided then. See Release lines.
 4. **Syntax (settled).** `CONFIG SET` with `search-*` names and an allowlist, replacing
    `GC SET` keywords.
 
@@ -525,7 +527,7 @@ The spec delta describes the recommended answer to each.
   with an armed timer, `GCContext_FinishDrop`, and `QueueRun` returning early while a
   run holds the context); the interval lookup returning the global value for an
   unlinked index; RDB round trip at version 33 with values for both policies' names,
-  and loads of versions 29 to 32; a block with an unknown setting id of any value
+  and a load of version 29; a block with an unknown setting id of any value
   size loading with that setting skipped and one notice; and each load failure: a
   truncated block, a known id with a value of the wrong size, outside its range, or
   given twice.

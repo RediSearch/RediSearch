@@ -89,9 +89,10 @@ FT.ALTER <index> CONFIG SET <name> <value|DEFAULT> [<name> <value|DEFAULT> ...]
 - `FT.ALTER ... CONFIG` is rejected on TEMPORARY indexes, which have no GC, and on Flex
   nodes, as every `FT.ALTER` is there today, until task 6. It is accepted and stored on
   nodes started with `search-no-gc`, where it has no effect.
-- The index encoding version changes to 33. Overrides are saved as a list of tagged
-  entries, so later settings need no further version bump. Use the command only once
-  every node is upgraded: an older binary can't load a version-33 RDB, and an older
+- Overrides are saved at index encoding version 30, which master reserved for them; the
+  current version stays 33. They are a list of tagged entries, so later settings need
+  no further version bump. Use the command only once every node is upgraded: an older
+  binary can't load an RDB above its own encoding version, and an older
   shard drops the overrides of an index it receives by slot migration (see `design.md`,
   Edge cases).
 - The error for an unknown `FT.ALTER` action names both `SCHEMA` and `CONFIG`.
@@ -120,7 +121,8 @@ Designed here (`design.md`, Phase 2) and shipped after tasks 0–5:
 ### Release lines
 
 The feature lands on master first. A backport to 8.8-rse follows once tasks 1–5 are
-merged on master, with its RDB format decided then (see `design.md`, Release lines).
+merged on master. Whether it persists the overrides is decided then (see `design.md`,
+Release lines).
 
 ### Non-goals
 

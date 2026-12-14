@@ -65,14 +65,16 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       claims `GC_SCHED_RUN_PENDING` and before `add_work`, that copies the effective
       threshold into `IndexGC` and leaves the copy as it is when the index is gone;
       `IndexGC_RunCycle` checks only the copy
-- [ ] 2.4 Bump `INDEX_CURRENT_VERSION` to 33 (master took 32); save the override block as
-      a count plus `(setting id, string-buffer value)` pairs, with the table's ids (1 and
-      2 for the FORK interval and threshold, 3 and 4 for THREAD's); on load skip unknown
-      ids of any value size with one notice per load, and fail on a truncated block or a
-      known id whose value has the wrong size, is outside its range or is given twice
-- [x] 2.5 Confirm what an old binary does with a version-33 RDB (checked at 32): it fails
-      to load it; an older shard that receives an index by slot migration drops its
-      overrides (both seen on the bench VM)
+- [ ] 2.4 Save the override block as `INDEX_GC_SETTINGS_VERSION` 30 (reserved by
+      [#12965](https://github.com/RediSearch/RediSearch/pull/12965));
+      `INDEX_CURRENT_VERSION` stays 33. The block is a count plus `(setting id,
+      string-buffer value)` pairs, with the table's ids (1 and 2 for the FORK interval
+      and threshold, 3 and 4 for THREAD's); on load skip unknown ids of any value size
+      with one notice per load, and fail on a truncated block or a known id whose value
+      has the wrong size, is outside its range or is given twice
+- [x] 2.5 Confirm what an old binary does with an RDB above its own encoding version
+      (checked at 32): it fails to load it; an older shard that receives an index by
+      slot migration drops its overrides (both seen on the bench VM)
 - [ ] 2.6 C++ unit tests: the allowlist table and the name lookup; the threshold check
       with a per-index threshold under both policies, including 0, and an unset value
       following a changed global; the other policy's names having no effect; the ratio
@@ -81,7 +83,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       `QueueRun` returning early while a run holds the context; the interval lookup
       returning the global value for an unlinked index; RDB round trip with no
       override, one, and values for both policies' names, plus threshold 0; overrides on
-      a spec without a GC context; loads of versions 29 to 32; a block with an
+      a spec without a GC context; a load of version 29; a block with an
       unknown setting id; each load failure in 2.4; the unset state on every
       construction path (create, RDB load, legacy load, deserialize)
 - [ ] 2.7 Flow test (`ENABLE_ASSERT`): park a run at `SYNC_POINT_GC_TASK_START`, change
@@ -129,10 +131,10 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
       tolerating shard replies without it
 - [ ] 4.3 Flow tests for both protocols and both policies, standalone and through the
       coordinator
-- [ ] 4.4 Release notes: the command and its allowlist, the encoding version change, that
-      an older binary can't load the RDB and an older shard drops migrated overrides, so
-      the command is for fully upgraded clusters only, and the `INT_MAX` ms cap on GC
-      intervals
+- [ ] 4.4 Release notes: the command and its allowlist, the GC block at encoding version
+      30, that an older binary can't load the RDB and an older shard drops migrated
+      overrides, so the command is for fully upgraded clusters only, and the `INT_MAX`
+      ms cap on GC intervals
 - [ ] 4.5 Update the delta spec to match what shipped
 
 ## 5. Per-index clean ratio ([MOD-20691](https://redislabs.atlassian.net/browse/MOD-20691), [#12620](https://github.com/RediSearch/RediSearch/pull/12620), merge pending 0.5)
@@ -200,8 +202,7 @@ needs 2 and 3, and its Flex path needs 6. 9 needs 1–5 merged on master.
 
 ## 9. Backport to 8.8-rse, after 1–5 merge on master (`design.md`, Release lines)
 
-- [ ] 9.1 Decide the RDB format the backport saves: the line is at version 29 and lacks
-      format 30 (disk TAG dictionaries), which version 33 implies for disk indexes with
-      TAG fields, and format 32 (HNSW alpha), written for every HNSW vector field; format
-      31 writes nothing for its indexes
+- [ ] 9.1 Decide whether the backport persists the overrides: the line is at version 29,
+      and the GC block at 30 sits directly above it, so the line can write 30 without
+      taking formats 31 (disk TAG dictionaries), 32 (sparse vectors) or 33 (HNSW alpha)
 - [ ] 9.2 Port 1–5 onto the line
