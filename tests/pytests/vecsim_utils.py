@@ -242,3 +242,34 @@ def log_unreachable_results(env, text_filter, k, query_data, dim, data_type, exp
         out.append(f"shard {i}: index size {tiered['INDEX_SIZE']}, flat {to_dict(tiered['FRONTEND_INDEX'])['INDEX_SIZE']}, "
                    f"backend {backend['INDEX_SIZE']}, backend marked deleted {backend.get('NUMBER_OF_MARKED_DELETED')}")
     env.debugPrint("reachability of the missing docs:\n    " + "\n    ".join(out), force=True)
+
+
+def assert_scored_page(env, reply, live, count, *, distance=None, radius=None, rtol=1e-4):
+    """Validate a sorted RESP2 page with the distance first, without issuing another query."""
+    ids = reply[1::2]
+    env.assertEqual(len(reply), 1 + 2 * count)
+    if radius is None:
+        env.assertEqual(reply[0], count)
+    env.assertEqual(len(set(ids)), len(ids), message=str(reply))
+    previous = -np.inf
+    for key, fields in zip(ids, reply[2::2]):
+        env.assertTrue(key in live, message=f"Unexpected label {key}")
+        score = float(fields[1])
+        env.assertTrue(bool(np.isfinite(score) and previous <= score), message=str(reply))
+        if radius is not None:
+            env.assertLessEqual(score, radius)
+        if distance is not None:
+            env.assertTrue(bool(np.isclose(score, distance(key), rtol=rtol, atol=1e-6)),
+                           message=f"Wrong distance for {key}: {score}")
+        previous = score
+
+
+def squared_l2(blob, query, data_type='FLOAT32'):
+    """Compute squared L2 from the bytes actually indexed, including BF16 truncation."""
+    def decode(raw):
+        if data_type == 'BFLOAT16':
+            return (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+        return np.frombuffer(raw, dtype=data_type.lower()).astype(np.float64)
+
+    delta = decode(blob) - decode(query)
+    return np.dot(delta, delta)
