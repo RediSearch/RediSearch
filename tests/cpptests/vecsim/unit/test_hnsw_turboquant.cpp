@@ -28,10 +28,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <new>
 #include <random>
+#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -454,6 +456,23 @@ TEST_P(TurboQuantTest, CosineRequiresNormalizedInputOptIn) {
     ASSERT_EQ(VecSimIndex_AddVector(index.get(), row.data(), 0), 1);
     EXPECT_NEAR(VecSimIndex_GetDistanceFrom_Unsafe(index.get(), 0, query.data()),
                 queryReference(codecOf(backend), backend->getDataByInternalId(0), query), 3e-6);
+}
+
+TEST_P(TurboQuantTest, RestoredCentroidsMustBeSymmetric) {
+    const unsigned bits = GetParam();
+    constexpr size_t dim = 64;
+    const std::vector<float> mean(dim, 0.0f);
+    TurboQuant codec(VecSimAllocator::newVecsimAllocator(), dim, bits, 1, mean);
+    const std::vector<float> computed(codec.centroids().begin(), codec.centroids().end());
+    EXPECT_TRUE(
+        std::ranges::equal(computed, computed | std::views::reverse, {}, {}, std::negate<float>{}));
+    EXPECT_NO_THROW(codec.restoreCentroids(computed));
+
+    // Ordered, with a sign change in the middle, but the central midpoint is not zero.
+    auto shifted = computed;
+    shifted[shifted.size() / 2 - 1] /= 4;
+    EXPECT_THROW(codec.restoreCentroids(shifted), std::invalid_argument);
+    EXPECT_TRUE(std::ranges::equal(codec.centroids(), computed));
 }
 
 TEST_P(TurboQuantTest, UnsupportedConfigurationsAreRejected) {

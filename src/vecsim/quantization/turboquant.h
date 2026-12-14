@@ -20,6 +20,7 @@
 #include <limits>
 #include <numbers>
 #include <random>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #ifdef BUILD_TESTS
@@ -118,8 +119,10 @@ class TurboQuant {
         if (!converged) {
             throw std::runtime_error("TurboQuant sphere codebook did not converge");
         }
-        for (size_t level = 0; level < levels; ++level) {
-            centroids_[level] = static_cast<float>(centers[level]);
+        // Mirroring makes the central midpoint exactly zero, which encode relies on.
+        for (size_t level = 0; level < levels / 2; ++level) {
+            centroids_[levels / 2 + level] = static_cast<float>(centers[levels / 2 + level]);
+            centroids_[levels / 2 - 1 - level] = -centroids_[levels / 2 + level];
         }
     }
 
@@ -172,13 +175,16 @@ public:
     std::span<const float> biasMean() const { return {bias_mean_.data(), bias_mean_.size()}; }
 
     // Restore before publishing the codec or using it to encode a new vector.
+    // The codebook must be symmetric, as initializeCentroids builds it, so that every
+    // coordinate is coded with a centroid of its own sign.
     void restoreCentroids(std::span<const float> centers) {
         if (centers.size() != centroids_.size() ||
             !std::ranges::all_of(
                 centers,
                 [](float center) { return std::isfinite(center) && std::abs(center) <= 1.0f; }) ||
             std::ranges::adjacent_find(centers, std::greater_equal<float>{}) != centers.end() ||
-            centers[centers.size() / 2 - 1] >= 0 || centers[centers.size() / 2] <= 0) {
+            !std::ranges::equal(centers, centers | std::views::reverse, {}, {},
+                                std::negate<float>{})) {
             throw std::invalid_argument("Invalid persisted TurboQuant centroids");
         }
         std::ranges::copy(centers, centroids_.begin());
@@ -240,6 +246,7 @@ public:
             writeCode(bytes, row, code);
             unit_code_dot += double(rotated) * centroids_[code];
         }
+        assert(unit_code_dot > 0);
         store_unaligned<double>(bytes + storedFieldOffset(SCALE), norm / unit_code_dot);
         store_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
     }
