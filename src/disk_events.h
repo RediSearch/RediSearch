@@ -50,6 +50,26 @@ void DiskEvents_LoadingStarted(bool useSst);
 bool DiskEvents_LoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst);
 void DiskEvents_LoadingFailed(RedisModuleCtx *ctx);
 
+/**
+ * Keyspace-event hooks. HandleKeyspaceNotification calls the one that matches the event and keeps
+ * the in-memory handling itself; everything Flex does differently lives behind these.
+ *
+ * DiskEvents_KeyLoaded: a key was loaded (non-SST load). Drops the D-ID the key arrived with, which
+ *   names the saving process's documents, before the caller reindexes it. `key` must be a copy.
+ * DiskEvents_KeyRestored: a key was RESTOREd. Drops the foreign D-ID before the caller reindexes.
+ * DiskEvents_HandleKeyTtlChange: EXPIRE or PERSIST. Returns true when Flex handled it (by
+ *   reindexing the key); false means the caller takes the in-memory expiration-only path.
+ * DiskEvents_SkipHashFieldExpired / DiskEvents_SkipHashFieldTtlChange: HEXPIRED, or HEXPIRE and
+ *   HPERSIST. Return true when Flex ignores the event (logging a warning once); the caller then
+ *   does nothing.
+ */
+void DiskEvents_KeyLoaded(RedisModuleCtx *ctx, RedisModuleString *key);
+void DiskEvents_KeyRestored(RedisModuleCtx *ctx, RedisModuleString *key);
+bool DiskEvents_HandleKeyTtlChange(RedisModuleCtx *ctx, RedisModuleString *key,
+                                   RedisModuleString **changedFields, size_t numChangedFields);
+bool DiskEvents_SkipHashFieldExpired(RedisModuleCtx *ctx);
+bool DiskEvents_SkipHashFieldTtlChange(RedisModuleCtx *ctx);
+
 // Extra RedisModule_SetModuleOptions flags Flex needs on top of the generic ones; 0 when disabled.
 int DiskEvents_ModuleOptions(void);
 

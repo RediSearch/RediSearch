@@ -561,3 +561,54 @@ void DiskEvents_LoadingFailed(RedisModuleCtx *ctx) {
     Indexes_AbortSSTReplicationLoading(ctx);
   }
 }
+
+void DiskEvents_KeyLoaded(RedisModuleCtx *ctx, RedisModuleString *key) {
+  // Without SST the index is rebuilt from the keyspace, so any D-ID the key
+  // arrived with names the saving process's documents. Clearing it here, rather
+  // than dropping it in docIdMetaRDBLoad, keeps that callback faithful for Flex,
+  // which reuses it to read keys back from flash during the load.
+  if (SearchDisk_IsEnabled()) {
+    DocIdMeta_Clear(ctx, key);
+  }
+}
+
+void DiskEvents_KeyRestored(RedisModuleCtx *ctx, RedisModuleString *key) {
+  if (SearchDisk_IsEnabledForValidation()) {
+    DocIdMeta_Clear(ctx, key);
+  }
+}
+
+bool DiskEvents_HandleKeyTtlChange(RedisModuleCtx *ctx, RedisModuleString *key,
+                                   RedisModuleString **changedFields, size_t numChangedFields) {
+  if (!SearchDisk_IsEnabled()) {
+    return false;
+  }
+  // Disk-backed indexes still take the full reindex path until they grow an
+  // equivalent expiration-only fast path.
+  Indexes_UpdateMatchingWithSchemaRules(ctx, key, getDocTypeFromString(key), changedFields, numChangedFields);
+  return true;
+}
+
+bool DiskEvents_SkipHashFieldExpired(RedisModuleCtx *ctx) {
+  if (!SearchDisk_IsEnabled()) {
+    return false;
+  }
+  static bool hexpired_warned = false;
+  if (!hexpired_warned && Indexes_Count() > 0) {
+    RedisModule_Log(ctx, "warning", "HEXPIRED event is not supported on Search when Flex is enabled. Ignoring HEXPIRED on Search");
+    hexpired_warned = true;
+  }
+  return true;
+}
+
+bool DiskEvents_SkipHashFieldTtlChange(RedisModuleCtx *ctx) {
+  if (!SearchDisk_IsEnabled()) {
+    return false;
+  }
+  static bool hpexpire_warned = false;
+  if (!hpexpire_warned && Indexes_Count() > 0) {
+    RedisModule_Log(ctx, "warning", "Field-level expiration is not supported on Search when Flex is enabled. Ignoring HPEXPIRE/HPERSIST on Search");
+    hpexpire_warned = true;
+  }
+  return true;
+}
