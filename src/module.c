@@ -75,6 +75,7 @@
 #include "info/info_redis/threads/main_thread.h"
 #include "legacy_types.h"
 #include "search_disk.h"
+#include "disk_module.h"
 #include "search_disk_utils.h"
 #include "gc/disk_gc.h"
 #include "rs_wall_clock.h"
@@ -759,8 +760,8 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // FT.DROP deletes the documents by default (KEEPDOCS opts out); FT.DROPINDEX
   // keeps them by default (DD opts in).
   IndexDropMode dropMode = dropCommand ? IndexDrop_DeleteDocs : IndexDrop_KeepDocs;
-  if (SearchDisk_IsEnabledForValidation() && dropCommand) {
-    return RedisModule_ReplyWithError(ctx, "FT.DROP is not supported in Redis Flex");
+  if (DiskModule_RejectUnsupportedDrop(ctx, dropCommand, false)) {
+    return REDISMODULE_OK;
   }
   if (argc == 3){
     if (RMUtil_StringEqualsCaseC(argv[2], "_FORCEKEEPDOCS")) {
@@ -769,8 +770,8 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
       dropMode = IndexDrop_KeepDocs;
     } else if (!dropCommand && RMUtil_StringEqualsCaseC(argv[2], "DD")) {
       dropMode = IndexDrop_DeleteDocs;
-      if (SearchDisk_IsEnabledForValidation()) {
-        return RedisModule_ReplyWithError(ctx, "DD is not supported in Redis Flex");
+      if (DiskModule_RejectUnsupportedDrop(ctx, false, true)) {
+        return REDISMODULE_OK;
       }
     } else {
       return RedisModule_ReplyWithError(ctx, QueryError_Strerror(QUERY_ERROR_CODE_ARG_UNRECOGNIZED));
@@ -784,10 +785,7 @@ int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Save the index name for logging (before the index is freed)
   char *indexName = rm_strdup(IndexSpec_FormatName(sp, RSGlobalConfig.hideUserDataFromLog));
 
-  if (sp->diskSpec) {
-    SearchDisk_CloseIndexOnMainThread(ctx, sp);
-    SearchDisk_MarkIndexForDeletion(sp->diskSpec);
-  }
+  DiskModule_DropIndex(ctx, sp);
 
   // A temporary index takes its documents with it regardless of the argument.
   if (sp->flags & Index_Temporary) {
@@ -1964,10 +1962,7 @@ void RediSearch_CleanupModule(RedisModuleCtx *ctx) {
   }
   invoked = 1;
 
-  if (SearchDisk_IsEnabled()) {
-    SlotCleanup_StopDiskJobs();
-  }
-  SearchDisk_StopMetrics();
+  DiskModule_BeforeCleanup();
 
   // First free all indexes
   Indexes_Free(ctx, specDict_g, false);
@@ -3816,10 +3811,7 @@ RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
   // Register the module configuration parameters
   GetRedisVersion(ctx);
 
-  // Disk-based indexes cannot be enabled after server startup
-  if (SearchDisk_IsEnabled() &&
-      !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SERVER_STARTUP)) {
-    RedisModule_Log(ctx, "error", "Cannot load module with disk indexes after server startup");
+  if (!DiskModule_CheckLoad(ctx)) {
     return REDISMODULE_ERR;
   }
 
