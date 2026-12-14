@@ -36,6 +36,7 @@ import os
 import re
 import subprocess
 import sys
+from xml.sax.saxutils import escape
 
 VERSION_FILE = "src/version.h"
 
@@ -68,7 +69,8 @@ def git(repo, *args):
 
 def first_parent_log(repo, rev, count):
     """(hash, subject) of the first-parent commits of rev, oldest first."""
-    out = git(repo, "log", "--first-parent", f"-n{count}", "--format=%H%x09%s", rev)
+    # --end-of-options: git must not read a ref from the command line as an option.
+    out = git(repo, "log", "--first-parent", f"-n{count}", "--format=%H%x09%s", "--end-of-options", rev)
     return [tuple(line.split("\t", 1)) for line in out.splitlines()][::-1]
 
 
@@ -85,7 +87,7 @@ def tree_without_version_file(repo, commit):
         for line in git(repo, "ls-tree", commit, version_dir + "/").splitlines()
         if not line.endswith("\t" + VERSION_FILE)
     ]
-    return hashlib.sha1("\n".join(top + inner).encode()).hexdigest()
+    return hashlib.sha256("\n".join(top + inner).encode()).hexdigest()
 
 
 def bare_subject(subject):
@@ -100,7 +102,7 @@ def pr_number(subject):
 
 def text(x, y, content, bold=False, anchor="middle"):
     css = ' class="b"' if bold else ""
-    return f'<text x="{x}" y="{y}" text-anchor="{anchor}"{css}>{content}</text>'
+    return f'<text x="{x}" y="{y}" text-anchor="{anchor}"{css}>{escape(content)}</text>'
 
 
 def render(master_name, release_name, release, tip, position):
@@ -116,7 +118,7 @@ def render(master_name, release_name, release, tip, position):
 
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {HEIGHT}" width="{WIDTH}" role="img">',
-        f"<title>{release_name} history</title>",
+        f"<title>{escape(release_name)} history</title>",
         f"<style>{STYLE}</style>",
         f'<rect class="bg" width="{WIDTH}" height="{HEIGHT}" rx="8"/>',
         "<defs>",
@@ -200,7 +202,7 @@ def main():
     ]
     release[-1]["note"] = "previous head" if args.head else "head"
     if args.head:
-        head = git(args.repo, "rev-parse", args.head).strip()
+        head = git(args.repo, "rev-parse", "--verify", "--end-of-options", args.head).strip()
         subject = git(args.repo, "log", "-1", "--format=%s", head).strip()
         release.append(
             {"commit": None, "pr": args.head_label, "subject": subject, "note": NEW_HEAD, "tree_of": head}
