@@ -42,13 +42,13 @@ void DiskEvents_OnConfigChange(RedisModuleCtx *ctx, const char *confName);
  * disk state of its own.
  *
  * DiskEvents_LoadingStarted: call at any LOADING_*_START.
- * DiskEvents_LoadingEnded: call at LOADING_ENDED. Returns true when Flex is enabled and so owns
- *   the end of the load (finishing the SST replication when one was staged); the caller must then
- *   skip the legacy in-memory end-of-load. *finishSst is set to whether the load reused SST.
+ * DiskEvents_HandleLoadingEnded: call once at LOADING_ENDED. Returns true when Flex handled the end
+ *   of the load (finishing the SST replication when one was staged); the caller must then skip the
+ *   legacy in-memory end-of-load. *finishSst is set to whether the load reused SST.
  * DiskEvents_LoadingFailed: call at LOADING_FAILED; tears down anything staged for the round.
  */
 void DiskEvents_LoadingStarted(bool useSst);
-bool DiskEvents_LoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst);
+bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst);
 void DiskEvents_LoadingFailed(RedisModuleCtx *ctx);
 
 /**
@@ -60,16 +60,19 @@ void DiskEvents_LoadingFailed(RedisModuleCtx *ctx);
  * DiskEvents_KeyRestored: a key was RESTOREd. Drops the foreign D-ID before the caller reindexes.
  * DiskEvents_HandleKeyTtlChange: EXPIRE or PERSIST. Returns true when Flex handled it (by
  *   reindexing the key); false means the caller takes the in-memory expiration-only path.
- * DiskEvents_SkipHashFieldExpired / DiskEvents_SkipHashFieldTtlChange: HEXPIRED, or HEXPIRE and
- *   HPERSIST. Return true when Flex ignores the event (logging a warning once); the caller then
- *   does nothing.
+ * DiskEvents_HandleHashFieldExpired / DiskEvents_HandleHashFieldTtlChange: HEXPIRED, or HEXPIRE and
+ *   HPERSIST. Return true when Flex handled the event, which it does by ignoring it (logging a
+ *   warning once); the caller then does nothing. False means the caller handles it in memory.
+ *
+ * The Handle* hooks act as well as answer, so call each exactly once per event and not inside a
+ * wider condition.
  */
 void DiskEvents_KeyLoaded(RedisModuleCtx *ctx, RedisModuleString *key);
 void DiskEvents_KeyRestored(RedisModuleCtx *ctx, RedisModuleString *key);
 bool DiskEvents_HandleKeyTtlChange(RedisModuleCtx *ctx, RedisModuleString *key,
                                    RedisModuleString **changedFields, size_t numChangedFields);
-bool DiskEvents_SkipHashFieldExpired(RedisModuleCtx *ctx);
-bool DiskEvents_SkipHashFieldTtlChange(RedisModuleCtx *ctx);
+bool DiskEvents_HandleHashFieldExpired(RedisModuleCtx *ctx);
+bool DiskEvents_HandleHashFieldTtlChange(RedisModuleCtx *ctx);
 
 // Extra RedisModule_SetModuleOptions flags Flex needs on top of the generic ones; 0 when disabled.
 int DiskEvents_ModuleOptions(void);

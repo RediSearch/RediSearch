@@ -541,7 +541,7 @@ void DiskEvents_LoadingStarted(bool useSst) {
   }
 }
 
-bool DiskEvents_LoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst) {
+bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst) {
   // The server may have cleared the SST_RDB flag before firing this event
   // (see g_sstLoadStaged), so decide from the latch as well as the flag.
   *finishSst = useSst || g_sstLoadStaged;
@@ -557,8 +557,9 @@ bool DiskEvents_LoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst) 
 
 void DiskEvents_LoadingFailed(RedisModuleCtx *ctx) {
   // If the failure happens in the middle of an SST replication round (master
-  // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED. Tear down anything we
-  // staged for the round so the next attempt starts from a clean slate.
+  // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED.
+  // Tear down anything we staged for the round so the next attempt starts from a
+  // clean slate.
   // No-op when no specs are staged.
   g_sstLoadStaged = false;
   if (SearchDisk_IsEnabled()) {
@@ -593,7 +594,7 @@ bool DiskEvents_HandleKeyTtlChange(RedisModuleCtx *ctx, RedisModuleString *key,
   return true;
 }
 
-bool DiskEvents_SkipHashFieldExpired(RedisModuleCtx *ctx) {
+bool DiskEvents_HandleHashFieldExpired(RedisModuleCtx *ctx) {
   if (!SearchDisk_IsEnabled()) {
     return false;
   }
@@ -605,7 +606,7 @@ bool DiskEvents_SkipHashFieldExpired(RedisModuleCtx *ctx) {
   return true;
 }
 
-bool DiskEvents_SkipHashFieldTtlChange(RedisModuleCtx *ctx) {
+bool DiskEvents_HandleHashFieldTtlChange(RedisModuleCtx *ctx) {
   if (!SearchDisk_IsEnabled()) {
     return false;
   }

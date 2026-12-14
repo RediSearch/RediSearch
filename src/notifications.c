@@ -304,7 +304,7 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       }
       break;
     case hexpired_cmd:
-      if (!DiskEvents_SkipHashFieldExpired(ctx)) {
+      if (!DiskEvents_HandleHashFieldExpired(ctx)) {
         Indexes_UpdateMatchingWithSchemaRules(ctx, key, DocumentType_Hash, changedFields, numChangedFields);
       }
       break;
@@ -387,7 +387,7 @@ int HandleKeyspaceNotification(RedisModuleCtx *ctx, enum RedisCmd redisCommand,
       // HEXPIRE/HPERSIST only change per-field TTL metadata, so refresh the
       // matching specs' TTL tables without re-indexing the document. Disk-
       // backed indexes do not support field-TTL metadata and are skipped.
-      if (!DiskEvents_SkipHashFieldTtlChange(ctx)) {
+      if (!DiskEvents_HandleHashFieldTtlChange(ctx)) {
         Indexes_UpdateMatchingHashFieldExpiration(ctx, key, getDocTypeFromString(key));
       }
       break;
@@ -875,7 +875,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     break;
   case REDISMODULE_SUBEVENT_LOADING_ENDED: {
     bool finishSst = false;
-    if (!DiskEvents_LoadingEnded(ctx, useSst, &finishSst)) {
+    if (!DiskEvents_HandleLoadingEnded(ctx, useSst, &finishSst)) {
       // This only handles legacy indices that are not available in disk
       Indexes_EndRDBLoadingEvent(ctx);
     }
