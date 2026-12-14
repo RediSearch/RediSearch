@@ -1153,6 +1153,40 @@ mod property_based {
             assert_eq!(record_decoded, record, "failed for value: {}", value);
         }
 
+        /// A record decodes the same, and ends in the same place, whether it ends the buffer
+        /// or more bytes follow it, which decides whether the decoder can use fixed-width loads.
+        #[test]
+        fn numeric_decode_is_unaffected_by_trailing_bytes(
+            delta in of_any_width(0..=7, 1 << 56),
+            value in proptest::prop_oneof![
+                f64::MIN..f64::MAX,
+                (-1.0e18f64..1.0e18f64).prop_map(f64::trunc),
+                (0u8..8).prop_map(f64::from),
+                (-3.0e38f32..3.0e38f32).prop_map(f64::from),
+                proptest::strategy::Just(f64::INFINITY),
+                proptest::strategy::Just(f64::NEG_INFINITY),
+            ],
+            trailing in proptest::collection::vec(proptest::num::u8::ANY, 0..24),
+        ) {
+            let mut buf = Cursor::new(Vec::new());
+            let record = RSIndexResult::build_numeric(value).doc_id(u64::MAX).build();
+            let written = Numeric::encode(&mut buf, NumericDelta::from_u64(delta).unwrap(), &record)
+                .expect("to encode numeric record");
+            let prev_doc_id = u64::MAX - delta;
+            let exact = buf.into_inner();
+            let mut padded = exact.clone();
+            padded.extend_from_slice(&trailing);
+
+            for bytes in [&exact, &padded] {
+                let mut cursor = Cursor::new(bytes.as_slice());
+                let decoded = Numeric::decode_new(&mut cursor, prev_doc_id)
+                    .expect("to decode numeric record");
+
+                assert_eq!(decoded, record, "failed for value: {}", value);
+                assert_eq!(cursor.position(), written as u64);
+            }
+        }
+
         /// Every value with a short decimal form survives the round trip bit for bit,
         /// with or without bytes after it, and never takes more room than the float it
         /// replaces.

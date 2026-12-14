@@ -512,6 +512,15 @@ fn decode<'index>(
     base: DocId,
     result: &mut RSIndexResult<'index>,
 ) -> Result<(), std::io::Error> {
+    if let Some((delta, num)) = decode_fixed_width(cursor) {
+        result.doc_id = base + delta;
+        // SAFETY: Caller must ensure `result` is numeric
+        unsafe {
+            *result.as_numeric_unchecked_mut() = num;
+        }
+        return Ok(());
+    }
+
     let mut header = [0; 1];
     cursor.read_exact(&mut header)?;
 
@@ -588,6 +597,58 @@ fn decode<'index>(
     }
 
     Ok(())
+}
+
+/// The bytes [`decode_fixed_width`] loads: the header, a 7-byte delta and an 8-byte value.
+const FIXED_WIDTH_WINDOW: usize = 1 + 7 + 8;
+
+/// Decodes one record with two fixed-width loads and advances the cursor past it.
+///
+/// The length-dependent copies of the [`Read`] path leave the value they assemble behind a
+/// store the following load cannot be forwarded from, which stalls every record.
+///
+/// Returns `None`, leaving the cursor untouched, for a record this path does not cover: one
+/// with fewer than [`FIXED_WIDTH_WINDOW`] bytes left in the buffer, since the loads read that
+/// many whatever the record's length, or a [decimal](self#decimal-value), which
+/// [`read_u64_and_decimal`] reads with a window of its own.
+#[inline(always)]
+fn decode_fixed_width(cursor: &mut Cursor<&[u8]>) -> Option<(u64, f64)> {
+    let start = usize::try_from(cursor.position()).ok()?;
+    let window = cursor
+        .get_ref()
+        .get(start..)?
+        .first_chunk::<FIXED_WIDTH_WINDOW>()?;
+
+    let header = window[0];
+    let delta_bytes = (header & 0b111) as usize;
+    let type_bits = (header >> 3) & 0b11;
+    let upper_bits = header >> 5;
+
+    let load = |at: usize| window[at..].first_chunk().copied().map(u64::from_le_bytes);
+    // `delta_bytes` is at most 7, so the shift stays below the width of a `u64`.
+    let delta = load(1)? & ((1u64 << (8 * delta_bytes)) - 1);
+    let raw = load(1 + delta_bytes)?;
+    // An integer takes 1 to 8 bytes, so this shift stays below the width of a `u64` too.
+    let int_bytes = upper_bits as usize + 1;
+    let int = (raw & (u64::MAX >> (64 - 8 * int_bytes))) as f64;
+
+    let (num, value_bytes) = match type_bits {
+        Numeric::TINY_TYPE => (upper_bits as f64, 0),
+        Numeric::INT_POS_TYPE => (int, int_bytes),
+        Numeric::INT_NEG_TYPE => (int.copysign(-1.0), int_bytes),
+        _ => match upper_bits {
+            FLOAT32_POSITIVE => (f32::from_bits(raw as u32) as f64, 4),
+            FLOAT32_NEGATIVE => (f32::from_bits(raw as u32).copysign(-1.0) as f64, 4),
+            FLOAT64_POSITIVE => (f64::from_bits(raw), 8),
+            FLOAT64_NEGATIVE => (f64::from_bits(raw).copysign(-1.0), 8),
+            FLOAT_INFINITE => (f64::INFINITY, 0),
+            FLOAT_NEGATIVE_INFINITE => (f64::NEG_INFINITY, 0),
+            _ => return None,
+        },
+    };
+
+    cursor.set_position((start + 1 + delta_bytes + value_bytes) as u64);
+    Some((delta, num))
 }
 
 #[inline(always)]
