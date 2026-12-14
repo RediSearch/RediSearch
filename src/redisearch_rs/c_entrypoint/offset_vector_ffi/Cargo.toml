@@ -1,0 +1,15 @@
+[package]
+name = "offset_vector_ffi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cheadergen.workspace = true
+index_result.workspace = true
+query_term.workspace = true
+workspace_hack.workspace = true

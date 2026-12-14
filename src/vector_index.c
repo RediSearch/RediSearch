@@ -141,15 +141,17 @@ VecSimIndex *openVectorIndex(RedisModuleCtx *ctx, FieldSpec *fieldSpec, bool cre
   if (!fieldSpec->vectorOpts.vecSimIndex && create_if_missing) {
     if (fieldSpec->vectorOpts.diskCtx.storage) {
       VecSimParams diskIndexParams = fieldSpec->vectorOpts.vecSimParams;
-      TieredIndexParams *tieredParams = &diskIndexParams.algoParams.tieredParams;
-      // FieldSpec keeps RAM-shaped tiered parameters for persistence; the disk member differs.
-      size_t trainingThreshold =
-          tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize;
-      tieredParams->specificParams.tieredHnswDiskParams.QuantNormalizationSetSize =
-          tieredParams->primaryIndexParams->algoParams.hnswParams.quantType == VecSimQuant_SQ8
-              ? trainingThreshold
-              : 0;
-      // Disk path - create disk-based HNSW index
+      if (diskIndexParams.algo == VecSimAlgo_TIERED) {
+        TieredIndexParams *tieredParams = &diskIndexParams.algoParams.tieredParams;
+        // FieldSpec keeps RAM-shaped tiered parameters for persistence; the disk member differs.
+        size_t trainingThreshold =
+            tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize;
+        const VecSimQuantType quantType =
+            tieredParams->primaryIndexParams->algoParams.hnswParams.quantType;
+        tieredParams->specificParams.tieredHnswDiskParams.QuantNormalizationSetSize =
+            quantType == VecSimQuant_SQ8 || quantType == VecSimQuant_SQ4 ? trainingThreshold : 0;
+      }
+      // Disk path - create a disk-based FLAT or HNSW index
       VecSimParamsDisk diskParams = {
           .indexParams = &diskIndexParams,
           .diskContext = &fieldSpec->vectorOpts.diskCtx,
@@ -250,6 +252,7 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
       // On disk (Flex) HNSW, query-time RERANK is an override only. When the query omits
       // it, fall back to the index's create-time RERANK default
       if (fieldSpec->vectorOpts.diskCtx.indexName != NULL &&
+          fieldSpec->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
           qParams.hnswDiskRuntimeParams.shouldRerank == VecSimBool_UNSET) {
         qParams.hnswDiskRuntimeParams.shouldRerank =
             fieldSpec->vectorOpts.diskCtx.rerank ? VecSimBool_TRUE : VecSimBool_FALSE;
@@ -437,6 +440,8 @@ const char *VecSimHnswCompression_ToString(VecSimQuantType quantType) {
       return VECSIM_NO_COMPRESSION;
     case VecSimQuant_SQ8:
       return VECSIM_SQ8;
+    case VecSimQuant_SQ4:
+      return VECSIM_SQ4;
     case VecSimQuant_TQ2:
       return VECSIM_TQ2;
     case VecSimQuant_TQ3:
@@ -562,8 +567,11 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
            (params->metric == VecSimMetric_IP || params->metric == VecSimMetric_Cosine) &&
            params->dim % HNSW_TQ_DIM_MULTIPLE == 0;
   }
-  return params->quantType == VecSimQuant_SQ8 && isSupportedHnswQuantDataType(params->type) &&
-         isSupportedHnswQuantMetric(params->metric);
+  const bool supportedType = params->quantType == VecSimQuant_SQ4
+                                 ? params->type == VecSimType_FLOAT32
+                                 : params->quantType == VecSimQuant_SQ8 &&
+                                       isSupportedHnswQuantDataType(params->type);
+  return supportedType && isSupportedHnswQuantMetric(params->metric);
 }
 
 // Takes the wire value so a value wider than the enum cannot narrow into a valid one.
@@ -621,7 +629,8 @@ static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, 
         uint64_t quantType = LoadUnsigned_IOError(rdb, goto fail);
         uint64_t trainingThreshold = LoadUnsigned_IOError(rdb, goto fail);
         if ((quantType != VecSimQuant_NONE && quantType != VecSimQuant_SQ8 &&
-             quantType != VecSimQuant_TQ2 && quantType != VecSimQuant_TQ3) ||
+             quantType != VecSimQuant_SQ4 && quantType != VecSimQuant_TQ2 &&
+             quantType != VecSimQuant_TQ3) ||
             trainingThreshold > HNSW_QUANT_MAX_TRAINING_THRESHOLD) {
           goto invalidQuantParams;
         }

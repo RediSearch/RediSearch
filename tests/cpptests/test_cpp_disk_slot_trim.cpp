@@ -11,7 +11,7 @@
 #include "gc/disk_gc.h"
 #include "geometry/geometry_api.h"
 #include "slot_cleanup.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -33,6 +33,7 @@ extern "C" {
 #include "forward_index.h"
 #include "indexer.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "vector_index.h"
 #include "geometry_index.h"
 #include "info/global_stats.h"

@@ -37,9 +37,9 @@ int IndexLoading_ApplyAlias(QueryNode *qn, QueryAttribute *attr, QueryError *sta
                         "Enable it with `CONFIG SET search-enable-unstable-features yes`");
     return 0;
   }
-  if (qn->type != QN_NUMERIC) {
+  if (qn->type != QN_NUMERIC && qn->type != QN_TAG) {
     QueryError_SetError(status, QUERY_ERROR_CODE_BAD_ATTR,
-                        "`$as` is supported only on NUMERIC clauses");
+                        "`$as` is supported only on NUMERIC and TAG clauses");
     return 0;
   }
   if (!isValidPropertyName(attr->value, attr->vallen)) {
@@ -70,4 +70,12 @@ static int nodeDoesNotLoad(QueryNode *qn, QueryNode *root, void *ctx) {
 
 bool IndexLoading_TreeLoads(QueryNode *root) {
   return !QueryNode_ForEach(root, nodeDoesNotLoad, NULL, 0);
+}
+
+static int nodeDoesNotLoadTag(QueryNode *qn, QueryNode *root, void *ctx) {
+  return !(qn->type == QN_TAG && IndexLoading_NodeLoads(qn));
+}
+
+bool IndexLoading_TreeLoadsTag(QueryNode *root) {
+  return !QueryNode_ForEach(root, nodeDoesNotLoadTag, NULL, 0);
 }
