@@ -167,7 +167,7 @@ def test_vector_survives_repeated_numeric_updates():
     def knn_ids(blob, k):
         res = env.cmd(
             'FT.SEARCH', 'idx',
-            f'*=>[KNN {k} @vector $blob EF_RUNTIME {ef_runtime} AS distance]',
+            f'(@price:[0 +inf])=>[KNN {k} @vector $blob HYBRID_POLICY ADHOC_BF AS distance]',
             'PARAMS', '2', 'blob', blob,
             'SORTBY', 'distance', 'ASC', 'LIMIT', '0', k, 'NOCONTENT', 'DIALECT', '2')
         env.assertEqual(res['total_results'], k, message=res)
