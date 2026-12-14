@@ -24,6 +24,7 @@
 #include "shard_window_ratio.h"
 #include "rmutil/args.h"
 #include "rmutil/rm_assert.h"
+#include "util/minmax.h"
 #include "hybrid/hybrid_request.h"
 #include "hybrid/hybrid_search_result.h"
 #include "hybrid/parse/hybrid_optional_args.h"
@@ -225,7 +226,13 @@ static int parseKNNClause(ArgsCursor *ac, VectorQuery *vq, ParsedVectorData *pvd
         QueryError_SetError(status, QUERY_ERROR_CODE_SYNTAX, "Invalid K value");
         return REDISMODULE_ERR;
       }
-      vq->knn.k = (size_t)kValue;
+      size_t k = (size_t)kValue;
+      if (k > MAX_KNN_K) {
+        QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_LIMIT,
+          VECSIM_KNN_K_TOO_LARGE_ERR_MSG ", max supported K value is %zu", (size_t)MAX_KNN_K);
+        return REDISMODULE_ERR;
+      }
+      vq->knn.k = k;
       pvd->hasExplicitK = true;
 
     } else if (AC_AdvanceIfMatch(ac, "EF_RUNTIME")) {
@@ -880,6 +887,16 @@ int parseHybridCommand(RedisModuleCtx *ctx, ArgsCursor *ac,
   };
   if (HybridParseOptionalArgs(&hybridParseCtx, ac, internal) != REDISMODULE_OK) {
     goto error;
+  }
+
+  // No COMBINE clause means the context is the default RRF. Its window never
+  // passed through the COMBINE arg parser, so clamp it to the same limit here.
+  if (!(hybridParseCtx.specifiedArgs & SPECIFIED_ARG_COMBINE)) {
+    RS_ASSERT(hybridParams->scoringCtx->scoringType == HYBRID_SCORING_RRF);
+    const size_t maxWindow = MIN(MAX_HYBRID_WINDOW, maxHybridResults);
+    if (hybridParams->scoringCtx->rrfCtx.window > maxWindow) {
+      hybridParams->scoringCtx->rrfCtx.window = maxWindow;
+    }
   }
 
   // Record whether TIMEOUT was explicitly given, and capture the client's value
