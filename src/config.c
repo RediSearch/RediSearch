@@ -24,7 +24,6 @@
 #include "util/workers.h"
 #include "module.h"
 #include "search_disk.h"
-#include "disk_config.h"
 #include "aggregate/reducer.h"
 #include "doc_table.h"
 #include "gc/gc.h"
@@ -742,7 +741,10 @@ CONFIG_SETTER(setWorkThreads) {
   if (newNumThreads > MAX_WORKER_THREADS) {
     return errorTooManyThreads(status);
   }
-  newNumThreads = (size_t)DiskConfig_ClampWorkerThreads((long long)newNumThreads);
+  if (newNumThreads < MIN_WORKER_THREADS_FLEX && SearchDisk_IsEnabledForValidation()) {
+    RedisModule_Log(RSDummyContext, "warning", "WORKERS must be at least %d in Flex mode, setting to %d", MIN_WORKER_THREADS_FLEX, MIN_WORKER_THREADS_FLEX);
+    newNumThreads = MIN_WORKER_THREADS_FLEX;
+  }
   config->numWorkerThreads = newNumThreads;
 
   workersThreadPool_SetNumWorkers();
@@ -766,7 +768,10 @@ static int set_workers(const char *name, long long val, void *privdata, RedisMod
                                          MAX_WORKER_THREADS);
     return REDISMODULE_ERR;
   }
-  val = DiskConfig_ClampWorkerThreads(val);
+  if (val < MIN_WORKER_THREADS_FLEX && SearchDisk_IsEnabledForValidation()) {
+    RedisModule_Log(RSDummyContext, "warning", "WORKERS must be at least %d in Flex mode, setting to %d", MIN_WORKER_THREADS_FLEX, MIN_WORKER_THREADS_FLEX);
+    val = MIN_WORKER_THREADS_FLEX;
+  }
   uint32_t externalTriggerId = 0;
   RSConfig *config = (RSConfig *)privdata;
   config->numWorkerThreads = val;
@@ -807,6 +812,24 @@ static int set_gc_threads(const char *name, long long val, void *privdata,
   int rc = set_uint8_numeric_config(name, val, privdata, err);
   GC_ThreadPoolSetSize();
   return rc;
+}
+
+// Redis calls this on CONFIG SET only, after the set callback, and restores the previous value
+// when it fails.
+static int apply_disk_cache_limit_percentage(RedisModuleCtx *ctx, void *privdata,
+                                             RedisModuleString **err) {
+  REDISMODULE_NOT_USED(ctx);
+  REDISMODULE_NOT_USED(privdata);
+  if (!SearchDisk_IsInitialized()) {
+    return REDISMODULE_OK;
+  }
+  const char *reason = NULL;
+  if (!SearchDisk_UpdateCacheLimitPercentage(&reason)) {
+    *err = RedisModule_CreateStringPrintf(NULL, "Cannot set search-disk-cache-limit-percentage: %s",
+                                          reason);
+    return REDISMODULE_ERR;
+  }
+  return REDISMODULE_OK;
 }
 
 // Shared by search-min-operation-workers and search-min-maintenance-workers.
@@ -2258,7 +2281,6 @@ size_t GetDefaultWorkerThreads(void) {
 }
 
 int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
-  const DiskConfigDefaults diskDefaults = DiskConfig_Defaults();
   // Numeric parameters
   RM_TRY(
     RedisModule_RegisterNumericConfig(
@@ -2292,7 +2314,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig (
       ctx, "search-fork-gc-clean-threshold",
-      diskDefaults.forkGcCleanThreshold,
+      SearchDisk_IsEnabledForValidation() ? DEFAULT_DISK_GC_CLEAN_THRESHOLD : DEFAULT_FORK_GC_CLEAN_THRESHOLD,
       REDISMODULE_CONFIG_UNPREFIXED, 0,
       LLONG_MAX, get_size_t_numeric_config, set_size_t_numeric_config, NULL,
       (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold)
@@ -2302,7 +2324,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig (
       ctx, "search-thread-gc-clean-threshold",
-      diskDefaults.threadGcCleanThreshold,
+      SearchDisk_IsEnabledForValidation() ? DEFAULT_DISK_GC_CLEAN_THRESHOLD : DEFAULT_THREAD_GC_CLEAN_THRESHOLD,
       REDISMODULE_CONFIG_UNPREFIXED, 0,
       LLONG_MAX, get_size_t_numeric_config, set_size_t_numeric_config, NULL,
       (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold)
@@ -2311,7 +2333,8 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(RedisModule_RegisterNumericConfig(
       ctx, "search-thread-gc-run-interval",
-      diskDefaults.threadGcRunInterval,
+      SearchDisk_IsEnabledForValidation() ? DEFAULT_DISK_THREAD_GC_RUN_INTERVAL
+                                          : DEFAULT_THREAD_GC_RUN_INTERVAL,
       REDISMODULE_CONFIG_UNPREFIXED, 1, MAX_THREAD_GC_RUN_INTERVAL, get_size_t_numeric_config,
       set_size_t_numeric_config, NULL,
       (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.threadGcRunIntervalSec)))
@@ -2337,7 +2360,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-fork-gc-run-interval",
-      diskDefaults.forkGcRunInterval,
+      SearchDisk_IsEnabledForValidation() ? DEFAULT_DISK_GC_RUN_INTERVAL : DEFAULT_FORK_GC_RUN_INTERVAL,
       REDISMODULE_CONFIG_UNPREFIXED, 1,
       LLONG_MAX, get_size_t_numeric_config, set_size_t_numeric_config, NULL,
       (void *)&(RSGlobalConfig.gcConfigParams.gcSettings.forkGcRunIntervalSec)
@@ -2377,7 +2400,8 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-max-aggregate-results",
-      diskDefaults.maxAggregateResults,
+      SearchDisk_IsEnabled() ? DEFAULT_MAX_AGGREGATE_REQUEST_RESULTS_FLEX
+                             : DEFAULT_MAX_AGGREGATE_REQUEST_RESULTS,
       REDISMODULE_CONFIG_UNPREFIXED, LLONG_MIN,
       // Registered max is LLONG_MAX, not MAX_AGGREGATE_REQUEST_RESULTS: an over-cap value must
       // reach set_max_aggregate_results_config(), which clamps it via translateOrClampMaxResults,
@@ -2390,7 +2414,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-max-aggregate-groups",
-      diskDefaults.maxAggregateGroups,
+      SearchDisk_IsEnabled() ? DEFAULT_MAX_AGGREGATE_GROUPS_FLEX : DEFAULT_MAX_AGGREGATE_GROUPS,
       REDISMODULE_CONFIG_UNPREFIXED, 1,
       MAX_AGGREGATE_GROUPS, get_size_t_numeric_config, set_size_t_numeric_config,
       NULL, (void *)&(RSGlobalConfig.maxAggregateGroups)
@@ -2512,7 +2536,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterNumericConfig(
       ctx, "search-timeout",
-      diskDefaults.queryTimeoutMS,
+      SearchDisk_IsEnabled() ? DEFAULT_QUERY_TIMEOUT_MS_FLEX : DEFAULT_QUERY_TIMEOUT_MS,
       REDISMODULE_CONFIG_UNPREFIXED, 0,
       LLONG_MAX, get_long_numeric_config, set_long_numeric_config, NULL,
       (void *)&(RSGlobalConfig.timeoutConfigParams.queryTimeoutMS)
@@ -2678,7 +2702,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
   RM_TRY(
     RedisModule_RegisterEnumConfig(
       ctx, "search-on-timeout",
-      diskDefaults.timeoutPolicy,
+      SearchDisk_IsEnabled() ? DEFAULT_TIMEOUT_POLICY_FLEX : DEFAULT_TIMEOUT_POLICY,
       REDISMODULE_CONFIG_UNPREFIXED,
       on_timeout_vals, on_timeout_enums, 3,
       get_on_timeout, set_on_timeout, NULL,
@@ -2698,7 +2722,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
 
   RM_TRY(
     RedisModule_RegisterEnumConfig(
-      ctx, "search-on-oom", diskDefaults.oomPolicy,
+      ctx, "search-on-oom", SearchDisk_IsEnabled() ? DEFAULT_OOM_POLICY_FLEX : DEFAULT_OOM_POLICY,
       REDISMODULE_CONFIG_UNPREFIXED,
       on_oom_vals, on_oom_enums, 3,
       get_on_oom, set_on_oom, NULL,
@@ -2834,7 +2858,7 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       ctx, "search-disk-cache-limit-percentage", DEFAULT_DISK_MAX_MEMORY_PERCENTAGE,
       REDISMODULE_CONFIG_UNPREFIXED,
       DISK_MAX_MEMORY_PERCENTAGE_MIN, DISK_MAX_MEMORY_PERCENTAGE_MAX, get_uint8_numeric_config,
-      set_uint8_numeric_config, DiskConfig_ApplyCacheLimitPercentage,
+      set_uint8_numeric_config, apply_disk_cache_limit_percentage,
       (void *)&(RSGlobalConfig.diskMaxMemoryPercentage)
     )
   )
