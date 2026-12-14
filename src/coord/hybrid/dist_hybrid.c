@@ -137,12 +137,21 @@ static int MRCommand_appendVsimFilter(MRCommand *xcmd, RedisModuleString **argv,
  * @param argv - source command arguments array
  * @param argc - total argument count
  * @param vsimOffset - offset where VSIM keyword appears
+ * @param knnParams - resolved KNN K forwarding params, or NULL.
  * @param kArgIndex - output parameter for the index of the K value argument in
  *        the built command (set to -1 if no KNN K argument found). Can be NULL.
  */
 static void MRCommand_appendVsim(MRCommand *xcmd, RedisModuleString **argv,
-                                 int argc, int vsimOffset, int *kArgIndex) {
+                                 int argc, int vsimOffset,
+                                 const HybridKnnWireParams *knnParams,
+                                 int *kArgIndex) {
   RS_LOG_ASSERT(kArgIndex, "kArgIndex must not be NULL");
+
+  const bool forwardResolvedKnnK = knnParams && knnParams->forwardResolvedKnnK;
+  const size_t resolvedKnnK = forwardResolvedKnnK ? knnParams->resolvedKnnK : 0;
+  // Enforce the HybridKnnWireParams invariant: shards reject "K 0".
+  RS_LOG_ASSERT(!forwardResolvedKnnK || resolvedKnnK >= 1,
+                "resolvedKnnK must be >= 1 when forwardResolvedKnnK is set");
 
   // Initialize output parameter
   *kArgIndex = -1;
@@ -192,13 +201,34 @@ static void MRCommand_appendVsim(MRCommand *xcmd, RedisModuleString **argv,
           MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);  // K keyword
           ++i;  // Move to K value
           *kArgIndex = xcmd->num;  // Record position where K value will be appended
-          MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);  // K value
+          if (forwardResolvedKnnK) {
+            // Forward the resolved (capped) K, not the client's raw token,
+            // so an old shard can't exceed the fusion window.
+            char kBuf[32];
+            size_t kLen = snprintf(kBuf, sizeof(kBuf), "%zu", resolvedKnnK);
+            MRCommand_Append(xcmd, kBuf, kLen);
+          } else {
+            MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);  // K value
+          }
         } else {
           // Regular argument - append as-is
           MRCommand_AppendRstr(xcmd, argv[vectorMethodOffset + i]);
         }
       }
     }
+  }
+
+  // Bare VSIM (no KNN/RANGE clause) defaults to KNN; synthesize a minimal
+  // clause so an old shard's own default K can't exceed the window either.
+  if (forwardResolvedKnnK && vectorMethodOffset == -1) {
+    RS_LOG_ASSERT(*kArgIndex == -1, "kArgIndex must be unset before synthesis");
+    char kBuf[32];
+    size_t kLen = snprintf(kBuf, sizeof(kBuf), "%zu", resolvedKnnK);
+    MRCommand_Append(xcmd, "KNN", 3);
+    MRCommand_Append(xcmd, "2", 1);
+    MRCommand_Append(xcmd, "K", 1);
+    *kArgIndex = xcmd->num;
+    MRCommand_Append(xcmd, kBuf, kLen);
   }
 
   // Add VSIM FILTER if present at expected position
@@ -238,6 +268,11 @@ static void MRCommand_appendVsim(MRCommand *xcmd, RedisModuleString **argv,
 // explicitly with a positive, even argument count and YIELD_SCORE_AS (when
 // present) counted inside the block, so shards of any version parse it and never
 // fall back on their own (possibly different) defaults.
+//
+// WINDOW is omitted when it resolved to 0 (MAXSEARCHRESULTS=0): 0 is outside the
+// shard-side input range [1, maxWindow] and would be rejected. The shard re-derives
+// it anyway, and the empty result set is guaranteed by the tail's MAXSEARCHRESULTS
+// cap. Any positive window is forwarded explicitly.
 static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWireParams *cp) {
   RS_ASSERT(cp != NULL);
   if (!cp->scoringCtx) {
@@ -245,25 +280,26 @@ static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWirePara
   }
   const HybridScoringContext *sc = cp->scoringCtx;
   const bool hasAlias = cp->scoreAlias != NULL;
+  const size_t window = HybridScoringContext_GetWindow(sc);
+  const bool hasWindow = window > 0;
   char numBuf[HYBRID_NUM_BUF_SIZE];
   const size_t numBufSize = sizeof(numBuf);
   int n;
 
   MRCommand_Append(xcmd, "COMBINE", strlen("COMBINE"));
   if (sc->scoringType == HYBRID_SCORING_RRF) {
-    // COMBINE RRF <count> CONSTANT <c> WINDOW <w> [YIELD_SCORE_AS <alias>]
-    n = snprintf(numBuf, numBufSize, "%d", hasAlias ? 6 : 4);
+    // COMBINE RRF <count> CONSTANT <c> [WINDOW <w>] [YIELD_SCORE_AS <alias>]
+    int count = 2 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0);
+    n = snprintf(numBuf, numBufSize, "%d", count);
     MRCommand_Append(xcmd, "RRF", strlen("RRF"));
     MRCommand_Append(xcmd, numBuf, n);
     MRCommand_Append(xcmd, "CONSTANT", strlen("CONSTANT"));
     n = snprintf(numBuf, numBufSize, "%.17g", sc->rrfCtx.constant);
     MRCommand_Append(xcmd, numBuf, n);
-    MRCommand_Append(xcmd, "WINDOW", strlen("WINDOW"));
-    n = snprintf(numBuf, numBufSize, "%zu", sc->rrfCtx.window);
-    MRCommand_Append(xcmd, numBuf, n);
   } else {
-    // COMBINE LINEAR <count> ALPHA <a> BETA <b> WINDOW <w> [YIELD_SCORE_AS <alias>]
-    n = snprintf(numBuf, numBufSize, "%d", hasAlias ? 8 : 6);
+    // COMBINE LINEAR <count> ALPHA <a> BETA <b> [WINDOW <w>] [YIELD_SCORE_AS <alias>]
+    int count = 4 + (hasWindow ? 2 : 0) + (hasAlias ? 2 : 0);
+    n = snprintf(numBuf, numBufSize, "%d", count);
     MRCommand_Append(xcmd, "LINEAR", strlen("LINEAR"));
     MRCommand_Append(xcmd, numBuf, n);
     MRCommand_Append(xcmd, "ALPHA", strlen("ALPHA"));
@@ -272,8 +308,10 @@ static void MRCommand_appendCombine(MRCommand *xcmd, const HybridCombineWirePara
     MRCommand_Append(xcmd, "BETA", strlen("BETA"));
     n = snprintf(numBuf, numBufSize, "%.17g", sc->linearCtx.linearWeights[1]);
     MRCommand_Append(xcmd, numBuf, n);
+  }
+  if (hasWindow) {
     MRCommand_Append(xcmd, "WINDOW", strlen("WINDOW"));
-    n = snprintf(numBuf, numBufSize, "%zu", sc->linearCtx.window);
+    n = snprintf(numBuf, numBufSize, "%zu", window);
     MRCommand_Append(xcmd, numBuf, n);
   }
   if (hasAlias) {
@@ -317,6 +355,18 @@ static void MRCommand_appendParams(MRCommand *xcmd, dict *params) {
   dictReleaseIterator(it);
 }
 
+HybridKnnWireParams HybridKnnWireParams_Resolve(const AREQ *vectorRequest) {
+  const VectorQuery *vq = (vectorRequest->ast.root && vectorRequest->ast.root->type == QN_VECTOR)
+                      ? vectorRequest->ast.root->vn.vq : NULL;
+  // A resolved K of 0 (e.g. MAXSEARCHRESULTS 0) isn't wire-representable
+  // (shards reject "K 0"), so nothing gets forwarded in that case.
+  const bool forwardResolvedKnnK = vq && vq->type == VECSIM_QT_KNN && vq->knn.k > 0;
+  return (HybridKnnWireParams){
+      .forwardResolvedKnnK = forwardResolvedKnnK,
+      .resolvedKnnK = forwardResolvedKnnK ? vq->knn.k : 0,
+  };
+}
+
 // The function transforms FT.HYBRID index SEARCH query VSIM field vector
 // into _FT.HYBRID index SEARCH query VSIM field vector WITHCURSOR
 // _NUM_SSTRING _INDEX_PREFIXES ...
@@ -353,7 +403,7 @@ void HybridRequest_buildMRCommand(RedisModuleString **argv, int argc,
   // Add all VSIM-related arguments (VSIM, field, vector, methods, filter)
   int vsimOffset = RMUtil_ArgIndex("VSIM", argv, argc);
   int kArgIndex = -1;
-  MRCommand_appendVsim(xcmd, argv, argc, vsimOffset, &kArgIndex);
+  MRCommand_appendVsim(xcmd, argv, argc, vsimOffset, &shardWireParams->knn, &kArgIndex);
 
   // Calculate and apply effective K for KNN queries if SHARD_K_RATIO is set
   // TODO: Potentially edit in IO thread where numShards is actually known.
@@ -738,6 +788,7 @@ static int HybridRequest_prepareForExecution(HybridRequest *hreq,
     const AREQ *vectorRequest = hreq->requests[VECTOR_INDEX];
     const VectorQuery *vq = (vectorRequest->ast.root && vectorRequest->ast.root->type == QN_VECTOR)
                       ? vectorRequest->ast.root->vn.vq : NULL;
+    shardWireParams.knn = HybridKnnWireParams_Resolve(vectorRequest);
     HybridRequest_buildMRCommand(argv, argc, &shardWireParams, &xcmd, serialized,
                                  sp, vq, numShards);
 
