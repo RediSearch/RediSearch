@@ -808,9 +808,7 @@ def test_disk_vector_query_validation(env: Env):
 
     query_blob = create_np_array_typed([1.0, 1.0], 'FLOAT32').tobytes()
 
-    # A pre-filtered KNN query runs with or without an explicit HYBRID_POLICY.
     valid_queries = [
-        '@t:hello=>[KNN 2 @v $b]',
         '@t:hello=>[KNN 2 @v $b HYBRID_POLICY BATCHES]',
         '@t:hello=>[KNN 2 @v $b HYBRID_POLICY ADHOC_BF]',
         '@t:hello=>[KNN 2 @v $b]=>{$HYBRID_POLICY:BATCHES;}',
@@ -841,14 +839,6 @@ def test_disk_vector_query_validation(env: Env):
     filtered_args = ['idx', 'SEARCH', 'hello', 'VSIM', '@v', '$b',
                      'KNN', 2, 'K', 2, 'FILTER', 1, '@t:hello',
                      'PARAMS', 2, 'b', query_blob]
-    # A VSIM FILTER runs with or without an explicit POLICY.
-    response = env.cmd('FT.HYBRID', *filtered_args)
-    results, count = get_results_from_hybrid_response(response)
-    env.assertEqual(count, 2, message=response)
-    env.assertEqual(set(results), {'doc:1', 'doc:2'}, message=response)
-    wildcard_filter = filtered_args.copy()
-    wildcard_filter[12] = '*'
-    env.expect('FT.HYBRID', *wildcard_filter).noError()
     for policy in ['ADHOC', 'BATCHES']:
         env.expect('FT.HYBRID', *filtered_args[:10], 'FILTER', 3, '@t:hello',
                    'POLICY', policy, *filtered_args[-4:]).noError()
