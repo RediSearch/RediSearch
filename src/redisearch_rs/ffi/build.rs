@@ -114,7 +114,7 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &[],
     },
     // RSE: `ThrottleCB` and `VecSimParamsDisk` are consumed by the disk
-    // vector-index API exposed through `src/search_disk_api.h`.
+    // vector-index API exposed through `src/search_disk_api.h` / `src/search_disk_types.h`.
     HeaderAllowlist {
         path: "src/vecsim/vec_sim_common.h",
         fns: &[],
@@ -308,6 +308,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/query_memory.h",
         fns: &[
+            "QueryMemory_GetCheckpointCalls",
             "QueryMemory_ResetFakePressure",
             "QueryMemory_SetForcedRatio",
             "QueryMemory_SetPressureAtCall",
@@ -404,11 +405,28 @@ const HEADERS: &[HeaderAllowlist] = &[
         types: &[],
         vars: &["DOCID_META_DOCLEN_UNKNOWN"],
     },
-    // RSE: the entire disk API struct family lives in this header and is
-    // consumed by `redisearch_disk` to bridge from C into the Rust storage
-    // layer. None of these symbols are referenced by RediSearch itself.
+    // RSE: the disk API vtable structs live in this header and are consumed by
+    // `redisearch_disk` to bridge from C into the Rust storage layer. None of
+    // these symbols are referenced by RediSearch itself.
     HeaderAllowlist {
         path: "src/search_disk_api.h",
+        fns: &[],
+        types: &[
+            "BasicDiskAPI",
+            "DocTableDiskAPI",
+            "IndexDiskAPI",
+            "SlotMigrationAPI",
+            "MetricsDiskAPI",
+            "RedisSearchDiskAPI",
+            "VectorDiskAPI",
+        ],
+        vars: &[],
+    },
+    // RSE: handles, callbacks and plain structs shared between the vtable and
+    // its C callers, split out of `search_disk_api.h`. Consumed by
+    // `redisearch_disk`.
+    HeaderAllowlist {
+        path: "src/search_disk_types.h",
         fns: &[],
         types: &[
             "AllocateDMDCallback",
@@ -417,23 +435,16 @@ const HEADERS: &[HeaderAllowlist] = &[
             "AsyncReadResult",
             "AsyncReadFailure",
             "DiskReadFailureReason",
-            "BasicDiskAPI",
             // RETURN_STRICT GIL handshake context.
             "QueryRequest",
             "DiskGCRunResult",
-            "DocTableDiskAPI",
-            "IndexDiskAPI",
             "IndexInfoTotals",
-            "SlotMigrationAPI",
-            "MetricsDiskAPI",
             "RedisSearchDisk",
-            "RedisSearchDiskAPI",
             "RedisSearchDiskAsyncReadPool",
             "RedisSearchDiskRdbState",
             "RedisSearchDiskQueryView",
             "SearchDiskCompactionCallbacks",
             "SearchDiskWriteBatchHandle",
-            "VectorDiskAPI",
         ],
         vars: &[],
     },
@@ -462,6 +473,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "IndexSpec_DecrementNumTerms",
             "IndexSpec_DecrementTrieTermCount",
             "IndexSpec_GetFieldWithLength",
+            "IndexSpec_GetStats",
             "IndexSpec_LockRead",
             "IndexSpec_ParseC",
             "IndexSpec_ReleaseWriteLock",

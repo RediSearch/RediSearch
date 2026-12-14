@@ -30,7 +30,7 @@
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
 #include "index_flags.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
 typedef struct QueryError QueryError;
@@ -82,6 +82,7 @@ struct IndexesScanner;
 #define SPEC_MULTITYPE_STR "MULTITYPE"
 #define SPEC_ASYNC_STR "ASYNC"
 #define SPEC_SKIPINITIALSCAN_STR "SKIPINITIALSCAN"
+#define SPEC_SCORE_SKIPPING_STR "SCORE_SKIPPING"
 #define SPEC_WITHSUFFIXTRIE_STR "WITHSUFFIXTRIE"
 #define SPEC_INDEXEMPTY_STR "INDEXEMPTY"
 #define SPEC_INDEXMISSING_STR "INDEXMISSING"

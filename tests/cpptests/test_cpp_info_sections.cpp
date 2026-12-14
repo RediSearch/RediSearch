@@ -14,6 +14,7 @@
 extern "C" {
 #include "info/info_redis/info_redis.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
