@@ -376,68 +376,20 @@ export default async function (amp: PluginAPI) {
   );
 
   command(
-    'waive-floor',
-    'Waive the growth floor',
-    'Operator-only: let one refused revision of a reviewed stage grow',
+    'waive',
+    'Waive a blocker',
+    'Operator-only: let one revision past a gate, the growth floor or a benchmark slowdown an owner or maintainer accepted, with the reason',
     async (ctx) => {
-      const refusal = await port.floorRefusal();
-      if (!refusal) return ctx.ui.notify('No claim was refused by the growth floor');
-      const WAIVE = `Waive it for ${refusal.stage} at ${refusal.candidate.slice(0, 10)}`;
+      const blockers = await port.blockers();
+      if (!blockers.length)
+        return ctx.ui.notify('No claim is held back by a blocker an operator may waive');
+      const ALL = `All ${blockers.length} blockers`;
+      const KEEP = 'Waive nothing';
       const choice = await ctx.ui.select({
-        title: 'Waive the growth floor?',
-        message: refusal.details,
-        options: [WAIVE, 'Keep the floor'],
-        requireHuman: true,
-      });
-      if (choice === WAIVE)
-        await port.waiveFloor(
-          refusal.stage,
-          refusal.candidate,
-          amp.system.user?.email ?? 'unknown',
-        );
-    },
-  );
-
-  command(
-    'waive-bench',
-    'Waive a benchmark regression',
-    "Operator-only: accept one revision's benchmark slowdown, with the reason, so its claim goes on",
-    async (ctx) => {
-      const refusal = await port.benchRefusal();
-      if (!refusal) return ctx.ui.notify('No claim is held back only by a benchmark slowdown');
-      const { stage, candidate, command, problem } = refusal;
-      const WAIVE = `Waive it for ${stage} at ${candidate.slice(0, 10)}`;
-      const choice = await ctx.ui.select({
-        title: 'Waive the benchmark regression?',
-        message: `${stage} at ${candidate}: \`${command}\` failed: ${problem}\n\nA waiver lets this exact revision's slowdown in this check through, recorded as a failure with your reason on its PR. Claiming it again runs every check, the cited tests, reproductions and reviewers; any other failure still holds it back. A new revision needs a new waiver.`,
-        options: [WAIVE, 'Keep the benchmark gate'],
-        requireHuman: true,
-      });
-      if (choice !== WAIVE) return;
-      const reason = await ctx.ui.input({
-        title: 'Why is this regression accepted?',
-        helpText: 'Recorded with the waiver and shown on the stage PR.',
-        requireHuman: true,
-      });
-      if (!reason?.trim()) return ctx.ui.notify('No reason given, so nothing was waived');
-      await port.waiveBench(refusal, reason, amp.system.user?.email ?? 'unknown');
-    },
-  );
-
-  command(
-    'waive-gates',
-    'Waive claim gates',
-    'Operator-only: let one refused revision past gate problems an owner or maintainer accepted, with the reason',
-    async (ctx) => {
-      const refusal = await port.gateRefusal();
-      if (!refusal) return ctx.ui.notify('No claim was refused by a gate');
-      const { stage, candidate, problems, details } = refusal;
-      const ALL = `All ${problems.length} problems`;
-      const KEEP = 'Keep the gates';
-      const choice = await ctx.ui.select({
-        title: `Waive which gate of ${stage} at ${candidate.slice(0, 10)}?`,
-        message: details,
-        options: [...(problems.length > 1 ? [ALL] : []), ...problems, KEEP],
+        title: 'Waive which blocker?',
+        message:
+          'A waiver lets that exact revision past that one blocker, with your reason shown to reviewers and on its PR. Claiming it again runs every other gate, check and review. A new revision, even a rebase, needs a new waiver.',
+        options: [...(blockers.length > 1 ? [ALL] : []), ...blockers.map((b) => b.title), KEEP],
         requireHuman: true,
       });
       if (!choice || choice === KEEP) return;
@@ -447,8 +399,8 @@ export default async function (amp: PluginAPI) {
         requireHuman: true,
       });
       if (!reason?.trim()) return ctx.ui.notify('No reason given, so nothing was waived');
-      const chosen = choice === ALL ? problems : [choice];
-      await port.waiveGates(stage, candidate, chosen, reason, amp.system.user?.email ?? 'unknown');
+      const chosen = choice === ALL ? blockers : blockers.filter((b) => b.title === choice);
+      await port.waive(chosen, reason, amp.system.user?.email ?? 'unknown');
     },
   );
 
@@ -515,9 +467,7 @@ export default async function (amp: PluginAPI) {
       // What an operator may decide, so a stop names the command that unblocks it.
       const decisions = [
         (await port.disputes()).length && 'Settle a disputed finding',
-        (await port.gateRefusal()) && 'Waive claim gates',
-        (await port.floorRefusal()) && 'Waive the growth floor',
-        (await port.benchRefusal()) && 'Waive a benchmark regression',
+        (await port.blockers()).length && 'Waive a blocker',
       ].filter(Boolean);
       const hint = decisions.length
         ? ` Operator commands: ${decisions.map((d) => `${profile.name}: ${d}`).join(', ')}.`
