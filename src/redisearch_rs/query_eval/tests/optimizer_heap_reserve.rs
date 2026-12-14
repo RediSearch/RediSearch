@@ -20,7 +20,7 @@
 )]
 
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
+    alloc::{GlobalAlloc, Layout},
     cell::Cell,
     ptr,
 };
@@ -28,7 +28,7 @@ use std::{
 use query_eval::DocIdCoverage;
 use rqe_iterators::IteratorType;
 
-redis_mock::mock_or_stub_missing_redis_c_symbols!();
+redis_mock::mock_or_stub_missing_redis_c_symbols!(with_allocator FailingAllocator = FailingAllocator);
 extern crate redisearch_rs;
 
 include!("integration/optimizer_fixture.rs");
@@ -47,11 +47,11 @@ thread_local! {
     static FAIL_LARGE_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The system allocator, failing large allocations on the threads that ask
+/// The mock allocator, failing large allocations on the threads that ask
 /// for it.
 struct FailingAllocator;
 
-// SAFETY: every call is forwarded to the system allocator, except for
+// SAFETY: every call is forwarded to the mock allocator, except for
 // allocations it refuses by returning null, which `GlobalAlloc` allows.
 unsafe impl GlobalAlloc for FailingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -59,18 +59,15 @@ unsafe impl GlobalAlloc for FailingAllocator {
             return ptr::null_mut();
         }
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
-        unsafe { System.alloc(layout) }
+        unsafe { redis_mock::allocator::MOCK_ALLOCATOR.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` was allocated by `System`, as every allocation this
+        // SAFETY: `ptr` was allocated by `MockAllocator`, as every allocation this
         // allocator hands out is, with `layout`.
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { redis_mock::allocator::MOCK_ALLOCATOR.dealloc(ptr, layout) }
     }
 }
-
-#[global_allocator]
-static ALLOCATOR: FailingAllocator = FailingAllocator;
 
 /// Makes this thread's large allocations fail until dropped.
 struct FailLargeAllocations;

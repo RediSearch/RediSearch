@@ -352,9 +352,9 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/redisearch.h",
-        fns: &["RSIndexResult_IterateOffsets"],
+        fns: &[],
         types: &["RSToken"],
-        vars: &["BAD_POINTER_ADDR", "RS_OFFSETVECTOR_EOF"],
+        vars: &["BAD_POINTER_ADDR"],
     },
     HeaderAllowlist {
         path: "src/doc_id_meta.h",
@@ -452,16 +452,6 @@ const HEADERS: &[HeaderAllowlist] = &[
         path: "src/search_options.h",
         fns: &[],
         types: &["RSSearchFlags"],
-        vars: &[],
-    },
-    HeaderAllowlist {
-        path: "src/slot_ranges.h",
-        fns: &[
-            "SlotRangesArray_Serialize",
-            "SlotRangesArray_Deserialize",
-            "SlotRangeArray_ContainsSlot",
-        ],
-        types: &[],
         vars: &[],
     },
     HeaderAllowlist {
@@ -693,6 +683,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     // `DocumentType` is used as a bitfield in `RSDocumentMetadata`
     // (src/redisearch.h) — the full enum definition is required.
     "document_rs.h",
+    // `redisearch.h` exposes the offset iterator's callback layout to C callers.
+    "offset_vector_ffi.h",
     // `FieldExpirationPredicate` is taken by value in TTL table function
     // signatures (src/ttl_table.h).
     "field.h",
@@ -766,6 +758,8 @@ const PERMITTED_GENERATED_HEADERS: &[&str] = &[
     "value_ffi.h",
     // The forward index includes the varint writer declarations.
     "varint_ffi.h",
+    // `src/doc_table.h` calls `SlotRangeArray_ContainsSlot` from a static inline accessor.
+    "slots_tracker_ffi.h",
 ];
 
 /// Types defined in Rust (re-exported from their owning crate in

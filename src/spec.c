@@ -624,6 +624,8 @@ static int parseVectorField_GetHnswQuantType(ArgsCursor *ac, VecSimQuantType *qu
   }
   if (STR_EQCASE(quantTypeStr, len, VECSIM_SQ8)) {
     *quantType = VecSimQuant_SQ8;
+  } else if (STR_EQCASE(quantTypeStr, len, VECSIM_SQ4)) {
+    *quantType = VecSimQuant_SQ4;
   } else if (STR_EQCASE(quantTypeStr, len, VECSIM_TQ2)) {
     *quantType = VecSimQuant_TQ2;
   } else if (STR_EQCASE(quantTypeStr, len, VECSIM_TQ3)) {
@@ -949,6 +951,18 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         "COMPRESSION is only supported for FLOAT32 and FLOAT16 vector types");
     return 0;
+  }
+  if (hnswParams->quantType == VecSimQuant_SQ4) {
+    if (hnswParams->type != VecSimType_FLOAT32) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "COMPRESSION SQ4 is only supported for FLOAT32 vector types");
+      return 0;
+    }
+    if (!isSpecOnDiskForValidation(sp)) {
+      QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                          "COMPRESSION SQ4 is only supported for disk-based vector indexes");
+      return 0;
+    }
   }
   if (hnswParams->quantType == VecSimQuant_NONE && trainingThresholdSet) {
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
@@ -1789,6 +1803,34 @@ static int validateDiskFloat64Admission(RedisModuleCtx *ctx, const FieldSpec *fs
   return 0;
 }
 
+// Gates new client requests only: FT.CREATE is re-run on replicas and during AOF replay, which
+// must accept an index the primary already admitted.
+static int validateDiskSq4Admission(RedisModuleCtx *ctx, const FieldSpec *fs,
+                                    QueryError *status) {
+  if (!FIELD_IS(fs, INDEXFLD_T_VECTOR) || RSGlobalConfig.diskSq4Enabled) {
+    return 1;
+  }
+  // Only a tiered (HNSW) field has a primary index to read below; disk FLAT has no COMPRESSION.
+  if (fs->vectorOpts.vecSimParams.algo != VecSimAlgo_TIERED) {
+    return 1;
+  }
+
+  const VecSimParams *primary =
+      fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
+  if (primary->algoParams.hnswParams.quantType != VecSimQuant_SQ4) {
+    return 1;
+  }
+
+  if (ctx && IsReplayedCommand(ctx)) {
+    return 1;
+  }
+
+  QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                      "Disk COMPRESSION SQ4 is disabled; enable search-disk-sq4-enabled "
+                      "only after all nodes have upgraded");
+  return 0;
+}
+
 /**
  * Add fields to an existing (or newly created) index. If the addition fails,
  * restore the schema state that was mutated while parsing this field batch.
@@ -1853,6 +1895,9 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, RedisM
     if (isSpecOnDiskForValidation(sp))
     {
       if (!validateDiskFloat64Admission(ctx, fs, status)) {
+        goto reset;
+      }
+      if (!validateDiskSq4Admission(ctx, fs, status)) {
         goto reset;
       }
       if (!validateDiskJsonPath(sp, fs, status)) {

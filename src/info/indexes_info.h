@@ -27,11 +27,19 @@ typedef struct {
   size_t total_sparse_vector_records;     // (doc, weight) pairs across all sparse vector fields
 } TotalIndexesFieldsInfo;
 
+// Accounted resources across local disk indexes; shared cache is reported separately.
+typedef struct {
+  uint64_t ram_bytes;
+  uint64_t largest_ram_bytes;
+  uint64_t largest_storage_bytes;
+} IndexResourceTotals;
+
 typedef struct {
   // Memory
   size_t total_mem;  // Total memory used by the indexes
   size_t min_mem;    // Memory used by the smallest (local) index
   size_t max_mem;    // Memory used by the largest (local) index
+  IndexResourceTotals disk_resources;
   uint64_t text_ram_metadata_bytes;
   uint64_t tag_ram_metadata_bytes;
   VecSimMemoryBreakdown disk_vector_ram;
