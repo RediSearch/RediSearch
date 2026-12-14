@@ -124,6 +124,9 @@ typedef struct {
   bool failOnRevalidateAbort;
   // Whether reads take the pipeline's `minCompetitiveScore`: set when the root reports bounds.
   bool readsScoreThreshold;
+  // Valid only for the current successful pull under the spec lock. SearchResult owns
+  // any metadata installed in it, so the transient pointer stays here.
+  const RSDocumentMetadata *candidateDmd;
 
   // Async disk I/O state (only used when async disk I/O is enabled)
   IndexResultAsyncReadState async;
@@ -358,13 +361,13 @@ static bool validateDmdSlot(const RPQueryIterator *self, const RSDocumentMetadat
  * Set the search result data from a DMD and IndexResult.
  */
 static void setSearchResult(ResultProcessor *base, SearchResult *res, RSIndexResult *indexResult,
-                            const RSDocumentMetadata *dmd) {
+                            const RSDocumentMetadata *dmd, bool transferDmd) {
   RS_LOG_ASSERT(SearchResult_GetDocumentMetadata(res) == NULL, "SearchResult already has associated document metadata");
   base->parent->totalResults++;
   SearchResult_SetDocId(res, dmd->id);
   SearchResult_SetBorrowedIndexResult(res, indexResult);
   SearchResult_SetScore(res, 0);
-  SearchResult_SetDocumentMetadata(res, dmd);
+  if (transferDmd) SearchResult_SetDocumentMetadata(res, dmd);
   RLookupRow_SetSortingVector(SearchResult_GetRowDataMut(res), &dmd->sortVector);
 }
 
@@ -488,9 +491,18 @@ static RevalidateOutcome handleSpecLockAndRevalidate(RPQueryIterator *self) {
   return REVALIDATE_CONTINUE;
 }
 
+typedef enum {
+  Metadata_Owned,
+  Metadata_CountOnly,
+  Metadata_Deferred,
+} MetadataMode;
+
 /* Next implementation for sync disk and regular (in-memory) flow */
-static inline __attribute__((always_inline)) int rpQueryItNextImpl(
-    ResultProcessor *base, SearchResult *res, bool withThreshold, bool isProfiled, bool countOnly) {
+static inline __attribute__((always_inline)) int rpQueryItNextImpl(ResultProcessor *base,
+                                                                   SearchResult *res,
+                                                                   bool withThreshold,
+                                                                   bool isProfiled,
+                                                                   MetadataMode mode) {
   RPQueryIterator *self = (RPQueryIterator *)base;
   QueryIterator *it = self->iterator;
   RedisSearchCtx *sctx = self->sctx;
@@ -545,7 +557,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(
     needToValidateCurrent = false;
 
     // The optimizer can hand us an existing reference. Transfer it to the row as usual.
-    const bool lockedLookup = countOnly && !it->current->dmd;
+    const bool lockedLookup = mode != Metadata_Owned && !it->current->dmd;
     RS_ASSERT(!lockedLookup || IndexSpec_IsLocked(spec));
     if (!getDocumentMetadata(spec, &spec->docs, sctx, it, self->prefetchDmd, &dmd, self, isProfiled,
                              lockedLookup)) {
@@ -557,11 +569,12 @@ static inline __attribute__((always_inline)) int rpQueryItNextImpl(
       continue;
     }
 
-    if (lockedLookup) {
+    if (mode == Metadata_CountOnly && lockedLookup) {
       base->parent->totalResults++;
       SearchResult_SetDocId(res, dmd->id);
     } else {
-      setSearchResult(base, res, it->current, dmd);
+      if (lockedLookup) self->candidateDmd = dmd;
+      setSearchResult(base, res, it->current, dmd, !lockedLookup);
     }
     return RS_RESULT_OK;
   }
@@ -629,7 +642,7 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
         IndexResult_Free(indexResult);
         continue;
       }
-      setSearchResult(base, res, indexResult, indexResult->dmd);
+      setSearchResult(base, res, indexResult, indexResult->dmd, true);
       // Track this IndexResult so we can free it on the next call
       self->async.lastReturnedIndexResult = indexResult;
       return RS_RESULT_OK;
@@ -665,7 +678,15 @@ static inline __attribute__((always_inline)) int rpQueryItNextAsyncDiskImpl(Resu
 
 static int rpQueryItNextCount(ResultProcessor *base, SearchResult *res) {
   RPQueryIterator *self = (RPQueryIterator *)base;
-  return rpQueryItNextImpl(base, res, self->readsScoreThreshold, base->parent->isProfile, true);
+  return rpQueryItNextImpl(base, res, self->readsScoreThreshold, base->parent->isProfile,
+                           Metadata_CountOnly);
+}
+
+static int rpQueryItNextDeferred(ResultProcessor *base, SearchResult *res) {
+  RPQueryIterator *self = (RPQueryIterator *)base;
+  self->candidateDmd = NULL;
+  return rpQueryItNextImpl(base, res, self->readsScoreThreshold, base->parent->isProfile,
+                           Metadata_Deferred);
 }
 
 void RPQueryIterator_SetCountOnly(ResultProcessor *rp) {
@@ -674,11 +695,11 @@ void RPQueryIterator_SetCountOnly(ResultProcessor *rp) {
 }
 
 static int rpQueryItNext(ResultProcessor *base, SearchResult *res) {
-  return rpQueryItNextImpl(base, res, false, false, false);
+  return rpQueryItNextImpl(base, res, false, false, Metadata_Owned);
 }
 
 static int rpQueryItNextProfiled(ResultProcessor *base, SearchResult *res) {
-  return rpQueryItNextImpl(base, res, false, true, false);
+  return rpQueryItNextImpl(base, res, false, true, Metadata_Owned);
 }
 
 static int rpQueryItNextAsyncDisk(ResultProcessor *base, SearchResult *res) {
@@ -690,11 +711,11 @@ static int rpQueryItNextAsyncDiskProfiled(ResultProcessor *base, SearchResult *r
 }
 
 static int rpQueryItNextWithThreshold(ResultProcessor *base, SearchResult *res) {
-  return rpQueryItNextImpl(base, res, true, false, false);
+  return rpQueryItNextImpl(base, res, true, false, Metadata_Owned);
 }
 
 static int rpQueryItNextWithThresholdProfiled(ResultProcessor *base, SearchResult *res) {
-  return rpQueryItNextImpl(base, res, true, true, false);
+  return rpQueryItNextImpl(base, res, true, true, Metadata_Owned);
 }
 
 static int rpQueryItNextAsyncDiskWithThreshold(ResultProcessor *base, SearchResult *res) {
@@ -853,6 +874,7 @@ void QITR_FreeChain(QueryProcessingCtx *qitr) {
 
 typedef struct {
   ResultProcessor base;
+  RPQueryIterator *metadataSource;
   RSScoringFunction scorer;
   RSFreeFunction scorerFree;
   ScoringFunctionArgs scorerCtx;
@@ -869,8 +891,13 @@ static int rpscoreNext(ResultProcessor *base, SearchResult *res) {
       return rc;
     }
 
-    // Apply the scoring function
-    SearchResult_SetScore(res, self->scorer(&self->scorerCtx, SearchResult_GetIndexResult(res), SearchResult_GetDocumentMetadata(res), base->parent->minScore));
+    const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(res);
+    if (!dmd && self->metadataSource) {
+      dmd = self->metadataSource->candidateDmd;
+      RS_ASSERT(dmd && dmd->id == SearchResult_GetDocId(res));
+    }
+    SearchResult_SetScore(res, self->scorer(&self->scorerCtx, SearchResult_GetIndexResult(res), dmd,
+                                            base->parent->minScore));
     if (self->scorerCtx.scrExp) {
       SearchResult_SetScoreExplain(res, (RSScoreExplain *)self->scorerCtx.scrExp);
       self->scorerCtx.scrExp = rm_calloc(1, sizeof(RSScoreExplain));
@@ -1116,10 +1143,28 @@ typedef struct {
   const RLookupKey *scoreTieBreakKey;
 
   ScoreThresholdMode scoreThreshold;
+  RPQueryIterator *metadataSource;
 
   // Whether the stop warning needs to be propagated down the downstream
   bool stopped;
 } RPSorter;
+
+// A buffered result can survive EOF, a cursor pause or a handoff to another thread.
+static inline void retainCandidateMetadata(RPQueryIterator *source, SearchResult *res) {
+  if (!source || !source->candidateDmd) return;
+  RS_ASSERT(IndexSpec_IsLocked(source->sctx->spec));
+  RS_ASSERT(!SearchResult_GetDocumentMetadata(res));
+  RS_ASSERT(source->candidateDmd->id == SearchResult_GetDocId(res));
+  RSDocumentMetadata *dmd = (RSDocumentMetadata *)source->candidateDmd;
+  DMD_Incref(dmd);
+  SearchResult_SetDocumentMetadata(res, dmd);
+  source->candidateDmd = NULL;
+}
+
+static inline void bufferSorterCandidate(RPSorter *self) {
+  retainCandidateMetadata(self->metadataSource, self->pooledResult);
+  SearchResult_BufferIndexResult(&self->base, self->pooledResult);
+}
 
 /* Yield - pops the current top result from the heap */
 static int rpsortNext_Yield(ResultProcessor *rp, SearchResult *r) {
@@ -1260,7 +1305,7 @@ static int rpsortNext_innerLoop(ResultProcessor *rp, SearchResult *r) {
     // dangle once the SearchResult lives in the heap across reads. Preserve it
     // as an owned deep copy when something downstream needs it, otherwise drop
     // the borrow.
-    SearchResult_BufferIndexResult(rp, self->pooledResult);
+    bufferSorterCandidate(self);
     mmh_insert(self->pq, self->pooledResult);
     if (SearchResult_GetScore(self->pooledResult) < rp->parent->minScore) {
       rp->parent->minScore = SearchResult_GetScore(self->pooledResult);
@@ -1285,7 +1330,7 @@ static int rpsortNext_innerLoop(ResultProcessor *rp, SearchResult *r) {
     if (self->cmp(self->pooledResult, minh, self->cmpCtx) > 0) {
       // Preserve or drop the borrowed RSIndexResult before the SearchResult
       // enters the heap; see the matching insert path above for the rationale.
-      SearchResult_BufferIndexResult(rp, self->pooledResult);
+      bufferSorterCandidate(self);
       self->pooledResult = mmh_exchange_min(self->pq, self->pooledResult);
     }
     // clear the result in preparation for the next iteration
@@ -2042,6 +2087,40 @@ static ResultProcessor *RPKeyNameLoader_New(const RLookupKey *key) {
   base->Next = RPKeyNameLoader_Next;
   base->type = RP_KEY_NAME_LOADER;
   return base;
+}
+
+// The first processor that retains a row ends the borrow. Only pass through stages
+// that consume the current candidate synchronously without releasing the spec lock.
+void QITR_ConfigureMetadata(QueryProcessingCtx *qctx) {
+  ResultProcessor *root = qctx->rootProc;
+  if (!root || root->type != RP_INDEX || root->Next == rpQueryItNextCount) return;
+  RPQueryIterator *source = (RPQueryIterator *)root;
+  if (source->sctx->spec->diskSpec) return;
+
+  ResultProcessor *consumer = NULL;
+  ResultProcessor *rp = qctx->endProc;
+  for (; rp && rp != root; rp = rp->upstream) {
+    switch (rp->type) {
+      case RP_SCORER:
+      case RP_YIELDED_VALUES_LOADER:
+      case RP_PROFILE:
+        break;
+      case RP_SORTER:
+      case RP_COUNTER:
+        consumer = rp;
+        break;
+      default:
+        consumer = NULL;
+        break;
+    }
+  }
+  if (!rp || !consumer) return;
+
+  source->base.Next = rpQueryItNextDeferred;
+  for (rp = consumer->upstream; rp != root; rp = rp->upstream) {
+    if (rp->type == RP_SCORER) ((RPScorer *)rp)->metadataSource = source;
+  }
+  if (consumer->type == RP_SORTER) ((RPSorter *)consumer)->metadataSource = source;
 }
 
 /*********************************************************************************/
