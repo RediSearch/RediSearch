@@ -1162,6 +1162,17 @@ typedef struct VectorDiskAPI {
    */
   bool (*bindVectorIndexStorage)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
                                   void *vecIndex, const VecSimParamsDisk *params);
+
+  /**
+   * @brief Report whether createVectorIndex stores vectors with this quantization.
+   *
+   * An engine older than the schema parser may build an unknown quantization as a
+   * different codec, so new fields are admitted only when this returns true.
+   *
+   * @param quantType Requested HNSW quantization
+   * @return true if the engine honours quantType
+   */
+  bool (*supportsQuantization)(VecSimQuantType quantType);
 } VectorDiskAPI;
 
 /**

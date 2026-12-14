@@ -1736,7 +1736,9 @@ static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
       fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
   const HNSWParams *params = &primary->algoParams.hnswParams;
   const char *error;
-  if (params->type == VecSimType_FLOAT64 && !RSGlobalConfig.diskFloat64Enabled) {
+  if (!SearchDisk_SupportsVectorQuantization(params->quantType)) {
+    error = "Vector compression is not supported by the disk engine";
+  } else if (params->type == VecSimType_FLOAT64 && !RSGlobalConfig.diskFloat64Enabled) {
     error = "Disk FLOAT64 is disabled; enable search-disk-float64-enabled "
             "only after all receivers support it";
   } else if (VecSim_IsTurboQuant(params->quantType) && !RSGlobalConfig.diskTurboQuantEnabled) {

@@ -730,6 +730,13 @@ bool SearchDisk_SupportsMultiValue(FieldType types) {
 }
 
 // Vector API wrappers
+bool SearchDisk_SupportsVectorQuantization(VecSimQuantType quantType) {
+  if (!disk) {
+    return true;
+  }
+  return disk->vector.supportsQuantization && disk->vector.supportsQuantization(quantType);
+}
+
 void* SearchDisk_CreateVectorIndex(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, const VecSimParamsDisk *params) {
     RS_ASSERT(disk && ctx && index && params);
     RS_ASSERT(disk->vector.createVectorIndex);

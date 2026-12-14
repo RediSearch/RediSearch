@@ -188,6 +188,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
     api.vector.freeVectorIndex = [](void *index) {
       VecSimIndex_Free(static_cast<VecSimIndex *>(index));
     };
+    api.vector.supportsQuantization = [](VecSimQuantType) { return true; };
     api.metrics.activateTarget = [](RedisSearchDiskIndexSpec *) {};
     api.metrics.stopMetrics = [](RedisSearchDisk *) {};
     disk = &api;
@@ -309,6 +310,43 @@ TEST_P(DiskTurboQuantReplayTest, ReplayCreatesDiskIndexWithTrainingWhileAdmissio
     const auto &tiered = field->vectorOpts.vecSimParams.algoParams.tieredParams;
     EXPECT_EQ(tiered.specificParams.tieredHnswParams.QuantNormalizationSetSize, trainingThreshold);
   }
+}
+
+TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedWhenTheEngineLacksTheQuantization) {
+  Restore gate{RSGlobalConfig.diskTurboQuantEnabled};
+  Restore supports{api.vector.supportsQuantization};
+  RSGlobalConfig.diskTurboQuantEnabled = true;
+  api.vector.supportsQuantization = [](VecSimQuantType type) { return !VecSim_IsTurboQuant(type); };
+  const std::vector<const char *> schema = {
+      "v",
+      "VECTOR",
+      "HNSW",
+      "16",
+      "TYPE",
+      "FLOAT32",
+      "DIM",
+      "64",
+      "DISTANCE_METRIC",
+      "IP",
+      "M",
+      "16",
+      "EF_CONSTRUCTION",
+      "200",
+      "EF_RUNTIME",
+      "10",
+      "RERANK",
+      "TRUE",
+      "COMPRESSION",
+      VecSimHnswCompression_ToString(GetParam()),
+  };
+  QueryError err = QueryError_Default();
+  EXPECT_EQ(create("disk_tq_unsupported", schema, &err), nullptr);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_INVAL);
+  std::string message = QueryError_GetUserError(&err);
+  EXPECT_NE(message.find("not supported by the disk engine"), std::string::npos) << message;
+  QueryError_ClearError(&err);
+  EXPECT_TRUE(openCalls.empty());
+  EXPECT_TRUE(events.empty());
 }
 
 TEST_F(DiskSchemaOpenTest, MemoryIndexDoesNotOpenDiskFieldStorage) {
