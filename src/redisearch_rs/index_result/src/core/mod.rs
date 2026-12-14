@@ -8,12 +8,13 @@
 */
 
 mod proximity;
+mod scoring;
 
 use std::ptr::{self, NonNull};
 
 pub use proximity::{OffsetIterator, PositionedTerm};
 
-use super::aggregate::RawAggregateResult;
+use super::aggregate::{RSAggregateResultIter, RawAggregateResult};
 use super::kind::RSResultKind;
 use super::offsets::{RSOffsetVector, RawOffsetSlice};
 use super::result_data::RawResultData;
@@ -409,6 +410,43 @@ impl<'a> Default for RSIndexResult<'a> {
 }
 
 impl<'a> RSIndexResult<'a> {
+    /// Iterate over the query terms with strings under this result, in depth-first child order.
+    ///
+    /// Only unions and intersections are traversed; a term without a string
+    /// ([`RSQueryTerm::as_bytes`] returns `None`) is skipped. A term reached through several
+    /// children is yielded once per occurrence.
+    pub fn matched_terms<'result>(&'result self) -> impl Iterator<Item = &'result RSQueryTerm> {
+        let mut root = Some(self);
+        let mut stack: Vec<RSAggregateResultIter<'result>> = Vec::new();
+        std::iter::from_fn(move || {
+            loop {
+                let node = match root.take() {
+                    Some(node) => node,
+                    None => match stack.last_mut()?.next() {
+                        Some(node) => node,
+                        None => {
+                            stack.pop();
+                            continue;
+                        }
+                    },
+                };
+                match &node.data {
+                    RawResultData::Union(agg) | RawResultData::Intersection(agg) => {
+                        stack.push(agg.iter());
+                    }
+                    RawResultData::Term(record) => {
+                        if let Some(term) =
+                            record.query_term().filter(|term| term.as_bytes().is_some())
+                        {
+                            return Some(term);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
     /// Fill `terms` with the query terms under this result that carry a
     /// [`yield_target`](RSQueryTerm::yield_target): each such term goes to the
     /// entry of `terms` at its

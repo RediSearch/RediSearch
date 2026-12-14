@@ -18,7 +18,9 @@ fn term<'result>(id: i32, deltas: &'result [u8]) -> RSIndexResult<'result> {
         .build()
 }
 
-fn union<'result>(children: &[&'result RSIndexResult<'result>]) -> RSIndexResult<'result> {
+pub(super) fn union<'result>(
+    children: &[&'result RSIndexResult<'result>],
+) -> RSIndexResult<'result> {
     let mut result = RSIndexResult::build_union(children.len()).build();
     for child in children {
         result.push_borrowed(child, YieldedValues::new());
@@ -119,16 +121,18 @@ fn truncated_delta_ends_iteration() {
     assert_eq!(iter.next(), None);
 }
 
+pub(super) fn property_config() -> proptest::test_runner::Config {
+    let mut config = proptest::test_runner::Config::default();
+    // Miri cannot persist failing inputs because isolation forbids file access.
+    if cfg!(miri) {
+        config.cases = 4;
+        config.failure_persistence = None;
+    }
+    config
+}
+
 proptest::proptest! {
-    #![proptest_config({
-        let mut config = proptest::test_runner::Config::default();
-        // Miri cannot persist failing inputs because isolation forbids file access.
-        if cfg!(miri) {
-            config.cases = 4;
-            config.failure_persistence = None;
-        }
-        config
-    })]
+    #![proptest_config(property_config())]
 
     #[test]
     fn merges_all_positions_from_sorted_streams(
