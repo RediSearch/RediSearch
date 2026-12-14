@@ -26,6 +26,7 @@ extern RedisSearchDiskAPI *disk;
 extern bool isFlex;
 }
 
+#include <algorithm>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -211,6 +212,25 @@ class DiskSchemaOpenTest : public ::testing::Test {
     IndexSpec *sp = Indexes_CreateNewSpec(RSDummyContext, args, args.size(), err);
     if (sp) created.push_back(IndexSpec_GetStrongRefUnsafe(sp));
     return sp;
+  }
+
+  // The disk metrics FT.INFO reads, all zero.
+  void stubInfoMetrics() {
+    api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+    api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+      return 0;
+    };
+    api.metrics.getInvertedIndexTotalMemory =
+        [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.collectIndexMetrics = [](RedisSearchDisk *,
+                                         RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+    api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+      return CachedIndexMetrics{};
+    };
+    api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+      return PerFieldCfDiskMetrics{};
+    };
   }
 
   static std::vector<const char *> withVector(std::vector<const char *> schema, const char *name) {
@@ -862,20 +882,7 @@ TEST_F(DiskSchemaOpenTest, TagValsEnumeratesDiskDictionary) {
 }
 
 TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
-  api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
-  api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.getInvertedIndexTotalMemory =
-      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.collectIndexMetrics =
-      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
-    return CachedIndexMetrics{};
-  };
-  api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
-    return PerFieldCfDiskMetrics{};
-  };
-
+  stubInfoMetrics();
   QueryError err = QueryError_Default();
   IndexSpec *withTags = create("info_with_tags", {"tag", "TAG"}, &err);
   ASSERT_NE(withTags, nullptr) << QueryError_GetUserError(&err);
@@ -913,6 +920,79 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
   };
   EXPECT_GT(readTagOverhead("info_with_tags").value_or(-1.0), 0.0);
   EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
+}
+
+// Disk GC reads only the search-thread-gc-* run interval and clean threshold globals, whatever
+// the policy and the index's values, so those are the effective values a disk index reports.
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsDiskGCSettings) {
+  stubInfoMetrics();
+  QueryError err = QueryError_Default();
+  IndexSpec *sp = create("info_gc_settings", {"tag", "TAG"}, &err);
+  ASSERT_NE(sp, nullptr) << QueryError_GetUserError(&err);
+  ASSERT_NE(sp->diskSpec, nullptr);
+
+  Restore globals{RSGlobalConfig.gcConfigParams.gcSettings};
+  Restore policy{RSGlobalConfig.gcConfigParams.gcPolicy};
+  RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
+  GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+  global.forkGcRunIntervalSec = 20;
+  global.forkGcCleanThreshold = 30;
+  global.threadGcRunIntervalSec = 40;
+  global.threadGcCleanThreshold = 50;
+  sp->gcSettings.overrides[INDEX_GC_FORK_RUN_INTERVAL] = IndexGCOverride{true, 5};
+  sp->gcSettings.overrides[INDEX_GC_THREAD_CLEAN_THRESHOLD] = IndexGCOverride{true, 0};
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
+  Restore nullHook{RedisModule_ReplyWithNull};
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *ctx, const char *value) {
+    RMCK_GetReplyLog(ctx).emplace_back("string:" + std::string(value));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *ctx, long long value) {
+    RMCK_GetReplyLog(ctx).emplace_back("integer:" + std::to_string(value));
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithNull = [](RedisModuleCtx *ctx) {
+    RMCK_GetReplyLog(ctx).emplace_back("null");
+    return REDISMODULE_OK;
+  };
+
+  auto &reply = RMCK_GetReplyLog(RSDummyContext);
+  reply.clear();
+  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_gc_settings");
+  EXPECT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+  const auto begin = std::find(reply.begin(), reply.end(), "string:gc_settings");
+  const auto end = std::find(begin, reply.end(), "string:cursor_stats");
+  ASSERT_NE(end, reply.end());
+  const std::vector<std::string> section(begin, end);
+  reply.clear();
+  EXPECT_EQ(section, (std::vector<std::string>{
+                         "string:gc_settings",
+                         "map:postponed",
+                         "string:search-fork-gc-run-interval",
+                         "map:postponed",
+                         "string:override",
+                         "integer:5",
+                         "string:effective",
+                         "null",
+                         "setmap:2",
+                         "string:search-thread-gc-run-interval",
+                         "map:postponed",
+                         "string:override",
+                         "null",
+                         "string:effective",
+                         "integer:40",
+                         "setmap:2",
+                         "string:search-thread-gc-clean-threshold",
+                         "map:postponed",
+                         "string:override",
+                         "integer:0",
+                         "string:effective",
+                         "integer:50",
+                         "setmap:2",
+                         "setmap:3",
+                     }));
 }
 
 class DiskTagPersistenceTest : public DiskSchemaOpenTest {

@@ -261,6 +261,7 @@ static void prepareRunCb(void *gcCtx) {
   gc->cleanRatioPpm = settings->gcCleanRatioPpm;
 }
 
+// Read at each arm, so FT.INFO's effective interval is the one the next timer uses.
 static GCTimerPlan nextTimerCb(void *gcCtx) {
   const DiskGC *gc = gcCtx;
   const long long intervalMs =

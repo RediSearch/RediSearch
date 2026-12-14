@@ -1854,6 +1854,98 @@ def testGCRecreatedIndexStartsWithoutOverrides():
     env.assertEqual(gcCycles(env, 'idx'), 0, message="the dropped index's threshold applied")
 
 
+def gcSettingsInfo(env, idx):
+    """FT.INFO's gc_settings as nested dicts. A RESP3 reply is returned as it comes, so a
+    comparison with dicts fails unless it holds maps; RESP2 has a flat key-value list at each
+    level."""
+    section = index_info(env, idx)['gc_settings']
+    if env.protocol == 3:
+        return section
+    return {name: to_dict(value) for name, value in to_dict(section).items()}
+
+
+def gcInfo(policy, run_interval, clean_threshold, **others):
+    """The gc_settings of FT.INFO for these (override, effective) pairs of `policy`'s names,
+    plus `others`, by config name, for names of the other policy the index has a value for."""
+    interval_name, threshold_name = GC_GLOBAL_CONFIGS[policy]
+    pairs = {interval_name: run_interval, threshold_name: clean_threshold, **others}
+    return {name: {'override': override, 'effective': effective}
+            for name, (override, effective) in pairs.items()}
+
+
+def infoReportsGCSettings(policy, protocol):
+    """FT.INFO reports each name the policy reads, with its override, null when inherited, and
+    the value the index uses: the override, or the global's value as it is now. A name of the
+    other policy appears only while the index has a value for it, with a null effective."""
+    env = Env(moduleArgs=f'GC_POLICY {policy}', protocol=protocol)
+    ri, ct = GC_GLOBAL_CONFIGS[policy]
+    other_ri, other_ct = GC_GLOBAL_CONFIGS[otherPolicy(policy)]
+    saved = {p: [int(to_dict(env.cmd('CONFIG', 'GET', name))[name])
+                 for name in GC_GLOBAL_CONFIGS[p]] for p in GC_GLOBAL_CONFIGS}
+    try:
+        setGlobalGC(env, policy, run_interval=20, clean_threshold=30)
+        setGlobalGC(env, otherPolicy(policy), run_interval=40, clean_threshold=50)
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo(policy, (None, 20), (None, 30)))
+        setGlobalGC(env, policy, run_interval=21, clean_threshold=31)
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo(policy, (None, 21), (None, 31)),
+                        message='an inherited value did not follow CONFIG SET')
+
+        alterConfig(env, 'idx', ri, 7, ct, 0).ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo(policy, (7, 7), (0, 0)))
+        setGlobalGC(env, policy, run_interval=22, clean_threshold=32)
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo(policy, (7, 7), (0, 0)),
+                        message='an override followed CONFIG SET')
+
+        alterConfig(env, 'idx', ct, 'DEFAULT').ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo(policy, (7, 7), (None, 32)))
+
+        alterConfig(env, 'idx', other_ri, 100).ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx'),
+                        gcInfo(policy, (7, 7), (None, 32), **{other_ri: (100, None)}))
+        alterConfig(env, 'idx', other_ri, 'DEFAULT', other_ct, 0).ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx'),
+                        gcInfo(policy, (7, 7), (None, 32), **{other_ct: (0, None)}))
+
+        env.expect('FT.CREATE', 'tmp', 'TEMPORARY', 1000, 'SCHEMA', 't', 'TEXT').ok()
+        info = index_info(env, 'tmp')
+        env.assertFalse('gc_settings' in info, message=info)
+    finally:
+        for p, (interval, threshold) in saved.items():
+            setGlobalGC(env, p, run_interval=interval, clean_threshold=threshold)
+
+
+def testGCInfoReportsSettingsForkResp2():
+    infoReportsGCSettings('FORK', 2)
+
+
+@skip(redis_less_than='7.0.0')
+def testGCInfoReportsSettingsForkResp3():
+    infoReportsGCSettings('FORK', 3)
+
+
+def testGCInfoReportsSettingsThreadResp2():
+    infoReportsGCSettings('THREAD', 2)
+
+
+@skip(redis_less_than='7.0.0')
+def testGCInfoReportsSettingsThreadResp3():
+    infoReportsGCSettings('THREAD', 3)
+
+
+def testGCInfoReportsTheIntervalAsSet():
+    """An interval above GC_MAX_INTERVAL_SEC is reported as set, though the timer caps it."""
+    env = gcPolicyEnv('FORK')
+    try:
+        setGlobalGC(env, 'FORK', run_interval=LLONG_MAX)
+        env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TEXT').ok()
+        env.assertEqual(gcSettingsInfo(env, 'idx')[FORK_RI],
+                        {'override': None, 'effective': LLONG_MAX})
+        env.assertEqual(gcTimer(env, 'idx')['interval_ms'], GC_MAX_INTERVAL_SEC * 1000)
+    finally:
+        setGlobalGC(env, 'FORK', run_interval=1000)
+
+
 @skip(cluster=True)
 def testGCAlterWithoutGC():
     """A node started with search-no-gc accepts and stores the override, for a node that
@@ -1865,6 +1957,8 @@ def testGCAlterWithoutGC():
     env.expect(debug_cmd(), 'GC_TIMER_INFO', 'idx').error().contains('GC is not available')
     env.expect('DEBUG', 'RELOAD').ok()
     env.expect('FT._LIST').equal(['idx'])
+    # The names are those of the node's search-gc-policy, THREAD by default.
+    env.assertEqual(gcSettingsInfo(env, 'idx'), gcInfo('THREAD', (None, ANY), (0, 0)))
 
 
 def overridesKept(env, idx, interval, message):
