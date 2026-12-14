@@ -294,6 +294,10 @@ static ResultProcessor *getArrangeRP(Pipeline *pipeline, const AggregationPipeli
   maxResults = MIN(maxResults, params->maxResultsLimit);
 
   if (IsCount(&params->common) || !maxResults) {
+    if (IsSearch(&params->common) && IsCount(&params->common) && up && up->type == RP_INDEX &&
+        spec && !spec->diskSpec) {
+      RPQueryIterator_SetCountOnly(up);
+    }
     rp = RPCounter_New();
     up = pushRP(&pipeline->qctx, rp, up);
     return up;

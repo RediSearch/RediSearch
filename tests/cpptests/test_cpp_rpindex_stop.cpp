@@ -16,6 +16,7 @@
 #include "redismock/util.h"
 #include "indexes.h"
 #include "result_processor.h"
+#include "search_result.h"
 #include "search_result_ffi.h"
 #include "search_ctx.h"
 #include "spec.h"
@@ -79,4 +80,27 @@ TEST_F(RPIndexStopTest, EndRowSourceOnStopRepliesStopped) {
   EXPECT_EQ(next(), RS_RESULT_STOPPED);
   EXPECT_EQ(next(), RS_RESULT_STOPPED);
   EXPECT_EQ(mock->readCount, 0);
+}
+
+TEST_F(RPIndexStopTest, CountOnlyKeepsMetadataInTheTable) {
+  auto *spec = sctx->spec;
+  IndexSpec_LockWrite(spec);
+  auto *md = DocTable_Put(&spec->docs, "doc", 3, 1.0, Document_DefaultFlags, nullptr, 0,
+                          DocumentType_Hash);
+  DMD_Return(md);
+  IndexSpec_Unlock(spec);
+
+  RPQueryIterator_SetCountOnly(rp);
+  SearchResult res = SearchResult_New();
+  ASSERT_EQ(rp->Next(rp, &res), RS_RESULT_OK);
+  EXPECT_EQ(qctx.totalResults, 1u);
+  EXPECT_EQ(SearchResult_GetDocId(&res), 1u);
+  EXPECT_EQ(SearchResult_GetDocumentMetadata(&res), nullptr);
+  const auto *locked = DocTable_GetLocked(&spec->docs, 1);
+  ASSERT_NE(locked, nullptr);
+  EXPECT_EQ(locked->ref_count, 1u);
+  SearchResult_Clear(&res);
+  EXPECT_EQ(rp->Next(rp, &res), RS_RESULT_EOF);
+  EXPECT_FALSE(IndexSpec_IsLocked(spec));
+  SearchResult_Destroy(&res);
 }
