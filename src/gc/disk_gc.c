@@ -23,7 +23,7 @@
 #include "reply.h"
 #include "result_processor.h"
 #include "rmutil/rm_assert.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 
 // Explicit handshake between disk GC runs (background GC thread pool) and disk-index
 // teardown (main thread, on shutdown), implemented as a readers-writer lock so it does

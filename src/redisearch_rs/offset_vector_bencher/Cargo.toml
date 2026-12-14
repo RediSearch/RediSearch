@@ -12,14 +12,8 @@ workspace = true
 name = "offset_vector"
 harness = false
 
-[build-dependencies]
-build_utils.workspace = true
-
 [dependencies]
 criterion.workspace = true
-ffi.workspace = true
 index_result.workspace = true
-redis_mock.workspace = true
-redisearch_rs = { workspace = true, features = ["mock_allocator"] }
 varint.workspace = true
 workspace_hack.workspace = true
