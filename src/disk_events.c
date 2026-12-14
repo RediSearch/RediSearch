@@ -507,3 +507,17 @@ void DiskEvents_Register(RedisModuleCtx *ctx, bool shutdownEventHandled) {
   RedisModule_Log(ctx, "notice", "Subscribe to SST replication events");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SSTReplication, SSTReplicationEvent);
 }
+
+#define BIGREDIS_MAX_RAM "bigredis-max-ram"
+
+void DiskEvents_OnConfigChange(RedisModuleCtx *ctx, const char *confName) {
+  if (strcmp(confName, BIGREDIS_MAX_RAM) != 0 || !SearchDisk_IsInitialized()) {
+    return;
+  }
+  long long configured_memory_limit = getRedisConfigNumeric(ctx, BIGREDIS_MAX_RAM, 0);
+  SearchDisk_UpdateMemoryLimit((size_t)configured_memory_limit);
+}
+
+int DiskEvents_ModuleOptions(void) {
+  return SearchDisk_IsEnabled() ? REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM : 0;
+}

@@ -28,6 +28,16 @@ extern "C" {
  */
 void DiskEvents_Register(RedisModuleCtx *ctx, bool shutdownEventHandled);
 
+/**
+ * React to a change of a server config. Refreshes Flex state derived from it (the disk memory
+ * limit follows `bigredis-max-ram`). Ignores configs it does not own and is a no-op when the disk
+ * is not initialized, so the generic config-change handler can forward every name.
+ */
+void DiskEvents_OnConfigChange(RedisModuleCtx *ctx, const char *confName);
+
+// Extra RedisModule_SetModuleOptions flags Flex needs on top of the generic ones; 0 when disabled.
+int DiskEvents_ModuleOptions(void);
+
 // Close disk indexes and the disk context on shutdown. Exposed for tests that drive it directly.
 void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent, void *data);
 

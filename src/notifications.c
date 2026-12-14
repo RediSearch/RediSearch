@@ -659,8 +659,6 @@ void ShutdownEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
   RedisModule_Log(ctx, "notice", "%s", "End releasing RediSearch resources");
 }
 
-#define BIGREDIS_MAX_RAM "bigredis-max-ram"
-
 #define HIDE_USER_DATA_FROM_LOGS "hide-user-data-from-log"
 #define REDIS_LOGLEVEL "loglevel"
 
@@ -689,14 +687,6 @@ static void onUpdatedLogLevel(RedisModuleCtx *ctx) {
   RedisModule_FreeString(ctx, level);
 }
 
-static void refreshDiskResourceState(RedisModuleCtx *ctx) {
-  if (!SearchDisk_IsInitialized()) {
-    return;
-  }
-  long long configured_memory_limit = getRedisConfigNumeric(ctx, BIGREDIS_MAX_RAM, 0);
-  SearchDisk_UpdateMemoryLimit((size_t)configured_memory_limit);
-}
-
 void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t event, void *data) {
   if (eid.id != REDISMODULE_EVENT_CONFIG ||
       event != REDISMODULE_SUBEVENT_CONFIG_CHANGE) {
@@ -708,9 +698,7 @@ void ConfigChangedCallback(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t e
     if (!strcmp(conf, HIDE_USER_DATA_FROM_LOGS)) {
       onUpdatedHideUserDataFromLogs(ctx);
     }
-    if (!strcmp(conf, BIGREDIS_MAX_RAM)) {
-      refreshDiskResourceState(ctx);
-    }
+    DiskEvents_OnConfigChange(ctx, conf);
     if (strcmp(conf, REDIS_LOGLEVEL) == 0) {
       onUpdatedLogLevel(ctx);
     }
@@ -845,7 +833,7 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
 
 void Initialize_RdbNotifications(RedisModuleCtx *ctx) {
-  int optionsFlags = SearchDisk_IsEnabled() ? REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | REDISMODULE_OPTIONS_REQUIRE_LOADED_KEYS_IN_RAM : REDISMODULE_OPTIONS_HANDLE_IO_ERRORS;
+  int optionsFlags = REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | DiskEvents_ModuleOptions();
   RedisModule_SetModuleOptions(ctx, optionsFlags);
 }
 
