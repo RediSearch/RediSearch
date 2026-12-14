@@ -464,20 +464,21 @@ def test_hnsw_sq8_default_training_batch():
     """Accumulate the full default training set, then migrate and query it."""
     env = Env(moduleArgs='WORKERS 2')
     conn = getConnectionByEnv(env)
-    create_hnsw(env, 'idx', hnsw_params('FLOAT32', 'COMPRESSION', 'SQ8'))
+    params = hnsw_params('FLOAT32', 'COMPRESSION', 'SQ8')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'v', 'VECTOR', 'HNSW', len(params), *params,
+               'group', 'TAG').ok()
     vectors = np.random.default_rng(42).uniform(
         -0.5, 0.5, (DEFAULT_TRAINING_THRESHOLD, 64)).astype(np.float32)
     with conn.pipeline(transaction=False) as pipe:
         for i, vector in enumerate(vectors[:-1]):
-            pipe.hset(f'doc{i}', 'v', vector.tobytes())
+            pipe.hset(f'doc{i}', mapping={'v': vector.tobytes(), 'group': 'all'})
         pipe.execute()
     env.expect(debug_cmd(), 'WORKERS', 'DRAIN').ok()
     assert_sq8_storage(env, DEFAULT_TRAINING_THRESHOLD - 1)
 
     def check_queries(count):
-        # Check training and migration correctness without depending on
-        # HNSW recall at the default search breadth.
-        query = f'*=>[KNN 1 @v $q]=>{{$EF_RUNTIME: {count}; $YIELD_DISTANCE_AS: dist}}'
+        # Scan the stored representations directly before and after training.
+        query = '(@group:{all})=>[KNN 1 @v $q HYBRID_POLICY ADHOC_BF AS dist]'
         for i in (0, count // 2, count - 1):
             result = env.cmd('FT.SEARCH', 'idx', query,
                              'PARAMS', 2, 'q', vectors[i].tobytes(),
@@ -488,7 +489,7 @@ def test_hnsw_sq8_default_training_batch():
 
     check_queries(DEFAULT_TRAINING_THRESHOLD - 1)
     conn.execute_command('HSET', f'doc{DEFAULT_TRAINING_THRESHOLD - 1}',
-                         'v', vectors[-1].tobytes())
+                         'v', vectors[-1].tobytes(), 'group', 'all')
     env.expect(debug_cmd(), 'WORKERS', 'DRAIN').ok()
     assert_sq8_storage(env, 0, DEFAULT_TRAINING_THRESHOLD)
     check_queries(DEFAULT_TRAINING_THRESHOLD)
