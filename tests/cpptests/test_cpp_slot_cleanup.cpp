@@ -17,7 +17,7 @@
 #include "indexes.h"
 #include "rmalloc.h"
 #include "slot_cleanup.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "spec.h"
 #include "vecsim/vec_sim.h"
 

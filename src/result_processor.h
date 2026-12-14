@@ -24,7 +24,7 @@
 #include "vector_normalization.h"
 #include "result_processor_ffi.h"
 #include "search_result.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include "rmutil/rm_assert.h"
 
 typedef struct RLookupKey RLookupKey;

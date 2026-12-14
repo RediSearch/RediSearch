@@ -426,6 +426,33 @@ def testTagHybridVectorRangeFilterLoadsTheAlias(env):
 
 
 @with_unstable_features
+def testTagKnnFilterLoadsTheAlias(env):
+    """A loading TAG clause in the filter of a KNN query keeps its value next to the distance,
+    under both hybrid policies, also where the pipeline skips rich results."""
+    blob = setup_vector_index(env)
+    # (filter, docs the KNN returns nearest first, each with the tag it loads or None)
+    cases = [
+        ('@t:{blue|yellow} => {$as: c}', [(2, 'blue'), (5, 'yellow'), (6, 'blue')]),
+        # doc:5 passes the filter through the unaliased branch only, so it loads nothing.
+        ('(@t:{blue} => {$as: c}) | @t:{yellow}', [(2, 'blue'), (5, None), (6, 'blue')]),
+    ]
+    for policy in ['ADHOC_BF', 'BATCHES']:
+        for flt, expected in cases:
+            query = f'({flt})=>[KNN 3 @vec $b HYBRID_POLICY {policy} AS dist]'
+            expected_rows = [{'dist': str(i * i), **({'c': c} if c else {})} for i, c in expected]
+
+            # SORTBY dist and FT.AGGREGATE both skip rich results.
+            res = env.cmd('FT.SEARCH', 'idx', query, 'PARAMS', '2', 'b', blob,
+                          'SORTBY', 'dist', 'RETURN', '2', 'c', 'dist')
+            env.assertEqual(res[1::2], [f'doc:{i}' for i, _ in expected], message=(query, res))
+            env.assertEqual([to_dict(fields) for fields in res[2::2]], expected_rows,
+                            message=(query, res))
+
+            rows = aggregate_rows(env, query, 'PARAMS', '2', 'b', blob, 'SORTBY', '2', '@dist', 'ASC')
+            env.assertEqual(rows, expected_rows, message=(query, rows))
+
+
+@with_unstable_features
 def testTagOptimizedQueryKeepsTheAlias(env):
     """With the query optimizer on (DIALECT 4, or WITHOUTCOUNT on FT.SEARCH) and a numeric SORTBY,
     a query with a loading TAG clause runs unoptimized and keeps the alias."""
