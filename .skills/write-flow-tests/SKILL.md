@@ -5,6 +5,8 @@ description: Guidelines for writing Python flow tests (end-to-end behavioral tes
 
 # Writing Python Flow Tests
 
+For HNSW or SVS tests, apply [vector-tests](../vector-tests/SKILL.md) when writing or reviewing assertions.
+
 ## Framework
 
 Use RLTest in `tests/pytests/`; index creation and assertions follow the sections below.
