@@ -881,6 +881,16 @@ typedef struct {
   const RLookupKey *scoreKey;
 } RPScorer;
 
+static inline const RSDocumentMetadata *candidateMetadata(const RPQueryIterator *source,
+                                                          const SearchResult *res) {
+  const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(res);
+  if (!dmd && source) {
+    dmd = source->candidateDmd;
+    RS_ASSERT(dmd && dmd->id == SearchResult_GetDocId(res));
+  }
+  return dmd;
+}
+
 static int rpscoreNext(ResultProcessor *base, SearchResult *res) {
   int rc;
   RPScorer *self = (RPScorer *)base;
@@ -891,11 +901,7 @@ static int rpscoreNext(ResultProcessor *base, SearchResult *res) {
       return rc;
     }
 
-    const RSDocumentMetadata *dmd = SearchResult_GetDocumentMetadata(res);
-    if (!dmd && self->metadataSource) {
-      dmd = self->metadataSource->candidateDmd;
-      RS_ASSERT(dmd && dmd->id == SearchResult_GetDocId(res));
-    }
+    const RSDocumentMetadata *dmd = candidateMetadata(self->metadataSource, res);
     SearchResult_SetScore(res, self->scorer(&self->scorerCtx, SearchResult_GetIndexResult(res), dmd,
                                             base->parent->minScore));
     if (self->scorerCtx.scrExp) {
@@ -1442,6 +1448,7 @@ ResultProcessor *RPSorter_NewByScore(size_t maxresults, const RLookupKey *scoreT
 
 typedef struct {
   ResultProcessor base;
+  RPQueryIterator *metadataSource;
   uint32_t offset;
   uint32_t remaining;
 } RPPager;
@@ -1456,7 +1463,10 @@ static int rppagerNext_Limit(ResultProcessor *base, SearchResult *r) {
 
   int ret = base->upstream->Next(base->upstream, r);
   // Account for the result only if we got one.
-  if (ret == RS_RESULT_OK) self->remaining--;
+  if (ret == RS_RESULT_OK) {
+    retainCandidateMetadata(self->metadataSource, r);
+    self->remaining--;
+  }
   return ret;
 }
 
@@ -2060,6 +2070,7 @@ static ResultProcessor *RPSafeLoader_New(RedisSearchCtx *sctx, RLookup *lk,
 
 typedef struct {
   ResultProcessor base;
+  RPQueryIterator *metadataSource;
   const RLookupKey *out;
 } RPKeyNameLoader;
 
@@ -2071,9 +2082,11 @@ static int RPKeyNameLoader_Next(ResultProcessor *base, SearchResult *res) {
   int rc = base->upstream->Next(base->upstream, res);
   if (RS_RESULT_OK == rc) {
     RPKeyNameLoader *nl = (RPKeyNameLoader *)base;
-    size_t keyLen = sdslen(SearchResult_GetDocumentMetadata(res)->keyPtr); // keyPtr is an sds
+    const RSDocumentMetadata *dmd = candidateMetadata(nl->metadataSource, res);
+    size_t keyLen = sdslen(dmd->keyPtr);
     RS_ASSERT(keyLen <= UINT32_MAX);
-    RLookup_WriteOwnKey(nl->out, SearchResult_GetRowDataMut(res), RSValue_NewCopiedString(SearchResult_GetDocumentMetadata(res)->keyPtr, keyLen));
+    RLookup_WriteOwnKey(nl->out, SearchResult_GetRowDataMut(res),
+                        RSValue_NewCopiedString(dmd->keyPtr, keyLen));
   }
   return rc;
 }
@@ -2098,13 +2111,25 @@ void QITR_ConfigureMetadata(QueryProcessingCtx *qctx) {
   if (source->sctx->spec->diskSpec) return;
 
   ResultProcessor *consumer = NULL;
+  bool canDiscard = false;
   ResultProcessor *rp = qctx->endProc;
   for (; rp && rp != root; rp = rp->upstream) {
     switch (rp->type) {
       case RP_SCORER:
+      case RP_FILTER:
+        canDiscard = true;
+        break;
       case RP_YIELDED_VALUES_LOADER:
+      case RP_KEY_NAME_LOADER:
+      case RP_VECTOR_NORMALIZER:
+      case RP_PROJECTOR:
       case RP_PROFILE:
         break;
+      case RP_PAGER_LIMITER:
+        consumer = rp;
+        canDiscard = ((RPPager *)rp)->offset != 0;
+        break;
+      case RP_GROUP:
       case RP_SORTER:
       case RP_COUNTER:
         consumer = rp;
@@ -2115,12 +2140,16 @@ void QITR_ConfigureMetadata(QueryProcessingCtx *qctx) {
     }
   }
   if (!rp || !consumer) return;
+  // A pager without an offset would retain every row unless an upstream stage filters.
+  if (consumer->type == RP_PAGER_LIMITER && !canDiscard) return;
 
   source->base.Next = rpQueryItNextDeferred;
   for (rp = consumer->upstream; rp != root; rp = rp->upstream) {
     if (rp->type == RP_SCORER) ((RPScorer *)rp)->metadataSource = source;
+    if (rp->type == RP_KEY_NAME_LOADER) ((RPKeyNameLoader *)rp)->metadataSource = source;
   }
   if (consumer->type == RP_SORTER) ((RPSorter *)consumer)->metadataSource = source;
+  if (consumer->type == RP_PAGER_LIMITER) ((RPPager *)consumer)->metadataSource = source;
 }
 
 /*********************************************************************************/
