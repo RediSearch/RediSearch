@@ -30,7 +30,7 @@ struct HeaderAllowlist {
 const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "deps/cndict/cndict_data.h",
-        fns: &[],
+        fns: &["ChineseDictConfigure"],
         types: &[],
         vars: &[
             "ChineseDict",
@@ -46,6 +46,13 @@ const HEADERS: &[HeaderAllowlist] = &[
             "friso_dic_add_with_fre",
             "friso_dic_get",
             "friso_all_dic_size",
+            "friso_new",
+            "friso_free",
+            "friso_new_config",
+            "friso_init_from_ifile",
+            "friso_new_task",
+            "friso_free_task",
+            "friso_set_text",
         ],
         types: &["friso_dic_t"],
         vars: &["__FRISO_LEXICON_LENGTH__"],
@@ -53,6 +60,13 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "deps/friso/friso_API.h",
         fns: &["new_array_list_with_opacity", "array_list_add"],
+        types: &[],
+        vars: &[],
+    },
+    // The C reference implementation for the Chinese tokenizer benchmark.
+    HeaderAllowlist {
+        path: "src/tokenize_cn.h",
+        fns: &["NewChineseTokenizer"],
         types: &[],
         vars: &[],
     },
