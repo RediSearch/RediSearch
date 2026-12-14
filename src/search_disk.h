@@ -378,7 +378,7 @@ bool SearchDisk_GetDocumentLength(RedisSearchDiskIndexSpec *handle, t_docId docI
  * work resumes.
  *
  * On return, `stats` is populated with per-cycle counters
- * (see `DiskGCRunStats` in `search_disk_api.h`). Caller MUST zero-initialize
+ * (see `DiskGCRunStats` in `search_disk_types.h`). Caller MUST zero-initialize
  * `stats` before the call. See `DiskGCRunResult` for recoverable failure handling.
  *
  * @param index Pointer to the disk index
