@@ -30,11 +30,14 @@ void DiskEvents_Register(RedisModuleCtx *ctx, bool shutdownEventHandled);
 
 /**
  * React to a change of a server config. Refreshes Flex state derived from it (the disk memory
- * limit follows `bigredis-max-ram`, log obfuscation follows `hide-user-data-from-log`, whose generic
- * handler must run first). Ignores configs it does not own and is a no-op when the disk
+ * limit follows `bigredis-max-ram`). Ignores configs it does not own and is a no-op when the disk
  * is not initialized, so the generic config-change handler can forward every name.
  */
 void DiskEvents_OnConfigChange(RedisModuleCtx *ctx, const char *confName);
+
+// `hide-user-data-from-log` changed: push RSGlobalConfig.hideUserDataFromLog to the disk's log
+// obfuscation. Call after the global config is updated. A no-op when the disk is not open.
+void DiskEvents_OnHideUserDataFromLogsChanged(void);
 
 /**
  * Loading-event hooks (RDB file, AOF or replication load) for the SST replication round that Flex
