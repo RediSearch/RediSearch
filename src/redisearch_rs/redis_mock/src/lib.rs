@@ -293,6 +293,8 @@ macro_rules! stub_c_fn {
 /// It's designed to be used in tests and benchmarks.
 /// `with_allocator Type = value` installs a custom allocator instead; it must
 /// delegate successful allocations to [`allocator::MockAllocator`].
+/// Append `, alloc = allocate, free = deallocate` to initialize the Redis callbacks
+/// before Rust's allocator can use them. Both callbacks must use the mock allocation family.
 macro_rules! mock_or_stub_missing_redis_c_symbols {
     () => {
         $crate::mock_or_stub_missing_redis_c_symbols!(
@@ -300,6 +302,11 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
         );
     };
     (with_allocator $allocator:ty = $value:expr) => {
+        $crate::mock_or_stub_missing_redis_c_symbols!(
+            with_allocator $allocator = $value, alloc = rm_alloc_impl, free = rm_free_impl
+        );
+    };
+    (with_allocator $allocator:ty = $value:expr, alloc = $alloc:path, free = $free:path) => {
         #[global_allocator]
         static REDIS_MOCK_ALLOCATOR: $allocator = $value;
 
@@ -331,7 +338,7 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]
         pub static mut RedisModule_Alloc: unsafe extern "C" fn(usize) -> *mut std::ffi::c_void =
-            rm_alloc_impl;
+            $alloc;
 
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]
@@ -349,7 +356,7 @@ macro_rules! mock_or_stub_missing_redis_c_symbols {
 
         #[unsafe(no_mangle)]
         #[allow(non_upper_case_globals)]
-        pub static mut RedisModule_Free: unsafe extern "C" fn(*mut std::ffi::c_void) = rm_free_impl;
+        pub static mut RedisModule_Free: unsafe extern "C" fn(*mut std::ffi::c_void) = $free;
 
         // Those C symbols are required for the C code to link correctly, but they are never invoked in
         // our tests or benchmarks.
