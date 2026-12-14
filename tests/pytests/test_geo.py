@@ -224,6 +224,17 @@ def testGeoParseInfinity(env):
   assertInfoField(env, 'idx', 'hash_indexing_failures', 4)
 
 @skip(cluster=True)
+def testGeoFilterInfiniteRadiusMatchesAll(env):
+    """Positive infinity remains a valid radius spanning the whole geo index."""
+    conn = getConnectionByEnv(env)
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'g', 'GEO').ok()
+    conn.execute_command('HSET', 'near', 'g', '1,2')
+    conn.execute_command('HSET', 'far', 'g', '120,-60')
+    env.expect('FT.SEARCH', 'idx', '@g:[1 2 $radius km]', 'PARAMS', 2,
+               'radius', 'inf', 'NOCONTENT', 'DIALECT', 2).equal([2, 'near', 'far'])
+
+
+@skip(cluster=True)
 def testGeoParseTrailingWhitespace(env):
   """Trailing whitespace after a coordinate value is accepted by Rust
   parseGeo (trim() strips it before parsing)."""
