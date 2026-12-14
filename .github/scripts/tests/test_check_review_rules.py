@@ -140,6 +140,28 @@ class ReviewRulesTests(unittest.TestCase):
             repo.checks(), [("rust-test-unregistered", f"{crate}/tests/suite/orphan.rs", 1)]
         )
 
+    def test_path_attribute_with_parent_dir_reaches_its_file(self) -> None:
+        crate = "src/redisearch_rs/k"
+        repo = self.repo(
+            {
+                f"{crate}/Cargo.toml": '[package]\nname = "k"\n',
+                f"{crate}/tests/cases/main.rs": "mod sub;\n",
+                f"{crate}/tests/cases/sub/mod.rs": '#[path = "../../shared/case.rs"]\nmod case;\n',
+                f"{crate}/tests/shared/case.rs": "#[test]\nfn t() {}\n",
+            }
+        )
+        self.assertEqual(repo.checks(), [])
+
+    def test_added_lines_that_are_not_utf8_are_still_checked(self) -> None:
+        repo = self.repo({"README": "x\n"})
+        # Git diffs this as text: it has no NUL byte.
+        (repo.root / "src").mkdir()
+        (repo.root / "src/a.c").write_bytes(
+            b'const char k[] = "\xff";\nRedisModule_Log(ctx, "error", "x");\n'
+        )
+        repo.write({})
+        self.assertEqual(repo.checks(), [("log-level", "src/a.c", 2)])
+
     def test_base_ref_that_parses_as_an_option_is_refused(self) -> None:
         repo = self.repo({"README": "x\n"})
         with self.assertRaises(SystemExit):

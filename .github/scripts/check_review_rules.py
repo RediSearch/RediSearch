@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import posixpath
 import re
 import subprocess
 import sys
@@ -139,7 +140,13 @@ BASE_REF_RE = re.compile(r"[\w.][\w./-]*")
 def git(root: Path, *args: str) -> str:
     # The root is the working directory, not an argument, so it cannot parse as a git option.
     return subprocess.run(
-        ["git", *args], cwd=root, check=True, capture_output=True, text=True
+        ["git", *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        # A diff can carry bytes that are not UTF-8, as from a binary-looking test fixture.
+        encoding="utf-8",
+        errors="replace",
     ).stdout
 
 
@@ -307,7 +314,8 @@ def check_rust_tests_registered(root: Path, today: datetime.date) -> list[Findin
             is_owner = str(current) in targets or current.name == "mod.rs"
             for inline, path, name in module_declarations(read(root, str(current))):
                 for candidate in _module_files(current, inline, path, name, is_owner):
-                    candidate = str(PurePosixPath(*PurePosixPath(candidate).parts))
+                    # A #[path] with `..` must match the path git lists.
+                    candidate = posixpath.normpath(candidate)
                     if candidate in files and candidate not in reached:
                         reached.add(candidate)
                         stack.append(candidate)
