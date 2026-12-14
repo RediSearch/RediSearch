@@ -16,6 +16,12 @@ def test_dense_numeric_knn():
     env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
     conn = env.getConnection()
     flag = "search-_dense-numeric-knn"
+    size = "search-_dense-numeric-chunk-size"
+    env.expect("CONFIG", "SET", size, 129).error()
+    env.expect("CONFIG", "GET", size).equal([size, "512"])
+    threshold = "search-thread-gc-clean-threshold"
+    previous_threshold = conn.execute_command("CONFIG", "GET", threshold)[1]
+    env.expect("CONFIG", "SET", threshold, 1_000_000).ok()
     env.expect("CONFIG", "GET", flag).equal([flag, "no"])
     env.expect("CONFIG", "SET", "search-enable-unstable-features", "yes").ok()
     env.expect(
@@ -34,6 +40,8 @@ def test_dense_numeric_knn():
                 pipeline.execute()
         pipeline.execute()
 
+    # Wait for vector ingestion before comparing ranked results on the same graph.
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     blob = struct.pack("<4f", .2, .3, .5, .7)
     cases = (
         "@a:[(200 20000]",
@@ -84,6 +92,7 @@ def test_dense_numeric_knn():
     # Replacing an indexed value assigns a fresh doc ID and leaves a hole.
     conn.hset("d:500", "a", 20_500)
     conn.delete("d:111")
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     cursor_replies = []
     for page, cursor in first_pages:
         env.assertNotEqual(cursor, 0)
@@ -96,7 +105,35 @@ def test_dense_numeric_knn():
     env.assertEqual(*cursor_replies)
 
     actual, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
-    env.assertFalse("DENSE-NUMERIC-FILTER" in repr(profile))
+    env.assertContains("DENSE-NUMERIC-FILTER", repr(profile))
     env.expect("CONFIG", "SET", flag, "no").ok()
     env.assertEqual(actual, conn.execute_command("FT.SEARCH", "idx", *args))
+
+    def summary():
+        reply = conn.execute_command("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", "a")
+        return dict(zip(reply[::2], reply[1::2]))
+
+    # The old slot must disappear even while the query flag is off.
+    first = summary()
+    width = first["denseChunkSize"]
+    env.assertEqual(width, 512)
+    # Changing the default leaves existing columns intact.
+    env.expect("CONFIG", "SET", size, 256).ok()
+    conn.delete(*(f"d:{i - 1}" for i in range(width * 4, width * 5)))
+    conn.hset("d:4800", "a", 59001)
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.expect("CONFIG", "SET", flag, "yes").ok()
+    actual, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
+    env.assertContains("DENSE-NUMERIC-FILTER", repr(profile))
+    env.assertEqual(first["denseChunks"], summary()["denseChunks"])
+    env.expect("_FT.DEBUG", "GC_FORCEINVOKE", "idx", 30000).equal("DONE")
+    after = summary()
+    env.assertEqual(after["denseChunkSize"], width)
+    env.assertEqual(after["denseChunks"], first["denseChunks"] - 1)
+    env.assertEqual(first["denseBytes"] - after["denseBytes"], width * 8)
+    env.assertEqual(actual, conn.execute_command("FT.SEARCH", "idx", *args))
+    env.expect("CONFIG", "SET", flag, "no").ok()
+    env.assertEqual(actual, conn.execute_command("FT.SEARCH", "idx", *args))
+    env.expect("CONFIG", "SET", size, 512).ok()
+    env.expect("CONFIG", "SET", threshold, previous_threshold).ok()
     env.expect("CONFIG", "SET", "search-enable-unstable-features", "no").ok()

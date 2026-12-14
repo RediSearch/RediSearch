@@ -53,14 +53,13 @@ fn predicate(node: QueryNodeRef) -> Option<Predicate> {
 
 struct Clause {
     filter: NumericFilter,
-    values: Arc<[f64]>,
+    values: Arc<numeric_range_tree::DenseValues>,
 }
 
 impl Clause {
     fn prepare(
         ctx: &QueryEvalContext,
         filter: NumericFilter,
-        docs: usize,
         timeout: &mut AnyTimeoutContext,
     ) -> Option<Self> {
         let spec = ctx.spec();
@@ -85,13 +84,20 @@ impl Clause {
         };
         Some(Self {
             filter,
-            values: tree.dense_values(docs, || timeout.check_timeout().is_ok(), can_cache)?,
+            values: tree.dense_values(
+                // SAFETY: the immutable configuration snapshot is read atomically.
+                unsafe { ffi::RSConfig_DenseNumericChunkSize() },
+                // SAFETY: the query holds the spec read lock throughout construction.
+                |id| unsafe { ffi::DocTable_Exists(ctx.doc_table(), id) },
+                || timeout.check_timeout().is_ok(),
+                can_cache,
+            )?,
         })
     }
 
     #[inline]
     fn matches(&self, id: usize) -> bool {
-        self.filter.value_in_range(self.values[id])
+        self.filter.value_in_range(self.values.get(id))
     }
 }
 
@@ -114,6 +120,7 @@ impl PreparedPredicate {
 pub(crate) struct DensePlan {
     predicate: PreparedPredicate,
     docs: usize,
+    live: usize,
 }
 
 impl DensePlan {
@@ -150,26 +157,32 @@ pub(crate) fn try_plan(
         || ctx.opts().flags & ffi::RSSearchFlags_Search_CanSkipRichResults == 0
         || !ctx.spec().diskSpec.is_null()
         || !ctx.doc_table().ttl.is_null()
+        || !ctx.doc_table().pendingSlotDeletions.is_null()
     {
         return None;
     }
     let docs = usize::try_from(ctx.max_doc_id()).ok()?;
     // SAFETY: the query type was checked above.
     let k = unsafe { vq.__bindgen_anon_1.knn.k };
-    if !(50_000..=1_000_000).contains(&docs)
+    let live = ctx.spec().stats.scoring.numDocuments;
+    if !(50_000..=1_000_000).contains(&live)
+        || docs > numeric_range_tree::MAX_DENSE_DOC_ID
         || !(1..=128).contains(&k)
-        || ctx.spec().stats.scoring.numDocuments != docs
     {
         return None;
     }
 
-    let mut prepare = |filter| Clause::prepare(ctx, filter, docs, timeout);
+    let mut prepare = |filter| Clause::prepare(ctx, filter, timeout);
     let predicate = match predicate(filter)? {
         Predicate::Single(a) => PreparedPredicate::Single(prepare(a)?),
         Predicate::And(a, b) => PreparedPredicate::And(prepare(a)?, prepare(b)?),
         Predicate::Or(a, b) => PreparedPredicate::Or(prepare(a)?, prepare(b)?),
     };
-    Some(DensePlan { predicate, docs })
+    Some(DensePlan {
+        predicate,
+        docs,
+        live,
+    })
 }
 
 #[repr(C)]
@@ -192,13 +205,14 @@ type SuspendedDenseIterator<'query> =
 const _: () = assert_layout_compatible::<DenseIterator<'static>, SuspendedDenseIterator<'static>>();
 
 impl<Result, Child> RawDenseIterator<Result, Child> {
-    fn valid_domain(&self, guard: &IndexSpecReadGuard) -> bool {
+    const fn valid_domain(&self, guard: &IndexSpecReadGuard) -> bool {
         let Some(plan) = &self.plan else { return false };
         let docs = plan.docs as DocId;
         // SAFETY: the guard holds the read lock for this live index spec.
         let state = unsafe { &*guard.as_ptr() };
         state.docs.maxDocId == docs
-            && state.stats.scoring.numDocuments as DocId == docs
+            && state.stats.scoring.numDocuments == plan.live
+            && state.docs.pendingSlotDeletions.is_null()
             && state.docs.ttl.is_null()
     }
 }
@@ -311,10 +325,11 @@ impl<'index> RQEIterator<'index> for DenseIterator<'index> {
     }
 
     fn last_doc_id(&self) -> DocId {
-        if self.plan.is_none() && !self.exhausted {
-            if let Some(regular) = &self.regular {
-                return regular.last_doc_id();
-            }
+        if self.plan.is_none()
+            && !self.exhausted
+            && let Some(regular) = &self.regular
+        {
+            return regular.last_doc_id();
         }
         self.result.doc_id
     }
@@ -392,11 +407,10 @@ impl<'index> RQEIteratorBoxed<'index> for DenseIterator<'index> {
     fn suspend(mut self: Box<Self>) -> Box<Self::Suspended> {
         let regular = self.regular.take().map(|child| child.suspend());
         let raw = Box::into_raw(self);
-        // SAFETY: `raw` uniquely owns this iterator. Convert the only result in place,
-        // keeping its allocation at the same address.
-        unsafe {
-            RSIndexResult::into_suspended_in_place(NonNull::new_unchecked(&raw mut (*raw).result))
-        };
+        // SAFETY: the box just transferred exclusive ownership of this live iterator.
+        let result = unsafe { NonNull::from(&mut (*raw).result) };
+        // SAFETY: the only result stays in place until the suspended box owns it.
+        unsafe { RSIndexResult::into_suspended_in_place(result) };
         // SAFETY: Both forms are `repr(C)` with matching field layouts. The child
         // slot is None and the result now holds the suspended form.
         let mut suspended = unsafe { Box::from_raw(raw.cast::<Self::Suspended>()) };
@@ -429,13 +443,11 @@ impl<'query> RQESuspendedIterator<'query> for SuspendedDenseIterator<'query> {
             None | Some(ResumeOutcome::Aborted) => (None, false),
         };
         let raw = Box::into_raw(self);
-        // SAFETY: `raw` uniquely owns the iterator. The dense record is virtual and
-        // contains no index-backed borrows. The original postings child is resumed separately.
-        unsafe {
-            SuspendedIndexResult::into_active_in_place(NonNull::new_unchecked(
-                &raw mut (*raw).result,
-            ))
-        };
+        // SAFETY: the box just transferred exclusive ownership of this suspended iterator.
+        let result = unsafe { NonNull::from(&mut (*raw).result) };
+        // SAFETY: the virtual result contains no index-backed borrows. The original
+        // postings child was resumed separately under the spec lock.
+        unsafe { SuspendedIndexResult::into_active_in_place(result) };
         // SAFETY: Both forms are `repr(C)` with matching field layouts. The child
         // slot is None and the result now holds the active form for `'a`.
         let mut active = unsafe { Box::from_raw(raw.cast::<Self::Resumed<'a>>()) };
@@ -462,10 +474,11 @@ impl<'query> RQESuspendedIterator<'query> for SuspendedDenseIterator<'query> {
     }
 
     fn last_doc_id(&self) -> DocId {
-        if self.plan.is_none() && !self.exhausted {
-            if let Some(regular) = &self.regular {
-                return regular.last_doc_id();
-            }
+        if self.plan.is_none()
+            && !self.exhausted
+            && let Some(regular) = &self.regular
+        {
+            return regular.last_doc_id();
         }
         self.result.doc_id
     }

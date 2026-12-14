@@ -54,6 +54,14 @@ pub unsafe fn debug_summary(ctx: NonNull<RedisModuleCtx>, tree: Option<&NumericR
     arr.long_long(tree.map_or(0, |t| t.empty_leaves() as i64));
     arr.simple_string(c"RootMaxDepth");
     arr.long_long(tree.map_or(0, |t| t.root().max_depth() as i64));
+    if let Some((width, chunks, bytes)) = tree.and_then(NumericRangeTree::dense_stats) {
+        arr.simple_string(c"denseChunkSize");
+        arr.long_long(width as i64);
+        arr.simple_string(c"denseChunks");
+        arr.long_long(chunks as i64);
+        arr.simple_string(c"denseBytes");
+        arr.long_long(bytes as i64);
+    }
     arr.simple_string(c"MemoryUsage");
     arr.long_long(tree.map_or(0, |t| t.mem_usage() as i64));
 }

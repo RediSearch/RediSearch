@@ -122,6 +122,7 @@ const HEADERS: &[HeaderAllowlist] = &[
     HeaderAllowlist {
         path: "src/config.h",
         fns: &[
+            "RSConfig_DenseNumericChunkSize",
             "RSConfig_DenseNumericKnnCanCache",
             "RSConfig_DenseNumericKnnEnabled",
         ],

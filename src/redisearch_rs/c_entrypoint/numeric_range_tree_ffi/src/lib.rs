@@ -130,3 +130,16 @@ pub unsafe extern "C" fn NumericRangeTree_TrimEmptyLeaves(
 pub const extern "C" fn NumericRangeTree_BaseSize() -> usize {
     std::mem::size_of::<NumericRangeTree>()
 }
+
+/// Retire an old document from a previously materialized numeric column.
+///
+/// # Safety
+///
+/// The caller holds the spec write lock and has exclusive access to the tree.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NumericRangeTree_InvalidateDense(t: *mut NumericRangeTree, id: DocId) {
+    // SAFETY: the spec write lock excludes concurrent tree access.
+    if let Some(tree) = unsafe { t.as_mut() } {
+        tree.invalidate_dense(id);
+    }
+}

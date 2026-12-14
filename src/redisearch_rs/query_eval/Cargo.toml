@@ -26,6 +26,7 @@ index_result.workspace = true
 index_spec.workspace = true
 inverted_index.workspace = true
 lending-iterator.workspace = true
+numeric_range_tree.workspace = true
 query.workspace = true
 query_error.workspace = true
 query_flags.workspace = true

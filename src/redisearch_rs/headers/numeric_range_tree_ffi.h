@@ -79,6 +79,15 @@ void NumericRangeTree_DebugSummary(struct RedisModuleCtx *ctx, const struct Nume
 void NumericRangeTree_Free(struct NumericRangeTree *t);
 
 /**
+ * Retire an old document from a previously materialized numeric column.
+ *
+ * # Safety
+ *
+ * The caller holds the spec write lock and has exclusive access to the tree.
+ */
+void NumericRangeTree_InvalidateDense(struct NumericRangeTree *t, t_docId id);
+
+/**
  * Trim empty leaves from the tree (garbage collection).
  *
  * Removes leaf nodes that have no documents and prunes the tree structure

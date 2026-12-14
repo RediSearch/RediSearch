@@ -17,6 +17,7 @@
 //! - [`find`]: Read path (range queries)
 //! - [`gc`][]: Maintenance (garbage collection, trimming, compaction)
 
+pub use dense_values::{DenseValues, MAX_DENSE_DOC_ID};
 mod dense_values;
 mod find;
 mod gc;
@@ -167,6 +168,8 @@ pub struct NumericRangeTree {
     revision_id: u32,
     /// Unique identifier for this tree instance.
     unique_id: TreeUniqueId,
+    /// Optional lazily built DocId column, shared by concurrent readers.
+    dense: std::sync::Mutex<Option<std::sync::Arc<DenseValues>>>,
     /// Whether to use float compression for numeric values.
     compress_floats: bool,
 }
@@ -227,6 +230,7 @@ impl NumericRangeTree {
             has_multivalued_docs: false,
             revision_id: 0,
             unique_id: TreeUniqueId::next(),
+            dense: std::sync::Mutex::new(None),
             compress_floats,
         }
     }

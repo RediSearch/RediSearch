@@ -315,6 +315,7 @@ typedef int (*RSConfigExternalTrigger)(RSConfig *);
 extern RSConfig RSGlobalConfig;
 
 bool RSConfig_DenseNumericKnnEnabled(void);
+size_t RSConfig_DenseNumericChunkSize(void);
 bool RSConfig_DenseNumericKnnCanCache(void);
 void RSConfig_UpdateDenseNumericKnn(void);
 extern RSConfigOptions RSGlobalConfigOptions;

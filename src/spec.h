@@ -680,6 +680,8 @@ IndexSpecDiskSlotTrimResult IndexSpec_RunDiskSlotTrim(IndexSpecSlotTrimJob *job)
 void IndexSpec_FreeDiskSlotTrim(IndexSpecSlotTrimJob *job);
 // Main thread, after disk restore: schedule unfinished backend jobs.
 void IndexSpec_ResumeDiskSlotTrims(IndexSpec *spec);
+// Invalidate old values under the write lock even if the query flag was turned off.
+void IndexSpec_InvalidateDense(IndexSpec *spec, t_docId docId);
 // Caller holds the spec write lock.
 void IndexSpec_RemoveDocFromMemoryIndexes(IndexSpec *spec, t_docId docId);
 

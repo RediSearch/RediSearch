@@ -43,6 +43,31 @@
 
 #define DEFAULT_UNSTABLE_FEATURES_ENABLE false
 
+// New columns use the selected width. Existing trees retain their layout.
+static atomic_size_t denseNumericChunkSize = 512;
+
+size_t RSConfig_DenseNumericChunkSize(void) {
+  return atomic_load_explicit(&denseNumericChunkSize, memory_order_relaxed);
+}
+
+static long long get_dense_chunk_size(const char *name, void *privdata) {
+  REDISMODULE_NOT_USED(name);
+  REDISMODULE_NOT_USED(privdata);
+  return (long long)RSConfig_DenseNumericChunkSize();
+}
+
+static int set_dense_chunk_size(const char *name, long long val, void *privdata,
+                                RedisModuleString **err) {
+  REDISMODULE_NOT_USED(name);
+  REDISMODULE_NOT_USED(privdata);
+  REDISMODULE_NOT_USED(err);
+  if (val <= 0 || (val & (val - 1))) {
+    return REDISMODULE_ERR;
+  }
+  atomic_store_explicit(&denseNumericChunkSize, (size_t)val, memory_order_relaxed);
+  return REDISMODULE_OK;
+}
+
 static bool denseNumericKnnConfigured;
 static atomic_bool denseNumericKnnEnabled;
 
@@ -2824,6 +2849,10 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       (void *)&(RSGlobalConfig.enableUnstableFeatures)
     )
   )
+
+  RM_TRY(RedisModule_RegisterNumericConfig(ctx, "search-_dense-numeric-chunk-size", 512,
+                                           REDISMODULE_CONFIG_UNPREFIXED, 64, 4096,
+                                           get_dense_chunk_size, set_dense_chunk_size, NULL, NULL))
 
   RM_TRY(RedisModule_RegisterBoolConfig(
       ctx, "search-_dense-numeric-knn", 0, REDISMODULE_CONFIG_UNPREFIXED,

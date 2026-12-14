@@ -359,6 +359,9 @@ pub(crate) fn apply_numeric_node_with(
     node: NumericNodeDelta,
     live: Option<&dyn DocLiveness>,
 ) -> Option<GcApplyStats> {
+    // The first applied delta sweeps empty pages, independent of leaf trimming.
+    // The check on subsequent deltas is constant time.
+    tree.reclaim_dense();
     let result = tree.apply_gc_to_node_with(
         NodeIndex::from_raw_parts(node.position, node.generation),
         node.delta,

@@ -123,6 +123,7 @@ impl NumericRangeTree {
         // settable at runtime, while a tree keeps the flag it was created with.
         let value = NumericIndex::prepare_for(self.compress_floats, value);
 
+        self.update_dense(doc_id, value.stored_value().get());
         let rv = Self::node_add(
             &mut self.nodes,
             self.root,

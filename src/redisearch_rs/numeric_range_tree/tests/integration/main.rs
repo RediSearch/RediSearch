@@ -11,6 +11,7 @@
 
 #[cfg(not(miri))]
 mod debug;
+mod dense_values;
 mod find;
 mod gc;
 mod iter;

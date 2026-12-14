@@ -4273,7 +4273,18 @@ static void indexSpec_OnDocDeleted(IndexSpec *spec, t_docId docId, uint32_t docL
   IndexSpec_RemoveDocFromMemoryIndexes(spec, docId);
 }
 
+void IndexSpec_InvalidateDense(IndexSpec *spec, t_docId docId) {
+  if (!(spec->flags & Index_HasVecSim) || spec->diskSpec) return;
+  for (int i = 0; i < spec->numFields; ++i) {
+    FieldSpec *fs = spec->fields + i;
+    if ((fs->types & INDEXFLD_T_NUMERIC) && fs->tree) {
+      NumericRangeTree_InvalidateDense(fs->tree, docId);
+    }
+  }
+}
+
 void IndexSpec_RemoveDocFromMemoryIndexes(IndexSpec *spec, t_docId docId) {
+  IndexSpec_InvalidateDense(spec, docId);
   // VecSim fields clear deleted data on the fly
   if (spec->flags & Index_HasVecSim) {
     for (int i = 0; i < spec->numFields; ++i) {
