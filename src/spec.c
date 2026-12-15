@@ -59,7 +59,7 @@
 #include "info/field_spec_info.h"
 #include "rs_wall_clock.h"
 #include "search_disk.h"
-#include "disk_indexes.h"
+#include "disk_spec.h"
 #include "search_disk_utils.h"
 #include "iterators_ffi.h"
 #include "vecsim/vec_sim.h"
@@ -2203,7 +2203,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
   }
 
   if (spec->diskSpec) {
-    DiskIndexes_BindFieldsStorage(spec);
+    DiskSpec_BindFieldsStorage(spec);
   }
 
   if (spec->rule->filter_exp) {
@@ -2398,7 +2398,7 @@ size_t CleanInProgressOrPending() {
 static void IndexSpec_FreeUnlinkedData(IndexSpec *spec) {
 
   // Free fields data first. For disk-backed vector fields,
-  // DiskIndexes_BindFieldsStorage stored spec->diskSpec in each field's
+  // DiskSpec_BindFieldsStorage stored spec->diskSpec in each field's
   // diskCtx.storage, and FieldSpec_Cleanup routes those vector handles through
   // SearchDisk_FreeVectorIndex; freeing a VecSim disk index after its backing
   // storage handle was closed would be a use-after-free, so this must run
@@ -3533,7 +3533,7 @@ bool IndexSpec_SSTRdbOpenAndApply(RedisModuleCtx *ctx, IndexSpec *sp) {
     return false;
   }
 
-  DiskIndexes_BindFieldsStorage(sp);
+  DiskSpec_BindFieldsStorage(sp);
 
   // Materialize each disk-backed VecSimIndex up front so the HNSW graph
   // metadata + SQ8 vectors are available to readers immediately after RDB
@@ -3889,7 +3889,7 @@ int IndexSpec_RdbLoadOpenDisk(RedisModuleCtx *ctx, IndexSpec *sp, bool useSst, Q
       }
       return REDISMODULE_ERR;
     }
-    DiskIndexes_BindFieldsStorage(sp);
+    DiskSpec_BindFieldsStorage(sp);
   }
   return REDISMODULE_OK;
 }

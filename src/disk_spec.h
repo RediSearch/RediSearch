@@ -22,7 +22,7 @@ extern "C" {
  * field's diskCtx (storage, index name, field index) and a TAG field's disk index. Then refresh
  * the spec cache. Call after every sp->diskSpec open; sp->diskSpec must be set.
  */
-void DiskIndexes_BindFieldsStorage(IndexSpec *sp);
+void DiskSpec_BindFieldsStorage(IndexSpec *sp);
 
 // Replica-side SST replication completion.
 //

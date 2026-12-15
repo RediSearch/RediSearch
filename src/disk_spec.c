@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-#include "disk_indexes.h"
+#include "disk_spec.h"
 
 #include "search_disk.h"
 #include "gc/gc.h"
@@ -42,7 +42,7 @@ static void populateVectorDiskParams(IndexSpec *sp, FieldSpec *fs) {
   fs->vectorOpts.diskCtx.userData = fs->index;
 }
 
-void DiskIndexes_BindFieldsStorage(IndexSpec *sp) {
+void DiskSpec_BindFieldsStorage(IndexSpec *sp) {
   RS_ASSERT(sp->diskSpec);
   for (size_t i = 0; i < sp->numFields; ++i) {
     FieldSpec *fs = sp->fields + i;
