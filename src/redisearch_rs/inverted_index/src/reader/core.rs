@@ -432,8 +432,8 @@ impl<'index, E: DecodedBy<Decoder = D> + 'index, D: Decoder> IndexReader<'index>
             .get()
             .get(self.buf_pos as usize..)
             .and_then(|next| D::peek_delta(next, UPCOMING_RECORD_DISTANCE));
-        match ahead {
-            Some(delta) => D::base_id(&ii.blocks[self.current_block_idx], self.last_doc_id) + delta,
+        match ahead.zip(ii.blocks.get(self.current_block_idx)) {
+            Some((delta, block)) => D::base_id(block, self.last_doc_id) + delta,
             // Too close to the end of this block, or the codec cannot peek: the following block
             // is where the reader will be by then.
             None => ii

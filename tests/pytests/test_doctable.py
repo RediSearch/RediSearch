@@ -37,8 +37,9 @@ def testDocTable():
     env.expect('ft.drop', 'idx').ok()
 
 
-# Enough docs that their metadata outgrows DMD_PREFETCH_MIN_BYTES.
-PREFETCHING_NUM_DOCS = 40000
+# Enough docs that the live ones (after the tests delete some) keep their metadata at more than
+# twice DMD_PREFETCH_MIN_BYTES.
+PREFETCHING_NUM_DOCS = 80000
 
 
 def _assertWildcardScanSkipsDeleted(env, numDocs, createOptions=()):

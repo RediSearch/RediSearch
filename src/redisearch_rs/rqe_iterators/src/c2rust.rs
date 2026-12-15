@@ -386,8 +386,11 @@ impl<'index> RQEIterator<'index> for CRQEIterator {
     fn upcoming_doc_ids(&self) -> UpcomingDocIds {
         let mut doc_ids = UpcomingDocIds::default();
         if let Some(callback) = self.UpcomingDocIds {
-            // SAFETY: As in `reports_score_bounds`, and `doc_ids` has the length the callback
-            // writes.
+            // SAFETY: Per invariant 3. of [`CRQEIterator::header`] the callback is a valid
+            // function pointer (the `Some` just matched), and per invariant 4. it can be called
+            // here: `self.header` is a valid `QueryIterator` (invariant 1.) and the callback
+            // only reads from it through a shared reference. `doc_ids` is a writable array of
+            // exactly `ITERATOR_UPCOMING_DOC_IDS` entries, which is all the callback writes.
             unsafe { callback(self.header.as_ptr(), doc_ids.as_mut_ptr()) };
         }
         doc_ids

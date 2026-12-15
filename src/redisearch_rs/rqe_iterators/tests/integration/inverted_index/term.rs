@@ -19,7 +19,7 @@ use query_term::RSQueryTerm;
 use rqe_core::{DocId, FieldMask};
 use rqe_iterators::{
     IteratorType, NoOpChecker, RQEIterator, TypeErasedRQEIterator, UnionFullFlat, UnionFullHeap,
-    inverted_index::Term,
+    inverted_index::Term, profile::Profile,
 };
 use rqe_iterators_test_utils::ContractChecker;
 
@@ -114,6 +114,30 @@ fn type_erased_term_keeps_its_upcoming_doc_ids() {
 
     assert!(it.hints_upcoming_doc_ids());
     assert_ne!(it.upcoming_doc_ids(), [0, 0]);
+}
+
+/// Profiling forwards the child's hints, so `FT.PROFILE` runs the plan `FT.SEARCH` does.
+#[test]
+fn profile_forwards_upcoming_doc_ids() {
+    let test = TermBaseTest::new(if cfg!(miri) { 20 } else { 100 });
+    let mut bare = test.create_iterator();
+    let mut profile = Profile::new(test.create_iterator());
+
+    bare.read().unwrap().unwrap();
+    profile.read().unwrap().unwrap();
+
+    assert!(profile.hints_upcoming_doc_ids());
+    assert_ne!(profile.upcoming_doc_ids(), [0, 0]);
+    assert_eq!(profile.upcoming_doc_ids(), bare.upcoming_doc_ids());
+}
+
+/// A profiled child without hints reports none.
+#[test]
+fn profile_without_hinting_child_reports_none() {
+    let profile = Profile::new(rqe_iterators::Wildcard::new(10, 1.0));
+
+    assert!(!profile.hints_upcoming_doc_ids());
+    assert_eq!(profile.upcoming_doc_ids(), [0, 0]);
 }
 
 /// One child with hints is enough for a union to hint.
