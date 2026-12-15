@@ -1405,7 +1405,9 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     if (SearchDisk_IsEnabled()) {
       Indexes_AbortSSTReplicationLoading(ctx);
     }
-    workersThreadPool_OnEventEnd(true);
+    // The worker holding a busy database may need Redis to make progress.
+    // Let it finish after returning from the failed import event.
+    workersThreadPool_OnEventEnd(!SearchDisk_ConsumeSstImportPathBusy());
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");
     break;

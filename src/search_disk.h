@@ -58,6 +58,9 @@ bool SearchDisk_IsInitialized();
  */
 bool SearchDisk_RegisterBigModuleCallbacks(RedisModuleCtx *ctx);
 
+// Take the main-thread notification that the SST import guard refused a path.
+bool SearchDisk_ConsumeSstImportPathBusy(void);
+
 /**
  * @brief Close the search disk module
  */

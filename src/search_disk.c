@@ -36,6 +36,7 @@ RedisSearchDisk *disk_db = NULL;
 
 static size_t diskMemoryLimitBytes = 0;
 static bool sstImportChecksDbPath = false;
+static bool sstImportPathBusy = false;
 
 // Orders SearchDisk_CloseIndex against SearchDisk_Close. A close that can run on any thread (the
 // last reference of a dropped index may be released by a worker) takes it shared, so closes stay
@@ -262,7 +263,15 @@ static size_t getDiskUsageCallback(void) {
 }
 
 static int canReplaceDbPathCallback(const char *path) {
-  return disk->canReplaceDbPath(path) ? REDISMODULE_OK : REDISMODULE_ERR;
+  if (disk->canReplaceDbPath(path)) return REDISMODULE_OK;
+  sstImportPathBusy = true;
+  return REDISMODULE_ERR;
+}
+
+bool SearchDisk_ConsumeSstImportPathBusy(void) {
+  bool busy = sstImportPathBusy;
+  sstImportPathBusy = false;
+  return busy;
 }
 
 bool SearchDisk_RegisterBigModuleCallbacks(RedisModuleCtx *ctx) {

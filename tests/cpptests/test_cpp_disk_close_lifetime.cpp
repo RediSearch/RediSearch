@@ -265,6 +265,8 @@ TEST_F(DiskCloseSchedulingTest, GuardedSstImportAllowsDropToDeferClose) {
     return REDISMODULE_OK;
   };
   ASSERT_TRUE(SearchDisk_RegisterBigModuleCallbacks(ctx));
+  EXPECT_TRUE(SearchDisk_ConsumeSstImportPathBusy());
+  EXPECT_FALSE(SearchDisk_ConsumeSstImportPathBusy());
   dropIndex();
   EXPECT_EQ(closeInlineArgs, std::vector<bool>{false});
   EXPECT_EQ(closeIndexCalls, 0);
