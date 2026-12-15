@@ -512,7 +512,13 @@ fn decode<'index>(
     base: DocId,
     result: &mut RSIndexResult<'index>,
 ) -> Result<(), std::io::Error> {
-    if let Some((delta, num)) = decode_fixed_width(cursor) {
+    // The fixed-width loads do not cover a decimal, so trying them on one is wasted work.
+    let fixed_width = if next_is_decimal(cursor) {
+        None
+    } else {
+        decode_fixed_width(cursor)
+    };
+    if let Some((delta, num)) = fixed_width {
         result.doc_id = base + delta;
         // SAFETY: Caller must ensure `result` is numeric
         unsafe {
@@ -597,6 +603,18 @@ fn decode<'index>(
     }
 
     Ok(())
+}
+
+/// Whether the record at the cursor is a [decimal](self#decimal-value).
+#[inline(always)]
+fn next_is_decimal(cursor: &Cursor<&[u8]>) -> bool {
+    let header = usize::try_from(cursor.position())
+        .ok()
+        .and_then(|at| cursor.get_ref().get(at));
+    header.is_some_and(|header| {
+        (header >> 3) & 0b11 == Numeric::FLOAT_TYPE
+            && matches!(header >> 5, DECIMAL_POSITIVE | DECIMAL_NEGATIVE)
+    })
 }
 
 /// The bytes [`decode_fixed_width`] loads: the header, a 7-byte delta and an 8-byte value.
