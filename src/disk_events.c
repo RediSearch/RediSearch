@@ -193,7 +193,9 @@ static bool InForkChild(void) {
 typedef enum {
   DISK_WINDOW_NONE = 0,
   // The vecsim_disk global lock, which keeps background vector index jobs off on-disk state.
-  // The shortest-lived part: POST_CHECKPOINT drops it and PRE_FORK retakes it.
+  // The shortest-lived part: held only from a seal to the next release, so POST_CHECKPOINT
+  // drops it and PRE_FORK takes it again. The mutex is not recursive: a seal takes it only
+  // if this bit is clear.
   DISK_WINDOW_VECSIM_LOCK = 1 << 0,
   // The disk GC pause (thread pool plus per-index scheduling). Held PRE_CHECKPOINT..POST_FORK
   // as one hold, and outlives the rest on a hot restart, which stays paused through exit.
@@ -220,9 +222,9 @@ static void CloseIndexWindows(void (*how)(IndexSpec *)) {
 }
 
 // Quiesce every background writer that could mutate on-disk state, and tell each index to
-// open its window. Runs at the two points that start a window - SST PRE_CHECKPOINT and the
-// foreground hot-restart save - and not at PRE_FORK, which inherits this quiesce and needs
-// only DiskConsistencyWindow_Seal.
+// open its window. Whichever event starts the window runs it - SST PRE_CHECKPOINT, an SST
+// PRE_FORK with no checkpoint before it, or the foreground hot-restart save. Once the window
+// is open it does nothing, so the event that finds it open inherits the quiesce.
 static void DiskConsistencyWindow_Quiesce(void) {
   if (disk_window_held & DISK_WINDOW_INDEX_HOOKS) {
     return;
@@ -257,8 +259,10 @@ static void DiskConsistencyWindow_Seal(void) {
   }
 
   // After the drain, never before: a GC run needing this lock would deadlock against us.
-  VecSimDisk_AcquireConsistencyLock();
-  disk_window_held |= DISK_WINDOW_VECSIM_LOCK;
+  if (!(disk_window_held & DISK_WINDOW_VECSIM_LOCK)) {
+    VecSimDisk_AcquireConsistencyLock();
+    disk_window_held |= DISK_WINDOW_VECSIM_LOCK;
+  }
 
   // Flush last, under the lock. Both classes of background writer are now excluded: the
   // disk GC by the drain, vector jobs by the lock. Flushing inside the quiesce would leave
@@ -266,8 +270,9 @@ static void DiskConsistencyWindow_Seal(void) {
   ForEachIndex(FlushIndex);
 }
 
-// Open a full window: quiesce, then seal. Used by the two window-start points, so they cannot
-// drift apart on the protocol. Pairs with DiskConsistencyWindow_End.
+// Open a full window, or seal one already open: quiesce, then seal. Every capture point calls
+// it, so they cannot drift apart on the protocol, and each is safe whichever events came
+// before it. Pairs with DiskConsistencyWindow_End.
 static void DiskConsistencyWindow_Begin(void) {
   DiskConsistencyWindow_Quiesce();
   DiskConsistencyWindow_Seal();
@@ -367,16 +372,14 @@ static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       break;
     case REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK:
       RedisModule_Log(ctx, "notice", "SST replication: PRE_FORK");
-      // Seal only: PRE_CHECKPOINT's quiesce still holds (POST_CHECKPOINT released the
-      // VecSim lock and nothing else), so what the fork needs is the drain, the lock again,
-      // and a flush of everything written since the checkpoint.
-      //
-      // Asserted rather than handled: the drain only means anything against a paused pool,
-      // and Redis guarantees the pairing - a session fires PRE_CHECKPOINT before any fork,
-      // and a second SST replica is refused while one is connected. If that ever relaxes,
-      // this fires instead of draining a live pool.
-      RS_ASSERT(DiskConsistencyWindow_IsIndexWindowOpen());
-      DiskConsistencyWindow_Seal();
+      // In replication PRE_CHECKPOINT has opened the window, so this only re-seals it: the
+      // drain, the lock again, and a flush of everything written since the checkpoint. An
+      // SST persistence save takes no checkpoint of its own before this event, so here it
+      // may open the window too.
+      if (!DiskConsistencyWindow_IsIndexWindowOpen()) {
+        RedisModule_Log(ctx, "notice", "SST replication: PRE_FORK opens the consistency window");
+      }
+      DiskConsistencyWindow_Begin();
       break;
     case REDISMODULE_SUBEVENT_SST_REPL_POST_FORK:
       RedisModule_Log(ctx, "notice", "SST replication: POST_FORK");
@@ -429,7 +432,6 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       // The SST replication events own this save's window: POST_FORK or ABORT closes it.
       RedisModule_Log(ctx, "notice", "SAVE start mode=SST_BACKUP proc=main sst=true");
     } else {
-      disk_window_held &= ~(unsigned)DISK_WINDOW_VECSIM_LOCK;
       // Hot restart: a RAM-only RDB (restart.rdb) is being saved in the
       // foreground alongside the on-disk state. No SST replication event fires
       // around it, so open the consistency window here instead.
