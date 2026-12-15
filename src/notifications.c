@@ -642,12 +642,10 @@ void ShutdownEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subevent,
 #define REDIS_LOGLEVEL "loglevel"
 
 bool getHideUserDataFromLogs() {
-  // Redis Enterprise has no such config and hides user data by default.
   return getRedisConfigBool(RSDummyContext, HIDE_USER_DATA_FROM_LOGS, true);
 }
 
 void onUpdatedHideUserDataFromLogs(RedisModuleCtx *ctx) {
-  // Atomic: VecSimLogCallback reads the flag from worker threads.
   __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
                    __ATOMIC_RELAXED);
   DiskEvents_OnHideUserDataFromLogsChanged();
@@ -794,7 +792,7 @@ void Initialize_ServerEventNotifications(RedisModuleCtx *ctx) {
 
   RedisModule_Log(ctx, "notice", "Subscribe to config changes");
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Config, ConfigChangedCallback);
-  // The change event does not fire for a value set in the config file or on the command line.
+  // Config events fire only on CONFIG SET, so read the startup value now.
   __atomic_store_n(&RSGlobalConfig.hideUserDataFromLog, getHideUserDataFromLogs(),
                    __ATOMIC_RELAXED);
 
