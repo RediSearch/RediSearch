@@ -60,11 +60,11 @@ static void ServerReadyEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t
   }
 }
 
-// Whether the last save started is a hot restart (see IsHotRestartSave). Set at every save
-// start, and kept after a successful one, because the process exits right after it and the
-// shutdown handler below reads it to decide whether the on-disk DBs must be preserved for the
-// restart. A failed save clears it: the process keeps running, so a later ordinary shutdown
-// must still delete the on-disk indexes.
+// Whether the last foreground save started is a hot restart, which Flex marks with
+// REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART. Set at every such save start, and kept after a
+// successful one, because the process exits right after it and the shutdown handler below reads it
+// to decide whether the on-disk DBs must be preserved for the restart. A failed save clears it: the
+// process keeps running, so a later ordinary shutdown must still delete the on-disk indexes.
 static bool g_sstHotRestartSave = false;
 
 // Retire disk indexes on a normal shutdown. Existing StrongRefs keep their
@@ -403,18 +403,6 @@ static void SSTReplicationEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
   }
 }
 
-// Whether a foreground save with the SST flag on is a hot restart. Flex marks a hot restart
-// with REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART and fires no SST replication events around it.
-// Every other such save (SAVE, the FLUSHALL save or RM_RdbSave under SST persistence) runs
-// inside the window those events open. A server without SST persistence sets neither, and a
-// hot restart is its only foreground SST save.
-static bool IsHotRestartSave(const RedisModulePersistenceInfo *info) {
-  if (info && (info->flags & REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART)) {
-    return true;
-  }
-  return !DiskConsistencyWindow_IsIndexWindowOpen();
-}
-
 // Persistence event handler.
 // Called on BGSAVE/AOF rewrite start and end.
 static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
@@ -436,8 +424,9 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       DocIdMeta_SetForgetDocIdMetadata(true);
     }
     break;
-  case REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START:
-    g_sstHotRestartSave = useSst && IsHotRestartSave(data);
+  case REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START: {
+    const RedisModulePersistenceInfo *info = data;
+    g_sstHotRestartSave = useSst && (info->flags & REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART);
     if (!useSst) {
       RedisModule_Log(ctx, "notice", "SAVE start mode=FULL_RDB proc=main sst=false");
       DocIdMeta_SetForgetDocIdMetadata(true);
@@ -453,6 +442,7 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       DiskConsistencyWindow_Begin();
     }
     break;
+  }
   case REDISMODULE_SUBEVENT_PERSISTENCE_ENDED:
     if (g_sstHotRestartSave) {
       // The process exits shortly: resuming GC or reopening the gate would let the kept
