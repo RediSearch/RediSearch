@@ -21,7 +21,7 @@ types = "skip"
 header_name = "document_rs"
 
 [package.index_result]
-# Avoid a name conflict with the pre-existing `index_result.h` header file.
+# Keep the header name that existing C includes use.
 header_name = "index_result_rs"
 
 [package.search_result]

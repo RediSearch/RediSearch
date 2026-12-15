@@ -6,8 +6,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [lib]
-# This crate has no tests nor benches.
-# Compiling a no-op bench/test binary can cause linking issues with C.
+# Disable the empty library harnesses to avoid C linking issues. Integration tests still run.
 test = false
 bench = false
 

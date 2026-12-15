@@ -9,11 +9,9 @@
 
 //! This module contains pure Rust types that we want to expose to C code.
 
-use std::ptr;
+use std::{ffi::c_int, mem::MaybeUninit, ptr, slice};
 
-use index_result::{
-    RSAggregateResult, RSIndexResult, RSOffsetSlice, RSOffsetVector, RSQueryTerm, RSTermRecord,
-};
+use index_result::{RSAggregateResult, RSIndexResult, RSOffsetSlice, RSOffsetVector, RSQueryTerm};
 use inverted_index::{FieldMask, NumericFilter};
 
 pub use inverted_index::{
@@ -279,52 +277,52 @@ pub unsafe extern "C" fn IndexResult_CollectLoadedTerms<'index>(
     result.collect_loaded_terms(terms);
 }
 
-/// Get the term offsets from a result if it is a term result. If the result is not a term, then
-/// this function will return a `NULL` pointer.
+/// Return the result's scoring divisor. See [`RSIndexResult::min_offset_delta`].
 ///
 /// # Safety
+/// 1. `result` must be non-null, aligned and [valid] as a shared reference to an initialized
+///    [`RSIndexResult`] and its borrowed data throughout the call.
 ///
-/// The following invariant must be upheld when calling this function:
-/// - `result` must point to a valid `RSIndexResult` and cannot be NULL.
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn IndexResult_TermOffsetsRef<'result, 'index>(
-    result: *const RSIndexResult<'index>,
-) -> Option<&'result RSOffsetSlice<'index>> {
-    debug_assert!(!result.is_null(), "result must not be null");
-
-    // SAFETY: Caller is to ensure that the pointer `result` is a valid, non-null pointer to
-    // an `RSIndexResult`.
-    let result: &'result _ = unsafe { &*result };
-
-    result.as_term().map(move |term| match term {
-        RSTermRecord::Borrowed { offsets, .. } => offsets,
-        RSTermRecord::Owned { offsets, .. } => {
-            // SAFETY: `RSOffsetVector` and `RSOffsetSlice` have identical `#[repr(C)]` layout.
-            // The inner lifetime parameter is a zero-sized `PhantomData` marker. The owned data
-            // lives as long as the `RSIndexResult`.
-            unsafe { &*(ptr::from_ref(offsets) as *const RSOffsetSlice<'index>) }
-        }
-    })
+pub unsafe extern "C" fn IndexResult_MinOffsetDelta(result: *const RSIndexResult<'_>) -> c_int {
+    // SAFETY: (1) permits a shared borrow of the result and its data.
+    let result = unsafe { result.as_ref() }.expect("result must not be null");
+    result.min_offset_delta()
 }
 
-/// Get the aggregate result reference if the result is an aggregate result. If the result is
-/// not an aggregate, this function will return a `NULL` pointer.
+/// Write up to `cap` borrowed term pointers and return the number written.
+/// See [`RSIndexResult::matched_terms`] for traversal order.
 ///
 /// # Safety
+/// 1. `result` must be non-null, aligned and [valid] as a shared reference to an initialized
+///    [`RSIndexResult`] and its borrowed data throughout the call.
+/// 2. If `cap` is nonzero, `terms` must point to `cap` aligned, writable pointer slots in one
+///    allocation, with total size at most `isize::MAX`. They may be uninitialized and must not
+///    overlap the result or its borrowed data or be accessed elsewhere during the call.
+/// 3. The caller must stop using the returned pointers before their terms are freed or overwritten.
 ///
-/// The following invariant must be upheld when calling this function:
-/// - `result` must point to a valid `RSIndexResult` and cannot be NULL.
+/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn IndexResult_AggregateRef<'result, 'index>(
-    result: *const RSIndexResult<'index>,
-) -> Option<&'result RSAggregateResult<'index>> {
-    debug_assert!(!result.is_null(), "result must not be null");
-
-    // SAFETY: Caller is to ensure that the pointer `result` is a valid, non-null pointer to
-    // an `RSIndexResult`.
-    let result = unsafe { &*result };
-
-    result.as_aggregate()
+pub unsafe extern "C" fn IndexResult_GetMatchedTerms(
+    result: *const RSIndexResult<'_>,
+    terms: *mut *const RSQueryTerm,
+    cap: usize,
+) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    // SAFETY: (1) permits a shared borrow of the result and its data.
+    let result = unsafe { result.as_ref() }.expect("result must not be null");
+    // SAFETY: (2) permits an exclusive slice borrow, and MaybeUninit imposes no validity
+    // requirement on existing slots.
+    let terms = unsafe { slice::from_raw_parts_mut(terms.cast::<MaybeUninit<_>>(), cap) };
+    let mut len = 0;
+    for (slot, term) in terms.iter_mut().zip(result.matched_terms()) {
+        slot.write(ptr::from_ref(term));
+        len += 1;
+    }
+    len
 }
 
 /// Get the aggregate result reference without performing a runtime check
@@ -422,29 +420,6 @@ pub unsafe extern "C" fn AggregateResult_Get<'result, 'index>(
     agg.get(index)
 }
 
-/// Get the result at the specified index in the aggregate result, without checking bounds.
-///
-/// # Safety
-///
-/// The following invariants must be upheld when calling this function:
-/// 1. `agg` must point to a valid `RSAggregateResult` and cannot be NULL.
-/// 2. `index` must be lower than the length of the aggregate result children vector.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn AggregateResult_GetUnchecked<'result, 'index>(
-    agg: *const RSAggregateResult<'index>,
-    index: usize,
-) -> &'result RSIndexResult<'index> {
-    debug_assert!(!agg.is_null(), "agg must not be null");
-
-    // SAFETY: Caller is to ensure that the pointer `agg` is a valid, non-null pointer to
-    // an `RSAggregateResult`.
-    let agg = unsafe { &*agg };
-
-    // SAFETY:
-    // 1. Guaranteed by the caller thanks to safety precondition 1.
-    unsafe { agg.get_unchecked(index) }
-}
-
 /// Get a mutable result at the specified index in the aggregate result, without checking bounds.
 ///
 /// # Safety
@@ -509,23 +484,6 @@ pub unsafe extern "C" fn AggregateResult_Capacity(agg: *const RSAggregateResult)
     let agg = unsafe { &*agg };
 
     agg.capacity()
-}
-
-/// Get the kind mask of the aggregate result.
-///
-/// # Safety
-///
-/// The following invariants must be upheld when calling this function:
-/// - `agg` must point to a valid `RSAggregateResult` and cannot be NULL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn AggregateResult_KindMask(agg: *const RSAggregateResult) -> u8 {
-    debug_assert!(!agg.is_null(), "agg must not be null");
-
-    // SAFETY: Caller is to ensure that the pointer `agg` is a valid, non-null pointer to
-    // an `RSAggregateResult`.
-    let agg = unsafe { &*agg };
-
-    agg.kind_mask().bits()
 }
 
 /// Create a new aggregate result with the specified capacity. This function will make the result
@@ -658,21 +616,4 @@ pub unsafe extern "C" fn RSOffsetVector_CopyData(
 
     // Assign the new owned copy; the old value is auto-dropped, freeing old data.
     *dest = src.to_owned();
-}
-
-/// Retrieve the number of offsets in an offset vector.
-///
-/// # Safety
-///
-/// The following invariants must be upheld when calling this function:
-/// - `offsets` must point to a valid offset vector (either [`RSOffsetSlice`] or [`RSOffsetVector`])
-///   and cannot be NULL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn RSOffsetVector_Len(offsets: *const RSOffsetSlice) -> u32 {
-    debug_assert!(!offsets.is_null(), "offsets must not be null");
-
-    // SAFETY: Caller is to ensure `offsets` is non-null and point to a valid offset vector.
-    let offsets = unsafe { &*offsets };
-
-    offsets.len
 }

@@ -14,7 +14,6 @@ extern "C" {
 
 #include "buffer/buffer.h"
 #include "forward_index.h"
-#include "index_result.h"
 #include "indexes_scan.h"
 #include "query_parser/tokenizer.h"
 #include "spec.h"
@@ -237,7 +236,8 @@ TEST_F(IndexTest, testWeight) {
     // printf("%d <=> %d\n", h.docId, expected[i]);
     ASSERT_EQ(h->docId, expected[i++]);
     ASSERT_EQ(h->weight, 0.8);
-    const RSAggregateResult *agg = IndexResult_AggregateRef(h);
+    ASSERT_TRUE(IndexResult_IsAggregate(h));
+    const RSAggregateResult *agg = IndexResult_AggregateRefUnchecked(h);
     if (AggregateResult_NumChildren(agg) == 2) {
       ASSERT_EQ(AggregateResult_Get(agg, 0)->weight, 0.5);
       ASSERT_EQ(AggregateResult_Get(agg, 1)->weight, 1);
@@ -529,7 +529,6 @@ TEST_F(IndexTest, testIntersection) {
     RSIndexResult *h = ii->current;
     ASSERT_EQ(h->data.tag, RSResultData_Intersection);
     ASSERT_TRUE(IndexResult_IsAggregate(h));
-    ASSERT_TRUE(RSIndexResult_HasOffsets(h));
     topFreq = std::max(topFreq, h->freq);
 
     RSIndexResult *copy = IndexResult_DeepCopy(h);

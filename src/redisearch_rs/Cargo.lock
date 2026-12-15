@@ -1270,13 +1270,8 @@ dependencies = [
 name = "index_result_bencher"
 version = "0.0.1"
 dependencies = [
- "bindgen",
- "build_utils",
  "criterion",
  "index_result",
- "offset_vector_ffi",
- "query_term_ffi",
- "types_ffi",
  "varint",
  "workspace_hack",
 ]

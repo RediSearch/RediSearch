@@ -17,7 +17,7 @@
 #include "redismodule.h"
 #include "triemap_ffi.h"
 #include "query.h"
-#include "index_result/index_result.h"
+#include "types_ffi.h"
 #include "query_internal.h"
 #include "query_node.h"
 #include "query_types.h"

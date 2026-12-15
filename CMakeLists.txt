@@ -386,7 +386,6 @@ add_subdirectory(src/redisearch_rs)
 add_dependencies(rscore cheadergen_generate)
 add_dependencies(redisearch-geometry cheadergen_generate)
 add_dependencies(iterators cheadergen_generate)
-add_dependencies(index_result cheadergen_generate)
 add_dependencies(coordinator-core cheadergen_generate)
 add_dependencies(rmr cheadergen_generate)
 
