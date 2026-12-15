@@ -68,7 +68,6 @@ typedef enum {
 
 RS_ENUM_BITWISE_HELPER(FieldType)
 
-
 typedef enum {
   FieldSpec_Sortable = 0x01,
   FieldSpec_NoStemming = 0x02,
@@ -78,8 +77,9 @@ typedef enum {
   FieldSpec_UNF = 0x20,
   FieldSpec_WithSuffixTrie = 0x40,
   FieldSpec_UndefinedOrder = 0x80,
-  FieldSpec_IndexEmpty = 0x100,       // Index empty values (i.e., empty strings)
-  FieldSpec_IndexMissing = 0x200,     // Index missing values (non-existing field)
+  FieldSpec_IndexEmpty = 0x100,    // Index empty values (i.e., empty strings)
+  FieldSpec_IndexMissing = 0x200,  // Index missing values (non-existing field)
+  FieldSpec_Dense = 0x400,         // Maintain a numeric column in document ID order
 } FieldSpecOptions;
 
 RS_ENUM_BITWISE_HELPER(FieldSpecOptions)
@@ -170,6 +170,7 @@ typedef struct FieldSpec {
 #define TAG_FIELD_DEFAULT_HASH_SEP ','
 #define TAG_FIELD_DEFAULT_JSON_SEP '\0' // by default, JSON fields have no separator
 
+#define FieldSpec_IsDense(fs) ((fs)->options & FieldSpec_Dense)
 #define FieldSpec_IsSortable(fs) ((fs)->options & FieldSpec_Sortable)
 #define FieldSpec_IsNoStem(fs) ((fs)->options & FieldSpec_NoStemming)
 #define FieldSpec_IsPhonetics(fs) ((fs)->options & FieldSpec_Phonetics)

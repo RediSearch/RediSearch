@@ -12,17 +12,13 @@ use rstest::rstest;
 
 #[rstest]
 fn gc_releases_only_empty_chunks(#[values(64, 128, 256, 512, 1024, 4096)] width: usize) {
-    let mut tree = NumericRangeTree::new(false);
+    let mut tree = NumericRangeTree::new_dense(false, width);
     for id in [1, width - 1, width, width * 4 + 1] {
         tree.add(id as u64, id as f64, false, false, 0);
     }
-    let column = tree
-        .dense_values(width, |_| true, || true, || true)
-        .unwrap();
-    assert!(column.get(width * 2).is_nan());
-    assert!(column.get(width * 7).is_nan());
-    drop(column);
     let initial = tree.dense_stats().unwrap();
+    assert_eq!(initial.1, 3);
+    assert!(tree.dense_values().unwrap().read().get(width * 2).is_nan());
     tree.invalidate_dense(1);
     tree.invalidate_dense(1);
     tree.invalidate_dense(width as u64);
@@ -33,9 +29,8 @@ fn gc_releases_only_empty_chunks(#[values(64, 128, 256, 512, 1024, 4096)] width:
         tree.dense_stats().unwrap(),
         (width, 2, initial.2 - width * 8)
     );
-    let values = tree
-        .dense_values(width, |_| panic!("unexpected rebuild"), || true, || true)
-        .unwrap();
+    let column = tree.dense_values().unwrap();
+    let values = column.read();
     assert!(values.get(1).is_nan());
     assert!(values.get(width).is_nan());
     assert_eq!(values.get(width - 1), (width - 1) as f64);
@@ -43,44 +38,53 @@ fn gc_releases_only_empty_chunks(#[values(64, 128, 256, 512, 1024, 4096)] width:
 }
 
 #[test]
-fn append_before_gc_keeps_the_tail() {
+fn plain_fields_never_create_a_column_on_read() {
     let mut tree = NumericRangeTree::new(false);
-    tree.add(1, 5., false, false, 0);
-    drop(tree.dense_values(64, |_| true, || true, || true).unwrap());
+    tree.add(1, 1.0, false, false, 0);
+    assert!(tree.dense_values().is_none());
+    assert!(tree.dense_stats().is_none());
+}
+
+#[test]
+fn append_before_gc_keeps_the_tail() {
+    let mut tree = NumericRangeTree::new_dense(false, 64);
+    tree.add(1, 5.0, false, false, 0);
     tree.invalidate_dense(1);
-    tree.add(2, -1., false, false, 0);
+    tree.add(2, -1.0, false, false, 0);
     tree.reclaim_dense();
-    let values = tree
-        .dense_values(64, |_| panic!("unexpected rebuild"), || true, || true)
-        .unwrap();
-    assert_eq!(values.get(2), -1.);
+    let column = tree.dense_values().unwrap();
+    let values = column.read();
+    assert_eq!(values.get(2), -1.0);
     assert!(values.get(1).is_nan());
 }
 
 #[test]
-fn parked_snapshot_is_immutable_and_rebuild_excludes_dead_postings() {
-    let mut tree = NumericRangeTree::new(false);
-    tree.add(1, 10., false, false, 0);
-    tree.add(2, 20., false, false, 0);
-    let old = tree.dense_values(64, |_| true, || true, || true).unwrap();
+fn parked_handle_allows_indexing_and_collection() {
+    let mut tree = NumericRangeTree::new_dense(false, 64);
+    tree.add(1, 10.0, false, false, 0);
+    let reader = tree.dense_values().unwrap();
     tree.invalidate_dense(1);
-    assert!(tree.dense_stats().is_none());
-    assert_eq!(old.get(1), 10.);
-    let new = tree
-        .dense_values(64, |id| id != 1, || true, || true)
-        .unwrap();
-    assert!(new.get(1).is_nan());
-    assert_eq!(new.get(2), 20.);
+    tree.add(65, 20.0, false, false, 0);
+    tree.reclaim_dense();
+    assert_eq!(tree.dense_stats().unwrap().1, 1);
+    assert!(reader.read().get(1).is_nan());
+    assert_eq!(reader.read().get(65), 20.0);
 }
 
 #[test]
-fn failed_builds_publish_no_partial_column() {
-    let mut tree = NumericRangeTree::new(false);
-    tree.add(1, 5., false, false, 0);
-    assert!(tree.dense_values(65, |_| true, || true, || true).is_none());
-    assert!(tree.dense_values(64, |_| true, || true, || false).is_none());
-    assert!(tree.dense_values(64, |_| true, || false, || true).is_none());
-    tree.add((MAX_DENSE_DOC_ID + 1) as u64, 10., false, false, 0);
-    assert!(tree.dense_values(64, |_| true, || true, || true).is_none());
+fn repeated_id_disables_dense_for_multivalued_documents() {
+    let mut tree = NumericRangeTree::new_dense(false, 64);
+    tree.add(1, 1.0, false, true, 0);
+    tree.add(1, 2.0, false, true, 0);
+    tree.add(2, 3.0, false, false, 0);
+    assert!(tree.dense_values().is_none());
+    assert_eq!(tree.num_entries(), 3);
+}
+
+#[test]
+fn oversized_doc_id_releases_the_column() {
+    let mut tree = NumericRangeTree::new_dense(false, 64);
+    tree.add(1, 5.0, false, false, 0);
+    tree.add((MAX_DENSE_DOC_ID + 1) as u64, 10.0, false, false, 0);
     assert!(tree.dense_stats().is_none());
 }

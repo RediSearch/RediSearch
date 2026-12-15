@@ -8,12 +8,10 @@
 */
 
 use std::sync::{
-    Arc,
+    Arc, RwLock, RwLockReadGuard,
     atomic::{AtomicUsize, Ordering},
 };
 
-use index_result::RSIndexResult;
-use inverted_index::IndexReader;
 use rqe_core::DocId;
 
 use super::NumericRangeTree;
@@ -107,6 +105,10 @@ impl DenseValues {
                 live: 0,
             });
             self.allocated += 1;
+            // A page or directory expansion can itself cross the memory limit.
+            if !can_grow() {
+                return None;
+            }
         }
         let chunk = cell.as_mut()?;
         let slot = &mut chunk.values[id & self.mask];
@@ -154,97 +156,81 @@ impl Drop for DenseValues {
     }
 }
 
-impl NumericRangeTree {
-    /// Build once, under the query's read lock. Stale postings may outlive a
-    /// deletion until GC, so only copy IDs still present in the doc table.
-    pub fn dense_values(
-        &self,
-        width: usize,
-        mut exists: impl FnMut(DocId) -> bool,
-        mut can_continue: impl FnMut() -> bool,
-        mut can_cache: impl FnMut() -> bool,
-    ) -> Option<Arc<DenseValues>> {
-        if self.has_multivalued_docs || self.last_doc_id > MAX_DENSE_DOC_ID as u64 {
-            return None;
-        }
-        let mut cache = self.dense.try_lock().ok()?;
-        if let Some(values) = cache.as_ref() {
-            return Some(Arc::clone(values));
-        }
-        if !can_cache() {
-            return None;
-        }
-        let mut column = DenseValues::new(width)?;
-        let mut record = RSIndexResult::build_numeric(0.0).build();
-        for node in self.iter().filter(|node| node.is_leaf()) {
-            let mut reader = node.range()?.reader();
-            while reader.next_record(&mut record).ok()? {
-                if !can_continue() {
-                    return None;
-                }
-                if exists(record.doc_id) {
-                    column.insert(record.doc_id as usize, record.as_numeric()?, &mut can_cache)?;
-                }
-            }
-        }
-        if !can_cache() {
-            return None;
-        }
-        let values = Arc::new(column);
-        *cache = Some(Arc::clone(&values));
-        Some(values)
+/// One shared column per indexed field. Cursors may retain the handle across
+/// yields, but only live scans hold read guards. This lets writes and GC update
+/// the same chunks while a cursor is parked.
+#[derive(Debug)]
+pub struct DenseColumn(RwLock<DenseValues>);
+
+impl DenseColumn {
+    /// Acquire one guard for the entire scan, never across a cursor yield.
+    pub fn read(&self) -> RwLockReadGuard<'_, DenseValues> {
+        self.0.read().expect("poisoned dense column")
     }
 
-    // A suspended cursor can own an old snapshot after releasing the spec lock.
-    // In that case detach the cache. Never mutate the snapshot or clone all pages.
+    fn update<T>(column: &mut Arc<Self>, f: impl FnOnce(&mut DenseValues) -> T) -> T {
+        // Most writes have no parked readers. Avoid taking a lock in that case.
+        if let Some(unique) = Arc::get_mut(column) {
+            f(unique.0.get_mut().expect("poisoned dense column"))
+        } else {
+            f(&mut column.0.write().expect("poisoned dense column"))
+        }
+    }
+}
+
+impl NumericRangeTree {
+    /// Create the column before the first posting. A column may never be started
+    /// on a populated tree because that would silently omit existing records.
+    pub fn new_dense(compress_floats: bool, width: usize) -> Self {
+        let mut tree = Self::new(compress_floats);
+        tree.dense =
+            DenseValues::new(width).map(|values| Arc::new(DenseColumn(RwLock::new(values))));
+        tree
+    }
+
+    /// Query planning only borrows an existing column. It never scans postings
+    /// or allocates chunks.
+    pub fn dense_values(&self) -> Option<Arc<DenseColumn>> {
+        self.dense.as_ref().map(Arc::clone)
+    }
+
+    // Coverage is all or nothing. Once a write cannot be represented, the tree
+    // uses postings until reindexed. Never restart from a partial suffix.
     pub(super) fn update_dense(&mut self, id: DocId, value: f64) {
-        let Ok(cache) = self.dense.get_mut() else {
+        let Some(values) = self.dense.as_mut() else {
             return;
         };
-        let Some(values) = cache.as_mut() else { return };
         if self.has_multivalued_docs
             || id > MAX_DENSE_DOC_ID as u64
-            || Arc::get_mut(values)
-                .and_then(|column| {
-                    column.insert(id as usize, value, &mut || {
-                        // SAFETY: worker-safe configuration and memory-pressure reads.
-                        unsafe { ffi::RSConfig_DenseNumericKnnCanCache() }
-                    })
+            || DenseColumn::update(values, |column| {
+                column.insert(id as usize, value, &mut || {
+                    // SAFETY: the helper reads only worker-safe memory estimates.
+                    unsafe { ffi::RSConfig_DenseNumericKnnCanCache() }
                 })
-                .is_none()
+            })
+            .is_none()
         {
-            *cache = None;
+            self.dense = None;
         }
     }
 
-    /// Invalidate a replaced or deleted document before any new query can see it.
+    /// Retire the old ID even when the KNN query optimization is disabled.
     pub fn invalidate_dense(&mut self, id: DocId) {
-        let Ok(cache) = self.dense.get_mut() else {
-            return;
-        };
-        if let Some(values) = cache {
-            if let Some(column) = Arc::get_mut(values) {
-                column.retire(id as usize);
-            } else {
-                *cache = None;
-            }
+        if let Some(values) = &mut self.dense {
+            DenseColumn::update(values, |column| column.retire(id as usize));
         }
     }
 
-    /// Called under the GC apply write lock. Retirements after the scan are
-    /// already visible, and newly appended entries keep a tail chunk alive.
+    /// Sweep empty chunks under the GC apply write lock.
     pub fn reclaim_dense(&mut self) {
-        if let Ok(Some(values)) = self.dense.get_mut()
-            && let Some(column) = Arc::get_mut(values)
-        {
-            column.reclaim();
+        if let Some(values) = &mut self.dense {
+            DenseColumn::update(values, DenseValues::reclaim);
         }
     }
 
     /// Width, resident chunks and reserved bytes for NUMIDX_SUMMARY.
     pub fn dense_stats(&self) -> Option<(usize, usize, usize)> {
-        let cache = self.dense.try_lock().ok()?;
-        let column = cache.as_ref()?;
+        let column = self.dense.as_ref()?.read();
         Some((column.mask + 1, column.allocated, column.bytes()))
     }
 }

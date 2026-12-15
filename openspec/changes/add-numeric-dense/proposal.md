@@ -1,0 +1,9 @@
+## Why
+
+The first eligible filtered KNN query can pay for a full walk of the numeric postings to build a column. Users who know which fields they frequently filter on can trade indexing work and memory for predictable query setup.
+
+## What Changes
+
+Allow `DENSE` on individual indexed `NUMERIC` fields in in-memory indexes. The indexer populates a chunked column in document ID order. Queries can use it immediately. Existing schemas keep their regular numeric indexes and allocate no chunks. Users can combine `SORTABLE` and `DENSE` when they need both capabilities.
+
+The experimental KNN planner keeps its current switches and eligibility checks. Standalone numeric searches continue to use postings.

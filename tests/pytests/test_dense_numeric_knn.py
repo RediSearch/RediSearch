@@ -7,12 +7,14 @@
 
 import random
 import struct
+import time
 
 from RLTest import Env
 
 
 def test_dense_numeric_knn():
     """Dense numeric checks preserve ranked replies, including after a cursor yields."""
+    # A single shard keeps DocIDs and the expected chunk boundaries deterministic.
     env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
     conn = env.getConnection()
     flag = "search-_dense-numeric-knn"
@@ -25,15 +27,15 @@ def test_dense_numeric_knn():
     env.expect("CONFIG", "GET", flag).equal([flag, "no"])
     env.expect("CONFIG", "SET", "search-enable-unstable-features", "yes").ok()
     env.expect(
-        "FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "d:", "SCHEMA", "a", "NUMERIC",
-        "b", "NUMERIC", "v", "VECTOR", "HNSW", 10, "TYPE", "FLOAT32", "DIM", 4,
+        "FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "d:", "SCHEMA", "a", "NUMERIC", "DENSE",
+        "b", "NUMERIC", "SORTABLE", "DENSE", "plain", "NUMERIC", "v", "VECTOR", "HNSW", 10, "TYPE", "FLOAT32", "DIM", 4,
         "DISTANCE_METRIC", "COSINE", "M", 8, "EF_CONSTRUCTION", 32,
     ).ok()
     rng = random.Random(20500)
     with conn.pipeline(transaction=False) as pipeline:
         for i in range(60_000):
             pipeline.hset(f"d:{i}", mapping={
-                "a": i, "b": 59_999 - i,
+                "a": i, "b": 59_999 - i, "plain": i,
                 "v": struct.pack("<4f", *(rng.random() for _ in range(4))),
             })
             if i % 512 == 511:
@@ -43,6 +45,26 @@ def test_dense_numeric_knn():
     # Wait for vector ingestion before comparing ranked results on the same graph.
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     blob = struct.pack("<4f", .2, .3, .5, .7)
+
+    def summary(field="a"):
+        reply = conn.execute_command("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", field)
+        return dict(zip(reply[::2], reply[1::2]))
+
+    # No queries have run, and the KNN optimization is still disabled.
+    before_search = summary()
+    env.assertEqual(before_search["denseChunks"], 60_000 // 512 + 1)
+    env.assertEqual(summary("b")["denseChunks"], before_search["denseChunks"])
+    env.assertFalse("denseBytes" in summary("plain"))
+    env.expect("CONFIG", "SET", flag, "yes").ok()
+    for shape in ("@plain:[0 50000]", "@a:[0 50000] @plain:[0 50000]"):
+        _, plan = conn.execute_command(
+            "FT.PROFILE", "idx", "SEARCH", "QUERY",
+            f"({shape})=>[KNN 25 @v $blob HYBRID_POLICY ADHOC_BF]", "NOCONTENT",
+            "PARAMS", 2, "blob", blob, "DIALECT", 4, "TIMEOUT", 10000,
+        )
+        env.assertFalse("DENSE-NUMERIC-FILTER" in repr(plan), message=plan)
+    env.assertFalse("denseBytes" in summary("plain"))
+
     cases = (
         "@a:[(200 20000]",
         "@a:[(43000 59900]",
@@ -61,6 +83,7 @@ def test_dense_numeric_knn():
             env.assertEqual(actual, expected)
             env.assertContains("DENSE-NUMERIC-FILTER", repr(profile))
 
+    env.assertEqual(summary(), before_search)
     env.expect("CONFIG", "SET", "search-enable-unstable-features", "no").ok()
     actual, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
     env.assertEqual(actual, expected)
@@ -77,17 +100,14 @@ def test_dense_numeric_knn():
             "WITHCURSOR", "COUNT", 1, "PARAMS", 2, "blob", blob, "DIALECT", 4,
         ))
 
-    def revision():
-        fields = conn.execute_command("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", "a")
-        return dict(zip(fields[::2], fields[1::2]))["revisionId"]
-
     # Split a numeric leaf between cursor pages without adding any vectors.
-    before = revision()
+    before = summary()["revisionId"]
     with conn.pipeline(transaction=False) as pipeline:
         for i in range(10_000):
             pipeline.hset(f"d:new:{i}", "a", 21_000 + i / 10_000)
         pipeline.execute()
-    env.assertNotEqual(revision(), before)
+    env.assertNotEqual(summary()["revisionId"], before)
+    env.assertEqual(summary()["denseChunks"], 70_000 // 512 + 1)
 
     # Replacing an indexed value assigns a fresh doc ID and leaves a hole.
     conn.hset("d:500", "a", 20_500)
@@ -109,10 +129,6 @@ def test_dense_numeric_knn():
     env.expect("CONFIG", "SET", flag, "no").ok()
     env.assertEqual(actual, conn.execute_command("FT.SEARCH", "idx", *args))
 
-    def summary():
-        reply = conn.execute_command("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", "a")
-        return dict(zip(reply[::2], reply[1::2]))
-
     # The old slot must disappear even while the query flag is off.
     first = summary()
     width = first["denseChunkSize"]
@@ -126,8 +142,14 @@ def test_dense_numeric_knn():
     actual, profile = conn.execute_command("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
     env.assertContains("DENSE-NUMERIC-FILTER", repr(profile))
     env.assertEqual(first["denseChunks"], summary()["denseChunks"])
+    _, parked = conn.execute_command(
+        "FT.AGGREGATE", "idx", cursor_query, "LOAD", 1, "@__key", "LIMIT", 0, 25,
+        "WITHCURSOR", "COUNT", 1, "PARAMS", 2, "blob", blob, "DIALECT", 4,
+    )
+    env.assertNotEqual(parked, 0)
     env.expect("_FT.DEBUG", "GC_FORCEINVOKE", "idx", 30000).equal("DONE")
     after = summary()
+    env.expect("FT.CURSOR", "DEL", "idx", parked).ok()
     env.assertEqual(after["denseChunkSize"], width)
     env.assertEqual(after["denseChunks"], first["denseChunks"] - 1)
     env.assertEqual(first["denseBytes"] - after["denseBytes"], width * 8)
@@ -137,3 +159,83 @@ def test_dense_numeric_knn():
     env.expect("CONFIG", "SET", size, 512).ok()
     env.expect("CONFIG", "SET", threshold, previous_threshold).ok()
     env.expect("CONFIG", "SET", "search-enable-unstable-features", "no").ok()
+
+
+def test_dense_field_schema_and_reload():
+    """DENSE is persisted per field and backfilled by normal indexing on add and reload."""
+    # Inspect shard-local summaries and reload a private standalone RDB.
+    env = Env(env="oss", decodeResponses=True)
+    conn = env.getConnection()
+    size = "search-_dense-numeric-chunk-size"
+    env.expect("CONFIG", "SET", size, 256).ok()
+    for options in (("TEXT", "DENSE"), ("TAG", "DENSE"), ("GEO", "DENSE"),
+                    ("NUMERIC", "DENSE", "DENSE"), ("NUMERIC", "NOINDEX", "DENSE"),
+                    ("NUMERIC", "DENSE", "NOINDEX")):
+        env.expect("FT.CREATE", "bad", "SCHEMA", "price", *options).error().contains("DENSE")
+
+    # A field named "dense" must keep parsing as a field name.
+    env.expect("FT.CREATE", "items", "ON", "HASH", "PREFIX", 1, "i:", "SCHEMA",
+               "x", "NUMERIC", "SORTABLE", "dense", "NUMERIC", "price", "NUMERIC", "dense", "SORTABLE").ok()
+    conn.hset("i:1", mapping={"price": 4, "x": 5, "dense": 6, "added": 7})
+    env.expect("FT.ALTER", "items", "SCHEMA", "ADD", "added", "NUMERIC", "DENSE").ok()
+
+    def summary(name):
+        reply = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "items", name)
+        return dict(zip(reply[::2], reply[1::2]))
+
+    for reload_index in (False, True):
+        if reload_index:
+            env.dumpAndReload()
+        deadline = time.monotonic() + 10
+        while True:
+            info = env.cmd("FT.INFO", "items")
+            attrs = dict(zip(info[::2], info[1::2]))
+            if attrs["indexing"] == 0:
+                break
+            if time.monotonic() >= deadline:
+                env.assertEqual(attrs["indexing"], 0, message="Timed out waiting for indexing")
+                return
+            time.sleep(.01)
+        flags = {field[1]: field for field in attrs["attributes"]}
+        for name in ("price", "added"):
+            env.assertContains("DENSE", flags[name])
+            env.assertEqual(summary(name)["denseChunkSize"], 256)
+            env.assertEqual(summary(name)["denseChunks"], 1)
+        for name in ("x", "dense"):
+            env.assertFalse("DENSE" in flags[name])
+            env.assertFalse("denseBytes" in summary(name))
+        env.assertContains("SORTABLE", flags["price"])
+        env.expect("FT.SEARCH", "items", "@added:[7 7]", "SORTBY", "price",
+                   "NOCONTENT", "DIALECT", 2).equal([1, "i:1"])
+    env.expect("CONFIG", "SET", size, 512).ok()
+
+
+def test_dense_field_budget_fallback():
+    """Missing one write disables the column until reindexing, even once memory is free."""
+    # A process-wide budget requires a private standalone instance.
+    env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
+    conn = env.getConnection()
+    size = "search-_dense-numeric-chunk-size"
+    env.expect("CONFIG", "SET", size, 4096).ok()
+    # 1024 fields each require a 32 KiB chunk, plus their directories. This fills
+    # the shared 32 MiB budget with one document, without millions of inserts.
+    fields = [f"f{i}" for i in range(1024)]
+    schema = [token for field in fields for token in (field, "NUMERIC", "DENSE")]
+    env.expect("FT.CREATE", "full", "PREFIX", 1, "full:", "SCHEMA", *schema).ok()
+    conn.hset("full:1", mapping=dict.fromkeys(fields, 1))
+    env.expect("FT.CREATE", "items", "PREFIX", 1, "i:", "SCHEMA",
+               "price", "NUMERIC", "DENSE", "later", "NUMERIC", "DENSE").ok()
+
+    def summary(name):
+        reply = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "items", name)
+        return dict(zip(reply[::2], reply[1::2]))
+
+    conn.hset("i:1", "price", 1)
+    env.assertFalse("denseBytes" in summary("price"))
+    env.expect("FT.DROPINDEX", "full").ok()
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    conn.hset("i:2", mapping={"price": 2, "later": 2})
+    env.assertEqual(summary("later")["denseChunks"], 1)
+    env.assertFalse("denseBytes" in summary("price"))
+    env.expect("FT.SEARCH", "items", "@price:[1 2]", "NOCONTENT", "DIALECT", 2).equal([2, "i:1", "i:2"])
+    env.expect("CONFIG", "SET", size, 512).ok()

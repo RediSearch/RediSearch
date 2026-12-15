@@ -1556,6 +1556,13 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
       fs->options |= FieldSpec_NotIndexable;
     } else if (startsFieldDefinition(ac)) {
       break;
+    } else if (AC_AdvanceIfMatch(ac, SPEC_DENSE_STR)) {
+      if (!FIELD_IS(fs, INDEXFLD_T_NUMERIC) || FieldSpec_IsDense(fs)) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
+                            "DENSE is allowed once on a NUMERIC field");
+        goto error;
+      }
+      fs->options |= FieldSpec_Dense;
     } else {
       size_t offset = ac->offset;
       if (!parseFieldTypeOptions(fs, ac, status)) goto error;
@@ -1570,6 +1577,12 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
   }
   if (FIELD_IS(fs, INDEXFLD_T_FULLTEXT | INDEXFLD_T_TAG) && !FieldSpec_IndexesEmpty(fs)) {
     sp->flags |= Index_HasNonEmpty;
+  }
+  if (FieldSpec_IsDense(fs) && !FieldSpec_IsIndexable(fs)) {
+    QueryError_SetError(
+        status, QUERY_ERROR_CODE_PARSE_ARGS,
+        "DENSE requires an indexed NUMERIC field and cannot be combined with NOINDEX");
+    goto error;
   }
   // We don't allow both NOINDEX and INDEXMISSING, since the missing values will
   // not contribute and thus this doesn't make sense.
@@ -1660,9 +1673,12 @@ static void IndexSpec_EnsureSuffixForField(IndexSpec *sp, const FieldSpec *fs) {
   }
 }
 
-// Records `fs` in IndexSpec.missing.fields. Call once per field, after its
+// Record schema-wide properties once per field, after its
 // options are final and the field is guaranteed to stay in the schema.
-static void IndexSpec_TrackIndexMissingField(IndexSpec *sp, const FieldSpec *fs) {
+static void IndexSpec_TrackFieldOptions(IndexSpec *sp, const FieldSpec *fs) {
+  if (FieldSpec_IsDense(fs)) {
+    sp->hasDenseNumeric = true;
+  }
   if (FieldSpec_IndexesMissing(fs)) {
     array_append(sp->missing.fields, fs->index);
   }
@@ -1742,6 +1758,11 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCu
         QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support NOINDEX fields");
         goto reset;
       }
+      if (FieldSpec_IsDense(fs)) {
+        QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
+                            "Disk index does not support DENSE fields");
+        goto reset;
+      }
       if (fs->options & FieldSpec_Sortable) {
         QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL, "Disk index does not support SORTABLE fields");
         goto reset;
@@ -1818,7 +1839,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCu
 
   for (size_t ii = prevNumFields; ii < sp->numFields; ++ii) {
     FieldsGlobalStats_UpdateStats(sp->fields + ii, 1);
-    IndexSpec_TrackIndexMissingField(sp, sp->fields + ii);
+    IndexSpec_TrackFieldOptions(sp, sp->fields + ii);
   }
 
   return 1;
@@ -3243,6 +3264,7 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
       snprintf(buf, sizeof(buf), "\"%c\"", fs->tagOpts.tagSep);
       RedisModule_InfoAddFieldCString(ctx, SPEC_TAG_SEPARATOR_STR, buf);
     }
+    if (FieldSpec_IsDense(fs)) RedisModule_InfoAddFieldCString(ctx, SPEC_DENSE_STR, "ON");
     if (FieldSpec_IsSortable(fs))
       RedisModule_InfoAddFieldCString(ctx, SPEC_SORTABLE_STR, "ON");
     if (FieldSpec_IsNoStem(fs))
@@ -3612,7 +3634,7 @@ IndexSpec *IndexSpec_RdbLoad(RedisModuleIO *rdb, int encver, bool useSst, QueryE
     if (FieldSpec_IsSortable(fs)) {
       sp->numSortableFields++;
     }
-    IndexSpec_TrackIndexMissingField(sp, fs);
+    IndexSpec_TrackFieldOptions(sp, fs);
     IndexSpec_EnsureSuffixForField(sp, fs);
   }
   // After loading all the fields, we can build the spec cache
@@ -3840,7 +3862,7 @@ void *IndexSpec_LegacyRdbLoad(RedisModuleIO *rdb, int encver) {
     if (FieldSpec_IsSortable(fs)) {
       sp->numSortableFields++;
     }
-    IndexSpec_TrackIndexMissingField(sp, fs);
+    IndexSpec_TrackFieldOptions(sp, fs);
   }
   // After loading all the fields, we can build the spec cache
   sp->spcache = IndexSpec_BuildSpecCache(sp);
@@ -4274,10 +4296,10 @@ static void indexSpec_OnDocDeleted(IndexSpec *spec, t_docId docId, uint32_t docL
 }
 
 void IndexSpec_InvalidateDense(IndexSpec *spec, t_docId docId) {
-  if (!(spec->flags & Index_HasVecSim) || spec->diskSpec) return;
+  if (!spec->hasDenseNumeric || spec->diskSpec) return;
   for (int i = 0; i < spec->numFields; ++i) {
     FieldSpec *fs = spec->fields + i;
-    if ((fs->types & INDEXFLD_T_NUMERIC) && fs->tree) {
+    if (FieldSpec_IsDense(fs) && fs->tree) {
       NumericRangeTree_InvalidateDense(fs->tree, docId);
     }
   }

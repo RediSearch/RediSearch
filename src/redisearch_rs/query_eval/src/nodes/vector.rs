@@ -77,8 +77,8 @@ pub(crate) fn eval<'index>(
         let filter = if config.dense_numeric_knn {
             // SAFETY: the query evaluation context keeps the request timeout live
             // for the resulting tree, including the iterator created below.
-            let mut timeout = unsafe { ctx.build_timeout_context() };
-            crate::dense_numeric_knn::try_plan(ctx, node.as_ref().child(0), vq, &mut timeout)
+            let timeout = unsafe { ctx.build_timeout_context() };
+            crate::dense_numeric_knn::try_plan(ctx, node.as_ref().child(0), vq)
                 .map(|plan| (plan, timeout))
         } else {
             None

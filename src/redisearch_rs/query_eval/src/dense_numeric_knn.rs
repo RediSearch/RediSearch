@@ -53,51 +53,28 @@ fn predicate(node: QueryNodeRef) -> Option<Predicate> {
 
 struct Clause {
     filter: NumericFilter,
-    values: Arc<numeric_range_tree::DenseValues>,
+    values: Arc<numeric_range_tree::DenseColumn>,
 }
 
 impl Clause {
-    fn prepare(
-        ctx: &QueryEvalContext,
-        filter: NumericFilter,
-        timeout: &mut AnyTimeoutContext,
-    ) -> Option<Self> {
-        let spec = ctx.spec();
+    fn prepare(spec: &ffi::IndexSpec, filter: NumericFilter) -> Option<Self> {
         let field_idx = filter.field_index as usize;
         if field_idx >= spec.numFields as usize {
             return None;
         }
-        // SAFETY: field_idx is within the field array pinned by the spec read lock.
+        // SAFETY: the caller holds the read lock and the field index is in bounds.
         let field_ptr = unsafe { spec.fields.add(field_idx) };
-        // SAFETY: the read lock also pins the field and its attached name buffers and tree.
+        // SAFETY: the read lock also pins the field and its name buffers.
         let field = unsafe { FieldSpec::from_raw(field_ptr) };
         if !field.types().contains(FieldSpecType::Numeric) {
             return None;
         }
         let tree = field.tree()?;
+        let values = tree.dense_values()?;
         if tree.find(&filter).len() < 4 {
             return None;
         }
-        let can_cache = || {
-            // SAFETY: the C helper takes no arguments and uses worker-safe reads.
-            unsafe { ffi::RSConfig_DenseNumericKnnCanCache() }
-        };
-        Some(Self {
-            filter,
-            values: tree.dense_values(
-                // SAFETY: the immutable configuration snapshot is read atomically.
-                unsafe { ffi::RSConfig_DenseNumericChunkSize() },
-                // SAFETY: the query holds the spec read lock throughout construction.
-                |id| unsafe { ffi::DocTable_Exists(ctx.doc_table(), id) },
-                || timeout.check_timeout().is_ok(),
-                can_cache,
-            )?,
-        })
-    }
-
-    #[inline]
-    fn matches(&self, id: usize) -> bool {
-        self.filter.value_in_range(self.values.get(id))
+        Some(Self { filter, values })
     }
 }
 
@@ -110,9 +87,23 @@ enum PreparedPredicate {
 impl PreparedPredicate {
     fn seek(&self, mut ids: std::ops::Range<usize>) -> Option<usize> {
         match self {
-            Self::Single(a) => ids.find(|&id| a.matches(id)),
-            Self::And(a, b) => ids.find(|&id| a.matches(id) && b.matches(id)),
-            Self::Or(a, b) => ids.find(|&id| a.matches(id) || b.matches(id)),
+            Self::Single(a) => {
+                let values = a.values.read();
+                ids.find(|&id| a.filter.value_in_range(values.get(id)))
+            }
+            Self::And(a, b) | Self::Or(a, b) => {
+                let left = a.values.read();
+                // Two ranges can refer to the same field. Never lock it twice.
+                let right = (!Arc::ptr_eq(&a.values, &b.values)).then(|| b.values.read());
+                let right = right.as_deref().unwrap_or(&left);
+                let lhs = |id| a.filter.value_in_range(left.get(id));
+                let rhs = |id| b.filter.value_in_range(right.get(id));
+                if matches!(self, Self::And(..)) {
+                    ids.find(|&id| lhs(id) && rhs(id))
+                } else {
+                    ids.find(|&id| lhs(id) || rhs(id))
+                }
+            }
         }
     }
 }
@@ -151,7 +142,6 @@ pub(crate) fn try_plan(
     ctx: &QueryEvalContext,
     filter: QueryNodeRef,
     vq: &ffi::VectorQuery,
-    timeout: &mut AnyTimeoutContext,
 ) -> Option<DensePlan> {
     if vq.type_ != ffi::VectorQueryType_VECSIM_QT_KNN
         || ctx.opts().flags & ffi::RSSearchFlags_Search_CanSkipRichResults == 0
@@ -172,7 +162,7 @@ pub(crate) fn try_plan(
         return None;
     }
 
-    let mut prepare = |filter| Clause::prepare(ctx, filter, timeout);
+    let prepare = |filter| Clause::prepare(ctx.spec(), filter);
     let predicate = match predicate(filter)? {
         Predicate::Single(a) => PreparedPredicate::Single(prepare(a)?),
         Predicate::And(a, b) => PreparedPredicate::And(prepare(a)?, prepare(b)?),
