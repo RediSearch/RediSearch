@@ -1561,6 +1561,39 @@ TEST_F(DiskSlotTrimTest, FlaggedHotRestartKeepsCleanupPausedAfterSaveEnds) {
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
 }
 
+// DEBUG RELOAD HOT keeps the process running after a hot-restart save, so a later SST
+// persistence save must not be taken for one.
+TEST_F(DiskSlotTrimTest, SstPersistenceSaveAfterHotRestartLeavesTheWindowToTheSstEvents) {
+  mockConsistencyWindows();
+  ServerEventHooks hooks;
+  ASSERT_NE(state.persistenceEvent, nullptr);
+  ASSERT_NE(state.sstEvent, nullptr);
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, nullptr);
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_ENDED, nullptr);
+  ASSERT_EQ(state.windowsClosed, 1u);
+
+  for (uint64_t subevent :
+       {REDISMODULE_SUBEVENT_SST_REPL_PRE_CHECKPOINT, REDISMODULE_SUBEVENT_SST_REPL_POST_CHECKPOINT,
+        REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK}) {
+    state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, subevent, nullptr);
+  }
+  RedisModulePersistenceInfo info = {REDISMODULE_PERSISTENCEINFO_VERSION, 0};
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &info);
+  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
+                         REDISMODULE_SUBEVENT_PERSISTENCE_ENDED, nullptr);
+  EXPECT_EQ(state.windowsOpened, 2u);
+  EXPECT_EQ(state.windowsClosed, 1u);
+
+  state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication,
+                 REDISMODULE_SUBEVENT_SST_REPL_POST_FORK, nullptr);
+  EXPECT_EQ(state.windowsClosed, 2u);
+  EXPECT_TRUE(state.lastReopenGate);
+  EXPECT_EQ(trim(), INDEX_DISK_TRIM_FINISHED);
+}
+
 TEST_F(DiskSlotTrimTest, CompactAllRepliesForSuccessCancellationPauseAndIndexDrop) {
   static std::promise<void> unblocked;
   static RedisModuleCmdFunc reply;
