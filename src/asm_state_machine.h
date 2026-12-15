@@ -9,7 +9,6 @@
 #pragma once
 
 #include "slots_tracker_ffi.h"
-#include "slot_ranges.h"
 #include "util/khash.h"
 #include "rmutil/rm_assert.h"
 #include "rmalloc.h"

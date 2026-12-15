@@ -32,7 +32,7 @@
 #include "query_types.h"
 #include "result_processor.h"
 #include "rmutil/rm_assert.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "util/config_macros.h"
 #include "util/dict/dict.h"
 #include "util/references.h"
@@ -2926,6 +2926,15 @@ int RegisterModuleConfig_Local(RedisModuleCtx *ctx) {
       REDISMODULE_CONFIG_UNPREFIXED,
       get_bool_config, set_bool_config, NULL,
       (void *)&(RSGlobalConfig.diskSq8Enabled)
+    )
+  )
+
+  RM_TRY(
+    RedisModule_RegisterBoolConfig(
+      ctx, "search-disk-sq4-enabled", 0,
+      REDISMODULE_CONFIG_UNPREFIXED,
+      get_bool_config, set_bool_config, NULL,
+      (void *)&(RSGlobalConfig.diskSq4Enabled)
     )
   )
 

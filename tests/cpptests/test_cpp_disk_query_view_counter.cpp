@@ -21,6 +21,7 @@ extern "C" {
 #include "sorting_vector_ffi.h"
 #include "search_ctx.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 extern RedisSearchDiskAPI* disk;
 extern RedisSearchDisk* disk_db;
 int HybridRequest_StartCursors(HybridRequest* req, RedisModuleCtx* replyCtx, QueryError* status,

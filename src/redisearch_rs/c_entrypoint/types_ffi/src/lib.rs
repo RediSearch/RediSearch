@@ -9,7 +9,7 @@
 
 //! This module contains pure Rust types that we want to expose to C code.
 
-use std::{ffi::c_char, ptr};
+use std::ptr;
 
 use index_result::{
     RSAggregateResult, RSIndexResult, RSOffsetSlice, RSOffsetVector, RSQueryTerm, RSTermRecord,
@@ -241,6 +241,42 @@ pub unsafe extern "C" fn IndexResult_QueryTermRef<'index>(
         .as_term()
         .and_then(|term| term.query_term())
         .map_or(ptr::null(), ptr::from_ref)
+}
+
+/// Fill the `num_terms` entries of `terms` with the query terms under `result` that a `$as` clause
+/// marked, each at its yield request index, leaving non-null entries alone. See
+/// [`RSIndexResult::collect_loaded_terms`].
+///
+/// # Safety
+///
+/// The following invariants must be upheld when calling this function:
+/// - `result` must point to a valid `RSIndexResult` and cannot be NULL.
+/// - `terms` must point to `num_terms` initialised, writable pointers, each NULL or pointing to a
+///   valid `RSQueryTerm`, that nothing else reads or writes during the call and that do not
+///   overlap any storage `result` reaches; it may be NULL only when `num_terms` is 0.
+/// - The terms written into `terms` are borrowed from `result`'s records, so they must not be
+///   used after those records are freed or overwritten.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IndexResult_CollectLoadedTerms<'index>(
+    result: *const RSIndexResult<'index>,
+    terms: *mut *const RSQueryTerm,
+    num_terms: usize,
+) {
+    debug_assert!(!result.is_null(), "result must not be null");
+    if num_terms == 0 {
+        return;
+    }
+    debug_assert!(!terms.is_null(), "terms must not be null");
+
+    // SAFETY: Caller is to ensure that the pointer `result` is a valid, non-null pointer to
+    // an `RSIndexResult`.
+    let result = unsafe { &*result };
+    // SAFETY: `Option<&RSQueryTerm>` has the layout of a nullable `*const RSQueryTerm`, and the
+    // caller guarantees `terms` holds `num_terms` initialised, writable entries, each NULL or a
+    // valid term, that nothing else accesses during the call and that `result` does not reach.
+    let terms =
+        unsafe { std::slice::from_raw_parts_mut(terms.cast::<Option<&RSQueryTerm>>(), num_terms) };
+    result.collect_loaded_terms(terms);
 }
 
 /// Get the term offsets from a result if it is a term result. If the result is not a term, then
@@ -594,36 +630,6 @@ pub unsafe extern "C" fn AggregateResult_GetRecordsSlice(
 pub struct AggregateRecordsSlice {
     pub ptr: *const *const RSIndexResult<'static>,
     pub len: usize,
-}
-
-/// Retrieve the offsets array from an offset vector.
-///
-/// Set the array length into the `len` pointer.
-/// The returned array is borrowed and should not be modified.
-///
-/// # Safety
-///
-/// The following invariants must be upheld when calling this function:
-/// - `offsets` must point to a valid offset vector (either [`RSOffsetSlice`] or [`RSOffsetVector`])
-///   and cannot be NULL.
-/// - `len` cannot be NULL and must point to an allocated memory big enough to hold an u32.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn RSOffsetVector_GetData(
-    offsets: *const RSOffsetSlice,
-    len: *mut u32,
-) -> *const c_char {
-    debug_assert!(!offsets.is_null(), "offsets must not be null");
-    debug_assert!(!len.is_null(), "len must not be null");
-
-    // SAFETY: Caller is to ensure `offsets` is non-null and point to a valid offset vector.
-    let offsets = unsafe { &*offsets };
-
-    // SAFETY: Caller is to ensure `len` is non-null and point to a valid u32 memory.
-    unsafe { len.write(offsets.len) };
-    offsets
-        .data
-        .map_or(ptr::null(), |p| p.as_raw())
-        .cast::<c_char>()
 }
 
 /// Copy the data from one offset vector to another.
