@@ -2297,6 +2297,7 @@ void removePendingIndexDrop() {
 }
 
 int CleanPool_AddWork(void (*work)(void *), void *arg) {
+  // A fork child inherits the pool pointer but none of its worker threads.
   if (!cleanPool || cleanPoolPid != getpid()) {
     return -1;
   }

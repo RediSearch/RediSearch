@@ -1402,6 +1402,8 @@ typedef struct RedisSearchDiskAPI {
   VectorDiskAPI vector;
   MetricsDiskAPI metrics;
   SlotMigrationAPI slotMigration;
+  // Check whether SST import can clear this database path without waiting.
+  bool (*canReplaceDbPath)(const char *path);
 } RedisSearchDiskAPI;
 
 // Forward declarations from vecsim_disk's global consistency lock. Declared

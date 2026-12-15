@@ -114,6 +114,31 @@ TEST_F(DiskCloseLifetimeTest, SkipsTheIndexCloseOnceTheContextIsClosed) {
   EXPECT_EQ(closeIndexCalls, 0);
 }
 
+TEST_F(DiskCloseLifetimeTest, ContextCloseCanDrainPastALateIndexClose) {
+  struct PendingCloses {
+    RedisSearchDiskIndexSpec *index;
+    std::promise<void> drained;
+  } pending{handle(), {}};
+  static PendingCloses *work;
+  work = &pending;
+  api.basic.close = [](RedisModuleCtx *, RedisSearchDisk *) {
+    auto *pending = work;
+    auto drained = pending->drained.get_future();
+    // Make the pool process a late index release before the physical close the backend awaits.
+    EXPECT_EQ(CleanPool_AddWork([](void *arg) {
+      EXPECT_FALSE(SearchDisk_CloseIndex(static_cast<PendingCloses *>(arg)->index));
+    }, pending), 0);
+    EXPECT_EQ(CleanPool_AddWork([](void *arg) {
+      static_cast<PendingCloses *>(arg)->drained.set_value();
+    }, pending), 0);
+    EXPECT_EQ(drained.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  };
+
+  CleanPool_ThreadPoolStart();
+  SearchDisk_Close(RSDummyContext);
+  CleanPool_Wait();
+}
+
 TEST_F(DiskCloseLifetimeTest, ShutdownClosesIdleIndexWhileAReferenceKeepsBusyIndexAlive) {
   // Shutdown permanently disables disk GC. Run it in a separate process so the
   // rest of the unit suite can still run disk GC.
@@ -174,6 +199,7 @@ class DiskCloseSchedulingTest : public DiskCloseLifetimeTest {
   static inline std::vector<bool> closeInlineArgs;
   static inline int contextFlags;
   decltype(RedisModule_GetContextFlags) savedGetContextFlags;
+  decltype(RedisModule_BigModuleRegister) savedBigModuleRegister;
   bool savedFreeResourcesThread;
   RedisModuleCtx *ctx;
 
@@ -181,6 +207,7 @@ class DiskCloseSchedulingTest : public DiskCloseLifetimeTest {
     DiskCloseLifetimeTest::SetUp();
     savedFreeResourcesThread = RSGlobalConfig.freeResourcesThread;
     savedGetContextFlags = RedisModule_GetContextFlags;
+    savedBigModuleRegister = RedisModule_BigModuleRegister;
     ctx = RedisModule_GetThreadSafeContext(nullptr);
     RSGlobalConfig.freeResourcesThread = true;
     contextFlags = 0;
@@ -205,6 +232,7 @@ class DiskCloseSchedulingTest : public DiskCloseLifetimeTest {
     if (ref.rm) Indexes_RemoveSpecFromGlobals(ref, false);
     CleanPool_Wait();
     RedisModule_GetContextFlags = savedGetContextFlags;
+    RedisModule_BigModuleRegister = savedBigModuleRegister;
     RSGlobalConfig.freeResourcesThread = savedFreeResourcesThread;
     RedisModule_FreeThreadSafeContext(ctx);
     DiskCloseLifetimeTest::TearDown();
@@ -224,6 +252,35 @@ TEST_F(DiskCloseSchedulingTest, DropClosesIndexAfterCleanPoolResumes) {
 
   CleanPool_Resume();
   CleanPool_Wait();
+  EXPECT_EQ(closeIndexCalls, 1);
+}
+
+TEST_F(DiskCloseSchedulingTest, GuardedSstImportAllowsDropToDeferClose) {
+  api.canReplaceDbPath = [](const char *path) { return strcmp(path, "/busy") != 0; };
+  RedisModule_BigModuleRegister = [](RedisModuleCtx *, RedisModuleBigCallbacks *callbacks) {
+    EXPECT_EQ(callbacks->version, REDISMODULE_BIG_CALLBACKS_VERSION_V2);
+    auto *v2 = reinterpret_cast<RedisModuleBigCallbacksV2 *>(callbacks);
+    EXPECT_EQ(v2->canReplaceDbPath("/busy"), REDISMODULE_ERR);
+    EXPECT_EQ(v2->canReplaceDbPath("/free"), REDISMODULE_OK);
+    return REDISMODULE_OK;
+  };
+  ASSERT_TRUE(SearchDisk_RegisterBigModuleCallbacks(ctx));
+  dropIndex();
+  EXPECT_EQ(closeInlineArgs, std::vector<bool>{false});
+  EXPECT_EQ(closeIndexCalls, 0);
+  CleanPool_Resume();
+  CleanPool_Wait();
+  EXPECT_EQ(closeIndexCalls, 1);
+}
+
+TEST_F(DiskCloseSchedulingTest, DropClosesIndexInlineWithoutSstImportGuard) {
+  api.canReplaceDbPath = [](const char *) { return true; };
+  RedisModule_BigModuleRegister = [](RedisModuleCtx *, RedisModuleBigCallbacks *callbacks) {
+    return callbacks->version == REDISMODULE_BIG_CALLBACKS_VERSION ? REDISMODULE_OK : REDISMODULE_ERR;
+  };
+  ASSERT_TRUE(SearchDisk_RegisterBigModuleCallbacks(ctx));
+  dropIndex();
+  EXPECT_EQ(closeInlineArgs, std::vector<bool>{true});
   EXPECT_EQ(closeIndexCalls, 1);
 }
 

@@ -35,6 +35,7 @@ RedisSearchDiskAPI *disk = NULL;
 RedisSearchDisk *disk_db = NULL;
 
 static size_t diskMemoryLimitBytes = 0;
+static bool sstImportChecksDbPath = false;
 
 // Orders SearchDisk_CloseIndex against SearchDisk_Close. A close that can run on any thread (the
 // last reference of a dropped index may be released by a worker) takes it shared, so closes stay
@@ -260,8 +261,23 @@ static size_t getDiskUsageCallback(void) {
   return disk_db ? disk->metrics.getCachedTotalDiskUsage(disk_db) : 0;
 }
 
+static int canReplaceDbPathCallback(const char *path) {
+  return disk->canReplaceDbPath(path) ? REDISMODULE_OK : REDISMODULE_ERR;
+}
+
 bool SearchDisk_RegisterBigModuleCallbacks(RedisModuleCtx *ctx) {
+  sstImportChecksDbPath = false;
   if (!RedisModule_BigModuleRegister) return false;
+  if (disk && disk->canReplaceDbPath) {
+    RedisModuleBigCallbacksV2 callbacks = {
+        .v1 = {.version = REDISMODULE_BIG_CALLBACKS_VERSION_V2, .getDiskUsage = getDiskUsageCallback},
+        .canReplaceDbPath = canReplaceDbPathCallback,
+    };
+    if (RedisModule_BigModuleRegister(ctx, &callbacks.v1) == REDISMODULE_OK) {
+      sstImportChecksDbPath = true;
+      return true;
+    }
+  }
   RedisModuleBigCallbacks callbacks = {.version = REDISMODULE_BIG_CALLBACKS_VERSION, .getDiskUsage = getDiskUsageCallback};
   if (RedisModule_BigModuleRegister(ctx, &callbacks) != REDISMODULE_OK) return false;
   return true;
@@ -278,11 +294,14 @@ void SearchDisk_Close(RedisModuleCtx *ctx) {
     }
     SearchDisk_StopMetrics();
     pthread_rwlock_wrlock(&diskLifetimeLock_g);
-    disk->basic.close(ctx, disk_db);
+    RedisSearchDisk *closing = disk_db;
     disk_db = NULL;
     atomic_store(&asyncIOSupported_g, false);
     diskMemoryLimitBytes = 0;
     pthread_rwlock_unlock(&diskLifetimeLock_g);
+    // Closing the context can drain the clean pool. An index teardown on that pool
+    // must be able to acquire the read lock and see that the context is detached.
+    disk->basic.close(ctx, closing);
   }
 }
 
@@ -430,9 +449,10 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   if (!spec->diskRegistered) {
     return;
   }
-  // SST full sync flushes the receiving replica's old indexes before importing the
-  // checkpoint. Close the old database inline so the import can reuse its path.
+  // Full sync can reuse the flushed replica's database path. Prefer inline close
+  // during transfer and preserve inline teardown on servers that lack the import guard.
   spec->closeDiskInline =
+      (disk->canReplaceDbPath && !sstImportChecksDbPath) ||
       (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_REPLICA_IS_TRANSFERRING) != 0;
   disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec, spec->closeDiskInline);
   spec->diskRegistered = false;
