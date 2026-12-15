@@ -992,7 +992,8 @@ typedef struct VectorDiskAPI {
    * @brief Report whether createVectorIndex stores vectors with this quantization.
    *
    * An engine older than the schema parser may build an unknown quantization as a
-   * different codec, so new fields are admitted only when this returns true.
+   * different codec, so new fields are admitted only when this returns true. An engine that
+   * leaves it NULL predates TurboQuant: every other quantization is admitted.
    *
    * @param quantType Requested HNSW quantization
    * @return true if the engine honours quantType

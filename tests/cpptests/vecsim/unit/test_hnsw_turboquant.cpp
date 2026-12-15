@@ -345,6 +345,21 @@ TEST_P(TurboQuantTest, ExtremeFiniteVectorsHaveFiniteInnerProductScores) {
     }
 }
 
+TEST_P(TurboQuantTest, NonfiniteVectorsAreStoredWithoutAborting) {
+    constexpr size_t dim = 64;
+    auto params = CreateParams(parameters(GetParam(), dim));
+    IndexOwner index(VecSimIndex_New(&params), VecSimIndex_Free);
+    ASSERT_NE(index, nullptr);
+    size_t label = 0;
+    for (float value :
+         {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        SCOPED_TRACE(value);
+        std::vector<float> vector(dim, 0.1f);
+        vector[dim / 2] = value;
+        EXPECT_EQ(VecSimIndex_AddVector(index.get(), vector.data(), label++), 1);
+    }
+}
+
 TEST_P(TurboQuantTest, MeanProjectionAvoidsCancellationForSmallInputs) {
     constexpr size_t dim = 64;
     std::array<float, dim> mean{}, small{};

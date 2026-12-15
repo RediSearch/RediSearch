@@ -246,7 +246,8 @@ public:
             writeCode(bytes, row, code);
             unit_code_dot += double(rotated) * centroids_[code];
         }
-        assert(unit_code_dot > 0);
+        // Nonfinite input is not rejected upstream and yields NaN, which must not abort.
+        assert(!(unit_code_dot <= 0));
         store_unaligned<double>(bytes + storedFieldOffset(SCALE), norm / unit_code_dot);
         store_unaligned<double>(bytes + storedFieldOffset(INPUT_MEAN_IP), input_mean_dot);
     }
