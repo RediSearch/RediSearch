@@ -263,7 +263,7 @@ static bool IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, A
 static bool IndexSpec_FinalizeCreation(RedisModuleCtx *ctx, IndexSpec *spec, QueryError *status);
 static void IndexSpec_BindFieldsStorage(IndexSpec *sp);
 
-static IndexSpec *IndexSpec_NewForCreation(const HiddenString *name) {
+static IndexSpec *IndexSpec_NewSpec(const HiddenString *name) {
   IndexSpec *spec = NewIndexSpec(name);
   spec->own_ref = StrongRef_New(spec, (RefManager_Free)IndexSpec_Free);
   IndexSpec_MakeKeyless(spec);
@@ -487,7 +487,7 @@ IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, in
   setMemoryInfo(ctx);
   size_t nameLen;
   const char *rawName = RedisModule_StringPtrLen(argv[1], &nameLen);
-  IndexSpec *sp = IndexSpec_NewForCreation(NewHiddenString(rawName, nameLen, true));
+  IndexSpec *sp = IndexSpec_NewSpec(NewHiddenString(rawName, nameLen, true));
   ArgsCursor ac = {0};
   ArgsCursor_InitRString(&ac, &argv[2], argc - 2);
   if (!IndexSpec_ParseFromArgCursor(ctx, sp, &ac, status) ||
@@ -2205,7 +2205,7 @@ static bool IndexSpec_FinalizeCreation(RedisModuleCtx *ctx, IndexSpec *spec, Que
 }
 
 StrongRef IndexSpec_ParseC(RedisModuleCtx *ctx, const char *name, const char **argv, int argc, QueryError *status) {
-  IndexSpec *spec = IndexSpec_NewForCreation(NewHiddenString(name, strlen(name), true));
+  IndexSpec *spec = IndexSpec_NewSpec(NewHiddenString(name, strlen(name), true));
   ArgsCursor ac = {0};
   ArgsCursor_InitCString(&ac, argv, argc);
   if (!IndexSpec_ParseFromArgCursor(ctx, spec, &ac, status) ||
