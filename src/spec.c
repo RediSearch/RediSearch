@@ -259,9 +259,9 @@ arrayof(FieldSpec *) IndexSpec_GetFieldsByMask(const IndexSpec *sp, t_fieldMask 
 
 //---------------------------------------------------------------------------------------------
 
-// Forward declaration
-static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
-                                           ArgsCursor *ac_in, QueryError *status);
+static IndexSpec *IndexSpec_NewSpec(const HiddenString *name);
+static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, ArgsCursor *ac,
+                                              QueryError *status);
 
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
 #define FIELDS_ARRAY_CAP 2
@@ -477,9 +477,9 @@ IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, in
   HiddenString *name = NewHiddenString(rawName, nameLen, true);
   ArgsCursor ac = {0};
   ArgsCursor_InitRString(&ac, &argv[2], argc - 2);
-  StrongRef spec_ref = IndexSpec_ParseFromArgCursor(ctx, name, &ac, status);
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (sp == NULL) {
+  IndexSpec *sp = IndexSpec_NewSpec(name);
+  StrongRef spec_ref = IndexSpec_ParseFromArgCursor(ctx, sp, &ac, status);
+  if (StrongRef_Get(spec_ref) == NULL) {
     return NULL;
   }
 
@@ -2120,9 +2120,8 @@ static IndexSpec *IndexSpec_NewSpec(const HiddenString *name) {
   return spec;
 }
 
-static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
-                                              ArgsCursor *ac, QueryError *status) {
-  IndexSpec *spec = IndexSpec_NewSpec(name);
+static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, ArgsCursor *ac,
+                                              QueryError *status) {
   StrongRef spec_ref = spec->own_ref;
 
   IndexSpecOptions options;
@@ -2215,9 +2214,10 @@ StrongRef IndexSpec_ParseC(RedisModuleCtx *ctx, const char *name, const char **a
   HiddenString *hidden = NewHiddenString(name, strlen(name), true);
   ArgsCursor ac = {0};
   ArgsCursor_InitCString(&ac, argv, argc);
+  IndexSpec *spec = IndexSpec_NewSpec(hidden);
   // IndexSpec_ParseFromArgCursor returns a valid spec, or sets the error and
   // returns INVALID_STRONG_REF after tearing down its partial state.
-  return IndexSpec_ParseFromArgCursor(ctx, hidden, &ac, status);
+  return IndexSpec_ParseFromArgCursor(ctx, spec, &ac, status);
 }
 
 static void RSIndexStats_FromScoringStats(const ScoringIndexStats *scoring, RSIndexStats *stats) {
