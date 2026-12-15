@@ -934,6 +934,20 @@ typedef struct RedisModuleFlushInfo {
 
 #define RedisModuleFlushInfo RedisModuleFlushInfoV1
 
+/* Flags of RedisModulePersistenceInfo (Redis Flex). */
+#define REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART (1<<2) /* The save is a hot restart
+                                                          (SHUTDOWN hot_restart, DEBUG RELOAD HOT). */
+
+#define REDISMODULE_PERSISTENCEINFO_VERSION 1
+typedef struct RedisModulePersistenceInfo {
+    uint64_t version;       /* Not used since this structure is never passed
+                               from the module to the core right now. Here
+                               for future compatibility. */
+    uint64_t flags;         /* REDISMODULE_PERSISTENCE_FLAG_*. */
+} RedisModulePersistenceInfoV1;
+
+#define RedisModulePersistenceInfo RedisModulePersistenceInfoV1
+
 #define REDISMODULE_MODULE_CHANGE_VERSION 1
 typedef struct RedisModuleModuleChange {
     uint64_t version;       /* Not used since this structure is never passed
