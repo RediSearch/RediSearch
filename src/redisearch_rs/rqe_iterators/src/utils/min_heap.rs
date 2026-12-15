@@ -212,7 +212,7 @@ impl DocIdMinHeap {
                 // SAFETY: `left < len` is checked at the top of the loop (`left < len`),
                 // and `left < right < len`.
                 let left_val = unsafe { self.data.get_unchecked(left).doc_id };
-                if right_val < left_val { right } else { left }
+                left + usize::from(right_val < left_val)
             } else {
                 left
             };
