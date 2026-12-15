@@ -524,3 +524,56 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
   EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());
 }
+
+TEST_F(FieldDiskMetricsTest, InfoReducerSumsColumnFamilyDiagnostics) {
+  const std::vector<std::string> groups = {"text", "tag", "vector"};
+  auto groupFields = [](const std::string &group, bool withDiagnostics) {
+    std::vector<std::string> fields;
+    if (group == "vector") {
+      fields = {"frontend_ram_bytes", "backend_ram_bytes", "management_ram_bytes"};
+    }
+    fields.insert(fields.end(), {"memtable_bytes", "storage_bytes"});
+    if (!withDiagnostics) return fields;
+    fields.insert(fields.end(),
+                  {"active_memtable_bytes", "immutable_memtable_count",
+                   "immutable_memtable_entry_count", "flush_pending_column_family_count",
+                   "live_version_count"});
+    if (group != "vector") {
+      fields.insert(fields.end(), {"compaction_cycles_total", "compaction_duration_ms_total"});
+    }
+    return fields;
+  };
+  // A group's fields carry `scale`, `2 * scale`, ... in reply order.
+  auto shardReply = [&](bool resp3, long long scale, bool withDiagnostics) {
+    Resp r;
+    r.map(1, resp3).str("column_families").map(groups.size(), resp3);
+    for (const auto &group : groups) {
+      const auto fields = groupFields(group, withDiagnostics);
+      r.str(group).map(fields.size(), resp3);
+      for (size_t i = 0; i < fields.size(); ++i) {
+        r.str(fields[i]).integer(scale * (i + 1));
+      }
+    }
+    return parseReply(r.s);
+  };
+
+  for (bool resp3 : {false, true}) {
+    // The last shard predates the diagnostics and reports the resource fields only.
+    const auto output = reduceInfoReplies(
+        {shardReply(resp3, 1, true), shardReply(resp3, 2, true), shardReply(resp3, 4, false)});
+    for (const auto &group : groups) {
+      const auto fields = groupFields(group, true);
+      const size_t resourceFields = groupFields(group, false).size();
+      std::vector<std::string> expected = {"string:" + group, "map:postponed"};
+      for (size_t i = 0; i < fields.size(); ++i) {
+        const long long shardsReporting = i < resourceFields ? 1 + 2 + 4 : 1 + 2;
+        expected.push_back("string:" + fields[i]);
+        expected.push_back("integer:" + std::to_string(shardsReporting * (i + 1)));
+      }
+      expected.push_back("setmap:" + std::to_string(fields.size()));
+      EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
+                output.end())
+          << group << (resp3 ? " (RESP3)" : " (RESP2)");
+    }
+  }
+}

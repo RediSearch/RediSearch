@@ -131,6 +131,22 @@ static void renderIndexDefinitions(RedisModule_Reply *reply, const IndexSpec *sp
   RedisModule_Reply_MapEnd(reply); // index_definition
 }
 
+static void replyColumnFamilyDiagnostics(RedisModule_Reply *reply,
+                                         const ColumnFamilyDiagnostics *diagnostics) {
+  REPLY_KVINT("active_memtable_bytes", diagnostics->active_memtable_bytes);
+  REPLY_KVINT("immutable_memtable_count", diagnostics->immutable_memtable_count);
+  REPLY_KVINT("immutable_memtable_entry_count", diagnostics->immutable_memtable_entry_count);
+  REPLY_KVINT("flush_pending_column_family_count",
+              diagnostics->flush_pending_column_family_count);
+  REPLY_KVINT("live_version_count", diagnostics->live_version_count);
+}
+
+static void replyCompactionDiagnostics(RedisModule_Reply *reply,
+                                       const CompactionDiagnostics *compaction) {
+  REPLY_KVINT("compaction_cycles_total", compaction->cycles_total);
+  REPLY_KVINT("compaction_duration_ms_total", compaction->duration_ms_total);
+}
+
 void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool obfuscate, bool withTimes) {
   const bool has_map = RedisModule_IsRESP3(reply);
 
@@ -361,10 +377,14 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVMAP("text");
     REPLY_KVINT("memtable_bytes", text.memtable_bytes);
     REPLY_KVINT("storage_bytes", text.storage_bytes);
+    replyColumnFamilyDiagnostics(reply, &text.diagnostics);
+    replyCompactionDiagnostics(reply, &text.compaction);
     REPLY_MAP_END;
     REPLY_KVMAP("tag");
     REPLY_KVINT("memtable_bytes", resources.tag.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.tag.storage_bytes);
+    replyColumnFamilyDiagnostics(reply, &resources.tag.diagnostics);
+    replyCompactionDiagnostics(reply, &resources.tag.compaction);
     REPLY_MAP_END;
     REPLY_KVMAP("missing");
     REPLY_KVINT("memtable_bytes", resources.missing.memtable_bytes);
@@ -384,6 +404,7 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
     REPLY_KVINT("management_ram_bytes", vector_stats.ram.management_ram_bytes);
     REPLY_KVINT("memtable_bytes", resources.vector.memtable_bytes);
     REPLY_KVINT("storage_bytes", resources.vector.storage_bytes);
+    replyColumnFamilyDiagnostics(reply, &resources.vector.diagnostics);
     REPLY_MAP_END;
     REPLY_MAP_END;
   }
