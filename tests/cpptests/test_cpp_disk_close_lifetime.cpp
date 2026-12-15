@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 #include "common.h"
 #include "module.h"
+#include "notifications.h"
 
 #include <atomic>
 #include <chrono>
@@ -24,6 +25,7 @@ extern "C" {
 extern RedisSearchDiskAPI *disk;
 extern RedisSearchDisk *disk_db;
 extern bool isFlex;
+extern size_t in_event;
 void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent event, uint64_t subevent, void *data);
 int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 }
@@ -137,6 +139,15 @@ TEST_F(DiskCloseLifetimeTest, ContextCloseCanDrainPastALateIndexClose) {
   CleanPool_ThreadPoolStart();
   SearchDisk_Close(RSDummyContext);
   CleanPool_Wait();
+}
+
+TEST_F(DiskCloseLifetimeTest, SstImportFailureBeforeRdbStartKeepsWorkerEventsBalanced) {
+  const size_t events = in_event;
+  RDB_LoadingEvent(RSDummyContext, RedisModuleEvent_Loading, REDISMODULE_SUBEVENT_LOADING_SST_START,
+                   nullptr);
+  RDB_LoadingEvent(RSDummyContext, RedisModuleEvent_Loading, REDISMODULE_SUBEVENT_LOADING_FAILED,
+                   nullptr);
+  EXPECT_EQ(in_event, events);
 }
 
 TEST_F(DiskCloseLifetimeTest, ShutdownClosesIdleIndexWhileAReferenceKeepsBusyIndexAlive) {
