@@ -2129,13 +2129,17 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   return REDISMODULE_OK;
 }
 
-static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
-                                           ArgsCursor *ac, QueryError *status) {
+static IndexSpec *IndexSpec_NewSpec(const HiddenString *name) {
   IndexSpec *spec = NewIndexSpec(name);
-  StrongRef spec_ref = StrongRef_New(spec, (RefManager_Free)IndexSpec_Free);
-  spec->own_ref = spec_ref;
-
+  spec->own_ref = StrongRef_New(spec, (RefManager_Free)IndexSpec_Free);
   IndexSpec_MakeKeyless(spec);
+  return spec;
+}
+
+static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
+                                              ArgsCursor *ac, QueryError *status) {
+  IndexSpec *spec = IndexSpec_NewSpec(name);
+  StrongRef spec_ref = spec->own_ref;
 
   IndexSpecOptions options;
   int rc = IndexSpec_ParseOptions(ac, isSpecOnDiskForValidation(spec), &options, status);
