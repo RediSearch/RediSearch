@@ -565,16 +565,6 @@ size_t IndexSpec_GetIndexErrorCount(const IndexSpec *sp);
 /* Get the count of total blocks*/
 size_t IndexSpec_TotalBlockCount(const IndexSpec *sp);
 
-/*
- * Parse an index spec from redis command arguments.
- * Returns REDISMODULE_ERR if there's a parsing error.
- * The command only receives the relevant part of argv.
- *
- * The format currently is <field> <weight>, <field> <weight> ...
- */
-StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                   RedisModuleString **argv, int argc, QueryError *status);
-
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
 
@@ -640,10 +630,7 @@ typedef struct {
 int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
                            QueryError *status);
 
-/* Same as IndexSpec_Parse, but takes a NUL-terminated C-string name and wraps it in a HiddenString
- * internally. Intended for unit tests only.
- * Do not use in production or new code: the wrapping requires an extra strlen() over the name,
- * which IndexSpec_Parse avoids by taking a HiddenString directly. */
+/* Builds an unregistered spec from C strings for unit tests, including any disk storage. */
 StrongRef IndexSpec_ParseC(RedisModuleCtx *ctx, const char *name, const char **argv, int argc, QueryError *status);
 
 FieldSpec *IndexSpec_CreateField(IndexSpec *sp, const char *name, const char *path);

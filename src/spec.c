@@ -258,26 +258,22 @@ arrayof(FieldSpec *) IndexSpec_GetFieldsByMask(const IndexSpec *sp, t_fieldMask 
 
 //---------------------------------------------------------------------------------------------
 
-// Forward declaration
-static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
-                                           ArgsCursor *ac_in, QueryError *status);
+static bool IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, ArgsCursor *ac,
+                                         QueryError *status);
+static bool IndexSpec_FinalizeCreation(RedisModuleCtx *ctx, IndexSpec *spec, QueryError *status);
 static void IndexSpec_BindFieldsStorage(IndexSpec *sp);
 
-/*
-* Parse an index spec from redis command arguments.
-* Returns REDISMODULE_ERR if there's a parsing error.
-* The command only receives the relevant part of argv.
-*
-* The format currently is FT.CREATE {index} [NOOFFSETS] [NOFIELDS] [NOFREQS]
-    SCHEMA {field} [TEXT [WEIGHT {weight}]] | [NUMERIC]
-*/
-StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                    RedisModuleString **argv, int argc, QueryError *status) {
-  ArgsCursor ac = {0};
-  ArgsCursor_InitRString(&ac, argv, argc);
-  // IndexSpec_ParseFromArgCursor returns a valid spec, or sets the error and
-  // returns INVALID_STRONG_REF after tearing down its partial state.
-  return IndexSpec_ParseFromArgCursor(ctx, name, &ac, status);
+static IndexSpec *IndexSpec_NewForCreation(const HiddenString *name) {
+  IndexSpec *spec = NewIndexSpec(name);
+  spec->own_ref = StrongRef_New(spec, (RefManager_Free)IndexSpec_Free);
+  IndexSpec_MakeKeyless(spec);
+  return spec;
+}
+
+static void IndexSpec_DiscardCreation(IndexSpec *spec) {
+  // The timeout never started, so free the spec as a normal index.
+  spec->flags &= ~Index_Temporary;
+  IndexSpec_Unlink(spec->own_ref, false);
 }
 
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
@@ -491,13 +487,15 @@ IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, in
   setMemoryInfo(ctx);
   size_t nameLen;
   const char *rawName = RedisModule_StringPtrLen(argv[1], &nameLen);
-  HiddenString *name = NewHiddenString(rawName, nameLen, true);
-  // Create the IndexSpec, along with its corresponding weak\strong refs
-  StrongRef spec_ref = IndexSpec_ParseRedisArgs(ctx, name, &argv[2], argc - 2, status);
-  IndexSpec *sp = StrongRef_Get(spec_ref);
-  if (sp == NULL) {
+  IndexSpec *sp = IndexSpec_NewForCreation(NewHiddenString(rawName, nameLen, true));
+  ArgsCursor ac = {0};
+  ArgsCursor_InitRString(&ac, &argv[2], argc - 2);
+  if (!IndexSpec_ParseFromArgCursor(ctx, sp, &ac, status) ||
+      !IndexSpec_FinalizeCreation(ctx, sp, status)) {
+    IndexSpec_DiscardCreation(sp);
     return NULL;
   }
+  StrongRef spec_ref = sp->own_ref;
 
   // Start the garbage collector
   IndexSpec_StartGC(spec_ref, sp, sp->diskSpec ? GCPolicy_Disk : GCPolicy_Fork);
@@ -2129,14 +2127,10 @@ int IndexSpec_ParseOptions(ArgsCursor *ac, bool flex, IndexSpecOptions *options,
   return REDISMODULE_OK;
 }
 
-static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
-                                           ArgsCursor *ac, QueryError *status) {
-  IndexSpec *spec = NewIndexSpec(name);
-  StrongRef spec_ref = StrongRef_New(spec, (RefManager_Free)IndexSpec_Free);
-  spec->own_ref = spec_ref;
-
-  IndexSpec_MakeKeyless(spec);
-
+// Populate a fresh spec from the FT.CREATE options and schema. The caller owns
+// the spec and discards it on failure.
+static bool IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, IndexSpec *spec, ArgsCursor *ac,
+                                         QueryError *status) {
   IndexSpecOptions options;
   int rc = IndexSpec_ParseOptions(ac, isSpecOnDiskForValidation(spec), &options, status);
   spec->flags = options.flags;
@@ -2144,7 +2138,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
   ArgsCursor *rule_prefixes = &options.prefixes;
   ArgsCursor *acStopwords = &options.stopwords;
   if (rc != REDISMODULE_OK) {
-    goto failure;
+    return false;
   }
   if (spec->flags & Index_Temporary) {
     RS_ASSERT(!SearchDisk_IsEnabled());
@@ -2152,15 +2146,15 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
   spec->timeout = options.timeout;
 
   if (rule_prefixes->argc > 0) {
-    spec->rule = SchemaRule_CreateWithPrefixesAC(rule_args, rule_prefixes, spec_ref, status);
+    spec->rule = SchemaRule_CreateWithPrefixesAC(rule_args, rule_prefixes, spec->own_ref, status);
   } else {
     rule_args->nprefixes = 1;
     static const char *empty_prefix[] = {""};
     rule_args->prefixes = empty_prefix;
-    spec->rule = SchemaRule_Create(rule_args, spec_ref, status);
+    spec->rule = SchemaRule_Create(rule_args, spec->own_ref, status);
   }
   if (!spec->rule) {
-    goto failure;
+    return false;
   }
 
   if (AC_IsInitialized(acStopwords)) {
@@ -2178,18 +2172,18 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
     } else {
       QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS, "No schema found");
     }
-    goto failure;
+    return false;
   }
 
-  if (!IndexSpec_AddFieldsInternal(spec, spec_ref, ctx, ac, status, 1)) {
-    goto failure;
-  }
+  return IndexSpec_AddFieldsInternal(spec, spec->own_ref, ctx, ac, status, 1);
+}
 
+static bool IndexSpec_FinalizeCreation(RedisModuleCtx *ctx, IndexSpec *spec, QueryError *status) {
   // Store on disk if we're on Flex.
   if (isSpecOnDisk(spec)) {
     RS_ASSERT(disk_db);
     if (!SearchDisk_CanCreateIndex(status)) {
-      goto failure;
+      return false;
     }
     spec->diskSpec = SearchDisk_OpenIndex(ctx, spec->specName, spec->obfuscatedName,
                                           spec->rule->type, true, spec, status);
@@ -2198,11 +2192,8 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
       if (!QueryError_HasError(status)) {
         QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION, "Could not open disk index");
       }
-      goto failure;
+      return false;
     }
-  }
-
-  if (spec->diskSpec) {
     IndexSpec_BindFieldsStorage(spec);
   }
 
@@ -2210,26 +2201,19 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
     SchemaRule_FilterFields(spec);
   }
 
-  return spec_ref;
-
-failure:  // Result-like contract: on failure the error is set in `status`, the
-          // partially-built spec (never registered) is torn down here, and
-          // INVALID_STRONG_REF is returned. On success a valid spec is returned.
-  spec->flags &= ~Index_Temporary;
-  if (spec->diskSpec) {
-    SearchDisk_CloseIndexOnMainThread(ctx, spec);
-  }
-  IndexSpec_Unlink(spec_ref, false);
-  return INVALID_STRONG_REF;
+  return true;
 }
 
 StrongRef IndexSpec_ParseC(RedisModuleCtx *ctx, const char *name, const char **argv, int argc, QueryError *status) {
-  HiddenString *hidden = NewHiddenString(name, strlen(name), true);
+  IndexSpec *spec = IndexSpec_NewForCreation(NewHiddenString(name, strlen(name), true));
   ArgsCursor ac = {0};
   ArgsCursor_InitCString(&ac, argv, argc);
-  // IndexSpec_ParseFromArgCursor returns a valid spec, or sets the error and
-  // returns INVALID_STRONG_REF after tearing down its partial state.
-  return IndexSpec_ParseFromArgCursor(ctx, hidden, &ac, status);
+  if (!IndexSpec_ParseFromArgCursor(ctx, spec, &ac, status) ||
+      !IndexSpec_FinalizeCreation(ctx, spec, status)) {
+    IndexSpec_DiscardCreation(spec);
+    return INVALID_STRONG_REF;
+  }
+  return spec->own_ref;
 }
 
 static void RSIndexStats_FromScoringStats(const ScoringIndexStats *scoring, RSIndexStats *stats) {
