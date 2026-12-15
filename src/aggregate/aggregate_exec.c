@@ -1338,8 +1338,8 @@ static AREQ *blockedClientReqCtx_getRequest(const blockedClientReqCtx *BCRctx) {
 static int prepareExecutionPlanWithKeyMapFallback(AREQ *req, QueryError *status) {
   RedisSearchCtx *sctx = AREQ_SearchCtx(req);
   RedisModuleCtx *outctx = sctx->redisCtx;
-  bool keyMapFallback = req->searchopts.inkeys && !sctx->spec->diskSpec &&
-                        sctx->spec->docs.keyMapState != DocKeyMap_Ready;
+  bool keyMapFallback =
+      req->searchopts.inkeys && !sctx->spec->diskSpec && !DocTable_KeyMapReady(&sctx->spec->docs);
   rs_wall_clock fallbackGILStart;
   if (keyMapFallback) {
     // Main-thread writers acquire the GIL before the spec lock.

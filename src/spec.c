@@ -434,10 +434,10 @@ static size_t indexSpecTotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t
     res += info ? disk_memory : SearchDisk_CollectIndexMetrics(sp->diskSpec);
   }
 
-  res += sp->docs.memsize;
+  res += DocTable_MemoryUsage(&sp->docs);
   res += DocTable_DeletedDocsMemoryUsage(&sp->docs);
   res += DocTable_KeyMapMemoryUsage(&sp->docs);
-  res += sp->docs.sortablesSize;
+  res += DocTable_SortablesMemoryUsage(&sp->docs);
   res += text_overhead;
   res += tags_overhead;
   res += IndexSpec_collect_numeric_overhead(sp);
@@ -2533,6 +2533,29 @@ static void IndexSpec_PruneDocIdMetaBatch(RedisModuleCtx *ctx, sds *keys, size_t
 // _FREE_RESOURCE_ON_THREAD=false path calls this from DropIndexCommand with a
 // real command context, so it can use the same batching without extra locks or
 // yield pauses. specId is monotonic, so an entry left behind is inert.
+typedef struct {
+  RedisModuleCtx *ctx;
+  uint64_t specId;
+  bool lockGil;
+  bool pauseBetweenBatches;
+  sds keys[DOCID_META_PRUNE_GIL_BATCH];
+  size_t len;
+  size_t releases;
+} DocIdMetaPrune;
+
+static void IndexSpec_PruneDocIdMetaVisit(void *ctx, const RSDocumentMetadata *dmd) {
+  DocIdMetaPrune *prune = ctx;
+  prune->keys[prune->len++] = sdsdup(dmd->keyPtr);
+  if (prune->len == DOCID_META_PRUNE_GIL_BATCH) {
+    IndexSpec_PruneDocIdMetaBatch(prune->ctx, prune->keys, prune->len, prune->specId,
+                                  prune->lockGil);
+    prune->len = 0;
+    if (prune->pauseBetweenBatches) {
+      IndexSpec_PauseDocIdMetaPrune(&prune->releases);
+    }
+  }
+}
+
 static void IndexSpec_PruneDocIdMeta(IndexSpec *sp, RedisModuleCtx *ctx, bool lockGil,
                                      bool pauseBetweenBatches) {
   if (sp->dropMode != IndexDrop_KeepDocs || SearchDisk_IsEnabled()) {
@@ -2540,29 +2563,18 @@ static void IndexSpec_PruneDocIdMeta(IndexSpec *sp, RedisModuleCtx *ctx, bool lo
   }
   sp->dropMode = IndexDrop_None;
 
-  if (sp->docs.size == 0) {
+  if (DocTable_IsEmpty(&sp->docs)) {
     return;
   }
 
-  DocTable *dt = &sp->docs;
-  sds keys[DOCID_META_PRUNE_GIL_BATCH];
-  size_t len = 0;
-  size_t releases = 0;
-
-  for (size_t i = 0; i < dt->cap; ++i) {
-    DMDChain *chain = &dt->buckets[i];
-    for (RSDocumentMetadata *dmd = chain->root; dmd != NULL; dmd = dmd->nextInChain) {
-      keys[len++] = sdsdup(dmd->keyPtr);
-      if (len == DOCID_META_PRUNE_GIL_BATCH) {
-        IndexSpec_PruneDocIdMetaBatch(ctx, keys, len, sp->specId, lockGil);
-        len = 0;
-        if (pauseBetweenBatches) {
-          IndexSpec_PauseDocIdMetaPrune(&releases);
-        }
-      }
-    }
-  }
-  IndexSpec_PruneDocIdMetaBatch(ctx, keys, len, sp->specId, lockGil);
+  DocIdMetaPrune prune = {
+      .ctx = ctx,
+      .specId = sp->specId,
+      .lockGil = lockGil,
+      .pauseBetweenBatches = pauseBetweenBatches,
+  };
+  DocTable_VisitBuckets(&sp->docs, 0, SIZE_MAX, IndexSpec_PruneDocIdMetaVisit, &prune);
+  IndexSpec_PruneDocIdMetaBatch(ctx, prune.keys, prune.len, sp->specId, lockGil);
 }
 
 void IndexSpec_PruneDocIdMetaOnDrop(RedisModuleCtx *ctx, IndexSpec *sp) {
@@ -3433,15 +3445,15 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
   size_t num_records = isDisk ? SearchDisk_GetNumRecords(sp->diskSpec) : sp->stats.numRecords;
   size_t inverted_size = isDisk ? SearchDisk_GetInvertedIndexTotalMemory(sp->diskSpec) :
     sp->stats.invertedSize;
-  size_t doc_table_size = isDisk ? SearchDisk_GetDocTableTotalMemory(sp->diskSpec) :
-    sp->docs.memsize;
+  size_t doc_table_size =
+      isDisk ? SearchDisk_GetDocTableTotalMemory(sp->diskSpec) : DocTable_MemoryUsage(&sp->docs);
   if (!isDisk && !skip_unsafe_ops) {
     // A crash can interrupt a change to the deleted set; inspecting it would reenter Rust.
     doc_table_size += DocTable_DeletedDocsMemoryUsage(&sp->docs);
   }
 
   RedisModule_InfoBeginDictField(ctx, "index_properties");
-  RedisModule_InfoAddFieldULongLong(ctx, "max_doc_id", sp->docs.maxDocId);
+  RedisModule_InfoAddFieldULongLong(ctx, "max_doc_id", DocTable_GetMaxDocId(&sp->docs));
   RedisModule_InfoAddFieldLongLong(ctx, "num_terms", sp->stats.scoring.numTerms);
   RedisModule_InfoAddFieldLongLong(ctx, "num_records", num_records);
   RedisModule_InfoEndDictField(ctx);
@@ -3454,7 +3466,8 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
   }
   RedisModule_InfoAddFieldDouble(ctx, "offset_vectors_size", sp->stats.offsetVecsSize / (float)0x100000);
   RedisModule_InfoAddFieldDouble(ctx, "doc_table_size", doc_table_size / (float)0x100000);
-  RedisModule_InfoAddFieldDouble(ctx, "sortable_values_size", sp->docs.sortablesSize / (float)0x100000);
+  RedisModule_InfoAddFieldDouble(ctx, "sortable_values_size",
+                                 DocTable_SortablesMemoryUsage(&sp->docs) / (float)0x100000);
   if (!skip_unsafe_ops) {
     // A crash can interrupt a map mutation; inspecting its allocation would reenter Rust.
     RedisModule_InfoAddFieldDouble(ctx, "key_table_size", DocTable_KeyMapMemoryUsage(&sp->docs) / (float)0x100000);

@@ -1378,7 +1378,7 @@ TEST_F(RdbMockTest, testDocTableLegacyRdbLoadOverflow) {
     // Test that DocTable_LegacyRdbLoad correctly handles allocation overflow
     // when maxDocId > maxSize and the allocation would overflow.
     //
-    // The overflow check is: t->cap * sizeof(DMDChain) > SIZE_MAX
+    // The loader rejects a bucket array that cannot be allocated.
     // We craft RDB data with a maxSize that would cause this overflow.
 
     RedisModuleIO *io = RMCK_CreateRdbIO();
@@ -1397,7 +1397,7 @@ TEST_F(RdbMockTest, testDocTableLegacyRdbLoadOverflow) {
     // Craft RDB data that will trigger the overflow check:
     // - size: 2 (at least 1 document to load)
     // - maxDocId: SIZE_MAX (very large, will be > maxSize)
-    // - maxSize: (SIZE_MAX / sizeof(DMDChain)) + 1 (will cause overflow in allocation)
+    // - maxSize: (SIZE_MAX / sizeof(void *)) + 1 (will cause overflow in allocation)
     //
     // RDB format for legacy DocTable (encver >= INDEX_MIN_COMPACTED_DOCTABLE_VERSION):
     //   1. size (uint64)
@@ -1407,9 +1407,8 @@ TEST_F(RdbMockTest, testDocTableLegacyRdbLoadOverflow) {
 
     uint64_t size = 2;
     uint64_t maxDocId = SIZE_MAX;
-    // Calculate a maxSize that will cause overflow: cap * sizeof(DMDChain) > SIZE_MAX
-    // sizeof(DMDChain) is typically 8 bytes (pointer to DLLIST2)
-    uint64_t maxSize = (SIZE_MAX / sizeof(DMDChain)) + 1;
+    // Calculate a maxSize that will cause overflow: maxSize * sizeof(void *) > SIZE_MAX
+    uint64_t maxSize = (SIZE_MAX / sizeof(void *)) + 1;
 
     RMCK_SaveUnsigned(io, size);
     RMCK_SaveUnsigned(io, maxDocId);
@@ -1434,10 +1433,9 @@ TEST_F(RdbMockTest, testDocTableLegacyRdbLoadOverflow) {
     EXPECT_TRUE(stderr_output.find("DocTable_LegacyRdbLoad: allocation overflow") != std::string::npos)
         << "Expected overflow error message, got: " << stderr_output;
 
-    // Verify the DocTable is in a safe state after failure
-    // buckets should be NULL and cap should be 0
-    EXPECT_TRUE(t.buckets == nullptr) << "buckets should be NULL after overflow error";
-    EXPECT_EQ(0, t.cap) << "cap should be 0 after overflow error";
+    // Verify the DocTable is in a safe state after failure: still empty and unresized
+    EXPECT_EQ(0, DocTable_Size(&t)) << "table should stay empty after overflow error";
+    EXPECT_EQ(16, DocTable_Capacity(&t)) << "capacity should be unchanged after overflow error";
 }
 
 // Returns the index of the (single) vector field in `spec`, or -1 if not found.
@@ -1979,8 +1977,8 @@ TEST_F(RdbMockTest, testLegacyDocTableRejectsZeroCapacity) {
       RedisModule_LoadFloat = originalLoadFloat;
       EXPECT_EQ(result, empty ? REDISMODULE_OK : REDISMODULE_ERR);
       EXPECT_EQ(io->read_pos, headerEnd);
-      EXPECT_EQ(table.cap, 4);
-      EXPECT_EQ(table.buckets[0].root, nullptr);
+      EXPECT_EQ(DocTable_Capacity(&table), 4);
+      EXPECT_EQ(DocTable_Size(&table), 0);
       DocTable_Free(&table);
       RMCK_FreeRdbIO(io);
     }
@@ -2009,7 +2007,7 @@ TEST_F(RdbMockTest, testLegacyDocTableReservesPayloadSlot) {
   int result = DocTable_LegacyRdbLoad(&table, io, INDEX_MIN_COMPACTED_DOCTABLE_VERSION);
   RedisModule_LoadFloat = originalLoadFloat;
   EXPECT_EQ(result, REDISMODULE_OK);
-  ASSERT_EQ(table.keyMap, nullptr);
+  ASSERT_FALSE(DocTable_KeyMapReady(&table));
   ASSERT_TRUE(DocTable_StartKeyMap(&table));
   ASSERT_TRUE(DocTable_BuildKeyMapBatch(&table, &iter, SIZE_MAX));
   EXPECT_EQ(DocTable_GetIdByKey(&table, "doc", 3), 1);
@@ -2021,49 +2019,15 @@ TEST_F(RdbMockTest, testLegacyDocTableReservesPayloadSlot) {
     EXPECT_FALSE(hasPayload(dmd->flags));
     // The cluster slot of "doc", rebuilt from the key since the legacy format does not store it.
     EXPECT_EQ(dmd->slot, 122);
-    const size_t loadedSize = table.memsize;
+    const size_t loadedSize = DocTable_MemoryUsage(&table);
     EXPECT_EQ(DocTable_SetPayload(&table, dmd, "first", 5), 1);
-    EXPECT_EQ(table.memsize, loadedSize + sizeof(RSPayload) + 5);
+    EXPECT_EQ(DocTable_MemoryUsage(&table), loadedSize + sizeof(RSPayload) + 5);
     DocTable_ClearPayload(&table, dmd);
-    EXPECT_EQ(table.memsize, loadedSize);
+    EXPECT_EQ(DocTable_MemoryUsage(&table), loadedSize);
     EXPECT_TRUE(dmd->flags & Document_HasPayloadSlot);
     DMD_Return(dmd);
   }
   DocTable_Free(&table);
-  RMCK_FreeRdbIO(io);
-}
-
-TEST_F(RdbMockTest, testSortingVectorRdbLoadRejectsEmptyString) {
-  RedisModuleIO *io = RMCK_CreateRdbIO();
-  ASSERT_NE(io, nullptr);
-  RMCK_SaveUnsigned(io, 2);
-  RMCK_SaveUnsigned(io, RSValueType_String);
-  RMCK_SaveStringBuffer(io, "", 0);
-  RMCK_SaveUnsigned(io, RSValueType_String);
-  RMCK_SaveStringBuffer(io, "abc", 4);
-  io->read_pos = 0;
-
-  RSSortingVector vec = RSSortingVector_LegacyRdbLoad(io);
-  ASSERT_EQ(RSSortingVector_Length(&vec), 2);
-  EXPECT_TRUE(RSValue_IsNull(RSSortingVector_Get(&vec, 0)));
-  // The empty element must not desynchronize the elements that follow it.
-  EXPECT_STREQ(RSValue_StringPtrLen(RSSortingVector_Get(&vec, 1), nullptr), "abc");
-  EXPECT_EQ(io->read_pos, io->buffer.size());
-  RSSortingVector_ClearAndDeAlloc(&vec);
-  RMCK_FreeRdbIO(io);
-}
-
-TEST_F(RdbMockTest, testSortingVectorRdbLoadTruncatedString) {
-  RedisModuleIO *io = RMCK_CreateRdbIO();
-  ASSERT_NE(io, nullptr);
-  RMCK_SaveUnsigned(io, 1);
-  RMCK_SaveUnsigned(io, RSValueType_String);
-  io->read_pos = 0;
-
-  RSSortingVector vec = RSSortingVector_LegacyRdbLoad(io);
-  EXPECT_EQ(RSSortingVector_Length(&vec), 0);
-  EXPECT_EQ(RMCK_IsIOError(io), 1);
-  RSSortingVector_ClearAndDeAlloc(&vec);
   RMCK_FreeRdbIO(io);
 }
 

@@ -152,6 +152,7 @@ cndict_loader = { path = "./cndict_loader" }
 document = { path = "./document" }
 dict = { path = "./c_wrappers/dict" }
 doc_table = { path = "./doc_table" }
+doc_table_ffi = { path = "./c_entrypoint/doc_table_ffi" }
 document_metadata = { path = "./c_wrappers/document_metadata" }
 fat_array = { path = "./c_wrappers/fat_array" }
 deleted_docs = { path = "./deleted_docs" }

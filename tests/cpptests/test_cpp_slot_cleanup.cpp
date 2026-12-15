@@ -106,9 +106,28 @@ class SlotCleanupTest : public ::testing::Test {
     return exists;
   }
 
+  // Every pending deletion here covers SLOT_A, and ID 0 is within every cutoff.
   bool hasPending() {
     IndexSpec_LockRead(spec);
-    bool pending = DocTable_HasPendingDeletions(&spec->docs);
+    RSDocumentMetadata probe = {};
+    probe.slot = SLOT_A;
+    bool pending = DocTable_IsDocPendingDeletion(&spec->docs, &probe);
+    IndexSpec_Unlock(spec);
+    return pending;
+  }
+
+  // Hides SLOT_A up to `cutoff`. Disk documents never enter the RAM table, so placeholder
+  // records raise its greatest assigned ID to the cutoff first.
+  PendingSlotDeletion *addPendingUpTo(t_docId cutoff) {
+    IndexSpec_LockWrite(spec);
+    while (DocTable_GetMaxDocId(&spec->docs) < cutoff) {
+      RSDocumentMetadata *dmd = DocTable_Put(&spec->docs, "{a}", 3, 1.0, Document_DefaultFlags,
+                                             nullptr, 0, DocumentType_Hash);
+      const t_docId id = dmd->id;
+      DMD_Return(dmd);
+      DMD_Return(DocTable_DeleteById(&spec->docs, id));
+    }
+    PendingSlotDeletion *pending = DocTable_AddPendingDeletion(&spec->docs, slotA);
     IndexSpec_Unlock(spec);
     return pending;
   }
@@ -299,24 +318,6 @@ TEST_F(SlotCleanupTest, SpecDroppedWithCleanupQueuedIsSafe) {
   CleanPool_Wait();
 }
 
-TEST_F(SlotCleanupTest, ExplicitCutoffDoesNotUseRamDocTableMaxId) {
-  IndexSpec_LockWrite(spec);
-  EXPECT_EQ(spec->docs.maxDocId, 0);
-  PendingSlotDeletion *first = DocTable_AddPendingDeletionWithCutoff(&spec->docs, slotA, 10);
-  PendingSlotDeletion *second = DocTable_AddPendingDeletionWithCutoff(&spec->docs, slotA, 20);
-  EXPECT_TRUE(DocTable_IsDocPendingDeletionForSlot(&spec->docs, 10, SLOT_A));
-  EXPECT_TRUE(DocTable_IsDocPendingDeletionForSlot(&spec->docs, 20, SLOT_A));
-  EXPECT_FALSE(DocTable_IsDocPendingDeletionForSlot(&spec->docs, 21, SLOT_A));
-  EXPECT_FALSE(DocTable_IsDocPendingDeletionForSlot(&spec->docs, 10, SLOT_A - 1));
-
-  DocTable_RemovePendingDeletion(&spec->docs, second);
-  EXPECT_TRUE(DocTable_IsDocPendingDeletionForSlot(&spec->docs, 10, SLOT_A));
-  EXPECT_FALSE(DocTable_IsDocPendingDeletionForSlot(&spec->docs, 11, SLOT_A));
-  DocTable_RemovePendingDeletion(&spec->docs, first);
-  EXPECT_FALSE(DocTable_IsDocPendingDeletionForSlot(&spec->docs, 10, SLOT_A));
-  IndexSpec_Unlock(spec);
-}
-
 namespace {
 
 std::function<void(IndexSpec *, t_docId)> onDiskMetadataRead;
@@ -419,9 +420,7 @@ class DiskSlotVisibilityTest : public SlotCleanupTest {
 }  // namespace
 
 TEST_F(DiskSlotVisibilityTest, BackendDeletionDoesNotReclassifySyncCandidates) {
-  IndexSpec_LockWrite(spec);
-  PendingSlotDeletion *pending = DocTable_AddPendingDeletionWithCutoff(&spec->docs, slotA, 3);
-  IndexSpec_Unlock(spec);
+  PendingSlotDeletion *pending = addPendingUpTo(3);
 
   metadataFailures = {{1, DISK_READ_DELETED}, {3, DISK_READ_DELETED}};
   std::pair<uint64_t, uint64_t> counts;
@@ -434,9 +433,7 @@ TEST_F(DiskSlotVisibilityTest, BackendDeletionDoesNotReclassifySyncCandidates) {
 }
 
 TEST_F(DiskSlotVisibilityTest, MetadataReadBeforeFinalBatchRemainsHiddenAfterFilterRemoval) {
-  IndexSpec_LockWrite(spec);
-  PendingSlotDeletion *pending = DocTable_AddPendingDeletionWithCutoff(&spec->docs, slotA, 1);
-  IndexSpec_Unlock(spec);
+  PendingSlotDeletion *pending = addPendingUpTo(1);
   onDiskMetadataRead = [pending](IndexSpec *spec, t_docId id) {
     if (id != 1) return;
     IndexSpec_LockWrite(spec);
@@ -677,10 +674,7 @@ class DiskSlotAsyncVisibilityTest : public DiskSlotVisibilityTest {
   }
 
   PendingSlotDeletion *registerTrim() {
-    IndexSpec_LockWrite(spec);
-    auto *pending = DocTable_AddPendingDeletionWithCutoff(&spec->docs, slotA, 3);
-    IndexSpec_Unlock(spec);
-    return pending;
+    return addPendingUpTo(3);
   }
 
   void expectDecodedBeforeTrim() {

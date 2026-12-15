@@ -326,9 +326,14 @@ fn yield_requests_is_empty_before_any_are_reserved() {
 #[test]
 fn doc_table_returns_inner_ref() {
     let mut mock = MockQueryEvalCtx::new();
+    mock.set_max_doc_id(7);
     let ctx = unsafe { QueryEvalContext::new(mock.as_non_null()) };
-    let dt = ctx.doc_table();
-    assert!(std::ptr::eq(dt, mock.doc_table_ptr()));
+    let dt = ctx.doc_table().expect("the mock owns a table");
+    // SAFETY: the mock owns this live handle and nothing changes it during the test.
+    let expected = unsafe { doc_table_ffi::DocTable::from_ffi(&*mock.doc_table_ptr()) }.table();
+    assert!(std::ptr::eq(dt, expected.expect("the mock owns a table")));
+    // Without a disk index, the greatest ID comes from the RAM table.
+    assert_eq!(ctx.max_doc_id(), 7);
 }
 
 #[test]

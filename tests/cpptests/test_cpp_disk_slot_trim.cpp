@@ -6,6 +6,7 @@
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+#include <string>
 #include "gtest/gtest.h"
 #include "common.h"
 #include "gc/disk_gc.h"
@@ -352,6 +353,14 @@ class DiskSlotTrimTest : public ::testing::Test {
     return collector()->logicallyDeleted.load() +
            __atomic_load_n(&spec->stats.gcDeferredDeletes, __ATOMIC_RELAXED);
   }
+  // Whether the RAM table registered any deletion covering `slot`: ID 0 is within every cutoff.
+  bool ramPending(uint16_t slot) { return ramPendingIn(spec, slot); }
+  static bool ramPendingIn(IndexSpec *spec, uint16_t slot) {
+    RSDocumentMetadata probe = {};
+    probe.slot = slot;
+    return DocTable_IsDocPendingDeletion(&spec->docs, &probe);
+  }
+
   bool pendingTrim(t_docId id = 1, uint16_t slot = 7) {
     struct Lookup {
       t_docId id;
@@ -359,7 +368,7 @@ class DiskSlotTrimTest : public ::testing::Test {
       bool covered = false;
     } lookup{id, slot};
     IndexSpec_LockWrite(spec);
-    EXPECT_EQ(spec->docs.pendingSlotDeletions, nullptr);
+    EXPECT_FALSE(ramPending(slot));
     SearchDisk_ForEachPendingSlotTrim(
         spec->diskSpec,
         [](void *ctx, const SearchDiskSlotRange *ranges, size_t count, t_docId cutoff) {
@@ -1039,14 +1048,20 @@ TEST_F(DiskSlotTrimTest, BackendCloseStopsRegistrationBeforeDestroyingContext) {
   EXPECT_NE(spec->diskSpec, nullptr);
   EXPECT_EQ(IndexSpec_RegisterDiskSlotTrim(ref, &range, 1), nullptr);
   EXPECT_EQ(state.registrations, 0u);
-  EXPECT_EQ(spec->docs.pendingSlotDeletions, nullptr);
+  EXPECT_FALSE(ramPending(range.start));
 }
 
 TEST_F(DiskSlotTrimTest, RestoredTrimEnumerationPreservesRangesAndOriginalCutoff) {
   state.logicalPending = true;
   state.ranges = {{7, 9}, {12, 14}};
   state.maxDocId = 17;
-  spec->docs.maxDocId = 99;
+  // Give the RAM table a different maximum ID, which the restored cutoff must not use.
+  for (int i = 0; i < 99; ++i) {
+    const std::string key = "ram" + std::to_string(i);
+    DMD_Return(DocTable_Put(&spec->docs, key.data(), key.size(), 1.0, Document_DefaultFlags,
+                            nullptr, 0, DocumentType_Hash));
+  }
+  ASSERT_EQ(DocTable_GetMaxDocId(&spec->docs), 99u);
   struct RestoreContext {
     IndexSpec *spec;
     size_t calls = 0;
@@ -1064,7 +1079,8 @@ TEST_F(DiskSlotTrimTest, RestoredTrimEnumerationPreservesRangesAndOriginalCutoff
         EXPECT_EQ(ranges[1].start, 12);
         EXPECT_EQ(ranges[1].end, 14);
         EXPECT_EQ(cutoff, 17u);
-        EXPECT_EQ(restore.spec->docs.pendingSlotDeletions, nullptr);
+        EXPECT_FALSE(ramPendingIn(restore.spec, 7));
+        EXPECT_FALSE(ramPendingIn(restore.spec, 12));
       },
       &restore);
   IndexSpec_Unlock(spec);

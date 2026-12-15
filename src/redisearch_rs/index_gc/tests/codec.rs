@@ -63,6 +63,8 @@ fn chunks(mut wire: &[u8]) -> (Vec<(usize, bool)>, &[u8]) {
 }
 
 #[test]
+// Decoding several 64 KiB chunks takes about ten seconds under Miri; the codec is safe Rust.
+#[cfg_attr(miri, ignore = "decoding several 64 KiB chunks is too slow under Miri")]
 fn large_messages_use_bounded_chunks_and_preserve_the_next_message() {
     let payload = vec![42; 128 * 1024 + 7];
     let mut bytes = PartialIo(Vec::new());

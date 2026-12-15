@@ -236,7 +236,7 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
       *dmd = it->current->dmd;
       // Borrowed before a slot deletion may have been registered (e.g. held in the optimizer heap
       // across cursor reads), so DocTable_Borrow's check did not cover it.
-      if (DocTable_HasPendingDeletions(docs) && DocTable_IsDocPendingDeletion(docs, *dmd)) {
+      if (DocTable_IsDocPendingDeletion(docs, *dmd)) {
         recordCandidate(self, true, isProfiled);
         DMD_Return(*dmd);
         return false;
@@ -249,7 +249,11 @@ static inline __attribute__((always_inline)) bool getDocumentMetadata(
       // overlaps the cache misses of consecutive rows, which otherwise stall the scan one after
       // another.
       if (prefetchDmd) {
-        DocTable_Prefetch(docs, it->lastDocId + WILDCARD_DMD_PREFETCH_DISTANCE);
+        const RSDocumentMetadata *head =
+            DocTable_GetBucketHead(docs, it->lastDocId + WILDCARD_DMD_PREFETCH_DISTANCE);
+        if (head) {
+          __builtin_prefetch(head);
+        }
       }
       *dmd = DocTable_Borrow(docs, it->lastDocId);
     }
@@ -713,7 +717,7 @@ ResultProcessor *RPQueryIterator_New(QueryIterator *root,
   // Other iterators skip ids, so the ids just ahead are not their next rows. Decided once: a
   // cursor keeps the choice while the table grows or shrinks between reads.
   ret->prefetchDmd = denseAscendingScan && !sctx->spec->diskSpec &&
-                     sctx->spec->docs.size * sizeof(RSDocumentMetadata) >
+                     (DocTable_Size(&sctx->spec->docs) + 1) * sizeof(RSDocumentMetadata) >
                          WILDCARD_DMD_PREFETCH_MIN_BYTES;
   ret->base.Free = rpQueryItFree;
   ret->sctx = sctx;

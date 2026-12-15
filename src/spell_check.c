@@ -294,7 +294,7 @@ static bool SpellCheck_ReplyTermCandidates(SpellCheckCtx *scCtx, char *term, siz
   }
 
   SpellCheck_SendReplyOnTerm(reply, term, len, s,
-                             (!scCtx->fullScoreInfo) ? scCtx->sctx->spec->docs.size - 1 : 0);
+                             (!scCtx->fullScoreInfo) ? DocTable_Size(&scCtx->sctx->spec->docs) : 0);
 
   SpellCheckCandidates_Free(s);
 
@@ -366,7 +366,7 @@ static void SpellCheck_Reply_resp2(SpellCheckCtx *scCtx, QueryAST *q, RedisModul
 
     if (scCtx->fullScoreInfo) {
       // sending the total number of docs for the ability to calculate score on cluster
-      RedisModule_Reply_LongLong(reply, scCtx->sctx->spec->docs.size - 1);
+      RedisModule_Reply_LongLong(reply, DocTable_Size(&scCtx->sctx->spec->docs));
     }
 
     scCtx->reply = reply; // this is stack-allocated, should be reset immediately after use
@@ -381,7 +381,7 @@ static void SpellCheck_Reply_resp3(SpellCheckCtx *scCtx, QueryAST *q, RedisModul
 
     if (scCtx->fullScoreInfo) {
       // sending the total number of docs for the ability to calculate score on cluster
-      RedisModule_ReplyKV_LongLong(reply, "total_docs", scCtx->sctx->spec->docs.size - 1);
+      RedisModule_ReplyKV_LongLong(reply, "total_docs", DocTable_Size(&scCtx->sctx->spec->docs));
     }
 
     RedisModule_ReplyKV_Map(reply, "results"); // >results

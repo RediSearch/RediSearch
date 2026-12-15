@@ -13,10 +13,12 @@
 
 use std::ptr::NonNull;
 
+use doc_table_ffi::DocTable;
 use ffi::{IndexFlags_Index_WideSchema, RedisSearchCtx};
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use index_result::RSIndexResult;
 use rqe_core::RS_INVALID_FIELD_INDEX;
+use ttl_table::TimeToLiveTable;
 
 /// Trait for checking if a document has expired.
 ///
@@ -85,6 +87,7 @@ impl FieldExpirationChecker {
     /// 1. `sctx` is a valid pointer to a [`RedisSearchCtx`].
     /// 2. `sctx.spec` is a valid pointer to an [`IndexSpec`](ffi::IndexSpec).
     /// 3. Both pointers remain valid for the lifetime of this checker.
+    /// 4. The spec read lock is held whenever the checker is used.
     pub const unsafe fn new(
         sctx: NonNull<RedisSearchCtx>,
         filter_ctx: FieldFilterContext,
@@ -99,18 +102,28 @@ impl FieldExpirationChecker {
     }
 }
 
-impl ExpirationChecker for FieldExpirationChecker {
-    fn has_expiration(&self) -> bool {
+impl FieldExpirationChecker {
+    /// The spec's field-level TTL table, if any document currently has one.
+    fn field_ttls(&self) -> Option<&TimeToLiveTable> {
         // SAFETY: Guaranteed by the safety contract of `new`.
         let sctx = unsafe { self.sctx.as_ref() };
         // SAFETY: Guaranteed by the safety contract of `new`.
         let spec = unsafe { &(*sctx.spec) };
+        // SAFETY: (1) A valid spec's table handle is zeroed or live, and (2) the
+        // read lock is held (`new`'s condition 4).
+        unsafe { DocTable::from_ffi(&spec.docs) }
+            .table()?
+            .field_ttls()
+    }
+}
 
+impl ExpirationChecker for FieldExpirationChecker {
+    fn has_expiration(&self) -> bool {
         // The TTL table holds field-level (HEXPIRE) entries only and is
-        // destroyed once the last one leaves the index, so a NULL `ttl`
-        // pointer is a sufficient and tight gate by itself: it means no doc
-        // in this spec currently has a field-level expiration.
-        if spec.docs.ttl.is_null() {
+        // destroyed once the last one leaves the index, so its absence is a
+        // sufficient and tight gate by itself: it means no doc in this spec
+        // currently has a field-level expiration.
+        if self.field_ttls().is_none() {
             return false;
         }
 
@@ -129,26 +142,18 @@ impl ExpirationChecker for FieldExpirationChecker {
         // SAFETY: Guaranteed by the safety contract of `new`.
         let spec = unsafe { &(*sctx.spec) };
 
-        // The TTL table may transition from non-NULL to NULL mid-query when the
-        // last HFE doc is removed via `DocTable_DeleteById` (with the spec lock briefly
+        // The TTL table may disappear mid-query when the last HFE doc is
+        // removed via `DocTable_DeleteById` (with the spec lock briefly
         // released around an iterator yield). The InvIndIterator caches its
         // `read_impl`/`skip_to_impl` function pointers at construction based on
         // `has_expiration()` and does not refresh them on resume, so we
-        // can be entered here with a now-NULL `ttl`. Mirror the C-side guard in
-        // `DocTable_CheckFieldExpirationPredicate` and treat that as "not
-        // expired" — passing NULL into the FFI verifier would deref it.
-        if spec.docs.ttl.is_null() {
+        // can be entered here without a table. Treat that as "not expired".
+        let Some(ttl) = self.field_ttls() else {
             return false;
-        }
+        };
 
         let current_time = &sctx.currentTime;
         let doc_id = result.doc_id;
-
-        let ttl = spec.docs.ttl as *const ttl_table::TimeToLiveTable;
-        // SAFETY:
-        // - The safety contract of `new` guarantees that the ttl pointer is valid.
-        // - We just allocated `current_time` on the stack so its pointer is valid.
-        let ttl = unsafe { &*ttl };
 
         match self.filter_ctx.field {
             FieldMaskOrIndex::Index(index) => !ttl.field_satisfies_predicate(

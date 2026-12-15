@@ -214,7 +214,7 @@ TEST_F(InfoSectionsTest, CrashReportOmitsKeyMapMemory) {
   spec->diskSpec = nullptr;
   isFlex = false;
   ASSERT_TRUE(DocTable_StartKeyMap(&spec->docs));
-  ASSERT_NE(spec->docs.keyMap, nullptr);
+  ASSERT_NE(DocTable_KeyMapMemoryUsage(&spec->docs), 0u);
   InfoCapture info;
   IndexSpec_AddToInfo(reinterpret_cast<RedisModuleInfoCtx *>(&info), spec, false, true, false);
   EXPECT_EQ(info.fields.count("key_table_size"), 0u);
@@ -225,7 +225,7 @@ TEST_F(InfoSectionsTest, NormalIndexInfoIncludesKeyMapMemory) {
   spec->diskSpec = nullptr;
   isFlex = false;
   ASSERT_TRUE(DocTable_StartKeyMap(&spec->docs));
-  ASSERT_NE(spec->docs.keyMap, nullptr);
+  ASSERT_NE(DocTable_KeyMapMemoryUsage(&spec->docs), 0u);
   InfoCapture info;
   IndexSpec_LockRead(spec);
   IndexSpec_AddToInfo(reinterpret_cast<RedisModuleInfoCtx *>(&info), spec, false, false, false);

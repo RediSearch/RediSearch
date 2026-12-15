@@ -11,6 +11,7 @@
 #include "redismock/redismock.h"
 
 #include "config.h"
+#include "field.h"
 #include "geometry/geometry_api.h"
 #include "iterators/iterator_api.h"
 #include "query_memory.h"

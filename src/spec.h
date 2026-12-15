@@ -33,6 +33,14 @@
 #include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
+// Initial number of slots in a spec's document table
+#define INITIAL_DOC_TABLE_SIZE 1000
+
+/* Creates a spec's document table; only the THREAD GC prunes deletions. */
+#define DocTable_New(cap)                          \
+  NewDocTable(cap, RSGlobalConfig.maxDocTableSize, \
+              RSGlobalConfig.gcConfigParams.gcPolicy == GCPolicy_Thread)
+
 typedef struct QueryError QueryError;
 
 #ifdef __cplusplus

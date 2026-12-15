@@ -24,22 +24,12 @@ extern "C" {
  *
  * # Safety
  *
- * 1. `docs` came from [`DeletedDocs_New`] and is not freed, and nothing changes
+ * 1. `docs` is a live set, such as one returned by `DocTable_DeletedDocs`, and nothing changes
  *    it during the call.
  * 2. `cb` is a non-null function that may be called with `ctx` any number of
  *    times during the call.
  */
 void DeletedDocs_ForEach(const struct DeletedDocs *docs, void (*cb)(void *ctx, t_docId id), void *ctx);
-
-/**
- * Free a set made by [`DeletedDocs_New`]. A null `docs` is a no-op.
- *
- * # Safety
- *
- * 1. `docs` is null, or came from [`DeletedDocs_New`] and has not been freed.
- * 2. No other reference to the set is live, and it is not used after this call.
- */
-void DeletedDocs_Free(struct DeletedDocs *docs);
 
 /**
  * How many IDs the set holds.
@@ -60,16 +50,11 @@ uint64_t DeletedDocs_Len(const struct DeletedDocs *docs);
 size_t DeletedDocs_MemoryUsage(const struct DeletedDocs *docs);
 
 /**
- * A new, empty set. Free with [`DeletedDocs_Free`].
- */
-struct DeletedDocs *DeletedDocs_New(void);
-
-/**
  * Record `id` as deleted. Called under the spec write lock.
  *
  * # Safety
  *
- * 1. `docs` came from [`DeletedDocs_New`] and has not been freed.
+ * 1. `docs` is a live set, such as one returned by `DocTable_DeletedDocs`.
  * 2. No other reference to the set is live for the duration of the call.
  */
 void DeletedDocs_Record(struct DeletedDocs *docs, t_docId id);

@@ -1,0 +1,40 @@
+[package]
+name = "doc_table_ffi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[lints]
+workspace = true
+
+[features]
+unittest = []
+test_utils = ["dep:rdb_io"]
+
+[build-dependencies]
+build_utils.workspace = true
+
+[dependencies]
+cheadergen.workspace = true
+deleted_docs.workspace = true
+doc_table.workspace = true
+document.workspace = true
+document_metadata.workspace = true
+ffi.workspace = true
+rdb_io = { workspace = true, optional = true }
+redis-module.workspace = true
+rqe_core.workspace = true
+slots_tracker.workspace = true
+sorting_vector.workspace = true
+ttl_table.workspace = true
+ttl_table_ffi = { path = "../ttl_table_ffi" }
+workspace_hack.workspace = true
+
+[dev-dependencies]
+doc_table_ffi = { path = ".", features = ["unittest", "test_utils"] }
+redis_mock.workspace = true
+redisearch_rs = { path = "../redisearch_rs", features = ["mock_allocator"] }

@@ -296,8 +296,8 @@ TEST_F(ReindexSkipTest, scoreAndPayloadChangesPreserveMetadataIdentity) {
   ASSERT_NE(borrowed, nullptr);
   const auto docLen = borrowed->docLen;
   const auto maxTermFreq = borrowed->maxTermFreq;
-  const auto tableSize = spec->docs.size;
-  const auto maxDocId = spec->docs.maxDocId;
+  const auto tableSize = DocTable_Size(&spec->docs);
+  const auto maxDocId = DocTable_GetMaxDocId(&spec->docs);
   DMD_Return(borrowed);
 
   auto expectMetadata = [&](double score, const char *payload) {
@@ -307,8 +307,8 @@ TEST_F(ReindexSkipTest, scoreAndPayloadChangesPreserveMetadataIdentity) {
     EXPECT_FLOAT_EQ(current->score, score);
     EXPECT_EQ(current->docLen, docLen);
     EXPECT_EQ(current->maxTermFreq, maxTermFreq);
-    EXPECT_EQ(spec->docs.size, tableSize);
-    EXPECT_EQ(spec->docs.maxDocId, maxDocId);
+    EXPECT_EQ(DocTable_Size(&spec->docs), tableSize);
+    EXPECT_EQ(DocTable_GetMaxDocId(&spec->docs), maxDocId);
     if (payload) {
       ASSERT_TRUE(hasPayload(current->flags));
       EXPECT_EQ(std::string(current->payload->data, current->payload->len), payload);
@@ -374,8 +374,8 @@ TEST_F(ReindexSkipTest, scoreChangePreservesMetadataIdentity) {
   ASSERT_NE(borrowed, nullptr);
   const auto docLen = borrowed->docLen;
   const auto maxTermFreq = borrowed->maxTermFreq;
-  const auto tableSize = spec->docs.size;
-  const auto maxDocId = spec->docs.maxDocId;
+  const auto tableSize = DocTable_Size(&spec->docs);
+  const auto maxDocId = DocTable_GetMaxDocId(&spec->docs);
   DMD_Return(borrowed);
 
   RMCK::hset(ctx, "doc:1", "__score", "0.5");
@@ -386,8 +386,8 @@ TEST_F(ReindexSkipTest, scoreChangePreservesMetadataIdentity) {
   EXPECT_FLOAT_EQ(current->score, 0.5);
   EXPECT_EQ(current->docLen, docLen);
   EXPECT_EQ(current->maxTermFreq, maxTermFreq);
-  EXPECT_EQ(spec->docs.size, tableSize);
-  EXPECT_EQ(spec->docs.maxDocId, maxDocId);
+  EXPECT_EQ(DocTable_Size(&spec->docs), tableSize);
+  EXPECT_EQ(DocTable_GetMaxDocId(&spec->docs), maxDocId);
   DMD_Return(current);
 }
 

@@ -369,15 +369,15 @@ fn a_tracking_doc_table_records_deleted_documents() {
     for track_deleted in [true, false] {
         // SAFETY: zero is valid for every field this test leaves unset.
         let mut spec = unsafe { mem::zeroed::<ffi::IndexSpec>() };
-        // SAFETY: plain construction of an empty table, freed below.
-        spec.docs = unsafe { ffi::NewDocTable(16, 1000, track_deleted) };
+        // An empty table, freed below.
+        spec.docs = doc_table_ffi::NewDocTable(16, 1000, track_deleted).into_ffi();
         let ids: Vec<u64> = ["a", "b", "c"]
             .iter()
             .map(|key| {
                 // SAFETY: `key` is readable for its length and the table is live.
                 let dmd = unsafe {
-                    ffi::DocTable_Put(
-                        &raw mut spec.docs,
+                    doc_table_ffi::DocTable_Put(
+                        (&raw mut spec.docs).cast(),
                         key.as_ptr().cast(),
                         key.len(),
                         1.0,
@@ -397,7 +397,8 @@ fn a_tracking_doc_table_records_deleted_documents() {
             })
             .collect();
         // SAFETY: the table is live and `ids[1]` is in it.
-        let removed = unsafe { ffi::DocTable_DeleteById(&raw mut spec.docs, ids[1]) };
+        let removed =
+            unsafe { doc_table_ffi::DocTable_DeleteById((&raw mut spec.docs).cast(), ids[1]) };
         assert!(!removed.is_null());
         // SAFETY: (1) the metadata is live; (2) the delete handed the table's reference
         // to the caller.
@@ -409,7 +410,7 @@ fn a_tracking_doc_table_records_deleted_documents() {
             let Some(deleted) = guard.deleted_docs() else {
                 assert!(!track_deleted, "a tracking table owns a set");
                 // SAFETY: created above and freed once.
-                unsafe { ffi::DocTable_Free(&raw mut spec.docs) };
+                unsafe { doc_table_ffi::DocTable_Free((&raw mut spec.docs).cast()) };
                 continue;
             };
             assert!(track_deleted, "a table made without tracking has no set");
@@ -427,6 +428,6 @@ fn a_tracking_doc_table_records_deleted_documents() {
             assert!(deleted.is_empty());
         }
         // SAFETY: created above and freed once; this also frees the set it owns.
-        unsafe { ffi::DocTable_Free(&raw mut spec.docs) };
+        unsafe { doc_table_ffi::DocTable_Free((&raw mut spec.docs).cast()) };
     }
 }

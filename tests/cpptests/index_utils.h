@@ -15,6 +15,7 @@
 #include "inverted_index_ffi.h"
 #include "ttl_table.h"
 #include "llapi_test_helpers.h"
+#include "gtest/gtest.h"
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -58,9 +59,9 @@ public:
     spec.existingDocs = nullptr;
     spec.monitorDocumentExpiration = true; // Only depends on API availability, so always true
     spec.monitorFieldExpiration = true; // Only depends on API availability, so always true
-    spec.docs.maxDocId = maxDocId;
-    spec.docs.size = numDocs ?: maxDocId;
-    spec.stats.scoring.numDocuments = spec.docs.size;
+    const size_t live = numDocs ?: maxDocId;
+    FillDocTable(maxDocId, [live](t_docId docId) { return docId <= live; });
+    spec.stats.scoring.numDocuments = live;
 
     // Initialize RedisSearchCtx
     sctx = {0};
@@ -80,8 +81,10 @@ public:
   MockQueryEvalCtx(std::vector<t_docId> &docs) : MockQueryEvalCtx() {
     std::sort(docs.begin(), docs.end());
     docs.erase(std::unique(docs.begin(), docs.end()), docs.end());
-    spec.docs.maxDocId = docs.empty() ? 0 : docs.back();
-    spec.docs.size = docs.size();
+    DocTable_Free(&spec.docs);
+    FillDocTable(docs.empty() ? 0 : docs.back(), [&docs](t_docId docId) {
+      return std::binary_search(docs.begin(), docs.end(), docId);
+    });
     spec.stats.scoring.numDocuments = docs.size();
     rule.index_all = true; // Enable index_all for wildcard iterator tests
     spec.existingDocs = NewInvertedIndex(Index_DocIdsOnly, &spec.stats.invertedSize);
@@ -96,30 +99,54 @@ public:
     if (spec.existingDocs) {
       InvertedIndex_Free(spec.existingDocs);
     }
-    TimeToLiveTable_Destroy(&spec.docs.ttl);
+    DocTable_Free(&spec.docs);
     array_free(spec.fieldIdToIndex);
   }
 
   void TTL_Add(t_docId docId, t_fieldIndex field, t_expirationTimePoint expiration = {LONG_MAX, LONG_MAX}) {
     VerifyTTLInit();
-    FieldExpirations fe = FieldExpirations_WithCapacity(1);
+    FieldExpirations fe = FieldExpirations_Empty();
     FieldExpiration fe_entry = {field, expiration};
     FieldExpirations_Push(&fe, fe_entry);
-    TimeToLiveTable_Add(spec.docs.ttl, docId, fe);
+    SetFieldExpirations(docId, fe);
   }
   void TTL_Add(t_docId docId, t_fieldMask fieldMask, t_expirationTimePoint expiration = {LONG_MAX, LONG_MAX}) {
     VerifyTTLInit();
-    FieldExpirations fe = FieldExpirations_WithCapacity(__builtin_popcountll(fieldMask));
+    FieldExpirations fe = FieldExpirations_Empty();
     for (t_fieldIndex i = 0; i < sizeof(fieldMask) * 8; ++i) {
       if (fieldMask & (1ULL << i)) {
         FieldExpiration fe_entry = {i, expiration};
         FieldExpirations_Push(&fe, fe_entry);
       }
     }
-    TimeToLiveTable_Add(spec.docs.ttl, docId, fe);
+    SetFieldExpirations(docId, fe);
   }
 
 private:
+  // Assigns IDs 1..maxDocId, then deletes those `keep` rejects, so the table reports the
+  // requested maximum and size.
+  template <typename Keep>
+  void FillDocTable(t_docId maxDocId, Keep keep) {
+    spec.docs = NewDocTable(INITIAL_DOC_TABLE_SIZE, maxDocId ?: 1, false);
+    for (t_docId docId = 1; docId <= maxDocId; ++docId) {
+      const std::string key = "doc" + std::to_string(docId);
+      DMD_Return(DocTable_Put(&spec.docs, key.data(), key.size(), 1.0, Document_DefaultFlags,
+                              nullptr, 0, DocumentType_Hash));
+    }
+    for (t_docId docId = 1; docId <= maxDocId; ++docId) {
+      if (!keep(docId)) {
+        DMD_Return(DocTable_DeleteById(&spec.docs, docId));
+      }
+    }
+  }
+
+  void SetFieldExpirations(t_docId docId, FieldExpirations fe) {
+    const RSDocumentMetadata *dmd = DocTable_Borrow(&spec.docs, docId);
+    ASSERT_NE(dmd, nullptr) << "field expirations need document " << docId;
+    DocTable_UpdateFieldExpiration(&spec.docs, (RSDocumentMetadata *)dmd, fe);
+    DMD_Return(dmd);
+  }
+
   void VerifyTTLInit() {
     if (!spec.fieldIdToIndex) {
       // By default, set a max-length array (128 text fields) with fieldId(i) -> index(i)
@@ -128,6 +155,5 @@ private:
         array_append(spec.fieldIdToIndex, i);
       }
     }
-    TimeToLiveTable_VerifyInit(&spec.docs.ttl, RSGlobalConfig.maxDocTableSize);
   }
 };

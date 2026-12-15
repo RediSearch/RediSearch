@@ -54,6 +54,8 @@ workspace_hack.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 dict.workspace = true
+doc_table.workspace = true
+doc_table_ffi.workspace = true
 document.workspace = true
 ffi.workspace = true
 # `unittest` activates `FieldSpecBuilder` for constructing test specs.
@@ -64,6 +66,7 @@ inverted_index = { workspace = true, features = ["test_utils"] }
 # `test-utils` activates the numeric tree builders used to populate test specs.
 numeric_range_tree = { workspace = true, features = ["test-utils"] }
 proptest = { workspace = true, features = ["std"] }
+rdb_io.workspace = true
 rqe_core = { workspace = true }
 # Self-dependency activates the `unittest` feature so build.rs links the C library.
 index_gc = { path = ".", features = ["unittest"] }

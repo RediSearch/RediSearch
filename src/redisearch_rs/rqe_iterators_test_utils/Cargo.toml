@@ -14,6 +14,8 @@ workspace = true
 
 [dependencies]
 dict.workspace = true
+doc_table.workspace = true
+doc_table_ffi = { workspace = true, features = ["test_utils"] }
 document.workspace = true
 ffi.workspace = true
 field.workspace = true

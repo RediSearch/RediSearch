@@ -21,10 +21,13 @@
 use std::ffi::{CStr, CString, c_void};
 use std::io::{self, Cursor, Read, Write};
 use std::mem::{self, ManuallyDrop};
+use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 
-use deleted_docs::DeletedDocs;
 use dict::{KeysDictType, MissingFieldDictType, OwnedDict};
+use doc_table::RecordFlags;
+use doc_table_ffi::{DocTable, RecordTable};
+use document::DocumentType;
 use field_spec::{FieldSpecBuilder, FieldSpecType, FieldSpecTypes};
 use index_gc::fork::wire::{deserialize, serialize};
 use index_gc::scanners::tags::{
@@ -208,6 +211,9 @@ impl Field {
     }
 }
 
+/// The highest ID a fixture table assigns; the tests index documents only below it.
+const MAX_FIXTURE_ID: DocId = 1024;
+
 /// An `IndexSpec` owning the field array and the tag indexes it points at.
 ///
 /// Documents are absent until [`TestSpec::set_live_docs`] installs their metadata.
@@ -218,8 +224,6 @@ struct TestSpec {
     field_specs: Vec<ffi::FieldSpec>,
     // Owns the C tag indexes the field specs point at.
     tag_indexes: Vec<TestTagIndex>,
-    documents: Vec<ffi::RSDocumentMetadata>,
-    buckets: Vec<ffi::DMDChain>,
     // An empty terms trie and dicts, so a full GC cycle can run over the spec.
     _keys_dict: OwnedDict<KeysDictType>,
     _missing_dict: OwnedDict<MissingFieldDictType>,
@@ -255,47 +259,44 @@ impl TestSpec {
         spec.missing.indexes = missing_dict.as_mut_ptr();
         // SAFETY: `NewTrie` returns a fresh, valid, empty terms trie with no payloads.
         spec.terms = unsafe { ffi::NewTrie(None, ffi::TrieSortMode_Trie_Sort_Lex) };
-        // Every doc this fixture indexes is deleted: the whole ID range is in the set the
-        // thread GC consults instead of the zeroed doc table.
-        spec.docs.deletedDocs = Box::into_raw(Box::new(DeletedDocs::from_ids(1..=1024))).cast();
 
-        TestSpec {
+        let mut test = TestSpec {
             spec,
             field_specs,
             tag_indexes,
-            documents: Vec::new(),
-            buckets: Vec::new(),
             _keys_dict: keys_dict,
             _missing_dict: missing_dict,
-        }
+        };
+        test.set_live_docs([]);
+        test
     }
 
+    /// Installs a table in which only `ids` are live. The thread GC consults the
+    /// deleted set it keeps, which holds every other ID up to [`MAX_FIXTURE_ID`].
     fn set_live_docs(&mut self, ids: impl IntoIterator<Item = DocId>) {
-        self.documents = ids
-            .into_iter()
-            .map(|id| {
-                // SAFETY: zero is valid for the scalar fields and nullable pointers;
-                // DocTable_Exists only reads id, flags and nextInChain.
-                let mut document: ffi::RSDocumentMetadata = unsafe { mem::zeroed() };
-                document.id = id;
-                document
-            })
-            .collect();
-        let max_id = self.documents.iter().map(|d| d.id).max().unwrap_or(0);
-        self.buckets = (0..=max_id)
-            .map(|_| ffi::DMDChain {
-                root: std::ptr::null_mut(),
-            })
-            .collect();
-        for document in &mut self.documents {
-            self.buckets[document.id as usize].root = document;
+        // SAFETY: Tests set the slot hook before creating any record.
+        unsafe {
+            redis_module::raw::RedisModule_ClusterKeySlotC =
+                Some(redis_mock::cluster::RedisModule_ClusterKeySlotC);
         }
-        self.spec.docs.maxDocId = max_id;
-        // Counting the live docs lets the scanners' snapshot take a bitmap of them.
-        self.spec.docs.size = self.documents.len();
-        self.spec.docs.maxSize = max_id + 1;
-        self.spec.docs.cap = self.buckets.len();
-        self.spec.docs.buckets = self.buckets.as_mut_ptr();
+        let live: Vec<DocId> = ids.into_iter().collect();
+        let max_size = NonZeroUsize::new(MAX_FIXTURE_ID as usize).expect("nonzero");
+        // Allocating every bucket up front keeps the table from growing, which logs.
+        let mut table = RecordTable::new(max_size.get(), max_size, true);
+        for _ in 1..=MAX_FIXTURE_ID {
+            table.put(b"key", 1.0, RecordFlags::empty(), None, DocumentType::Hash);
+        }
+        for id in (1..=MAX_FIXTURE_ID).filter(|id| !live.contains(id)) {
+            drop(table.delete(id));
+        }
+        self.free_table();
+        self.spec.docs = DocTable::new(table).into_ffi();
+    }
+
+    fn free_table(&mut self) {
+        // SAFETY: The handle is zeroed or was installed by `set_live_docs`, and nothing else
+        // accesses it.
+        unsafe { doc_table_ffi::DocTable_Free(std::ptr::from_mut(&mut self.spec.docs).cast()) };
     }
 
     fn append(&mut self, id: DocId) {
@@ -430,12 +431,7 @@ impl Drop for TestSpec {
     fn drop(&mut self) {
         // SAFETY: `create` made this trie, and nothing else frees it.
         unsafe { ffi::TrieType_Free(self.spec.terms.cast()) };
-        // SAFETY: `create` boxed this set, and nothing else frees it.
-        unsafe {
-            drop(Box::from_raw(
-                self.spec.docs.deletedDocs.cast::<DeletedDocs>(),
-            ))
-        };
+        self.free_table();
         // Free the `HiddenString` allocated by `NewHiddenString` for each field.
         // `FieldSpecBuilder::new` sets `fieldName == fieldPath` (a single
         // allocation, taking ownership of the name), so free it exactly once per

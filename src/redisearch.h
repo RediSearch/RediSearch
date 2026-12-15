@@ -18,6 +18,9 @@
 #include "document_rs.h"
 #include "util/dllist.h"
 #include "stemmer.h"
+#include "redismodule.h"
+#include "hiredis/sds.h"
+#include "rmutil/rm_assert.h"
 
 typedef struct RSQueryTerm RSQueryTerm;
 typedef struct RawIndexResult_Active RSIndexResult;
@@ -142,6 +145,44 @@ typedef struct RSDocumentMetadata_s {
   RSPayload *payload;
 
 } RSDocumentMetadata;
+
+// Retrieves the pointer and length for the document's key.
+static inline const char *DMD_KeyPtrLen(const RSDocumentMetadata *dmd, size_t *len) {
+  if (len) {
+    *len = sdslen(dmd->keyPtr);
+  }
+  return dmd->keyPtr;
+}
+
+// Convenience function to create a RedisModuleString from the document's key
+static inline RedisModuleString *DMD_CreateKeyString(const RSDocumentMetadata *dmd,
+                                                     RedisModuleCtx *ctx) {
+  return RedisModule_CreateString(ctx, dmd->keyPtr, sdslen(dmd->keyPtr));
+}
+
+/* increasing the ref count of the given dmd */
+/*
+ * This macro is atomic and fits for single writer and multiple readers as it is used only
+ * after we locked the index spec (R/W) and we either have a writer alone or multiple readers.
+ */
+#define DMD_Incref(md)                                                        \
+  ({                                                                          \
+    uint16_t count = __atomic_fetch_add(&md->ref_count, 1, __ATOMIC_RELAXED); \
+    RS_LOG_ASSERT(count < (1 << 16) - 1, "overflow of dmd ref_count");        \
+  })
+
+/* don't use this function directly. Use DMD_Return */
+void DMD_Free(const RSDocumentMetadata *dmd);
+
+// Release publishes completed readers to the metadata writer's acquire uniqueness check;
+// acquire also orders the final free after earlier owners' accesses.
+static inline void DMD_Return(const RSDocumentMetadata *cdmd) {
+  RSDocumentMetadata *dmd = (RSDocumentMetadata *)cdmd;
+  if (dmd && !__atomic_sub_fetch(&dmd->ref_count, 1, __ATOMIC_RELEASE)) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    DMD_Free(dmd);
+  }
+}
 
 /* Forward declaration of the opaque query object */
 struct QueryParseCtx;

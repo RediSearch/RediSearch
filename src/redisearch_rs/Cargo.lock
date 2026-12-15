@@ -645,15 +645,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "doc_key_map_ffi"
-version = "0.0.1"
-dependencies = [
- "doc_table",
- "rqe_core",
- "workspace_hack",
-]
-
-[[package]]
 name = "doc_table"
 version = "0.0.1"
 dependencies = [
@@ -689,10 +680,33 @@ dependencies = [
  "doc_table",
  "document",
  "document_metadata",
- "ffi",
  "redis-module",
  "redis_mock",
  "redisearch_rs",
+ "workspace_hack",
+]
+
+[[package]]
+name = "doc_table_ffi"
+version = "0.0.1"
+dependencies = [
+ "build_utils",
+ "cheadergen",
+ "deleted_docs",
+ "doc_table",
+ "doc_table_ffi",
+ "document",
+ "document_metadata",
+ "ffi",
+ "rdb_io",
+ "redis-module",
+ "redis_mock",
+ "redisearch_rs",
+ "rqe_core",
+ "slots_tracker",
+ "sorting_vector",
+ "ttl_table",
+ "ttl_table_ffi",
  "workspace_hack",
 ]
 
@@ -1254,6 +1268,8 @@ dependencies = [
  "criterion",
  "deleted_docs",
  "dict",
+ "doc_table",
+ "doc_table_ffi",
  "document",
  "ffi",
  "field_spec",
@@ -1269,6 +1285,7 @@ dependencies = [
  "nul_terminated_bytes",
  "numeric_range_tree",
  "proptest",
+ "rdb_io",
  "redis-module",
  "redis_mock",
  "redisearch_rs",
@@ -1321,6 +1338,7 @@ dependencies = [
  "c_trie",
  "deleted_docs",
  "dict",
+ "doc_table_ffi",
  "document",
  "ffi",
  "field_spec",
@@ -1414,6 +1432,7 @@ name = "inverted_index_ffi"
 version = "0.0.1"
 dependencies = [
  "cheadergen",
+ "doc_table_ffi",
  "ffi",
  "index_result",
  "inverted_index",
@@ -1839,6 +1858,7 @@ dependencies = [
  "ffi",
  "field",
  "index_result",
+ "index_spec",
  "inverted_index",
  "itertools 0.15.0",
  "numeric_range_tree",
@@ -2179,6 +2199,7 @@ version = "0.0.1"
 dependencies = [
  "build_utils",
  "c_trie",
+ "doc_table_ffi",
  "ffi",
  "inverted_index",
  "query",
@@ -2223,7 +2244,7 @@ dependencies = [
  "build_utils",
  "c_trie",
  "dict",
- "doc_key_map_ffi",
+ "doc_table_ffi",
  "fat_array",
  "ffi",
  "field",
@@ -2539,7 +2560,7 @@ dependencies = [
  "byte_offsets_ffi",
  "cndict_loader_ffi",
  "deleted_docs_ffi",
- "doc_key_map_ffi",
+ "doc_table_ffi",
  "fnv_ffi",
  "geo_ffi",
  "index_gc_ffi",
@@ -2832,6 +2853,7 @@ dependencies = [
  "build_utils",
  "cheadergen",
  "decorum",
+ "doc_table_ffi",
  "ffi",
  "field",
  "geo",
@@ -2901,6 +2923,8 @@ name = "rqe_iterators_test_utils"
 version = "0.0.1"
 dependencies = [
  "dict",
+ "doc_table",
+ "doc_table_ffi",
  "document",
  "ffi",
  "field",
@@ -2935,7 +2959,7 @@ dependencies = [
  "cndict_loader_ffi",
  "criterion",
  "deleted_docs_ffi",
- "doc_key_map_ffi",
+ "doc_table_ffi",
  "ffi",
  "fnv_ffi",
  "geo_ffi",
@@ -3365,7 +3389,6 @@ dependencies = [
  "ffi",
  "libc",
  "query_error",
- "redis-module",
  "sorting_vector",
  "thin_vec",
  "value",

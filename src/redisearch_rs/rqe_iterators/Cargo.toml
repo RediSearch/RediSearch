@@ -15,6 +15,7 @@ build_utils = { path = "../build_utils" }
 
 [dependencies]
 cheadergen.workspace = true
+doc_table_ffi.workspace = true
 ffi.workspace = true
 rqe_core.workspace = true
 geo.workspace = true

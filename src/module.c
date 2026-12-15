@@ -721,8 +721,12 @@ static void DropIndex_ReplicateDropIfExists(RedisModuleCtx *ctx, RedisModuleStri
   RedisModule_Replicate(ctx, cmd, "sc", indexName, "_FORCEKEEPDOCS");
 }
 
+static void DropIndex_UnlinkDocumentKey(void *ctx, const RSDocumentMetadata *dmd) {
+  Redis_UnlinkKey(ctx, dmd->keyPtr, sdslen(dmd->keyPtr));
+}
+
 static void DropIndex_UnlinkDocumentKeys(RedisModuleCtx *ctx, DocTable *dt) {
-  DOCTABLE_FOREACH(dt, Redis_UnlinkKey(ctx, dmd->keyPtr, sdslen(dmd->keyPtr)));
+  DocTable_VisitBuckets(dt, 0, SIZE_MAX, DropIndex_UnlinkDocumentKey, ctx);
 }
 
 /*

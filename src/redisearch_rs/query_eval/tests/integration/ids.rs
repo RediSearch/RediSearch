@@ -231,13 +231,17 @@ mod ids_doctable {
         let id_b = context.add_document("doc_b");
         // SAFETY: this test has exclusive access to its document table.
         unsafe {
-            let table = (*qctx.as_ptr()).docTable;
-            assert_eq!(
-                ffi::DocTable_StartKeyMap(table),
-                ffi::DocKeyMapActivation_DocKeyMapActivation_NeedsBackfill
-            );
+            let table = (*qctx.as_ptr()).docTable.cast();
+            assert!(matches!(
+                doc_table_ffi::DocTable_StartKeyMap(table),
+                doc_table_ffi::DocKeyMapActivation::NeedsBackfill
+            ));
             let mut iter = std::mem::zeroed();
-            assert!(ffi::DocTable_BuildKeyMapBatch(table, &mut iter, usize::MAX));
+            assert!(doc_table_ffi::DocTable_BuildKeyMapBatch(
+                table,
+                &mut iter,
+                usize::MAX
+            ));
         }
         // SAFETY: context owns the backing fields and outlives evaluation.
         let mut ctx = unsafe { QueryEvalContext::new(qctx) };

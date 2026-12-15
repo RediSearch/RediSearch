@@ -15,7 +15,7 @@ pub mod gc;
 use std::ffi::c_char;
 
 use ffi::{
-    DocTable_Exists, IndexFlags, IndexFlags_Index_DocIdsOnly, IndexFlags_Index_StoreFieldFlags,
+    IndexFlags, IndexFlags_Index_DocIdsOnly, IndexFlags_Index_StoreFieldFlags,
     IndexFlags_Index_StoreFreqs, IndexFlags_Index_StoreNumeric, IndexFlags_Index_StoreTermOffsets,
     IndexFlags_Index_WideSchema, RedisSearchCtx,
 };
@@ -420,7 +420,7 @@ pub unsafe extern "C" fn InvertedIndex_LastId(ii: *const InvertedIndex) -> DocId
 /// - `idx` must be a valid, non NULL, pointer to an `InvertedIndex` instance.
 /// - `cb` must be a valid, non NULL, pointer to an `InvertedIndexGCCallback` instance.
 /// - The `spec` field of the `RedisSearchCtx` must be a valid, non NULL, pointer to an
-///   `IndexSpec` instance.
+///   `IndexSpec` instance, whose document table nothing changes during the scan.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn InvertedIndex_GcDelta_Scan(
     wr: *mut InvertedIndexGCWriter,
@@ -441,10 +441,10 @@ pub unsafe extern "C" fn InvertedIndex_GcDelta_Scan(
     // SAFETY: The caller must ensure the `spec` field of the `RedisSearchCtx` is a valid
     // pointer to an `IndexSpec`
     let spec = unsafe { &*sctx.spec };
-    let doc_table = spec.docs;
-
-    // SAFETY: We know `doc_table` is a valid `DocTable` because it just got it off the spec
-    let doc_exists = |id| unsafe { DocTable_Exists(&doc_table, id) };
+    // SAFETY: The caller must ensure the spec's document table is live and unchanged
+    // during the scan.
+    let doc_table = unsafe { doc_table_ffi::DocTable::from_ffi(&spec.docs) }.table();
+    let doc_exists = |id| doc_table.is_some_and(|table| table.exists(id));
 
     // SAFETY: The caller must ensure `idx` is a valid pointer to an `InvertedIndex`
     let ii = unsafe { &*idx };

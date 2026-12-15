@@ -1020,13 +1020,13 @@ TEST_F(IndexTest, testIndexFlags) {
 
 TEST_F(IndexTest, testDocTablePayloadSlotLifecycle) {
   DocTable dt = NewDocTable(10, 10, false);
-  const size_t emptySize = dt.memsize;
+  const size_t emptySize = DocTable_MemoryUsage(&dt);
   RSDocumentMetadata *dmd =
       DocTable_Put(&dt, "doc", 3, 0.5, Document_HasPayloadSlot, nullptr, 0, DocumentType_Hash);
   const t_docId id = dmd->id;
   const size_t baseSize = emptySize + sizeof(RSDocumentMetadata) + sdsAllocSize(dmd->keyPtr);
-  const size_t tableSize = dt.size;
-  EXPECT_EQ(dt.memsize, baseSize);
+  const size_t tableSize = DocTable_Size(&dt);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), baseSize);
   EXPECT_TRUE(dmd->flags & Document_HasPayloadSlot);
   EXPECT_FALSE(hasPayload(dmd->flags));
   EXPECT_EQ(dmd->payload, nullptr);
@@ -1037,7 +1037,7 @@ TEST_F(IndexTest, testDocTablePayloadSlotLifecycle) {
   const std::vector<std::string> payloads = {std::string("a\0b", 3), "longer payload", "x"};
   for (const auto &payload : payloads) {
     EXPECT_EQ(DocTable_SetPayload(&dt, dmd, payload.data(), payload.size()), 1);
-    EXPECT_EQ(dt.memsize, baseSize + sizeof(RSPayload) + payload.size());
+    EXPECT_EQ(DocTable_MemoryUsage(&dt), baseSize + sizeof(RSPayload) + payload.size());
     EXPECT_TRUE(hasPayload(dmd->flags));
     ASSERT_NE(dmd->payload, nullptr);
     EXPECT_EQ(std::string(dmd->payload->data, dmd->payload->len), payload);
@@ -1045,26 +1045,26 @@ TEST_F(IndexTest, testDocTablePayloadSlotLifecycle) {
   }
 
   DocTable_ClearPayload(&dt, dmd);
-  EXPECT_EQ(dt.memsize, baseSize);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), baseSize);
   EXPECT_FALSE(hasPayload(dmd->flags));
   EXPECT_TRUE(dmd->flags & Document_HasPayloadSlot);
   EXPECT_EQ(dmd->payload, nullptr);
   DocTable_ClearPayload(&dt, dmd);
-  EXPECT_EQ(dt.memsize, baseSize);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), baseSize);
 
   // The low-level setter retains empty payload support; the Hash update path clears it.
   EXPECT_EQ(DocTable_SetPayload(&dt, dmd, "", 0), 1);
   EXPECT_TRUE(hasPayload(dmd->flags));
   EXPECT_EQ(dmd->payload->len, 0u);
-  EXPECT_EQ(dt.memsize, baseSize + sizeof(RSPayload));
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), baseSize + sizeof(RSPayload));
   DocTable_ClearPayload(&dt, dmd);
-  EXPECT_EQ(dt.memsize, baseSize);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), baseSize);
   EXPECT_EQ(DocTable_SetPayload(&dt, dmd, "again", 5), 1);
-  EXPECT_EQ(dt.memsize, baseSize + sizeof(RSPayload) + 5);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), baseSize + sizeof(RSPayload) + 5);
 
   EXPECT_EQ(dmd->id, id);
-  EXPECT_EQ(dt.maxDocId, id);
-  EXPECT_EQ(dt.size, tableSize);
+  EXPECT_EQ(DocTable_GetMaxDocId(&dt), id);
+  EXPECT_EQ(DocTable_Size(&dt), tableSize);
   EXPECT_FLOAT_EQ(dmd->score, 0.5);
   EXPECT_EQ(dmd->docLen, 7u);
   EXPECT_EQ(dmd->maxTermFreq, 3u);
@@ -1076,8 +1076,8 @@ TEST_F(IndexTest, testDocTablePayloadSlotLifecycle) {
   DMD_Return(dmd);
   RSDocumentMetadata *removed = DocTable_DeleteById(&dt, id);
   ASSERT_EQ(removed, borrowed);
-  EXPECT_EQ(dt.memsize, emptySize);
-  EXPECT_EQ(dt.size, tableSize - 1);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), emptySize);
+  EXPECT_EQ(DocTable_Size(&dt), tableSize - 1);
   EXPECT_EQ(DocTable_Borrow(&dt, id), nullptr);
   DMD_Return(removed);
   EXPECT_TRUE(borrowed->flags & Document_Deleted);
@@ -1088,44 +1088,47 @@ TEST_F(IndexTest, testDocTablePayloadSlotLifecycle) {
 
 TEST_F(IndexTest, testDocTableClearedPayloadSlotAccounting) {
   DocTable dt = NewDocTable(10, 10, false);
-  const size_t emptySize = dt.memsize;
+  const size_t emptySize = DocTable_MemoryUsage(&dt);
   RSDocumentMetadata *dmd =
       DocTable_Put(&dt, "doc", 3, 1.0, Document_DefaultFlags, "payload", 7, DocumentType_Hash);
   const t_docId id = dmd->id;
   EXPECT_TRUE(dmd->flags & Document_HasPayloadSlot);
   DocTable_ClearPayload(&dt, dmd);
-  EXPECT_EQ(dt.memsize, emptySize + sizeof(RSDocumentMetadata) + sdsAllocSize(dmd->keyPtr));
+  EXPECT_EQ(DocTable_MemoryUsage(&dt),
+            emptySize + sizeof(RSDocumentMetadata) + sdsAllocSize(dmd->keyPtr));
   DMD_Return(dmd);
   DMD_Return(DocTable_DeleteById(&dt, id));
-  EXPECT_EQ(dt.memsize, emptySize);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), emptySize);
   DocTable_Free(&dt);
 }
 
 TEST_F(IndexTest, testDocTablePayloadWithoutSlotIsRejected) {
   DocTable dt = NewDocTable(10, 10, false);
-  const size_t emptySize = dt.memsize;
+  const size_t emptySize = DocTable_MemoryUsage(&dt);
   RSDocumentMetadata *dmd =
       DocTable_Put(&dt, "doc", 3, 1.0, Document_DefaultFlags, nullptr, 0, DocumentType_Hash);
   const t_docId id = dmd->id;
   const size_t leanSize =
       emptySize + sizeof(RSDocumentMetadata) - sizeof(RSPayload *) + sdsAllocSize(dmd->keyPtr);
-  EXPECT_EQ(dt.memsize, leanSize);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), leanSize);
   EXPECT_EQ(DocTable_SetPayload(&dt, dmd, "payload", 7), 0);
   DocTable_ClearPayload(&dt, dmd);
-  EXPECT_EQ(dt.memsize, leanSize);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), leanSize);
   EXPECT_FALSE(hasPayload(dmd->flags));
   EXPECT_FALSE(dmd->flags & Document_HasPayloadSlot);
   DMD_Return(dmd);
   DMD_Return(DocTable_DeleteById(&dt, id));
-  EXPECT_EQ(dt.memsize, emptySize);
+  EXPECT_EQ(DocTable_MemoryUsage(&dt), emptySize);
   DocTable_Free(&dt);
 }
 
 TEST_F(IndexTest, testDocTable) {
   char buf[16];
   DocTable dt = NewDocTable(10, 10, false);
-  size_t doc_table_size = sizeof(DocTable) + (10 * sizeof(DMDChain));
-  ASSERT_EQ(doc_table_size, (int)dt.memsize);
+  // FT.INFO keeps reporting the former C table header and its bucket array.
+  size_t doc_table_size =
+      11 * sizeof(size_t) + sizeof(uint64_t) + 10 * sizeof(RSDocumentMetadata *);
+  ASSERT_EQ(doc_table_size, DocTable_MemoryUsage(&dt));
   t_docId did = 0;
   // N is set to 100 and the max cap of the doc table is 10 so we surely will
   // get overflow and check that everything works correctly
@@ -1139,16 +1142,13 @@ TEST_F(IndexTest, testDocTable) {
     did = nd;
   }
 
-  ASSERT_EQ(N + 1, dt.size);
-  ASSERT_EQ(N, dt.maxDocId);
+  ASSERT_EQ(N, DocTable_Size(&dt));
+  ASSERT_EQ(N, DocTable_GetMaxDocId(&dt));
 #ifdef __x86_64__
-  ASSERT_EQ(10180 + doc_table_size, (int)dt.memsize);
+  ASSERT_EQ(10180 + doc_table_size, DocTable_MemoryUsage(&dt));
 #endif
   for (int i = 0; i < N; i++) {
     snprintf(buf, sizeof(buf), "doc_%d", i);
-    const sds key = DocTable_GetKey(&dt, i + 1, NULL);
-    ASSERT_STREQ(key, buf);
-    sdsfree(key);
 
     const RSDocumentMetadata *dmd = DocTable_Borrow(&dt, i + 1);
     ASSERT_TRUE(dmd != NULL);
@@ -1176,7 +1176,7 @@ TEST_F(IndexTest, testDocTable) {
   RSDocumentMetadata *dmd = DocTable_Put(&dt, "Hello", 5, 1.0, Document_DefaultFlags, NULL, 0, DocumentType_Hash);
   t_docId strDocId = dmd->id;
   ASSERT_TRUE(0 != strDocId);
-  ASSERT_EQ(71 + doc_table_size, (int)dt.memsize);
+  ASSERT_EQ(71 + doc_table_size, DocTable_MemoryUsage(&dt));
 
   // Test that binary keys also work here
   static const char binBuf[] = {"Hello\x00World"};
@@ -1184,7 +1184,7 @@ TEST_F(IndexTest, testDocTable) {
   DMD_Return(dmd);
   dmd = DocTable_Put(&dt, binBuf, binBufLen, 1.0, Document_DefaultFlags, NULL, 0, DocumentType_Hash);
   ASSERT_TRUE(dmd);
-  ASSERT_EQ(148 + doc_table_size, (int)dt.memsize);
+  ASSERT_EQ(148 + doc_table_size, DocTable_MemoryUsage(&dt));
   // A fresh Put always assigns a new incremental docId (no key-based dedup).
   ASSERT_NE(dmd->id, strDocId);
   DMD_Return(dmd);
@@ -1207,32 +1207,6 @@ struct ScopedDocTable {
   }
 };
 }  // namespace
-
-static void collectLiveId(void *ctx, t_docId docId) {
-  static_cast<std::vector<t_docId> *>(ctx)->push_back(docId);
-}
-
-TEST_F(IndexTest, testDocTableForEachLiveId) {
-  // A max size below N chains documents in shared buckets.
-  ScopedDocTable dt(10, 10);
-  const size_t N = 100;
-  dt.put(N);
-  for (t_docId id = 3; id <= N; id += 3) {
-    DMD_Return(DocTable_DeleteById(&dt.t, id));
-  }
-
-  std::vector<t_docId> ids;
-  DocTable_ForEachLiveId(&dt.t, collectLiveId, &ids);
-  std::sort(ids.begin(), ids.end());
-  std::vector<t_docId> expected;
-  for (t_docId id = 0; id <= N + 10; id++) {
-    if (DocTable_Exists(&dt.t, id)) {
-      expected.push_back(id);
-    }
-  }
-  ASSERT_EQ(N - N / 3, expected.size());
-  ASSERT_EQ(expected, ids);
-}
 
 TEST_F(IndexTest, testVarintFieldMask) {
   t_fieldMask x = 127;
@@ -1949,9 +1923,9 @@ struct KeyMapTestCleanup {
 TEST_F(IndexTest, testDocKeyMapLifecycle) {
   DocTable dt = NewDocTable(1, 10, false);
   KeyMapTestCleanup cleanup{&dt};
-  EXPECT_EQ(dt.keyMap, nullptr);
+  EXPECT_FALSE(DocTable_KeyMapReady(&dt));
   EXPECT_EQ(DocTable_StartKeyMap(&dt), DocKeyMapActivation_Ready);
-  ASSERT_NE(dt.keyMap, nullptr);
+  ASSERT_TRUE(DocTable_KeyMapReady(&dt));
   const char binary[] = {'d', '\0', '1'};
   auto *first = DocTable_Put(&dt, binary, sizeof(binary), 1, (RSDocumentFlags)0, nullptr, 0,
                              DocumentType_Hash);
@@ -1980,7 +1954,7 @@ TEST_F(IndexTest, testDocKeyMapLifecycle) {
   EXPECT_NE(replacement->id, firstId);
   DMD_Return(replacement);
   cleanup.freeTable();
-  EXPECT_EQ(dt.keyMap, nullptr);
+  EXPECT_FALSE(DocTable_KeyMapReady(&dt));
   EXPECT_EQ(DocTable_KeyMapMemoryUsage(&dt), 0);
 }
 
@@ -1995,9 +1969,10 @@ TEST_F(IndexTest, testDocKeyMapDisabledForDisk) {
   IndexSpec_ActivateKeyMap(&spec);
   isFlex = previousFlex;
 
-  EXPECT_EQ(spec.docs.keyMap, nullptr);
-  EXPECT_EQ(spec.docs.keyMapState, DocKeyMap_Inactive);
+  EXPECT_FALSE(DocTable_KeyMapReady(&spec.docs));
   EXPECT_EQ(DocTable_KeyMapMemoryUsage(&spec.docs), 0);
+  // Only an inactive map starts here; a building one would be left unchanged.
+  EXPECT_EQ(DocTable_StartKeyMap(&spec.docs), DocKeyMapActivation_Ready);
   cleanup.freeTable();
   EXPECT_EQ(pthread_rwlock_destroy(&spec.rwlock), 0);
 }
@@ -2016,15 +1991,18 @@ TEST_F(IndexTest, testLazyKeyMapBackfillMutations) {
   EXPECT_EQ(DocTable_StartKeyMap(&dt), DocKeyMapActivation_NeedsBackfill);
   EXPECT_EQ(DocTable_StartKeyMap(&dt), DocKeyMapActivation_Unchanged);
   EXPECT_FALSE(DocTable_BuildKeyMapBatch(&dt, &iter, 3));
-  ASSERT_NE(iter.next, nullptr);
-  EXPECT_EQ(iter.next->id, 2u);
-  EXPECT_EQ(iter.next->ref_count, 2u);
+  ASSERT_NE(iter.cursor, nullptr);
+  // The table, the parked cursor, and this borrow each hold the next record.
+  const RSDocumentMetadata *parked = DocTable_Borrow(&dt, 2);
+  ASSERT_NE(parked, nullptr);
+  EXPECT_EQ(parked->ref_count, 3u);
   // Delete the parked cursor and mutate both scanned and unscanned entries.
   DocTable_SetKeyById(&dt, 1, "renamed:1", 9);
   DocTable_SetKeyById(&dt, 8, "renamed:8", 9);
   DMD_Return(DocTable_DeleteById(&dt, 2));
-  EXPECT_TRUE(iter.next->flags & Document_Deleted);
-  EXPECT_EQ(iter.next->ref_count, 1u);
+  EXPECT_TRUE(parked->flags & Document_Deleted);
+  EXPECT_EQ(parked->ref_count, 2u);
+  DMD_Return(parked);
   DMD_Return(DocTable_DeleteById(&dt, 7));
   auto *added = DocTable_Put(&dt, "new", 3, 1, (RSDocumentFlags)0, nullptr, 0, DocumentType_Hash);
   const auto addedId = added->id;
@@ -2033,7 +2011,7 @@ TEST_F(IndexTest, testLazyKeyMapBackfillMutations) {
   while (!DocTable_BuildKeyMapBatch(&dt, &iter, 2)) {
     ASSERT_LT(++batches, 10u);
   }
-  EXPECT_EQ(iter.next, nullptr);
+  EXPECT_EQ(iter.cursor, nullptr);
   EXPECT_EQ(DocTable_GetIdByKey(&dt, "renamed:1", 9), 1u);
   EXPECT_EQ(DocTable_GetIdByKey(&dt, "renamed:8", 9), 8u);
   EXPECT_EQ(DocTable_GetIdByKey(&dt, "doc:1", 5), 0u);
@@ -2057,13 +2035,13 @@ TEST_F(IndexTest, testLazyKeyMapBucketGrowth) {
   EXPECT_EQ(DocTable_StartKeyMap(&dt), DocKeyMapActivation_NeedsBackfill);
   EXPECT_FALSE(DocTable_BuildKeyMapBatch(&dt, &iter, 0));
   EXPECT_FALSE(DocTable_BuildKeyMapBatch(&dt, &iter, 2));
-  size_t snapshotCap = dt.cap;
+  size_t snapshotCap = DocTable_Capacity(&dt);
   for (int i = 5; i <= 100; ++i) {
     auto key = std::to_string(i);
     DMD_Return(DocTable_Put(&dt, key.data(), key.size(), 1, (RSDocumentFlags)0, nullptr, 0,
                             DocumentType_Hash));
   }
-  EXPECT_GT(dt.cap, snapshotCap);
+  EXPECT_GT(DocTable_Capacity(&dt), snapshotCap);
   DocTable_SetKeyById(&dt, 2, "renamed", 7);
   DMD_Return(DocTable_DeleteById(&dt, 3));
   size_t batches = 0;
@@ -2089,21 +2067,21 @@ TEST_F(IndexTest, testLazyKeyMapUnorderedChain) {
     DMD_Return(DocTable_Put(&dt, key.data(), key.size(), 1, (RSDocumentFlags)0, nullptr, 0,
                             DocumentType_Hash));
   }
-  // Legacy loading need not preserve the insertion order of a bucket chain.
-  auto *first = dt.buckets[0].root;
-  auto *second = first->nextInChain;
-  first->nextInChain = second->nextInChain;
-  second->nextInChain = first;
-  dt.buckets[0].root = second;
+  // The one bucket links 4, 3, 2, 1, so a batch of one indexes 4 and parks on 3.
   EXPECT_EQ(DocTable_StartKeyMap(&dt), DocKeyMapActivation_NeedsBackfill);
   EXPECT_FALSE(DocTable_BuildKeyMapBatch(&dt, &iter, 1));
-  DMD_Return(DocTable_DeleteById(&dt, 4));
+  // The table, the parked cursor, and this borrow each hold the parked record.
+  const RSDocumentMetadata *parked = DocTable_Borrow(&dt, 3);
+  ASSERT_NE(parked, nullptr);
+  EXPECT_EQ(parked->ref_count, 3u);
+  DMD_Return(parked);
+  DMD_Return(DocTable_DeleteById(&dt, 3));
   DocTable_SetKeyById(&dt, 1, "renamed", 7);
   EXPECT_TRUE(DocTable_BuildKeyMapBatch(&dt, &iter, 10));
   EXPECT_EQ(DocTable_GetIdByKey(&dt, "renamed", 7), 1u);
   EXPECT_EQ(DocTable_GetIdByKey(&dt, "2", 1), 2u);
-  EXPECT_EQ(DocTable_GetIdByKey(&dt, "3", 1), 3u);
-  EXPECT_EQ(DocTable_GetIdByKey(&dt, "4", 1), 0u);
+  EXPECT_EQ(DocTable_GetIdByKey(&dt, "3", 1), 0u);
+  EXPECT_EQ(DocTable_GetIdByKey(&dt, "4", 1), 4u);
   cleanup.freeTable();
 }
 
@@ -2118,16 +2096,25 @@ TEST_F(IndexTest, testLazyKeyMapCursorOutlivesTable) {
   }
   EXPECT_EQ(DocTable_StartKeyMap(&dt), DocKeyMapActivation_NeedsBackfill);
   EXPECT_FALSE(DocTable_BuildKeyMapBatch(&dt, &iter, 1));
-  ASSERT_NE(iter.next, nullptr);
-  EXPECT_EQ(iter.next->id, 2u);
-  EXPECT_EQ(iter.next->ref_count, 2u);
-  EXPECT_EQ(dt.buckets[0].root->ref_count, 1u);
-  EXPECT_EQ(iter.next->nextInChain->ref_count, 1u);
+  ASSERT_NE(iter.cursor, nullptr);
+  // Each borrow adds one reference; only the parked record holds another.
+  const RSDocumentMetadata *docs[3];
+  for (t_docId id = 1; id <= 3; ++id) {
+    docs[id - 1] = DocTable_Borrow(&dt, id);
+    ASSERT_NE(docs[id - 1], nullptr);
+  }
+  EXPECT_EQ(docs[0]->ref_count, 2u);
+  EXPECT_EQ(docs[1]->ref_count, 3u);
+  EXPECT_EQ(docs[2]->ref_count, 2u);
   EXPECT_FALSE(DocTable_BuildKeyMapBatch(&dt, &iter, 0));
-  EXPECT_EQ(iter.next->ref_count, 2u);
+  EXPECT_EQ(docs[1]->ref_count, 3u);
+  DMD_Return(docs[0]);
+  DMD_Return(docs[2]);
   cleanup.freeTable();
-  EXPECT_EQ(iter.next->ref_count, 1u);
+  EXPECT_EQ(docs[1]->ref_count, 2u);
   DocTable_KeyMapIteratorReleaseNext(&iter);
-  EXPECT_EQ(iter.next, nullptr);
+  EXPECT_EQ(iter.cursor, nullptr);
+  EXPECT_EQ(docs[1]->ref_count, 1u);
+  DMD_Return(docs[1]);
   DocTable_KeyMapIteratorReleaseNext(&iter);
 }

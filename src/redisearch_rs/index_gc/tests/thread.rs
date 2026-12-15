@@ -12,11 +12,14 @@
 use std::{
     ffi::{CStr, CString, c_char},
     mem,
+    num::NonZeroUsize,
     ptr::{self, NonNull},
 };
 
 use deleted_docs::{DeletedDocs, RoaringTreemap};
 use dict::{KeysDictType, MissingFieldDictType, OwnedDict};
+use doc_table::RecordFlags;
+use doc_table_ffi::{DocTable, RecordTable};
 use ffi::IndexFlags_Index_DocIdsOnly;
 use field_spec::{FieldSpecBuilder, FieldSpecType};
 use hidden_string::OwnedHiddenString;
@@ -113,8 +116,8 @@ impl TestSpec {
         spec.stats.termsSize = 1_000_000;
         spec.stats.scoring.numTerms = 1_000_000;
         // Every doc this fixture indexes is deleted: the whole ID range is in the set the
-        // thread GC consults instead of the zeroed doc table.
-        spec.docs.deletedDocs = Box::into_raw(Box::new(DeletedDocs::from_ids(1..=1024))).cast();
+        // thread GC consults, and the table holds no document.
+        spec.docs = all_deleted_table();
 
         let mut test_spec = Self {
             spec,
@@ -174,9 +177,17 @@ impl TestSpec {
         self.keys_dict.fetch(term).is_some()
     }
 
+    fn table(&mut self) -> &mut RecordTable {
+        // SAFETY: `create` installed this handle, and the fixture accesses it exclusively.
+        unsafe { DocTable::from_ffi_mut(&mut self.spec.docs) }
+            .table_mut()
+            .expect("created with a table")
+    }
+
     fn deleted_docs(&mut self) -> &mut DeletedDocs {
-        // SAFETY: `create` boxed this set, and the fixture owns it until `Drop`.
-        unsafe { &mut *self.spec.docs.deletedDocs.cast::<DeletedDocs>() }
+        self.table()
+            .deleted_ids_mut()
+            .expect("created to track deletions")
     }
 
     fn attempt_lock(&mut self) -> Result<(), GcError> {
@@ -246,11 +257,7 @@ impl Drop for TestSpec {
     fn drop(&mut self) {
         // SAFETY: all pointers were allocated by `create` and are freed once.
         unsafe {
-            if !self.spec.docs.deletedDocs.is_null() {
-                drop(Box::from_raw(
-                    self.spec.docs.deletedDocs.cast::<DeletedDocs>(),
-                ));
-            }
+            doc_table_ffi::DocTable_Free(ptr::from_mut(&mut self.spec.docs).cast());
             ffi::TrieType_Free(self.spec.terms.cast());
             ffi::HiddenString_Free(self.spec.specName, true);
             drop(CString::from_raw(self.spec.obfuscatedName));
@@ -322,10 +329,8 @@ const fn numeric_only_read_locks(node_chunks: u64) -> u64 {
 #[test]
 fn a_cycle_on_a_table_that_does_not_track_deletions_fails_and_collects_nothing() {
     let mut spec = TestSpec::create([(&b"apple"[..], 3)], vec![]);
-    // SAFETY: `create` boxed this set; taking it back leaves the table as one created
-    // without tracking, and `Drop` skips the null pointer.
-    drop(unsafe { Box::from_raw(spec.spec.docs.deletedDocs.cast::<DeletedDocs>()) });
-    spec.spec.docs.deletedDocs = std::ptr::null_mut();
+    // Leaves the table as one created without tracking.
+    spec.table().stop_tracking_deleted();
     let mut recorder = Recorder::default();
 
     let error = run_cycle(&mut spec, &mut recorder, true).unwrap_err();
@@ -698,14 +703,36 @@ fn gone_ids_are_found_across_the_roaring_bitmap_boundary() {
     assert!(live.any_gone(0, 3 * HI));
 }
 
+/// A table tracking deletions whose set holds IDs 1 to 1024, each put and then deleted.
+fn all_deleted_table() -> ffi::DocTable {
+    // `put` hashes the key to its cluster slot through the Redis API.
+    redis_mock::init_redis_module_mock();
+    let max_size = NonZeroUsize::new(1024).expect("nonzero");
+    // Allocating every bucket up front keeps the table from growing, which logs.
+    let mut table = RecordTable::new(max_size.get(), max_size, true);
+    for _ in 1..=1024 {
+        let id = table
+            .put(
+                b"key",
+                1.0,
+                RecordFlags::empty(),
+                None,
+                document::DocumentType::Hash,
+            )
+            .id();
+        drop(table.delete(id));
+    }
+    DocTable::new(table).into_ffi()
+}
+
 /// Put a document in a real doc table and return its ID; the table keeps the only
 /// reference.
 fn put(docs: &mut ffi::DocTable, key: &str) -> u64 {
     // SAFETY: `docs` is a live table and the key bytes outlive the call; a null payload
     // means none.
     let dmd = unsafe {
-        ffi::DocTable_Put(
-            docs,
+        doc_table_ffi::DocTable_Put(
+            ptr::from_mut(docs).cast(),
             key.as_ptr().cast(),
             key.len(),
             1.0,
@@ -729,7 +756,7 @@ fn put(docs: &mut ffi::DocTable, key: &str) -> u64 {
 fn delete(docs: &mut ffi::DocTable, id: u64) {
     // SAFETY: `docs` is a live table; the removed DMD's only reference moves to the caller.
     unsafe {
-        let dmd = ffi::DocTable_DeleteById(docs, id);
+        let dmd = doc_table_ffi::DocTable_DeleteById(ptr::from_mut(docs).cast(), id);
         assert!(!dmd.is_null(), "doc {id} is in the table");
         ffi::DMD_Free(dmd);
     }
@@ -743,8 +770,8 @@ fn the_deleted_set_records_what_the_doc_table_deletes() {
     redis_mock::init_redis_module_mock();
     // SAFETY: a zeroed IndexSpec is valid for the doc-table access below.
     let mut spec: ffi::IndexSpec = unsafe { mem::zeroed() };
-    // SAFETY: a fresh table; freed below.
-    spec.docs = unsafe { ffi::NewDocTable(4, 4, true) };
+    // A fresh table; freed below.
+    spec.docs = doc_table_ffi::NewDocTable(4, 4, true).into_ffi();
     for key in ["a", "b", "c"] {
         put(&mut spec.docs, key);
     }
@@ -764,17 +791,17 @@ fn the_deleted_set_records_what_the_doc_table_deletes() {
         assert_eq!(set.snapshot(), [2].into_iter().collect());
     }
     // SAFETY: the table was made by `NewDocTable` above; this frees it and its set once.
-    unsafe { ffi::DocTable_Free(&mut spec.docs) };
+    unsafe { doc_table_ffi::DocTable_Free(ptr::from_mut(&mut spec.docs).cast()) };
 
-    // SAFETY: as above, for a table that does not track deletions.
-    spec.docs = unsafe { ffi::NewDocTable(4, 4, false) };
+    // As above, for a table that does not track deletions.
+    spec.docs = doc_table_ffi::NewDocTable(4, 4, false).into_ffi();
     {
         // SAFETY: as above.
         let read = unsafe { IndexSpecReadGuard::from_locked(&spec) };
         assert!(read.deleted_docs().is_none());
     }
     // SAFETY: as above.
-    unsafe { ffi::DocTable_Free(&mut spec.docs) };
+    unsafe { doc_table_ffi::DocTable_Free(ptr::from_mut(&mut spec.docs).cast()) };
 }
 
 /// The counters fold a delta in place, collected bytes net of the bytes allocated.

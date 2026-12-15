@@ -24,7 +24,7 @@ static REDIS_MODULE_ALLOCATOR: over_aligned_alloc::OverAligned<redis_module::all
 pub use byte_offsets_ffi as byte_offsets;
 pub use cndict_loader_ffi as cndict_loader;
 pub use deleted_docs_ffi as deleted_docs;
-pub use doc_key_map_ffi as doc_key_map;
+pub use doc_table_ffi as doc_table;
 pub use fnv_ffi as fnv;
 pub use geo_ffi as geo;
 pub use index_gc_ffi as index_gc;

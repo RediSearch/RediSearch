@@ -14,6 +14,7 @@
 
 use std::ptr::NonNull;
 
+use doc_table_ffi::{DocTable, RecordTable};
 use field::{FieldExpirationPredicate, FieldFilterContext, FieldMaskOrIndex};
 use inverted_index::NumericFilter;
 use numeric_range_tree::NumericRangeTree;
@@ -346,7 +347,12 @@ unsafe fn numeric_top_k(
     //    derived from a reference to the tree.
     // 3. By 4.
     let tree = unsafe { NumericTreeRef::from_raw(tree) };
-    let num_docs = spec.docs.size;
+    // SAFETY: A valid spec's table handle is zeroed or live, and the optimizer runs
+    // under the spec read lock.
+    let docs = unsafe { DocTable::from_ffi(&spec.docs) }.table();
+    // The C table's size, which the window estimates were tuned with, counted one
+    // more than its documents.
+    let num_docs = docs.map_or(0, RecordTable::len) + 1;
     // SAFETY: 1. by 1. 2. by 2.
     unsafe {
         new_numeric_top_k_query_iterator(

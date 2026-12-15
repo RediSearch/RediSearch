@@ -46,7 +46,7 @@ fnv_ffi = { path = "../c_entrypoint/fnv_ffi" }
 index_gc_ffi = { path = "../c_entrypoint/index_gc_ffi" }
 geo_ffi = { path = "../c_entrypoint/geo_ffi" }
 deleted_docs_ffi = { path = "../c_entrypoint/deleted_docs_ffi" }
-doc_key_map_ffi = { path = "../c_entrypoint/doc_key_map_ffi" }
+doc_table_ffi.workspace = true
 inverted_index_ffi = { path = "../c_entrypoint/inverted_index_ffi" }
 iterators_ffi = { path = "../c_entrypoint/iterators_ffi" }
 language_ffi = { path = "../c_entrypoint/language_ffi" }

@@ -10,7 +10,6 @@
 use libc::size_t;
 use query_error::opaque::OpaqueQueryError;
 use query_error::{QueryError, QueryErrorCode};
-use redis_module::raw::RedisModuleIO;
 use sorting_vector::{RS_SORTABLES_MAX, RSSortingVector};
 use std::ffi::{CStr, c_char};
 use std::slice;
@@ -35,21 +34,6 @@ const _: () = assert!(std::mem::size_of::<RSSortingVector>() == std::mem::size_o
 )]
 pub extern "C" fn RSSortingVector_Empty() -> RSSortingVector {
     RSSortingVector::empty()
-}
-
-/// Returns the memory size of the sorting vector.
-///
-/// # Safety
-///
-/// 1. `vec` must be a [valid], non-null pointer to an [`RSSortingVector`] created by [`RSSortingVector_New`] or equivalent.
-///
-/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn RSSortingVector_GetMemorySize(vec: *const RSSortingVector) -> size_t {
-    // Safety: The caller must ensure that the pointer is valid (1.)
-    let vec = unsafe { vec.as_ref().expect("vec must not be null") };
-
-    vec.get_memory_size() as size_t
 }
 
 /// Puts a number (double) at the given index in the sorting vector. If a out of bounds occurs it returns silently.
@@ -237,28 +221,4 @@ pub unsafe extern "C" fn RSSortingVector_ClearAndDeAlloc(vec: *mut RSSortingVect
     if let Some(vec) = unsafe { vec.as_mut() } {
         vec.reset();
     }
-}
-
-/// Loads a sorting vector stored in a pre-2.0 doc-table RDB payload; see
-/// [`RSSortingVector::load_legacy_rdb`] for the format.
-///
-/// Returns an empty vector if a read fails. The failure stays recorded on `rdb`,
-/// so the caller must check `RedisModule_IsIOError` before reading further.
-///
-/// # Safety
-///
-/// 1. `rdb` must be a [valid] pointer to the [`RedisModuleIO`] of the RDB load in
-///    progress.
-///
-/// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn RSSortingVector_LegacyRdbLoad(rdb: *mut RedisModuleIO) -> RSSortingVector {
-    debug_assert!(!rdb.is_null(), "rdb must not be null");
-
-    let mut io = redis_module::RedisModuleIO::new(rdb);
-    RSSortingVector::load_legacy_rdb(&mut io).unwrap_or_else(|_| {
-        // The caller learns of the failure only through the error recorded on `rdb`.
-        debug_assert!(redis_module::raw::is_io_error(rdb));
-        RSSortingVector::empty()
-    })
 }

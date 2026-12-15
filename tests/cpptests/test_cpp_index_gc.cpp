@@ -821,7 +821,7 @@ class ThreadGCTest : public IndexGCTestTag {
   GCPolicy policy() const override { return GCPolicy_Thread; }
 
   uint64_t trackedDeletions() {
-    return DeletedDocs_Len(get_spec(ism)->docs.deletedDocs);
+    return DeletedDocs_Len(DocTable_DeletedDocs(&get_spec(ism)->docs));
   }
 };
 

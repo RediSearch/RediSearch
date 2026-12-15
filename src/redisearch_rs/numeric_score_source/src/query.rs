@@ -12,8 +12,9 @@
 
 use std::ptr::NonNull;
 
-use ffi::{DocTable_IsVisible, RedisSearchCtx};
+use ffi::RedisSearchCtx;
 use field::FieldFilterContext;
+use index_spec::IndexSpecReadGuard;
 use inverted_index::NumericFilter;
 use rqe_core::FieldIndex;
 use rqe_iterators::{
@@ -51,7 +52,7 @@ use crate::{
 ///    reached through `sctx.limits` must also remain valid at a stable address
 ///    until the iterator is dropped. Timeout source changes and deadline writes
 ///    may happen only between probes; only the blocked-client flag may change
-///    concurrently.
+///    concurrently. The iterator is only read under the spec read lock.
 /// 2. `tree` outlives the returned iterator.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
@@ -76,10 +77,14 @@ pub unsafe fn new_numeric_top_k_query_iterator<'index>(
     // SAFETY: guaranteed by 1.
     let spec = unsafe { sctx.as_ref() }.spec;
     debug_assert!(!spec.is_null(), "sctx.spec must be non-null");
-    // SAFETY: guaranteed by 1.
-    let docs = unsafe { &raw const (*spec).docs };
-    // SAFETY: 1 keeps the doc table valid for the iterator's lifetime.
-    let validity = move |doc_id| unsafe { DocTable_IsVisible(docs, doc_id) };
+    let validity = move |doc_id| {
+        // SAFETY: (1) 1 keeps the spec valid for the iterator's lifetime;
+        // (2, 3) the iterator reads under the spec read lock, which C releases;
+        // (4, 5) that lock pauses keys-dict rehashing and the indexer finishes
+        // missing-docs rehashing before releasing its write lock.
+        let spec = unsafe { IndexSpecReadGuard::from_locked(&*spec) };
+        spec.is_doc_visible(doc_id)
+    };
 
     let reduced = new_numeric_top_k(
         tree, filter, k, num_docs, mode, validity, expiration, timeout, child,

@@ -133,11 +133,10 @@ impl GoneIds {
     /// Like [`GoneIds::of_table`], with bits only for a window of at most
     /// `max_bitmap_bytes`.
     pub fn of_table_with_cap(spec: &IndexSpecReadGuard, max_bitmap_bytes: usize) -> Self {
-        let mut live = RoaringTreemap::new();
-        spec.for_each_live_doc(|id| {
-            live.insert(id);
-        });
-        Self::from_live_set(live, spec.doc_table().maxDocId, max_bitmap_bytes)
+        let table = spec.doc_table();
+        let live = table.map_or_else(RoaringTreemap::new, |table| table.live_ids().collect());
+        let max_doc_id = table.map_or(0, |table| table.max_id());
+        Self::from_live_set(live, max_doc_id, max_bitmap_bytes)
     }
 
     /// The gone IDs of a table whose live IDs are `live`, none of them above

@@ -300,7 +300,8 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
 
   const bool isDisk = sp->diskSpec != NULL;
   REPLY_KVINT("num_docs", sp->stats.scoring.numDocuments);
-  t_docId maxDocId = isDisk ? SearchDisk_GetMaxDocId(sp->diskSpec) : sp->docs.maxDocId;
+  t_docId maxDocId =
+      isDisk ? SearchDisk_GetMaxDocId(sp->diskSpec) : DocTable_GetMaxDocId(&sp->docs);
   REPLY_KVINT("max_doc_id", maxDocId);
   REPLY_KVINT("num_terms", sp->stats.scoring.numTerms);
 
@@ -317,8 +318,9 @@ void fillReplyWithIndexInfo(RedisSearchCtx* sctx, RedisModule_Reply *reply, bool
   size_t offset_vecs_size = isDisk ? 0 : sp->stats.offsetVecsSize;
   // Legacy disk size fields are compatibility placeholders. The doc_table map
   // reports the actual memtable and storage usage separately.
-  size_t doc_table_size = isDisk ? 0 : sp->docs.memsize + DocTable_DeletedDocsMemoryUsage(&sp->docs);
-  size_t sortables_size = isDisk ? 0 : sp->docs.sortablesSize;
+  size_t doc_table_size =
+      isDisk ? 0 : DocTable_MemoryUsage(&sp->docs) + DocTable_DeletedDocsMemoryUsage(&sp->docs);
+  size_t sortables_size = isDisk ? 0 : DocTable_SortablesMemoryUsage(&sp->docs);
   size_t key_table_size = isDisk ? 0 : DocTable_KeyMapMemoryUsage(&sp->docs);
   size_t tags_overhead = IndexSpec_collect_tags_overhead(sp);
   size_t text_overhead = IndexSpec_collect_text_overhead(sp);

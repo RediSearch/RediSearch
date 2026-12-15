@@ -1907,3 +1907,27 @@ mod not_miri {
         assert!(matches!(outcome, ResumeOutcome::Aborted));
     }
 }
+
+#[test]
+fn field_expiration_checker_follows_the_spec_ttl_table() {
+    use rqe_iterators::{ExpirationChecker, FieldExpirationChecker};
+
+    let ctx = rqe_iterators_test_utils::MockContext::new(3, 3);
+    let filter = field::FieldFilterContext {
+        field: field::FieldMaskOrIndex::Index(0),
+        predicate: field::FieldExpirationPredicate::Default,
+    };
+    // SAFETY: the context owns `sctx` and its spec for the whole test, and nothing
+    // writes to the spec while the checker reads it.
+    let checker = unsafe { FieldExpirationChecker::new(ctx.sctx(), filter, 0) };
+    let expiring = RSIndexResult::build_numeric(1.0).doc_id(2).build();
+    let lasting = RSIndexResult::build_numeric(1.0).doc_id(3).build();
+
+    assert!(!checker.has_expiration());
+    assert!(!checker.is_expired(&expiring));
+
+    ctx.mark_index_expired(vec![2], field::FieldMaskOrIndex::Index(0));
+    assert!(checker.has_expiration());
+    assert!(checker.is_expired(&expiring));
+    assert!(!checker.is_expired(&lasting));
+}
