@@ -824,10 +824,16 @@ TEST(CleanPoolAddWork, RejectsWorkWithoutAPoolAndAcceptsItOnceStarted) {
   EXPECT_EQ(ran.load(), 1);
 }
 
-// A fork child inherits the pool pointer but none of its threads, so queued work would never run.
-TEST(CleanPoolAddWork, RejectsWorkInAForkChild) {
+TEST(CleanPoolAddWork, RejectsWorkWithRedisChildFlag) {
   CleanPool_ThreadPoolStart();
   std::atomic<int> ran{0};
-  EXPECT_EXIT(RedisModule_ExitFromChild(CleanPool_AddWork(markRan, &ran) != 0 ? 0 : 1),
-              ::testing::ExitedWithCode(0), "");
+
+  auto savedFlags = RedisModule_GetContextFlags;
+  RedisModule_GetContextFlags = [](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_IS_CHILD; };
+  int result = CleanPool_AddWork(markRan, &ran);
+  RedisModule_GetContextFlags = savedFlags;
+
+  EXPECT_NE(result, 0);
+  CleanPool_Wait();
+  EXPECT_EQ(ran.load(), 0);
 }

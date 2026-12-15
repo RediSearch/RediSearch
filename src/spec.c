@@ -110,8 +110,6 @@ size_t memoryLimit = -1;
 size_t used_memory = 0;
 
 static redisearch_thpool_t *cleanPool = NULL;
-// Process that started `cleanPool`: a fork child inherits the pointer but none of the threads.
-static pid_t cleanPoolPid = 0;
 static GilGate cleanPoolGilGate = GIL_GATE_INIT;
 
 extern DebugCTX globalDebugCtx;
@@ -2345,7 +2343,6 @@ void CleanPool_ThreadPoolStart() {
     GilGate_Reset(&cleanPoolGilGate);
     // Single-threaded: DiskSlotCleanup_Run relies on it. More threads need a per-index guard there.
     cleanPool = redisearch_thpool_create(1, DEFAULT_HIGH_PRIORITY_BIAS_THRESHOLD, LogCallback, "cleanPool");
-    cleanPoolPid = getpid();
   }
 }
 
@@ -2371,7 +2368,7 @@ void removePendingIndexDrop() {
 
 int CleanPool_AddWork(void (*work)(void *), void *arg) {
   // A fork child inherits the pool pointer but none of its worker threads.
-  if (!cleanPool || cleanPoolPid != getpid()) {
+  if (!cleanPool || (RedisModule_GetContextFlags(NULL) & REDISMODULE_CTX_FLAGS_IS_CHILD)) {
     return -1;
   }
   return redisearch_thpool_add_work(cleanPool, work, arg, THPOOL_PRIORITY_HIGH);
