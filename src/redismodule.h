@@ -635,15 +635,6 @@ typedef struct RedisModuleBigCallbacks {
 
 #define RedisModuleBigCallbacks RedisModuleBigCallbacksV1
 
-#define REDISMODULE_BIG_CALLBACKS_VERSION_V2 2
-typedef struct RedisModuleBigCallbacksV2 {
-    RedisModuleBigCallbacksV1 v1;
-    /* Called on the main thread before SST import clears a module database path.
-     * Return REDISMODULE_ERR if an old handle or deferred destruction still owns it.
-     * The callback must not block waiting for module work. */
-    int (*canReplaceDbPath)(const char *path);
-} RedisModuleBigCallbacksV2;
-
 /* IMPORTANT: When adding a new version of one of below structures that contain
  * event data (RedisModuleFlushInfoV1 for example) we have to avoid renaming the
  * old RedisModuleEvent structure.

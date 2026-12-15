@@ -72,9 +72,6 @@ void RMCK_Bootstrap(RMCKModuleLoadFunction fn, const char **s, size_t n);
 
 void RMCK_Notify(const char *action, int events, const char *key);
 
-// Deliver the flush-start event for all databases to registered modules.
-void RMCK_NotifyFlushAllStart(RedisModuleCtx *ctx);
-
 // Destroy all globals
 void RMCK_Shutdown(void);
 

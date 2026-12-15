@@ -160,9 +160,7 @@ class DiskSchemaOpenTest : public ::testing::Test {
         };
     api.basic.freeRdbState = [](RedisSearchDiskRdbState *) {};
     api.basic.closeIndexOnMainThread = [](RedisModuleCtx *, RedisSearchDisk *,
-                                          RedisSearchDiskIndexSpec *, bool) {
-      ++closeOnMainThreadCalls;
-    };
+                                          RedisSearchDiskIndexSpec *) { ++closeOnMainThreadCalls; };
     api.basic.closeIndexSpec = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
       ++closeIndexSpecCalls;
     };

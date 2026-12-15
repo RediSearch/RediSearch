@@ -95,15 +95,13 @@ typedef struct BasicDiskAPI {
    *        the Redis module API (today: BigUnregisterDb).
    * @param ctx Redis module context (required, must be valid)
    * @param index Pointer to the index spec
-   * @param closeInline Close the database on the thread releasing its last reference.
    *
    * @note Must be called from the main thread with a valid RedisModuleCtx, and must
    *       precede closeIndexSpec. The split exists because closeIndexSpec may run on
    *       a background thread (the StrongRef destructor) and cannot make Redis module
    *       API calls from there.
    */
-  void (*closeIndexOnMainThread)(RedisModuleCtx *ctx, RedisSearchDisk *disk,
-                               RedisSearchDiskIndexSpec *index, bool closeInline);
+  void (*closeIndexOnMainThread)(RedisModuleCtx *ctx, RedisSearchDisk *disk, RedisSearchDiskIndexSpec *index);
   /**
    * @brief Save the index spec's disk-related state to RDB.
    *
@@ -1136,8 +1134,6 @@ typedef struct RedisSearchDiskAPI {
   VectorDiskAPI vector;
   MetricsDiskAPI metrics;
   SlotMigrationAPI slotMigration;
-  // Check whether SST import can clear this database path without waiting.
-  bool (*canReplaceDbPath)(const char *path);
 } RedisSearchDiskAPI;
 
 #ifdef __cplusplus
