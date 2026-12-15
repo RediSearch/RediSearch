@@ -777,6 +777,36 @@ fn decimal_decodes_the_same_with_and_without_trailing_bytes() {
     }
 }
 
+/// NaN, which encodes as a `Float64`, decodes to the same bits whether it ends the buffer or
+/// more bytes follow it. It is compared by bits because `NaN != NaN`.
+#[test]
+fn nan_decodes_the_same_with_and_without_trailing_bytes() {
+    let base = 1;
+    for nan in [f64::NAN, -f64::NAN] {
+        let mut buf = Cursor::new(Vec::new());
+        let record = RSIndexResult::build_numeric(nan).doc_id(base + 5).build();
+        let written = Numeric::encode(&mut buf, NumericDelta::from_u64(5).unwrap(), &record)
+            .expect("to encode numeric record");
+        let exact = buf.into_inner();
+
+        for trailing in [0, 1, 16] {
+            let mut bytes = exact.clone();
+            bytes.resize(exact.len() + trailing, 0xff);
+            let mut cursor = Cursor::new(bytes.as_slice());
+
+            let decoded = Numeric::decode_new(&mut cursor, base).expect("to decode numeric record");
+
+            assert_eq!(decoded.doc_id, base + 5);
+            assert_eq!(
+                decoded.as_numeric().unwrap().to_bits(),
+                nan.to_bits(),
+                "trailing bytes: {trailing}"
+            );
+            assert_eq!(cursor.position(), written as u64);
+        }
+    }
+}
+
 /// A decimal record of either sign cut short anywhere after its header, inside the delta,
 /// before the info byte or inside the mantissa, is an error rather than a value read from
 /// missing bytes.

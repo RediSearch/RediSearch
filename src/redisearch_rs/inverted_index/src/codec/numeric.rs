@@ -518,85 +518,81 @@ fn decode<'index>(
     } else {
         decode_fixed_width(cursor)
     };
-    if let Some((delta, num)) = fixed_width {
-        result.doc_id = base + delta;
-        // SAFETY: Caller must ensure `result` is numeric
-        unsafe {
-            *result.as_numeric_unchecked_mut() = num;
+    let (delta, num) = match fixed_width {
+        Some(v) => v,
+        None => {
+            let mut header = [0; 1];
+            cursor.read_exact(&mut header)?;
+
+            let header = header[0];
+            let delta_bytes = (header & 0b111) as usize;
+            let type_bits = (header >> 3) & 0b11;
+            let upper_bits = header >> 5;
+
+            match type_bits {
+                Numeric::TINY_TYPE => {
+                    let delta = read_only_u64(cursor, delta_bytes)?;
+                    let num = upper_bits;
+
+                    (delta, num as f64)
+                }
+                Numeric::INT_POS_TYPE => {
+                    let (delta, num) =
+                        read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
+
+                    (delta, num as f64)
+                }
+                Numeric::INT_NEG_TYPE => {
+                    let (delta, num) =
+                        read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
+
+                    (delta, (num as f64).copysign(-1.0))
+                }
+                Numeric::FLOAT_TYPE => match upper_bits {
+                    FLOAT32_POSITIVE => {
+                        let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
+
+                        (delta, num as f64)
+                    }
+                    FLOAT32_NEGATIVE => {
+                        let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
+
+                        (delta, num.copysign(-1.0) as f64)
+                    }
+                    FLOAT64_POSITIVE => {
+                        let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
+
+                        (delta, num)
+                    }
+                    FLOAT64_NEGATIVE => {
+                        let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
+
+                        (delta, num.copysign(-1.0))
+                    }
+                    FLOAT_INFINITE => {
+                        let delta = read_only_u64(cursor, delta_bytes)?;
+
+                        (delta, f64::INFINITY)
+                    }
+                    FLOAT_NEGATIVE_INFINITE => {
+                        let delta = read_only_u64(cursor, delta_bytes)?;
+
+                        (delta, f64::NEG_INFINITY)
+                    }
+                    DECIMAL_POSITIVE => read_u64_and_decimal(cursor, delta_bytes)?,
+                    DECIMAL_NEGATIVE => {
+                        let (delta, num) = read_u64_and_decimal(cursor, delta_bytes)?;
+
+                        (delta, num.copysign(-1.0))
+                    }
+                    _ => unreachable!("All upper bits combinations are covered"),
+                },
+                _ => unreachable!("All four possible combinations are covered"),
+            }
         }
-        return Ok(());
-    }
-
-    let mut header = [0; 1];
-    cursor.read_exact(&mut header)?;
-
-    let header = header[0];
-    let delta_bytes = (header & 0b111) as usize;
-    let type_bits = (header >> 3) & 0b11;
-    let upper_bits = header >> 5;
-
-    let (delta, num) = match type_bits {
-        Numeric::TINY_TYPE => {
-            let delta = read_only_u64(cursor, delta_bytes)?;
-            let num = upper_bits;
-
-            (delta, num as f64)
-        }
-        Numeric::INT_POS_TYPE => {
-            let (delta, num) = read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
-
-            (delta, num as f64)
-        }
-        Numeric::INT_NEG_TYPE => {
-            let (delta, num) = read_u64_and_u64(cursor, delta_bytes, upper_bits as usize + 1)?;
-
-            (delta, (num as f64).copysign(-1.0))
-        }
-        Numeric::FLOAT_TYPE => match upper_bits {
-            FLOAT32_POSITIVE => {
-                let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
-
-                (delta, num as f64)
-            }
-            FLOAT32_NEGATIVE => {
-                let (delta, num) = read_u64_and_f32(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0) as f64)
-            }
-            FLOAT64_POSITIVE => {
-                let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
-
-                (delta, num)
-            }
-            FLOAT64_NEGATIVE => {
-                let (delta, num) = read_u64_and_f64(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0))
-            }
-            FLOAT_INFINITE => {
-                let delta = read_only_u64(cursor, delta_bytes)?;
-
-                (delta, f64::INFINITY)
-            }
-            FLOAT_NEGATIVE_INFINITE => {
-                let delta = read_only_u64(cursor, delta_bytes)?;
-
-                (delta, f64::NEG_INFINITY)
-            }
-            DECIMAL_POSITIVE => read_u64_and_decimal(cursor, delta_bytes)?,
-            DECIMAL_NEGATIVE => {
-                let (delta, num) = read_u64_and_decimal(cursor, delta_bytes)?;
-
-                (delta, num.copysign(-1.0))
-            }
-            _ => unreachable!("All upper bits combinations are covered"),
-        },
-        _ => unreachable!("All four possible combinations are covered"),
     };
 
-    let doc_id = base + delta;
-
-    result.doc_id = doc_id;
+    result.doc_id = base + delta;
     // SAFETY: Caller must ensure `result` is numeric
     unsafe {
         *result.as_numeric_unchecked_mut() = num;
