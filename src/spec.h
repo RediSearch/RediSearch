@@ -565,16 +565,6 @@ size_t IndexSpec_GetIndexErrorCount(const IndexSpec *sp);
 /* Get the count of total blocks*/
 size_t IndexSpec_TotalBlockCount(const IndexSpec *sp);
 
-/*
- * Parse an index spec from redis command arguments.
- * Returns REDISMODULE_ERR if there's a parsing error.
- * The command only receives the relevant part of argv.
- *
- * The format currently is <field> <weight>, <field> <weight> ...
- */
-StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                   RedisModuleString **argv, int argc, QueryError *status);
-
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
 

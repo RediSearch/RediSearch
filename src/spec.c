@@ -263,23 +263,6 @@ arrayof(FieldSpec *) IndexSpec_GetFieldsByMask(const IndexSpec *sp, t_fieldMask 
 static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
                                            ArgsCursor *ac_in, QueryError *status);
 
-/*
-* Parse an index spec from redis command arguments.
-* Returns REDISMODULE_ERR if there's a parsing error.
-* The command only receives the relevant part of argv.
-*
-* The format currently is FT.CREATE {index} [NOOFFSETS] [NOFIELDS] [NOFREQS]
-    SCHEMA {field} [TEXT [WEIGHT {weight}]] | [NUMERIC]
-*/
-StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name,
-                                    RedisModuleString **argv, int argc, QueryError *status) {
-  ArgsCursor ac = {0};
-  ArgsCursor_InitRString(&ac, argv, argc);
-  // IndexSpec_ParseFromArgCursor returns a valid spec, or sets the error and
-  // returns INVALID_STRONG_REF after tearing down its partial state.
-  return IndexSpec_ParseFromArgCursor(ctx, name, &ac, status);
-}
-
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type) {
 #define FIELDS_ARRAY_CAP 2
   arrayof(FieldSpec *) fields = array_new(FieldSpec *, FIELDS_ARRAY_CAP);
@@ -492,8 +475,9 @@ IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, in
   size_t nameLen;
   const char *rawName = RedisModule_StringPtrLen(argv[1], &nameLen);
   HiddenString *name = NewHiddenString(rawName, nameLen, true);
-  // Create the IndexSpec, along with its corresponding weak\strong refs
-  StrongRef spec_ref = IndexSpec_ParseRedisArgs(ctx, name, &argv[2], argc - 2, status);
+  ArgsCursor ac = {0};
+  ArgsCursor_InitRString(&ac, &argv[2], argc - 2);
+  StrongRef spec_ref = IndexSpec_ParseFromArgCursor(ctx, name, &ac, status);
   IndexSpec *sp = StrongRef_Get(spec_ref);
   if (sp == NULL) {
     return NULL;
