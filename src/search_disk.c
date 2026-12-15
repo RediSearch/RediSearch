@@ -736,7 +736,11 @@ bool SearchDisk_SupportsVectorQuantization(VecSimQuantType quantType) {
   if (!disk) {
     return true;
   }
-  return disk->vector.supportsQuantization && disk->vector.supportsQuantization(quantType);
+  // An engine without the callback predates TurboQuant.
+  if (!disk->vector.supportsQuantization) {
+    return !VecSim_IsTurboQuant(quantType);
+  }
+  return disk->vector.supportsQuantization(quantType);
 }
 
 void* SearchDisk_CreateVectorIndex(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, const VecSimParamsDisk *params) {

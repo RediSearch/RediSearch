@@ -34,6 +34,7 @@ extern bool isFlex;
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -313,6 +314,17 @@ TEST_P(DiskTurboQuantReplayTest, ReplayCreatesDiskIndexWithTrainingWhileAdmissio
   }
 }
 
+TEST_F(DiskSchemaOpenTest, EngineWithoutTheCallbackKeepsPreTurboQuantCodecs) {
+  Restore supports{api.vector.supportsQuantization};
+  api.vector.supportsQuantization = nullptr;
+  for (VecSimQuantType type : {VecSimQuant_NONE, VecSimQuant_SQ8, VecSimQuant_SQ4}) {
+    EXPECT_TRUE(SearchDisk_SupportsVectorQuantization(type)) << type;
+  }
+  for (VecSimQuantType type : {VecSimQuant_TQ2, VecSimQuant_TQ3}) {
+    EXPECT_FALSE(SearchDisk_SupportsVectorQuantization(type)) << type;
+  }
+}
+
 TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedWhenTheEngineLacksTheQuantization) {
   Restore gate{RSGlobalConfig.diskTurboQuantEnabled};
   Restore supports{api.vector.supportsQuantization};
@@ -340,14 +352,27 @@ TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedWhenTheEngineLacksTheQuantizatio
       "COMPRESSION",
       VecSimHnswCompression_ToString(GetParam()),
   };
-  QueryError err = QueryError_Default();
-  EXPECT_EQ(create("disk_tq_unsupported", schema, &err), nullptr);
-  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_INVAL);
-  std::string message = QueryError_GetUserError(&err);
-  EXPECT_NE(message.find("not supported by the disk engine"), std::string::npos) << message;
-  QueryError_ClearError(&err);
-  EXPECT_TRUE(openCalls.empty());
-  EXPECT_TRUE(events.empty());
+  Restore flags{RedisModule_GetContextFlags};
+  Restore clientId{RedisModule_GetClientId};
+  for (const char *source : {"client", "replication", "AOF replay"}) {
+    SCOPED_TRACE(source);
+    const std::string_view name{source};
+    if (name == "replication") {
+      RedisModule_GetContextFlags =
+          +[](RedisModuleCtx *) { return REDISMODULE_CTX_FLAGS_REPLICATED; };
+    } else if (name == "AOF replay") {
+      RedisModule_GetContextFlags = +[](RedisModuleCtx *) { return 0; };
+      RedisModule_GetClientId = +[](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
+    }
+    QueryError err = QueryError_Default();
+    EXPECT_EQ(create("disk_tq_unsupported", schema, &err), nullptr);
+    EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_INVAL);
+    std::string message = QueryError_GetUserError(&err);
+    EXPECT_NE(message.find("not supported by the disk engine"), std::string::npos) << message;
+    QueryError_ClearError(&err);
+    EXPECT_TRUE(openCalls.empty());
+    EXPECT_TRUE(events.empty());
+  }
 }
 
 // `SCORE_SKIPPING YES` sets the index's score-skipping flag; `NO` or omitting it leaves it off.
