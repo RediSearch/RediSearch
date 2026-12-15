@@ -235,6 +235,14 @@ TEST_F(DiskCloseSchedulingTest, ReplicaFullSyncClosesIdleIndexInline) {
   Indexes_EndLoading();
 }
 
+TEST_F(DiskCloseSchedulingTest, ReplicaFullSyncFlushClosesIdleIndexInline) {
+  contextFlags = REDISMODULE_CTX_FLAGS_REPLICA_IS_TRANSFERRING;
+  RMCK_NotifyFlushAllStart(ctx);
+  EXPECT_EQ(closeInlineArgs, std::vector<bool>{true});
+  EXPECT_EQ(closeIndexCalls, 1);
+  EXPECT_EQ(Indexes_LoadIndexSpecUnsafe(indexName).rm, nullptr);
+}
+
 TEST_F(DiskCloseSchedulingTest, DropClosesIndexInlineWhenFreeResourcesThreadIsDisabled) {
   RSGlobalConfig.freeResourcesThread = false;
   dropIndex();

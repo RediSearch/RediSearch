@@ -430,8 +430,8 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   if (!spec->diskRegistered) {
     return;
   }
-  // During a full sync, the receiving replica can replace the files at this
-  // database's path as soon as it detaches the old indexes.
+  // SST full sync flushes the receiving replica's old indexes before importing the
+  // checkpoint. Close the old database inline so the import can reuse its path.
   spec->closeDiskInline =
       (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_REPLICA_IS_TRANSFERRING) != 0;
   disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec, spec->closeDiskInline);

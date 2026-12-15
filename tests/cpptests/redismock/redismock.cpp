@@ -1518,6 +1518,13 @@ static int RMCK_RegisterCommandFilter(RedisModuleCtx *ctx, RedisModuleCommandFil
 
 static std::vector<RedisModuleEventCallback> flushCallbacks;
 
+void RMCK_NotifyFlushAllStart(RedisModuleCtx *ctx) {
+  RedisModuleFlushInfo info = {REDISMODULE_FLUSHINFO_VERSION, 1, -1};
+  for (auto callback : flushCallbacks) {
+    callback(ctx, RedisModuleEvent_FlushDB, REDISMODULE_SUBEVENT_FLUSHDB_START, &info);
+  }
+}
+
 static int RMCK_SubscribeToServerEvent(RedisModuleCtx *ctx, RedisModuleEvent event,
                                        RedisModuleEventCallback callback) {
   // Make sure we do flush?
