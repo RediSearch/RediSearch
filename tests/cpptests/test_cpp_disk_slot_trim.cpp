@@ -1402,12 +1402,17 @@ TEST_F(DiskSlotTrimTest, RestoreReinstallsTheSavedCutoffAndResumesWithoutRegistr
   EXPECT_FALSE(pendingTrim(17, 7));
 }
 
+// Flex passes one of these with every foreground save start.
+static RedisModulePersistenceInfo hotRestartSave = {REDISMODULE_PERSISTENCEINFO_VERSION,
+                                                    REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART};
+static RedisModulePersistenceInfo sstPersistenceSave = {REDISMODULE_PERSISTENCEINFO_VERSION, 0};
+
 TEST_F(DiskSlotTrimTest, SuccessfulHotRestartKeepsCleanupPausedAfterSaveEnds) {
   mockConsistencyWindows();
   ServerEventHooks hooks;
   ASSERT_NE(state.persistenceEvent, nullptr);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, nullptr);
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &hotRestartSave);
   EXPECT_EQ(state.windowsOpened, 1u);
   EXPECT_EQ(state.flushes, 1u);
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
@@ -1428,7 +1433,7 @@ TEST_F(DiskSlotTrimTest, FailedHotRestartSaveResumesCleanup) {
   ServerEventHooks hooks;
   ASSERT_NE(state.persistenceEvent, nullptr);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, nullptr);
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &hotRestartSave);
   EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
   EXPECT_EQ(state.applyCalls, 0u);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
@@ -1521,9 +1526,8 @@ TEST_P(SstPersistenceSaveTest, LeavesTheWindowToTheSstEvents) {
         REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK}) {
     state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, event, nullptr);
   }
-  RedisModulePersistenceInfo info = {REDISMODULE_PERSISTENCEINFO_VERSION, 0};
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &info);
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &sstPersistenceSave);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
                          saveSucceeds ? REDISMODULE_SUBEVENT_PERSISTENCE_ENDED
                                       : REDISMODULE_SUBEVENT_PERSISTENCE_FAILED,
@@ -1545,22 +1549,6 @@ TEST_P(SstPersistenceSaveTest, LeavesTheWindowToTheSstEvents) {
 INSTANTIATE_TEST_SUITE_P(SaveOutcome, SstPersistenceSaveTest, ::testing::Bool(),
                          [](const auto &info) { return info.param ? "Ended" : "Failed"; });
 
-TEST_F(DiskSlotTrimTest, FlaggedHotRestartKeepsCleanupPausedAfterSaveEnds) {
-  mockConsistencyWindows();
-  ServerEventHooks hooks;
-  ASSERT_NE(state.persistenceEvent, nullptr);
-  RedisModulePersistenceInfo info = {REDISMODULE_PERSISTENCEINFO_VERSION,
-                                     REDISMODULE_PERSISTENCE_FLAG_HOT_RESTART};
-  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &info);
-  EXPECT_EQ(state.windowsOpened, 1u);
-  state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_ENDED, nullptr);
-  EXPECT_EQ(state.windowsClosed, 1u);
-  EXPECT_FALSE(state.lastReopenGate);
-  EXPECT_EQ(trim(), INDEX_DISK_TRIM_RETRY);
-}
-
 // DEBUG RELOAD HOT keeps the process running after a hot-restart save, so a later SST
 // persistence save must not be taken for one.
 TEST_F(DiskSlotTrimTest, SstPersistenceSaveAfterHotRestartLeavesTheWindowToTheSstEvents) {
@@ -1569,7 +1557,7 @@ TEST_F(DiskSlotTrimTest, SstPersistenceSaveAfterHotRestartLeavesTheWindowToTheSs
   ASSERT_NE(state.persistenceEvent, nullptr);
   ASSERT_NE(state.sstEvent, nullptr);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, nullptr);
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &hotRestartSave);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
                          REDISMODULE_SUBEVENT_PERSISTENCE_ENDED, nullptr);
   ASSERT_EQ(state.windowsClosed, 1u);
@@ -1579,9 +1567,8 @@ TEST_F(DiskSlotTrimTest, SstPersistenceSaveAfterHotRestartLeavesTheWindowToTheSs
         REDISMODULE_SUBEVENT_SST_REPL_PRE_FORK}) {
     state.sstEvent(RSDummyContext, RedisModuleEvent_SSTReplication, subevent, nullptr);
   }
-  RedisModulePersistenceInfo info = {REDISMODULE_PERSISTENCEINFO_VERSION, 0};
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
-                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &info);
+                         REDISMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START, &sstPersistenceSave);
   state.persistenceEvent(RSDummyContext, RedisModuleEvent_Persistence,
                          REDISMODULE_SUBEVENT_PERSISTENCE_ENDED, nullptr);
   EXPECT_EQ(state.windowsOpened, 2u);
