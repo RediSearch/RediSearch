@@ -206,17 +206,12 @@ typedef enum {
 
 static unsigned disk_window_held = DISK_WINDOW_NONE;
 
-static bool DiskConsistencyWindow_IsOpen(void) {
-  return disk_window_held != DISK_WINDOW_NONE;
-}
-
 bool DiskConsistencyWindow_IsIndexWindowOpen(void) {
   return (disk_window_held & DISK_WINDOW_INDEX_HOOKS) != 0;
 }
 
-// One close per open. Two End paths can fire for one failed save - PERSISTENCE_FAILED is gated
-// on DiskConsistencyWindow_IsOpen, SST ABORT is not - and the disk side no longer absorbs the
-// repeat.
+// One close per open: the disk side does not absorb a repeat, and DiskConsistencyWindow_End must
+// stay safe on a window that never opened the hooks.
 static void CloseIndexWindows(void (*how)(IndexSpec *)) {
   if (disk_window_held & DISK_WINDOW_INDEX_HOOKS) {
     ForEachIndex(how);
@@ -449,13 +444,6 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       // DBs advance past what restart.rdb captured.
       DiskConsistencyWindow_End(DISK_WINDOW_END_HOT_RESTART);
       RedisModule_Log(ctx, "notice", "SAVE end mode=HOT_RESTART sst=true ok=true");
-    } else if (DiskConsistencyWindow_IsOpen()) {
-      // Only a fork child's COW copy is released here; in the main process the SST
-      // replication events own the window.
-      if (InForkChild()) {
-        DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
-      }
-      RedisModule_Log(ctx, "notice", "SAVE end mode=SST_BACKUP sst=true ok=true");
     } else if (!useSst) {
       RedisModule_Log(ctx, "notice", "SAVE end mode=FULL_RDB sst=false ok=true");
       DocIdMeta_SetForgetDocIdMetadata(false);
@@ -467,12 +455,6 @@ static void PersistenceEvent(RedisModuleCtx *ctx, RedisModuleEvent eid,
       DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
       RedisModule_Log(ctx, "warning", "SAVE end mode=HOT_RESTART sst=true ok=false");
       g_sstHotRestartSave = false;
-    } else if (DiskConsistencyWindow_IsOpen()) {
-      // As on ENDED; in the main process SST ABORT follows and unwinds the window.
-      if (InForkChild()) {
-        DiskConsistencyWindow_End(DISK_WINDOW_END_RESUME);
-      }
-      RedisModule_Log(ctx, "warning", "SAVE end mode=SST_BACKUP sst=true ok=false");
     } else if (!useSst) {
       RedisModule_Log(ctx, "notice", "SAVE end mode=FULL_RDB sst=false ok=false");
       DocIdMeta_SetForgetDocIdMetadata(false);
