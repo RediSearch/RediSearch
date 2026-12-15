@@ -17,6 +17,13 @@
 extern "C" {
 #endif
 
+/**
+ * Point each field's in-memory handle at the storage the disk layer opened for it: a vector
+ * field's diskCtx (storage, index name, field index) and a TAG field's disk index. Then refresh
+ * the spec cache. Call after every sp->diskSpec open; sp->diskSpec must be set.
+ */
+void DiskIndexes_BindFieldsStorage(IndexSpec *sp);
+
 // Replica-side SST replication completion.
 //
 // Upon SST and RDB replication ending, complete the binding

@@ -59,6 +59,7 @@
 #include "info/field_spec_info.h"
 #include "rs_wall_clock.h"
 #include "search_disk.h"
+#include "disk_indexes.h"
 #include "search_disk_utils.h"
 #include "iterators_ffi.h"
 #include "vecsim/vec_sim.h"
@@ -261,7 +262,6 @@ arrayof(FieldSpec *) IndexSpec_GetFieldsByMask(const IndexSpec *sp, t_fieldMask 
 // Forward declaration
 static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenString *name,
                                            ArgsCursor *ac_in, QueryError *status);
-static void IndexSpec_BindFieldsStorage(IndexSpec *sp);
 
 /*
 * Parse an index spec from redis command arguments.
@@ -2203,7 +2203,7 @@ static StrongRef IndexSpec_ParseFromArgCursor(RedisModuleCtx *ctx, const HiddenS
   }
 
   if (spec->diskSpec) {
-    IndexSpec_BindFieldsStorage(spec);
+    DiskIndexes_BindFieldsStorage(spec);
   }
 
   if (spec->rule->filter_exp) {
@@ -2398,7 +2398,7 @@ size_t CleanInProgressOrPending() {
 static void IndexSpec_FreeUnlinkedData(IndexSpec *spec) {
 
   // Free fields data first. For disk-backed vector fields,
-  // IndexSpec_PopulateVectorDiskParams stored spec->diskSpec in each field's
+  // DiskIndexes_BindFieldsStorage stored spec->diskSpec in each field's
   // diskCtx.storage, and FieldSpec_Cleanup routes those vector handles through
   // SearchDisk_FreeVectorIndex; freeing a VecSim disk index after its backing
   // storage handle was closed would be a use-after-free, so this must run
@@ -3507,47 +3507,6 @@ void IndexSpec_AddToInfo(RedisModuleInfoCtx *ctx, IndexSpec *sp, bool obfuscate,
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 
-// Point a disk-backed vector field's diskCtx at the open sp->diskSpec.
-static void IndexSpec_PopulateVectorDiskParams(IndexSpec *sp, FieldSpec *fs) {
-  // Disk mode supports FLAT, and HNSW as a tiered index with an HNSW primary.
-  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
-  RS_ASSERT(params->algo == VecSimAlgo_BF || params->algo == VecSimAlgo_TIERED);
-  if (params->algo == VecSimAlgo_TIERED) {
-    const VecSimParams *primaryParams = params->algoParams.tieredParams.primaryIndexParams;
-    RS_ASSERT(primaryParams && primaryParams->algo == VecSimAlgo_HNSWLIB);
-  }
-
-  size_t nameLen;
-  const char *namePtr = HiddenString_GetUnsafe(fs->fieldName, &nameLen);
-
-  // Free any existing indexName to avoid memory leak
-  if (fs->vectorOpts.diskCtx.indexName) {
-    rm_free((void *)fs->vectorOpts.diskCtx.indexName);
-  }
-
-  fs->vectorOpts.diskCtx.storage = sp->diskSpec;
-  fs->vectorOpts.diskCtx.indexName = rm_strndup(namePtr, nameLen);
-  fs->vectorOpts.diskCtx.indexNameLen = nameLen;
-  // The disk storage layer keys this field's data by its stable field index.
-  fs->vectorOpts.diskCtx.userData = fs->index;
-}
-
-// Point each field's in-memory handle (vector diskCtx, TAG disk index) at the
-// storage the disk layer opened for it. Call after every sp->diskSpec open.
-static void IndexSpec_BindFieldsStorage(IndexSpec *sp) {
-  RS_ASSERT(sp->diskSpec);
-  for (size_t i = 0; i < sp->numFields; ++i) {
-    FieldSpec *fs = sp->fields + i;
-    if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
-      IndexSpec_PopulateVectorDiskParams(sp, fs);
-    }
-    if (FIELD_IS(fs, INDEXFLD_T_TAG)) {
-      TagIndex_Ensure(fs, sp->diskSpec, FieldSpec_HasSuffixTrie(fs));
-    }
-  }
-  IndexSpec_RefreshSpecCache(sp);
-}
-
 // Opens sp->diskSpec from
 // the pending RDB state, eagerly materializes each disk-backed VecSimIndex,
 // and replays the in-memory blob stashed on the matching FieldSpec.
@@ -3574,7 +3533,7 @@ bool IndexSpec_SSTRdbOpenAndApply(RedisModuleCtx *ctx, IndexSpec *sp) {
     return false;
   }
 
-  IndexSpec_BindFieldsStorage(sp);
+  DiskIndexes_BindFieldsStorage(sp);
 
   // Materialize each disk-backed VecSimIndex up front so the HNSW graph
   // metadata + SQ8 vectors are available to readers immediately after RDB
@@ -3930,7 +3889,7 @@ int IndexSpec_RdbLoadOpenDisk(RedisModuleCtx *ctx, IndexSpec *sp, bool useSst, Q
       }
       return REDISMODULE_ERR;
     }
-    IndexSpec_BindFieldsStorage(sp);
+    DiskIndexes_BindFieldsStorage(sp);
   }
   return REDISMODULE_OK;
 }

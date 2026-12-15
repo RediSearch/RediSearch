@@ -13,8 +13,48 @@
 #include "gc/gc.h"
 #include "indexes.h"
 #include "indexes_scan.h"
+#include "tag_index.h"
 #include "util/dict/dict.h"
 #include "util/references.h"
+
+// Point a disk-backed vector field's diskCtx at the open sp->diskSpec.
+static void populateVectorDiskParams(IndexSpec *sp, FieldSpec *fs) {
+  // Disk mode supports FLAT, and HNSW as a tiered index with an HNSW primary.
+  const VecSimParams *params = &fs->vectorOpts.vecSimParams;
+  RS_ASSERT(params->algo == VecSimAlgo_BF || params->algo == VecSimAlgo_TIERED);
+  if (params->algo == VecSimAlgo_TIERED) {
+    const VecSimParams *primaryParams = params->algoParams.tieredParams.primaryIndexParams;
+    RS_ASSERT(primaryParams && primaryParams->algo == VecSimAlgo_HNSWLIB);
+  }
+
+  size_t nameLen;
+  const char *namePtr = HiddenString_GetUnsafe(fs->fieldName, &nameLen);
+
+  // Free any existing indexName to avoid memory leak
+  if (fs->vectorOpts.diskCtx.indexName) {
+    rm_free((void *)fs->vectorOpts.diskCtx.indexName);
+  }
+
+  fs->vectorOpts.diskCtx.storage = sp->diskSpec;
+  fs->vectorOpts.diskCtx.indexName = rm_strndup(namePtr, nameLen);
+  fs->vectorOpts.diskCtx.indexNameLen = nameLen;
+  // The disk storage layer keys this field's data by its stable field index.
+  fs->vectorOpts.diskCtx.userData = fs->index;
+}
+
+void DiskIndexes_BindFieldsStorage(IndexSpec *sp) {
+  RS_ASSERT(sp->diskSpec);
+  for (size_t i = 0; i < sp->numFields; ++i) {
+    FieldSpec *fs = sp->fields + i;
+    if (FIELD_IS(fs, INDEXFLD_T_VECTOR)) {
+      populateVectorDiskParams(sp, fs);
+    }
+    if (FIELD_IS(fs, INDEXFLD_T_TAG)) {
+      TagIndex_Ensure(fs, sp->diskSpec, FieldSpec_HasSuffixTrie(fs));
+    }
+  }
+  IndexSpec_RefreshSpecCache(sp);
+}
 
 // Replica-side SST replication: Open with the pending RDB State every spec
 // that was staged in this round.
