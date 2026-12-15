@@ -270,6 +270,8 @@ typedef struct {
   bool diskStatistics;
   // Admit new disk SQ8 fields only after every node has upgraded; existing indexes still load.
   bool diskSq8Enabled;
+  // Admit new disk SQ4 fields only after every node has upgraded; existing indexes still load.
+  bool diskSq4Enabled;
   bool diskFloat64Enabled;
   // Open SST readers that all disk indexes of the shard share. Load-time only: the pool is created
   // before the first index database opens.
@@ -430,6 +432,7 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define DEFAULT_MAX_CURSOR_IDLE 300000
 #define DEFAULT_MAX_PREFIX_EXPANSIONS 200
 #define DEFAULT_MAX_SEARCH_REQUEST_RESULTS 1000000
+#define MAX_HYBRID_WINDOW 10000000
 #define MAX_SEARCH_REQUEST_RESULTS (1ULL << 31)
 #define MAX_KNN_K (1ULL << 58)
 #define DEFAULT_MIN_TERM_PREFIX 2
@@ -556,6 +559,7 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .diskStatistics = false,                                                   \
     .requestConfigParams.diskScoreSkippingQuery = true,                        \
     .diskSq8Enabled = false,                                                   \
+    .diskSq4Enabled = false,                                                   \
     .diskFloat64Enabled = false,                                               \
     .diskSstReaderPoolSize = DEFAULT_DISK_SST_READER_POOL_SIZE,                \
     .diskAsyncReadPoolSize = DEFAULT_DISK_ASYNC_READ_POOL_SIZE,                \

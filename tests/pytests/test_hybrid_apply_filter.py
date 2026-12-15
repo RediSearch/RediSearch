@@ -151,3 +151,23 @@ def test_hybrid_apply_matched_terms_without_scores():
     # Requesting a score must not change the matched_terms() output: the no-score
     # path now agrees with the path that already preserved the index result.
     env.assertEqual(run_matched_terms('YIELD_SCORE_AS', 's_score'), terms)
+
+def test_hybrid_apply_many_reply_fields():
+    """Tests that FT.HYBRID replies with every field of rows that have many
+    APPLY fields."""
+    env = Env()
+    setup_basic_index(env)
+    query_vector = np.array([0, 0]).astype(np.float32).tobytes()
+    n_fields = 200
+
+    apply_args = []
+    for i in range(n_fields):
+        apply_args += ['APPLY', str(i), 'AS', f'f{i}']
+
+    response = env.cmd('FT.HYBRID', 'idx', 'SEARCH', 'shoes', 'VSIM', '@embedding', '$BLOB',
+        'LOAD', '1', '@__key', *apply_args, 'PARAMS', '2', 'BLOB', query_vector)
+    results, count = get_results_from_hybrid_response(response)
+    env.assertEqual(set(results.keys()), {'doc:1', 'doc:2', 'doc:3', 'doc:4'}, message=response)
+    for key, row in results.items():
+        for i in range(n_fields):
+            env.assertEqual(row.get(f'f{i}'), str(i), message=(key, row))

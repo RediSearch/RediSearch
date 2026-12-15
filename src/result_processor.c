@@ -1831,12 +1831,12 @@ static int rpSafeLoaderNext_Yield(ResultProcessor *rp, SearchResult *result_outp
 /*********************************************************************************/
 
 static int rpSafeLoaderNext_Accumulate(ResultProcessor *rp, SearchResult *res) {
-  RS_LOG_ASSERT(rp->parent->resultLimit > 0, "Result limit should be greater than 0");
   RPSafeLoader *self = (RPSafeLoader *)rp;
 
   // Keep fetching results from the upstream result processor until EOF is reached
   RedisSearchCtx *sctx = self->sctx;
-  int result_status;
+  // A zero result limit (WINDOW resolved to 0 under MAXSEARCHRESULTS 0) reads nothing.
+  int result_status = RS_RESULT_EOF;
   uint32_t bufferLimit = rp->parent->resultLimit;
   SearchResult resToBuffer = SearchResult_New();
   SearchResult *currBlock = NULL;
@@ -2578,6 +2578,9 @@ static void RPSafeDepleter_DepleteFromUpstream(RPSafeDepleter *self) {
       break;
     }
   }
+  // A non-OK upstream may still have written to `r` (e.g. a Counter fills and
+  // clears it, which keeps the row's capacity), so destroy rather than just free.
+  SearchResult_Destroy(r);
   rm_free(r);
 
   // Save the last return code from the upstream.
