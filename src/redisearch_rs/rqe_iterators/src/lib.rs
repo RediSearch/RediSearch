@@ -30,11 +30,14 @@ use ::inverted_index::{FieldMask, NumericFilter};
 use index_result::{RSIndexResult, RawIndexResult};
 pub use query_error::QueryError;
 use query_term::RSQueryTerm;
+use query_types::scorers::BuiltInScorer;
+use utils::TimeoutContext;
 
 pub mod boxed;
 pub mod c2rust;
 mod composite;
 pub mod config;
+pub mod constant_bound;
 pub mod deferred;
 pub mod disk_numeric_ranges;
 pub mod empty;
@@ -74,6 +77,7 @@ pub use boxed::{
     TypeErasedRQESuspendedIterator,
 };
 pub use config::IteratorsConfig;
+pub use constant_bound::ConstantBound;
 pub use empty::Empty;
 pub use expiration_checker::{ExpirationChecker, FieldExpirationChecker, NoOpChecker};
 pub use geo_shape::{GeoShape, MemTracker, NoTracker};
@@ -304,7 +308,6 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// it knows how to bound; a composite only when every child does, since a single unbounded
     /// child makes the composed bound infinite.
     fn reports_score_bounds(&self) -> bool {
-        // TODO(MOD-21193): disk leaves report bounds from their scoring context.
         false
     }
 
@@ -327,9 +330,9 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     ///
     /// Only meaningful while the iterator is positioned on a result.
     ///
-    /// Composites build theirs from their children's: [`Intersection`] sums all of them,
-    /// [`Union`] sums those positioned on the current document, both scaled by
-    /// `max(weight, 1)`.
+    /// Composites build theirs from their children's, as their
+    /// [`BoundComposition`](score_bound::BoundComposition) combines them: [`Intersection`] from
+    /// all of them, [`Union`] from those positioned on the current document.
     fn current_max_score(&self) -> f64 {
         f64::INFINITY
     }
@@ -345,8 +348,8 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// Composites build theirs from their children's, and only when every child they consult
     /// reports one: the block ends at the earliest
     /// [`last_doc_id`](score_bound::BlockBound::last_doc_id) among them and its
-    /// [`max_score`](score_bound::BlockBound::max_score) is the sum of theirs, scaled as in
-    /// [`current_max_score`](Self::current_max_score).
+    /// [`max_score`](score_bound::BlockBound::max_score) combines theirs as their
+    /// [`BoundComposition`](score_bound::BoundComposition) does.
     fn current_block_bound(&self) -> Option<score_bound::BlockBound> {
         None
     }
@@ -368,11 +371,50 @@ pub trait RQEIterator<'index>: profile_print::ProfilePrint + 'index {
     /// [`current_block_bound`](Self::current_block_bound)s show cannot reach the threshold: the
     /// intersection whole windows, the union up to a Block-Max WAND pivot.
     /// [`skip_to`](Self::skip_to) has no thresholded form.
+    ///
+    /// One call can pass over many documents between the caller's own deadline checks, so an
+    /// implementation that loops calls [`TimeoutContext::check_timeout`] on `timeout` once per
+    /// step and returns its [`RQEIteratorError::Stopped`]. It stops between steps, so a later
+    /// call resumes where it stood.
     fn read_with_threshold(
         &mut self,
         _min_competitive_score: score_bound::MinCompetitiveScore,
+        _timeout: &mut dyn TimeoutContext,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         self.read()
+    }
+}
+
+/// What a disk term iterator is told about how the query scores the term.
+///
+/// The term's own [`RSQueryTerm`] still carries both of its IDFs; this
+/// context names the one [`scorer`](Self::scorer) applies, together with the
+/// query- and index-level inputs the scorer combines it with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TermScoringContext {
+    /// The built-in scorer ranking the query's results, or [`None`] for a
+    /// custom (extension) scorer, whose formula the disk index cannot know.
+    pub scorer: Option<BuiltInScorer>,
+    /// The term's IDF as [`scorer`](Self::scorer) applies it: [`RSQueryTerm::bm25_idf`] when
+    /// [`BuiltInScorer::uses_bm25_idf`], [`RSQueryTerm::idf`] otherwise.
+    pub idf: f64,
+    /// The weight each document the iterator yields carries.
+    pub weight: f64,
+    /// The index's average document length when the iterator was created, as
+    /// the C scorers read it ([`ffi::RSIndexStats::avgDocLen`]).
+    pub avg_doc_len: f64,
+}
+
+impl TermScoringContext {
+    /// The context for an index without score skipping, whose term iterators read only the
+    /// weight, so the scoring inputs are left unset.
+    pub const fn weight_only(weight: f64) -> Self {
+        Self {
+            scorer: None,
+            idf: 0.0,
+            weight,
+            avg_doc_len: 0.0,
+        }
     }
 }
 
@@ -410,8 +452,8 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// Iterate over all the terms in the index, loading offset data for each document.
     ///
     /// Each document in the iterator will have the term inside the given `query_term` and will
-    /// have the given weight. The iterator will also filter the results according to the given
-    /// field mask. Use this variant for phrase queries, slop constraints, or any query that needs
+    /// have the weight in `scoring`. The iterator will also filter the results according to the
+    /// given field mask. Use this variant for phrase queries, slop constraints, or any query that needs
     /// term positions.
     ///
     /// `num_docs` is the term's document count from the terms trie, reported as the iterator's
@@ -421,7 +463,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
-        weight: f64,
+        scoring: TermScoringContext,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
@@ -429,8 +471,8 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// Iterate over all the terms in the index, skipping offset data for efficiency.
     ///
     /// Each document in the iterator will have the term inside the given `query_term` and will
-    /// have the given weight. The iterator will also filter the results according to the given
-    /// field mask. Use this variant for BM25_STD queries or any query that doesn't need term
+    /// have the weight in `scoring`. The iterator will also filter the results according to the
+    /// given field mask. Use this variant for BM25_STD queries or any query that doesn't need term
     /// positions.
     ///
     /// `num_docs` is the term's document count from the terms trie, reported as the iterator's
@@ -440,7 +482,7 @@ pub trait SearchEnterpriseIterators: Send + Sync {
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
         query_term: Box<RSQueryTerm>,
         field_mask: FieldMask,
-        weight: f64,
+        scoring: TermScoringContext,
         num_docs: usize,
         view: NonNull<ffi::RedisSearchDiskQueryView>,
     ) -> Result<TypeErasedRQEIterator<'index>, Box<dyn std::error::Error>>;
@@ -449,6 +491,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     ///
     /// `num_docs` is the tag's document count from the TAG trie, reported as the iterator's
     /// estimate. Construction reads no postings from disk.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_tag_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -471,6 +517,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
 
     /// Iterate over the entries of the numeric index at the given field index whose value
     /// matches `filter`.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_numeric_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,
@@ -488,6 +538,10 @@ pub trait SearchEnterpriseIterators: Send + Sync {
     /// stores them in `gf.numericFilters` (owned by `*gf`, freed by `GeoFilter_Free`).
     /// The disk path then runs each range through the numeric machinery and
     /// post-filters survivors by true great-circle distance.
+    ///
+    /// A query can suspend the returned iterator without telling it, as it does the one
+    /// [`new_wildcard_on_disk`](Self::new_wildcard_on_disk) returns, so it must meet that
+    /// method's cached-state contract.
     fn new_geo_on_disk<'index>(
         &self,
         index: &'index mut ffi::RedisSearchDiskIndexSpec,

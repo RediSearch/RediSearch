@@ -38,6 +38,10 @@ typedef enum {
   Index_HasNonEmpty = 0x80000,  // Index has at least one field that does not indexes empty values
 
   Index_HasSparseVec = 0x100000,  // Index has at least one sparse vector field
+
+  // A disk index whose term blocks keep score bounds. Set by `FT.CREATE ... SCORE_SKIPPING YES`
+  // and fixed for the index's lifetime, so AOF replay and replicas recreate it the same way.
+  Index_DiskScoreSkipping = 0x200000,
   // Store authoritative non-key doc-table metadata in Search memory.
   Index_DiskDocTableRamSlim = 0x400000,
 } IndexFlags;

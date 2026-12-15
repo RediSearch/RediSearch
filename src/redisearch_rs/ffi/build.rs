@@ -356,6 +356,23 @@ const HEADERS: &[HeaderAllowlist] = &[
         vars: &["BAD_POINTER_ADDR", "RS_OFFSETVECTOR_EOF"],
     },
     HeaderAllowlist {
+        path: "src/extension.h",
+        fns: &[
+            "Extension_Load",
+            "Extensions_Free",
+            "Extensions_GetScoringFunction",
+            "Extensions_Init",
+        ],
+        types: &["ExtScoringFunctionCtx"],
+        vars: &[],
+    },
+    HeaderAllowlist {
+        path: "src/ext/default.h",
+        fns: &["DefaultExtensionInit"],
+        types: &[],
+        vars: &[],
+    },
+    HeaderAllowlist {
         path: "src/doc_id_meta.h",
         fns: &["DocIdMeta_Get"],
         types: &[],
@@ -393,7 +410,11 @@ const HEADERS: &[HeaderAllowlist] = &[
     },
     HeaderAllowlist {
         path: "src/search_disk.h",
-        fns: &["SearchDisk_GetMaxDocId", "SearchDisk_DocIdDeleted"],
+        fns: &[
+            "SearchDisk_GetMaxDocId",
+            "SearchDisk_GetMaxDocScore",
+            "SearchDisk_DocIdDeleted",
+        ],
         types: &[],
         vars: &[],
     },
@@ -462,6 +483,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "IndexSpec_DecrementNumTerms",
             "IndexSpec_DecrementTrieTermCount",
             "IndexSpec_GetFieldWithLength",
+            "IndexSpec_GetStats",
             "IndexSpec_LockRead",
             "IndexSpec_ParseC",
             "IndexSpec_ReleaseWriteLock",

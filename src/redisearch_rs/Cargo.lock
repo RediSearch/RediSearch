@@ -2174,6 +2174,7 @@ dependencies = [
  "lending-iterator",
  "numeric_range_tree",
  "numeric_score_source",
+ "proptest",
  "query",
  "query_error",
  "query_eval",
