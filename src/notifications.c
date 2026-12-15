@@ -1396,7 +1396,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
                     finishSst ? "reuse-from-SST" : "rebuild-from-keyspace");
     break;
   }
-  case REDISMODULE_SUBEVENT_LOADING_FAILED: {
+  case REDISMODULE_SUBEVENT_LOADING_FAILED:
     // If the failure happens in the middle of an SST replication round (master
     // aborted, network dropped, validation rejected, etc.) Redis fires LOADING_FAILED. Tear down anything we
     // staged for the round so the next attempt starts from a clean slate.
@@ -1405,14 +1405,10 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     if (SearchDisk_IsEnabled()) {
       Indexes_AbortSSTReplicationLoading(ctx);
     }
-    bool pathBusy = SearchDisk_ConsumeSstImportPathBusy();
-    // SST import can fail before the RDB channel starts its workers event.
-    // A busy database's worker may need Redis to progress, so skip the drain.
-    if (g_isLoading) workersThreadPool_OnEventEnd(!pathBusy);
+    workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
     RedisModule_Log(RSDummyContext, "notice", "LOAD end ok=false");
     break;
-  }
   default:
     RS_LOG_ASSERT_FMT(0, "Unknown sub-event %llu", (unsigned long long)subevent);
     break;

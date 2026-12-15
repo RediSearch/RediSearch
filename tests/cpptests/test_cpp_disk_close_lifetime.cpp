@@ -10,7 +10,6 @@
 #include "gtest/gtest.h"
 #include "common.h"
 #include "module.h"
-#include "notifications.h"
 
 #include <atomic>
 #include <chrono>
@@ -18,14 +17,12 @@
 #include <future>
 #include <iostream>
 #include <thread>
-#include <vector>
 
 extern "C" {
 #include "search_disk.h"
 extern RedisSearchDiskAPI *disk;
 extern RedisSearchDisk *disk_db;
 extern bool isFlex;
-extern size_t in_event;
 void ShutdownDiskClose(RedisModuleCtx *ctx, RedisModuleEvent event, uint64_t subevent, void *data);
 int DropIndexCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 }
@@ -141,15 +138,6 @@ TEST_F(DiskCloseLifetimeTest, ContextCloseCanDrainPastALateIndexClose) {
   CleanPool_Wait();
 }
 
-TEST_F(DiskCloseLifetimeTest, SstImportFailureBeforeRdbStartKeepsWorkerEventsBalanced) {
-  const size_t events = in_event;
-  RDB_LoadingEvent(RSDummyContext, RedisModuleEvent_Loading, REDISMODULE_SUBEVENT_LOADING_SST_START,
-                   nullptr);
-  RDB_LoadingEvent(RSDummyContext, RedisModuleEvent_Loading, REDISMODULE_SUBEVENT_LOADING_FAILED,
-                   nullptr);
-  EXPECT_EQ(in_event, events);
-}
-
 TEST_F(DiskCloseLifetimeTest, ShutdownClosesIdleIndexWhileAReferenceKeepsBusyIndexAlive) {
   // Shutdown permanently disables disk GC. Run it in a separate process so the
   // rest of the unit suite can still run disk GC.
@@ -159,7 +147,7 @@ TEST_F(DiskCloseLifetimeTest, ShutdownClosesIdleIndexWhileAReferenceKeepsBusyInd
     static int unregistered = 0;
     api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) { ++marked; };
     api.basic.closeIndexOnMainThread = [](RedisModuleCtx *, RedisSearchDisk *,
-                                         RedisSearchDiskIndexSpec *, bool) {
+                                         RedisSearchDiskIndexSpec *) {
       EXPECT_EQ(marked, 2);
       ++unregistered;
     };
@@ -204,128 +192,33 @@ TEST_F(DiskCloseLifetimeTest, ShutdownClosesIdleIndexWhileAReferenceKeepsBusyInd
       ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
-class DiskCloseSchedulingTest : public DiskCloseLifetimeTest {
- protected:
-  static constexpr const char *indexName = "disk_close_scheduling";
-  static inline std::vector<bool> closeInlineArgs;
-  static inline int contextFlags;
-  decltype(RedisModule_GetContextFlags) savedGetContextFlags;
-  decltype(RedisModule_BigModuleRegister) savedBigModuleRegister;
-  bool savedFreeResourcesThread;
-  RedisModuleCtx *ctx;
+TEST_F(DiskCloseLifetimeTest, FlexDropClosesIndexWithCleanPoolPaused) {
+  const char *indexName = "disk_close_scheduling";
+  api.basic.closeIndexOnMainThread = [](RedisModuleCtx *, RedisSearchDisk *,
+                                        RedisSearchDiskIndexSpec *) {};
+  api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) {};
+  ASSERT_NE(addIndex(indexName).rm, nullptr);
+  isFlex = true;
 
-  void SetUp() override {
-    DiskCloseLifetimeTest::SetUp();
-    savedFreeResourcesThread = RSGlobalConfig.freeResourcesThread;
-    savedGetContextFlags = RedisModule_GetContextFlags;
-    savedBigModuleRegister = RedisModule_BigModuleRegister;
-    ctx = RedisModule_GetThreadSafeContext(nullptr);
-    RSGlobalConfig.freeResourcesThread = true;
-    contextFlags = 0;
-    RedisModule_GetContextFlags = [](RedisModuleCtx *) { return contextFlags; };
-    closeInlineArgs.clear();
-    api.basic.closeIndexOnMainThread = [](RedisModuleCtx *, RedisSearchDisk *,
-                                          RedisSearchDiskIndexSpec *, bool closeInline) {
-      closeInlineArgs.push_back(closeInline);
-    };
-    api.index.markToBeDeleted = [](RedisSearchDiskIndexSpec *) {};
+  const bool savedFreeResourcesThread = RSGlobalConfig.freeResourcesThread;
+  RSGlobalConfig.freeResourcesThread = true;
+  CleanPool_ThreadPoolStart();
+  CleanPool_Pause();
 
-    ASSERT_NE(addIndex(indexName).rm, nullptr);
-    isFlex = true;
-    CleanPool_ThreadPoolStart();
-    CleanPool_Pause();
-  }
-
-  void TearDown() override {
-    CleanPool_ThreadPoolStart();
-    CleanPool_Resume();
-    StrongRef ref = Indexes_LoadIndexSpecUnsafe(indexName);
-    if (ref.rm) Indexes_RemoveSpecFromGlobals(ref, false);
-    CleanPool_Wait();
-    RedisModule_GetContextFlags = savedGetContextFlags;
-    RedisModule_BigModuleRegister = savedBigModuleRegister;
-    RSGlobalConfig.freeResourcesThread = savedFreeResourcesThread;
-    RedisModule_FreeThreadSafeContext(ctx);
-    DiskCloseLifetimeTest::TearDown();
-  }
-
-  void dropIndex() {
+  RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(nullptr);
+  {
     RMCK::ArgvList args(ctx, "FT.DROPINDEX", indexName);
     EXPECT_EQ(DropIndexCommand(ctx, args, args.size()), REDISMODULE_OK);
-    EXPECT_EQ(Indexes_LoadIndexSpecUnsafe(indexName).rm, nullptr);
   }
-};
-
-TEST_F(DiskCloseSchedulingTest, DropClosesIndexAfterCleanPoolResumes) {
-  dropIndex();
-  EXPECT_EQ(closeInlineArgs, std::vector<bool>{false});
-  EXPECT_EQ(closeIndexCalls, 0);
+  EXPECT_EQ(closeIndexCalls, 1);
 
   CleanPool_Resume();
+  StrongRef ref = Indexes_LoadIndexSpecUnsafe(indexName);
+  EXPECT_EQ(ref.rm, nullptr);
+  if (ref.rm) Indexes_RemoveSpecFromGlobals(ref, false);
   CleanPool_Wait();
-  EXPECT_EQ(closeIndexCalls, 1);
-}
-
-TEST_F(DiskCloseSchedulingTest, GuardedSstImportAllowsDropToDeferClose) {
-  api.canReplaceDbPath = [](const char *path) { return strcmp(path, "/busy") != 0; };
-  RedisModule_BigModuleRegister = [](RedisModuleCtx *, RedisModuleBigCallbacks *callbacks) {
-    EXPECT_EQ(callbacks->version, REDISMODULE_BIG_CALLBACKS_VERSION_V2);
-    auto *v2 = reinterpret_cast<RedisModuleBigCallbacksV2 *>(callbacks);
-    EXPECT_EQ(v2->canReplaceDbPath("/busy"), REDISMODULE_ERR);
-    EXPECT_EQ(v2->canReplaceDbPath("/free"), REDISMODULE_OK);
-    return REDISMODULE_OK;
-  };
-  ASSERT_TRUE(SearchDisk_RegisterBigModuleCallbacks(ctx));
-  EXPECT_TRUE(SearchDisk_ConsumeSstImportPathBusy());
-  EXPECT_FALSE(SearchDisk_ConsumeSstImportPathBusy());
-  dropIndex();
-  EXPECT_EQ(closeInlineArgs, std::vector<bool>{false});
-  EXPECT_EQ(closeIndexCalls, 0);
-  CleanPool_Resume();
-  CleanPool_Wait();
-  EXPECT_EQ(closeIndexCalls, 1);
-}
-
-TEST_F(DiskCloseSchedulingTest, DropClosesIndexInlineWithoutSstImportGuard) {
-  api.canReplaceDbPath = [](const char *) { return true; };
-  RedisModule_BigModuleRegister = [](RedisModuleCtx *, RedisModuleBigCallbacks *callbacks) {
-    return callbacks->version == REDISMODULE_BIG_CALLBACKS_VERSION ? REDISMODULE_OK : REDISMODULE_ERR;
-  };
-  ASSERT_TRUE(SearchDisk_RegisterBigModuleCallbacks(ctx));
-  dropIndex();
-  EXPECT_EQ(closeInlineArgs, std::vector<bool>{true});
-  EXPECT_EQ(closeIndexCalls, 1);
-}
-
-TEST_F(DiskCloseSchedulingTest, ReplicaFullSyncClosesIdleIndexInline) {
-  contextFlags = REDISMODULE_CTX_FLAGS_REPLICA_IS_TRANSFERRING;
-  Indexes_StartRDBLoadingEvent(ctx);
-  EXPECT_EQ(closeInlineArgs, std::vector<bool>{true});
-  EXPECT_EQ(closeIndexCalls, 1);
-  Indexes_EndLoading();
-}
-
-TEST_F(DiskCloseSchedulingTest, ReplicaFullSyncFlushClosesIdleIndexInline) {
-  contextFlags = REDISMODULE_CTX_FLAGS_REPLICA_IS_TRANSFERRING;
-  RMCK_NotifyFlushAllStart(ctx);
-  EXPECT_EQ(closeInlineArgs, std::vector<bool>{true});
-  EXPECT_EQ(closeIndexCalls, 1);
-  EXPECT_EQ(Indexes_LoadIndexSpecUnsafe(indexName).rm, nullptr);
-}
-
-TEST_F(DiskCloseSchedulingTest, DropClosesIndexInlineWhenFreeResourcesThreadIsDisabled) {
-  RSGlobalConfig.freeResourcesThread = false;
-  dropIndex();
-  EXPECT_EQ(closeInlineArgs, std::vector<bool>{false});
-  EXPECT_EQ(closeIndexCalls, 1);
-}
-
-TEST_F(DiskCloseSchedulingTest, DropClosesIndexInlineWhenCleanPoolIsMissing) {
-  CleanPool_Resume();
-  CleanPool_ThreadPoolDestroy();
-  dropIndex();
-  EXPECT_EQ(closeInlineArgs, std::vector<bool>{false});
-  EXPECT_EQ(closeIndexCalls, 1);
+  RSGlobalConfig.freeResourcesThread = savedFreeResourcesThread;
+  RedisModule_FreeThreadSafeContext(ctx);
 }
 
 // Workers building a query pipeline ask this while shutdown may be freeing the context, so the

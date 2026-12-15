@@ -35,8 +35,6 @@ RedisSearchDiskAPI *disk = NULL;
 RedisSearchDisk *disk_db = NULL;
 
 static size_t diskMemoryLimitBytes = 0;
-static bool sstImportChecksDbPath = false;
-static bool sstImportPathBusy = false;
 
 // Orders SearchDisk_CloseIndex against SearchDisk_Close. A close that can run on any thread (the
 // last reference of a dropped index may be released by a worker) takes it shared, so closes stay
@@ -262,31 +260,8 @@ static size_t getDiskUsageCallback(void) {
   return disk_db ? disk->metrics.getCachedTotalDiskUsage(disk_db) : 0;
 }
 
-static int canReplaceDbPathCallback(const char *path) {
-  if (disk->canReplaceDbPath(path)) return REDISMODULE_OK;
-  sstImportPathBusy = true;
-  return REDISMODULE_ERR;
-}
-
-bool SearchDisk_ConsumeSstImportPathBusy(void) {
-  bool busy = sstImportPathBusy;
-  sstImportPathBusy = false;
-  return busy;
-}
-
 bool SearchDisk_RegisterBigModuleCallbacks(RedisModuleCtx *ctx) {
-  sstImportChecksDbPath = false;
   if (!RedisModule_BigModuleRegister) return false;
-  if (disk && disk->canReplaceDbPath) {
-    RedisModuleBigCallbacksV2 callbacks = {
-        .v1 = {.version = REDISMODULE_BIG_CALLBACKS_VERSION_V2, .getDiskUsage = getDiskUsageCallback},
-        .canReplaceDbPath = canReplaceDbPathCallback,
-    };
-    if (RedisModule_BigModuleRegister(ctx, &callbacks.v1) == REDISMODULE_OK) {
-      sstImportChecksDbPath = true;
-      return true;
-    }
-  }
   RedisModuleBigCallbacks callbacks = {.version = REDISMODULE_BIG_CALLBACKS_VERSION, .getDiskUsage = getDiskUsageCallback};
   if (RedisModule_BigModuleRegister(ctx, &callbacks) != REDISMODULE_OK) return false;
   return true;
@@ -458,12 +433,7 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   if (!spec->diskRegistered) {
     return;
   }
-  // Full sync can reuse the flushed replica's database path. Prefer inline close
-  // during transfer and preserve inline teardown on servers that lack the import guard.
-  spec->closeDiskInline =
-      (disk->canReplaceDbPath && !sstImportChecksDbPath) ||
-      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_REPLICA_IS_TRANSFERRING) != 0;
-  disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec, spec->closeDiskInline);
+  disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec);
   spec->diskRegistered = false;
 }
 

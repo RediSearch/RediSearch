@@ -2547,8 +2547,8 @@ void IndexSpec_Free(IndexSpec *spec) {
     }
   }
 
-  // A full sync on a replica can replace the files immediately after detaching the index.
-  if (!spec->closeDiskInline && RSGlobalConfig.freeResourcesThread &&
+  // SST import can reuse the database path before a queued disk teardown runs.
+  if (!SearchDisk_IsEnabled() && RSGlobalConfig.freeResourcesThread &&
       CleanPool_AddWork(IndexSpec_FreeUnlinkedDataBg, spec) == 0) {
     return;
   }
