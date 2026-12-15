@@ -8,6 +8,7 @@
 from common import *
 import threading
 import time
+import json
 
 @skip(cluster=True)
 def testGcForceInvokeTimeoutArg(env):
@@ -1234,6 +1235,68 @@ def test_hideUserDataFromLogs_vecsimLogs():
     env.assertNotContains('SECRETVEC', log)
     env.assertContains("vector index 'Field@0' - Resizing FLAT index", log)
     env.assertContains("vector index 'VISIBLEVEC' - Resizing FLAT index", log)
+
+
+def _check_rule_log(env, on, option, value, hidden_msg, visible_msg):
+    """Index a document whose `option` value is invalid, once with user data
+    hidden and once visible; only the visible warning may name the key or field."""
+    path = '' if on == 'HASH' else '$.'
+
+    def index_one_doc(name):
+        key, field = f'{name}KEY', f'{name}FIELD'
+        env.expect('FT.CREATE', f'idx_{name}', 'ON', on, 'PREFIX', 1, key,
+                   option, path + field, 'SCHEMA', 't', 'TEXT').ok()
+        if on == 'HASH':
+            env.cmd('HSET', key, field, value)
+        else:
+            env.cmd('JSON.SET', key, '$', json.dumps({field: value}))
+
+    env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'yes').ok()
+    index_one_doc('SECRET')
+    env.expect('CONFIG', 'SET', 'hide-user-data-from-log', 'no').ok()
+    index_one_doc('VISIBLE')
+
+    with open(log_file_path(env), encoding='utf-8', errors='replace') as f:
+        log = f.read()
+    env.assertNotContains('SECRET', log)
+    env.assertContains(hidden_msg, log)
+    env.assertContains(visible_msg, log)
+
+
+# Hash values are always strings, so only an unsupported language reaches the log.
+@skip(cluster=True, enterprise=True)
+def test_hideUserDataFromLogs_hashLang():
+    _check_rule_log(Env(freshEnv=True), 'HASH', 'LANGUAGE_FIELD', 'klingon',
+                    'invalid language for key Key',
+                    'invalid language for key VISIBLEKEY')
+
+
+@skip(cluster=True, enterprise=True)
+def test_hideUserDataFromLogs_hashScore():
+    _check_rule_log(Env(freshEnv=True), 'HASH', 'SCORE_FIELD', 'notanumber',
+                    'invalid score for key Key',
+                    'invalid score for key VISIBLEKEY')
+
+
+@skip(cluster=True, enterprise=True, no_json=True)
+def test_hideUserDataFromLogs_jsonLangNotString():
+    _check_rule_log(Env(freshEnv=True), 'JSON', 'LANGUAGE_FIELD', 1,
+                    'invalid field LANGUAGE_FIELD for key Key: not a string',
+                    'invalid field $.VISIBLEFIELD for key VISIBLEKEY: not a string')
+
+
+@skip(cluster=True, enterprise=True, no_json=True)
+def test_hideUserDataFromLogs_jsonLangUnsupported():
+    _check_rule_log(Env(freshEnv=True), 'JSON', 'LANGUAGE_FIELD', 'klingon',
+                    'invalid language for key Key',
+                    'invalid language for key VISIBLEKEY')
+
+
+@skip(cluster=True, enterprise=True, no_json=True)
+def test_hideUserDataFromLogs_jsonScore():
+    _check_rule_log(Env(freshEnv=True), 'JSON', 'SCORE_FIELD', 'notanumber',
+                    'invalid field SCORE_FIELD for key Key',
+                    'invalid field $.VISIBLEFIELD for key VISIBLEKEY')
 
 
 def testIndexObfuscatedInfo(env: Env):
