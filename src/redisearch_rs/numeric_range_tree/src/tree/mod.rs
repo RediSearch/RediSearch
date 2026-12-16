@@ -17,7 +17,7 @@
 //! - [`find`]: Read path (range queries)
 //! - [`gc`][]: Maintenance (garbage collection, trimming, compaction)
 
-pub use dense_values::{DenseValues, MAX_DENSE_DOC_ID};
+pub use dense_values::{DenseColumn, DenseValues, MAX_DENSE_DOC_ID};
 mod dense_values;
 mod find;
 mod gc;
@@ -168,8 +168,8 @@ pub struct NumericRangeTree {
     revision_id: u32,
     /// Unique identifier for this tree instance.
     unique_id: TreeUniqueId,
-    /// Optional lazily built DocId column, shared by concurrent readers.
-    dense: std::sync::Mutex<Option<std::sync::Arc<DenseValues>>>,
+    /// Present only on opted-in fields while all indexed values are covered.
+    dense: Option<std::sync::Arc<DenseColumn>>,
     /// Whether to use float compression for numeric values.
     compress_floats: bool,
 }
@@ -230,7 +230,7 @@ impl NumericRangeTree {
             has_multivalued_docs: false,
             revision_id: 0,
             unique_id: TreeUniqueId::next(),
-            dense: std::sync::Mutex::new(None),
+            dense: None,
             compress_floats,
         }
     }
@@ -346,10 +346,11 @@ impl NumericRangeTree {
     }
 
     /// Calculate the total memory usage of the tree, in bytes.
-    pub const fn mem_usage(&self) -> usize {
+    pub fn mem_usage(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.stats.inverted_indexes_size.get()
             + self.nodes.mem_usage()
+            + self.dense_bytes()
     }
 }
 

@@ -14,6 +14,8 @@
 #include "forward_index.h"
 #include "inverted_index.h"
 #include "inverted_index_ffi.h"
+#include "numeric_range_tree_ffi.h"
+#include <math.h>
 #include "sorting_vector_ffi.h"
 #include "vector_index.h"
 #include "vector_compare/vector_compare.h"
@@ -423,6 +425,40 @@ static void revertPendingRelabels(RSAddDocumentCtx *aCtx, const IndexSpec *spec,
   }
 }
 
+static bool reserveFlatNumericBlock(size_t bytes) {
+  return RSConfig_DenseNumericKnnCanCache() && NumericRangeTree_ReserveDenseBlock(bytes);
+}
+
+// Only after all fields have been applied do we know the posting representation,
+// irrespective of schema order. A relabel can also change every numeric value.
+static void indexFlatNumericFields(const RSAddDocumentCtx *aCtx, IndexSpec *spec, size_t applied) {
+  const Document *doc = aCtx->doc;
+  for (size_t i = 0; i < spec->numFields; ++i) {
+    const FieldSpec *numeric = spec->fields + i;
+    if (!FieldSpec_IsDense(numeric)) {
+      continue;
+    }
+    const FieldIndexerData *data = fieldValue(aCtx, numeric->index);
+    // A later field failure leaves the committed prefix (including any relabels)
+    // live. Do not admit numeric values that never reached their posting lists.
+    double value = data && data < aCtx->fdatas + applied && !data->isMulti && numeric->tree
+                       ? NumericRangeTree_DenseStoredValue(numeric->tree, data->numeric)
+                       : NAN;
+    for (size_t j = 0; j < applied; ++j) {
+      const FieldSpec *field = aCtx->fspecs + j;
+      if (!FIELD_IS(field, INDEXFLD_T_VECTOR) || aCtx->fdatas[j].isNull ||
+          field->vectorOpts.vecSimParams.algo != VecSimAlgo_BF) {
+        continue;
+      }
+      VecSimIndex *index = spec->fields[field->index].vectorOpts.vecSimIndex;
+      if (index) {
+        VecSimIndex_SetFlatNumeric(index, doc->docId, i, value, RSConfig_DenseNumericChunkSize(),
+                                   reserveFlatNumericBlock, NumericRangeTree_ReleaseDenseBlock);
+      }
+    }
+  }
+}
+
 /**
  * Memory-mode non-fulltext indexing: loop over indexable fields, calling
  * `IndexerBulkAdd` (writes inline) followed by `IndexerBulkApply` (in-memory
@@ -441,7 +477,8 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
   }
 
   const Document *doc = aCtx->doc;
-  for (size_t ii = 0; ii < doc->numFields; ++ii) {
+  size_t ii = 0;
+  for (; ii < doc->numFields; ++ii) {
     const FieldSpec *fs = aCtx->fspecs + ii;
     FieldIndexerData *fdata = aCtx->fdatas + ii;
     if (fs->types == INDEXFLD_T_FULLTEXT || !FieldSpec_IsIndexable(fs) || fdata->isNull) {
@@ -453,9 +490,12 @@ static void bulkIndexFields(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
       QueryError_ClearError(&aCtx->status);
       aCtx->stateFlags |= ACTX_F_ERRORED;
       revertPendingRelabels(aCtx, sctx->spec, ii);
-      return;
+      break;
     }
     IndexerBulkApply(aCtx, doc->fields + ii, fs, fdata);
+  }
+  if (sctx->spec->hasDenseNumeric && sctx->spec->hasFlatNumericSlots) {
+    indexFlatNumericFields(aCtx, sctx->spec, ii);
   }
 }
 

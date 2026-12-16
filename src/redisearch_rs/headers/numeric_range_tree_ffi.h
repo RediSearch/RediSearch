@@ -67,6 +67,30 @@ void NumericRangeTree_DebugDumpTree(struct RedisModuleCtx *ctx, const struct Num
 void NumericRangeTree_DebugSummary(struct RedisModuleCtx *ctx, const struct NumericRangeTree *t);
 
 /**
+ * Return the bytes in the tree-owned dense directory and value blocks.
+ *
+ * # Safety
+ * 1. The caller must hold a valid, shared reference to the numeric tree.
+ */
+size_t NumericRangeTree_DenseBytes(const struct NumericRangeTree *tree);
+
+/**
+ * Get the numeric value visible to the postings reader.
+ *
+ * # Safety
+ * 1. `tree` must refer to a live numeric tree under the index lock.
+ */
+double NumericRangeTree_DenseStoredValue(const struct NumericRangeTree *tree, double value);
+
+/**
+ * Stop writing a document-ordered column when the schema switches to FLAT.
+ *
+ * # Safety
+ * 1. The caller must hold exclusive access to a valid numeric tree.
+ */
+void NumericRangeTree_DisableDense(struct NumericRangeTree *tree);
+
+/**
  * Free a [`NumericRangeTree`] and all its contents.
  *
  * # Safety
@@ -86,6 +110,16 @@ void NumericRangeTree_Free(struct NumericRangeTree *t);
  * The caller holds the spec write lock and has exclusive access to the tree.
  */
 void NumericRangeTree_InvalidateDense(struct NumericRangeTree *t, t_docId id);
+
+/**
+ * Release a previous reservation when the corresponding block is freed.
+ */
+void NumericRangeTree_ReleaseDenseBlock(size_t bytes);
+
+/**
+ * Reserve space for a block of vector-aligned values.
+ */
+bool NumericRangeTree_ReserveDenseBlock(size_t bytes);
 
 /**
  * Trim empty leaves from the tree (garbage collection).

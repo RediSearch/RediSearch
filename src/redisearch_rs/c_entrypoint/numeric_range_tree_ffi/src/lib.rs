@@ -76,6 +76,32 @@ pub unsafe extern "C" fn _NumericRangeTree_Add(
     )
 }
 
+/// Get the numeric value visible to the postings reader.
+///
+/// # Safety
+/// 1. `tree` must refer to a live numeric tree under the index lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NumericRangeTree_DenseStoredValue(
+    tree: *const NumericRangeTree,
+    value: f64,
+) -> f64 {
+    debug_assert!(!tree.is_null());
+    // SAFETY: guaranteed by 1.
+    unsafe { &*tree }.dense_stored_value(value)
+}
+
+/// Reserve space for a block of vector-aligned values.
+#[unsafe(no_mangle)]
+pub extern "C" fn NumericRangeTree_ReserveDenseBlock(bytes: usize) -> bool {
+    NumericRangeTree::reserve_dense_block(bytes)
+}
+
+/// Release a previous reservation when the corresponding block is freed.
+#[unsafe(no_mangle)]
+pub extern "C" fn NumericRangeTree_ReleaseDenseBlock(bytes: usize) {
+    NumericRangeTree::release_dense_block(bytes);
+}
+
 /// Free a [`NumericRangeTree`] and all its contents.
 ///
 /// # Safety
@@ -129,6 +155,28 @@ pub unsafe extern "C" fn NumericRangeTree_TrimEmptyLeaves(
 #[unsafe(no_mangle)]
 pub const extern "C" fn NumericRangeTree_BaseSize() -> usize {
     std::mem::size_of::<NumericRangeTree>()
+}
+
+/// Return the bytes in the tree-owned dense directory and value blocks.
+///
+/// # Safety
+/// 1. The caller must hold a valid, shared reference to the numeric tree.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NumericRangeTree_DenseBytes(tree: *const NumericRangeTree) -> usize {
+    debug_assert!(!tree.is_null());
+    // SAFETY: guaranteed by 1.
+    unsafe { &*tree }.dense_bytes()
+}
+
+/// Stop writing a document-ordered column when the schema switches to FLAT.
+///
+/// # Safety
+/// 1. The caller must hold exclusive access to a valid numeric tree.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NumericRangeTree_DisableDense(tree: *mut NumericRangeTree) {
+    debug_assert!(!tree.is_null());
+    // SAFETY: guaranteed by 1.
+    unsafe { &mut *tree }.disable_dense();
 }
 
 /// Retire an old document from a previously materialized numeric column.

@@ -159,6 +159,11 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
         map.kv_simple_string(c"Type", c"VECTOR");
         ctx.print_optional_counters(map);
 
+        if self.used_flat_filter {
+            map.kv_simple_string(c"Vector search mode", c"FLAT-DENSE-NUMERIC");
+            return;
+        }
+
         let switches = metrics.strategy_switches;
         let mode_enum = top_k_mode_to_vecsim(mode, switches);
         // SAFETY: `mode_enum` is one of the four VecSearchMode values above, each
@@ -170,6 +175,9 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
             || (matches!(mode, TopKMode::AdhocBF) && switches > 0);
         if is_batch_mode {
             map.kv_long_long(c"Batches number", self.num_iterations as i64);
+            if metrics.batch_filter_probes > 0 {
+                map.kv_long_long(c"Dense numeric probes", metrics.batch_filter_probes as i64);
+            }
             map.kv_long_long(c"Largest batch size", self.max_batch_size as i64);
             map.kv_long_long(
                 c"Largest batch iteration (zero based)",

@@ -89,7 +89,7 @@ pub use tree::{
     AddResult, CompactIfSparseResult, NodeGcDelta, NumericRangeTree, SingleNodeGcResult,
     TrimEmptyLeavesResult, scan_range_index_gc,
 };
-pub use tree::{DenseValues, MAX_DENSE_DOC_ID};
+pub use tree::{DenseColumn, DenseValues, MAX_DENSE_DOC_ID};
 pub use unique_id::TreeUniqueId;
 pub use window::RangeWindow;
 

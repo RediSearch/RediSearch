@@ -32,7 +32,8 @@ pub enum FieldSpecOption {
     Unf = 0x20,
     WithSuffixTrie = 0x40,
     UndefinedOrder = 0x80,
-    IndexEmpty = 0x100,   // Index empty values (i.e., empty strings)
+    IndexEmpty = 0x100, // Index empty values (i.e., empty strings)
+    Dense = ffi::FieldSpecOptions_FieldSpec_Dense,
     IndexMissing = 0x200, // Index missing values (non-existing field)
 }
 pub type FieldSpecOptions = BitFlags<FieldSpecOption>;

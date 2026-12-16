@@ -11,7 +11,10 @@
 
 use std::{ffi::c_void, ptr::NonNull};
 
-use ffi::{QueryIterator, QueryRequestLimits, RedisSearchCtx, VecSimIndex, VecSimQueryParams};
+use ffi::{
+    QueryIterator, QueryRequestLimits, RedisSearchCtx, VecSimFlatFilter, VecSimIndex,
+    VecSimQueryParams,
+};
 use field::FieldFilterContext;
 use rqe_core::DocId;
 use rqe_iterators::{
@@ -53,6 +56,10 @@ use crate::without_skip_to;
 /// 6. `sctx` is non-null and [valid] for a [`RedisSearchCtx`] with a [valid]
 ///    `spec`, both outliving the returned iterator.
 /// 7. `timeout` is non-null and remains valid for the returned iterator's lifetime.
+/// 8. `flat_filter` must be null or point to a valid filter covering the entire child.
+/// 9. For a non-null filter the caller must hold the index read lock through
+///    iteration, suspending the iterator before releasing that lock. Suspension
+///    clears the filter, so subsequent reads can only use the ordinary path.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 /// [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty
@@ -69,6 +76,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
     timeout: *mut QueryRequestLimits,
     sctx: *mut RedisSearchCtx,
     filter_ctx: *const FieldFilterContext,
+    flat_filter: *const VecSimFlatFilter,
 ) -> *mut QueryIterator {
     // SAFETY: guaranteed by 2.
     let query_vector =
@@ -104,7 +112,7 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
         bound => bound,
     };
     // SAFETY: `index`, `query_vector`, and `timeout` are guaranteed by 1, 2, and 7.
-    let reduced = unsafe {
+    let mut reduced = unsafe {
         new_vector_top_k(
             index,
             query_vector,
@@ -117,6 +125,13 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
             max_doc_id,
         )
     };
+    if let NewVectorTopK::Filtered(it) = &mut reduced
+        // SAFETY: guaranteed by 8. The iterator copies the filter before returning.
+        && let Some(filter) = unsafe { flat_filter.as_ref() }
+    {
+        // SAFETY: 1. Guaranteed by 9. Suspension calls release_index_handles.
+        unsafe { it.source_mut().set_flat_filter(*filter) };
+    }
     box_reduced(reduced)
 }
 

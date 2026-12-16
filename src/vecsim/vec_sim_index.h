@@ -10,6 +10,7 @@
 #include "vec_sim_common.h"
 #include "vec_sim_interface.h"
 #include "query_results.h"
+#include <atomic>
 #include <stddef.h>
 #include "vecsim/memory/vecsim_base.h"
 #include "vecsim/utils/vec_utils.h"
@@ -80,7 +81,8 @@ protected:
     VecSimMetric metric; // Distance metric to use in the index.
     size_t blockSize;    // Index's vector block size (determines by how many vectors to resize when
                          // resizing)
-    mutable VecSearchMode lastMode; // The last search mode in RediSearch (used for debug/testing).
+    // Concurrent searches publish their mode independently of index mutation.
+    mutable std::atomic<VecSearchMode> lastMode;
     bool isMulti;                   // Determines if the index should multi-index or not.
     bool isDisk;                    // Whether the index stores vectors on disk.
     bool isQuantized;               // Whether stored vectors are quantized.

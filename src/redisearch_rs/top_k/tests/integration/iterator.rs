@@ -554,6 +554,45 @@ fn unfiltered_empty_source_is_immediate_eof() {
 // ── Timeout ─────────────────────────────────────────────────────────────────
 
 #[test]
+fn direct_batch_retries_the_unserved_hit() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.5), (2, 0.9)]], vec![], |_, _| {
+        BatchStrategy::Continue
+    })
+    .with_timeout_once_at(1);
+    let mut it = TopKIterator::new_unfiltered(source, NonZeroUsize::new(2).unwrap(), Ascending);
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(2));
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
+fn interrupted_yield_keeps_the_captured_term_and_offsets() {
+    // One batch boundary and the first yield succeed before the deadline.
+    let source = MockScoreSource::new(vec![vec![(1, 0.5), (2, 0.9)]], vec![], |_, _| {
+        BatchStrategy::Stop
+    })
+    .with_timeout_once_at(3);
+    let mut it = TopKIterator::new(
+        source,
+        Box::new(TermLeaf::new(vec![1, 2], "foo")) as Box<dyn RQEIterator<'_> + '_>,
+        NonZeroUsize::new(2).unwrap(),
+        Ascending,
+    );
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    let second = it.read().unwrap().unwrap();
+    assert_eq!(second.doc_id, 2);
+    let record = second.as_term().unwrap();
+    assert_eq!(
+        record.query_term().and_then(RSQueryTerm::as_bytes),
+        Some(b"foo".as_slice())
+    );
+    assert_eq!(record.offsets(), TermLeaf::OFFSETS);
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
 fn unfiltered_timeout_propagated() {
     let mut it = ContractChecker::new_unordered(TopKIterator::new_unfiltered(
         TimingOutSource::default(),
@@ -666,6 +705,144 @@ fn rewind_after_failed_collection_recollects() {
 }
 
 // ── Batches intersection ──────────────────────────────────────────────────
+
+#[test]
+fn batch_filter_keeps_late_hits_after_an_empty_chunk() {
+    let batch = (1..=130).map(|id| (id, -(id as f64))).collect();
+    let source = MockScoreSource::new(vec![batch], vec![], |_, _| BatchStrategy::Stop);
+    let mut it = TopKIterator::new(
+        source,
+        make_child(vec![129, 130]),
+        NonZeroUsize::new(2).unwrap(),
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| if rows[0].0 == 129 { rows.len() } else { 0 });
+    let ids: Vec<_> = std::iter::from_fn(|| it.read().unwrap().map(|r| r.doc_id)).collect();
+    assert_eq!(ids, [130, 129]);
+    assert_eq!(it.metrics().batch_filter_probes, 130);
+}
+
+#[test]
+fn rich_results_require_the_child_even_with_a_batch_filter() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.1), (2, 0.2)]], vec![], |_, _| {
+        BatchStrategy::Stop
+    });
+    let mut it = TopKIterator::new(source, make_child(vec![2]), NonZeroUsize::MIN, Ascending);
+    it.set_batch_filter(|_| panic!("cannot bypass a scoring child"));
+    assert_eq!(it.read().unwrap().unwrap().doc_id, 2);
+    assert_eq!(it.metrics().batch_filter_probes, 0);
+}
+
+#[test]
+fn restoring_rich_results_discards_an_installed_filter() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.1)]], vec![], |_, _| BatchStrategy::Stop);
+    let mut it = TopKIterator::new(source, make_child(vec![1]), NonZeroUsize::MIN, Ascending)
+        .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| rows.len());
+    let mut rich = it.with_trim_deep_results(false);
+    assert_eq!(rich.read().unwrap().unwrap().doc_id, 1);
+    assert_eq!(rich.metrics().batch_filter_probes, 0);
+}
+
+#[test]
+fn exact_chunk_does_not_probe_an_empty_tail() {
+    let batch = (1..=64).map(|id| (id, id as f64)).collect();
+    let source = MockScoreSource::new(vec![batch], vec![], |_, _| BatchStrategy::Stop);
+    let mut it = TopKIterator::new(
+        source,
+        make_child((1..=64).collect()),
+        NonZeroUsize::MIN,
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| {
+        assert!(!rows.is_empty());
+        rows.len()
+    });
+    assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
+    assert_eq!(it.metrics().batch_filter_probes, 64);
+}
+
+#[test]
+fn batch_filter_preserves_the_first_unserved_result_across_a_yield_timeout() {
+    let batch = (1..=64).map(|id| (id, id as f64)).collect();
+    // One probe, one batch boundary, then a one-shot timeout before the first yield.
+    let source = MockScoreSource::new(vec![batch], vec![], |_, _| BatchStrategy::Stop)
+        .with_timeout_once_at(3);
+    let mut it = TopKIterator::new(
+        source,
+        make_child((1..=64).collect()),
+        NonZeroUsize::MIN,
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| rows.len());
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
+fn batch_filter_propagates_a_first_row_error_without_probing() {
+    let source = PartialThenTimingOutSource {
+        batch_error_after: Some(0),
+        ..Default::default()
+    };
+    let mut it = TopKIterator::new(source, make_child(vec![1]), NonZeroUsize::MIN, Ascending)
+        .with_trim_deep_results(true);
+    it.set_batch_filter(|_| panic!("no row to probe"));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    assert_eq!(it.metrics().batch_filter_probes, 0);
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
+fn trim_setting_cannot_reinterpret_buffered_batch_results() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.1), (2, 0.2)]], vec![], |_, _| {
+        BatchStrategy::Stop
+    });
+    let mut it = TopKIterator::new(
+        source,
+        make_child(vec![1, 2]),
+        NonZeroUsize::new(2).unwrap(),
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| rows.len());
+    assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
+    let mut buffered = it.with_trim_deep_results(false);
+    assert_eq!(buffered.read().unwrap().map(|r| r.doc_id), Some(2));
+}
+
+#[test]
+fn batch_filter_checks_timeout_before_probing() {
+    let source = MockScoreSource::new(vec![vec![(1, 1.0)]], vec![], |_, _| BatchStrategy::Stop)
+        .with_timeout_after(0);
+    let mut it = TopKIterator::new(source, make_child(vec![1]), NonZeroUsize::MIN, Ascending)
+        .with_trim_deep_results(true);
+    it.set_batch_filter(|_| panic!("deadline already reached"));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+}
+
+#[test]
+fn switching_after_batch_probes_restarts_from_the_child() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.1)]], vec![(2, 0.5)], |_, _| {
+        BatchStrategy::SwitchToAdhoc
+    });
+    let mut it = TopKIterator::new(
+        source,
+        make_child(vec![1, 2]),
+        NonZeroUsize::new(2).unwrap(),
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| rows.len());
+    assert_eq!(it.read().unwrap().unwrap().doc_id, 2);
+    assert!(it.read().unwrap().is_none());
+    assert_eq!(it.metrics().batch_filter_probes, 1);
+    assert_eq!(it.metrics().strategy_switches, 1);
+}
 
 #[test]
 fn batches_overlap_intersection() {

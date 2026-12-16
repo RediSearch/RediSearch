@@ -19,6 +19,30 @@ extern "C" {
 
 typedef struct VecSimIndexInterface VecSimIndex;
 
+typedef struct {
+    size_t field;
+    double min, max;
+    bool includeMin, includeMax;
+} VecSimNumericRange;
+
+typedef struct VecSimFlatFilter {
+    VecSimNumericRange first, second;
+    bool hasSecond, isUnion;
+} VecSimFlatFilter;
+
+// Vector-only hash updates can overwrite an existing slot, but a new row needs its numeric fields.
+bool VecSimIndex_FlatNeedsRow(VecSimIndex *index, size_t label);
+
+// Called once per opted-in field after the row's vector and numeric postings are committed.
+// The allocator callbacks charge data blocks to the caller's common dense-column budget.
+void VecSimIndex_SetFlatNumeric(VecSimIndex *index, size_t label, size_t field, double value,
+                                size_t width, bool (*reserve)(size_t), void (*release)(size_t));
+
+// Returns NULL to decline the fast path. The caller retains the original filter iterator.
+VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, const void *query, size_t k,
+                                              const VecSimFlatFilter *filter, size_t maxLabel,
+                                              void *stopCtx);
+
 /**
  * @brief Create a new VecSim index based on the given params.
  * @param params index configurations (initial size, data type, dimension, metric, algorithm and the

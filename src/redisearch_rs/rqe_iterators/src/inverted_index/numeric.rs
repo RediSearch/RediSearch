@@ -442,7 +442,17 @@ pub unsafe fn open_numeric_or_geo_index<'a>(
     debug_assert!(fs.types() & (FieldType_INDEXFLD_T_NUMERIC | FieldType_INDEXFLD_T_GEO) != 0);
 
     if fs.tree.is_null() && create_if_missing {
-        let tree = NumericRangeTree::new(numeric_compress);
+        let tree = if fs.types() & FieldType_INDEXFLD_T_NUMERIC != 0
+            && fs.options() & ffi::FieldSpecOptions_FieldSpec_Dense != 0
+            && !spec.hasFlatNumericSlots
+        {
+            // SAFETY: the width is an atomic configuration read. Existing fields keep
+            // their layout when the setting changes.
+            let width = unsafe { ffi::RSConfig_DenseNumericChunkSize() };
+            NumericRangeTree::new_dense(numeric_compress, width)
+        } else {
+            NumericRangeTree::new(numeric_compress)
+        };
         // Update the spec's inverted index size with the new tree's initial root range size.
 
         let initial_size = tree.root().range().map_or(0, |r| r.memory_usage());

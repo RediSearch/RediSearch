@@ -9,7 +9,11 @@
 
 //! Dense numeric range filters for KNN on in-memory indexes.
 
-use std::{ptr::NonNull, sync::Arc};
+use std::{
+    ops::{Bound, RangeBounds},
+    ptr::NonNull,
+    sync::Arc,
+};
 
 use field_spec::{FieldSpec, FieldSpecType};
 use index_result::{RSIndexResult, SuspendedIndexResult};
@@ -52,52 +56,48 @@ fn predicate(node: QueryNodeRef) -> Option<Predicate> {
 }
 
 struct Clause {
-    filter: NumericFilter,
-    values: Arc<numeric_range_tree::DenseValues>,
+    range: (Bound<f64>, Bound<f64>),
+    values: Arc<numeric_range_tree::DenseColumn>,
+}
+
+fn numeric_tree(
+    spec: &ffi::IndexSpec,
+    field_idx: usize,
+) -> Option<&numeric_range_tree::NumericRangeTree> {
+    if field_idx >= spec.numFields as usize {
+        return None;
+    }
+    // SAFETY: the caller holds the read lock and the field index is in bounds.
+    let field_ptr = unsafe { spec.fields.add(field_idx) };
+    // SAFETY: 1. The read lock pins the field. 2. It also pins both name buffers.
+    let field = unsafe { FieldSpec::from_raw(field_ptr) };
+    if !field.types().contains(FieldSpecType::Numeric) {
+        return None;
+    }
+    field.tree()
 }
 
 impl Clause {
-    fn prepare(
-        ctx: &QueryEvalContext,
-        filter: NumericFilter,
-        timeout: &mut AnyTimeoutContext,
-    ) -> Option<Self> {
-        let spec = ctx.spec();
-        let field_idx = filter.field_index as usize;
-        if field_idx >= spec.numFields as usize {
+    fn prepare(spec: &ffi::IndexSpec, filter: NumericFilter, scan: bool) -> Option<Self> {
+        let tree = numeric_tree(spec, filter.field_index as usize)?;
+        let values = tree.dense_values()?;
+        if tree.has_multivalued_docs() || (scan && tree.find(&filter).len() < 4) {
             return None;
         }
-        // SAFETY: field_idx is within the field array pinned by the spec read lock.
-        let field_ptr = unsafe { spec.fields.add(field_idx) };
-        // SAFETY: the read lock also pins the field and its attached name buffers and tree.
-        let field = unsafe { FieldSpec::from_raw(field_ptr) };
-        if !field.types().contains(FieldSpecType::Numeric) {
-            return None;
-        }
-        let tree = field.tree()?;
-        if tree.find(&filter).len() < 4 {
-            return None;
-        }
-        let can_cache = || {
-            // SAFETY: the C helper takes no arguments and uses worker-safe reads.
-            unsafe { ffi::RSConfig_DenseNumericKnnCanCache() }
+        // Store only the scalar bounds. NumericFilter also carries a raw Geo
+        // pointer, which must never cross a thread boundary with this predicate.
+        let bound = |value, inclusive| {
+            if inclusive {
+                Bound::Included(value)
+            } else {
+                Bound::Excluded(value)
+            }
         };
-        Some(Self {
-            filter,
-            values: tree.dense_values(
-                // SAFETY: the immutable configuration snapshot is read atomically.
-                unsafe { ffi::RSConfig_DenseNumericChunkSize() },
-                // SAFETY: the query holds the spec read lock throughout construction.
-                |id| unsafe { ffi::DocTable_Exists(ctx.doc_table(), id) },
-                || timeout.check_timeout().is_ok(),
-                can_cache,
-            )?,
-        })
-    }
-
-    #[inline]
-    fn matches(&self, id: usize) -> bool {
-        self.filter.value_in_range(self.values.get(id))
+        let range = (
+            bound(filter.min, filter.min_inclusive),
+            bound(filter.max, filter.max_inclusive),
+        );
+        Some(Self { range, values })
     }
 }
 
@@ -108,13 +108,68 @@ enum PreparedPredicate {
 }
 
 impl PreparedPredicate {
+    fn prepare(spec: &ffi::IndexSpec, filter: QueryNodeRef, scan: bool) -> Option<Self> {
+        let prepare = |filter| Clause::prepare(spec, filter, scan);
+        Some(match predicate(filter)? {
+            Predicate::Single(a) => Self::Single(prepare(a)?),
+            Predicate::And(a, b) => Self::And(prepare(a)?, prepare(b)?),
+            Predicate::Or(a, b) => Self::Or(prepare(a)?, prepare(b)?),
+        })
+    }
+
     fn seek(&self, mut ids: std::ops::Range<usize>) -> Option<usize> {
+        self.with_columns(|matches| ids.find(|&id| matches(id)))
+    }
+
+    // Lock each distinct field once per bounded chunk. Nothing borrowing a
+    // column survives this call, including when both ranges name one field.
+    fn with_columns<R>(&self, apply: impl FnOnce(&dyn Fn(usize) -> bool) -> R) -> R {
         match self {
-            Self::Single(a) => ids.find(|&id| a.matches(id)),
-            Self::And(a, b) => ids.find(|&id| a.matches(id) && b.matches(id)),
-            Self::Or(a, b) => ids.find(|&id| a.matches(id) || b.matches(id)),
+            Self::Single(a) => {
+                let values = a.values.read();
+                apply(&|id| a.range.contains(&values.get(id)))
+            }
+            Self::And(a, b) | Self::Or(a, b) => {
+                let left = a.values.read();
+                // Two ranges can refer to the same field. Never lock it twice.
+                let right = (!Arc::ptr_eq(&a.values, &b.values)).then(|| b.values.read());
+                let right = right.as_deref().unwrap_or(&left);
+                let lhs = |id| a.range.contains(&left.get(id));
+                let rhs = |id| b.range.contains(&right.get(id));
+                if matches!(self, Self::And(..)) {
+                    apply(&|id| lhs(id) && rhs(id))
+                } else {
+                    apply(&|id| lhs(id) || rhs(id))
+                }
+            }
         }
     }
+}
+
+/// Batch candidates already carry document IDs. Their lookup cost is
+/// independent of the gap between IDs and the posting list fragmentation.
+pub(crate) fn batch_filter(
+    ctx: &QueryEvalContext,
+    filter: QueryNodeRef,
+    vq: &ffi::VectorQuery,
+) -> Option<impl Fn(&mut [(DocId, f64)]) -> usize + Send + 'static + use<>> {
+    let spec = ctx.spec();
+    if !spec.hasDenseNumeric || spec.hasFlatNumericSlots || !eligible(ctx, vq) {
+        return None;
+    }
+    let predicate = PreparedPredicate::prepare(spec, filter, false)?;
+    Some(move |chunk: &mut [(DocId, f64)]| {
+        predicate.with_columns(|matches| {
+            let mut kept = 0;
+            for i in 0..chunk.len() {
+                if usize::try_from(chunk[i].0).is_ok_and(matches) {
+                    chunk[kept] = chunk[i];
+                    kept += 1;
+                }
+            }
+            kept
+        })
+    })
 }
 
 pub(crate) struct DensePlan {
@@ -147,37 +202,70 @@ impl DensePlan {
     }
 }
 
+/// Resolve logical fields once. Slots and column addresses stay inside the locked scan.
+pub(crate) fn flat_filter(
+    ctx: &QueryEvalContext,
+    filter: QueryNodeRef,
+    vq: &ffi::VectorQuery,
+) -> Option<ffi::VecSimFlatFilter> {
+    if !ctx.spec().hasDenseNumeric || !ctx.spec().hasFlatNumericSlots || !eligible(ctx, vq) {
+        return None;
+    }
+    let range = |nf: NumericFilter| {
+        let i = nf.field_index as usize;
+        if numeric_tree(ctx.spec(), i)?.has_multivalued_docs() {
+            return None;
+        }
+        Some(ffi::VecSimNumericRange {
+            field: i,
+            min: nf.min,
+            max: nf.max,
+            includeMin: nf.min_inclusive,
+            includeMax: nf.max_inclusive,
+        })
+    };
+    let (a, b, union) = match predicate(filter)? {
+        Predicate::Single(a) => (a, None, false),
+        Predicate::And(a, b) => (a, Some(b), false),
+        Predicate::Or(a, b) => (a, Some(b), true),
+    };
+    let first = range(a)?;
+    Some(ffi::VecSimFlatFilter {
+        first,
+        second: match b {
+            Some(b) => range(b)?,
+            None => first,
+        },
+        hasSecond: b.is_some(),
+        isUnion: union,
+    })
+}
+
+fn eligible(ctx: &QueryEvalContext, vq: &ffi::VectorQuery) -> bool {
+    vq.type_ == ffi::VectorQueryType_VECSIM_QT_KNN
+        && ctx.opts().flags & ffi::RSSearchFlags_Search_CanSkipRichResults != 0
+        && ctx.spec().diskSpec.is_null()
+        && ctx.doc_table().ttl.is_null()
+        && ctx.doc_table().pendingSlotDeletions.is_null()
+        // SAFETY: the discriminant check above establishes the KNN union variant.
+        && (1..=128).contains(&unsafe {vq.__bindgen_anon_1.knn.k})
+}
+
 pub(crate) fn try_plan(
     ctx: &QueryEvalContext,
     filter: QueryNodeRef,
     vq: &ffi::VectorQuery,
-    timeout: &mut AnyTimeoutContext,
 ) -> Option<DensePlan> {
-    if vq.type_ != ffi::VectorQueryType_VECSIM_QT_KNN
-        || ctx.opts().flags & ffi::RSSearchFlags_Search_CanSkipRichResults == 0
-        || !ctx.spec().diskSpec.is_null()
-        || !ctx.doc_table().ttl.is_null()
-        || !ctx.doc_table().pendingSlotDeletions.is_null()
-    {
+    if !eligible(ctx, vq) {
         return None;
     }
     let docs = usize::try_from(ctx.max_doc_id()).ok()?;
-    // SAFETY: the query type was checked above.
-    let k = unsafe { vq.__bindgen_anon_1.knn.k };
     let live = ctx.spec().stats.scoring.numDocuments;
-    if !(50_000..=1_000_000).contains(&live)
-        || docs > numeric_range_tree::MAX_DENSE_DOC_ID
-        || !(1..=128).contains(&k)
-    {
+    if !(50_000..=1_000_000).contains(&live) || docs > numeric_range_tree::MAX_DENSE_DOC_ID {
         return None;
     }
 
-    let mut prepare = |filter| Clause::prepare(ctx, filter, timeout);
-    let predicate = match predicate(filter)? {
-        Predicate::Single(a) => PreparedPredicate::Single(prepare(a)?),
-        Predicate::And(a, b) => PreparedPredicate::And(prepare(a)?, prepare(b)?),
-        Predicate::Or(a, b) => PreparedPredicate::Or(prepare(a)?, prepare(b)?),
-    };
+    let predicate = PreparedPredicate::prepare(ctx.spec(), filter, true)?;
     Some(DensePlan {
         predicate,
         docs,
@@ -210,7 +298,9 @@ impl<Result, Child> RawDenseIterator<Result, Child> {
         let docs = plan.docs as DocId;
         // SAFETY: the guard holds the read lock for this live index spec.
         let state = unsafe { &*guard.as_ptr() };
-        state.docs.maxDocId == docs
+        // A committed ALTER can detach document-ordered columns without a write.
+        !state.hasFlatNumericSlots
+            && state.docs.maxDocId == docs
             && state.stats.scoring.numDocuments == plan.live
             && state.docs.pendingSlotDeletions.is_null()
             && state.docs.ttl.is_null()

@@ -43,7 +43,7 @@
 
 #define DEFAULT_UNSTABLE_FEATURES_ENABLE false
 
-// New columns use the selected width. Existing trees retain their layout.
+// The first indexed value fixes the column width for the lifetime of the tree.
 static atomic_size_t denseNumericChunkSize = 512;
 
 size_t RSConfig_DenseNumericChunkSize(void) {
@@ -70,23 +70,26 @@ static int set_dense_chunk_size(const char *name, long long val, void *privdata,
 
 static bool denseNumericKnnConfigured;
 static atomic_bool denseNumericKnnEnabled;
+static atomic_bool denseNumericMemoryUnavailable;
 
 bool RSConfig_DenseNumericKnnEnabled(void) {
   return atomic_load_explicit(&denseNumericKnnEnabled, memory_order_relaxed);
 }
 
 bool RSConfig_DenseNumericKnnCanCache(void) {
-  return RSConfig_DenseNumericKnnEnabled() &&
+  // DENSE is a persisted field property. Toggling the KNN plan must never
+  // create holes in a column while the index continues receiving writes.
+  return !atomic_load_explicit(&denseNumericMemoryUnavailable, memory_order_relaxed) &&
          RedisMemory_GetUsedMemoryRatioEstimate() < REDIS_MEMORY_OOM_RATIO;
 }
 
 // Config callbacks have the server lock. An older server cannot measure pressure from a
 // query worker, so skip the dense path when that server has a memory limit.
 void RSConfig_UpdateDenseNumericKnn(void) {
-  bool enabled = denseNumericKnnConfigured && RSGlobalConfig.enableUnstableFeatures;
-  if (enabled && !RedisModule_GetUsedMemoryRatioEstimate) {
-    enabled = RedisMemory_GetUsedMemoryRatio() == 0;
-  }
+  bool unavailable = !RedisModule_GetUsedMemoryRatioEstimate && RedisModule_GetUsedMemoryRatio &&
+                     RedisMemory_GetUsedMemoryRatio() != 0;
+  atomic_store_explicit(&denseNumericMemoryUnavailable, unavailable, memory_order_relaxed);
+  bool enabled = denseNumericKnnConfigured && RSGlobalConfig.enableUnstableFeatures && !unavailable;
   atomic_store_explicit(&denseNumericKnnEnabled, enabled, memory_order_relaxed);
 }
 

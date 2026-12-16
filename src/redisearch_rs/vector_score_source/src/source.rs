@@ -118,6 +118,8 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
     /// the timeout context and could spuriously fail). A timed-out query
     /// leaves this clear so a retry re-issues it. Reset by `rewind`.
     unfiltered_consumed: bool,
+    flat_filter: Option<ffi::VecSimFlatFilter>,
+    pub(crate) used_flat_filter: bool,
     /// Highest doc id a candidate may have to take a heap slot. Set by
     /// [`with_max_doc_id`](Self::with_max_doc_id).
     max_doc_id: DocId,
@@ -207,6 +209,8 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             k_remaining: k,
             expiration,
             unfiltered_consumed: false,
+            flat_filter: None,
+            used_flat_filter: false,
             max_doc_id: DocId::MAX,
             own_key: Box::new(ptr::null_mut()),
             key_handle: KeyHandleSlot::new(),
@@ -218,6 +222,16 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     pub fn with_max_doc_id(mut self, max_doc_id: DocId) -> Self {
         self.max_doc_id = max_doc_id;
         self
+    }
+
+    /// Supply a complete numeric predicate for a single locked scan.
+    ///
+    /// # Safety
+    /// 1. The caller must keep the index read lock held during each use of this
+    ///    source until `release_index_handles` clears the filter or the source
+    ///    is dropped. This excludes concurrent vector or column mutation.
+    pub unsafe fn set_flat_filter(&mut self, filter: ffi::VecSimFlatFilter) {
+        self.flat_filter = Some(filter);
     }
 
     /// Return the request-owned timeout as the opaque context expected by VecSim.
@@ -245,6 +259,10 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
+    pub(crate) fn is_ram_hnsw(&self) -> bool {
+        self.index.is_ram_hnsw()
+    }
+
     /// Returns the estimated size of the next batch.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
         if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {
@@ -265,6 +283,33 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
 
 impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> {
     type Batch = VecSimScoreBatch;
+    fn try_filtered_top_k(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
+        let filter = self.flat_filter.as_ref()?;
+        // SAFETY:
+        // 1. The only way to install a filter is the unsafe setter, which requires
+        //    the read lock until suspension clears the filter or the source is dropped.
+        // 2. This source holds the query blob prepared for its own vector index.
+        // 3. The constructor requires serialized clock access and a stable timeout
+        //    source. The request owns the context for this synchronous call.
+        let reply = unsafe {
+            self.index.flat_filtered_knn(
+                &self.query_vector,
+                self.k,
+                filter,
+                self.max_doc_id,
+                self.stop_ctx_ptr(),
+            )
+        };
+        match reply {
+            Ok(None) => None,
+            Ok(Some(reply)) => {
+                self.used_flat_filter = true;
+                Some(Ok(reply.into_results().map(VecSimScoreBatch::new)))
+            }
+            Err(QueryError::Stopped) => Some(Err(RQEIteratorError::Stopped)),
+        }
+    }
+
     fn all_results_unfiltered_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
         // Single-shot top-k query for the unfiltered path; called exactly once
         // per evaluation by `prepare_unfiltered_direct`.
@@ -611,6 +656,8 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     }
 
     fn release_index_handles(&mut self) {
+        // TTL and slot visibility may have changed before the next read.
+        self.flat_filter = None;
         // The batch iterator is the one thing here that outlives its guarantee:
         // it stores a raw VecSim index pointer and dereferences it on `next`
         // *and* on `Drop`, so carrying it across a lock release makes even

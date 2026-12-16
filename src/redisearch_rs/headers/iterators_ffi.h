@@ -473,12 +473,16 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  * 6. `sctx` is non-null and [valid] for a [`RedisSearchCtx`] with a [valid]
  *    `spec`, both outliving the returned iterator.
  * 7. `timeout` is non-null and remains valid for the returned iterator's lifetime.
+ * 8. `flat_filter` must be null or point to a valid filter covering the entire child.
+ * 9. For a non-null filter the caller must hold the index read lock through
+ *    iteration, suspending the iterator before releasing that lock. Suspension
+ *    clears the filter, so subsequent reads can only use the ordinary path.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  * [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty
  * [`IteratorType::Hybrid`]: rqe_iterators::IteratorType::Hybrid
  */
-QueryIterator *NewVectorTopKIterator(VecSimIndex *index, const void *query_vector, size_t vector_byte_len, const VecSimQueryParams *query_params, size_t k, bool can_trim_deep_results, QueryIterator *child, QueryRequestLimits *timeout, RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx);
+QueryIterator *NewVectorTopKIterator(VecSimIndex *index, const void *query_vector, size_t vector_byte_len, const VecSimQueryParams *query_params, size_t k, bool can_trim_deep_results, QueryIterator *child, QueryRequestLimits *timeout, RedisSearchCtx *sctx, const struct FieldFilterContext *filter_ctx, const VecSimFlatFilter *flat_filter);
 
 /**
  * Creates a new non-optimized wildcard iterator over the `[0, max_id]` document id range.

@@ -29,11 +29,7 @@ use crate::VectorTopKIterator;
 ///
 /// # Safety
 ///
-/// The conditions of [`own_key_ref`]:
-///
-/// 1. the iterator the header was boxed from, and its layout,
-/// 2. that it did not reduce to `Empty`,
-/// 3. that it and what it borrows are alive and exclusively held.
+/// All three safety conditions of [`own_key_ref`] must hold.
 ///
 /// # Panics
 ///
@@ -73,9 +69,10 @@ unsafe fn wrapper_mut<'index>(
 /// 2. That iterator did not reduce to `Empty`. [`new_vector_top_k`] answers
 ///    [`ReducedEmpty`] for an empty child or `k == 0`, and a handle boxed from
 ///    that holds no [`VectorScoreSource`] to reach into.
-/// 3. The iterator is alive and held exclusively for the duration of the call,
-///    as are the `index`, `query_vector` and `sctx` it was built from: the
-///    wrapper names them at a lifetime the erased header cannot constrain.
+/// 3. The caller has exclusive access to the live iterator wrapper. Its
+///    `index`, `query_vector` and `sctx` remain [valid](std::ptr#safety)
+///    for the inferred borrow.
+///    Other readers can share the index under the index read lock.
 ///
 /// # Panics
 ///
@@ -96,10 +93,7 @@ pub unsafe fn own_key_ref<'index>(header: NonNull<QueryIterator>) -> *mut *mut R
 ///
 /// # Safety
 ///
-/// 1. The conditions of [`own_key_ref`]:
-///    1. the iterator the header was boxed from, and its layout,
-///    2. that it did not reduce to `Empty`,
-///    3. that it and what it borrows are alive and exclusively held.
+/// 1. All three safety conditions of [`own_key_ref`] must hold.
 /// 2. The conditions of [`KeyHandleSlot::set`] for `handle`, with the iterator
 ///    as the slot's owner. The iterator clears the validity flag of the handle
 ///    it holds when it is dropped or the handle is replaced, and clears the
@@ -122,4 +116,29 @@ pub unsafe fn set_key_handle<'index>(
         .source_mut();
     // SAFETY: guaranteed by 2.
     unsafe { source.key_handle.set(handle) };
+}
+
+/// Install a complete numeric predicate for in-memory HNSW batch intersection.
+/// The iterator retains its original child for ad-hoc search and revalidation.
+///
+/// # Safety
+///
+/// 1. The header represents an active vector top-K wrapper satisfying all
+///    three conditions of [`own_key_ref`], including the default expiration checker.
+/// 2. The filter covers the whole metric-free child under the index read
+///    lock. Suspend before releasing the lock or revalidate before reading
+///    again after reacquiring it.
+///
+/// # Panics
+///
+/// Panics if the header's type tag is not [`IteratorType::Hybrid`].
+pub unsafe fn set_hnsw_batch_filter(
+    header: NonNull<QueryIterator>,
+    filter: impl Fn(&mut [(rqe_core::DocId, f64)]) -> usize + Send + 'static,
+) {
+    // SAFETY: 1. The wrapper layout, nonempty reduction and lifetime are guaranteed by 1.
+    let it = unsafe { wrapper_mut(header) }.inner_mut();
+    if it.source().is_ram_hnsw() {
+        it.set_batch_filter(filter);
+    }
 }

@@ -269,6 +269,12 @@ int SetFtCreateInfo(RedisModuleCommand *cmd) {
             .flags = REDISMODULE_CMD_ARG_OPTIONAL,
           },
           {
+            .name = "dense",
+            .token = "DENSE",
+            .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,
+            .flags = REDISMODULE_CMD_ARG_OPTIONAL,
+          },
+          {
             .name = "indexmissing",
             .token = "INDEXMISSING",
             .type = REDISMODULE_ARG_TYPE_PURE_TOKEN,

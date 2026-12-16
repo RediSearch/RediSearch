@@ -258,6 +258,12 @@
             "optional": true
           },
           {
+            "name": "dense",
+            "type": "pure-token",
+            "token": "DENSE",
+            "optional": true
+          },
+          {
             "name": "indexmissing",
             "type": "pure-token",
             "token": "INDEXMISSING",

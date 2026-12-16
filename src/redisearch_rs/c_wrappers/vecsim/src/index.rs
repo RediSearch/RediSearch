@@ -146,6 +146,14 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_IndexSize(self.inner.as_ptr()) }
     }
 
+    /// A tiered index reports its backend algorithm here, even while new
+    /// vectors still reside in its write buffer.
+    pub fn is_ram_hnsw(&self) -> bool {
+        // SAFETY: the IndexRef invariant keeps the index live for this call.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        !info.isDisk && info.algo == ffi::VecSimAlgo_VecSimAlgo_HNSWLIB
+    }
+
     /// Whether VecSim stores this index's vectors on disk.
     pub fn is_disk(&self) -> bool {
         // SAFETY: `self.inner` upholds its invariant.
@@ -202,6 +210,44 @@ impl<'index> IndexRef<'index> {
         };
         // SAFETY: `raw` is the freshly returned reply pointer from VecSim.
         unsafe { QueryReply::from_raw_checked(raw, order) }
+    }
+
+    /// Attempt a complete FLAT scan, declining if any required column lacks coverage.
+    ///
+    /// # Safety
+    /// 1. The caller holds the index read lock through the call.
+    /// 2. The query was built for this index with its dimension and scalar layout.
+    /// 3. The request stop context is valid for the duration of this call. The
+    ///    caller serializes access to its mutable clock and keeps the active
+    ///    timeout source stable. Only the atomic cancellation flags may change.
+    pub unsafe fn flat_filtered_knn(
+        &self,
+        query_vector: &QueryVector<'index>,
+        k: usize,
+        filter: &ffi::VecSimFlatFilter,
+        max_doc_id: DocId,
+        stop_ctx: *mut c_void,
+    ) -> Result<Option<QueryReply>, QueryError> {
+        // A shared lifetime does not imply that the query belongs to this index.
+        if query_vector.as_bytes().len() != expected_blob_len(self.inner) {
+            return Ok(None);
+        }
+        // SAFETY:
+        // 1. The caller keeps the index locked and the filter is borrowed here.
+        // 2. The layout is a caller guarantee and the byte count was checked above.
+        // 3. The caller guarantees a live stop context for this synchronous call.
+        let reply = unsafe {
+            ffi::VecSimIndex_FlatFilteredKnn(
+                self.inner.as_ptr(),
+                query_vector.as_bytes().as_ptr().cast(),
+                k,
+                filter,
+                max_doc_id as usize,
+                stop_ctx,
+            )
+        };
+        // SAFETY: the reply is freshly owned, in increasing distance order, or null.
+        unsafe { QueryReply::from_raw_checked(reply, ReplyOrder::ByScore) }
     }
 
     /// Run a range query for every vector within `radius` of `query_vector`.

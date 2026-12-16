@@ -854,6 +854,8 @@ static bool updateHashVectorFields(IndexSpec *spec, RedisModuleCtx *ctx, RedisMo
     VecSimIndex *vecsim = NULL;
     if (!blob || vecLen != fs->vectorOpts.expBlobSize ||
         !(vecsim = openVectorIndex(ctx, fs, CREATE_INDEX)) ||
+        (spec->hasDenseNumeric && spec->hasFlatNumericSlots &&
+         VecSimIndex_FlatNeedsRow(vecsim, docId)) ||
         VecSimIndex_UpdateVectors(vecsim, docId, blob, 1) != VecSimUpdate_OK) {
       success = false;
     } else {
