@@ -11,6 +11,7 @@
 #include <sys/uio.h>
 #include <string.h>
 
+#include "byte_offsets_ffi.h"
 #include "query_term_ffi.h"
 #include "toksep.h"
 #include "tokenize.h"
@@ -479,7 +480,7 @@ void FragmentTermIterator_InitOffsets(FragmentTermIterator *iter, RSByteOffsetIt
   // correlates with the first byte offset)
   do {
     iter->curTokPos = iter->offsetIter->Next(iter->offsetIter->ctx, &iter->curMatchRec);
-  } while (iter->byteIter->curPos > iter->curTokPos);
+  } while (RSByteOffsetIterator_Pos(iter->byteIter) > iter->curTokPos);
 }
 
 int FragmentTermIterator_Next(FragmentTermIterator *iter, FragmentTerm **termInfo) {
@@ -488,7 +489,7 @@ int FragmentTermIterator_Next(FragmentTermIterator *iter, FragmentTerm **termInf
     return 0;
   }
 
-  if (iter->byteIter->curPos < iter->curTokPos) {
+  if (RSByteOffsetIterator_Pos(iter->byteIter) < iter->curTokPos) {
     iter->curByteOffset = RSByteOffsetIterator_Next(iter->byteIter);
     // No matching term at this position.
     *termInfo = NULL;

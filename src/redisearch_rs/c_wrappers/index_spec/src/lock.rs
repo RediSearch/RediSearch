@@ -290,7 +290,7 @@ impl<'lock> IndexSpecReadGuard<'lock> {
     /// // At FFI boundary where C holds the lock:
     /// let mut guard = unsafe { IndexSpecReadGuard::from_locked(&*spec_ptr) };
     /// // guard is ManuallyDrop, won't release lock on drop
-    /// iterator.revalidate(&mut *guard)?;
+    /// let outcome = suspended.resume(&guard)?;
     /// ```
     pub const unsafe fn from_locked(
         index_spec: &'lock ffi::IndexSpec,

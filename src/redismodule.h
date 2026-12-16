@@ -1258,6 +1258,14 @@ typedef enum RedisModuleAsyncScanAbortResult {
     REDISMODULE_ASYNCSCAN_ABORT_NOOP      = 1,
 } RedisModuleAsyncScanAbortResult;
 
+/* Optional slot scope for a cluster async scan. Supply one or more inclusive
+ * ranges in 0..16383. Start copies the union and fixes the admitted slots.
+ * Logical transfers prevent starts with include_importing enabled. */
+typedef struct RedisModuleAsyncScanSlotScope {
+    const RedisModuleSlotRangeArray *slots; /* Inclusive ranges in the cluster slot space. */
+    int include_importing; /* 0 for owned slots only, 1 to also admit ready local SST imports. */
+} RedisModuleAsyncScanSlotScope;
+
 /* Filter spec for RedisModule_AsyncScanStart. Prefix-set and type-set are
  * AND-ed; entries within each set are OR-ed. Input-only — the engine
  * deep-copies prefixes and resolves type names at Start; the caller may free
@@ -1267,6 +1275,8 @@ typedef struct RedisModuleAsyncScanFilter {
     size_t       num_prefixes;
     const char **types;
     size_t       num_types;
+    /* NULL keeps the existing scan scope. AsyncScanStart copies the selection. */
+    const RedisModuleAsyncScanSlotScope *slot_scope;
 } RedisModuleAsyncScanFilter;
 
 /* Per-key callback. Fires once per delivered key on the main thread, GIL held;
@@ -1641,7 +1651,6 @@ REDISMODULE_API int (*RedisModule_Scan)(RedisModuleCtx *ctx, RedisModuleScanCurs
 REDISMODULE_API int (*RedisModule_ScanKey)(RedisModuleKey *key, RedisModuleScanCursor *cursor, RedisModuleScanKeyCB fn, void *privdata) REDISMODULE_ATTR;
 REDISMODULE_API RedisModuleScanCursor * (*RedisModule_ScanCursorCreateWithName)(const char *name) REDISMODULE_ATTR;
 REDISMODULE_API RedisModuleAsyncScanResult (*RedisModule_AsyncScanStart)(RedisModuleCtx *ctx, RedisModuleScanCursor *cursor, RedisModuleAsyncScanFilter *filter, RedisModuleAsyncScanMode scan_mode, const int *open_mode, RedisModuleAsyncScanKeyCB key_cb, RedisModuleAsyncScanCallDoneCB done_cb, size_t batch_size, void *privdata) REDISMODULE_ATTR;
-REDISMODULE_API RedisModuleAsyncScanResult (*RedisModule_AsyncScanStartInSlots)(RedisModuleCtx *ctx, RedisModuleScanCursor *cursor, const RedisModuleSlotRangeArray *slots, int include_importing, RedisModuleAsyncScanFilter *filter, RedisModuleAsyncScanMode scan_mode, const int *open_mode, RedisModuleAsyncScanKeyCB key_cb, RedisModuleAsyncScanCallDoneCB done_cb, size_t batch_size, void *privdata) REDISMODULE_ATTR;
 REDISMODULE_API RedisModuleAsyncScanResult (*RedisModule_AsyncScanNextBatch)(RedisModuleCtx *ctx, RedisModuleScanCursor *cursor, size_t batch_size) REDISMODULE_ATTR;
 REDISMODULE_API RedisModuleAsyncScanAbortResult (*RedisModule_AsyncScanAbort)(RedisModuleScanCursor *cursor) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_IsKeyExpired)(RedisModuleKey *key) REDISMODULE_ATTR;
@@ -2125,7 +2134,6 @@ static int RedisModule_Init(RedisModuleCtx *ctx, const char *name, int ver, int 
      * GET_API macro here does not abort Init). Probe before use. */
     REDISMODULE_GET_API(ScanCursorCreateWithName);
     REDISMODULE_GET_API(AsyncScanStart);
-    REDISMODULE_GET_API(AsyncScanStartInSlots);
     REDISMODULE_GET_API(AsyncScanNextBatch);
     REDISMODULE_GET_API(AsyncScanAbort);
     REDISMODULE_GET_API(IsKeyExpired);

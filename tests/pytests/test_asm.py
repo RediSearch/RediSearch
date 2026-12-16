@@ -107,38 +107,9 @@ def query_shards_ft_aggregate_withcursor(env, query, shards, expected):
 
 
 def query_shards_hybrid(env, query, shards, expected):
-    """Verifies FT.HYBRID works during concurrent writes with try-lock mechanism.
+    """Verifies FT.HYBRID works during concurrent writes (e.g., RESTORE during slot migration)."""
 
-    Handles lock acquisition errors that can occur when FT.HYBRID runs
-    concurrently with write operations (e.g., RESTORE during slot migration).
-    This is expected behavior with the try-lock mechanism that prevents deadlocks.
-
-    Lock errors occur during background depletion when a write operation is
-    holding or waiting for the write lock:
-    - "Failed to acquire index lock for background depletion"
-
-    This is a valid outcome when a writer is waiting for the lock. The test accepts
-    this error as expected behavior and does not treat it as a failure.
-    """
-
-    results = []
-    for shard_idx, shard in enumerate(shards):
-        try:
-            result = shard.execute_command(*query)
-            results.append(result)
-            env.debugPrint(f"Shard {shard_idx}: Query succeeded")
-        except Exception as e:
-            error_str = str(e)
-            # Check for lock acquisition errors
-            if "SEARCH_SAFE_DEPLETER_FAILURE Failed to acquire index lock" in error_str:
-                # This is expected when a writer is waiting for the lock
-                env.debugPrint(f"Shard {shard_idx}: Lock acquisition error (expected during concurrent writes)")
-                # Accept this as a valid outcome - don't add to results, don't fail the test
-                continue
-            else:
-                # Not a lock error - re-raise immediately
-                env.debugPrint(f"Shard {shard_idx}: Non-lock error occurred: {error_str}")
-                raise
+    results = [shard.execute_command(*query) for shard in shards]
 
     # Helper function to extract scores from result (in order)
     def extract_scores(result):
@@ -782,9 +753,12 @@ def test_add_shard_and_migrate_hybrid_BG():
 
 @skip(cluster=True)
 def test_slots_info_errors(env: Env):
+    """Malformed slot payloads and duplicate slot arguments retain their parse errors."""
     env.expect('FT.CREATE', 'idx', 'SCHEMA', 'n', 'NUMERIC', 'SORTABLE').ok()
     env.expect('DEBUG', 'MARK-INTERNAL-CLIENT').ok()
 
+    for header_length in range(4):
+        env.expect('_FT.SEARCH', 'idx', '*', '_SLOTS_INFO', b'\x01' * header_length).error().contains('Failed to deserialize _SLOTS_INFO data')
     env.expect('_FT.SEARCH', 'idx', '*', '_SLOTS_INFO', 'invalid_slots_data').error().contains('Failed to deserialize _SLOTS_INFO data')
     env.expect('_FT.SEARCH', 'idx', '*', '_SLOTS_INFO', generate_slots(range(0, 0)), '_SLOTS_INFO', generate_slots(range(0, 0))).error().contains('_SLOTS_INFO already specified')
     env.expect('_FT.HYBRID', 'idx', 'SEARCH', '*', 'VSIM', '@n', '$BLOB', '_SLOTS_INFO', generate_slots(range(0, 0)), '_SLOTS_INFO', generate_slots(range(0, 0)), 'PARAMS', '2', 'BLOB', b'\x00\x00\x00\x00').error().contains('_SLOTS_INFO: Argument specified multiple times')
