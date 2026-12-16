@@ -77,29 +77,28 @@ static InfoFieldSpec docTableSpecs[] = {
     {.name = "storage_bytes", .type = InfoField_WholeSum},
 };
 
-#define COLUMN_FAMILY_DIAGNOSTIC_SPECS                                       \
-  {.name = "active_memtable_bytes", .type = InfoField_WholeSum},             \
-  {.name = "immutable_memtable_count", .type = InfoField_WholeSum},          \
-  {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},    \
-  {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum}, \
-  {.name = "live_version_count", .type = InfoField_WholeSum}
-
-#define COMPACTION_DIAGNOSTIC_SPECS                                \
-  {.name = "compaction_cycles_total", .type = InfoField_WholeSum}, \
-  {.name = "compaction_duration_ms_total", .type = InfoField_WholeSum}
-
 static InfoFieldSpec textResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
-    COLUMN_FAMILY_DIAGNOSTIC_SPECS,
-    COMPACTION_DIAGNOSTIC_SPECS,
+    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
+    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
+    {.name = "live_version_count", .type = InfoField_WholeSum},
+    {.name = "compaction_cycles_total", .type = InfoField_WholeSum},
+    {.name = "compaction_duration_ms_total", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec tagResourceSpecs[] = {
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
-    COLUMN_FAMILY_DIAGNOSTIC_SPECS,
-    COMPACTION_DIAGNOSTIC_SPECS,
+    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
+    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
+    {.name = "live_version_count", .type = InfoField_WholeSum},
+    {.name = "compaction_cycles_total", .type = InfoField_WholeSum},
+    {.name = "compaction_duration_ms_total", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec storageResourceSpecs[] = {
@@ -113,7 +112,11 @@ static InfoFieldSpec vectorResourceSpecs[] = {
     {.name = "management_ram_bytes", .type = InfoField_WholeSum},
     {.name = "memtable_bytes", .type = InfoField_WholeSum},
     {.name = "storage_bytes", .type = InfoField_WholeSum},
-    COLUMN_FAMILY_DIAGNOSTIC_SPECS,
+    {.name = "active_memtable_bytes", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_count", .type = InfoField_WholeSum},
+    {.name = "immutable_memtable_entry_count", .type = InfoField_WholeSum},
+    {.name = "flush_pending_column_family_count", .type = InfoField_WholeSum},
+    {.name = "live_version_count", .type = InfoField_WholeSum},
 };
 
 static InfoFieldSpec gcSpecs[] = {
