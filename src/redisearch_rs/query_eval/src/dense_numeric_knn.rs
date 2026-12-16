@@ -245,7 +245,9 @@ impl<Result, Child> RawDenseIterator<Result, Child> {
         let docs = plan.docs as DocId;
         // SAFETY: the guard holds the read lock for this live index spec.
         let state = unsafe { &*guard.as_ptr() };
-        state.docs.maxDocId == docs
+        // A committed ALTER can detach document-ordered columns without a write.
+        !state.hasFlatNumericSlots
+            && state.docs.maxDocId == docs
             && state.stats.scoring.numDocuments == plan.live
             && state.docs.pendingSlotDeletions.is_null()
             && state.docs.ttl.is_null()

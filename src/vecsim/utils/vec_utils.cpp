@@ -249,6 +249,8 @@ const char *VecSimSearchMode_ToString(VecSearchMode vecsimSearchMode) {
         return "HYBRID_BATCHES_TO_ADHOC_BF";
     case RANGE_QUERY:
         return "RANGE_QUERY";
+    case FLAT_DENSE_NUMERIC:
+        return "FLAT-DENSE-NUMERIC";
     }
     return NULL;
 }

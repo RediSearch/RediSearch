@@ -1276,9 +1276,9 @@ static bool startsFieldDefinition(const ArgsCursor *ac) {
 
 // A field may be named DENSE, and the next fields may be named after their
 // types. Count consecutive type keywords in name/type pairs. An odd one out
-// needs DENSE as its field name, as in "dense NUMERIC text TEXT". An even
-// run, as in "DENSE text TEXT vector VECTOR FLAT ...", leaves DENSE as an
-// option. AS disambiguates the preceding name and ends the lookahead.
+// needs DENSE as its field name, as in "dense NUMERIC as TEXT". An even run
+// such as "DENSE text TEXT vector VECTOR FLAT ..." leaves DENSE as an option.
+// Include AS in the lookahead because it can itself be a field name.
 static bool consumeDenseOption(ArgsCursor *ac) {
   ArgsCursor next = *ac;
   if (!AC_AdvanceIfMatch(&next, SPEC_DENSE_STR)) return false;
@@ -1287,7 +1287,6 @@ static bool consumeDenseOption(ArgsCursor *ac) {
   while (startsFieldDefinition(&probe)) {
     probe.offset++;
     isOption = !isOption;
-    if (AC_AdvanceIfMatch(&probe, SPEC_AS_STR)) break;
   }
   if (isOption) *ac = next;
   return isOption;
@@ -1731,6 +1730,7 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCu
   }
 
   const size_t prevNumFields = sp->numFields;
+  const bool hadFlatSlots = sp->hasFlatNumericSlots;
   const size_t prevSortLen = sp->numSortableFields;
   const uint32_t prevFieldIdToIndexLen = array_len(sp->fieldIdToIndex);
   const IndexFlags prevFlags = sp->flags;
@@ -1875,6 +1875,17 @@ static int IndexSpec_AddFieldsInternal(IndexSpec *sp, StrongRef spec_ref, ArgsCu
   for (size_t ii = prevNumFields; ii < sp->numFields; ++ii) {
     FieldsGlobalStats_UpdateStats(sp->fields + ii, 1);
     IndexSpec_TrackFieldOptions(sp, sp->fields + ii);
+  }
+
+  // Only a committed ALTER can transfer ownership to the first eligible FLAT
+  // field. A failed ALTER must leave the previous columns intact.
+  if (!hadFlatSlots && sp->hasFlatNumericSlots && sp->hasDenseNumeric) {
+    for (size_t i = 0; i < prevNumFields; ++i) {
+      FieldSpec *fs = sp->fields + i;
+      if (FieldSpec_IsDense(fs) && fs->tree) {
+        NumericRangeTree_DisableDense(fs->tree);
+      }
+    }
   }
 
   return 1;

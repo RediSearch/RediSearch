@@ -195,6 +195,18 @@ def test_dense_field_schema_and_reload():
     env.expect("FT.CREATE", "legacy", "PREFIX", 1, "legacy:", "SCHEMA",
                "a", "NUMERIC", "dense", "NUMERIC", "text", "TEXT").ok()
 
+    # AS can be a literal field name after a field named dense.
+    env.expect("FT.CREATE", "literal", "PREFIX", 1, "literal:", "SCHEMA",
+               "a", "TEXT", "dense", "NUMERIC", "as", "TEXT").ok()
+    env.expect("FT.CREATE", "altered", "PREFIX", 1, "altered:", "SCHEMA", "x", "TAG").ok()
+    env.expect("FT.ALTER", "altered", "SCHEMA", "ADD",
+               "a", "NUMERIC", "dense", "NUMERIC", "as", "TEXT").ok()
+    for idx in ("literal", "altered"):
+        data = env.cmd("FT.INFO", idx)
+        fields = dict(zip(data[::2], data[1::2]))["attributes"]
+        env.assertEqual([field[1] for field in fields[-3:]], ["a", "dense", "as"])
+        env.assertFalse(any("DENSE" in field for field in fields))
+
     # A field named "dense" must keep parsing as a field name.
     env.expect("FT.CREATE", "items", "ON", "HASH", "PREFIX", 1, "i:", "SCHEMA",
                "x", "NUMERIC", "SORTABLE", "dense", "NUMERIC", "price", "NUMERIC", "dense", "SORTABLE").ok()
@@ -278,6 +290,7 @@ def test_flat_dense_independent_slots():
     try:
         _check_independent_slots(env)
         _check_nan_distances(env)
+        _check_first_flat_alter(env)
     finally:
         for key in reversed(settings):
             env.expect("CONFIG", "SET", key, previous[key]).ok()
@@ -377,3 +390,43 @@ def _check_nan_distances(env):
             env.assertEqual(result, [1, f"{name}:good"])
             ex("CONFIG", "SET", "search-_dense-numeric-knn", "no")
             env.assertEqual(result, ex("FT.SEARCH", name, *args))
+
+
+def _check_first_flat_alter(env):
+    # Adding the first FLAT field retires document-ordered storage only on commit.
+    conn = env.getConnection()
+    ex = conn.execute_command
+    ex("CONFIG", "SET", "search-_dense-numeric-knn", "yes")
+    ex("FT.CREATE", "transition", "ON", "HASH", "PREFIX", 1, "alt:", "SCHEMA",
+       "n", "NUMERIC", "DENSE")
+    blob = struct.pack("<4f", 1, 0, 0, 0)
+    conn.hset("alt:1", mapping={"n": 7, "v": blob})
+    vector = ("v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 4, "DISTANCE_METRIC", "L2")
+
+    def values(*args):
+        data = ex(*args)
+        return dict(zip(data[::2], data[1::2]))
+
+    def column():
+        return values("_FT.DEBUG", "NUMIDX_SUMMARY", "transition", "n").get("denseBytes", 0)
+
+    initial = column()
+    env.assertGreater(initial, 0)
+    env.expect("FT.ALTER", "transition", "SCHEMA", "ADD", *vector, "n", "NUMERIC").error()
+    env.assertEqual(column(), initial)
+    ex("FT.ALTER", "transition", "SCHEMA", "ADD", *vector)
+    deadline = time.monotonic() + 10
+    while values("FT.INFO", "transition")["indexing"]:
+        if time.monotonic() > deadline:
+            raise AssertionError("FLAT backfill did not finish")
+        time.sleep(0.01)
+    for n in (7, 9):
+        conn.hset("alt:1", "n", n)
+        env.assertEqual(column(), 0)
+        result, plan = ex("FT.PROFILE", "transition", "SEARCH", "QUERY",
+                          f"(@n:[{n} {n}])=>[KNN 1 @v $q AS d]", "SORTBY", "d",
+                          "NOCONTENT", "PARAMS", 2, "q", blob, "DIALECT", 4)
+        env.assertEqual(result, [1, "alt:1"])
+        env.assertContains("FLAT-DENSE-NUMERIC", repr(plan))
+        mode = values("_FT.DEBUG", "VECSIM_INFO", "transition", "v")["LAST_SEARCH_MODE"]
+        env.assertEqual(mode, "FLAT-DENSE-NUMERIC")

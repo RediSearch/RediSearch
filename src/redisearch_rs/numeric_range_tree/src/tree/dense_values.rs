@@ -231,6 +231,12 @@ impl NumericRangeTree {
         }
     }
 
+    /// Stop maintaining a document-ordered column after adding a FLAT index.
+    /// A parked reader may retain the allocation until it releases its handle.
+    pub fn disable_dense(&mut self) {
+        self.dense = None;
+    }
+
     /// Retire the old ID even when the KNN query optimization is disabled.
     pub fn invalidate_dense(&mut self, id: DocId) {
         if let Some(values) = &mut self.dense {

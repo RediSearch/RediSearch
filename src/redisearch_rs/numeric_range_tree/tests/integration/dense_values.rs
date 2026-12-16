@@ -90,3 +90,17 @@ fn oversized_doc_id_releases_the_column() {
     tree.add((MAX_DENSE_DOC_ID + 1) as u64, 10.0, false, false, 0);
     assert!(tree.dense_stats().is_none());
 }
+
+#[test]
+fn disabling_dense_on_schema_transition_does_not_restart_it() {
+    let mut tree = NumericRangeTree::new_dense(false, 64);
+    tree.add(1, 7.0, false, false, 0);
+    let parked = tree.dense_values().unwrap();
+    tree.disable_dense();
+    tree.add(2, 8.0, false, false, 0);
+    assert_eq!(tree.dense_bytes(), 0);
+    assert!(tree.dense_values().is_none());
+    let previous = parked.read();
+    assert_eq!(previous.get(1), 7.0);
+    assert!(previous.get(2).is_nan());
+}

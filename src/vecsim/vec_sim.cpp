@@ -379,6 +379,7 @@ extern "C" VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, con
         std::push_heap(heap.begin(), heap.end(), better);
     }
     std::sort_heap(heap.begin(), heap.end(), better);
+    index->setLastSearchMode(FLAT_DENSE_NUMERIC);
     return reply;
 }
 

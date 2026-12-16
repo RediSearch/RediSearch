@@ -166,6 +166,16 @@ pub unsafe extern "C" fn NumericRangeTree_DenseBytes(tree: *const NumericRangeTr
     unsafe { &*tree }.dense_bytes()
 }
 
+/// Stop writing a document-ordered column when the schema switches to FLAT.
+///
+/// # Safety
+/// 1. The caller must hold exclusive access to a valid numeric tree.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NumericRangeTree_DisableDense(tree: *mut NumericRangeTree) {
+    // SAFETY: guaranteed by 1.
+    unsafe { &mut *tree }.disable_dense();
+}
+
 /// Retire an old document from a previously materialized numeric column.
 ///
 /// # Safety

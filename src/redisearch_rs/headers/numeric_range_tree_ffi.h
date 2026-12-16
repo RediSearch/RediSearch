@@ -83,6 +83,14 @@ size_t NumericRangeTree_DenseBytes(const struct NumericRangeTree *tree);
 double NumericRangeTree_DenseStoredValue(const struct NumericRangeTree *tree, double value);
 
 /**
+ * Stop writing a document-ordered column when the schema switches to FLAT.
+ *
+ * # Safety
+ * 1. The caller must hold exclusive access to a valid numeric tree.
+ */
+void NumericRangeTree_DisableDense(struct NumericRangeTree *tree);
+
+/**
  * Free a [`NumericRangeTree`] and all its contents.
  *
  * # Safety
