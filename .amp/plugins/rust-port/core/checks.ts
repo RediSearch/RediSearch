@@ -15,6 +15,7 @@ import { execa } from 'execa';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import type { Plan } from './plan.ts';
 import type { Judge, Vcs } from './ports.ts';
 
 export const ENV = { GIT_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1' };
@@ -32,7 +33,25 @@ export interface CheckResult extends Check {
   log: string;
   /** Why the check failed: its exit code, or what its log shows. */
   problem?: string;
+  /** Markdown saved with the candidate's evidence and included in its PR. */
+  report?: string;
+  /**
+   * The statistic a benchmark judge gates on, per benchmark, lower meaning faster; what a
+   * performance claim is measured by.
+   */
+  measurements?: Record<string, number>;
+  /** The operator who let this failed check's {@link slowdown} through, and why; it still failed. */
+  waived?: { by: string; at: string; reason: string };
 }
+
+/** Whether a check holds its stage back: it failed, and no operator waived the failure. */
+export const fails = (c: CheckResult) => !!c.problem && !c.waived;
+
+/**
+ * Whether a check failed only because a benchmark judge found Rust too slow: it measured every
+ * benchmark, so the failure is a regression an operator may waive, not a broken run.
+ */
+export const slowdown = (c: CheckResult) => c.kind === 'bench' && !!c.problem && !!c.measurements;
 
 /** Where checks and trials run: the checkout, a directory for their logs, and the claim's signal and environment. */
 export interface CheckEnv {
@@ -41,37 +60,54 @@ export interface CheckEnv {
   vcs: Vcs;
   signal: AbortSignal;
   vars: Record<string, string>;
-  judges: Record<string, Judge>;
+  /** The plan the checks run under, as the judges read it. */
+  plan: Plan<any>;
+  judges: Record<string, Judge<any>>;
   debug: (message: string) => void;
+  /** The operator's waiver of a failed check's slowdown, if one covers it. */
+  waive?: (result: CheckResult) => CheckResult['waived'];
 }
 
 export const readLog = async (path: string) =>
   stripVTControlCharacters(await readFile(path, 'utf8').catch(() => ''));
 
 /**
- * Runs checks one at a time, because builds share the cargo lock, and stops at the first failure,
- * which already rejects the candidate. Each result carries its `problem`, if it has one.
+ * Runs each group serially, because builds share the cargo lock. Reports the whole failing group
+ * before stopping, so cheap failures are fixed together before expensive checks run.
  */
-export async function runChecks(run: CheckEnv, checks: Check[]): Promise<CheckResult[]> {
+export async function runChecks(run: CheckEnv, groups: Check[][]): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
-  for (const [index, check] of checks.entries()) {
-    const log = join(run.dir, `check-${index}-${check.kind}.log`);
-    const started = Date.now();
-    const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
-    const result: CheckResult = { ...check, exitCode, started, ms: Date.now() - started, log };
-    result.problem =
-      exitCode === null
-        ? 'timed out'
-        : exitCode !== 0
-          ? `exited ${exitCode}`
-          : await run.judges[check.kind]?.({
-              check: result,
-              log: await readLog(log),
-              root: run.root,
-            });
-    run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
-    results.push(result);
-    if (result.problem) break;
+  const { root, plan } = run;
+  for (const group of groups) {
+    let failed = false;
+    for (const check of group) {
+      const log = join(run.dir, `check-${results.length}-${check.kind}.log`);
+      const started = Date.now();
+      const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
+      const result: CheckResult = { ...check, exitCode, started, ms: Date.now() - started, log };
+      const verdict =
+        exitCode === null
+          ? { problem: 'timed out' }
+          : exitCode !== 0
+            ? { problem: `exited ${exitCode}` }
+            : await run.judges[check.kind]?.({
+                check: result,
+                log: await readLog(log),
+                root,
+                plan,
+              });
+      Object.assign(result, verdict);
+      if (slowdown(result)) {
+        const waived = run.waive?.(result);
+        if (waived) result.waived = waived;
+      }
+      run.debug(
+        `check \`${check.command}\` ${result.problem ?? 'passed'}${result.waived ? ` (waived by ${result.waived.by})` : ''} in ${result.ms}ms: ${log}`,
+      );
+      results.push(result);
+      failed ||= fails(result);
+    }
+    if (failed) break;
   }
   return results;
 }

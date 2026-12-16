@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "config.h"
 #include "query_request.h"
 
 #ifdef __cplusplus
@@ -23,7 +24,8 @@ extern "C" {
 
 /**
  * The query path's single "should I stop?" check for memory pressure, and its
- * only reader of process memory.
+ * main reader of process memory. QueryMemory_IsOverLimit is a second reader: it reads
+ * memory on every call and ignores the checkpoint counter and AT_CALL.
  *
  * Returns true when the query should stop: a memory stop was already
  * requested, or this call found memory at or above REDIS_MEMORY_OOM_RATIO, in which case it
@@ -77,6 +79,17 @@ static inline bool QueryMemory_Checkpoint(QueryRequestLimits *limits) {
   return QueryMemory_ReadAndReset(limits, false);
 }
 
+/** QueryMemory_Checkpoint as a linked symbol, for callers that cannot inline it (Rust). */
+bool QueryMemory_CheckpointExtern(QueryRequestLimits *limits);
+
+/**
+ * Reads memory now and returns whether it is at or above REDIS_MEMORY_OOM_RATIO, ignoring any
+ * stop already requested. Counts no checkpoint call, requests no stop, and ignores AT_CALL
+ * pressure (a forced ratio is honoured). False under ON_OOM IGNORE. Any thread, with or without
+ * the GIL.
+ */
+bool QueryMemory_IsOverLimit(void);
+
 /**
  * The non-amortized checkpoint: reads memory on every call and touches no
  * counter, like QueryRequestLimits_IsTimedOutExact. Reports an already
@@ -84,6 +97,21 @@ static inline bool QueryMemory_Checkpoint(QueryRequestLimits *limits) {
  * or expensive enough to make every call worth a read.
  */
 bool QueryMemory_CheckpointExact(QueryRequestLimits *limits);
+
+/**
+ * The memory checkpoint after a query is built, before it reads
+ * its first row. Unless a stop is already requested, reads memory on this call,
+ * whatever the read interval. Under
+ * pressure the OOM stop is requested, and with `oomPolicy` FAIL the query fails
+ * before it runs: QUERY_ERROR_CODE_OUT_OF_MEMORY in `err` and REDISMODULE_ERR.
+ * Otherwise REDISMODULE_OK; the caller then ends the pipeline's row source
+ * on a requested stop (RP_EndRowSourceOnStop) once it is built, so the
+ * pipeline ends at its first read: an FT.SEARCH or FT.AGGREGATE then replies
+ * an empty result with the OOM warning (ApplyOomStop), an FT.HYBRID the rows
+ * from any subquery not stopped at build, with it. `limits` must not be NULL.
+ */
+int QueryMemory_CheckBeforeExecution(QueryRequestLimits *limits, RSOomPolicy oomPolicy,
+                                     QueryError *err);
 
 /**
  * Debug and test override of QUERY_MEMORY_RATIO_READ_INTERVAL for every
@@ -100,7 +128,7 @@ uint32_t QueryMemory_GetRatioReadInterval(void);
 
 /**
  * Replaces the memory read of every checkpoint and of the query entry guard
- * (QueryMemoryGuard) with `ratio`, whether or not the server has the memory
+ * (QueryMemoryGuard) and of QueryMemory_IsOverLimit with `ratio`, whether or not the server has the memory
  * API. Callers pass a non-negative ratio; QueryMemory_ResetFakePressure restores the real read.
  */
 void QueryMemory_SetForcedRatio(float ratio);

@@ -9,7 +9,6 @@
 #pragma once
 
 #include "slots_tracker_ffi.h"
-#include "slot_ranges.h"
 #include "disk_asm_import_window.h"
 #include "search_disk.h"
 #include "util/khash.h"

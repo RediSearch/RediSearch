@@ -19,7 +19,7 @@
 #include "query_error_ffi.h"
 #include "query_flags.h"
 #include "result_processor_ffi.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "search_disk.h"
 
 static double _recursiveProfilePrint(RedisModule_Reply *reply, ResultProcessor *rp, int printProfileClock) {
@@ -39,7 +39,7 @@ static double _recursiveProfilePrint(RedisModule_Reply *reply, ResultProcessor *
 
     switch (rp->type) {
       case RP_INDEX:
-      case RP_METRICS:
+      case RP_YIELDED_VALUES_LOADER:
       case RP_LOADER:
       case RP_KEY_NAME_LOADER:
       case RP_SCORER:

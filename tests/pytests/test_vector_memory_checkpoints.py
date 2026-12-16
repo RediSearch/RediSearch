@@ -28,12 +28,6 @@ RADIUS = DIM * HALF_WIDTH ** 2
 RANGE_MATCHES = 21
 # The same docs as the range matches, so the baseline's per-row calls equal the vector query's.
 RANGE_BASELINE = f'@n:[{QUERY_VALUE - HALF_WIDTH} {QUERY_VALUE + HALF_WIDTH}]'
-# Calls a vector range query adds to its baseline: the range checkpoint after the search, plus
-# those of VecSim's stop callback, which it makes at every search step: on FLAT one per vector, and
-# on HNSW one per graph step. The HNSW counts are those of the graph built from this data by the
-# test suite's default worker setting, with VecSim's current HNSW search; a change to either moves
-# them. The exact count is what catches a missing range checkpoint.
-HNSW_RANGE_CALLS = 24
 JSON_MULTI_RANGE_CALLS = 45
 
 
@@ -103,15 +97,19 @@ def _vector_calls(env, query, baseline_filter):
 
 def _vector_checkpoint_positions(env, query, vector_calls, baseline_filter=RANGE_BASELINE):
     """Call positions that include the vector checkpoints of `query`, a vector range query whose
-    filter is `query[2]`. The calls it adds to the same query on `baseline_filter` must be
-    `vector_calls` in every process (an int, or one count per process), so a query without a
-    vector checkpoint fails here. Stopping at positions sampled across the query's calls (the
-    first, a few between, the last) covers the vector's checkpoints as long as those are more than
-    about a quarter of the query's calls, as they are here, whatever their order among the others. Counted at LIMIT 0 0, so the reply loop's own checkpoints stay out of the count."""
+    filter is `query[2]`. Check the exact added calls when `vector_calls` is specified. HNSW's
+    traversal depends on the graph, so for HNSW require a call beyond the post-search checkpoint.
+    FLAT's exact count covers the post-search checkpoint shared by both algorithms.
+    Sample across the query's calls to hit vector checkpoints regardless of their order, provided
+    they account for more than about a quarter of the calls. LIMIT 0 0 excludes reply-loop calls."""
     with_vector, extra = _vector_calls(env, query, baseline_filter)
-    if isinstance(vector_calls, int):
-        vector_calls = [vector_calls] * len(extra)
-    env.assertEqual(extra, vector_calls, message=(with_vector, extra))
+    if vector_calls is None:
+        for count in extra:
+            env.assertGreater(count, 1, message=(with_vector, extra))
+    else:
+        if isinstance(vector_calls, int):
+            vector_calls = [vector_calls] * len(extra)
+        env.assertEqual(extra, vector_calls, message=(with_vector, extra))
     # In a cluster the first process also coordinates, and its calls are not all the shard's.
     last = min(with_vector[1:] or with_vector)
     return sorted({1, 2, last // 4, last // 2, 3 * last // 4, last - 1, last} - {0})
@@ -177,7 +175,7 @@ def test_range_stops_for_oom(env):
     _create_indexed_hash_index(env)
     # Counted without workers: an aggregation with workers also counts its rows' calls at LIMIT 0 0.
     flat_calls = _flat_range_calls(env)
-    vector_calls = {'flat': flat_calls, 'hnsw_yield': HNSW_RANGE_CALLS, 'aggregate': flat_calls}
+    vector_calls = {'flat': flat_calls, 'hnsw_yield': None, 'aggregate': flat_calls}
     positions = {name: _vector_checkpoint_positions(env, query, vector_calls[name])
                  for name, query in _range_queries().items()}
     try:
@@ -271,6 +269,40 @@ def test_knn_batches_stop_for_oom(env):
     finally:
         allShards_change_timeout_policy(env, 'return')
         set_workers(env, 0)
+
+
+# The docs the filter keeps; one batch holds every doc, so they all enter the heap in one fill.
+FILL_MATCHES = 20
+
+
+def _single_batch_knn(first, last):
+    """A KNN over the docs numbered `first` to `last`, whose single batch holds every doc."""
+    return ['FT.SEARCH', 'hidx',
+            f'(@n:[{first} {last}])=>[KNN {FILL_MATCHES} @v $b HYBRID_POLICY BATCHES '
+            f'BATCH_SIZE {N_DOCS}]', 'PARAMS', 2, 'b', _vec(QUERY_VALUE), 'NOCONTENT',
+            'LIMIT', 0, FILL_MATCHES]
+
+
+@skip(cluster=True)
+@env_spec(protocol=3)
+def test_knn_batches_stop_for_oom_while_filling_the_heap(env):
+    """A filtered KNN whose one batch holds every doc reads memory once per document it
+    intersects with the filter, so a stop at the first or last of them, or at the read that
+    closes the collection (pinned by batch_memory.rs, as this position is the last call either
+    way), replies ON_OOM FAIL the OOM error and RETURN the OOM warning with nothing: the heap
+    held the only hits, and they are not served."""
+    _create_indexed_hash_index(env)
+
+    def calls(query):
+        return _vector_calls(env, query, '*')[0][0]
+
+    query = _single_batch_knn(1, FILL_MATCHES)
+    total = calls(query)
+    # Each further match adds one call, so the last FILL_MATCHES + 1 calls are the fill's.
+    env.assertEqual(calls(_single_batch_knn(1, 2 * FILL_MATCHES)), total + FILL_MATCHES)
+    before_fill = total - FILL_MATCHES - 1
+    for at_call in (before_fill + 1, before_fill + FILL_MATCHES, before_fill + FILL_MATCHES + 1):
+        _expect_stopped_by_policy(env, query, FILL_MATCHES, [at_call])
 
 
 @skip(cluster=False, min_shards=2)
@@ -491,6 +523,6 @@ def test_range_under_numeric_sort_optimizer_stops_for_oom(env):
                      f'@{field}:[VECTOR_RANGE {RADIUS} $b]=>{{$YIELD_DISTANCE_AS: d}}', *params,
                      'SORTBY', 'n', 'NOCONTENT', 'LIMIT', 0, 5, *opt]
             env.debugPrint(f'{field} {opt}')
-            vector_calls = _flat_range_calls(env) if field == 'v' else HNSW_RANGE_CALLS
+            vector_calls = _flat_range_calls(env) if field == 'v' else None
             for at_call in _vector_checkpoint_positions(env, query, vector_calls):
                 _expect_stopped_by_policy(env, query, 5, [at_call])

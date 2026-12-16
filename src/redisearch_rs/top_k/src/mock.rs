@@ -99,6 +99,12 @@ pub struct MockScoreSource {
     timeout_once_at: Option<usize>,
     /// Count of [`ScoreSource::check_timeout`] calls so far.
     n_timeout_checks: usize,
+    /// Number of [`ScoreSource::check_memory`] and [`ScoreSource::check_memory_now`]
+    /// calls after which they start reporting a memory stop. `None` (default)
+    /// never stops.
+    memory_stop_after_n_checks: Option<usize>,
+    /// Count of memory checks so far.
+    n_memory_checks: usize,
     /// Returned by [`ScoreSource::yields_child_record`]. `true` by default.
     yields_child_record: bool,
     /// Returned by [`ScoreSource::can_collect_after_lock_release`]. `false` by
@@ -142,6 +148,8 @@ impl MockScoreSource {
             timeout_after_n_checks: None,
             timeout_once_at: None,
             n_timeout_checks: 0,
+            memory_stop_after_n_checks: None,
+            n_memory_checks: 0,
             yields_child_record: true,
             can_collect_after_lock_release: false,
         }
@@ -207,6 +215,34 @@ impl MockScoreSource {
         self.timeout_once_at = Some(n);
         self
     }
+
+    /// Make [`ScoreSource::check_memory`] and [`ScoreSource::check_memory_now`]
+    /// report a memory stop from their `n`-th call onward (1-based), counted
+    /// together.
+    pub fn with_memory_stop_after(mut self, n: usize) -> Self {
+        self.memory_stop_after_n_checks = Some(n);
+        self
+    }
+}
+
+/// Renders the child subtree it is handed, so tests can check what a
+/// [`TopKIterator`](crate::TopKIterator) passes down to its source.
+impl crate::TopKSourceProfile for MockScoreSource {
+    fn print_profile(
+        &self,
+        _mode: crate::TopKMode,
+        _metrics: &crate::TopKMetrics,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut rqe_iterators::profile_print::ProfilePrintCtx<'_>,
+        child: Option<&dyn rqe_iterators::profile_print::ProfilePrint>,
+    ) {
+        map.kv_simple_string(c"Type", c"MOCK SCORE SOURCE");
+        if let Some(child) = child {
+            let mut child_map = map.kv_map(c"Child iterator");
+            let mut child_ctx = ctx.child_ctx();
+            child.print_profile(&mut child_map, &mut child_ctx);
+        }
+    }
 }
 
 impl ScoreSource for MockScoreSource {
@@ -251,7 +287,7 @@ impl ScoreSource for MockScoreSource {
         RSIndexResult::build_virt().doc_id(doc_id).build()
     }
 
-    fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+    fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
     where
         Self: 'r,
     {
@@ -273,6 +309,21 @@ impl ScoreSource for MockScoreSource {
             return Err(RQEIteratorError::Stopped);
         }
         Ok(())
+    }
+
+    fn check_memory(&mut self) -> Result<(), RQEIteratorError> {
+        self.n_memory_checks += 1;
+        if self
+            .memory_stop_after_n_checks
+            .is_some_and(|n| self.n_memory_checks >= n)
+        {
+            return Err(RQEIteratorError::Stopped);
+        }
+        Ok(())
+    }
+
+    fn check_memory_now(&mut self) -> Result<(), RQEIteratorError> {
+        self.check_memory()
     }
 
     fn should_rerank(&self) -> bool {

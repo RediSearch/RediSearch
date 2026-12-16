@@ -11,7 +11,7 @@
 #include "gc/disk_gc.h"
 #include "geometry/geometry_api.h"
 #include "slot_cleanup.h"
-#include "slot_ranges.h"
+#include "slots_tracker_ffi.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -33,6 +33,7 @@ extern "C" {
 #include "forward_index.h"
 #include "indexer.h"
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "vector_index.h"
 #include "geometry_index.h"
 #include "info/global_stats.h"
@@ -182,6 +183,7 @@ class DiskSlotTrimTest : public ::testing::Test {
     disk_db = reinterpret_cast<RedisSearchDisk *>(&api);
     isFlex = true;
     api.docTable.getDeletedIdsCount = [](RedisSearchDiskIndexSpec *) { return uint64_t{0}; };
+    api.index.gcL0Pressure = [](RedisSearchDiskIndexSpec *) { return false; };
     gc.gcCtx = DiskGC_Create(ref, &gc.callbacks);
     spec->gc = &gc;
     api.slotMigration.registerTrim = [](RedisSearchDiskIndexSpec *,
@@ -347,7 +349,7 @@ class DiskSlotTrimTest : public ::testing::Test {
     gc.gcCtx = nullptr;
   }
   size_t pendingDeletes() {
-    return collector()->deletesFromLastRun.load() +
+    return collector()->logicallyDeleted.load() +
            __atomic_load_n(&spec->stats.gcDeferredDeletes, __ATOMIC_RELAXED);
   }
   bool pendingTrim(t_docId id = 1, uint16_t slot = 7) {
@@ -419,16 +421,13 @@ TEST_F(DiskSlotTrimTest, IndexDropRetiresOutstandingDeletesAfterPartialCollectio
   GCContext_OnDelete(&gc);
   GCContext_OnUpdate(&gc);
   GCContext_OnDelete(&gc);
-  EXPECT_EQ(collector()->deletesFromLastRun.load(), 2u);
-  EXPECT_EQ(collector()->updatesFromLastRun.load(), 1u);
+  EXPECT_EQ(collector()->logicallyDeleted.load(), 3u);
   api.index.runGC = [](RedisSearchDiskIndexSpec *, DiskGCRunStats *stats) {
     stats->num_cleaned_docs = 1;
     return DISK_GC_RUN_OK;
   };
   GCForcedRun forced = GCForcedRun_New(1000, 10);
   ASSERT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, &forced));
-  EXPECT_EQ(collector()->deletesFromLastRun.load(), 0u);
-  EXPECT_EQ(collector()->updatesFromLastRun.load(), 0u);
   EXPECT_EQ(collector()->logicallyDeleted.load(), 2u);
   EXPECT_EQ(IndexesGlobalStats_GetLogicallyDeletedDocs(), logicallyDeleted + 2);
   dropIndexBeforeCollectorTermination();
@@ -440,7 +439,6 @@ TEST_F(DiskSlotTrimTest, RestoredDeletionsAreChargedBeforeGcAndRemovedOnIndexDro
   gc.callbacks.onTerm(gc.gcCtx);
   api.docTable.getDeletedIdsCount = [](RedisSearchDiskIndexSpec *) { return uint64_t{4}; };
   gc.gcCtx = DiskGC_Create(ref, &gc.callbacks);
-  EXPECT_EQ(collector()->deletesFromLastRun.load(), 4u);
   EXPECT_EQ(collector()->logicallyDeleted.load(), 4u);
   EXPECT_EQ(IndexesGlobalStats_GetLogicallyDeletedDocs(), logicallyDeleted + 4);
   dropIndexBeforeCollectorTermination();
@@ -702,12 +700,12 @@ TEST_F(DiskSlotTrimTest, LogicalCompletionDoesNotRequireAGcContextOrPhysicalColl
 TEST_F(DiskSlotTrimTest, DeferredTrimDeletesSurviveGcRetry) {
   const auto logicallyDeleted = IndexesGlobalStats_GetLogicallyDeletedDocs();
   ASSERT_EQ(trim(), INDEX_DISK_TRIM_FINISHED);
-  EXPECT_EQ(collector()->deletesFromLastRun.load(), 0u);
+  EXPECT_EQ(collector()->logicallyDeleted.load(), 0u);
   EXPECT_EQ(__atomic_load_n(&spec->stats.gcDeferredDeletes, __ATOMIC_RELAXED), 3u);
   GCForcedRun forced = GCForcedRun_New(1000, 10);
   EXPECT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, &forced));
   EXPECT_EQ(forced.outcome, GC_DISK_FORCED_RUN_RETRY_REQUIRED);
-  EXPECT_EQ(collector()->deletesFromLastRun.load(), 3u);
+  EXPECT_EQ(collector()->logicallyDeleted.load(), 3u);
   EXPECT_EQ(__atomic_load_n(&spec->stats.gcDeferredDeletes, __ATOMIC_RELAXED), 0u);
   IndexSpec_DeferGCDeletes(spec, 1);
   EXPECT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, &forced));
@@ -812,16 +810,16 @@ TEST_F(DiskSlotTrimTest, RestoredIdsAndLateTrimKeepExactGlobalAccounting) {
 
 TEST_F(DiskSlotTrimTest, RetryPreservesPartialStatisticsAndPendingChanges) {
   const auto logicallyDeleted = IndexesGlobalStats_GetLogicallyDeletedDocs();
-  auto &threshold = RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold;
+  auto &threshold = RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold;
   const auto savedThreshold = threshold;
   threshold = 3;
   for (size_t i = 0; i < 3; ++i) GCContext_OnDelete(&gc);
   GCContext_OnWrite(&gc);
   GCContext_OnUpdate(&gc);
+  gc.callbacks.prepareRun(gc.gcCtx);
   EXPECT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, nullptr));
-  EXPECT_EQ(pendingDeletes(), 3u);
-  EXPECT_EQ(collector()->writesFromLastRun.load(), 2u);
-  EXPECT_EQ(collector()->updatesFromLastRun.load(), 1u);
+  EXPECT_EQ(pendingDeletes(), 4u);
+  EXPECT_EQ(collector()->numChanges.load(), 6u);
   EXPECT_EQ(collector()->totalCycles.load(), 1u);
   EXPECT_EQ(collector()->totalCollectedBytes.load(), 100);
   EXPECT_EQ(collector()->totalTimeMs.load(), 7u);
@@ -830,8 +828,7 @@ TEST_F(DiskSlotTrimTest, RetryPreservesPartialStatisticsAndPendingChanges) {
   EXPECT_TRUE(gc.callbacks.periodicCallback(gc.gcCtx, nullptr));
   EXPECT_EQ(state.gcRuns, 2u);
   EXPECT_EQ(pendingDeletes(), 0u);
-  EXPECT_EQ(collector()->writesFromLastRun.load(), 0u);
-  EXPECT_EQ(collector()->updatesFromLastRun.load(), 0u);
+  EXPECT_EQ(collector()->numChanges.load(), 0u);
   EXPECT_EQ(collector()->totalCycles.load(), 2u);
   EXPECT_EQ(collector()->totalCollectedBytes.load(), 300);
   EXPECT_EQ(collector()->totalTimeMs.load(), 18u);
@@ -1826,9 +1823,8 @@ TEST_F(DiskSlotTrimTest, BackendClearedReplacementIdUsesFreshDocumentAccountingA
     return t_docId{43};
   };
   api.index.commitWriteBatch = [](SearchDiskWriteBatchHandle *) { return true; };
-  const auto deleted = collector()->deletesFromLastRun.load();
-  const auto updates = collector()->updatesFromLastRun.load();
-  const auto writes = collector()->writesFromLastRun.load();
+  const auto deleted = collector()->logicallyDeleted.load();
+  const auto changes = collector()->numChanges.load();
   DiskIndexer_StageDocument(ctx, &search);
   ASSERT_EQ(ctx->oldDocId, 0u);
   EXPECT_EQ(spec->stats.scoring.numDocuments, 5u);
@@ -1836,9 +1832,8 @@ TEST_F(DiskSlotTrimTest, BackendClearedReplacementIdUsesFreshDocumentAccountingA
   DiskIndexer_IndexDocument(ctx, &search);
   EXPECT_EQ(spec->stats.scoring.numDocuments, 6u);
   EXPECT_EQ(spec->stats.scoring.totalDocsLen, 47u);
-  EXPECT_EQ(collector()->deletesFromLastRun.load(), deleted);
-  EXPECT_EQ(collector()->updatesFromLastRun.load(), updates);
-  EXPECT_EQ(collector()->writesFromLastRun.load(), writes + 1);
+  EXPECT_EQ(collector()->logicallyDeleted.load(), deleted);
+  EXPECT_EQ(collector()->numChanges.load(), changes + 1);
   EXPECT_EQ(VecSimIndex_IndexSize(vectors), 1u);
   EXPECT_TRUE(VectorIndex_HoldsVectors(vectors, 43, reinterpret_cast<const char *>(vector), 1));
   EXPECT_FALSE(VectorIndex_HoldsVectors(vectors, 42, reinterpret_cast<const char *>(vector), 1));

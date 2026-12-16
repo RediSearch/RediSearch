@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -16,6 +17,7 @@
 
 #include "gtest/gtest.h"
 #include "vecsim/index_factories/components/components_factory.h"
+#include "vecsim/quantization/sq8_mean.h"
 #include "vecsim/spaces/L2_space.h"
 #include "vecsim/types/sq4.h"
 
@@ -325,27 +327,28 @@ TEST(SQ4Components, CenteredIPBlobSize768) {
     allocator->free_allocation(storage);
 }
 
-// SQ4 components are distinct types from the SQ8 ones that applySQ8Mean and
-// HNSWIndex::setQuantizationMean dynamic_cast to, so the SQ8 mean path cannot apply to SQ4.
-TEST(SQ4Components, SQ4ComponentsAreNotSQ8Types) {
+template <typename StorageType>
+class QuantizationMeanTest : public ::testing::Test {};
+
+using MeanStorageTypes = ::testing::Types<vecsim_types::sq8, vecsim_types::sq4>;
+TYPED_TEST_SUITE(QuantizationMeanTest, MeanStorageTypes);
+
+TYPED_TEST(QuantizationMeanTest, InstallsMeanInPreprocessorAndCalculator) {
     auto allocator = VecSimAllocator::newVecsimAllocator();
-    constexpr size_t dim = 8;
-    std::vector<float> mean(dim, 0.5f);
-    auto components = CreateQuantizedIndexComponents<float, VecSimMetric_IP, vecsim_types::sq4>(
-        allocator, dim, mean.data());
+    constexpr size_t dim = 3;
+    constexpr std::array<float, dim> zero_mean{};
+    constexpr std::array<float, dim> mean{1, 2, -2};
+    auto components = CreateQuantizedIndexComponents<float, VecSimMetric_IP, true, TypeParam>(
+        allocator, dim, zero_mean.data());
     std::unique_ptr<IndexCalculatorInterface<float>> calculator(components.indexCalculator);
     std::unique_ptr<PreprocessorsContainerAbstract> preprocessors(components.preprocessors);
-    auto *container = dynamic_cast<MultiPreprocessorsContainer<float, 1> *>(preprocessors.get());
-    ASSERT_NE(container, nullptr);
-    EXPECT_EQ((dynamic_cast<QuantPreprocessor<float, VecSimMetric_IP, true> *>(
-                  container->getPreprocessors()[0])),
-              nullptr);
-    EXPECT_EQ((dynamic_cast<DistanceCalculatorWithNorm<float, float, VecSimMetric_IP> *>(
-                  calculator.get())),
-              nullptr);
-    EXPECT_NE((dynamic_cast<DistanceCalculatorWithNorm<float, float, VecSimMetric_IP, sq4> *>(
-                  calculator.get())),
-              nullptr);
+
+    applyQuantizationMean<float, VecSimMetric_IP, TypeParam>(*preprocessors, *calculator, mean);
+    auto stored = preprocessors->preprocessForStorage(mean.data(), mean.size() * sizeof(float));
+    // The mean itself encodes to zero residuals. Its IP distance to itself is 1 - 9.
+    EXPECT_FLOAT_EQ(metadata(stored.get(), TypeParam::data_bytes_count(dim), TypeParam::MIN_VAL),
+                    0.0f);
+    EXPECT_FLOAT_EQ(calculator->calcDistance(stored.get(), stored.get(), dim), -8.0f);
 }
 
 // Centered and plain SQ4 L2 indexes compare stored vectors with the same kernel, as SQ8 does.
