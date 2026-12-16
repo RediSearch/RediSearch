@@ -23,12 +23,21 @@ Keep the child iterator available for unsupported or incomplete coverage. The fa
 
 ## Document-ordered columns
 
-Schemas without an eligible FLAT field retain the existing KNN access path.
-
+Schemas without an eligible FLAT field share one column per opted-in numeric field across HNSW indexes.
 
 Create a column with the numeric tree. Its width comes from `search-_dense-numeric-chunk-size` at creation. Store the same encoded numeric value as the posting. Allocate pages on demand, mark missing or retired slots with NaN and clear obsolete IDs on update and delete. GC frees fully empty pages under the index write lock. The directory can grow with the highest document ID. Changing the default width affects future trees.
 
 Readers share a column handle. A scan takes a read guard for a bounded range of IDs, so a paused cursor leaves the column writable and collectable. An iterator that resumes after a domain change can use its retained postings iterator.
+
+## HNSW batches
+
+VecSim returns logical document IDs and distances. An eligible in-memory HNSW query looks up those IDs directly in document-ordered columns. This also works for vectors still in the tiered write buffer. No HNSW node address or graph position escapes VecSim. A schema with an eligible FLAT field has no document-ordered columns, so its HNSW queries continue to intersect against postings.
+
+For each batch, process up to 64 candidates at a time. Take one read guard per distinct column, retain matching pairs in their original order, then pass them through the usual visibility check and top-K heap. The numeric work is proportional to the number of returned candidates. There is no scan between nonconsecutive IDs. The width of a stored column block is independent of this 64-candidate loop and of the VecSim batch size.
+
+The predicate must cover the entire metric-free child. The same scalar ranges, AND or OR, K up to 128, expiration and pending-deletion restrictions apply as for FLAT. Missing values fail the corresponding range. A query can probe an unfragmented tree or a small index even when a sequential dense scan would be uneconomical. The child still supplies the original estimate and is available on an AUTO switch to ADHOC_BF. Explicit BATCHES and BATCH_SIZE retain their meanings. FT.PROFILE adds `Dense numeric probes` when direct checks run.
+
+Read guards last at most one chunk. Suspension and legacy revalidation discard the predicate, since coverage or visibility may have changed. Buffered hits keep their logical IDs and scores. Later collections use the revalidated child.
 
 ## Failure and rollout
 

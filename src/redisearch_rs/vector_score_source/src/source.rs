@@ -259,6 +259,10 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
         self.query_params.searchMode
     }
 
+    pub(crate) fn is_ram_hnsw(&self) -> bool {
+        self.index.is_ram_hnsw()
+    }
+
     /// Returns the estimated size of the next batch.
     fn compute_next_batch_size(&self) -> NonZeroUsize {
         if let Some(fixed) = NonZeroUsize::new(self.fixed_batch_size) {

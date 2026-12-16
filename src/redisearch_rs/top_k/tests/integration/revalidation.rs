@@ -965,3 +965,27 @@ fn source_that_survives_a_lock_release_collects_afterwards() {
     resumed.rewind();
     assert_eq!(drain(&mut resumed), vec![1, 2]);
 }
+
+#[test]
+fn lock_release_discards_batch_predicate_before_first_read() {
+    let mock_ctx = rqe_iterators_test_utils::MockContext::new(0, 0);
+    let guard = mock_ctx.spec_read();
+    let build = || {
+        let mut it = TopKIterator::new(
+            source_over(&[1, 2]).collectable_after_lock_release(),
+            IdList::<true>::new(vec![2]),
+            NonZeroUsize::new(2).unwrap(),
+            Ascending,
+        )
+        .with_trim_deep_results(true);
+        it.set_batch_filter(|_| panic!("stale predicate"));
+        it
+    };
+    let mut legacy = build();
+    assert_eq!(legacy.revalidate(&guard).unwrap(), RQEValidateStatus::Ok);
+    assert_eq!(drain(&mut legacy), vec![2]);
+    let mut resumed = revalidate_via_resume(TypeErasedRQEIterator::new(Box::new(build())), &guard)
+        .expect("resume failed")
+        .expect_ok();
+    assert_eq!(drain(&mut resumed), vec![2]);
+}

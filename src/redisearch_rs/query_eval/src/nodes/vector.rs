@@ -94,7 +94,9 @@ pub(crate) fn eval<'index>(
 
     // SAFETY: `ctx` wraps a valid, exclusively-held `QueryEvalCtx`, `vq` is a
     // valid `VectorQuery`, and `child` is either absent (null) or an owning
-    // iterator that `NewVectorIterator` takes over on success.
+    // iterator that `NewVectorIterator` takes over on success. The optional
+    // FLAT filter represents the whole child under the index read lock and
+    // is copied during the call. A suspended or revalidated source clears it.
     let it = unsafe {
         ffi::NewVectorIterator(
             ctx.as_non_null().as_ptr(),
@@ -116,6 +118,21 @@ pub(crate) fn eval<'index>(
         }
         return None;
     };
+
+    // SAFETY: NewVectorIterator returned a live, exclusively owned header.
+    let kind = unsafe { it.as_ref() }.type_;
+    if config.dense_numeric_knn
+        && kind == IteratorType::Hybrid
+        && node.num_children() == 1
+        && let Some(filter) =
+            crate::dense_numeric_knn::batch_filter(ctx, node.as_ref().child(0), vq)
+    {
+        // SAFETY: KNN Hybrid headers come from the default FieldExpirationChecker
+        // wrapper and have not reduced to Empty. The iterator and its inputs are
+        // live and exclusive. Only complete, metric-free numeric children qualify.
+        // The index read lock covers collection until suspension or revalidation.
+        unsafe { vector_score_source::interop::set_hnsw_batch_filter(it, filter) };
+    }
 
     if let Some(id) = request_id {
         bind_metric_request(ctx, id, it);

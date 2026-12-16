@@ -123,3 +123,26 @@ pub unsafe fn set_key_handle<'index>(
     // SAFETY: guaranteed by 2.
     unsafe { source.key_handle.set(handle) };
 }
+
+/// Install a complete numeric predicate for in-memory HNSW batch intersection.
+/// The iterator retains its original child for ad-hoc search and revalidation.
+///
+/// # Safety
+///
+/// The three conditions of [`own_key_ref`] apply. The filter must represent
+/// the whole metric-free child under the current index read lock. After
+/// releasing that lock callers must suspend or revalidate before collecting.
+///
+/// # Panics
+///
+/// Panics if the header's type tag is not [`IteratorType::Hybrid`].
+pub unsafe fn set_hnsw_batch_filter(
+    header: NonNull<QueryIterator>,
+    filter: impl Fn(&mut [(rqe_core::DocId, f64)]) -> usize + Send + 'static,
+) {
+    // SAFETY: the caller guarantees all three conditions of wrapper_mut.
+    let it = unsafe { wrapper_mut(header) }.inner_mut();
+    if it.source().is_ram_hnsw() {
+        it.set_batch_filter(filter);
+    }
+}

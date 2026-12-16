@@ -108,9 +108,15 @@ pub enum TopKMode {
 pub struct TopKMetrics {
     /// Number of batches fetched from the source (Batches mode only).
     pub num_batches: usize,
+    /// Candidates checked directly against the filter rather than merge-joined.
+    pub batch_filter_probes: usize,
     /// Number of times the collection strategy was switched.
     pub strategy_switches: usize,
 }
+
+/// Stable in-place compaction of a batch chunk. The return value is the
+/// length of the retained prefix. The predicate owns all its input handles.
+type BatchFilter = dyn Fn(&mut [(DocId, f64)]) -> usize + Send;
 
 /// What collection keeps of each matching child record for the yield phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +212,7 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascend
     heap: TopKHeap<'query, O>,
     /// Holds the in-progress batch for the Unfiltered path.
     direct_batch: Option<S::Batch>,
+    batch_filter: Option<Box<BatchFilter>>,
     k: NonZeroUsize,
     /// When `true`, filtered modes skip deep-copying the child's rich result
     /// subtree and yield its metrics with the source's score attached.
@@ -401,6 +408,7 @@ const _: () = {
     assert!(offset_of!(A, mode) == offset_of!(S, mode));
     assert!(offset_of!(A, initial_mode) == offset_of!(S, initial_mode));
     assert!(offset_of!(A, heap) == offset_of!(S, heap));
+    assert!(offset_of!(A, batch_filter) == offset_of!(S, batch_filter));
     assert!(offset_of!(A, direct_batch) == offset_of!(S, direct_batch));
     assert!(offset_of!(A, k) == offset_of!(S, k));
     assert!(offset_of!(A, can_trim_deep_results) == offset_of!(S, can_trim_deep_results));
@@ -471,6 +479,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             mode,
             initial_mode: mode,
             direct_batch: None,
+            batch_filter: None,
             k,
             can_trim_deep_results: false,
             phase: Phase::NotStarted,
@@ -497,6 +506,21 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     pub fn with_trim_deep_results(mut self, trim: bool) -> Self {
         self.can_trim_deep_results = trim;
         self
+    }
+
+    /// Replace only the batch intersection. The predicate must cover the
+    /// entire child, including visibility, and the child must yield no metrics.
+    /// The original child still supplies estimates and any ad-hoc scan.
+    pub fn set_batch_filter(
+        &mut self,
+        filter: impl Fn(&mut [(DocId, f64)]) -> usize + Send + 'static,
+    ) {
+        if self.can_trim_deep_results
+            && self.child.is_some()
+            && matches!(self.mode, TopKMode::Batches | TopKMode::ForcedBatches)
+        {
+            self.batch_filter = Some(Box::new(filter));
+        }
     }
 
     /// Returns the current execution mode.
@@ -598,7 +622,9 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             // Borrow-checker split: we can't hold `&mut self.child` and call
             // `self.heap.push` at the same time.  Pass fields explicitly.
             let capture = self.child_capture();
-            if let Some(child) = self.child.as_mut() {
+            if let Some(child) = self.child.as_mut()
+                && self.batch_filter.is_none()
+            {
                 intersect_batch_with_child(
                     child,
                     &mut batch,
@@ -607,8 +633,6 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     capture,
                 )?;
             } else {
-                // No filter child: every source batch record is a candidate, so feed
-                // the whole batch through the heap, which retains the top k.
                 // Keep decoding and heap updates in separate hot loops: fusing them
                 // regresses some numeric top-k benchmarks.
                 let mut chunk = [(0, 0.0); 64];
@@ -628,7 +652,16 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                             }
                         }
                     }
-                    for &(doc_id, score) in &chunk[..len] {
+                    // Keep len as the number consumed: even an entirely rejected
+                    // chunk can have more matches later in this same batch.
+                    let kept = if let Some(filter) = &self.batch_filter {
+                        self.source.check_timeout()?;
+                        self.metrics.batch_filter_probes += len;
+                        filter(&mut chunk[..len])
+                    } else {
+                        len
+                    };
+                    for &(doc_id, score) in &chunk[..kept] {
                         if self.source.accept_candidate(doc_id, score)? {
                             offer_accepted(&mut self.heap, &mut self.source, doc_id, score, || {
                                 None
@@ -938,6 +971,8 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         }
         // Legacy callers have no suspend hook. Discard cached handles before
         // the source is consulted again, but preserve child errors over a source abort.
+        // A write, schema change or expiration can invalidate direct membership.
+        self.batch_filter = None;
         self.source.release_index_handles();
         if !self.can_resume_collection() {
             return Ok(RQEValidateStatus::Aborted);
@@ -1019,6 +1054,8 @@ impl<
         // would outlive the read guard it was made under. Hand it the chance to
         // let go before the lock drops.
         self.suspended_estimate = self.k.get().min(self.source.num_estimated());
+        // A write, schema change or expiration can invalidate direct membership.
+        self.batch_filter = None;
         self.source.release_index_handles();
 
         // Nothing else is touched: the yield position (`phase`, `results`,

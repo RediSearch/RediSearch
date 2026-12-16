@@ -59,3 +59,27 @@ Each eligible single-value FLOAT32 FLAT field SHALL maintain its own slot-aligne
 
 - **WHEN** an otherwise eligible FLAT candidate produces a NaN distance
 - **THEN** the scan ignores that candidate even if it appears before every finite distance
+
+### Requirement: Numeric membership in HNSW batches
+
+An eligible HNSW batch search SHALL check only the returned document IDs against the complete numeric predicate. Its ordered result IDs and scores SHALL agree with the ordinary intersection on the same graph and policy. It SHALL preserve batch sizing and the existing hybrid policy.
+
+#### Scenario: Candidate groups with no matches
+
+- **WHEN** the first candidates in a batch all fail the numeric predicate
+- **THEN** later candidates remain eligible in that batch and later batches
+
+#### Scenario: A filter cannot be represented completely
+
+- **WHEN** either branch of an OR lacks a complete column
+- **THEN** the original child evaluates the whole predicate
+
+#### Scenario: The planner switches strategies
+
+- **WHEN** AUTO switches from BATCHES to ADHOC_BF
+- **THEN** collection restarts from the original filter child
+
+#### Scenario: The query releases the read lock
+
+- **WHEN** a top-K iterator is suspended or revalidated before collection
+- **THEN** a subsequent scan uses the revalidated child without consulting the former batch predicate

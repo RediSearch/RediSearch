@@ -146,6 +146,14 @@ impl<'index> IndexRef<'index> {
         unsafe { VecSimIndex_IndexSize(self.inner.as_ptr()) }
     }
 
+    /// A tiered index reports its backend algorithm here, even while new
+    /// vectors still reside in its write buffer.
+    pub fn is_ram_hnsw(&self) -> bool {
+        // SAFETY: the IndexRef invariant keeps the index live for this call.
+        let info = unsafe { VecSimIndex_BasicInfo(self.inner.as_ptr()) };
+        !info.isDisk && info.algo == ffi::VecSimAlgo_VecSimAlgo_HNSWLIB
+    }
+
     /// Whether VecSim stores this index's vectors on disk.
     pub fn is_disk(&self) -> bool {
         // SAFETY: `self.inner` upholds its invariant.

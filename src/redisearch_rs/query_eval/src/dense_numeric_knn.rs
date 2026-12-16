@@ -9,7 +9,11 @@
 
 //! Dense numeric range filters for KNN on in-memory indexes.
 
-use std::{ptr::NonNull, sync::Arc};
+use std::{
+    ops::{Bound, RangeBounds},
+    ptr::NonNull,
+    sync::Arc,
+};
 
 use field_spec::{FieldSpec, FieldSpecType};
 use index_result::{RSIndexResult, SuspendedIndexResult};
@@ -52,7 +56,7 @@ fn predicate(node: QueryNodeRef) -> Option<Predicate> {
 }
 
 struct Clause {
-    filter: NumericFilter,
+    range: (Bound<f64>, Bound<f64>),
     values: Arc<numeric_range_tree::DenseColumn>,
 }
 
@@ -74,13 +78,26 @@ fn numeric_tree(
 }
 
 impl Clause {
-    fn prepare(spec: &ffi::IndexSpec, filter: NumericFilter) -> Option<Self> {
+    fn prepare(spec: &ffi::IndexSpec, filter: NumericFilter, scan: bool) -> Option<Self> {
         let tree = numeric_tree(spec, filter.field_index as usize)?;
         let values = tree.dense_values()?;
-        if tree.find(&filter).len() < 4 {
+        if tree.has_multivalued_docs() || (scan && tree.find(&filter).len() < 4) {
             return None;
         }
-        Some(Self { filter, values })
+        // Store only the scalar bounds. NumericFilter also carries a raw Geo
+        // pointer, which must never cross a thread boundary with this predicate.
+        let bound = |value, inclusive| {
+            if inclusive {
+                Bound::Included(value)
+            } else {
+                Bound::Excluded(value)
+            }
+        };
+        let range = (
+            bound(filter.min, filter.min_inclusive),
+            bound(filter.max, filter.max_inclusive),
+        );
+        Some(Self { range, values })
     }
 }
 
@@ -91,27 +108,68 @@ enum PreparedPredicate {
 }
 
 impl PreparedPredicate {
+    fn prepare(spec: &ffi::IndexSpec, filter: QueryNodeRef, scan: bool) -> Option<Self> {
+        let prepare = |filter| Clause::prepare(spec, filter, scan);
+        Some(match predicate(filter)? {
+            Predicate::Single(a) => Self::Single(prepare(a)?),
+            Predicate::And(a, b) => Self::And(prepare(a)?, prepare(b)?),
+            Predicate::Or(a, b) => Self::Or(prepare(a)?, prepare(b)?),
+        })
+    }
+
     fn seek(&self, mut ids: std::ops::Range<usize>) -> Option<usize> {
+        self.with_columns(|matches| ids.find(|&id| matches(id)))
+    }
+
+    // Lock each distinct field once per bounded chunk. Nothing borrowing a
+    // column survives this call, including when both ranges name one field.
+    fn with_columns<R>(&self, apply: impl FnOnce(&dyn Fn(usize) -> bool) -> R) -> R {
         match self {
             Self::Single(a) => {
                 let values = a.values.read();
-                ids.find(|&id| a.filter.value_in_range(values.get(id)))
+                apply(&|id| a.range.contains(&values.get(id)))
             }
             Self::And(a, b) | Self::Or(a, b) => {
                 let left = a.values.read();
                 // Two ranges can refer to the same field. Never lock it twice.
                 let right = (!Arc::ptr_eq(&a.values, &b.values)).then(|| b.values.read());
                 let right = right.as_deref().unwrap_or(&left);
-                let lhs = |id| a.filter.value_in_range(left.get(id));
-                let rhs = |id| b.filter.value_in_range(right.get(id));
+                let lhs = |id| a.range.contains(&left.get(id));
+                let rhs = |id| b.range.contains(&right.get(id));
                 if matches!(self, Self::And(..)) {
-                    ids.find(|&id| lhs(id) && rhs(id))
+                    apply(&|id| lhs(id) && rhs(id))
                 } else {
-                    ids.find(|&id| lhs(id) || rhs(id))
+                    apply(&|id| lhs(id) || rhs(id))
                 }
             }
         }
     }
+}
+
+/// Batch candidates already carry document IDs. Their lookup cost is
+/// independent of the gap between IDs and the posting list fragmentation.
+pub(crate) fn batch_filter(
+    ctx: &QueryEvalContext,
+    filter: QueryNodeRef,
+    vq: &ffi::VectorQuery,
+) -> Option<impl Fn(&mut [(DocId, f64)]) -> usize + Send + 'static + use<>> {
+    let spec = ctx.spec();
+    if !spec.hasDenseNumeric || spec.hasFlatNumericSlots || !eligible(ctx, vq) {
+        return None;
+    }
+    let predicate = PreparedPredicate::prepare(spec, filter, false)?;
+    Some(move |chunk: &mut [(DocId, f64)]| {
+        predicate.with_columns(|matches| {
+            let mut kept = 0;
+            for i in 0..chunk.len() {
+                if usize::try_from(chunk[i].0).is_ok_and(matches) {
+                    chunk[kept] = chunk[i];
+                    kept += 1;
+                }
+            }
+            kept
+        })
+    })
 }
 
 pub(crate) struct DensePlan {
@@ -207,12 +265,7 @@ pub(crate) fn try_plan(
         return None;
     }
 
-    let prepare = |filter| Clause::prepare(ctx.spec(), filter);
-    let predicate = match predicate(filter)? {
-        Predicate::Single(a) => PreparedPredicate::Single(prepare(a)?),
-        Predicate::And(a, b) => PreparedPredicate::And(prepare(a)?, prepare(b)?),
-        Predicate::Or(a, b) => PreparedPredicate::Or(prepare(a)?, prepare(b)?),
-    };
+    let predicate = PreparedPredicate::prepare(ctx.spec(), filter, true)?;
     Some(DensePlan {
         predicate,
         docs,
