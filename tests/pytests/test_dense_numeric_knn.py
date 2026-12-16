@@ -177,6 +177,15 @@ def test_dense_field_schema_and_reload():
     env.expect("FT.CREATE", "binary", "SCHEMA", "n", "NUMERIC", "DENSE\x00bad").error()
     env.expect("FT.CREATE", "binary", "SCHEMA", "n", "NUMERIC", "DENSE\x00bad", "TEXT").error()
 
+    # Replication replays ALTER through _ALTERIFNX. Only the alias is unique.
+    env.expect("FT.CREATE", "replay", "PREFIX", 1, "alias:", "SCHEMA", "n", "NUMERIC").ok()
+    for _ in range(2):
+        env.expect("FT._ALTERIFNX", "replay", "SCHEMA", "ADD", "n", "AS", "filter_n",
+                   "NUMERIC", "DENSE").ok()
+    conn.hset("alias:1", "n", 7)
+    env.expect("FT.SEARCH", "replay", "@filter_n:[7 7]", "NOCONTENT", "DIALECT", 2).equal(
+        [1, "alias:1"])
+
     # Two otherwise identical indexes on the same hash differ by their dense allocation.
     for idx, opts in (("regular", []), ("indexed", ["DENSE"])):
         env.expect("FT.CREATE", idx, "PREFIX", 1, "mem:", "SCHEMA", "n", "NUMERIC", *opts).ok()
