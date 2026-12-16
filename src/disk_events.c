@@ -518,38 +518,39 @@ int DiskEvents_ModuleOptions(void) {
 // ingestion wait. Latching at start lets the LOADING_ENDED handler run the
 // finish step regardless of the flag's clear-timing.
 static bool g_sstLoadStaged = false;
-// Whether LOADING_SST_RDB_BASE_READY already finished this load's SST step.
-static bool g_sstLoadFinished = false;
+// Whether LOADING_SST_RDB_BASE_READY fired in this load.
+static bool g_sstBaseReady = false;
 
 void DiskEvents_LoadingStarted(bool useSst) {
   if (useSst) {
     g_sstLoadStaged = true;
   }
-  g_sstLoadFinished = false;
+  g_sstBaseReady = false;
 }
 
 void DiskEvents_SstRdbBaseReady(RedisModuleCtx *ctx) {
   // Flex fires this once per load that restored an SST backup or took an SST full sync, with the
   // base RDB and the SST data in place and the SST_RDB flag still on. In the AOF model the tail
   // replays after it, so the disk indexes must be open by then.
-  g_sstLoadFinished = true;
+  g_sstBaseReady = true;
   if (SearchDisk_IsEnabled()) {
     Indexes_FinishSSTReplication(ctx);
   }
 }
 
 bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst) {
-  // A hot restart reopens the local DBs without restoring a backup, and a Flex without
-  // LOADING_SST_RDB_BASE_READY doesn't fire it: finish those SST loads here. The server may
-  // have cleared the SST_RDB flag by now (see g_sstLoadStaged).
-  const bool finishedEarly = g_sstLoadFinished;
-  *finishSst = finishedEarly || useSst || g_sstLoadStaged;
+  // The server may have cleared the SST_RDB flag by now (see g_sstLoadStaged).
+  *finishSst = g_sstBaseReady || useSst || g_sstLoadStaged;
+  // An SST load opens its disk indexes at LOADING_SST_RDB_BASE_READY. A hot restart is the
+  // exception: it reopens the local DBs and restores no backup, so Flex fires no BASE_READY for
+  // it, and its indexes open here.
+  const bool hotRestart = *finishSst && !g_sstBaseReady;
   g_sstLoadStaged = false;
-  g_sstLoadFinished = false;
+  g_sstBaseReady = false;
   if (!SearchDisk_IsEnabled()) {
     return false;
   }
-  if (*finishSst && !finishedEarly) {
+  if (hotRestart) {
     Indexes_FinishSSTReplication(ctx);
   }
   return true;
@@ -562,7 +563,7 @@ void DiskEvents_LoadingFailed(RedisModuleCtx *ctx) {
   // clean slate.
   // No-op when no specs are staged.
   g_sstLoadStaged = false;
-  g_sstLoadFinished = false;
+  g_sstBaseReady = false;
   if (SearchDisk_IsEnabled()) {
     Indexes_AbortSSTReplicationLoading(ctx);
   }
