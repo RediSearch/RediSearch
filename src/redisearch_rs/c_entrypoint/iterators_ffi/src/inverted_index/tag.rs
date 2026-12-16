@@ -16,7 +16,7 @@ use inverted_index::{
 };
 use rqe_core::DocId;
 use rqe_iterators::{
-    FieldExpirationChecker, IteratorType, RQEIteratorBoxed, RQEIteratorError, RQESuspendedIterator,
+    FieldExpirationChecker, IteratorType, RQEIterator, RQEIteratorError, RQESuspendedIterator,
     ResumeOutcome,
     boxed::{finish_resume_in_place, resume_child_slot_in_place, suspend_child_slot_in_place},
     interop::RQEIteratorWrapper,
@@ -25,7 +25,7 @@ use rqe_iterators::{
 };
 
 /// Suspended counterpart of [`TagIterator`] — produced by
-/// [`RQEIteratorBoxed::suspend`] and consumed by [`RQESuspendedIterator::resume`].
+/// [`RQEIterator::suspend`] and consumed by [`RQESuspendedIterator::resume`].
 ///
 /// Retains the `'query` lifetime so query-attached borrows stay valid across
 /// the suspend/resume cycle.
@@ -39,11 +39,15 @@ use rqe_iterators::{
 pub enum TagIteratorSuspended<'query> {
     /// Suspended form of [`TagIterator::Encoded`].
     Encoded(
-        <Tag<'query, DocIdsOnly, CTagIndexLookup, FieldExpirationChecker> as RQEIteratorBoxed<'query>>::Suspended,
+        <Tag<'query, DocIdsOnly, CTagIndexLookup, FieldExpirationChecker> as RQEIterator<
+            'query,
+        >>::Suspended,
     ),
     /// Suspended form of [`TagIterator::Raw`].
     Raw(
-        <Tag<'query, RawDocIdsOnly, CTagIndexLookup, FieldExpirationChecker> as RQEIteratorBoxed<'query>>::Suspended,
+        <Tag<'query, RawDocIdsOnly, CTagIndexLookup, FieldExpirationChecker> as RQEIterator<
+            'query,
+        >>::Suspended,
     ),
 }
 
@@ -58,14 +62,9 @@ pub enum TagIteratorSuspended<'query> {
 //     fixed by the enum's alignment, so this also pins it; each payload's own
 //     layout is checked by the slot helpers.
 const _: () = {
-    /// (a) — fails to compile unless resuming `I`'s suspended form yields `I`.
-    const fn assert_resumes_to_itself<I>()
-    where
-        I: RQEIteratorBoxed<'static>,
-        I::Suspended: RQESuspendedIterator<'static, Resumed<'static> = I>,
-    {
-    }
+    use rqe_iterators::boxed::assert_resumes_to_itself;
 
+    // (a)
     assert_resumes_to_itself::<Tag<'static, DocIdsOnly, CTagIndexLookup, FieldExpirationChecker>>();
     assert_resumes_to_itself::<Tag<'static, RawDocIdsOnly, CTagIndexLookup, FieldExpirationChecker>>(
     );
@@ -76,33 +75,6 @@ const _: () = {
         TagIteratorSuspended<'static>,
     >();
 };
-
-impl<'index> RQEIteratorBoxed<'index> for TagIterator<'index> {
-    type Suspended = TagIteratorSuspended<'index>;
-
-    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
-        let raw = Box::into_raw(self);
-        // SAFETY: `raw` came from `Box::into_raw`, so it is valid and exclusively
-        // owned; the borrow only reaches the live payload and ends with the match.
-        let variant = unsafe { raw.as_mut() }.expect("Box pointers are non-null");
-        match variant {
-            TagIterator::Encoded(t) => {
-                // SAFETY: `t` is the valid, exclusively-owned payload; the slot is
-                // relabelled as its suspended form below.
-                unsafe { suspend_child_slot_in_place(NonNull::from(t)) }
-            }
-            TagIterator::Raw(t) => {
-                // SAFETY: as above.
-                unsafe { suspend_child_slot_in_place(NonNull::from(t)) }
-            }
-        }
-        // SAFETY: the payload now holds its suspended form at the same offset and
-        // the tag is unchanged, so the allocation is a valid
-        // `TagIteratorSuspended` (layout proof above). `Box::from_raw` reuses the
-        // allocation, keeping the result's address.
-        unsafe { Box::from_raw(raw.cast::<TagIteratorSuspended<'index>>()) }
-    }
-}
 
 impl<'query> RQESuspendedIterator<'query> for TagIteratorSuspended<'query> {
     type Resumed<'a>
@@ -196,6 +168,31 @@ macro_rules! tag_it_dispatch {
 }
 
 impl<'index> rqe_iterators::RQEIterator<'index> for TagIterator<'index> {
+    type Suspended = TagIteratorSuspended<'index>;
+
+    fn suspend(self: Box<Self>) -> Box<Self::Suspended> {
+        let raw = Box::into_raw(self);
+        // SAFETY: `raw` came from `Box::into_raw`, so it is valid and exclusively
+        // owned; the borrow only reaches the live payload and ends with the match.
+        let variant = unsafe { raw.as_mut() }.expect("Box pointers are non-null");
+        match variant {
+            TagIterator::Encoded(t) => {
+                // SAFETY: `t` is the valid, exclusively-owned payload; the slot is
+                // relabelled as its suspended form below.
+                unsafe { suspend_child_slot_in_place(NonNull::from(t)) }
+            }
+            TagIterator::Raw(t) => {
+                // SAFETY: as above.
+                unsafe { suspend_child_slot_in_place(NonNull::from(t)) }
+            }
+        }
+        // SAFETY: the payload now holds its suspended form at the same offset and
+        // the tag is unchanged, so the allocation is a valid
+        // `TagIteratorSuspended` (layout proof above). `Box::from_raw` reuses the
+        // allocation, keeping the result's address.
+        unsafe { Box::from_raw(raw.cast::<TagIteratorSuspended<'index>>()) }
+    }
+
     #[inline(always)]
     fn current(&mut self) -> Option<&mut RSIndexResult<'index>> {
         tag_it_dispatch!(self, current)
@@ -235,14 +232,6 @@ impl<'index> rqe_iterators::RQEIterator<'index> for TagIterator<'index> {
     #[inline(always)]
     fn at_eof(&self) -> bool {
         tag_it_dispatch!(self, at_eof)
-    }
-
-    #[inline(always)]
-    fn revalidate(
-        &mut self,
-        spec: &index_spec::IndexSpecReadGuard,
-    ) -> Result<rqe_iterators::RQEValidateStatus<'_, 'index>, rqe_iterators::RQEIteratorError> {
-        tag_it_dispatch!(self, revalidate, spec)
     }
 
     #[inline(always)]
@@ -322,8 +311,9 @@ where
 ///
 /// 1. `idx` must be a valid pointer to a [`DocIdsOnly`] or [`RawDocIdsOnly`]
 ///    [`InvertedIndex`](ffi::InvertedIndex) and cannot be NULL.
-/// 2. `idx` must remain valid between [`revalidate()`](rqe_iterators::RQEIterator::revalidate) calls, since the revalidation
-///    mechanism detects when the index has been replaced via [`TagIndex`](ffi::TagIndex) `TrieMap` lookup.
+/// 2. `idx` must remain valid while the iterator is not suspended. While suspended,
+///    the index may be freed or replaced; resume detects that through a
+///    [`TagIndex`](ffi::TagIndex) `TrieMap` lookup, without dereferencing `idx`.
 /// 3. `tag_idx` must be a valid pointer to a [`TagIndex`](ffi::TagIndex) and cannot be NULL.
 /// 4. `tag_idx` and `tag_idx.values` must remain valid for the lifetime of the returned
 ///    iterator.
@@ -435,5 +425,18 @@ impl profile_print::ProfilePrint for TagIterator<'_> {
         ctx: &mut profile_print::ProfilePrintCtx<'_>,
     ) {
         tag_it_dispatch!(self, print_profile, map, ctx);
+    }
+}
+
+impl profile_print::ProfilePrint for TagIteratorSuspended<'_> {
+    fn print_profile(
+        &self,
+        map: &mut redis_reply::MapBuilder<'_>,
+        ctx: &mut profile_print::ProfilePrintCtx<'_>,
+    ) {
+        match self {
+            TagIteratorSuspended::Encoded(t) => t.print_profile(map, ctx),
+            TagIteratorSuspended::Raw(t) => t.print_profile(map, ctx),
+        }
     }
 }

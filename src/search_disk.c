@@ -8,8 +8,10 @@
 */
 
 #include "search_disk.h"
+#include "search_disk_api.h"
 #include "slot_cleanup.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -35,10 +37,30 @@ RedisSearchDisk *disk_db = NULL;
 
 static size_t diskMemoryLimitBytes = 0;
 
-static bool SearchDisk_ApplyResourceState(size_t registeredIndexCount) {
-  RS_ASSERT(disk && disk_db && disk->basic.updateMemoryLimit);
-  return disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes, registeredIndexCount);
+// Orders SearchDisk_CloseIndex against SearchDisk_Close. A close that can run on any thread (the
+// last reference of a dropped index may be released by a worker) takes it shared, so closes stay
+// parallel; closing the shared context takes it exclusive, so no index is mid-close when the
+// context goes away and none starts after.
+static pthread_rwlock_t diskLifetimeLock_g = PTHREAD_RWLOCK_INITIALIZER;
+
+// Index handles that SearchDisk_CloseIndex could not close because the disk context was already
+// closed. Kept in a global only so that they stay reachable and leak checkers (LeakSanitizer,
+// valgrind) do not report an intentional leak at exit.
+static pthread_mutex_t leakedDiskIndexesLock_g = PTHREAD_MUTEX_INITIALIZER;
+static RedisSearchDiskIndexSpec **leakedDiskIndexes_g = NULL;
+static size_t leakedDiskIndexesLen_g = 0;
+
+static void SearchDisk_KeepLeakedIndexReachable(RedisSearchDiskIndexSpec *index) {
+  pthread_mutex_lock(&leakedDiskIndexesLock_g);
+  RedisSearchDiskIndexSpec **grown =
+      rm_realloc(leakedDiskIndexes_g, (leakedDiskIndexesLen_g + 1) * sizeof(*grown));
+  leakedDiskIndexes_g = grown;
+  leakedDiskIndexes_g[leakedDiskIndexesLen_g++] = index;
+  pthread_mutex_unlock(&leakedDiskIndexesLock_g);
 }
+
+// Whether the backend supports async I/O, copied from the backend by SearchDisk_CacheAsyncIOSupport.
+static _Atomic bool asyncIOSupported_g = false;
 
 static size_t SearchDisk_CountDiskIndexes(bool includeStaged) {
   if (!specDict_g) {
@@ -63,25 +85,36 @@ static size_t SearchDisk_RegisteredIndexCount(void) {
   return SearchDisk_CountDiskIndexes(false);
 }
 
-static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, QueryError *status) {
+// Sets `*count` to the number of disk indexes whose write-buffer budgets fit the Search disk
+// maximum memory. Returns false, and sets nothing, if the memory configuration is invalid.
+static bool SearchDisk_MaxIndexCount(size_t *count) {
   const size_t percentage = RSGlobalConfig.diskMaxMemoryPercentage;
   if (diskMemoryLimitBytes == 0 || percentage == 0 || percentage > 100) {
+    return false;
+  }
+  const size_t maximumMemory =
+      (diskMemoryLimitBytes / 100) * percentage + ((diskMemoryLimitBytes % 100) * percentage) / 100;
+  *count = maximumMemory / ((size_t)DISK_WBM_BUDGET_PER_INDEX_MB * 1024 * 1024);
+  return true;
+}
+
+static bool SearchDisk_HasMemoryForIndexCount(size_t count, bool restoring, QueryError *status) {
+  size_t maxCount;
+  if (!SearchDisk_MaxIndexCount(&maxCount)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
                         restoring
                             ? "Cannot restore disk index: invalid Search disk memory configuration"
                             : "Cannot create disk index: invalid Search disk memory configuration");
     return false;
   }
-  const size_t maximumMemory =
-      (diskMemoryLimitBytes / 100) * percentage + ((diskMemoryLimitBytes % 100) * percentage) / 100;
-
-  const size_t budgetPerIndex = RSGlobalConfig.diskWbmBudgetPerIndexMB * 1024 * 1024;
-  if (count > maximumMemory / budgetPerIndex) {
+  if (count > maxCount) {
     QueryError_SetError(
         status, QUERY_ERROR_CODE_DISK_CREATION,
         restoring
-            ? "Cannot restore disk index: write-buffer budget exceeds Search disk maximum memory"
-            : "Cannot create disk index: write-buffer budget exceeds Search disk maximum memory");
+            ? "Cannot restore disk index: write-buffer budget exceeds Search disk maximum memory; "
+              "raise search-disk-cache-limit-percentage or reduce the number of indexes"
+            : "Cannot create disk index: write-buffer budget exceeds Search disk maximum memory; "
+              "raise search-disk-cache-limit-percentage or reduce the number of indexes");
     return false;
   }
   return true;
@@ -98,7 +131,7 @@ bool SearchDisk_CanRestoreIndex(QueryError *status) {
   if (!disk->basic.reserveRestoreOpenFiles(disk_db, unopened)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
                         "Cannot restore disk index: not enough file descriptors available; "
-                        "lower search-disk-max-open-files or reduce the number of indexes");
+                        "lower search-disk-sst-reader-pool-size or reduce the number of indexes");
     return false;
   }
   return true;
@@ -114,7 +147,7 @@ bool SearchDisk_CanCreateIndex(QueryError *status) {
   if (!disk->basic.reserveOpenFiles(disk_db)) {
     QueryError_SetError(status, QUERY_ERROR_CODE_DISK_CREATION,
                         "Cannot create disk index: not enough file descriptors available; "
-                        "lower search-disk-max-open-files or reduce the number of indexes");
+                        "lower search-disk-sst-reader-pool-size or reduce the number of indexes");
     return false;
   }
   return true;
@@ -199,9 +232,7 @@ bool SearchDisk_Initialize(RedisModuleCtx *ctx) {
   SearchDiskResourceConfig resource_config = {
     .memoryLimitBytes = diskMemoryLimitBytes,
     .maxMemoryPercentage = RSGlobalConfig.diskMaxMemoryPercentage,
-    .minMemoryBudgetPercentage = RSGlobalConfig.diskMinMemoryBudgetPercentage,
-    .wbmBudgetPerIndexMB = RSGlobalConfig.diskWbmBudgetPerIndexMB,
-    .maxOpenFiles = RSGlobalConfig.diskMaxOpenFiles,
+    .sstReaderPoolSize = (size_t)RSGlobalConfig.diskSstReaderPoolSize,
   };
   disk_db = disk->basic.open(ctx, &resource_config, RSGlobalConfig.hideUserDataFromLog,
                              RSGlobalConfig.diskDropReadCache, RSGlobalConfig.diskUseDirectReads,
@@ -210,6 +241,7 @@ bool SearchDisk_Initialize(RedisModuleCtx *ctx) {
     RedisModule_Log(ctx, "warning", "Search Disk is enabled but could not be initialized");
     return false;
   }
+  SearchDisk_CacheAsyncIOSupport();
 
   // Register BigModule callbacks for disk usage reporting
   if (!SearchDisk_RegisterBigModuleCallbacks(ctx)) {
@@ -246,9 +278,12 @@ void SearchDisk_Close(RedisModuleCtx *ctx) {
       SlotCleanup_StopDiskJobs();
     }
     SearchDisk_StopMetrics();
+    pthread_rwlock_wrlock(&diskLifetimeLock_g);
     disk->basic.close(ctx, disk_db);
     disk_db = NULL;
+    atomic_store(&asyncIOSupported_g, false);
     diskMemoryLimitBytes = 0;
+    pthread_rwlock_unlock(&diskLifetimeLock_g);
   }
 }
 
@@ -316,20 +351,11 @@ static SearchDiskCompactionCallbacks SearchDisk_CompactionCallbacks(void) {
 }
 
 // Basic API wrappers
-static bool SearchDisk_PrepareLogicalOpen(void) {
-  return SearchDisk_ApplyResourceState(SearchDisk_RegisteredIndexCount() + 1);
-}
-
 static void SearchDisk_CompleteLogicalOpen(RedisSearchDiskIndexSpec *result, IndexSpec *spec) {
   if (result) {
     // Open atomically registers with BigModule, so the spec needs a
     // matching SearchDisk_CloseIndexOnMainThread before SearchDisk_CloseIndex.
     spec->diskRegistered = true;
-    return;
-  }
-  if (!SearchDisk_ApplyResourceState(SearchDisk_RegisteredIndexCount())) {
-    RedisModule_Log(RSDummyContext, "warning",
-                    "Failed to restore disk resource state after an index open failure");
   }
 }
 static SearchDiskField *SearchDisk_DescribeFields(const IndexSpec *sp) {
@@ -361,14 +387,10 @@ RedisSearchDiskIndexSpec *SearchDisk_OpenIndex(RedisModuleCtx *ctx, const Hidden
                                                bool deleteBeforeOpen, IndexSpec *c_index_spec,
                                                QueryError *status) {
   RS_ASSERT(disk_db && c_index_spec);
-  if (!SearchDisk_PrepareLogicalOpen()) {
-    SearchDisk_CheckOpenResult(ctx, NULL);
-    return NULL;
-  }
   SearchDiskField *fields = SearchDisk_DescribeFields(c_index_spec);
   SearchDiskCompactionCallbacks callbacks = SearchDisk_CompactionCallbacks();
   RedisSearchDiskIndexSpec *result = disk->basic.openIndexSpec(
-      ctx, disk_db, indexName, obfuscatedName, strlen(obfuscatedName), type, deleteBeforeOpen,
+      ctx, disk_db, indexName, obfuscatedName, strlen(obfuscatedName), c_index_spec->specId, type, deleteBeforeOpen,
       c_index_spec->flags, fields, c_index_spec->numFields, &callbacks, c_index_spec, status);
   rm_free(fields);
   SearchDisk_CompleteLogicalOpen(result, c_index_spec);
@@ -411,15 +433,21 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec) {
   }
   disk->basic.closeIndexOnMainThread(ctx, disk_db, spec->diskSpec);
   spec->diskRegistered = false;
-  if (!SearchDisk_ApplyResourceState(SearchDisk_RegisteredIndexCount())) {
-    RedisModule_Log(RSDummyContext, "warning",
-                    "Failed to update disk resource state after an index close");
-  }
 }
 
-void SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index) {
-    RS_ASSERT(disk_db && index);
-    disk->basic.closeIndexSpec(disk_db, index);
+bool SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index) {
+  RS_ASSERT(index);
+  pthread_rwlock_rdlock(&diskLifetimeLock_g);
+  if (!disk_db) {
+    pthread_rwlock_unlock(&diskLifetimeLock_g);
+    SearchDisk_KeepLeakedIndexReachable(index);
+    RedisModule_Log(RSDummyContext, "notice",
+                    "Skipped closing a disk index released after the disk context was closed");
+    return false;
+  }
+  disk->basic.closeIndexSpec(disk_db, index);
+  pthread_rwlock_unlock(&diskLifetimeLock_g);
+  return true;
 }
 
 void SearchDisk_IndexSpecRdbSave(RedisModuleIO *rdb, RedisSearchDiskIndexSpec *index) {
@@ -436,17 +464,11 @@ RedisSearchDiskIndexSpec *SearchDisk_OpenIndexWithRdbState(
     RedisModuleCtx *ctx, const HiddenString *indexName, const char *obfuscatedName,
     DocumentType type, RedisSearchDiskRdbState *rdbState, IndexSpec *c_index_spec) {
   RS_ASSERT(disk && disk_db && indexName && rdbState && c_index_spec);
-  if (!SearchDisk_PrepareLogicalOpen()) {
-    disk->basic.freeRdbState(rdbState);
-    SearchDisk_CheckOpenResult(ctx, NULL);
-    return NULL;
-  }
   SearchDiskField *fields = SearchDisk_DescribeFields(c_index_spec);
   SearchDiskCompactionCallbacks callbacks = SearchDisk_CompactionCallbacks();
   RedisSearchDiskIndexSpec *result = disk->basic.openIndexSpecWithRdbState(
-      ctx, disk_db, indexName, obfuscatedName, strlen(obfuscatedName), type, rdbState,
-      c_index_spec->tagDictionariesAvailable, c_index_spec->flags, fields, c_index_spec->numFields,
-      &callbacks, c_index_spec);
+      ctx, disk_db, indexName, obfuscatedName, strlen(obfuscatedName), c_index_spec->specId, type, rdbState,
+      c_index_spec->flags, fields, c_index_spec->numFields, &callbacks, c_index_spec);
   rm_free(fields);
   SearchDisk_CompleteLogicalOpen(result, c_index_spec);
   SearchDisk_CheckOpenResult(ctx, result);
@@ -488,10 +510,11 @@ void SearchDisk_FreeWriteBatch(SearchDiskWriteBatchHandle *batch) {
 
 bool SearchDisk_IndexTerm(RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch,
                           const char *term, size_t termLen, t_docId docId, t_fieldMask fieldMask,
-                          uint32_t freq, const uint8_t *offsets, size_t offsetsLen) {
+                          uint32_t freq, SearchDiskDocStats docStats, const uint8_t *offsets,
+                          size_t offsetsLen) {
   RS_ASSERT(disk && index && batch);
-  return disk->index.indexTerm(index, batch, term, termLen, docId, fieldMask, freq, offsets,
-                               offsetsLen);
+  return disk->index.indexTerm(index, batch, term, termLen, docId, fieldMask, freq, docStats,
+                               offsets, offsetsLen);
 }
 
 bool SearchDisk_IndexTags(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const char **values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex) {
@@ -513,9 +536,14 @@ QueryIterator *SearchDisk_NewMissingIterator(RedisSearchDiskIndexSpec *index,
   return disk->index.newMissingIterator(index, fieldIndex, sctx->diskQueryView, status);
 }
 
-bool SearchDisk_IndexNumeric(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, t_docId docId, double value, t_fieldIndex fieldIndex) {
-    RS_ASSERT(disk && index && batch);
-    return disk->index.indexNumeric(ctx, index, batch, docId, value, fieldIndex);
+bool SearchDisk_IndexNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                              SearchDiskWriteBatchHandle *batch, const double *values,
+                              size_t numValues, t_docId docId, t_fieldIndex fieldIndex,
+                              FieldType fieldType) {
+  RS_ASSERT(disk && index && batch && (values || numValues == 0));
+  RS_ASSERT(fieldType == INDEXFLD_T_NUMERIC || fieldType == INDEXFLD_T_GEO);
+  return disk->index.indexNumerics(ctx, index, batch, values, numValues, docId, fieldIndex,
+                                   fieldType);
 }
 
 QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, RSToken *tok, int tokenId, t_fieldMask fieldMask, double weight, size_t numDocs, double idf, double bm25_idf, bool needsOffsets, QueryError *status) {
@@ -526,9 +554,9 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
     return disk->index.newTermIterator(index, term, fieldMask, weight, numDocs, needsOffsets, sctx->diskQueryView, status);
 }
 
-QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, t_fieldIndex fieldIndex, double weight, QueryError *status) {
+QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status) {
     RS_ASSERT(disk && index && sctx && sctx->diskQueryView && tok);
-    return disk->index.newTagIterator(index, tok, fieldIndex, weight, sctx->diskQueryView, status);
+    return disk->index.newTagIterator(index, tok, yieldRequestIdx, yieldTagTermValueIdx, fieldIndex, weight, numDocs, sctx->diskQueryView, status);
 }
 
 // Read views pin storage resources until freed, so tests need to see whether any outlived their query.
@@ -555,6 +583,11 @@ void SearchDisk_FreeQueryView(RedisSearchDiskQueryView *view) {
 
 size_t SearchDisk_GetLiveQueryViewCount(void) {
     return atomic_load(&liveQueryViews);
+}
+
+bool SearchDisk_GCL0Pressure(RedisSearchDiskIndexSpec *index) {
+  RS_ASSERT(disk && index);
+  return disk->index.gcL0Pressure(index);
 }
 
 DiskGCRunResult SearchDisk_RunGC(RedisSearchDiskIndexSpec *index, DiskGCRunStats *stats) {
@@ -654,12 +687,13 @@ void SearchDisk_FreeAsyncReadPool(RedisSearchDiskAsyncReadPool pool) {
     }
 }
 
+void SearchDisk_CacheAsyncIOSupport() {
+    atomic_store(&asyncIOSupported_g, disk && disk_db && disk->basic.isAsyncIOSupported(disk_db));
+}
+
 bool SearchDisk_IsAsyncIOSupported() {
-    if (!disk || !disk_db) {
-        return false;
-    }
-    // Check if the underlying disk backend supports async I/O
-    return disk->basic.isAsyncIOSupported(disk_db);
+    // Workers call this while shutdown may close the disk context, so it must not touch disk_db.
+    return atomic_load(&asyncIOSupported_g);
 }
 
 void SearchDisk_SetAsyncIOEnabled(bool enabled) {
@@ -693,7 +727,8 @@ bool SearchDisk_IsEnabledForValidation() {
 }
 
 bool SearchDisk_SupportsMultiValue(FieldType types) {
-  return types == INDEXFLD_T_FULLTEXT || types == INDEXFLD_T_TAG;
+  return types == INDEXFLD_T_FULLTEXT || types == INDEXFLD_T_TAG || types == INDEXFLD_T_NUMERIC ||
+         types == INDEXFLD_T_GEO || types == INDEXFLD_T_VECTOR;
 }
 
 // Vector API wrappers
@@ -804,12 +839,12 @@ uint64_t SearchDisk_GetInvertedIndexTotalBlocks(RedisSearchDiskIndexSpec* index)
   return disk->metrics.getInvertedIndexTotalBlocks(index);
 }
 
-void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx* ctx, uint64_t textRamMetadataBytes) {
-  RS_ASSERT(disk && disk_db && ctx);
-  disk->metrics.outputInfoMetrics(disk_db, ctx, textRamMetadataBytes);
+void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx *ctx, const IndexInfoTotals *totals) {
+  RS_ASSERT(disk && disk_db && ctx && totals);
+  disk->metrics.outputInfoMetrics(disk_db, ctx, totals);
 }
 
-PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskIndexSpec* index,
+PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskIndexSpec *index,
                                                        t_fieldId ftId) {
   RS_ASSERT(disk && index);
   return disk->metrics.getTextFieldMetrics(index, ftId);
@@ -819,12 +854,6 @@ PerFieldCfDiskMetrics SearchDisk_GetCfFieldMetrics(const RedisSearchDiskIndexSpe
                                                    t_fieldIndex fieldIndex) {
   RS_ASSERT(disk && index);
   return disk->metrics.getCfFieldMetrics(index, fieldIndex);
-}
-
-PerFieldCfDiskMetrics SearchDisk_GetVectorFieldMetrics(const RedisSearchDiskIndexSpec* index,
-                                                       const char* fieldName, size_t fieldNameLen) {
-  RS_ASSERT(disk && index);
-  return disk->metrics.getVectorFieldMetrics(index, fieldName, fieldNameLen);
 }
 
 uint64_t SearchDisk_GetDiskUsage(RedisSearchDiskIndexSpec* index) {
@@ -876,9 +905,28 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate) {
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes) {
   RS_ASSERT(disk && disk_db);
   diskMemoryLimitBytes = memoryLimitBytes;
-  if (!SearchDisk_ApplyResourceState(SearchDisk_RegisteredIndexCount())) {
+  if (!disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes,
+                                     RSGlobalConfig.diskMaxMemoryPercentage)) {
     RedisModule_Log(RSDummyContext, "warning", "Failed to apply updated disk memory limit");
   }
+}
+
+bool SearchDisk_UpdateCacheLimitPercentage(const char **reason) {
+  RS_ASSERT(disk && disk_db && reason);
+  size_t maxCount;
+  // A value that the registered indexes do not fit would also fail their restore on the next load.
+  if (SearchDisk_MaxIndexCount(&maxCount) && SearchDisk_RegisteredIndexCount() > maxCount) {
+    *reason =
+        "the write-buffer budgets of the existing disk indexes exceed the Search disk "
+        "maximum memory; use a higher value or reduce the number of indexes";
+    return false;
+  }
+  if (!disk->basic.updateMemoryLimit(disk_db, diskMemoryLimitBytes,
+                                     RSGlobalConfig.diskMaxMemoryPercentage)) {
+    *reason = "the disk backend refused the value; see the log";
+    return false;
+  }
+  return true;
 }
 
 bool SearchDisk_RegisterSlotTrim(RedisSearchDiskIndexSpec *index, const SearchDiskSlotRange *ranges,

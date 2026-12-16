@@ -99,30 +99,20 @@ The `link-check-config.json` file allows you to customize the checker behavior:
 - `delay`: Delay between requests (be respectful to servers)
 - `user_agent`: User agent string for requests
 
-## GitHub Action
+## Where links are checked
 
-The link checker runs automatically:
+- **Merge queue, blocking:** every queue entry runs `check_links.py . --local-only` in the lint
+  job (`task-lint.yml`, turned on by `event-merge-to-queue.yml`). A link to a file or directory
+  missing from the repository fails the entry, so it cannot merge. External URLs are left out, so
+  a third-party outage cannot block merges.
+- **Weekly, not blocking:** the `link-check` job in `event-weekly.yml` checks every link,
+  external URLs and anchors included, every Sunday at 20:20 UTC. A failure shows in the Actions
+  tab only; nobody is notified.
+- **Locally:** run `make check-links` before pushing a change that adds external links.
 
-- **Weekly**: Every Sunday at 20:20 UTC (with benchmarks)
-- **On PRs**: When markdown files, link checker script, dependencies, or workflow are modified
-- **On-demand**: Add the `check-links` label to any PR to trigger validation
-- **Manual**: Can be triggered manually from GitHub Actions tab
-
-### Workflow Features
-
-- 🔄 **Automatic Issue Creation**: Creates GitHub issues for broken links found in weekly runs
-- 💬 **PR Comments**: Comments on PRs when link check fails
-- 📁 **Artifact Upload**: Saves detailed logs for failed runs
-- ⚡ **Smart Throttling**: Uses conservative settings to avoid overwhelming servers
-- 🏷️ **Label Trigger**: Add `check-links` label to any PR to run validation on-demand
-
-### Using the Label Trigger
-
-To run link checking on any PR (even if it doesn't modify markdown files):
-
-1. **Add the label**: Go to the PR and add the `check-links` label
-2. **Workflow runs**: The link checker will automatically run
-3. **Results**: Check the Actions tab for results and any PR comments
+No check of external links runs on pull requests. One used to, but it fetched every external
+link in the repository on any PR touching Markdown, and github.com throttled the burst with
+HTTP 503, failing PRs whose links were fine.
 
 ## Testing
 
