@@ -57,6 +57,9 @@ use crate::without_skip_to;
 ///    `spec`, both outliving the returned iterator.
 /// 7. `timeout` is non-null and remains valid for the returned iterator's lifetime.
 /// 8. `flat_filter` must be null or point to a valid filter covering the entire child.
+/// 9. For a non-null filter the caller must hold the index read lock through
+///    iteration, suspending the iterator before releasing that lock. Suspension
+///    clears the filter, so subsequent reads can only use the ordinary path.
 ///
 /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
 /// [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty
@@ -126,7 +129,8 @@ pub unsafe extern "C" fn NewVectorTopKIterator(
     if let NewVectorTopK::Filtered(it) = &mut reduced
         && let Some(filter) = unsafe { flat_filter.as_ref() }
     {
-        it.source_mut().set_flat_filter(*filter);
+        // SAFETY: 1. Guaranteed by 9. Suspension calls release_index_handles.
+        unsafe { it.source_mut().set_flat_filter(*filter) };
     }
     box_reduced(reduced)
 }

@@ -173,6 +173,10 @@ def test_dense_field_schema_and_reload():
                     ("NUMERIC", "DENSE", "NOINDEX")):
         env.expect("FT.CREATE", "bad", "SCHEMA", "price", *options).error().contains("DENSE")
 
+    # Do not recognize a binary field name as a prefix-matched option.
+    env.expect("FT.CREATE", "binary", "SCHEMA", "n", "NUMERIC", "DENSE\x00bad").error()
+    env.expect("FT.CREATE", "binary", "SCHEMA", "n", "NUMERIC", "DENSE\x00bad", "TEXT").error()
+
     # Two otherwise identical indexes on the same hash differ by their dense allocation.
     for idx, opts in (("regular", []), ("indexed", ["DENSE"])):
         env.expect("FT.CREATE", idx, "PREFIX", 1, "mem:", "SCHEMA", "n", "NUMERIC", *opts).ok()

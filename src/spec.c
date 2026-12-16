@@ -1280,15 +1280,18 @@ static bool startsFieldDefinition(const ArgsCursor *ac) {
 // such as "DENSE text TEXT vector VECTOR FLAT ..." leaves DENSE as an option.
 // Include AS in the lookahead because it can itself be a field name.
 static bool consumeDenseOption(ArgsCursor *ac) {
-  ArgsCursor next = *ac;
-  if (!AC_AdvanceIfMatch(&next, SPEC_DENSE_STR)) return false;
+  size_t len = 0;
+  const char *token = AC_StringArg(ac, ac->offset, &len);
+  if (len != sizeof(SPEC_DENSE_STR) - 1 || strncasecmp(token, SPEC_DENSE_STR, len)) {
+    return false;
+  }
   ArgsCursor probe = *ac;
   bool isOption = true;
   while (startsFieldDefinition(&probe)) {
     probe.offset++;
     isOption = !isOption;
   }
-  if (isOption) *ac = next;
+  if (isOption) AC_Advance(ac);
   return isOption;
 }
 

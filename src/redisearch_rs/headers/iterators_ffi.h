@@ -474,6 +474,9 @@ QueryIterator *NewUnionIterator(QueryIterator * *its, int32_t num, bool quick_ex
  *    `spec`, both outliving the returned iterator.
  * 7. `timeout` is non-null and remains valid for the returned iterator's lifetime.
  * 8. `flat_filter` must be null or point to a valid filter covering the entire child.
+ * 9. For a non-null filter the caller must hold the index read lock through
+ *    iteration, suspending the iterator before releasing that lock. Suspension
+ *    clears the filter, so subsequent reads can only use the ordinary path.
  *
  * [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
  * [`IteratorType::Empty`]: rqe_iterators::IteratorType::Empty

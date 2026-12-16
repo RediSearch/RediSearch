@@ -225,7 +225,12 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
     }
 
     /// Supply a complete numeric predicate for a single locked scan.
-    pub fn set_flat_filter(&mut self, filter: ffi::VecSimFlatFilter) {
+    ///
+    /// # Safety
+    /// 1. The caller must keep the index read lock held during each use of this
+    ///    source until `release_index_handles` clears the filter or the source
+    ///    is dropped. This excludes concurrent vector or column mutation.
+    pub unsafe fn set_flat_filter(&mut self, filter: ffi::VecSimFlatFilter) {
         self.flat_filter = Some(filter);
     }
 
@@ -277,7 +282,8 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
     fn try_filtered_top_k(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
         let filter = self.flat_filter.as_ref()?;
         // SAFETY:
-        // 1. The planner requires the read lock and clears the filter on suspension.
+        // 1. The only way to install a filter is the unsafe setter, which requires
+        //    the read lock until suspension clears the filter or the source is dropped.
         // 2. This source holds the query blob prepared for its own vector index.
         // 3. The request owns the stop context until this synchronous call returns.
         let reply = unsafe {
