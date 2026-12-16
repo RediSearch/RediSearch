@@ -19,7 +19,7 @@ import {
   fileReader,
   type PortPlan,
 } from '../../c-to-rust/port.ts';
-import { parseDiff, type FileChange } from '../../core/diff.ts';
+import { parseDiff } from '../../core/diff.ts';
 import { checkClaim } from '../../core/gates.ts';
 import { newState } from '../../core/job.ts';
 import type { Plan } from '../../core/plan.ts';
@@ -44,9 +44,16 @@ async function repository() {
   };
   const diff = async (base: string, candidate: string) =>
     parseDiff(await sh(['diff', base, candidate]));
-  const swap = (plan: Plan<PortPlan>, candidate: string, files: FileChange[] = []) =>
-    checkSwap(layout, { root, vcs, plan, stage: 'swap', rust: 'rust', candidate, files });
-  return { root, sh, vcs, commit, diff, swap };
+  /** The swap from `base`, or of no changed files without one. */
+  const swap = async (plan: Plan<PortPlan>, candidate: string, base?: string) => {
+    const files = base ? await diff(base, candidate) : [];
+    return checkSwap(layout, {
+      ...{ root, vcs, plan, stage: 'swap', rust: 'rust', base: base ?? candidate },
+      ...{ candidate, files },
+    });
+  };
+  const atBase = (base: string) => async (path: string) => (await vcs.readFileAt(base, path)) ?? '';
+  return { root, sh, vcs, commit, diff, swap, atBase };
 }
 
 test('the gates report every problem of an in-scope claim, and only the scope otherwise', async () => {
@@ -87,7 +94,7 @@ test('the gates report every problem of an in-scope claim, and only the scope ot
 });
 
 test('an export only a test module beside it calls is an orphan', async () => {
-  const { root, sh, vcs, commit, diff } = await repository();
+  const { root, sh, vcs, commit, diff, atBase } = await repository();
   const ffi = 'src/redisearch_rs/c_entrypoint/geo_ffi/src/lib.rs';
   const exported = '#[unsafe(no_mangle)]\npub extern "C" fn Geo_Free() {}\n';
   const base = await commit({ 'src/geo.c': 'void f(void) { Geo_Free(); }\n', [ffi]: exported });
@@ -97,7 +104,71 @@ test('an export only a test module beside it calls is an orphan', async () => {
   });
   const files = await diff(base, candidate);
   const tracked = await vcs.listFiles(candidate);
-  assert.deepEqual(await orphanedExports(layout, files, tracked, fileReader(root)), ['Geo_Free']);
+  assert.deepEqual(await orphanedExports(layout, files, tracked, fileReader(root), atBase(base)), [
+    'Geo_Free',
+  ]);
+});
+
+test('a deleted comment names no caller, and neither a string nor a test exports', async () => {
+  const { root, vcs, commit, diff, atBase } = await repository();
+  const ffi = 'src/redisearch_rs/c_entrypoint/geo_ffi/src/lib.rs';
+  const tool = 'src/redisearch_rs/tools/graph/src/rust.rs';
+  const export_ = (name: string) => `#[unsafe(no_mangle)]\nextern "C" fn ${name}() {}\n`;
+  const base = await commit({
+    // No production code calls Geo_Unused, before or after; the stage only deletes a comment.
+    [ffi]: `// Geo_Unused frees nothing.\n${export_('Geo_Unused')}`,
+    // The stage deletes the only calls of Quoted, which production code only quotes in a string,
+    // and of Gated, which only a test module exports.
+    'src/geo.c': 'void f(void) { Quoted(); Gated(); }\n',
+    [tool]: `pub const SOURCE: &str = r#"\n${export_('Quoted')}"#;\n#[cfg(test)]\nmod tests {\n${export_('Gated')}}\n`,
+  });
+  const candidate = await commit({
+    [ffi]: export_('Geo_Unused'),
+    'src/geo.c': 'void f(void) {}\n',
+  });
+  const files = await diff(base, candidate);
+  const tracked = await vcs.listFiles(candidate);
+  assert.deepEqual(
+    await orphanedExports(layout, files, tracked, fileReader(root), atBase(base)),
+    [],
+  );
+});
+
+test('a call moved into a test module beside it is a caller lost', async () => {
+  const { root, vcs, commit, diff, atBase } = await repository();
+  const ffi = 'src/redisearch_rs/c_entrypoint/geo_ffi/src/lib.rs';
+  const user = 'src/redisearch_rs/geo/src/lib.rs';
+  const base = await commit({
+    [ffi]: '#[unsafe(no_mangle)]\npub extern "C" fn Geo_Free() {}\n',
+    [user]: 'pub fn f() { Geo_Free(); }\n',
+  });
+  const candidate = await commit({
+    [user]: 'pub fn f() {}\n#[cfg(test)]\nmod tests {\n    fn t() { Geo_Free(); }\n}\n',
+  });
+  const files = await diff(base, candidate);
+  const tracked = await vcs.listFiles(candidate);
+  assert.deepEqual(await orphanedExports(layout, files, tracked, fileReader(root), atBase(base)), [
+    'Geo_Free',
+  ]);
+});
+
+test('a deleted call between edited comments still loses its caller', async () => {
+  const { root, vcs, commit, diff, atBase } = await repository();
+  const ffi = 'src/redisearch_rs/c_entrypoint/geo_ffi/src/lib.rs';
+  const exported = '#[unsafe(no_mangle)]\npub extern "C" fn Geo_Free() {}\n';
+  // The removed lines alone read as one comment: `/* Old`, the call, then a closing `*/`.
+  const base = await commit({
+    [ffi]: exported,
+    'src/geo.c': '/* Old\n */\nvoid f(void) { Geo_Free(); }\n/* Says "hi\n */\n',
+  });
+  const candidate = await commit({
+    'src/geo.c': '/* New\n */\nvoid f(void) {}\n/* Says "hi\n*/\n',
+  });
+  const files = await diff(base, candidate);
+  const tracked = await vcs.listFiles(candidate);
+  assert.deepEqual(await orphanedExports(layout, files, tracked, fileReader(root), atBase(base)), [
+    'Geo_Free',
+  ]);
 });
 
 test('the swap must remove retired exports, and keep replacements however it exports them', async () => {
@@ -159,7 +230,7 @@ test('a replacement named by its C symbol is defined by a Rust export of that na
 });
 
 test('the swap deletes exactly the C tests the plan replaces, wherever else their names appear', async () => {
-  const { commit, diff, swap } = await repository();
+  const { commit, swap } = await repository();
   const cpp = 'tests/cpptests/test_cpp_geo.cpp';
   const ctest = 'tests/ctests/test_geo.c';
   const base = await commit({
@@ -178,7 +249,7 @@ test('the swap deletes exactly the C tests the plan replaces, wherever else thei
     ],
     stages: { swap: { checks: [] } },
   });
-  const check = async (candidate: string) => swap(plan, candidate, await diff(base, candidate));
+  const check = (candidate: string) => swap(plan, candidate, base);
   assert.deepEqual(await check(base), [
     `${cpp}::GeoTest.units is still defined; the swap deletes it for tests/pytests/test_geo.py::testUnits`,
   ]);
@@ -198,7 +269,7 @@ test('the swap deletes exactly the C tests the plan replaces, wherever else thei
 });
 
 test('the swap may change the tests of the pure crate the Rust writes, and other crates, only', async () => {
-  const { commit, diff, swap } = await repository();
+  const { commit, swap } = await repository();
   const geo = 'src/redisearch_rs/geo/';
   const bencher = 'src/redisearch_rs/geo_bencher/';
   const base = await commit({
@@ -227,21 +298,20 @@ test('the swap may change the tests of the pure crate the Rust writes, and other
         swap: { checks: [checks] },
       },
     });
-  const files = await diff(base, candidate);
   assert.deepEqual(
-    await swap(plan([{ kind: 'mutants', command: 'cargo mutants' }]), candidate, files),
+    await swap(plan([{ kind: 'mutants', command: 'cargo mutants' }]), candidate, base),
     [
       `swap changes the pure crate rust writes (${geo}src/lib.rs): move these changes into the rust commit, claim rust again, then rebase swap onto it`,
     ],
   );
   // The bencher is other Rust: it needs mutation testing, not a move.
-  assert.deepEqual((await swap(plan([]), candidate, files)).slice(1), [
+  assert.deepEqual((await swap(plan([]), candidate, base)).slice(1), [
     `swap changes Rust outside its FFI crate (${bencher}src/lib.rs): add a mutants check`,
   ]);
 });
 
 test('a swap needs a mutants check only for Rust code it adds outside its FFI crate', async () => {
-  const { commit, diff, swap } = await repository();
+  const { commit, swap } = await repository();
   const bencher = 'src/redisearch_rs/geo_bencher/';
   const base = await commit({
     [`${bencher}build.rs`]: 'fn main() {\n    build_utils::bind_foreign_c_symbols();\n}\n',
@@ -253,7 +323,7 @@ test('a swap needs a mutants check only for Rust code it adds outside its FFI cr
     replacedTests: [],
     stages: { swap: { checks: [] } },
   });
-  const check = async (candidate: string) => swap(plan, candidate, await diff(base, candidate));
+  const check = (candidate: string) => swap(plan, candidate, base);
   // Deleting a build script and linking a crate in give cargo mutants nothing to mutate.
   const linkage = await commit({
     [`${bencher}build.rs`]: '',

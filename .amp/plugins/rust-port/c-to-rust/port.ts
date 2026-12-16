@@ -16,7 +16,13 @@ import { citedTests, type Plan, type Test } from '../core/plan.ts';
 import type { Profile, Stage, Vcs } from '../core/ports.ts';
 import type { Reviewer } from '../core/review.ts';
 import { benchFilter, multiCratePaths, missingCargoTools } from './cargo.ts';
-import { blockBodies, namedForArtifact, withoutTests, type Layout } from './rust.ts';
+import {
+  blockBodies,
+  namedForArtifact,
+  withoutLiterals,
+  withoutTests,
+  type Layout,
+} from './rust.ts';
 
 const SOURCES = /\.(c|h|cpp|cc|hpp|rs)$/;
 const C_TESTS = /\.(c|cpp|cc)$/;
@@ -280,7 +286,7 @@ ${(plan.replacedTests ?? []).map((r) => `- \`${r.path}::${r.name}\`: by \`${r.by
  * code calls, production code of the pure crate the stage before it writes, or other Rust outside
  * the FFI crate without a mutants check.
  * A C definition left elsewhere fails to link against the Rust export of its name. The candidate
- * is the clean checkout at `root`.
+ * is the clean checkout at `root`, and `base` the revision the swap starts from.
  */
 export async function checkSwap(
   layout: Layout,
@@ -291,6 +297,7 @@ export async function checkSwap(
     stage: Stage;
     /** The stage before the swap, which writes the pure crate. */
     rust: Stage;
+    base: string;
     candidate: string;
     files: FileChange[];
   },
@@ -349,7 +356,13 @@ export async function checkSwap(
       problems.push(
         `${t.path}::${t.name} is deleted, but replacedTests does not name the test replacing it`,
       );
-  for (const name of await orphanedExports(layout, o.files, tracked, read))
+  for (const name of await orphanedExports(
+    layout,
+    o.files,
+    tracked,
+    read,
+    async (path) => (await o.vcs.readFileAt(o.base, path)) ?? '',
+  ))
     problems.push(
       `${name} is exported, but no production code calls it: delete it, and point any test ` +
         'that calls it at the Rust API',
@@ -450,26 +463,42 @@ async function definesRust(layout: Layout, tracked: string[], read: Read, path: 
  * C ABI exports without a production caller: those the stage adds, and those whose caller it
  * deleted, that no C or Rust code outside tests, generated headers and comments mentions. An
  * export only tests call keeps C ABI alive for nothing; its tests belong on the Rust API.
+ * `readBase` reads a file as the stage found it, `read` as the stage leaves it.
  */
 export async function orphanedExports(
   layout: Layout,
   files: FileChange[],
   tracked: string[],
   read: Read,
+  readBase: Read,
 ): Promise<string[]> {
-  const touched = new Set(files.flatMap((f) => f.removed.join('\n').match(/\w+/g) ?? []));
-  for (const f of files)
-    for (const m of f.added.join('\n').matchAll(/#\[unsafe\(no_mangle\)\][^{;]*?\bfn\s+(\w+)/g))
-      touched.add(m[1]);
-  const exported = new Set<string>();
-  for (const path of tracked.filter((f) => f.endsWith('.rs'))) {
-    const lines = (await read(path)).split('\n');
-    for (const [i, line] of lines.entries()) {
-      if (!line.includes('#[unsafe(no_mangle)]')) continue;
-      const window = lines.slice(i, i + 5).join('\n');
-      for (const [, fn] of window.matchAll(/\bfn\s+(\w+)/g)) if (touched.has(fn)) exported.add(fn);
-    }
+  // A name in a comment or string is no caller, nor is one in a string an export: test fixtures
+  // quote Rust that exports nothing. Whole files are read, not the diff's lines: removed lines
+  // apart from their context can open a comment or string that swallows a deleted call.
+  const EXPORT = /#\[unsafe\(no_mangle\)\][^{;]*?\bfn\s+(\w+)/g;
+  // Production code, as callers are counted: a call moved into a test is a caller lost.
+  const production = (path: string, text: string) =>
+    layout.isTest(path) ? '' : withoutLiterals(path.endsWith('.rs') ? withoutTests(text) : text);
+  const counts = (text: string) => {
+    const n = new Map<string, number>();
+    for (const name of text.match(/\w+/g) ?? []) n.set(name, (n.get(name) ?? 0) + 1);
+    return n;
+  };
+  const exports = (text: string) => new Set([...text.matchAll(EXPORT)].map((m) => m[1]));
+  const touched = new Set<string>();
+  for (const f of files) {
+    const before = production(f.oldPath ?? f.path, await readBase(f.oldPath ?? f.path));
+    const after = production(f.path, await read(f.path));
+    // A name the stage leaves fewer production mentions of lost a caller here.
+    const left = counts(after);
+    for (const [name, n] of counts(before)) if (n > (left.get(name) ?? 0)) touched.add(name);
+    const had = exports(before);
+    for (const name of exports(after)) if (!had.has(name)) touched.add(name);
   }
+  const exported = new Set<string>();
+  for (const path of tracked.filter((f) => f.endsWith('.rs') && !layout.isTest(f)))
+    for (const [, fn] of withoutLiterals(withoutTests(await read(path))).matchAll(EXPORT))
+      if (touched.has(fn)) exported.add(fn);
   const callers = tracked.filter(
     (f) => SOURCES.test(f) && !f.startsWith(layout.headers) && !layout.isTest(f),
   );
