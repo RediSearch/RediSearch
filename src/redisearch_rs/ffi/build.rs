@@ -64,6 +64,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "VecSimIndex_AdhocBfCtx_New",
             "VecSimIndex_BasicInfo",
             "VecSimIndex_Free",
+            "VecSimIndex_FlatFilteredKnn",
             "VecSimIndex_GetDistanceFrom_Unsafe",
             "VecSimIndex_IndexSize",
             "VecSimIndex_New",
@@ -75,7 +76,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "VecSimTieredIndex_ReleaseSharedLocks",
             "VecSim_Normalize",
         ],
-        types: &["VecSimBatchIterator", "VecSimIndex"],
+        types: &["VecSimBatchIterator", "VecSimIndex", "VecSimFlatFilter"],
         vars: &[],
     },
     // RSE: `ThrottleCB` and `VecSimParamsDisk` are consumed by the disk

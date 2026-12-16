@@ -79,7 +79,7 @@ typedef enum {
   FieldSpec_UndefinedOrder = 0x80,
   FieldSpec_IndexEmpty = 0x100,    // Index empty values (i.e., empty strings)
   FieldSpec_IndexMissing = 0x200,  // Index missing values (non-existing field)
-  FieldSpec_Dense = 0x400,         // Maintain a numeric column in document ID order
+  FieldSpec_Dense = 0x400,         // Maintain numeric values for filtered KNN
 } FieldSpecOptions;
 
 RS_ENUM_BITWISE_HELPER(FieldSpecOptions)

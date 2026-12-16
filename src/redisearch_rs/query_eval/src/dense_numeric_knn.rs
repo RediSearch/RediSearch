@@ -56,20 +56,26 @@ struct Clause {
     values: Arc<numeric_range_tree::DenseColumn>,
 }
 
+fn numeric_tree(
+    spec: &ffi::IndexSpec,
+    field_idx: usize,
+) -> Option<&numeric_range_tree::NumericRangeTree> {
+    if field_idx >= spec.numFields as usize {
+        return None;
+    }
+    // SAFETY: the caller holds the read lock and the field index is in bounds.
+    let field_ptr = unsafe { spec.fields.add(field_idx) };
+    // SAFETY: the read lock also pins the field and its name buffers.
+    let field = unsafe { FieldSpec::from_raw(field_ptr) };
+    if !field.types().contains(FieldSpecType::Numeric) {
+        return None;
+    }
+    field.tree()
+}
+
 impl Clause {
     fn prepare(spec: &ffi::IndexSpec, filter: NumericFilter) -> Option<Self> {
-        let field_idx = filter.field_index as usize;
-        if field_idx >= spec.numFields as usize {
-            return None;
-        }
-        // SAFETY: the caller holds the read lock and the field index is in bounds.
-        let field_ptr = unsafe { spec.fields.add(field_idx) };
-        // SAFETY: the read lock also pins the field and its name buffers.
-        let field = unsafe { FieldSpec::from_raw(field_ptr) };
-        if !field.types().contains(FieldSpecType::Numeric) {
-            return None;
-        }
-        let tree = field.tree()?;
+        let tree = numeric_tree(spec, filter.field_index as usize)?;
         let values = tree.dense_values()?;
         if tree.find(&filter).len() < 4 {
             return None;
@@ -138,27 +144,66 @@ impl DensePlan {
     }
 }
 
+/// Resolve logical fields once. Slots and column addresses stay inside the locked scan.
+pub(crate) fn flat_filter(
+    ctx: &QueryEvalContext,
+    filter: QueryNodeRef,
+    vq: &ffi::VectorQuery,
+) -> Option<ffi::VecSimFlatFilter> {
+    if !ctx.spec().hasDenseNumeric || !ctx.spec().hasFlatNumericSlots || !eligible(ctx, vq) {
+        return None;
+    }
+    let range = |nf: NumericFilter| {
+        let i = nf.field_index as usize;
+        if numeric_tree(ctx.spec(), i)?.has_multivalued_docs() {
+            return None;
+        }
+        Some(ffi::VecSimNumericRange {
+            field: i,
+            min: nf.min,
+            max: nf.max,
+            includeMin: nf.min_inclusive,
+            includeMax: nf.max_inclusive,
+        })
+    };
+    let (a, b, union) = match predicate(filter)? {
+        Predicate::Single(a) => (a, None, false),
+        Predicate::And(a, b) => (a, Some(b), false),
+        Predicate::Or(a, b) => (a, Some(b), true),
+    };
+    let first = range(a)?;
+    Some(ffi::VecSimFlatFilter {
+        first,
+        second: match b {
+            Some(b) => range(b)?,
+            None => first,
+        },
+        hasSecond: b.is_some(),
+        isUnion: union,
+    })
+}
+
+fn eligible(ctx: &QueryEvalContext, vq: &ffi::VectorQuery) -> bool {
+    vq.type_ == ffi::VectorQueryType_VECSIM_QT_KNN
+        && ctx.opts().flags & ffi::RSSearchFlags_Search_CanSkipRichResults != 0
+        && ctx.spec().diskSpec.is_null()
+        && ctx.doc_table().ttl.is_null()
+        && ctx.doc_table().pendingSlotDeletions.is_null()
+        // SAFETY: the discriminant check above establishes the KNN union variant.
+        && (1..=128).contains(&unsafe {vq.__bindgen_anon_1.knn.k})
+}
+
 pub(crate) fn try_plan(
     ctx: &QueryEvalContext,
     filter: QueryNodeRef,
     vq: &ffi::VectorQuery,
 ) -> Option<DensePlan> {
-    if vq.type_ != ffi::VectorQueryType_VECSIM_QT_KNN
-        || ctx.opts().flags & ffi::RSSearchFlags_Search_CanSkipRichResults == 0
-        || !ctx.spec().diskSpec.is_null()
-        || !ctx.doc_table().ttl.is_null()
-        || !ctx.doc_table().pendingSlotDeletions.is_null()
-    {
+    if !eligible(ctx, vq) {
         return None;
     }
     let docs = usize::try_from(ctx.max_doc_id()).ok()?;
-    // SAFETY: the query type was checked above.
-    let k = unsafe { vq.__bindgen_anon_1.knn.k };
     let live = ctx.spec().stats.scoring.numDocuments;
-    if !(50_000..=1_000_000).contains(&live)
-        || docs > numeric_range_tree::MAX_DENSE_DOC_ID
-        || !(1..=128).contains(&k)
-    {
+    if !(50_000..=1_000_000).contains(&live) || docs > numeric_range_tree::MAX_DENSE_DOC_ID {
         return None;
     }
 

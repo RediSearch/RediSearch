@@ -1914,3 +1914,60 @@ TYPED_TEST(BruteForceTest, updateVectorsRejectsSeveralVectorsInSingle) {
 
     VecSimIndex_Free(index);
 }
+
+TEST(FlatNumericTest, slotsFollowMovesAndRespectVisibility) {
+    VecSimParams params{};
+    params.algo = VecSimAlgo_BF;
+    params.algoParams.bfParams = {
+        .type = VecSimType_FLOAT32, .dim = 4, .metric = VecSimMetric_L2, .blockSize = 2};
+    auto *index = VecSimIndex_New(&params);
+    ASSERT_NE(index, nullptr);
+    static size_t charged;
+    charged = 0;
+    auto reserve = [](size_t bytes) {
+        charged += bytes;
+        return true;
+    };
+    auto release = [](size_t bytes) { charged -= bytes; };
+    float v[4] = {};
+    constexpr size_t large = 90000000;
+    for (size_t label : {large, large + 5, large + 2}) {
+        EXPECT_TRUE(VecSimIndex_FlatNeedsRow(index, label));
+        VecSimIndex_AddVector(index, v, label);
+        EXPECT_FALSE(VecSimIndex_FlatNeedsRow(index, label));
+        VecSimIndex_SetFlatNumeric(index, label, 1, label == large ? NAN : 5, 2, reserve, release);
+    }
+    EXPECT_EQ(charged, 4 * sizeof(double));
+    VecSimFlatFilter filter{};
+    filter.first = {1, 4, 5, false, true};
+    auto *reply = VecSimIndex_FlatFilteredKnn(index, v, 1, &filter, SIZE_MAX, nullptr);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(reply->results.size(), 1);
+    EXPECT_EQ(reply->results[0].id, large + 2);
+    VecSimQueryReply_Free(reply);
+
+    VecSimIndex_DeleteVector(index, large);
+    EXPECT_EQ(charged, 2 * sizeof(double));
+    reply = VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, large + 3, nullptr);
+    ASSERT_NE(reply, nullptr);
+    ASSERT_EQ(reply->results.size(), 1);
+    EXPECT_EQ(reply->results[0].id, large + 2);
+    VecSimQueryReply_Free(reply);
+
+    VecSim_SetStopCallbackFunction([](void *) { return 1; });
+    reply = VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, SIZE_MAX, nullptr);
+    VecSim_SetStopCallbackFunction([](void *) { return 0; });
+    ASSERT_NE(reply, nullptr);
+    EXPECT_EQ(reply->code, VecSim_QueryReply_Stopped);
+    EXPECT_TRUE(reply->results.empty());
+    VecSimQueryReply_Free(reply);
+
+    // Neither a missing row nor a failed reservation may produce partial results.
+    VecSimIndex_AddVector(index, v, large + 10);
+    EXPECT_EQ(VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, SIZE_MAX, nullptr), nullptr);
+    VecSimIndex_SetFlatNumeric(index, large + 10, 1, 5, 2, [](size_t) { return false; }, release);
+    EXPECT_EQ(charged, 0);
+    EXPECT_EQ(VecSimIndex_FlatFilteredKnn(index, v, 2, &filter, SIZE_MAX, nullptr), nullptr);
+    VecSimIndex_Free(index);
+    EXPECT_EQ(charged, 0);
+}

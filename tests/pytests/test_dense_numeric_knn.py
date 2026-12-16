@@ -239,3 +239,76 @@ def test_dense_field_budget_fallback():
     env.assertFalse("denseBytes" in summary("price"))
     env.expect("FT.SEARCH", "items", "@price:[1 2]", "NOCONTENT", "DIALECT", 2).equal([2, "i:1", "i:2"])
     env.expect("CONFIG", "SET", size, 512).ok()
+
+
+def test_flat_dense_independent_slots():
+    """Compare both vector fields with the postings plan after their slot orders diverge."""
+    env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 2")
+    conn = env.getConnection()
+    ex = conn.execute_command
+    flag = "search-_dense-numeric-knn"
+    ex("CONFIG", "SET", "search-enable-unstable-features", "yes")
+    ex("CONFIG", "SET", "search-_dense-numeric-chunk-size", 64)
+    vector = ["VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 4, "DISTANCE_METRIC", "COSINE"]
+    ex("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "d:", "SCHEMA",
+       "v", *vector, "a", "NUMERIC", "DENSE", "w", *vector,
+       "b", "NUMERIC", "SORTABLE", "DENSE", "plain", "NUMERIC")
+    rng = random.Random(20500)
+
+    def vec():
+        return struct.pack("<4f", *(rng.random() for _ in range(4)))
+
+    blob = vec()
+
+    def put(i):
+        values = {"plain": i, "b": i % 17}
+        if i % 3:
+            values["w"] = vec()
+        if i % 5:
+            values["v"] = vec()
+        if i % 7:
+            values["a"] = i % 31
+        conn.hset(f"d:{i}", mapping=values)
+
+    def compare(field, shape, policy="", fast=True):
+        query = f"({shape})=>[KNN 25 @{field} $q {policy} AS dist]"
+        args = (query, "SORTBY", "dist", "RETURN", 1, "dist", "LIMIT", 0, 25,
+                "PARAMS", 2, "q", blob, "DIALECT", 4, "TIMEOUT", 10000)
+        ex("CONFIG", "SET", flag, "no")
+        expected = ex("FT.SEARCH", "idx", *args)
+        ex("CONFIG", "SET", flag, "yes")
+        actual, plan = ex("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
+        env.assertEqual(actual, expected)
+        env.assertEqual("FLAT-DENSE-NUMERIC" in repr(plan), fast, message=plan)
+
+    def verify():
+        for field in ("v", "w"):
+            for shape in ("@a:[(4 15]", "@a:[0 (19] @b:[(3 9]",
+                          "@a:[0 4] | @a:[(24 +inf]", "@a:[13 16] | @b:[5 5]",
+                          "@a:[0 3] @b:[0 3]"):
+                compare(field, shape)
+            compare(field, "@b:[100 101]", fast=False)  # Empty child reduced before KNN.
+            compare(field, "@plain:[1 200]", fast=False)
+            compare(field, "@a:[0 20] @plain:[1 200]", fast=False)
+            compare(field, "@a:[4 15]", "HYBRID_POLICY ADHOC_BF", False)
+            compare(field, "@a:[4 15]", "HYBRID_POLICY BATCHES BATCH_SIZE 32", False)
+
+    for i in range(512):
+        put(i)
+    verify()
+    for i in rng.sample(range(512), 160):
+        conn.delete(f"d:{i}")
+        put(512 + i)
+    for i in range(1, 450, 7):
+        conn.hset(f"d:{i}", "a", 14)
+        conn.hdel(f"d:{i+1}", "b")
+        conn.hdel(f"d:{i+2}", "w")
+        conn.hset(f"d:{i+3}", "v", vec())
+    verify()
+    env.dumpAndReload()
+    verify()
+    env.assertFalse("denseBytes" in ex("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", "a"))
+    conn.hset("d:no_vector", "a", 1000)
+    env.expect("FT.SEARCH", "idx", "@a:[1000 1000]", "NOCONTENT", "DIALECT", 4).equal(
+        [1, "d:no_vector"]
+    )

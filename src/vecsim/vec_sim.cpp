@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include "vecsim/vec_sim.h"
+#include "vecsim/algorithms/brute_force/brute_force_single.h"
 #include "vecsim/query_results.h"
 #include "vecsim/query_result_definitions.h"
 #include "vecsim/utils/vec_utils.h"
@@ -289,6 +290,91 @@ static VecSimResolveCode _ResolveParams_HybridPolicy(VecSimRawParam rparam,
                              VECSIM_POLICY_ADHOC_BF);
     }
     return VecSimParamResolver_OK;
+}
+
+using FlatFloatIndex = BruteForceIndex_Single<float, float>;
+
+extern "C" bool VecSimIndex_FlatNeedsRow(VecSimIndex *index, size_t label) {
+    auto *flat = dynamic_cast<FlatFloatIndex *>(index);
+    return flat && !static_cast<BruteForceIndex<float, float> *>(flat)->isLabelExists(label);
+}
+
+extern "C" void VecSimIndex_SetFlatNumeric(VecSimIndex *index, size_t label, size_t field,
+                                           double value, size_t width, bool (*reserve)(size_t),
+                                           void (*release)(size_t)) {
+    auto *flat = dynamic_cast<FlatFloatIndex *>(index);
+    if (!flat || !static_cast<BruteForceIndex<float, float> *>(flat)->isLabelExists(label)) {
+        return;
+    }
+    if (!flat->numericColumns) {
+        auto alloc = flat->getAllocator();
+        flat->numericColumns.reset(new (alloc) FlatNumericColumns(alloc));
+    }
+    flat->numericColumns->write(field, value, flat->getIdOfLabel(label), flat->indexSize(), width,
+                                reserve, release);
+}
+
+static inline bool matchesNumericRange(const VecSimNumericRange &range, double value) {
+    return (value > range.min || (range.includeMin && value == range.min)) &&
+           (value < range.max || (range.includeMax && value == range.max));
+}
+
+extern "C" VecSimQueryReply *VecSimIndex_FlatFilteredKnn(VecSimIndex *index, const void *query,
+                                                         size_t k, const VecSimFlatFilter *filter,
+                                                         size_t maxLabel, void *stopCtx) {
+    auto *flat = dynamic_cast<FlatFloatIndex *>(index);
+    if (!flat || !flat->numericColumns || !filter || !k) {
+        return nullptr;
+    }
+    auto *first = flat->numericColumns->find(filter->first.field);
+    auto *second = filter->hasSecond ? flat->numericColumns->find(filter->second.field) : nullptr;
+    const size_t count = flat->indexSize();
+    if (!first || first->size() != count ||
+        (filter->hasSecond && (!second || second->size() != count))) {
+        return nullptr;
+    }
+    auto *reply = new VecSimQueryReply(flat->getAllocator());
+    auto &heap = reply->results;
+    heap.reserve(std::min(k, count));
+    // Deterministic tie breaking is independent of swap-delete order.
+    auto better = [](const VecSimQueryResult &a, const VecSimQueryResult &b) {
+        return a.score < b.score || (a.score == b.score && a.id < b.id);
+    };
+    auto processed = flat->preprocessQuery(query);
+    for (idType slot = 0; slot < count; ++slot) {
+        if (VECSIM_STOP(stopCtx)) {
+            heap.clear();
+            reply->code = VecSim_QueryReply_Stopped;
+            return reply;
+        }
+        const double value = first->read(slot);
+        bool match = matchesNumericRange(filter->first, value);
+        if (second && match != filter->isUnion) {
+            match =
+                matchesNumericRange(filter->second, first == second ? value : second->read(slot));
+        }
+        if (!match) {
+            continue;
+        }
+        const auto label = flat->getVectorLabel(slot);
+        if (label > maxLabel) {
+            continue;
+        }
+        const double score =
+            flat->calcDistanceForQuery(flat->getDataByInternalId(slot), processed.get());
+        VecSimQueryResult candidate{label, score};
+        if (heap.size() == k) {
+            if (!better(candidate, heap.front())) {
+                continue;
+            }
+            std::pop_heap(heap.begin(), heap.end(), better);
+            heap.pop_back();
+        }
+        heap.push_back(candidate);
+        std::push_heap(heap.begin(), heap.end(), better);
+    }
+    std::sort_heap(heap.begin(), heap.end(), better);
+    return reply;
 }
 
 extern "C" VecSimIndex *VecSimIndex_New(const VecSimParams *params) {

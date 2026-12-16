@@ -444,6 +444,7 @@ pub unsafe fn open_numeric_or_geo_index<'a>(
     if fs.tree.is_null() && create_if_missing {
         let tree = if fs.types() & FieldType_INDEXFLD_T_NUMERIC != 0
             && fs.options() & ffi::FieldSpecOptions_FieldSpec_Dense != 0
+            && !spec.hasFlatNumericSlots
         {
             // SAFETY: the width is an atomic configuration read. Existing fields keep
             // their layout when the setting changes.

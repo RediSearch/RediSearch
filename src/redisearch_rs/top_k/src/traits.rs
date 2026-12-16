@@ -117,6 +117,13 @@ pub trait ScoreSource {
     /// [`TopKIterator`]: crate::TopKIterator
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError>;
 
+    /// Optionally answer the entire filter and scoring operation in one scan.
+    /// The outer `None` preserves normal child iteration. An accepted scan may
+    /// return an empty batch, including when no candidates matched.
+    fn try_filtered_top_k(&mut self) -> Option<Result<Option<Self::Batch>, RQEIteratorError>> {
+        None
+    }
+
     /// Single-shot query returning all results directly, without a heap.
     ///
     /// Called exactly once by [`TopKIterator`] in [`Unfiltered`](crate::TopKMode::Unfiltered)

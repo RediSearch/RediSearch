@@ -68,6 +68,7 @@ pub(crate) fn eval<'index>(
         node.num_children() <= 1,
         "a vector node has at most one (filter) child"
     );
+    let mut flat_filter = None;
     let child = if node.num_children() == 0 {
         None
     } else {
@@ -75,6 +76,7 @@ pub(crate) fn eval<'index>(
         // filter, so the whole node yields nothing. The offset requirement is
         // not inherited; see `OffsetRequirement`.
         let filter = if config.dense_numeric_knn {
+            flat_filter = crate::dense_numeric_knn::flat_filter(ctx, node.as_ref().child(0), vq);
             // SAFETY: the query evaluation context keeps the request timeout live
             // for the resulting tree, including the iterator created below.
             let timeout = unsafe { ctx.build_timeout_context() };
@@ -98,6 +100,9 @@ pub(crate) fn eval<'index>(
             ctx.as_non_null().as_ptr(),
             vq,
             child.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+            flat_filter
+                .as_ref()
+                .map_or(std::ptr::null(), std::ptr::from_ref),
         )
     };
 

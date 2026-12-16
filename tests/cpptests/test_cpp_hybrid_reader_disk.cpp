@@ -186,7 +186,7 @@ protected:
         QueryIterator *iter = NewVectorTopKIterator(
             (VecSimIndex *)index, queryVec.data(), sizeof(queryVec), &qParams, k,
             /*can_trim_deep_results*/ true, &child->base, mockCtx->sctx.limits,
-            &mockCtx->sctx, &filterCtx);
+            &mockCtx->sctx, &filterCtx, nullptr);
         return {index, iter, child};
     }
 

@@ -204,6 +204,34 @@ impl<'index> IndexRef<'index> {
         unsafe { QueryReply::from_raw_checked(raw, order) }
     }
 
+    /// Attempt a complete FLAT scan, declining if any required column lacks coverage.
+    ///
+    /// # Safety
+    /// The caller holds the index read lock and passes a live request stop context.
+    pub unsafe fn flat_filtered_knn(
+        &self,
+        query_vector: &QueryVector<'index>,
+        k: usize,
+        filter: &ffi::VecSimFlatFilter,
+        max_doc_id: DocId,
+        stop_ctx: *mut c_void,
+    ) -> Result<Option<QueryReply>, QueryError> {
+        // SAFETY: the query vector is sized for this index. The filter is copied by
+        // the caller and borrowed only for this synchronous, locked call.
+        let reply = unsafe {
+            ffi::VecSimIndex_FlatFilteredKnn(
+                self.inner.as_ptr(),
+                query_vector.as_bytes().as_ptr().cast(),
+                k,
+                filter,
+                max_doc_id as usize,
+                stop_ctx,
+            )
+        };
+        // SAFETY: the reply is freshly owned, in increasing distance order, or null.
+        unsafe { QueryReply::from_raw_checked(reply, ReplyOrder::ByScore) }
+    }
+
     /// Run a range query for every vector within `radius` of `query_vector`.
     ///
     /// See [`QueryReply::from_raw_checked`] for the timeout/null handling contract.

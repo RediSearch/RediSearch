@@ -538,11 +538,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// Drive collection based on the current mode.
     fn collect(&mut self) -> Result<(), RQEIteratorError> {
         self.phase = Phase::Collecting;
-        let result = match self.mode {
-            TopKMode::Unfiltered => self.prepare_unfiltered_direct(),
-            TopKMode::Batches | TopKMode::ForcedBatches => self.collect_batches(),
-            TopKMode::AdhocBF => self.collect_adhoc(),
-        };
+        let result = self.collect_inner();
         if result.is_err() {
             // An aborted scan is not resumable: the collection paths append to the
             // heap without de-duping against it, so a second pass would re-admit
@@ -555,6 +551,22 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
             self.source.rewind();
         }
         result
+    }
+
+    fn collect_inner(&mut self) -> Result<(), RQEIteratorError> {
+        if self.child.is_some()
+            && self.can_trim_deep_results
+            && let Some(batch) = self.source.try_filtered_top_k()
+        {
+            self.direct_batch = batch?;
+            self.phase = Phase::YieldingDirect;
+            return Ok(());
+        }
+        match self.mode {
+            TopKMode::Unfiltered => self.prepare_unfiltered_direct(),
+            TopKMode::Batches | TopKMode::ForcedBatches => self.collect_batches(),
+            TopKMode::AdhocBF => self.collect_adhoc(),
+        }
     }
 
     /// Set up the unfiltered direct-yield path.

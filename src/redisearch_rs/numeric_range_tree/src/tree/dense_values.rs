@@ -179,6 +179,23 @@ impl DenseColumn {
 }
 
 impl NumericRangeTree {
+    /// Reproduce the numeric posting's value, including this tree's compression mode.
+    pub fn dense_stored_value(&self, value: f64) -> f64 {
+        crate::NumericIndex::prepare_for(self.compress_floats, value)
+            .stored_value()
+            .get()
+    }
+
+    /// Charge a vector-owned block to the same budget as document-ordered columns.
+    pub fn reserve_dense_block(bytes: usize) -> bool {
+        reserve(bytes)
+    }
+
+    /// Return the charge for a previously reserved vector block.
+    pub fn release_dense_block(bytes: usize) {
+        RESERVED.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
     /// Create the column before the first posting. A column may never be started
     /// on a populated tree because that would silently omit existing records.
     pub fn new_dense(compress_floats: bool, width: usize) -> Self {

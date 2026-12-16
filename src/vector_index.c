@@ -205,7 +205,8 @@ bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryErr
   return true;
 }
 
-QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator *child_it) {
+QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator *child_it,
+                                 const VecSimFlatFilter *flatFilter) {
   RedisSearchCtx *ctx = q->sctx;
   // FieldSpec* captured back then could no longer be trusted.
   RS_ASSERT(vq->fieldIndex < ctx->spec->numFields);
@@ -260,9 +261,10 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
         return NULL;
       }
       RS_ASSERT(q->sctx->limits);
-      return NewVectorTopKIterator(vecsim, vq->knn.vector, blobSize, &qParams, vq->knn.k,
-                                   q->opts->flags & Search_CanSkipRichResults, child_it,
-                                   q->sctx->limits, q->sctx, &filterCtx);
+      return NewVectorTopKIterator(
+          vecsim, vq->knn.vector, blobSize, &qParams, vq->knn.k,
+          q->opts->flags & Search_CanSkipRichResults, child_it, q->sctx->limits, q->sctx,
+          &filterCtx, qParams.searchMode == EMPTY_MODE && !qParams.batchSize ? flatFilter : NULL);
     }
     case VECSIM_QT_RANGE: {
       if (blobSize != vq->range.vecLen) {

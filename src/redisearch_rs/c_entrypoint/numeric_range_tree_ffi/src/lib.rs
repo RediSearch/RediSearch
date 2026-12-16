@@ -76,6 +76,31 @@ pub unsafe extern "C" fn _NumericRangeTree_Add(
     )
 }
 
+/// Get the numeric value visible to the postings reader.
+///
+/// # Safety
+/// `tree` must refer to a live numeric tree under the index lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn NumericRangeTree_DenseStoredValue(
+    tree: *const NumericRangeTree,
+    value: f64,
+) -> f64 {
+    // SAFETY: the caller guarantees the tree is live and locked.
+    unsafe { &*tree }.dense_stored_value(value)
+}
+
+/// Reserve space for a block of vector-aligned values.
+#[unsafe(no_mangle)]
+pub extern "C" fn NumericRangeTree_ReserveDenseBlock(bytes: usize) -> bool {
+    NumericRangeTree::reserve_dense_block(bytes)
+}
+
+/// Release a previous reservation when the corresponding block is freed.
+#[unsafe(no_mangle)]
+pub extern "C" fn NumericRangeTree_ReleaseDenseBlock(bytes: usize) {
+    NumericRangeTree::release_dense_block(bytes);
+}
+
 /// Free a [`NumericRangeTree`] and all its contents.
 ///
 /// # Safety

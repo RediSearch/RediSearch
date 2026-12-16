@@ -28,3 +28,24 @@ Queries SHALL use a dense column only if it covers all live indexed values. Quer
 
 - **WHEN** all values in a chunk are deleted and GC runs while a cursor is paused
 - **THEN** GC can reclaim the chunk and new writes can continue maintaining the field
+
+### Requirement: Independent coverage per vector field
+
+Each eligible single-value FLOAT32 FLAT field SHALL maintain its own slot-aligned scalar values. A filtered scan SHALL score only covered matches and return logical document IDs. It SHALL use the ordinary child when coverage is incomplete. Regular numeric filters SHALL continue to include matching documents without a vector.
+
+#### Scenario: Different vector populations
+
+- **WHEN** a document has a price and only one of two vector fields
+- **THEN** the document is eligible for the matching vector field and for ordinary price searches
+- **AND** adding the second vector populates its price before the next search
+
+#### Scenario: Vector relocation
+
+- **WHEN** deletion moves the final vector into an earlier slot
+- **THEN** the numeric values move with that vector under the same index lock
+- **AND** removing the last element of a block releases its payload
+
+#### Scenario: Explicit hybrid policy
+
+- **WHEN** a caller specifies ADHOC_BF or BATCHES
+- **THEN** that policy takes precedence over the FLAT scan
