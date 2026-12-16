@@ -503,7 +503,12 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
     /// [`ScoreSource::attach_score_metric`].
     /// Leave `false` (the default) whenever a downstream scorer or highlighter
     /// reads the child's term records.
+    /// Changes apply only before collection (including after a rewind).
+    /// Buffered results must be yielded using the capture mode that built them.
     pub fn with_trim_deep_results(mut self, trim: bool) -> Self {
+        if !matches!(self.phase, Phase::NotStarted) {
+            return self;
+        }
         // This builder can be called again after installing the predicate.
         // Rich results require real child records at collection time.
         if !trim {
@@ -851,13 +856,13 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                 self.current = None;
                 return Ok(None);
             }
+            // A cursor may retry with a fresh deadline. Keep the unserved
+            // record and its position intact if this check interrupts yielding.
+            self.source.check_timeout()?;
             let entry = &mut self.results[self.yield_pos];
             let ScoredResult { doc_id, score } = entry.scored;
             let record = entry.record.take();
             self.yield_pos += 1;
-
-            // Poll once per step, before yielding or skipping an entry.
-            self.source.check_timeout()?;
 
             // Filtered mode carries the child's captured data. Without trimming,
             // the stored record is the child's full subtree, kept so BM25 inputs

@@ -73,9 +73,9 @@ unsafe fn wrapper_mut<'index>(
 /// 2. That iterator did not reduce to `Empty`. [`new_vector_top_k`] answers
 ///    [`ReducedEmpty`] for an empty child or `k == 0`, and a handle boxed from
 ///    that holds no [`VectorScoreSource`] to reach into.
-/// 3. The iterator is alive and held exclusively for the duration of the call,
-///    as are the `index`, `query_vector` and `sctx` it was built from: the
-///    wrapper names them at a lifetime the erased header cannot constrain.
+/// 3. The caller has exclusive access to the live iterator wrapper. Its
+///    `index`, `query_vector` and `sctx` remain valid for the inferred borrow.
+///    Other readers can share the index under the index read lock.
 ///
 /// # Panics
 ///

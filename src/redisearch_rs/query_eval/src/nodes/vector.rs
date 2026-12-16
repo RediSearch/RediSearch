@@ -129,7 +129,8 @@ pub(crate) fn eval<'index>(
     {
         // SAFETY:
         // 1. KNN Hybrid headers use the default FieldExpirationChecker wrapper and
-        //    have not reduced to Empty. The iterator and its inputs are live and exclusive.
+        //    have not reduced to Empty. We hold the active wrapper exclusively.
+        //    The read lock keeps the shared index live and the request owns its inputs.
         // 2. Only complete, metric-free numeric children qualify. The index read
         //    lock covers collection until suspension or legacy revalidation.
         unsafe { vector_score_source::interop::set_hnsw_batch_filter(it, filter) };

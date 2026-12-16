@@ -726,6 +726,57 @@ fn exact_chunk_does_not_probe_an_empty_tail() {
 }
 
 #[test]
+fn batch_filter_preserves_the_first_unserved_result_across_a_yield_timeout() {
+    let batch = (1..=64).map(|id| (id, id as f64)).collect();
+    // One probe, one batch boundary, then a one-shot timeout before the first yield.
+    let source = MockScoreSource::new(vec![batch], vec![], |_, _| BatchStrategy::Stop)
+        .with_timeout_once_at(3);
+    let mut it = TopKIterator::new(
+        source,
+        make_child((1..=64).collect()),
+        NonZeroUsize::MIN,
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| rows.len());
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
+fn batch_filter_propagates_a_first_row_error_without_probing() {
+    let source = PartialThenTimingOutSource {
+        batch_error_after: Some(0),
+        ..Default::default()
+    };
+    let mut it = TopKIterator::new(source, make_child(vec![1]), NonZeroUsize::MIN, Ascending)
+        .with_trim_deep_results(true);
+    it.set_batch_filter(|_| panic!("no row to probe"));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    assert_eq!(it.metrics().batch_filter_probes, 0);
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
+fn trim_setting_cannot_reinterpret_buffered_batch_results() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.1), (2, 0.2)]], vec![], |_, _| {
+        BatchStrategy::Stop
+    });
+    let mut it = TopKIterator::new(
+        source,
+        make_child(vec![1, 2]),
+        NonZeroUsize::new(2).unwrap(),
+        Ascending,
+    )
+    .with_trim_deep_results(true);
+    it.set_batch_filter(|rows| rows.len());
+    assert_eq!(it.read().unwrap().unwrap().doc_id, 1);
+    let mut buffered = it.with_trim_deep_results(false);
+    assert_eq!(buffered.read().unwrap().map(|r| r.doc_id), Some(2));
+}
+
+#[test]
 fn batch_filter_checks_timeout_before_probing() {
     let source = MockScoreSource::new(vec![vec![(1, 1.0)]], vec![], |_, _| BatchStrategy::Stop)
         .with_timeout_after(0);
