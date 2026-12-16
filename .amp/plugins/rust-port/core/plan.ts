@@ -72,6 +72,8 @@ export function planParts(plan: Plan): Record<string, unknown> {
 export interface Amendment {
   reason: string;
   parts: string[];
+  /** Each changed part's changed fields; absent from amendments recorded before fields were. */
+  fields?: Record<string, string[]>;
   diff: string;
 }
 
@@ -80,6 +82,13 @@ export function planChange(before: Plan, after: Plan, reason: string): Amendment
   const old = planParts(before);
   const next = planParts(after);
   const parts = Object.keys(next).filter((part) => !isDeepStrictEqual(old[part], next[part]));
+  const fields = Object.fromEntries(
+    parts.map((part) => {
+      const [a, b] = [old[part], next[part]].map((p) => (p ?? {}) as Record<string, unknown>);
+      const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])];
+      return [part, keys.filter((k) => !isDeepStrictEqual(a[k], b[k]))];
+    }),
+  );
   const diff = parts
     .map((part) => {
       const a = JSON.stringify(old[part], null, 2).split('\n');
@@ -101,7 +110,7 @@ export function planChange(before: Plan, after: Plan, reason: string): Amendment
       ].join('\n');
     })
     .join('\n\n');
-  return { reason, parts, diff };
+  return { reason, parts, fields, diff };
 }
 
 const blank = (text: unknown) => typeof text !== 'string' || !text.trim();
@@ -209,11 +218,11 @@ export function pullRequest<X extends object>(
   stage: Stage,
   record: string,
   reports = '',
+  /** The most characters the body may hold; the run record is cut to fit, then the rest. */
+  limit = Infinity,
 ) {
   const { title, body } = plan.stages[stage];
-  return {
-    title,
-    body: `${body}
+  const render = (record: string) => `${body}
 
 #### Behavior changes from ${profile.languages.from}
 
@@ -225,9 +234,17 @@ ${describePlan(plan, profile, false)}
 
 ${record}
 </details>
-`,
-  };
+`;
+  const full = render(record);
+  if (full.length <= limit) return { title, body: full };
+  // Whole lines, so the record's last item is left out rather than broken.
+  const room = limit - (full.length - record.length) - CUT.length;
+  const kept = room > 0 ? record.slice(0, record.lastIndexOf('\n', room - 1) + 1) : '';
+  const cut = render(kept + CUT);
+  return { title, body: cut.length <= limit ? cut : cut.slice(0, limit - CUT.length) + CUT };
 }
+
+const CUT = '\n_Cut to fit the PR body limit._\n';
 
 /** The plan as reviewers read it; a PR shows the divergences on their own. */
 export function describePlan<X extends object>(

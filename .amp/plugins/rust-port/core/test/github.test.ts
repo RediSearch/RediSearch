@@ -212,6 +212,29 @@ process.stdout.write('cli-token\\n');`,
   }
 });
 
+test('a deleted plugin comment is posted again rather than updated', async (t) => {
+  setEnv(t, { GH_TOKEN: 'app-token' });
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    const call = `${options.method} ${new URL(url).pathname}`;
+    calls.push(call);
+    if (call === 'PATCH /repos/o/r/issues/comments/5')
+      return Response.json({ message: 'Not Found' }, { status: 404 });
+    if (call === 'POST /repos/o/r/issues/3/comments')
+      return Response.json({ id: 9, html_url: 'https://github.com/o/r/pull/3#issuecomment-9' });
+    return Response.json({ id: 1 });
+  });
+  const forge = github({ root: tmpdir(), repository: 'o/r', ci: CI });
+  assert.deepEqual(await forge.comment(3, 'diffs', 5), {
+    id: 9,
+    url: 'https://github.com/o/r/pull/3#issuecomment-9',
+  });
+  assert.deepEqual(calls.slice(-2), [
+    'PATCH /repos/o/r/issues/comments/5',
+    'POST /repos/o/r/issues/3/comments',
+  ]);
+});
+
 test('the stage PRs are registered as one GitHub stack when gh can link them', async (t) => {
   for (const scenario of [
     { name: 'links every PR bottom to top into the job base', link: true },

@@ -45,6 +45,7 @@ import { countTokens, measureSize, sizeBand, sizeLimits, sizePressure } from './
 import { checkClaim } from './gates.ts';
 import {
   addFindings,
+  amendmentsComment,
   awaitsRuling,
   blocksAdmission,
   budget,
@@ -73,6 +74,7 @@ import {
   growthFloor,
   reviewedEvidence,
   runReport,
+  stageAmendments,
   stopReason,
   takeNewFindings,
   TARGETS,
@@ -967,10 +969,25 @@ export function engine<X extends object>(o: EngineOptions<X>) {
     const overBudget =
       evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
     const forge = o.forge(job.plan.repository);
-    const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
+    // The full amendment diffs would outgrow the body, so they live in a comment of their own,
+    // on the PR it was written on: a PR that replaces it gets its own, which the body links from
+    // the publication after the one that posted it.
+    const amended = stageAmendments(job, stage);
+    const onPr = (n?: number) => {
+      const c = job.amendmentComments?.[stage];
+      return c && c.pr === n ? c : undefined;
+    };
+    const linked = onPr(job.prs[stage]?.number);
+    // First, so a record cut to fit keeps it.
+    const record =
+      (amended.length
+        ? `The full diff of each amendment that changed this stage is in ${linked ? `[a comment](${linked.url})` : 'a comment'} on this PR.\n\n`
+        : '') + runReport(state);
+    const flag = overBudget ? '**Over budget — human size review required.**\n\n' : '';
+    const limit = forge.bodyLimit - flag.length;
+    const pr = pullRequest(job.plan, profile, stage, record, reports, limit);
     job.prs[stage] = await forge.publish({
-      ...pr,
-      body: overBudget ? `**Over budget — human size review required.**\n\n${pr.body}` : pr.body,
+      ...{ ...pr, body: flag + pr.body },
       ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
       base: prev ? branch(prev) : job.plan.baseBranch,
     });
@@ -980,6 +997,21 @@ export function engine<X extends object>(o: EngineOptions<X>) {
       .linkStack({ base: job.plan.baseBranch, prs: stages.flatMap((s) => job.prs[s] ?? []) })
       .catch((e) => debug(`registering the stage PRs as a stack failed: ${e}`));
     await postReplies(state);
+    // The diffs only help reviewers, so failing to write them is retried at the next publication.
+    const number = job.prs[stage]!.number;
+    const diffs = onPr(number);
+    if (amended.length && diffs?.amendments !== amended.length)
+      try {
+        const body = amendmentsComment(amended, forge.bodyLimit);
+        const { id, url } = await forge.comment(number, body, diffs?.id);
+        if (id !== diffs?.id) job.posted.push(id);
+        (job.amendmentComments ??= {})[stage] = {
+          ...{ pr: number, id, url },
+          amendments: amended.length,
+        };
+      } catch (e) {
+        debug(`writing ${stage}'s amendment diffs failed: ${e}`);
+      }
   }
 
   // ## Waivers

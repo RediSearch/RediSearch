@@ -103,6 +103,14 @@ export interface Job<X = {}> {
   delivered: number;
   /** IDs of the comments the plugin posted, which feedback collection leaves out. */
   posted: number[];
+  /**
+   * Each stage PR's comment holding the full diffs of the amendments that changed that stage: the
+   * PR it is on, and how many amendments it was last written with. A PR that replaces the stage's
+   * gets a comment of its own.
+   */
+  amendmentComments?: Partial<
+    Record<Stage, { pr: number; id: number; url: string; amendments: number }>
+  >;
   /** A blocker the worker reported; its next claim clears it. */
   blocked?: string;
   /** One thread per reviewer role, shared by plan reviews and every stage of this job. */
@@ -618,15 +626,45 @@ export function runReport(state: State): string {
         (i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`,
       ),
     );
+  // Newest first, so a body cut to fit loses the oldest.
   if (job.amendments?.length)
     lines.push(
-      '\n### Plan amendments\n',
-      ...job.amendments.map(
-        (a) => `- ${a.reason} (${a.parts.join(', ')})\n\n\`\`\`diff\n${a.diff}\n\`\`\``,
-      ),
+      '\n### Plan amendments, newest first\n',
+      ...job.amendments.toReversed().map((a) => `- ${a.reason} (${amendedFields(a)})`),
     );
   return lines.join('\n');
 }
+
+/** The parts an amendment changed, each with its changed fields when they were recorded. */
+const amendedFields = (a: Amendment) =>
+  a.parts.map((p) => (a.fields?.[p]?.length ? `${p}: ${a.fields[p].join(', ')}` : p)).join('; ');
+
+/** The amendments that changed `stage` or the header every stage shares, oldest first. */
+export const stageAmendments = (job: Job, stage: Stage) =>
+  (job.amendments ?? []).filter((a) => a.parts.includes(stage) || a.parts.includes('header'));
+
+/**
+ * The comment holding the full diffs of `amendments`, newest first, within `limit` characters.
+ * A diff that does not fit is left out, and named, so a later smaller one still shows; names too
+ * many to list are cut.
+ */
+export function amendmentsComment(amendments: Amendment[], limit: number): string {
+  const leftOut = (skipped: Amendment[]) =>
+    `\n_Left out to fit the comment limit:_\n\n${skipped.map((a) => `- ${a.reason}\n`).join('')}`;
+  const room = limit - leftOut(amendments).length;
+  let body =
+    '### Plan amendments\n\nThe full diff of each amendment that changed this stage, newest first.\n';
+  const skipped: Amendment[] = [];
+  for (const a of [...amendments].reverse()) {
+    const entry = `\n- ${a.reason} (${amendedFields(a)})\n\n\`\`\`diff\n${a.diff}\n\`\`\`\n`;
+    if (body.length + entry.length > room) skipped.push(a);
+    else body += entry;
+  }
+  const full = skipped.length ? body + leftOut(skipped) : body;
+  return full.length <= limit ? full : full.slice(0, limit - CUT.length) + CUT;
+}
+
+const CUT = '\n_Cut to fit the comment limit._\n';
 
 /** Every list has an item, every item its fields and evidence, every improvement a target. */
 export function validateRetro(retro: Retro): string[] {

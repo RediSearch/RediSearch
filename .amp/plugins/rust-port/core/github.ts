@@ -329,6 +329,24 @@ export function github(o: { root: string; repository: string; ci: CI }): Forge {
       return (await (await api()).rest.pulls.createReplyForReviewComment(reply)).data.id;
     },
 
+    // GitHub refuses a longer PR body or comment.
+    bodyLimit: 65_536,
+
+    async comment(issue_number, body, existing) {
+      const { rest } = await api();
+      // A comment someone deleted is posted again.
+      const updated = existing
+        ? await rest.issues
+            .updateComment({ owner, repo, comment_id: existing, body })
+            .catch((error: { status?: number }) => {
+              if (error.status !== 404) throw error;
+            })
+        : undefined;
+      const { data } =
+        updated ?? (await rest.issues.createComment({ owner, repo, issue_number, body }));
+      return { id: data.id, url: data.html_url };
+    },
+
     resolveThread: async (thread) => void (await (await api()).graphql(RESOLVE, { id: thread })),
   };
 }
