@@ -30,7 +30,7 @@
 #include "info/index_error.h"
 #include "obfuscation/hidden.h"
 #include "index_flags.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "rs_wall_clock.h"
 
 typedef struct QueryError QueryError;
@@ -82,6 +82,7 @@ struct IndexesScanner;
 #define SPEC_MULTITYPE_STR "MULTITYPE"
 #define SPEC_ASYNC_STR "ASYNC"
 #define SPEC_SKIPINITIALSCAN_STR "SKIPINITIALSCAN"
+#define SPEC_SCORE_SKIPPING_STR "SCORE_SKIPPING"
 #define SPEC_WITHSUFFIXTRIE_STR "WITHSUFFIXTRIE"
 #define SPEC_INDEXEMPTY_STR "INDEXEMPTY"
 #define SPEC_INDEXMISSING_STR "INDEXMISSING"
@@ -208,7 +209,8 @@ typedef uint16_t FieldSpecDedupeArray[SPEC_MAX_FIELDS];
 #define INDEX_DEFAULT_FLAGS \
   Index_StoreFreqs | Index_StoreTermOffsets | Index_StoreFieldFlags | Index_StoreByteOffsets
 
-#define INDEX_CURRENT_VERSION 31
+#define INDEX_CURRENT_VERSION 32
+#define INDEX_VECTOR_ALPHA_VERSION 32
 #define INDEX_SPARSE_VECTOR_VERSION 31
 #define INDEX_SST_TAG_VALUES_VERSION 30
 #define INDEX_SST_SPEC_ID_VERSION 29
@@ -574,6 +576,11 @@ StrongRef IndexSpec_ParseRedisArgs(RedisModuleCtx *ctx, const HiddenString *name
 arrayof(FieldSpec *) getFieldsByType(IndexSpec *spec, FieldType type);
 int isRdbLoading(RedisModuleCtx *ctx);
 
+// True when the command is being replayed from a primary or from the AOF rather than sent by a
+// client. Validation added after a command was first accepted must let such a replay through, or
+// the replica or the restarted server silently loses what the original command created.
+bool IsReplayedCommand(RedisModuleCtx *ctx);
+
 /* Build a new index spec from redis arguments and start its GC. Does NOT add it
  * to the global registry or start the initial scan - the caller-facing
  * Indexes_CreateNewSpec (indexes.h) wraps those registry concerns around this call.
@@ -591,7 +598,7 @@ IndexSpec *IndexSpec_CreateNew(RedisModuleCtx *ctx, RedisModuleString **argv, in
 RedisModuleString *IndexSpec_Serialize(IndexSpec *sp);
 
 // Bump whenever the schema members or their hash encoding change.
-#define SCHEMA_FINGERPRINT_VERSION 2
+#define SCHEMA_FINGERPRINT_VERSION 3
 
 // Deterministic hash of schema values, independent of RDB settings and shard data.
 // Includes field definitions, indexing rules, custom stopwords, synonyms, and timeout;
@@ -786,6 +793,10 @@ typedef enum {
   INDEXSPEC_LOAD_NOTIMERUPDATE = 0x04,
   INDEXSPEC_LOAD_NOCOUNTERINC = 0x08,  // Don't increment either command counter
   INDEXSPEC_LOAD_QUERY = 0x10,         // Increment queryCounter instead of adminCounter
+  // With INDEXSPEC_LOAD_KEY_RSTRING: match all of the name's bytes rather than stopping at a NUL,
+  // so an index or alias restored with a NUL in its name can still be removed. A command that
+  // checks ACLs on the coordinator must look the name up the same way there and on the shard.
+  INDEXSPEC_LOAD_EXACT_NAME = 0x20,
 } IndexLoadOptionsFlags;
 
 typedef struct {
@@ -917,9 +928,12 @@ size_t IndexSpec_collect_numeric_overhead(IndexSpec *sp);
  * TODO: fIx so this will account for the entire index memory, preferably by using an allocator,
  * currently it is a best effort that account only for part of the actual memory.
  */
-size_t IndexSpec_TotalMemUsageForInfo(IndexSpec *sp, size_t vector_overhead, size_t disk_memory);
 size_t IndexSpec_TotalMemUsage(IndexSpec *sp, size_t tags_overhead, size_t text_overhead,
   size_t vector_overhead);
+
+/* Uses precomputed TAG/TEXT overheads (including zero) and cached disk memory. */
+size_t IndexSpec_TotalMemUsageForInfo(IndexSpec *sp, size_t tags_overhead, size_t text_overhead,
+                                     size_t vector_overhead, size_t disk_memory);
 
 /**
 * obfuscate argument is used to determine how we will format the index name
@@ -965,6 +979,8 @@ void IndexSpec_LockWrite(IndexSpec *sp);
 void IndexSpec_Unlock(IndexSpec *sp);
 bool IndexSpec_IsLocked(const IndexSpec *sp);
 bool IndexSpec_IsReadLocked(const IndexSpec *sp);
+// Whether the next Unlock on this thread releases `sp`'s lock: held and not suppressed.
+bool IndexSpec_UnlockWillRelease(const IndexSpec *sp);
 // Debug-only check at worker-cycle boundaries, independent of request/context lifetime.
 void IndexSpec_AssertLockNotHeld(void);
 

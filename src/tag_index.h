@@ -12,13 +12,13 @@
 #include "redismodule.h"
 #include "doc_table.h"
 #include "document.h"
-#include "geo_index.h"
 #include "vector_index.h"
 #include "indexer.h"
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 
 struct InvertedIndex;
 typedef struct TrieMapIterator TrieMapIterator;
+typedef struct QueryRequestLimits QueryRequestLimits;
 
 #ifdef __cplusplus
 extern "C" {
@@ -168,13 +168,13 @@ TrieMapIterator *TagIndex_IterateSuffix(const TagIndex *idx);
 /* Return a list of list of terms which match the suffix or contains term or NULL */
 arrayof(char **)
     TagIndex_GetSuffixMatches(const TagIndex *idx, const char *str, uint32_t len, bool prefix,
-                           struct timespec timeout, bool skipTimeoutChecks);
+                              const QueryRequestLimits *limits);
 
 /* Return a list of terms which match the wildcard pattern or NULL
  * If pattern does not match using suffix trie, return 0xBAAAAAAD */
 arrayof(char *)
     TagIndex_GetSuffixWildcardMatches(const TagIndex *idx, const char *pattern, uint32_t len,
-                                      struct timespec timeout, long long maxPrefixExpansions, bool skipTimeoutChecks);
+                                      long long maxPrefixExpansions, const QueryRequestLimits *limits);
 
 /* Preprocess a document tag field, split the content in data into fdata `tags` array
    Return 0 if there's no content to index in the field (its value is NULL), 1 otherwise
@@ -223,11 +223,17 @@ bool TagIndex_Index(RedisModuleCtx *ctx, TagIndex *idx, const TagIndexIndexCtx *
 void TagIndex_Commit(TagIndex *idx, const char **values, size_t n, IndexStats *stats);
 
 /* Open an index reader to iterate a tag index for a specific tag. Used at query evaluation time.
- * Returns NULL if there is no such tag in the index. On a disk-index creation failure, returns
- * NULL and populates `status` (when non-null) with the cause. */
-QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value, size_t len,
-                                   double weight, t_fieldIndex fieldIndex, QueryError *status);
-
+ * trieValue is an optional payload for this value from the index's TrieMap.
+ * yieldRequestIdx and yieldTagTermValueIdx are the yield target of the reader's query term, which
+ * each hit's term record carries, so the pipeline loads the tag off the hit tree: the index of the
+ * yield request of a `$as` clause (-1 when the clause loads nothing) and the reader's position
+ * among the readers that clause opens (see `NewQueryTermWithYieldTarget`). Returns NULL if there is
+ * no such tag in the index. On a disk-index creation failure, returns NULL and populates `status`
+ * (when non-null) with the cause. */
+QueryIterator *TagIndex_OpenReader(TagIndex *idx, const RedisSearchCtx *sctx, const char *value,
+                                   size_t len, void *trieValue, int yieldRequestIdx,
+                                   int yieldTagTermValueIdx, double weight, t_fieldIndex fieldIndex,
+                                   QueryError *status);
 
 /* Open the tag index, returning NULL if it doesn't exist.
  * @param spec Field spec for the tag field

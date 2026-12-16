@@ -325,6 +325,118 @@ TYPED_TEST(SVSTieredIndexTest, updateVectorsReportsAFailedWrite) {
     VecSim_SetWriteMode(VecSim_WriteAsync);
 }
 
+TYPED_TEST(SVSTieredIndexTest, failedTrainingKeepsVectorsInFlat) {
+    // A throwing training must neither escape (it runs on a worker, or under the C add in
+    // in-place mode) nor lose vectors, and must not be retried on every later add.
+    const size_t dim = 4;
+    const size_t training_threshold = 4;
+    SVSParams params = {.type = TypeParam::get_index_type(),
+                        .dim = dim,
+                        .metric = VecSimMetric_L2,
+                        .multi = TypeParam::isMulti(),
+                        .quantBits = TypeParam::get_quant_bits()};
+    VecSimParams svs_params = CreateParams(params);
+
+    for (auto mode : {VecSim_WriteAsync, VecSim_WriteInPlace}) {
+        auto mock_thread_pool = tieredIndexMock();
+        auto *tiered_index =
+            this->CreateTieredSVSIndex(svs_params, mock_thread_pool, training_threshold, 1);
+        ASSERT_INDEX(tiered_index);
+        tiered_index->setWriteMode(mode);
+
+        tiered_index->GetSVSIndex()->throwOnNextWriteForTest();
+        for (size_t i = 0; i < training_threshold; i++) {
+            GenerateAndAddVector<TEST_DATA_T>(tiered_index, dim, i, i);
+        }
+        mock_thread_pool.init_threads();
+        mock_thread_pool.thread_pool_join();
+
+        ASSERT_FALSE(tiered_index->GetSVSIndex()->ready()) << "mode " << mode;
+        ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), training_threshold);
+        ASSERT_EQ(tiered_index->indexLabelCount(), training_threshold);
+
+        // The injection was one-shot, so a retried training would now succeed and move the
+        // vectors to the backend.
+        for (size_t i = training_threshold; i < 2 * training_threshold; i++) {
+            GenerateAndAddVector<TEST_DATA_T>(tiered_index, dim, i, i);
+        }
+        ASSERT_EQ(mock_thread_pool.jobQ.size(), 0);
+        ASSERT_FALSE(tiered_index->GetSVSIndex()->ready());
+        ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), 2 * training_threshold);
+
+        TEST_DATA_T query[dim];
+        GenerateVector<TEST_DATA_T>(query, dim, 0);
+        auto verify_res = [&](size_t id, double score, size_t index) { ASSERT_EQ(id, index); };
+        runTopKSearchTest(tiered_index, query, 2 * training_threshold, verify_res);
+    }
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+}
+
+TYPED_TEST(SVSTieredIndexTest, addRacingFailedTrainingStaysInFlat) {
+    // An add that sees the init in progress, and resumes only after that init failed, must still
+    // buffer: the buffered rows have no insert jobs to invalidate, and a backend write would
+    // train again outside the failed init's exception handler.
+    const size_t dim = 4;
+    const size_t training_threshold = 4;
+    SVSParams params = {.type = TypeParam::get_index_type(),
+                        .dim = dim,
+                        .metric = VecSimMetric_L2,
+                        .multi = TypeParam::isMulti(),
+                        .quantBits = TypeParam::get_quant_bits()};
+    VecSimParams svs_params = CreateParams(params);
+
+    for (auto mode : {VecSim_WriteAsync, VecSim_WriteInPlace}) {
+        for (bool new_label : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "mode " << mode << " new_label " << new_label);
+            VecSim_SetWriteMode(VecSim_WriteAsync);
+            auto mock_thread_pool = tieredIndexMock();
+            auto *tiered_index =
+                this->CreateTieredSVSIndex(svs_params, mock_thread_pool, training_threshold, 1);
+            ASSERT_INDEX(tiered_index);
+
+            std::promise<void> snapshot_taken, add_saw_init, init_done;
+            auto add_saw_init_future = add_saw_init.get_future();
+            auto init_done_future = init_done.get_future().share();
+            std::atomic_bool add_reached_hook{false};
+            tiered_index->registerTracingCallback("UpdateJob::after_snapshot", [&] {
+                snapshot_taken.set_value();
+                add_saw_init_future.wait_for(std::chrono::seconds(10));
+            });
+            tiered_index->registerTracingCallback("AddVector::skipped_training_buffer", [&] {
+                if (!add_reached_hook.exchange(true)) {
+                    add_saw_init.set_value();
+                    init_done_future.wait_for(std::chrono::seconds(10));
+                }
+            });
+
+            tiered_index->GetSVSIndex()->throwOnNextWriteForTest();
+            for (size_t i = 0; i < training_threshold; i++) {
+                GenerateAndAddVector<TEST_DATA_T>(tiered_index, dim, i, i);
+            }
+            mock_thread_pool.init_threads();
+            ASSERT_EQ(snapshot_taken.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+
+            VecSim_SetWriteMode(mode);
+            const size_t label = new_label ? training_threshold : 0;
+            std::thread adder(
+                [&] { GenerateAndAddVector<TEST_DATA_T>(tiered_index, dim, label, label); });
+            // Joining the pool waits for the init job to fail and abandon its snapshot.
+            mock_thread_pool.thread_pool_join();
+            init_done.set_value();
+            adder.join();
+
+            ASSERT_TRUE(add_reached_hook.load());
+            ASSERT_FALSE(tiered_index->GetSVSIndex()->ready());
+            ASSERT_EQ(mock_thread_pool.jobQ.size(), 0);
+            ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(),
+                      training_threshold + (new_label || TypeParam::isMulti()));
+            ASSERT_EQ(tiered_index->indexLabelCount(), training_threshold + new_label);
+        }
+    }
+    VecSim_SetWriteMode(VecSim_WriteAsync);
+}
+
 TYPED_TEST(SVSTieredIndexTest, updateVectors) {
     size_t dim = 4;
     SVSParams params = {.type = TypeParam::get_index_type(),
