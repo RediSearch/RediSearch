@@ -949,18 +949,18 @@ TYPED_TEST(HNSWTieredIndexTestBasic, KNNSearch) {
     GenerateAndAddVector<TEST_DATA_T>(hnsw_index, dim, n, n);
 
     // Set timeout callback to always return 1 (will fail while querying the flat buffer).
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 1; }); // Always times out
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 1; }); // Always times out
 
     res = VecSimIndex_TopKQuery(tiered_index, query_0, k, nullptr, BY_SCORE);
     ASSERT_TRUE(res->results.empty());
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
 
     // Set timeout callback to return 1 after n checks (will fail while querying the HNSW index).
     // Brute-force index checks for timeout after each vector.
     size_t checks_in_flat = flat_index->indexSize();
-    VecSimQueryParams qparams = {.timeoutCtx = &checks_in_flat};
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) {
+    VecSimQueryParams qparams = {.stopCtx = &checks_in_flat};
+    VecSim_SetStopCallbackFunction([](void *ctx) {
         auto count = static_cast<size_t *>(ctx);
         if (*count == 0) {
             return 1;
@@ -970,7 +970,7 @@ TYPED_TEST(HNSWTieredIndexTestBasic, KNNSearch) {
     });
     res = VecSimIndex_TopKQuery(tiered_index, query_0, k, &qparams, BY_SCORE);
     ASSERT_TRUE(res->results.empty());
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
     // Make sure we didn't get the timeout in the flat index.
     checks_in_flat = flat_index->indexSize(); // Reset the counter.
@@ -979,7 +979,7 @@ TYPED_TEST(HNSWTieredIndexTestBasic, KNNSearch) {
     VecSimQueryReply_Free(res);
 
     // Clean up.
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 0; });
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 0; });
 }
 
 TYPED_TEST(HNSWTieredIndexTest, parallelSearch) {
@@ -2396,6 +2396,43 @@ TYPED_TEST(HNSWTieredIndexTest, BatchIterator) {
     }
 }
 
+TYPED_TEST(HNSWTieredIndexTest, BatchIteratorReturnsAFlatStop) {
+    size_t d = 4;
+    size_t n = 100;
+    size_t per_label = TypeParam::isMulti() ? 10 : 1;
+    HNSWParams hnsw_params = {
+        .type = TypeParam::get_index_type(),
+        .dim = d,
+        .metric = VecSimMetric_L2,
+        .multi = TypeParam::isMulti(),
+    };
+    VecSimParams params = CreateParams(hnsw_params);
+    auto mock_thread_pool = tieredIndexMock();
+    auto *tiered_index = this->CreateTieredHNSWIndex(params, mock_thread_pool);
+    for (size_t i = 0; i < n; i++) {
+        GenerateAndAddVector<TEST_DATA_T>(this->GetFlatIndex(tiered_index), d, i / per_label, i);
+    }
+    TEST_DATA_T query[d];
+    GenerateVector<TEST_DATA_T>(query, d, 0);
+
+    static std::atomic<bool> stop_requested;
+    stop_requested = false;
+    VecSim_SetStopCallbackFunction([](void *) { return stop_requested.load() ? 1 : 0; });
+    VecSimBatchIterator *it = VecSimBatchIterator_New(tiered_index, query, nullptr);
+    VecSimQueryReply *rep = VecSimBatchIterator_Next(it, 2, BY_SCORE);
+    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_OK);
+    VecSimQueryReply_Free(rep);
+
+    // A stop on a later flat batch ends the batch instead of retrying it forever.
+    stop_requested = true;
+    rep = VecSimBatchIterator_Next(it, 2, BY_SCORE);
+    ASSERT_EQ(VecSimQueryReply_GetCode(rep), VecSim_QueryReply_Stopped);
+    ASSERT_EQ(VecSimQueryReply_Len(rep), 0);
+    VecSimQueryReply_Free(rep);
+    VecSimBatchIterator_Free(it);
+    VecSim_SetStopCallbackFunction([](void *) { return 0; });
+}
+
 TYPED_TEST(HNSWTieredIndexTest, BatchIteratorReset) {
     size_t d = 4;
     size_t M = 8;
@@ -3309,6 +3346,15 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
     auto *tiered_index = this->CreateTieredHNSWIndex(hnsw_params, mock_thread_pool, 1, 1000);
     auto allocator = tiered_index->getAllocator();
 
+    const auto expect_allocator_breakdown = [tiered_index](const VecSimIndexStatsInfo &stats) {
+        EXPECT_EQ(stats.memoryBreakdown.frontend_ram_bytes,
+                  tiered_index->frontendIndex->getAllocator()->getAllocationSize());
+        EXPECT_EQ(stats.memoryBreakdown.backend_ram_bytes,
+                  tiered_index->backendIndex->getAllocator()->getAllocationSize());
+        EXPECT_EQ(stats.memoryBreakdown.management_ram_bytes,
+                  tiered_index->getAllocator()->getAllocationSize());
+    };
+
     VecSimIndexDebugInfo info = tiered_index->debugInfo();
     VecSimIndexStatsInfo stats = tiered_index->statisticInfo();
     EXPECT_EQ(info.commonInfo.basicInfo.algo, VecSimAlgo_HNSWLIB);
@@ -3332,6 +3378,7 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                           backendIndexInfo.commonInfo.memory +
                                           frontendIndexInfo.commonInfo.memory);
     EXPECT_EQ(info.commonInfo.memory, stats.memory);
+    expect_allocator_breakdown(stats);
     EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_FALSE);
     EXPECT_EQ(info.tieredInfo.bufferLimit, 1000);
     EXPECT_EQ(info.tieredInfo.specificTieredBackendInfo.hnswTieredInfo.pendingSwapJobsThreshold, 1);
@@ -3363,6 +3410,7 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                           info.tieredInfo.backendCommonInfo.memory +
                                           info.tieredInfo.frontendCommonInfo.memory);
     EXPECT_EQ(info.commonInfo.memory, stats.memory);
+    expect_allocator_breakdown(stats);
     EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_TRUE);
     // Vector is in flat buffer, no direct insertions yet
     EXPECT_EQ(stats.flatBufferSize, 1);
@@ -3382,6 +3430,7 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                           info.tieredInfo.backendCommonInfo.memory +
                                           info.tieredInfo.frontendCommonInfo.memory);
     EXPECT_EQ(info.commonInfo.memory, stats.memory);
+    expect_allocator_breakdown(stats);
     EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_FALSE);
     // Vector moved from flat buffer to HNSW by background thread
     EXPECT_EQ(stats.flatBufferSize, 0);
@@ -3402,6 +3451,7 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                               info.tieredInfo.backendCommonInfo.memory +
                                               info.tieredInfo.frontendCommonInfo.memory);
         EXPECT_EQ(info.commonInfo.memory, stats.memory);
+        expect_allocator_breakdown(stats);
         EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_TRUE);
     }
 
@@ -3419,6 +3469,7 @@ TYPED_TEST(HNSWTieredIndexTest, testInfo) {
                                           info.tieredInfo.backendCommonInfo.memory +
                                           info.tieredInfo.frontendCommonInfo.memory);
     EXPECT_EQ(info.commonInfo.memory, stats.memory);
+    expect_allocator_breakdown(stats);
     EXPECT_EQ(info.tieredInfo.backgroundIndexing, VecSimBool_FALSE);
 }
 
@@ -4228,17 +4279,17 @@ TYPED_TEST(HNSWTieredIndexTest, RangeSearch) {
     GenerateAndAddVector<TEST_DATA_T>(hnsw_index, dim, n, n);
 
     // Set timeout callback to always return 1 (will fail while querying the flat buffer).
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 1; }); // Always times out
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 1; }); // Always times out
 
     res = VecSimIndex_RangeQuery(tiered_index, query_0, range, nullptr, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
 
     // Set timeout callback to return 1 after n checks (will fail while querying the HNSW index).
     // Brute-force index checks for timeout after each vector.
     size_t checks_in_flat = flat_index->indexSize();
-    VecSimQueryParams qparams = {.timeoutCtx = &checks_in_flat};
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) {
+    VecSimQueryParams qparams = {.stopCtx = &checks_in_flat};
+    VecSim_SetStopCallbackFunction([](void *ctx) {
         auto count = static_cast<size_t *>(ctx);
         if (*count == 0) {
             return 1;
@@ -4247,7 +4298,7 @@ TYPED_TEST(HNSWTieredIndexTest, RangeSearch) {
         return 0;
     });
     res = VecSimIndex_RangeQuery(tiered_index, query_0, range, &qparams, BY_SCORE);
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
     // Make sure we didn't get the timeout in the flat index.
     checks_in_flat = flat_index->indexSize(); // Reset the counter.
@@ -4258,7 +4309,7 @@ TYPED_TEST(HNSWTieredIndexTest, RangeSearch) {
     // Check again with BY_ID.
     checks_in_flat = flat_index->indexSize(); // Reset the counter.
     res = VecSimIndex_RangeQuery(tiered_index, query_0, range, &qparams, BY_ID);
-    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_TimedOut);
+    ASSERT_EQ(VecSimQueryReply_GetCode(res), VecSim_QueryReply_Stopped);
     VecSimQueryReply_Free(res);
     // Make sure we didn't get the timeout in the flat index.
     checks_in_flat = flat_index->indexSize(); // Reset the counter.
@@ -4267,7 +4318,7 @@ TYPED_TEST(HNSWTieredIndexTest, RangeSearch) {
     VecSimQueryReply_Free(res);
 
     // Clean up.
-    VecSim_SetTimeoutCallbackFunction([](void *ctx) { return 0; });
+    VecSim_SetStopCallbackFunction([](void *ctx) { return 0; });
 }
 
 TYPED_TEST(HNSWTieredIndexTest, parallelRangeSearch) {

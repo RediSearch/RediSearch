@@ -8,212 +8,24 @@
 */
 #pragma once
 
-#include "redismodule.h"
-#include "redisearch.h"
-#include "doc_id_meta.h"
-#include "field_spec.h"
-#include "index_flags.h"
-#include "vecsim/vec_sim_common.h"
+// The disk storage vtable (`RedisSearchDiskAPI`). Include this ONLY where the vtable is
+// populated or dispatched through: `search_disk.c`, tests that install a mock vtable, and
+// the Rust bindings consumed by RSE. Everything else should include `search_disk_types.h`
+// (handles, plain structs, enums) or `search_disk.h` (the dispatch wrappers).
+
+#include "search_disk_types.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Forward declarations to avoid circular dependencies
-typedef struct QueryIterator QueryIterator;
-typedef struct NumericFilter NumericFilter;
-typedef struct QueryError QueryError;
-// Forward declarations for the async field loader fn-ptr below. These are
-// compatible redeclarations of the canonical typedefs (result_processor.h,
-// search_ctx.h, rlookup.h) and avoid pulling those headers in here.
-typedef struct ResultProcessor ResultProcessor;
-typedef struct RedisSearchCtx RedisSearchCtx;
-typedef struct RLookup RLookup;
-typedef struct RLookupKey RLookupKey;
-
-// Forward declaration for HiddenString
-typedef struct HiddenString HiddenString;
-
-// Forward declaration for the RETURN_STRICT GIL handshake context (aggregate.h).
-typedef struct QueryRequest QueryRequest;
-
-// Helper opaque types for the disk API
-typedef const void* RedisSearchDisk;
-typedef const void* RedisSearchDiskIndexSpec;
-typedef const void* RedisSearchDiskInvertedIndex;
-typedef const void* RedisSearchDiskIterator;
-typedef void* RedisSearchDiskAsyncReadPool;
-// Opaque handle to a temporary RDB state object.
-//
-// Per-field vector in-memory state is NOT carried here — it rides inline
-// with each field's own RDB encoding (FieldSpec_RdbSave / FieldSpec_RdbLoad)
-// and is deserialized directly into an unbound VecSimIndex written to
-// fs->vectorOpts.vecSimIndex; storage is bound to that handle in place at
-// LOADING_ENDED.
-typedef const void* RedisSearchDiskRdbState;
-// Opaque handle for a per-query read view of a disk index.
-//
-// Created via `IndexDiskAPI.createQueryView` while the spec read lock is held, released via
-// `IndexDiskAPI.freeQueryView`. Pass the same handle to `newTermIterator` / `newTagIterator`
-// / `newMissingIterator`, to the Rust-side numeric/wildcard iterator entry points and to the
-// document-metadata reads of one query. The storage layer defines what the view admits:
-// documents whose indexing committed after the view was opened stay invisible to every
-// reader that carries the handle, while deletions are tracked outside the view and always
-// reflect the current state. The handle must outlive every iterator and in-flight read
-// created from it, and must not outlive the originating index spec.
-typedef const void* RedisSearchDiskQueryView;
-
-// Opaque handle for the underlying storage-layer write batch.
-//
-// Allocated and freed by the storage implementation behind this API; the only
-// C-visible operations are the create / commit / abort / stage entry points on
-// `IndexDiskAPI` and `DocTableDiskAPI`. C-side callers pass the handle through
-// the thin wrappers in `search_disk.h` (`SearchDisk_CreateWriteBatch`,
-// `SearchDisk_CommitWriteBatch`, `SearchDisk_AbortWriteBatch`, etc.).
-typedef struct SearchDiskWriteBatchHandle SearchDiskWriteBatchHandle;
-
-// Inclusive Redis Cluster slot interval.
-typedef struct SearchDiskSlotRange {
-  uint16_t start;
-  uint16_t end;
-} SearchDiskSlotRange;
-
-typedef enum {
-  SEARCH_DISK_TRIM_RETRY,
-  SEARCH_DISK_TRIM_MORE,
-  SEARCH_DISK_TRIM_FINISHED,
-} SearchDiskSlotTrimResult;
-
-// Commit the staged write batch under the spec write lock and checkpoint gate,
-// then finish memory-index updates and accounting before returning success.
-// Reject before commit by aborting the batch; never free it inside the callback.
-typedef bool (*SearchDiskSlotTrimCallback)(void *ctx, const t_docId *ids, size_t numIds,
-                                           uint64_t totalDocLen,
-                                           SearchDiskWriteBatchHandle *batch, bool exhausted);
-
-// RAM-only enumeration. The ranges are borrowed for the duration of the callback.
-typedef void (*SearchDiskPendingSlotTrimCallback)(void *ctx, const SearchDiskSlotRange *ranges,
-                                                  size_t numRanges, t_docId maxDocId);
-
-// Callback function to allocate memory for the key in the scope of the search module memory
-typedef char* (*AllocateKeyCallback)(const void*, size_t len);
-
-// Callback function to allocate a new RSDocumentMetadata with ref_count=1 and keyPtr set
-typedef RSDocumentMetadata* (*AllocateDMDCallback)(const void* key_data, size_t key_len);
-
-// Callback functions for applying text and tag compaction delta updates.
-// The C side owns private_data/update_ctx semantics; Rust treats them as opaque.
-//
-// Lifecycle, per bounded apply chunk, in calling order:
-//
-//   beginUpdate(private_data) -> update_ctx    // once before delta apply
-//   decrementTrieTermCount(update_ctx, ...)    // 0..N times
-//   decrementNumTerms(update_ctx, ...)         // 0 or 1 time
-//   decrementTagValueCount(update_ctx, ...)    // 0..N times
-//   endUpdate(update_ctx)                      // once after delta apply
-//
-// `beginUpdate` / `endUpdate` bracket just the delta-apply window and are
-// intended for fine-grained protection (e.g. the IndexSpec wrlock around the
-// trie/numTerms updates).
-typedef struct SearchDiskCompactionCallbacks {
-  // Opens an update session and returns opaque update context.
-  // Implementations may acquire internal locks here.
-  void *(*beginUpdate)(void *private_data);
-
-  // Decrement term doc count in the serving trie.
-  bool (*decrementTrieTermCount)(
-      void *update_ctx,
-      const char *term,
-      size_t term_len,
-      size_t doc_count_decrement);
-
-  // Decrement numTerms in scoring stats.
-  void (*decrementNumTerms)(void *update_ctx, uint64_t num_terms_removed);
-
-  // Subtract removed postings from a disk TAG value; returns true if it became empty.
-  bool (*decrementTagValueCount)(void *update_ctx, t_fieldIndex field_index, const char *tag,
-                                 size_t tag_len, size_t count);
-
-  // Closes an update session.
-  // Implementations may release internal locks here.
-  void (*endUpdate)(void *update_ctx);
-} SearchDiskCompactionCallbacks;
-
-typedef enum DiskReadFailureReason {
-  DISK_READ_NOT_FOUND,
-  DISK_READ_EXPIRED,
-  DISK_READ_DELETED,
-  DISK_READ_ERROR,
-} DiskReadFailureReason;
-
-typedef struct AsyncReadFailure {
-  uint64_t user_data;
-  DiskReadFailureReason reason;
-} AsyncReadFailure;
-
-// Result of polling the async read pool
-typedef struct AsyncPollResult {
-  uint16_t ready_count;   // Number of successful reads in results buffer
-  uint16_t failed_count;  // Number of failed reads in failed_reads buffer
-  uint16_t pending_count; // Number of reads still in flight
-} AsyncPollResult;
-
-// Result structure containing both DMD and user data (for successful reads only)
-typedef struct AsyncReadResult {
-  RSDocumentMetadata *dmd;  // Pointer to allocated DMD (caller must free with DMD_Return)
-  uint64_t user_data;       // Generic user data passed to addAsyncRead (e.g., index, pointer, flags)
-} AsyncReadResult;
-
-typedef enum {
-  DISK_GC_RUN_OK = 0,
-  // Pending changes remain eligible for retry.
-  DISK_GC_RUN_RETRY_REQUIRED,
-} DiskGCRunResult;
-
-// Stats reported by a single GC attempt, including a retry outcome.
-//
-// Populated by `IndexDiskAPI::runGC`: the caller zero-initializes the struct
-// and the callee fills the fields it knows about.
-typedef struct DiskGCRunStats {
-  // Number of deleted-ID markers retired; zero when the attempt requires retry.
-  size_t num_cleaned_docs;
-  // Bytes freed by the compaction (storage layer's view). Signed because
-  // future compaction strategies (e.g. block splitting) may transiently
-  // allocate more than they free; matches the `InfoGCStats::totalCollectedBytes`
-  // convention.
-  ssize_t bytes_collected;
-  // Wall-clock duration of this compaction cycle, in milliseconds, measured by
-  // the disk implementation. Keeping it in this struct lets every per-cycle
-  // counter be populated in one place on the disk side.
-  size_t cycle_time_ms;
-} DiskGCRunStats;
-
-typedef struct SearchDiskResourceConfig {
-  size_t memoryLimitBytes;
-  size_t maxMemoryPercentage;
-  size_t minMemoryBudgetPercentage;
-  size_t wbmBudgetPerIndexMB;
-  int maxOpenFiles;
-} SearchDiskResourceConfig;
-
-/** A schema field borrowed by the index-open APIs. */
-typedef struct SearchDiskField {
-  t_fieldIndex fieldIndex;
-  FieldType types;
-  bool indexMissing;
-  /** Borrowed nonempty UTF-8 field name and vector parameters; VECTOR fields only. */
-  const char *fieldName;
-  size_t fieldNameLen;
-  const VecSimParams *vectorParams;
-} SearchDiskField;
-
 typedef struct BasicDiskAPI {
   /**
    * @brief Open the disk storage context
    * @param ctx Redis module context
-   * @param resourceConfig Resource limits. The shared cache capacity uses the maximum-memory
-   *        percentage. The shared WBM target is the per-index budget multiplied by the current
-   *        live logical-index count, bounded by the minimum WBM budget and maximum-memory cap.
+   * @param resourceConfig Resource limits. The maximum-memory percentage of the memory limit
+   *        is one budget: the shared cache capacity, to which the shared WBM charges the
+   *        write buffers.
    * @param logObfuscation true to enable obfuscation, false to disable
    * @param dropReadCache When true, hints the OS to evict pages after reading
    * @param useDirectReads When true, opens files with O_DIRECT to bypass the OS page cache
@@ -240,10 +52,12 @@ typedef struct BasicDiskAPI {
    * @param indexName Name of the index
    * @param obfuscatedName Obfuscated name of the index (for logging)
    * @param obfuscatedNameLen Length of the obfuscated name
+   * @param specId Index incarnation ID used to derive the storage path
    * @param type Document type
    * @param deleteBeforeOpen If true, delete any existing data before opening
    * @param flags The index's `IndexSpec::flags`. Selects which per-posting data TEXT
-   *              postings store (`Index_StoreTermOffsets`, `Index_StoreFieldFlags`).
+   *              postings store (`Index_StoreTermOffsets`, `Index_StoreFieldFlags`), and
+   *              whether term blocks keep score bounds (`Index_DiskScoreSkipping`).
    * @param fields Borrowed schema declarations, used to open CFs with their final options.
    * @param numFields Number of declarations in fields.
    * @param callbacks Callback table for applying compaction delta updates during GC.
@@ -261,8 +75,9 @@ typedef struct BasicDiskAPI {
    */
   RedisSearchDiskIndexSpec *(*openIndexSpec)(
       RedisModuleCtx *ctx, RedisSearchDisk *disk, const HiddenString *indexName,
-      const char *obfuscatedName, size_t obfuscatedNameLen, DocumentType type,
-      bool deleteBeforeOpen, IndexFlags flags, const SearchDiskField *fields, size_t numFields,
+      const char *obfuscatedName, size_t obfuscatedNameLen, uint64_t specId,
+      DocumentType type, bool deleteBeforeOpen, IndexFlags flags, const SearchDiskField *fields,
+      size_t numFields,
       const SearchDiskCompactionCallbacks *callbacks, void *private_data, QueryError *status);
   /**
    * @brief Close an index spec
@@ -338,14 +153,15 @@ typedef struct BasicDiskAPI {
    * Consumes `rdbState` unconditionally — the state is freed by this call
    * regardless of whether IndexSpec creation succeeds or fails. The caller
    * MUST null its pointer after this call, on both paths.
+   * The caller has restored the dictionaries for all disk TAG fields.
    *
    * @param disk Pointer to the disk context
    * @param indexName Name of the index
    * @param obfuscatedName Obfuscated name of the index (for logging)
    * @param obfuscatedNameLen Length of the obfuscated name
+   * @param specId Index incarnation ID used to derive the storage path
    * @param type Document type for this index
    * @param rdbState Temporary RDB state from loadRdbToTempObject (will be consumed)
-   * @param tagCountsRestored Complete C-owned TAG dictionaries are ready for compaction updates.
    * @param flags The index's `IndexSpec::flags`, as for openIndexSpec.
    * @param fields Borrowed schema declarations, used to open CFs with their final options.
    * @param numFields Number of declarations in fields.
@@ -357,10 +173,9 @@ typedef struct BasicDiskAPI {
    */
   RedisSearchDiskIndexSpec *(*openIndexSpecWithRdbState)(
       RedisModuleCtx *ctx, RedisSearchDisk *disk, const HiddenString *indexName,
-      const char *obfuscatedName, size_t obfuscatedNameLen, DocumentType type,
-      RedisSearchDiskRdbState *rdbState, bool tagCountsRestored, IndexFlags flags,
-      const SearchDiskField *fields, size_t numFields,
-      const SearchDiskCompactionCallbacks *callbacks, void *private_data);
+      const char *obfuscatedName, size_t obfuscatedNameLen, uint64_t specId,
+      DocumentType type, RedisSearchDiskRdbState *rdbState, IndexFlags flags,
+      const SearchDiskField *fields, size_t numFields, const SearchDiskCompactionCallbacks *callbacks, void *private_data);
 
   /**
    * @brief Free a temporary RDB state object.
@@ -377,14 +192,15 @@ typedef struct BasicDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param memoryLimitBytes Current bigredis-max-ram value in bytes
-   * @param logicalIndexCount Current logical disk-index count
-   * @return true if all derived capacities were applied
+   * @param maxMemoryPercentage Current search-disk-cache-limit-percentage value
+   * @return true if all derived capacities were applied. false if the values were rejected, in
+   *         which case no capacity changed.
    */
   bool (*updateMemoryLimit)(RedisSearchDisk *disk, size_t memoryLimitBytes,
-                            size_t logicalIndexCount);
+                            size_t maxMemoryPercentage);
 
   /**
-   * @brief Charge one index against the search-disk-max-open-files cap, requesting more
+   * @brief Charge one index against the open-files reservation, requesting more
    * of the process's RLIMIT_NOFILE headroom from Redis if the current grant is insufficient.
    *
    * Real admission check: used only for new-index creation, from SearchDisk_CanCreateIndex.
@@ -406,7 +222,7 @@ typedef struct BasicDiskAPI {
   /**
    * Reserve FD headroom for unopened RDB indexes in addition to live disk handles.
    * Does not charge an index or leave a pending create reservation. Successful opens
-   * account for their own caps; an aborted load leaves reusable headroom.
+   * charge the reservation themselves; an aborted load leaves reusable headroom.
    * Must run on the main thread before SST loading is committed.
    */
   bool (*reserveRestoreOpenFiles)(RedisSearchDisk *disk, size_t unopenedIndexCount);
@@ -525,13 +341,15 @@ typedef struct IndexDiskAPI {
    * @param docId Document ID to index
    * @param fieldMask Field mask indicating which fields are present in the document
    * @param freq Frequency of the term in the document
+   * @param docStats Statistics of the document being indexed
    * @param offsets Pointer to varint-encoded term offset data (can be NULL)
    * @param offsetsLen Length of the offsets data in bytes
    * @return true if the write was staged successfully, false if the input was rejected
    */
   bool (*indexTerm)(RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch,
                     const char *term, size_t termLen, t_docId docId, t_fieldMask fieldMask,
-                    uint32_t freq, const uint8_t *offsets, size_t offsetsLen);
+                    uint32_t freq, SearchDiskDocStats docStats, const uint8_t *offsets,
+                    size_t offsetsLen);
 
   /**
    * @brief Indexes multiple tag values for a document
@@ -560,30 +378,39 @@ typedef struct IndexDiskAPI {
   bool (*indexTags)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const char **values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex);
 
   /**
-   * @brief Stages a numeric value for a document on a write batch.
+   * @brief Stages every numeric value of a document's field on a write batch.
    *
-   * Routes the value to the tightest-upper-bound bucket in the field's in-memory
-   * ordered map and appends a single-entry Merge operand to `batch` at the
-   * corresponding key. The write is not durable until the batch is committed
-   * via `commitWriteBatch`.
+   * Called once per field: with one value for a single-value field, or with
+   * every value a multi-value JSON field yields. The values may come in any
+   * order and may repeat; a document matches a range if any of them falls in
+   * it, and repeated values count once. The writes are not durable until the
+   * batch is committed via `commitWriteBatch`.
    *
    * Creates a new column family the first time `fieldIndex` is indexed and
    * registers it with Redis BigModule via `ctx`, matching the tag-indexing
    * lifecycle — so dynamically-added CFs are visible to checkpoint/SST
    * replication without waiting for a reopen.
    *
-   * Called once per `(doc, value)` — the OSS bulk indexer loops over multi-value
-   * numeric fields.
+   * GEO fields stage their geohashes through this call too; `fieldType` tells
+   * the storage layer which of the two the field is, so it can keep their
+   * postings apart without consulting the schema.
+   *
+   * On `false` (a NaN value, more values than one entry can hold, or a
+   * `fieldType` other than NUMERIC or GEO), nothing from this call is staged,
+   * but earlier fields of the document may be; the caller is expected to
+   * surface the failure so the OSS indexing flow aborts the batch.
    *
    * @param ctx Redis module context for BigModule APIs (used to register new CFs)
    * @param index Pointer to the index
-   * @param batch Open write batch to append the write to (must have been returned by `createWriteBatch(index)`)
+   * @param batch Open write batch to append the writes to (must have been returned by `createWriteBatch(index)`)
+   * @param values The field's numeric values, or a GEO field's geohashes. May be NULL only when `numValues` is 0.
+   * @param numValues Number of values in the array; 0 stages nothing and returns true
    * @param docId Document ID to index
-   * @param value Numeric value to associate with the document
-   * @param fieldIndex Field index for the numeric field
-   * @return true if the write was staged successfully, false if the input was rejected
+   * @param fieldIndex Field index for the numeric or GEO field
+   * @param fieldType `INDEXFLD_T_NUMERIC` or `INDEXFLD_T_GEO`
+   * @return true if the writes were staged successfully, false if the input was rejected
    */
-  bool (*indexNumeric)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, t_docId docId, double value, t_fieldIndex fieldIndex);
+  bool (*indexNumerics)(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch, const double *values, size_t numValues, t_docId docId, t_fieldIndex fieldIndex, FieldType fieldType);
 
   /**
    * @brief Deletes a document by its doc ID directly, removing it from the doc table and marking its ID as deleted
@@ -639,14 +466,23 @@ typedef struct IndexDiskAPI {
    *
    * @param index Pointer to the index
    * @param tok Pointer to the token (contains tag string and length)
+   * @param yieldRequestIdx Index of the yield request of a `$as` clause, or -1 when it loads
+   *                        nothing.
+   * @param yieldTagTermValueIdx The reader's position among the readers that clause tries to open,
+   *                             when `yieldRequestIdx` is set. Then every hit must be a term
+   *                             record carrying a query term built from `tok` with this yield
+   *                             target (`NewQueryTermWithYieldTarget`, or
+   *                             `RSQueryTerm::new_bytes_with_yield_target`), so the pipeline reads
+   *                             the tag off the hit tree. Otherwise hits need not carry a term.
    * @param fieldIndex Field index for the tag field
    * @param weight Weight for the iterator (used in scoring)
+   * @param numDocs The tag's document count from the TAG trie, reported as the iterator's estimate
    * @param view Required per-query read view. Must have been returned by
    *                 `createQueryView(index)` and must remain valid until the returned iterator is freed.
    * @param status QueryError to populate with the cause when creation fails (may be NULL)
    * @return Pointer to the created iterator, or NULL if creation failed
    */
-  QueryIterator *(*newTagIterator)(RedisSearchDiskIndexSpec* index, const RSToken* tok, t_fieldIndex fieldIndex, double weight, RedisSearchDiskQueryView *view, QueryError* status);
+  QueryIterator *(*newTagIterator)(RedisSearchDiskIndexSpec* index, const RSToken* tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, RedisSearchDiskQueryView *view, QueryError* status);
 
   /**
    * @brief Open a per-query read view of this index.
@@ -831,6 +667,11 @@ typedef struct IndexDiskAPI {
    */
   QueryIterator *(*newMissingIterator)(RedisSearchDiskIndexSpec *index, t_fieldIndex fieldIndex,
                                        RedisSearchDiskQueryView *view, QueryError *status);
+
+  /** GC worker only. Reports whether a column family compacted by runGC has
+   * reached the backend's L0 file threshold.
+   */
+  bool (*gcL0Pressure)(RedisSearchDiskIndexSpec *index);
 } IndexDiskAPI;
 
 /** Disk index operations supporting slot migration. */
@@ -1148,53 +989,6 @@ typedef struct VectorDiskAPI {
                                   void *vecIndex, const VecSimParamsDisk *params);
 } VectorDiskAPI;
 
-/**
- * @brief Per-field disk metrics for a TEXT field.
- *
- * All text fields share the single `fulltext` column family, so per-field byte
- * usage cannot be read from a dedicated CF. Instead it is attributed from the
- * `field_mask` carried inside each posting: bytes are bucketed as `exclusive`
- * (posting belongs to a single field) or `shared` (posting belongs to two or
- * more fields, charged in full to every participating field). These counters
- * are maintained on the disk side (write/GC/RDB).
- *
- * Bytes are *logical* serialized posting bytes, not physical SST bytes, and are
- * eventually consistent: deletes are reflected once GC compacts the affected
- * postings, not at delete time.
- */
-typedef struct PerFieldTextDiskMetrics {
-  bool available;            // false for an unknown ftId or when counters are unavailable
-  uint64_t exclusive_bytes;  // logical posting bytes charged solely to this field
-  uint64_t shared_bytes;     // logical posting bytes for postings shared with other fields
-} PerFieldTextDiskMetrics;
-
-/**
- * @brief Per-field disk metrics for a TAG, NUMERIC, or VECTOR field.
- *
- * Each of these field types owns its own column family (`tag_<index>`,
- * `numeric_<index>`, `vector_<index>`), so per-field metrics are read directly
- * from that field's CF. No new counters are maintained for this type; the
- * values come from the storage layer's per-CF statistics on demand.
- */
-typedef struct PerFieldCfDiskMetrics {
-  bool available;              // false when the field has no CF or data is unavailable
-  uint64_t total_bytes;        // field's byte footprint: estimated live (uncompacted) size of its CF
-  uint64_t estimate_num_keys;  // estimated number of keys in the field's CF
-} PerFieldCfDiskMetrics;
-
-typedef struct TextResourceMetrics {
-  uint64_t memtable_bytes;
-  uint64_t storage_bytes;
-} TextResourceMetrics;
-
-/* Numeric cached values; reading these never collects native properties. */
-typedef struct CachedIndexMetrics {
-  uint64_t memory;
-  uint64_t disk_usage;
-  uint64_t blocks;
-  TextResourceMetrics text;
-} CachedIndexMetrics;
-
 typedef struct MetricsDiskAPI {
   /* Stop and join collection before index teardown; idempotent, main thread only. */
   void (*stopMetrics)(RedisSearchDisk *disk);
@@ -1278,9 +1072,10 @@ typedef struct MetricsDiskAPI {
    *
    * @param disk Pointer to the disk context
    * @param ctx Redis module info context
-   * @param textRamMetadataBytes Aggregate TEXT metadata RAM measured by the caller
+   * @param totals Non-null Search-owned totals, borrowed only for this call
    */
-  void (*outputInfoMetrics)(RedisSearchDisk *disk, RedisModuleInfoCtx *ctx, uint64_t textRamMetadataBytes);
+  void (*outputInfoMetrics)(RedisSearchDisk *disk, RedisModuleInfoCtx *ctx,
+                            const IndexInfoTotals *totals);
 
   /**
    * @brief Get per-field disk metrics for a TEXT field.
@@ -1301,13 +1096,12 @@ typedef struct MetricsDiskAPI {
                                                  t_fieldId ftId);
 
   /**
-   * @brief Get per-field disk metrics for a TAG or NUMERIC field.
+   * @brief Get per-field disk metrics for a TAG, NUMERIC, or GEO field.
    *
    * These field types each own their own column family (`tag_<index>`,
-   * `numeric_<index>`), named with the field's unique `fieldIndex`. The disk
+   * `numeric_<index>`, `geo_<index>`), named with the field's unique `fieldIndex`. The disk
    * side resolves the field's CF from `fieldIndex` and reads its per-CF
-   * statistics. VECTOR fields are keyed by name instead — use
-   * `getVectorFieldMetrics`.
+   * statistics.
    *
    * Data-only: performs no Redis reply formatting. Returns `{ .available =
    * false }` for an unknown index, an unsupported field type, or when no CF
@@ -1319,27 +1113,6 @@ typedef struct MetricsDiskAPI {
    */
   PerFieldCfDiskMetrics (*getCfFieldMetrics)(const RedisSearchDiskIndexSpec *index,
                                              t_fieldIndex fieldIndex);
-
-  /**
-   * @brief Get per-field disk metrics for a VECTOR field.
-   *
-   * A vector field's column family is named `vector_<fieldName>`, so — unlike
-   * TAG/NUMERIC fields — its CF is keyed by the field name, not the numeric
-   * field index. The name passed here must be the same raw field name used when
-   * the vector index storage was created/bound (`VecSimParamsDisk`'s disk
-   * context `indexName`).
-   *
-   * Data-only: performs no Redis reply formatting. Returns `{ .available =
-   * false }` for an unknown name or when no CF data is available, without
-   * crashing.
-   *
-   * @param index        Pointer to the index spec
-   * @param fieldName    Raw vector field name identifying the field's CF
-   * @param fieldNameLen Length of `fieldName` in bytes
-   * @return Per-field column-family metrics
-   */
-  PerFieldCfDiskMetrics (*getVectorFieldMetrics)(const RedisSearchDiskIndexSpec *index,
-                                                 const char *fieldName, size_t fieldNameLen);
 
   /**
    * @brief Debug: storage-engine level and block-cache stats for every column family of
@@ -1362,36 +1135,6 @@ typedef struct RedisSearchDiskAPI {
   MetricsDiskAPI metrics;
   SlotMigrationAPI slotMigration;
 } RedisSearchDiskAPI;
-
-// Forward declarations from vecsim_disk's global consistency lock. Declared
-// here to avoid pulling in the full vecsim header (which depends on C++
-// types); resolved at link time.
-extern void VecSimDisk_AcquireConsistencyLock(void);
-extern void VecSimDisk_ReleaseConsistencyLock(void);
-
-// ---------------------------------------------------------------------------
-// Fork × compaction debug coordinator (FT.DEBUG REPL_COMPACTION_COORDINATOR)
-//
-// Implemented on the Rust side in `redisearch_disk::compaction::debug`. Each
-// lifecycle site (compaction begin/completed, consistency_window_open; `int`
-// values matching `compaction::Site`) calls `reach` when it executes. A test can:
-//   - `ArmPause(site, true)`  park a site when it is next reached.
-//   - `SetWake(trigger, target)`  release `target` when `trigger` is reached
-//       (the cross-wake that lets a main-thread site unblock a parked
-//       background compaction; target -1 clears the link).
-//   - `Release(site)`  release a parked site out-of-band.
-//   - `Reached(site)`  read the arrival count.
-// A rendezvous whose two ends are this side and the disk layer uses a named
-// `_FT.DEBUG SYNC_POINT` instead - both sides can reach the same name directly.
-//   - `ResetCompactionController()`  clear all state and free waiters.
-// All entry points are no-ops if nothing is armed and are safe to call from
-// arbitrary threads.
-// ---------------------------------------------------------------------------
-extern void SearchDisk_DebugCoordinatorArmPause(int site, bool armed);
-extern void SearchDisk_DebugCoordinatorSetWake(int trigger, int target);
-extern void SearchDisk_DebugCoordinatorRelease(int site);
-extern unsigned int SearchDisk_DebugCoordinatorReached(int site);
-extern void SearchDisk_DebugResetCompactionController(void);
 
 #ifdef __cplusplus
 }
