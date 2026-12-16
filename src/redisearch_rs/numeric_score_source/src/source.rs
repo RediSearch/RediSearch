@@ -27,8 +27,8 @@ use rqe_iterators::{
 };
 use top_k::{BatchStrategy, ScoreSource};
 
+use crate::range_index::{FilteredTree, NumericRangeIndex};
 use crate::range_iterator::{NumericRangeIterator, NumericTreeRef};
-use crate::score_batch::NumericScoreBatch;
 
 /// Reports whether a doc id still resolves to a live result document — one that
 /// has not been deleted.
@@ -65,12 +65,10 @@ impl DocValidity for AllValid {
 /// `Optimizer mode` entry of an `FT.PROFILE` reply.
 ///
 /// The strategy is fixed by the plan before the source exists, so the source only
-/// reports it and never acts on it. Crosses the FFI boundary because no runtime
+/// reports it and never acts on it. The caller passes it in because no runtime
 /// state recovers it: a filtered range whose window never widens is
 /// [`PartialRange`](Self::PartialRange) despite having a child.
-#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cheadergen::config(prefix_with_name, rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum NumericOptimizerMode {
     /// One bounded slice of the value-ordered stream is expected to satisfy the
     /// limit, so no window expansion is anticipated.
@@ -157,8 +155,9 @@ pub struct NumericScoreSource<
     V: DocValidity = AllValid,
     E: ExpirationChecker = NoOpChecker,
     T: TimeoutContext = NoTimeoutChecker,
+    R: NumericRangeIndex<'index> = FilteredTree<'index>,
 > {
-    scan: NumericScan<'index>,
+    scan: NumericScan<'index, R>,
     /// Drops deleted documents before they can occupy a top-k slot.
     validity: V,
     /// Checks sort-field TTL before heap insertion.
@@ -170,9 +169,9 @@ pub struct NumericScoreSource<
 
 /// Scan state is independent of the query's validity, expiration and timeout
 /// policies, so replacing a policy transfers this state unchanged.
-struct NumericScan<'index> {
+struct NumericScan<'index, R: NumericRangeIndex<'index>> {
     /// Value-ordered range stream over the numeric index.
-    ranges: NumericRangeIterator<'index>,
+    ranges: NumericRangeIterator<'index, R>,
     /// The window the source started on, restored by [`rewind`](ScoreSource::rewind).
     initial_window: RangeWindow,
     /// Number of value-ordered ranges read per batch. Always `>= 1`.
@@ -200,7 +199,7 @@ impl<'index> NumericScoreSource<'index> {
     /// retries; [`narrow_window_to_top_k`](Self::narrow_window_to_top_k) bounds it
     /// to `k` and arms the retry.
     pub fn unfiltered(tree: impl Into<NumericTreeRef<'index>>, filter: NumericFilter) -> Self {
-        Self::filtered(tree, filter, RangeWindow::UNBOUNDED, 0)
+        Self::unfiltered_over(FilteredTree::new(tree, filter))
     }
 
     /// Build a filtered source with the expand-and-retry path enabled.
@@ -214,7 +213,23 @@ impl<'index> NumericScoreSource<'index> {
         window: RangeWindow,
         num_docs: usize,
     ) -> Self {
-        let mut ranges = NumericRangeIterator::new(tree, &filter, window);
+        Self::filtered_over(FilteredTree::new(tree, filter), window, num_docs)
+    }
+}
+
+impl<'index, R: NumericRangeIndex<'index>>
+    NumericScoreSource<'index, AllValid, NoOpChecker, NoTimeoutChecker, R>
+{
+    /// [`unfiltered`](NumericScoreSource::unfiltered) over any
+    /// [`NumericRangeIndex`].
+    pub fn unfiltered_over(index: R) -> Self {
+        Self::filtered_over(index, RangeWindow::UNBOUNDED, 0)
+    }
+
+    /// [`filtered`](NumericScoreSource::filtered) over any
+    /// [`NumericRangeIndex`].
+    pub fn filtered_over(index: R, window: RangeWindow, num_docs: usize) -> Self {
+        let mut ranges = NumericRangeIterator::new(index, window);
         let num_estimated = ranges.total_docs_estimate();
         Self {
             scan: NumericScan {
@@ -234,8 +249,8 @@ impl<'index> NumericScoreSource<'index> {
     }
 }
 
-impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext>
-    NumericScoreSource<'index, V, E, T>
+impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: NumericRangeIndex<'index>>
+    NumericScoreSource<'index, V, E, T, R>
 {
     /// Attach a document-validity oracle, dropping records for doc ids it reports
     /// invalid (deleted) from every batch. This is the
@@ -245,7 +260,7 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext>
     pub fn with_validity<V2: DocValidity>(
         self,
         validity: V2,
-    ) -> NumericScoreSource<'index, V2, E, T> {
+    ) -> NumericScoreSource<'index, V2, E, T, R> {
         NumericScoreSource {
             validity,
             expiration: self.expiration,
@@ -262,7 +277,7 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext>
     pub fn with_expiration<E2: ExpirationChecker>(
         self,
         expiration: E2,
-    ) -> NumericScoreSource<'index, V, E2, T> {
+    ) -> NumericScoreSource<'index, V, E2, T, R> {
         NumericScoreSource {
             expiration,
             validity: self.validity,
@@ -277,7 +292,7 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext>
     pub fn with_timeout<T2: TimeoutContext>(
         self,
         timeout: T2,
-    ) -> NumericScoreSource<'index, V, E, T2> {
+    ) -> NumericScoreSource<'index, V, E, T2, R> {
         NumericScoreSource {
             timeout,
             validity: self.validity,
@@ -329,7 +344,7 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext>
     }
 }
 
-impl NumericScan<'_> {
+impl<'index, R: NumericRangeIndex<'index>> NumericScan<'index, R> {
     /// Hit ratio of the window just consumed: results collected from it over
     /// its non-zero `limit`.
     fn success_ratio(&self, heap_count: usize, limit: usize) -> f64 {
@@ -386,13 +401,13 @@ impl NumericScan<'_> {
     }
 }
 
-impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext> ScoreSource
-    for NumericScoreSource<'index, V, E, T>
+impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext, R: NumericRangeIndex<'index>>
+    ScoreSource for NumericScoreSource<'index, V, E, T, R>
 {
-    type Batch = NumericScoreBatch<'index>;
+    type Batch = R::Batch;
 
     fn next_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
-        Ok(self.scan.ranges.next_n(self.scan.range_batch_size))
+        self.scan.ranges.next_n(self.scan.range_batch_size)
     }
 
     fn all_results_unfiltered_batch(&mut self) -> Result<Option<Self::Batch>, RQEIteratorError> {
@@ -480,14 +495,14 @@ impl<'index, V: DocValidity, E: ExpirationChecker, T: TimeoutContext> ScoreSourc
         self.timeout.check_timeout()
     }
 
-    fn attach_score_metric<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
+    fn attach_yielded_score<'r>(&self, _result: &mut RSIndexResult<'r>, _score: f64)
     where
         Self: 'r,
     {
         // Unused: the numeric field value is the ordering key and is carried by
         // the source-built result ([`yields_child_record`] is `false`), so the
         // iterator never takes the child-record yield path that would call this.
-        // TODO: Production metric-key wiring is tracked by MOD-14946.
+        // TODO: Production yield-key wiring is tracked by MOD-14946.
     }
 
     fn yields_child_record(&self) -> bool {

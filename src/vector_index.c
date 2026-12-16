@@ -141,15 +141,17 @@ VecSimIndex *openVectorIndex(RedisModuleCtx *ctx, FieldSpec *fieldSpec, bool cre
   if (!fieldSpec->vectorOpts.vecSimIndex && create_if_missing) {
     if (fieldSpec->vectorOpts.diskCtx.storage) {
       VecSimParams diskIndexParams = fieldSpec->vectorOpts.vecSimParams;
-      TieredIndexParams *tieredParams = &diskIndexParams.algoParams.tieredParams;
-      // FieldSpec keeps RAM-shaped tiered parameters for persistence; the disk member differs.
-      size_t trainingThreshold =
-          tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize;
-      tieredParams->specificParams.tieredHnswDiskParams.QuantNormalizationSetSize =
-          tieredParams->primaryIndexParams->algoParams.hnswParams.quantType == VecSimQuant_SQ8
-              ? trainingThreshold
-              : 0;
-      // Disk path - create disk-based HNSW index
+      if (diskIndexParams.algo == VecSimAlgo_TIERED) {
+        TieredIndexParams *tieredParams = &diskIndexParams.algoParams.tieredParams;
+        // FieldSpec keeps RAM-shaped tiered parameters for persistence; the disk member differs.
+        size_t trainingThreshold =
+            tieredParams->specificParams.tieredHnswParams.QuantNormalizationSetSize;
+        const VecSimQuantType quantType =
+            tieredParams->primaryIndexParams->algoParams.hnswParams.quantType;
+        tieredParams->specificParams.tieredHnswDiskParams.QuantNormalizationSetSize =
+            quantType == VecSimQuant_SQ8 || quantType == VecSimQuant_SQ4 ? trainingThreshold : 0;
+      }
+      // Disk path - create a disk-based FLAT or HNSW index
       VecSimParamsDisk diskParams = {
           .indexParams = &diskIndexParams,
           .diskContext = &fieldSpec->vectorOpts.diskCtx,
@@ -162,35 +164,6 @@ VecSimIndex *openVectorIndex(RedisModuleCtx *ctx, FieldSpec *fieldSpec, bool cre
     }
   }
   return fieldSpec->vectorOpts.vecSimIndex;
-}
-
-static bool VectorQuery_HasParam(const VectorQuery *vq, const char *param_name, size_t param_name_len) {
-  for (size_t i = 0; i < array_len(vq->params.params); ++i) {
-    const VecSimRawParam *param = &vq->params.params[i];
-    if (param->nameLen == param_name_len && !strcasecmp(param->name, param_name)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-static int VectorQuery_ValidateDiskHybridPolicy(const QueryEvalCtx *q, const VectorQuery *vq,
-                                                const QueryIterator *child_it) {
-  if (!SearchDisk_IsEnabledForValidation() || vq->type != VECSIM_QT_KNN || child_it == NULL) {
-    return REDISMODULE_OK;
-  }
-
-  if (!VectorQuery_HasParam(vq, VECSIM_HYBRID_POLICY, sizeof(VECSIM_HYBRID_POLICY) - 1)) {
-    const char *policy = q->reqFlags & QEXEC_F_IS_HYBRID_VECTOR_AGGREGATE_SUBQUERY
-                             ? "FILTER ... POLICY"
-                             : "HYBRID_POLICY";
-    QueryError_SetWithoutUserDataFmt(
-        q->status, QUERY_ERROR_CODE_INVAL,
-        "Redis Flex pre-filtered vector queries currently require explicit %s", policy);
-    return REDISMODULE_ERR;
-  }
-
-  return REDISMODULE_OK;
 }
 
 bool VectorIndex_GetBlobSize(size_t dim, VecSimType type, size_t *size, QueryError *status) {
@@ -239,9 +212,6 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
             " (%zu) does not match index's expected size (%zu).", vq->knn.vecLen, blobSize);
         return NULL;
       }
-      if (VectorQuery_ValidateDiskHybridPolicy(q, vq, child_it) != REDISMODULE_OK) {
-        return NULL;
-      }
       VecsimQueryType queryType = child_it != NULL ? QUERY_TYPE_HYBRID : QUERY_TYPE_KNN;
       if (VecSim_ResolveQueryParams(vecsim, vq->params.params, array_len(vq->params.params),
                                     &qParams, queryType, q->status) != VecSim_OK)  {
@@ -250,6 +220,7 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
       // On disk (Flex) HNSW, query-time RERANK is an override only. When the query omits
       // it, fall back to the index's create-time RERANK default
       if (fieldSpec->vectorOpts.diskCtx.indexName != NULL &&
+          fieldSpec->vectorOpts.vecSimParams.algo == VecSimAlgo_TIERED &&
           qParams.hnswDiskRuntimeParams.shouldRerank == VecSimBool_UNSET) {
         qParams.hnswDiskRuntimeParams.shouldRerank =
             fieldSpec->vectorOpts.diskCtx.rerank ? VecSimBool_TRUE : VecSimBool_FALSE;
@@ -260,6 +231,7 @@ QueryIterator *NewVectorIterator(QueryEvalCtx *q, VectorQuery *vq, QueryIterator
         return NULL;
       }
       RS_ASSERT(q->sctx->limits);
+      // PARAM_VEC borrows the executing AREQ's held argv, released after the iterator tree.
       return NewVectorTopKIterator(vecsim, vq->knn.vector, blobSize, &qParams, vq->knn.k,
                                    q->opts->flags & Search_CanSkipRichResults, child_it,
                                    q->sctx->limits, q->sctx, &filterCtx);
@@ -436,6 +408,12 @@ const char *VecSimHnswCompression_ToString(VecSimQuantType quantType) {
       return VECSIM_NO_COMPRESSION;
     case VecSimQuant_SQ8:
       return VECSIM_SQ8;
+    case VecSimQuant_SQ4:
+      return VECSIM_SQ4;
+    case VecSimQuant_TQ2:
+      return VECSIM_TQ2;
+    case VecSimQuant_TQ3:
+      return VECSIM_TQ3;
   }
   return NULL;
 }
@@ -458,10 +436,10 @@ const char *VecSimSvsCompression_ToString(VecSimSvsQuantBits quantBits) {
     case VecSimSvsQuant_4x8: return VECSIM_LVQ_4X8;
     case VecSimSvsQuant_4x8_LeanVec: return VECSIM_LEANVEC_4X8;
     case VecSimSvsQuant_8x8_LeanVec: return VECSIM_LEANVEC_8X8;
+    case VecSimSvsQuant_Scalar: return VECSIM_LVQ_SCALAR;
     default:;
   }
-  return NULL;
-
+  return "UNKNOWN";
 }
 
 const char *VecSimSearchHistory_ToString(VecSimOptionMode option) {
@@ -549,9 +527,35 @@ static bool VecSimHnswQuantParams_AreValid(const HNSWParams *params, size_t trai
   if (params->quantType == VecSimQuant_NONE) {
     return trainingThreshold == 0;
   }
-  return params->quantType == VecSimQuant_SQ8 && isSupportedHnswQuantDataType(params->type) &&
-         params->dim > 0 && isSupportedHnswQuantMetric(params->metric) &&
-         trainingThreshold <= HNSW_QUANT_MAX_TRAINING_THRESHOLD;
+  if (params->dim == 0 || trainingThreshold > HNSW_QUANT_MAX_TRAINING_THRESHOLD) {
+    return false;
+  }
+  if (params->quantType == VecSimQuant_TQ2 || params->quantType == VecSimQuant_TQ3) {
+    return !SearchDisk_IsEnabledForValidation() && params->type == VecSimType_FLOAT32 &&
+           (params->metric == VecSimMetric_IP || params->metric == VecSimMetric_Cosine) &&
+           params->dim % HNSW_TQ_DIM_MULTIPLE == 0;
+  }
+  const bool supportedType = params->quantType == VecSimQuant_SQ4
+                                 ? params->type == VecSimType_FLOAT32
+                                 : params->quantType == VecSimQuant_SQ8 &&
+                                       isSupportedHnswQuantDataType(params->type);
+  return supportedType && isSupportedHnswQuantMetric(params->metric);
+}
+
+// Takes the wire value so a value wider than the enum cannot narrow into a valid one.
+static bool isValidSvsQuantBits(uint64_t quantBits) {
+  switch (quantBits) {
+    case VecSimSvsQuant_NONE:
+    case VecSimSvsQuant_Scalar:
+    case VecSimSvsQuant_4:
+    case VecSimSvsQuant_8:
+    case VecSimSvsQuant_4x4:
+    case VecSimSvsQuant_4x8:
+    case VecSimSvsQuant_4x8_LeanVec:
+    case VecSimSvsQuant_8x8_LeanVec:
+      return true;
+  }
+  return false;
 }
 
 static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, StrongRef sp_ref,
@@ -592,7 +596,9 @@ static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, 
       if (hasHnswQuantParams) {
         uint64_t quantType = LoadUnsigned_IOError(rdb, goto fail);
         uint64_t trainingThreshold = LoadUnsigned_IOError(rdb, goto fail);
-        if ((quantType != VecSimQuant_NONE && quantType != VecSimQuant_SQ8) ||
+        if ((quantType != VecSimQuant_NONE && quantType != VecSimQuant_SQ8 &&
+             quantType != VecSimQuant_SQ4 && quantType != VecSimQuant_TQ2 &&
+             quantType != VecSimQuant_TQ3) ||
             trainingThreshold > HNSW_QUANT_MAX_TRAINING_THRESHOLD) {
           goto invalidQuantParams;
         }
@@ -611,12 +617,29 @@ static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, 
       primaryParams->algoParams.svsParams.dim = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.metric = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.multi = LoadUnsigned_IOError(rdb, goto fail);
-      primaryParams->algoParams.svsParams.quantBits = LoadUnsigned_IOError(rdb, goto fail);
+      uint64_t quantBits = LoadUnsigned_IOError(rdb, goto fail);
+      if (!isValidSvsQuantBits(quantBits)) {
+        RedisModule_LogIOError(rdb, REDISMODULE_LOGLEVEL_WARNING,
+                               "ERROR: loading vector index failed! Invalid SVS compression");
+        goto fail;
+      }
+      primaryParams->algoParams.svsParams.quantBits = quantBits;
       primaryParams->algoParams.svsParams.graph_max_degree = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.construction_window_size = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.leanvec_dim = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.search_window_size = LoadUnsigned_IOError(rdb, goto fail);
       primaryParams->algoParams.svsParams.epsilon = LoadDouble_IOError(rdb, goto fail);
+      SVSParams *svsParams = &primaryParams->algoParams.svsParams;
+      // Specs saved before FT.CREATE bounded REDUCE can exceed DIM. Rejecting them would fail
+      // the whole RDB load, although builds without Intel SVS ignore REDUCE and serve them fine.
+      if (VecSim_IsLeanVecCompressionType(svsParams->quantBits) &&
+          svsParams->leanvec_dim > svsParams->dim) {
+        RedisModule_Log(RSDummyContext, REDISMODULE_LOGLEVEL_WARNING,
+                        "vector index '%s' - REDUCE %zu is greater than DIM %zu, using DIM",
+                        RSGlobalConfig.hideUserDataFromLog ? "***" : field_name,
+                        svsParams->leanvec_dim, svsParams->dim);
+        svsParams->leanvec_dim = svsParams->dim;
+      }
     } else {
       goto fail; // Unsupported primary algorithm for tiered index
     }
@@ -639,7 +662,7 @@ static int VecSim_RdbLoad_v4_v5(RedisModuleIO *rdb, VecSimParams *vecsimParams, 
 
 invalidQuantParams:
   RedisModule_LogIOError(rdb, REDISMODULE_LOGLEVEL_WARNING,
-                         "ERROR: loading vector index failed! Invalid HNSW SQ8 parameters");
+                         "ERROR: loading vector index failed! Invalid HNSW quantization parameters");
 fail:
   return REDISMODULE_ERR;
 }

@@ -19,22 +19,14 @@ test('a location resolves to its line, whether named by line, range or symbol', 
   const source =
     'use x;\n\n/// Frees.\npub extern "C" fn Free(f: *mut u8) {}\nint New(double lon) {\n';
   await writeFile(join(root, 'src/geo.rs'), source);
-  const resolved = await Promise.all(
-    [
-      'src/geo.rs:4',
-      'src/geo.rs:4-6',
-      'src/geo.rs:Free',
-      'src/geo.rs:geo::New',
-      'src/geo.rs:Gone',
-    ].map((location) => resolveLocation(root, location)),
-  );
-  assert.deepEqual(resolved, [
-    'src/geo.rs:4',
-    'src/geo.rs:4',
-    'src/geo.rs:4',
-    'src/geo.rs:5',
-    'src/geo.rs:Gone',
-  ]);
+  for (const [location, expected] of [
+    ['src/geo.rs:4', 'src/geo.rs:4'],
+    ['src/geo.rs:4-6', 'src/geo.rs:4'],
+    ['src/geo.rs:Free', 'src/geo.rs:4'],
+    ['src/geo.rs:geo::New', 'src/geo.rs:5'],
+    ['src/geo.rs:Gone', 'src/geo.rs:Gone'],
+  ])
+    assert.equal(await resolveLocation(root, location), expected);
 });
 
 test('a malformed reference is reported, not thrown', async () => {

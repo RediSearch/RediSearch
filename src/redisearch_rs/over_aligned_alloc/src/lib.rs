@@ -97,7 +97,9 @@ impl<A> OverAligned<A> {
         if cfg!(debug_assertions) && !base.addr().is_multiple_of(MAX_INNER_ALIGN) {
             invariant_violated();
         }
-        let aligned = (base.addr() + HEADER_SIZE).next_multiple_of(layout.align());
+        // Box may narrow the returned pointer's provenance to its payload. Expose
+        // the backing allocation so deallocation can still reach its header.
+        let aligned = (base.expose_provenance() + HEADER_SIZE).next_multiple_of(layout.align());
         let offset = aligned - base.addr();
         if cfg!(debug_assertions) && !(HEADER_SIZE..=layout.align()).contains(&offset) {
             invariant_violated();
@@ -105,8 +107,7 @@ impl<A> OverAligned<A> {
         // SAFETY: `offset <= layout.align()`, so the pointer stays inside the
         // inner block, per the bound above.
         let block = unsafe { base.add(offset) };
-        // SAFETY: `block` is the over-aligned block being placed.
-        let header = unsafe { Self::header(block) };
+        let header = Self::header(block);
         // SAFETY: the header slot lies in `[base, block)` because
         // `offset >= HEADER_SIZE`, and it is pointer-aligned because `block` is
         // aligned to `layout.align() > MAX_INNER_ALIGN >= HEADER_SIZE`.
@@ -115,14 +116,11 @@ impl<A> OverAligned<A> {
     }
 
     /// The slot holding the inner block's address for the over-aligned `block`.
-    ///
-    /// # Safety
-    ///
-    /// `block` must have been returned by [`Self::place`].
-    const unsafe fn header(block: *mut u8) -> *mut *mut u8 {
-        // SAFETY: `place` reserved at least HEADER_SIZE bytes below `block`
-        // within the same inner allocation.
-        unsafe { block.cast::<*mut u8>().sub(1) }
+    fn header(block: *mut u8) -> *mut *mut u8 {
+        // Use the backing allocation's exposed provenance rather than the
+        // payload-only provenance that Box may pass to dealloc. Also expose the
+        // payload's current provenance so freeing the whole block preserves it.
+        ptr::with_exposed_provenance_mut(block.expose_provenance() - HEADER_SIZE)
     }
 }
 
@@ -175,11 +173,12 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for OverAligned<A> {
         let Some(padded) = Self::padded_layout(layout) else {
             invariant_violated();
         };
-        // SAFETY: `block` was returned by `alloc` for this over-aligned `layout`,
-        // so it was produced by `place`.
-        let header = unsafe { Self::header(block) };
+        let header = Self::header(block);
         // SAFETY: `place` stored the inner block's address in this slot.
         let base = unsafe { header.read() };
+        // Recover the provenance exposed for both the header and the payload;
+        // the original base pointer may predate Box's unique payload borrow.
+        let base = ptr::with_exposed_provenance_mut(base.addr());
         // SAFETY: `base` was allocated by the inner allocator with `padded`.
         unsafe { self.0.dealloc(base, padded) }
     }

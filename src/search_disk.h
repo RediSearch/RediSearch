@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include "search_disk_api.h"
+#include "search_disk_types.h"
 #include "spec.h"
 #include "document.h"
 #include "iterators/iterator_api.h"
@@ -72,11 +72,12 @@ void SearchDisk_UpdateLogObfuscation();
 // Basic API wrappers
 
 /**
- * @brief Return whether one more disk index fits the configured write-buffer budget and the
- * search-disk-max-open-files cap.
+ * @brief Return whether one more disk index fits the write-buffer budget and the open-files
+ * reservation.
  *
- * Applies only to new index creation. On success, charges the FD cap immediately; call
- * SearchDisk_ReleaseCreateFailure if the index does not end up opening.
+ * Applies only to new index creation. On success, charges the index against the open-files
+ * reservation immediately; call SearchDisk_ReleaseCreateFailure if the index does not end up
+ * opening.
  *
  * @param status Receives the reason creation was rejected.
  */
@@ -138,9 +139,18 @@ void SearchDisk_CloseIndexOnMainThread(RedisModuleCtx *ctx, IndexSpec *spec);
 /**
  * @brief Close an index, **Important** must be called once and only once for every index
  *
+ * Safe to call from any thread, including after the disk context was closed at shutdown: the last
+ * reference of a dropped index can be released by a worker that outlives it. In that case the index
+ * is not closed and, if it was marked for deletion, its files are not destroyed. The leftover is
+ * reclaimed by the startup cleanup of the storage (or, after a hot restart, as an unclaimed
+ * database), not by this call.
+ *
  * @param index Pointer to the index to close
+ * @return true if the index was closed; false if the disk context was already closed, in which
+ *         case the index handle is leaked and everything it may reference, such as the owning
+ *         IndexSpec, must stay allocated
  */
-void SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index);
+bool SearchDisk_CloseIndex(RedisSearchDiskIndexSpec *index);
 
 /**
  * @brief Save the disk-related data of the index to the rdb file
@@ -247,13 +257,15 @@ uint64_t SearchDisk_AsyncLoader_GetAsyncWaitTime(ResultProcessor *rp);
  * @param docId Document ID to index
  * @param fieldMask Field mask indicating which fields are present
  * @param freq Frequency of the term in the document
+ * @param docStats Statistics of the document being indexed
  * @param offsets Pointer to varint-encoded term offset data (can be NULL)
  * @param offsetsLen Length of the offsets data in bytes
  * @return true if successful, false otherwise
  */
 bool SearchDisk_IndexTerm(RedisSearchDiskIndexSpec *index, SearchDiskWriteBatchHandle *batch,
                           const char *term, size_t termLen, t_docId docId, t_fieldMask fieldMask,
-                          uint32_t freq, const uint8_t *offsets, size_t offsetsLen);
+                          uint32_t freq, SearchDiskDocStats docStats, const uint8_t *offsets,
+                          size_t offsetsLen);
 
 /**
  * @brief Index multiple tag values for a document
@@ -281,27 +293,16 @@ QueryIterator *SearchDisk_NewMissingIterator(RedisSearchDiskIndexSpec *index,
                                              QueryError *status);
 
 /**
- * @brief Stage a numeric value for a document on a write batch.
+ * @brief Stage every numeric value of a document's field on a write batch.
  *
- * Called once per `(doc, value)`. Multi-value numeric fields loop in the
- * OSS bulk indexer. The write is not durable until `batch` is committed via
- * `SearchDisk_CommitWriteBatch`.
- *
- * The CF is created and registered with Redis BigModule via `ctx` on the
- * first call per field, mirroring `SearchDisk_IndexTags`.
- *
- * @param ctx Redis module context for BigModule APIs (used to register new CFs)
- * @param index Pointer to the index
- * @param batch Open write batch the numeric write is staged into
- * @param docId Document ID to index
- * @param value Numeric value to associate with the document
- * @param fieldIndex Field index for the numeric or GEO field
- * @param fieldType `INDEXFLD_T_NUMERIC` or `INDEXFLD_T_GEO`; see `IndexDiskAPI.indexNumeric`
- * @return true if successful, false otherwise
+ * The contract, including what a `false` return leaves staged, is
+ * `IndexDiskAPI.indexNumerics`. The writes are not durable until `batch` is
+ * committed via `SearchDisk_CommitWriteBatch`.
  */
-bool SearchDisk_IndexNumeric(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
-                             SearchDiskWriteBatchHandle *batch, t_docId docId, double value,
-                             t_fieldIndex fieldIndex, FieldType fieldType);
+bool SearchDisk_IndexNumerics(RedisModuleCtx *ctx, RedisSearchDiskIndexSpec *index,
+                              SearchDiskWriteBatchHandle *batch, const double *values,
+                              size_t numValues, t_docId docId, t_fieldIndex fieldIndex,
+                              FieldType fieldType);
 
 /**
  * @brief Open a new write batch bound to the given disk index.
@@ -379,7 +380,7 @@ bool SearchDisk_GetDocumentLength(RedisSearchDiskIndexSpec *handle, t_docId docI
  * work resumes.
  *
  * On return, `stats` is populated with per-cycle counters
- * (see `DiskGCRunStats` in `search_disk_api.h`). Caller MUST zero-initialize
+ * (see `DiskGCRunStats` in `search_disk_types.h`). Caller MUST zero-initialize
  * `stats` before the call. See `DiskGCRunResult` for recoverable failure handling.
  *
  * @param index Pointer to the disk index
@@ -387,6 +388,9 @@ bool SearchDisk_GetDocumentLength(RedisSearchDiskIndexSpec *handle, t_docId docI
  *              (MUST NOT be NULL; RS_ASSERT)
  */
 DiskGCRunResult SearchDisk_RunGC(RedisSearchDiskIndexSpec *index, DiskGCRunStats *stats);
+
+/** See IndexDiskAPI.gcL0Pressure. */
+bool SearchDisk_GCL0Pressure(RedisSearchDiskIndexSpec *index);
 
 /**
  * @brief Create an IndexIterator for a term in the inverted index
@@ -424,12 +428,14 @@ QueryIterator* SearchDisk_NewTermIterator(RedisSearchDiskIndexSpec *index, const
  * @param sctx Search context whose `diskQueryView` field carries the query's read view. The
  *             `diskQueryView` field is required to be non-NULL.
  * @param tok Pointer to the token (contains tag value string)
+ * @param yieldRequestIdx, yieldTagTermValueIdx Yield target of a `$as` clause's reader, or -1
+ *        and 0 (see `IndexDiskAPI.newTagIterator` for what the iterator must do with it)
  * @param fieldIndex Field index for the tag field
  * @param weight Weight for the term (used in scoring)
  * @param status QueryError to populate with the cause when creation fails (may be NULL)
  * @return Pointer to the IndexIterator, or NULL on error
  */
-QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, t_fieldIndex fieldIndex, double weight, QueryError *status);
+QueryIterator* SearchDisk_NewTagIterator(RedisSearchDiskIndexSpec *index, const RedisSearchCtx *sctx, const RSToken *tok, int yieldRequestIdx, int yieldTagTermValueIdx, t_fieldIndex fieldIndex, double weight, size_t numDocs, QueryError *status);
 
 /**
  * @brief Open a per-query read view of this index.
@@ -638,6 +644,16 @@ void SearchDisk_FreeAsyncReadPool(RedisSearchDiskAsyncReadPool pool);
 bool SearchDisk_IsAsyncIOSupported();
 
 /**
+ * @brief Reads the backend's async I/O support into the copy SearchDisk_IsAsyncIOSupported returns.
+ *
+ * Done once when the disk context opens (SearchDisk_Initialize), since the backend fixes the
+ * answer then, and workers must not pass the context to the backend while shutdown may free it.
+ * Tests that install their own context and backend call it after doing so, and again after
+ * removing them.
+ */
+void SearchDisk_CacheAsyncIOSupport();
+
+/**
  * @brief Enable or disable async I/O globally
  *
  * This allows runtime control of async I/O behavior for testing and debugging.
@@ -683,8 +699,8 @@ bool SearchDisk_IsEnabledForValidation();
  * @brief Check if a disk JSON index supports multi-value fields of the given type:
  * dynamic JSONPaths and JSON arrays at a single path.
  *
- * VECTOR must stay false here: an array at a single path is a vector's blob,
- * and multi-value vectors need their own disk support.
+ * For VECTOR, an array at a single path is one vector; a dynamic path supplies
+ * multiple vectors.
  *
  * @param types The field's type
  * @return true if multi-value is supported for the type, false otherwise
@@ -867,7 +883,7 @@ uint64_t SearchDisk_GetInvertedIndexTotalBlocks(RedisSearchDiskIndexSpec* index)
  *
  * @param ctx Redis module info context
  */
-void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx* ctx, uint64_t textRamMetadataBytes);
+void SearchDisk_OutputInfoMetrics(RedisModuleInfoCtx *ctx, const IndexInfoTotals *totals);
 
 /**
  * @brief Get per-field disk metrics for a TEXT field.
@@ -892,8 +908,7 @@ PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskInde
  * @brief Get per-field disk metrics for a TAG or NUMERIC field.
  *
  * These field types each own a dedicated column family named with the field's
- * unique `fieldIndex`; the metrics are read from that CF. VECTOR fields are
- * keyed by name instead — use `SearchDisk_GetVectorFieldMetrics`.
+ * unique `fieldIndex`; the metrics are read from that CF.
  *
  * Requires initialized SearchDisk and non-null index (RS_ASSERT); the disk API
  * is always present for a disk-backed index. The returned struct's `available`
@@ -906,26 +921,6 @@ PerFieldTextDiskMetrics SearchDisk_GetTextFieldMetrics(const RedisSearchDiskInde
  */
 PerFieldCfDiskMetrics SearchDisk_GetCfFieldMetrics(const RedisSearchDiskIndexSpec* index,
                                                    t_fieldIndex fieldIndex);
-
-/**
- * @brief Get per-field disk metrics for a VECTOR field.
- *
- * A vector field's column family is named `vector_<fieldName>`, so its CF is
- * keyed by the field name rather than the numeric field index. Pass the same
- * raw field name used to create/bind the vector index storage.
- *
- * Requires initialized SearchDisk and non-null index (RS_ASSERT); the disk API
- * is always present for a disk-backed index. The returned struct's `available`
- * flag is a data-level signal: false for an unknown name or when no CF data
- * exists.
- *
- * @param index        Pointer to the disk index spec
- * @param fieldName    Raw vector field name identifying the field's column family
- * @param fieldNameLen Length of `fieldName` in bytes
- * @return Per-field column-family metrics; `available` is false when no data exists
- */
-PerFieldCfDiskMetrics SearchDisk_GetVectorFieldMetrics(const RedisSearchDiskIndexSpec* index,
-                                                       const char* fieldName, size_t fieldNameLen);
 
 /**
  * @brief Get the total disk usage for a disk index
@@ -1025,10 +1020,25 @@ void SearchDisk_CloseConsistencyWindow(IndexSpec *sp, bool reopenNumericGate);
  */
 void SearchDisk_UpdateMemoryLimit(size_t memoryLimitBytes);
 
+/**
+ * @brief Update the Search disk resource limits to the current search-disk-cache-limit-percentage.
+ *
+ * Call only when SearchDisk_IsInitialized().
+ *
+ * @param reason Set to a static string that gives the reason, when the result is false
+ * @return false if the registered disk indexes do not fit the new maximum memory, or if the disk
+ *         backend rejected the value. The limits are then unchanged.
+ */
+bool SearchDisk_UpdateCacheLimitPercentage(const char **reason);
+
+// VecSimDisk's global consistency lock. Declared here to avoid pulling in the full
+// vecsim header (which depends on C++ types); resolved at link time.
+extern void VecSimDisk_AcquireConsistencyLock(void);
+extern void VecSimDisk_ReleaseConsistencyLock(void);
+
 // ---------------------------------------------------------------------------
 // Fork × compaction debug coordinator (FT.DEBUG REPL_COMPACTION_COORDINATOR)
-// Declared via search_disk_api.h; redeclared here so debug_commands.c only
-// needs to include "search_disk.h". See redisearch_disk/src/compaction/debug.rs
+// Implemented Rust-side (or stubbed in search_disk.c). See redisearch_disk/src/compaction/debug.rs
 // for semantics. Site values must match `compaction::Site`.
 // ---------------------------------------------------------------------------
 

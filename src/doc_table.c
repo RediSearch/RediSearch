@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 #include "doc_table.h"
+#include "byte_offsets_ffi.h"
 #include "doc_key_map_ffi.h"
 #include "deleted_docs_ffi.h"
 #include "rmutil/rm_assert.h"
@@ -19,7 +20,6 @@
 #include "rmalloc.h"
 #include "spec.h"
 #include "config.h"
-#include "buffer.h"
 #include "rules.h"
 #include "search_disk.h"
 
@@ -67,9 +67,7 @@ static RSDocumentMetadata *DocTable_GetOwn(const DocTable *t, t_docId docId) {
 
 // Like `DocTable_GetOwn` but also removes the dmd from the doc table
 static RSDocumentMetadata *DocTable_DmdUnchain(DocTable *t, t_docId docId) {
-  if (!DocTable_ValidateDocId(t, docId)) {
-    return NULL;
-  }
+  RS_ASSERT(DocTable_ValidateDocId(t, docId));
   uint32_t bucketIndex = DocTable_GetBucket(t, docId);
   if (bucketIndex >= t->cap) {
     return NULL;
@@ -115,10 +113,8 @@ bool DocTable_Exists(const DocTable *t, t_docId docId) {
   if (ix >= t->cap) {
     return false;
   }
+  RS_ASSERT(t->buckets);
   const DMDChain *chain = t->buckets + ix;
-  if (chain == NULL) {
-    return false;
-  }
   for (const RSDocumentMetadata *md = chain->root; md != NULL; md = md->nextInChain) {
     if (md->id == docId) {
       return !(md->flags & Document_Deleted);
@@ -670,9 +666,7 @@ int DocTable_LegacyRdbLoad(DocTable *t, RedisModuleIO *rdb, int encver) {
     if (dmd->flags & Document_HasOffsetVector) {
       size_t nTmp = 0;
       char *tmp = RedisModule_LoadStringBuffer(rdb, &nTmp);
-      Buffer *bufTmp = Buffer_Wrap(tmp, nTmp);
-      dmd->byteOffsets = LoadByteOffsets(bufTmp);
-      rm_free(bufTmp);
+      dmd->byteOffsets = LoadByteOffsets(tmp, nTmp);
       RedisModule_Free(tmp);
       if (!dmd->byteOffsets) {
         RedisModule_LogIOError(rdb, "warning",

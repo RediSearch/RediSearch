@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 #include "vec_utils.h"
+#include "fast_float/fast_float_strtod.h"
 #include "vecsim/query_result_definitions.h"
 #include "vecsim/types/bfloat16.h"
 #include "vecsim/types/float16.h"
@@ -147,13 +148,11 @@ VecSimResolveCode validate_positive_integer_param(VecSimRawParam rawParam, long 
 }
 
 VecSimResolveCode validate_positive_double_param(VecSimRawParam rawParam, double *val) {
-    char *ep; // For checking that strtold used all rawParam.valLen chars.
+    const char *end = rawParam.value + rawParam.valLen;
+    char *parsed_end;
     errno = 0;
-    *val = strtod(rawParam.value, &ep);
-    // Here we verify that val is positive and strtod was successful.
-    // The last test checks that the entire rawParam.value was used.
-    // We catch here inputs like "-3.14", "123text" and so on.
-    if (*val <= 0 || *val == DBL_MAX || errno != 0 || (rawParam.value + rawParam.valLen) != ep) {
+    *val = fast_float_strtod_n(rawParam.value, end, &parsed_end);
+    if (*val <= 0 || *val == DBL_MAX || errno != 0 || parsed_end != end) {
         return VecSimParamResolverErr_BadValue;
     }
     return VecSimParamResolver_OK;

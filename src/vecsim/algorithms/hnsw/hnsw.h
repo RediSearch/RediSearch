@@ -22,6 +22,7 @@
 #include "vecsim/vec_sim_index.h"
 #include "vecsim/spaces/computer/preprocessors.h"
 #include "vecsim/quantization/sq8_mean.h"
+#include "vecsim/quantization/turboquant_components.h"
 #include <span>
 #include "vecsim/tombstone_interface.h"
 
@@ -102,10 +103,14 @@ private:
 public:
     // Writer-only operation: install the mean once, before any stored vector, under the
     // exclusive tiered main lock and before submitting insertion jobs. The backend must have
-    // its final SQ8 WithNorm components; the caller owns and enforces the one-time transition.
+    // its final mean-centered components. The caller enforces the one-time transition.
     // A quantizer that learns storedDataSize from data needs deferred backend creation.
     void setQuantizationMean(std::span<const float> mean) noexcept {
         assert(this->isQuantized && curElementCount == 0 && mean.size() == this->dim);
+        if (auto *codec = vecsim::quantization::GetTurboQuantCodec(this->getIndexCalculator())) {
+            codec->setMean(mean);
+            return;
+        }
         if constexpr (QuantInput<DataType> && std::is_same_v<DistType, float>) {
             if (this->metric == VecSimMetric_L2) {
                 setSQ8Mean<VecSimMetric_L2>(mean);
@@ -129,6 +134,7 @@ protected:
     size_t M;
     size_t M0;
     size_t efConstruction;
+    const double alpha;
 
     // Index search parameter
     size_t ef;
@@ -950,13 +956,13 @@ void HNSWIndex<DataType, DistType>::getNeighborsByHeuristic2_internal(
         bool good = true;
         const void *curr_vector = getDataByInternalId(current_pair->second);
 
-        // a candidate is "good" to become a neighbour, unless we find
-        // another item that was already selected to the neighbours set which is closer
-        // to both q and the candidate than the distance between the candidate and q.
+        // Candidates are ordered by distance from the center. An already-selected neighbor can
+        // cover a later candidate, so pruning the direct edge favors diverse neighbors.
+        // Alpha scales the distance to the selected neighbor. At 1, it preserves the original rule.
         for (size_t i = 0; i < return_list.size(); i++) {
             DistType candidate_to_selected_dist =
                 this->calcDistance(cached_vectors[i], curr_vector);
-            if (candidate_to_selected_dist < candidate_to_query_dist) {
+            if (alpha * candidate_to_selected_dist < candidate_to_query_dist) {
                 if constexpr (record_removed) {
                     removed_candidates->push_back(current_pair->second);
                 }
@@ -1803,7 +1809,8 @@ HNSWIndex<DataType, DistType>::HNSWIndex(const HNSWParams *params,
                                          const IndexComponents<DataType, DistType> &components,
                                          size_t random_seed)
     : VecSimIndexAbstract<DataType, DistType>(abstractInitParams, components),
-      VecSimIndexTombstone(), maxElements(0), graphDataBlocks(this->allocator),
+      VecSimIndexTombstone(), maxElements(0),
+      alpha(params->alpha ? params->alpha : HNSW_DEFAULT_ALPHA), graphDataBlocks(this->allocator),
       elementLocks(this->allocator), idToMetaData(this->allocator),
       visitedNodesHandlerPool(0, this->allocator) {
 

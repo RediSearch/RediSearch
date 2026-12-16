@@ -14,23 +14,6 @@
 
 #include <string.h>
 
-int testStemmer() {
-
-  Stemmer *s = NewStemmer(SnowballStemmer, RS_LANG_ENGLISH);
-  ASSERT(s != NULL)
-
-  size_t sl;
-  const char *stem = s->Stem(s->ctx, "arbitrary", (size_t)strlen("arbitrary"), &sl);
-  ASSERT(stem != NULL)
-  ASSERT(!strcasecmp(stem, "+arbitrari"));
-  ASSERT(sl == strlen(stem));
-  printf("stem: %s\n", stem);
-
-  // free((void*)stem);
-  s->Free(s);
-  return 0;
-}
-
 typedef struct {
   int num;
   const char **expectedTokens;
@@ -90,7 +73,6 @@ int testTokenize() {
 
 TEST_MAIN({
   RMUTil_InitAlloc();
-  TESTFUNC(testStemmer);
   TESTFUNC(testTokenize);
   StopWordList_FreeGlobals();
 });

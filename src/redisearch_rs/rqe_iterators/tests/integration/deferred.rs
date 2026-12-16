@@ -75,7 +75,7 @@ fn id_list_is_not_produced_until_first_read() {
 }
 
 /// Suspend/resume round-trips for the lazy ID list. These exercise the
-/// `RQEIteratorBoxed`/`RQESuspendedIterator` impls (whose suspended form erases
+/// `RQEIterator`/`RQESuspendedIterator` impls (whose suspended form erases
 /// the retained producer's lifetime to `'static` and restores it on resume) via
 /// the dyn path used by the production FFI wrapper.
 mod id_list_suspend_resume {
@@ -158,7 +158,7 @@ fn metric_produces_ids_and_metrics_on_first_read() {
         let res = it.read().unwrap().unwrap();
         assert_eq!(res.doc_id, expected_id);
         assert_eq!(res.as_numeric(), Some(expected_metric));
-        let entry = res.metrics_ref().get(0).expect("one metric entry");
+        let entry = res.yielded_values().get(0).expect("one yielded value");
         assert_eq!(entry.value(), expected_metric);
     }
     assert!(matches!(it.read(), Ok(None)));
@@ -212,7 +212,7 @@ fn skip_to_triggers_production() {
 }
 
 /// Suspend/resume round-trips for the lazy iterators. These exercise the
-/// `RQEIteratorBoxed`/`RQESuspendedIterator` impls (whose suspended forms erase
+/// `RQEIterator`/`RQESuspendedIterator` impls (whose suspended forms erase
 /// the retained producer's lifetime to `'static` and restore it on resume) via
 /// the dyn path used by the production FFI wrapper.
 mod suspend_resume {

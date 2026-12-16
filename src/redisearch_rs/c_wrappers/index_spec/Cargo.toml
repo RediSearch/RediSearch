@@ -27,5 +27,5 @@ pretty_assertions.workspace = true
 # Crate required to invoke C symbols
 field_spec = { workspace = true, features = ["unittest"] }
 libc.workspace = true
-redisearch_rs.workspace = true
+redisearch_rs = { workspace = true, features = ["mock_allocator"] }
 redis_mock.workspace = true
