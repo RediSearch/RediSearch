@@ -875,8 +875,8 @@ void Initialize_RoleChangeNotifications(RedisModuleCtx *ctx) {
 // ingestion wait. Latching at start lets the LOADING_ENDED handler run the
 // finish step regardless of the flag's clear-timing.
 static bool g_sstLoadStaged = false;
-// Whether LOADING_SST_RDB_BASE_READY already finished this load's SST step.
-static bool g_sstLoadFinished = false;
+// Whether LOADING_SST_RDB_BASE_READY fired in this load.
+static bool g_sstBaseReady = false;
 
 // This function is called in case the server is started or
 // when the replica is loading the RDB file from the master.
@@ -890,7 +890,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     if (useSst) {
       g_sstLoadStaged = true;
     }
-    g_sstLoadFinished = false;
+    g_sstBaseReady = false;
     // Two orthogonal dimensions here, logged separately:
     //  - source: where the data arrives from (chosen by rdbflags in the
     //    server's loadingFireEvent) — an RDB file, an AOF, or a replication
@@ -927,24 +927,25 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     // Flex fires this once per load that restored an SST backup or took an SST full sync, with the
     // base RDB and the SST data in place and the SST_RDB flag still on. In the AOF model the tail
     // replays after it, so the disk indexes must be open by then.
-    g_sstLoadFinished = true;
+    g_sstBaseReady = true;
     if (SearchDisk_IsEnabled()) {
       Indexes_FinishSSTReplication(ctx);
     }
     RedisModule_Log(RSDummyContext, "notice", "LOAD sst-base-ready disk=reuse-from-SST");
     break;
   case REDISMODULE_SUBEVENT_LOADING_ENDED: {
-    // A hot restart reopens the local DBs without restoring a backup, and a Flex without
-    // LOADING_SST_RDB_BASE_READY doesn't fire it: finish those SST loads here. The server may
-    // have cleared the SST_RDB flag by now (see g_sstLoadStaged).
-    const bool finishedEarly = g_sstLoadFinished;
-    bool finishSst = finishedEarly || useSst || g_sstLoadStaged;
+    // The server may have cleared the SST_RDB flag by now (see g_sstLoadStaged).
+    bool finishSst = g_sstBaseReady || useSst || g_sstLoadStaged;
+    // An SST load opens its disk indexes at LOADING_SST_RDB_BASE_READY. A hot restart is the
+    // exception: it reopens the local DBs and restores no backup, so Flex fires no BASE_READY for
+    // it, and its indexes open here.
+    const bool hotRestart = finishSst && !g_sstBaseReady;
     g_sstLoadStaged = false;
-    g_sstLoadFinished = false;
+    g_sstBaseReady = false;
     if (!SearchDisk_IsEnabled()) {
       // This only handles legacy indices that are not available in disk
       Indexes_EndRDBLoadingEvent(ctx);
-    } else if (finishSst && !finishedEarly) {
+    } else if (hotRestart) {
       Indexes_FinishSSTReplication(ctx);
     }
     workersThreadPool_OnEventEnd(true);
@@ -959,7 +960,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     // staged for the round so the next attempt starts from a clean slate.
     // No-op when no specs are staged.
     g_sstLoadStaged = false;
-    g_sstLoadFinished = false;
+    g_sstBaseReady = false;
     if (SearchDisk_IsEnabled()) {
       Indexes_AbortSSTReplicationLoading(ctx);
     }
