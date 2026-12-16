@@ -8,20 +8,11 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import {
-  blankOnlyFiles,
-  measureSize,
-  filesOutside,
-  parseDiff,
-  patchId,
-  sizeClass,
-} from '../diff.ts';
+import { blankOnlyFiles, filesOutside, parseDiff, patchId } from '../diff.ts';
 
-const KINDS = {
-  classify: (path: string) => (/(^|\/)tests\//.test(path) ? 'test' : 'source'),
-} as const;
 const read = (diff: string) =>
   parseDiff(diff).map(({ path, added, removed }) => ({ path, added, removed }));
+const paths = (diff: string) => parseDiff(diff).map((f) => f.path);
 
 test('a diff is read file by file, ignoring hunk counts and lines that look like headers', () => {
   const git = `diff --git a/src/a.rs b/src/a.rs
@@ -73,10 +64,7 @@ diff --git a/build.sh b/build.sh
 old mode 100644
 new mode 100755
 `;
-  assert.deepEqual(
-    read(git).map((f) => f.path),
-    ['img/logo.png', 'src/empty.rs', 'build.sh'],
-  );
+  assert.deepEqual(paths(git), ['img/logo.png', 'src/empty.rs', 'build.sh']);
 });
 
 test('a reviewer patch with git file lines but no index line has headers, not content', () => {
@@ -95,10 +83,7 @@ similarity index 100%
 rename from src/old.rs
 rename to src/new_name.rs
 `;
-  assert.deepEqual(
-    read(git).map((f) => f.path),
-    ['src/new_name.rs'],
-  );
+  assert.deepEqual(paths(git), ['src/new_name.rs']);
 });
 
 test('a patch keeps its ID when rebased, and loses it when any line changes', () => {
@@ -113,22 +98,6 @@ index ${at}..${at + 1} 100644
 `;
   assert.equal(patchId(diff(1, 'new();')), patchId(diff(40, 'new();')));
   assert.notEqual(patchId(diff(1, 'new();')), patchId(diff(1, 'new(); ')));
-});
-
-test('deleting code lowers net code and counts nothing towards the size classes', () => {
-  const files = [
-    { path: 'src/ffi/geo.rs', added: ['}'], removed: Array(105).fill('fn old() {}') },
-    { path: 'tests/geo.rs', added: ['assert!(x);'], removed: [] },
-    { path: 'README.md', added: ['words'], removed: [] },
-  ];
-  assert.deepEqual(measureSize(files, KINDS), { lines: 2, code: -104, files: 2 });
-});
-
-test('size classes push back from 250 added lines on, and only XL blocks', () => {
-  assert.deepEqual(
-    [10, 250, 251, 500, 501, 1000, 1001].map((n) => sizeClass(n)?.label),
-    [undefined, undefined, 'M', 'M', 'L', 'L', 'XL'],
-  );
 });
 
 test('a path is outside the scope unless a listed file or directory holds it', () => {

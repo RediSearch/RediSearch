@@ -28,11 +28,11 @@
 #include "info/global_stats.h"
 #include "gc/gc.h"
 #include "doc_id_meta.h"
-#include "metrics_ffi.h"
+#include "yielded_values_ffi.h"
 #include "module.h"
 #include "util/workers.h"
 #include "vecsim/vec_sim.h"
-#include "byte_offsets.h"
+#include "byte_offsets_ffi.h"
 #include "doc_table.h"
 #include "geometry_index.h"
 #include "geometry/geometry_api.h"
@@ -164,6 +164,12 @@ static bool checkVectorChanged(const RSAddDocumentCtx *aCtx, const FieldSpec *fs
                                 t_docId oldDocId) {
   const ChangedFieldInd mark = AddDocumentCtx_FieldChange(aCtx, fs->index);
   if (mark == ChangedFieldInd_VerifiedYes) {
+    return false;
+  }
+
+  if (fs->vectorOpts.diskCtx.indexName && fs->vectorOpts.vecSimParams.algo == VecSimAlgo_BF) {
+    // Disk FLAT cannot relabel, and comparing stored vectors would read SpeedB on the main thread.
+    aCtx->fieldChanges[fs->index] = ChangedFieldInd_VerifiedYes;
     return false;
   }
 
@@ -374,8 +380,7 @@ static void assignDocId(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx) {
     }
 
     if (aCtx->byteOffsets) {
-      ByteOffsetWriter_Move(&aCtx->offsetsWriter, aCtx->byteOffsets);
-      DocTable_SetByteOffsets(md, aCtx->byteOffsets);
+      DocTable_SetByteOffsets(md, ByteOffsetWriter_Move(&aCtx->offsetsWriter, aCtx->byteOffsets));
       aCtx->byteOffsets = NULL;
     }
     Document* doc = aCtx->doc;
@@ -522,7 +527,7 @@ static void writeMissingFieldDocs(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx,
     // Add docId to inverted index
     t_docId docId = aCtx->doc->docId;
     RSIndexResult rec = {.data.tag = RSResultData_Virtual, .docId = docId, .freq = 0,
-                         .metrics = MetricsVec_New()};
+                         .yieldedValues = YieldedValues_New()};
     AddRecordOutcome r = InvertedIndex_WriteEntryGeneric(iiMissingDocs, &rec);
     aCtx->spec->stats.invertedSize += r.mem_growth;
     IndexStats_BlockCountAdd(&aCtx->spec->stats, r.blocks_added);
@@ -545,7 +550,7 @@ static void writeExistingDocs(RSAddDocumentCtx *aCtx, RedisSearchCtx *sctx) {
 
   t_docId docId = aCtx->doc->docId;
   RSIndexResult rec = {.data.tag = RSResultData_Virtual, .docId = docId, .freq = 0,
-                       .metrics = MetricsVec_New()};
+                       .yieldedValues = YieldedValues_New()};
   AddRecordOutcome r = InvertedIndex_WriteEntryGeneric(sctx->spec->existingDocs, &rec);
   aCtx->spec->stats.invertedSize += r.mem_growth;
   IndexStats_BlockCountAdd(&aCtx->spec->stats, r.blocks_added);

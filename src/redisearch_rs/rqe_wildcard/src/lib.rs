@@ -121,6 +121,15 @@ impl<'pattern> WildcardPattern<'pattern> {
     /// Both tokens refer to slices of the original pattern and, combined, they give us the correct (resolved)
     /// pattern.
     pub fn parse(pattern: &'pattern [u8]) -> Self {
+        Self::parse_inner(pattern, true)
+    }
+
+    /// Parse a pattern whose only metacharacters are `*` and `?`. Backslashes are literal.
+    pub fn parse_without_escapes(pattern: &'pattern [u8]) -> Self {
+        Self::parse_inner(pattern, false)
+    }
+
+    fn parse_inner(pattern: &'pattern [u8], escapes: bool) -> Self {
         let mut tokens: Vec<Token<'pattern>> = Vec::new();
 
         let mut expected_length = Some(pattern.len());
@@ -136,7 +145,7 @@ impl<'pattern> WildcardPattern<'pattern> {
             let next_char = pattern_iter.peek().map(|(_, c)| *c);
 
             match (curr_char, next_char, escape_next) {
-                (b'\\', _, false) => {
+                (b'\\', _, false) if escapes => {
                     // a '\' means we escape the next character, e.g. force that to be a literal.
                     escape_next = true;
                     continue;

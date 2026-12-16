@@ -9,6 +9,18 @@ from common import *
 import threading
 import time
 
+@skip(cluster=True)
+def testGcForceInvokeTimeoutArg(env):
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 't', 'TAG').ok()
+    # Keep scheduled cycles from competing with the forced cycle under test.
+    env.expect(debug_cmd(), 'GC_STOP_SCHEDULE', 'idx').ok()
+    env.cmd(debug_cmd(), 'GC_WAIT_FOR_JOBS')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000').equal('DONE')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'notanumber').error().contains('Invalid TIMEOUT value')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '-1').error().contains('Invalid TIMEOUT value')
+    env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000', '30000').error().contains(
+        'wrong number of arguments')
+
 class TestDebugCommands(object):
 
     def __init__(self):
@@ -30,13 +42,6 @@ class TestDebugCommands(object):
     def testDebugNoIndex(self):
         self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'invalid_idx').error().contains('SEARCH_INDEX_NOT_FOUND')
         self.env.expect(debug_cmd(), 'SET_MONITOR_EXPIRATION', 'invalid_idx').error().contains('SEARCH_INDEX_NOT_FOUND')
-
-    def testGcForceInvokeTimeoutArg(self):
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000').equal('DONE')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', 'notanumber').error().contains('Invalid TIMEOUT value')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '-1').error().contains('Invalid TIMEOUT value')
-        self.env.expect(debug_cmd(), 'GC_FORCEINVOKE', 'idx', '30000', '30000').error().contains(
-            'wrong number of arguments')
 
     def testGcForceInvokeCompactAllNeedsDiskIndex(self):
         """COMPACT_ALL compacts disk storage, so on a RAM index it is an error."""
@@ -85,6 +90,8 @@ class TestDebugCommands(object):
             "DUMP_NUMIDXTREE",
             "DUMP_TAGIDX",
             "INFO_TAGIDX",
+            "INFO_SPARSEIDX",
+            "DUMP_SPARSEIDX",
             "DUMP_GEOMIDX",
             "DUMP_PREFIX_TRIE",
             "IDTODOCID",
@@ -135,6 +142,7 @@ class TestDebugCommands(object):
             'DUMP_SCHEMA',
             'VECSIM_MOCK_TIMEOUT',
             'MEMORY_PRESSURE',
+            'FORCE_TIMEOUT',
             'MOCK_REVALIDATE_TIMEOUT',
             'GET_MAX_DOC_ID',
             'DUMP_DELETED_IDS',
@@ -435,6 +443,7 @@ def testDumpHNSW(env):
     env.cmd(*['JSON.SET', '_doc2', '$', '{\"v_HNSW\":[3, 3], \"v_HNSW_multi\":[[3, 3], [4, 4]], \"v_flat\":[3, 3]}'])
     env.cmd(*['JSON.SET', '_doc3', '$', '{\"v_HNSW_multi\":[[5, 5], [6, 6]], \"v_flat\":[5, 5]}'])
     env.expect(index_info(env, 'temp-idx')['num_docs'], 3)
+    drain_workers(env)
 
     # Test error handling
     env.expect(debug_cmd(), 'DUMP_HNSW', 'temp-idx').error() \
@@ -662,6 +671,22 @@ def testPauseOnScannedDocs(env: Env):
     # Get count of indexed documents
     docs_in_index = env.cmd('FT.SEARCH', 'idx2', '*')[0]
     env.assertEqual(docs_in_index, num_docs)
+
+@skip(cluster=True)
+def testEnableDebugAfterScanQueued(env: Env):
+    """Enabling debug mode must not turn a queued normal scanner into a debug scanner."""
+    env.expect('HSET', 'doc', 'name', 'hello').equal(1)
+    # EXEC holds the GIL until debug mode is enabled, after the normal scanner is allocated.
+    env.expect('MULTI').ok()
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT').equal('QUEUED')
+    env.expect(bgScanCommand(), 'SET_PAUSE_BEFORE_SCAN', 'true').equal('QUEUED')
+    try:
+        env.expect('EXEC').equal(['OK', 'OK'])
+        waitForIndex(env, 'idx')
+        env.expect('FT.SEARCH', 'idx', 'hello', 'NOCONTENT').equal([1, 'doc'])
+    finally:
+        env.cmd(bgScanCommand(), 'SET_PAUSE_BEFORE_SCAN', 'false')
+
 
 @skip(cluster=True)
 def testPauseBeforeScan(env: Env):

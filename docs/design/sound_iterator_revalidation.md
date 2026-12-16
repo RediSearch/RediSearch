@@ -563,7 +563,7 @@ Parameterizing with `Ref` now avoids a second migration later.
 though as noted above, these don't strictly need to transition for safety.
 
 All other fields in [`RSIndexResult`][rs-index-result] are invariant: raw pointers
-(`*const RSDocumentMetadata`, `*mut RSYieldableMetric`), scalars (`t_docId`, `u32`,
+(`*const RSDocumentMetadata`, `*mut YieldedValue`), scalars (`t_docId`, `u32`,
 `f64`).
 
 The full type chain:

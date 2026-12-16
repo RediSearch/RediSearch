@@ -29,6 +29,7 @@ extern "C" {
 
 // HNSW default parameters
 #define HNSW_DEFAULT_M       16
+#define HNSW_DEFAULT_ALPHA   1.0
 #define HNSW_DEFAULT_EF_C    200
 #define HNSW_DEFAULT_EF_RT   10
 #define HNSW_DEFAULT_EPSILON 0.01
@@ -75,6 +76,10 @@ typedef enum {
     VecSimQuant_SQ8 = 1,
     // Packed 4-bit scalar quantization with optional mean centering (FP32 input).
     VecSimQuant_SQ4 = 2,
+    // FP32 MSE TurboQuant with 2-bit or 3-bit codes, for IP (or normalized cosine) and a dim
+    // that is a multiple of 64.
+    VecSimQuant_TQ2 = 3,
+    VecSimQuant_TQ3 = 4,
 } VecSimQuantType;
 
 // Algorithm type/library.
@@ -192,9 +197,11 @@ typedef struct {
     size_t efRuntime;
     double epsilon;
     VecSimQuantType quantType; // Defaults to VecSimQuant_NONE.
-    // SQ8/SQ4 mean vector (float[dim]); NULL disables mean centering. Copied during construction.
+    // SQ8/SQ4/TQ2/TQ3 mean vector (float[dim]); NULL disables mean centering. Copied during
+    // construction.
     // L2 centering keeps queries in FLOAT32, including when the input type is FLOAT16.
     const void *quantParams;
+    double alpha; // Neighbor pruning multiplier. Zero selects HNSW_DEFAULT_ALPHA.
 } HNSWParams;
 
 typedef struct {
@@ -380,8 +387,9 @@ typedef struct {
     };
     size_t batchSize;
     VecSearchMode searchMode;
-    void *timeoutCtx; // This parameter is not exposed directly to the user, and we shouldn't expect
-                      // to get it from the parameters resolve function.
+    void *stopCtx; // The opaque context VecSim passes to the stop callback. Not exposed
+                   // directly to the user, and we shouldn't expect to get it from the
+                   // parameters resolve function.
 } VecSimQueryParams;
 
 /**
@@ -398,6 +406,12 @@ typedef struct {
     size_t dim;          // Vector size (dimension).
 } VecSimIndexBasicInfo;
 
+typedef struct {
+    uint64_t frontend_ram_bytes;
+    uint64_t backend_ram_bytes;
+    uint64_t management_ram_bytes;
+} VecSimMemoryBreakdown;
+
 /**
  * Index info for statistics - a thin and efficient (no locks, no calculations) info. Can be used in
  * production without worrying about performance
@@ -412,6 +426,7 @@ typedef struct {
     size_t directHNSWInsertions;  // Count of vectors inserted directly into HNSW by main thread
                                   // (bypassing flat buffer). Tiered HNSW only.
     size_t flatBufferSize;        // Current flat buffer size. Tiered indexes only.
+    VecSimMemoryBreakdown memoryBreakdown;
 } VecSimIndexStatsInfo;
 
 typedef struct {
@@ -526,11 +541,12 @@ typedef struct {
 } VecSimMemoryFunctions;
 
 /**
- * @brief A struct to pass 3rd party timeout function to Vecsimlib.
- * @param ctx some generic context to pass to the function
- * @return the function should return a non-zero value on timeout
+ * @brief A 3rd party function that tells Vecsimlib to stop a running query, on a timeout or memory
+ * pressure. Called at every search step, so it should be cheap or amortize.
+ * @param ctx the query's stopCtx (VecSimQueryParams::stopCtx)
+ * @return the function should return a non-zero value to stop the query
  */
-typedef int (*timeoutCallbackFunction)(void *ctx);
+typedef int (*stopCallbackFunction)(void *ctx);
 
 /**
  * @brief A struct to pass 3rd party logging function to Vecsimlib.
@@ -546,7 +562,7 @@ static inline size_t RoundUpInitialCapacity(size_t initialCapacity, size_t block
                                        : initialCapacity;
 }
 
-#define VECSIM_TIMEOUT(ctx) (__builtin_expect(VecSimIndexInterface::timeoutCallback(ctx), false))
+#define VECSIM_STOP(ctx) (__builtin_expect(VecSimIndexInterface::stopCallback(ctx), false))
 
 #ifdef __cplusplus
 }

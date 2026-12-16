@@ -75,11 +75,34 @@ fn non_proximity_scorers_skip_offsets() {
         BuiltInScorer::DisMax,
         BuiltInScorer::DocScore,
         BuiltInScorer::Hamming,
+        BuiltInScorer::Sparse,
         BuiltInScorer::Bm25Std,
         BuiltInScorer::Bm25StdTanh,
         BuiltInScorer::Bm25StdNorm,
     ] {
         assert!(!scorer.needs_offsets(), "{scorer:?} should skip offsets");
+    }
+}
+
+#[test]
+fn only_the_bm25std_family_uses_the_bm25_idf() {
+    for scorer in [
+        BuiltInScorer::Bm25Std,
+        BuiltInScorer::Bm25StdTanh,
+        BuiltInScorer::Bm25StdNorm,
+    ] {
+        assert!(scorer.uses_bm25_idf(), "{scorer:?}");
+    }
+    for scorer in [
+        BuiltInScorer::TfIdf,
+        BuiltInScorer::TfIdfDocNorm,
+        BuiltInScorer::Bm25,
+        BuiltInScorer::DisMax,
+        BuiltInScorer::DocScore,
+        BuiltInScorer::Hamming,
+        BuiltInScorer::Sparse,
+    ] {
+        assert!(!scorer.uses_bm25_idf(), "{scorer:?}");
     }
 }
 
