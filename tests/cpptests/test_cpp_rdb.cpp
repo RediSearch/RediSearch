@@ -1633,9 +1633,7 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
     bool disk = false;
     int expectedResult = REDISMODULE_ERR;
   };
-  constexpr size_t diskDimLimit = VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM;
-  constexpr size_t aboveDiskDimLimit = diskDimLimit + HNSW_TQ_DIM_MULTIPLE;
-  const std::array<TestParams, 29> cases{{
+  const std::array<TestParams, 27> cases{{
       {VecSimQuant_NONE, 0, VecSimType_FLOAT32, 0, SIZE_MAX / 4 + 2},
       {5, 0, VecSimType_FLOAT32, 0},
       {(uint64_t{1} << 32) + VecSimQuant_SQ8, 0, VecSimType_FLOAT32, 0},
@@ -1663,13 +1661,9 @@ TEST_F(RdbMockTest, testHnswSq8ValidatesRdbParameters) {
       {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_L2},
       {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 96, VecSimMetric_IP},
       {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 64, VecSimMetric_IP, true, REDISMODULE_OK},
-      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, diskDimLimit, VecSimMetric_IP, true,
-       REDISMODULE_OK},
-      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, aboveDiskDimLimit, VecSimMetric_IP, true},
-      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, aboveDiskDimLimit, VecSimMetric_IP, false,
-       REDISMODULE_OK},
+      {VecSimQuant_TQ2, 4, VecSimType_FLOAT32, 0, 1'000'064, VecSimMetric_IP, true, REDISMODULE_OK},
       {VecSimQuant_TQ3, 0, VecSimType_FLOAT32, 0, 128, VecSimMetric_Cosine, true, REDISMODULE_OK},
-      {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, aboveDiskDimLimit, VecSimMetric_IP, true},
+      {VecSimQuant_TQ3, 4, VecSimType_FLOAT32, 0, 1'000'064, VecSimMetric_IP, true, REDISMODULE_OK},
   }};
   for (const auto &test : cases) {
     SCOPED_TRACE(::testing::Message()

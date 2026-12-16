@@ -950,12 +950,6 @@ static int parseVectorField_hnsw(IndexSpec *sp, FieldSpec *fs, ArgsCursor *ac, Q
   }
   // Disk-mode validation: enforce mandatory parameters
   if (isSpecOnDiskForValidation(sp)) {
-    if (isTq && hnswParams->dim > VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM) {
-      QueryError_SetWithoutUserDataFmt(status, QUERY_ERROR_CODE_INVAL,
-                                      "Disk TurboQuant DIM cannot exceed %d",
-                                      VECSIM_DISK_MAX_QUANTIZATION_MEAN_DIM);
-      return 0;
-    }
     if (hnswParams->quantType == VecSimQuant_SQ8 && !RSGlobalConfig.diskSq8Enabled) {
       QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                           "Disk COMPRESSION SQ8 is disabled; enable search-disk-sq8-enabled "
