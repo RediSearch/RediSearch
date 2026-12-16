@@ -254,34 +254,31 @@ typedef struct PerFieldCfDiskMetrics {
   uint64_t estimate_num_keys;  // estimated number of keys in the field's CF
 } PerFieldCfDiskMetrics;
 
-/* Memtable and version state of a group's column families, summed over them. */
-typedef struct ColumnFamilyDiagnostics {
+/* In the TAG and TEXT metrics, the `compaction_*` counters cover explicit full-column-family
+ * compactions that have returned, failed ones included. They are kept in RAM, so they restart
+ * from zero when the index is reopened. */
+typedef struct TagResourceMetrics {
+  uint64_t memtable_bytes;
+  uint64_t storage_bytes;
   uint64_t active_memtable_bytes;
   uint64_t immutable_memtable_count;
   uint64_t immutable_memtable_entry_count;
   uint64_t flush_pending_column_family_count;
   uint64_t live_version_count;
-} ColumnFamilyDiagnostics;
-
-/* Explicit full-column-family compactions that have returned, failed ones included.
- * Kept in RAM, so both counters restart from zero when the index is reopened. */
-typedef struct CompactionDiagnostics {
-  uint64_t cycles_total;
-  uint64_t duration_ms_total;
-} CompactionDiagnostics;
-
-typedef struct TagResourceMetrics {
-  uint64_t memtable_bytes;
-  uint64_t storage_bytes;
-  ColumnFamilyDiagnostics diagnostics;
-  CompactionDiagnostics compaction;
+  uint64_t compaction_cycles_total;
+  uint64_t compaction_duration_ms_total;
 } TagResourceMetrics;
 
 typedef struct TextResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
-  ColumnFamilyDiagnostics diagnostics;
-  CompactionDiagnostics compaction;
+  uint64_t active_memtable_bytes;
+  uint64_t immutable_memtable_count;
+  uint64_t immutable_memtable_entry_count;
+  uint64_t flush_pending_column_family_count;
+  uint64_t live_version_count;
+  uint64_t compaction_cycles_total;
+  uint64_t compaction_duration_ms_total;
 } TextResourceMetrics;
 
 typedef struct DocTableResourceMetrics {
@@ -307,7 +304,11 @@ typedef struct GeoResourceMetrics {
 typedef struct VectorResourceMetrics {
   uint64_t memtable_bytes;
   uint64_t storage_bytes;
-  ColumnFamilyDiagnostics diagnostics;
+  uint64_t active_memtable_bytes;
+  uint64_t immutable_memtable_count;
+  uint64_t immutable_memtable_entry_count;
+  uint64_t flush_pending_column_family_count;
+  uint64_t live_version_count;
 } VectorResourceMetrics;
 
 /* Numeric cached values; reading these never collects native properties. */

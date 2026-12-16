@@ -976,11 +976,9 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsColumnFamilyDiagnostics) {
   };
   api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
     CachedIndexMetrics metrics{};
-    metrics.text.diagnostics = {11, 12, 13, 14, 15};
-    metrics.text.compaction = {16, 17};
-    metrics.tag.diagnostics = {21, 22, 23, 24, 25};
-    metrics.tag.compaction = {26, 27};
-    metrics.vector.diagnostics = {31, 32, 33, 34, 35};
+    metrics.text = {0, 0, 11, 12, 13, 14, 15, 16, 17};
+    metrics.tag = {0, 0, 21, 22, 23, 24, 25, 26, 27};
+    metrics.vector = {0, 0, 31, 32, 33, 34, 35};
     return metrics;
   };
 
