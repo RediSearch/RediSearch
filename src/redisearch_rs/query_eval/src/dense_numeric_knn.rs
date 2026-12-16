@@ -679,4 +679,35 @@ mod tests {
         assert!(!make(0, false).matches(&row));
         assert!(!make(2, false).matches(&row));
     }
+
+    #[test]
+    fn sortable_range_rejects_non_numbers_and_honors_infinite_bounds() {
+        let mut row = RSSortingVector::new(1);
+        for compress_floats in [false, true] {
+            let make = |inclusive| {
+                Clause::new(
+                    NumericFilter {
+                        min: f64::NEG_INFINITY,
+                        max: f64::INFINITY,
+                        min_inclusive: inclusive,
+                        max_inclusive: inclusive,
+                        ..Default::default()
+                    },
+                    Sortable {
+                        slot: 0,
+                        compress_floats,
+                    },
+                )
+            };
+            row.try_insert_string(0, b"42".to_vec()).unwrap();
+            assert!(!make(true).matches(&row));
+            row.try_insert_num(0, f64::NAN).unwrap();
+            assert!(!make(true).matches(&row));
+            for value in [f64::MIN, f64::MAX, f64::NEG_INFINITY, f64::INFINITY] {
+                row.try_insert_num(0, value).unwrap();
+                assert!(make(true).matches(&row));
+                assert_eq!(make(false).matches(&row), value.is_finite());
+            }
+        }
+    }
 }

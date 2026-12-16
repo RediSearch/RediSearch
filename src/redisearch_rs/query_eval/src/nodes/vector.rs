@@ -122,18 +122,20 @@ pub(crate) fn eval<'index>(
     // SAFETY: NewVectorIterator returned a live, exclusively owned header.
     let kind = unsafe { it.as_ref() }.type_;
     if config.dense_numeric_knn && kind == IteratorType::Hybrid && node.num_children() == 1 {
-        // SAFETY: NewVectorIterator returned a live, exclusively owned, nonempty
-        // KNN wrapper with the default expiration checker. The original child is
-        // metric-free and fully covered. The index read lock pins the table
-        // through collection. Suspension and revalidation discard both plans.
         if let Some(probe) = crate::dense_numeric_knn::batch_filter(ctx, node.as_ref().child(0), vq)
         {
-            // SAFETY: The conditions above also cover the dense column handles.
+            // SAFETY: 1. NewVectorIterator returned an exclusively owned, live
+            // Hybrid wrapper with the default checker. Empty has a different tag.
+            // 2. batch_filter covers the entire metric-free child under the spec
+            // read lock. Suspension or revalidation clears the column handles.
             unsafe { vector_score_source::interop::set_hnsw_batch_filter(it, probe) };
         } else if let Some(probe) =
             crate::dense_numeric_knn::sortable_filter(ctx, node.as_ref().child(0), vq)
         {
-            // SAFETY: As above, with no document borrows retained between calls.
+            // SAFETY: 1. NewVectorIterator returned a live, exclusive, nonempty
+            // Hybrid wrapper with the default checker. sortable_filter covers the
+            // entire metric-free child and is cleared on suspend or revalidation.
+            // 2. The spec read lock pins the document table through collection.
             unsafe { vector_score_source::interop::set_hnsw_sortable_filter(it, probe) };
         }
     }

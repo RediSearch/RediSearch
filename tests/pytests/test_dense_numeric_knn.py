@@ -10,7 +10,7 @@ import struct
 import time
 
 from RLTest import Env
-from common import paused_workers, skip
+from common import paused_workers, skip, waitForIndex
 from vecsim_utils import get_tiered_frontend_debug_info
 
 
@@ -555,7 +555,7 @@ def _check_sortable_probes(env, flag):
                "b", "NUMERIC", "SORTABLE", "plain", "NUMERIC").ok()
     blob = struct.pack("<2f", 0, 0)
 
-    def check(expr, *, probe=True, idx="idx", policy="HYBRID_POLICY BATCHES BATCH_SIZE 129"):
+    def check(expr, *, probe=True, dense=False, idx="idx", policy="HYBRID_POLICY BATCHES BATCH_SIZE 129"):
         args = (f"({expr})=>[KNN 4 @v $q {policy} AS dist]",
                 "SORTBY", "dist", "RETURN", 1, "dist", "PARAMS", 2, "q", blob, "DIALECT", 4)
         env.expect("CONFIG", "SET", flag, "no").ok()
@@ -564,7 +564,7 @@ def _check_sortable_probes(env, flag):
         result, profile = conn.execute_command("FT.PROFILE", idx, "SEARCH", "QUERY", *args)
         env.assertEqual(result, expected, message=expr)
         env.assertEqual("Sortable numeric probes" in repr(profile), probe, message=profile)
-        env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
+        env.assertEqual("Dense numeric probes" in repr(profile), dense, message=profile)
         return result[1::2]
 
     with paused_workers(env):
@@ -599,8 +599,8 @@ def _check_sortable_probes(env, flag):
 
     # The vector and sorting vector can be installed before a bad shape
     # prevents the numeric posting from being published.
-    env.expect("FT.CREATE", "partial", "ON", "HASH", "PREFIX", 1, "p:", "SCHEMA",
-               *vec, "g", "GEOSHAPE", "FLAT", "price", "NUMERIC", "SORTABLE").ok()
+    env.expect("FT.CREATE", "partial", "ON", "HASH", "PREFIX", 1, "p:", "SKIPINITIALSCAN",
+               "SCHEMA", *vec, "g", "GEOSHAPE", "FLAT", "price", "NUMERIC", "SORTABLE").ok()
     for i, name in enumerate(("p:bad", "p:ok")):
         conn.hset(name, mapping={"v": struct.pack("<2f", i, 0),
                                  "g": "POLYGON((0 0,0 1,1 1,1 0,0 0))", "price": 7})
@@ -609,3 +609,20 @@ def _check_sortable_probes(env, flag):
     conn.hset("p:bad", mapping={"g": "INVALID", "price": 8})
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     env.assertEqual(check("@price:[7 8]", idx="partial", probe=False), ["p:ok"])
+    # A successful write cannot repair another document's missing posting.
+    conn.hset("p:next", mapping={"v": struct.pack("<2f", 2, 0), "price": 7})
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@price:[7 8]", idx="partial", probe=False), ["p:ok", "p:next"])
+    conn.hdel("p:bad", "g")
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    keys = ["p:bad", "p:ok", "p:next"]
+    env.assertEqual(check("@price:[7 8]", idx="partial", probe=False), keys)
+
+    # Rebuilding restores eligibility. Prefer DENSE only if it covers every clause.
+    env.expect("FT.DROPINDEX", "partial").ok()
+    env.expect("FT.CREATE", "rebuilt", "ON", "HASH", "PREFIX", 1, "p:", "SCHEMA", *vec,
+               "price", "NUMERIC", "SORTABLE", "price", "AS", "cost", "NUMERIC", "SORTABLE", "DENSE").ok()
+    waitForIndex(env, "rebuilt")
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@cost:[7 8]", idx="rebuilt", probe=False, dense=True), keys)
+    env.assertEqual(check("@cost:[7 7] | @price:[8 8]", idx="rebuilt"), keys)

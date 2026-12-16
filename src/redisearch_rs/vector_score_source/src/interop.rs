@@ -148,9 +148,9 @@ pub unsafe fn set_hnsw_batch_filter(
 ///
 /// # Safety
 ///
-/// All conditions of [`set_hnsw_batch_filter`] apply. The active query's
-/// document table must remain protected by its spec read lock throughout
-/// collection. No row borrow survives a call to the predicate.
+/// 1. Both conditions of [`set_hnsw_batch_filter`] must hold.
+/// 2. The active query's spec read lock must protect its document table
+///    throughout collection. No row borrow survives a call to the predicate.
 ///
 /// # Panics
 ///
@@ -159,7 +159,7 @@ pub unsafe fn set_hnsw_sortable_filter(
     header: NonNull<QueryIterator>,
     matches: impl Fn(&sorting_vector::RSSortingVector) -> bool + Send + 'static,
 ) {
-    // SAFETY: The active wrapper satisfies the conditions of own_key_ref.
+    // SAFETY: 1. All three conditions of own_key_ref follow from 1.
     let it = unsafe { wrapper_mut(header) }.inner_mut();
     if !it.source().is_ram_hnsw() {
         return;
@@ -169,11 +169,12 @@ pub unsafe fn set_hnsw_sortable_filter(
         let docs = source.expiration.doc_table_ptr();
         let mut kept = 0;
         for i in 0..rows.len() {
-            // SAFETY: The read lock pins the visible metadata through this
-            // check. The C handle and Rust sorting vector share a layout.
+            // SAFETY: 2 pins the active table and visible metadata through
+            // this check. The candidate ID is a value, never a pointer.
             let row = unsafe { ffi::DocTable_GetSortingVector(docs, rows[i].0) };
-            // SAFETY: Only borrow the initialized sorting vector during this
-            // call. Missing metadata and missing vectors give null.
+            // SAFETY: The accessor returns null or an initialized Rust
+            // sorting vector behind its C handle. By 2 it stays live and
+            // immutable for this call to matches.
             let row = unsafe { row.cast::<sorting_vector::RSSortingVector>().as_ref() };
             if row.is_some_and(&matches) {
                 rows[kept] = rows[i];

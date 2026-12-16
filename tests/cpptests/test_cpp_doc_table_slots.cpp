@@ -24,6 +24,7 @@
 #include "numeric_score_source.h"
 #include "rmalloc.h"
 #include "slot_ranges.h"
+#include "sorting_vector_ffi.h"
 #include "spec.h"
 
 namespace {
@@ -102,6 +103,25 @@ TEST_F(DocTableSlotsTest, RenameRecomputesSlot) {
   ASSERT_NE(dmd, nullptr);
   EXPECT_EQ(dmd->slot, SLOT_B);
   DMD_Return(dmd);
+}
+
+TEST_F(DocTableSlotsTest, SortingVectorLookupRespectsVisibilityWithoutTakingAReference) {
+  RSDocumentMetadata *doc =
+      DocTable_Put(&dt, "{a}1", 4, 1.0, Document_DefaultFlags, nullptr, 0, DocumentType_Hash);
+  ASSERT_NE(doc, nullptr);
+  const auto id = doc->id;
+  EXPECT_EQ(DocTable_GetSortingVector(&dt, id), nullptr);
+  ASSERT_TRUE(DocTable_SetSortingVector(&dt, doc, RSSortingVector_New(1)));
+  const auto refs = doc->ref_count;
+  EXPECT_EQ(DocTable_GetSortingVector(&dt, id), &doc->sortVector);
+  EXPECT_EQ(doc->ref_count, refs);
+  auto *pending = addPending({{SLOT_A, SLOT_A}});
+  EXPECT_EQ(DocTable_GetSortingVector(&dt, id), nullptr);
+  DocTable_RemovePendingDeletion(&dt, pending);
+  EXPECT_EQ(DocTable_GetSortingVector(&dt, id), &doc->sortVector);
+  DMD_Return(doc);
+  DMD_Return(DocTable_DeleteById(&dt, id));
+  EXPECT_EQ(DocTable_GetSortingVector(&dt, id), nullptr);
 }
 
 TEST_F(DocTableSlotsTest, PendingDeletionHidesOnlyOlderDocsInItsSlots) {

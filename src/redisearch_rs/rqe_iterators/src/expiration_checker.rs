@@ -80,9 +80,10 @@ impl FieldExpirationChecker {
     /// Table belonging to the active query. Dereferencing this pointer requires
     /// the caller to hold the corresponding index lock.
     pub fn doc_table_ptr(&self) -> *const ffi::DocTable {
-        // SAFETY: The context is valid by the contract of Self::new.
+        // SAFETY: Self::new conditions 1 + 3 keep the context valid.
         let spec = unsafe { (*self.sctx.as_ptr()).spec };
-        // SAFETY: The same contract keeps the spec alive. No table borrow escapes.
+        // SAFETY: Self::new conditions 2 + 3 keep the spec valid. This only
+        // forms the address of the table without borrowing its contents.
         unsafe { &raw const (*spec).docs }
     }
 
