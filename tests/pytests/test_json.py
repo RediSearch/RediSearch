@@ -1844,3 +1844,27 @@ def testDenseNumericRequiresHash(env):
                "$.m", "AS", "m", "NUMERIC", "DENSE").error().contains("ON HASH")
     env.expect("JSON.SET", "doc", "$", '{"n":[7]}').ok()
     env.expect("FT.SEARCH", "json_plain", "@n:[7 7]", "NOCONTENT").equal([1, "doc"])
+
+
+@skip(no_json=True, cluster=True)
+def testHnswSortableRequiresHash(env):
+    """A JSON numeric array can match a value other than the sorting value."""
+    flags = ("search-_dense-numeric-knn", "search-enable-unstable-features")
+    previous = {name: env.cmd("CONFIG", "GET", name)[1] for name in flags}
+    try:
+        for name in reversed(flags):
+            env.expect("CONFIG", "SET", name, "yes").ok()
+        env.expect("FT.CREATE", "idx", "ON", "JSON", "SCHEMA",
+                   "$.n[*]", "AS", "n", "NUMERIC", "SORTABLE",
+                   "$.v", "AS", "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32",
+                   "DIM", 2, "DISTANCE_METRIC", "L2").ok()
+        env.expect("JSON.SET", "doc", "$", '{"n":[2,7],"v":[1,2]}').ok()
+        result, profile = env.cmd("FT.PROFILE", "idx", "SEARCH", "QUERY",
+                                  "(@n:[7 7])=>[KNN 1 @v $q HYBRID_POLICY BATCHES]",
+                                  "NOCONTENT", "PARAMS", 2, "q", np.zeros(2, dtype=np.float32).tobytes(),
+                                  "DIALECT", 4)
+        env.assertEqual(result, [1, "doc"])
+        env.assertFalse("Sortable numeric probes" in repr(profile), message=profile)
+    finally:
+        for name, value in previous.items():
+            env.expect("CONFIG", "SET", name, value).ok()

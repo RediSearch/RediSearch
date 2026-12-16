@@ -530,3 +530,82 @@ def _check_hnsw_dense_batch_membership(env, flag):
     conn.hset("d:1", "a", 107)
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     env.assertEqual(check("@a:[(100 108]")[1::2], ["d:1", "d:108"])
+
+
+@skip(cluster=True)
+def test_hnsw_sortable_batch_membership():
+    """Reuse existing HASH sortables for a whole scalar predicate only."""
+    env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
+    flags = ("search-_dense-numeric-knn", "search-enable-unstable-features", "search-_numeric-compress")
+    previous = {flag: env.cmd("CONFIG", "GET", flag)[1] for flag in flags}
+    try:
+        env.expect("CONFIG", "SET", flags[1], "yes").ok()
+        env.expect("CONFIG", "SET", flags[2], "yes").ok()
+        _check_sortable_probes(env, flags[0])
+    finally:
+        for name, value in previous.items():
+            env.expect("CONFIG", "SET", name, value).ok()
+
+
+def _check_sortable_probes(env, flag):
+    conn = env.getConnection()
+    vec = ("v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2")
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "s:", "SCHEMA",
+               "t", "TAG", "SORTABLE", *vec, "x", "AS", "price", "NUMERIC", "SORTABLE",
+               "b", "NUMERIC", "SORTABLE", "plain", "NUMERIC").ok()
+    blob = struct.pack("<2f", 0, 0)
+
+    def check(expr, *, probe=True, idx="idx", policy="HYBRID_POLICY BATCHES BATCH_SIZE 129"):
+        args = (f"({expr})=>[KNN 4 @v $q {policy} AS dist]",
+                "SORTBY", "dist", "RETURN", 1, "dist", "PARAMS", 2, "q", blob, "DIALECT", 4)
+        env.expect("CONFIG", "SET", flag, "no").ok()
+        expected = conn.execute_command("FT.SEARCH", idx, *args)
+        env.expect("CONFIG", "SET", flag, "yes").ok()
+        result, profile = conn.execute_command("FT.PROFILE", idx, "SEARCH", "QUERY", *args)
+        env.assertEqual(result, expected, message=expr)
+        env.assertEqual("Sortable numeric probes" in repr(profile), probe, message=profile)
+        env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
+        return result[1::2]
+
+    with paused_workers(env):
+        for i in range(150):
+            fields = {"v": struct.pack("<2f", i, 0), "plain": i}
+            if i % 2 == 0:
+                fields["x"] = i
+            if i % 3 == 0:
+                fields["b"] = i
+            conn.hset(f"s:{i}", mapping=fields)
+        conn.hset("s:1", "x", 100.500001)
+        env.assertEqual(check("@price:[(100 108]"), ["s:1", "s:102", "s:104", "s:106"])
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    # The tree still uses the compression mode captured when it was created.
+    env.expect("CONFIG", "SET", "search-_numeric-compress", "no").ok()
+    env.assertEqual(check("@price:[100.5 100.5]"), ["s:1"])
+    env.assertEqual(check("@price:[(100.5 108]"), ["s:102", "s:104", "s:106", "s:108"])
+    env.assertEqual(check("@price:[1 12] @b:[(0 12]"), ["s:6", "s:12"])
+    env.assertEqual(check("@price:[2 2] | @b:[3 3]"), ["s:2", "s:3"])
+    check("@price:[-inf 2] | @price:[(50 +inf]", policy="HYBRID_POLICY BATCHES BATCH_SIZE 3")
+    check("@price:[0 12] | @plain:[3 4]", probe=False)
+    check("@price:[0 12]", probe=False, policy="HYBRID_POLICY ADHOC_BF")
+    for name in ("price", "b"):
+        stats = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", name)
+        env.assertFalse("denseBytes" in stats, message=stats)
+    conn.hset("s:2", "x", 0)
+    conn.hdel("s:4", "x")
+    conn.delete("s:6")
+    conn.hset("s:5", "x", 3)
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@price:[1 8]"), ["s:5", "s:8"])
+
+    # The vector and sorting vector can be installed before a bad shape
+    # prevents the numeric posting from being published.
+    env.expect("FT.CREATE", "partial", "ON", "HASH", "PREFIX", 1, "p:", "SCHEMA",
+               *vec, "g", "GEOSHAPE", "FLAT", "price", "NUMERIC", "SORTABLE").ok()
+    for i, name in enumerate(("p:bad", "p:ok")):
+        conn.hset(name, mapping={"v": struct.pack("<2f", i, 0),
+                                 "g": "POLYGON((0 0,0 1,1 1,1 0,0 0))", "price": 7})
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    check("@price:[7 7]", idx="partial")
+    conn.hset("p:bad", mapping={"g": "INVALID", "price": 8})
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@price:[7 8]", idx="partial", probe=False), ["p:ok"])

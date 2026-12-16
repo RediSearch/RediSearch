@@ -77,6 +77,15 @@ pub struct FieldExpirationChecker {
 }
 
 impl FieldExpirationChecker {
+    /// Table belonging to the active query. Dereferencing this pointer requires
+    /// the caller to hold the corresponding index lock.
+    pub fn doc_table_ptr(&self) -> *const ffi::DocTable {
+        // SAFETY: The context is valid by the contract of Self::new.
+        let spec = unsafe { (*self.sctx.as_ptr()).spec };
+        // SAFETY: The same contract keeps the spec alive. No table borrow escapes.
+        unsafe { &raw const (*spec).docs }
+    }
+
     /// Creates a new field-level expiration checker.
     ///
     /// # Safety

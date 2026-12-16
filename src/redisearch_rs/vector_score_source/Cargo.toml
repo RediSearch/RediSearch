@@ -20,6 +20,7 @@ redis_reply.workspace = true
 rlookup.workspace = true
 rqe_core.workspace = true
 rqe_iterators.workspace = true
+sorting_vector.workspace = true
 top_k = {path = "../top_k"}
 tracing.workspace = true
 vecsim.workspace = true

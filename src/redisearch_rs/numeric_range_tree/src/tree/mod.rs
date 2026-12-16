@@ -175,6 +175,11 @@ pub struct NumericRangeTree {
 }
 
 impl NumericRangeTree {
+    /// Compression used by this tree's postings, including after a configuration change.
+    pub const fn compress_floats(&self) -> bool {
+        self.compress_floats
+    }
+
     /// Minimum cardinality before considering splitting (at depth 0).
     ///
     /// At depth 0, we require at least this many distinct values before splitting.

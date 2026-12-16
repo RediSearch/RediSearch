@@ -145,6 +145,7 @@ const HEADERS: &[HeaderAllowlist] = &[
             "DocTable_Exists",
             "DocTable_ForEachLiveId",
             "DocTable_Free",
+            "DocTable_GetSortingVector",
             "DocTable_IsVisible",
             "DocTable_KeyEquals",
             "DocTable_Put",

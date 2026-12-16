@@ -98,6 +98,17 @@ impl FieldSpec {
         BitFlags::from_bits_truncate(self.0.types())
     }
 
+    /// Return the sorting slot only when the field is both indexed and sortable.
+    pub fn indexed_sort_slot(&self) -> Option<usize> {
+        let options = FieldSpecOptions::from_bits_truncate(self.0.options());
+        if !options.contains(FieldSpecOption::Sortable)
+            || options.contains(FieldSpecOption::NotIndexable)
+        {
+            return None;
+        }
+        usize::try_from(self.0.sortIdx).ok()
+    }
+
     /// Return a reference to the numeric range tree, or `None` if not initialised.
     pub fn tree(&self) -> Option<&NumericRangeTree> {
         // SAFETY: when non-null, fs.tree is a valid NumericRangeTree allocated by

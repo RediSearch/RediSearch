@@ -12,9 +12,11 @@
 
 - [x] Check HNSW batch candidates against complete document-ordered columns and report probe counts.
 - [x] Retain the child for ad hoc execution and discard the batch predicate on lock release.
+- [x] Probe existing scalar HASH sort keys when they cover the entire HNSW filter.
 
 ## 3. Verification
 
 - [x] Add tests for field selection, reload, updates, cursor handling, GC and budget exhaustion.
 - [x] Verify batch continuation, policy changes, timeouts and lock release.
+- [x] Verify compressed values, absent slots, updates, partial writes and JSON fallback.
 - [ ] Complete schema compatibility review, including mixed-version replication, before release.

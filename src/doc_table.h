@@ -169,6 +169,10 @@ const RSDocumentMetadata *DocTable_Borrow(const DocTable *t, t_docId docId);
  * Caller holds the spec read or write lock. */
 bool DocTable_IsVisible(const DocTable *t, t_docId docId);
 
+/* Borrow a visible document's sortable fields without acquiring a metadata
+ * reference. Caller holds the spec read lock through the last access. */
+const RSSortingVector *DocTable_GetSortingVector(const DocTable *t, t_docId docId);
+
 /* Hint that `docId` will be borrowed soon: starts loading the head of its bucket's chain into
  * the cache, so the cache miss overlaps with work on earlier docs. Changes no state, and does
  * nothing for an id outside the table. Caller holds the spec lock, as for DocTable_Borrow. */

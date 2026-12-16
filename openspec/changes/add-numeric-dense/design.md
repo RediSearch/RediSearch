@@ -19,7 +19,7 @@ The index write lock covers both the vector operation and the numeric refresh. R
 
 For AUTO KNN with a single scalar range or two ranges joined by AND or OR, the planner passes the bounds by value. The locked scan checks the predicate in physical order, skips rejected distances and skips NaN distances and retains the best candidates by distance and document ID. Only scores and logical IDs leave the scan. It runs in linear time in the vector count, so selective filters may favor postings. A caller can still force ADHOC_BF or BATCHES. The query profile and the VecSim last-search mode report `FLAT-DENSE-NUMERIC` for a completed fused scan. Concurrent queries publish that diagnostic atomically. Equal distances break ties by the lowest logical document ID. After swap-delete, a batch search can return a different equally close document at the cutoff.
 
-Keep the child iterator available for unsupported or incomplete coverage. The fast path declines after a lock release, for expiration or pending slot deletion, for rich results, and for a missing column. Adding the first eligible FLAT field detaches document-ordered columns only after schema validation succeeds. A parked reader can retain the old allocation until it releases its handle. Adding a numeric field to an already populated FLAT index can require a rebuild. Memory pressure disables partial columns. Ordinary filters continue to use numeric postings, including for documents without vectors. In mixed schemas HNSW uses the ordinary plan when there is no document-ordered column. Extending the slot plan to tiered indexes would require coordinating migrations and background deletions.
+Keep the child iterator available for unsupported or incomplete coverage. The fast path declines after a lock release, for expiration or pending slot deletion, for rich results, and for a missing column. Adding the first eligible FLAT field detaches document-ordered columns only after schema validation succeeds. A parked reader can retain the old allocation until it releases its handle. Adding a numeric field to an already populated FLAT index can require a rebuild. Memory pressure disables partial columns. Ordinary filters continue to use numeric postings, including for documents without vectors. In mixed schemas HNSW can use existing sortable values or the ordinary intersection. Extending the slot plan to tiered indexes would require coordinating migrations and background deletions.
 
 ## Document-ordered columns
 
@@ -31,13 +31,23 @@ Readers share a column handle. A scan takes a read guard for a bounded range of 
 
 ## HNSW batches
 
-VecSim returns logical document IDs and distances. An eligible in-memory HNSW query looks up those IDs directly in document-ordered columns. This also works for vectors still in the tiered write buffer. No HNSW node address or graph position escapes VecSim. A schema with an eligible FLAT field has no document-ordered columns, so its HNSW queries continue to intersect against postings.
+VecSim returns logical document IDs and distances. An eligible in-memory HNSW query looks up those IDs directly in document-ordered columns. This also works for vectors still in the tiered write buffer. No HNSW node address or graph position escapes VecSim. A schema with an eligible FLAT field has no document-ordered columns.
 
 For each batch, process up to 64 candidates at a time. Take one read guard per distinct column, retain matching pairs in their original order, then pass them through the usual visibility check and top-K heap. The numeric work is proportional to the number of returned candidates. There is no scan between nonconsecutive IDs. The width of a stored column block is independent of this 64-candidate loop and of the VecSim batch size.
 
 The predicate must cover the entire metric-free child. The same scalar ranges, AND or OR, K up to 128, expiration and pending-deletion restrictions apply as for FLAT. Missing values fail the corresponding range. A query can probe an unfragmented tree or a small index even when a sequential dense scan would be uneconomical. The child still supplies the original estimate and is available on an AUTO switch to ADHOC_BF. Explicit BATCHES and BATCH_SIZE retain their meanings. FT.PROFILE adds `Dense numeric probes` when direct checks run.
 
 Read guards last at most one chunk. Suspension and legacy revalidation discard the predicate, since coverage or visibility may have changed. Buffered hits keep their logical IDs and scores. Later collections use the revalidated child.
+
+## Reusing numeric sort keys in batches
+
+When an eligible HNSW batch lacks a complete set of document-ordered columns, try the existing sorting vector. Require every clause to reference an indexed scalar `NUMERIC SORTABLE` field on a HASH index. Otherwise use the original child. The planner never combines a partial set of columns with sort keys. The two experimental switches still apply.
+
+The iterator stores only the bounds, sort slot indices and each tree's encoding mode. After VecSim returns candidates, borrow the visible document's sorting vector once per ID under the existing spec read lock. Filter against the posting encoder's representation of the original number. A missing slot fails its own clause. No row pointer survives the check. The lookup adds no document lock or metadata reference. Time spent following pointers still contributes to the duration of the spec read lock and may delay writers.
+
+A sorting vector can be installed before all posting writes succeed. On a failed in-memory bulk add, disable sortable probes for the whole spec until rebuild. Resetting error counters cannot restore eligibility. Complete dense columns remain eligible. This conservative fallback avoids tracking validity per document.
+
+`FT.PROFILE` reports `Sortable numeric probes` only when this path consumes candidates. FLAT scans, ad hoc iteration and ordinary numeric filtering keep their existing implementations.
 
 ## Failure and rollout
 
