@@ -1,17 +1,17 @@
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, mkdir, rename, appendFile, readdir, stat } from 'node:fs/promises';
-import path, { join, normalize, isAbsolute } from 'node:path';
+import { readFile, writeFile, mkdir, rename, appendFile, readdir, stat, realpath } from 'node:fs/promises';
+import path, { join, normalize, isAbsolute, extname, relative, resolve } from 'node:path';
+import fs, { openSync, readSync, closeSync, statSync, readFileSync, appendFileSync, writeFileSync, createWriteStream, createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ChildProcess, execFile, spawnSync, spawn } from 'node:child_process';
 import process$2, { platform, hrtime, execPath, execArgv } from 'node:process';
-import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted } from 'node:util';
+import { stripVTControlCharacters, debuglog, inspect, promisify, callbackify, aborted, isDeepStrictEqual } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import tty from 'node:tty';
-import { setTimeout, scheduler, setImmediate } from 'node:timers/promises';
-import { constants } from 'node:os';
+import { setTimeout as setTimeout$1, scheduler, setImmediate } from 'node:timers/promises';
+import { constants, availableParallelism } from 'node:os';
 import { once, addAbortListener, EventEmitter, on, setMaxListeners } from 'node:events';
 import { serialize } from 'node:v8';
-import fs, { openSync, readSync, closeSync, statSync, readFileSync, appendFileSync, writeFileSync, createWriteStream, createReadStream } from 'node:fs';
 import { Buffer } from 'node:buffer';
 import { Transform, getDefaultHighWaterMark, Duplex, Writable, Readable, PassThrough } from 'node:stream';
 import { finished } from 'node:stream/promises';
@@ -1760,7 +1760,7 @@ const throwOnTimeout = (kill, timeout, context, controller) => timeout === 0 || 
 	: [killAfterTimeout(kill, timeout, context, controller)];
 
 const killAfterTimeout = async (kill, timeout, context, {signal}) => {
-	await setTimeout(timeout, undefined, {signal});
+	await setTimeout$1(timeout, undefined, {signal});
 	context.terminationReason ??= 'timeout';
 	kill();
 	throw new DiscardedError();
@@ -1846,7 +1846,7 @@ const killOnTimeout = async ({kill, forceKillAfterDelay, context, controllerSign
 	}
 
 	try {
-		await setTimeout(forceKillAfterDelay, undefined, {signal: controllerSignal});
+		await setTimeout$1(forceKillAfterDelay, undefined, {signal: controllerSignal});
 		if (kill('SIGKILL')) {
 			context.isForcefullyTerminated ??= true;
 		}
@@ -9902,31 +9902,49 @@ getIpcExport();
  * problem when it exits non-zero or its profile judge rejects its log.
  */
 const ENV = { GIT_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1' };
+/** Whether a check holds its stage back: it failed, and no operator waived the failure. */
+const fails = (c) => !!c.problem && !c.waived;
+/**
+ * Whether a check failed only because a benchmark judge found Rust too slow: it measured every
+ * benchmark, so the failure is a regression an operator may waive, not a broken run.
+ */
+const slowdown = (c) => c.kind === 'bench' && !!c.problem && !!c.measurements;
 const readLog = async (path) => stripVTControlCharacters(await readFile(path, 'utf8').catch(() => ''));
 /**
- * Runs checks one at a time, because builds share the cargo lock, and stops at the first failure,
- * which already rejects the candidate. Each result carries its `problem`, if it has one.
+ * Runs each group serially, because builds share the cargo lock. Reports the whole failing group
+ * before stopping, so cheap failures are fixed together before expensive checks run.
  */
-async function runChecks(run, checks) {
+async function runChecks(run, groups) {
     const results = [];
-    for (const [index, check] of checks.entries()) {
-        const log = join(run.dir, `check-${index}-${check.kind}.log`);
-        const started = Date.now();
-        const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
-        const result = { ...check, exitCode, started, ms: Date.now() - started, log };
-        result.problem =
-            exitCode === null
-                ? 'timed out'
+    const { root, plan } = run;
+    for (const group of groups) {
+        let failed = false;
+        for (const check of group) {
+            const log = join(run.dir, `check-${results.length}-${check.kind}.log`);
+            const started = Date.now();
+            const exitCode = run.signal.aborted ? null : await execute(run, check.command, log);
+            const result = { ...check, exitCode, started, ms: Date.now() - started, log };
+            const verdict = exitCode === null
+                ? { problem: 'timed out' }
                 : exitCode !== 0
-                    ? `exited ${exitCode}`
+                    ? { problem: `exited ${exitCode}` }
                     : await run.judges[check.kind]?.({
                         check: result,
                         log: await readLog(log),
-                        root: run.root,
+                        root,
+                        plan,
                     });
-        run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'} in ${result.ms}ms: ${log}`);
-        results.push(result);
-        if (result.problem)
+            Object.assign(result, verdict);
+            if (slowdown(result)) {
+                const waived = run.waive?.(result);
+                if (waived)
+                    result.waived = waived;
+            }
+            run.debug(`check \`${check.command}\` ${result.problem ?? 'passed'}${result.waived ? ` (waived by ${result.waived.by})` : ''} in ${result.ms}ms: ${log}`);
+            results.push(result);
+            failed ||= fails(result);
+        }
+        if (failed)
             break;
     }
     return results;
@@ -9981,6 +9999,18 @@ function testRan(logs, name) {
 async function git(cwd, args, input = '') {
     return (await execa('git', args, { cwd, env: ENV, input })).stdout;
 }
+/**
+ * Tracks `branch@remote` when `root` is also a jj checkout. jj imports a branch pushed by git as
+ * an untracked remote bookmark, and jj's default `immutable_heads()` makes those and all their
+ * ancestors immutable, so the worker could no longer amend or rebase its own stages.
+ */
+async function trackInJj(root, remote, branch) {
+    if (!existsSync(join(root, '.jj')))
+        return;
+    const jj = (args) => execa('jj', args, { cwd: root, env: ENV });
+    await jj(['git', 'import']);
+    await jj(['bookmark', 'track', `${branch}@${remote}`]);
+}
 function gitVcs(root) {
     const sh = (args, input) => git(root, args, input);
     const dirty = async () => !!(await sh(['status', '--porcelain']));
@@ -9991,10 +10021,7 @@ function gitVcs(root) {
             return sh(['rev-parse', 'HEAD']);
         },
         resolveRevision: (revision) => sh(['rev-parse', '--verify', `${revision}^{commit}`]),
-        async fetchBranch(remote, branch) {
-            await sh(['fetch', remote, branch]);
-            return sh(['rev-parse', 'FETCH_HEAD']);
-        },
+        fetchBranch: (remote, branch) => sh(['fetch', remote, branch]).then(() => sh(['rev-parse', 'FETCH_HEAD'])),
         mergeBase: (a, b) => sh(['merge-base', a, b]),
         diff: (from, to, o) => sh([
             ...['diff', '--no-ext-diff', o?.renames ? '--find-renames' : '--no-renames', from, to],
@@ -14406,679 +14433,40 @@ const Octokit = Octokit$1.plugin(requestLog, legacyRestEndpointMethods, paginate
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-/**
- * The job and everything it remembers: the plan, the evidence of each assessment, and the
- * findings, which are everything left to do. Functions here only read and change that state.
- */
-/** Assessments a job may run before an operator grants more. */
-const BUDGET = 30;
-const TARGETS = ['plugin', 'policy', 'skills', 'checks', 'reviewers'];
-/** Each retro list and the text fields its items need, besides their evidence. */
-const RETRO = {
-    mistakes: ['what', 'cost', 'prevention'],
-    cuts: ['what', 'lines'],
-    improvements: ['problem', 'proposal', 'target'],
-};
-/** A short digest of `parts`, independent of the order of keys in any object among them. */
-function hash(...parts) {
-    const sorted = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
-        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
-        : value;
-    return createHash('sha256').update(JSON.stringify(parts, sorted)).digest('hex').slice(0, 16);
+/** The whole header and the ordered stage parts; every non-stage field belongs to the header. */
+function planParts(plan) {
+    const { stages, ...header } = plan;
+    return { header, ...stages };
 }
-function newState(owner, plan) {
-    const job = {
-        ...{ owner, plan, planHash: hash(plan), started: new Date().toISOString() },
-        ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
-    };
-    return { job, evidence: {}, findings: {} };
-}
-const budget = (job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
-/** Why the job may not go on without a human, if it may not. */
-function stopReason(job) {
-    if (job.blocked)
-        return `blocked: ${job.blocked}`;
-    if (job.used >= budget(job))
-        return `the assessment budget (${budget(job)}) is used up`;
-}
-/** Changes whenever a turn moved the job: an assessment, a finding raised or closed, an admission. */
-function progressMark(state) {
-    const closed = Object.values(state.findings).filter((f) => f.closed).length;
-    const { used, created, admitted, retro, planHash } = state.job;
-    return hash(used, created, closed, admitted, !!retro, planHash);
-}
-/** The plan's stages, in the profile's order, which the engine keeps them in. */
-const stageOrder = (job) => Object.keys(job.plan.stages);
-const previousStage = (job, stage) => stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
-/** A stage stays admitted while the plan and the admitted stage it was built on are unchanged. */
-function isAdmitted(job, stage) {
-    const admission = job.admitted[stage];
-    const prev = previousStage(job, stage);
-    if (admission?.plan !== job.planHash)
-        return false;
-    return !prev || (isAdmitted(job, prev) && admission.base === job.admitted[prev].candidate);
-}
-const passed = (evidence) => evidence.checks.every((c) => !c.problem);
-/** The stage's reviewed evidence under the current plan, oldest first. */
-const reviewedEvidence = (state, stage) => Object.values(state.evidence).filter((e) => e.stage === stage && e.plan === state.job.planHash && e.reviewers.length);
-/**
- * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
- * past the revision the finding was raised on, quoting the head that carries it.
- */
-function repliesDue(state) {
-    return Object.values(state.findings).flatMap((finding) => {
-        const { closed, replies, stage, revision } = finding;
-        if (!closed || !replies?.length)
-            return [];
-        if (closed.resolution !== 'fixed')
-            return [{ finding, reply: closed.reason }];
-        const head = state.job.prs[stage]?.head;
-        return head && head !== revision
-            ? [{ finding, reply: `Fixed in ${head.slice(0, 10)}: ${closed.reason}` }]
-            : [];
-    });
-}
-function outstanding(state) {
-    const stages = stageOrder(state.job);
-    return Object.values(state.findings)
-        .filter((f) => !f.closed)
-        .sort((a, b) => stages.indexOf(a.stage) - stages.indexOf(b.stage) || seq(a) - seq(b));
-}
-/** CI runs only after publication, so its findings cannot hold back the admission that publishes. */
-const blocksAdmission = (f, stage) => f.stage === stage && f.blocking && f.source !== 'ci';
-/** Every stage admitted, nothing outstanding and every reply posted: the retrospective is next. */
-function done(state) {
-    return (stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
-        !outstanding(state).length &&
-        !Object.values(state.findings).some((f) => f.closed && f.replies?.length));
-}
-const seq = (f) => Number(f.id.slice(1));
-function insert(state, finding) {
-    const id = `F${++state.job.created}`;
-    state.findings[id] = { id, ...finding };
-}
-/**
- * Adds findings whose key is new. A duplicate merges into the existing finding: an open one gains
- * its links, and either gains its replies, so a comment on two stacked PRs is answered on both.
- */
-function addFindings(state, findings) {
-    for (const finding of findings) {
-        const existing = Object.values(state.findings).find((f) => f.key === finding.key);
-        if (!existing) {
-            insert(state, finding);
-            continue;
+/** Only changed parts, with unchanged leading and trailing lines omitted from each diff. */
+function planChange(before, after, reason) {
+    const old = planParts(before);
+    const next = planParts(after);
+    const parts = Object.keys(next).filter((part) => !isDeepStrictEqual(old[part], next[part]));
+    const diff = parts
+        .map((part) => {
+        const a = JSON.stringify(old[part], null, 2).split('\n');
+        const b = JSON.stringify(next[part], null, 2).split('\n');
+        let start = 0;
+        while (start < a.length && start < b.length && a[start] === b[start])
+            start++;
+        let endA = a.length;
+        let endB = b.length;
+        while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+            endA--;
+            endB--;
         }
-        // The same comment again on a PR it was answered on is new feedback, such as a regression.
-        const again = finding.replies?.find((r) => existing.closed && existing.answered?.includes(r.pr));
-        if (again) {
-            const key = `${finding.key}:${again.thread ?? again.comment}`;
-            if (!Object.values(state.findings).some((f) => f.key === key))
-                insert(state, { ...finding, key });
-            continue;
-        }
-        if (!existing.closed)
-            existing.links = [...new Set([...existing.links, ...finding.links])];
-        for (const reply of finding.replies ?? [])
-            if (!existing.replies?.some((r) => r.comment === reply.comment))
-                existing.replies = [...(existing.replies ?? []), reply];
-    }
-}
-/**
- * Replaces the open findings of one stage and source with the current failures. A failure reported
- * again on another revision, or with other details, supersedes the open one with a new finding,
- * so the worker hears of it.
- */
-function replaceFindings(state, stage, source, failures) {
-    const open = Object.values(state.findings).filter((f) => !f.closed && f.stage === stage && f.source === source);
-    for (const finding of open)
-        if (!failures.some((f) => f.key === finding.key))
-            finding.closed = { resolution: 'passed' };
-    for (const failure of failures) {
-        const existing = open.find((f) => f.key === failure.key);
-        if (existing?.revision === failure.revision && existing.body === failure.body)
-            continue;
-        if (existing)
-            existing.closed = { resolution: 'superseded' };
-        insert(state, failure);
-    }
-}
-/** Closes a finding the worker may close. On a review thread the reason becomes the reply. */
-function closeFinding(state, id, resolution, reason, evidence) {
-    const finding = state.findings[id];
-    if (!finding || finding.closed)
-        throw new Error(`${id} is not an outstanding finding`);
-    if (finding.source === 'check' || finding.source === 'ci')
-        throw new Error(`${id} closes itself once it passes`);
-    if (!evidence.length)
-        throw new Error('Cite evidence: the files, lines or tests that show it');
-    if (resolution === 'no-change' && !reason?.trim())
-        throw new Error('A no-change resolution needs the reason it does not apply');
-    if (finding.replies?.length &&
-        !(reason?.trim() && reason.length <= 280 && !reason.includes('\n')))
-        throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
-    finding.closed = { resolution, reason, evidence };
-    return finding;
-}
-/** Outstanding findings the worker has not been shown yet; marks them shown. */
-function takeNewFindings(state) {
-    const fresh = outstanding(state).filter((f) => seq(f) > state.job.delivered);
-    state.job.delivered = state.job.created;
-    return fresh;
-}
-/** The findings as a numbered to-do list, then how to close them with `closeTool`. */
-function formatFindings(findings, closeTool) {
-    if (!findings.length)
-        return '';
-    const indent = (text) => text.replace(/^/gm, '   ');
-    const items = findings.map((f, i) => [
-        `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
-        indent(f.body),
-        indent(f.links.join(' ')),
-    ]
-        .filter((line) => line.trim())
-        .join('\n'));
-    const any = (test) => findings.some(test);
-    const how = [
-        any((f) => f.source === 'review' || f.source === 'comment') &&
-            `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
-        any((f) => f.repro) &&
-            "Every later claim re-runs a reproduced finding's test; commit it only if it is a regression test that belongs in the suite.",
-        any((f) => f.replies?.length) &&
-            'For a PR comment the reason is posted as the reply: one line of at most 280 characters.',
-        any((f) => f.source === 'check' || f.source === 'ci') &&
-            'Failed checks and CI close themselves once they pass.',
-        any((f) => !f.blocking) && 'Suggestions do not hold admission but need closing.',
-    ];
-    return [...items, how.filter(Boolean).join(' ')].join('\n\n');
-}
-/** The run as a human reviewing its PRs reads it: its cost, its findings and its retrospective. */
-function runReport(state) {
-    const { job } = state;
-    const findings = Object.values(state.findings);
-    const tally = (key, keys) => keys.map((k) => `${findings.filter((f) => key(f) === k).length} ${k}`).join(', ');
-    const assessed = stageOrder(job).map((s) => {
-        const claims = Object.values(state.evidence).filter((e) => e.stage === s).length;
-        const at = isAdmitted(job, s) ? job.admitted[s].candidate.slice(0, 10) : undefined;
-        return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
-    });
-    const confirmed = findings.filter((f) => f.source === 'review' && f.blocking).length;
-    const reviewed = findings.filter((f) => f.source === 'review').length;
-    const lines = [
-        '### Run',
-        '',
-        `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants, ${(job.former?.length ?? 0) + 1} worker threads.`,
-        `- ${assessed.join('; ')}.`,
-        `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'comment', 'check', 'ci'])}. ` +
-            `${confirmed} of ${reviewed} reviewer findings confirmed or citing a rule.`,
-        `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded'])}.`,
-    ];
-    const { retro } = job;
-    if (retro)
-        lines.push('', '### Retrospective', '', ...retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
-    return lines.join('\n');
-}
-/** Every list has an item, every item its fields and evidence, every improvement a target. */
-function validateRetro(retro) {
-    const errors = [];
-    for (const [list, fields] of Object.entries(RETRO)) {
-        const items = Array.isArray(retro?.[list]) ? retro[list] : [];
-        if (!items.length)
-            errors.push(`${list} needs at least one item`);
-        for (const [i, item] of items.entries()) {
-            for (const field of fields)
-                if (typeof item?.[field] !== 'string' || !item[field].trim())
-                    errors.push(`${list}[${i}] needs ${field}`);
-            if (!item?.evidence?.length)
-                errors.push(`${list}[${i}] needs evidence`);
-        }
-    }
-    for (const [i, item] of (retro?.improvements ?? []).entries())
-        if (!TARGETS.includes(item?.target))
-            errors.push(`improvements[${i}].target must be one of ${TARGETS.join(', ')}`);
-    return errors;
-}
-
-/*
- * Copyright (c) 2006-Present, Redis Ltd.
- * All rights reserved.
- *
- * Licensed under your choice of the Redis Source Available License 2.0
- * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
- * GNU Affero General Public License v3 (AGPLv3).
- */
-/** The {@link Forge} on GitHub: stage PRs pushed from the checkout, their review threads and CI. */
-// STALE is a check GitHub gave up on: it never passed.
-const FAILED = [
-    'FAILURE',
-    'ERROR',
-    'TIMED_OUT',
-    'CANCELLED',
-    'ACTION_REQUIRED',
-    'STARTUP_FAILURE',
-    'STALE',
-];
-/** The start of a GitHub remote URL, before the repository: HTTPS, SSH or scp-style. */
-const REMOTE = /^(https:\/\/([^@/]+@)?github\.com\/|ssh:\/\/([^@/]+@)?github\.com\/|[^@/:]+@github\.com:)/i;
-const FEEDBACK = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
-  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state headRefOid url
-    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
-      nodes { id isResolved path line
-      root: comments(first: 1) { nodes { databaseId } }
-      comments(last: 20) { nodes { databaseId author { login } body url } } } }
-    reviews(last: 50) { nodes { databaseId author { login __typename } body url
-      comments { totalCount } } }
-    comments(last: 50) { nodes { databaseId author { login __typename } body url } }
-    commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
-      ... on CheckRun { name conclusion detailsUrl }
-      ... on StatusContext { context state targetUrl } } } } } } }
-  } }
-}`;
-const RESOLVE = `mutation($id: ID!) {
-  resolveReviewThread(input: { threadId: $id }) { clientMutationId }
-}`;
-/** Bots wrap their comments in HTML comments and collapsed sections the worker never needs. */
-function trimComment(body, max = 1500) {
-    const text = body
-        .replace(/<!--[\s\S]*?-->/g, '')
-        .replace(/<details>[\s\S]*?<\/details>/g, '')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-    return text.length > max ? `${text.slice(0, max)}… (full text at the link)` : text;
-}
-/** Selects credentials with repository access before any write can be attempted. */
-async function githubClient(cwd, owner, repo) {
-    const env = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
-    const fill = env
-        ? ''
-        : await git(cwd, ['credential', 'fill'], 'protocol=https\nhost=github.com\n\n').catch(() => '');
-    const token = env || fill.match(/^password=(.*)$/m)?.[1];
-    let denied;
-    if (token) {
-        const client = new Octokit({ auth: token });
-        try {
-            await client.rest.repos.get({ owner, repo });
-            return client;
-        }
-        catch (error) {
-            if (![401, 403, 404].includes(error.status ?? 0))
-                throw error;
-            denied = error;
-        }
-    }
-    const auth = await execa('gh', ['auth', 'token', '--hostname', 'github.com'], {
-        cwd,
-        // Environment tokens override gh's stored login, which may have broader repository access.
-        env: { GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_PROMPT_DISABLED: '1' },
+        return [
+            `--- ${part}`,
+            `+++ ${part}`,
+            `@@ -${start + 1},${endA - start} +${start + 1},${endB - start} @@`,
+            ...a.slice(start, endA).map((line) => `-${line}`),
+            ...b.slice(start, endB).map((line) => `+${line}`),
+        ].join('\n');
     })
-        .then(({ stdout }) => stdout.trim())
-        .catch(() => '');
-    if (!auth)
-        throw (denied ??
-            new Error('No GitHub credentials available; run gh auth login or connect the GitHub App.'));
-    const client = new Octokit({ auth });
-    await client.rest.repos.get({ owner, repo });
-    return client;
+        .join('\n\n');
+    return { reason, parts, diff };
 }
-/**
- * The review comments and the CI verdict of a stage PR, from the {@link FEEDBACK} query; nothing
- * once it merged. `posted` are the comments the plugin wrote; `head` is the revision it published.
- */
-function readFeedback(ci, data, stage, number, posted = [], head) {
-    const pr = data.repository.pullRequest;
-    // The plugin posts with the operator's token, so only the IDs it recorded tell its replies apart.
-    const ours = (comment) => posted.includes(comment.databaseId);
-    const finding = (source, key, title, body, url) => ({
-        ...{ source, key, title, body, stage, revision: pr.headRefOid },
-        ...{ blocking: true, links: [url] },
-    });
-    // A PR closed unmerged, or one whose head moved past what the job published, no longer carries
-    // the assessed candidate, so its CI says nothing about it. Its comments are still heard.
-    const failed = (title, body) => finding('ci', `ci:${stage}`, title, body, pr.url);
-    const stale = pr.state === 'CLOSED'
-        ? failed(`PR #${number} was closed without merging`, 'Reopen it or publish the stage again.')
-        : head && pr.headRefOid !== head
-            ? failed(`PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`, 'Something else pushed to its branch; claim the stage again.')
-            : undefined;
-    const findings = [];
-    const keys = new Set();
-    for (const t of pr.reviewThreads.nodes) {
-        const thread = t.comments.nodes;
-        const last = thread.at(-1);
-        if (t.isResolved || !last || ours(last))
-            continue;
-        const body = thread.map((c) => `${c.author?.login}: ${trimComment(c.body)}`).join('\n');
-        // Keyed by content, not ID: a stacked PR repeats its ancestors' comments, on other lines. Two
-        // threads on one PR with the same text are still two.
-        let key = `comment:${hash(t.path, thread.filter((c) => !ours(c)).map((c) => c.body))}`;
-        if (keys.has(key))
-            key = `${key}:${t.id}`;
-        keys.add(key);
-        findings.push({
-            ...finding('comment', key, `review comment on PR #${number} · ${t.path}:${t.line}`, body, last.url),
-            // GitHub takes replies only to a thread's first comment.
-            replies: [{ pr: number, comment: t.root.nodes[0].databaseId, thread: t.id }],
-        });
-    }
-    // People are always heard. Bots are heard in review threads only: their review bodies summarize
-    // those threads, and their conversation comments are reports CI already covers. The body is part
-    // of the key, so an edited comment is a new finding.
-    const human = (c) => c.body.trim() && !ours(c) && c.author?.__typename !== 'Bot';
-    for (const [kind, nodes] of [
-        ['review', pr.reviews.nodes],
-        ['comment', pr.comments.nodes],
-    ])
-        for (const c of nodes.filter(human))
-            findings.push(finding('comment', `${kind}:${c.databaseId}:${hash(c.body)}`, `${kind} by ${c.author?.login} on PR #${number}`, trimComment(c.body), c.url));
-    if (stale)
-        return { findings: [...findings, stale], pending: false };
-    // The gate reports after the slowest check, so until then a failed check is reported at once
-    // under the gate; once it reports, only an explicit success passes.
-    const runs = (pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map((c) => ({
-        name: c.name ?? c.context,
-        result: c.conclusion ?? c.state,
-        url: c.detailsUrl ?? c.targetUrl,
-    }));
-    const gate = runs.find((r) => r.name === ci.gate);
-    const pending = !gate || gate.result == null || ['PENDING', 'EXPECTED'].includes(gate.result);
-    const failures = runs.filter((r) => r !== gate && FAILED.includes(r.result) && !ci.advisory.test(r.name));
-    const failing = pending ? failures.length > 0 : gate.result !== 'SUCCESS';
-    const list = failures.map((r) => `- ${r.name}: ${r.url}`).join('\n') || 'No failed check is listed.';
-    if (failing)
-        findings.push(finding('ci', `ci:${stage}`, `CI ${ci.gate} failed on PR #${number}`, `${list}\nRead the run log to find which stage the fix belongs in.`, gate?.url ?? failures[0]?.url ?? pr.url));
-    return { findings, pending };
-}
-/** The stage PRs of `repository` on GitHub, pushed from the checkout at `root`. */
-function github(o) {
-    const { root, repository, ci } = o;
-    const [owner, repo] = repository.split('/');
-    // Made on first use, so inspecting a plan needs no credentials.
-    let client;
-    const api = () => (client ??= githubClient(root, owner, repo));
-    const sh = (args) => git(root, args);
-    return {
-        async checkRemote({ remote, branches }) {
-            const problems = [];
-            const url = await sh(['remote', 'get-url', remote]).catch(() => '');
-            const path = url.replace(REMOTE, '');
-            if (path === url ||
-                !new RegExp(`^${repository.replace(/\./g, '\\.')}(\\.git)?/?$`, 'i').test(path))
-                problems.push(`remote ${remote} is not github.com/${repository}, where the PRs open`);
-            for (const branch of branches)
-                await sh(['check-ref-format', '--branch', branch]).catch(() => problems.push(`${branch} is not a valid branch name`));
-            return problems;
-        },
-        async fetchFeedback({ stage, number, posted, head }) {
-            const octokit = await api();
-            const query = (after) => octokit.graphql(FEEDBACK, { owner, name: repo, number, after });
-            const data = await query();
-            // Only review threads are paged in full: they are where unresolved feedback lives.
-            const threads = data.repository.pullRequest.reviewThreads;
-            for (let page = threads; page.pageInfo.hasNextPage;) {
-                page = (await query(page.pageInfo.endCursor)).repository.pullRequest.reviewThreads;
-                threads.nodes.push(...page.nodes);
-            }
-            return readFeedback(ci, data, stage, number, posted, head);
-        },
-        /** An existing PR keeps its base: GitHub refuses to change it within a stack. */
-        async publish(o) {
-            const octokit = await api();
-            const fetched = o.existing
-                ? (await octokit.rest.pulls.get({ owner, repo, pull_number: o.existing.number })).data
-                : undefined;
-            // A merged or closed PR cannot carry a new candidate: a new one replaces it. A merged one
-            // still takes a new description for the candidate it merged, such as the retrospective.
-            const current = fetched?.state === 'open' || (fetched?.merged && o.existing.head === o.candidate)
-                ? fetched
-                : undefined;
-            // The lease refuses to overwrite anything but this job's last publication, or, with none, a
-            // branch that exists at all. A retry after a successful push, including one whose PR
-            // creation then failed, needs only the unfinished metadata update.
-            const pushed = current
-                ? current.head.sha
-                : (await sh(['ls-remote', o.remote, `refs/heads/${o.branch}`])).split('\t')[0];
-            if (pushed !== o.candidate) {
-                const expected = pushed ? o.existing?.head : '';
-                if (expected === undefined)
-                    throw new Error(`${o.branch} has commits this job did not push: choose another branchPrefix or delete it`);
-                const lease = `--force-with-lease=${o.branch}:${expected}`;
-                await sh(['push', lease, o.remote, `${o.candidate}:refs/heads/${o.branch}`]);
-            }
-            const fields = { owner, repo, title: o.title, body: o.body };
-            // A PR created before the plugin could record it, say by a run that died, is adopted.
-            const open = current ??
-                (await octokit.rest.pulls.list({
-                    owner,
-                    repo,
-                    state: 'open',
-                    head: `${owner}:${o.branch}`,
-                })).data[0];
-            const { data: pr } = open
-                ? await octokit.rest.pulls.update({ ...fields, pull_number: open.number })
-                : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
-            return { number: pr.number, url: pr.html_url, head: o.candidate };
-        },
-        replyToComment: async (pr, comment, body) => (await (await api()).rest.pulls.createReplyForReviewComment({
-            owner,
-            repo,
-            pull_number: pr,
-            comment_id: comment,
-            body,
-        })).data.id,
-        resolveThread: async (thread) => void (await (await api()).graphql(RESOLVE, { id: thread })),
-    };
-}
-
-/*
- * Copyright (c) 2006-Present, Redis Ltd.
- * All rights reserved.
- *
- * Licensed under your choice of the Redis Source Available License 2.0
- * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
- * GNU Affero General Public License v3 (AGPLv3).
- */
-/**
- * What a change is: the files of a diff, the lines each adds and removes, and the measures the
- * gates take of them.
- */
-const GIT_FILE = 'diff --git ';
-/**
- * The files a unified diff changes, with the lines it adds and removes in each. A file starts at
- * its `---`/`+++` pair; hunk line counts are ignored, because a model's are often wrong. Where the
- * diff has `diff --git` lines, a file starts at its own, so one without hunks, binary or empty,
- * still counts, and a `---`/`+++` pair is a header only before the file's first hunk, so hunk
- * content that looks like one is not one.
- */
-function parseDiff(diff) {
-    const files = [];
-    const lines = diff.split('\n');
-    const fromGit = lines.some((line) => line.startsWith(GIT_FILE));
-    const clean = (path) => path.replace(/^[ab]\//, '');
-    let file;
-    let inHeader = false;
-    const start = (path) => {
-        file = { path: clean(path), added: [], removed: [] };
-        files.push(file);
-    };
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (fromGit && line.startsWith(GIT_FILE)) {
-            // Both sides name the same path, `a/<path> b/<path>`, unless the file was renamed, when a
-            // `rename to` or `+++` line below names it.
-            const sides = line.slice(GIT_FILE.length);
-            start(sides.slice(0, (sides.length - 1) / 2));
-            inHeader = true;
-        }
-        else if (fromGit && inHeader && line.startsWith('rename to ')) {
-            file.path = line.slice('rename to '.length);
-        }
-        else if ((!fromGit || inHeader) &&
-            line.startsWith('--- ') &&
-            lines[i + 1]?.startsWith('+++ ')) {
-            const [from, to] = [line, lines[++i]].map((l) => l.slice(4).split('\t')[0].trim());
-            const path = to === '/dev/null' ? from : to;
-            if (fromGit)
-                file.path = clean(path);
-            else
-                start(path);
-        }
-        else if (line.startsWith('@@'))
-            inHeader = false;
-        else if (file && !inHeader && line[0] === '+')
-            file.added.push(line.slice(1));
-        else if (file && !inHeader && line[0] === '-')
-            file.removed.push(line.slice(1));
-    }
-    return files;
-}
-/** Equal for the same change rebased: line numbers and blob IDs aside, whitespace kept. */
-const patchId = (diff) => hash(diff.split('\n').filter((line) => !/^(index |@@)/.test(line)));
-/** Lines added and removed per file, as reviewers skim a change. */
-const diffStat = (files) => files.map((f) => `${f.path} | +${f.added.length} -${f.removed.length}`).join('\n');
-function measureSize(files, profile) {
-    const size = { lines: 0, code: 0, files: 0 };
-    const lines = (text) => text.split('\n').filter((line) => line.trim()).length;
-    for (const { path, added, removed, texts } of files) {
-        if (path.endsWith('.md') || path.endsWith('.gitignore'))
-            continue;
-        size.lines += added.length;
-        size.files++;
-        const kind = profile.classify(path);
-        if (kind === 'test' || kind === 'generated')
-            continue;
-        const [before, after] = (texts ?? []).map((t) => profile.stripTests?.(path, t ?? ''));
-        size.code +=
-            texts && before !== undefined && after !== undefined
-                ? lines(after) - lines(before)
-                : added.length - removed.length;
-    }
-    return size;
-}
-/**
- * Pushback by lines added, which grows with them; nothing up to 250. The classes end where the PR
- * size label's do, and XL blocks. Deletions do not count: the classes counter bloat.
- */
-function sizeClass(lines) {
-    if (lines <= 250)
-        return;
-    if (lines <= 500)
-        return {
-            label: 'M',
-            note: 'Every line costs a reviewer attention; before claiming again, delete what the port does not need.',
-        };
-    if (lines <= 1000)
-        return {
-            label: 'L',
-            note: 'Reviewers will push back on a stage this big. Stop adding: cut first, and question every file the stage touches.',
-        };
-    return {
-        label: 'XL',
-        note: 'Too large to review: the stage cannot be admitted until it adds at most 1000 lines.',
-    };
-}
-/** Files changed only in blank lines; other whitespace may matter, in a string or in Python. */
-function blankOnlyFiles(files) {
-    return files
-        .filter((f) => {
-        const lines = [...f.added, ...f.removed];
-        return lines.length && lines.every((line) => !line.trim());
-    })
-        .map((f) => f.path);
-}
-/** The files that lie outside every one of `paths`, each a file or a directory. */
-function filesOutside(files, paths) {
-    const dirs = paths.map((p) => p.replace(/\/*$/, '/'));
-    return files.filter((f) => !paths.includes(f) && !dirs.some((d) => f.startsWith(d)));
-}
-
-/*
- * Copyright (c) 2006-Present, Redis Ltd.
- * All rights reserved.
- *
- * Licensed under your choice of the Redis Source Available License 2.0
- * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
- * GNU Affero General Public License v3 (AGPLv3).
- */
-/** Checking what the worker and reviewers cite: files, lines and tests that must exist. */
-/**
- * Why each reference does not hold in the workspace at `root`: a missing file, a line past its
- * end, a test it does not define, or an unknown finding. Empty when every reference holds.
- */
-async function checkRefs(root, refs, findings = {}) {
-    if (!Array.isArray(refs))
-        return ['evidence must be a list of references'];
-    const problems = [];
-    for (const ref of refs) {
-        if (typeof ref !== 'object' || ref === null) {
-            problems.push(`${JSON.stringify(ref)} is not a reference`);
-            continue;
-        }
-        if ('finding' in ref) {
-            if (!findings[ref.finding])
-                problems.push(`there is no finding ${ref.finding}`);
-            continue;
-        }
-        const path = typeof ref?.path === 'string' ? normalize(ref.path) : '';
-        if (!path || isAbsolute(path) || path.startsWith('..')) {
-            problems.push(`${JSON.stringify(ref)} needs a path inside the workspace`);
-            continue;
-        }
-        if (ref.line !== undefined && typeof ref.line !== 'number') {
-            problems.push(`${path}: line must be a number`);
-            continue;
-        }
-        if (ref.test !== undefined && typeof ref.test !== 'string') {
-            problems.push(`${path}: test must be a name`);
-            continue;
-        }
-        const text = await readFile(join(root, path), 'utf8').catch(() => undefined);
-        if (text === undefined)
-            problems.push(`${path} does not exist`);
-        else if (ref.line && !(ref.line >= 1 && ref.line <= text.split('\n').length))
-            problems.push(`${path} has no line ${ref.line}`);
-        else if (ref.test && !definesTest(text, ref.test))
-            problems.push(`${path} defines no ${ref.test}`);
-    }
-    return problems;
-}
-/** Whether `text` defines the test `name`: its last path segment, as a whole word. */
-function definesTest(text, name) {
-    const word = name.split(/::|\./).at(-1).replace(/[^\w]/g, '');
-    return !!word && new RegExp(`\\b${word}\\b`).test(text);
-}
-/**
- * A finding's location as `path:line`, whether it names the line, a range starting
- * there, or a symbol defined on it. A location that resolves to neither is returned as given.
- */
-async function resolveLocation(root, location) {
-    const at = location.indexOf(':');
-    const [path, spot] = at < 0 ? [location, ''] : [location.slice(0, at), location.slice(at + 1)];
-    const line = /^\d+/.exec(spot)?.[0];
-    if (line)
-        return `${path}:${line}`;
-    const file = normalize(path);
-    if (isAbsolute(file) || file.startsWith('..'))
-        return location;
-    const text = await readFile(join(root, file), 'utf8').catch(() => '');
-    const name = spot.split(/::|\./).at(-1).replace(/[^\w]/g, '');
-    const lines = text.split('\n');
-    const kinds = 'fn|struct|enum|union|trait|type|const|static|def|class';
-    const definition = new RegExp(`\\b(${kinds})\\s+${name}\\b`);
-    const c = new RegExp(`^\\S.*\\b${name}\\s*\\(`);
-    let found = name ? lines.findIndex((l) => definition.test(l)) : -1;
-    if (found < 0 && name)
-        found = lines.findIndex((l) => c.test(l));
-    return found < 0 ? location : `${path}:${found + 1}`;
-}
-
-/*
- * Copyright (c) 2006-Present, Redis Ltd.
- * All rights reserved.
- *
- * Licensed under your choice of the Redis Source Available License 2.0
- * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
- * GNU Affero General Public License v3 (AGPLv3).
- */
 const blank = (text) => typeof text !== 'string' || !text.trim();
 const sides = (languages) => [languages.from, languages.to].map((l) => l.toLowerCase());
 /** The tests the plan cites up to `stage`: a stage's candidate must contain them and run them. */
@@ -15086,11 +14474,9 @@ function citedTests(plan, stage) {
     const stages = Object.keys(plan.stages);
     return [...plan.contract.flatMap((c) => c.tests), ...plan.divergences.map((d) => d.test)].filter((t) => stages.indexOf(t.stage) <= stages.indexOf(stage));
 }
-function testErrors(t, what, stages) {
-    return blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
-        ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
-        : [];
-}
+const testErrors = (t, what, stages) => blank(t?.path) || blank(t?.name) || !stages.includes(t?.stage ?? '')
+    ? [`${what} needs a test: { path, name, stage }, stage one of ${stages.join(', ')}`]
+    : [];
 /** What is malformed in the parts of a plan every project has. */
 function validatePlan(plan, profile) {
     const stages = profile.stages.map((s) => s.name);
@@ -15125,12 +14511,31 @@ function validatePlan(plan, profile) {
             errors.push(`${name} needs the paths it may change`);
         if (blank(s?.title) || blank(s?.body))
             errors.push(`${name} needs a PR title and body`);
+        if (!Array.isArray(s?.checks) ||
+            !s.checks.length ||
+            s.checks.some((g) => !Array.isArray(g) || !g.length)) {
+            errors.push(`${name} checks must be nonempty groups ordered by cost`);
+            continue;
+        }
+        let previous = -1;
+        for (const group of s.checks) {
+            const ranks = group.map((c) => profile.checkGroups.findIndex((g) => g.includes(c.kind)));
+            if (ranks.some((r) => r < 0 || r !== ranks[0] || r < previous))
+                errors.push(`${name} checks must follow cost groups: ${profile.checkGroups.map((g) => g.join(', ')).join(' → ')}`);
+            previous = ranks[0];
+            if (group.some((c) => c.kind === 'bench') && group.length !== 1)
+                errors.push(`${name} bench checks must run alone, after every other check`);
+        }
         // A check passes only if every command in it does.
-        for (const c of s?.checks ?? [])
+        for (const c of s.checks.flat())
             if (/\|\||;|(^|[^&])&(?!&)/.test(c?.command ?? ''))
                 errors.push(`${name} ${c.kind} check chains commands with something other than \`&&\``);
         for (const [kind, runs] of Object.entries(checks)) {
-            const command = s?.checks?.find((c) => c.kind === kind)?.command ?? '';
+            const command = s.checks
+                .flat()
+                .filter((c) => c.kind === kind)
+                .map((c) => c.command)
+                .join(' && ');
             if (blank(command) || runs.some((r) => !command.includes(r)))
                 errors.push(`${name} needs a ${kind} check${runs.map((r) => ` running \`${r}\``).join(' and')}`);
         }
@@ -15143,16 +14548,15 @@ function describeDivergences(plan, languages) {
     if (!plan.divergences.length)
         return `None: the ${to} behaves like the ${from} everywhere.`;
     const [f, t] = sides(languages);
-    return plan.divergences
-        .map((d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`)
-        .join('\n');
+    const item = (d) => `- **${d.behavior}.** ${from}: ${d[f]} ${to}: ${d[t]} Why: ${d.why} Test: ${testName(d.test)}`;
+    return plan.divergences.map(item).join('\n');
 }
 /**
  * The stage's PR. Every PR lists the divergences, so whoever reviews it can reject one, then, folded
  * away, the plan it was admitted under, so an amendment that widens a stage or weakens its checks
  * shows, and the `record` of the run.
  */
-function pullRequest(plan, profile, stage, record) {
+function pullRequest(plan, profile, stage, record, reports = '') {
     const { title, body } = plan.stages[stage];
     return {
         title,
@@ -15161,7 +14565,7 @@ function pullRequest(plan, profile, stage, record) {
 #### Behavior changes from ${profile.languages.from}
 
 ${describeDivergences(plan, profile.languages)}
-
+${reports ? `\n${reports}\n` : ''}
 <details><summary>How this port ran</summary>
 
 ${describePlan(plan, profile, false)}
@@ -15175,9 +14579,10 @@ ${record}
 function describePlan(plan, profile, withDivergences = true) {
     const stages = profile.stages.map(({ name }) => {
         const { paths, checks } = plan.stages[name];
-        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((c) => `\`${c.command}\``).join(', ')}.`;
+        return `- \`${name}\` may change ${paths.map((p) => `\`${p}\``).join(', ')} and must pass ${checks.map((g) => `[${g.map((c) => `\`${c.command}\``).join(', ')}]`).join(' → ')}.`;
     });
-    const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}`);
+    const contract = plan.contract.map((c) => `- ${c.behavior} Tests: ${c.tests.map(testName).join(', ')}` +
+        (c.boundary === undefined ? '' : ` Boundary only: ${c.boundary}`));
     const extra = profile.describePlan?.(plan);
     return `### Contract
 
@@ -15205,8 +14610,758 @@ ${plan.interfaces}`;
  * GNU Affero General Public License v3 (AGPLv3).
  */
 /**
- * Reviewer threads: what they are told, how a stage's reviewers run, and the proposals they reply
- * with, which {@link confirmProposals} then tries.
+ * The job and everything it remembers: the plan, the evidence of each assessment, and the
+ * findings, which are everything left to do. Functions here only read and change that state.
+ */
+/** Assessments a job may run before an operator grants more. */
+const BUDGET = 30;
+const TARGETS = ['plugin', 'policy', 'skills', 'checks', 'reviewers'];
+/** Each retro list and the text fields its items need, besides their evidence. */
+const RETRO = {
+    mistakes: ['what', 'cost', 'prevention'],
+    cuts: ['what', 'lines'],
+    improvements: ['problem', 'proposal', 'target'],
+};
+/** Whether a no-change needs its reviewer's or a human's approval: a confirmed reviewer finding. */
+const needsApproval = (f) => (f.source === 'review' || f.source === 'plan') && f.blocking;
+/** Whether a finding waits for a human to rule on its dispute. */
+const awaitsRuling = (f) => !f.closed && !!f.dispute?.escalated && !f.dispute.upheld;
+/** A short digest of `parts`, independent of the order of keys in any object among them. */
+function hash(...parts) {
+    const sorted = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+        : value;
+    return createHash('sha256').update(JSON.stringify(parts, sorted)).digest('hex').slice(0, 16);
+}
+function newState(owner, plan) {
+    const job = {
+        ...{ owner, plan, planHash: '', started: new Date().toISOString() },
+        ...{ sourceTokens: 0, sizeGrants: [], floorWaivers: [], benchWaivers: [], gateWaivers: [] },
+        ...{ admitted: {}, prs: {}, used: 0, grants: [], created: 0, delivered: 0, posted: [] },
+    };
+    return { job, evidence: [], findings: {} };
+}
+const budget = (job) => job.grants.reduce((sum, g) => sum + g.amount, BUDGET);
+/** Tokens operators granted on top of the size allowance. */
+const sizeGranted = (job) => job.sizeGrants.reduce((sum, g) => sum + g.tokens, 0);
+/** Why the job may not go on without a human, if it may not. */
+function stopReason(job) {
+    if (job.blocked)
+        return `blocked: ${job.blocked}`;
+    if (job.used >= budget(job))
+        return `the assessment budget (${budget(job)}) is used up`;
+}
+/** Changes whenever a turn moved the job: an assessment, a finding raised or closed, an admission. */
+function progressMark(state) {
+    const closed = Object.values(state.findings).filter((f) => f.closed).length;
+    const { used, created, admitted, retro, planHash } = state.job;
+    return hash(used, created, closed, admitted, !!retro, planHash);
+}
+/** The plan's stages, in the profile's order, which the engine keeps them in. */
+const stageOrder = (job) => Object.keys(job.plan.stages);
+const previousStage = (job, stage) => stageOrder(job)[stageOrder(job).indexOf(stage) - 1];
+/** Admission depends on the header and the stage's prefix, never on a later part. */
+const stagePlanHash = (job, stage) => {
+    const parts = planParts(job.plan);
+    return hash(parts.header, ...stageOrder(job)
+        .slice(0, stageOrder(job).indexOf(stage) + 1)
+        .map((s) => parts[s]));
+};
+/** Whether the stage was admitted with nothing to change, as its base. */
+const unchanged = (job, stage) => !!job.admitted[stage] && job.admitted[stage].candidate === job.admitted[stage].base;
+/**
+ * The admitted revision `stage` is built on: that of the nearest earlier stage that changed
+ * something, passing over skipped stages, which hold nothing. Undefined when the stage stands on
+ * the base branch, wherever it is: no such stage remains, or the one reached merged into it.
+ */
+function builtOn(job, stage) {
+    const prev = previousStage(job, stage);
+    if (!prev || job.merged?.[prev])
+        return undefined;
+    return unchanged(job, prev) ? builtOn(job, prev) : job.admitted[prev].candidate;
+}
+/**
+ * A stage stays admitted while the plan and the admitted stage it was built on are unchanged. Once
+ * that stage merged, the claim checked that the base carries its merge instead.
+ */
+function isAdmitted(job, stage) {
+    // A merged stage is final: no amendment can change what the base branch already carries.
+    if (job.merged?.[stage])
+        return true;
+    const admission = job.admitted[stage];
+    const prev = previousStage(job, stage);
+    if (admission?.plan !== stagePlanHash(job, stage))
+        return false;
+    if (!prev)
+        return true;
+    if (!isAdmitted(job, prev))
+        return false;
+    const base = builtOn(job, stage);
+    return base === undefined || admission.base === base;
+}
+/** The latest assessment of exactly this stage, candidate, base and plan. */
+const evidenceFor = (state, stage, o) => state.evidence.findLast((e) => e.stage === stage && e.candidate === o.candidate && e.base === o.base && e.plan === o.plan);
+/** Whether nothing in the evidence holds the stage back; a waived slowdown still shows as failed. */
+const passed = (evidence) => !evidence.checks.some(fails);
+/** The stage's reviewed evidence, including before amendments, oldest first. */
+const reviewedEvidence = (state, stage) => state.evidence.filter((e) => e.stage === stage && e.reviewers.length);
+/** The operator's waiver that still lets `candidate` of `stage` past its floor, if any. */
+const pendingWaiver = (job, stage, candidate) => job.floorWaivers.find((w) => w.stage === stage && w.candidate === candidate && !w.applied);
+/**
+ * The most tokens a reviewed stage's own diff may grow to: the size of its last admitted waived
+ * revision, lowered by every review since, or before any, its smallest reviewed size; unbounded
+ * before its first review. Being the stage's own, it holds whatever happens to the stages before
+ * it. Evidence measured only for the whole port counts with that size.
+ */
+function growthFloor(state, stage) {
+    const applied = state.job.floorWaivers
+        .flatMap((w) => (w.stage === stage && w.applied ? [w.applied] : []))
+        .sort((a, b) => a.evidence - b.evidence)
+        .at(-1);
+    const since = state.evidence.slice(applied?.evidence ?? 0);
+    return Math.min(applied?.tokens ?? Infinity, ...since
+        .filter((e) => e.stage === stage && e.reviewers.length)
+        .map((e) => e.stageTokens ?? e.tokens));
+}
+/**
+ * The replies due on review threads: a no-change answer at once, a fix once its stage's PR moved
+ * past the revision the finding was raised on, quoting the head that carries it.
+ */
+function repliesDue(state) {
+    return Object.values(state.findings).flatMap((finding) => {
+        const { closed, replies, stage, revision } = finding;
+        if (!closed || !replies?.length)
+            return [];
+        if (closed.resolution !== 'fixed')
+            return [{ finding, reply: closed.reason }];
+        const head = state.job.prs[stage]?.head;
+        return head && head !== revision
+            ? [{ finding, reply: `Fixed in ${head.slice(0, 10)}: ${closed.reason}` }]
+            : [];
+    });
+}
+function outstanding(state) {
+    const stages = stageOrder(state.job);
+    return Object.values(state.findings)
+        .filter((f) => !f.closed)
+        .sort((a, b) => stages.indexOf(a.stage) - stages.indexOf(b.stage) || seq(a) - seq(b));
+}
+/** CI runs only after publication, so its findings cannot hold back the admission that publishes. */
+const blocksAdmission = (f, stage) => f.stage === stage && f.blocking && f.source !== 'ci';
+/** Whether a closed finding still owes a reply, which a fix gets only once it is published. */
+const repliesOwed = (state) => Object.values(state.findings).some((f) => f.closed && f.replies?.length);
+/** Every stage admitted, nothing outstanding and every reply posted: the retrospective is next. */
+const done = (state) => stageOrder(state.job).every((s) => isAdmitted(state.job, s)) &&
+    !outstanding(state).length &&
+    !repliesOwed(state);
+const seq = (f) => Number(f.id.slice(1));
+function insert(state, finding) {
+    const id = `F${++state.job.created}`;
+    state.findings[id] = { id, ...finding };
+}
+/**
+ * Adds findings whose key is new. A duplicate merges into the existing finding: an open one gains
+ * its links, and either gains its replies, so a comment on two stacked PRs is answered on both.
+ */
+function addFindings(state, findings) {
+    const byKey = (key) => Object.values(state.findings).find((f) => f.key === key);
+    for (const finding of findings) {
+        const existing = byKey(finding.key);
+        // The same comment again on a PR it was answered on is new feedback, such as a regression.
+        const again = existing?.closed && finding.replies?.find((r) => existing.answered?.includes(r.pr));
+        if (!existing)
+            insert(state, finding);
+        else if (again) {
+            const key = `${finding.key}:${again.thread ?? again.comment}`;
+            if (!byKey(key))
+                insert(state, { ...finding, key });
+        }
+        else {
+            if (!existing.closed)
+                existing.links = [...new Set([...existing.links, ...finding.links])];
+            for (const reply of finding.replies ?? [])
+                if (!existing.replies?.some((r) => r.comment === reply.comment))
+                    existing.replies = [...(existing.replies ?? []), reply];
+        }
+    }
+}
+/**
+ * Replaces the open findings of one stage and source with the current failures. A failure reported
+ * again on another revision, or with other details, supersedes the open one with a new finding,
+ * so the worker hears of it.
+ */
+function replaceFindings(state, stage, source, failures) {
+    const open = outstanding(state).filter((f) => f.stage === stage && f.source === source);
+    for (const finding of open)
+        if (!failures.some((f) => f.key === finding.key))
+            finding.closed = { resolution: 'passed' };
+    for (const failure of failures) {
+        const existing = open.find((f) => f.key === failure.key);
+        if (existing?.revision === failure.revision && existing.body === failure.body)
+            continue;
+        if (existing)
+            existing.closed = { resolution: 'superseded' };
+        insert(state, failure);
+    }
+}
+/**
+ * Closes a finding the worker may close. On a review thread the reason becomes the reply. A
+ * no-change of a confirmed reviewer finding closes only once `approvedBy` accepted it.
+ */
+function closeFinding(state, id, resolution, reason, evidence, approvedBy) {
+    const finding = closable(state, id, resolution, reason, evidence);
+    if (resolution === 'no-change' && needsApproval(finding) && !approvedBy)
+        throw new Error(`${id} is a confirmed reviewer finding: its no-change needs approval`);
+    finding.closed = { resolution, reason, evidence, ...(approvedBy && { approvedBy }) };
+    return finding;
+}
+/**
+ * Records the worker's no-change of a confirmed reviewer finding, which stays open until its
+ * reviewer or a human accepts it. Refused once a human must rule, or ruled that it stands.
+ */
+function proposeDismissal(state, id, reason, evidence) {
+    const finding = closable(state, id, 'no-change', reason, evidence);
+    const { upheld, escalated } = finding.dispute ?? {};
+    if (upheld)
+        throw new Error(`${id} stands: ${upheld} ruled it must be fixed`);
+    if (escalated)
+        throw new Error(`${id} awaits a human ruling (${escalated}); fix it or wait`);
+    finding.dispute = { reason: reason, evidence };
+    return finding;
+}
+/** A human's ruling on a disputed finding: `dismiss` closes it, `uphold` leaves it to be fixed. */
+function settleDispute(state, id, ruling, by) {
+    const finding = state.findings[id];
+    if (!finding || !awaitsRuling(finding))
+        throw new Error(`${id} awaits no ruling`);
+    const { reason, evidence } = finding.dispute;
+    if (ruling === 'uphold')
+        finding.dispute.upheld = by;
+    else
+        closeFinding(state, id, 'no-change', reason, evidence, by);
+    return finding;
+}
+function closable(...[state, id, resolution, reason, evidence]) {
+    const finding = state.findings[id];
+    if (!finding || finding.closed)
+        throw new Error(`${id} is not an outstanding finding`);
+    if (finding.source === 'check' || finding.source === 'ci')
+        throw new Error(`${id} closes itself once it passes`);
+    if (!evidence.length)
+        throw new Error('Cite evidence: the files, lines or tests that show it');
+    if (resolution === 'no-change' && !reason?.trim())
+        throw new Error('A no-change resolution needs the reason it does not apply');
+    const oneLine = reason?.trim() && reason.length <= 280 && !reason.includes('\n');
+    if (finding.replies?.length && !oneLine)
+        throw new Error(`${id} is a review thread: give a one-line reason of at most 280 characters`);
+    return finding;
+}
+/** Outstanding findings the worker has not been shown yet; marks them shown. */
+function takeNewFindings(state) {
+    const fresh = outstanding(state).filter((f) => seq(f) > state.job.delivered);
+    state.job.delivered = state.job.created;
+    return fresh;
+}
+/** The findings as a numbered to-do list, then how to close them with `closeTool`. */
+function formatFindings(findings, closeTool) {
+    if (!findings.length)
+        return '';
+    const indent = (text) => text.replace(/^/gm, '   ');
+    const dispute = ({ dispute: d }) => d &&
+        `Your no-change: ${d.reason} ${d.upheld ? `${d.upheld} ruled it stands: fix it.` : d.escalated ? `A human rules on it: ${d.escalated}` : ''}`;
+    const items = findings.map((f, i) => [
+        `${i + 1}. ${f.id} · ${f.stage} · ${f.title}${f.blocking ? '' : ' · suggestion'}`,
+        ...[f.body, dispute(f) || '', f.links.join(' ')].map(indent),
+    ]
+        .filter((line) => line.trim())
+        .join('\n'));
+    const any = (test) => findings.some(test);
+    const how = [
+        any((f) => f.source === 'review' || f.source === 'plan' || f.source === 'comment') &&
+            `Close reviewer findings and comments with ${closeTool}: fixed, or no-change with the reason, citing the files, lines or tests that show it.`,
+        any((f) => f.source === 'plan') &&
+            'A plan finding challenges the design: fix it in the stage, or amend the plan so its reviewer no longer raises it.',
+        any(needsApproval) &&
+            'A no-change of a confirmed reviewer finding goes to its reviewer, which must accept it; if it rejects it, a human rules.',
+        any((f) => f.repro) &&
+            "Every later claim re-runs a reproduced finding's test; commit it only if it is a regression test that belongs in the suite.",
+        any((f) => f.replies?.length) &&
+            'For a PR comment the reason is posted as the reply: one line of at most 280 characters.',
+        any((f) => f.source === 'check' || f.source === 'ci') &&
+            'Failed checks and CI close themselves once they pass.',
+        any((f) => !f.blocking) && 'Suggestions do not hold admission but need closing.',
+    ];
+    return [...items, how.filter(Boolean).join(' ')].join('\n\n');
+}
+/** The run as a human reviewing its PRs reads it: its cost, its findings and its retrospective. */
+function runReport(state) {
+    const { job } = state;
+    const findings = Object.values(state.findings);
+    const tally = (key, keys) => keys.map((k) => `${findings.filter((f) => key(f) === k).length} ${k}`).join(', ');
+    const assessed = stageOrder(job).map((s) => {
+        const claims = state.evidence.filter((e) => e.stage === s).length;
+        const at = isAdmitted(job, s) ? job.admitted[s].candidate.slice(0, 10) : undefined;
+        return `\`${s}\` assessed ${claims} times${at ? `, admitted at ${at}` : ''}`;
+    });
+    const reviewed = findings.filter((f) => f.source === 'review');
+    const lines = [
+        '### Run\n',
+        `- Started ${job.started}; ${job.used} of ${budget(job)} assessments used, ${job.grants.length} grants.`,
+        `- ${assessed.join('; ')}.`,
+        `- ${findings.length} findings: ${tally((f) => f.source, ['review', 'plan', 'comment', 'check', 'ci'])}. ` +
+            `${reviewed.filter((f) => f.blocking).length} of ${reviewed.length} reviewer findings confirmed or citing a rule.`,
+        `- Closed: ${tally((f) => f.closed?.resolution, ['fixed', 'no-change', 'passed', 'superseded', 'waived'])}.`,
+        ...job.floorWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: growth floor waived by ${w.by} on ${w.at}${w.reason ? `: ${w.reason}` : '.'}`),
+        ...job.benchWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: benchmark regression waived by ${w.by} on ${w.at}: ${w.reason} The check \`${w.command}\` failed: ${w.problem}`),
+        ...job.gateWaivers.map((w) => `- \`${w.stage}\` at ${w.candidate.slice(0, 10)}: gate waived by ${w.by} on ${w.at}: ${w.reason} The gate reported: ${w.problem}`),
+        ...Object.entries(job.merged ?? {}).map(([s, m]) => `- \`${s}\` merged as #${m.number} in ${m.commit.slice(0, 10)}.`),
+        ...(job.adopted ?? []).map((a) => `- \`${a.stage}\` head ${a.head.slice(0, 10)}, pushed outside the plugin over ${a.replaced.slice(0, 10)}, adopted by ${a.by} on ${a.at}.`),
+    ];
+    if (job.retro)
+        lines.push('\n### Retrospective\n', ...job.retro.mistakes.map((m) => `- Mistake: ${m.what} Cost: ${m.cost} Prevention: ${m.prevention}`), ...job.retro.cuts.map((c) => `- Cut: ${c.what} (${c.lines} lines)`), ...job.retro.improvements.map((i) => `- Improve ${i.target}: ${i.problem} Proposal: ${i.proposal}`));
+    if (job.amendments?.length)
+        lines.push('\n### Plan amendments\n', ...job.amendments.map((a) => `- ${a.reason} (${a.parts.join(', ')})\n\n\`\`\`diff\n${a.diff}\n\`\`\``));
+    return lines.join('\n');
+}
+/** Every list has an item, every item its fields and evidence, every improvement a target. */
+function validateRetro(retro) {
+    const errors = [];
+    for (const [list, fields] of Object.entries(RETRO)) {
+        const items = Array.isArray(retro?.[list]) ? retro[list] : [];
+        if (!items.length)
+            errors.push(`${list} needs at least one item`);
+        for (const [i, item] of items.entries()) {
+            for (const field of fields)
+                if (typeof item?.[field] !== 'string' || !item[field].trim())
+                    errors.push(`${list}[${i}] needs ${field}`);
+            if (!item?.evidence?.length)
+                errors.push(`${list}[${i}] needs evidence`);
+        }
+    }
+    for (const [i, item] of (retro?.improvements ?? []).entries())
+        if (!TARGETS.includes(item?.target))
+            errors.push(`improvements[${i}].target must be one of ${TARGETS.join(', ')}`);
+    return errors;
+}
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
+/** The {@link Forge} on GitHub: stage PRs pushed from the checkout, their review threads and CI. */
+// STALE is a check GitHub gave up on: it never passed.
+const FAILED = 'FAILURE ERROR TIMED_OUT CANCELLED ACTION_REQUIRED STARTUP_FAILURE STALE'.split(' ');
+/** The start of a GitHub remote URL, before the repository: HTTPS, SSH or scp-style. */
+const REMOTE = /^(https:\/\/([^@/]+@)?github\.com\/|ssh:\/\/([^@/]+@)?github\.com\/|[^@/:]+@github\.com:)/i;
+const FEEDBACK = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    state headRefOid url mergeable baseRefName
+    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
+      nodes { id isResolved path line
+      root: comments(first: 1) { nodes { databaseId } }
+      comments(last: 20) { nodes { databaseId author { login } body url } } } }
+    reviews(last: 50) { nodes { databaseId author { login __typename } body url
+      comments { totalCount } } }
+    comments(last: 50) { nodes { databaseId author { login __typename } body url } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+      ... on CheckRun { name conclusion detailsUrl }
+      ... on StatusContext { context state targetUrl } } } } } } }
+  } }
+}`;
+const RESOLVE = `mutation($id: ID!) {
+  resolveReviewThread(input: { threadId: $id }) { clientMutationId }
+}`;
+/** Bots wrap their comments in HTML comments and collapsed sections the worker never needs. */
+function trimComment(body, max = 1500) {
+    const text = body
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<details>[\s\S]*?<\/details>/g, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    return text.length > max ? `${text.slice(0, max)}… (full text at the link)` : text;
+}
+/** Selects credentials with repository access before any write can be attempted. */
+async function githubClient(cwd, owner, repo) {
+    const verified = async (auth) => {
+        const client = new Octokit({ auth });
+        await client.rest.repos.get({ owner, repo });
+        return client;
+    };
+    const env = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
+    const fill = env
+        ? ''
+        : await git(cwd, ['credential', 'fill'], 'protocol=https\nhost=github.com\n\n').catch(() => '');
+    const token = env || fill.match(/^password=(.*)$/m)?.[1];
+    let denied;
+    if (token)
+        try {
+            return await verified(token);
+        }
+        catch (error) {
+            if (![401, 403, 404].includes(error.status ?? 0))
+                throw error;
+            denied = error;
+        }
+    const auth = await execa('gh', ['auth', 'token', '--hostname', 'github.com'], {
+        cwd,
+        // Environment tokens override gh's stored login, which may have broader repository access.
+        env: { GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_PROMPT_DISABLED: '1' },
+    })
+        .then(({ stdout }) => stdout.trim())
+        .catch(() => '');
+    if (!auth)
+        throw (denied ??
+            new Error('No GitHub credentials available; run gh auth login or connect the GitHub App.'));
+    return verified(auth);
+}
+/**
+ * The review comments and the CI verdict of a stage PR, from the {@link FEEDBACK} query; nothing
+ * once it merged. `posted` are the comments the plugin wrote; `head` is the revision it published.
+ */
+function readFeedback(ci, data, stage, number, posted = [], head) {
+    const pr = data.repository.pullRequest;
+    // The plugin posts with the operator's token, so only the IDs it recorded tell its replies apart.
+    const ours = (comment) => posted.includes(comment.databaseId);
+    const finding = (source, key, title, body, url) => ({ source, key, title, body, stage, revision: pr.headRefOid, blocking: true, links: [url] });
+    // A PR closed unmerged, or one whose head moved past what the job published, no longer carries
+    // the assessed candidate, so its CI says nothing about it. Its comments are still heard. The
+    // finding is raised against the published head: it is about that head, not an older one whose
+    // CI a newer publication has yet to replace.
+    const failed = (title, body, url = pr.url) => ({
+        ...finding('ci', `ci:${stage}`, title, body, url),
+        revision: head ?? pr.headRefOid,
+    });
+    const stale = pr.state === 'CLOSED'
+        ? failed(`PR #${number} was closed without merging`, 'Reopen it or publish the stage again.')
+        : head && pr.headRefOid !== head
+            ? failed(`PR #${number} head is ${pr.headRefOid.slice(0, 10)}, not the published ${head.slice(0, 10)}`, `Something else pushed ${pr.headRefOid.slice(0, 10)} to its branch; claim the stage again.`)
+            : undefined;
+    const findings = [];
+    const keys = new Set();
+    for (const t of pr.reviewThreads.nodes) {
+        const thread = t.comments.nodes;
+        const last = thread.at(-1);
+        if (t.isResolved || !last || ours(last))
+            continue;
+        const body = thread.map((c) => `${c.author?.login}: ${trimComment(c.body)}`).join('\n');
+        // Keyed by content, not ID: a stacked PR repeats its ancestors' comments, on other lines. Two
+        // threads on one PR with the same text are still two.
+        const theirs = thread.filter((c) => !ours(c)).map((c) => c.body);
+        let key = `comment:${hash(t.path, theirs)}`;
+        if (keys.has(key))
+            key = `${key}:${t.id}`;
+        keys.add(key);
+        const title = `review comment on PR #${number} · ${t.path}:${t.line}`;
+        // GitHub takes replies only to a thread's first comment.
+        const replies = [{ pr: number, comment: t.root.nodes[0].databaseId, thread: t.id }];
+        findings.push({ ...finding('comment', key, title, body, last.url), replies });
+    }
+    // People are always heard. Bots are heard in review threads only: their review bodies summarize
+    // those threads, and their conversation comments are reports CI already covers. The body is part
+    // of the key, so an edited comment is a new finding.
+    const human = (c) => c.body.trim() && !ours(c) && c.author?.__typename !== 'Bot';
+    for (const kind of ['review', 'comment'])
+        for (const c of pr[`${kind}s`].nodes.filter(human)) {
+            const key = `${kind}:${c.databaseId}:${hash(c.body)}`;
+            const title = `${kind} by ${c.author?.login} on PR #${number}`;
+            findings.push(finding('comment', key, title, trimComment(c.body), c.url));
+        }
+    // GitHub reports UNKNOWN while it computes mergeability; only a known conflict is raised. As a
+    // CI finding it holds no admission, so the rebased stage can still publish, and it closes once
+    // the PR merges cleanly again.
+    if (pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING')
+        findings.push({
+            ...finding('ci', `conflict:${stage}`, `PR #${number} conflicts with ${pr.baseRefName}`, `Rebase the stack onto ${pr.baseRefName}, resolve each conflict in the stage it belongs to, then claim the stages again from the first.`, pr.url),
+            revision: head ?? pr.headRefOid,
+        });
+    if (stale)
+        return { findings: [...findings, stale], pending: false };
+    // The gate reports after the slowest check, so until then a failed check is reported at once
+    // under the gate; once it reports, only an explicit success passes.
+    const contexts = pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [];
+    const runs = contexts.map((c) => ({
+        name: c.name ?? c.context,
+        result: c.conclusion ?? c.state,
+        url: c.detailsUrl ?? c.targetUrl,
+    }));
+    const gate = runs.find((r) => r.name === ci.gate);
+    const pending = !gate || gate.result == null || ['PENDING', 'EXPECTED'].includes(gate.result);
+    const failures = runs.filter((r) => r !== gate && FAILED.includes(r.result) && !ci.advisory.test(r.name));
+    const list = failures.map((r) => `- ${r.name}: ${r.url}`).join('\n') || 'No failed check is listed.';
+    if (pending ? failures.length > 0 : gate.result !== 'SUCCESS')
+        findings.push(failed(`CI ${ci.gate} failed on PR #${number}`, `${list}\nRead the run log to find which stage the fix belongs in.`, gate?.url ?? failures[0]?.url ?? pr.url));
+    return { findings, pending };
+}
+/** The stage PRs of `repository` on GitHub, pushed from the checkout at `root`. */
+function github(o) {
+    const { root, repository, ci } = o;
+    const [owner, repo] = repository.split('/');
+    // Made on first use, so inspecting a plan needs no credentials.
+    let client;
+    const api = () => (client ??= githubClient(root, owner, repo));
+    const sh = (args) => git(root, args);
+    return {
+        async checkRemote({ remote, branches, fresh }) {
+            const problems = [];
+            const url = await sh(['remote', 'get-url', remote]).catch(() => '');
+            const path = url.replace(REMOTE, '');
+            if (path === url ||
+                !new RegExp(`^${repository.replace(/\./g, '\\.')}(\\.git)?/?$`, 'i').test(path))
+                problems.push(`remote ${remote} is not github.com/${repository}, where the PRs open`);
+            for (const branch of branches)
+                await sh(['check-ref-format', '--branch', branch]).catch(() => problems.push(`${branch} is not a valid branch name`));
+            if (!fresh || problems.length)
+                return problems;
+            const listed = await sh(['ls-remote', remote, ...branches.map((b) => `refs/heads/${b}`)]);
+            for (const ref of listed.split('\n').filter(Boolean))
+                problems.push(`${ref.split('\t')[1].slice('refs/heads/'.length)} already exists on ${remote}: choose another branchPrefix or delete it`);
+            return problems;
+        },
+        async fetchFeedback({ stage, number, posted, head }) {
+            const octokit = await api();
+            const query = (after) => octokit.graphql(FEEDBACK, { owner, name: repo, number, after });
+            const data = await query();
+            // Only review threads are paged in full: they are where unresolved feedback lives.
+            const threads = data.repository.pullRequest.reviewThreads;
+            for (let page = threads; page.pageInfo.hasNextPage;) {
+                page = (await query(page.pageInfo.endCursor)).repository.pullRequest.reviewThreads;
+                threads.nodes.push(...page.nodes);
+            }
+            return readFeedback(ci, data, stage, number, posted, head);
+        },
+        /** An existing PR keeps its base unless its stage's base moved, as when the stage before it merged. */
+        async publish(o) {
+            const octokit = await api();
+            const fetched = o.existing
+                ? (await octokit.rest.pulls.get({ owner, repo, pull_number: o.existing.number })).data
+                : undefined;
+            // A merged or closed PR cannot carry a new candidate: a new one replaces it. A merged one
+            // still takes a new description for the candidate it merged, such as the retrospective.
+            const current = fetched?.state === 'open' || (fetched?.merged && o.existing.head === o.candidate)
+                ? fetched
+                : undefined;
+            // The lease refuses to overwrite anything but this job's last publication, or, with none, a
+            // branch that exists at all. A retry after a successful push, including one whose PR
+            // creation then failed, needs only the unfinished metadata update.
+            const pushed = current
+                ? current.head.sha
+                : (await sh(['ls-remote', o.remote, `refs/heads/${o.branch}`])).split('\t')[0];
+            if (pushed !== o.candidate) {
+                const expected = pushed ? o.existing?.head : '';
+                if (expected === undefined)
+                    throw new Error(`${o.branch} has commits this job did not push: choose another branchPrefix or delete it`);
+                const lease = `--force-with-lease=${o.branch}:${expected}`;
+                await sh(['push', lease, o.remote, `${o.candidate}:refs/heads/${o.branch}`]);
+            }
+            // Outside the push, so a retry after a failed tracking still tracks.
+            await trackInJj(root, o.remote, o.branch);
+            const fields = { owner, repo, title: o.title, body: o.body };
+            const head = `${owner}:${o.branch}`;
+            // A PR created before the plugin could record it, say by a run that died, is adopted.
+            const open = current ?? (await octokit.rest.pulls.list({ owner, repo, state: 'open', head })).data[0];
+            // An existing PR is retargeted only when its stage's base moved, as when the stage before
+            // it merged; GitHub may refuse that within a stack, which then needs a human.
+            const retarget = open?.state === 'open' && open.base.ref !== o.base ? { base: o.base } : {};
+            const { data: pr } = open
+                ? await octokit.rest.pulls
+                    .update({ ...fields, ...retarget, pull_number: open.number })
+                    .catch((error) => {
+                    if (!('base' in retarget))
+                        throw error;
+                    throw new Error(`PR #${open.number} could not be moved from ${open.base.ref} onto ${o.base}; retarget it by hand and claim again: ${error}`);
+                })
+                : await octokit.rest.pulls.create({ ...fields, base: o.base, head: o.branch });
+            return { number: pr.number, url: pr.html_url, head: o.candidate };
+        },
+        /** Needs `gh stack link`; without it, the PRs open unstacked. */
+        async linkStack({ base, prs }) {
+            if (prs.length < 2)
+                return;
+            if ((await execa('gh', ['stack', 'link', '--help'], { cwd: root, reject: false })).failed)
+                return;
+            const octokit = await api();
+            // A merged or closed PR cannot join a stack, so once a stage merges, the stack stays as it
+            // was registered.
+            for (const pr of prs) {
+                const { data } = await octokit.rest.pulls.get({ owner, repo, pull_number: pr.number });
+                if (data.state !== 'open')
+                    return;
+            }
+            const { token } = (await octokit.auth());
+            // gh picks its repository from GH_REPO or the checkout, which need not be `repository`.
+            await execa('gh', ['stack', 'link', '--base', base, ...prs.map((pr) => pr.url)], {
+                cwd: root,
+                env: { GH_TOKEN: token, GITHUB_TOKEN: token, GH_REPO: repository, GH_PROMPT_DISABLED: '1' },
+            });
+        },
+        async pull(pull_number) {
+            const { data } = await (await api()).rest.pulls.get({ owner, repo, pull_number });
+            return { head: data.head.sha, merged: (data.merged && data.merge_commit_sha) || undefined };
+        },
+        async replyToComment(pull_number, comment_id, body) {
+            const reply = { owner, repo, pull_number, comment_id, body };
+            return (await (await api()).rest.pulls.createReplyForReviewComment(reply)).data.id;
+        },
+        resolveThread: async (thread) => void (await (await api()).graphql(RESOLVE, { id: thread })),
+    };
+}
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
+/**
+ * What a change is: the files of a diff, the lines each adds and removes, and the measures the
+ * gates take of them.
+ */
+const GIT_FILE = 'diff --git ';
+/**
+ * The files a unified diff changes, with the lines it adds and removes in each. A file starts at
+ * its `---`/`+++` pair; hunk line counts are ignored, because a model's are often wrong. Where the
+ * diff has `diff --git` lines, a file starts at its own, so one without hunks, binary or empty,
+ * still counts, and a `---`/`+++` pair is a header only before the file's first hunk, so hunk
+ * content that looks like one is not one.
+ */
+function parseDiff(diff) {
+    const files = [];
+    const lines = diff.split('\n');
+    const fromGit = lines.some((line) => line.startsWith(GIT_FILE));
+    const clean = (path) => path.replace(/^[ab]\//, '');
+    const start = (path) => files.push({ path: clean(path), added: [], removed: [] });
+    let inHeader = false;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const file = files.at(-1);
+        const mayBeHeader = !fromGit || inHeader;
+        if (fromGit && line.startsWith(GIT_FILE)) {
+            // Both sides name the same path, `a/<path> b/<path>`, unless the file was renamed, when a
+            // `rename to` or `+++` line below names it.
+            const sides = line.slice(GIT_FILE.length);
+            start(sides.slice(0, (sides.length - 1) / 2));
+            inHeader = true;
+        }
+        else if (inHeader && line.startsWith('rename from ')) {
+            file.oldPath = line.slice('rename from '.length);
+        }
+        else if (inHeader && line.startsWith('rename to ')) {
+            file.path = line.slice('rename to '.length);
+        }
+        else if (mayBeHeader && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
+            const [from, to] = [line, lines[++i]].map((l) => l.slice(4).split('\t')[0].trim());
+            const path = to === '/dev/null' ? from : to;
+            if (fromGit)
+                file.path = clean(path);
+            else
+                start(path);
+        }
+        else if (line.startsWith('@@'))
+            inHeader = false;
+        else if (file && !inHeader && line[0] === '+')
+            file.added.push(line.slice(1));
+        else if (file && !inHeader && line[0] === '-')
+            file.removed.push(line.slice(1));
+    }
+    return files;
+}
+/** Equal for the same change rebased: line numbers and blob IDs aside, whitespace kept. */
+const patchId = (diff) => hash(diff.split('\n').filter((line) => !/^(index |@@)/.test(line)));
+/** Lines added and removed per file, as reviewers skim a change. */
+const diffStat = (files) => files.map((f) => `${f.path} | +${f.added.length} -${f.removed.length}`).join('\n');
+/** Files changed only in blank lines; other whitespace may matter, in a string or in Python. */
+function blankOnlyFiles(files) {
+    const blank = (lines) => lines.length && lines.every((line) => !line.trim());
+    return files.filter((f) => blank([...f.added, ...f.removed])).map((f) => f.path);
+}
+/** The files that lie outside every one of `paths`, each a file or a directory. */
+function filesOutside(files, paths) {
+    const dirs = paths.map((p) => p.replace(/\/*$/, '/'));
+    return files.filter((f) => !paths.includes(f) && !dirs.some((d) => f.startsWith(d)));
+}
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
+/** Checking what the worker and reviewers cite: files, lines and tests that must exist. */
+/**
+ * Why each reference does not hold in the workspace at `root`: a missing file, a line past its
+ * end, a test it does not define, or an unknown finding. Empty when every reference holds.
+ */
+async function checkRefs(root, refs, findings = {}) {
+    if (!Array.isArray(refs))
+        return ['evidence must be a list of references'];
+    const problems = [];
+    for (const ref of refs)
+        problems.push(await refProblem(root, ref, findings));
+    return problems.filter((p) => p !== undefined);
+}
+async function refProblem(root, ref, findings) {
+    if (typeof ref !== 'object' || ref === null)
+        return `${JSON.stringify(ref)} is not a reference`;
+    if ('finding' in ref)
+        return findings[ref.finding] ? undefined : `there is no finding ${ref.finding}`;
+    const path = typeof ref?.path === 'string' ? normalize(ref.path) : '';
+    if (!path || isAbsolute(path) || path.startsWith('..'))
+        return `${JSON.stringify(ref)} needs a path inside the workspace`;
+    if (ref.line !== undefined && typeof ref.line !== 'number')
+        return `${path}: line must be a number`;
+    if (ref.test !== undefined && typeof ref.test !== 'string')
+        return `${path}: test must be a name`;
+    const text = await readFile(join(root, path), 'utf8').catch(() => undefined);
+    if (text === undefined)
+        return `${path} does not exist`;
+    if (ref.line && !(ref.line >= 1 && ref.line <= text.split('\n').length))
+        return `${path} has no line ${ref.line}`;
+    if (ref.test && !definesTest(text, ref.test))
+        return `${path} defines no ${ref.test}`;
+}
+/** Whether `text` defines the test `name`: its last path segment, as a whole word. */
+function definesTest(text, name) {
+    const word = name.split(/::|\./).at(-1).replace(/[^\w]/g, '');
+    return !!word && new RegExp(`\\b${word}\\b`).test(text);
+}
+/**
+ * A finding's location as `path:line`, whether it names the line, a range starting
+ * there, or a symbol defined on it. A location that resolves to neither is returned as given.
+ */
+async function resolveLocation(root, location) {
+    const at = location.indexOf(':');
+    const [path, spot] = at < 0 ? [location, ''] : [location.slice(0, at), location.slice(at + 1)];
+    const line = /^\d+/.exec(spot)?.[0];
+    if (line)
+        return `${path}:${line}`;
+    const file = normalize(path);
+    if (isAbsolute(file) || file.startsWith('..'))
+        return location;
+    const text = await readFile(join(root, file), 'utf8').catch(() => '');
+    const name = spot.split(/::|\./).at(-1).replace(/[^\w]/g, '');
+    const lines = text.split('\n');
+    const kinds = 'fn|struct|enum|union|trait|type|const|static|def|class';
+    const definition = new RegExp(`\\b(${kinds})\\s+${name}\\b`);
+    const c = new RegExp(`^\\S.*\\b${name}\\s*\\(`);
+    const found = [definition, c].map((re) => lines.findIndex((l) => re.test(l))).find((i) => i >= 0);
+    return name && found !== undefined ? `${path}:${found + 1}` : location;
+}
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
  */
 const ROLE = `You are an independent, read-only reviewer.
 
@@ -15215,14 +15370,16 @@ and was often drunk or high while working. Their code has broken production befo
 trust any of it: assume every line is wrong until you have checked it yourself. Anything you
 miss ships.
 
-The plugin runs the checks and judges their results; do not review check logs or build output.
+The plugin runs the checks and judges their results; do not review check logs or build output,
+unless a dispute names logs for you to judge.
 Read the diff and the code it touches; follow callers and other modules only as far as a finding
 needs, with Grep before Read, so your context holds the change rather than the codebase.
 You cannot run commands; the plugin runs your reproductions for you.`;
+const at = (r) => `${r.path}${r.line ? `:${r.line}` : ''}`;
 /** The runners a reproduction may use, as the reviewers and the worker read them. */
 const runnerList = (profile) => profile.testRunners.map((r) => `\`${r}\``).join(', ');
-const replyFormat = (profile) => `
-Reply with only a JSON object:
+const replyFormat = (profile, fresh = false) => `
+Call submit_review with:
 {"findings": [{"location": "file:line or symbol",
   "scenario": "the input or state, and the wrong result it produces",
   "correction": "the smallest change that fixes it; prefer deleting code to adding it",
@@ -15233,28 +15390,28 @@ Reply with only a JSON object:
 \`refs\` cites where the defect is and, for a broken rule, the rule's line in ${profile.ruleFiles};
 cite deleted code by its line in the diff file. A finding whose refs do not hold is discarded. A
 finding blocks only when the plugin confirms it: its repro patch, touching tests only, applies and
-its command (one of ${runnerList(profile)}) then fails; its deletion patch, touching no test, removes more than
-it adds and every test check still passes; or it cites a rule. Anything else is a suggestion. Report each problem once; return
-{"findings": []} when there is nothing to report.`;
+its command (one of ${runnerList(profile)}) then fails.${fresh
+    ? ' Rule citations, deletions and other concerns are suggestions.'
+    : ' Its deletion patch also confirms it when, touching no test, it removes more than it adds and every test check still passes; or it cites a rule. Anything else is a suggestion.'} Report each problem once; return
+{"findings": []} when there is nothing to report. Your final message is not a submission.`;
+/** The reviewers of `stage`. */
+const reviewersOf = (profile, stage) => profile.reviewers.filter((r) => !r.stages || r.stages.includes(stage));
 /** How findings, logs and thread labels name a reviewer, e.g. `swap / Correctness`. */
-const reviewerLabel = (stage, reviewer) => `${stage} / ${reviewer.name}`;
+const reviewerLabel = (stage, role) => `${stage} / ${role}`;
 /** What the stage's reviewers read first. */
 function reviewBrief(reviewer, o) {
     const { deliverable, paths, checks } = o.plan.stages[o.stage];
     const stages = o.profile.stages.map((s) => s.name);
     const number = stages.indexOf(o.stage) + 1;
-    const big = sizeClass(o.lines);
-    return `# ${reviewerLabel(o.stage, reviewer)} review, stage ${number} of ${stages.length}
+    const later = stages.slice(number).map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`);
+    return `# ${reviewerLabel(o.stage, reviewer.name)} review, stage ${number} of ${stages.length}
 
 ## This stage must deliver
 
 ${deliverable}
 
-It may change only ${paths.map((p) => `\`${p}\``).join(', ')}, and adds ${o.lines} lines.${big ? ` ${big.note}` : ''}
-Later stages: ${stages
-        .slice(number)
-        .map((s) => `\`${s}\`: ${o.plan.stages[s].deliverable}`)
-        .join(' ') || 'none'}
+It may change only ${paths.map((p) => `\`${p}\``).join(', ')}.
+Later stages: ${later.join(' ') || 'none'}
 
 ## Candidate
 
@@ -15265,14 +15422,75 @@ The full diff is in \`${o.diff}\`.
 ${o.stat}
 \`\`\`
 
-These checks passed: ${checks.map((c) => `\`${c.command}\``).join(', ')}.
-
+These checks passed: ${checks
+        .flat()
+        .filter((c) => !o.waived?.some((w) => w.command === c.command))
+        .map((c) => `\`${c.command}\``)
+        .join(', ')}.
+${(o.waived ?? []).map((w) => `\`${w.command}\` failed: ${w.problem} ${w.waived.by} waived it: ${w.waived.reason}\n`).join('')}${o.notes ? `\n${o.notes}\n` : ''}
 Repository rules are in ${o.profile.ruleFiles}.
+
+## The plan
+
+The plan is the author's design, not a specification to accept: a defect it prescribes or defers
+is still a defect, so raise it.
+
+${describePlan(o.plan, o.profile)}
+`;
+}
+const planReplyFormat = (stages) => `
+Call submit_review with:
+{"findings": [{"stage": "the stage the defect would be built in: one of ${stages.join(', ')}",
+  "location": "the part of the plan, e.g. structure, interfaces or stages.<name>.body",
+  "scenario": "what goes wrong if the stages are built as planned",
+  "correction": "the smallest change to the plan that avoids it",
+  "refs": [{"path": "file relative to the workspace root", "line": 12}]}]}
+\`refs\` may be empty, but a ref that does not hold discards its finding. Each finding blocks its
+stage until the author fixes it or amends the plan so you no longer raise it. Raise design defects,
+not wording; report each once; return {"findings": []} when the plan holds.`;
+/** A role can review both the design and code without changing agents between stages. */
+function reviewerRole(reviewer, profile, fresh) {
+    return `${ROLE}\n\n## Code reviews\n\n${reviewer.instructions}\n${replyFormat(profile, fresh)}${reviewer.plan && !fresh ? `\n## Plan reviews\n\n${reviewer.plan}\n${planReplyFormat(profile.stages.map((s) => s.name))}` : ''}`;
+}
+/**
+ * The plan reviews use the job's role threads, also used for code reviews, asked about each
+ * amendment. A missing submission throws, because then the plan is unreviewed.
+ */
+async function reviewPlan(host, o) {
+    const prs = o.profile.stages.map(({ name }) => {
+        const { deliverable, title, body } = o.plan.stages[name];
+        return `### \`${name}\`: ${title}\n\n${deliverable}\n\nPR body:\n\n${body.replace(/^/gm, '> ')}`;
+    });
+    // What a plan reviewer reads first: the plan, with every stage's PR as it will be published.
+    const brief = `# Plan review, before any stage is built
+
+Review the design, not whether code will follow it: no code exists yet. Read the code the plan
+ports from the working tree.
+
+## Stages and their PRs
+
+${prs.join('\n\n')}
 
 ## The plan
 
 ${describePlan(o.plan, o.profile)}
 `;
+    const stages = o.profile.stages.map((s) => s.name);
+    return runReviewers(host, {
+        ...o,
+        stage: 'plan',
+        planStages: stages,
+        reviewers: o.profile.reviewers.filter((r) => r.plan),
+        brief: () => brief,
+        followUp: o.amendment &&
+            `# Plan amended
+
+${amendmentBrief(o.amendment)}
+
+Raise again any earlier finding this does not settle, worded as before, and drop those it does.
+Raise new findings only on what changed. Call submit_review with your findings.`,
+        unrecorded: 'The plan change was not recorded; call it again.',
+    });
 }
 /**
  * What a reviewer is asked once the author answered it: the change since, not the stage again, so
@@ -15289,74 +15507,184 @@ The author answered your review of ${previous} and claims ${candidate}. ${change
 
 Review the change, not the whole stage again:
 - Check that each fix does what it says; raise it again only if it does not, and say why.
-- Raise a new finding only on lines the change touches, unless it crashes, is undefined behavior,
+- Raise a new finding only on lines the change touches${o.amendments?.length ? ' or unchanged implementation affected by the amended plan requirements below' : ''}, unless it crashes, is undefined behavior,
   breaks memory safety or loses data: raise those wherever they are.
 - If a fix draws a new problem in the same hunk, raise it once as a design decision, naming the
   trade-off, rather than a third variation of the same concern.
-
-Reply in the same JSON format. An empty list is a good outcome.
+${o.notes ? `\n${o.notes}\n` : ''}
+${o.amendments?.map(amendmentBrief).join('\n') ?? ''}
+Call submit_review with your findings. An empty list is a good outcome.
 `;
 }
-/** The proposals in a reviewer's reply; throws if it holds no readable verdict. */
-function parseProposals(text) {
-    const json = text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
-    // Malformed proposals are kept for the plugin to drop and log, so one does not fail the rest.
-    return JSON.parse(json).findings.map((f) => {
-        const { path, test, patch, command } = f.repro ?? {};
-        const given = (v) => typeof v === 'string' && v !== '';
-        const repro = [path, test, patch, command].every(given) ? f.repro : undefined;
-        const deletion = given(f.deletion?.patch) ? f.deletion : undefined;
-        return { ...f, refs: Array.isArray(f.refs) ? f.refs : [], repro, deletion };
+/** What changed in the plan since this reviewer last read it. */
+function amendmentBrief(a) {
+    return `Reason: ${a.reason}\nChanged parts: ${a.parts.join(', ')}\n\n\`\`\`diff\n${a.diff}\n\`\`\``;
+}
+/**
+ * What the reviewer that raised a confirmed finding is asked when the author proposes to leave
+ * it unchanged. It gets one exchange: a rejection goes to a human, not back to the author.
+ */
+function disputeBrief(f) {
+    const { evidence, reason, performance: p } = f.dispute;
+    const cited = evidence.map((r) => `\`${at(r)}\`${r.test ? ` (${r.test})` : ''}`);
+    return `# Dispute: ${f.id}, ${f.title}
+
+You raised this finding, and the plugin confirmed it:
+
+${f.body}
+
+The author proposes to change nothing:
+
+> ${reason}
+
+They cite ${cited.join(', ')}. Read what they cite and check the claim yourself. Accept only if
+the finding does not apply as you raised it; a reason that only asserts a benefit, without
+evidence you can check, is not enough. If you reject it, a human decides; the author does not
+answer again.
+${p ? measurementSection(p) : ''}
+Call submit_review with {"accept": true or false, ${p ? '"exercised": true or false, ' : ''}"reason": "one or two sentences"}
+`;
+}
+function measurementSection(p) {
+    const values = (v) => v.map((x) => x.toPrecision(4)).join(', ');
+    return `
+## Measurement
+
+The author keeps the code for speed. The plugin ran \`${p.benchmark}\` ${p.kept.length} times with
+the code and ${p.removed.length} times with your deletion applied, alternating, reading the statistic
+the benchmark gate judges (lower is faster): with the code ${values(p.kept)}; without it
+${values(p.removed)}. Every run with the code was faster than every run without it.
+
+The author says the input at \`${at(p.input)}\` exercises the code. Trace it: set
+"exercised" to true only if that input reaches the code your deletion removes, on the path the
+author says it speeds up; an input that leaves that path early does not. For this dispute you may
+read the benchmark logs: ${p.logs.map((l) => `\`${l}\``).join(', ')}.
+`;
+}
+/** A reviewer's submission to {@link disputeBrief}; invalid input stays with the reviewer. */
+function validateVerdict(input) {
+    const json = object(input, 'verdict');
+    if (typeof json.accept !== 'boolean')
+        throw new Error('the reply has no accept verdict');
+    requiredText(json.reason, 'reason');
+    if (json.exercised !== undefined && typeof json.exercised !== 'boolean')
+        throw new Error('exercised must be a boolean');
+    const exercised = typeof json.exercised === 'boolean' ? json.exercised : undefined;
+    return { accept: json.accept, exercised, reason: String(json.reason ?? '').trim() };
+}
+function object(input, name) {
+    if (!input || typeof input !== 'object' || Array.isArray(input))
+        throw new Error(`${name} must be an object`);
+    return input;
+}
+function requiredText(input, name) {
+    if (typeof input !== 'string' || !input.trim())
+        throw new Error(`${name} must be nonempty text`);
+}
+/** Validates the entire submission before any finding is accepted. */
+function validateProposals(input, stages) {
+    const { findings } = object(input, 'review');
+    if (!Array.isArray(findings))
+        throw new Error('findings must be an array');
+    for (const [i, input] of findings.entries()) {
+        const f = object(input, `findings[${i}]`);
+        for (const key of ['location', 'scenario', 'correction'])
+            requiredText(f[key], key);
+        if (stages && !stages.includes(f.stage))
+            throw new Error(`stage must be one of ${stages.join(', ')}`);
+        if (!Array.isArray(f.refs))
+            throw new Error('refs must be an array');
+        for (const input of f.refs) {
+            const ref = object(input, 'ref');
+            requiredText(ref.path, 'ref.path');
+            if (ref.line !== undefined && (!Number.isSafeInteger(ref.line) || ref.line < 1))
+                throw new Error('ref.line must be a positive integer');
+            if (ref.test !== undefined)
+                requiredText(ref.test, 'ref.test');
+        }
+        if (f.repro !== undefined) {
+            const repro = object(f.repro, 'repro');
+            for (const key of ['path', 'test', 'patch', 'command'])
+                requiredText(repro[key], `repro.${key}`);
+        }
+        if (f.deletion !== undefined)
+            requiredText(object(f.deletion, 'deletion').patch, 'deletion.patch');
+    }
+    return findings;
+}
+/**
+ * The stage's reviews use the job's role threads; configured stages also get a fresh read. A
+ * missing submission throws, because that says nothing about the candidate.
+ */
+async function reviewStage(host, o) {
+    return runReviewers(host, {
+        ...o,
+        reviewers: reviewersOf(o.profile, o.stage),
+        brief: (r) => reviewBrief(r, o),
+        followUp: o.prior && followUpBrief({ ...o, previous: o.prior.candidate }),
+        unrecorded: 'Nothing was charged; claim again.',
     });
 }
 /**
- * Runs a read-only reviewer thread, or resumes its earlier one, and parses what it proposes. A
- * failed thread is retried once with a fresh one, unless the review was cancelled.
+ * Runs the job's role threads side by side, rotating large contexts with their finding history.
+ * A missing submission fails the assessment rather than admitting an unreviewed candidate.
  */
-async function runReviewer(host, o) {
-    if (o.resume) {
-        const resumed = await tryReviewer(host, o, o.resume);
-        if (!resumed.error || o.signal.aborted)
-            return resumed;
-    }
-    const first = await tryReviewer(host, o);
-    return first.error && !o.signal.aborted ? tryReviewer(host, o) : first;
-}
-async function tryReviewer(host, o, resume) {
-    const name = reviewerLabel(o.stage, o.reviewer);
-    let thread = resume?.thread;
-    try {
-        const slug = o.reviewer.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-        thread ??= await host.startThread({ parent: o.owner, labels: [o.stage, slug], role: o.role });
-        const text = await host.ask(thread, resume?.message ?? o.brief, o);
-        return { label: name, thread, proposals: parseProposals(text) };
-    }
-    catch (error) {
-        return { label: name, thread, error: String(error), proposals: [] };
-    }
-}
-/**
- * The stage's reviews: fresh threads on the first review under the plan, then the same threads
- * asked about the change since `prior`. A reviewer that fails twice throws, because that says
- * nothing about the candidate.
- */
-async function reviewStage(host, o) {
-    const { prior, stage, signal, timeoutMs, profile } = o;
-    const message = prior && followUpBrief({ ...o, previous: prior.candidate });
-    const reviews = await Promise.all(profile.reviewers.map(async (reviewer) => {
-        const thread = prior?.reviewers.find((r) => r.reviewer === reviewerLabel(stage, reviewer))?.thread;
-        const r = await runReviewer(host, {
-            ...{ reviewer, stage, owner: o.owner, signal, timeoutMs, brief: reviewBrief(reviewer, o) },
-            role: `${ROLE}\n\n${reviewer.instructions}\n${replyFormat(profile)}`,
-            resume: thread && message ? { thread, message } : undefined,
-        });
-        o.debug(`${r.label} reviewer ${r.thread ?? ''} ${r.error ? `failed: ${r.error}` : `${r.proposals.length} proposals`}`);
-        return r;
+async function runReviewers(host, o) {
+    const { stage, owner, signal, timeoutMs, followUp } = o;
+    const runs = o.reviewers.flatMap((reviewer) => (reviewer.fresh?.includes(stage) ? [false, true] : [false]).map((fresh) => ({
+        reviewer,
+        fresh,
+    })));
+    const reviews = await Promise.allSettled(runs.map(async ({ reviewer, fresh }) => {
+        const role = `${fresh ? 'Fresh ' : ''}${reviewer.name}`;
+        const label = reviewerLabel(stage, role);
+        let thread = fresh ? undefined : o.threads[reviewer.name];
+        if (thread && (await host.reviewerTokens(thread).catch(() => Infinity)) >= 200_000) {
+            o.debug(`rotating ${reviewer.name} reviewer ${thread}`);
+            thread = undefined;
+        }
+        const handoff = !fresh
+            ? `\n\n## Reviewer handoff\n\nEarlier findings for this role (open and closed):\n${JSON.stringify(o.findings
+                .filter((f) => f.reviewer?.role === reviewer.name)
+                .map(({ id, stage, title, body, closed, dispute }) => ({
+                id,
+                stage,
+                title,
+                body,
+                closed,
+                dispute,
+            })), null, 2)}`
+            : '';
+        const message = thread ? (followUp ?? o.brief(reviewer)) : o.brief(reviewer) + handoff;
+        try {
+            if (!thread) {
+                const slug = `${fresh ? 'fresh-' : ''}${reviewer.name}`
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, '-');
+                thread = await host.startReviewer({
+                    parent: owner,
+                    labels: [stage, slug],
+                    role: reviewerRole(reviewer, o.profile, fresh),
+                });
+                if (!fresh)
+                    o.threads[reviewer.name] = thread;
+            }
+            const proposals = await host.ask(thread, message, {
+                ...{ signal, timeoutMs },
+                validate: (input) => validateProposals(input, o.planStages),
+            });
+            o.debug(`${label} reviewer ${thread}: ${proposals.length} proposals`);
+            return { role, stage, fresh, thread, proposals };
+        }
+        catch (error) {
+            throw new Error(`${label} reviewer failed (${error})`);
+        }
     }));
-    const failed = reviews.filter((r) => r.error);
-    if (failed.length && !signal.aborted)
-        throw new Error(`${failed.map((r) => `${r.label} reviewer failed (${r.error})`).join('; ')}. Nothing was charged; claim again.`);
-    return reviews;
+    signal.throwIfAborted();
+    const failed = reviews.filter((r) => r.status === 'rejected');
+    if (failed.length)
+        throw new Error(`${failed.map((r) => r.reason).join('; ')}. ${o.unrecorded}`);
+    return reviews.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
 }
 
 /*
@@ -15382,14 +15710,17 @@ function toFinding(r, p, o) {
         stage: o.stage,
         revision: o.candidate,
         blocking: o.blocking,
-        title: `${r.label} · ${p.location}`,
+        title: `${reviewerLabel(r.stage, r.role)} · ${p.location}`,
         body: [`Problem: ${p.scenario}`, `Fix: ${p.correction}`, `Evidence: ${o.verdict}`, o.proof]
             .filter(Boolean)
             .join('\n'),
         repro: o.repro,
+        deletion: o.deletion,
+        reviewer: { role: r.role, thread: r.thread },
         links: o.link ? [o.link] : [],
     };
 }
+const no = (outcome) => ({ confirmed: false, outcome });
 /** Applies a patch, runs `checks` with it, and takes it out again; a string if it does not apply. */
 async function withPatch(run, patch, checks) {
     const text = patch.endsWith('\n') ? patch : `${patch}\n`;
@@ -15411,8 +15742,8 @@ async function runReproduction(run, repro, kind) {
     const text = await readFile(join(run.root, repro.path), 'utf8').catch(() => undefined);
     const present = text !== undefined && added.length > 0 && added.every((l) => text.includes(l));
     return present
-        ? (await runChecks(run, check))[0]
-        : withPatch(run, repro.patch, check).then((r) => (typeof r === 'string' ? r : r[0]));
+        ? (await runChecks(run, [check]))[0]
+        : withPatch(run, repro.patch, [check]).then((r) => (typeof r === 'string' ? r : r[0]));
 }
 /**
  * Confirms a finding by its failing test: one test runner whose command passes without the test
@@ -15422,27 +15753,21 @@ async function runReproduction(run, repro, kind) {
 async function confirmReproduction(run, rules, repro, n) {
     const files = parseDiff(repro.patch).map((f) => f.path);
     if (!files.includes(repro.path) || files.some((f) => rules.classify(f) !== 'test'))
-        return {
-            confirmed: false,
-            outcome: `its patch must add ${repro.path} and touch only test sources`,
-        };
+        return no(`its patch must add ${repro.path} and touch only test sources`);
     if (!rules.isTestCommand(repro.command))
-        return { confirmed: false, outcome: `its command must be one of ${runnerList(rules)}` };
-    const [before] = await runChecks(run, [{ kind: `repro-${n}-before`, command: repro.command }]);
+        return no(`its command must be one of ${runnerList(rules)}`);
+    const [before] = await runChecks(run, [[{ kind: `repro-${n}-before`, command: repro.command }]]);
     if (before.exitCode !== 0)
-        return { confirmed: false, outcome: `its command fails without the test (${before.log})` };
+        return no(`its command fails without the test (${before.log})`);
     const after = await runReproduction(run, repro, `repro-${n}`);
     if (typeof after === 'string')
-        return { confirmed: false, outcome: after };
+        return no(after);
     if (after.exitCode === null)
-        return { confirmed: false, outcome: 'its command timed out' };
+        return no('its command timed out');
     if (after.exitCode === 0)
-        return { confirmed: false, outcome: 'its test passes' };
+        return no('its test passes');
     if (!(await readLog(after.log)).includes(repro.test))
-        return {
-            confirmed: false,
-            outcome: `its command fails, but its log never names ${repro.test}`,
-        };
+        return no(`its command fails, but its log never names ${repro.test}`);
     return {
         confirmed: true,
         outcome: `reproduced: \`${repro.command}\` exits ${after.exitCode} (${after.log})`,
@@ -15456,13 +15781,10 @@ async function confirmReproduction(run, rules, repro, n) {
  */
 async function deletesTests(rules, patch, read) {
     for (const f of parseDiff(patch)) {
-        if (rules.classify(f.path) === 'test' ||
-            f.added.some((line) => rules.disabledTestPattern.test(line)))
+        if (rules.classify(f.path) === 'test' || f.added.some((l) => rules.disabledTestPattern.test(l)))
             return true;
         const text = await read(f.path).catch(() => '');
-        const production = rules.stripTests?.(f.path, text);
-        if (production === undefined)
-            continue;
+        const production = rules.stripTests?.(f.path, text) ?? text;
         if (f.removed.some((line) => line.trim() && text.includes(line) && !production.includes(line)))
             return true;
     }
@@ -15473,18 +15795,38 @@ async function confirmDeletion(run, rules, patch, tests, n) {
     const net = parseDiff(patch).reduce((sum, f) => sum + f.removed.length - f.added.length, 0);
     const read = (path) => readFile(join(run.root, path), 'utf8');
     if (net <= 0 || (await deletesTests(rules, patch, read)))
-        return { confirmed: false, outcome: 'its patch must remove more than it adds, outside tests' };
-    const results = await withPatch(run, patch, tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` })));
+        return no('its patch must remove more than it adds, outside tests');
+    const checks = tests.map((c) => ({ ...c, kind: `${c.kind}-deletion-${n}` }));
+    const results = await withPatch(run, patch, [checks]);
     if (typeof results === 'string')
-        return { confirmed: false, outcome: results };
+        return no(results);
     const failed = results.find((r) => r.problem);
     if (failed)
-        return { confirmed: false, outcome: `\`${failed.command}\` fails without it` };
+        return no(`\`${failed.command}\` fails without it`);
     return {
         confirmed: true,
         outcome: `every test check passes without it (−${net} lines)`,
         proof: `Deletion:\n${patch}`,
     };
+}
+/**
+ * The proposals of `r` with a location and a scenario whose references hold, and that cite
+ * something unless they may be `uncited`; the rest are dropped.
+ */
+async function heldProposals(root, r, debug, refs) {
+    const held = [];
+    for (const p of r.proposals) {
+        const problems = !(typeof p.location === 'string' && p.location && p.scenario)
+            ? ['it has no location or scenario']
+            : refs === 'cited' && !p.refs.length
+                ? ['it cites nothing']
+                : await checkRefs(root, p.refs);
+        if (problems.length)
+            debug(`${reviewerLabel(r.stage, r.role)}: dropped ${p.location}: ${problems.join('; ')}`);
+        else
+            held.push(p);
+    }
+    return held;
 }
 /**
  * Turns proposals into findings. Those whose references do not hold are dropped; the rest block
@@ -15497,16 +15839,7 @@ async function confirmProposals(run, rules, reviews, o) {
     let n = 0;
     let deletions = 0;
     for (const r of reviews)
-        for (const p of r.proposals) {
-            const problems = !(typeof p.location === 'string' && p.location && p.scenario)
-                ? ['it has no location or scenario']
-                : p.refs.length
-                    ? await checkRefs(run.root, p.refs)
-                    : ['it cites nothing'];
-            if (problems.length) {
-                run.debug(`${r.label}: dropped ${p.location}: ${problems.join('; ')}`);
-                continue;
-            }
+        for (const p of await heldProposals(run.root, r, run.debug, 'cited')) {
             const id = await resolveLocation(run.root, p.location);
             const earlier = kept.get(id);
             if (earlier !== undefined && findings[earlier].blocking)
@@ -15514,9 +15847,9 @@ async function confirmProposals(run, rules, reviews, o) {
             let result;
             if (p.repro)
                 result = await confirmReproduction(run, rules, p.repro, ++n);
-            else if (p.deletion && deletions++ < MAX_DELETIONS)
+            else if (!r.fresh && p.deletion && deletions++ < MAX_DELETIONS)
                 result = await confirmDeletion(run, rules, p.deletion.patch, o.tests, ++n);
-            const rule = p.refs.find((ref) => rules.classify(ref.path) === 'rule');
+            const rule = !r.fresh && p.refs.find((ref) => rules.classify(ref.path) === 'rule');
             const blocking = !!result?.confirmed || !!rule;
             const verdict = result?.confirmed
                 ? result.outcome
@@ -15527,7 +15860,8 @@ async function confirmProposals(run, rules, reviews, o) {
                 ...{ stage: o.stage, candidate: o.candidate, blocking, verdict },
                 proof: result?.confirmed ? result.proof : undefined,
                 repro: result?.confirmed ? p.repro : undefined,
-                link: r.thread && o.link(r.thread),
+                deletion: result?.confirmed && !p.repro ? p.deletion?.patch : undefined,
+                link: o.link(r.thread),
             });
             if (earlier === undefined)
                 kept.set(id, findings.push(finding) - 1);
@@ -15535,6 +15869,4197 @@ async function confirmProposals(run, rules, reviews, o) {
                 findings[earlier] = finding;
         }
     return findings;
+}
+/**
+ * Whether keeping code is faster than deleting it: every measurement with it below every one
+ * without, or the reverse. Overlapping measurements are inconclusive, however their means fall.
+ */
+function performanceVerdict(kept, removed) {
+    if (Math.max(...kept) < Math.min(...removed))
+        return 'faster';
+    if (Math.min(...kept) > Math.max(...removed))
+        return 'slower';
+    return 'inconclusive';
+}
+/**
+ * Plan findings name their stage when read. They cannot be tried, since nothing is built,
+ * so every one whose references hold blocks: a stage built to a wrong plan is still wrong.
+ */
+async function planFindings(root, reviews, o) {
+    const findings = [];
+    for (const r of reviews)
+        for (const p of await heldProposals(root, r, o.debug, 'uncited')) {
+            const stage = p.stage;
+            const verdict = 'raised on the plan before implementation; an amendment is reviewed again';
+            findings.push({
+                ...toFinding(r, p, { stage, candidate: o.base, blocking: true, verdict }),
+                key: `plan:${hash(stage, p.location, p.scenario, p.correction)}`,
+                source: 'plan',
+                links: [o.link(r.thread)],
+            });
+        }
+    return findings;
+}
+
+var __defProp = Object.defineProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+
+// src/edit.ts
+(class {
+  static {
+    __name(this, "Edit");
+  }
+  /** The start position of the change. */
+  startPosition;
+  /** The end position of the change before the edit. */
+  oldEndPosition;
+  /** The end position of the change after the edit. */
+  newEndPosition;
+  /** The start index of the change. */
+  startIndex;
+  /** The end index of the change before the edit. */
+  oldEndIndex;
+  /** The end index of the change after the edit. */
+  newEndIndex;
+  constructor({
+    startIndex,
+    oldEndIndex,
+    newEndIndex,
+    startPosition,
+    oldEndPosition,
+    newEndPosition
+  }) {
+    this.startIndex = startIndex >>> 0;
+    this.oldEndIndex = oldEndIndex >>> 0;
+    this.newEndIndex = newEndIndex >>> 0;
+    this.startPosition = startPosition;
+    this.oldEndPosition = oldEndPosition;
+    this.newEndPosition = newEndPosition;
+  }
+  /**
+   * Edit a point and index to keep it in-sync with source code that has been edited.
+   *
+   * This function updates a single point's byte offset and row/column position
+   * based on an edit operation. This is useful for editing points without
+   * requiring a tree or node instance.
+   */
+  editPoint(point, index) {
+    let newIndex = index;
+    const newPoint = { ...point };
+    if (index >= this.oldEndIndex) {
+      newIndex = this.newEndIndex + (index - this.oldEndIndex);
+      const originalRow = point.row;
+      newPoint.row = this.newEndPosition.row + (point.row - this.oldEndPosition.row);
+      newPoint.column = originalRow === this.oldEndPosition.row ? this.newEndPosition.column + (point.column - this.oldEndPosition.column) : point.column;
+    } else if (index > this.startIndex) {
+      newIndex = this.newEndIndex;
+      newPoint.row = this.newEndPosition.row;
+      newPoint.column = this.newEndPosition.column;
+    }
+    return { point: newPoint, index: newIndex };
+  }
+  /**
+   * Edit a range to keep it in-sync with source code that has been edited.
+   *
+   * This function updates a range's start and end positions based on an edit
+   * operation. This is useful for editing ranges without requiring a tree
+   * or node instance.
+   */
+  editRange(range) {
+    const newRange = {
+      startIndex: range.startIndex,
+      startPosition: { ...range.startPosition },
+      endIndex: range.endIndex,
+      endPosition: { ...range.endPosition }
+    };
+    if (range.endIndex >= this.oldEndIndex) {
+      if (range.endIndex !== Number.MAX_SAFE_INTEGER) {
+        newRange.endIndex = this.newEndIndex + (range.endIndex - this.oldEndIndex);
+        newRange.endPosition = {
+          row: this.newEndPosition.row + (range.endPosition.row - this.oldEndPosition.row),
+          column: range.endPosition.row === this.oldEndPosition.row ? this.newEndPosition.column + (range.endPosition.column - this.oldEndPosition.column) : range.endPosition.column
+        };
+        if (newRange.endIndex < this.newEndIndex) {
+          newRange.endIndex = Number.MAX_SAFE_INTEGER;
+          newRange.endPosition = { row: Number.MAX_SAFE_INTEGER, column: Number.MAX_SAFE_INTEGER };
+        }
+      }
+    } else if (range.endIndex > this.startIndex) {
+      newRange.endIndex = this.startIndex;
+      newRange.endPosition = { ...this.startPosition };
+    }
+    if (range.startIndex >= this.oldEndIndex) {
+      newRange.startIndex = this.newEndIndex + (range.startIndex - this.oldEndIndex);
+      newRange.startPosition = {
+        row: this.newEndPosition.row + (range.startPosition.row - this.oldEndPosition.row),
+        column: range.startPosition.row === this.oldEndPosition.row ? this.newEndPosition.column + (range.startPosition.column - this.oldEndPosition.column) : range.startPosition.column
+      };
+      if (newRange.startIndex < this.newEndIndex) {
+        newRange.startIndex = Number.MAX_SAFE_INTEGER;
+        newRange.startPosition = { row: Number.MAX_SAFE_INTEGER, column: Number.MAX_SAFE_INTEGER };
+      }
+    } else if (range.startIndex > this.startIndex) {
+      newRange.startIndex = this.startIndex;
+      newRange.startPosition = { ...this.startPosition };
+    }
+    return newRange;
+  }
+});
+
+// src/constants.ts
+var SIZE_OF_SHORT = 2;
+var SIZE_OF_INT = 4;
+var SIZE_OF_CURSOR = 4 * SIZE_OF_INT;
+var SIZE_OF_NODE = 5 * SIZE_OF_INT;
+var SIZE_OF_POINT = 2 * SIZE_OF_INT;
+var SIZE_OF_RANGE = 2 * SIZE_OF_INT + 2 * SIZE_OF_POINT;
+var ZERO_POINT = { row: 0, column: 0 };
+var INTERNAL = /* @__PURE__ */ Symbol("INTERNAL");
+function assertInternal(x) {
+  if (x !== INTERNAL) throw new Error("Illegal constructor");
+}
+__name(assertInternal, "assertInternal");
+function isPoint(point) {
+  return !!point && typeof point.row === "number" && typeof point.column === "number";
+}
+__name(isPoint, "isPoint");
+function setModule(module2) {
+  C = module2;
+}
+__name(setModule, "setModule");
+var C;
+
+// src/finalization_registry.ts
+function newFinalizer(handler) {
+  try {
+    return new FinalizationRegistry(handler);
+  } catch (e) {
+    console.error("Unsupported FinalizationRegistry:", e);
+    return;
+  }
+}
+__name(newFinalizer, "newFinalizer");
+
+// src/lookahead_iterator.ts
+var finalizer = newFinalizer((address) => {
+  C._ts_lookahead_iterator_delete(address);
+});
+var LookaheadIterator = class {
+  static {
+    __name(this, "LookaheadIterator");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  language;
+  /** @internal */
+  positioned = false;
+  /** @internal */
+  constructor(internal, address, language) {
+    assertInternal(internal);
+    this[0] = address;
+    this.language = language;
+    finalizer?.register(this, address, this);
+  }
+  /**
+   * Get the current symbol of the lookahead iterator.
+   *
+   * Returns `null` if the iterator is not positioned on a symbol:
+   *
+   * - Before the first iteration step
+   * - After the iterator is exhausted
+   * - After a {@link reset} or {@link resetState} call
+   */
+  get currentTypeId() {
+    return this.positioned ? C._ts_lookahead_iterator_current_symbol(this[0]) : null;
+  }
+  /**
+   * Get the current symbol name of the lookahead iterator.
+   *
+   * Returns `null` if the iterator is not positioned on a symbol.
+   */
+  get currentType() {
+    const id = this.currentTypeId;
+    if (id === null) return null;
+    return this.language.types[id] ?? C.UTF8ToString(C._ts_language_symbol_name(this.language[0], id));
+  }
+  /** Delete the lookahead iterator, freeing its resources. */
+  delete() {
+    finalizer?.unregister(this);
+    C._ts_lookahead_iterator_delete(this[0]);
+    this[0] = 0;
+  }
+  /**
+   * Reset the lookahead iterator.
+   *
+   * This returns `true` if the language was set successfully and `false`
+   * otherwise.
+   */
+  reset(language, stateId) {
+    if (C._ts_lookahead_iterator_reset(this[0], language[0], stateId)) {
+      this.language = language;
+      this.positioned = false;
+      return true;
+    }
+    return false;
+  }
+  /**
+   * Reset the lookahead iterator to another state.
+   *
+   * This returns `true` if the iterator was reset to the given state and
+   * `false` otherwise.
+   */
+  resetState(stateId) {
+    if (!C._ts_lookahead_iterator_reset_state(this[0], stateId)) return false;
+    this.positioned = false;
+    return true;
+  }
+  /**
+   * Returns an iterator that iterates over the symbols of the lookahead iterator.
+   *
+   * The iterator will yield the current symbol name as a string for each step
+   * until there are no more symbols to iterate over.
+   */
+  [Symbol.iterator]() {
+    return {
+      next: /* @__PURE__ */ __name(() => {
+        this.positioned = Boolean(C._ts_lookahead_iterator_next(this[0]));
+        const value = this.currentType;
+        return value === null ? { done: true, value: "" } : { done: false, value };
+      }, "next")
+    };
+  }
+};
+
+// src/tree.ts
+function getText(tree, startIndex, endIndex, startPosition) {
+  const length = endIndex - startIndex;
+  let result = tree.textCallback(startIndex, startPosition);
+  if (result) {
+    startIndex += result.length;
+    while (startIndex < endIndex) {
+      const string = tree.textCallback(startIndex, startPosition);
+      if (string && string.length > 0) {
+        startIndex += string.length;
+        result += string;
+      } else {
+        break;
+      }
+    }
+    if (startIndex > endIndex) {
+      result = result.slice(0, length);
+    }
+  }
+  return result ?? "";
+}
+__name(getText, "getText");
+var finalizer2 = newFinalizer((address) => {
+  C._ts_tree_delete(address);
+});
+var Tree = class _Tree {
+  static {
+    __name(this, "Tree");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  textCallback;
+  /** The language that was used to parse the syntax tree. */
+  language;
+  /** @internal */
+  constructor(internal, address, language, textCallback) {
+    assertInternal(internal);
+    this[0] = address;
+    this.language = language;
+    this.textCallback = textCallback;
+    finalizer2?.register(this, address, this);
+  }
+  /** Create a shallow copy of the syntax tree. This is very fast. */
+  copy() {
+    const address = C._ts_tree_copy(this[0]);
+    return new _Tree(INTERNAL, address, this.language, this.textCallback);
+  }
+  /** Delete the syntax tree, freeing its resources. */
+  delete() {
+    finalizer2?.unregister(this);
+    C._ts_tree_delete(this[0]);
+    this[0] = 0;
+  }
+  /** Get the root node of the syntax tree. */
+  get rootNode() {
+    C._ts_tree_root_node_wasm(this[0]);
+    return unmarshalNode(this);
+  }
+  /**
+   * Get the root node of the syntax tree, but with its position shifted
+   * forward by the given offset.
+   */
+  rootNodeWithOffset(offsetBytes, offsetExtent) {
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, offsetBytes, "i32");
+    marshalPoint(address + SIZE_OF_INT, offsetExtent);
+    C._ts_tree_root_node_with_offset_wasm(this[0]);
+    return unmarshalNode(this);
+  }
+  /**
+   * Edit the syntax tree to keep it in sync with source code that has been
+   * edited.
+   *
+   * You must describe the edit both in terms of byte offsets and in terms of
+   * row/column coordinates.
+   */
+  edit(edit) {
+    marshalEdit(edit);
+    C._ts_tree_edit_wasm(this[0]);
+  }
+  /** Create a new {@link TreeCursor} starting from the root of the tree. */
+  walk() {
+    return this.rootNode.walk();
+  }
+  /**
+   * Compare this old edited syntax tree to a new syntax tree representing
+   * the same document, returning a sequence of ranges whose syntactic
+   * structure has changed.
+   *
+   * For this to work correctly, this syntax tree must have been edited such
+   * that its ranges match up to the new tree. Generally, you'll want to
+   * call this method right after calling one of the [`Parser::parse`]
+   * functions. Call it on the old tree that was passed to parse, and
+   * pass the new tree that was returned from `parse`.
+   */
+  getChangedRanges(other) {
+    if (!(other instanceof _Tree)) {
+      throw new TypeError("Argument must be a Tree");
+    }
+    C._ts_tree_get_changed_ranges_wasm(this[0], other[0]);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = unmarshalRange(address);
+        address += SIZE_OF_RANGE;
+      }
+      C._free(buffer);
+    }
+    return result;
+  }
+  /** Get the included ranges that were used to parse the syntax tree. */
+  getIncludedRanges() {
+    C._ts_tree_included_ranges_wasm(this[0]);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = unmarshalRange(address);
+        address += SIZE_OF_RANGE;
+      }
+      C._free(buffer);
+    }
+    return result;
+  }
+};
+
+// src/tree_cursor.ts
+var finalizer3 = newFinalizer((handles) => {
+  marshalTreeCursor({ handles });
+  C._ts_tree_cursor_delete_wasm(0);
+});
+var TreeCursor = class _TreeCursor {
+  static {
+    __name(this, "TreeCursor");
+  }
+  /** @internal */
+  handles = [0, 0, 0, 0];
+  // Internal handles for Wasm, shared with the finalizer.
+  /** @internal */
+  tree;
+  /** @internal */
+  constructor(internal, tree) {
+    assertInternal(internal);
+    this.tree = tree;
+    unmarshalTreeCursor(this);
+    finalizer3?.register(this, this.handles, this);
+  }
+  /** Creates a deep copy of the tree cursor. This allocates new memory. */
+  copy() {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_copy_wasm(this.tree[0]);
+    return new _TreeCursor(INTERNAL, this.tree);
+  }
+  /** Delete the tree cursor, freeing its resources. */
+  delete() {
+    finalizer3?.unregister(this);
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_delete_wasm(this.tree[0]);
+    this.handles.fill(0);
+  }
+  /** Get the tree cursor's current {@link Node}. */
+  get currentNode() {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_current_node_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get the numerical field id of this tree cursor's current node.
+   *
+   * See also {@link TreeCursor#currentFieldName}.
+   */
+  get currentFieldId() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_field_id_wasm(this.tree[0]);
+  }
+  /** Get the field name of this tree cursor's current node. */
+  get currentFieldName() {
+    return this.tree.language.fields[this.currentFieldId];
+  }
+  /**
+   * Get the depth of the cursor's current node relative to the original
+   * node that the cursor was constructed with.
+   */
+  get currentDepth() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_depth_wasm(this.tree[0]);
+  }
+  /**
+   * Get the index of the cursor's current node out of all of the
+   * descendants of the original node that the cursor was constructed with.
+   */
+  get currentDescendantIndex() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_descendant_index_wasm(this.tree[0]);
+  }
+  /** Get the type of the cursor's current node. */
+  get nodeType() {
+    return this.tree.language.types[this.nodeTypeId] || "ERROR";
+  }
+  /** Get the type id of the cursor's current node. */
+  get nodeTypeId() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_type_id_wasm(this.tree[0]);
+  }
+  /** Get the state id of the cursor's current node. */
+  get nodeStateId() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_state_id_wasm(this.tree[0]);
+  }
+  /** Get the id of the cursor's current node. */
+  get nodeId() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_id_wasm(this.tree[0]);
+  }
+  /**
+   * Check if the cursor's current node is *named*.
+   *
+   * Named nodes correspond to named rules in the grammar, whereas
+   * *anonymous* nodes correspond to string literals in the grammar.
+   */
+  get nodeIsNamed() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_is_named_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if the cursor's current node is *missing*.
+   *
+   * Missing nodes are inserted by the parser in order to recover from
+   * certain kinds of syntax errors.
+   */
+  get nodeIsMissing() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_current_node_is_missing_wasm(this.tree[0]) === 1;
+  }
+  /** Get the string content of the cursor's current node. */
+  get nodeText() {
+    marshalTreeCursor(this);
+    const startIndex = C._ts_tree_cursor_start_index_wasm(this.tree[0]);
+    const endIndex = C._ts_tree_cursor_end_index_wasm(this.tree[0]);
+    C._ts_tree_cursor_start_position_wasm(this.tree[0]);
+    const startPosition = unmarshalPoint(TRANSFER_BUFFER);
+    return getText(this.tree, startIndex, endIndex, startPosition);
+  }
+  /** Get the start position of the cursor's current node. */
+  get startPosition() {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_start_position_wasm(this.tree[0]);
+    return unmarshalPoint(TRANSFER_BUFFER);
+  }
+  /** Get the end position of the cursor's current node. */
+  get endPosition() {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_end_position_wasm(this.tree[0]);
+    return unmarshalPoint(TRANSFER_BUFFER);
+  }
+  /** Get the start index of the cursor's current node. */
+  get startIndex() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_start_index_wasm(this.tree[0]);
+  }
+  /** Get the end index of the cursor's current node. */
+  get endIndex() {
+    marshalTreeCursor(this);
+    return C._ts_tree_cursor_end_index_wasm(this.tree[0]);
+  }
+  /**
+   * Move this cursor to the first child of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there were no children.
+   */
+  gotoFirstChild() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_first_child_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the last child of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there were no children.
+   *
+   * Note that this function may be slower than
+   * {@link TreeCursor#gotoFirstChild} because it needs to
+   * iterate through all the children to compute the child's position.
+   */
+  gotoLastChild() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_last_child_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the parent of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there was no parent node (the cursor was already on the
+   * root node).
+   *
+   * Note that the node the cursor was constructed with is considered the root
+   * of the cursor, and the cursor cannot walk outside this node.
+   */
+  gotoParent() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_parent_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the next sibling of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there was no next sibling node.
+   *
+   * Note that the node the cursor was constructed with is considered the root
+   * of the cursor, and the cursor cannot walk outside this node.
+   */
+  gotoNextSibling() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_next_sibling_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the previous sibling of its current node.
+   *
+   * This returns `true` if the cursor successfully moved, and returns
+   * `false` if there was no previous sibling node.
+   *
+   * Note that this function may be slower than
+   * {@link TreeCursor#gotoNextSibling} due to how node
+   * positions are stored. In the worst case, this will need to iterate
+   * through all the children up to the previous sibling node to recalculate
+   * its position. Also note that the node the cursor was constructed with is
+   * considered the root of the cursor, and the cursor cannot walk outside this node.
+   */
+  gotoPreviousSibling() {
+    marshalTreeCursor(this);
+    const result = C._ts_tree_cursor_goto_previous_sibling_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move the cursor to the node that is the nth descendant of
+   * the original node that the cursor was constructed with, where
+   * zero represents the original node itself.
+   */
+  gotoDescendant(goalDescendantIndex) {
+    marshalTreeCursor(this);
+    C._ts_tree_cursor_goto_descendant_wasm(this.tree[0], goalDescendantIndex);
+    unmarshalTreeCursor(this);
+  }
+  /**
+   * Move this cursor to the first child of its current node that contains or
+   * starts after the given byte offset.
+   *
+   * This returns `true` if the cursor successfully moved to a child node, and returns
+   * `false` if no such child was found.
+   */
+  gotoFirstChildForIndex(goalIndex) {
+    marshalTreeCursor(this);
+    C.setValue(TRANSFER_BUFFER + SIZE_OF_CURSOR, goalIndex, "i32");
+    const result = C._ts_tree_cursor_goto_first_child_for_index_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Move this cursor to the first child of its current node that contains or
+   * starts after the given position.
+   *
+   * This returns `true` if the cursor successfully moved to a child node, and returns
+   * `false` if no such child was found.
+   */
+  gotoFirstChildForPosition(goalPosition) {
+    marshalTreeCursor(this);
+    marshalPoint(TRANSFER_BUFFER + SIZE_OF_CURSOR, goalPosition);
+    const result = C._ts_tree_cursor_goto_first_child_for_position_wasm(this.tree[0]);
+    unmarshalTreeCursor(this);
+    return result === 1;
+  }
+  /**
+   * Re-initialize this tree cursor to start at the original node that the
+   * cursor was constructed with.
+   */
+  reset(node) {
+    marshalNode(node);
+    marshalTreeCursor(this, TRANSFER_BUFFER + SIZE_OF_NODE);
+    C._ts_tree_cursor_reset_wasm(node.tree[0]);
+    unmarshalTreeCursor(this);
+    this.tree = node.tree;
+  }
+  /**
+   * Re-initialize a tree cursor to the same position as another cursor.
+   *
+   * Unlike {@link TreeCursor#reset}, this will not lose parent
+   * information and allows reusing already created cursors.
+   */
+  resetTo(cursor) {
+    marshalTreeCursor(this, TRANSFER_BUFFER);
+    marshalTreeCursor(cursor, TRANSFER_BUFFER + SIZE_OF_CURSOR);
+    C._ts_tree_cursor_reset_to_wasm(this.tree[0], cursor.tree[0]);
+    unmarshalTreeCursor(this);
+    this.tree = cursor.tree;
+  }
+};
+
+// src/node.ts
+var Node = class {
+  static {
+    __name(this, "Node");
+  }
+  /** @internal */
+  // @ts-expect-error: never read
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  _children;
+  /** @internal */
+  _namedChildren;
+  /** @internal */
+  constructor(internal, {
+    id,
+    tree,
+    startIndex,
+    startPosition,
+    other
+  }) {
+    assertInternal(internal);
+    this[0] = other;
+    this.id = id;
+    this.tree = tree;
+    this.startIndex = startIndex;
+    this.startPosition = startPosition;
+  }
+  /**
+   * The numeric id for this node that is unique.
+   *
+   * Within a given syntax tree, no two nodes have the same id. However:
+   *
+   * * If a new tree is created based on an older tree, and a node from the old tree is reused in
+   *   the process, then that node will have the same id in both trees.
+   *
+   * * A node not marked as having changes does not guarantee it was reused.
+   *
+   * * If a node is marked as having changed in the old tree, it will not be reused.
+   */
+  id;
+  /** The byte index where this node starts. */
+  startIndex;
+  /** The position where this node starts. */
+  startPosition;
+  /** The tree that this node belongs to. */
+  tree;
+  /** Get this node's type as a numerical id. */
+  get typeId() {
+    marshalNode(this);
+    return C._ts_node_symbol_wasm(this.tree[0]);
+  }
+  /**
+   * Get the node's type as a numerical id as it appears in the grammar,
+   * ignoring aliases.
+   */
+  get grammarId() {
+    marshalNode(this);
+    return C._ts_node_grammar_symbol_wasm(this.tree[0]);
+  }
+  /** Get this node's type as a string. */
+  get type() {
+    return this.tree.language.types[this.typeId] || "ERROR";
+  }
+  /**
+   * Get this node's symbol name as it appears in the grammar, ignoring
+   * aliases as a string.
+   */
+  get grammarType() {
+    return this.tree.language.types[this.grammarId] || "ERROR";
+  }
+  /**
+   * Check if this node is *named*.
+   *
+   * Named nodes correspond to named rules in the grammar, whereas
+   * *anonymous* nodes correspond to string literals in the grammar.
+   */
+  get isNamed() {
+    marshalNode(this);
+    return C._ts_node_is_named_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if this node is *extra*.
+   *
+   * Extra nodes represent things like comments, which are not required
+   * by the grammar, but can appear anywhere.
+   */
+  get isExtra() {
+    marshalNode(this);
+    return C._ts_node_is_extra_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if this node represents a syntax error.
+   *
+   * Syntax errors represent parts of the code that could not be incorporated
+   * into a valid syntax tree.
+   */
+  get isError() {
+    marshalNode(this);
+    return C._ts_node_is_error_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if this node is *missing*.
+   *
+   * Missing nodes are inserted by the parser in order to recover from
+   * certain kinds of syntax errors.
+   */
+  get isMissing() {
+    marshalNode(this);
+    return C._ts_node_is_missing_wasm(this.tree[0]) === 1;
+  }
+  /** Check if this node has been edited. */
+  get hasChanges() {
+    marshalNode(this);
+    return C._ts_node_has_changes_wasm(this.tree[0]) === 1;
+  }
+  /**
+   * Check if this node represents a syntax error or contains any syntax
+   * errors anywhere within it.
+   */
+  get hasError() {
+    marshalNode(this);
+    return C._ts_node_has_error_wasm(this.tree[0]) === 1;
+  }
+  /** Get the byte index where this node ends. */
+  get endIndex() {
+    marshalNode(this);
+    return C._ts_node_end_index_wasm(this.tree[0]);
+  }
+  /** Get the position where this node ends. */
+  get endPosition() {
+    marshalNode(this);
+    C._ts_node_end_point_wasm(this.tree[0]);
+    return unmarshalPoint(TRANSFER_BUFFER);
+  }
+  /** Get the string content of this node. */
+  get text() {
+    return getText(this.tree, this.startIndex, this.endIndex, this.startPosition);
+  }
+  /** Get this node's parse state. */
+  get parseState() {
+    marshalNode(this);
+    return C._ts_node_parse_state_wasm(this.tree[0]);
+  }
+  /** Get the parse state after this node. */
+  get nextParseState() {
+    marshalNode(this);
+    return C._ts_node_next_parse_state_wasm(this.tree[0]);
+  }
+  /** Check if this node is equal to another node. */
+  equals(other) {
+    return this.tree === other.tree && this.id === other.id;
+  }
+  /**
+   * Get the node's child at the given index, where zero represents the first child.
+   *
+   * This method is fairly fast, but its cost is technically log(n), so if
+   * you might be iterating over a long list of children, you should use
+   * {@link Node#children} instead.
+   */
+  child(index) {
+    marshalNode(this);
+    C._ts_node_child_wasm(this.tree[0], index);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get this node's *named* child at the given index.
+   *
+   * See also {@link Node#isNamed}.
+   * This method is fairly fast, but its cost is technically log(n), so if
+   * you might be iterating over a long list of children, you should use
+   * {@link Node#namedChildren} instead.
+   */
+  namedChild(index) {
+    marshalNode(this);
+    C._ts_node_named_child_wasm(this.tree[0], index);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get this node's child with the given numerical field id.
+   *
+   * See also {@link Node#childForFieldName}. You can
+   * convert a field name to an id using {@link Language#fieldIdForName}.
+   */
+  childForFieldId(fieldId) {
+    marshalNode(this);
+    C._ts_node_child_by_field_id_wasm(this.tree[0], fieldId);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get the first child with the given field name.
+   *
+   * If multiple children may have the same field name, access them using
+   * {@link Node#childrenForFieldName}.
+   */
+  childForFieldName(fieldName) {
+    const fieldId = this.tree.language.fields.indexOf(fieldName);
+    if (fieldId !== -1) return this.childForFieldId(fieldId);
+    return null;
+  }
+  /** Get the field name of this node's child at the given index. */
+  fieldNameForChild(index) {
+    marshalNode(this);
+    const address = C._ts_node_field_name_for_child_wasm(this.tree[0], index);
+    if (!address) return null;
+    return C.AsciiToString(address);
+  }
+  /** Get the field name of this node's named child at the given index. */
+  fieldNameForNamedChild(index) {
+    marshalNode(this);
+    const address = C._ts_node_field_name_for_named_child_wasm(this.tree[0], index);
+    if (!address) return null;
+    return C.AsciiToString(address);
+  }
+  /**
+   * Get an array of this node's children with a given field name.
+   *
+   * See also {@link Node#children}.
+   */
+  childrenForFieldName(fieldName) {
+    const fieldId = this.tree.language.fields.indexOf(fieldName);
+    if (fieldId !== -1 && fieldId !== 0) return this.childrenForFieldId(fieldId);
+    return [];
+  }
+  /**
+    * Get an array of this node's children with a given field id.
+    *
+    * See also {@link Node#childrenForFieldName}.
+    */
+  childrenForFieldId(fieldId) {
+    marshalNode(this);
+    C._ts_node_children_by_field_id_wasm(this.tree[0], fieldId);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = unmarshalNode(this.tree, address);
+        address += SIZE_OF_NODE;
+      }
+      C._free(buffer);
+    }
+    return result;
+  }
+  /** Get the node's first child that contains or starts after the given byte offset. */
+  firstChildForIndex(index) {
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, index, "i32");
+    C._ts_node_first_child_for_byte_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the node's first named child that contains or starts after the given byte offset. */
+  firstNamedChildForIndex(index) {
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, index, "i32");
+    C._ts_node_first_named_child_for_byte_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get this node's number of children. */
+  get childCount() {
+    marshalNode(this);
+    return C._ts_node_child_count_wasm(this.tree[0]);
+  }
+  /**
+   * Get this node's number of *named* children.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get namedChildCount() {
+    marshalNode(this);
+    return C._ts_node_named_child_count_wasm(this.tree[0]);
+  }
+  /** Get this node's first child. */
+  get firstChild() {
+    return this.child(0);
+  }
+  /**
+   * Get this node's first named child.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get firstNamedChild() {
+    return this.namedChild(0);
+  }
+  /** Get this node's last child. */
+  get lastChild() {
+    return this.child(this.childCount - 1);
+  }
+  /**
+   * Get this node's last named child.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get lastNamedChild() {
+    return this.namedChild(this.namedChildCount - 1);
+  }
+  /**
+   * Iterate over this node's children.
+   *
+   * If you're walking the tree recursively, you may want to use the
+   * {@link TreeCursor} APIs directly instead.
+   */
+  get children() {
+    if (!this._children) {
+      marshalNode(this);
+      C._ts_node_children_wasm(this.tree[0]);
+      const count = C.getValue(TRANSFER_BUFFER, "i32");
+      const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+      this._children = new Array(count);
+      if (count > 0) {
+        let address = buffer;
+        for (let i2 = 0; i2 < count; i2++) {
+          this._children[i2] = unmarshalNode(this.tree, address);
+          address += SIZE_OF_NODE;
+        }
+        C._free(buffer);
+      }
+    }
+    return this._children;
+  }
+  /**
+   * Iterate over this node's named children.
+   *
+   * See also {@link Node#children}.
+   */
+  get namedChildren() {
+    if (!this._namedChildren) {
+      marshalNode(this);
+      C._ts_node_named_children_wasm(this.tree[0]);
+      const count = C.getValue(TRANSFER_BUFFER, "i32");
+      const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+      this._namedChildren = new Array(count);
+      if (count > 0) {
+        let address = buffer;
+        for (let i2 = 0; i2 < count; i2++) {
+          this._namedChildren[i2] = unmarshalNode(this.tree, address);
+          address += SIZE_OF_NODE;
+        }
+        C._free(buffer);
+      }
+    }
+    return this._namedChildren;
+  }
+  /**
+   * Get the descendants of this node that are the given type, or in the given types array.
+   *
+   * The types array should contain node type strings, which can be retrieved from {@link Language#types}.
+   *
+   * Additionally, a `startPosition` and `endPosition` can be passed in to restrict the search to a byte range.
+   */
+  descendantsOfType(types, startPosition = ZERO_POINT, endPosition = ZERO_POINT) {
+    if (!Array.isArray(types)) types = [types];
+    const symbols = [];
+    const typesBySymbol = this.tree.language.types;
+    for (let i2 = 0, n = typesBySymbol.length; i2 < n; i2++) {
+      if (types.includes(typesBySymbol[i2])) {
+        symbols.push(i2);
+      }
+    }
+    if (types.includes("ERROR")) {
+      symbols.push(65535);
+    }
+    const symbolsAddress = C._malloc(SIZE_OF_INT * symbols.length);
+    for (let i2 = 0, n = symbols.length; i2 < n; i2++) {
+      C.setValue(symbolsAddress + i2 * SIZE_OF_INT, symbols[i2], "i32");
+    }
+    marshalNode(this);
+    C._ts_node_descendants_of_type_wasm(
+      this.tree[0],
+      symbolsAddress,
+      symbols.length,
+      startPosition.row,
+      startPosition.column,
+      endPosition.row,
+      endPosition.column
+    );
+    const descendantCount = C.getValue(TRANSFER_BUFFER, "i32");
+    const descendantAddress = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(descendantCount);
+    if (descendantCount > 0) {
+      let address = descendantAddress;
+      for (let i2 = 0; i2 < descendantCount; i2++) {
+        result[i2] = unmarshalNode(this.tree, address);
+        address += SIZE_OF_NODE;
+      }
+    }
+    C._free(descendantAddress);
+    C._free(symbolsAddress);
+    return result;
+  }
+  /** Get this node's next sibling. */
+  get nextSibling() {
+    marshalNode(this);
+    C._ts_node_next_sibling_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get this node's previous sibling. */
+  get previousSibling() {
+    marshalNode(this);
+    C._ts_node_prev_sibling_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get this node's next *named* sibling.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get nextNamedSibling() {
+    marshalNode(this);
+    C._ts_node_next_named_sibling_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get this node's previous *named* sibling.
+   *
+   * See also {@link Node#isNamed}.
+   */
+  get previousNamedSibling() {
+    marshalNode(this);
+    C._ts_node_prev_named_sibling_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the node's number of descendants, including one for the node itself. */
+  get descendantCount() {
+    marshalNode(this);
+    return C._ts_node_descendant_count_wasm(this.tree[0]);
+  }
+  /**
+   * Get this node's immediate parent.
+   * Prefer {@link Node#childWithDescendant} for iterating over this node's ancestors.
+   */
+  get parent() {
+    marshalNode(this);
+    C._ts_node_parent_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Get the node that contains `descendant`.
+   *
+   * Note that this can return `descendant` itself.
+   */
+  childWithDescendant(descendant) {
+    marshalNode(this);
+    marshalNode(descendant, 1);
+    C._ts_node_child_with_descendant_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the smallest node within this node that spans the given byte range. */
+  descendantForIndex(start2, end = start2) {
+    if (typeof start2 !== "number" || typeof end !== "number") {
+      throw new Error("Arguments must be numbers");
+    }
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, start2, "i32");
+    C.setValue(address + SIZE_OF_INT, end, "i32");
+    C._ts_node_descendant_for_index_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the smallest named node within this node that spans the given byte range. */
+  namedDescendantForIndex(start2, end = start2) {
+    if (typeof start2 !== "number" || typeof end !== "number") {
+      throw new Error("Arguments must be numbers");
+    }
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    C.setValue(address, start2, "i32");
+    C.setValue(address + SIZE_OF_INT, end, "i32");
+    C._ts_node_named_descendant_for_index_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the smallest node within this node that spans the given point range. */
+  descendantForPosition(start2, end = start2) {
+    if (!isPoint(start2) || !isPoint(end)) {
+      throw new Error("Arguments must be {row, column} objects");
+    }
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    marshalPoint(address, start2);
+    marshalPoint(address + SIZE_OF_POINT, end);
+    C._ts_node_descendant_for_position_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /** Get the smallest named node within this node that spans the given point range. */
+  namedDescendantForPosition(start2, end = start2) {
+    if (!isPoint(start2) || !isPoint(end)) {
+      throw new Error("Arguments must be {row, column} objects");
+    }
+    marshalNode(this);
+    const address = TRANSFER_BUFFER + SIZE_OF_NODE;
+    marshalPoint(address, start2);
+    marshalPoint(address + SIZE_OF_POINT, end);
+    C._ts_node_named_descendant_for_position_wasm(this.tree[0]);
+    return unmarshalNode(this.tree);
+  }
+  /**
+   * Create a new {@link TreeCursor} starting from this node.
+   *
+   * Note that the given node is considered the root of the cursor,
+   * and the cursor cannot walk outside this node.
+   */
+  walk() {
+    marshalNode(this);
+    C._ts_tree_cursor_new_wasm(this.tree[0]);
+    return new TreeCursor(INTERNAL, this.tree);
+  }
+  /**
+   * Edit this node to keep it in-sync with source code that has been edited.
+   *
+   * This function is only rarely needed. When you edit a syntax tree with
+   * the {@link Tree#edit} method, all of the nodes that you retrieve from
+   * the tree afterward will already reflect the edit. You only need to
+   * use {@link Node#edit} when you have a specific {@link Node} instance that
+   * you want to keep and continue to use after an edit.
+   */
+  edit(edit) {
+    const { point, index } = edit.editPoint(this.startPosition, this.startIndex);
+    this.startPosition = point;
+    this.startIndex = index;
+  }
+  /** Get the S-expression representation of this node. */
+  toString() {
+    marshalNode(this);
+    const address = C._ts_node_to_string_wasm(this.tree[0]);
+    const result = C.AsciiToString(address);
+    C._free(address);
+    return result;
+  }
+};
+
+// src/marshal.ts
+function unmarshalCaptures(query, tree, address, patternIndex, result) {
+  for (let i2 = 0, n = result.length; i2 < n; i2++) {
+    const captureIndex = C.getValue(address, "i32");
+    address += SIZE_OF_INT;
+    const node = unmarshalNode(tree, address);
+    address += SIZE_OF_NODE;
+    result[i2] = { patternIndex, name: query.captureNames[captureIndex], node };
+  }
+  return address;
+}
+__name(unmarshalCaptures, "unmarshalCaptures");
+function marshalNode(node, index = 0) {
+  let address = TRANSFER_BUFFER + index * SIZE_OF_NODE;
+  C.setValue(address, node.id, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, node.startIndex, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, node.startPosition.row, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, node.startPosition.column, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, node[0], "i32");
+}
+__name(marshalNode, "marshalNode");
+function unmarshalNode(tree, address = TRANSFER_BUFFER) {
+  const id = C.getValue(address, "i32");
+  address += SIZE_OF_INT;
+  if (id === 0) return null;
+  const index = C.getValue(address, "i32");
+  address += SIZE_OF_INT;
+  const row = C.getValue(address, "i32");
+  address += SIZE_OF_INT;
+  const column = C.getValue(address, "i32");
+  address += SIZE_OF_INT;
+  const other = C.getValue(address, "i32");
+  const result = new Node(INTERNAL, {
+    id,
+    tree,
+    startIndex: index,
+    startPosition: { row, column },
+    other
+  });
+  return result;
+}
+__name(unmarshalNode, "unmarshalNode");
+function marshalTreeCursor({ handles }, address = TRANSFER_BUFFER) {
+  C.setValue(address + 0 * SIZE_OF_INT, handles[0], "i32");
+  C.setValue(address + 1 * SIZE_OF_INT, handles[1], "i32");
+  C.setValue(address + 2 * SIZE_OF_INT, handles[2], "i32");
+  C.setValue(address + 3 * SIZE_OF_INT, handles[3], "i32");
+}
+__name(marshalTreeCursor, "marshalTreeCursor");
+function unmarshalTreeCursor({ handles }) {
+  handles[0] = C.getValue(TRANSFER_BUFFER + 0 * SIZE_OF_INT, "i32");
+  handles[1] = C.getValue(TRANSFER_BUFFER + 1 * SIZE_OF_INT, "i32");
+  handles[2] = C.getValue(TRANSFER_BUFFER + 2 * SIZE_OF_INT, "i32");
+  handles[3] = C.getValue(TRANSFER_BUFFER + 3 * SIZE_OF_INT, "i32");
+}
+__name(unmarshalTreeCursor, "unmarshalTreeCursor");
+function marshalPoint(address, point) {
+  C.setValue(address, point.row, "i32");
+  C.setValue(address + SIZE_OF_INT, point.column, "i32");
+}
+__name(marshalPoint, "marshalPoint");
+function unmarshalPoint(address) {
+  const result = {
+    row: C.getValue(address, "i32") >>> 0,
+    column: C.getValue(address + SIZE_OF_INT, "i32") >>> 0
+  };
+  return result;
+}
+__name(unmarshalPoint, "unmarshalPoint");
+function marshalRange(address, range) {
+  marshalPoint(address, range.startPosition);
+  address += SIZE_OF_POINT;
+  marshalPoint(address, range.endPosition);
+  address += SIZE_OF_POINT;
+  C.setValue(address, range.startIndex, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, range.endIndex, "i32");
+  address += SIZE_OF_INT;
+}
+__name(marshalRange, "marshalRange");
+function unmarshalRange(address) {
+  const result = {};
+  result.startPosition = unmarshalPoint(address);
+  address += SIZE_OF_POINT;
+  result.endPosition = unmarshalPoint(address);
+  address += SIZE_OF_POINT;
+  result.startIndex = C.getValue(address, "i32") >>> 0;
+  address += SIZE_OF_INT;
+  result.endIndex = C.getValue(address, "i32") >>> 0;
+  return result;
+}
+__name(unmarshalRange, "unmarshalRange");
+function marshalEdit(edit, address = TRANSFER_BUFFER) {
+  marshalPoint(address, edit.startPosition);
+  address += SIZE_OF_POINT;
+  marshalPoint(address, edit.oldEndPosition);
+  address += SIZE_OF_POINT;
+  marshalPoint(address, edit.newEndPosition);
+  address += SIZE_OF_POINT;
+  C.setValue(address, edit.startIndex, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, edit.oldEndIndex, "i32");
+  address += SIZE_OF_INT;
+  C.setValue(address, edit.newEndIndex, "i32");
+  address += SIZE_OF_INT;
+}
+__name(marshalEdit, "marshalEdit");
+function unmarshalLanguageMetadata(address) {
+  const major_version = C.getValue(address, "i32");
+  const minor_version = C.getValue(address += SIZE_OF_INT, "i32");
+  const patch_version = C.getValue(address += SIZE_OF_INT, "i32");
+  return { major_version, minor_version, patch_version };
+}
+__name(unmarshalLanguageMetadata, "unmarshalLanguageMetadata");
+
+// src/language.ts
+var LANGUAGE_FUNCTION_REGEX = /^tree_sitter_\w+$/;
+var Language = class _Language {
+  static {
+    __name(this, "Language");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /**
+   * A list of all node types in the language. The index of each type in this
+   * array is its node type id.
+   */
+  types;
+  /**
+   * A list of all field names in the language. The index of each field name in
+   * this array is its field id.
+   */
+  fields;
+  /** @internal */
+  constructor(internal, address) {
+    assertInternal(internal);
+    this[0] = address;
+    this.types = new Array(C._ts_language_symbol_count(this[0]));
+    for (let i2 = 0, n = this.types.length; i2 < n; i2++) {
+      if (C._ts_language_symbol_type(this[0], i2) < 2) {
+        this.types[i2] = C.UTF8ToString(C._ts_language_symbol_name(this[0], i2));
+      }
+    }
+    this.fields = new Array(C._ts_language_field_count(this[0]) + 1);
+    for (let i2 = 0, n = this.fields.length; i2 < n; i2++) {
+      const fieldName = C._ts_language_field_name_for_id(this[0], i2);
+      if (fieldName !== 0) {
+        this.fields[i2] = C.UTF8ToString(fieldName);
+      } else {
+        this.fields[i2] = null;
+      }
+    }
+  }
+  /**
+   * Gets the name of the language.
+   */
+  get name() {
+    const ptr = C._ts_language_name(this[0]);
+    if (ptr === 0) return null;
+    return C.UTF8ToString(ptr);
+  }
+  /**
+   * Gets the ABI version of the language.
+   */
+  get abiVersion() {
+    return C._ts_language_abi_version(this[0]);
+  }
+  /**
+  * Get the metadata for this language. This information is generated by the
+  * CLI, and relies on the language author providing the correct metadata in
+  * the language's `tree-sitter.json` file.
+  */
+  get metadata() {
+    C._ts_language_metadata_wasm(this[0]);
+    const length = C.getValue(TRANSFER_BUFFER, "i32");
+    if (length === 0) return null;
+    return unmarshalLanguageMetadata(TRANSFER_BUFFER + SIZE_OF_INT);
+  }
+  /**
+   * Gets the number of fields in the language.
+   */
+  get fieldCount() {
+    return this.fields.length - 1;
+  }
+  /**
+   * Gets the number of states in the language.
+   */
+  get stateCount() {
+    return C._ts_language_state_count(this[0]);
+  }
+  /**
+   * Get the field id for a field name.
+   */
+  fieldIdForName(fieldName) {
+    const result = this.fields.indexOf(fieldName);
+    return result !== -1 ? result : null;
+  }
+  /**
+   * Get the field name for a field id.
+   */
+  fieldNameForId(fieldId) {
+    return this.fields[fieldId] ?? null;
+  }
+  /**
+   * Get the node type id for a node type name.
+   */
+  idForNodeType(type, named) {
+    const typeLength = C.lengthBytesUTF8(type);
+    const typeAddress = C._malloc(typeLength + 1);
+    C.stringToUTF8(type, typeAddress, typeLength + 1);
+    const result = C._ts_language_symbol_for_name(this[0], typeAddress, typeLength, named ? 1 : 0);
+    C._free(typeAddress);
+    return result || null;
+  }
+  /**
+   * Gets the number of node types in the language.
+   */
+  get nodeTypeCount() {
+    return C._ts_language_symbol_count(this[0]);
+  }
+  /**
+   * Get the node type name for a node type id.
+   */
+  nodeTypeForId(typeId) {
+    const name2 = C._ts_language_symbol_name(this[0], typeId);
+    return name2 ? C.UTF8ToString(name2) : null;
+  }
+  /**
+   * Check if a node type is named.
+   *
+   * @see {@link https://tree-sitter.github.io/tree-sitter/using-parsers/2-basic-parsing.html#named-vs-anonymous-nodes}
+   */
+  nodeTypeIsNamed(typeId) {
+    return C._ts_language_type_is_named_wasm(this[0], typeId) ? true : false;
+  }
+  /**
+   * Check if a node type is visible.
+   */
+  nodeTypeIsVisible(typeId) {
+    return C._ts_language_type_is_visible_wasm(this[0], typeId) ? true : false;
+  }
+  /**
+   * Get the supertypes ids of this language.
+   *
+   * @see {@link https://tree-sitter.github.io/tree-sitter/using-parsers/6-static-node-types.html?highlight=supertype#supertype-nodes}
+   */
+  get supertypes() {
+    C._ts_language_supertypes_wasm(this[0]);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = C.getValue(address, "i16");
+        address += SIZE_OF_SHORT;
+      }
+    }
+    return result;
+  }
+  /**
+   * Get the subtype ids for a given supertype node id.
+   */
+  subtypes(supertype) {
+    C._ts_language_subtypes_wasm(this[0], supertype);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = C.getValue(address, "i16");
+        address += SIZE_OF_SHORT;
+      }
+    }
+    return result;
+  }
+  /**
+   * Get the next state id for a given state id and node type id.
+   */
+  nextState(stateId, typeId) {
+    return C._ts_language_next_state(this[0], stateId, typeId);
+  }
+  /**
+   * Create a new lookahead iterator for this language and parse state.
+   *
+   * This returns `null` if state is invalid for this language.
+   *
+   * Iterating {@link LookaheadIterator} will yield valid symbols in the given
+   * parse state. A newly created iterator is not positioned on a symbol, so
+   * {@link LookaheadIterator#currentType} returns `null` until the first
+   * iteration step.
+   *
+   * Lookahead iterators can be useful for generating suggestions and improving
+   * syntax error diagnostics. To get symbols valid in an `ERROR` node, use the
+   * lookahead iterator on its first leaf node state. For `MISSING` nodes, a
+   * lookahead iterator created on the previous non-extra leaf node may be
+   * appropriate.
+   */
+  lookaheadIterator(stateId) {
+    const address = C._ts_lookahead_iterator_new(this[0], stateId);
+    if (address) return new LookaheadIterator(INTERNAL, address, this);
+    return null;
+  }
+  /**
+   * Load a language from a WebAssembly module.
+   * The module can be provided as a path to a file, a `URL` to a file, or as a
+   * buffer.
+   */
+  static async load(input) {
+    let binary2;
+    if (input instanceof Uint8Array) {
+      binary2 = input;
+    } else if (globalThis.process?.versions.node) {
+      const fs2 = await import('fs/promises');
+      binary2 = await fs2.readFile(input);
+    } else {
+      const response = await fetch(input);
+      if (!response.ok) {
+        const body2 = await response.text();
+        throw new Error(`Language.load failed with status ${response.status}.
+
+${body2}`);
+      }
+      const retryResp = response.clone();
+      try {
+        binary2 = await WebAssembly.compileStreaming(response);
+      } catch (reason) {
+        console.error("wasm streaming compile failed:", reason);
+        console.error("falling back to ArrayBuffer instantiation");
+        binary2 = new Uint8Array(await retryResp.arrayBuffer());
+      }
+    }
+    const mod = await C.loadWebAssemblyModule(binary2, { loadAsync: true });
+    return _Language.loadFromWasmExports(mod, { sync: false });
+  }
+  static loadFromWasmExports(mod, { sync }) {
+    const symbolNames = Object.keys(mod);
+    const functionName = symbolNames.find((key) => LANGUAGE_FUNCTION_REGEX.test(key) && !key.includes("external_scanner_"));
+    if (!functionName) {
+      console.log(`Couldn't find language function in Wasm file. Symbols:
+${JSON.stringify(symbolNames, null, 2)}`);
+      throw new Error(`Language.${sync ? "loadSync" : "load"} failed: no language function found in Wasm file`);
+    }
+    const languageAddress = mod[functionName]();
+    return new _Language(INTERNAL, languageAddress);
+  }
+  /**
+   * Load a language synchronously from a pre-compiled WebAssembly module.
+   * Use this when the host environment provides a `WebAssembly.Module` directly.
+   */
+  static loadSync(wasmModule) {
+    const mod = C.loadWebAssemblyModule(wasmModule, { loadAsync: false });
+    return _Language.loadFromWasmExports(mod, { sync: true });
+  }
+};
+
+// lib/web-tree-sitter.mjs
+async function Module2(moduleArg = {}) {
+  var moduleRtn;
+  var Module = moduleArg;
+  var ENVIRONMENT_IS_WEB = typeof window == "object";
+  var ENVIRONMENT_IS_WORKER = typeof WorkerGlobalScope != "undefined";
+  var ENVIRONMENT_IS_NODE = typeof process == "object" && process.versions?.node && process.type != "renderer";
+  if (ENVIRONMENT_IS_NODE) {
+    const { createRequire } = await import('module');
+    var require = createRequire(import.meta.url);
+  }
+  Module.currentQueryProgressCallback = null;
+  Module.currentProgressCallback = null;
+  Module.currentLogCallback = null;
+  Module.currentParseCallback = null;
+  var arguments_ = [];
+  var thisProgram = "./this.program";
+  var quit_ = /* @__PURE__ */ __name((status, toThrow) => {
+    throw toThrow;
+  }, "quit_");
+  var _scriptName = import.meta.url;
+  var scriptDirectory = "";
+  function locateFile(path) {
+    if (Module["locateFile"]) {
+      return Module["locateFile"](path, scriptDirectory);
+    }
+    return scriptDirectory + path;
+  }
+  __name(locateFile, "locateFile");
+  var readAsync, readBinary;
+  if (ENVIRONMENT_IS_NODE) {
+    var fs = require("fs");
+    if (_scriptName.startsWith("file:")) {
+      scriptDirectory = require("path").dirname(require("url").fileURLToPath(_scriptName)) + "/";
+    }
+    readBinary = /* @__PURE__ */ __name((filename) => {
+      filename = isFileURI(filename) ? new URL(filename) : filename;
+      var ret = fs.readFileSync(filename);
+      return ret;
+    }, "readBinary");
+    readAsync = /* @__PURE__ */ __name(async (filename, binary2 = true) => {
+      filename = isFileURI(filename) ? new URL(filename) : filename;
+      var ret = fs.readFileSync(filename, binary2 ? void 0 : "utf8");
+      return ret;
+    }, "readAsync");
+    if (process.argv.length > 1) {
+      thisProgram = process.argv[1].replace(/\\/g, "/");
+    }
+    arguments_ = process.argv.slice(2);
+    quit_ = /* @__PURE__ */ __name((status, toThrow) => {
+      process.exitCode = status;
+      throw toThrow;
+    }, "quit_");
+  } else if (ENVIRONMENT_IS_WEB || ENVIRONMENT_IS_WORKER) {
+    try {
+      scriptDirectory = new URL(".", _scriptName).href;
+    } catch {
+    }
+    {
+      if (ENVIRONMENT_IS_WORKER) {
+        readBinary = /* @__PURE__ */ __name((url) => {
+          var xhr = new XMLHttpRequest();
+          xhr.open("GET", url, false);
+          xhr.responseType = "arraybuffer";
+          xhr.send(null);
+          return new Uint8Array(
+            /** @type{!ArrayBuffer} */
+            xhr.response
+          );
+        }, "readBinary");
+      }
+      readAsync = /* @__PURE__ */ __name(async (url) => {
+        if (isFileURI(url)) {
+          return new Promise((resolve, reject) => {
+            var xhr = new XMLHttpRequest();
+            xhr.open("GET", url, true);
+            xhr.responseType = "arraybuffer";
+            xhr.onload = () => {
+              if (xhr.status == 200 || xhr.status == 0 && xhr.response) {
+                resolve(xhr.response);
+                return;
+              }
+              reject(xhr.status);
+            };
+            xhr.onerror = reject;
+            xhr.send(null);
+          });
+        }
+        var response = await fetch(url, {
+          credentials: "same-origin"
+        });
+        if (response.ok) {
+          return response.arrayBuffer();
+        }
+        throw new Error(response.status + " : " + response.url);
+      }, "readAsync");
+    }
+  } else ;
+  var out = console.log.bind(console);
+  var err = console.error.bind(console);
+  var dynamicLibraries = [];
+  var wasmBinary;
+  var ABORT = false;
+  var EXITSTATUS;
+  var isFileURI = /* @__PURE__ */ __name((filename) => filename.startsWith("file://"), "isFileURI");
+  var readyPromiseResolve, readyPromiseReject;
+  var wasmMemory;
+  var HEAP8, HEAPU8, HEAPU16, HEAPU32;
+  var HEAP_DATA_VIEW;
+  var runtimeInitialized = false;
+  function updateMemoryViews() {
+    var b = wasmMemory.buffer;
+    Module["HEAP8"] = HEAP8 = new Int8Array(b);
+    Module["HEAP16"] = new Int16Array(b);
+    Module["HEAPU8"] = HEAPU8 = new Uint8Array(b);
+    Module["HEAPU16"] = HEAPU16 = new Uint16Array(b);
+    Module["HEAP32"] = new Int32Array(b);
+    Module["HEAPU32"] = HEAPU32 = new Uint32Array(b);
+    Module["HEAPF32"] = new Float32Array(b);
+    Module["HEAPF64"] = new Float64Array(b);
+    Module["HEAP64"] = new BigInt64Array(b);
+    Module["HEAPU64"] = new BigUint64Array(b);
+    Module["HEAP_DATA_VIEW"] = HEAP_DATA_VIEW = new DataView(b);
+    LE_HEAP_UPDATE();
+  }
+  __name(updateMemoryViews, "updateMemoryViews");
+  function initMemory() {
+    if (Module["wasmMemory"]) {
+      wasmMemory = Module["wasmMemory"];
+    } else {
+      var INITIAL_MEMORY = Module["INITIAL_MEMORY"] || 33554432;
+      wasmMemory = new WebAssembly.Memory({
+        "initial": INITIAL_MEMORY / 65536,
+        // In theory we should not need to emit the maximum if we want "unlimited"
+        // or 4GB of memory, but VMs error on that atm, see
+        // https://github.com/emscripten-core/emscripten/issues/14130
+        // And in the pthreads case we definitely need to emit a maximum. So
+        // always emit one.
+        "maximum": 32768
+      });
+    }
+    updateMemoryViews();
+  }
+  __name(initMemory, "initMemory");
+  var __RELOC_FUNCS__ = [];
+  function preRun() {
+    if (Module["preRun"]) {
+      if (typeof Module["preRun"] == "function") Module["preRun"] = [Module["preRun"]];
+      while (Module["preRun"].length) {
+        addOnPreRun(Module["preRun"].shift());
+      }
+    }
+    callRuntimeCallbacks(onPreRuns);
+  }
+  __name(preRun, "preRun");
+  function initRuntime() {
+    runtimeInitialized = true;
+    callRuntimeCallbacks(__RELOC_FUNCS__);
+    wasmExports["__wasm_call_ctors"]();
+    callRuntimeCallbacks(onPostCtors);
+  }
+  __name(initRuntime, "initRuntime");
+  function preMain() {
+  }
+  __name(preMain, "preMain");
+  function postRun() {
+    if (Module["postRun"]) {
+      if (typeof Module["postRun"] == "function") Module["postRun"] = [Module["postRun"]];
+      while (Module["postRun"].length) {
+        addOnPostRun(Module["postRun"].shift());
+      }
+    }
+    callRuntimeCallbacks(onPostRuns);
+  }
+  __name(postRun, "postRun");
+  function abort(what) {
+    Module["onAbort"]?.(what);
+    what = "Aborted(" + what + ")";
+    err(what);
+    ABORT = true;
+    what += ". Build with -sASSERTIONS for more info.";
+    var e = new WebAssembly.RuntimeError(what);
+    readyPromiseReject?.(e);
+    throw e;
+  }
+  __name(abort, "abort");
+  var wasmBinaryFile;
+  function findWasmBinary() {
+    if (Module["locateFile"]) {
+      return locateFile("web-tree-sitter.wasm");
+    }
+    return new URL("web-tree-sitter.wasm", import.meta.url).href;
+  }
+  __name(findWasmBinary, "findWasmBinary");
+  function getBinarySync(file) {
+    if (file == wasmBinaryFile && wasmBinary) {
+      return new Uint8Array(wasmBinary);
+    }
+    if (readBinary) {
+      return readBinary(file);
+    }
+    throw "both async and sync fetching of the wasm failed";
+  }
+  __name(getBinarySync, "getBinarySync");
+  async function getWasmBinary(binaryFile) {
+    if (!wasmBinary) {
+      try {
+        var response = await readAsync(binaryFile);
+        return new Uint8Array(response);
+      } catch {
+      }
+    }
+    return getBinarySync(binaryFile);
+  }
+  __name(getWasmBinary, "getWasmBinary");
+  async function instantiateArrayBuffer(binaryFile, imports) {
+    try {
+      var binary2 = await getWasmBinary(binaryFile);
+      var instance2 = await WebAssembly.instantiate(binary2, imports);
+      return instance2;
+    } catch (reason) {
+      err(`failed to asynchronously prepare wasm: ${reason}`);
+      abort(reason);
+    }
+  }
+  __name(instantiateArrayBuffer, "instantiateArrayBuffer");
+  async function instantiateAsync(binary2, binaryFile, imports) {
+    if (!binary2 && !isFileURI(binaryFile) && !ENVIRONMENT_IS_NODE) {
+      try {
+        var response = fetch(binaryFile, {
+          credentials: "same-origin"
+        });
+        var instantiationResult = await WebAssembly.instantiateStreaming(response, imports);
+        return instantiationResult;
+      } catch (reason) {
+        err(`wasm streaming compile failed: ${reason}`);
+        err("falling back to ArrayBuffer instantiation");
+      }
+    }
+    return instantiateArrayBuffer(binaryFile, imports);
+  }
+  __name(instantiateAsync, "instantiateAsync");
+  function getWasmImports() {
+    return {
+      "env": wasmImports,
+      "wasi_snapshot_preview1": wasmImports,
+      "GOT.mem": new Proxy(wasmImports, GOTHandler),
+      "GOT.func": new Proxy(wasmImports, GOTHandler)
+    };
+  }
+  __name(getWasmImports, "getWasmImports");
+  async function createWasm() {
+    function receiveInstance(instance2, module2) {
+      wasmExports = instance2.exports;
+      wasmExports = relocateExports(wasmExports, 1024);
+      var metadata2 = getDylinkMetadata(module2);
+      if (metadata2.neededDynlibs) {
+        dynamicLibraries = metadata2.neededDynlibs.concat(dynamicLibraries);
+      }
+      mergeLibSymbols(wasmExports, "main");
+      LDSO.init();
+      loadDylibs();
+      __RELOC_FUNCS__.push(wasmExports["__wasm_apply_data_relocs"]);
+      assignWasmExports(wasmExports);
+      return wasmExports;
+    }
+    __name(receiveInstance, "receiveInstance");
+    function receiveInstantiationResult(result2) {
+      return receiveInstance(result2["instance"], result2["module"]);
+    }
+    __name(receiveInstantiationResult, "receiveInstantiationResult");
+    var info2 = getWasmImports();
+    if (Module["instantiateWasm"]) {
+      return new Promise((resolve, reject) => {
+        Module["instantiateWasm"](info2, (mod, inst) => {
+          resolve(receiveInstance(mod, inst));
+        });
+      });
+    }
+    wasmBinaryFile ??= findWasmBinary();
+    var result = await instantiateAsync(wasmBinary, wasmBinaryFile, info2);
+    var exports = receiveInstantiationResult(result);
+    return exports;
+  }
+  __name(createWasm, "createWasm");
+  class ExitStatus {
+    static {
+      __name(this, "ExitStatus");
+    }
+    name = "ExitStatus";
+    constructor(status) {
+      this.message = `Program terminated with exit(${status})`;
+      this.status = status;
+    }
+  }
+  var GOT = {};
+  var currentModuleWeakSymbols = /* @__PURE__ */ new Set([]);
+  var GOTHandler = {
+    get(obj, symName) {
+      var rtn = GOT[symName];
+      if (!rtn) {
+        rtn = GOT[symName] = new WebAssembly.Global({
+          "value": "i32",
+          "mutable": true
+        });
+      }
+      if (!currentModuleWeakSymbols.has(symName)) {
+        rtn.required = true;
+      }
+      return rtn;
+    }
+  };
+  var LE_HEAP_LOAD_F32 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getFloat32(byteOffset, true), "LE_HEAP_LOAD_F32");
+  var LE_HEAP_LOAD_F64 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getFloat64(byteOffset, true), "LE_HEAP_LOAD_F64");
+  var LE_HEAP_LOAD_I16 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getInt16(byteOffset, true), "LE_HEAP_LOAD_I16");
+  var LE_HEAP_LOAD_I32 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getInt32(byteOffset, true), "LE_HEAP_LOAD_I32");
+  var LE_HEAP_LOAD_I64 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getBigInt64(byteOffset, true), "LE_HEAP_LOAD_I64");
+  var LE_HEAP_LOAD_U32 = /* @__PURE__ */ __name((byteOffset) => HEAP_DATA_VIEW.getUint32(byteOffset, true), "LE_HEAP_LOAD_U32");
+  var LE_HEAP_STORE_F32 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setFloat32(byteOffset, value, true), "LE_HEAP_STORE_F32");
+  var LE_HEAP_STORE_F64 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setFloat64(byteOffset, value, true), "LE_HEAP_STORE_F64");
+  var LE_HEAP_STORE_I16 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setInt16(byteOffset, value, true), "LE_HEAP_STORE_I16");
+  var LE_HEAP_STORE_I32 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setInt32(byteOffset, value, true), "LE_HEAP_STORE_I32");
+  var LE_HEAP_STORE_I64 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setBigInt64(byteOffset, value, true), "LE_HEAP_STORE_I64");
+  var LE_HEAP_STORE_U32 = /* @__PURE__ */ __name((byteOffset, value) => HEAP_DATA_VIEW.setUint32(byteOffset, value, true), "LE_HEAP_STORE_U32");
+  var callRuntimeCallbacks = /* @__PURE__ */ __name((callbacks) => {
+    while (callbacks.length > 0) {
+      callbacks.shift()(Module);
+    }
+  }, "callRuntimeCallbacks");
+  var onPostRuns = [];
+  var addOnPostRun = /* @__PURE__ */ __name((cb) => onPostRuns.push(cb), "addOnPostRun");
+  var onPreRuns = [];
+  var addOnPreRun = /* @__PURE__ */ __name((cb) => onPreRuns.push(cb), "addOnPreRun");
+  var UTF8Decoder = typeof TextDecoder != "undefined" ? new TextDecoder() : void 0;
+  var findStringEnd = /* @__PURE__ */ __name((heapOrArray, idx, maxBytesToRead, ignoreNul) => {
+    var maxIdx = idx + maxBytesToRead;
+    if (ignoreNul) return maxIdx;
+    while (heapOrArray[idx] && !(idx >= maxIdx)) ++idx;
+    return idx;
+  }, "findStringEnd");
+  var UTF8ArrayToString = /* @__PURE__ */ __name((heapOrArray, idx = 0, maxBytesToRead, ignoreNul) => {
+    var endPtr = findStringEnd(heapOrArray, idx, maxBytesToRead, ignoreNul);
+    if (endPtr - idx > 16 && heapOrArray.buffer && UTF8Decoder) {
+      return UTF8Decoder.decode(heapOrArray.subarray(idx, endPtr));
+    }
+    var str = "";
+    while (idx < endPtr) {
+      var u0 = heapOrArray[idx++];
+      if (!(u0 & 128)) {
+        str += String.fromCharCode(u0);
+        continue;
+      }
+      var u1 = heapOrArray[idx++] & 63;
+      if ((u0 & 224) == 192) {
+        str += String.fromCharCode((u0 & 31) << 6 | u1);
+        continue;
+      }
+      var u2 = heapOrArray[idx++] & 63;
+      if ((u0 & 240) == 224) {
+        u0 = (u0 & 15) << 12 | u1 << 6 | u2;
+      } else {
+        u0 = (u0 & 7) << 18 | u1 << 12 | u2 << 6 | heapOrArray[idx++] & 63;
+      }
+      if (u0 < 65536) {
+        str += String.fromCharCode(u0);
+      } else {
+        var ch = u0 - 65536;
+        str += String.fromCharCode(55296 | ch >> 10, 56320 | ch & 1023);
+      }
+    }
+    return str;
+  }, "UTF8ArrayToString");
+  var getDylinkMetadata = /* @__PURE__ */ __name((binary2) => {
+    var offset = 0;
+    var end = 0;
+    function getU8() {
+      return binary2[offset++];
+    }
+    __name(getU8, "getU8");
+    function getLEB() {
+      var ret = 0;
+      var mul = 1;
+      while (1) {
+        var byte = binary2[offset++];
+        ret += (byte & 127) * mul;
+        mul *= 128;
+        if (!(byte & 128)) break;
+      }
+      return ret;
+    }
+    __name(getLEB, "getLEB");
+    function getString() {
+      var len = getLEB();
+      offset += len;
+      return UTF8ArrayToString(binary2, offset - len, len);
+    }
+    __name(getString, "getString");
+    function getStringList() {
+      var count2 = getLEB();
+      var rtn = [];
+      while (count2--) rtn.push(getString());
+      return rtn;
+    }
+    __name(getStringList, "getStringList");
+    function failIf(condition, message) {
+      if (condition) throw new Error(message);
+    }
+    __name(failIf, "failIf");
+    if (binary2 instanceof WebAssembly.Module) {
+      var dylinkSection = WebAssembly.Module.customSections(binary2, "dylink.0");
+      failIf(dylinkSection.length === 0, "need dylink section");
+      binary2 = new Uint8Array(dylinkSection[0]);
+      end = binary2.length;
+    } else {
+      var int32View = new Uint32Array(new Uint8Array(binary2.subarray(0, 24)).buffer);
+      var magicNumberFound = int32View[0] == 1836278016 || int32View[0] == 6386541;
+      failIf(!magicNumberFound, "need to see wasm magic number");
+      failIf(binary2[8] !== 0, "need the dylink section to be first");
+      offset = 9;
+      var section_size = getLEB();
+      end = offset + section_size;
+      var name2 = getString();
+      failIf(name2 !== "dylink.0");
+    }
+    var customSection = {
+      neededDynlibs: [],
+      tlsExports: /* @__PURE__ */ new Set(),
+      weakImports: /* @__PURE__ */ new Set(),
+      runtimePaths: []
+    };
+    var WASM_DYLINK_MEM_INFO = 1;
+    var WASM_DYLINK_NEEDED = 2;
+    var WASM_DYLINK_EXPORT_INFO = 3;
+    var WASM_DYLINK_IMPORT_INFO = 4;
+    var WASM_DYLINK_RUNTIME_PATH = 5;
+    var WASM_SYMBOL_TLS = 256;
+    var WASM_SYMBOL_BINDING_MASK = 3;
+    var WASM_SYMBOL_BINDING_WEAK = 1;
+    while (offset < end) {
+      var subsectionType = getU8();
+      var subsectionSize = getLEB();
+      if (subsectionType === WASM_DYLINK_MEM_INFO) {
+        customSection.memorySize = getLEB();
+        customSection.memoryAlign = getLEB();
+        customSection.tableSize = getLEB();
+        customSection.tableAlign = getLEB();
+      } else if (subsectionType === WASM_DYLINK_NEEDED) {
+        customSection.neededDynlibs = getStringList();
+      } else if (subsectionType === WASM_DYLINK_EXPORT_INFO) {
+        var count = getLEB();
+        while (count--) {
+          var symname = getString();
+          var flags2 = getLEB();
+          if (flags2 & WASM_SYMBOL_TLS) {
+            customSection.tlsExports.add(symname);
+          }
+        }
+      } else if (subsectionType === WASM_DYLINK_IMPORT_INFO) {
+        var count = getLEB();
+        while (count--) {
+          getString();
+          var symname = getString();
+          var flags2 = getLEB();
+          if ((flags2 & WASM_SYMBOL_BINDING_MASK) == WASM_SYMBOL_BINDING_WEAK) {
+            customSection.weakImports.add(symname);
+          }
+        }
+      } else if (subsectionType === WASM_DYLINK_RUNTIME_PATH) {
+        customSection.runtimePaths = getStringList();
+      } else {
+        offset += subsectionSize;
+      }
+    }
+    return customSection;
+  }, "getDylinkMetadata");
+  function getValue(ptr, type = "i8") {
+    if (type.endsWith("*")) type = "*";
+    switch (type) {
+      case "i1":
+        return HEAP8[ptr];
+      case "i8":
+        return HEAP8[ptr];
+      case "i16":
+        return LE_HEAP_LOAD_I16((ptr >> 1) * 2);
+      case "i32":
+        return LE_HEAP_LOAD_I32((ptr >> 2) * 4);
+      case "i64":
+        return LE_HEAP_LOAD_I64((ptr >> 3) * 8);
+      case "float":
+        return LE_HEAP_LOAD_F32((ptr >> 2) * 4);
+      case "double":
+        return LE_HEAP_LOAD_F64((ptr >> 3) * 8);
+      case "*":
+        return LE_HEAP_LOAD_U32((ptr >> 2) * 4);
+      default:
+        abort(`invalid type for getValue: ${type}`);
+    }
+  }
+  __name(getValue, "getValue");
+  var newDSO = /* @__PURE__ */ __name((name2, handle2, syms) => {
+    var dso = {
+      refcount: Infinity,
+      name: name2,
+      exports: syms,
+      global: true
+    };
+    LDSO.loadedLibsByName[name2] = dso;
+    if (handle2 != void 0) {
+      LDSO.loadedLibsByHandle[handle2] = dso;
+    }
+    return dso;
+  }, "newDSO");
+  var LDSO = {
+    loadedLibsByName: {},
+    loadedLibsByHandle: {},
+    init() {
+      newDSO("__main__", 0, wasmImports);
+    }
+  };
+  var ___heap_base = 82240;
+  var alignMemory = /* @__PURE__ */ __name((size, alignment) => Math.ceil(size / alignment) * alignment, "alignMemory");
+  var getMemory = /* @__PURE__ */ __name((size) => {
+    if (runtimeInitialized) {
+      return _calloc(size, 1);
+    }
+    var ret = ___heap_base;
+    var end = ret + alignMemory(size, 16);
+    ___heap_base = end;
+    GOT["__heap_base"].value = end;
+    return ret;
+  }, "getMemory");
+  var isInternalSym = /* @__PURE__ */ __name((symName) => ["__cpp_exception", "__c_longjmp", "__wasm_apply_data_relocs", "__dso_handle", "__tls_size", "__tls_align", "__set_stack_limits", "_emscripten_tls_init", "__wasm_init_tls", "__wasm_call_ctors", "__start_em_asm", "__stop_em_asm", "__start_em_js", "__stop_em_js"].includes(symName) || symName.startsWith("__em_js__"), "isInternalSym");
+  var uleb128EncodeWithLen = /* @__PURE__ */ __name((arr) => {
+    const n = arr.length;
+    return [n % 128 | 128, n >> 7, ...arr];
+  }, "uleb128EncodeWithLen");
+  var wasmTypeCodes = {
+    "i": 127,
+    // i32
+    "p": 127,
+    // i32
+    "j": 126,
+    // i64
+    "f": 125,
+    // f32
+    "d": 124,
+    // f64
+    "e": 111
+  };
+  var generateTypePack = /* @__PURE__ */ __name((types) => uleb128EncodeWithLen(Array.from(types, (type) => {
+    var code = wasmTypeCodes[type];
+    return code;
+  })), "generateTypePack");
+  var convertJsFunctionToWasm = /* @__PURE__ */ __name((func2, sig) => {
+    var bytes = Uint8Array.of(
+      0,
+      97,
+      115,
+      109,
+      // magic ("\0asm")
+      1,
+      0,
+      0,
+      0,
+      // version: 1
+      1,
+      ...uleb128EncodeWithLen([
+        1,
+        // count: 1
+        96,
+        // param types
+        ...generateTypePack(sig.slice(1)),
+        // return types (for now only supporting [] if `void` and single [T] otherwise)
+        ...generateTypePack(sig[0] === "v" ? "" : sig[0])
+      ]),
+      // The rest of the module is static
+      2,
+      7,
+      // import section
+      // (import "e" "f" (func 0 (type 0)))
+      1,
+      1,
+      101,
+      1,
+      102,
+      0,
+      0,
+      7,
+      5,
+      // export section
+      // (export "f" (func 0 (type 0)))
+      1,
+      1,
+      102,
+      0,
+      0
+    );
+    var module2 = new WebAssembly.Module(bytes);
+    var instance2 = new WebAssembly.Instance(module2, {
+      "e": {
+        "f": func2
+      }
+    });
+    var wrappedFunc = instance2.exports["f"];
+    return wrappedFunc;
+  }, "convertJsFunctionToWasm");
+  var wasmTableMirror = [];
+  var wasmTable = new WebAssembly.Table({
+    "initial": 31,
+    "element": "anyfunc"
+  });
+  var getWasmTableEntry = /* @__PURE__ */ __name((funcPtr) => {
+    var func2 = wasmTableMirror[funcPtr];
+    if (!func2) {
+      wasmTableMirror[funcPtr] = func2 = wasmTable.get(funcPtr);
+    }
+    return func2;
+  }, "getWasmTableEntry");
+  var updateTableMap = /* @__PURE__ */ __name((offset, count) => {
+    if (functionsInTableMap) {
+      for (var i2 = offset; i2 < offset + count; i2++) {
+        var item = getWasmTableEntry(i2);
+        if (item) {
+          functionsInTableMap.set(item, i2);
+        }
+      }
+    }
+  }, "updateTableMap");
+  var functionsInTableMap;
+  var getFunctionAddress = /* @__PURE__ */ __name((func2) => {
+    if (!functionsInTableMap) {
+      functionsInTableMap = /* @__PURE__ */ new WeakMap();
+      updateTableMap(0, wasmTable.length);
+    }
+    return functionsInTableMap.get(func2) || 0;
+  }, "getFunctionAddress");
+  var freeTableIndexes = [];
+  var getEmptyTableSlot = /* @__PURE__ */ __name(() => {
+    if (freeTableIndexes.length) {
+      return freeTableIndexes.pop();
+    }
+    return wasmTable["grow"](1);
+  }, "getEmptyTableSlot");
+  var setWasmTableEntry = /* @__PURE__ */ __name((idx, func2) => {
+    wasmTable.set(idx, func2);
+    wasmTableMirror[idx] = wasmTable.get(idx);
+  }, "setWasmTableEntry");
+  var addFunction = /* @__PURE__ */ __name((func2, sig) => {
+    var rtn = getFunctionAddress(func2);
+    if (rtn) {
+      return rtn;
+    }
+    var ret = getEmptyTableSlot();
+    try {
+      setWasmTableEntry(ret, func2);
+    } catch (err2) {
+      if (!(err2 instanceof TypeError)) {
+        throw err2;
+      }
+      var wrapped = convertJsFunctionToWasm(func2, sig);
+      setWasmTableEntry(ret, wrapped);
+    }
+    functionsInTableMap.set(func2, ret);
+    return ret;
+  }, "addFunction");
+  var updateGOT = /* @__PURE__ */ __name((exports, replace) => {
+    for (var symName in exports) {
+      if (isInternalSym(symName)) {
+        continue;
+      }
+      var value = exports[symName];
+      GOT[symName] ||= new WebAssembly.Global({
+        "value": "i32",
+        "mutable": true
+      });
+      if (replace || GOT[symName].value == 0) {
+        if (typeof value == "function") {
+          GOT[symName].value = addFunction(value);
+        } else if (typeof value == "number") {
+          GOT[symName].value = value;
+        } else {
+          err(`unhandled export type for '${symName}': ${typeof value}`);
+        }
+      }
+    }
+  }, "updateGOT");
+  var relocateExports = /* @__PURE__ */ __name((exports, memoryBase2, replace) => {
+    var relocated = {};
+    for (var e in exports) {
+      var value = exports[e];
+      if (typeof value == "object") {
+        value = value.value;
+      }
+      if (typeof value == "number") {
+        value += memoryBase2;
+      }
+      relocated[e] = value;
+    }
+    updateGOT(relocated, replace);
+    return relocated;
+  }, "relocateExports");
+  var isSymbolDefined = /* @__PURE__ */ __name((symName) => {
+    var existing = wasmImports[symName];
+    if (!existing || existing.stub) {
+      return false;
+    }
+    return true;
+  }, "isSymbolDefined");
+  var dynCall = /* @__PURE__ */ __name((sig, ptr, args2 = [], promising = false) => {
+    var func2 = getWasmTableEntry(ptr);
+    var rtn = func2(...args2);
+    function convert(rtn2) {
+      return rtn2;
+    }
+    __name(convert, "convert");
+    return convert(rtn);
+  }, "dynCall");
+  var stackSave = /* @__PURE__ */ __name(() => _emscripten_stack_get_current(), "stackSave");
+  var stackRestore = /* @__PURE__ */ __name((val) => __emscripten_stack_restore(val), "stackRestore");
+  var createInvokeFunction = /* @__PURE__ */ __name((sig) => (ptr, ...args2) => {
+    var sp = stackSave();
+    try {
+      return dynCall(sig, ptr, args2);
+    } catch (e) {
+      stackRestore(sp);
+      if (e !== e + 0) throw e;
+      _setThrew(1, 0);
+      if (sig[0] == "j") return 0n;
+    }
+  }, "createInvokeFunction");
+  var resolveGlobalSymbol = /* @__PURE__ */ __name((symName, direct = false) => {
+    var sym;
+    if (isSymbolDefined(symName)) {
+      sym = wasmImports[symName];
+    } else if (symName.startsWith("invoke_")) {
+      sym = wasmImports[symName] = createInvokeFunction(symName.split("_")[1]);
+    }
+    return {
+      sym,
+      name: symName
+    };
+  }, "resolveGlobalSymbol");
+  var onPostCtors = [];
+  var addOnPostCtor = /* @__PURE__ */ __name((cb) => onPostCtors.push(cb), "addOnPostCtor");
+  var UTF8ToString = /* @__PURE__ */ __name((ptr, maxBytesToRead, ignoreNul) => ptr ? UTF8ArrayToString(HEAPU8, ptr, maxBytesToRead, ignoreNul) : "", "UTF8ToString");
+  var loadWebAssemblyModule = /* @__PURE__ */ __name((binary, flags, libName, localScope, handle) => {
+    var metadata = getDylinkMetadata(binary);
+    function loadModule() {
+      var memAlign = Math.pow(2, metadata.memoryAlign);
+      var memoryBase = metadata.memorySize ? alignMemory(getMemory(metadata.memorySize + memAlign), memAlign) : 0;
+      var tableBase = metadata.tableSize ? wasmTable.length : 0;
+      if (handle) {
+        HEAP8[handle + 8] = 1;
+        LE_HEAP_STORE_U32((handle + 12 >> 2) * 4, memoryBase);
+        LE_HEAP_STORE_I32((handle + 16 >> 2) * 4, metadata.memorySize);
+        LE_HEAP_STORE_U32((handle + 20 >> 2) * 4, tableBase);
+        LE_HEAP_STORE_I32((handle + 24 >> 2) * 4, metadata.tableSize);
+      }
+      if (metadata.tableSize) {
+        wasmTable.grow(metadata.tableSize);
+      }
+      var moduleExports;
+      function resolveSymbol(sym) {
+        var resolved = resolveGlobalSymbol(sym).sym;
+        if (!resolved && localScope) {
+          resolved = localScope[sym];
+        }
+        if (!resolved) {
+          resolved = moduleExports[sym];
+        }
+        return resolved;
+      }
+      __name(resolveSymbol, "resolveSymbol");
+      var proxyHandler = {
+        get(stubs, prop) {
+          switch (prop) {
+            case "__memory_base":
+              return memoryBase;
+            case "__table_base":
+              return tableBase;
+          }
+          if (prop in wasmImports && !wasmImports[prop].stub) {
+            var res = wasmImports[prop];
+            return res;
+          }
+          if (!(prop in stubs)) {
+            var resolved;
+            stubs[prop] = (...args2) => {
+              resolved ||= resolveSymbol(prop);
+              return resolved(...args2);
+            };
+          }
+          return stubs[prop];
+        }
+      };
+      var proxy = new Proxy({}, proxyHandler);
+      currentModuleWeakSymbols = metadata.weakImports;
+      var info = {
+        "GOT.mem": new Proxy({}, GOTHandler),
+        "GOT.func": new Proxy({}, GOTHandler),
+        "env": proxy,
+        "wasi_snapshot_preview1": proxy
+      };
+      function postInstantiation(module, instance) {
+        updateTableMap(tableBase, metadata.tableSize);
+        moduleExports = relocateExports(instance.exports, memoryBase);
+        if (!flags.allowUndefined) {
+          reportUndefinedSymbols();
+        }
+        function addEmAsm(addr, body) {
+          var args = [];
+          var arity = 0;
+          for (; arity < 16; arity++) {
+            if (body.indexOf("$" + arity) != -1) {
+              args.push("$" + arity);
+            } else {
+              break;
+            }
+          }
+          args = args.join(",");
+          var func = `(${args}) => { ${body} };`;
+          eval(func);
+        }
+        __name(addEmAsm, "addEmAsm");
+        if ("__start_em_asm" in moduleExports) {
+          var start = moduleExports["__start_em_asm"];
+          var stop = moduleExports["__stop_em_asm"];
+          while (start < stop) {
+            var jsString = UTF8ToString(start);
+            addEmAsm(start, jsString);
+            start = HEAPU8.indexOf(0, start) + 1;
+          }
+        }
+        function addEmJs(name, cSig, body) {
+          var jsArgs = [];
+          cSig = cSig.slice(1, -1);
+          if (cSig != "void") {
+            cSig = cSig.split(",");
+            for (var i in cSig) {
+              var jsArg = cSig[i].split(" ").pop();
+              jsArgs.push(jsArg.replace("*", ""));
+            }
+          }
+          var func = `(${jsArgs}) => ${body};`;
+          moduleExports[name] = eval(func);
+        }
+        __name(addEmJs, "addEmJs");
+        for (var name in moduleExports) {
+          if (name.startsWith("__em_js__")) {
+            var start = moduleExports[name];
+            var jsString = UTF8ToString(start);
+            var parts = jsString.split("<::>");
+            addEmJs(name.replace("__em_js__", ""), parts[0], parts[1]);
+            delete moduleExports[name];
+          }
+        }
+        var applyRelocs = moduleExports["__wasm_apply_data_relocs"];
+        if (applyRelocs) {
+          if (runtimeInitialized) {
+            applyRelocs();
+          } else {
+            __RELOC_FUNCS__.push(applyRelocs);
+          }
+        }
+        var init = moduleExports["__wasm_call_ctors"];
+        if (init) {
+          if (runtimeInitialized) {
+            init();
+          } else {
+            addOnPostCtor(init);
+          }
+        }
+        return moduleExports;
+      }
+      __name(postInstantiation, "postInstantiation");
+      if (flags.loadAsync) {
+        return (async () => {
+          var instance2;
+          if (binary instanceof WebAssembly.Module) {
+            instance2 = new WebAssembly.Instance(binary, info);
+          } else {
+            ({ module: binary, instance: instance2 } = await WebAssembly.instantiate(binary, info));
+          }
+          return postInstantiation(binary, instance2);
+        })();
+      }
+      var module = binary instanceof WebAssembly.Module ? binary : new WebAssembly.Module(binary);
+      var instance = new WebAssembly.Instance(module, info);
+      return postInstantiation(module, instance);
+    }
+    __name(loadModule, "loadModule");
+    flags = {
+      ...flags,
+      rpath: {
+        parentLibPath: libName,
+        paths: metadata.runtimePaths
+      }
+    };
+    if (flags.loadAsync) {
+      return metadata.neededDynlibs.reduce((chain, dynNeeded) => chain.then(() => loadDynamicLibrary(dynNeeded, flags, localScope)), Promise.resolve()).then(loadModule);
+    }
+    metadata.neededDynlibs.forEach((needed) => loadDynamicLibrary(needed, flags, localScope));
+    return loadModule();
+  }, "loadWebAssemblyModule");
+  var mergeLibSymbols = /* @__PURE__ */ __name((exports, libName2) => {
+    for (var [sym, exp] of Object.entries(exports)) {
+      const setImport = /* @__PURE__ */ __name((target) => {
+        if (!isSymbolDefined(target)) {
+          wasmImports[target] = exp;
+        }
+      }, "setImport");
+      setImport(sym);
+      const main_alias = "__main_argc_argv";
+      if (sym == "main") {
+        setImport(main_alias);
+      }
+      if (sym == main_alias) {
+        setImport("main");
+      }
+    }
+  }, "mergeLibSymbols");
+  var asyncLoad = /* @__PURE__ */ __name(async (url) => {
+    var arrayBuffer = await readAsync(url);
+    return new Uint8Array(arrayBuffer);
+  }, "asyncLoad");
+  function loadDynamicLibrary(libName2, flags2 = {
+    global: true,
+    nodelete: true
+  }, localScope2, handle2) {
+    var dso = LDSO.loadedLibsByName[libName2];
+    if (dso) {
+      if (!flags2.global) {
+        if (localScope2) {
+          Object.assign(localScope2, dso.exports);
+        }
+      } else if (!dso.global) {
+        dso.global = true;
+        mergeLibSymbols(dso.exports, libName2);
+      }
+      if (flags2.nodelete && dso.refcount !== Infinity) {
+        dso.refcount = Infinity;
+      }
+      dso.refcount++;
+      if (handle2) {
+        LDSO.loadedLibsByHandle[handle2] = dso;
+      }
+      return flags2.loadAsync ? Promise.resolve(true) : true;
+    }
+    dso = newDSO(libName2, handle2, "loading");
+    dso.refcount = flags2.nodelete ? Infinity : 1;
+    dso.global = flags2.global;
+    function loadLibData() {
+      if (handle2) {
+        var data = LE_HEAP_LOAD_U32((handle2 + 28 >> 2) * 4);
+        var dataSize = LE_HEAP_LOAD_U32((handle2 + 32 >> 2) * 4);
+        if (data && dataSize) {
+          var libData = HEAP8.slice(data, data + dataSize);
+          return flags2.loadAsync ? Promise.resolve(libData) : libData;
+        }
+      }
+      var libFile = locateFile(libName2);
+      if (flags2.loadAsync) {
+        return asyncLoad(libFile);
+      }
+      if (!readBinary) {
+        throw new Error(`${libFile}: file not found, and synchronous loading of external files is not available`);
+      }
+      return readBinary(libFile);
+    }
+    __name(loadLibData, "loadLibData");
+    function getExports() {
+      if (flags2.loadAsync) {
+        return loadLibData().then((libData) => loadWebAssemblyModule(libData, flags2, libName2, localScope2, handle2));
+      }
+      return loadWebAssemblyModule(loadLibData(), flags2, libName2, localScope2, handle2);
+    }
+    __name(getExports, "getExports");
+    function moduleLoaded(exports) {
+      if (dso.global) {
+        mergeLibSymbols(exports, libName2);
+      } else if (localScope2) {
+        Object.assign(localScope2, exports);
+      }
+      dso.exports = exports;
+    }
+    __name(moduleLoaded, "moduleLoaded");
+    if (flags2.loadAsync) {
+      return getExports().then((exports) => {
+        moduleLoaded(exports);
+        return true;
+      });
+    }
+    moduleLoaded(getExports());
+    return true;
+  }
+  __name(loadDynamicLibrary, "loadDynamicLibrary");
+  var reportUndefinedSymbols = /* @__PURE__ */ __name(() => {
+    for (var [symName, entry] of Object.entries(GOT)) {
+      if (entry.value == 0) {
+        var value = resolveGlobalSymbol(symName, true).sym;
+        if (!value && !entry.required) {
+          continue;
+        }
+        if (typeof value == "function") {
+          entry.value = addFunction(value, value.sig);
+        } else if (typeof value == "number") {
+          entry.value = value;
+        } else {
+          throw new Error(`bad export type for '${symName}': ${typeof value}`);
+        }
+      }
+    }
+  }, "reportUndefinedSymbols");
+  var runDependencies = 0;
+  var dependenciesFulfilled = null;
+  var removeRunDependency = /* @__PURE__ */ __name((id) => {
+    runDependencies--;
+    Module["monitorRunDependencies"]?.(runDependencies);
+    if (runDependencies == 0) {
+      if (dependenciesFulfilled) {
+        var callback = dependenciesFulfilled;
+        dependenciesFulfilled = null;
+        callback();
+      }
+    }
+  }, "removeRunDependency");
+  var addRunDependency = /* @__PURE__ */ __name((id) => {
+    runDependencies++;
+    Module["monitorRunDependencies"]?.(runDependencies);
+  }, "addRunDependency");
+  var loadDylibs = /* @__PURE__ */ __name(async () => {
+    if (!dynamicLibraries.length) {
+      reportUndefinedSymbols();
+      return;
+    }
+    addRunDependency("loadDylibs");
+    for (var lib of dynamicLibraries) {
+      await loadDynamicLibrary(lib, {
+        loadAsync: true,
+        global: true,
+        nodelete: true,
+        allowUndefined: true
+      });
+    }
+    reportUndefinedSymbols();
+    removeRunDependency("loadDylibs");
+  }, "loadDylibs");
+  var noExitRuntime = true;
+  function setValue(ptr, value, type = "i8") {
+    if (type.endsWith("*")) type = "*";
+    switch (type) {
+      case "i1":
+        HEAP8[ptr] = value;
+        break;
+      case "i8":
+        HEAP8[ptr] = value;
+        break;
+      case "i16":
+        LE_HEAP_STORE_I16((ptr >> 1) * 2, value);
+        break;
+      case "i32":
+        LE_HEAP_STORE_I32((ptr >> 2) * 4, value);
+        break;
+      case "i64":
+        LE_HEAP_STORE_I64((ptr >> 3) * 8, BigInt(value));
+        break;
+      case "float":
+        LE_HEAP_STORE_F32((ptr >> 2) * 4, value);
+        break;
+      case "double":
+        LE_HEAP_STORE_F64((ptr >> 3) * 8, value);
+        break;
+      case "*":
+        LE_HEAP_STORE_U32((ptr >> 2) * 4, value);
+        break;
+      default:
+        abort(`invalid type for setValue: ${type}`);
+    }
+  }
+  __name(setValue, "setValue");
+  var ___memory_base = new WebAssembly.Global({
+    "value": "i32",
+    "mutable": false
+  }, 1024);
+  var ___stack_high = 82240;
+  var ___stack_low = 16704;
+  var ___stack_pointer = new WebAssembly.Global({
+    "value": "i32",
+    "mutable": true
+  }, 82240);
+  var ___table_base = new WebAssembly.Global({
+    "value": "i32",
+    "mutable": false
+  }, 1);
+  var __abort_js = /* @__PURE__ */ __name(() => abort(""), "__abort_js");
+  __abort_js.sig = "v";
+  var getHeapMax = /* @__PURE__ */ __name(() => (
+    // Stay one Wasm page short of 4GB: while e.g. Chrome is able to allocate
+    // full 4GB Wasm memories, the size will wrap back to 0 bytes in Wasm side
+    // for any code that deals with heap sizes, which would require special
+    // casing all heap size related code to treat 0 specially.
+    2147483648
+  ), "getHeapMax");
+  var growMemory = /* @__PURE__ */ __name((size) => {
+    var oldHeapSize = wasmMemory.buffer.byteLength;
+    var pages = (size - oldHeapSize + 65535) / 65536 | 0;
+    try {
+      wasmMemory.grow(pages);
+      updateMemoryViews();
+      return 1;
+    } catch (e) {
+    }
+  }, "growMemory");
+  var _emscripten_resize_heap = /* @__PURE__ */ __name((requestedSize) => {
+    var oldSize = HEAPU8.length;
+    requestedSize >>>= 0;
+    var maxHeapSize = getHeapMax();
+    if (requestedSize > maxHeapSize) {
+      return false;
+    }
+    for (var cutDown = 1; cutDown <= 4; cutDown *= 2) {
+      var overGrownHeapSize = oldSize * (1 + 0.2 / cutDown);
+      overGrownHeapSize = Math.min(overGrownHeapSize, requestedSize + 100663296);
+      var newSize = Math.min(maxHeapSize, alignMemory(Math.max(requestedSize, overGrownHeapSize), 65536));
+      var replacement = growMemory(newSize);
+      if (replacement) {
+        return true;
+      }
+    }
+    return false;
+  }, "_emscripten_resize_heap");
+  _emscripten_resize_heap.sig = "ip";
+  var _fd_close = /* @__PURE__ */ __name((fd) => 52, "_fd_close");
+  _fd_close.sig = "ii";
+  var INT53_MAX = 9007199254740992;
+  var INT53_MIN = -9007199254740992;
+  var bigintToI53Checked = /* @__PURE__ */ __name((num) => num < INT53_MIN || num > INT53_MAX ? NaN : Number(num), "bigintToI53Checked");
+  function _fd_seek(fd, offset, whence, newOffset) {
+    offset = bigintToI53Checked(offset);
+    return 70;
+  }
+  __name(_fd_seek, "_fd_seek");
+  _fd_seek.sig = "iijip";
+  var printCharBuffers = [null, [], []];
+  var printChar = /* @__PURE__ */ __name((stream, curr) => {
+    var buffer = printCharBuffers[stream];
+    if (curr === 0 || curr === 10) {
+      (stream === 1 ? out : err)(UTF8ArrayToString(buffer));
+      buffer.length = 0;
+    } else {
+      buffer.push(curr);
+    }
+  }, "printChar");
+  var _fd_write = /* @__PURE__ */ __name((fd, iov, iovcnt, pnum) => {
+    var num = 0;
+    for (var i2 = 0; i2 < iovcnt; i2++) {
+      var ptr = LE_HEAP_LOAD_U32((iov >> 2) * 4);
+      var len = LE_HEAP_LOAD_U32((iov + 4 >> 2) * 4);
+      iov += 8;
+      for (var j = 0; j < len; j++) {
+        printChar(fd, HEAPU8[ptr + j]);
+      }
+      num += len;
+    }
+    LE_HEAP_STORE_U32((pnum >> 2) * 4, num);
+    return 0;
+  }, "_fd_write");
+  _fd_write.sig = "iippp";
+  function _tree_sitter_log_callback(isLexMessage, messageAddress) {
+    if (Module.currentLogCallback) {
+      const message = UTF8ToString(messageAddress);
+      Module.currentLogCallback(message, isLexMessage !== 0);
+    }
+  }
+  __name(_tree_sitter_log_callback, "_tree_sitter_log_callback");
+  function _tree_sitter_parse_callback(inputBufferAddress, index, row, column, lengthAddress) {
+    const INPUT_BUFFER_SIZE = 10 * 1024;
+    const string = Module.currentParseCallback(index, {
+      row,
+      column
+    });
+    if (typeof string === "string") {
+      setValue(lengthAddress, string.length, "i32");
+      stringToUTF16(string, inputBufferAddress, INPUT_BUFFER_SIZE);
+    } else {
+      setValue(lengthAddress, 0, "i32");
+    }
+  }
+  __name(_tree_sitter_parse_callback, "_tree_sitter_parse_callback");
+  function _tree_sitter_progress_callback(currentOffset, hasError) {
+    if (Module.currentProgressCallback) {
+      return Module.currentProgressCallback({
+        currentOffset,
+        hasError
+      });
+    }
+    return false;
+  }
+  __name(_tree_sitter_progress_callback, "_tree_sitter_progress_callback");
+  function _tree_sitter_query_progress_callback(currentOffset) {
+    if (Module.currentQueryProgressCallback) {
+      return Module.currentQueryProgressCallback({
+        currentOffset
+      });
+    }
+    return false;
+  }
+  __name(_tree_sitter_query_progress_callback, "_tree_sitter_query_progress_callback");
+  var runtimeKeepaliveCounter = 0;
+  var keepRuntimeAlive = /* @__PURE__ */ __name(() => noExitRuntime || runtimeKeepaliveCounter > 0, "keepRuntimeAlive");
+  var _proc_exit = /* @__PURE__ */ __name((code) => {
+    EXITSTATUS = code;
+    if (!keepRuntimeAlive()) {
+      Module["onExit"]?.(code);
+      ABORT = true;
+    }
+    quit_(code, new ExitStatus(code));
+  }, "_proc_exit");
+  _proc_exit.sig = "vi";
+  var exitJS = /* @__PURE__ */ __name((status, implicit) => {
+    EXITSTATUS = status;
+    _proc_exit(status);
+  }, "exitJS");
+  var handleException = /* @__PURE__ */ __name((e) => {
+    if (e instanceof ExitStatus || e == "unwind") {
+      return EXITSTATUS;
+    }
+    quit_(1, e);
+  }, "handleException");
+  var lengthBytesUTF8 = /* @__PURE__ */ __name((str) => {
+    var len = 0;
+    for (var i2 = 0; i2 < str.length; ++i2) {
+      var c = str.charCodeAt(i2);
+      if (c <= 127) {
+        len++;
+      } else if (c <= 2047) {
+        len += 2;
+      } else if (c >= 55296 && c <= 57343) {
+        len += 4;
+        ++i2;
+      } else {
+        len += 3;
+      }
+    }
+    return len;
+  }, "lengthBytesUTF8");
+  var stringToUTF8Array = /* @__PURE__ */ __name((str, heap, outIdx, maxBytesToWrite) => {
+    if (!(maxBytesToWrite > 0)) return 0;
+    var startIdx = outIdx;
+    var endIdx = outIdx + maxBytesToWrite - 1;
+    for (var i2 = 0; i2 < str.length; ++i2) {
+      var u = str.codePointAt(i2);
+      if (u <= 127) {
+        if (outIdx >= endIdx) break;
+        heap[outIdx++] = u;
+      } else if (u <= 2047) {
+        if (outIdx + 1 >= endIdx) break;
+        heap[outIdx++] = 192 | u >> 6;
+        heap[outIdx++] = 128 | u & 63;
+      } else if (u <= 65535) {
+        if (outIdx + 2 >= endIdx) break;
+        heap[outIdx++] = 224 | u >> 12;
+        heap[outIdx++] = 128 | u >> 6 & 63;
+        heap[outIdx++] = 128 | u & 63;
+      } else {
+        if (outIdx + 3 >= endIdx) break;
+        heap[outIdx++] = 240 | u >> 18;
+        heap[outIdx++] = 128 | u >> 12 & 63;
+        heap[outIdx++] = 128 | u >> 6 & 63;
+        heap[outIdx++] = 128 | u & 63;
+        i2++;
+      }
+    }
+    heap[outIdx] = 0;
+    return outIdx - startIdx;
+  }, "stringToUTF8Array");
+  var stringToUTF8 = /* @__PURE__ */ __name((str, outPtr, maxBytesToWrite) => stringToUTF8Array(str, HEAPU8, outPtr, maxBytesToWrite), "stringToUTF8");
+  var stackAlloc = /* @__PURE__ */ __name((sz) => __emscripten_stack_alloc(sz), "stackAlloc");
+  var stringToUTF8OnStack = /* @__PURE__ */ __name((str) => {
+    var size = lengthBytesUTF8(str) + 1;
+    var ret = stackAlloc(size);
+    stringToUTF8(str, ret, size);
+    return ret;
+  }, "stringToUTF8OnStack");
+  var AsciiToString = /* @__PURE__ */ __name((ptr) => {
+    var str = "";
+    while (1) {
+      var ch = HEAPU8[ptr++];
+      if (!ch) return str;
+      str += String.fromCharCode(ch);
+    }
+  }, "AsciiToString");
+  var stringToUTF16 = /* @__PURE__ */ __name((str, outPtr, maxBytesToWrite) => {
+    maxBytesToWrite ??= 2147483647;
+    if (maxBytesToWrite < 2) return 0;
+    maxBytesToWrite -= 2;
+    var startPtr = outPtr;
+    var numCharsToWrite = maxBytesToWrite < str.length * 2 ? maxBytesToWrite / 2 : str.length;
+    for (var i2 = 0; i2 < numCharsToWrite; ++i2) {
+      var codeUnit = str.charCodeAt(i2);
+      LE_HEAP_STORE_I16((outPtr >> 1) * 2, codeUnit);
+      outPtr += 2;
+    }
+    LE_HEAP_STORE_I16((outPtr >> 1) * 2, 0);
+    return outPtr - startPtr;
+  }, "stringToUTF16");
+  new Int8Array(new Int16Array([1]).buffer)[0] === 1 ? [
+    /* little endian */
+    ((x) => x),
+    ((x) => x),
+    void 0,
+    ((x) => x)
+  ] : [
+    /* big endian */
+    ((x) => x),
+    ((x) => ((x & 65280) << 8 | (x & 255) << 24) >> 16),
+    void 0,
+    ((x) => x >> 24 & 255 | x >> 8 & 65280 | (x & 65280) << 8 | (x & 255) << 24)
+  ];
+  function LE_HEAP_UPDATE() {
+    HEAPU16.unsigned = ((x) => x & 65535);
+    HEAPU32.unsigned = ((x) => x >>> 0);
+  }
+  __name(LE_HEAP_UPDATE, "LE_HEAP_UPDATE");
+  {
+    initMemory();
+    if (Module["noExitRuntime"]) noExitRuntime = Module["noExitRuntime"];
+    if (Module["print"]) out = Module["print"];
+    if (Module["printErr"]) err = Module["printErr"];
+    if (Module["dynamicLibraries"]) dynamicLibraries = Module["dynamicLibraries"];
+    if (Module["wasmBinary"]) wasmBinary = Module["wasmBinary"];
+    if (Module["arguments"]) arguments_ = Module["arguments"];
+    if (Module["thisProgram"]) thisProgram = Module["thisProgram"];
+    if (Module["preInit"]) {
+      if (typeof Module["preInit"] == "function") Module["preInit"] = [Module["preInit"]];
+      while (Module["preInit"].length > 0) {
+        Module["preInit"].shift()();
+      }
+    }
+  }
+  Module["setValue"] = setValue;
+  Module["getValue"] = getValue;
+  Module["UTF8ToString"] = UTF8ToString;
+  Module["stringToUTF8"] = stringToUTF8;
+  Module["lengthBytesUTF8"] = lengthBytesUTF8;
+  Module["AsciiToString"] = AsciiToString;
+  Module["stringToUTF16"] = stringToUTF16;
+  Module["loadWebAssemblyModule"] = loadWebAssemblyModule;
+  Module["LE_HEAP_STORE_I64"] = LE_HEAP_STORE_I64;
+  var _calloc, _setThrew, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current;
+  function assignWasmExports(wasmExports2) {
+    Module["_malloc"] = wasmExports2["malloc"];
+    Module["_calloc"] = _calloc = wasmExports2["calloc"];
+    Module["_realloc"] = wasmExports2["realloc"];
+    Module["_free"] = wasmExports2["free"];
+    Module["_ts_range_edit"] = wasmExports2["ts_range_edit"];
+    Module["_memcmp"] = wasmExports2["memcmp"];
+    Module["_ts_language_symbol_count"] = wasmExports2["ts_language_symbol_count"];
+    Module["_ts_language_state_count"] = wasmExports2["ts_language_state_count"];
+    Module["_ts_language_abi_version"] = wasmExports2["ts_language_abi_version"];
+    Module["_ts_language_name"] = wasmExports2["ts_language_name"];
+    Module["_ts_language_field_count"] = wasmExports2["ts_language_field_count"];
+    Module["_ts_language_next_state"] = wasmExports2["ts_language_next_state"];
+    Module["_ts_language_symbol_name"] = wasmExports2["ts_language_symbol_name"];
+    Module["_ts_language_symbol_for_name"] = wasmExports2["ts_language_symbol_for_name"];
+    Module["_strncmp"] = wasmExports2["strncmp"];
+    Module["_strlen"] = wasmExports2["strlen"];
+    Module["_ts_language_symbol_type"] = wasmExports2["ts_language_symbol_type"];
+    Module["_ts_language_field_name_for_id"] = wasmExports2["ts_language_field_name_for_id"];
+    Module["_ts_lookahead_iterator_new"] = wasmExports2["ts_lookahead_iterator_new"];
+    Module["_ts_lookahead_iterator_delete"] = wasmExports2["ts_lookahead_iterator_delete"];
+    Module["_ts_lookahead_iterator_reset_state"] = wasmExports2["ts_lookahead_iterator_reset_state"];
+    Module["_ts_lookahead_iterator_reset"] = wasmExports2["ts_lookahead_iterator_reset"];
+    Module["_ts_lookahead_iterator_next"] = wasmExports2["ts_lookahead_iterator_next"];
+    Module["_ts_lookahead_iterator_current_symbol"] = wasmExports2["ts_lookahead_iterator_current_symbol"];
+    Module["_ts_point_edit"] = wasmExports2["ts_point_edit"];
+    Module["_ts_parser_delete"] = wasmExports2["ts_parser_delete"];
+    Module["_ts_parser_reset"] = wasmExports2["ts_parser_reset"];
+    Module["_ts_parser_set_language"] = wasmExports2["ts_parser_set_language"];
+    Module["_ts_parser_set_included_ranges"] = wasmExports2["ts_parser_set_included_ranges"];
+    Module["_ts_query_new"] = wasmExports2["ts_query_new"];
+    Module["_ts_query_delete"] = wasmExports2["ts_query_delete"];
+    Module["_iswspace"] = wasmExports2["iswspace"];
+    Module["_iswalnum"] = wasmExports2["iswalnum"];
+    Module["_ts_query_copy"] = wasmExports2["ts_query_copy"];
+    Module["_ts_query_pattern_count"] = wasmExports2["ts_query_pattern_count"];
+    Module["_ts_query_capture_count"] = wasmExports2["ts_query_capture_count"];
+    Module["_ts_query_string_count"] = wasmExports2["ts_query_string_count"];
+    Module["_ts_query_capture_name_for_id"] = wasmExports2["ts_query_capture_name_for_id"];
+    Module["_ts_query_capture_quantifier_for_id"] = wasmExports2["ts_query_capture_quantifier_for_id"];
+    Module["_ts_query_string_value_for_id"] = wasmExports2["ts_query_string_value_for_id"];
+    Module["_ts_query_predicates_for_pattern"] = wasmExports2["ts_query_predicates_for_pattern"];
+    Module["_ts_query_start_byte_for_pattern"] = wasmExports2["ts_query_start_byte_for_pattern"];
+    Module["_ts_query_end_byte_for_pattern"] = wasmExports2["ts_query_end_byte_for_pattern"];
+    Module["_ts_query_is_pattern_rooted"] = wasmExports2["ts_query_is_pattern_rooted"];
+    Module["_ts_query_is_pattern_non_local"] = wasmExports2["ts_query_is_pattern_non_local"];
+    Module["_ts_query_is_pattern_guaranteed_at_step"] = wasmExports2["ts_query_is_pattern_guaranteed_at_step"];
+    Module["_ts_query_disable_capture"] = wasmExports2["ts_query_disable_capture"];
+    Module["_ts_query_disable_pattern"] = wasmExports2["ts_query_disable_pattern"];
+    Module["_ts_tree_copy"] = wasmExports2["ts_tree_copy"];
+    Module["_ts_tree_delete"] = wasmExports2["ts_tree_delete"];
+    Module["_ts_init"] = wasmExports2["ts_init"];
+    Module["_ts_parser_new_wasm"] = wasmExports2["ts_parser_new_wasm"];
+    Module["_ts_parser_enable_logger_wasm"] = wasmExports2["ts_parser_enable_logger_wasm"];
+    Module["_ts_parser_parse_wasm"] = wasmExports2["ts_parser_parse_wasm"];
+    Module["_ts_parser_included_ranges_wasm"] = wasmExports2["ts_parser_included_ranges_wasm"];
+    Module["_ts_language_type_is_named_wasm"] = wasmExports2["ts_language_type_is_named_wasm"];
+    Module["_ts_language_type_is_visible_wasm"] = wasmExports2["ts_language_type_is_visible_wasm"];
+    Module["_ts_language_metadata_wasm"] = wasmExports2["ts_language_metadata_wasm"];
+    Module["_ts_language_supertypes_wasm"] = wasmExports2["ts_language_supertypes_wasm"];
+    Module["_ts_language_subtypes_wasm"] = wasmExports2["ts_language_subtypes_wasm"];
+    Module["_ts_tree_root_node_wasm"] = wasmExports2["ts_tree_root_node_wasm"];
+    Module["_ts_tree_root_node_with_offset_wasm"] = wasmExports2["ts_tree_root_node_with_offset_wasm"];
+    Module["_ts_tree_edit_wasm"] = wasmExports2["ts_tree_edit_wasm"];
+    Module["_ts_tree_included_ranges_wasm"] = wasmExports2["ts_tree_included_ranges_wasm"];
+    Module["_ts_tree_get_changed_ranges_wasm"] = wasmExports2["ts_tree_get_changed_ranges_wasm"];
+    Module["_ts_tree_cursor_new_wasm"] = wasmExports2["ts_tree_cursor_new_wasm"];
+    Module["_ts_tree_cursor_copy_wasm"] = wasmExports2["ts_tree_cursor_copy_wasm"];
+    Module["_ts_tree_cursor_delete_wasm"] = wasmExports2["ts_tree_cursor_delete_wasm"];
+    Module["_ts_tree_cursor_reset_wasm"] = wasmExports2["ts_tree_cursor_reset_wasm"];
+    Module["_ts_tree_cursor_reset_to_wasm"] = wasmExports2["ts_tree_cursor_reset_to_wasm"];
+    Module["_ts_tree_cursor_goto_first_child_wasm"] = wasmExports2["ts_tree_cursor_goto_first_child_wasm"];
+    Module["_ts_tree_cursor_goto_last_child_wasm"] = wasmExports2["ts_tree_cursor_goto_last_child_wasm"];
+    Module["_ts_tree_cursor_goto_first_child_for_index_wasm"] = wasmExports2["ts_tree_cursor_goto_first_child_for_index_wasm"];
+    Module["_ts_tree_cursor_goto_first_child_for_position_wasm"] = wasmExports2["ts_tree_cursor_goto_first_child_for_position_wasm"];
+    Module["_ts_tree_cursor_goto_next_sibling_wasm"] = wasmExports2["ts_tree_cursor_goto_next_sibling_wasm"];
+    Module["_ts_tree_cursor_goto_previous_sibling_wasm"] = wasmExports2["ts_tree_cursor_goto_previous_sibling_wasm"];
+    Module["_ts_tree_cursor_goto_descendant_wasm"] = wasmExports2["ts_tree_cursor_goto_descendant_wasm"];
+    Module["_ts_tree_cursor_goto_parent_wasm"] = wasmExports2["ts_tree_cursor_goto_parent_wasm"];
+    Module["_ts_tree_cursor_current_node_type_id_wasm"] = wasmExports2["ts_tree_cursor_current_node_type_id_wasm"];
+    Module["_ts_tree_cursor_current_node_state_id_wasm"] = wasmExports2["ts_tree_cursor_current_node_state_id_wasm"];
+    Module["_ts_tree_cursor_current_node_is_named_wasm"] = wasmExports2["ts_tree_cursor_current_node_is_named_wasm"];
+    Module["_ts_tree_cursor_current_node_is_missing_wasm"] = wasmExports2["ts_tree_cursor_current_node_is_missing_wasm"];
+    Module["_ts_tree_cursor_current_node_id_wasm"] = wasmExports2["ts_tree_cursor_current_node_id_wasm"];
+    Module["_ts_tree_cursor_start_position_wasm"] = wasmExports2["ts_tree_cursor_start_position_wasm"];
+    Module["_ts_tree_cursor_end_position_wasm"] = wasmExports2["ts_tree_cursor_end_position_wasm"];
+    Module["_ts_tree_cursor_start_index_wasm"] = wasmExports2["ts_tree_cursor_start_index_wasm"];
+    Module["_ts_tree_cursor_end_index_wasm"] = wasmExports2["ts_tree_cursor_end_index_wasm"];
+    Module["_ts_tree_cursor_current_field_id_wasm"] = wasmExports2["ts_tree_cursor_current_field_id_wasm"];
+    Module["_ts_tree_cursor_current_depth_wasm"] = wasmExports2["ts_tree_cursor_current_depth_wasm"];
+    Module["_ts_tree_cursor_current_descendant_index_wasm"] = wasmExports2["ts_tree_cursor_current_descendant_index_wasm"];
+    Module["_ts_tree_cursor_current_node_wasm"] = wasmExports2["ts_tree_cursor_current_node_wasm"];
+    Module["_ts_node_symbol_wasm"] = wasmExports2["ts_node_symbol_wasm"];
+    Module["_ts_node_field_name_for_child_wasm"] = wasmExports2["ts_node_field_name_for_child_wasm"];
+    Module["_ts_node_field_name_for_named_child_wasm"] = wasmExports2["ts_node_field_name_for_named_child_wasm"];
+    Module["_ts_node_children_by_field_id_wasm"] = wasmExports2["ts_node_children_by_field_id_wasm"];
+    Module["_ts_node_first_child_for_byte_wasm"] = wasmExports2["ts_node_first_child_for_byte_wasm"];
+    Module["_ts_node_first_named_child_for_byte_wasm"] = wasmExports2["ts_node_first_named_child_for_byte_wasm"];
+    Module["_ts_node_grammar_symbol_wasm"] = wasmExports2["ts_node_grammar_symbol_wasm"];
+    Module["_ts_node_child_count_wasm"] = wasmExports2["ts_node_child_count_wasm"];
+    Module["_ts_node_named_child_count_wasm"] = wasmExports2["ts_node_named_child_count_wasm"];
+    Module["_ts_node_child_wasm"] = wasmExports2["ts_node_child_wasm"];
+    Module["_ts_node_named_child_wasm"] = wasmExports2["ts_node_named_child_wasm"];
+    Module["_ts_node_child_by_field_id_wasm"] = wasmExports2["ts_node_child_by_field_id_wasm"];
+    Module["_ts_node_next_sibling_wasm"] = wasmExports2["ts_node_next_sibling_wasm"];
+    Module["_ts_node_prev_sibling_wasm"] = wasmExports2["ts_node_prev_sibling_wasm"];
+    Module["_ts_node_next_named_sibling_wasm"] = wasmExports2["ts_node_next_named_sibling_wasm"];
+    Module["_ts_node_prev_named_sibling_wasm"] = wasmExports2["ts_node_prev_named_sibling_wasm"];
+    Module["_ts_node_descendant_count_wasm"] = wasmExports2["ts_node_descendant_count_wasm"];
+    Module["_ts_node_parent_wasm"] = wasmExports2["ts_node_parent_wasm"];
+    Module["_ts_node_child_with_descendant_wasm"] = wasmExports2["ts_node_child_with_descendant_wasm"];
+    Module["_ts_node_descendant_for_index_wasm"] = wasmExports2["ts_node_descendant_for_index_wasm"];
+    Module["_ts_node_named_descendant_for_index_wasm"] = wasmExports2["ts_node_named_descendant_for_index_wasm"];
+    Module["_ts_node_descendant_for_position_wasm"] = wasmExports2["ts_node_descendant_for_position_wasm"];
+    Module["_ts_node_named_descendant_for_position_wasm"] = wasmExports2["ts_node_named_descendant_for_position_wasm"];
+    Module["_ts_node_start_point_wasm"] = wasmExports2["ts_node_start_point_wasm"];
+    Module["_ts_node_end_point_wasm"] = wasmExports2["ts_node_end_point_wasm"];
+    Module["_ts_node_start_index_wasm"] = wasmExports2["ts_node_start_index_wasm"];
+    Module["_ts_node_end_index_wasm"] = wasmExports2["ts_node_end_index_wasm"];
+    Module["_ts_node_to_string_wasm"] = wasmExports2["ts_node_to_string_wasm"];
+    Module["_ts_node_children_wasm"] = wasmExports2["ts_node_children_wasm"];
+    Module["_ts_node_named_children_wasm"] = wasmExports2["ts_node_named_children_wasm"];
+    Module["_ts_node_descendants_of_type_wasm"] = wasmExports2["ts_node_descendants_of_type_wasm"];
+    Module["_ts_node_is_named_wasm"] = wasmExports2["ts_node_is_named_wasm"];
+    Module["_ts_node_has_changes_wasm"] = wasmExports2["ts_node_has_changes_wasm"];
+    Module["_ts_node_has_error_wasm"] = wasmExports2["ts_node_has_error_wasm"];
+    Module["_ts_node_is_error_wasm"] = wasmExports2["ts_node_is_error_wasm"];
+    Module["_ts_node_is_missing_wasm"] = wasmExports2["ts_node_is_missing_wasm"];
+    Module["_ts_node_is_extra_wasm"] = wasmExports2["ts_node_is_extra_wasm"];
+    Module["_ts_node_parse_state_wasm"] = wasmExports2["ts_node_parse_state_wasm"];
+    Module["_ts_node_next_parse_state_wasm"] = wasmExports2["ts_node_next_parse_state_wasm"];
+    Module["_ts_query_matches_wasm"] = wasmExports2["ts_query_matches_wasm"];
+    Module["_ts_query_captures_wasm"] = wasmExports2["ts_query_captures_wasm"];
+    Module["_memset"] = wasmExports2["memset"];
+    Module["_memcpy"] = wasmExports2["memcpy"];
+    Module["_memmove"] = wasmExports2["memmove"];
+    Module["_iswalpha"] = wasmExports2["iswalpha"];
+    Module["_iswblank"] = wasmExports2["iswblank"];
+    Module["_iswdigit"] = wasmExports2["iswdigit"];
+    Module["_iswlower"] = wasmExports2["iswlower"];
+    Module["_iswpunct"] = wasmExports2["iswpunct"];
+    Module["_iswupper"] = wasmExports2["iswupper"];
+    Module["_iswxdigit"] = wasmExports2["iswxdigit"];
+    Module["_memchr"] = wasmExports2["memchr"];
+    Module["_strcmp"] = wasmExports2["strcmp"];
+    Module["_strncat"] = wasmExports2["strncat"];
+    Module["_strncpy"] = wasmExports2["strncpy"];
+    Module["_towlower"] = wasmExports2["towlower"];
+    Module["_towupper"] = wasmExports2["towupper"];
+    _setThrew = wasmExports2["setThrew"];
+    __emscripten_stack_restore = wasmExports2["_emscripten_stack_restore"];
+    __emscripten_stack_alloc = wasmExports2["_emscripten_stack_alloc"];
+    _emscripten_stack_get_current = wasmExports2["emscripten_stack_get_current"];
+    wasmExports2["__wasm_apply_data_relocs"];
+  }
+  __name(assignWasmExports, "assignWasmExports");
+  var wasmImports = {
+    /** @export */
+    __heap_base: ___heap_base,
+    /** @export */
+    __indirect_function_table: wasmTable,
+    /** @export */
+    __memory_base: ___memory_base,
+    /** @export */
+    __stack_high: ___stack_high,
+    /** @export */
+    __stack_low: ___stack_low,
+    /** @export */
+    __stack_pointer: ___stack_pointer,
+    /** @export */
+    __table_base: ___table_base,
+    /** @export */
+    _abort_js: __abort_js,
+    /** @export */
+    emscripten_resize_heap: _emscripten_resize_heap,
+    /** @export */
+    fd_close: _fd_close,
+    /** @export */
+    fd_seek: _fd_seek,
+    /** @export */
+    fd_write: _fd_write,
+    /** @export */
+    memory: wasmMemory,
+    /** @export */
+    tree_sitter_log_callback: _tree_sitter_log_callback,
+    /** @export */
+    tree_sitter_parse_callback: _tree_sitter_parse_callback,
+    /** @export */
+    tree_sitter_progress_callback: _tree_sitter_progress_callback,
+    /** @export */
+    tree_sitter_query_progress_callback: _tree_sitter_query_progress_callback
+  };
+  function callMain(args2 = []) {
+    var entryFunction = resolveGlobalSymbol("main").sym;
+    if (!entryFunction) return;
+    args2.unshift(thisProgram);
+    var argc = args2.length;
+    var argv = stackAlloc((argc + 1) * 4);
+    var argv_ptr = argv;
+    args2.forEach((arg) => {
+      LE_HEAP_STORE_U32((argv_ptr >> 2) * 4, stringToUTF8OnStack(arg));
+      argv_ptr += 4;
+    });
+    LE_HEAP_STORE_U32((argv_ptr >> 2) * 4, 0);
+    try {
+      var ret = entryFunction(argc, argv);
+      exitJS(
+        ret,
+        /* implicit = */
+        true
+      );
+      return ret;
+    } catch (e) {
+      return handleException(e);
+    }
+  }
+  __name(callMain, "callMain");
+  function run(args2 = arguments_) {
+    if (runDependencies > 0) {
+      dependenciesFulfilled = run;
+      return;
+    }
+    preRun();
+    if (runDependencies > 0) {
+      dependenciesFulfilled = run;
+      return;
+    }
+    function doRun() {
+      Module["calledRun"] = true;
+      if (ABORT) return;
+      initRuntime();
+      readyPromiseResolve?.(Module);
+      Module["onRuntimeInitialized"]?.();
+      var noInitialRun = Module["noInitialRun"] || false;
+      if (!noInitialRun) callMain(args2);
+      postRun();
+    }
+    __name(doRun, "doRun");
+    if (Module["setStatus"]) {
+      Module["setStatus"]("Running...");
+      setTimeout(() => {
+        setTimeout(() => Module["setStatus"](""), 1);
+        doRun();
+      }, 1);
+    } else {
+      doRun();
+    }
+  }
+  __name(run, "run");
+  var wasmExports;
+  wasmExports = await createWasm();
+  run();
+  if (runtimeInitialized) {
+    moduleRtn = Module;
+  } else {
+    moduleRtn = new Promise((resolve, reject) => {
+      readyPromiseResolve = resolve;
+      readyPromiseReject = reject;
+    });
+  }
+  return moduleRtn;
+}
+__name(Module2, "Module");
+var web_tree_sitter_default = Module2;
+
+// src/bindings.ts
+var Module3 = null;
+async function initializeBinding(moduleOptions) {
+  return Module3 ??= await web_tree_sitter_default(moduleOptions);
+}
+__name(initializeBinding, "initializeBinding");
+function checkModule() {
+  return !!Module3;
+}
+__name(checkModule, "checkModule");
+
+// src/parser.ts
+var TRANSFER_BUFFER;
+var LANGUAGE_VERSION;
+var MIN_COMPATIBLE_VERSION;
+var finalizer4 = newFinalizer((addresses) => {
+  C._ts_parser_delete(addresses[0]);
+  C._free(addresses[1]);
+});
+var Parser = class {
+  static {
+    __name(this, "Parser");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  [1] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  logCallback = null;
+  /** The parser's current language. */
+  language = null;
+  /**
+   * This must always be called before creating a Parser.
+   *
+   * You can optionally pass in options to configure the Wasm module, the most common
+   * one being `locateFile` to help the module find the `.wasm` file.
+   */
+  static async init(moduleOptions) {
+    setModule(await initializeBinding(moduleOptions));
+    TRANSFER_BUFFER = C._ts_init();
+    LANGUAGE_VERSION = C.getValue(TRANSFER_BUFFER, "i32");
+    MIN_COMPATIBLE_VERSION = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+  }
+  /**
+   * Create a new parser.
+   */
+  constructor() {
+    this.initialize();
+    finalizer4?.register(this, [this[0], this[1]], this);
+  }
+  /** @internal */
+  initialize() {
+    if (!checkModule()) {
+      throw new Error("cannot construct a Parser before calling `init()`");
+    }
+    C._ts_parser_new_wasm();
+    this[0] = C.getValue(TRANSFER_BUFFER, "i32");
+    this[1] = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+  }
+  /** Delete the parser, freeing its resources. */
+  delete() {
+    finalizer4?.unregister(this);
+    C._ts_parser_delete(this[0]);
+    C._free(this[1]);
+    this[0] = 0;
+    this[1] = 0;
+  }
+  /**
+   * Set the language that the parser should use for parsing.
+   *
+   * If the language was not successfully assigned, an error will be thrown.
+   * This happens if the language was generated with an incompatible
+   * version of the Tree-sitter CLI. Check the language's version using
+   * {@link Language#version} and compare it to this library's
+   * {@link LANGUAGE_VERSION} and {@link MIN_COMPATIBLE_VERSION} constants.
+   */
+  setLanguage(language) {
+    let address;
+    if (!language) {
+      address = 0;
+      this.language = null;
+    } else if (language.constructor === Language) {
+      address = language[0];
+      const version = C._ts_language_abi_version(address);
+      if (version < MIN_COMPATIBLE_VERSION || LANGUAGE_VERSION < version) {
+        throw new Error(
+          `Incompatible language version ${version}. Compatibility range ${MIN_COMPATIBLE_VERSION} through ${LANGUAGE_VERSION}.`
+        );
+      }
+      this.language = language;
+    } else {
+      throw new Error("Argument must be a Language");
+    }
+    C._ts_parser_set_language(this[0], address);
+    return this;
+  }
+  /**
+   * Parse a slice of UTF8 text.
+   *
+   * @param {string | ParseCallback} callback - The UTF8-encoded text to parse or a callback function.
+   *
+   * @param {Tree | null} [oldTree] - A previous syntax tree parsed from the same document. If the text of the
+   *   document has changed since `oldTree` was created, then you must edit `oldTree` to match
+   *   the new text using {@link Tree#edit}.
+   *
+   * @param {ParseOptions} [options] - Options for parsing the text.
+   *  This can be used to set the included ranges, or a progress callback.
+   *
+   * @returns {Tree | null} A {@link Tree} if parsing succeeded, or `null` if:
+   *  - The parser has not yet had a language assigned with {@link Parser#setLanguage}.
+   *  - The progress callback returned true.
+   */
+  parse(callback, oldTree, options) {
+    if (typeof callback === "string") {
+      C.currentParseCallback = (index) => callback.slice(index);
+    } else if (typeof callback === "function") {
+      C.currentParseCallback = callback;
+    } else {
+      throw new Error("Argument must be a string or a function");
+    }
+    if (options?.progressCallback) {
+      C.currentProgressCallback = options.progressCallback;
+    } else {
+      C.currentProgressCallback = null;
+    }
+    if (this.logCallback) {
+      C.currentLogCallback = this.logCallback;
+      C._ts_parser_enable_logger_wasm(this[0], 1);
+    } else {
+      C.currentLogCallback = null;
+      C._ts_parser_enable_logger_wasm(this[0], 0);
+    }
+    let rangeCount = 0;
+    let rangeAddress = 0;
+    if (options?.includedRanges) {
+      rangeCount = options.includedRanges.length;
+      rangeAddress = C._calloc(rangeCount, SIZE_OF_RANGE);
+      let address = rangeAddress;
+      for (let i2 = 0; i2 < rangeCount; i2++) {
+        marshalRange(address, options.includedRanges[i2]);
+        address += SIZE_OF_RANGE;
+      }
+    }
+    const treeAddress = C._ts_parser_parse_wasm(
+      this[0],
+      this[1],
+      oldTree ? oldTree[0] : 0,
+      rangeAddress,
+      rangeCount
+    );
+    if (!treeAddress) {
+      C.currentParseCallback = null;
+      C.currentLogCallback = null;
+      C.currentProgressCallback = null;
+      return null;
+    }
+    if (!this.language) {
+      throw new Error("Parser must have a language to parse");
+    }
+    const result = new Tree(INTERNAL, treeAddress, this.language, C.currentParseCallback);
+    C.currentParseCallback = null;
+    C.currentLogCallback = null;
+    C.currentProgressCallback = null;
+    return result;
+  }
+  /**
+   * Instruct the parser to start the next parse from the beginning.
+   *
+   * If the parser previously failed because of a callback, 
+   * then by default, it will resume where it left off on the
+   * next call to {@link Parser#parse} or other parsing functions.
+   * If you don't want to resume, and instead intend to use this parser to
+   * parse some other document, you must call `reset` first.
+   */
+  reset() {
+    C._ts_parser_reset(this[0]);
+  }
+  /** Get the ranges of text that the parser will include when parsing. */
+  getIncludedRanges() {
+    C._ts_parser_included_ranges_wasm(this[0]);
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const buffer = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const result = new Array(count);
+    if (count > 0) {
+      let address = buffer;
+      for (let i2 = 0; i2 < count; i2++) {
+        result[i2] = unmarshalRange(address);
+        address += SIZE_OF_RANGE;
+      }
+      C._free(buffer);
+    }
+    return result;
+  }
+  /** Set the logging callback that a parser should use during parsing. */
+  setLogger(callback) {
+    if (!callback) {
+      this.logCallback = null;
+    } else if (typeof callback !== "function") {
+      throw new Error("Logger callback must be a function");
+    } else {
+      this.logCallback = callback;
+    }
+    return this;
+  }
+  /** Get the parser's current logger. */
+  getLogger() {
+    return this.logCallback;
+  }
+};
+
+// src/query.ts
+var PREDICATE_STEP_TYPE_CAPTURE = 1;
+var PREDICATE_STEP_TYPE_STRING = 2;
+var QUERY_WORD_REGEX = /[\w-]+/g;
+var isCaptureStep = /* @__PURE__ */ __name((step) => step.type === "capture", "isCaptureStep");
+var isStringStep = /* @__PURE__ */ __name((step) => step.type === "string", "isStringStep");
+var QueryErrorKind = {
+  Syntax: 1,
+  NodeName: 2,
+  FieldName: 3,
+  CaptureName: 4,
+  PatternStructure: 5
+};
+var QueryError = class _QueryError extends Error {
+  constructor(kind, info2, index, length) {
+    super(_QueryError.formatMessage(kind, info2));
+    this.kind = kind;
+    this.info = info2;
+    this.index = index;
+    this.length = length;
+    this.name = "QueryError";
+  }
+  kind;
+  info;
+  index;
+  length;
+  static {
+    __name(this, "QueryError");
+  }
+  /** Formats an error message based on the error kind and info */
+  static formatMessage(kind, info2) {
+    switch (kind) {
+      case QueryErrorKind.NodeName:
+        return `Bad node name '${info2.word}'`;
+      case QueryErrorKind.FieldName:
+        return `Bad field name '${info2.word}'`;
+      case QueryErrorKind.CaptureName:
+        return `Bad capture name @${info2.word}`;
+      case QueryErrorKind.PatternStructure:
+        return `Bad pattern structure at offset ${info2.suffix}`;
+      case QueryErrorKind.Syntax:
+        return `Bad syntax at offset ${info2.suffix}`;
+    }
+  }
+};
+function parseAnyPredicate(steps, index, operator, textPredicates) {
+  if (steps.length !== 3) {
+    throw new Error(
+      `Wrong number of arguments to \`#${operator}\` predicate. Expected 2, got ${steps.length - 1}`
+    );
+  }
+  if (!isCaptureStep(steps[1])) {
+    throw new Error(
+      `First argument of \`#${operator}\` predicate must be a capture. Got "${steps[1].value}"`
+    );
+  }
+  const isPositive = operator === "eq?" || operator === "any-eq?";
+  const matchAll = !operator.startsWith("any-");
+  if (isCaptureStep(steps[2])) {
+    const captureName1 = steps[1].name;
+    const captureName2 = steps[2].name;
+    textPredicates[index].push((captures) => {
+      const nodes1 = [];
+      const nodes2 = [];
+      for (const c of captures) {
+        if (c.name === captureName1) nodes1.push(c.node);
+        if (c.name === captureName2) nodes2.push(c.node);
+      }
+      const compare = /* @__PURE__ */ __name((n1, n2, positive) => {
+        return positive ? n1.text === n2.text : n1.text !== n2.text;
+      }, "compare");
+      return matchAll ? nodes1.every((n1) => nodes2.some((n2) => compare(n1, n2, isPositive))) : nodes1.some((n1) => nodes2.some((n2) => compare(n1, n2, isPositive)));
+    });
+  } else {
+    const captureName = steps[1].name;
+    const stringValue = steps[2].value;
+    const matches = /* @__PURE__ */ __name((n) => n.text === stringValue, "matches");
+    const doesNotMatch = /* @__PURE__ */ __name((n) => n.text !== stringValue, "doesNotMatch");
+    textPredicates[index].push((captures) => {
+      const nodes = [];
+      for (const c of captures) {
+        if (c.name === captureName) nodes.push(c.node);
+      }
+      const test = isPositive ? matches : doesNotMatch;
+      return matchAll ? nodes.every(test) : nodes.some(test);
+    });
+  }
+}
+__name(parseAnyPredicate, "parseAnyPredicate");
+function parseMatchPredicate(steps, index, operator, textPredicates) {
+  if (steps.length !== 3) {
+    throw new Error(
+      `Wrong number of arguments to \`#${operator}\` predicate. Expected 2, got ${steps.length - 1}.`
+    );
+  }
+  if (steps[1].type !== "capture") {
+    throw new Error(
+      `First argument of \`#${operator}\` predicate must be a capture. Got "${steps[1].value}".`
+    );
+  }
+  if (steps[2].type !== "string") {
+    throw new Error(
+      `Second argument of \`#${operator}\` predicate must be a string. Got @${steps[2].name}.`
+    );
+  }
+  const isPositive = operator === "match?" || operator === "any-match?";
+  const matchAll = !operator.startsWith("any-");
+  const captureName = steps[1].name;
+  const regex = new RegExp(steps[2].value);
+  textPredicates[index].push((captures) => {
+    const nodes = [];
+    for (const c of captures) {
+      if (c.name === captureName) nodes.push(c.node.text);
+    }
+    const test = /* @__PURE__ */ __name((text, positive) => {
+      return positive ? regex.test(text) : !regex.test(text);
+    }, "test");
+    if (nodes.length === 0) return !isPositive;
+    return matchAll ? nodes.every((text) => test(text, isPositive)) : nodes.some((text) => test(text, isPositive));
+  });
+}
+__name(parseMatchPredicate, "parseMatchPredicate");
+function parseAnyOfPredicate(steps, index, operator, textPredicates) {
+  if (steps.length < 2) {
+    throw new Error(
+      `Wrong number of arguments to \`#${operator}\` predicate. Expected at least 1. Got ${steps.length - 1}.`
+    );
+  }
+  if (steps[1].type !== "capture") {
+    throw new Error(
+      `First argument of \`#${operator}\` predicate must be a capture. Got "${steps[1].value}".`
+    );
+  }
+  const isPositive = operator === "any-of?";
+  const captureName = steps[1].name;
+  const stringSteps = steps.slice(2);
+  if (!stringSteps.every(isStringStep)) {
+    throw new Error(
+      `Arguments to \`#${operator}\` predicate must be strings.".`
+    );
+  }
+  const values = stringSteps.map((s) => s.value);
+  textPredicates[index].push((captures) => {
+    const nodes = [];
+    for (const c of captures) {
+      if (c.name === captureName) nodes.push(c.node.text);
+    }
+    if (nodes.length === 0) return !isPositive;
+    return nodes.every((text) => values.includes(text)) === isPositive;
+  });
+}
+__name(parseAnyOfPredicate, "parseAnyOfPredicate");
+function parseIsPredicate(steps, index, operator, assertedProperties, refutedProperties) {
+  if (steps.length < 2 || steps.length > 3) {
+    throw new Error(
+      `Wrong number of arguments to \`#${operator}\` predicate. Expected 1 or 2. Got ${steps.length - 1}.`
+    );
+  }
+  if (!steps.every(isStringStep)) {
+    throw new Error(
+      `Arguments to \`#${operator}\` predicate must be strings.".`
+    );
+  }
+  const properties = operator === "is?" ? assertedProperties : refutedProperties;
+  if (!properties[index]) properties[index] = {};
+  properties[index][steps[1].value] = steps[2]?.value ?? null;
+}
+__name(parseIsPredicate, "parseIsPredicate");
+function parseSetDirective(steps, index, setProperties) {
+  if (steps.length < 2 || steps.length > 3) {
+    throw new Error(`Wrong number of arguments to \`#set!\` predicate. Expected 1 or 2. Got ${steps.length - 1}.`);
+  }
+  if (!steps.every(isStringStep)) {
+    throw new Error(`Arguments to \`#set!\` predicate must be strings.".`);
+  }
+  if (!setProperties[index]) setProperties[index] = {};
+  setProperties[index][steps[1].value] = steps[2]?.value ?? null;
+}
+__name(parseSetDirective, "parseSetDirective");
+function parsePattern(index, stepType, stepValueId, captureNames, stringValues, steps, textPredicates, predicates, setProperties, assertedProperties, refutedProperties) {
+  if (stepType === PREDICATE_STEP_TYPE_CAPTURE) {
+    const name2 = captureNames[stepValueId];
+    steps.push({ type: "capture", name: name2 });
+  } else if (stepType === PREDICATE_STEP_TYPE_STRING) {
+    steps.push({ type: "string", value: stringValues[stepValueId] });
+  } else if (steps.length > 0) {
+    if (steps[0].type !== "string") {
+      throw new Error("Predicates must begin with a literal value");
+    }
+    const operator = steps[0].value;
+    switch (operator) {
+      case "any-not-eq?":
+      case "not-eq?":
+      case "any-eq?":
+      case "eq?":
+        parseAnyPredicate(steps, index, operator, textPredicates);
+        break;
+      case "any-not-match?":
+      case "not-match?":
+      case "any-match?":
+      case "match?":
+        parseMatchPredicate(steps, index, operator, textPredicates);
+        break;
+      case "not-any-of?":
+      case "any-of?":
+        parseAnyOfPredicate(steps, index, operator, textPredicates);
+        break;
+      case "is?":
+      case "is-not?":
+        parseIsPredicate(steps, index, operator, assertedProperties, refutedProperties);
+        break;
+      case "set!":
+        parseSetDirective(steps, index, setProperties);
+        break;
+      default:
+        predicates[index].push({ operator, operands: steps.slice(1) });
+    }
+    steps.length = 0;
+  }
+}
+__name(parsePattern, "parsePattern");
+function indexForByteOffset(source, byteOffset) {
+  return new TextEncoder().encodeInto(source, new Uint8Array(byteOffset)).read;
+}
+__name(indexForByteOffset, "indexForByteOffset");
+var finalizer5 = newFinalizer((address) => {
+  C._ts_query_delete(address);
+});
+(class {
+  static {
+    __name(this, "Query");
+  }
+  /** @internal */
+  [0] = 0;
+  // Internal handle for Wasm
+  /** @internal */
+  exceededMatchLimit;
+  /** @internal */
+  textPredicates;
+  /** @internal */
+  source;
+  /** The names of the captures used in the query. */
+  captureNames;
+  /** The quantifiers of the captures used in the query. */
+  captureQuantifiers;
+  /**
+   * The other user-defined predicates associated with the given index.
+   *
+   * This includes predicates with operators other than:
+   * - `match?`
+   * - `eq?` and `not-eq?`
+   * - `any-of?` and `not-any-of?`
+   * - `is?` and `is-not?`
+   * - `set!`
+   */
+  predicates;
+  /** The properties for predicates with the operator `set!`. */
+  setProperties;
+  /** The properties for predicates with the operator `is?`. */
+  assertedProperties;
+  /** The properties for predicates with the operator `is-not?`. */
+  refutedProperties;
+  /** The maximum number of in-progress matches for this cursor. */
+  matchLimit;
+  /**
+   * Create a new query from a string containing one or more S-expression
+   * patterns.
+   *
+   * The query is associated with a particular language, and can only be run
+   * on syntax nodes parsed with that language. References to Queries can be
+   * shared between multiple threads.
+   *
+   * @link {@see https://tree-sitter.github.io/tree-sitter/using-parsers/queries}
+   */
+  constructor(language, source) {
+    const sourceLength = C.lengthBytesUTF8(source);
+    const sourceAddress = C._malloc(sourceLength + 1);
+    C.stringToUTF8(source, sourceAddress, sourceLength + 1);
+    const address = C._ts_query_new(
+      language[0],
+      sourceAddress,
+      sourceLength,
+      TRANSFER_BUFFER,
+      TRANSFER_BUFFER + SIZE_OF_INT
+    );
+    if (!address) {
+      const errorId = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+      const errorByte = C.getValue(TRANSFER_BUFFER, "i32");
+      const errorIndex = C.UTF8ToString(sourceAddress, errorByte).length;
+      const suffix = source.slice(errorIndex, errorIndex + 100).split("\n")[0];
+      const word = suffix.match(QUERY_WORD_REGEX)?.[0] ?? "";
+      C._free(sourceAddress);
+      switch (errorId) {
+        case QueryErrorKind.Syntax:
+          throw new QueryError(QueryErrorKind.Syntax, { suffix: `${errorIndex}: '${suffix}'...` }, errorIndex, 0);
+        case QueryErrorKind.NodeName:
+          throw new QueryError(errorId, { word }, errorIndex, word.length);
+        case QueryErrorKind.FieldName:
+          throw new QueryError(errorId, { word }, errorIndex, word.length);
+        case QueryErrorKind.CaptureName:
+          throw new QueryError(errorId, { word }, errorIndex, word.length);
+        case QueryErrorKind.PatternStructure:
+          throw new QueryError(errorId, { suffix: `${errorIndex}: '${suffix}'...` }, errorIndex, 0);
+      }
+    }
+    const stringCount = C._ts_query_string_count(address);
+    const captureCount = C._ts_query_capture_count(address);
+    const patternCount = C._ts_query_pattern_count(address);
+    const captureNames = new Array(captureCount);
+    const captureQuantifiers = new Array(patternCount);
+    const stringValues = new Array(stringCount);
+    for (let i2 = 0; i2 < captureCount; i2++) {
+      const nameAddress = C._ts_query_capture_name_for_id(
+        address,
+        i2,
+        TRANSFER_BUFFER
+      );
+      const nameLength = C.getValue(TRANSFER_BUFFER, "i32");
+      captureNames[i2] = C.UTF8ToString(nameAddress, nameLength);
+    }
+    for (let i2 = 0; i2 < patternCount; i2++) {
+      const captureQuantifiersArray = new Array(captureCount);
+      for (let j = 0; j < captureCount; j++) {
+        const quantifier = C._ts_query_capture_quantifier_for_id(address, i2, j);
+        captureQuantifiersArray[j] = quantifier;
+      }
+      captureQuantifiers[i2] = captureQuantifiersArray;
+    }
+    for (let i2 = 0; i2 < stringCount; i2++) {
+      const valueAddress = C._ts_query_string_value_for_id(
+        address,
+        i2,
+        TRANSFER_BUFFER
+      );
+      const nameLength = C.getValue(TRANSFER_BUFFER, "i32");
+      stringValues[i2] = C.UTF8ToString(valueAddress, nameLength);
+    }
+    const setProperties = new Array(patternCount);
+    const assertedProperties = new Array(patternCount);
+    const refutedProperties = new Array(patternCount);
+    const predicates = new Array(patternCount);
+    const textPredicates = new Array(patternCount);
+    for (let i2 = 0; i2 < patternCount; i2++) {
+      const predicatesAddress = C._ts_query_predicates_for_pattern(address, i2, TRANSFER_BUFFER);
+      const stepCount = C.getValue(TRANSFER_BUFFER, "i32");
+      predicates[i2] = [];
+      textPredicates[i2] = [];
+      const steps = new Array();
+      let stepAddress = predicatesAddress;
+      for (let j = 0; j < stepCount; j++) {
+        const stepType = C.getValue(stepAddress, "i32");
+        stepAddress += SIZE_OF_INT;
+        const stepValueId = C.getValue(stepAddress, "i32");
+        stepAddress += SIZE_OF_INT;
+        parsePattern(
+          i2,
+          stepType,
+          stepValueId,
+          captureNames,
+          stringValues,
+          steps,
+          textPredicates,
+          predicates,
+          setProperties,
+          assertedProperties,
+          refutedProperties
+        );
+      }
+      Object.freeze(textPredicates[i2]);
+      Object.freeze(predicates[i2]);
+      Object.freeze(setProperties[i2]);
+      Object.freeze(assertedProperties[i2]);
+      Object.freeze(refutedProperties[i2]);
+    }
+    C._free(sourceAddress);
+    this[0] = address;
+    this.captureNames = captureNames;
+    this.captureQuantifiers = captureQuantifiers;
+    this.textPredicates = textPredicates;
+    this.source = source;
+    this.predicates = predicates;
+    this.setProperties = setProperties;
+    this.assertedProperties = assertedProperties;
+    this.refutedProperties = refutedProperties;
+    this.exceededMatchLimit = false;
+    finalizer5?.register(this, address, this);
+  }
+  /** Delete the query, freeing its resources. */
+  delete() {
+    finalizer5?.unregister(this);
+    C._ts_query_delete(this[0]);
+    this[0] = 0;
+  }
+  /**
+   * Iterate over all of the matches in the order that they were found.
+   *
+   * Each match contains the index of the pattern that matched, and a list of
+   * captures. Because multiple patterns can match the same set of nodes,
+   * one match may contain captures that appear *before* some of the
+   * captures from a previous match.
+   *
+   * @param {Node} node - The node to execute the query on.
+   *
+   * @param {QueryOptions} options - Options for query execution.
+   */
+  matches(node, options = {}) {
+    const startPosition = options.startPosition ?? ZERO_POINT;
+    const endPosition = options.endPosition ?? ZERO_POINT;
+    const startIndex = options.startIndex ?? 0;
+    const endIndex = options.endIndex ?? 0;
+    const startContainingPosition = options.startContainingPosition ?? ZERO_POINT;
+    const endContainingPosition = options.endContainingPosition ?? ZERO_POINT;
+    const startContainingIndex = options.startContainingIndex ?? 0;
+    const endContainingIndex = options.endContainingIndex ?? 0;
+    const matchLimit = options.matchLimit ?? 4294967295;
+    const maxStartDepth = options.maxStartDepth ?? 4294967295;
+    const progressCallback = options.progressCallback;
+    if (typeof matchLimit !== "number") {
+      throw new Error("Arguments must be numbers");
+    }
+    this.matchLimit = matchLimit;
+    if (endIndex !== 0 && startIndex > endIndex) {
+      throw new Error("`startIndex` cannot be greater than `endIndex`");
+    }
+    if (endPosition !== ZERO_POINT && (startPosition.row > endPosition.row || startPosition.row === endPosition.row && startPosition.column > endPosition.column)) {
+      throw new Error("`startPosition` cannot be greater than `endPosition`");
+    }
+    if (endContainingIndex !== 0 && startContainingIndex > endContainingIndex) {
+      throw new Error("`startContainingIndex` cannot be greater than `endContainingIndex`");
+    }
+    if (endContainingPosition !== ZERO_POINT && (startContainingPosition.row > endContainingPosition.row || startContainingPosition.row === endContainingPosition.row && startContainingPosition.column > endContainingPosition.column)) {
+      throw new Error("`startContainingPosition` cannot be greater than `endContainingPosition`");
+    }
+    if (progressCallback) {
+      C.currentQueryProgressCallback = progressCallback;
+    }
+    marshalNode(node);
+    C._ts_query_matches_wasm(
+      this[0],
+      node.tree[0],
+      startPosition.row,
+      startPosition.column,
+      endPosition.row,
+      endPosition.column,
+      startIndex,
+      endIndex,
+      startContainingPosition.row,
+      startContainingPosition.column,
+      endContainingPosition.row,
+      endContainingPosition.column,
+      startContainingIndex,
+      endContainingIndex,
+      matchLimit,
+      maxStartDepth
+    );
+    const rawCount = C.getValue(TRANSFER_BUFFER, "i32");
+    const startAddress = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const didExceedMatchLimit = C.getValue(TRANSFER_BUFFER + 2 * SIZE_OF_INT, "i32");
+    const result = new Array(rawCount);
+    this.exceededMatchLimit = Boolean(didExceedMatchLimit);
+    let filteredCount = 0;
+    let address = startAddress;
+    for (let i2 = 0; i2 < rawCount; i2++) {
+      const patternIndex = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      const captureCount = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      const captures = new Array(captureCount);
+      address = unmarshalCaptures(this, node.tree, address, patternIndex, captures);
+      if (this.textPredicates[patternIndex].every((p) => p(captures))) {
+        result[filteredCount] = { patternIndex, captures };
+        const setProperties = this.setProperties[patternIndex];
+        result[filteredCount].setProperties = setProperties;
+        const assertedProperties = this.assertedProperties[patternIndex];
+        result[filteredCount].assertedProperties = assertedProperties;
+        const refutedProperties = this.refutedProperties[patternIndex];
+        result[filteredCount].refutedProperties = refutedProperties;
+        filteredCount++;
+      }
+    }
+    result.length = filteredCount;
+    C._free(startAddress);
+    C.currentQueryProgressCallback = null;
+    return result;
+  }
+  /**
+   * Iterate over all of the individual captures in the order that they
+   * appear.
+   *
+   * This is useful if you don't care about which pattern matched, and just
+   * want a single, ordered sequence of captures.
+   *
+   * @param {Node} node - The node to execute the query on.
+   *
+   * @param {QueryOptions} options - Options for query execution.
+   */
+  captures(node, options = {}) {
+    const startPosition = options.startPosition ?? ZERO_POINT;
+    const endPosition = options.endPosition ?? ZERO_POINT;
+    const startIndex = options.startIndex ?? 0;
+    const endIndex = options.endIndex ?? 0;
+    const startContainingPosition = options.startContainingPosition ?? ZERO_POINT;
+    const endContainingPosition = options.endContainingPosition ?? ZERO_POINT;
+    const startContainingIndex = options.startContainingIndex ?? 0;
+    const endContainingIndex = options.endContainingIndex ?? 0;
+    const matchLimit = options.matchLimit ?? 4294967295;
+    const maxStartDepth = options.maxStartDepth ?? 4294967295;
+    const progressCallback = options.progressCallback;
+    if (typeof matchLimit !== "number") {
+      throw new Error("Arguments must be numbers");
+    }
+    this.matchLimit = matchLimit;
+    if (endIndex !== 0 && startIndex > endIndex) {
+      throw new Error("`startIndex` cannot be greater than `endIndex`");
+    }
+    if (endPosition !== ZERO_POINT && (startPosition.row > endPosition.row || startPosition.row === endPosition.row && startPosition.column > endPosition.column)) {
+      throw new Error("`startPosition` cannot be greater than `endPosition`");
+    }
+    if (endContainingIndex !== 0 && startContainingIndex > endContainingIndex) {
+      throw new Error("`startContainingIndex` cannot be greater than `endContainingIndex`");
+    }
+    if (endContainingPosition !== ZERO_POINT && (startContainingPosition.row > endContainingPosition.row || startContainingPosition.row === endContainingPosition.row && startContainingPosition.column > endContainingPosition.column)) {
+      throw new Error("`startContainingPosition` cannot be greater than `endContainingPosition`");
+    }
+    if (progressCallback) {
+      C.currentQueryProgressCallback = progressCallback;
+    }
+    marshalNode(node);
+    C._ts_query_captures_wasm(
+      this[0],
+      node.tree[0],
+      startPosition.row,
+      startPosition.column,
+      endPosition.row,
+      endPosition.column,
+      startIndex,
+      endIndex,
+      startContainingPosition.row,
+      startContainingPosition.column,
+      endContainingPosition.row,
+      endContainingPosition.column,
+      startContainingIndex,
+      endContainingIndex,
+      matchLimit,
+      maxStartDepth
+    );
+    const count = C.getValue(TRANSFER_BUFFER, "i32");
+    const startAddress = C.getValue(TRANSFER_BUFFER + SIZE_OF_INT, "i32");
+    const didExceedMatchLimit = C.getValue(TRANSFER_BUFFER + 2 * SIZE_OF_INT, "i32");
+    const result = new Array();
+    this.exceededMatchLimit = Boolean(didExceedMatchLimit);
+    const captures = new Array();
+    let address = startAddress;
+    for (let i2 = 0; i2 < count; i2++) {
+      const patternIndex = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      const captureCount = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      const captureIndex = C.getValue(address, "i32");
+      address += SIZE_OF_INT;
+      captures.length = captureCount;
+      address = unmarshalCaptures(this, node.tree, address, patternIndex, captures);
+      if (this.textPredicates[patternIndex].every((p) => p(captures))) {
+        const capture = captures[captureIndex];
+        const setProperties = this.setProperties[patternIndex];
+        capture.setProperties = setProperties;
+        const assertedProperties = this.assertedProperties[patternIndex];
+        capture.assertedProperties = assertedProperties;
+        const refutedProperties = this.refutedProperties[patternIndex];
+        capture.refutedProperties = refutedProperties;
+        result.push(capture);
+      }
+    }
+    C._free(startAddress);
+    C.currentQueryProgressCallback = null;
+    return result;
+  }
+  /** Get the predicates for a given pattern. */
+  predicatesForPattern(patternIndex) {
+    return this.predicates[patternIndex];
+  }
+  /**
+   * Disable a certain capture within a query.
+   *
+   * This prevents the capture from being returned in matches, and also
+   * avoids any resource usage associated with recording the capture.
+   */
+  disableCapture(captureName) {
+    const captureNameLength = C.lengthBytesUTF8(captureName);
+    const captureNameAddress = C._malloc(captureNameLength + 1);
+    C.stringToUTF8(captureName, captureNameAddress, captureNameLength + 1);
+    C._ts_query_disable_capture(this[0], captureNameAddress, captureNameLength);
+    C._free(captureNameAddress);
+  }
+  /**
+   * Disable a certain pattern within a query.
+   *
+   * This prevents the pattern from matching, and also avoids any resource
+   * usage associated with the pattern. This throws an error if the pattern
+   * index is out of bounds.
+   */
+  disablePattern(patternIndex) {
+    if (patternIndex >= this.predicates.length) {
+      throw new Error(
+        `Pattern index is ${patternIndex} but the pattern count is ${this.predicates.length}`
+      );
+    }
+    C._ts_query_disable_pattern(this[0], patternIndex);
+  }
+  /**
+   * Check if, on its last execution, this cursor exceeded its maximum number
+   * of in-progress matches.
+   */
+  didExceedMatchLimit() {
+    return this.exceededMatchLimit;
+  }
+  /** Get the index where the given pattern starts in the query's source. */
+  startIndexForPattern(patternIndex) {
+    if (patternIndex >= this.predicates.length) {
+      throw new Error(
+        `Pattern index is ${patternIndex} but the pattern count is ${this.predicates.length}`
+      );
+    }
+    const byteOffset = C._ts_query_start_byte_for_pattern(this[0], patternIndex);
+    return indexForByteOffset(this.source, byteOffset);
+  }
+  /** Get the index where the given pattern ends in the query's source. */
+  endIndexForPattern(patternIndex) {
+    if (patternIndex >= this.predicates.length) {
+      throw new Error(
+        `Pattern index is ${patternIndex} but the pattern count is ${this.predicates.length}`
+      );
+    }
+    const byteOffset = C._ts_query_end_byte_for_pattern(this[0], patternIndex);
+    return indexForByteOffset(this.source, byteOffset);
+  }
+  /** Get the number of patterns in the query. */
+  patternCount() {
+    return C._ts_query_pattern_count(this[0]);
+  }
+  /** Get the index for a given capture name. */
+  captureIndexForName(captureName) {
+    return this.captureNames.indexOf(captureName);
+  }
+  /** Check if a given pattern within a query has a single root node. */
+  isPatternRooted(patternIndex) {
+    return C._ts_query_is_pattern_rooted(this[0], patternIndex) === 1;
+  }
+  /** Check if a given pattern within a query has a single root node. */
+  isPatternNonLocal(patternIndex) {
+    return C._ts_query_is_pattern_non_local(this[0], patternIndex) === 1;
+  }
+  /**
+   * Check if the step at the given index in the query's source is 'definite'.
+   *
+   * A query step is 'definite' if its parent pattern will be guaranteed to
+   * match successfully once it reaches the step.
+   */
+  isPatternGuaranteedAtStep(index) {
+    const byteOffset = C.lengthBytesUTF8(this.source.slice(0, index));
+    return C._ts_query_is_pattern_guaranteed_at_step(this[0], byteOffset) === 1;
+  }
+});
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
+/** Private size evidence; none of its measurements belong in a model's brief or result. */
+// IDF, query term and empty iterator each needed roughly this much Rust including validation.
+const FIXED_BASE = 1000;
+const parsers = {};
+let initialized;
+const languages = {
+    '.rs': 'rust',
+    '.c': 'c',
+    '.h': 'c',
+    '.py': 'python',
+    '.cpp': 'cpp',
+    '.cc': 'cpp',
+    '.cxx': 'cpp',
+    '.hpp': 'cpp',
+    '.hh': 'cpp',
+};
+/** Concrete leaves, with comments excluded and valid literals atomic, as in the calibration. */
+async function countTokens(source, path) {
+    if (!source || source.includes('\0'))
+        return 0;
+    const language = languages[extname(path).toLowerCase()];
+    if (!language) {
+        // Unsupported text only. Quoted values are atomic; whitespace and comments are free.
+        const tokens = source.match(/\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\b\d[\w.]*|[\p{L}_][\p{L}\p{N}_]*|[^\s]/gu) ?? [];
+        return tokens.filter((t) => !/^(\s|\/\/|\/\*|#)/.test(t)).length;
+    }
+    await (initialized ??= Parser.init());
+    const parser = await (parsers[language] ??= Language.load(fileURLToPath(new URL(`../syntax/tree-sitter-${language}.wasm`, import.meta.url))).then((grammar) => new Parser().setLanguage(grammar)));
+    const tree = parser.parse(source);
+    let count = 0;
+    const pending = [tree.rootNode];
+    try {
+        while (pending.length) {
+            const node = pending.pop();
+            if (/comment/.test(node.type))
+                continue;
+            if (node.isMissing)
+                count++;
+            else if ((!node.hasError &&
+                (/(?:^|_)(?:string|char|integer|float|boolean)_literal$/.test(node.type) ||
+                    ['string', 'char_literal', 'true', 'false', 'none'].includes(node.type))) ||
+                !node.childCount) {
+                if (node.endIndex > node.startIndex && node.text.trim())
+                    count++;
+            }
+            else
+                for (const child of node.children)
+                    pending.push(child);
+        }
+        return count;
+    }
+    finally {
+        tree.delete();
+    }
+}
+/** Positive per-file growth, with renames matched before clipping. */
+async function measureSize(vcs, profile, base, candidate) {
+    const excluded = (path) => profile.classify(path) === 'generated' || /\.(md|markdown)$/i.test(path);
+    const files = [];
+    for (const { path, oldPath = path } of parseDiff(await vcs.diff(base, candidate, { renames: true }))) {
+        const after = excluded(path)
+            ? 0
+            : await countTokens((await vcs.readFileAt(candidate, path)) ?? '', path);
+        if (!after)
+            continue;
+        const before = excluded(oldPath)
+            ? 0
+            : await countTokens((await vcs.readFileAt(base, oldPath)) ?? '', oldPath);
+        const tokens = Math.max(0, after - before);
+        if (tokens)
+            files.push({ path, tokens });
+    }
+    files.sort((a, b) => b.tokens - a.tokens || a.path.localeCompare(b.path));
+    return {
+        tokens: files.reduce((sum, f) => sum + f.tokens, 0),
+        largest: files.slice(0, 3).map((f) => f.path),
+    };
+}
+// Accepted-port quartiles, tightened one step: the C tokens each band below `far` allows.
+const RATIOS = { quiet: 3.48, large: 5.55, over: 8.22 };
+/**
+ * The most tokens each band below `far` holds: boilerplate room for tiny modules, the C's share,
+ * and every token operators granted, which raises all limits alike.
+ */
+function sizeLimits(sourceTokens, granted = 0) {
+    const limit = (band) => FIXED_BASE + granted + RATIOS[band] * sourceTokens;
+    return { quiet: limit('quiet'), large: limit('large'), over: limit('over') };
+}
+function sizeBand(tokens, sourceTokens, granted = 0) {
+    const limits = sizeLimits(sourceTokens, granted);
+    return ['quiet', 'large', 'over'].find((band) => tokens <= limits[band]) ?? 'far';
+}
+/** Maintainer-editable wording, increasingly sharp on consecutive claims in the same band. */
+const PRESSURE = {
+    large: [
+        "this is getting pretty big for what the c does. look at $files before adding anything else, i'm sure a good chunk can go",
+        "this is basically the same size as last time. shaving a little off $files doesn't change anything, cut whole pieces",
+        'this keeps coming back the same size. stop polishing $files and take something out',
+        "we're still here. simplify $files before writing any more code",
+    ],
+    over: [
+        "look, this is way too much code for what the c does. please simplify and minimize $files, i'm sure there are cuts you can make",
+        "this is still too much code. trimming $files around the edges is not in the spirit of this, remove the layers it doesn't need",
+        "we've been through this. stop moving code around in $files and cut whole types, helpers and tests the port doesn't need",
+        "i'm not asking for another tidy-up of $files. rethink it, what would this look like with half the code?",
+    ],
+    far: [
+        'okay this is a problem. nobody is going to review this much code. stop trimming $files and rethink it. a human needs to look at this',
+        'look, $files is still nowhere near reviewable. stop treating this as room to fill and remove whole pieces. a human needs to decide',
+        "this keeps coming back and it's not getting simpler. start again with what $files actually needs to do. this needs a human decision",
+        'enough polishing $files. the design is too big, not the formatting. bring a smaller design or leave this for a human',
+    ],
+};
+/** Quiet claims say nothing; repeated pressure saturates rather than becoming mild again. */
+function sizePressure(paths, band, repeats) {
+    if (band === 'quiet')
+        return '';
+    const files = paths.map((path) => `\`${path}\``).join(', ');
+    const variants = PRESSURE[band];
+    return variants[Math.min(repeats, variants.length - 1)].replaceAll('$files', () => files);
 }
 
 /*
@@ -15552,44 +20077,32 @@ function ruleViolations(rules, path, before, after) {
         .filter((r) => r.applies(path) && r.count(after) > (before === undefined ? 0 : r.count(before)))
         .map((r) => `${path} ${r.message}`);
 }
-/**
- * Why the candidate cannot be the stage, and its size: everything that rejects a claim before
- * anything runs, so a rejection costs no assessment.
- */
+/** Why the candidate cannot be the stage, before spending an assessment. */
 async function checkClaim(o) {
-    const { root, vcs, profile, state, stage, base, candidate } = o;
+    const { root, vcs, profile, state, stage, base, candidate, waived = () => false } = o;
     const { plan } = state.job;
-    const generated = (path) => profile.classify(path) === 'generated';
     const files = parseDiff(await vcs.diff(base, candidate));
+    const own = files.filter((f) => profile.classify(f.path) !== 'generated');
     const { paths } = plan.stages[stage];
     // Without rename detection a moved file names both its paths, so neither escapes the scope.
-    const stray = filesOutside(files.map((f) => f.path).filter((f) => !generated(f)), paths);
-    if (stray.length)
-        return {
-            problems: [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`],
-            size: { lines: 0, code: 0, files: 0 },
-        };
-    for (const f of files)
-        f.texts = [await vcs.readFileAt(base, f.path), await vcs.readFileAt(candidate, f.path)];
-    const size = measureSize(files, profile);
-    const problems = blankOnlyFiles(files.filter((f) => !generated(f.path))).map((path) => `${path} changes only blank lines; restore it`);
-    const tooBig = sizeClass(size.lines);
-    if (tooBig?.label === 'XL')
-        problems.push(`it adds ${size.lines} lines: ${tooBig.note}`);
-    // Once reviewed, a stage's code may not grow: a fix pays for itself in deleted code.
-    const floor = Math.min(...reviewedEvidence(state, stage).map((e) => e.size.code));
-    if (size.code > floor)
-        problems.push(`it adds ${size.code} net lines of code (tests aside), its reviewed version ${floor}: ` +
-            'a fix must delete as much code as it adds');
-    for (const { path, texts } of files) {
-        const [before, after] = texts;
+    const stray = filesOutside(own.map((f) => f.path), paths);
+    const problems = stray.length
+        ? [`it changes ${stray.join(', ')}, outside ${paths.join(', ')}; revert or amend`]
+        : [];
+    // Out of scope, the other gates only add noise, unless an operator waived the scope problem:
+    // then they run, so that waiver lets nothing else through.
+    if (problems.length && !waived(problems[0]))
+        return problems;
+    problems.push(...blankOnlyFiles(own).map((p) => `${p} changes only blank lines; restore it`));
+    for (const { path } of files) {
+        const before = await vcs.readFileAt(base, path);
+        const after = await vcs.readFileAt(candidate, path);
         if (after !== undefined)
             problems.push(...ruleViolations(profile.rules, path, before, after));
     }
     const tests = citedTests(plan, stage).map((t) => ({ path: t.path, test: t.name }));
-    problems.push(...(await checkRefs(root, tests)), ...(await missingFixes(vcs, state, stage, candidate)));
-    problems.push(...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []));
-    return { problems, size };
+    problems.push(...(await checkRefs(root, tests)), ...(await missingFixes(vcs, state, stage, candidate)), ...((await profile.checkClaim?.({ root, vcs, plan, stage, base, candidate, files })) ?? []));
+    return problems;
 }
 /**
  * The stage's findings closed as fixed whose fix the candidate lacks: it changes none of the files
@@ -15632,15 +20145,34 @@ function stateFile(o) {
     }
     async function load() {
         const text = await readFile(file, 'utf8').catch((error) => {
-            if (error.code === 'ENOENT')
-                return undefined;
-            throw error;
+            if (error.code !== 'ENOENT')
+                throw error;
         });
         if (text === undefined)
             return;
         const state = JSON.parse(text);
-        if (typeof state?.job?.planHash !== 'string')
+        if (typeof state?.job?.planHash !== 'string' ||
+            typeof state.job?.sourceTokens !== 'number' ||
+            Object.values(state.evidence ?? {}).some((e) => typeof e.tokens !== 'number'))
             throw new Error(`${file} was not written by this version; move it aside to start a job`);
+        if (!Array.isArray(state.evidence)) {
+            state.evidence = Object.values(state.evidence).sort((a, b) => (a.checks[0]?.started ?? 0) - (b.checks[0]?.started ?? 0));
+            for (const e of state.evidence)
+                e.reviewers = e.reviewers.flatMap((r) => r.thread ?? []);
+            state.job.planHash = state.job.planReviewed ?? '';
+            delete state.job.planReviewed;
+        }
+        state.job.sizeGrants ??= [];
+        state.job.floorWaivers ??= [];
+        state.job.benchWaivers ??= [];
+        state.job.gateWaivers ??= [];
+        for (const finding of Object.values(state.findings)) {
+            const reviewer = finding.reviewer;
+            if (reviewer?.label) {
+                const role = reviewer.label.slice(reviewer.label.indexOf(' / ') + 3);
+                finding.reviewer = { role, thread: reviewer.thread };
+            }
+        }
         o.prepare(state);
         return state;
     }
@@ -15676,21 +20208,7 @@ function stateFile(o) {
         save,
         enqueue,
         /** Hooks must not fail the turn, so an unreadable state means no job. */
-        loadQuietly: () => load().catch((error) => {
-            debug(`ignoring the state: ${error}`);
-            return undefined;
-        }),
-        /** Runs `fn` in the queue on the job `thread` owns, and saves it after. */
-        withOwnedJob(name, thread, fn) {
-            return enqueue(name, async () => {
-                const state = await load();
-                if (state?.job.owner !== thread)
-                    throw new Error(`This thread does not own a ${o.name} job`);
-                const result = await fn(state);
-                await save(state);
-                return result;
-            });
-        },
+        loadQuietly: () => load().catch((error) => void debug(`ignoring the state: ${error}`)),
     };
 }
 
@@ -15708,17 +20226,23 @@ function stateFile(o) {
  * The worker drives it through the operations: it records a plan, then claims each stage with a
  * committed revision. A claim passes the gates, which cost nothing, then pays for an assessment
  * (checks, then reviewers) unless passing evidence for the same revision exists. A stage nothing
- * holds back is admitted: its PR is published, and the worker that started on it hands the job to
- * a fresh worker for the next stage. Everything left to do is a finding; forge feedback becomes
- * findings at the start of every turn. After each turn the engine decides whether the worker
- * continues on its own. Once every stage is admitted and nothing is outstanding, a retrospective
- * finishes the job.
+ * holds back is admitted and its PR published. One worker thread owns the job from the plan to the
+ * retrospective, so what it learned in one stage stays with it in the next. Everything left to do
+ * is a finding; forge feedback becomes findings at the start of every turn. After each turn the
+ * engine decides whether the worker continues on its own. Once every stage is admitted and nothing
+ * is outstanding, a retrospective finishes the job.
  *
- * The sections below follow that story: operations, turns, claiming, publishing and handing on,
- * feedback, and the messages the worker reads.
+ * The sections below follow that story: operations, turns, claiming, publishing, feedback, and the
+ * messages the worker reads.
  */
 /** How long one assessment's checks and reviewers may take. */
 const ASSESSMENT_MINUTES = 90;
+/** How long a reviewer may take to decide a disputed finding. */
+const DISPUTE_MINUTES = 20;
+/** Runs of a disputed benchmark with the code, and as many with its deletion. */
+const MEASUREMENT_ROUNDS = 3;
+/** A no-change reason that rests on speed, which then needs a measurement. */
+const PERFORMANCE_CLAIM = /\b(perf(ormance)?|fast(er)?|speed(s|up)?|slow(er|down)?|vectori[sz]\w*|simd|hot ?path|benchmark\w*|latency|throughput|cache)\b/i;
 const REF_SCHEMA = {
     type: 'object',
     properties: { path: { type: 'string' }, line: { type: 'number' }, test: { type: 'string' } },
@@ -15734,71 +20258,173 @@ const RETRO_SCHEMA = Object.fromEntries(Object.entries(RETRO).map(([list, fields
         items: {
             type: 'object',
             properties: {
-                ...Object.fromEntries(fields.map((f) => [
-                    f,
-                    f === 'target' ? { type: 'string', enum: TARGETS } : { type: 'string' },
-                ])),
+                ...Object.fromEntries(fields.map((f) => [f, { type: 'string', ...(f === 'target' && { enum: TARGETS }) }])),
                 evidence: EVIDENCE_SCHEMA,
             },
             required: [...fields, 'evidence'],
         },
     },
 ]));
+/** A blocker as the worker hears of it: a floor's measurements stay private. */
+const toldWorker = (b) => b.kind === 'floor' ? `${b.stage} at ${b.candidate.slice(0, 10)}: the growth floor` : b.title;
+/** What tells a blocker from every other, its title aside. */
+const blockerKey = (b) => JSON.stringify([
+    b.kind,
+    b.stage,
+    b.candidate,
+    'problem' in b && b.problem,
+    'command' in b && b.command,
+]);
 function engine(o) {
     const { root, profile, host, vcs } = o;
     const stages = profile.stages.map((s) => s.name);
     const { toolName: tool } = host;
     const prefix = `[${profile.name}]`;
-    const quoted = o.policy.map((p) => `\`${p}\``);
-    const policy = quoted.length > 1 ? `${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)}` : quoted[0];
-    const follow = `Follow ${policy}`;
+    const guidance = (skill) => `Load ${profile.name}:${skill}.`;
     // The job's stage order is the profile's: every plan is recorded in it, and a state written
     // before that rule is brought into it when loaded.
     const inStageOrder = (plan) => {
         plan.stages = Object.fromEntries(stages.map((s) => [s, plan.stages[s]]));
     };
-    const { debug, load, loadQuietly, save, enqueue, withOwnedJob } = stateFile({
-        ...{ dir: o.dir, name: profile.name, log: o.log },
-        prepare: (state) => inStageOrder(state.job.plan),
+    const { debug, load, loadQuietly, save, enqueue } = stateFile({
+        ...{ dir: o.dir, log: o.log },
+        prepare: (state) => {
+            inStageOrder(state.job.plan);
+            // Whole-plan evidence from a running job also proves each prefix of that same plan.
+            for (const stage of stages) {
+                const admission = state.job.admitted[stage];
+                if (admission?.plan === state.job.planHash)
+                    admission.plan = stagePlanHash(state.job, stage);
+            }
+            for (const evidence of state.evidence)
+                if (evidence.plan === state.job.planHash)
+                    evidence.plan = stagePlanHash(state.job, evidence.stage);
+        },
         saved: (state) => o.saved?.(summary(state)),
     });
+    /** Initial plans and amendments pass the same local, remote and project checks. */
+    async function checkPlan(plan, fresh, recorded) {
+        const errors = validatePlan(plan, profile);
+        if (errors.length)
+            throw new Error(errors.join('\n'));
+        inStageOrder(plan);
+        errors.push(...(await o.forge(plan.repository).checkRemote({
+            remote: plan.remote,
+            branches: stages.map((s) => `${plan.branchPrefix}-${s}`),
+            fresh,
+        })));
+        const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
+        errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base, recorded })) ?? []));
+        if (errors.length)
+            throw new Error(errors.join('\n'));
+        return base;
+    }
+    /** Failed operations retain role threads, but never an unreviewed plan or evidence. */
+    async function withState(state, fn) {
+        try {
+            const result = await fn();
+            await save(state);
+            return result;
+        }
+        catch (error) {
+            const recorded = await load();
+            if (recorded && hash(recorded.job.reviewers) !== hash(state.job.reviewers)) {
+                recorded.job.reviewers = state.job.reviewers;
+                await save(recorded);
+            }
+            throw error;
+        }
+    }
+    function withOwnedJob(name, thread, fn) {
+        return enqueue(name, async () => {
+            const state = await load();
+            if (state?.job.owner !== thread)
+                throw new Error(`This thread does not own a ${profile.name} job`);
+            return withState(state, () => fn(state));
+        });
+    }
     // ## The worker's operations
     //
     // Every operation but `plan` acts on the job the calling thread owns, in the queue.
     const operations = [
         {
             name: 'plan',
-            description: `Record or amend the plan ${policy} describe. Amending invalidates every admission and keeps the budget.`,
+            description: `${guidance('planning')} Record the plan once. Blocks for design review and returns findings. Use amend for later changes.`,
             schema: { type: 'object', properties: { plan: { type: 'object' } }, required: ['plan'] },
-            run: (input, thread) => enqueue(tool('plan'), async () => {
+            run: (input, thread, signal) => enqueue(tool('plan'), async () => {
                 const plan = input.plan;
-                const errors = validatePlan(plan, profile);
-                if (!errors.length) {
-                    inStageOrder(plan);
-                    const branches = stages.map((s) => `${plan.branchPrefix}-${s}`);
-                    const forge = o.forge(plan.repository);
-                    errors.push(...(await forge.checkRemote({ remote: plan.remote, branches })));
-                    const base = await vcs.fetchBranch(plan.remote, plan.baseBranch);
-                    errors.push(...((await profile.checkPlan?.(plan, { root, vcs, base })) ?? []));
-                }
-                if (errors.length)
-                    throw new Error(errors.join('\n'));
-                const state = (await load()) ?? newState(thread, plan);
-                if (state.job.owner !== thread)
+                const recorded = await load();
+                if (recorded && recorded.job.owner !== thread)
                     throw new Error('Another thread owns the job');
-                const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
-                if (Object.keys(state.job.prs).length &&
-                    hash(where(state.job.plan)) !== hash(where(plan)))
-                    throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
-                state.job.plan = plan;
-                state.job.planHash = hash(plan);
+                if (recorded)
+                    throw new Error('A plan is recorded; amend it.');
+                const base = await checkPlan(plan, true);
+                const state = newState(thread, plan);
+                for (const path of new Set(profile.sizeSources(plan))) {
+                    const text = await vcs.readFileAt(base, path);
+                    if (text === undefined)
+                        throw new Error(`The module source ${path} is missing`);
+                    state.job.sourceTokens += await countTokens(text, path);
+                }
+                await reviewDesign(state, base, signal);
                 await save(state);
-                return `${follow}. ${summary(state)}`;
+                return newFindingsMessage(state, `${summary(state)} ${guidance('claiming')}`);
+            }),
+        },
+        {
+            name: 'amend',
+            description: `${guidance('planning')} Amend the recorded plan with a one-line reason and whole replacement parts: header is every field except stages; stages names the complete stage parts to replace. Reviews only the changed parts. Invalidates the first changed part and every stage after it.`,
+            schema: {
+                type: 'object',
+                properties: {
+                    reason: { type: 'string' },
+                    header: { type: 'object' },
+                    stages: {
+                        type: 'object',
+                        properties: Object.fromEntries(stages.map((s) => [s, { type: 'object' }])),
+                        additionalProperties: false,
+                    },
+                },
+                required: ['reason'],
+            },
+            run: (input, thread, signal) => withOwnedJob(tool('amend'), thread, async (state) => {
+                const { job } = state;
+                const { reason, header, stages: replacements, } = input;
+                if (typeof reason !== 'string' || !reason.trim() || /[\r\n]/.test(reason))
+                    throw new Error('Give a one-line amendment reason');
+                if (replacements && Object.keys(replacements).some((s) => !stages.includes(s)))
+                    throw new Error(`stages must name only ${stages.join(', ')}`);
+                if (header && 'stages' in header)
+                    throw new Error('header excludes stages');
+                const { stages: oldStages, ...oldHeader } = job.plan;
+                const plan = {
+                    ...(header ?? oldHeader),
+                    stages: { ...oldStages, ...replacements },
+                };
+                const base = await checkPlan(plan, false, job.plan);
+                const where = (p) => [p.repository, p.remote, p.baseBranch, p.branchPrefix];
+                if (Object.keys(job.prs).length && hash(where(job.plan)) !== hash(where(plan)))
+                    throw new Error('The stage PRs are open: repository, remote, baseBranch and branchPrefix are fixed');
+                const amendment = planChange(job.plan, plan, reason.trim());
+                if (!amendment.parts.length)
+                    throw new Error('No plan parts changed');
+                job.plan = plan;
+                job.amendments = [...(job.amendments ?? []), amendment];
+                await reviewDesign(state, base, signal, amendment);
+                // Newly raised plan findings can require an otherwise-kept stage to be claimed again.
+                for (const f of outstanding(state).filter((f) => f.source === 'plan' && f.blocking))
+                    delete job.admitted[f.stage];
+                // A forge outage must not lose an already-reviewed amendment.
+                await save(state);
+                for (const stage of stages.filter((s) => job.prs[s]))
+                    await publish(state, stage, job.prs[stage].head);
+                const surviving = stages.filter((s) => isAdmitted(job, s));
+                return newFindingsMessage(state, `Amended ${amendment.parts.join(', ')} (${reason.trim()}). Kept: ${surviving.join(', ') || 'none'}. Claim again: ${stages.filter((s) => !isAdmitted(job, s)).join(', ') || 'none'}. ${summary(state)}`);
             }),
         },
         {
             name: 'claim',
-            description: `Claim that a committed, checked-out revision completes a stage. Blocks while checks and ${profile.reviewers.length} reviewers run, opens or updates the stage PR on admission, and returns new findings.`,
+            description: `${guidance('claiming')} Claim a committed, checked-out stage revision. Blocks for checks and review; publishes on admission and returns findings.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -15823,7 +20449,7 @@ function engine(o) {
         },
         {
             name: 'close',
-            description: 'Close a reviewer finding or review comment: fixed, or no-change with the reason it does not apply, citing the files, lines or tests that show it. Failed checks and CI close themselves.',
+            description: `${guidance('resolving-findings')} Close a reviewer finding or comment with evidence. A confirmed finding's no-change needs reviewer acceptance or a human ruling. Checks and CI close themselves.`,
             schema: {
                 type: 'object',
                 properties: {
@@ -15831,17 +20457,38 @@ function engine(o) {
                     resolution: { type: 'string', enum: ['fixed', 'no-change'] },
                     reason: {
                         type: 'string',
-                        description: 'Required for no-change and review threads, where it is the reply: one plain line of at most 280 characters.',
+                        description: 'Required for no-change and review threads: a short plain-line reply.',
                     },
                     evidence: { type: 'array', items: { ...REF_SCHEMA, required: ['path'] } },
+                    performance: {
+                        type: 'object',
+                        description: 'Required when a no-change of a confirmed deletion rests on speed: the plugin benchmarks the code against its deletion. One assessment.',
+                        properties: {
+                            benchmark: {
+                                type: 'string',
+                                description: 'The benchmark of the stage bench check that measures the claim',
+                            },
+                            input: { ...REF_SCHEMA, description: "Where that benchmark's input is defined" },
+                        },
+                        required: ['benchmark', 'input'],
+                    },
                 },
                 required: ['id', 'resolution', 'evidence'],
             },
-            run: (input, thread) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
-                const { id, resolution, reason, evidence } = input;
+            run: (input, thread, signal) => withOwnedJob(`${tool('close')} ${input.id} ${input.resolution}`, thread, async (state) => {
+                const { id, resolution, reason, evidence, performance } = input;
                 const problems = await checkRefs(root, evidence);
                 if (problems.length)
                     throw new Error(`The evidence does not hold:\n- ${problems.join('\n- ')}`);
+                const open = state.findings[id];
+                if (resolution === 'no-change' && open && !open.closed && needsApproval(open)) {
+                    if (!performance && PERFORMANCE_CLAIM.test(reason ?? ''))
+                        throw new Error(`The reason rests on performance: pass \`performance\` so the plugin measures it, or argue ${id} on other grounds`);
+                    const finding = proposeDismissal(state, id, reason, evidence);
+                    if (performance)
+                        finding.dispute.performance = await measure(state, finding, performance, signal);
+                    return dispute(state, finding, signal);
+                }
                 const finding = closeFinding(state, id, resolution, reason, evidence);
                 // The admitted candidate does not contain the fix, so the stage must be claimed again.
                 if (resolution === 'fixed')
@@ -15854,7 +20501,7 @@ function engine(o) {
         },
         {
             name: 'retro',
-            description: `Once every stage is admitted, nothing is outstanding and CI is green, record the postmortem ${policy} describe, each item citing evidence. It finishes the job.`,
+            description: `${guidance('retrospecting')} Record an evidence-backed postmortem after all stages are admitted, findings closed and CI green. Finishes the job.`,
             schema: { type: 'object', properties: RETRO_SCHEMA, required: Object.keys(RETRO) },
             run: (input, thread) => withOwnedJob(tool('retro'), thread, async (state) => {
                 const pending = await collectFeedback(state);
@@ -15881,12 +20528,11 @@ function engine(o) {
         },
         {
             name: 'findings',
-            description: 'List every outstanding finding.',
+            description: `${guidance('resolving-findings')} List every outstanding finding.`,
             schema: { type: 'object', properties: {} },
-            // Queued, so a new worker asking while its predecessor's claim saves sees itself the owner.
             run: (_, thread) => withOwnedJob(tool('findings'), thread, async (state) => {
                 const listed = formatFindings(outstanding(state), tool('close'));
-                return `${summary(state)}\n\n${listed || 'No outstanding findings.'}`;
+                return `${summary(state)}\n\n${listed ? `${guidance('resolving-findings')}\n${listed}` : 'No outstanding findings.'}`;
             }),
         },
     ];
@@ -15894,19 +20540,14 @@ function engine(o) {
     //
     // A turn of the owner starts with what arrived since the last one. A finished turn continues on
     // its own only while the worker can act without a human.
-    /** What a turn of `thread` starts with: the new findings for the worker, a warning for a former one. */
+    /** What a turn of the worker starts with: the job's state and its new findings. */
     async function startTurn(thread) {
-        const peeked = await loadQuietly();
-        // A former worker still wakes for its subscriptions and its user, but must not touch the
-        // checkout its successor works in.
-        if (peeked?.job.former?.includes(thread))
-            return `${prefix} This thread handed the job to ${host.threadUrl(peeked.job.owner)}, which works in this checkout now. Change no files, make no commits and call no ${tool('*')} tools: answer what you were asked, then end your turn.`;
-        if (peeked?.job.owner !== thread)
+        if ((await loadQuietly())?.job.owner !== thread)
             return;
         return enqueue('start', async () => {
             const state = (await load());
             await collectFeedback(state).catch((e) => debug(`forge feedback collection failed: ${e}`));
-            const content = newFindingsMessage(state, `${prefix} ${follow}. ${summary(state)}`);
+            const content = newFindingsMessage(state, `${prefix} ${summary(state)}`);
             await save(state);
             return content;
         });
@@ -15924,12 +20565,29 @@ function engine(o) {
             const { job } = state;
             if (job.retro)
                 return;
-            // An unreachable forge counts as pending, so the worker sleeps rather than spins.
-            if (done(state) && (await collectFeedback(state).catch(() => true)))
-                return void (await save(state));
+            if (stages.every((s) => isAdmitted(job, s))) {
+                // An unreachable forge counts as pending only for a finished job, which then sleeps rather
+                // than spins. An unfinished one is left to the no-progress guard, so the operator hears.
+                const pending = await collectFeedback(state).catch((e) => {
+                    debug(`forge feedback collection failed: ${e}`);
+                    return done(state);
+                });
+                const actionable = repliesOwed(state) ||
+                    outstanding(state).some((f) => f.source !== 'ci' || f.revision === job.prs[f.stage]?.head);
+                // A blocked or spent job stops rather than wait, unless it is finished: the retrospective
+                // needs no assessment.
+                const quiet = done(state) || !stopReason(job);
+                if (pending && !actionable && quiet)
+                    return void (await save(state));
+            }
             const now = progressMark(state);
+            const disputed = outstanding(state).filter(awaitsRuling);
             const reason = stopReason(job) ??
-                (job.continued === now ? 'the last continued turn made no progress' : '');
+                (disputed.length
+                    ? `${disputed.map((f) => f.id).join(', ')} await a human ruling on a disputed no-change`
+                    : job.continued === now
+                        ? 'the last continued turn made no progress'
+                        : '');
             if (reason) {
                 debug(`stopped: ${reason}`);
                 return { stop: reason };
@@ -15938,7 +20596,7 @@ function engine(o) {
             await save(state);
             return {
                 continue: done(state)
-                    ? `Every stage is admitted, nothing is outstanding and CI is green. Write the retrospective with ${tool('retro')} as ${policy} describe: a self-critical postmortem about the next iteration, not a recap.`
+                    ? `Every stage is admitted, findings closed and CI green. ${guidance('retrospecting')} Write the retrospective with ${tool('retro')}.`
                     : `Continue the ${profile.name} job.`,
             };
         });
@@ -15949,87 +20607,226 @@ function engine(o) {
     // assessed, unless passing evidence for it exists, and admitted if nothing holds it back.
     async function claim(state, stage, revision, signal) {
         const { job } = state;
+        const errors = validatePlan(job.plan, profile);
+        if (errors.length)
+            throw new Error(`The saved plan is no longer valid; amend it with ${tool('amend')} before claiming:\n${errors.join('\n')}`);
         delete job.blocked;
+        if (job.planHash !== hash(job.plan))
+            throw new Error(`The plan has not been reviewed: use ${tool('amend')} to have its design reviewed before claiming`);
+        if (job.merged?.[stage])
+            throw new Error(`${stage} merged as PR #${job.merged[stage].number}; claim the next stage`);
         const candidate = await vcs.resolveRevision(revision);
         if ((await vcs.currentRevision()) !== candidate)
             throw new Error(`Check out ${candidate} before claiming it`);
-        const base = await stageBase(state, stage, candidate);
-        const { problems, size } = await checkClaim({
-            root,
-            vcs,
-            profile,
-            state,
-            stage,
-            base,
-            candidate,
-        });
+        const portBase = await vcs.mergeBase(candidate, await vcs.fetchBranch(job.plan.remote, job.plan.baseBranch));
+        const base = await stageBase(state, stage, candidate, portBase);
+        const claimed = { root, vcs, profile, state, stage, base, candidate };
+        const measured = await measureSize(vcs, profile, portBase, candidate);
+        const { largest } = measured;
+        // Merged stages are upstream now, but still count, so a merge neither frees room nor resets it.
+        const tokens = measured.tokens + (await mergedTokens(state, stage, portBase));
+        const own = (await measureSize(vcs, profile, base, candidate)).tokens;
+        // An operator's waiver lets through only the exact problem it names, and only at this revision.
+        const gateWaiver = (problem) => job.gateWaivers.find((w) => w.stage === stage && w.candidate === candidate && w.problem === problem);
+        const gatesWaived = [];
+        const problems = [];
+        for (const problem of await checkClaim({ ...claimed, waived: (p) => !!gateWaiver(p) })) {
+            const w = gateWaiver(problem);
+            if (w)
+                gatesWaived.push(w);
+            else
+                problems.push(problem);
+        }
+        if (gatesWaived.length)
+            debug(`${stage} ${candidate} passes waived gates: ${gatesWaived.map((w) => w.problem)}`);
         if (problems.length)
-            throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}`);
-        // Evidence is bound to stage, candidate, base and plan; changing any misses.
-        const key = `${stage}:${candidate}:${base}:${job.planHash}`;
-        if (state.evidence[key] && passed(state.evidence[key]))
+            job.gateRefusal = { stage, candidate, problems: [...problems] };
+        else if (job.gateRefusal?.stage === stage)
+            delete job.gateRefusal;
+        const gated = problems.length;
+        // Evidence recorded before stage sizes were kept is measured from its own revisions, and kept
+        // only once measured: one whose revisions are gone counts with the port's size until then.
+        for (const e of reviewedEvidence(state, stage))
+            if (e.stageTokens === undefined)
+                try {
+                    e.stageTokens = (await measureSize(vcs, profile, e.base, e.candidate)).tokens;
+                }
+                catch (error) {
+                    debug(`${stage} at ${e.candidate} cannot be measured alone, so counts whole: ${error}`);
+                }
+        const floor = growthFloor(state, stage);
+        const waiver = own > floor ? pendingWaiver(job, stage, candidate) : undefined;
+        if (own > floor && !waiver) {
+            job.floorRefusal = { stage, candidate, tokens: own, floor };
+            problems.push('this fix adds code to a reviewed stage. pay for it by deleting as much as you add');
+        }
+        else {
+            if (own > floor)
+                debug(`${stage} ${candidate} grows past its floor of ${floor} under an operator waiver`);
+            // A later revision of the stage got past the floor, so the refused one is not worth waiving.
+            if (job.floorRefusal?.stage === stage)
+                delete job.floorRefusal;
+        }
+        const granted = sizeGranted(job);
+        const band = sizeBand(tokens, job.sourceTokens, granted);
+        const prior = job.pressure;
+        const repeats = prior?.band === band ? prior.repeats + 1 : 0;
+        job.pressure = { band, repeats, stage, tokens };
+        const pressure = sizePressure(largest, band, repeats);
+        debug(`size ${stage} ${candidate}: ${JSON.stringify({ tokens, own, floor, largest, source: job.sourceTokens, granted, ratio: job.sourceTokens ? tokens / job.sourceTokens : null, band, repeats })}`);
+        if (band === 'far' && prior?.band !== 'far')
+            await host
+                .notify(`${profile.name}: ${stage} needs a human size review. ${pressure}`)
+                .catch((e) => debug(`size notification failed: ${e}`));
+        await save(state);
+        if (problems.length) {
+            const waivable = gated
+                ? `\n\nFix these unless the plan's owner or a maintainer approved one as an exception; then report which, and who approved it, with ${tool('blocked')}. Only an operator can waive a gate, for this exact revision, with ${profile.name}: Waive a blocker.`
+                : '';
+            throw new Error(`${stage} at ${candidate} cannot be admitted:\n- ${problems.join('\n- ')}${waivable}${pressure ? `\n\n${pressure}` : ''}`);
+        }
+        const admission = { candidate, base, plan: stagePlanHash(job, stage) };
+        let evidence = evidenceFor(state, stage, admission);
+        // A stage that changes nothing has nothing to check or review, and opens no PR.
+        const empty = candidate === base;
+        if (empty)
+            debug(`${stage} changes nothing, so it is skipped`);
+        else if (evidence && passed(evidence))
             debug('reusing passing evidence');
         else {
             const reason = stopReason(job);
             if (reason)
                 throw new Error(`Stopped: ${reason}. Report where the work stands and end your turn.`);
-            const { evidence, findings } = await assess(state, stage, candidate, base, size, signal).finally(discardCheckChanges);
+            const size = { tokens, own };
+            const assessment = assess(state, stage, candidate, base, size, gatesWaived, signal);
+            const result = await assessment.finally(discardCheckChanges);
             if ((await vcs.currentRevision().catch(() => '')) !== candidate)
                 throw new Error('The checkout changed during assessment; its evidence was discarded');
             job.used++;
-            // Only failed evidence is assessed again; keeping it lets the run record count every attempt.
-            if (state.evidence[key])
-                state.evidence[`${key}#${job.used}`] = state.evidence[key];
-            state.evidence[key] = evidence;
+            evidence = result.evidence;
+            state.evidence.push(evidence);
+            // A waived slowdown failed again: its finding closes as waived, never as passed.
+            for (const c of evidence.checks.filter((c) => c.waived))
+                for (const f of outstanding(state))
+                    if (f.stage === stage && f.key === checkKey(stage, c))
+                        f.closed = { resolution: 'waived', reason: c.waived.reason, approvedBy: c.waived.by };
             replaceFindings(state, stage, 'check', await checkFailures(evidence));
-            addFindings(state, findings);
+            addFindings(state, result.findings);
             // Saved before the forge is asked, so a forge failure cannot lose the evidence.
             await save(state);
         }
         await collectFeedback(state);
         const holding = outstanding(state).filter((f) => blocksAdmission(f, stage));
-        const admitted = passed(state.evidence[key]) && !holding.length;
+        const admitted = (empty || passed(evidence)) && !holding.length;
         debug(`${stage} ${admitted ? 'admitted' : 'not admitted'}, held by [${holding.map((f) => f.id)}]`);
-        let handedTo = '';
         if (admitted) {
             // Recorded first, so the PR's run record shows it; a failed publication throws, and a
             // failed call saves nothing.
-            job.admitted[stage] = { candidate, base, plan: job.planHash };
+            job.admitted[stage] = admission;
+            // The operator accepted this size: it is the stage's floor from now on, however admitted.
+            if (waiver)
+                waiver.applied = { tokens: own, evidence: state.evidence.length };
             await publish(state, stage, candidate);
-            const next = stages[stages.indexOf(stage) + 1];
-            // Only the worker of this stage hands on; a later one re-admitting it keeps the job.
-            if (next && stages.indexOf(stage) === (job.former?.length ?? 0))
-                handedTo = await handOff(state, stage, next, candidate);
         }
-        const big = sizeClass(size.lines);
-        const result = newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${job.prs[stage]?.url ?? ''}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
-            `It adds ${size.lines} lines in ${size.files} files, ${size.code} net lines of code.` +
-            (big ? ` ${big.label}: ${big.note}` : ''));
-        return handedTo
-            ? `${result}\n\nThe job continues in a fresh thread, ${handedTo}, which owns this checkout now. Change nothing more and end your turn.`
-            : result;
+        return newFindingsMessage(state, `${admitted ? `Stage ${stage} admitted at ${candidate}. ${empty ? 'It changes nothing, so it was skipped: it opens no PR, and the next stage opens below it.' : (job.prs[stage]?.url ?? '')}` : `Stage ${stage} at ${candidate} was not admitted.`} ` +
+            pressure);
+    }
+    /**
+     * Has the reviewers that review plans challenge its design before any stage is built, or, after
+     * an amendment, asks the same threads again. Their findings replace the open ones of the last
+     * plan review: one a reviewer no longer raises closes.
+     */
+    async function reviewDesign(state, base, signal, amendment) {
+        const { job } = state;
+        const timeoutMs = ASSESSMENT_MINUTES * 60_000;
+        const stop = AbortSignal.any([signal, o.disposed, AbortSignal.timeout(timeoutMs)]);
+        const reviews = await reviewPlan(host, {
+            ...{ plan: job.plan, profile, owner: job.owner },
+            threads: (job.reviewers ??= {}),
+            findings: Object.values(state.findings),
+            amendment,
+            ...{ signal: stop, timeoutMs, debug },
+        });
+        stop.throwIfAborted();
+        const findings = await planFindings(root, reviews, {
+            ...{ base, link: host.threadUrl, debug },
+        });
+        for (const stage of stages) {
+            const raised = findings.filter((f) => f.stage === stage);
+            replaceFindings(state, stage, 'plan', raised);
+        }
+        job.planHash = hash(job.plan);
     }
     /** The base the stage's diff starts from: the base branch, or the admitted stage before it. */
-    async function stageBase(state, stage, candidate) {
-        const { plan, admitted } = state.job;
+    async function stageBase(state, stage, candidate, portBase) {
+        const { admitted } = state.job;
         const prev = previousStage(state.job, stage);
         if (!prev)
-            return vcs.mergeBase(candidate, await vcs.fetchBranch(plan.remote, plan.baseBranch));
+            return portBase;
         if (!isAdmitted(state.job, prev))
             throw new Error(`Get ${prev} admitted before ${stage}`);
-        const base = admitted[prev].candidate;
-        if ((await vcs.mergeBase(base, candidate).catch(() => '')) !== base)
-            throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base}`);
-        return base;
+        // A skipped stage holds nothing, so the next one stands where it would: on the stage before
+        // it, or on the base branch wherever it is now, so a rebase needs no claim of the skipped one.
+        if (unchanged(state.job, prev))
+            return stageBase(state, prev, candidate, portBase);
+        const base = admitted[prev]?.candidate;
+        if (base && (await descends(candidate, base)))
+            return base;
+        // A squash or rebase merge brings the admitted revision in as another commit; the stage then
+        // stands on the base branch that carries it.
+        if (await mergedInto(state, prev, portBase))
+            return portBase;
+        throw new Error(`${candidate} does not descend from the admitted ${prev} revision ${base ?? state.job.merged?.[prev]?.commit}, nor from a merge of its PR into ${state.job.plan.baseBranch}`);
+    }
+    const descends = async (revision, ancestor) => (await vcs.mergeBase(ancestor, revision).catch(() => '')) === ancestor;
+    /**
+     * Whether `stage`'s PR merged exactly its admitted revision, by a commit `portBase` carries.
+     * The forge's answer is recorded, with the size the stage carried, the first time it holds.
+     */
+    async function mergedInto(state, stage, portBase) {
+        const { job } = state;
+        const recorded = job.merged?.[stage];
+        if (recorded)
+            return descends(portBase, recorded.commit);
+        const pr = job.prs[stage];
+        const admission = job.admitted[stage];
+        if (!pr)
+            return false;
+        const pull = await o.forge(job.plan.repository).pull(pr.number);
+        if (!pull.merged)
+            return false;
+        // Anything pushed to the PR after admission merged unreviewed, so it does not count.
+        if (pull.head !== admission.candidate) {
+            debug(`PR #${pr.number} merged ${pull.head}, not the admitted ${admission.candidate}`);
+            return false;
+        }
+        if (!(await descends(portBase, pull.merged)))
+            return false;
+        // Without its size the stages after it would gain the room it took.
+        const evidence = evidenceFor(state, stage, admission);
+        if (!evidence)
+            throw new Error(`No evidence is recorded for the admitted ${stage}`);
+        const { tokens } = evidence;
+        job.merged = { ...job.merged, [stage]: { number: pr.number, commit: pull.merged, tokens } };
+        debug(`${stage} merged as PR #${pr.number} in ${pull.merged}`);
+        return true;
+    }
+    /** The size the latest merged stage before `stage` carried into `portBase`, which still counts. */
+    async function mergedTokens(state, stage, portBase) {
+        for (const s of stages.slice(0, stages.indexOf(stage)).reverse()) {
+            const merge = state.job.merged?.[s];
+            if (merge && (await descends(portBase, merge.commit)))
+                return merge.tokens;
+        }
+        return 0;
     }
     /**
      * Runs the stage's checks, re-runs the reproductions of its fixed findings, and, if all pass,
-     * the reviewers: fresh ones on the first review under the plan, then the same threads asked
-     * about the change since. A rebase that leaves the patch unchanged keeps its reviews. A reviewer
-     * that fails twice, or a cancelled claim, throws and records nothing, because that says nothing
-     * about the candidate.
+     * the job's reviewers, asked about the change since their previous review. A rebase that leaves
+     * the patch unchanged keeps its reviews. A failed reviewer or cancelled claim records no
+     * evidence, because that says nothing about the candidate.
      */
-    async function assess(state, stage, candidate, base, size, signal) {
+    async function assess(state, stage, candidate, base, size, gatesWaived, signal) {
         const { job } = state;
         const dir = join(o.dir, 'runs', `${job.used + 1}-${stage}`);
         await mkdir(dir, { recursive: true });
@@ -16042,24 +20839,23 @@ function engine(o) {
         const cancel = AbortSignal.any([signal, o.disposed]);
         const stop = AbortSignal.any([cancel, AbortSignal.timeout(timeoutMs)]);
         const env = {
-            ...{ root, dir, vcs, signal: stop, judges: profile.judges, debug },
-            vars: { CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
+            ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
+            vars: { ...profile.checkEnv, CLAIM_BASE: base, CLAIM_CANDIDATE: candidate },
+            waive: (c) => {
+                const w = job.benchWaivers.find((w) => w.stage === stage && w.candidate === candidate && w.command === c.command);
+                return w && { by: w.by, at: w.at, reason: w.reason };
+            },
         };
         const planned = job.plan.stages[stage].checks;
         const checks = await runChecks(env, planned);
         cancel.throwIfAborted();
         const fail = (command, problem, exitCode = 0) => checks.push({
-            kind: 'tests',
-            command,
-            exitCode,
-            started: Date.now(),
-            ms: 0,
-            log: '',
-            problem,
+            ...{ kind: 'tests', command, exitCode, started: Date.now() },
+            ...{ ms: 0, log: '', problem },
         });
         // A failed check already rejects the candidate, and the checks after it ran none of their
         // tests, so neither the cited tests nor the fixes' reproductions are looked at.
-        const rejected = checks.some((c) => c.problem);
+        const rejected = checks.some(fails);
         if (!rejected) {
             const logs = (await Promise.all(checks.map((c) => readLog(c.log)))).join('\n');
             const unrun = citedTests(job.plan, stage).filter((t) => !testRan(logs, t.name));
@@ -16077,8 +20873,10 @@ function engine(o) {
                 fail(f.repro.command, `does not fix ${f.id}: its reproduction still fails`, exitCode);
         }
         const earlier = reviewedEvidence(state, stage);
-        const failing = checks.some((c) => c.problem);
-        const same = failing ? undefined : earlier.find((e) => e.patch === patch);
+        const failing = checks.some(fails);
+        const same = failing
+            ? undefined
+            : earlier.find((e) => e.patch === patch && e.plan === stagePlanHash(job, stage));
         const prior = earlier.at(-1);
         let reviews = [];
         if (same)
@@ -16089,49 +20887,60 @@ function engine(o) {
             if (delta)
                 await writeFile(delta, await vcs.diff(prior.candidate, candidate, { renames: true }));
             reviews = await reviewStage(host, {
-                ...{
-                    plan: job.plan,
-                    profile,
-                    stage,
-                    owner: job.owner,
-                    candidate,
-                    base,
-                    diff,
-                    delta,
-                    prior,
-                },
-                ...{ stat: diffStat(parseDiff(text)), lines: size.lines },
+                ...{ plan: job.plan, profile, stage, owner: job.owner },
+                threads: (job.reviewers ??= {}),
+                findings: Object.values(state.findings),
+                ...{ candidate, base, diff, delta, prior },
+                amendments: job.amendments?.slice(prior?.amendments ?? 0),
+                stat: diffStat(parseDiff(text)),
+                notes: [
+                    profile.describeChange?.(parseDiff(text)),
+                    gatesWaived.length &&
+                        `An operator waived these gates for this revision; a finding that only restates one is no finding:\n${gatesWaived.map((w) => `- ${w.problem} (${w.by}: ${w.reason})`).join('\n')}`,
+                ]
+                    .filter(Boolean)
+                    .join('\n\n') || undefined,
+                waived: checks.filter((c) => c.waived),
                 ...{ signal: stop, timeoutMs, debug },
             });
         }
         cancel.throwIfAborted();
         const evidence = {
-            ...{ stage, candidate, base, plan: job.planHash, patch, checks, size },
-            reviewers: same?.reviewers ?? reviews.map(({ label, thread }) => ({ reviewer: label, thread })),
+            ...{ stage, candidate, base, plan: stagePlanHash(job, stage), patch, checks },
+            ...{ tokens: size.tokens, stageTokens: size.own },
+            amendments: job.amendments?.length,
+            reviewers: same?.reviewers ?? reviews.map((r) => r.thread),
         };
         const findings = await confirmProposals(env, profile, reviews, {
-            ...{ stage, candidate, tests: planned.filter((c) => c.kind === 'test') },
+            ...{ stage, candidate, tests: planned.flat().filter((c) => c.kind === 'test') },
             link: host.threadUrl,
         });
         // Timed-out trials would weaken findings to suggestions, so a timeout discards the assessment.
         stop.throwIfAborted();
         return { evidence, findings };
     }
-    /** Failed checks, as findings that only a later passing assessment closes. */
+    /**
+     * Failed checks, as findings that only a later passing assessment, or the operator's waiver of
+     * the same revision's slowdown, closes.
+     */
     async function checkFailures(evidence) {
         const { stage, candidate } = evidence;
-        return Promise.all(evidence.checks
-            .filter((c) => c.problem)
-            .map(async (c) => {
+        return Promise.all(evidence.checks.filter(fails).map(async (c) => {
             const tail = (await readLog(c.log)).trimEnd().split('\n').slice(-20).join('\n');
+            const waivable = slowdown(c) &&
+                `Only an operator can accept this slowdown for this exact revision, with ${profile.name}: Waive a blocker; if a maintainer accepted it, report that with ${tool('blocked')}.`;
             return {
-                ...{ key: `check:${stage}:${c.command}`, source: 'check', stage },
+                ...{ key: checkKey(stage, c), source: 'check', stage },
                 ...{ revision: candidate, blocking: true, title: `${c.kind} check ${c.problem}` },
-                body: [`\`${c.command}\``, c.log && `Log: ${c.log}`, tail].filter(Boolean).join('\n'),
+                body: [c.log && `Log: ${c.log}`, 'Fix the failure and claim again.', waivable, tail]
+                    .filter(Boolean)
+                    .join('\n'),
                 links: [],
             };
         }));
     }
+    /** What identifies a check's failure across claims of its stage. */
+    const checkKey = (stage, c) => `check:${stage}:${c.kind}:${c.command}`;
     /**
      * Puts back what an assessment changed or created, such as the sources `cargo mutants
      * --in-place` mutates when killed; the claim started from a clean tree. Ignored files stay.
@@ -16142,60 +20951,204 @@ function engine(o) {
         debug('restored the files the assessment changed or created');
         throw new Error('The checks changed files, now restored; the evidence was discarded');
     }
-    // ## Publishing and handing on
-    /** Opens or updates the stage's PR, stacked on the stage before it, and answers what it fixed. */
+    // ## Publishing
+    /**
+     * Opens or updates the stage's PR, stacked on the closest stage before it that has one, and
+     * answers what it fixed. A stage that changes nothing has no PR to open.
+     */
     async function publish(state, stage, candidate) {
         const { job } = state;
         const branch = (s) => `${job.plan.branchPrefix}-${s}`;
-        const prev = previousStage(job, stage);
-        job.prs[stage] = await o.forge(job.plan.repository).publish({
-            ...pullRequest(job.plan, profile, stage, runReport(state)),
+        if (unchanged(job, stage))
+            return void debug(`${stage} changes nothing, so it has no PR`);
+        const prev = stages
+            .slice(0, stages.indexOf(stage))
+            .findLast((s) => job.prs[s] && !unchanged(job, s) && !job.merged?.[s]);
+        const admission = job.admitted[stage];
+        const evidence = admission && evidenceFor(state, stage, admission);
+        const here = (w) => w.stage === stage && w.candidate === candidate;
+        const waivers = [
+            ...job.floorWaivers
+                .filter(here)
+                .map((w) => `**Growth floor waived.** ${w.by} waived it on ${w.at}${w.reason ? `: ${w.reason}` : '.'}`),
+            ...job.gateWaivers
+                .filter(here)
+                .map((w) => `**Gate waived.** ${w.problem} ${w.by} waived it on ${w.at}: ${w.reason}`),
+        ];
+        const reports = [
+            ...waivers,
+            ...(evidence?.checks ?? []).flatMap((c) => [
+                c.waived &&
+                    `**Benchmark regression waived.** \`${c.command}\` failed: ${c.problem} ${c.waived.by} waived it on ${c.waived.at}: ${c.waived.reason}`,
+                c.report,
+            ]),
+        ]
+            .filter(Boolean)
+            .join('\n\n');
+        const overBudget = evidence && sizeBand(evidence.tokens, job.sourceTokens, sizeGranted(job)) === 'far';
+        const forge = o.forge(job.plan.repository);
+        const pr = pullRequest(job.plan, profile, stage, runReport(state), reports);
+        job.prs[stage] = await forge.publish({
+            ...pr,
+            body: overBudget ? `**Over budget — human size review required.**\n\n${pr.body}` : pr.body,
             ...{ remote: job.plan.remote, branch: branch(stage), candidate, existing: job.prs[stage] },
             base: prev ? branch(prev) : job.plan.baseBranch,
         });
+        // Every stage PR goes in, later ones included, since a stack update may not drop a member. The
+        // stack only helps reviewers, so failing to record it does not hold the job back.
+        await forge
+            .linkStack({ base: job.plan.baseBranch, prs: stages.flatMap((s) => job.prs[s] ?? []) })
+            .catch((e) => debug(`registering the stage PRs as a stack failed: ${e}`));
         await postReplies(state);
     }
+    // ## Waivers
+    //
+    // An operator may let one revision of a stage past a blocker an owner or maintainer accepted:
+    // a gate problem, the growth floor, or a benchmark slowdown. Each applies where its blocker
+    // fires, and only to that revision.
     /**
-     * Hands the job to a fresh worker thread for `next`. Every request re-reads a thread's whole
-     * history, and the plugin holds all a stage needs, so the next stage starts without the earlier
-     * one's.
+     * Every blocker an operator may waive: the problems of the last claim the gates refused, the
+     * last claim the floor refused, and the slowdowns of each stage's latest claim, when they are
+     * all that failed it. A later claim of the stage replaces each, whatever its outcome.
      */
-    async function handOff(state, stage, next, candidate) {
+    function blockers(state) {
         const { job } = state;
-        const from = job.owner;
-        const { deliverable, paths, checks } = job.plan.stages[next];
-        const prs = stages.flatMap((s) => job.prs[s]?.url ?? []);
-        const briefing = `${prefix} You take over a ${profile.name} job at stage \`${next}\` from ${host.threadUrl(from)}, which got \`${stage}\` admitted at ${candidate}; the checkout is at that revision. ${follow} and read the skills they name. The plugin holds the plan, the evidence and every finding, so you need nothing from earlier threads.
-
-First try subscribing to the CI and comments of ${prs.join(' and ')}. If subscriptions are unavailable, follow the host policy's fallback.
-
-## Stage \`${next}\`
-
-${deliverable}
-
-It may change ${paths.map((p) => `\`${p}\``).join(', ')}, and must pass ${checks.map((c) => `\`${c.command}\``).join(', ')}.
-
-## Outstanding findings
-
-${formatFindings(outstanding(state), tool('close')) || 'None.'}
-
-## The plan
-
-${describePlan(job.plan, profile)}`;
-        // Ownership moves only once the new thread has its briefing. Its first tool calls queue behind
-        // this claim, by when it owns the job; if anything fails, the current worker carries on.
+        const where = (stage, candidate) => `${stage} at ${candidate.slice(0, 10)}`;
+        const found = [];
+        const gates = job.gateRefusal;
+        // A gate may report the same problem twice, such as two cited tests in one missing file.
+        for (const problem of new Set(gates?.problems)) {
+            const { stage, candidate } = gates;
+            found.push({
+                kind: 'gate',
+                stage,
+                candidate,
+                problem,
+                title: `${where(stage, candidate)}: ${problem}`,
+            });
+        }
+        if (job.floorRefusal) {
+            const { stage, candidate, tokens, floor } = job.floorRefusal;
+            const title = `${where(stage, candidate)}: grows the reviewed stage to ${tokens} tokens, past its floor of ${floor}; once admitted, its size is the new floor`;
+            found.push({ kind: 'floor', stage, candidate, title });
+        }
+        const latest = stages
+            .map((s) => state.evidence.findLast((e) => e.stage === s))
+            .filter((e) => e !== undefined);
+        for (const { stage, candidate, checks } of latest) {
+            const failed = checks.filter(fails);
+            if (!failed.length || !failed.every(slowdown))
+                continue;
+            for (const { command, problem } of failed)
+                if (!job.benchWaivers.some((w) => w.stage === stage && w.candidate === candidate && w.command === command))
+                    found.push({
+                        ...{ kind: 'bench', stage, candidate, command, problem: problem },
+                        title: `${where(stage, candidate)}: \`${command}\` ${problem}`,
+                    });
+        }
+        return found;
+    }
+    // ## Disputed findings
+    //
+    // The worker may not dismiss a confirmed reviewer finding on its own say-so: the reviewer that
+    // raised it gets one exchange, and a rejection or an unreachable reviewer goes to a human.
+    /** Asks the finding's reviewer to accept the worker's proposed no-change, recorded on `f`. */
+    async function dispute(state, f, signal) {
+        const escalate = (why) => {
+            f.dispute.escalated = why;
+            debug(`${f.id} escalated: ${why}`);
+            return `${f.id} stays open and blocking: ${why}. A human rules on it; meanwhile fix it, or work on what it does not block.`;
+        };
+        const p = f.dispute.performance;
+        // Only a speedup is put to the reviewer: an inconclusive measurement is not one.
+        if (p && p.verdict !== 'faster')
+            return escalate(`the plugin's measurement of ${p.benchmark} is ${p.verdict}, not a speedup (with the code ${p.kept.join(', ')}; without ${p.removed.join(', ')})`);
+        const reviewer = f.reviewer;
+        const thread = reviewer && (state.job.reviewers?.[reviewer.role] ?? reviewer.thread);
+        if (!thread)
+            return escalate('no reviewer thread is on record for it');
+        let verdict;
         try {
-            const child = await host.startThread({ parent: from, labels: [next] });
-            await host.sendMessage(child, briefing);
-            job.former = [...(job.former ?? []), from];
-            job.owner = child;
-            debug(`handed the job to ${child} for ${next}`);
-            return host.threadUrl(child);
+            const timeoutMs = DISPUTE_MINUTES * 60_000;
+            const cancel = AbortSignal.any([signal, o.disposed]);
+            verdict = await host.ask(thread, disputeBrief(f), {
+                signal: cancel,
+                timeoutMs,
+                validate: validateVerdict,
+            });
+            cancel.throwIfAborted();
         }
         catch (error) {
-            debug(`handing the job on failed, so ${from} keeps it: ${error}`);
-            return '';
+            if (signal.aborted || o.disposed.aborted)
+                throw error;
+            return escalate(`its reviewer could not be asked (${error})`);
         }
+        if (!verdict.accept)
+            return escalate(`its reviewer rejected it: ${verdict.reason}`);
+        if (p && verdict.exercised !== true)
+            return escalate(`its reviewer did not find that the benchmark input exercises the code: ${verdict.reason}`);
+        const { reason, evidence } = f.dispute;
+        closeFinding(state, f.id, 'no-change', reason, evidence, host.threadUrl(thread));
+        return `Closed ${f.id}: its reviewer accepted the no-change (${verdict.reason}). ${outstanding(state).length} outstanding.`;
+    }
+    /**
+     * Measures a performance claim against the finding's confirmed deletion: the stage's bench
+     * check, run alternately with the code and without it, read through the judge the benchmark
+     * gate uses. Costs one assessment.
+     */
+    async function measure(state, f, claim, signal) {
+        const { job } = state;
+        const benchmark = typeof claim?.benchmark === 'string' ? claim.benchmark.trim() : '';
+        if (!benchmark)
+            throw new Error('performance needs the benchmark that measures the claim');
+        const problems = await checkRefs(root, [claim?.input]);
+        if (problems.length)
+            throw new Error(`performance needs the input that exercises the code: ${problems.join('; ')}`);
+        if (!f.deletion)
+            throw new Error(`${f.id} records no deletion to measure, so its no-change cannot rest on speed`);
+        const bench = job.plan.stages[f.stage].checks.filter((g) => g[0].kind === 'bench');
+        if (!bench.length)
+            throw new Error(`${f.stage} has no bench check to measure with`);
+        const stopped = stopReason(job);
+        if (stopped)
+            throw new Error(`Stopped: ${stopped}. Fix ${f.id} or report where the work stands.`);
+        const candidate = await vcs.currentRevision();
+        const timeout = AbortSignal.timeout(ASSESSMENT_MINUTES * 60_000);
+        const stop = AbortSignal.any([signal, o.disposed, timeout]);
+        const base = join(o.dir, 'runs', `${job.used + 1}-${f.id}-performance`);
+        const kept = [];
+        const removed = [];
+        const logs = [];
+        const run = async (side, i) => {
+            const dir = join(base, `${side}-${i}`);
+            await mkdir(dir, { recursive: true });
+            const env = {
+                ...{ root, dir, vcs, signal: stop, plan: job.plan, judges: profile.judges, debug },
+                vars: { ...profile.checkEnv, CLAIM_BASE: f.revision, CLAIM_CANDIDATE: candidate },
+            };
+            const results = side === 'kept' ? await runChecks(env, bench) : await withPatch(env, f.deletion, bench);
+            stop.throwIfAborted();
+            if (typeof results === 'string')
+                throw new Error(`${f.id}'s deletion: ${results}`);
+            // A stage may have several bench checks; the claim names a benchmark of any of them.
+            const result = results.find((r) => r.measurements?.[benchmark] !== undefined);
+            if (!result) {
+                const problems = results.flatMap((r) => r.problem ? [`${r.kind} (${r.log}): ${r.problem}`] : []);
+                throw new Error(`Bench checks measured no ${benchmark}${problems.length ? ` (${problems.join('; ')})` : ''}; name a benchmark they measure`);
+            }
+            logs.push(result.log);
+            return result.measurements[benchmark];
+        };
+        await (async () => {
+            for (let i = 0; i < MEASUREMENT_ROUNDS; i++) {
+                kept.push(await run('kept', i));
+                removed.push(await run('removed', i));
+            }
+        })().finally(discardCheckChanges);
+        job.used++;
+        const verdict = performanceVerdict(kept, removed);
+        debug(`${f.id} ${benchmark}: kept [${kept}], removed [${removed}]: ${verdict}`);
+        return { benchmark, input: claim.input, kept, removed, verdict, logs };
     }
     // ## Forge feedback
     //
@@ -16206,20 +21159,19 @@ ${describePlan(job.plan, profile)}`;
         const forge = o.forge(job.plan.repository);
         let pending = false;
         for (const stage of stages) {
-            const pr = job.prs[stage];
-            if (!pr)
+            if (!job.prs[stage])
                 continue;
-            const feedback = await forge.fetchFeedback({
-                ...{ stage, number: pr.number, posted: job.posted, head: pr.head },
-            });
+            const { number, head } = job.prs[stage];
+            const feedback = await forge.fetchFeedback({ stage, number, posted: job.posted, head });
             const ci = feedback.findings.filter((f) => f.source === 'ci');
             const comments = feedback.findings.filter((f) => f.source !== 'ci');
-            debug(`PR #${pr.number}: ${comments.length} comments, CI ${feedback.pending ? 'pending' : 'reported'}`);
+            debug(`PR #${number}: ${comments.length} comments, CI ${feedback.pending ? 'pending' : 'reported'}`);
             pending ||= feedback.pending;
             addFindings(state, comments);
-            // CI still running on a new head has not passed yet, so its finding stays open.
+            // CI still running on a new head has not passed yet, so its finding stays open. A conflict
+            // is known now, whatever CI says, so it stays open only while the forge still reports it.
             const running = feedback.pending
-                ? outstanding(state).filter((f) => f.stage === stage && f.source === 'ci')
+                ? outstanding(state).filter((f) => f.stage === stage && f.source === 'ci' && !f.key.startsWith('conflict:'))
                 : [];
             replaceFindings(state, stage, 'ci', [...ci, ...running]);
         }
@@ -16254,7 +21206,7 @@ ${describePlan(job.plan, profile)}`;
     function summary(state) {
         const { job } = state;
         const reason = stopReason(job);
-        const listed = stages.map((s) => `${s} ${isAdmitted(job, s) ? 'admitted' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim());
+        const listed = stages.map((s) => `${s} ${isAdmitted(job, s) ? 'admitted' : job.admitted[s] && job.admitted[s].plan !== stagePlanHash(job, s) ? 'pending (plan amended)' : 'pending'} ${job.prs[s]?.url ?? ''}`.trim());
         return `${reason ? `stopped: ${reason}. ` : ''}${listed.join('; ')}. ${job.used}/${budget(job)} assessments.`;
     }
     /** The new findings as a numbered list, after a one-line headline. */
@@ -16263,7 +21215,11 @@ ${describePlan(job.plan, profile)}`;
         const total = outstanding(state).length;
         debug(`delivering [${fresh.map((f) => f.id)}], ${total} outstanding`);
         const findings = `Findings: ${fresh.length} new, ${total} outstanding (${tool('findings')} lists all).`;
-        return [`${headline} ${findings}`, formatFindings(fresh, tool('close'))]
+        return [
+            `${headline} ${findings}`,
+            fresh.length ? guidance('resolving-findings') : '',
+            formatFindings(fresh, tool('close')),
+        ]
             .filter(Boolean)
             .join('\n\n');
     }
@@ -16276,12 +21232,152 @@ ${describePlan(job.plan, profile)}`;
             const state = await load();
             return state && summary(state);
         },
+        /** The findings waiting for a human's ruling, with what the worker and reviewer said. */
+        async disputes() {
+            const state = await loadQuietly();
+            return (state ? outstanding(state).filter(awaitsRuling) : []).map((f) => ({
+                ...{ id: f.id, title: `${f.id} · ${f.stage} · ${f.title}` },
+                details: [
+                    f.body,
+                    `The worker's no-change: ${f.dispute.reason}`,
+                    f.dispute.performance &&
+                        `Measured ${f.dispute.performance.benchmark} (lower is faster): with the code ${f.dispute.performance.kept.join(', ')}; without ${f.dispute.performance.removed.join(', ')}; ${f.dispute.performance.verdict}.`,
+                    `Why a human rules: ${f.dispute.escalated}`,
+                ]
+                    .filter(Boolean)
+                    .join('\n\n'),
+            }));
+        },
+        /**
+         * A human's ruling on a disputed finding, which the worker hears: `dismiss` closes it as
+         * no-change, `uphold` leaves it open for the worker to fix.
+         */
+        settle: (id, ruling, by) => enqueue(`settle ${id} ${ruling}`, async () => {
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            settleDispute(state, id, ruling, by);
+            await save(state);
+            const message = ruling === 'dismiss'
+                ? `${by} dismissed ${id}: it is closed as no-change.`
+                : `${by} ruled that ${id} stands: fix it.`;
+            await host
+                .sendMessage(state.job.owner, `${prefix} ${message}`)
+                .catch((e) => debug(`telling the worker of the ruling on ${id} failed: ${e}`));
+        }),
+        /**
+         * An operator's acceptance of the head someone pushed to `stage`'s open PR as the one the job
+         * published, so publication may replace it. The stage is not admitted at that head.
+         */
+        adopt: (stage, by) => enqueue(`adopt ${stage}`, async () => {
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            const pr = state.job.prs[stage];
+            if (!pr)
+                throw new Error(`${stage} has no PR`);
+            const pull = await o.forge(state.job.plan.repository).pull(pr.number);
+            if (pull.merged)
+                throw new Error(`PR #${pr.number} merged; there is nothing to adopt`);
+            if (pull.head === pr.head)
+                throw new Error(`PR #${pr.number} is still at the published ${pr.head}`);
+            const at = new Date().toISOString();
+            const adopted = { stage, head: pull.head, replaced: pr.head, at, by };
+            state.job.adopted = [...(state.job.adopted ?? []), adopted];
+            pr.head = pull.head;
+            // The PR now carries unassessed code, so the stage, and those built on it, need a claim.
+            delete state.job.admitted[stage];
+            await save(state);
+            await host
+                .sendMessage(state.job.owner, `${prefix} ${by} adopted ${pull.head}, pushed to PR #${pr.number} outside the plugin, as the ${stage} PR's head. It is not admitted: claim ${stage} again.`)
+                .catch((e) => debug(`telling the worker of the adopted ${stage} head failed: ${e}`));
+            return pull.head;
+        }),
         /** Grants an operator's further assessments; false when there is no job. */
         grant: (amount, by) => enqueue(`grant ${amount}`, async () => {
             const state = await load();
             if (!state)
                 return false;
             state.job.grants.push({ amount, at: new Date().toISOString(), by });
+            await save(state);
+            return true;
+        }),
+        /**
+         * The size measurements an operator weighs before a size grant, which the worker never sees;
+         * undefined when there is no job.
+         */
+        async sizeSummary() {
+            const state = await loadQuietly();
+            if (!state)
+                return;
+            const { job } = state;
+            const granted = sizeGranted(job);
+            const limits = sizeLimits(job.sourceTokens, granted);
+            const latest = job.pressure;
+            const grants = job.sizeGrants.length;
+            return [
+                latest
+                    ? `The last claim (${latest.stage}) grew the port by ${latest.tokens} tokens: ${sizeBand(latest.tokens, job.sourceTokens, granted)}.`
+                    : 'No claim was measured yet.',
+                `The C has ${job.sourceTokens} tokens; ${granted} were granted in ${grants} grant${grants === 1 ? '' : 's'}.`,
+                `Limits: quiet up to ${limits.quiet}, large up to ${limits.large}, over up to ${limits.over}, far beyond.`,
+            ].join('\n');
+        },
+        /** What an operator may waive now, for one revision of a stage each; empty without a job. */
+        blockers: async () => {
+            const state = await loadQuietly();
+            return state ? blockers(state) : [];
+        },
+        /**
+         * Records an operator's waiver of `chosen`, each still a blocker, with one reason, and tells
+         * the worker to claim the revisions again. How each waiver applies depends on its kind.
+         */
+        waive: (chosen, reason, by) => enqueue(`waive ${chosen.map((b) => b.title).join('; ')}`, async () => {
+            chosen = [...new Map(chosen.map((b) => [blockerKey(b), b])).values()];
+            const state = await load();
+            if (!state)
+                throw new Error(`No ${profile.name} job`);
+            reason = reason.trim();
+            if (!reason)
+                throw new Error('A waiver needs the reason it is accepted');
+            const current = new Set(blockers(state).map(blockerKey));
+            const stale = chosen.filter((b) => !current.has(blockerKey(b)));
+            if (!chosen.length || stale.length)
+                throw new Error(`Only a current blocker can be waived${stale.length ? `, not: ${stale.map((b) => b.title).join('; ')}` : ''}`);
+            const { job } = state;
+            const at = new Date().toISOString();
+            for (const b of chosen) {
+                const { stage, candidate } = b;
+                const same = (r) => r?.stage === stage && r.candidate === candidate;
+                if (b.kind === 'floor') {
+                    job.floorWaivers.push({ stage, candidate, reason, at, by });
+                    // Another refusal recorded while the operator decided stays to be waived on its own.
+                    if (same(job.floorRefusal))
+                        delete job.floorRefusal;
+                }
+                else if (b.kind === 'bench') {
+                    const { command, problem } = b;
+                    job.benchWaivers.push({ stage, candidate, command, problem, reason, at, by });
+                }
+                else {
+                    job.gateWaivers.push({ stage, candidate, problem: b.problem, reason, at, by });
+                    const refusal = job.gateRefusal;
+                    refusal.problems = refusal.problems.filter((p) => p !== b.problem);
+                    if (!refusal.problems.length)
+                        delete job.gateRefusal;
+                }
+            }
+            await save(state);
+            await host
+                .sendMessage(job.owner, `${prefix} ${by} waived (${reason}):\n- ${chosen.map(toldWorker).join('\n- ')}\n\nClaim each revision again. Every other gate, check and review still runs; each waiver covers only its revision.`)
+                .catch((e) => debug(`telling the worker of the waiver failed: ${e}`));
+        }),
+        /** Grants an operator's further size allowance, in tokens; false when there is no job. */
+        grantSize: (tokens, by) => enqueue(`grant ${tokens} size tokens`, async () => {
+            const state = await load();
+            if (!state)
+                return false;
+            state.job.sizeGrants.push({ tokens, at: new Date().toISOString(), by });
             await save(state);
             return true;
         }),
@@ -16301,13 +21397,38 @@ ${describePlan(job.plan, profile)}`;
  * checks of commands and paths a plan names.
  */
 const ESTIMATES = /^(.+)[\\/](?:c|rust)[\\/]new[\\/]estimates\.json$/;
+/** Cargo target selection and filtersets, which can leave tests out without nextest skipping any. */
+const NARROWING = /(?:^|\s)(?:-E|--filterset|--filter-expr|--lib|--bins?|--tests?|--examples?|--bench(?:es)?|--all-targets)(?=[=\s'"]|$)/;
 /**
- * Fails a Miri run that ran nothing, such as `true # miri`, or had a test nextest marked slow:
- * CI's runners are slower and time it out.
+ * Requires a nextest summary. An empty suite must be the command's only nextest run, and needs
+ * its explicit opt-in, no
+ * [`NARROWING`] option, and no skipped tests: nextest counts tests that a name filter or `ignore`
+ * left out as skipped. Together these leave a zero meaning the package compiles no tests under
+ * Miri. Slow tests still fail: CI's runners are slower and time them out.
  */
-function judgeMiri(log) {
-    if (!Number(log.match(/Summary \[[^\]]*\] (\d+) tests? run/)?.[1]))
+function judgeMiri(log, command = '') {
+    const summaries = [...log.matchAll(/Summary \[[^\]]*\] (\d+) tests? run:([^\n]*)/g)];
+    if (!summaries.length)
         return 'ran no tests under Miri: nextest reported no summary of tests run';
+    const summary = summaries.find((s) => Number(s[1]) === 0);
+    if (summary) {
+        // The opt-in and options below are read from the whole command, so they only describe the
+        // empty run when it is the only one.
+        if (summaries.length > 1)
+            return (`ran 0 tests under Miri in one of ${summaries.length} nextest runs. Give an empty suite ` +
+                'its own check, with no other nextest run in its command.');
+        if (!/(?:^|\s)--no-tests(?:=|\s+)pass(?:\s|$)/.test(command))
+            return 'ran 0 tests under Miri without opting into an empty suite with `--no-tests=pass`';
+        const narrowing = command.match(NARROWING)?.[0].trim();
+        if (narrowing)
+            return (`ran 0 tests under Miri with \`${narrowing}\`, which can leave tests out unseen. An empty ` +
+                'suite must run every target of its packages, with only `-p` selecting them.');
+        const skipped = Number(summary[2].match(/(\d+) skipped/)?.[1] ?? 0);
+        if (skipped)
+            return (`ran 0 tests under Miri and skipped ${skipped}, so the command selected nothing rather ` +
+                'than the crate having no tests Miri can run. Drop the test filter, or exclude tests ' +
+                'that need foreign C with `cfg(not(miri))` instead of `ignore`.');
+    }
     const slow = new Set([...log.matchAll(/ SLOW \[[^\]]*\] \([^)]*\) (.+)$/gm)].map((m) => m[1].trim()));
     if (slow.size)
         return (`has tests nextest marked slow, which CI's slower runners time out: ${[...slow].join(', ')}. ` +
@@ -16343,46 +21464,71 @@ async function median(file, since) {
     const estimate = await readFile(file, 'utf8')
         .then((text) => JSON.parse(text).median.point_estimate)
         .catch(() => NaN);
-    return estimate > 0 ? estimate : NaN;
+    return Number.isFinite(estimate) && estimate > 0 ? estimate : NaN;
 }
 /**
  * Judges each Criterion group measured since `since` by the ratio of its `rust` and `c` medians,
  * which may exceed 1 by at most `slowdownPercent`. A group with neither side fresh is an earlier
- * run's, left in the shared target directory.
+ * run's, left in the shared target directory. Saves the medians and percentage time differences
+ * before another run can overwrite them, and reports each group's ratio as its measurement.
  */
 async function judgeBenchmarks(dirs, since, slowdownPercent) {
-    const ratios = [];
+    const measurements = [];
     const halves = [];
     for (const dir of dirs) {
         const files = await readdir(dir, { recursive: true }).catch(() => []);
-        const names = new Set(files.map((f) => f.match(ESTIMATES)?.[1]).filter((n) => n !== undefined));
+        const names = new Set(files.flatMap((f) => f.match(ESTIMATES)?.[1] ?? []));
         for (const name of names) {
             const [c, rust] = await Promise.all(['c', 'rust'].map((impl) => median(join(dir, name, impl, 'new', 'estimates.json'), since)));
             if (c !== undefined && rust !== undefined)
-                ratios.push({ name, ratio: rust / c });
+                measurements.push({ name, c, rust, ratio: rust / c });
             else if (c !== undefined || rust !== undefined)
                 halves.push(name);
         }
     }
     if (halves.length)
-        return `measured only one of \`c\` and \`rust\` for: ${halves.sort().join(', ')}`;
-    if (!ratios.length)
-        return `measured no Criterion group with \`c\` and \`rust\` functions in ${dirs.join(' or ')}`;
-    const unreadable = ratios.filter((r) => Number.isNaN(r.ratio)).map((r) => r.name);
+        return { problem: `measured only one of \`c\` and \`rust\` for: ${halves.sort().join(', ')}` };
+    if (!measurements.length)
+        return {
+            problem: `measured no Criterion group with \`c\` and \`rust\` functions in ${dirs.join(' or ')}`,
+        };
+    const unreadable = measurements.filter((r) => !Number.isFinite(r.ratio)).map((r) => r.name);
     if (unreadable.length)
-        return `left unreadable Criterion estimates for: ${unreadable.join(', ')}`;
+        return { problem: `left unreadable Criterion estimates for: ${unreadable.join(', ')}` };
     const limit = 1 + slowdownPercent / 100;
-    const slow = ratios.filter((r) => r.ratio > limit).map((r) => `${r.name} ${r.ratio.toFixed(2)}x`);
-    if (slow.length)
-        return `is slower than C beyond ${limit.toFixed(2)}x: ${slow.join(', ')}`;
+    const slow = measurements
+        .filter((r) => r.ratio > limit)
+        .map((r) => `${r.name} ${r.ratio.toFixed(2)}x`);
+    const rows = measurements
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map(({ name, c, rust, ratio }) => {
+        const delta = Number(((ratio - 1) * 100).toFixed(2));
+        const label = name.replace(/[\\|`*_<>\[\]]/g, '\\$&').replace(/[\r\n]/g, ' ');
+        return `| ${label} | ${c.toPrecision(6)} | ${rust.toPrecision(6)} | ${delta > 0 ? '+' : ''}${delta.toFixed(2)}% |`;
+    });
+    return {
+        measurements: Object.fromEntries(measurements.map((r) => [r.name, r.ratio])),
+        problem: slow.length
+            ? `is too slow compared with C: ${slow.join(', ')}. Profile the slow groups, optimize the Rust and claim again.`
+            : undefined,
+        report: `### Microbenchmark results
+
+Criterion median point estimates from this candidate's benchmark check. These are microbenchmarks, not end-to-end speedups.
+
+| Benchmark | C median (ns) | Rust median (ns) | Δ time vs C |
+| --- | ---: | ---: | ---: |
+${rows.join('\n')}
+
+Δ time = 100 × (Rust / C − 1); negative means Rust took less time.`,
+    };
 }
 /**
  * The judges of Miri, mutation and benchmark checks in the workspace at `workspace`, where Rust may
  * be at most `slowdownPercent` slower than C.
  */
 const cargoJudges = (workspace, slowdownPercent) => ({
-    miri: ({ log }) => judgeMiri(log),
-    mutants: ({ log }) => judgeMutants(log),
+    miri: ({ log, check }) => ({ problem: judgeMiri(log, check.command) }),
+    mutants: ({ log }) => ({ problem: judgeMutants(log) }),
     bench: async ({ check, root }) => judgeBenchmarks(await criterionDirs(root, workspace), check.started, slowdownPercent),
 });
 /** What is missing to run and judge the checks: Cargo subcommands, and Cargo's metadata. */
@@ -16398,10 +21544,7 @@ async function missingCargoTools(root, workspace) {
  * passed to Criterion. Benchmarks a run skips leave stale results the judge ignores.
  */
 function benchFilter(command) {
-    const args = command
-        .match(/cargo bench\b([^;&|]*)/)?.[1]
-        .trim()
-        .split(/\s+/) ?? [];
+    const args = (command.match(/cargo bench\b([^;&|]*)/)?.[1] ?? '').trim().split(/\s+/);
     const valued = ['-p', '--package', '--manifest-path', '--features', '-F', '--profile'];
     for (let i = 0; i < args.length; i++) {
         if (args[i] === '--' || args[i] === '--bench' || args[i].startsWith('--bench='))
@@ -16454,9 +21597,106 @@ function isTestCommand(runners, command) {
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+/** Line coverage of the C being ported, read from the lcov tracefile a test run wrote. */
+/** Ranges listed per file before the report elides the rest; the tracefile holds them all. */
+const MAX_RANGES = 30;
+/**
+ * Each source file of an lcov tracefile, as it names it, with its hits per line. A file in several
+ * records, one per test, adds up its hits.
+ */
+function parseLcov(text) {
+    const files = new Map();
+    let current;
+    for (const line of text.split('\n')) {
+        if (line.startsWith('SF:')) {
+            const path = line.slice(3).trim();
+            current = files.get(path) ?? new Map();
+            files.set(path, current);
+        }
+        else if (line.startsWith('DA:') && current) {
+            const [number, hits] = line.slice(3).split(',').map(Number);
+            current.set(number, (current.get(number) ?? 0) + hits);
+        }
+        else if (line.startsWith('end_of_record'))
+            current = undefined;
+    }
+    return files;
+}
+/** `[1, 2, 3, 7]` as `1-3, 7`. */
+function lineRanges(lines) {
+    const ranges = [];
+    for (let i = 0; i < lines.length;) {
+        let j = i;
+        while (j + 1 < lines.length && lines[j + 1] === lines[j] + 1)
+            j++;
+        ranges.push(i === j ? `${lines[i]}` : `${lines[i]}-${lines[j]}`);
+        i = j + 1;
+    }
+    return ranges;
+}
+/**
+ * Judges a test run that wrote the lcov tracefile `info`: it must have written it since `since`,
+ * and covered every one of `sources`. Reports each source's coverage and the lines left uncovered,
+ * which the port then reads as the behavior no test pins.
+ */
+async function judgeCoverage(info, sources, since, root) {
+    const written = await stat(info).catch(() => undefined);
+    if (!written || written.mtimeMs < since)
+        return { problem: `wrote no fresh coverage to ${relative(root, info)}` };
+    // Tracefiles name sources by absolute path, which may run through a symlink the root does not.
+    const top = await realpath(root);
+    const files = new Map();
+    for (const [path, hits] of parseLcov(await readFile(info, 'utf8'))) {
+        const real = await realpath(resolve(root, path)).catch(() => resolve(root, path));
+        const key = relative(top, real);
+        const merged = files.get(key) ?? new Map();
+        files.set(key, merged);
+        for (const [line, n] of hits)
+            merged.set(line, (merged.get(line) ?? 0) + n);
+    }
+    const missing = sources.filter((s) => !files.get(s)?.size);
+    if (missing.length)
+        return { problem: `has no coverage of ${missing.join(', ')}: is it compiled into the module?` };
+    const rows = sources.map((s) => {
+        const lines = [...files.get(s)].sort(([a], [b]) => a - b);
+        const uncovered = lines.filter(([, n]) => n === 0).map(([line]) => line);
+        const covered = lines.length - uncovered.length;
+        const ranges = lineRanges(uncovered);
+        const listed = ranges.slice(0, MAX_RANGES).join(', ');
+        const more = ranges.length > MAX_RANGES ? ` and ${ranges.length - MAX_RANGES} more` : '';
+        return `| \`${s}\` | ${covered}/${lines.length} | ${((100 * covered) / lines.length).toFixed(1)}% | ${listed || 'none'}${more} |`;
+    });
+    return {
+        report: `### Flow test coverage
+
+Lines of the C being ported that the Python flow tests reach, from this candidate's coverage run.
+
+| File | Lines covered | Coverage | Uncovered lines |
+| --- | ---: | ---: | --- |
+${rows.join('\n')}`,
+    };
+}
+
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
 const TEST_GATE = '#[cfg(test)]';
 // Strings, char literals and comments are skipped whole, so a gate or brace in them does not count.
 const LITERAL = /b?r(#*)"[\s\S]*?"\1|"(\\.|[^"\\])*"|'(\\.|[^'\\])'|\/\/[^\n]*|\/\*[\s\S]*?\*\//y;
+function* code(text, start = 0) {
+    for (let i = start; i < text.length; i++) {
+        LITERAL.lastIndex = i;
+        if (LITERAL.test(text))
+            i = LITERAL.lastIndex - 1;
+        else
+            yield i;
+    }
+}
 /**
  * The code outside `#[cfg(test)]` items. Each gated item ends at its first top-level `;` or at the
  * `}` closing its first `{`; production code may follow it.
@@ -16464,101 +21704,124 @@ const LITERAL = /b?r(#*)"[\s\S]*?"\1|"(\\.|[^"\\])*"|'(\\.|[^'\\])'|\/\/[^\n]*|\
 function withoutTests(text) {
     let kept = '';
     let from = 0;
-    let gate = -1;
+    let gated = false;
     let depth = 0;
-    for (let i = 0; i < text.length; i++) {
-        LITERAL.lastIndex = i;
-        if (LITERAL.test(text)) {
-            i = LITERAL.lastIndex - 1;
-            continue;
-        }
-        if (gate < 0) {
+    for (const i of code(text)) {
+        if (!gated) {
             if (!text.startsWith(TEST_GATE, i))
                 continue;
             kept += text.slice(from, i);
-            gate = i;
-            depth = 0;
-            i += TEST_GATE.length - 1;
+            gated = true;
         }
         else if (text[i] === '{')
             depth++;
         else if ((text[i] === '}' && --depth === 0) || (text[i] === ';' && depth === 0)) {
-            gate = -1;
+            gated = false;
             from = i + 1;
         }
     }
-    return gate < 0 ? kept + text.slice(from) : kept;
+    return gated ? kept : kept + text.slice(from);
 }
 /**
  * The text inside the block each match of `header`, a global pattern ending at its `{`, opens.
  * Literals and comments are skipped, so their braces do not count.
  */
 function blockBodies(text, header) {
-    const found = [];
-    for (const m of text.matchAll(header)) {
+    return [...text.matchAll(header)].flatMap((m) => {
         const start = m.index + m[0].length;
         let depth = 1;
-        for (let i = start; i < text.length; i++) {
-            LITERAL.lastIndex = i;
-            if (LITERAL.test(text)) {
-                i = LITERAL.lastIndex - 1;
-                continue;
-            }
+        for (const i of code(text, start))
             if (text[i] === '{')
                 depth++;
-            else if (text[i] === '}' && --depth === 0) {
-                found.push(text.slice(start, i));
-                break;
-            }
-        }
-    }
-    return found;
+            else if (text[i] === '}' && --depth === 0)
+                return [text.slice(start, i)];
+        return [];
+    });
 }
+/** The text with its strings, char literals and comments blanked, so names in them do not count. */
+const withoutLiterals = (text) => text.replace(new RegExp(LITERAL.source, 'g'), ' ');
 const countMatches = (text, pattern) => text.match(pattern)?.length ?? 0;
 /**
  * Whether a test is named for the artifact it belongs to rather than the behavior it asserts,
  * judged by whole words, so `testGeoFilterABI` counts and `capabilities` does not.
  */
 function namedForArtifact(name) {
-    const words = name
+    return name
         .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
         .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
         .toLowerCase()
-        .split('_');
-    return words.some((w) => ['contract', 'boundary', 'abi', 'compat'].includes(w));
+        .split('_')
+        .some((w) => ['contract', 'boundary', 'abi', 'compat'].includes(w));
 }
 /** Tests named for an artifact: Rust test functions, Python flow tests and C++ tests. */
 function artifactNamedTests(text) {
-    const names = [
-        ...text.matchAll(/#\[(\w+::)*(test|rstest)\b[^\]]*\]\s*(#\[[^\]]*\]\s*)*(async\s+)?fn\s+(\w+)/g),
-    ].map((m) => m[5]);
-    for (const m of text.matchAll(/\bdef\s+(test\w*)\s*\(/g))
-        names.push(m[1]);
-    for (const m of text.matchAll(/\bTEST(_F)?\s*\(\s*\w+\s*,\s*(\w+)\s*\)/g))
-        names.push(m[2]);
-    return names.filter(namedForArtifact).length;
+    return [
+        /#\[(\w+::)*(test|rstest)\b[^\]]*\]\s*(#\[[^\]]*\]\s*)*(async\s+)?fn\s+(\w+)/g,
+        /\bdef\s+(test\w*)\s*\(/g,
+        /\bTEST(_F)?\s*\(\s*\w+\s*,\s*(\w+)\s*\)/g,
+    ]
+        .flatMap((pattern) => [...text.matchAll(pattern)].map((m) => m.at(-1)))
+        .filter(namedForArtifact).length;
 }
 /** `debug_assert!`s outside the named assertion helpers that are meant to wrap them. */
 function bareAsserts(text) {
     let helper = false;
-    let count = 0;
-    for (const line of text.split('\n')) {
+    return text.split('\n').filter((line) => {
         const fn = line.match(/\bfn\s+(\w+)/)?.[1];
         if (fn)
             helper = /^(debug_)?assert_/.test(fn);
-        if (/\bdebug_assert(_eq|_ne)?!\s*\(/.test(line) && !helper)
-            count++;
-    }
-    return count;
+        return /\bdebug_assert(_eq|_ne)?!\s*\(/.test(line) && !helper;
+    }).length;
 }
 /** `# Safety` sections whose pre-conditions are not a numbered list. */
 function unnumberedSafetySections(text) {
     const sections = text.split(/^\s*\/\/\/\s*# Safety\s*$/m).slice(1);
     return sections.filter((rest) => {
         const docs = rest.split('\n').filter(Boolean);
-        const body = docs.slice(0, docs.findIndex((l) => !l.trim().startsWith('///')));
-        return !body.some((l) => /^\s*\/\/\/\s*\d+\./.test(l));
+        const end = docs.findIndex((l) => !l.trim().startsWith('///'));
+        return !docs.slice(0, end).some((l) => /^\s*\/\/\/\s*\d+\./.test(l));
     }).length;
+}
+/** A line of code that switches code off, or changes it, under Miri: `cfg` or `cfg_attr` on `miri`. */
+function excludesUnderMiri(line) {
+    const code = line.replace(/\/\/.*$/, '');
+    return /\bcfg(_attr)?!?\s*\(/.test(code) && /\bmiri\b/.test(code);
+}
+/**
+ * Miri exclusions with no comment naming Miri beside them, or directly above them past the
+ * attributes in between: nothing says why Miri cannot check that code.
+ */
+function unexplainedMiriExclusions(text) {
+    const lines = text.split('\n');
+    return lines.filter((line, i) => {
+        if (!excludesUnderMiri(line) || /\/\/.*\bmiri\b/i.test(line))
+            return false;
+        let j = i - 1;
+        while (j >= 0 && /^\s*#!?\[/.test(lines[j]))
+            j--;
+        for (; j >= 0 && /^\s*\/\//.test(lines[j]); j--)
+            if (/\bmiri\b/i.test(lines[j]))
+                return false;
+        return true;
+    }).length;
+}
+/**
+ * The Miri exclusions a change adds to `layout`'s Rust, for reviewers to judge: Miri checks
+ * none of the code they switch off.
+ */
+function miriExclusionNote(layout, files) {
+    const added = files
+        .filter((f) => f.path.startsWith(layout.workspace) && f.path.endsWith('.rs'))
+        .flatMap((f) => f.added.filter(excludesUnderMiri).map((l) => `- \`${f.path}\`: \`${l.trim()}\``));
+    if (!added.length)
+        return;
+    return `## Miri exclusions this stage adds
+
+Miri checks none of the code each one switches off. Check that the comment beside it says why
+Miri cannot run that code and that the reason holds: one that only saves time, where smaller
+inputs under \`cfg(miri)\` would do, or that hides undefined behavior, is a finding.
+
+${added.join('\n')}`;
 }
 /** The house rules of any Rust a port adds, as far as a pattern catches them. */
 function rustHouseRules(layout) {
@@ -16597,6 +21860,12 @@ function rustHouseRules(layout) {
             message: 'adds C ABI items to a pure crate; they belong in its FFI crate',
         },
         {
+            // Tests included: an excluded test is code Miri never checks.
+            applies: rust,
+            count: unexplainedMiriExclusions,
+            message: 'adds a Miri exclusion without a comment beside or above it saying why Miri cannot run that code',
+        },
+        {
             // Declarations only: tests may still define stubs for C symbols they do not exercise.
             applies: (path) => layout.isPure(path) && layout.isTest(path),
             count: (text) => countMatches(text, /\bextern\s+"C"\s*\{/g),
@@ -16615,54 +21884,173 @@ function rustHouseRules(layout) {
  */
 /** What a port of a C module to Rust adds: plan fields, the swap's completeness, its reviewers. */
 const SOURCES = /\.(c|h|cpp|cc|hpp|rs)$/;
+const C_TESTS = /\.(c|cpp|cc)$/;
+/** What a port's FFI crate may do; anything else is behavior, which belongs in the pure crate. */
+const FFI_DUTIES = 'convert between C and Rust types, errors and status codes included, check pointers, read ' +
+    'globals and configuration to pass them as arguments, own and free resources, hold a ' +
+    'pure-crate value between callbacks, and write outputs';
+/** A crate's root, before the first `src`, `tests` or `benches` directory Cargo looks for. */
+const CRATE_ROOT = /^(.*?\/)(?:src|tests|benches)\//;
 /**
- * Functions a C header declares: a name with a return type before it, either type words or a
- * macro call on the same line such as `arrayof(char**)`. Column-zero macro calls such as
- * `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs and static functions are skipped.
+ * The root directories of the pure crate the `rust` stage writes: the crates of the pure contract
+ * tests cited at it within its paths, however finely those paths divide the crate. Benchers and
+ * other crates it changes are not that crate.
  */
-function headerFunctions(header) {
+function pureCrateDirs(plan, rust, layout) {
+    const paths = plan.stages[rust]?.paths ?? [];
+    const roots = (plan.contract ?? [])
+        .flatMap((c) => c?.tests ?? [])
+        .filter((t) => t?.stage === rust && layout.isPure(t.path ?? '') && !filesOutside([t.path], paths).length)
+        // A test outside Cargo's layout stands for the directory holding it.
+        .map((t) => CRATE_ROOT.exec(t.path)?.[1] ?? t.path.replace(/[^/]*$/, ''));
+    return [...new Set(roots)];
+}
+/**
+ * The prototypes in C code: a name with a return type before it, either type words or a macro
+ * call on the same line such as `arrayof(char**)`, and the code from its opening parenthesis.
+ * Column-zero macro calls such as `KHASH_MAP_INIT_INT64(...)` have none, and comments, typedefs
+ * and static functions are skipped.
+ */
+function prototypes(text) {
     // Comments become blank space, keeping lines, so prose in them never reads as a prototype.
     // `extern` is dropped, so a variable typed by a macro call, `extern arrayof(int*) x;`, does
     // not read as a function named for its macro.
-    const code = header
+    const code = text
         .replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, ' '))
         .replace(/\/\/[^\n]*/g, '')
         .replace(/^extern\s+/gm, '');
     const pattern = /^(?!typedef\b|static\b|#|\/\/|\/?\*|\s)(?:\w+\([^()]*\)(?:[ \t]*|[ \t]*\n[ \t]+)|(?:[\w*]+[\s*]+)+)(\w+)\s*\(/gm;
-    return [...code.matchAll(pattern)].map((m) => m[1]);
+    return [...code.matchAll(pattern)].map((m) => ({
+        name: m[1],
+        rest: code.slice(m.index + m[0].length - 1),
+    }));
+}
+/** Functions a C header declares. */
+const headerFunctions = (header) => prototypes(header).map((p) => p.name);
+/**
+ * Functions a C source defines with external linkage: prototypes whose parameter list a body
+ * follows. A forward declaration of a function defined elsewhere is not one of them.
+ */
+function sourceFunctions(source) {
+    const defined = ({ rest }) => {
+        let depth = 0;
+        for (const [i, c] of [...rest].entries()) {
+            depth += c === '(' ? 1 : c === ')' ? -1 : 0;
+            if (!depth)
+                return /^\s*\{/.test(rest.slice(i + 1));
+        }
+        return false;
+    };
+    return [
+        ...new Set(prototypes(source)
+            .filter(defined)
+            .map((p) => p.name)),
+    ];
 }
 /**
- * What a port's plan gets wrong: a module without sources and headers, symbols missing or
- * invented against the headers on the base branch, tests named for their artifact, filtered
- * benchmarks, missing Cargo tools, and paths spanning several crates.
+ * Tests a C or C++ file defines: gtest's `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST` and
+ * `TYPED_TEST_P` as `Suite.name`, and a C test by the function its `TESTFUNC` or minunit's
+ * `MU_RUN_TEST` registers. Mentions of a name in comments or other tests are not definitions.
+ */
+function cTests(text) {
+    const gtest = /^\s*(?:TYPED_TEST(?:_P)?|TEST(?:_[FP])?)\(\s*(\w+)\s*,\s*(\w+)\s*\)/gm;
+    const ctest = /^\s*(?:TESTFUNC|MU_RUN_TEST)\(\s*(\w+)\s*\)/gm;
+    return [
+        ...[...text.matchAll(gtest)].map((m) => `${m[1]}.${m[2]}`),
+        ...[...text.matchAll(ctest)].map((m) => m[1]),
+    ];
+}
+/**
+ * What a port's plan gets wrong: a module without sources, symbols missing or invented against
+ * its headers on the base branch, or its sources when it has no headers of its own, replaced
+ * tests the base branch lacks, outside the swap's paths or covered by no cited test, contract
+ * behavior the pure crate does not implement by the Rust stage, tests named for their artifact,
+ * filtered benchmarks, missing Cargo tools, and paths spanning several crates.
  */
 async function checkPortPlan(plan, stages, o) {
     const errors = [];
-    if (!plan.module?.some((p) => p?.endsWith?.('.c')) || !plan.module.some((p) => p.endsWith('.h')))
-        errors.push('module needs the C files being ported: sources and headers');
+    const nonblank = (v) => typeof v === 'string' && v.trim();
+    // A module whose functions a shared header declares lists only its sources: the swap deletes
+    // the module, and the shared header stays.
+    if (!Array.isArray(plan.module) ||
+        !plan.module.every(nonblank) ||
+        !plan.module.some((p) => p.endsWith('.c')))
+        errors.push('module needs the C files being ported: its sources and any headers of its own');
     if (!plan.symbols?.length)
-        errors.push('symbols needs every function the headers declare');
+        errors.push('symbols needs every function the module declares');
     for (const [i, s] of (plan.symbols ?? []).entries())
-        if (![s?.c, s?.rust].every((v) => typeof v === 'string' && v.trim()))
-            errors.push(`symbols[${i}] needs c and rust`);
-    for (const t of citedTests(plan, stages.at(-1).name))
-        if (namedForArtifact(t.name))
-            errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
+        if (!nonblank(s?.c) ||
+            !nonblank(s?.rust ?? s?.retired) ||
+            (s?.rust !== undefined && s?.retired !== undefined))
+            errors.push(`symbols[${i}] needs c and exactly one of rust or a retired reason`);
+    const swap = stages.at(-1).name;
+    const cited = citedTests(plan, swap);
+    if (!Array.isArray(plan.replacedTests))
+        errors.push('replacedTests is required, even if empty');
+    for (const [i, r] of (plan.replacedTests ?? []).entries()) {
+        if (!nonblank(r?.path) ||
+            !nonblank(r?.name) ||
+            !cited.some((t) => t.path === r?.by?.path && t.name === r?.by?.name))
+            errors.push(`replacedTests[${i}] needs path, name and by, a test the contract or divergences cite`);
+        else if (filesOutside([r.path], plan.stages[swap]?.paths ?? []).length)
+            errors.push(`replacedTests[${i}]: ${swap} may not change ${r.path}; add it to its paths`);
+    }
+    // The stage before the swap writes the Rust; the swap only exports it. A behavior is therefore
+    // implemented, and tested, in the pure crate that stage writes, unless only the C ABI can
+    // observe it. Items an amendment leaves unchanged were admitted under the rules of their time,
+    // unless it moves the crate the Rust stage writes, which their tests may no longer be in.
+    const rust = stages.at(-2)?.name;
+    const rustPaths = (rust && plan.stages[rust]?.paths) || [];
+    const sameCrate = rust !== undefined && isDeepStrictEqual(o.recorded?.stages?.[rust]?.paths, rustPaths);
+    for (const [i, c] of (plan.contract ?? []).entries()) {
+        if (!rust || (sameCrate && o.recorded?.contract?.some((r) => isDeepStrictEqual(r, c))))
+            continue;
+        if (c?.boundary !== undefined) {
+            if (!nonblank(c.boundary))
+                errors.push(`contract[${i}] boundary needs the reason only the C ABI can observe it`);
+            continue;
+        }
+        const inPureCrate = (t) => t?.stage === rust &&
+            o.layout.isPure(t.path ?? '') &&
+            !filesOutside([t.path], rustPaths).length;
+        if (!c?.tests?.some(inPureCrate))
+            errors.push(`contract[${i}] needs a test cited at ${rust} in the pure crate it writes: the pure ` +
+                `crate implements every behavior and the FFI crate may only ${FFI_DUTIES}; set ` +
+                'boundary, with the reason, only when the C ABI alone can observe it');
+    }
+    // The swap only exports the pure crate, so it may change that crate's tests and benches and
+    // nothing else of it. A plan already recorded so keeps its swap paths until it amends them.
+    const swapPaths = plan.stages[swap]?.paths ?? [];
+    const keptSwap = sameCrate && isDeepStrictEqual(o.recorded?.stages?.[swap]?.paths, swapPaths);
+    if (rust && !keptSwap) {
+        const crates = pureCrateDirs(plan, rust, o.layout);
+        for (const path of swapPaths) {
+            const dir = path.replace(/\/*$/, '/');
+            const crate = crates.find((c) => c.startsWith(dir) || (dir.startsWith(c) && !o.layout.isTest(dir)));
+            if (crate)
+                errors.push(`${swap} paths include ${path}, in the pure crate ${crate} that ${rust} writes: ` +
+                    `the ${swap} may change only its tests and benches; change the rest in ${rust}`);
+        }
+    }
+    for (const t of cited.filter((t) => namedForArtifact(t.name)))
+        errors.push(`${t.path}::${t.name} is named for its artifact; name it for the behavior it asserts`);
     for (const { name } of stages) {
-        const filter = benchFilter(plan.stages[name].checks.find((c) => c.kind === 'bench')?.command ?? '');
+        const filter = benchFilter(plan.stages[name].checks.flat().find((c) => c.kind === 'bench')?.command ?? '');
         if (filter)
             errors.push(`${name} bench check filters the benchmarks (${filter}); run them all`);
     }
     if (errors.length)
         return errors;
     errors.push(...(await missingCargoTools(o.root, o.workspace)));
+    // Without headers of its own, the module's functions are those its sources define externally.
     const declared = new Set();
-    for (const path of plan.module.filter((p) => p.endsWith('.h'))) {
-        const header = await o.vcs.readFileAt(o.base, path);
-        if (header === undefined)
+    const headers = plan.module.filter((p) => p.endsWith('.h'));
+    for (const path of headers.length ? headers : plan.module.filter((p) => p.endsWith('.c'))) {
+        const text = await o.vcs.readFileAt(o.base, path);
+        if (text === undefined)
             errors.push(`${path} is not on ${plan.baseBranch}`);
         else
-            for (const name of headerFunctions(header))
+            for (const name of (headers.length ? headerFunctions : sourceFunctions)(text))
                 declared.add(name);
     }
     const mapped = new Set(plan.symbols.map((s) => s.c));
@@ -16672,6 +22060,11 @@ async function checkPortPlan(plan, stages, o) {
         errors.push(`symbols leaves out ${unmapped.join(', ')}`);
     if (unknown.length)
         errors.push(`symbols names undeclared ${unknown.join(', ')}`);
+    for (const r of plan.replacedTests) {
+        const text = await o.vcs.readFileAt(o.base, r.path);
+        if (text === undefined || !cTests(text).includes(r.name))
+            errors.push(`replacedTests names ${r.path}::${r.name}, which ${plan.baseBranch} lacks`);
+    }
     const files = await o.vcs.listFiles(o.base);
     for (const { name } of stages)
         errors.push(...multiCratePaths(plan.stages[name].paths, files));
@@ -16682,10 +22075,16 @@ const describePortPlan = (plan, swap) => `### What replaces each C function
 
 The C being ported, ${plan.module.map((p) => `\`${p}\``).join(', ')}, is in the working tree until \`${swap}\` deletes it.
 
-${plan.symbols.map((s) => `- \`${s.c}\`: \`${s.rust}\``).join('\n')}`;
+${plan.symbols.map((s) => `- \`${s.c}\`: ${s.retired !== undefined ? `retired — ${s.retired}` : `\`${s.rust}\``}`).join('\n')}
+
+### C tests the swap replaces
+
+${(plan.replacedTests ?? []).map((r) => `- \`${r.path}::${r.name}\`: by \`${r.by.path}::${r.by.name}\``).join('\n') || 'None.'}`;
 /**
- * What the swap leaves undone: a Rust replacement or generated export missing, a module file
- * left, an export no production code calls, or Rust outside the FFI crate without a mutants check.
+ * What the swap leaves undone: a Rust replacement or generated export missing, a module file or
+ * replaced test left, a C test deleted that the plan does not replace, an export no production
+ * code calls, production code of the pure crate the stage before it writes, or other Rust outside
+ * the FFI crate without a mutants check.
  * A C definition left elsewhere fails to link against the Rust export of its name. The candidate
  * is the clean checkout at `root`.
  */
@@ -16693,65 +22092,123 @@ async function checkSwap(layout, o) {
     const problems = [];
     const tracked = await o.vcs.listFiles(o.candidate);
     const read = fileReader(o.root);
-    // Exports are not mutation candidates, but other Rust the swap adds is.
-    const pure = o.files.map((f) => f.path).filter((f) => layout.isPure(f) && !layout.isTest(f));
-    if (pure.length && !o.plan.stages[o.stage].checks.some((c) => c.kind === 'mutants'))
+    // The stage before the swap writes the pure crate, which reviewers of that PR expect to read in
+    // full; the swap only exports it, so it may change the crate's tests and benches alone.
+    const crates = pureCrateDirs(o.plan, o.rust, layout);
+    const changed = o.files.map((f) => f.path).filter((f) => !layout.isTest(f));
+    const misplaced = changed.filter((f) => crates.some((c) => f.startsWith(c)));
+    if (misplaced.length)
+        problems.push(`${o.stage} changes the pure crate ${o.rust} writes (${misplaced.join(', ')}): move these ` +
+            `changes into the ${o.rust} commit, claim ${o.rust} again, then rebase ${o.stage} onto it`);
+    // Exports are not mutation candidates, but other Rust the swap adds is. Deleted lines, imports
+    // and linkage, such as a removed build script or an `extern crate`, give it nothing to mutate.
+    const pure = o.files
+        .filter((f) => changed.includes(f.path) && layout.isPure(f.path) && addsCode(f.added))
+        .map((f) => f.path)
+        .filter((f) => !misplaced.includes(f));
+    if (pure.length && !o.plan.stages[o.stage].checks.flat().some((c) => c.kind === 'mutants'))
         problems.push(`${o.stage} changes Rust outside its FFI crate (${pure.join(', ')}): add a mutants check`);
     const headers = tracked.filter((f) => f.startsWith(layout.headers));
+    // A retired function counts as exported only where declared, not where a comment names it.
+    const declared = new Set();
+    for (const f of headers)
+        for (const name of headerFunctions(await read(f)))
+            declared.add(name);
     for (const s of o.plan.symbols) {
+        if (s.retired !== undefined) {
+            if (declared.has(s.c))
+                problems.push(`retired function ${s.c} is still exported in a generated header`);
+            continue;
+        }
         if (!(await definesRust(layout, tracked, read, s.rust)))
             problems.push(`${s.rust}, which replaces ${s.c}, is not defined`);
-        if (!(await anyFileMatches(headers, read, wholeWord(s.c))))
+        // A replacement may be kept as a static inline shim or a macro, which declare no function.
+        if (!(await filesMatching(headers, read, wholeWord(s.c))).length)
             problems.push(`no generated header exports ${s.c}`);
     }
     for (const path of o.plan.module)
         if (tracked.includes(path))
             problems.push(`${path} still exists; the swap deletes the module, headers included`);
+    // A plan made before replacedTests existed replaces none.
+    const replaced = o.plan.replacedTests ?? [];
+    for (const r of replaced)
+        if (tracked.includes(r.path) && cTests(await read(r.path)).includes(r.name))
+            problems.push(`${r.path}::${r.name} is still defined; the swap deletes it for ${r.by.path}::${r.by.name}`);
+    for (const t of deletedCTests(layout, o.files))
+        if (!replaced.some((r) => r.path === t.path && r.name === t.name))
+            problems.push(`${t.path}::${t.name} is deleted, but replacedTests does not name the test replacing it`);
     for (const name of await orphanedExports(layout, o.files, tracked, read))
         problems.push(`${name} is exported, but no production code calls it: delete it, and point any test ` +
             'that calls it at the Rust API');
     return problems;
 }
+/**
+ * Whether added Rust lines hold anything but comments, attributes, `use`, `extern crate` and
+ * `mod` declarations: code cargo mutants could mutate. A macro call counts, since it may expand
+ * to code.
+ */
+function addsCode(added) {
+    const rest = added
+        .join('\n')
+        .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')
+        .replace(/#!?\[[^\]]*\]/g, '')
+        .replace(/\b(pub(\([^)]*\))?\s+)?(use|extern\s+crate)\b[^;]*;|\bmod\s+\w+\s*;/g, '');
+    return /\S/.test(rest);
+}
+/**
+ * The C and C++ tests a diff deletes: definitions it removes and does not add back, as a
+ * rewritten one would be. Only the swap may delete them, each listed in `replacedTests`.
+ */
+function deletedCTests(layout, files) {
+    return files
+        .filter((f) => layout.isTest(f.path) && C_TESTS.test(f.path))
+        .flatMap((f) => {
+        const added = new Set(cTests(f.added.join('\n')));
+        return cTests(f.removed.join('\n'))
+            .filter((name) => !added.has(name))
+            .map((name) => ({ path: f.path, name }));
+    });
+}
 /** Reads files of the checkout at `root` once each. */
 function fileReader(root) {
     const texts = new Map();
+    const load = (path) => readFile(join(root, path), 'utf8').catch(() => '');
     return (path) => {
         if (!texts.has(path))
-            texts.set(path, readFile(join(root, path), 'utf8').catch(() => ''));
+            texts.set(path, load(path));
         return texts.get(path);
     };
 }
 const wholeWord = (pattern) => new RegExp(`(?<!\\w)(?:${pattern})(?!\\w)`);
-async function anyFileMatches(paths, read, pattern) {
+async function filesMatching(paths, read, pattern) {
+    const hits = [];
     for (const path of paths)
         if (pattern.test(await read(path)))
-            return true;
-    return false;
+            hits.push(path);
+    return hits;
 }
 /**
  * Whether the crate a Rust path starts with defines each item after it, so `geo::RadiusFilter::new`
  * needs `fn new` in a file of the `geo` crate that implements `RadiusFilter`, not any `fn new`.
+ * A bare name is the C symbol it replaces, which production Rust of the workspace exports.
  */
 async function definesRust(layout, tracked, read, path) {
     const [crate, ...items] = path.split('::');
-    const named = new RegExp(`^name = "${crate}"`, 'm');
-    let manifest;
-    for (const f of tracked)
-        if (f.startsWith(layout.workspace) && f.endsWith('Cargo.toml') && named.test(await read(f))) {
-            manifest = f;
-            break;
-        }
-    if (!manifest || !items.length)
+    if (!items.length) {
+        const exported = new RegExp(`#\\[(unsafe\\()?no_mangle\\)?\\][^{;]*?\\bfn\\s+${crate}\\b`);
+        for (const f of tracked)
+            if (f.startsWith(layout.workspace) && f.endsWith('.rs') && !layout.isTest(f))
+                if (exported.test(withoutTests(await read(f))))
+                    return true;
+        return false;
+    }
+    const manifests = tracked.filter((f) => f.startsWith(layout.workspace) && f.endsWith('Cargo.toml'));
+    const [manifest] = await filesMatching(manifests, read, new RegExp(`^name = "${crate}"`, 'm'));
+    if (!manifest)
         return false;
     const dir = manifest.replace(/Cargo\.toml$/, '');
     const inCrate = tracked.filter((f) => f.startsWith(dir));
-    const files = async (pattern) => {
-        const hits = [];
-        for (const f of inCrate)
-            if (wholeWord(pattern).test(await read(f)))
-                hits.push(f);
-        return hits;
-    };
+    const files = (pattern) => filesMatching(inCrate, read, wholeWord(pattern));
     for (const item of items.slice(0, -1))
         if (!(await files(`(struct|enum|trait|type|mod) ${item}`)).length)
             return false;
@@ -16783,14 +22240,14 @@ async function orphanedExports(layout, files, tracked, read) {
     const exported = new Set();
     for (const path of tracked.filter((f) => f.endsWith('.rs'))) {
         const lines = (await read(path)).split('\n');
-        for (const [i, line] of lines.entries())
-            if (line.includes('#[unsafe(no_mangle)]'))
-                for (const m of lines
-                    .slice(i, i + 5)
-                    .join('\n')
-                    .matchAll(/\bfn\s+(\w+)/g))
-                    if (touched.has(m[1]))
-                        exported.add(m[1]);
+        for (const [i, line] of lines.entries()) {
+            if (!line.includes('#[unsafe(no_mangle)]'))
+                continue;
+            const window = lines.slice(i, i + 5).join('\n');
+            for (const [, fn] of window.matchAll(/\bfn\s+(\w+)/g))
+                if (touched.has(fn))
+                    exported.add(fn);
+        }
     }
     const callers = tracked.filter((f) => SOURCES.test(f) && !f.startsWith(layout.headers) && !layout.isTest(f));
     const result = [];
@@ -16798,15 +22255,10 @@ async function orphanedExports(layout, files, tracked, read) {
         const named = wholeWord(name);
         const call = (line) => named.test(line) && !/^(\/\/|\/?\*)/.test(line.trim()) && !/\bfn\s/.test(line);
         let used = false;
-        for (const path of callers) {
+        for (const path of await filesMatching(callers, read, named)) {
             const text = await read(path);
-            if (!named.test(text))
-                continue;
             // A Rust file's own `#[cfg(test)]` items are tests too.
-            if ((path.endsWith('.rs') ? withoutTests(text) : text).split('\n').some(call)) {
-                used = true;
-                break;
-            }
+            used ||= (path.endsWith('.rs') ? withoutTests(text) : text).split('\n').some(call);
         }
         if (!used)
             result.push(name);
@@ -16814,12 +22266,16 @@ async function orphanedExports(layout, files, tracked, read) {
     return result;
 }
 /**
- * The reviewers of a C-to-Rust port: correctness against the plan, and idiomatic Rust checked
- * against `guides` rule by rule, citing `ruleFiles`.
+ * The reviewers of the `stages` that write Rust: correctness against the plan, and idiomatic Rust
+ * checked against `guides` rule by rule, citing `ruleFiles`. Before any stage is built, each
+ * challenges the plan's ownership boundaries, which a stage review against the plan would
+ * otherwise take as given.
  */
-const portReviewers = (guides, ruleFiles) => [
+const portReviewers = (guides, ruleFiles, stages) => [
     {
         name: 'Correctness',
+        stages,
+        fresh: [stages.at(-1)],
         instructions: `Review correctness against the plan: its contract, its divergences from C, what
 replaces each C function, the stage's deliverable and the recorded interfaces. C behavior the
 contract does not list may change, provided the plan lists the divergence.
@@ -16837,9 +22293,17 @@ At the FFI boundary, check every pointer for three things separately, because on
 another: initialization (writable memory may be uninitialized, so write through the raw pointer
 instead of making a reference to it), aliasing (no reference may overlap another live one or
 outlive what it points to), and ownership (who frees it, with which allocator, exactly once).`,
+        plan: `Challenge who owns what across the C boundary:
+- Every foreign resource the Rust holds, such as a C allocation or a handle a C library creates
+  and deletes: which Rust type owns it, so that its Drop releases it exactly once on every path,
+  a panic unwinding through the caller included. Creating and deleting it by hand at call sites,
+  or leaving its owner to a later stage while earlier code already holds it, is a finding.
+- Every API that takes or returns C strings or buffers: it exposes the logical length, terminator
+  excluded, so no caller subtracts one. A slice or length that includes the NUL is a finding.`,
     },
     {
         name: 'Idiomatic Rust',
+        stages,
         instructions: `Review only the Rust: idiomatic, small, readable code, documentation and tests.
 Make two passes. First bugs and bloat, which matter most: look hardest for code the stage does
 not need, and give each such finding a deletion patch. Then design and house style: go through
@@ -16847,7 +22311,25 @@ ${guides}, checking the diff against each rule rather than waiting for one to st
 line of the rule a finding breaks, in ${ruleFiles}. Matters of taste cite no rule.
 A property test must state an invariant the implementation does not spell out, such as a round
 trip, an ordering, or agreement with a simpler model. One that restates the implementation's
-expression proves nothing: give it a deletion patch.`,
+expression proves nothing: give it a deletion patch.
+The FFI crate may only ${FFI_DUTIES}. Any other branch, loop or computed value there is behavior
+in the wrong crate: name the pure-crate function it belongs in. FFI tests that assert such
+behavior through the C callbacks move with it.`,
+        plan: `Challenge where the code will live:
+- Benchmarks, tests and production use one reusable, safe implementation. A benchmark or test
+  that sets up the C or a foreign resource by hand, with its own unsafe calls, duplicates what
+  production needs and leaves the production path untested: a finding.
+- Behavior lives in the pure crate. For each contract item, name the pure-crate function that
+  implements it. The FFI crate may only ${FFI_DUTIES}. A plan that gives the FFI crate a decision
+  on options, thresholds or data, other state such as counters or cursors, or calls into another
+  crate's logic, is a finding, even when \`structure\` or \`interfaces\` assigns it there. So is a
+  \`boundary\` contract item whose behavior a pure-crate test could observe.
+- Creating, calling and releasing C lives in one safe wrapper at the C boundary. Moving ownership
+  into the pure crate, or a trait with a single implementation standing in for a backend, is a
+  finding: use the concrete type.
+- Every deferral, something a stage leaves to a later one, says why it cannot be done earlier,
+  and the PR body of the stage that defers it names what is deferred and to which stage. An
+  unjustified deferral, or one a PR body hides, is a finding.`,
     },
 ];
 
@@ -16859,6 +22341,7 @@ expression proves nothing: give it a deletion patch.`,
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
+/** Everything specific to RediSearch: its layout, checks, CI and house rules. */
 /** The Cargo workspace the Rust lives in. */
 const WORKSPACE = 'src/redisearch_rs/';
 const RULE_FILES = '`.skills/`, CLAUDE.md or AGENTS.md';
@@ -16867,8 +22350,20 @@ const GUIDES = 'the generated-code smells and the house rules in .skills/rust-re
     '.skills/rust-tests-guidelines and .skills/rust-docs-guidelines';
 /** How much slower than C, in percent, Rust may be in any benchmark. */
 const SLOWDOWN_PERCENT = 5;
+/** Where `./build.sh RUN_PYTEST COV=1` writes the flow tests' lcov tracefile. */
+const FLOW_COVERAGE = 'bin/flow_standalone.info';
+/** What makes a flow test run measure coverage. */
+const COVERAGE_RUN = /(^|\s)COV=1(\s|$)/i;
+/** What makes a flow test run cover part of the suite; build.sh reads arguments in any case. */
+const SUBSET_RUN = /(^|\s)(TEST=|QUICK=1(\s|$))/i;
+const FLOW_RUN = /\bRUN_PYTEST\b/i;
+const SELECTED_RUN = /(^|\s)TEST=/i;
+/** Whichever nightly rustup has, which may lack Miri, instead of the one `.rust-nightly` pins. */
+const UNPINNED_NIGHTLY = /\+nightly(?![-\w])/;
+/** Only package selection belongs to the plan; runner parallelism belongs to the plugin. */
+const MIRI_COMMAND = /^cd src\/redisearch_rs\s*&&\s*cargo \+\$\(cat \.\.\/\.\.\/\.rust-nightly\) miri nextest run(?: -p [\w-]+)+$/;
 const RELEASE_NOTES = /^- \[([ x])\] This PR (requires|does not require) release notes/gim;
-// Miri runs in every stage, because nothing tells reliably whether a change reaches `unsafe` code.
+// Miri runs in every stage that writes Rust, because nothing tells reliably whether a change reaches `unsafe` code.
 // cargo mutants skips `unsafe extern` functions, so only a swap that adds other Rust needs it.
 // CI's lint job also checks formatting, which `make lint` does not.
 const LINT = [
@@ -16909,13 +22404,32 @@ function releaseNoteErrors(body) {
         ? []
         : ['needs both release-notes boxes of the PR template, exactly one of them ticked'];
 }
+const REDIS_ALLOC = /RedisModule_(Try)?(Alloc|Calloc|Realloc)\b|RedisModule_Strdup\b/g;
+const REDIS_ALLOC_MESSAGE = 'calls the Redis allocator directly; allocate with `Box`, the global allocator';
+/** The Rust wrapper of the C Friso library, whose strings C frees. */
+const FRISO_WRAPPER = `${WORKSPACE}c_wrappers/friso/src/lib.rs`;
+/** The references to the Redis allocator in a file's production code, comments and strings aside. */
+const redisAllocs = (text) => withoutLiterals(withoutTests(text)).match(REDIS_ALLOC) ?? [];
 /** The house rules maintainers raise on every port (.skills/rust-review § 3k). */
 const RULES = [
     ...rustHouseRules(layout),
+    // Tests may call the Redis allocator explicitly: under the mock allocator, `Box` and the Redis
+    // allocator differ, so memory C frees with `rm_free` must come from the Redis allocator.
     {
-        applies: (path) => rust(path) && !isTest(path),
-        count: (text) => countMatches(text, /RedisModule_(Alloc|Calloc|Realloc)\b/g),
-        message: 'calls the Redis allocator directly; allocate with `Box`, the global allocator',
+        applies: (path) => rust(path) && !isTest(path) && path !== FRISO_WRAPPER,
+        count: (text) => redisAllocs(text).length,
+        message: REDIS_ALLOC_MESSAGE,
+    },
+    {
+        // Friso frees the dictionary strings it takes with `rm_free`, and its native tests run under
+        // the mock allocator, so the wrapper may name `RedisModule_Strdup` once, to bind the copy it
+        // makes of each string. Any further reference, or any other Redis allocator, still counts.
+        applies: (path) => path === FRISO_WRAPPER,
+        count: (text) => {
+            const allocs = redisAllocs(text);
+            return allocs.length - (allocs.includes('RedisModule_Strdup') ? 1 : 0);
+        },
+        message: REDIS_ALLOC_MESSAGE,
     },
     {
         applies: (path) => rust(path) && path !== `${layout.ffi}redisearch_rs/src/lib.rs`,
@@ -16935,10 +22449,35 @@ const RULES = [
     },
 ];
 const RUNNERS = ['cargo test', 'cargo nextest run', './build.sh RUN_*'];
-/** A port lands as two stacked PRs: the Rust, then the swap that deletes the C. */
+/** Reviews the stage that pins the C's behavior before any Rust is written. */
+const FLOW_TESTS_REVIEWER = {
+    name: 'Flow tests',
+    stages: ['coverage'],
+    instructions: `Review a stage that changes no reachable behavior: it adds Python flow tests
+reaching C the tests left uncovered, and replaces unreachable defensive C with assertions, so the
+port that follows keeps every behavior a test pins. Go through .skills/write-flow-tests and the
+assertion rules of .skills/improve-flow-coverage rule by rule, checking the diff against each.
+A test must assert what the command returns: a reply, an error, the results. A test that only
+executes lines, or repeats an existing test, breaks .skills/write-flow-tests: cite the rule's
+line, since a deletion patch of a test is never confirmed. An assertion must guard a state no
+command can reach. One that an FT.* command, a cluster or coordinator run, a disk-only path or
+the C module API can reach turns an error into a crash, and into undefined behavior in release
+builds, where assertions compile out: its repro is a flow test that reaches it, which crashes the
+debug build. The coverage measures standalone runs only, so code it shows uncovered may still run
+in a cluster. A guard that frees resources, such as after a failed allocation, keeps its cleanup
+under an LCOV exclusion. Any other change to the C is a defect of this stage.`,
+};
+/**
+ * A port lands as three stacked PRs: the flow tests that pin the C, the Rust, then the swap that
+ * deletes the C.
+ */
 const profile = {
     name: 'rust-port',
+    checkGroups: [['fmt', 'lint', 'clippy'], ['test', 'mutants'], ['miri'], ['bench']],
+    checkEnv: { NEXTEST_TEST_THREADS: String(availableParallelism()) },
     stages: [
+        // A coverage run is a debug build, so the assertions the stage adds hold under every flow test.
+        { name: 'coverage', checks: { test: ['RUN_PYTEST', 'COV=1'] } },
         {
             name: 'rust',
             checks: {
@@ -16952,6 +22491,7 @@ const profile = {
         { name: 'swap', checks: { test: [], miri: ['miri'], lint: LINT } },
     ],
     languages: { from: 'C', to: 'Rust' },
+    sizeSources: (plan) => plan.module.filter((p) => /\.(c|h)$/.test(p)),
     classify: (path) => /(^|\/)(Cargo\.toml|build\.rs)$/.test(path)
         ? 'build'
         : /^(\.claude\/)?\.?skills\//.test(path) || /(^|\/)(CLAUDE|AGENTS)\.md$/.test(path)
@@ -16967,17 +22507,56 @@ const profile = {
     ruleFiles: RULE_FILES,
     testRunners: RUNNERS,
     isTestCommand: (command) => isTestCommand(RUNNERS, command),
-    judges: cargoJudges(WORKSPACE, SLOWDOWN_PERCENT),
-    reviewers: portReviewers(GUIDES, RULE_FILES),
+    judges: {
+        ...cargoJudges(WORKSPACE, SLOWDOWN_PERCENT),
+        // Only the sources still in the checkout: the swap deletes them.
+        test: ({ check, root, plan }) => {
+            const sources = plan.module.filter((p) => p.endsWith('.c') && existsSync(join(root, p)));
+            return COVERAGE_RUN.test(check.command) && sources.length
+                ? judgeCoverage(join(root, FLOW_COVERAGE), sources, check.started, root)
+                : {};
+        },
+    },
+    reviewers: [FLOW_TESTS_REVIEWER, ...portReviewers(GUIDES, RULE_FILES, ['rust', 'swap'])],
     checkPlan: async (plan, o) => [
         ...Object.entries(plan.stages).flatMap(([s, { body }]) => releaseNoteErrors(body).map((e) => `${s} body ${e}`)),
-        ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE })),
+        // Coverage of a subset of the flow tests reads as gaps the full suite does not have.
+        ...plan.stages.coverage.checks
+            .flat()
+            .filter((c) => c.kind === 'test' && SUBSET_RUN.test(c.command))
+            .map(() => 'coverage test check selects flow tests with TEST= or QUICK=1; run them all'),
+        ...Object.entries(plan.stages).flatMap(([s, { checks }]) => checks
+            .flat()
+            .flatMap((c) => [
+            ...(c.kind === 'miri' && !MIRI_COMMAND.test(c.command)
+                ? [
+                    `${s} miri check must select packages only: cd src/redisearch_rs && cargo +$(cat ../../.rust-nightly) miri nextest run -p <crate>; the plugin sets parallelism`,
+                ]
+                : []),
+            ...(UNPINNED_NIGHTLY.test(c.command)
+                ? [`${s} ${c.kind} check runs +nightly; run the toolchain .rust-nightly pins`]
+                : []),
+            ...(s !== 'coverage' && COVERAGE_RUN.test(c.command)
+                ? [`${s} ${c.kind} check measures coverage with COV=1, which only coverage needs`]
+                : []),
+            ...(s === 'rust' && FLOW_RUN.test(c.command) && !SELECTED_RUN.test(c.command)
+                ? [
+                    `rust ${c.kind} check runs every flow test; select the ones the plan cites with TEST=`,
+                ]
+                : []),
+        ])),
+        // At `coverage` a test runs against the C, so it cannot show the Rust's divergent behavior.
+        ...plan.divergences.flatMap((d, i) => d.test.stage === 'coverage' ? [`divergences[${i}] test must be cited at rust or later`] : []),
+        ...(await checkPortPlan(plan, profile.stages, { ...o, workspace: WORKSPACE, layout })),
     ],
     checkClaim: async (o) => [
         ...multiCratePaths(o.plan.stages[o.stage].paths, await o.vcs.listFiles(o.candidate)),
-        ...(o.stage === 'swap' ? await checkSwap(layout, o) : []),
+        ...(o.stage === 'swap'
+            ? await checkSwap(layout, { ...o, rust: profile.stages.at(-2).name })
+            : deletedCTests(layout, o.files).map((t) => `${t.path}::${t.name} is deleted; only swap deletes C tests, as replacedTests`)),
     ],
     describePlan: (plan) => describePortPlan(plan, 'swap'),
+    describeChange: (files) => miriExclusionNote(layout, files),
 };
 
 /*
@@ -16988,28 +22567,97 @@ const profile = {
  * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
  * GNU Affero General Public License v3 (AGPLv3).
  */
-/** Where the plugin lives in the workspace, and the policy documents of each layer, in order. */
 const PLUGIN = '.amp/plugins/rust-port/';
-const POLICY = ['core', 'amp', 'redisearch'].map((layer) => `${PLUGIN}${layer}/policy.md`);
+const WORKER = 'rust-port-worker';
 const isThread = (id) => id.startsWith('T-');
 function threadID(id) {
     if (!isThread(id))
         throw new Error(`${id} is not an Amp thread`);
     return id;
 }
-/** Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`. */
+/**
+ * Workers and reviewers as Amp threads, labelled `name`, with tools named `port_<operation>`.
+ * Amp keeps one `agent.end` handler per plugin, the last registered, so the plugin's handler
+ * passes each turn ending to {@link endReview} rather than this registering its own.
+ */
 function ampHost(amp, name) {
+    const pending = new Map();
+    amp.registerTool({
+        name: 'submit_review',
+        description: 'Submit findings for your pending review, or a verdict for a pending dispute. Invalid input throws so you can correct it and submit again.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                findings: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            stage: { type: 'string' },
+                            location: { type: 'string' },
+                            scenario: { type: 'string' },
+                            correction: { type: 'string' },
+                            refs: {
+                                type: 'array',
+                                items: {
+                                    type: 'object',
+                                    properties: {
+                                        path: { type: 'string' },
+                                        line: { type: 'integer', minimum: 1 },
+                                        test: { type: 'string' },
+                                    },
+                                    required: ['path'],
+                                },
+                            },
+                            repro: {
+                                type: 'object',
+                                properties: Object.fromEntries(['path', 'test', 'command', 'patch'].map((key) => [key, { type: 'string' }])),
+                                required: ['path', 'test', 'command', 'patch'],
+                            },
+                            deletion: {
+                                type: 'object',
+                                properties: { patch: { type: 'string' } },
+                                required: ['patch'],
+                            },
+                        },
+                        required: ['location', 'scenario', 'correction', 'refs'],
+                    },
+                },
+                accept: { type: 'boolean' },
+                exercised: { type: 'boolean' },
+                reason: { type: 'string' },
+            },
+        },
+        execute: async (input, ctx) => {
+            const review = pending.get(ctx.thread.id);
+            if (!review)
+                throw new Error('This thread has no pending review');
+            review.submit(input);
+            return 'Review submitted.';
+        },
+    });
     return {
+        /** Settles the pending review of `thread` when its turn ends, or nudges it to submit. */
+        endReview(thread, status) {
+            if (pending.get(thread)?.end(status))
+                return {
+                    action: 'continue',
+                    userMessage: 'Your review has not been submitted. Call submit_review with your findings, or the verdict requested for this dispute.',
+                    maxContinuations: 1,
+                };
+        },
         threadUrl: (thread) => new URL(`/threads/${thread}`, amp.system.ampURL).toString(),
+        notify: (message) => amp.ui.notify(message),
         toolName: (operation) => `port_${operation}`,
-        async startThread({ parent, labels, role }) {
-            const agent = role
-                ? amp.createAgent({
-                    model: 'anthropic/claude-opus-5-5',
-                    instructions: role,
-                    tools: { include: ['Read', 'Grep', 'glob'], exclude: ['tool_search', 'code_exec'] },
-                })
-                : await amp.threads.get(threadID(parent)).agent();
+        async startReviewer({ parent, labels, role }) {
+            const agent = amp.createAgent({
+                model: 'anthropic/claude-opus-5-5',
+                instructions: role,
+                tools: {
+                    include: ['Read', 'Grep', 'glob', 'submit_review'],
+                    exclude: ['tool_search', 'code_exec'],
+                },
+            });
             const child = await agent.createThread({ parentThreadID: threadID(parent) });
             // Amp generates thread titles itself; labels are what a plugin can set to name the reviewer.
             await child.addLabels([name, ...labels]).catch(() => { });
@@ -17020,22 +22668,118 @@ function ampHost(amp, name) {
                 .get(threadID(thread))
                 .appendUserMessage({ type: 'user-message', content: message });
         },
-        async ask(thread, message, { signal, timeoutMs }) {
+        async reviewerTokens(thread) {
+            const messages = await amp.threads
+                .get(threadID(thread))
+                .messages({ from: 'end', limit: 20, roles: ['assistant'] });
+            const latest = messages.findLast((m) => m.role === 'assistant' && m.usage);
+            if (latest?.role !== 'assistant' || !latest.usage)
+                return 0;
+            const u = latest.usage;
+            return (u.inputTokens +
+                (u.cacheCreationInputTokens ?? 0) +
+                (u.cacheReadInputTokens ?? 0) +
+                u.outputTokens);
+        },
+        async ask(thread, message, { signal, timeoutMs, validate, }) {
+            signal.throwIfAborted();
+            if (pending.has(thread))
+                throw new Error(`A review is already pending for ${thread}`);
             const child = amp.threads.get(threadID(thread));
-            const cancel = () => void child.cancel().catch(() => { });
+            let reject;
+            let timer;
+            const response = new Promise((resolve, fail) => {
+                reject = fail;
+                function deadline(ms, reason) {
+                    clearTimeout(timer);
+                    timer = setTimeout(() => fail(new Error(reason)), ms);
+                }
+                let nudged = false;
+                let submitted;
+                pending.set(thread, {
+                    submit(input) {
+                        if (submitted)
+                            throw new Error('This review has already been submitted');
+                        submitted = { value: validate(input) };
+                        deadline(120_000, 'Reviewer submitted but its turn did not end');
+                    },
+                    end(status) {
+                        if (submitted && status === 'done') {
+                            resolve(submitted.value);
+                            return false;
+                        }
+                        if (status !== 'done' || nudged) {
+                            fail(new Error(`Reviewer ended ${status} without submit_review`));
+                            return false;
+                        }
+                        nudged = true;
+                        deadline(120_000, 'Reviewer did not submit after its nudge');
+                        return true;
+                    },
+                });
+                deadline(timeoutMs, 'Reviewer submission timed out');
+            });
+            const cancel = () => reject(signal.reason);
             signal.addEventListener('abort', cancel, { once: true });
-            // An abort while the thread was being created or looked up fired before the listener.
-            if (signal.aborted)
-                cancel();
-            const response = child.waitForResponse({ timeoutMs });
-            response.catch(() => { }); // Observed below; this keeps an early failure from going unhandled.
-            await child.appendUserMessage({ type: 'user-message', content: message });
-            const reply = await response.finally(() => signal.removeEventListener('abort', cancel));
-            return reply.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+            try {
+                void child.appendUserMessage({ type: 'user-message', content: message }).catch(reject);
+                return await response;
+            }
+            catch (error) {
+                await child.cancel().catch(() => { });
+                throw error;
+            }
+            finally {
+                clearTimeout(timer);
+                pending.delete(thread);
+                signal.removeEventListener('abort', cancel);
+            }
         },
     };
 }
-function plugin (amp) {
+const digest = async (file) => createHash('sha1')
+    .update(await readFile(file))
+    .digest('hex')
+    .slice(0, 10);
+/**
+ * Why the operations must wait, once the checkout's build of the plugin is no longer the one
+ * running, as after the worker checks out a revision with another plugin: its phase skills would
+ * then describe gates the running code does not have.
+ */
+function pluginDrift(bundle, debug) {
+    const loaded = digest(bundle).then((hash) => (debug(`plugin loaded: ${hash}`), hash), () => undefined);
+    return async () => {
+        const running = await loaded;
+        const current = await digest(bundle).catch(() => 'none');
+        if (running && current !== running)
+            return `The plugin build in the checkout (${current}) is not the one running (${running}). Have the plugin reloaded from the checkout, then call again.`;
+    };
+}
+/** A deterrent for direct inspection, not a sandbox against arbitrary shell programs. */
+function workerAccess(root, event) {
+    if (![
+        'Read',
+        'Grep',
+        'glob',
+        'edit_file',
+        'create_file',
+        'apply_patch',
+        'shell_command',
+        'Bash',
+    ].includes(event.tool))
+        return { action: 'allow' };
+    const text = JSON.stringify(event.input);
+    const cwd = resolve(root, String(event.input.workdir ?? event.input.cwd ?? event.input.dir ?? '.'));
+    const paths = [cwd, ...text.split(/[\s"'`<>|;&()[\]{},=]+/)].map((p) => resolve(cwd, p));
+    const protectedPath = /(?:\.amp\/(?:plugins(?:\/|$)|settings\.json|rust-port(?:\/(?!runs(?:\/|$))|$))|\.config\/amp\/(?:plugins(?:\/|$)|settings\.json))/;
+    if (paths.some((p) => protectedPath.test(p)))
+        return {
+            action: 'reject-and-continue',
+            message: 'Port workers cannot inspect or change plugin implementation, configuration or internal records. Check run logs under .amp/rust-port/runs/ remain available for evidence. Use the port operations and the phase skill named in their messages. If an operation gives no actionable next step, report its error with port_blocked for the operator.',
+        };
+    return { action: 'allow' };
+}
+async function plugin (amp) {
     if (!amp.system.workspaceRoot)
         return;
     const root = amp.helpers.filePathFromURI(amp.system.workspaceRoot);
@@ -17047,27 +22791,59 @@ function plugin (amp) {
     const port = engine({
         ...{ root, dir: join(root, '.amp', profile.name), profile, host: threads, vcs: gitVcs(root) },
         forge: (repository) => github({ root, repository, ci }),
-        policy: POLICY,
         log: (message) => amp.logger.log(message),
         saved: (summary) => statusItem?.update({ text: `${profile.name}: ${summary}` }),
         disposed: disposed.signal,
     });
-    // Names the running build, so a fix can be confirmed loaded before a retry.
-    readFile(fileURLToPath(import.meta.url))
-        .then((code) => port.debug(`plugin loaded: ${createHash('sha1').update(code).digest('hex').slice(0, 10)}`))
-        .catch(() => { });
+    const drift = pluginDrift(join(root, PLUGIN, 'dist', 'plugin.js'), port.debug);
+    for (const name of ['planning', 'claiming', 'resolving-findings', 'retrospecting', 'profiling'])
+        await amp.registerSkill({ path: `skills/${name}`, listed: false });
+    const worker = amp.createAgent({
+        name: WORKER,
+        model: 'openai/gpt-6.2-sol',
+        instructions: await readFile(join(root, PLUGIN, 'core/policy.md'), 'utf8'),
+        tools: {
+            include: [
+                'shell_command',
+                'shell_command_status',
+                'shell_command_kill',
+                'Read',
+                'Grep',
+                'glob',
+                'edit_file',
+                'create_file',
+                'apply_patch',
+                'Task',
+                'skill',
+                ...port.operations.map((operation) => threads.toolName(operation.name)),
+            ],
+            exclude: ['tool_search', 'code_exec'],
+        },
+    });
+    amp.registerAgentMode({
+        key: WORKER,
+        label: 'Port worker',
+        description: 'Ports a RediSearch C module through the plugin-gated stages. Use for port jobs.',
+        agent: worker.definition,
+    });
+    const workers = new Set();
     for (const operation of port.operations)
         amp.registerTool({
             name: threads.toolName(operation.name),
             description: operation.description,
             inputSchema: operation.schema,
-            execute: (input, ctx) => operation.run(input, ctx.thread.id, ctx.signal),
+            execute: async (input, ctx) => {
+                if (operation.name === 'plan')
+                    workers.add(ctx.thread.id);
+                const problem = await drift();
+                if (problem)
+                    throw new Error(problem);
+                return operation.run(input, ctx.thread.id, ctx.signal);
+            },
         });
-    amp.registerCommand('grant', {
-        title: 'Grant assessments',
-        category: profile.name,
-        description: 'Operator-only budget grant',
-    }, async (ctx) => {
+    amp.on('tool.call', (event) => workers.has(event.thread.id) ? workerAccess(root, event) : { action: 'allow' });
+    const command = (id, title, description, run) => amp.registerCommand(id, { title, category: profile.name, description }, run);
+    command('grant', 'Grant assessments', 'Operator-only budget grant', async (ctx) => {
         const summary = await port.summary();
         if (!summary)
             return ctx.ui.notify(`No ${profile.name} job in this checkout`);
@@ -17079,20 +22855,110 @@ function plugin (amp) {
         if (amount > 0)
             await port.grant(amount, amp.system.user?.email ?? 'unknown');
     });
+    command('grant-size', 'Grant size budget', 'Operator-only allowance of more tokens before size pressure', async (ctx) => {
+        const summary = await port.sizeSummary();
+        if (!summary)
+            return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+        const tokens = Number(await ctx.ui.input({
+            title: 'Raise every size limit by how many tokens?',
+            helpText: summary,
+            requireHuman: true,
+        }));
+        if (Number.isInteger(tokens) && tokens > 0)
+            await port.grantSize(tokens, amp.system.user?.email ?? 'unknown');
+    });
+    command('waive', 'Waive a blocker', 'Operator-only: let one revision past a gate, the growth floor or a benchmark slowdown an owner or maintainer accepted, with the reason', async (ctx) => {
+        const blockers = await port.blockers();
+        if (!blockers.length)
+            return ctx.ui.notify('No claim is held back by a blocker an operator may waive');
+        const ALL = `All ${blockers.length} blockers`;
+        const KEEP = 'Waive nothing';
+        const choice = await ctx.ui.select({
+            title: 'Waive which blocker?',
+            message: 'A waiver lets that exact revision past that one blocker, with your reason shown to reviewers and on its PR. Claiming it again runs every other gate, check and review. A new revision, even a rebase, needs a new waiver.',
+            options: [...(blockers.length > 1 ? [ALL] : []), ...blockers.map((b) => b.title), KEEP],
+            requireHuman: true,
+        });
+        if (!choice || choice === KEEP)
+            return;
+        const reason = await ctx.ui.input({
+            title: 'Why is this accepted, and who approved it?',
+            helpText: 'Recorded with the waiver, shown to reviewers and on the stage PR.',
+            requireHuman: true,
+        });
+        if (!reason?.trim())
+            return ctx.ui.notify('No reason given, so nothing was waived');
+        const chosen = choice === ALL ? blockers : blockers.filter((b) => b.title === choice);
+        await port.waive(chosen, reason, amp.system.user?.email ?? 'unknown');
+    });
+    command('settle', 'Settle a disputed finding', 'Operator-only ruling on a no-change a reviewer rejected or could not judge', async (ctx) => {
+        const disputes = await port.disputes();
+        if (!disputes.length)
+            return ctx.ui.notify('No finding awaits a ruling');
+        const title = await ctx.ui.select({
+            title: 'Which disputed finding?',
+            options: disputes.map((d) => d.title),
+            requireHuman: true,
+        });
+        const chosen = disputes.find((d) => d.title === title);
+        if (!chosen)
+            return;
+        const DISMISS = 'Dismiss: close it as no-change';
+        const ruling = await ctx.ui.select({
+            title: `Rule on ${chosen.id}`,
+            message: chosen.details,
+            options: [DISMISS, 'Uphold: the worker must fix it'],
+            requireHuman: true,
+        });
+        if (!ruling)
+            return;
+        const by = amp.system.user?.email ?? 'an operator';
+        await port.settle(chosen.id, ruling === DISMISS ? 'dismiss' : 'uphold', by);
+    });
+    command('adopt', 'Adopt a PR head pushed outside the plugin', 'Operator-only acceptance of a stage PR head someone else pushed, so publication may replace it', async (ctx) => {
+        const summary = await port.summary();
+        if (!summary)
+            return ctx.ui.notify(`No ${profile.name} job in this checkout`);
+        const stage = await ctx.ui.select({
+            title: "Which stage's pushed PR head becomes its published one? It still needs a claim.",
+            message: summary,
+            options: profile.stages.map((s) => s.name),
+            requireHuman: true,
+        });
+        if (!stage)
+            return;
+        const head = await port.adopt(stage, amp.system.user?.email ?? 'an operator');
+        await ctx.ui.notify(`Recorded: the ${stage} PR's head ${head} is adopted.`);
+    });
     amp.on('agent.start', async (event) => {
+        const { definition } = await amp.threads.get(event.thread.id).agent();
         const content = await port.startTurn(event.thread.id);
+        if (content || (definition.kind === 'agent-definition' && definition.name === WORKER))
+            workers.add(event.thread.id);
         return content ? { message: { content, display: true } } : {};
     });
     amp.on('agent.end', async (event) => {
+        const nudge = threads.endReview(event.thread.id, event.status);
+        if (nudge)
+            return nudge;
         if (event.status !== 'done')
             return;
         const next = await port.endTurn(event.thread.id);
-        if (next && 'stop' in next)
-            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}`).catch(() => { });
+        if (next && 'stop' in next) {
+            // What an operator may decide, so a stop names the command that unblocks it.
+            const decisions = [
+                (await port.disputes()).length && 'Settle a disputed finding',
+                (await port.blockers()).length && 'Waive a blocker',
+            ].filter(Boolean);
+            const hint = decisions.length
+                ? ` Operator commands: ${decisions.map((d) => `${profile.name}: ${d}`).join(', ')}.`
+                : '';
+            return void amp.ui.notify(`${profile.name} stopped: ${next.stop}.${hint}`).catch(() => { });
+        }
         // The progress check is the bound; Amp's default cap of 5 would stop a healthy job.
         if (next)
             return { action: 'continue', userMessage: next.continue, maxContinuations: 1000 };
     });
 }
 
-export { ampHost, plugin as default };
+export { ampHost, plugin as default, pluginDrift };

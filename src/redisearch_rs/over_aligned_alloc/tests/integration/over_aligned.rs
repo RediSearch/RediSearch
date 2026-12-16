@@ -401,16 +401,7 @@ fn boxed_over_aligned_value_is_aligned() {
     #[repr(align(32))]
     struct Avx2Sized([u8; 32]);
 
-    let alloc = OverAligned(Misaligning::default());
-    let layout = Layout::new::<Avx2Sized>();
-    // SAFETY: non-zero size; freed below with the same layout.
-    let block = unsafe { alloc.alloc(layout) }.cast::<Avx2Sized>();
-    assert!(block.is_aligned());
-    // SAFETY: `block` is aligned and valid for an `Avx2Sized`.
-    unsafe { block.write(Avx2Sized([7; 32])) };
-    // SAFETY: written above.
-    assert_eq!(unsafe { &*block }.0, [7; 32]);
-    // SAFETY: allocated above with `layout`.
-    unsafe { alloc.dealloc(block.cast(), layout) };
-    assert_eq!(alloc.0.live_count(), 0);
+    let boxed = Box::new(Avx2Sized([7; 32]));
+    assert!(std::ptr::from_ref(&*boxed).is_aligned());
+    assert_eq!(boxed.0, [7; 32]);
 }

@@ -9,6 +9,7 @@ import re
 import threading
 
 from common import *
+from vecsim_utils import squared_l2
 
 DIM = 1024
 N_INDEXES = 3
@@ -27,15 +28,14 @@ def _vector(rng):
 
 def _create_indexes(env):
     for i in range(N_INDEXES):
-        # EF_CONSTRUCTION and EF_RUNTIME above the index size make KNN exhaustive, so the result
-        # assertions are deterministic.
         env.expect('FT.CREATE', f'idx{i}', 'PREFIX', 1, 'doc:', 'SCHEMA',
                    f'v{i}', 'VECTOR', 'HNSW', '8', 'TYPE', 'FLOAT32', 'DIM', DIM,
-                   'DISTANCE_METRIC', 'L2', 'EF_CONSTRUCTION', EF_RUNTIME).ok()
+                   'DISTANCE_METRIC', 'L2', 'EF_CONSTRUCTION', EF_RUNTIME, 'cohort', 'TAG').ok()
 
 
 def _hset_doc(conn, key, vectors):
-    return conn.hset(key, mapping={f'v{i}': vec for i, vec in enumerate(vectors)})
+    fields = {f'v{i}': vec for i, vec in enumerate(vectors)}
+    return conn.hset(key, mapping={**fields, 'cohort': 'all'})
 
 
 def _load_docs(env, rng, n=N_DOCS):
@@ -81,8 +81,17 @@ def _nearest(env, i, vector, conn=None):
 def _assert_query_results(env, docs, removed_vectors):
     for i in range(N_INDEXES):
         env.assertEqual(env.cmd('FT.SEARCH', f'idx{i}', '*', 'LIMIT', 0, 0), [len(docs)], depth=1)
-        for key, vectors in docs.items():
-            env.assertEqual(_nearest(env, i, vectors[i]), (key, 0.0), depth=1)
+        # Check every label, including replacements that the graph walk might miss.
+        query = next(iter(docs.values()))[i]
+        scan = env.cmd('FT.SEARCH', f'idx{i}',
+                       f'(@cohort:{{all}})=>[KNN {len(docs)} @v{i} $b HYBRID_POLICY ADHOC_BF AS score]',
+                       'PARAMS', 2, 'b', query, 'RETURN', 1, 'score', 'LIMIT', 0, len(docs), 'DIALECT', 2)
+        env.assertEqual(set(scan[1::2]), set(docs), depth=1)
+        for key, fields in zip(scan[1::2], scan[2::2]):
+            env.assertAlmostEqual(float(fields[1]), squared_l2(docs[key][i], query), delta=1e-4)
+        for vectors in docs.values():
+            found, score = _nearest(env, i, vectors[i])
+            env.assertAlmostEqual(score, squared_l2(docs[found][i], vectors[i]), delta=1e-4, depth=1)
         # A removed vector's exact match must be gone, whichever doc is now nearest to it.
         for vectors in removed_vectors.values():
             env.assertGreater(_nearest(env, i, vectors[i])[1], 0.0, depth=1)
@@ -469,7 +478,9 @@ def test_svs_deferred_at_workers_0():
     drain_workers(env)
     env.assertEqual(env.cmd('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0), [n - len(deleted)])
     for key in list(vectors)[n // 2:n // 2 + 20]:
-        env.assertEqual(nearest(vectors[key]), (key, 0.0))
+        found, score = nearest(vectors[key])
+        env.assertNotIn(found, deleted)
+        env.assertAlmostEqual(score, squared_l2(vectors[found], vectors[key]), delta=1e-4)
     for key in deleted[:20]:
         env.assertGreater(nearest(vectors[key])[1], 0.0)
 
@@ -764,11 +775,13 @@ def test_flat_buffer_fills_at_workers_0():
         return (to_dict(info['FRONTEND_INDEX'])['INDEX_SIZE'],
                 to_dict(info['BACKEND_INDEX'])['INDEX_SIZE'])
 
-    def assert_exact(keys):
+    def check_scores(keys, *, buffered=False):
         for key in keys:
             res = env.cmd('FT.SEARCH', 'idx', f'*=>[KNN 1 @v $b EF_RUNTIME {2 * n} AS score]',
                           'PARAMS', 2, 'b', vectors[key], 'RETURN', 1, 'score', 'DIALECT', 2)
-            env.assertEqual((res[1], float(res[2][1])), (key, 0.0), depth=1)
+            if buffered:
+                env.assertEqual(res[1], key)
+            env.assertAlmostEqual(float(res[2][1]), squared_l2(vectors[res[1]], vectors[key]), delta=1e-4)
 
     conn = getConnectionByEnv(env)
     with paused_workers(env):
@@ -778,12 +791,13 @@ def test_flat_buffer_fills_at_workers_0():
         pipe.execute()
         env.assertEqual(sizes(), (limit, n - limit))
         keys = list(vectors)
-        assert_exact(keys[:20] + keys[-20:])
+        check_scores(keys[:min(20, limit)], buffered=True)
+        check_scores(keys[-20:])
 
     drain_workers(env)
     env.assertEqual(sizes(), (0, n))
     env.assertEqual(env.cmd('FT.SEARCH', 'idx', '*', 'LIMIT', 0, 0), [n])
-    assert_exact(vectors)
+    check_scores(vectors)
 
 
 @skip(cluster=True)

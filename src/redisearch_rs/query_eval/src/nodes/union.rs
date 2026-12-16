@@ -13,6 +13,7 @@ use rqe_iterators::{c2rust::CRQEIterator, union_opaque::build_union};
 
 use crate::{
     Config, Evaluated, OffsetRequirement, QueryEvalContext, QueryNodeMut, eval_child_iterator,
+    index_load,
 };
 
 /// `QN_UNION` — a logical OR over its children (matches any document matched by
@@ -20,9 +21,8 @@ use crate::{
 ///
 /// The children are evaluated and combined with the Rust union iterator. Each
 /// child's field mask is first intersected with the union node's own mask, and
-/// `quick_exit` is enabled when the union only needs the matching id set rather
-/// than per-child scores — i.e. inside a `NOT` subtree or when the node's weight
-/// is zero.
+/// `quick_exit` is enabled when the union needs nothing but which documents
+/// match — see the comment at its computation.
 pub(crate) fn eval<'index>(
     ctx: &'index mut QueryEvalContext,
     mut node: QueryNodeMut<'_>,
@@ -40,10 +40,11 @@ pub(crate) fn eval<'index>(
     let weight = node.opts().weight;
     let node_type = node.node_type();
 
-    // We want results from every matching child (`quick_exit == false`) unless
-    // either (1) we are inside a `NOT` subtree, where only the id set matters,
-    // or (2) the node's weight is zero, so its subtree is irrelevant to scoring.
-    let quick_exit = ctx.in_not_sub_tree() || weight == 0.0;
+    // Quick exit is safe only when the union needs nothing but which documents
+    // match: inside a `NOT`, or when its weight is 0 so scores don't matter. A
+    // loading clause under it needs every matching branch read, so a document
+    // matched through several branches keeps its value.
+    let quick_exit = ctx.in_not_sub_tree() || (weight == 0.0 && !index_load::subtree_loads(&node));
     let min_union_iter_heap = config.min_union_iter_heap;
 
     // Recursively evaluate every child, narrowing its field mask first.
