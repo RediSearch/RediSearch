@@ -164,7 +164,7 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx);
 // specs from specDict_g. `useSst` is whether the load reused the on-disk index
 // files; otherwise the files of the indexes it opened are deleted. Called from
 // the REDISMODULE_SUBEVENT_LOADING_FAILED handler.
-void Indexes_AbortDiskLoading(RedisModuleCtx *ctx, bool useSst);
+void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx, bool useSst);
 
 #ifdef __cplusplus
 }

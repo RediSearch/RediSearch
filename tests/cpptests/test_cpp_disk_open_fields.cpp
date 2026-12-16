@@ -368,7 +368,7 @@ TEST_F(DiskSchemaOpenTest, FailedNonSstLoadDeletesRebuiltIndexStorage) {
   ASSERT_NE(create("load_failed_a", {"title", "TEXT"}, &err), nullptr);
   ASSERT_NE(create("load_failed_b", {"tags", "TAG"}, &err), nullptr);
 
-  Indexes_AbortDiskLoading(RSDummyContext, false);
+  Indexes_AbortSSTReplicationLoading(RSDummyContext, false);
   Indexes_EndLoading();
   created.clear();
 
@@ -384,7 +384,7 @@ TEST_F(DiskSchemaOpenTest, FailedSstLoadKeepsIndexStorage) {
   ASSERT_NE(create("load_failed_a", {"title", "TEXT"}, &err), nullptr);
   ASSERT_NE(create("load_failed_b", {"tags", "TAG"}, &err), nullptr);
 
-  Indexes_AbortDiskLoading(RSDummyContext, true);
+  Indexes_AbortSSTReplicationLoading(RSDummyContext, true);
   Indexes_EndLoading();
   created.clear();
 

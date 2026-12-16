@@ -1414,7 +1414,7 @@ void Indexes_FinishSSTReplication(RedisModuleCtx *ctx) {
 // disk RDB state and closing or unregistering+closing the disk index as
 // appropriate. Specs at every load phase are torn down, so the node is left as
 // if the load had never started and the next attempt starts from scratch.
-void Indexes_AbortDiskLoading(RedisModuleCtx *ctx, bool useSst) {
+void Indexes_AbortSSTReplicationLoading(RedisModuleCtx *ctx, bool useSst) {
   RS_ASSERT(SearchDisk_IsEnabled());
   if (dictSize(specDict_g) == 0) return;
 

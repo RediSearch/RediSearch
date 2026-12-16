@@ -1432,7 +1432,7 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
     bool abortSst = useSst || g_sstLoadStaged;
     g_sstLoadStaged = false;
     if (SearchDisk_IsEnabled()) {
-      Indexes_AbortDiskLoading(ctx, abortSst);
+      Indexes_AbortSSTReplicationLoading(ctx, abortSst);
     }
     workersThreadPool_OnEventEnd(true);
     Indexes_EndLoading();
