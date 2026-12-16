@@ -22,6 +22,7 @@
 typedef struct RSQueryTerm RSQueryTerm;
 typedef struct RawIndexResult_Active RSIndexResult;
 typedef struct RSOffsetVector RSOffsetVector;
+typedef struct RSByteOffsets RSByteOffsets;
 typedef uint32_t RSTokenFlags;
 
 typedef uint64_t t_offset;

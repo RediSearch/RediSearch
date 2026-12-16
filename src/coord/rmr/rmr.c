@@ -23,6 +23,7 @@
 #include "reply_macros.h"
 #include "redismodule.h"
 #include "module.h"
+#include "query_memory.h"
 #include "cluster.h"
 #include "chan.h"
 #include "rq.h"
@@ -282,6 +283,14 @@ static void fanoutCallback(redisAsyncContext *c, void *r, void *privdata) {
 static void searchFanoutCallback(redisAsyncContext *c, void *r, void *privdata) {
   MRCtx *ctx = privdata;
   if (!MRCtx_IsAborted(ctx)) {
+    // Failed sends and error replies hold no rows; they reach the reducer as before.
+    // Every shard reply is held until the last one lands, so memory is read once per reply.
+    if (r && MRReply_Type(r) != MR_REPLY_ERROR &&
+        QueryMemory_CheckpointExact(&((searchRequestCtx *)ctx->privdata)->base.limits)) {
+      // The reducer still owns the reply: count this one as errored and complete as usual.
+      MRReply_Free(r);
+      r = NULL;
+    }
     fanoutCallback(c, r, privdata);
     return;
   }
@@ -630,6 +639,9 @@ struct MRIteratorCtx {
   short pending;    // Number of shards with more results (not depleted)
   short inProcess;  // Number of currently running commands on shards
   bool timedOut;    // whether the coordinator experienced a timeout
+  bool memoryCheckpoint;
+  bool memoryStopped;        // set by the IO thread or the reader, read by both
+  uint32_t shardOomReplies;  // counted on the IO thread, read by the reader
   // reference counter of the iterator.
   // When it reaches 0, both readers and the writer agree that the iterator can be released
   int8_t itRefCount;
@@ -707,6 +719,30 @@ bool MRIteratorCallback_GetTimedOut(MRIteratorCtx *ctx) {
   return __atomic_load_n(&ctx->timedOut, __ATOMIC_ACQUIRE);
 }
 
+bool MRIteratorCallback_HasMemoryCheckpoint(MRIteratorCallbackCtx *ctx) {
+  return ctx->it->ctx.memoryCheckpoint;
+}
+
+void MRIterator_SetMemoryStopped(MRIterator *it) {
+  __atomic_store_n(&it->ctx.memoryStopped, true, __ATOMIC_RELAXED);
+}
+
+void MRIteratorCallback_SetMemoryStopped(MRIteratorCallbackCtx *ctx) {
+  MRIterator_SetMemoryStopped(ctx->it);
+}
+
+bool MRIterator_IsMemoryStopped(MRIterator *it) {
+  return __atomic_load_n(&it->ctx.memoryStopped, __ATOMIC_RELAXED);
+}
+
+void MRIterator_CountShardOomReply(MRIterator *it) {
+  __atomic_add_fetch(&it->ctx.shardOomReplies, 1, __ATOMIC_RELAXED);
+}
+
+uint32_t MRIterator_ShardOomReplies(MRIterator *it) {
+  return __atomic_load_n(&it->ctx.shardOomReplies, __ATOMIC_RELAXED);
+}
+
 void MRIteratorCallback_SetTimedOut(MRIteratorCtx *ctx) {
   // Atomically set the timedOut field of the ctx
   __atomic_store_n(&ctx->timedOut, true, __ATOMIC_RELAXED);
@@ -753,6 +789,10 @@ MRIterator *MRIteratorCallback_GetIterator(MRIteratorCallbackCtx *ctx) {
 
 void MRIteratorCallback_AddReply(MRIteratorCallbackCtx *ctx, MRReply *rep) {
   MRChannel_Push(ctx->it->ctx.chan, rep);
+#ifdef ENABLE_ASSERT
+  // Hit-count only (armed with a short auto-release): tells a test every shard reply is queued.
+  SyncPoint_Wait(SYNC_POINT_SHARD_REPLY_QUEUED);
+#endif
 }
 
 void *MRIteratorCallback_GetPrivateData(MRIteratorCallbackCtx *ctx) {
@@ -878,7 +918,7 @@ void MRIterator_ArmShardCursorRead(MRIterator *it, uint16_t shardIdx, long long 
   char buf[24];
   int buf_len = snprintf(buf, sizeof(buf), "%lld", cursorId);
   MRCommand_ReplaceArg(&cbx->cmd, 3, buf, buf_len);
-  if (MRIteratorCallback_GetTimedOut(&it->ctx)) {
+  if (MRIteratorCallback_GetTimedOut(&it->ctx) || MRIterator_IsMemoryStopped(it)) {
     MRCommand_ReplaceArg(&cbx->cmd, 1, "DEL", 3);
     cbx->cmd.rootCommand = C_DEL;
   }
@@ -976,6 +1016,7 @@ static MRIterator *createIterator(MRCommand cmd, const MRIteratorConfig *config)
       .ioRuntime = ioRuntime,
       .privateDataDestructor = config->cbPrivateDataDestructor,
       .commandModifier = config->commandModifier,
+      .memoryCheckpoint = config->memoryCheckpoint,
     },
     .cbxs = rm_new(MRIteratorCallbackCtx),
     .len = 1,

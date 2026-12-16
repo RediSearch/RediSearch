@@ -13,13 +13,16 @@
 #include <thread>
 #include <vector>
 
+#include "common.h"
 #include "config.h"
 #include "iterators/vector_top_k.h"
+#include "module.h"
 #include "query_error.h"
-#include "result_processor.h"
 #include "query_memory.h"
 #include "query_request.h"
 #include "redismodule.h"
+#include "result_processor.h"
+#include "spec.h"
 
 // aggregate_exec_common.h is not C++-clean; the signature is restated here.
 extern "C" int ApplyOomStop(const QueryRequestLimits *limits, RSOomPolicy oomPolicy,
@@ -63,6 +66,30 @@ class QueryMemoryTest : public ::testing::Test {
   decltype(RedisModule_GetUsedMemoryRatioEstimate) previousApi_;
   RSOomPolicy previousPolicy_;
 };
+
+float fakeStateRatio = 0;
+float FakeGetUsedMemoryRatio() { return fakeStateRatio; }
+
+// The entry check reads the RAM estimate on every deployment, not the maxmemory-state ratio.
+TEST_F(QueryMemoryTest, EntryGuardReadsTheRamEstimate) {
+  const auto previousRatio = RedisModule_GetUsedMemoryRatio;
+  const bool previousFlex = isFlex;
+  RedisModule_GetUsedMemoryRatio = FakeGetUsedMemoryRatio;
+  RSGlobalConfig.requestConfigParams.oomPolicy = OomPolicy_Fail;
+
+  for (const bool flex : {false, true}) {
+    isFlex = flex;
+    fakeStateRatio = 2.0f;
+    fakeRatio = 0.1f;
+    EXPECT_FALSE(QueryMemoryGuard(nullptr)) << "isFlex=" << flex;
+    fakeStateRatio = 0;
+    fakeRatio = 1.0f;
+    EXPECT_TRUE(QueryMemoryGuard(nullptr)) << "isFlex=" << flex;
+  }
+
+  isFlex = previousFlex;
+  RedisModule_GetUsedMemoryRatio = previousRatio;
+}
 
 TEST_F(QueryMemoryTest, ReadsMemoryOncePerInterval) {
   ASSERT_EQ(QueryMemory_GetRatioReadInterval(), QUERY_MEMORY_RATIO_READ_INTERVAL);
@@ -357,4 +384,87 @@ TEST_F(ApplyOomStopTest, ReturnEndsTheResultWithTheOomWarning) {
   EXPECT_TRUE(QueryError_HasQueryOOMWarning(&err_));
 }
 
+TEST_F(ApplyOomStopTest, ABlockedClientTimeoutKeepsItsOutcome) {
+  TimeoutConfig config = {1000, TimeoutPolicy_ReturnStrict};
+  QueryRequestLimits_Init(&limits_, &config);
+  QueryRequestLimits_BeginCycle(&limits_, QUERY_REQUEST_TIMEOUT_BLOCKED_CLIENT);
+  QueryRequestLimits_RequestMemoryStop(&limits_);
+  QueryRequestLimits_MarkTimedOut(&limits_);
+  EXPECT_EQ(ApplyOomStop(&limits_, OomPolicy_Return, &err_, RS_RESULT_STOPPED), RS_RESULT_STOPPED);
+  EXPECT_EQ(ApplyOomStop(&limits_, OomPolicy_Fail, &err_, RS_RESULT_STOPPED), RS_RESULT_STOPPED);
+  EXPECT_TRUE(QueryError_IsOk(&err_));
+  EXPECT_FALSE(QueryError_HasQueryOOMWarning(&err_));
+}
+
+// Stops the request for memory and, when `timedOut`, fires its timeout too.
+static void stopForMemory(QueryRequestLimits *limits, RSTimeoutPolicy policy, bool timedOut) {
+  TimeoutConfig config = {0, policy};
+  QueryRequestLimits_Init(limits, &config);
+  if (timedOut) {
+    // An elapsed clock deadline: a blocked-client timeout owns the reply and is covered apart.
+    *QueryRequestLimits_GetClockDeadlineForUpdate(limits) = {0, 0};
+  }
+  QueryRequestLimits_RequestMemoryStop(limits);
+}
+
+TEST_F(ApplyOomStopTest, OomReturnKeepsATimeoutThatAlsoFired) {
+  // The timeout error (ON_TIMEOUT FAIL) or warning (RETURN) is derived from the STOPPED rc;
+  // the OOM warning rides along.
+  for (RSTimeoutPolicy policy : {TimeoutPolicy_Fail, TimeoutPolicy_Return}) {
+    QueryRequestLimits limits = {};
+    stopForMemory(&limits, policy, true);
+    EXPECT_EQ(ApplyOomStop(&limits, OomPolicy_Return, &err_, RS_RESULT_STOPPED), RS_RESULT_STOPPED)
+        << "timeout policy " << policy;
+    EXPECT_TRUE(QueryError_IsOk(&err_));
+    EXPECT_TRUE(QueryError_HasQueryOOMWarning(&err_));
+    QueryError_ClearError(&err_);
+  }
+}
+
+TEST_F(ApplyOomStopTest, OomReturnEndsWithEofWhenOnlyMemoryStopped) {
+  for (RSTimeoutPolicy policy : {TimeoutPolicy_Fail, TimeoutPolicy_Return}) {
+    QueryRequestLimits limits = {};
+    stopForMemory(&limits, policy, false);
+    EXPECT_EQ(ApplyOomStop(&limits, OomPolicy_Return, &err_, RS_RESULT_STOPPED), RS_RESULT_EOF)
+        << "timeout policy " << policy;
+    EXPECT_TRUE(QueryError_HasQueryOOMWarning(&err_));
+    QueryError_ClearError(&err_);
+  }
+}
+
+TEST_F(ApplyOomStopTest, OomFailBeatsATimeoutThatAlsoFired) {
+  for (RSTimeoutPolicy policy : {TimeoutPolicy_Fail, TimeoutPolicy_Return}) {
+    QueryRequestLimits limits = {};
+    stopForMemory(&limits, policy, true);
+    EXPECT_EQ(ApplyOomStop(&limits, OomPolicy_Fail, &err_, RS_RESULT_STOPPED), RS_RESULT_ERROR)
+        << "timeout policy " << policy;
+    EXPECT_EQ(QueryError_GetCode(&err_), QUERY_ERROR_CODE_OUT_OF_MEMORY);
+    QueryError_ClearError(&err_);
+  }
+}
+
 }  // namespace
+
+TEST_F(QueryMemoryTest, BuildCheckReadsMemoryOnEveryCall) {
+  // At the default interval: the build stages are each checked once per query.
+  QueryError err = QueryError_Default();
+  fakeRatio = 0.5f;
+  EXPECT_EQ(QueryMemory_CheckBeforeExecution(&timeout_, OomPolicy_Fail, &err), REDISMODULE_OK);
+  EXPECT_EQ(QueryMemory_CheckBeforeExecution(&timeout_, OomPolicy_Fail, &err), REDISMODULE_OK);
+  EXPECT_EQ(fakeRatioReads.load(), 2u);
+  EXPECT_TRUE(QueryError_IsOk(&err));
+
+  fakeRatio = 1.0f;
+  EXPECT_EQ(QueryMemory_CheckBeforeExecution(&timeout_, OomPolicy_Fail, &err), REDISMODULE_ERR);
+  EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_OUT_OF_MEMORY);
+  EXPECT_TRUE(QueryRequestLimits_IsMemoryStopped(&timeout_));
+  QueryError_ClearError(&err);
+}
+
+TEST_F(QueryMemoryTest, BuildCheckUnderReturnOnlyRequestsTheStop) {
+  QueryError err = QueryError_Default();
+  fakeRatio = 1.0f;
+  EXPECT_EQ(QueryMemory_CheckBeforeExecution(&timeout_, OomPolicy_Return, &err), REDISMODULE_OK);
+  EXPECT_TRUE(QueryError_IsOk(&err));
+  EXPECT_TRUE(QueryRequestLimits_IsMemoryStopped(&timeout_));
+}

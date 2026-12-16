@@ -19,12 +19,12 @@
 //! - If `false`, collects results from all children with the same document.
 
 use index_result::{
-    MetricsVec, RSIndexResult, RSResultKind, RawBorrowedAggregateResult, RawIndexResult,
+    RSIndexResult, RSResultKind, RawBorrowedAggregateResult, RawIndexResult, YieldedValues,
 };
 use ref_mode::{Ref, Suspended};
 use rqe_core::{DocId, FieldMask};
 
-use crate::{RQEIterator, RQEValidateStatus, ResumeOutcome, composite::repush_borrowed_entries};
+use crate::{RQEIterator, ResumeOutcome, composite::repush_borrowed_entries};
 
 pub use crate::union_flat::UnionFlat;
 pub use crate::union_heap::UnionHeap;
@@ -32,98 +32,58 @@ pub use crate::union_trimmed::UnionTrimmed;
 
 /// Where settling left a union, after its children moved underneath it.
 ///
-/// Both union variants settle through a single decision point, shared by the
-/// legacy [`RQEIterator::revalidate`] and the `Box<Self>`
-/// [`resume`](crate::RQESuspendedIterator::resume) path, and report the result
-/// as one of these three. Neither path matches on them directly:
-/// [`into_validate_status`](Self::into_validate_status) and
-/// [`into_resume_outcome`](Self::into_resume_outcome) below own the two
-/// mappings, so a variant cannot come to mean one thing on one path and
-/// something else on the other.
-///
-/// | `SettleOutcome` | `RQEValidateStatus`         | `ResumeOutcome` |
-/// |-----------------|-----------------------------|-----------------|
-/// | `Unchanged`     | `Ok`                        | `Ok`            |
-/// | `Moved`         | `Moved { current: Some(_) }`| `Moved`         |
-/// | `Eof`           | `Moved { current: None }`   | `Moved`         |
-///
-/// The two disagree on `Eof` for a reason: `RQEValidateStatus` distinguishes
-/// "moved, and here is the new current" from "moved, and there is no current",
-/// while `ResumeOutcome` carries the iterator itself and lets the caller ask.
-///
-/// [`RQEIterator::revalidate`]: crate::RQEIterator::revalidate
+/// Both union variants report their settle on
+/// [`resume`](crate::RQESuspendedIterator::resume) through this, and
+/// [`into_resume_outcome`](Self::into_resume_outcome) maps it onto a
+/// [`ResumeOutcome`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettleOutcome {
     /// The union is still on the document it was on, and that document is still backed
     /// by an active child.
     Unchanged,
-    /// The union advanced, and its result describes the new position.
+    /// The union left its document: its result describes the new position, or it
+    /// ran out while settling and is at EOF with no current result.
     Moved,
-    /// The union ran out of documents while settling; it is now at EOF and has no
-    /// current result.
-    Eof,
 }
 
 impl SettleOutcome {
-    /// Map onto the legacy [`RQEIterator::revalidate`] outcome, publishing
-    /// `result` as the new current where there is one.
-    ///
-    /// [`RQEIterator::revalidate`]: crate::RQEIterator::revalidate
-    pub(crate) const fn into_validate_status<'a, 'index>(
-        self,
-        result: &'a mut RSIndexResult<'index>,
-    ) -> RQEValidateStatus<'a, 'index> {
-        match self {
-            Self::Unchanged => RQEValidateStatus::Ok,
-            Self::Moved => RQEValidateStatus::Moved {
-                current: Some(result),
-            },
-            // At EOF the union publishes no current, so the borrow goes unused.
-            Self::Eof => RQEValidateStatus::Moved { current: None },
-        }
-    }
-
     /// Map onto the `Box<Self>` [`resume`](crate::RQESuspendedIterator::resume)
     /// outcome, handing `it` back either way.
-    ///
-    /// `Eof` joins `Moved` here rather than splitting off as it does for
-    /// `revalidate`: both leave the union somewhere other than where it was, and
-    /// `Eof` has already set `is_eof`, so the caller sees no current from either.
     pub(crate) const fn into_resume_outcome<T>(self, it: T) -> ResumeOutcome<T> {
         match self {
             Self::Unchanged => ResumeOutcome::Ok(it),
-            Self::Moved | Self::Eof => ResumeOutcome::Moved(it),
+            Self::Moved => ResumeOutcome::Moved(it),
         }
     }
 }
 
-/// Puts back the metrics a union set aside before re-settling, once it has
+/// Puts back the yielded values a union set aside before re-settling, once it has
 /// settled back onto the document they were gathered for.
 ///
-/// The re-settle rebuilds the aggregate, which clears its metrics and drains the
+/// The re-settle rebuilds the aggregate, which clears its yielded values and drains the
 /// children's again — but the children gave theirs up when the aggregate was
 /// first built on this document, so `gathered` is the only record left. In full
-/// mode, any metric drained by the rebuild, from a child that only now reached
+/// mode, any value drained by the rebuild, from a child that only now reached
 /// the document, is kept after them.
 ///
-/// A `QUICK_EXIT` union reports a single child's metrics, but the re-settle may
+/// A `QUICK_EXIT` union reports a single child's yielded values, but the re-settle may
 /// pick a different backer than the one that gave up `gathered`, and that
 /// sibling still holds its own. Keeping both would publish two children's
-/// metrics — a yield key twice, if both score the document — so `gathered`
+/// yielded values — a yield key twice, if both score the document — so `gathered`
 /// wins, and the new backer's stand in only when it is empty. If the original
-/// backer was dropped in the meantime, its metrics are still the ones
+/// backer was dropped in the meantime, its yielded values are still the ones
 /// published: they are the last record of what the union reported for this
 /// document.
-pub(crate) fn restore_gathered_metrics<'index, const QUICK_EXIT: bool>(
+pub(crate) fn restore_gathered_yielded_values<'index, const QUICK_EXIT: bool>(
     result: &mut RSIndexResult<'index>,
-    mut gathered: MetricsVec<'index>,
+    mut gathered: YieldedValues<'index>,
 ) {
     if QUICK_EXIT && !gathered.is_empty() {
-        result.metrics = gathered;
+        result.yielded_values = gathered;
         return;
     }
-    gathered.concat(&mut result.metrics);
-    result.metrics = gathered;
+    gathered.concat(&mut result.yielded_values);
+    result.yielded_values = gathered;
 }
 
 /// Whether `result` is a borrowed union aggregate, the only representation a

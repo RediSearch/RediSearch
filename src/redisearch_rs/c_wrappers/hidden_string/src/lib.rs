@@ -119,6 +119,27 @@ impl<'a> OwnedHiddenString<'a> {
             _phantom: PhantomData,
         }
     }
+
+    /// Transfer ownership of the wrapper, but not its backing string, to C.
+    pub const fn into_raw(self) -> *mut ffi::HiddenString {
+        let ptr = self.ptr.as_ptr();
+        std::mem::forget(self);
+        ptr
+    }
+
+    /// Reclaim a wrapper transferred by [`Self::into_raw`].
+    ///
+    /// # Safety
+    /// 1. `ptr` must have come from [`Self::into_raw`] and not already have been released.
+    /// 2. Its backing C string must remain [valid] for `'a`.
+    ///
+    /// [valid]: https://doc.rust-lang.org/std/ptr/index.html#safety
+    pub const unsafe fn reclaim_raw(ptr: NonNull<ffi::HiddenString>) -> Self {
+        Self {
+            ptr,
+            _phantom: PhantomData,
+        }
+    }
 }
 
 impl Deref for OwnedHiddenString<'_> {
