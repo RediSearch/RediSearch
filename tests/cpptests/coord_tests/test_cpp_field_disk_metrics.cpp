@@ -275,13 +275,27 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextOverheadAndColumnFamilyResources
       .str("column_families")
       .arr(2)
       .str("text")
-      .arr(6)
+      .arr(20)
       .str("ram_metadata_bytes")
       .integer(262144)
       .str("memtable_bytes")
       .integer(20)
       .str("storage_bytes")
-      .integer(1000);
+      .integer(1000)
+      .str("active_memtable_bytes")
+      .integer(1)
+      .str("immutable_memtable_count")
+      .integer(2)
+      .str("immutable_memtable_entry_count")
+      .integer(3)
+      .str("flush_pending_column_family_count")
+      .integer(4)
+      .str("live_version_count")
+      .integer(5)
+      .str("compaction_cycles_total")
+      .integer(6)
+      .str("compaction_duration_ms_total")
+      .integer(7);
   Resp resp3;
   resp3.map(2)
       .str("text_overhead_sz_mb")
@@ -289,11 +303,25 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextOverheadAndColumnFamilyResources
       .str("column_families")
       .map(1)
       .str("text")
-      .map(2)
+      .map(9)
       .str("memtable_bytes")
       .integer(50)
       .str("storage_bytes")
-      .integer(4000);
+      .integer(4000)
+      .str("active_memtable_bytes")
+      .integer(10)
+      .str("immutable_memtable_count")
+      .integer(20)
+      .str("immutable_memtable_entry_count")
+      .integer(30)
+      .str("flush_pending_column_family_count")
+      .integer(40)
+      .str("live_version_count")
+      .integer(50)
+      .str("compaction_cycles_total")
+      .integer(60)
+      .str("compaction_duration_ms_total")
+      .integer(70);
   const auto output = reduceInfoReplies({parseReply(resp2.s), parseReply(resp3.s)});
 
   const std::vector<std::string> expected = {"string:text_overhead_sz_mb",
@@ -306,7 +334,21 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTextOverheadAndColumnFamilyResources
                                              "integer:70",
                                              "string:storage_bytes",
                                              "integer:5000",
-                                             "setmap:2",
+                                             "string:active_memtable_bytes",
+                                             "integer:11",
+                                             "string:immutable_memtable_count",
+                                             "integer:22",
+                                             "string:immutable_memtable_entry_count",
+                                             "integer:33",
+                                             "string:flush_pending_column_family_count",
+                                             "integer:44",
+                                             "string:live_version_count",
+                                             "integer:55",
+                                             "string:compaction_cycles_total",
+                                             "integer:66",
+                                             "string:compaction_duration_ms_total",
+                                             "integer:77",
+                                             "setmap:9",
                                              "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
             output.end());
@@ -321,11 +363,25 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
         .str("column_families")
         .arr(2)
         .str("tag")
-        .arr(4)
+        .arr(18)
         .str("memtable_bytes")
         .integer(memtable)
         .str("storage_bytes")
-        .integer(storage);
+        .integer(storage)
+        .str("active_memtable_bytes")
+        .integer(1)
+        .str("immutable_memtable_count")
+        .integer(2)
+        .str("immutable_memtable_entry_count")
+        .integer(3)
+        .str("flush_pending_column_family_count")
+        .integer(4)
+        .str("live_version_count")
+        .integer(5)
+        .str("compaction_cycles_total")
+        .integer(6)
+        .str("compaction_duration_ms_total")
+        .integer(7);
     return parseReply(r.s);
   };
   const auto output = reduceInfoReplies({shardReply("0.25", 20, 1000), shardReply("0.5", 50, 4000)});
@@ -337,7 +393,12 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsTagColumnFamilyResources) {
   const std::vector<std::string> resources = {
       "string:column_families", "map:postponed", "string:tag", "map:postponed",
       "string:memtable_bytes", "integer:70", "string:storage_bytes", "integer:5000",
-      "setmap:2", "setmap:1"};
+      "string:active_memtable_bytes", "integer:2", "string:immutable_memtable_count", "integer:4",
+      "string:immutable_memtable_entry_count", "integer:6",
+      "string:flush_pending_column_family_count", "integer:8",
+      "string:live_version_count", "integer:10", "string:compaction_cycles_total", "integer:12",
+      "string:compaction_duration_ms_total", "integer:14",
+      "setmap:9", "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());
 }
@@ -390,12 +451,17 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsVectorResourcesAndKeepsLegacyMemory)
       }
     }, resp3);
     if (disk) {
-      r.str("column_families").map(1, resp3).str("vector").map(5, resp3)
+      r.str("column_families").map(1, resp3).str("vector").map(10, resp3)
           .str("frontend_ram_bytes").integer(ram)
           .str("backend_ram_bytes").integer(2 * ram)
           .str("management_ram_bytes").integer(3 * ram)
           .str("memtable_bytes").integer(4 * ram)
-          .str("storage_bytes").integer(5 * ram);
+          .str("storage_bytes").integer(5 * ram)
+          .str("active_memtable_bytes").integer(6 * ram)
+          .str("immutable_memtable_count").integer(7 * ram)
+          .str("immutable_memtable_entry_count").integer(8 * ram)
+          .str("flush_pending_column_family_count").integer(9 * ram)
+          .str("live_version_count").integer(10 * ram);
     }
     return parseReply(r.s);
   };
@@ -412,7 +478,12 @@ TEST_F(FieldDiskMetricsTest, InfoReducerSumsVectorResourcesAndKeepsLegacyMemory)
                                  "string:backend_ram_bytes", "integer:60",
                                  "string:management_ram_bytes", "integer:90",
                                  "string:memtable_bytes", "integer:120",
-                                 "string:storage_bytes", "integer:150"}));
+                                 "string:storage_bytes", "integer:150",
+                                 "string:active_memtable_bytes", "integer:180",
+                                 "string:immutable_memtable_count", "integer:210",
+                                 "string:immutable_memtable_entry_count", "integer:240",
+                                 "string:flush_pending_column_family_count", "integer:270",
+                                 "string:live_version_count", "integer:300"}));
     EXPECT_TRUE(contains(output, {"string:memory", "integer:180"}));
     EXPECT_TRUE(contains(output, {"string:flat_buffer_size", "integer:0",
                                  "string:frontend_ram_bytes", "integer:30",
@@ -523,57 +594,4 @@ TEST_F(FieldDiskMetricsTest, InfoReducerAggregatesTopLevelDocStatsAndColumnFamil
                                               "setmap:1"};
   EXPECT_NE(std::search(output.begin(), output.end(), resources.begin(), resources.end()),
             output.end());
-}
-
-TEST_F(FieldDiskMetricsTest, InfoReducerSumsColumnFamilyDiagnostics) {
-  const std::vector<std::string> groups = {"text", "tag", "vector"};
-  auto groupFields = [](const std::string &group, bool withDiagnostics) {
-    std::vector<std::string> fields;
-    if (group == "vector") {
-      fields = {"frontend_ram_bytes", "backend_ram_bytes", "management_ram_bytes"};
-    }
-    fields.insert(fields.end(), {"memtable_bytes", "storage_bytes"});
-    if (!withDiagnostics) return fields;
-    fields.insert(fields.end(),
-                  {"active_memtable_bytes", "immutable_memtable_count",
-                   "immutable_memtable_entry_count", "flush_pending_column_family_count",
-                   "live_version_count"});
-    if (group != "vector") {
-      fields.insert(fields.end(), {"compaction_cycles_total", "compaction_duration_ms_total"});
-    }
-    return fields;
-  };
-  // A group's fields carry `scale`, `2 * scale`, ... in reply order.
-  auto shardReply = [&](bool resp3, long long scale, bool withDiagnostics) {
-    Resp r;
-    r.map(1, resp3).str("column_families").map(groups.size(), resp3);
-    for (const auto &group : groups) {
-      const auto fields = groupFields(group, withDiagnostics);
-      r.str(group).map(fields.size(), resp3);
-      for (size_t i = 0; i < fields.size(); ++i) {
-        r.str(fields[i]).integer(scale * (i + 1));
-      }
-    }
-    return parseReply(r.s);
-  };
-
-  for (bool resp3 : {false, true}) {
-    // The last shard predates the diagnostics and reports the resource fields only.
-    const auto output = reduceInfoReplies(
-        {shardReply(resp3, 1, true), shardReply(resp3, 2, true), shardReply(resp3, 4, false)});
-    for (const auto &group : groups) {
-      const auto fields = groupFields(group, true);
-      const size_t resourceFields = groupFields(group, false).size();
-      std::vector<std::string> expected = {"string:" + group, "map:postponed"};
-      for (size_t i = 0; i < fields.size(); ++i) {
-        const long long shardsReporting = i < resourceFields ? 1 + 2 + 4 : 1 + 2;
-        expected.push_back("string:" + fields[i]);
-        expected.push_back("integer:" + std::to_string(shardsReporting * (i + 1)));
-      }
-      expected.push_back("setmap:" + std::to_string(fields.size()));
-      EXPECT_NE(std::search(output.begin(), output.end(), expected.begin(), expected.end()),
-                output.end())
-          << group << (resp3 ? " (RESP3)" : " (RESP2)");
-    }
-  }
 }

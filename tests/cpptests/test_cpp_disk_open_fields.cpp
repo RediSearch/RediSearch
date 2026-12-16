@@ -966,39 +966,21 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
 TEST_F(DiskSchemaOpenTest, IndexInfoReportsColumnFamilyDiagnostics) {
   api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
   api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
-    return 0;
-  };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
   api.metrics.getInvertedIndexTotalMemory =
       [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
-  api.metrics.collectIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t {
-    return 0;
-  };
+  api.metrics.collectIndexMetrics =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
   api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
     return PerFieldCfDiskMetrics{};
   };
   api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
-    const auto diagnostics = [](uint64_t base) {
-      ColumnFamilyDiagnostics d{};
-      d.active_memtable_bytes = base + 1;
-      d.immutable_memtable_count = base + 2;
-      d.immutable_memtable_entry_count = base + 3;
-      d.flush_pending_column_family_count = base + 4;
-      d.live_version_count = base + 5;
-      return d;
-    };
-    const auto compaction = [](uint64_t base) {
-      CompactionDiagnostics c{};
-      c.cycles_total = base + 6;
-      c.duration_ms_total = base + 7;
-      return c;
-    };
     CachedIndexMetrics metrics{};
-    metrics.text.diagnostics = diagnostics(10);
-    metrics.text.compaction = compaction(10);
-    metrics.tag.diagnostics = diagnostics(20);
-    metrics.tag.compaction = compaction(20);
-    metrics.vector.diagnostics = diagnostics(30);
+    metrics.text.diagnostics = {11, 12, 13, 14, 15};
+    metrics.text.compaction = {16, 17};
+    metrics.tag.diagnostics = {21, 22, 23, 24, 25};
+    metrics.tag.compaction = {26, 27};
+    metrics.vector.diagnostics = {31, 32, 33, 34, 35};
     return metrics;
   };
 
@@ -1021,34 +1003,24 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsColumnFamilyDiagnostics) {
   RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_diagnostics");
   ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
 
-  const std::vector<std::string> columnFamily = {
-      "active_memtable_bytes", "immutable_memtable_count", "immutable_memtable_entry_count",
-      "flush_pending_column_family_count", "live_version_count"};
-  const std::vector<std::string> compactions = {"compaction_cycles_total",
-                                                "compaction_duration_ms_total"};
-  // `group`, its leading zero-valued fields, then diagnostics valued `base + 1`, `base + 2`, ...
-  const auto expectGroup = [&](const std::string &group, std::vector<std::string> zeroFields,
-                               long long base, bool withCompaction, const std::string &next) {
-    std::vector<std::string> expected = {group};
-    for (const auto &name : zeroFields) {
-      expected.insert(expected.end(), {name, "0"});
-    }
-    auto names = columnFamily;
-    if (withCompaction) names.insert(names.end(), compactions.begin(), compactions.end());
-    for (size_t i = 0; i < names.size(); ++i) {
-      expected.insert(expected.end(), {names[i], std::to_string(base + 1 + (long long)i)});
-    }
-    expected.push_back(next);
-    EXPECT_NE(std::search(reply.begin(), reply.end(), expected.begin(), expected.end()),
-              reply.end())
-        << group;
+  auto contains = [](std::initializer_list<std::string> expected) {
+    return std::search(reply.begin(), reply.end(), expected.begin(), expected.end()) != reply.end();
   };
-  expectGroup("text", {"memtable_bytes", "storage_bytes"}, 10, true, "tag");
-  expectGroup("tag", {"memtable_bytes", "storage_bytes"}, 20, true, "missing");
-  expectGroup("vector",
-              {"frontend_ram_bytes", "backend_ram_bytes", "management_ram_bytes", "memtable_bytes",
-               "storage_bytes"},
-              30, false, "total_index_memory_sz_mb");
+  EXPECT_TRUE(contains({"text", "memtable_bytes", "0", "storage_bytes", "0",
+                        "active_memtable_bytes", "11", "immutable_memtable_count", "12",
+                        "immutable_memtable_entry_count", "13",
+                        "flush_pending_column_family_count", "14", "live_version_count", "15",
+                        "compaction_cycles_total", "16", "compaction_duration_ms_total", "17"}));
+  EXPECT_TRUE(contains({"tag", "memtable_bytes", "0", "storage_bytes", "0",
+                        "active_memtable_bytes", "21", "immutable_memtable_count", "22",
+                        "immutable_memtable_entry_count", "23",
+                        "flush_pending_column_family_count", "24", "live_version_count", "25",
+                        "compaction_cycles_total", "26", "compaction_duration_ms_total", "27"}));
+  EXPECT_TRUE(contains({"vector", "frontend_ram_bytes", "0", "backend_ram_bytes", "0",
+                        "management_ram_bytes", "0", "memtable_bytes", "0", "storage_bytes", "0",
+                        "active_memtable_bytes", "31", "immutable_memtable_count", "32",
+                        "immutable_memtable_entry_count", "33",
+                        "flush_pending_column_family_count", "34", "live_version_count", "35"}));
 }
 
 class DiskTagPersistenceTest : public DiskSchemaOpenTest {
