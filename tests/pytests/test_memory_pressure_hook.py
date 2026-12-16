@@ -73,10 +73,11 @@ def _forced_ratio_drives_entry_guard(env):
 
     try:
         allShards_change_oom_policy(env, 'fail')
-        memory_pressure(env, 'RATIO', '0.99')
+        # Default headroom is 50%: a full memory limit is healthy, the threshold is 1.5.
+        memory_pressure(env, 'RATIO', '1.49')
         env.assertEqual(env.cmd(*search), found)
 
-        memory_pressure(env, 'RATIO', '1')
+        memory_pressure(env, 'RATIO', '1.5')
         env.expect(*search).error().contains(OOM_QUERY_ERROR)
         env.expect(*aggregate).error().contains(OOM_QUERY_ERROR)
 
@@ -191,3 +192,36 @@ def test_force_timeout_hook(env):
     finally:
         force_timeout('RESET')
         env.cmd(config_cmd(), 'SET', 'ON_TIMEOUT', 'RETURN')
+
+
+@skip(cluster=True)
+def test_query_oom_headroom_config_moves_the_threshold(env):
+    """The headroom config, through CONFIG SET and FT.CONFIG, moves the ratio at which queries
+    stop, with no restart."""
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'name', 'TEXT').ok()
+    getConnectionByEnv(env).execute_command('HSET', 'doc', 'name', 'hello')
+    search = ['FT.SEARCH', 'idx', '*']
+    name = 'search-_query-oom-headroom-pct'
+
+    try:
+        allShards_change_oom_policy(env, 'fail')
+        env.assertEqual(env.cmd('CONFIG', 'GET', name)[1], '50')
+        memory_pressure(env, 'RATIO', '1')
+        env.assertEqual(env.cmd(*search)[0], 1)
+
+        env.expect('CONFIG', 'SET', name, 0).ok()
+        env.expect(*search).error().contains(OOM_QUERY_ERROR)
+        env.assertEqual(env.cmd('CONFIG', 'GET', name)[1], '0')
+
+        env.expect(config_cmd(), 'SET', '_QUERY_OOM_HEADROOM_PCT', 100).ok()
+        env.assertEqual(env.cmd('CONFIG', 'GET', name)[1], '100')
+        memory_pressure(env, 'RATIO', '1.99')
+        env.assertEqual(env.cmd(*search)[0], 1)
+        memory_pressure(env, 'RATIO', '2')
+        env.expect(*search).error().contains(OOM_QUERY_ERROR)
+
+        env.expect('CONFIG', 'SET', name, 1001).error().contains('argument must be between')
+    finally:
+        memory_pressure(env, 'RESET')
+        env.cmd('CONFIG', 'SET', name, 50)
+        allShards_change_oom_policy(env, 'return')

@@ -21,9 +21,9 @@
  *
  * */
 
-// A used-memory ratio at or above this is out of memory. The query entry check and the in-query
-// memory checkpoints read the same RedisMemory_GetUsedMemoryRatioEstimate.
-#define REDIS_MEMORY_OOM_RATIO 1.0f
+// The used-memory ratio at which the server is full. Queries stop at this plus the configured
+// headroom, see QueryMemory_OomThreshold, not at this alone.
+#define REDIS_MEMORY_FULL_RATIO 1.0f
 
 // Used memory divided by the memory limit, a GIL-free estimate readable from any thread: the raw
 // allocator total, with nothing subtracted, over the limit the server enforces. Returns 0 when no

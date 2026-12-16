@@ -28,7 +28,7 @@ extern "C" {
  * memory on every call and ignores the checkpoint counter and AT_CALL.
  *
  * Returns true when the query should stop: a memory stop was already
- * requested, or this call found memory at or above REDIS_MEMORY_OOM_RATIO, in which case it
+ * requested, or this call found memory at or above QueryMemory_OomThreshold, in which case it
  * requests a memory stop first. Memory is read when the request's memory.counter reaches
  * QUERY_MEMORY_RATIO_READ_INTERVAL, so calls from all sites of a request add up; the read resets
  * it. The other calls only read the request's flags. `limits` must not be NULL.
@@ -79,11 +79,27 @@ static inline bool QueryMemory_Checkpoint(QueryRequestLimits *limits) {
   return QueryMemory_ReadAndReset(limits, false);
 }
 
+/**
+ * The used-memory ratio at or above which queries stop for OOM: a full memory limit plus the
+ * `search-_query-oom-headroom-pct` headroom. The one definition shared by the entry guard and every
+ * checkpoint. Any thread.
+ */
+float QueryMemory_OomThreshold(void);
+
+/** Whether `ratio` is at or above QueryMemory_OomThreshold. */
+bool QueryMemory_RatioIsOom(float ratio);
+
+/**
+ * The query entry guard's read: whether memory is at or above QueryMemory_OomThreshold, from the
+ * forced ratio if set. Ignores ON_OOM, which the caller checks.
+ */
+bool QueryMemory_EntryGuardTrips(void);
+
 /** QueryMemory_Checkpoint as a linked symbol, for callers that cannot inline it (Rust). */
 bool QueryMemory_CheckpointExtern(QueryRequestLimits *limits);
 
 /**
- * Reads memory now and returns whether it is at or above REDIS_MEMORY_OOM_RATIO, ignoring any
+ * Reads memory now and returns whether it is at or above QueryMemory_OomThreshold, ignoring any
  * stop already requested. Counts no checkpoint call, requests no stop, and ignores AT_CALL
  * pressure (a forced ratio is honoured). False under ON_OOM IGNORE. Any thread, with or without
  * the GIL.

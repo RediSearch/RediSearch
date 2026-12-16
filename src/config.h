@@ -244,6 +244,9 @@ typedef struct {
   // Set how much time after OOM is detected we should wait to enable the resource manager to
   // allocate more memory. In Flex, how much time after OOM is detected to enable some RAM to be recovered
   uint32_t bgIndexingOomPauseTimeBeforeRetry;
+  // Percent above a full memory limit at which queries are stopped for OOM. Read atomically from
+  // query threads, see QueryMemory_OomThreshold.
+  uint32_t queryOomHeadroomPct;
   // Minimum delay before checking trimming state after slot migration (in milliseconds)
   uint32_t minTrimDelayMS;
   // Maximum delay before enabling trimming after slot migration (in milliseconds)
@@ -464,6 +467,11 @@ static_assert(MAX_GC_THREADS <= UINT8_MAX, "search-gc-threads is kept in a byte"
 #define BM25STD_TANH_FACTOR_MAX 10000
 #define BM25STD_TANH_FACTOR_MIN 1
 #define DEFAULT_BG_OOM_PAUSE_TIME_BEFOR_RETRY 5
+// A shard that evicts (RoF: whose RAM tier is full) sits at or slightly above a ratio of 1.0 while
+// healthy, so a query guard at exactly 1.0 fails queries on healthy shards.
+#define DEFAULT_QUERY_OOM_HEADROOM_PCT 50
+// 11x the limit: far past it the process is gone before the guard matters, so this is "off".
+#define MAX_QUERY_OOM_HEADROOM_PCT 1000
 #define DEFAULT_INDEXER_YIELD_EVERY_OPS 1000
 #define DEFAULT_BG_INDEX_SLEEP_DURATION_US 1
 #define DEFAULT_SHARD_WINDOW_RATIO 1.0
@@ -544,6 +552,7 @@ static_assert(DISK_ASYNC_READ_POOL_SIZE_MAX * DISK_ASYNC_READ_QUEUE_FACTOR_MAX <
     .indexingMemoryLimit = DEFAULT_INDEXING_MEMORY_LIMIT,                      \
     .requestConfigParams.BM25STD_TanhFactor = DEFAULT_BM25STD_TANH_FACTOR,     \
     .bgIndexingOomPauseTimeBeforeRetry = DEFAULT_BG_OOM_PAUSE_TIME_BEFOR_RETRY,\
+    .queryOomHeadroomPct = DEFAULT_QUERY_OOM_HEADROOM_PCT,                     \
     .indexerYieldEveryOpsWhileLoading = DEFAULT_INDEXER_YIELD_EVERY_OPS,       \
     .bgIndexingSleepDurationMicroseconds = DEFAULT_BG_INDEX_SLEEP_DURATION_US, \
     .requestConfigParams.oomPolicy = DEFAULT_OOM_POLICY,                       \
