@@ -282,23 +282,37 @@ def test_dense_field_budget_fallback():
     """Missing one write disables the column until reindexing, even once memory is free."""
     # A process-wide budget requires a private standalone instance.
     env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
+    flags = ("search-enable-unstable-features", "search-_dense-numeric-knn", "search-_dense-numeric-chunk-size")
+    previous = {flag: env.cmd("CONFIG", "GET", flag)[1] for flag in flags}
+    try:
+        for flag, value in zip(flags, ("yes", "yes", 4096)):
+            env.expect("CONFIG", "SET", flag, value).ok()
+        _check_dense_budget(env)
+    finally:
+        for flag in reversed(flags):
+            env.expect("CONFIG", "SET", flag, previous[flag]).ok()
+
+
+def _check_dense_budget(env):
     conn = env.getConnection()
-    size = "search-_dense-numeric-chunk-size"
-    env.expect("CONFIG", "SET", size, 4096).ok()
     # 1024 fields each require a 32 KiB chunk, plus their directories. This fills
     # the shared 32 MiB budget with one document, without millions of inserts.
     fields = [f"f{i}" for i in range(1024)]
     schema = [token for field in fields for token in (field, "NUMERIC", "DENSE")]
     env.expect("FT.CREATE", "full", "PREFIX", 1, "full:", "SCHEMA", *schema).ok()
     conn.hset("full:1", mapping=dict.fromkeys(fields, 1))
-    env.expect("FT.CREATE", "items", "PREFIX", 1, "i:", "SCHEMA",
-               "price", "NUMERIC", "DENSE", "later", "NUMERIC", "DENSE").ok()
+    env.expect("FT.CREATE", "items", "PREFIX", 1, "i:", "SKIPINITIALSCAN", "SCHEMA",
+               "price", "NUMERIC", "DENSE", "later", "NUMERIC", "DENSE",
+               "cost", "NUMERIC", "SORTABLE", "DENSE",
+               "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2").ok()
 
     def summary(name):
         reply = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "items", name)
         return dict(zip(reply[::2], reply[1::2]))
 
-    conn.hset("i:1", "price", 1)
+    origin = struct.pack("<2f", 0, 0)
+    conn.hset("i:1", mapping={"price": 1, "cost": 1, "v": origin})
+    env.assertFalse("denseBytes" in summary("cost"))
     env.assertFalse("denseBytes" in summary("price"))
     # DRAIN waits for search workers, but a dropped spec normally uses the clean pool.
     free = "search-_free-resource-on-thread"
@@ -308,11 +322,22 @@ def test_dense_field_budget_fallback():
         env.expect("FT.DROPINDEX", "full").ok()
     finally:
         env.expect("CONFIG", "SET", free, previous).ok()
-    conn.hset("i:2", mapping={"price": 2, "later": 2})
+    conn.hset("i:2", mapping={"price": 2, "cost": 2, "later": 2, "v": struct.pack("<2f", 1, 0)})
     env.assertEqual(summary("later")["denseChunks"], 1)
     env.assertFalse("denseBytes" in summary("price"))
     env.expect("FT.SEARCH", "items", "@price:[1 2]", "NOCONTENT", "DIALECT", 2).equal([2, "i:1", "i:2"])
-    env.expect("CONFIG", "SET", size, 512).ok()
+
+    # Both columns missed the first write. Only cost can use the sorting vector.
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    for field in ("price", "cost"):
+        query = f"(@{field}:[1 2])=>[KNN 2 @v $q HYBRID_POLICY BATCHES AS dist]"
+        result, profile = conn.execute_command("FT.PROFILE", "items", "SEARCH", "QUERY", query,
+                                               "SORTBY", "dist", "NOCONTENT", "PARAMS", 2,
+                                               "q", origin, "DIALECT", 4)
+        env.assertEqual(result, [2, "i:1", "i:2"])
+        env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
+        env.assertEqual("Sortable numeric probes" in repr(profile), field == "cost", message=profile)
+        env.assertFalse("denseBytes" in summary(field))
 
 
 def test_flat_dense_independent_slots():
@@ -367,6 +392,7 @@ def _check_independent_slots(env):
         actual, plan = ex("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
         env.assertEqual(actual, expected)
         env.assertEqual("FLAT-DENSE-NUMERIC" in repr(plan), fast, message=plan)
+        env.assertFalse("Sortable numeric probes" in repr(plan), message=plan)
 
     def verify():
         for field in ("v", "w"):
@@ -379,6 +405,7 @@ def _check_independent_slots(env):
             compare(field, "@a:[0 20] @plain:[1 200]", fast=False)
             compare(field, "@a:[4 15]", "HYBRID_POLICY ADHOC_BF", False)
             compare(field, "@a:[4 15]", "HYBRID_POLICY BATCHES BATCH_SIZE 32", False)
+            compare(field, "@b:[1 10]", "HYBRID_POLICY BATCHES BATCH_SIZE 32", False)
 
     for i in range(512):
         put(i)

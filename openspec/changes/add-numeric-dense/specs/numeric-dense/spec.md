@@ -22,7 +22,9 @@ Queries SHALL use a dense column only if it covers all live indexed values. Quer
 #### Scenario: Insufficient memory
 
 - **WHEN** a write cannot extend a column within its budget
-- **THEN** searches use the regular numeric index, including values written before and after that write
+- **THEN** searches ignore the incomplete column and continue to include matching values written before and after that write
+- **AND** eligible HNSW batches can use indexed numeric sort keys if they cover the entire predicate
+- **AND** otherwise the regular numeric index supplies the matches
 
 #### Scenario: Cursor between pages
 
