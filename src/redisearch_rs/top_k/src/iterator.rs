@@ -804,16 +804,15 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         &mut self,
     ) -> Result<Option<&mut RSIndexResult<'index>>, RQEIteratorError> {
         loop {
+            // A cursor retry must see the first unserved hit. Advancing the
+            // direct batch consumes it, so poll before every step, including EOF.
+            self.source.check_timeout()?;
             let item = self
                 .direct_batch
                 .as_mut()
                 .map(S::Batch::next)
                 .transpose()?
                 .flatten();
-
-            // Poll once per step, after classifying the entry and before yielding
-            // it — gates valid results, EOF, and expired skips alike.
-            self.source.check_timeout()?;
 
             match item {
                 Some((doc_id, score)) => {

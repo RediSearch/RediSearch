@@ -554,6 +554,45 @@ fn unfiltered_empty_source_is_immediate_eof() {
 // ── Timeout ─────────────────────────────────────────────────────────────────
 
 #[test]
+fn direct_batch_retries_the_unserved_hit() {
+    let source = MockScoreSource::new(vec![vec![(1, 0.5), (2, 0.9)]], vec![], |_, _| {
+        BatchStrategy::Continue
+    })
+    .with_timeout_once_at(1);
+    let mut it = TopKIterator::new_unfiltered(source, NonZeroUsize::new(2).unwrap(), Ascending);
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(2));
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
+fn interrupted_yield_keeps_the_captured_term_and_offsets() {
+    // One batch boundary and the first yield succeed before the deadline.
+    let source = MockScoreSource::new(vec![vec![(1, 0.5), (2, 0.9)]], vec![], |_, _| {
+        BatchStrategy::Stop
+    })
+    .with_timeout_once_at(3);
+    let mut it = TopKIterator::new(
+        source,
+        Box::new(TermLeaf::new(vec![1, 2], "foo")) as Box<dyn RQEIterator<'_> + '_>,
+        NonZeroUsize::new(2).unwrap(),
+        Ascending,
+    );
+    assert_eq!(it.read().unwrap().map(|r| r.doc_id), Some(1));
+    assert!(matches!(it.read(), Err(RQEIteratorError::Stopped)));
+    let second = it.read().unwrap().unwrap();
+    assert_eq!(second.doc_id, 2);
+    let record = second.as_term().unwrap();
+    assert_eq!(
+        record.query_term().and_then(RSQueryTerm::as_bytes),
+        Some(b"foo".as_slice())
+    );
+    assert_eq!(record.offsets(), TermLeaf::OFFSETS);
+    assert!(it.read().unwrap().is_none());
+}
+
+#[test]
 fn unfiltered_timeout_propagated() {
     let mut it = ContractChecker::new_unordered(TopKIterator::new_unfiltered(
         TimingOutSource::default(),

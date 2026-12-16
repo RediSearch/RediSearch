@@ -29,11 +29,7 @@ use crate::VectorTopKIterator;
 ///
 /// # Safety
 ///
-/// The conditions of [`own_key_ref`]:
-///
-/// 1. the iterator the header was boxed from, and its layout,
-/// 2. that it did not reduce to `Empty`,
-/// 3. that it and what it borrows are alive and exclusively held.
+/// All three safety conditions of [`own_key_ref`] must hold.
 ///
 /// # Panics
 ///
@@ -74,7 +70,8 @@ unsafe fn wrapper_mut<'index>(
 ///    [`ReducedEmpty`] for an empty child or `k == 0`, and a handle boxed from
 ///    that holds no [`VectorScoreSource`] to reach into.
 /// 3. The caller has exclusive access to the live iterator wrapper. Its
-///    `index`, `query_vector` and `sctx` remain valid for the inferred borrow.
+///    `index`, `query_vector` and `sctx` remain [valid](std::ptr#safety)
+///    for the inferred borrow.
 ///    Other readers can share the index under the index read lock.
 ///
 /// # Panics
@@ -96,10 +93,7 @@ pub unsafe fn own_key_ref<'index>(header: NonNull<QueryIterator>) -> *mut *mut R
 ///
 /// # Safety
 ///
-/// 1. The conditions of [`own_key_ref`]:
-///    1. the iterator the header was boxed from, and its layout,
-///    2. that it did not reduce to `Empty`,
-///    3. that it and what it borrows are alive and exclusively held.
+/// 1. All three safety conditions of [`own_key_ref`] must hold.
 /// 2. The conditions of [`KeyHandleSlot::set`] for `handle`, with the iterator
 ///    as the slot's owner. The iterator clears the validity flag of the handle
 ///    it holds when it is dropped or the handle is replaced, and clears the
