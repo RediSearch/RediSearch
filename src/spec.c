@@ -1745,14 +1745,8 @@ static int validateDiskVectorAdmission(RedisModuleCtx *ctx, const FieldSpec *fs,
   const VecSimParams *primary =
       fs->vectorOpts.vecSimParams.algoParams.tieredParams.primaryIndexParams;
   const HNSWParams *params = &primary->algoParams.hnswParams;
+  // Checked on replay too: this node's engine would fail the first insert anyway.
   if (!SearchDisk_SupportsVectorQuantization(params->quantType)) {
-    // Redis logs a failed replayed command and moves on, which would load the documents into
-    // a node without the index.
-    if (ctx && IsReplayedCommand(ctx)) {
-      RedisModule_Log(ctx, "warning",
-                      "Replayed vector compression is not supported by the disk engine; aborting");
-      abort();
-    }
     QueryError_SetError(status, QUERY_ERROR_CODE_INVAL,
                         "Vector compression is not supported by the disk engine");
     return 0;
