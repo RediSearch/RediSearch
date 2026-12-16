@@ -325,7 +325,7 @@ TEST_F(DiskSchemaOpenTest, EngineWithoutTheCallbackKeepsPreTurboQuantCodecs) {
   }
 }
 
-TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedAndReplayAbortsWhenTheEngineLacksTheQuantization) {
+TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedWhenTheEngineLacksTheQuantization) {
   Restore gate{RSGlobalConfig.diskTurboQuantEnabled};
   Restore supports{api.vector.supportsQuantization};
   RSGlobalConfig.diskTurboQuantEnabled = true;
@@ -365,10 +365,6 @@ TEST_P(DiskTurboQuantReplayTest, CreateIsRefusedAndReplayAbortsWhenTheEngineLack
       RedisModule_GetClientId = +[](RedisModuleCtx *) -> unsigned long long { return UINT64_MAX; };
     }
     QueryError err = QueryError_Default();
-    if (name != "client") {
-      EXPECT_DEATH(create("disk_tq_unsupported", schema, &err), "");
-      continue;
-    }
     EXPECT_EQ(create("disk_tq_unsupported", schema, &err), nullptr);
     EXPECT_EQ(QueryError_GetCode(&err), QUERY_ERROR_CODE_INVAL);
     std::string message = QueryError_GetUserError(&err);
