@@ -293,10 +293,6 @@ void AddToInfo_Fields(RedisModuleInfoCtx *ctx) {
     RedisModule_InfoAddFieldLongLong(
         ctx, "IndexErrors", FieldsGlobalStats_GetIndexErrorCount(INDEXFLD_T_SPARSE_VECTOR));
     RedisModule_InfoEndDictField(ctx);
-  }
-  // Reported only while a sparse field exists, like `fields_sparse_vector`, so INFO is unchanged
-  // for anyone not using the unstable feature (SPARSE_VECTOR_UNSTABLE_ERR).
-  if (RSGlobalStats.fieldsStats.numSparseVectorFields > 0) {
     RedisModule_InfoAddFieldLongLong(ctx, "total_indexing_ops_sparse_vector_fields",
                                      RSGlobalStats.fieldsStats.sparseVectorTotalDocsIndexed);
   }
