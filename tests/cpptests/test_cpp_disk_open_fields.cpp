@@ -961,6 +961,96 @@ TEST_F(DiskSchemaOpenTest, IndexInfoReportsTagDictionaryMemory) {
   EXPECT_EQ(readTagOverhead("info_without_tags"), 0.0);
 }
 
+// Every diagnostic carries its own value, so a reply that reads the wrong member or the wrong
+// group's struct fails.
+TEST_F(DiskSchemaOpenTest, IndexInfoReportsColumnFamilyDiagnostics) {
+  api.docTable.getMaxDocId = [](RedisSearchDiskIndexSpec *) -> t_docId { return 0; };
+  api.metrics.getNumRecords = [](RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.getInvertedIndexTotalBlocks = [](RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
+  api.metrics.getInvertedIndexTotalMemory =
+      [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t { return 0; };
+  api.metrics.collectIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) -> uint64_t {
+    return 0;
+  };
+  api.metrics.getCfFieldMetrics = [](const RedisSearchDiskIndexSpec *, t_fieldIndex) {
+    return PerFieldCfDiskMetrics{};
+  };
+  api.metrics.collectInfoIndexMetrics = [](RedisSearchDisk *, RedisSearchDiskIndexSpec *) {
+    const auto diagnostics = [](uint64_t base) {
+      ColumnFamilyDiagnostics d{};
+      d.active_memtable_bytes = base + 1;
+      d.immutable_memtable_count = base + 2;
+      d.immutable_memtable_entry_count = base + 3;
+      d.flush_pending_column_family_count = base + 4;
+      d.live_version_count = base + 5;
+      return d;
+    };
+    const auto compaction = [](uint64_t base) {
+      CompactionDiagnostics c{};
+      c.cycles_total = base + 6;
+      c.duration_ms_total = base + 7;
+      return c;
+    };
+    CachedIndexMetrics metrics{};
+    metrics.text.diagnostics = diagnostics(10);
+    metrics.text.compaction = compaction(10);
+    metrics.tag.diagnostics = diagnostics(20);
+    metrics.tag.compaction = compaction(20);
+    metrics.vector.diagnostics = diagnostics(30);
+    return metrics;
+  };
+
+  QueryError err = QueryError_Default();
+  ASSERT_NE(create("info_diagnostics", {"tag", "TAG"}, &err), nullptr)
+      << QueryError_GetUserError(&err);
+
+  Restore stringHook{RedisModule_ReplyWithSimpleString};
+  Restore integerHook{RedisModule_ReplyWithLongLong};
+  static std::vector<std::string> reply;
+  reply.clear();
+  RedisModule_ReplyWithSimpleString = [](RedisModuleCtx *, const char *value) {
+    reply.emplace_back(value);
+    return REDISMODULE_OK;
+  };
+  RedisModule_ReplyWithLongLong = [](RedisModuleCtx *, long long value) {
+    reply.push_back(std::to_string(value));
+    return REDISMODULE_OK;
+  };
+  RMCK::ArgvList args(RSDummyContext, "FT.INFO", "info_diagnostics");
+  ASSERT_EQ(IndexInfoCommand(RSDummyContext, args.data(), args.size()), REDISMODULE_OK);
+
+  const std::vector<std::string> columnFamily = {
+      "active_memtable_bytes", "immutable_memtable_count", "immutable_memtable_entry_count",
+      "flush_pending_column_family_count", "live_version_count"};
+  const std::vector<std::string> compactions = {"compaction_cycles_total",
+                                                "compaction_duration_ms_total"};
+  // `group`, its leading zero-valued fields, then diagnostics valued `base + 1`, `base + 2`, ...
+  const auto expectGroup = [&](const std::string &group, std::vector<std::string> zeroFields,
+                               long long base, bool withCompaction, const std::string &next) {
+    std::vector<std::string> expected = {group};
+    for (const auto &name : zeroFields) {
+      expected.insert(expected.end(), {name, "0"});
+    }
+    auto names = columnFamily;
+    if (withCompaction) names.insert(names.end(), compactions.begin(), compactions.end());
+    for (size_t i = 0; i < names.size(); ++i) {
+      expected.insert(expected.end(), {names[i], std::to_string(base + 1 + (long long)i)});
+    }
+    expected.push_back(next);
+    EXPECT_NE(std::search(reply.begin(), reply.end(), expected.begin(), expected.end()),
+              reply.end())
+        << group;
+  };
+  expectGroup("text", {"memtable_bytes", "storage_bytes"}, 10, true, "tag");
+  expectGroup("tag", {"memtable_bytes", "storage_bytes"}, 20, true, "missing");
+  expectGroup("vector",
+              {"frontend_ram_bytes", "backend_ram_bytes", "management_ram_bytes", "memtable_bytes",
+               "storage_bytes"},
+              30, false, "total_index_memory_sz_mb");
+}
+
 class DiskTagPersistenceTest : public DiskSchemaOpenTest {
  protected:
   RedisModuleIO *io = nullptr;
