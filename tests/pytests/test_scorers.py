@@ -163,6 +163,20 @@ def testTFIDFScorerExplanation(env):
     res = res3 if dialect != 1 else res1 if server_version_at_least(env, "6.2.0") else res2
     env.assertEqual(actual_res[2][1], res)
 
+
+@skip(cluster=True)
+def test_tfidf_uses_nearest_offset_from_union_without_memory_pools():
+    """TFIDF uses the closest occurrence across all matching alternatives without pooled iterators."""
+    env = Env(moduleArgs='NO_MEM_POOLS')
+    env.expect('FT.CREATE', 'idx', 'SCHEMA', 'body', 'TEXT').ok()
+    getConnectionByEnv(env).hset('doc', 'body', 'alpha filler filler beta gamma')
+
+    for query, slop in [('(alpha|beta) gamma', 1), ('alpha gamma', 4)]:
+        res = env.cmd('FT.SEARCH', 'idx', query, 'SCORER', 'TFIDF', 'WITHSCORES', 'EXPLAINSCORE')
+        env.assertEqual(res[:2], [1, 'doc'], message=res)
+        env.assertEqual(res[2][1][0].rsplit(' / slop ', 1)[-1], str(slop), message=res)
+
+
 def testBM25ScorerExplanation(env):
     env.expect('ft.create', 'idx', 'ON', 'HASH', 'SCORE_FIELD', '__score',
                'schema', 'title', 'text', 'weight', 10, 'body', 'text').ok()

@@ -58,6 +58,10 @@ typedef struct {
   // finishSendChunk.
   bool withCount;
 
+  // The popped replies that reported a shard OOM (ShardReply_ReportsOom), counted against
+  // MRIterator_ShardOomReplies to tell whether one is still queued.
+  uint32_t shardOomRepliesPopped;
+
   // Drain-only mode: rpnetNext pops already-queued replies without blocking
   // and treats an empty channel as EOF. Set by RETURN-STRICT main-thread
   // serialization after BG has exited the pipeline, so a plain bool is safe.
@@ -102,6 +106,11 @@ RPNet *RPNet_New(const MRCommand *cmd, int (*nextFunc)(ResultProcessor *, Search
 void RPNet_resetCurrent(RPNet *nc);
 int rpnetNext(ResultProcessor *self, SearchResult *r);
 int rpnetNext_EOF(ResultProcessor *self, SearchResult *r);
+
+// Requests the memory stop when memory is under pressure and wakes the request's channel.
+// Returns true only when this call requested the stop; false if already memory-stopped or the
+// blocked client timed out. The WITHCOUNT worker calls it too (a LIMIT 0 0 pager never reads).
+bool RPNet_MemoryShouldStop(RPNet *nc);
 
 #ifdef ENABLE_ASSERT
 // Exercises the decoder's validation and mapping with synthetic shard chunks.
