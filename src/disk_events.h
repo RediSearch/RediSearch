@@ -45,12 +45,15 @@ void DiskEvents_OnHideUserDataFromLogsChanged(void);
  * disk state of its own.
  *
  * DiskEvents_LoadingStarted: call at any LOADING_*_START.
+ * DiskEvents_SstRdbBaseReady: call at LOADING_SST_RDB_BASE_READY; opens the disk indexes of the
+ *   SST load.
  * DiskEvents_HandleLoadingEnded: call once at LOADING_ENDED. Returns true when Flex handled the end
- *   of the load (finishing the SST replication when one was staged); the caller must then skip the
+ *   of the load (finishing an SST load that BASE_READY did not); the caller must then skip the
  *   legacy in-memory end-of-load. *finishSst is set to whether the load reused SST.
  * DiskEvents_LoadingFailed: call at LOADING_FAILED; tears down anything staged for the round.
  */
 void DiskEvents_LoadingStarted(bool useSst);
+void DiskEvents_SstRdbBaseReady(RedisModuleCtx *ctx);
 bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst);
 void DiskEvents_LoadingFailed(RedisModuleCtx *ctx);
 

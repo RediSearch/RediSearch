@@ -518,22 +518,38 @@ int DiskEvents_ModuleOptions(void) {
 // ingestion wait. Latching at start lets the LOADING_ENDED handler run the
 // finish step regardless of the flag's clear-timing.
 static bool g_sstLoadStaged = false;
+// Whether LOADING_SST_RDB_BASE_READY already finished this load's SST step.
+static bool g_sstLoadFinished = false;
 
 void DiskEvents_LoadingStarted(bool useSst) {
   if (useSst) {
     g_sstLoadStaged = true;
   }
+  g_sstLoadFinished = false;
+}
+
+void DiskEvents_SstRdbBaseReady(RedisModuleCtx *ctx) {
+  // Flex fires this once per load that restored an SST backup or took an SST full sync, with the
+  // base RDB and the SST data in place and the SST_RDB flag still on. In the AOF model the tail
+  // replays after it, so the disk indexes must be open by then.
+  g_sstLoadFinished = true;
+  if (SearchDisk_IsEnabled()) {
+    Indexes_FinishSSTReplication(ctx);
+  }
 }
 
 bool DiskEvents_HandleLoadingEnded(RedisModuleCtx *ctx, bool useSst, bool *finishSst) {
-  // The server may have cleared the SST_RDB flag before firing this event
-  // (see g_sstLoadStaged), so decide from the latch as well as the flag.
-  *finishSst = useSst || g_sstLoadStaged;
+  // A hot restart reopens the local DBs without restoring a backup, and a Flex without
+  // LOADING_SST_RDB_BASE_READY doesn't fire it: finish those SST loads here. The server may
+  // have cleared the SST_RDB flag by now (see g_sstLoadStaged).
+  const bool finishedEarly = g_sstLoadFinished;
+  *finishSst = finishedEarly || useSst || g_sstLoadStaged;
   g_sstLoadStaged = false;
+  g_sstLoadFinished = false;
   if (!SearchDisk_IsEnabled()) {
     return false;
   }
-  if (*finishSst) {
+  if (*finishSst && !finishedEarly) {
     Indexes_FinishSSTReplication(ctx);
   }
   return true;
@@ -546,6 +562,7 @@ void DiskEvents_LoadingFailed(RedisModuleCtx *ctx) {
   // clean slate.
   // No-op when no specs are staged.
   g_sstLoadStaged = false;
+  g_sstLoadFinished = false;
   if (SearchDisk_IsEnabled()) {
     Indexes_AbortSSTReplicationLoading(ctx);
   }

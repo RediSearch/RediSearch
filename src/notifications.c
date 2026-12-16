@@ -876,6 +876,10 @@ void RDB_LoadingEvent(RedisModuleCtx *ctx, RedisModuleEvent eid, uint64_t subeve
   case REDISMODULE_SUBEVENT_LOADING_RDB_ENDED:
     RedisModule_Log(RSDummyContext, "notice", "LOAD rdb-stream end");
     break;
+  case REDISMODULE_SUBEVENT_LOADING_SST_RDB_BASE_READY:
+    DiskEvents_SstRdbBaseReady(ctx);
+    RedisModule_Log(RSDummyContext, "notice", "LOAD sst-base-ready disk=reuse-from-SST");
+    break;
   case REDISMODULE_SUBEVENT_LOADING_ENDED: {
     bool finishSst = false;
     if (!DiskEvents_HandleLoadingEnded(ctx, useSst, &finishSst)) {
