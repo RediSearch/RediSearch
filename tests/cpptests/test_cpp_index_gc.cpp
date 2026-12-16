@@ -98,7 +98,7 @@ class IndexGCTest : public ::testing::Test {
     global.threadGcCleanThreshold = 0;
     RSGlobalStats.totalStats.logically_deleted = 0;
     fgc = reinterpret_cast<IndexGC *>(get_spec(ism)->gc->gcCtx);
-    copyThresholdAtQueueTime();
+    copyCleanBarAtQueueTime();
   }
 
   void TearDown() override {
@@ -109,8 +109,8 @@ class IndexGCTest : public ::testing::Test {
   }
 
   // What GCContext_QueueRun does before handing the GC a scheduled run: a scheduled cycle checks
-  // the threshold copied then, not the global one.
-  void copyThresholdAtQueueTime() {
+  // the clean bar copied then, not the current settings.
+  void copyCleanBarAtQueueTime() {
     get_spec(ism)->gc->callbacks.onQueueRun(fgc);
   }
 
@@ -1257,7 +1257,7 @@ TEST_F(IndexGCTest, testThresholdSkipAfterAFailedForkArmsTheRunInterval) {
   EXPECT_EQ(next.intervalMs, GC_IntervalSecToMs(settings->forkGcRetryInterval));
 
   RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold = 100;
-  copyThresholdAtQueueTime();
+  copyCleanBarAtQueueTime();
   const bool rescheduled = IndexGC_RunCycle(fgc, nullptr, nullptr);
   RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanThreshold = 0;
   ASSERT_TRUE(rescheduled);
@@ -1287,7 +1287,7 @@ TEST_F(IndexGCTest, testNextTimerReadsTheCurrentInterval) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Per-index GC settings, and the clean threshold the GC copies when it queues a run.
+// Per-index GC settings, and the clean bar the GC copies when it queues a run.
 
 namespace {
 // Returns once every job queued on the GC pool before this call has finished. The pool has one
@@ -1329,13 +1329,22 @@ class IndexGCSettingsTest : public IndexGCTestTag {
   // The index's value of the setting the policy under test reads, and of the other policy's.
   IndexGCSettingKey key(IndexGCSettingRole role, bool otherPolicy = false) const {
     const bool thread = threadPolicy() != otherPolicy;
-    if (role == INDEX_GC_ROLE_RUN_INTERVAL) {
-      return thread ? INDEX_GC_THREAD_RUN_INTERVAL : INDEX_GC_FORK_RUN_INTERVAL;
+    switch (role) {
+      case INDEX_GC_ROLE_RUN_INTERVAL:
+        return thread ? INDEX_GC_THREAD_RUN_INTERVAL : INDEX_GC_FORK_RUN_INTERVAL;
+      case INDEX_GC_ROLE_CLEAN_THRESHOLD:
+        return thread ? INDEX_GC_THREAD_CLEAN_THRESHOLD : INDEX_GC_FORK_CLEAN_THRESHOLD;
+      case INDEX_GC_ROLE_CLEAN_RATIO:
+        return thread ? INDEX_GC_THREAD_CLEAN_RATIO : INDEX_GC_FORK_CLEAN_RATIO;
     }
-    return thread ? INDEX_GC_THREAD_CLEAN_THRESHOLD : INDEX_GC_FORK_CLEAN_THRESHOLD;
+    ADD_FAILURE() << "unknown role " << role;
+    return INDEX_GC_SETTINGS_COUNT;
   }
   IndexGCOverride &threshold() {
     return settings().overrides[key(INDEX_GC_ROLE_CLEAN_THRESHOLD)];
+  }
+  IndexGCOverride &ratio() {
+    return settings().overrides[key(INDEX_GC_ROLE_CLEAN_RATIO)];
   }
   IndexGCOverride &interval() {
     return settings().overrides[key(INDEX_GC_ROLE_RUN_INTERVAL)];
@@ -1352,12 +1361,27 @@ class IndexGCSettingsTest : public IndexGCTestTag {
     GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
     return threadPolicy() ? global.threadGcRunIntervalSec : global.forkGcRunIntervalSec;
   }
+  size_t &globalRatio() {
+    GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+    return threadPolicy() ? global.gcCleanRatioPpm : global.forkGcCleanRatioPpm;
+  }
+  size_t &otherPolicyGlobalRatio() {
+    GCSettings &global = RSGlobalConfig.gcConfigParams.gcSettings;
+    return threadPolicy() ? global.forkGcCleanRatioPpm : global.gcCleanRatioPpm;
+  }
 
   // Runs a scheduled cycle, and returns whether it got past the clean threshold.
   bool scheduledCycleCollects() {
     const size_t before = fgc->stats.numCycles;
     EXPECT_TRUE(IndexGC_RunCycle(fgc, nullptr, nullptr));
     return fgc->stats.numCycles != before;
+  }
+
+  void addLive(size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      const std::string key = "live" + std::to_string(i);
+      ASSERT_TRUE(RS::addDocument(ctx, ism, key.c_str(), tag_field_name, "hello"));
+    }
   }
 
   void addAndDelete(size_t n) {
@@ -1396,55 +1420,60 @@ TEST_P(IndexGCSettingsPolicyTest, testScheduledCycleUsesTheIndexThreshold) {
   addAndDelete(2);
 
   threshold() = {true, 3};
-  copyThresholdAtQueueTime();
+  copyCleanBarAtQueueTime();
   EXPECT_FALSE(scheduledCycleCollects());
 
   threshold() = {true, 2};
-  copyThresholdAtQueueTime();
+  copyCleanBarAtQueueTime();
   EXPECT_TRUE(scheduledCycleCollects());
   ASSERT_EQ(fgc->deletedOrUpdatedDocsFromLastRun, 0);
 
   // 0 collects with nothing to collect.
   threshold() = {true, 0};
   globalThreshold() = 100;
-  copyThresholdAtQueueTime();
+  copyCleanBarAtQueueTime();
   EXPECT_TRUE(scheduledCycleCollects());
 }
 
 TEST_P(IndexGCSettingsPolicyTest, testUnsetThresholdFollowsTheGlobal) {
   globalThreshold() = 5;
-  copyThresholdAtQueueTime();
+  copyCleanBarAtQueueTime();
   addAndDelete(1);
   EXPECT_FALSE(scheduledCycleCollects());
 
   // A change reaches the next queued run, not the one already queued.
   globalThreshold() = 1;
   EXPECT_FALSE(scheduledCycleCollects());
-  copyThresholdAtQueueTime();
+  copyCleanBarAtQueueTime();
   EXPECT_TRUE(scheduledCycleCollects());
 }
 
 // A value for the other policy's name is kept but not read.
 TEST_P(IndexGCSettingsPolicyTest, testTheOtherPolicysSettingsHaveNoEffect) {
+  addLive(4);
+  addAndDelete(1);
   globalThreshold() = 0;
   globalInterval() = 30;
+  globalRatio() = 0;
   settings().overrides[key(INDEX_GC_ROLE_CLEAN_THRESHOLD, true)] = {true, 1000};
   settings().overrides[key(INDEX_GC_ROLE_RUN_INTERVAL, true)] = {true, 5};
-  copyThresholdAtQueueTime();
+  // Would wait for as many deletions as there are live documents.
+  settings().overrides[key(INDEX_GC_ROLE_CLEAN_RATIO, true)] = {true, GC_CLEAN_RATIO_PPM_SCALE};
+  copyCleanBarAtQueueTime();
   EXPECT_TRUE(scheduledCycleCollects());
   EXPECT_EQ(IndexGC_RunIntervalSec(fgc), 30);
 }
 
 TEST_P(IndexGCSettingsPolicyTest, testQueuedRunKeepsItsThreshold) {
   threshold() = {true, 0};
-  copyThresholdAtQueueTime();
+  copyCleanBarAtQueueTime();
   threshold() = {true, 1000};
   EXPECT_TRUE(scheduledCycleCollects());
 }
 
 TEST_P(IndexGCSettingsPolicyTest, testForcedCycleIgnoresTheThreshold) {
   threshold() = {true, 1000};
-  copyThresholdAtQueueTime();
+  copyCleanBarAtQueueTime();
   const size_t before = fgc->stats.numCycles;
   runGC();
   EXPECT_EQ(fgc->stats.numCycles, before + 1);
@@ -1456,55 +1485,169 @@ INSTANTIATE_TEST_SUITE_P(Policies, IndexGCSettingsPolicyTest,
                            return info.param == GCPolicy_Fork ? "Fork" : "Thread";
                          });
 
-class IndexGCSettingsThreadTest : public IndexGCSettingsTest {
- protected:
-  GCPolicy policy() const override {
-    return GCPolicy_Thread;
-  }
-};
-
-// The index's threshold replaces only the absolute one: the global ratio still applies on top.
-TEST_F(IndexGCSettingsThreadTest, testTheRatioAppliesOverTheIndexThreshold) {
-  for (int i = 0; i < 4; ++i) {
-    const std::string key = "live" + std::to_string(i);
-    ASSERT_TRUE(RS::addDocument(ctx, ism, key.c_str(), tag_field_name, "hello"));
-  }
+// Under both policies the deletions must reach the threshold and the ratio's share of the live
+// documents. The index's threshold replaces only the absolute one.
+TEST_P(IndexGCSettingsPolicyTest, testTheRatioAppliesOverTheThreshold) {
+  addLive(4);
   addAndDelete(2);
-  threshold() = {true, 1};
-  copyThresholdAtQueueTime();
-
-  size_t &ppm = RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm;
-  ppm = GC_CLEAN_RATIO_PPM_SCALE;  // wait for as many deletions as there are live documents
+  threshold() = {true, 3};
+  ratio() = {true, 250000};  // 1 of the 4 live documents
+  copyCleanBarAtQueueTime();
   EXPECT_FALSE(scheduledCycleCollects());
-  ppm = 0;
+
+  threshold() = {true, 1};
+  ratio() = {true, 750000};  // 3 of 4
+  copyCleanBarAtQueueTime();
+  EXPECT_FALSE(scheduledCycleCollects());
+
+  ratio() = {true, 500000};  // 2 of 4
+  copyCleanBarAtQueueTime();
   EXPECT_TRUE(scheduledCycleCollects());
 }
 
-TEST_F(IndexGCSettingsTest, testCreatedWithTheIndexThreshold) {
+// The global ratio applies over the index's threshold too.
+TEST_P(IndexGCSettingsPolicyTest, testTheGlobalRatioAppliesOverTheIndexThreshold) {
+  addLive(4);
+  addAndDelete(2);
+  threshold() = {true, 1};
+  globalRatio() = GC_CLEAN_RATIO_PPM_SCALE;  // as many deletions as there are live documents
+  copyCleanBarAtQueueTime();
+  EXPECT_FALSE(scheduledCycleCollects());
+
+  globalRatio() = 0;
+  copyCleanBarAtQueueTime();
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testUnsetRatioFollowsTheActivePolicysGlobal) {
+  addLive(4);
+  addAndDelete(2);
+  threshold() = {true, 0};
+  globalRatio() = GC_CLEAN_RATIO_PPM_SCALE;
+  otherPolicyGlobalRatio() = 0;
+  copyCleanBarAtQueueTime();
+  EXPECT_FALSE(scheduledCycleCollects());
+
+  // A change reaches the next queued run, not the one already queued; the other policy's global
+  // never does.
+  globalRatio() = 0;
+  otherPolicyGlobalRatio() = GC_CLEAN_RATIO_PPM_SCALE;
+  EXPECT_FALSE(scheduledCycleCollects());
+  copyCleanBarAtQueueTime();
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testQueuedRunKeepsItsRatio) {
+  addLive(4);
+  addAndDelete(2);
+  threshold() = {true, 0};
+  ratio() = {true, 0};
+  copyCleanBarAtQueueTime();
+  ratio() = {true, GC_CLEAN_RATIO_PPM_SCALE};
+  EXPECT_TRUE(scheduledCycleCollects());
+
+  addAndDelete(2);
+  copyCleanBarAtQueueTime();
+  EXPECT_FALSE(scheduledCycleCollects());
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testRatioZeroLeavesTheThreshold) {
+  addLive(4);
+  addAndDelete(2);
+  globalRatio() = GC_CLEAN_RATIO_PPM_SCALE;
+  ratio() = {true, 0};
+  threshold() = {true, 3};
+  copyCleanBarAtQueueTime();
+  EXPECT_FALSE(scheduledCycleCollects());
+
+  threshold() = {true, 2};
+  copyCleanBarAtQueueTime();
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testThresholdZeroWithARatio) {
+  addLive(4);
+  threshold() = {true, 0};
+  ratio() = {true, 500000};
+  copyCleanBarAtQueueTime();
+  EXPECT_FALSE(scheduledCycleCollects());
+
+  addAndDelete(2);
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+TEST_P(IndexGCSettingsPolicyTest, testEmptyIndexIsLeftToTheThreshold) {
+  addAndDelete(2);
+  ASSERT_EQ(get_spec(ism)->stats.scoring.numDocuments, 0);
+  ratio() = {true, GC_CLEAN_RATIO_PPM_SCALE};
+  threshold() = {true, 3};
+  copyCleanBarAtQueueTime();
+  EXPECT_FALSE(scheduledCycleCollects());
+
+  threshold() = {true, 2};
+  copyCleanBarAtQueueTime();
+  EXPECT_TRUE(scheduledCycleCollects());
+}
+
+// Only the check reads the live count, so the test can set it to sizes it could never index.
+TEST_P(IndexGCSettingsPolicyTest, testRatioOnAHugeIndex) {
+  addAndDelete(2);
+  threshold() = {true, 0};
+  size_t &live = get_spec(ism)->stats.scoring.numDocuments;
+  struct Case {
+    size_t live;
+    size_t ppm;
+    bool collects;
+  };
+  const std::vector<Case> cases = {
+      // 2^58 * 2^19 is 0 modulo 2^64: a product that wrapped would let 2 deletions pass.
+      {size_t(1) << 58, size_t(1) << 19, false},
+      {SIZE_MAX, GC_CLEAN_RATIO_PPM_SCALE, false},
+      // The bar rounds down: 1 ppm of 2,999,999 is 2, of 3,000,000 is 3.
+      {3000000, 1, false},
+      {2999999, 1, true},
+  };
+  for (const auto &c : cases) {
+    SCOPED_TRACE(std::to_string(c.live) + " live, " + std::to_string(c.ppm) + " ppm");
+    live = c.live;
+    ratio() = {true, c.ppm};
+    copyCleanBarAtQueueTime();
+    EXPECT_EQ(scheduledCycleCollects(), c.collects);
+    live = 0;
+  }
+}
+
+TEST_F(IndexGCSettingsTest, testCreatedWithTheIndexCleanBar) {
   threshold() = {true, 42};
+  ratio() = {true, 7};
   StrongRef strong = StrongRef_New(get_spec(ism), keepObject);
   GCContext *gc = GCContext_CreateGC(strong, GCPolicy_Fork);
-  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanThreshold, 42);
+  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanBar.threshold, 42);
+  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanBar.ratioPpm, 7);
   GCContext_StopMock(gc);
   StrongRef_Release(strong);
 }
 
-TEST_F(IndexGCSettingsTest, testQueueRunCopiesTheThreshold) {
+TEST_F(IndexGCSettingsTest, testQueueRunCopiesTheCleanBar) {
   GCContext *gc = get_spec(ism)->gc;
   GCContext_StopFutureRuns(gc);  // StartNow requires a stopped GC
   threshold() = {true, 1000};
+  ratio() = {true, 300};
   {
     PausedGCPool paused;
     GCContext_StartNow(gc);
     ASSERT_TRUE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);
-    EXPECT_EQ(fgc->cleanThreshold, 1000);
+    EXPECT_EQ(fgc->cleanBar.threshold, 1000);
+    EXPECT_EQ(fgc->cleanBar.ratioPpm, 300);
 
     // While that run holds the context, queueing again changes nothing: the run may already be
     // reading the copy.
     threshold() = {true, 7};
+    ratio() = {true, 8};
     GCContext_StopFutureRuns(gc);
     GCContext_StartNow(gc);
-    EXPECT_EQ(fgc->cleanThreshold, 1000);
+    EXPECT_EQ(fgc->cleanBar.threshold, 1000);
+    EXPECT_EQ(fgc->cleanBar.ratioPpm, 300);
   }
   EXPECT_FALSE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);  // the run finished
 }
@@ -1516,7 +1659,7 @@ TEST_F(IndexGCSettingsTest, testQueueRunAfterTheDropKeepsTheCopy) {
   PausedGCPool paused;
   GCContext_FinishDrop(gc);
   EXPECT_TRUE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);
-  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanThreshold, 42);
+  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanBar.threshold, 42);
 }
 
 TEST_P(IndexGCSettingsPolicyTest, testRunIntervalHelper) {
@@ -1570,7 +1713,7 @@ TEST_F(IndexGCSettingsTimerTest, testTimerFiringAfterTheDropKeepsTheCopy) {
   PausedGCPool paused;  // on leaving, the queued run finds the drop and frees `gc`
   FakeGCTimers::Fire();
   EXPECT_TRUE(gcSchedFlags(gc) & GC_SCHED_RUN_PENDING);
-  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanThreshold, 42);
+  EXPECT_EQ(static_cast<IndexGC *>(gc->gcCtx)->cleanBar.threshold, 42);
 }
 
 TEST_P(IndexGCSettingsPolicyTest, testRunIntervalTimerArmsWithTheIndexInterval) {
@@ -1614,31 +1757,41 @@ TEST(IndexGCSettingsHelpers, testEffectiveValues) {
   global.forkGcCleanThreshold = 100;
   global.threadGcRunIntervalSec = 7;
   global.threadGcCleanThreshold = 50;
+  global.forkGcCleanRatioPpm = 300;
+  global.gcCleanRatioPpm = 2000;
 
   IndexGCSettings s;
   IndexGCSettings_Init(&s);
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Fork;
   EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 30);
   EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 100);
+  EXPECT_EQ(IndexGCSettings_CleanRatioPpm(&s), 300);
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
   EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 7);
   EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 50);
+  EXPECT_EQ(IndexGCSettings_CleanRatioPpm(&s), 2000);
 
   // Each policy reads only its own names.
   s.overrides[INDEX_GC_FORK_RUN_INTERVAL] = {true, 1};
   s.overrides[INDEX_GC_FORK_CLEAN_THRESHOLD] = {true, 0};
+  s.overrides[INDEX_GC_FORK_CLEAN_RATIO] = {true, 0};
   EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 7);
   EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 50);
+  EXPECT_EQ(IndexGCSettings_CleanRatioPpm(&s), 2000);
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Fork;
   EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 1);
   EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 0);
+  EXPECT_EQ(IndexGCSettings_CleanRatioPpm(&s), 0);
 
   s.overrides[INDEX_GC_THREAD_RUN_INTERVAL] = {true, 2};
   s.overrides[INDEX_GC_THREAD_CLEAN_THRESHOLD] = {true, 3};
+  s.overrides[INDEX_GC_THREAD_CLEAN_RATIO] = {true, 4};
   EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 1);
+  EXPECT_EQ(IndexGCSettings_CleanRatioPpm(&s), 0);
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
   EXPECT_EQ(IndexGCSettings_RunIntervalSec(&s), 2);
   EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 3);
+  EXPECT_EQ(IndexGCSettings_CleanRatioPpm(&s), 4);
 
   // An unset value follows a changed global.
   s.overrides[INDEX_GC_THREAD_CLEAN_THRESHOLD] = {false, 0};
@@ -1646,6 +1799,9 @@ TEST(IndexGCSettingsHelpers, testEffectiveValues) {
   EXPECT_EQ(IndexGCSettings_CleanThreshold(&s), 9);
   EXPECT_EQ(IndexGCSettings_Effective(&s, INDEX_GC_FORK_CLEAN_THRESHOLD), 0);
   EXPECT_EQ(IndexGCSettings_Effective(&s, INDEX_GC_FORK_RUN_INTERVAL), 1);
+  s.overrides[INDEX_GC_THREAD_CLEAN_RATIO] = {false, 0};
+  global.gcCleanRatioPpm = 11;
+  EXPECT_EQ(IndexGCSettings_CleanRatioPpm(&s), 11);
 
   RSGlobalConfig.gcConfigParams.gcPolicy = savedPolicy;
   RSGlobalConfig.gcConfigParams.gcSettings = saved;
@@ -1673,6 +1829,10 @@ TEST(IndexGCSettingsHelpers, testTheAllowlist) {
       {INDEX_GC_THREAD_CLEAN_THRESHOLD, "search-thread-gc-clean-threshold", GCPolicy_Thread,
        INDEX_GC_ROLE_CLEAN_THRESHOLD, 4,
        &RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold},
+      {INDEX_GC_THREAD_CLEAN_RATIO, "search-gc-clean-ratio-ppm", GCPolicy_Thread,
+       INDEX_GC_ROLE_CLEAN_RATIO, 5, &RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm},
+      {INDEX_GC_FORK_CLEAN_RATIO, "search-fork-gc-clean-ratio-ppm", GCPolicy_Fork,
+       INDEX_GC_ROLE_CLEAN_RATIO, 6, &RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanRatioPpm},
   };
   ASSERT_EQ(sizeof(expected) / sizeof(expected[0]), (size_t)INDEX_GC_SETTINGS_COUNT);
   for (const auto &row : expected) {
@@ -1699,17 +1859,19 @@ TEST(IndexGCSettingsHelpers, testTheAllowlist) {
   EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_RUN_INTERVAL), INDEX_GC_FORK_RUN_INTERVAL);
   EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_THRESHOLD),
             INDEX_GC_FORK_CLEAN_THRESHOLD);
+  EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_RATIO), INDEX_GC_FORK_CLEAN_RATIO);
   RSGlobalConfig.gcConfigParams.gcPolicy = GCPolicy_Thread;
   EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_RUN_INTERVAL), INDEX_GC_THREAD_RUN_INTERVAL);
   EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_THRESHOLD),
             INDEX_GC_THREAD_CLEAN_THRESHOLD);
+  EXPECT_EQ(IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_RATIO), INDEX_GC_THREAD_CLEAN_RATIO);
   RSGlobalConfig.gcConfigParams.gcPolicy = savedPolicy;
 }
 
 TEST(IndexGCSettingsHelpers, testUnknownNames) {
   IndexGCSettingKey found = INDEX_GC_SETTINGS_COUNT;
-  for (const char *name : {"FORK_GC_RUN_INTERVAL", "FORK_GC_CLEAN_THRESHOLD",
-                           "search-fork-gc-retry-interval", "search-gc-clean-ratio-ppm",
+  for (const char *name : {"FORK_GC_RUN_INTERVAL", "FORK_GC_CLEAN_THRESHOLD", "GC_CLEAN_RATIO_PPM",
+                           "search-fork-gc-retry-interval", "search-thread-gc-clean-ratio-ppm",
                            "search-fork-gc-run-interva", "search-fork-gc-run-intervals", ""}) {
     EXPECT_FALSE(IndexGCSettings_FindByName(name, strlen(name), &found)) << name;
   }
@@ -1736,6 +1898,12 @@ TEST(IndexGCSettingsHelpers, testValueRanges) {
     EXPECT_TRUE(IndexGCSettings_IsValid(key, 0));
     EXPECT_TRUE(IndexGCSettings_IsValid(key, LLONG_MAX));
     EXPECT_FALSE(IndexGCSettings_IsValid(key, (size_t)LLONG_MAX + 1));
+  }
+
+  for (IndexGCSettingKey key : {INDEX_GC_THREAD_CLEAN_RATIO, INDEX_GC_FORK_CLEAN_RATIO}) {
+    EXPECT_TRUE(IndexGCSettings_IsValid(key, 0));
+    EXPECT_TRUE(IndexGCSettings_IsValid(key, 1000000));
+    EXPECT_FALSE(IndexGCSettings_IsValid(key, 1000001));
   }
 }
 
@@ -1780,6 +1948,8 @@ TEST(IndexGCSettingsParse, testSetsAndClears) {
   EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).value, 500);
   EXPECT_FALSE(overrideOf(s, INDEX_GC_THREAD_RUN_INTERVAL).isSet);
   EXPECT_FALSE(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).isSet);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_THREAD_CLEAN_RATIO).isSet);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_FORK_CLEAN_RATIO).isSet);
 
   // One name keeps the others, and a threshold alone does not touch the timer.
   EXPECT_EQ(parseConfigSet(s, {"search-thread-gc-clean-threshold", "0"}, &setsRunInterval), "");
@@ -1788,6 +1958,22 @@ TEST(IndexGCSettingsParse, testSetsAndClears) {
   EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_CLEAN_THRESHOLD).value, 500);
   EXPECT_TRUE(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).isSet);
   EXPECT_EQ(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).value, 0);
+
+  // Neither policy's ratio touches the timer.
+  EXPECT_EQ(
+      parseConfigSet(s, {"search-gc-clean-ratio-ppm", "200", "Search-Fork-GC-Clean-Ratio-PPM", "0"},
+                     &setsRunInterval),
+      "");
+  EXPECT_FALSE(setsRunInterval);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_THREAD_CLEAN_RATIO).isSet);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_THREAD_CLEAN_RATIO).value, 200);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_FORK_CLEAN_RATIO).isSet);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_FORK_CLEAN_RATIO).value, 0);
+  EXPECT_EQ(overrideOf(s, INDEX_GC_THREAD_CLEAN_THRESHOLD).value, 0);
+  EXPECT_EQ(parseConfigSet(s, {"search-gc-clean-ratio-ppm", "DEFAULT"}, &setsRunInterval), "");
+  EXPECT_FALSE(setsRunInterval);
+  EXPECT_FALSE(overrideOf(s, INDEX_GC_THREAD_CLEAN_RATIO).isSet);
+  EXPECT_TRUE(overrideOf(s, INDEX_GC_FORK_CLEAN_RATIO).isSet);
 
   // Either policy's run interval counts, whichever policy is active.
   EXPECT_EQ(parseConfigSet(s, {"search-thread-gc-run-interval", "7"}, &setsRunInterval), "");
@@ -1802,7 +1988,8 @@ TEST(IndexGCSettingsParse, testSetsAndClears) {
   EXPECT_EQ(
       parseConfigSet(s, {"search-fork-gc-run-interval", "DEFAULT", "search-fork-gc-clean-threshold",
                          "DEFAULT", "search-thread-gc-run-interval", "Default",
-                         "search-thread-gc-clean-threshold", "DEFAULT"}),
+                         "search-thread-gc-clean-threshold", "DEFAULT", "search-gc-clean-ratio-ppm",
+                         "DEFAULT", "search-fork-gc-clean-ratio-ppm", "DEFAULT"}),
       "");
   IndexGCSettings unset;
   IndexGCSettings_Init(&unset);
@@ -1854,7 +2041,11 @@ TEST(IndexGCSettingsParse, testErrorsChangeNothing) {
   EXPECT_NE(parseConfigSet(s, {ri, "100", "SEARCH-FORK-GC-RUN-INTERVAL", "DEFAULT"}), "");
   EXPECT_NE(parseConfigSet(s, {ri, "100", ct}), "");
   EXPECT_NE(parseConfigSet(s, {ri}), "");
-  EXPECT_NE(parseConfigSet(s, {ri, "100", "search-gc-clean-ratio-ppm", "5"}), "");
+  EXPECT_NE(parseConfigSet(s, {ri, "100", "search-fork-gc-retry-interval", "5"}), "");
+  EXPECT_NE(parseConfigSet(s, {ct, "1", "search-fork-gc-clean-ratio-ppm", "1000001"}), "");
+  EXPECT_NE(parseConfigSet(
+                s, {"search-gc-clean-ratio-ppm", "5", ct, "1", "search-gc-clean-ratio-ppm", "6"}),
+            "");
   EXPECT_NE(parseConfigSet(s, {ri, "100", "FORK_GC_RUN_INTERVAL", "5"}), "");
   EXPECT_NE(parseConfigSet(s, {"DEFAULT", ri, "100"}), "");
   EXPECT_NE(parseConfigSet(s, {ct, "1", ri, "0"}), "");
@@ -1873,7 +2064,10 @@ TEST(IndexGCSettingsParse, testErrorText) {
                 s, {"search-fork-gc-clean-threshold", "1", "search-fork-gc-clean-threshold", "1"})
                 .find("more than once"),
             std::string::npos);
-  for (const char *name : {"FOO", "FORK_GC_RUN_INTERVAL", "search-gc-clean-ratio-ppm"}) {
+  const std::string ratioRange = parseConfigSet(s, {"search-fork-gc-clean-ratio-ppm", "1000001"});
+  EXPECT_NE(ratioRange.find("search-fork-gc-clean-ratio-ppm"), std::string::npos) << ratioRange;
+  EXPECT_NE(ratioRange.find("from 0 to 1000000"), std::string::npos) << ratioRange;
+  for (const char *name : {"FOO", "FORK_GC_RUN_INTERVAL", "search-fork-gc-retry-interval"}) {
     const std::string err = parseConfigSet(s, {name, "1"});
     EXPECT_NE(err.find("can't be set per index"), std::string::npos) << err;
     EXPECT_NE(err.find(name), std::string::npos) << err;

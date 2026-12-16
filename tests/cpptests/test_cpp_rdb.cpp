@@ -2252,10 +2252,14 @@ TEST_F(RdbMockTest, testGCSettingsRoundTrip) {
   std::vector<Case> cases = {
       {"none", gcSettingsWith({})},
       {"threshold 0", gcSettingsWith({{INDEX_GC_THREAD_CLEAN_THRESHOLD, 0}})},
+      {"ratios of 0",
+       gcSettingsWith({{INDEX_GC_THREAD_CLEAN_RATIO, 0}, {INDEX_GC_FORK_CLEAN_RATIO, 0}})},
       {"both policies' names", gcSettingsWith({{INDEX_GC_FORK_RUN_INTERVAL, 100},
                                                {INDEX_GC_FORK_CLEAN_THRESHOLD, 500},
+                                               {INDEX_GC_FORK_CLEAN_RATIO, 200},
                                                {INDEX_GC_THREAD_RUN_INTERVAL, 3},
-                                               {INDEX_GC_THREAD_CLEAN_THRESHOLD, 0}})},
+                                               {INDEX_GC_THREAD_CLEAN_THRESHOLD, 0},
+                                               {INDEX_GC_THREAD_CLEAN_RATIO, 300}})},
   };
   for (size_t key = 0; key < INDEX_GC_SETTINGS_COUNT; ++key) {
     const IndexGCSettingDef *def = IndexGCSettings_Def((IndexGCSettingKey)key);
@@ -2344,11 +2348,11 @@ TEST_F(RdbMockTest, testGCSettingsLoadEachId) {
     uint64_t id;
     IndexGCSettingKey key;
   } ids[] = {
-      {1, INDEX_GC_FORK_RUN_INTERVAL},
-      {2, INDEX_GC_FORK_CLEAN_THRESHOLD},
-      {3, INDEX_GC_THREAD_RUN_INTERVAL},
-      {4, INDEX_GC_THREAD_CLEAN_THRESHOLD},
+      {1, INDEX_GC_FORK_RUN_INTERVAL},   {2, INDEX_GC_FORK_CLEAN_THRESHOLD},
+      {3, INDEX_GC_THREAD_RUN_INTERVAL}, {4, INDEX_GC_THREAD_CLEAN_THRESHOLD},
+      {5, INDEX_GC_THREAD_CLEAN_RATIO},  {6, INDEX_GC_FORK_CLEAN_RATIO},
   };
+  static_assert(std::size(ids) == INDEX_GC_SETTINGS_COUNT, "every setting needs an id here");
   for (const auto &[id, key] : ids) {
     SCOPED_TRACE(id);
     GCIOPtr io = saveGCSpecWithoutBlock("gc_settings_each_id");
@@ -2419,7 +2423,8 @@ TEST_F(RdbMockTest, testGCSettingsUnknownIdsAreReportedOncePerLoad) {
 TEST_F(RdbMockTest, testGCSettingsBlockValidation) {
   const uint64_t tooLarge = (uint64_t)LLONG_MAX + 1;
   const std::string runInterval5 = numericGCValue(5);
-  // Persisted ids: 1 and 2 are the fork run interval and threshold, 3 and 4 THREAD's.
+  // Persisted ids: 1 and 2 are the fork run interval and threshold, 3 and 4 THREAD's, 5 and 6 the
+  // THREAD and FORK clean ratios.
   const struct {
     const char *what;
     std::vector<std::pair<uint64_t, std::string>> pairs;
@@ -2438,7 +2443,12 @@ TEST_F(RdbMockTest, testGCSettingsBlockValidation) {
       {"fork threshold above 2^63-1", {{2, numericGCValue(tooLarge)}}, false},
       {"thread threshold above 2^63-1", {{4, numericGCValue(tooLarge)}}, false},
       {"thresholds of 0", {{2, numericGCValue(0)}, {4, numericGCValue(0)}}, true},
+      {"ratios of 0", {{5, numericGCValue(0)}, {6, numericGCValue(0)}}, true},
+      {"ratios of 1000000", {{5, numericGCValue(1000000)}, {6, numericGCValue(1000000)}}, true},
+      {"thread ratio above 1000000", {{5, numericGCValue(1000001)}}, false},
+      {"fork ratio above 1000000", {{6, numericGCValue(1000001)}}, false},
       {"a setting given twice", {{4, numericGCValue(5)}, {4, numericGCValue(6)}}, false},
+      {"a ratio given twice", {{6, numericGCValue(5)}, {6, numericGCValue(5)}}, false},
       {"a numeric value that is too short", {{1, runInterval5.substr(0, 4)}}, false},
       {"a numeric value that is too long", {{3, runInterval5 + '\0'}}, false},
   };
@@ -2487,8 +2497,9 @@ TEST_F(RdbMockTest, testGCSettingsSurviveSerialization) {
     const char *name = "gc_settings_serialize";
     GCSpecPtr sp = parseGCSpec(name);
     if (withOverrides) {
-      sp->gcSettings =
-          gcSettingsWith({{INDEX_GC_THREAD_RUN_INTERVAL, 30}, {INDEX_GC_FORK_CLEAN_THRESHOLD, 0}});
+      sp->gcSettings = gcSettingsWith({{INDEX_GC_THREAD_RUN_INTERVAL, 30},
+                                       {INDEX_GC_FORK_CLEAN_THRESHOLD, 0},
+                                       {INDEX_GC_FORK_CLEAN_RATIO, 200}});
     }
     RedisModuleString *serialized = IndexSpec_Serialize(sp.get());
     ASSERT_NE(serialized, nullptr);
@@ -2502,9 +2513,10 @@ TEST_F(RdbMockTest, testGCSettingsSurviveSerialization) {
     const IndexSpec *loaded = static_cast<IndexSpec *>(StrongRef_Get(ref));
     ASSERT_NE(loaded, nullptr);
     if (withOverrides) {
-      expectSame(
-          gcSettingsWith({{INDEX_GC_THREAD_RUN_INTERVAL, 30}, {INDEX_GC_FORK_CLEAN_THRESHOLD, 0}}),
-          loaded->gcSettings);
+      expectSame(gcSettingsWith({{INDEX_GC_THREAD_RUN_INTERVAL, 30},
+                                 {INDEX_GC_FORK_CLEAN_THRESHOLD, 0},
+                                 {INDEX_GC_FORK_CLEAN_RATIO, 200}}),
+                 loaded->gcSettings);
     } else {
       expectUnset(loaded->gcSettings);
     }

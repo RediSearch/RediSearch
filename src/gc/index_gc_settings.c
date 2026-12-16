@@ -64,6 +64,26 @@ static const IndexGCSettingDef settingDefs_g[] = {
             .rdbId = 4,
             .global = &RSGlobalConfig.gcConfigParams.gcSettings.threadGcCleanThreshold,
         },
+    [INDEX_GC_THREAD_CLEAN_RATIO] =
+        {
+            .name = "search-gc-clean-ratio-ppm",
+            .policy = GCPolicy_Thread,
+            .role = INDEX_GC_ROLE_CLEAN_RATIO,
+            .min = 0,
+            .max = MAX_GC_CLEAN_RATIO_PPM,
+            .rdbId = 5,
+            .global = &RSGlobalConfig.gcConfigParams.gcSettings.gcCleanRatioPpm,
+        },
+    [INDEX_GC_FORK_CLEAN_RATIO] =
+        {
+            .name = "search-fork-gc-clean-ratio-ppm",
+            .policy = GCPolicy_Fork,
+            .role = INDEX_GC_ROLE_CLEAN_RATIO,
+            .min = 0,
+            .max = MAX_GC_CLEAN_RATIO_PPM,
+            .rdbId = 6,
+            .global = &RSGlobalConfig.gcConfigParams.gcSettings.forkGcCleanRatioPpm,
+        },
 };
 _Static_assert(sizeof(settingDefs_g) / sizeof(settingDefs_g[0]) == INDEX_GC_SETTINGS_COUNT,
                "every IndexGCSettingKey needs a row");
@@ -127,6 +147,10 @@ size_t IndexGCSettings_RunIntervalSec(const IndexGCSettings *settings) {
 size_t IndexGCSettings_CleanThreshold(const IndexGCSettings *settings) {
   return IndexGCSettings_Effective(settings,
                                    IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_THRESHOLD));
+}
+
+size_t IndexGCSettings_CleanRatioPpm(const IndexGCSettings *settings) {
+  return IndexGCSettings_Effective(settings, IndexGCSettings_ActiveKey(INDEX_GC_ROLE_CLEAN_RATIO));
 }
 
 // A non-negative decimal integer, digits only: no sign, fraction or exponent, so "-1" and "1.5"
