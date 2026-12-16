@@ -17,6 +17,7 @@ build_utils.workspace = true
 c_trie.workspace = true
 dict.workspace = true
 doc_key_map_ffi = { path = "../c_entrypoint/doc_key_map_ffi" }
+document.workspace = true
 fat_array.workspace = true
 ffi.workspace = true
 field.workspace = true
@@ -38,6 +39,7 @@ rqe_core.workspace = true
 rqe_iterators.workspace = true
 rs_token.workspace = true
 search_disk.workspace = true
+sorting_vector.workspace = true
 sparse_vector_index.workspace = true
 string_utils.workspace = true
 thiserror.workspace = true

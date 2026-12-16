@@ -142,3 +142,45 @@ pub unsafe fn set_hnsw_batch_filter(
         it.set_batch_filter(filter);
     }
 }
+
+/// Check each candidate's [`sorting_vector::RSSortingVector`] after VecSim
+/// returns a batch. The callback owns the bounds and slot numbers only.
+///
+/// # Safety
+///
+/// 1. Both conditions of [`set_hnsw_batch_filter`] must hold.
+/// 2. The active query's spec read lock must protect its document table
+///    throughout collection. No row borrow survives a call to the predicate.
+///
+/// # Panics
+///
+/// Panics if the header's type tag is not [`IteratorType::Hybrid`].
+pub unsafe fn set_hnsw_sortable_filter(
+    header: NonNull<QueryIterator>,
+    matches: impl Fn(&sorting_vector::RSSortingVector) -> bool + Send + 'static,
+) {
+    // SAFETY: 1. All three conditions of own_key_ref follow from 1.
+    let it = unsafe { wrapper_mut(header) }.inner_mut();
+    if !it.source().is_ram_hnsw() {
+        return;
+    }
+    it.source_mut().probe_source = crate::source::ProbeSource::Sortable;
+    it.set_source_batch_filter(move |source, rows| {
+        let docs = source.expiration.doc_table_ptr();
+        let mut kept = 0;
+        for i in 0..rows.len() {
+            // SAFETY: 2 pins the active table and visible metadata through
+            // this check. The candidate ID is a value, never a pointer.
+            let row = unsafe { ffi::DocTable_GetSortingVector(docs, rows[i].0) };
+            // SAFETY: The accessor returns null or an initialized Rust
+            // sorting vector behind its C handle. By 2 it stays live and
+            // immutable for this call to matches.
+            let row = unsafe { row.cast::<sorting_vector::RSSortingVector>().as_ref() };
+            if row.is_some_and(&matches) {
+                rows[kept] = rows[i];
+                kept += 1;
+            }
+        }
+        kept
+    });
+}

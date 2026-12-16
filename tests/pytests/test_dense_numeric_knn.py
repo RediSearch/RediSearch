@@ -10,7 +10,7 @@ import struct
 import time
 
 from RLTest import Env
-from common import paused_workers, skip
+from common import paused_workers, skip, waitForIndex
 from vecsim_utils import get_tiered_frontend_debug_info
 
 
@@ -282,23 +282,37 @@ def test_dense_field_budget_fallback():
     """Missing one write disables the column until reindexing, even once memory is free."""
     # A process-wide budget requires a private standalone instance.
     env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
+    flags = ("search-enable-unstable-features", "search-_dense-numeric-knn", "search-_dense-numeric-chunk-size")
+    previous = {flag: env.cmd("CONFIG", "GET", flag)[1] for flag in flags}
+    try:
+        for flag, value in zip(flags, ("yes", "yes", 4096)):
+            env.expect("CONFIG", "SET", flag, value).ok()
+        _check_dense_budget(env)
+    finally:
+        for flag in reversed(flags):
+            env.expect("CONFIG", "SET", flag, previous[flag]).ok()
+
+
+def _check_dense_budget(env):
     conn = env.getConnection()
-    size = "search-_dense-numeric-chunk-size"
-    env.expect("CONFIG", "SET", size, 4096).ok()
     # 1024 fields each require a 32 KiB chunk, plus their directories. This fills
     # the shared 32 MiB budget with one document, without millions of inserts.
     fields = [f"f{i}" for i in range(1024)]
     schema = [token for field in fields for token in (field, "NUMERIC", "DENSE")]
     env.expect("FT.CREATE", "full", "PREFIX", 1, "full:", "SCHEMA", *schema).ok()
     conn.hset("full:1", mapping=dict.fromkeys(fields, 1))
-    env.expect("FT.CREATE", "items", "PREFIX", 1, "i:", "SCHEMA",
-               "price", "NUMERIC", "DENSE", "later", "NUMERIC", "DENSE").ok()
+    env.expect("FT.CREATE", "items", "PREFIX", 1, "i:", "SKIPINITIALSCAN", "SCHEMA",
+               "price", "NUMERIC", "DENSE", "later", "NUMERIC", "DENSE",
+               "cost", "NUMERIC", "SORTABLE", "DENSE",
+               "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2").ok()
 
     def summary(name):
         reply = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "items", name)
         return dict(zip(reply[::2], reply[1::2]))
 
-    conn.hset("i:1", "price", 1)
+    origin = struct.pack("<2f", 0, 0)
+    conn.hset("i:1", mapping={"price": 1, "cost": 1, "v": origin})
+    env.assertFalse("denseBytes" in summary("cost"))
     env.assertFalse("denseBytes" in summary("price"))
     # DRAIN waits for search workers, but a dropped spec normally uses the clean pool.
     free = "search-_free-resource-on-thread"
@@ -308,11 +322,22 @@ def test_dense_field_budget_fallback():
         env.expect("FT.DROPINDEX", "full").ok()
     finally:
         env.expect("CONFIG", "SET", free, previous).ok()
-    conn.hset("i:2", mapping={"price": 2, "later": 2})
+    conn.hset("i:2", mapping={"price": 2, "cost": 2, "later": 2, "v": struct.pack("<2f", 1, 0)})
     env.assertEqual(summary("later")["denseChunks"], 1)
     env.assertFalse("denseBytes" in summary("price"))
     env.expect("FT.SEARCH", "items", "@price:[1 2]", "NOCONTENT", "DIALECT", 2).equal([2, "i:1", "i:2"])
-    env.expect("CONFIG", "SET", size, 512).ok()
+
+    # Both columns missed the first write. Only cost can use the sorting vector.
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    for field in ("price", "cost"):
+        query = f"(@{field}:[1 2])=>[KNN 2 @v $q HYBRID_POLICY BATCHES AS dist]"
+        result, profile = conn.execute_command("FT.PROFILE", "items", "SEARCH", "QUERY", query,
+                                               "SORTBY", "dist", "NOCONTENT", "PARAMS", 2,
+                                               "q", origin, "DIALECT", 4)
+        env.assertEqual(result, [2, "i:1", "i:2"])
+        env.assertFalse("Dense numeric probes" in repr(profile), message=profile)
+        env.assertEqual("Sortable numeric probes" in repr(profile), field == "cost", message=profile)
+        env.assertFalse("denseBytes" in summary(field))
 
 
 def test_flat_dense_independent_slots():
@@ -367,6 +392,7 @@ def _check_independent_slots(env):
         actual, plan = ex("FT.PROFILE", "idx", "SEARCH", "QUERY", *args)
         env.assertEqual(actual, expected)
         env.assertEqual("FLAT-DENSE-NUMERIC" in repr(plan), fast, message=plan)
+        env.assertFalse("Sortable numeric probes" in repr(plan), message=plan)
 
     def verify():
         for field in ("v", "w"):
@@ -379,6 +405,7 @@ def _check_independent_slots(env):
             compare(field, "@a:[0 20] @plain:[1 200]", fast=False)
             compare(field, "@a:[4 15]", "HYBRID_POLICY ADHOC_BF", False)
             compare(field, "@a:[4 15]", "HYBRID_POLICY BATCHES BATCH_SIZE 32", False)
+            compare(field, "@b:[1 10]", "HYBRID_POLICY BATCHES BATCH_SIZE 32", False)
 
     for i in range(512):
         put(i)
@@ -530,3 +557,99 @@ def _check_hnsw_dense_batch_membership(env, flag):
     conn.hset("d:1", "a", 107)
     env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
     env.assertEqual(check("@a:[(100 108]")[1::2], ["d:1", "d:108"])
+
+
+@skip(cluster=True)
+def test_hnsw_sortable_batch_membership():
+    """Reuse existing HASH sortables for a whole scalar predicate only."""
+    env = Env(env="oss", decodeResponses=True, moduleArgs="WORKERS 0 MIN_OPERATION_WORKERS 0")
+    flags = ("search-_dense-numeric-knn", "search-enable-unstable-features", "search-_numeric-compress")
+    previous = {flag: env.cmd("CONFIG", "GET", flag)[1] for flag in flags}
+    try:
+        env.expect("CONFIG", "SET", flags[1], "yes").ok()
+        env.expect("CONFIG", "SET", flags[2], "yes").ok()
+        _check_sortable_probes(env, flags[0])
+    finally:
+        for name, value in previous.items():
+            env.expect("CONFIG", "SET", name, value).ok()
+
+
+def _check_sortable_probes(env, flag):
+    conn = env.getConnection()
+    vec = ("v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2")
+    env.expect("FT.CREATE", "idx", "ON", "HASH", "PREFIX", 1, "s:", "SCHEMA",
+               "t", "TAG", "SORTABLE", *vec, "x", "AS", "price", "NUMERIC", "SORTABLE",
+               "b", "NUMERIC", "SORTABLE", "plain", "NUMERIC").ok()
+    blob = struct.pack("<2f", 0, 0)
+
+    def check(expr, *, probe=True, dense=False, idx="idx", policy="HYBRID_POLICY BATCHES BATCH_SIZE 129"):
+        args = (f"({expr})=>[KNN 4 @v $q {policy} AS dist]",
+                "SORTBY", "dist", "RETURN", 1, "dist", "PARAMS", 2, "q", blob, "DIALECT", 4)
+        env.expect("CONFIG", "SET", flag, "no").ok()
+        expected = conn.execute_command("FT.SEARCH", idx, *args)
+        env.expect("CONFIG", "SET", flag, "yes").ok()
+        result, profile = conn.execute_command("FT.PROFILE", idx, "SEARCH", "QUERY", *args)
+        env.assertEqual(result, expected, message=expr)
+        env.assertEqual("Sortable numeric probes" in repr(profile), probe, message=profile)
+        env.assertEqual("Dense numeric probes" in repr(profile), dense, message=profile)
+        return result[1::2]
+
+    with paused_workers(env):
+        for i in range(150):
+            fields = {"v": struct.pack("<2f", i, 0), "plain": i}
+            if i % 2 == 0:
+                fields["x"] = i
+            if i % 3 == 0:
+                fields["b"] = i
+            conn.hset(f"s:{i}", mapping=fields)
+        conn.hset("s:1", "x", 100.500001)
+        env.assertEqual(check("@price:[(100 108]"), ["s:1", "s:102", "s:104", "s:106"])
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    # The tree still uses the compression mode captured when it was created.
+    env.expect("CONFIG", "SET", "search-_numeric-compress", "no").ok()
+    env.assertEqual(check("@price:[100.5 100.5]"), ["s:1"])
+    env.assertEqual(check("@price:[(100.5 108]"), ["s:102", "s:104", "s:106", "s:108"])
+    env.assertEqual(check("@price:[1 12] @b:[(0 12]"), ["s:6", "s:12"])
+    env.assertEqual(check("@price:[2 2] | @b:[3 3]"), ["s:2", "s:3"])
+    check("@price:[-inf 2] | @price:[(50 +inf]", policy="HYBRID_POLICY BATCHES BATCH_SIZE 3")
+    check("@price:[0 12] | @plain:[3 4]", probe=False)
+    check("@price:[0 12]", probe=False, policy="HYBRID_POLICY ADHOC_BF")
+    for name in ("price", "b"):
+        stats = env.cmd("_FT.DEBUG", "NUMIDX_SUMMARY", "idx", name)
+        env.assertFalse("denseBytes" in stats, message=stats)
+    conn.hset("s:2", "x", 0)
+    conn.hdel("s:4", "x")
+    conn.delete("s:6")
+    conn.hset("s:5", "x", 3)
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@price:[1 8]"), ["s:5", "s:8"])
+
+    # The vector and sorting vector can be installed before a bad shape
+    # prevents the numeric posting from being published.
+    env.expect("FT.CREATE", "partial", "ON", "HASH", "PREFIX", 1, "p:", "SKIPINITIALSCAN",
+               "SCHEMA", *vec, "g", "GEOSHAPE", "FLAT", "price", "NUMERIC", "SORTABLE").ok()
+    for i, name in enumerate(("p:bad", "p:ok")):
+        conn.hset(name, mapping={"v": struct.pack("<2f", i, 0),
+                                 "g": "POLYGON((0 0,0 1,1 1,1 0,0 0))", "price": 7})
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    check("@price:[7 7]", idx="partial")
+    conn.hset("p:bad", mapping={"g": "INVALID", "price": 8})
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@price:[7 8]", idx="partial", probe=False), ["p:ok"])
+    # A successful write cannot repair another document's missing posting.
+    conn.hset("p:next", mapping={"v": struct.pack("<2f", 2, 0), "price": 7})
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@price:[7 8]", idx="partial", probe=False), ["p:ok", "p:next"])
+    conn.hdel("p:bad", "g")
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    keys = ["p:bad", "p:ok", "p:next"]
+    env.assertEqual(check("@price:[7 8]", idx="partial", probe=False), keys)
+
+    # Rebuilding restores eligibility. Prefer DENSE only if it covers every clause.
+    env.expect("FT.DROPINDEX", "partial").ok()
+    env.expect("FT.CREATE", "rebuilt", "ON", "HASH", "PREFIX", 1, "p:", "SCHEMA", *vec,
+               "price", "NUMERIC", "SORTABLE", "price", "AS", "cost", "NUMERIC", "SORTABLE", "DENSE").ok()
+    waitForIndex(env, "rebuilt")
+    env.expect("_FT.DEBUG", "WORKERS", "DRAIN").ok()
+    env.assertEqual(check("@cost:[7 8]", idx="rebuilt", probe=False, dense=True), keys)
+    env.assertEqual(check("@cost:[7 7] | @price:[8 8]", idx="rebuilt"), keys)

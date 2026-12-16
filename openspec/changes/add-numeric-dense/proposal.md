@@ -8,4 +8,4 @@ Allow `DENSE` on individual indexed `NUMERIC` fields in in-memory HASH indexes. 
 
 The experimental KNN planner keeps its current switches and checks for complete column coverage. Standalone numeric searches continue to use postings.
 
-Use document-ordered columns to test the IDs returned by HNSW in each hybrid batch. Leave graph traversal, candidate counts and hybrid policy selection with the existing planner.
+Use document-ordered columns to test the IDs returned by HNSW in each hybrid batch. If the columns cannot cover the complete predicate, allow the experimental planner to read existing HASH numeric sort keys when they cover every clause. Leave graph traversal, candidate counts and hybrid policy selection with the existing planner.

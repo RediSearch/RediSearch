@@ -116,7 +116,7 @@ pub struct TopKMetrics {
 
 /// Stable in-place compaction of a batch chunk. The return value is the
 /// length of the retained prefix. The predicate owns all its input handles.
-type BatchFilter = dyn Fn(&mut [(DocId, f64)]) -> usize + Send;
+type BatchFilter<S> = dyn Fn(&S, &mut [(DocId, f64)]) -> usize + Send;
 
 /// What collection keeps of each matching child record for the yield phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +212,7 @@ pub struct RawTopK<'query, Rf: Ref, S: ScoreSource, I, O: ScoreOrdering = Ascend
     heap: TopKHeap<'query, O>,
     /// Holds the in-progress batch for the Unfiltered path.
     direct_batch: Option<S::Batch>,
-    batch_filter: Option<Box<BatchFilter>>,
+    batch_filter: Option<Box<BatchFilter<S>>>,
     k: NonZeroUsize,
     /// When `true`, filtered modes skip deep-copying the child's rich result
     /// subtree and yield its metrics with the source's score attached.
@@ -527,6 +527,15 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
         &mut self,
         filter: impl Fn(&mut [(DocId, f64)]) -> usize + Send + 'static,
     ) {
+        self.set_source_batch_filter(move |_, rows| filter(rows));
+    }
+
+    /// Like [`Self::set_batch_filter`], with a borrow of the active source.
+    /// Source-backed data must stay within the callback.
+    pub fn set_source_batch_filter(
+        &mut self,
+        filter: impl Fn(&S, &mut [(DocId, f64)]) -> usize + Send + 'static,
+    ) {
         if self.can_trim_deep_results
             && self.child.is_some()
             && matches!(self.mode, TopKMode::Batches | TopKMode::ForcedBatches)
@@ -673,7 +682,7 @@ impl<'index, S: ScoreSource + 'index, C: RQEIterator<'index> + 'index, O: ScoreO
                     let kept = if let Some(filter) = &self.batch_filter {
                         self.source.check_timeout()?;
                         self.metrics.batch_filter_probes += len;
-                        filter(&mut chunk[..len])
+                        filter(&self.source, &mut chunk[..len])
                     } else {
                         len
                     };

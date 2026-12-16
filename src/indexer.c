@@ -607,6 +607,12 @@ static void indexDocumentMemory(RSAddDocumentCtx *aCtx, RedisSearchCtx *ctx,
     indexText(aCtx, ctx);
   }
   bulkIndexFields(aCtx, ctx);
+  // assignDocId installs the sorting vector before the posting loop. Its
+  // uncommitted suffix must never satisfy a filter, even after error stats
+  // are reset. Keep using postings for this spec until it is rebuilt.
+  if (aCtx->stateFlags & ACTX_F_ERRORED) {
+    ctx->spec->sortablePostingsIncomplete = true;
+  }
   writeExistingDocs(aCtx, ctx);
   writeMissingFieldDocs(aCtx, ctx, fes);
 }

@@ -22,7 +22,9 @@ Queries SHALL use a dense column only if it covers all live indexed values. Quer
 #### Scenario: Insufficient memory
 
 - **WHEN** a write cannot extend a column within its budget
-- **THEN** searches use the regular numeric index, including values written before and after that write
+- **THEN** searches ignore the incomplete column and continue to include matching values written before and after that write
+- **AND** eligible HNSW batches can use indexed numeric sort keys if they cover the entire predicate
+- **AND** otherwise the regular numeric index supplies the matches
 
 #### Scenario: Cursor between pages
 
@@ -71,7 +73,7 @@ An eligible HNSW batch search SHALL check only the returned document IDs against
 
 #### Scenario: A filter cannot be represented completely
 
-- **WHEN** either branch of an OR lacks a complete column
+- **WHEN** neither dense columns nor numeric sort keys cover both branches of an OR
 - **THEN** the original child evaluates the whole predicate
 
 #### Scenario: The planner switches strategies
@@ -83,3 +85,15 @@ An eligible HNSW batch search SHALL check only the returned document IDs against
 
 - **WHEN** a top-K iterator is suspended or revalidated before collection
 - **THEN** a subsequent scan uses the revalidated child without consulting the former batch predicate
+
+#### Scenario: Reuse existing HASH numeric sort keys
+
+- **WHEN** an eligible HNSW batch has no complete dense plan and every range has an indexed HASH numeric sort key
+- **THEN** the iterator SHALL compare the posting representation of each value under the existing spec read lock
+- **AND** it SHALL report sortable probes without allocating a dense column
+- **AND** a missing sort key SHALL fail only the clause that uses that key
+
+#### Scenario: A bulk write stops before all numeric fields are indexed
+
+- **WHEN** a sorting vector could contain a value whose posting was never committed
+- **THEN** the spec SHALL disable sortable probes until rebuild

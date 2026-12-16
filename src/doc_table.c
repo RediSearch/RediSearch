@@ -95,6 +95,11 @@ static RSDocumentMetadata *DocTable_GetVisible(const DocTable *t, t_docId docId)
   return dmd;
 }
 
+const RSSortingVector *DocTable_GetSortingVector(const DocTable *t, t_docId docId) {
+  const RSDocumentMetadata *dmd = DocTable_GetVisible(t, docId);
+  return dmd && (dmd->flags & Document_HasSortVector) ? &dmd->sortVector : NULL;
+}
+
 bool DocTable_IsVisible(const DocTable *t, t_docId docId) {
   return DocTable_GetVisible(t, docId) != NULL;
 }

@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
 */
 
-//! Dense numeric range filters for KNN on in-memory indexes.
+//! Numeric range filters for KNN on in-memory indexes.
 
 use std::{
     ops::{Bound, RangeBounds},
@@ -33,10 +33,20 @@ use rqe_iterators::{
 
 use crate::{Evaluated, QueryEvalContext, QueryNode, QueryNodeRef};
 
-enum Predicate {
-    Single(NumericFilter),
-    And(NumericFilter, NumericFilter),
-    Or(NumericFilter, NumericFilter),
+enum Predicate<T = NumericFilter> {
+    Single(T),
+    And(T, T),
+    Or(T, T),
+}
+
+impl Predicate {
+    fn prepare<T>(self, prepare: impl Fn(NumericFilter) -> Option<T>) -> Option<Predicate<T>> {
+        Some(match self {
+            Self::Single(a) => Predicate::Single(prepare(a)?),
+            Self::And(a, b) => Predicate::And(prepare(a)?, prepare(b)?),
+            Self::Or(a, b) => Predicate::Or(prepare(a)?, prepare(b)?),
+        })
+    }
 }
 
 fn leaf(node: QueryNodeRef) -> Option<NumericFilter> {
@@ -55,15 +65,12 @@ fn predicate(node: QueryNodeRef) -> Option<Predicate> {
     Some(combine(leaf(node.child(0))?, leaf(node.child(1))?))
 }
 
-struct Clause {
+struct Clause<T> {
     range: (Bound<f64>, Bound<f64>),
-    values: Arc<numeric_range_tree::DenseColumn>,
+    values: T,
 }
 
-fn numeric_tree(
-    spec: &ffi::IndexSpec,
-    field_idx: usize,
-) -> Option<&numeric_range_tree::NumericRangeTree> {
+fn numeric_field(spec: &ffi::IndexSpec, field_idx: usize) -> Option<&FieldSpec> {
     if field_idx >= spec.numFields as usize {
         return None;
     }
@@ -74,16 +81,11 @@ fn numeric_tree(
     if !field.types().contains(FieldSpecType::Numeric) {
         return None;
     }
-    field.tree()
+    Some(field)
 }
 
-impl Clause {
-    fn prepare(spec: &ffi::IndexSpec, filter: NumericFilter, scan: bool) -> Option<Self> {
-        let tree = numeric_tree(spec, filter.field_index as usize)?;
-        let values = tree.dense_values()?;
-        if tree.has_multivalued_docs() || (scan && tree.find(&filter).len() < 4) {
-            return None;
-        }
+impl<T> Clause<T> {
+    fn new(filter: NumericFilter, values: T) -> Self {
         // Store only the scalar bounds. NumericFilter also carries a raw Geo
         // pointer, which must never cross a thread boundary with this predicate.
         let bound = |value, inclusive| {
@@ -97,23 +99,21 @@ impl Clause {
             bound(filter.min, filter.min_inclusive),
             bound(filter.max, filter.max_inclusive),
         );
-        Some(Self { range, values })
+        Self { range, values }
     }
 }
 
-enum PreparedPredicate {
-    Single(Clause),
-    And(Clause, Clause),
-    Or(Clause, Clause),
-}
+type PreparedPredicate = Predicate<Clause<Arc<numeric_range_tree::DenseColumn>>>;
 
 impl PreparedPredicate {
-    fn prepare(spec: &ffi::IndexSpec, filter: QueryNodeRef, scan: bool) -> Option<Self> {
-        let prepare = |filter| Clause::prepare(spec, filter, scan);
-        Some(match predicate(filter)? {
-            Predicate::Single(a) => Self::Single(prepare(a)?),
-            Predicate::And(a, b) => Self::And(prepare(a)?, prepare(b)?),
-            Predicate::Or(a, b) => Self::Or(prepare(a)?, prepare(b)?),
+    fn dense(spec: &ffi::IndexSpec, filter: QueryNodeRef, scan: bool) -> Option<Self> {
+        predicate(filter)?.prepare(|filter| {
+            let tree = numeric_field(spec, filter.field_index as usize)?.tree()?;
+            let values = tree.dense_values()?;
+            if tree.has_multivalued_docs() || (scan && tree.find(&filter).len() < 4) {
+                return None;
+            }
+            Some(Clause::new(filter, values))
         })
     }
 
@@ -146,6 +146,66 @@ impl PreparedPredicate {
     }
 }
 
+struct Sortable {
+    slot: usize,
+    compress_floats: bool,
+}
+
+impl Clause<Sortable> {
+    fn matches(&self, row: &sorting_vector::RSSortingVector) -> bool {
+        let Some(value) = row.get(self.values.slot).and_then(|v| v.as_num()) else {
+            return false;
+        };
+        // Sorting retains the original double. Filtering compares the value
+        // represented by this tree's encoder, including rounding at open bounds.
+        if value.is_nan() {
+            return false;
+        }
+        let stored =
+            numeric_range_tree::NumericIndex::prepare_for(self.values.compress_floats, value);
+        self.range.contains(&stored.stored_value().get())
+    }
+}
+
+/// Prepare only complete scalar predicates. A partially indexed document
+/// can have a sorting vector without the corresponding numeric posting.
+pub(crate) fn sortable_filter(
+    ctx: &QueryEvalContext,
+    filter: QueryNodeRef,
+    vq: &ffi::VectorQuery,
+) -> Option<impl Fn(&sorting_vector::RSSortingVector) -> bool + Send + 'static + use<>> {
+    let spec = ctx.spec();
+    if !eligible(ctx, vq) || spec.sortablePostingsIncomplete || spec.numSortableFields == 0 {
+        return None;
+    }
+    // SAFETY: The index read lock pins the schema rule when present.
+    if unsafe { spec.rule.as_ref() }?.type_ != document::DocumentType::Hash {
+        return None;
+    }
+    let prepared = predicate(filter)?.prepare(|nf| {
+        let field = numeric_field(spec, nf.field_index as usize)?;
+        let slot = field.indexed_sort_slot()?;
+        let tree = field.tree()?;
+        if tree.has_multivalued_docs() || slot >= spec.numSortableFields as usize {
+            return None;
+        }
+        Some(Clause::new(
+            nf,
+            Sortable {
+                slot,
+                compress_floats: tree.compress_floats(),
+            },
+        ))
+    })?;
+    Some(
+        move |row: &sorting_vector::RSSortingVector| match &prepared {
+            Predicate::Single(a) => a.matches(row),
+            Predicate::And(a, b) => a.matches(row) && b.matches(row),
+            Predicate::Or(a, b) => a.matches(row) || b.matches(row),
+        },
+    )
+}
+
 /// Batch candidates already carry document IDs. Their lookup cost is
 /// independent of the gap between IDs and the posting list fragmentation.
 pub(crate) fn batch_filter(
@@ -157,7 +217,7 @@ pub(crate) fn batch_filter(
     if !spec.hasDenseNumeric || spec.hasFlatNumericSlots || !eligible(ctx, vq) {
         return None;
     }
-    let predicate = PreparedPredicate::prepare(spec, filter, false)?;
+    let predicate = PreparedPredicate::dense(spec, filter, false)?;
     Some(move |chunk: &mut [(DocId, f64)]| {
         predicate.with_columns(|matches| {
             let mut kept = 0;
@@ -213,7 +273,7 @@ pub(crate) fn flat_filter(
     }
     let range = |nf: NumericFilter| {
         let i = nf.field_index as usize;
-        if numeric_tree(ctx.spec(), i)?.has_multivalued_docs() {
+        if numeric_field(ctx.spec(), i)?.tree()?.has_multivalued_docs() {
             return None;
         }
         Some(ffi::VecSimNumericRange {
@@ -265,7 +325,7 @@ pub(crate) fn try_plan(
         return None;
     }
 
-    let predicate = PreparedPredicate::prepare(ctx.spec(), filter, true)?;
+    let predicate = PreparedPredicate::dense(ctx.spec(), filter, true)?;
     Some(DensePlan {
         predicate,
         docs,
@@ -586,6 +646,68 @@ impl<Result, Child: ProfilePrint> ProfilePrint for RawDenseIterator<Result, Chil
             regular.print_profile(map, ctx);
         } else {
             ctx.print_leaf(c"EMPTY", map);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Clause, NumericFilter, Sortable};
+    use sorting_vector::RSSortingVector;
+
+    #[test]
+    fn sortable_range_uses_the_posting_encoder_and_preserves_original_value() {
+        let mut row = RSSortingVector::new(2);
+        row.try_insert_num(1, 100.500001).unwrap();
+        let make = |slot, compress_floats| {
+            Clause::new(
+                NumericFilter {
+                    min: 100.5,
+                    max: 101.0,
+                    min_inclusive: false,
+                    ..Default::default()
+                },
+                Sortable {
+                    slot,
+                    compress_floats,
+                },
+            )
+        };
+        assert!(make(1, false).matches(&row));
+        assert!(!make(1, true).matches(&row));
+        assert_eq!(row.get(1).unwrap().as_num(), Some(100.500001));
+        assert!(!make(0, false).matches(&row));
+        assert!(!make(2, false).matches(&row));
+    }
+
+    #[test]
+    fn sortable_range_rejects_non_numbers_and_honors_infinite_bounds() {
+        let mut row = RSSortingVector::new(1);
+        for compress_floats in [false, true] {
+            let make = |inclusive| {
+                Clause::new(
+                    NumericFilter {
+                        min: f64::NEG_INFINITY,
+                        max: f64::INFINITY,
+                        min_inclusive: inclusive,
+                        max_inclusive: inclusive,
+                        ..Default::default()
+                    },
+                    Sortable {
+                        slot: 0,
+                        compress_floats,
+                    },
+                )
+            };
+            row.try_insert_string(0, b"42".to_vec()).unwrap();
+            assert!(!make(true).matches(&row));
+            row.try_insert_num(0, f64::NAN).unwrap();
+            assert!(!make(true).matches(&row));
+            for value in [f64::MIN, f64::MAX, f64::NEG_INFINITY, f64::INFINITY] {
+                row.try_insert_num(0, value).unwrap();
+                assert!(make(true).matches(&row));
+                assert_eq!(make(false).matches(&row), value.is_finite());
+            }
         }
     }
 }

@@ -349,6 +349,8 @@ typedef struct IndexSpec {
   // build is distinguishable from a completed one (which reports 1.0). Only meaningful
   // when scan_failed_OOM is set.
   size_t scan_failed_OOM_scanned_keys;
+  // A failed bulk add can publish sortables for fields whose postings were skipped.
+  bool sortablePostingsIncomplete;
   bool hasDenseNumeric;  // Derived from committed field options, including after RDB load.
   bool hasFlatNumericSlots;  // Eligible FLAT indexes own their columns in vector slot order.
   bool monitorDocumentExpiration;

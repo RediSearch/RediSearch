@@ -176,7 +176,11 @@ impl<E: ExpirationChecker> TopKSourceProfile for VectorScoreSource<'_, E> {
         if is_batch_mode {
             map.kv_long_long(c"Batches number", self.num_iterations as i64);
             if metrics.batch_filter_probes > 0 {
-                map.kv_long_long(c"Dense numeric probes", metrics.batch_filter_probes as i64);
+                let label = match self.probe_source {
+                    source::ProbeSource::Dense => c"Dense numeric probes",
+                    source::ProbeSource::Sortable => c"Sortable numeric probes",
+                };
+                map.kv_long_long(label, metrics.batch_filter_probes as i64);
             }
             map.kv_long_long(c"Largest batch size", self.max_batch_size as i64);
             map.kv_long_long(

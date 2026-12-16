@@ -49,6 +49,12 @@ enum AdhocPathState<'index> {
     },
 }
 
+/// Source of the per-candidate numeric checks reported in a batch profile.
+pub(crate) enum ProbeSource {
+    Dense,
+    Sortable,
+}
+
 /// A [`ScoreSource`] that drives top-k collection against a VecSim index.
 ///
 /// Two adhoc-BF execution paths are supported:
@@ -111,7 +117,8 @@ pub struct VectorScoreSource<'index, E: ExpirationChecker> {
 
     /// Field-expiration filter for the vector field, consulted at yield time
     /// via [`ScoreSource::is_expired`]. Use [`NoOpChecker`](rqe_iterators::NoOpChecker) to disable.
-    expiration: E,
+    pub(crate) expiration: E,
+    pub(crate) probe_source: ProbeSource,
     /// `true` once the unfiltered top-k query has succeeded; subsequent calls
     /// short-circuit to `Ok(None)` so the source honors the single-shot
     /// contract without re-issuing the HNSW query (which would also re-poll
@@ -211,6 +218,7 @@ impl<'index, E: ExpirationChecker> VectorScoreSource<'index, E> {
             unfiltered_consumed: false,
             flat_filter: None,
             used_flat_filter: false,
+            probe_source: ProbeSource::Dense,
             max_doc_id: DocId::MAX,
             own_key: Box::new(ptr::null_mut()),
             key_handle: KeyHandleSlot::new(),

@@ -121,19 +121,23 @@ pub(crate) fn eval<'index>(
 
     // SAFETY: NewVectorIterator returned a live, exclusively owned header.
     let kind = unsafe { it.as_ref() }.type_;
-    if config.dense_numeric_knn
-        && kind == IteratorType::Hybrid
-        && node.num_children() == 1
-        && let Some(filter) =
-            crate::dense_numeric_knn::batch_filter(ctx, node.as_ref().child(0), vq)
-    {
-        // SAFETY:
-        // 1. KNN Hybrid headers use the default FieldExpirationChecker wrapper and
-        //    have not reduced to Empty. We hold the active wrapper exclusively.
-        //    The read lock keeps the shared index live and the request owns its inputs.
-        // 2. Only complete, metric-free numeric children qualify. The index read
-        //    lock covers collection until suspension or legacy revalidation.
-        unsafe { vector_score_source::interop::set_hnsw_batch_filter(it, filter) };
+    if config.dense_numeric_knn && kind == IteratorType::Hybrid && node.num_children() == 1 {
+        if let Some(probe) = crate::dense_numeric_knn::batch_filter(ctx, node.as_ref().child(0), vq)
+        {
+            // SAFETY: 1. NewVectorIterator returned an exclusively owned, live
+            // Hybrid wrapper with the default checker. Empty has a different tag.
+            // 2. batch_filter covers the entire metric-free child under the spec
+            // read lock. Suspension or revalidation clears the column handles.
+            unsafe { vector_score_source::interop::set_hnsw_batch_filter(it, probe) };
+        } else if let Some(probe) =
+            crate::dense_numeric_knn::sortable_filter(ctx, node.as_ref().child(0), vq)
+        {
+            // SAFETY: 1. NewVectorIterator returned a live, exclusive, nonempty
+            // Hybrid wrapper with the default checker. sortable_filter covers the
+            // entire metric-free child and is cleared on suspend or revalidation.
+            // 2. The spec read lock pins the document table through collection.
+            unsafe { vector_score_source::interop::set_hnsw_sortable_filter(it, probe) };
+        }
     }
 
     if let Some(id) = request_id {
