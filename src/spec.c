@@ -1279,10 +1279,10 @@ static bool startsFieldDefinition(const ArgsCursor *ac) {
 // needs DENSE as its field name, as in "dense NUMERIC as TEXT". An even run
 // such as "DENSE text TEXT vector VECTOR FLAT ..." leaves DENSE as an option.
 // Include AS in the lookahead because it can itself be a field name.
-static bool consumeDenseOption(ArgsCursor *ac) {
+static bool consumeNumericOption(ArgsCursor *ac, const char *option) {
   size_t len = 0;
   const char *token = AC_StringArg(ac, ac->offset, &len);
-  if (len != sizeof(SPEC_DENSE_STR) - 1 || strncasecmp(token, SPEC_DENSE_STR, len)) {
+  if (len != strlen(option) || strncasecmp(token, option, len)) {
     return false;
   }
   ArgsCursor probe = *ac;
@@ -1579,7 +1579,7 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
       }
     } else if (AC_AdvanceIfMatch(ac, SPEC_NOINDEX_STR)) {
       fs->options |= FieldSpec_NotIndexable;
-    } else if (consumeDenseOption(ac)) {
+    } else if (consumeNumericOption(ac, SPEC_DENSE_STR)) {
       if (!FIELD_IS(fs, INDEXFLD_T_NUMERIC) || FieldSpec_IsDense(fs)) {
         QueryError_SetError(status, QUERY_ERROR_CODE_PARSE_ARGS,
                             "DENSE is allowed once on a NUMERIC field");
@@ -1591,6 +1591,10 @@ static int parseFieldSpec(ArgsCursor *ac, IndexSpec *sp, StrongRef sp_ref, Field
         goto error;
       }
       fs->options |= FieldSpec_Dense;
+    } else if (FieldSpec_IsDense(fs) && !FieldSpec_IndexesMissing(fs) &&
+               consumeNumericOption(ac, SPEC_INDEXMISSING_STR)) {
+      // Apply the same field-name lookahead after intervening numeric modifiers.
+      fs->options |= FieldSpec_IndexMissing;
     } else if (startsFieldDefinition(ac)) {
       break;
     } else {

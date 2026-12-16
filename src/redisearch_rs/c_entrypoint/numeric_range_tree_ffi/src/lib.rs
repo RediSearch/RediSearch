@@ -85,6 +85,7 @@ pub unsafe extern "C" fn NumericRangeTree_DenseStoredValue(
     tree: *const NumericRangeTree,
     value: f64,
 ) -> f64 {
+    debug_assert!(!tree.is_null());
     // SAFETY: guaranteed by 1.
     unsafe { &*tree }.dense_stored_value(value)
 }
@@ -162,6 +163,7 @@ pub const extern "C" fn NumericRangeTree_BaseSize() -> usize {
 /// 1. The caller must hold a valid, shared reference to the numeric tree.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NumericRangeTree_DenseBytes(tree: *const NumericRangeTree) -> usize {
+    debug_assert!(!tree.is_null());
     // SAFETY: guaranteed by 1.
     unsafe { &*tree }.dense_bytes()
 }
@@ -172,6 +174,7 @@ pub unsafe extern "C" fn NumericRangeTree_DenseBytes(tree: *const NumericRangeTr
 /// 1. The caller must hold exclusive access to a valid numeric tree.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NumericRangeTree_DisableDense(tree: *mut NumericRangeTree) {
+    debug_assert!(!tree.is_null());
     // SAFETY: guaranteed by 1.
     unsafe { &mut *tree }.disable_dense();
 }

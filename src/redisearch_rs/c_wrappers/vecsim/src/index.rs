@@ -209,7 +209,9 @@ impl<'index> IndexRef<'index> {
     /// # Safety
     /// 1. The caller holds the index read lock through the call.
     /// 2. The query was built for this index with its dimension and scalar layout.
-    /// 3. The request stop context is valid for the duration of this call.
+    /// 3. The request stop context is valid for the duration of this call. The
+    ///    caller serializes access to its mutable clock and keeps the active
+    ///    timeout source stable. Only the atomic cancellation flags may change.
     pub unsafe fn flat_filtered_knn(
         &self,
         query_vector: &QueryVector<'index>,

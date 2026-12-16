@@ -199,6 +199,21 @@ def test_dense_field_schema_and_reload():
     env.expect("FT.CREATE", "legacy", "PREFIX", 1, "legacy:", "SCHEMA",
                "a", "NUMERIC", "dense", "NUMERIC", "text", "TEXT").ok()
 
+    # A keyword-named field after INDEXMISSING must not change option parsing.
+    for i, options in enumerate((("DENSE", "INDEXMISSING"), ("INDEXMISSING", "DENSE"),
+                                 ("DENSE", "SORTABLE", "INDEXMISSING"))):
+        name = f"order{i}"
+        env.expect("FT.CREATE", name, "ON", "HASH", "PREFIX", 1, f"{name}:", "SCHEMA",
+                   "a", "NUMERIC", *options, "text", "TEXT").ok()
+        env.expect("FT.ALTER", name, "SCHEMA", "ADD",
+                   "b", "NUMERIC", *options, "tag", "TAG").ok()
+        data = env.cmd("FT.INFO", name)
+        attrs = dict(zip(data[::2], data[1::2]))["attributes"]
+        env.assertEqual([field[1] for field in attrs], ["a", "text", "b", "tag"])
+        for field in attrs[::2]:
+            env.assertContains("DENSE", field)
+            env.assertContains("INDEXMISSING", field)
+
     # AS can be a literal field name after a field named dense.
     env.expect("FT.CREATE", "literal", "PREFIX", 1, "literal:", "SCHEMA",
                "a", "TEXT", "dense", "NUMERIC", "as", "TEXT").ok()

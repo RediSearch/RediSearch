@@ -285,7 +285,8 @@ impl<'index, E: ExpirationChecker> ScoreSource for VectorScoreSource<'index, E> 
         // 1. The only way to install a filter is the unsafe setter, which requires
         //    the read lock until suspension clears the filter or the source is dropped.
         // 2. This source holds the query blob prepared for its own vector index.
-        // 3. The request owns the stop context until this synchronous call returns.
+        // 3. The constructor requires serialized clock access and a stable timeout
+        //    source. The request owns the context for this synchronous call.
         let reply = unsafe {
             self.index.flat_filtered_knn(
                 &self.query_vector,
